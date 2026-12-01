@@ -30,8 +30,11 @@ from ci_smoke import CANARIES, EXE, FLAGS, ROOT, Runner, require
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
             "branch-mba": ["--indirect-branch", "--mba"],
             "call-mba": ["--indirect-call", "--mba"],
-            "outline-call": ["--block-outline", "--indirect-call"], "all-passes": FLAGS}
+            "outline-call": ["--block-outline", "--indirect-call"],
+            "clone-outline": ["--function-clone", "--block-outline"],
+            "clone-call-mba": ["--function-clone", "--indirect-call", "--mba"], "all-passes": FLAGS}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
+                    "function-clone", "clone-outline", "clone-call-mba",
                     "block-outline", "outline-call", "all-passes"}
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}

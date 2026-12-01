@@ -8,11 +8,12 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All six passes default to off and run in this order:
+All seven passes default to off and run in this order:
 
 | Flag | Transformation |
 |---|---|
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
+| `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of `--mba`. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
 | `--shuffle-blocks` | Shuffle non-entry blocks; final layout depends on code generation. |
 | `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
@@ -21,6 +22,18 @@ All six passes default to off and run in this order:
 
 Unsupported constructs remain unchanged. `--seed <u64>` makes transformation
 choices repeatable for fixed module inputs, not necessarily final artifact bytes.
+
+Function cloning requires private/internal, non-address-taken, call-free leaf
+functions with at least two safe ordinary direct call sites and an eligible
+proven-defined integer expression. It keeps two live IR variants (the original
+plus one copy), marks both `noinline`, and preserves their signature and ABI
+attributes. Calls are split deterministically with seeded parity. The pass
+clones at most four original functions per module, each with at most 128 IR
+instructions, within a conservative 512-added-instruction module budget that
+includes up to five instructions of rewrite growth per clone. Unsupported
+constructs are skipped; a clone without positive diversification growth is
+discarded. Neither backend retention of both variants nor analysis resistance
+is guaranteed.
 
 ## Build and install
 
@@ -62,7 +75,7 @@ for PowerShell setup and the CI setup tool.
 
 ```sh
 target/release/lyra --project ./test_project --output ./test_obf \
-  --string-enc --block-outline --shuffle-blocks \
+  --string-enc --function-clone --block-outline --shuffle-blocks \
   --indirect-branch --indirect-call --mba --seed 42
 ```
 

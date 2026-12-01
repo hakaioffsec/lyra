@@ -175,7 +175,7 @@ fn transform_function<'ctx>(
     Ok(total)
 }
 
-fn collect_targets<'ctx>(
+pub(super) fn collect_targets<'ctx>(
     context: &'ctx Context,
     function: &FunctionValue<'ctx>,
     mut counts: Option<&mut Counts>,
@@ -334,7 +334,7 @@ fn result_is_defined<'ctx>(
         })
 }
 
-fn substitute<'ctx>(
+pub(super) fn substitute<'ctx>(
     builder: &Builder<'ctx>,
     inst: InstructionValue<'ctx>,
     rng: &mut impl RngExt,

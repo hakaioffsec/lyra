@@ -105,6 +105,11 @@ struct Args {
     #[arg(long = "string-enc")]
     string_enc: bool,
 
+    /// Diversify eligible local leaf functions with one MBA-rewritten clone,
+    /// independently of --mba. Split direct calls between two noinline variants.
+    #[arg(long = "function-clone")]
+    function_clone: bool,
+
     /// Outline at most one eligible acyclic block per function into an internal
     /// noinline helper. Calls/live values add cost; unsupported regions stay intact.
     #[arg(long = "block-outline")]
@@ -224,6 +229,9 @@ fn main() -> Result<()> {
     if args.string_enc {
         passes.push("String Encryption");
     }
+    if args.function_clone {
+        passes.push("Function Cloning");
+    }
     if args.block_outline {
         passes.push("Block Outlining");
     }
@@ -241,7 +249,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --block-outline, --shuffle-blocks, --indirect-branch, --indirect-call, --mba)"
+            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --shuffle-blocks, --indirect-branch, --indirect-call, --mba)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -372,6 +380,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     let mut obf_flags: Vec<&str> = Vec::new();
     if args.string_enc {
         obf_flags.push("--string-enc");
+    }
+    if args.function_clone {
+        obf_flags.push("--function-clone");
     }
     if args.block_outline {
         obf_flags.push("--block-outline");
@@ -890,6 +901,7 @@ fn find_self_bin(name: &str) -> Result<PathBuf> {
 #[derive(Clone, Copy, Default)]
 struct ObfuscateFlags {
     string_enc: bool,
+    function_clone: bool,
     block_outline: bool,
     shuffle_blocks: bool,
     indirect_branch: bool,
@@ -935,6 +947,11 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
         obfuscator
             .apply_string_encryption()
             .context("String encryption failed")?;
+    }
+    if flags.function_clone {
+        obfuscator
+            .apply_function_clone()
+            .context("Function cloning failed")?;
     }
     if flags.block_outline {
         obfuscator
@@ -982,6 +999,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--string-enc" => flags.string_enc = true,
+            "--function-clone" => flags.function_clone = true,
             "--block-outline" => flags.block_outline = true,
             "--shuffle-blocks" => flags.shuffle_blocks = true,
             "--indirect-branch" => flags.indirect_branch = true,
@@ -993,10 +1011,11 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, block_outline={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={})",
         input.display(),
         output.display(),
         flags.string_enc,
+        flags.function_clone,
         flags.block_outline,
         flags.shuffle_blocks,
         flags.indirect_branch,

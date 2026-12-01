@@ -1,0 +1,55 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; A two-caller local leaf with narrow signed ABI, wrapping arithmetic, memory
+; effects and a live-out PHI. The non-entry block also exercises outlining in
+; compositions. main checks both callers against explicit results.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+@state = global i32 10, align 4
+
+define internal signext i8 @mix(i8 noundef signext %a, i8 noundef signext %b, ptr %cell) noinline {
+entry:
+  br label %work
+work:
+  %sum = add i8 %a, %b
+  %mixed = xor i8 %sum, 90
+  %wide = zext i8 %mixed to i32
+  %scaled = mul i32 %wide, 3
+  %delta = add i32 %scaled, 17
+  %old = load i32, ptr %cell, align 4
+  %updated = add i32 %old, %delta
+  store i32 %updated, ptr %cell, align 4
+  br label %exit
+exit:
+  %result = phi i8 [ %mixed, %work ]
+  ret i8 %result
+}
+
+define signext i8 @left(i8 noundef signext %a, i8 noundef signext %b, ptr %cell) noinline {
+entry:
+  %r = tail call signext i8 @mix(i8 noundef signext %a, i8 noundef signext %b, ptr %cell)
+  ret i8 %r
+}
+
+define signext i8 @right(i8 noundef signext %a, i8 noundef signext %b, ptr %cell) noinline {
+entry:
+  %r = call signext i8 @mix(i8 noundef signext %a, i8 noundef signext %b, ptr %cell)
+  ret i8 %r
+}
+
+define i32 @main() {
+entry:
+  store i32 10, ptr @state, align 4
+  %a = call signext i8 @left(i8 signext 3, i8 signext 4, ptr @state)
+  %b = call signext i8 @right(i8 signext 127, i8 signext 2, ptr @state)
+  %state = load i32, ptr @state, align 4
+  %a_ok = icmp eq i8 %a, 93
+  %b_ok = icmp eq i8 %b, -37
+  %state_ok = icmp eq i32 %state, 980
+  %values_ok = and i1 %a_ok, %b_ok
+  %ok = and i1 %values_ok, %state_ok
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}

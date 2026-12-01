@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
-FLAGS = ["--string-enc", "--block-outline", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -365,6 +365,19 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    def function_cloning(self):
+        source = (ROOT / "tests/function_cloning.ir").read_text()
+        profiles = [("no-passes", []), ("function-clone", ["--function-clone"]),
+                    ("clone-outline", ["--function-clone", "--block-outline"]),
+                    ("clone-call-mba", ["--function-clone", "--indirect-call", "--mba"]),
+                    ("all-passes", FLAGS)]
+        for profile, flags in profiles:
+            for seed in (0, 1, 42):
+                expected = {"function-clone": 1} if "--function-clone" in flags else None
+                self.case(f"function-cloning/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -389,6 +402,7 @@ def main():
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.block_outlining()
+            runner.function_cloning()
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":

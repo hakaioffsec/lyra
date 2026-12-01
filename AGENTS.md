@@ -5,7 +5,7 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: six passes, eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: seven passes, eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `build.rs`: LLVM C++ outlining bridge.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
@@ -80,7 +80,7 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
   --output "<new-absolute-startup-directory>"
 ```
 
-These are Linux fresh-thread and pre-constructor probes, including all six passes,
+These are Linux fresh-thread and pre-constructor probes, including all seven passes,
 not native Windows or macOS loader qualification. To verify retained textual IR:
 
 ```sh
@@ -116,8 +116,17 @@ environment; it is not a general local installer.
 
 ## Invariants
 
-- Pass order is string encryption, outlining, block shuffle, indirect branch,
-  indirect call, then MBA. All are opt-in. Ordering changes need composition tests.
+- Pass order is string encryption, function cloning, outlining, block shuffle,
+  indirect branch, indirect call, then MBA. All are opt-in. Ordering changes need
+  composition tests.
+- Function cloning independently uses proven-defined MBA diversification: only
+  private/internal, non-address-taken, call-free leaves with at least two safe
+  ordinary direct calls qualify. Keep the original plus at most one clone, both
+  `noinline` only after successful diversification, with calls split between them.
+  Preserve signatures and ABI attributes. Limit cloning to four original functions
+  per module, 128 instructions per original, and a conservative total of 512 added
+  instructions including up to five instructions of rewrite growth per clone.
+  Backend retention and analysis resistance are not guaranteed.
 - Preserve PHIs, dominance, ABI attributes, unwind behavior, volatile/atomic
   effects, pointer semantics, and constructor ordering. Unsupported IR stays intact.
 - MBA requires proven-defined scalar integer operands wider than one bit. Do not
