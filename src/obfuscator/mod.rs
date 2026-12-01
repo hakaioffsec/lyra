@@ -13,9 +13,10 @@
 // only proven-defined scalar integer expressions.
 //
 // The old BCF, CFF and instruction-substitution implementations were removed for
-// correctness reasons; they are not dependencies of the current pipeline.
+// correctness reasons. The bounded control-flow flattening pass is independent.
 
 pub mod block_outline;
+pub mod control_flow_flatten;
 mod coverage;
 pub mod function_clone;
 pub mod indirect_branch;
@@ -48,6 +49,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_block_outline(&mut self) -> Result<()> {
         block_outline::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_control_flow_flatten(&mut self) -> Result<()> {
+        control_flow_flatten::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

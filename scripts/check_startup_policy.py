@@ -34,7 +34,7 @@ def main():
         subprocess.run([str(llvm / 'clang'), '--target=x86_64-unknown-linux-gnu', '-O1',
                         '-emit-llvm', '-S', str(ROOT / 'tests' / (fixture + '.c')),
                         '-o', str(original)], check=True, env=environment)
-        for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']), ('all-seven', FLAGS)]:
+        for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']), ('all-eight', FLAGS)]:
             prefix = output / (fixture + '-' + profile)
             ir = original
             records = []

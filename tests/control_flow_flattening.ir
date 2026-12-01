@@ -1,0 +1,111 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Three eligible functions: cyclic parallel PHIs with critical edges, an entry
+; diamond with pointer PHIs and observable memory effects, and floating liveouts.
+; main checks explicit expected results; the leaf and main remain unflattened.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+@left_cell = global i32 5, align 4
+@right_cell = global i32 7, align 4
+@counter = global i32 10, align 4
+
+define i32 @loop_phi(i32 %n) noinline {
+entry:
+  %run = icmp sgt i32 %n, 0
+  br i1 %run, label %loop, label %exit
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %step ]
+  %a = phi i32 [ 1, %entry ], [ %b, %step ]
+  %b = phi i32 [ 2, %entry ], [ %a, %step ]
+  %sum = phi i32 [ 0, %entry ], [ %next_sum, %step ]
+  %inc = add i32 %i, 1
+  %next_sum = add i32 %sum, %a
+  br label %step
+step:
+  %more = icmp slt i32 %inc, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  %result = phi i32 [ 0, %entry ], [ %next_sum, %step ]
+  ret i32 %result
+}
+
+define internal i32 @keep(i32 %x) noinline {
+entry:
+  ret i32 %x
+}
+
+define i32 @diamond(i1 %choose, i32 %x, ptr %left, ptr %right, ptr %count) noinline {
+entry:
+  %base = add i32 %x, 17
+  br i1 %choose, label %yes, label %no
+yes:
+  %lv = add i32 %base, 5
+  %l = call i32 @keep(i32 %lv)
+  br label %join
+no:
+  %rv = xor i32 %base, 90
+  %r = call i32 @keep(i32 %rv)
+  br label %join
+join:
+  %value = phi i32 [ %l, %yes ], [ %r, %no ]
+  %cell = phi ptr [ %left, %yes ], [ %right, %no ]
+  store volatile i32 %value, ptr %cell, align 4
+  %old = atomicrmw add ptr %count, i32 1 seq_cst
+  %result = add i32 %old, %value
+  ret i32 %result
+}
+
+define double @floating(i1 %choose, double %a, double %b) noinline {
+entry:
+  br i1 %choose, label %sum, label %product
+sum:
+  %s = fadd double %a, %b
+  br label %join
+product:
+  %p = fmul double %a, %b
+  br label %join
+join:
+  %result = phi double [ %s, %sum ], [ %p, %product ]
+  ret double %result
+}
+
+define i32 @main() {
+entry:
+  store i32 5, ptr @left_cell, align 4
+  store i32 7, ptr @right_cell, align 4
+  store i32 10, ptr @counter, align 4
+  %zero = call i32 @loop_phi(i32 0)
+  %five = call i32 @loop_phi(i32 5)
+  %zero_ok = icmp eq i32 %zero, 0
+  %five_ok = icmp eq i32 %five, 7
+  %loops_ok = and i1 %zero_ok, %five_ok
+  %yes = call i32 @diamond(i1 true, i32 -20, ptr @left_cell, ptr @right_cell, ptr @counter)
+  %no = call i32 @diamond(i1 false, i32 3, ptr @left_cell, ptr @right_cell, ptr @counter)
+  %yes_ok = icmp eq i32 %yes, 12
+  %no_ok = icmp eq i32 %no, 89
+  %calls_ok = and i1 %yes_ok, %no_ok
+  %left = load i32, ptr @left_cell, align 4
+  %right = load i32, ptr @right_cell, align 4
+  %count = load i32, ptr @counter, align 4
+  %left_ok = icmp eq i32 %left, 2
+  %right_ok = icmp eq i32 %right, 78
+  %count_ok = icmp eq i32 %count, 12
+  %cells_ok = and i1 %left_ok, %right_ok
+  %memory_ok = and i1 %cells_ok, %count_ok
+  %negative_zero = call double @floating(i1 false, double -0.0, double 1.0)
+  %zero_bits = bitcast double %negative_zero to i64
+  %sign_ok = icmp eq i64 %zero_bits, -9223372036854775808
+  %finite = call double @floating(i1 true, double 1.5, double 2.25)
+  %finite_ok = fcmp oeq double %finite, 3.75
+  %nan = call double @floating(i1 true, double 0x7FF8000000000000, double 1.0)
+  %nan_ok = fcmp uno double %nan, %nan
+  %floats_ok = and i1 %finite_ok, %nan_ok
+  %float_bits_ok = and i1 %floats_ok, %sign_ok
+  %integers_ok = and i1 %loops_ok, %calls_ok
+  %effects_ok = and i1 %memory_ok, %float_bits_ok
+  %ok = and i1 %integers_ok, %effects_ok
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}

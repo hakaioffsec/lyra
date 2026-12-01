@@ -1,9 +1,10 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The seven opt-in passes,
-including bounded MBA-diversified function cloning independent of `--mba`, are
-implemented; see [README.md](README.md#passes) for their fixed order and limits.
+The items below are backlog, not support guarantees. The eight opt-in passes,
+including bounded MBA-diversified function cloning independent of `--mba` and
+selective whole-function control-flow flattening, are implemented; see
+[README.md](README.md#passes) for their fixed order, supported subsets, and budgets.
 
 ## Compatibility and correctness
 
@@ -26,6 +27,8 @@ implemented; see [README.md](README.md#passes) for their fixed order and limits.
   declared budgets, repeated samples, and transformed/skipped coverage.
 - Investigate indirect-branch overhead without weakening correctness or silently
   reducing requested coverage.
+- Measure stack spills and switch-dispatch overhead from control-flow flattening,
+  and assess dispatcher recovery and native retention without assuming resistance.
 - Evaluate analysis impact with reproducible tools and held-out behavioral
   checks. Changed hashes, larger disassembly, and tool failures are not proof
   of increased resistance.

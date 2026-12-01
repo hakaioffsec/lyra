@@ -32,9 +32,12 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "call-mba": ["--indirect-call", "--mba"],
             "outline-call": ["--block-outline", "--indirect-call"],
             "clone-outline": ["--function-clone", "--block-outline"],
+            "flatten-branch": ["--control-flow-flatten", "--indirect-branch"],
+            "flatten-call-mba": ["--control-flow-flatten", "--indirect-call", "--mba"],
             "clone-call-mba": ["--function-clone", "--indirect-call", "--mba"], "all-passes": FLAGS}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
+                    "control-flow-flatten", "flatten-branch", "flatten-call-mba",
                     "block-outline", "outline-call", "all-passes"}
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
