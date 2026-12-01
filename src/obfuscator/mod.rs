@@ -15,6 +15,7 @@
 // The old BCF, CFF and instruction-substitution implementations were removed for
 // correctness reasons. The bounded control-flow flattening pass is independent.
 
+pub mod advanced_mba;
 pub mod block_outline;
 pub mod control_flow_flatten;
 mod coverage;
@@ -74,6 +75,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_mba(&mut self) -> Result<()> {
         mba::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_advanced_mba(&mut self) -> Result<()> {
+        advanced_mba::apply(self.context, &mut self.module)?;
         Ok(())
     }
 }

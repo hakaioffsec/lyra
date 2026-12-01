@@ -5,7 +5,7 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: eight passes, eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: eight passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `build.rs`: LLVM C++ outlining bridge.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
@@ -80,8 +80,9 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
   --output "<new-absolute-startup-directory>"
 ```
 
-These are Linux fresh-thread and pre-constructor probes, including all eight passes,
-not native Windows or macOS loader qualification. To verify retained textual IR:
+These are Linux fresh-thread and pre-constructor probes, including all eight passes
+with legacy MBA (`all-eight`) and advanced MBA (`all-eight-advanced`), not native
+Windows or macOS loader qualification. To verify retained textual IR:
 
 ```sh
 "$LYRA_LLVM_BIN/opt" --non-global-value-max-name-size=-1 \
@@ -118,8 +119,11 @@ environment; it is not a general local installer.
 
 - Pass order is string encryption, function cloning, outlining, control-flow
   flattening, block shuffle, indirect branch, indirect call, then MBA. All eight
-  are opt-in. Ordering changes need composition tests.
-- Function cloning independently uses proven-defined MBA diversification: only
+  are opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of that
+  final stage; reject both flags in the public and internal CLI before loading
+  or mutating IR. Ordering changes need composition tests.
+- Function cloning independently uses the unchanged small fixed-identity,
+  proven-defined MBA diversification, regardless of the final MBA mode: only
   private/internal, non-address-taken, call-free leaves with at least two safe
   ordinary direct calls qualify. Keep the original plus at most one clone, both
   `noinline` only after successful diversification, with calls split between them.
@@ -144,6 +148,23 @@ environment; it is not a general local installer.
 - MBA requires proven-defined scalar integer operands wider than one bit. Do not
   add floating-point rewrites or use `freeze` to broaden eligibility without proof
   and optimized native regressions. Preserve defined behavior, not poison outcomes.
+- Keep legacy `--mba`'s two-round identity catalog unchanged. Advanced MBA generates
+  seeded variable-coefficient linear combinations of Boolean functions by solving
+  four-row truth-table residuals, equivalent modulo `2^width`. Reuse the
+  existing poison/`undef` operand proof for scalar integer `add`/`sub`/`xor`/`and`/`or`;
+  leave floats and unsupported inputs untouched. Add no `freeze`, volatile
+  operations, or shared global state. Use the `mba_advanced` seed domain.
+- Advanced MBA visits one original-candidate snapshot per function in seeded order,
+  never recursively rewriting generated instructions. Bound it to eight
+  replacements per function, 128 net added IR instructions per function, and
+  1,024 per module, reserving 31 net instructions before each replacement
+  (at most 32 new instructions replacing one). Conservative reservation may
+  stop earlier. These are IR budgets, not runtime or security guarantees;
+  simplifiers may recover the equations.
+- Advanced coverage uses pass `mba-advanced` and unit `candidate_instructions`,
+  with considered/eligible/transformed/skipped counts. Keep standalone,
+  branch/call, clone, flattening, and all-pass advanced profiles alongside legacy
+  profiles in native coverage and measurements; never stack both MBA modes.
 - Transform only explicitly targeted rustc invocations. Host build dependencies
   must stay host code even when the same crate is selected for the deployment target.
 - Preserve explicit `-C linker` selection and last-option precedence; use

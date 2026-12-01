@@ -8,25 +8,45 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All eight passes default to off and run in this order:
+All eight passes default to off and run in this order. The final MBA stage has
+two mutually exclusive modes, not two stacked passes:
 
 | Flag | Transformation |
 |---|---|
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
-| `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of `--mba`. |
+| `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either final MBA mode. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
 | `--control-flow-flatten` | Replace selected bounded whole-function CFGs with a per-invocation stack-state switch dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks; final layout depends on code generation. |
 | `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
 | `--indirect-call` | Route eligible private/internal calls through encoded pointer entries, preserving their ABI. |
-| `--mba` | Rewrite scalar integer arithmetic with proven-defined operands; leave floating-point arithmetic unchanged. |
+| `--mba` or `--mba-advanced` | Rewrite proven-defined scalar integer expressions using the legacy identity catalog or generated linear MBA, respectively; leave floating-point arithmetic unchanged. |
 
 Unsupported constructs remain unchanged. `--seed <u64>` makes transformation
 choices repeatable for fixed module inputs, not necessarily final artifact bytes.
 
+`--mba` retains its existing two-round identity-catalog substitutions.
+`--mba-advanced` instead generates seeded, variable-coefficient linear combinations
+of Boolean functions, solving residuals over the four rows of a two-input truth
+table. The resulting equations are equivalent modulo `2^width`.
+Both modes support scalar integer `add`/`sub`/`xor`/`and`/`or` wider than one bit.
+Advanced mode reuses the existing poison/`undef` defined-operand proof; uncertain
+operands and floating-point arithmetic remain untouched. It adds no `freeze`,
+volatile operations, or shared global state.
+
+Advanced mode visits one snapshot of original candidates per function in seeded
+order, never recursively expanding generated instructions. It allows at most
+eight replacements per function, 128 net added IR instructions per function, and
+1,024 per module. Before each replacement it conservatively reserves 31 net
+instructions (at most 32 new instructions replacing one); this can stop work
+before the nominal caps. These are IR-growth budgets, not runtime-overhead or
+security guarantees. LLVM or other simplifiers may recover the original equations;
+generated diversity does not promise semantic secrecy or analysis resistance.
+
 Function cloning requires private/internal, non-address-taken, call-free leaf
 functions with at least two safe ordinary direct call sites and an eligible
-proven-defined integer expression. It keeps two live IR variants (the original
+proven-defined integer expression. Its small fixed-identity MBA diversification
+is unchanged by either final MBA mode. It keeps two live IR variants (the original
 plus one copy), marks both `noinline`, and preserves their signature and ABI
 attributes. Calls are split deterministically with seeded parity. The pass
 clones at most four original functions per module, each with at most 128 IR
@@ -93,6 +113,10 @@ target/release/lyra --project ./test_project --output ./test_obf \
   --string-enc --function-clone --block-outline --control-flow-flatten --shuffle-blocks \
   --indirect-branch --indirect-call --mba --seed 42
 ```
+
+To choose generated linear MBA instead, replace `--mba` with `--mba-advanced`.
+Both the public CLI and internal IR entry point reject supplying both flags;
+the all-pass configuration still runs eight passes.
 
 Use `--bin <name>` for a multi-binary project, `--crate-type cdylib` for a C-ABI
 shared library, and repeat `--obfuscate-crate <name>` to select dependency crates.

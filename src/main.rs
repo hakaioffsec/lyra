@@ -106,7 +106,7 @@ struct Args {
     string_enc: bool,
 
     /// Diversify eligible local leaf functions with one MBA-rewritten clone,
-    /// independently of --mba. Split direct calls between two noinline variants.
+    /// independently of either MBA mode. Split direct calls between two noinline variants.
     #[arg(long = "function-clone")]
     function_clone: bool,
 
@@ -143,6 +143,12 @@ struct Args {
     /// Uncertain operands and floating-point arithmetic are left unchanged.
     #[arg(long = "mba")]
     mba: bool,
+
+    /// Generate seeded truth-table-derived linear MBA for proven-defined scalar
+    /// integer add/sub/xor/and/or. Bounded IR growth; floats stay unchanged.
+    /// Alternative to --mba, not an additional pass.
+    #[arg(long = "mba-advanced", conflicts_with = "mba")]
+    mba_advanced: bool,
 
     /// Keep intermediate files for debugging
     #[arg(long)]
@@ -255,9 +261,12 @@ fn main() -> Result<()> {
     if args.mba {
         passes.push("MBA");
     }
+    if args.mba_advanced {
+        passes.push("Advanced MBA");
+    }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba)"
+            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -409,6 +418,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     }
     if args.mba {
         obf_flags.push("--mba");
+    }
+    if args.mba_advanced {
+        obf_flags.push("--mba-advanced");
     }
 
     // `cargo clean` ensures the wrapper is invoked for every crate we care
@@ -919,6 +931,7 @@ struct ObfuscateFlags {
     indirect_branch: bool,
     indirect_call: bool,
     mba: bool,
+    mba_advanced: bool,
 }
 
 fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlags) -> Result<()> {
@@ -992,6 +1005,10 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
     }
     if flags.mba {
         obfuscator.apply_mba().context("MBA failed")?;
+    } else if flags.mba_advanced {
+        obfuscator
+            .apply_advanced_mba()
+            .context("Advanced MBA failed")?;
     }
 
     obfuscator
@@ -1023,13 +1040,18 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
             "--indirect-branch" => flags.indirect_branch = true,
             "--indirect-call" => flags.indirect_call = true,
             "--mba" => flags.mba = true,
+            "--mba-advanced" => flags.mba_advanced = true,
             other => anyhow::bail!("unknown flag '{other}' in __obfuscate-ir"),
         }
         i += 1;
     }
 
+    if flags.mba && flags.mba_advanced {
+        anyhow::bail!("--mba and --mba-advanced are mutually exclusive");
+    }
+
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
         input.display(),
         output.display(),
         flags.string_enc,
@@ -1040,6 +1062,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
         flags.indirect_branch,
         flags.indirect_call,
         flags.mba,
+        flags.mba_advanced,
     );
     // This single-use CLI entry point configures LLVM before creating modules.
     // Rust can emit local names beyond LLVM's default 1024-byte limit; truncating
@@ -1056,4 +1079,57 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
         );
     }
     obfuscate_ir_file(&input, &output, flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_mba_modes_are_alternatives() {
+        for mode in ["--mba", "--mba-advanced"] {
+            let args =
+                Args::try_parse_from(["lyra", "--project", ".", "--output", "out", mode]).unwrap();
+            assert_eq!(args.mba, mode == "--mba");
+            assert_eq!(args.mba_advanced, mode == "--mba-advanced");
+        }
+        for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
+            let error = Args::try_parse_from([
+                "lyra",
+                "--project",
+                ".",
+                "--output",
+                "out",
+                modes[0],
+                modes[1],
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn internal_mba_conflict_preserves_output() {
+        let directory = std::env::temp_dir().join(format!(
+            "lyra-mba-conflict-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let input = directory.join("input.ll");
+        let output = directory.join("output.ll");
+        fs::write(&input, "define i32 @main() { ret i32 0 }\n").unwrap();
+        fs::write(&output, b"preserve existing output").unwrap();
+        for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
+            let args = vec![
+                input.to_str().unwrap().to_owned(),
+                output.to_str().unwrap().to_owned(),
+                modes[0].to_owned(),
+                modes[1].to_owned(),
+            ];
+            assert!(run_internal_obfuscate(&args).is_err());
+            assert_eq!(fs::read(&output).unwrap(), b"preserve existing output");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

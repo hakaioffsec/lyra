@@ -1,0 +1,174 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Exactly five eligible MBA sites: add/sub/xor/and/or at i8/i16/i32/i64/i128.
+; External one-block wrappers avoid cloning, outlining and flattening. Every
+; source operand is live and proven defined by noundef arguments or loads.
+; Wide inputs stay in IR memory and results use explicit low/high extraction,
+; never a host-language i128 ABI. main checks constants, not a second arithmetic
+; implementation. Its i1 conjunctions are deliberately unsupported by MBA.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+%Halves = type { i64, i64 }
+
+define i8 @add8(i8 noundef %a, i8 noundef %b) noinline {
+entry:
+  %result = add i8 %a, %b
+  ret i8 %result
+}
+
+define i16 @sub16(i16 noundef %a, i16 noundef %b) noinline {
+entry:
+  %result = sub i16 %a, %b
+  ret i16 %result
+}
+
+define i32 @xor32(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %result = xor i32 %a, %b
+  ret i32 %result
+}
+
+define i64 @and64(i64 noundef %a, i64 noundef %b) noinline {
+entry:
+  %result = and i64 %a, %b
+  ret i64 %result
+}
+
+define %Halves @or128(ptr %left, ptr %right) noinline {
+entry:
+  %a = load i128, ptr %left, align 16, !noundef !0
+  %b = load i128, ptr %right, align 16, !noundef !0
+  %result = or i128 %a, %b
+  %low = trunc i128 %result to i64
+  %shifted = lshr i128 %result, 64
+  %high = trunc i128 %shifted to i64
+  %one = insertvalue %Halves poison, i64 %low, 0
+  %both = insertvalue %Halves %one, i64 %high, 1
+  ret %Halves %both
+}
+
+define double @float_add(double %a, double %b) noinline {
+entry:
+  %result = fadd double %a, %b
+  ret double %result
+}
+
+; A local call exercises indirect-call composition without introducing another
+; arithmetic candidate or the two call sites required for function cloning.
+define internal i32 @identity(i32 %value) noinline {
+entry:
+  ret i32 %value
+}
+
+define i32 @main() {
+entry:
+  %a0 = call i8 @add8(i8 127, i8 1)
+  %a1 = call i8 @add8(i8 -1, i8 1)
+  %a2 = call i8 @add8(i8 -128, i8 -128)
+  %a3 = call i8 @add8(i8 17, i8 25)
+  %a0_ok = icmp eq i8 %a0, -128
+  %a1_ok = icmp eq i8 %a1, 0
+  %a2_ok = icmp eq i8 %a2, 0
+  %a3_ok = icmp eq i8 %a3, 42
+  %a01_ok = and i1 %a0_ok, %a1_ok
+  %a23_ok = and i1 %a2_ok, %a3_ok
+  %add_ok = and i1 %a01_ok, %a23_ok
+
+  %s0 = call i16 @sub16(i16 -32768, i16 1)
+  %s1 = call i16 @sub16(i16 0, i16 1)
+  %s2 = call i16 @sub16(i16 -1, i16 -32768)
+  %s3 = call i16 @sub16(i16 23, i16 -19)
+  %s0_ok = icmp eq i16 %s0, 32767
+  %s1_ok = icmp eq i16 %s1, -1
+  %s2_ok = icmp eq i16 %s2, 32767
+  %s3_ok = icmp eq i16 %s3, 42
+  %s01_ok = and i1 %s0_ok, %s1_ok
+  %s23_ok = and i1 %s2_ok, %s3_ok
+  %sub_ok = and i1 %s01_ok, %s23_ok
+
+  %x0 = call i32 @xor32(i32 -1, i32 2147483647)
+  %x1 = call i32 @xor32(i32 -1431655766, i32 1431655765)
+  %x2 = call i32 @xor32(i32 -2147483648, i32 -2147483648)
+  %x0_ok = icmp eq i32 %x0, -2147483648
+  %x1_ok = icmp eq i32 %x1, -1
+  %x2_ok = icmp eq i32 %x2, 0
+  %x01_ok = and i1 %x0_ok, %x1_ok
+  %xor_ok = and i1 %x01_ok, %x2_ok
+
+  %b0 = call i64 @and64(i64 -1, i64 -9223372036854775808)
+  %b1 = call i64 @and64(i64 6148914691236517205, i64 -6148914691236517206)
+  %b2 = call i64 @and64(i64 -1, i64 -1)
+  %b0_ok = icmp eq i64 %b0, -9223372036854775808
+  %b1_ok = icmp eq i64 %b1, 0
+  %b2_ok = icmp eq i64 %b2, -1
+  %b01_ok = and i1 %b0_ok, %b1_ok
+  %and_ok = and i1 %b01_ok, %b2_ok
+
+  %left = alloca i128, align 16
+  %right = alloca i128, align 16
+  store i128 170141183460469231731687303715884105728, ptr %left, align 16
+  store i128 18446744073709551615, ptr %right, align 16
+  %o0 = call %Halves @or128(ptr %left, ptr %right)
+  %o0_low = extractvalue %Halves %o0, 0
+  %o0_high = extractvalue %Halves %o0, 1
+  %o0_low_ok = icmp eq i64 %o0_low, -1
+  %o0_high_ok = icmp eq i64 %o0_high, -9223372036854775808
+  %o0_ok = and i1 %o0_low_ok, %o0_high_ok
+
+  store i128 18446744073709551616, ptr %left, align 16
+  %o1 = call %Halves @or128(ptr %left, ptr %right)
+  %o1_low = extractvalue %Halves %o1, 0
+  %o1_high = extractvalue %Halves %o1, 1
+  %o1_low_ok = icmp eq i64 %o1_low, -1
+  %o1_high_ok = icmp eq i64 %o1_high, 1
+  %o1_ok = and i1 %o1_low_ok, %o1_high_ok
+
+  store i128 -1, ptr %left, align 16
+  store i128 0, ptr %right, align 16
+  %o2 = call %Halves @or128(ptr %left, ptr %right)
+  %o2_low = extractvalue %Halves %o2, 0
+  %o2_high = extractvalue %Halves %o2, 1
+  %o2_low_ok = icmp eq i64 %o2_low, -1
+  %o2_high_ok = icmp eq i64 %o2_high, -1
+  %o2_ok = and i1 %o2_low_ok, %o2_high_ok
+
+  store i128 0, ptr %left, align 16
+  %o3 = call %Halves @or128(ptr %left, ptr %right)
+  %o3_low = extractvalue %Halves %o3, 0
+  %o3_high = extractvalue %Halves %o3, 1
+  %o3_low_ok = icmp eq i64 %o3_low, 0
+  %o3_high_ok = icmp eq i64 %o3_high, 0
+  %o3_ok = and i1 %o3_low_ok, %o3_high_ok
+  %o01_ok = and i1 %o0_ok, %o1_ok
+  %o23_ok = and i1 %o2_ok, %o3_ok
+  %or_ok = and i1 %o01_ok, %o23_ok
+
+  %f0 = call double @float_add(double 1.5, double 1.5)
+  %f1 = call double @float_add(double 0x7FF8000000000000, double 1.0)
+  %f2 = call double @float_add(double -0.0, double -0.0)
+  %f3 = call double @float_add(double 0.0, double -0.0)
+  %f0_ok = fcmp oeq double %f0, 3.0
+  %f1_ok = fcmp uno double %f1, %f1
+  %f2_bits = bitcast double %f2 to i64
+  %f3_bits = bitcast double %f3 to i64
+  %f2_ok = icmp eq i64 %f2_bits, -9223372036854775808
+  %f3_ok = icmp eq i64 %f3_bits, 0
+  %f01_ok = and i1 %f0_ok, %f1_ok
+  %f23_ok = and i1 %f2_ok, %f3_ok
+  %float_ok = and i1 %f01_ok, %f23_ok
+
+  %identity = call i32 @identity(i32 42)
+  %identity_ok = icmp eq i32 %identity, 42
+  %arithmetic_ok = and i1 %add_ok, %sub_ok
+  %bitwise_ok = and i1 %xor_ok, %and_ok
+  %narrow_ok = and i1 %arithmetic_ok, %bitwise_ok
+  %integer_ok = and i1 %narrow_ok, %or_ok
+  %values_ok = and i1 %integer_ok, %float_ok
+  %ok = and i1 %values_ok, %identity_ok
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}
+
+!0 = !{}

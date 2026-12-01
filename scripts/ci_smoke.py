@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
 FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in FLAGS]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -216,7 +217,9 @@ class Runner:
             profiles = [("no-passes", [])]
             if suite == "full":
                 profiles += [(flag[2:], [flag]) for flag in FLAGS]
+                profiles.append(("mba-advanced", ["--mba-advanced"]))
             profiles.append(("all-passes", FLAGS))
+            profiles.append(("all-passes-advanced", ADVANCED_FLAGS))
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -352,6 +355,21 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            {"indirect-call": 5} if "--indirect-call" in flags else None))
 
+    def advanced_mba(self):
+        source = (ROOT / "tests/advanced_mba.ir").read_text()
+        profiles = [("no-passes", []), ("basic-mba", ["--mba"]),
+                    ("mba-advanced", ["--mba-advanced"]),
+                    ("call-advanced", ["--indirect-call", "--mba-advanced"]),
+                    ("all-passes-advanced", ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"mba-advanced": 5} if "--mba-advanced" in flags else {}
+                if "--indirect-call" in flags:
+                    expected["indirect-call"] = 1
+                self.case(f"advanced-mba/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected))
+
     def block_outlining(self):
         source = (ROOT / "tests/block_outlining.ir").read_text()
         profiles = [("no-passes", []), ("block-outline", ["--block-outline"]),
@@ -370,7 +388,7 @@ class Runner:
         profiles = [("no-passes", []), ("function-clone", ["--function-clone"]),
                     ("clone-outline", ["--function-clone", "--block-outline"]),
                     ("clone-call-mba", ["--function-clone", "--indirect-call", "--mba"]),
-                    ("all-passes", FLAGS)]
+                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in (0, 1, 42):
                 expected = {"function-clone": 1} if "--function-clone" in flags else None
@@ -383,7 +401,7 @@ class Runner:
         profiles = [("no-passes", []), ("control-flow-flatten", ["--control-flow-flatten"]),
                     ("flatten-branch", ["--control-flow-flatten", "--indirect-branch"]),
                     ("flatten-call-mba", ["--control-flow-flatten", "--indirect-call", "--mba"]),
-                    ("all-passes", FLAGS)]
+                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 self.case(f"control-flow-flattening/{profile}/seed-{seed}",
@@ -413,6 +431,7 @@ def main():
         if runner.case("preflight", runner.preflight):
             runner.ir_name_boundary()
             runner.indirect_call_abi()
+            runner.advanced_mba()
             runner.block_outlining()
             runner.function_cloning()
             runner.control_flow_flattening()
