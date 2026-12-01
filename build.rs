@@ -32,11 +32,12 @@ fn main() {
     let version = llvm_config(&config, "--version");
     assert!(
         version.starts_with("23."),
-        "outlining requires LLVM 23, got {version}"
+        "native obfuscation bridges require LLVM 23, got {version}"
     );
     let include = PathBuf::from(llvm_config(&config, "--includedir"));
     for header in [
         "llvm/Transforms/Utils/CodeExtractor.h",
+        "llvm/Transforms/Utils/Cloning.h",
         "llvm/Config/abi-breaking.h",
     ] {
         let path = include.join(header);
@@ -49,13 +50,15 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", config.display());
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
 
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .std("c++17")
         .include(&include)
-        .file("src/obfuscator/block_outline.cpp");
+        .file("src/obfuscator/block_outline.cpp")
+        .file("src/obfuscator/function_clone.cpp");
     let msvc = build.get_compiler().is_like_msvc();
     if msvc {
         // The supported Windows LLVM bundle uses the static CRT (/MT).
@@ -93,5 +96,5 @@ fn main() {
             }
         }
     }
-    build.compile("lyra_block_outline");
+    build.compile("lyra_obfuscator");
 }

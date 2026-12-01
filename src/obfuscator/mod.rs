@@ -17,6 +17,7 @@
 
 pub mod block_outline;
 mod coverage;
+pub mod function_clone;
 pub mod indirect_branch;
 pub mod indirect_call;
 pub mod mba;
@@ -37,6 +38,11 @@ pub struct Obfuscator<'ctx> {
 impl<'ctx> Obfuscator<'ctx> {
     pub fn apply_string_encryption(&mut self) -> Result<()> {
         string_encryption::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_function_clone(&mut self) -> Result<()> {
+        function_clone::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

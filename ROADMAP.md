@@ -1,7 +1,9 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-These are backlog items, not implemented features or support guarantees.
+The items below are backlog, not support guarantees. The seven opt-in passes,
+including bounded MBA-diversified function cloning independent of `--mba`, are
+implemented; see [README.md](README.md#passes) for their fixed order and limits.
 
 ## Compatibility and correctness
 
