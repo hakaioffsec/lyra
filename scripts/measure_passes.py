@@ -35,6 +35,9 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "call-mba-advanced": ["--indirect-call", "--mba-advanced"],
             "outline-call": ["--block-outline", "--indirect-call"],
             "clone-outline": ["--function-clone", "--block-outline"],
+            "opaque-branch": ["--opaque-predicates", "--indirect-branch"],
+            "opaque-basic": ["--opaque-predicates", "--mba"],
+            "opaque-advanced": ["--opaque-predicates", "--mba-advanced"],
             "flatten-branch": ["--control-flow-flatten", "--indirect-branch"],
             "flatten-call-mba": ["--control-flow-flatten", "--indirect-call", "--mba"],
             "clone-call-mba": ["--function-clone", "--indirect-call", "--mba"],
@@ -43,6 +46,7 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "all-passes": FLAGS, "all-passes-advanced": ADVANCED_FLAGS}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
+                    "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
                     "control-flow-flatten", "flatten-branch", "flatten-call-mba",
                     "block-outline", "outline-call", "all-passes",
                     "mba-advanced", "branch-mba-advanced", "call-mba-advanced",

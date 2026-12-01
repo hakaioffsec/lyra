@@ -115,6 +115,11 @@ struct Args {
     #[arg(long = "block-outline")]
     block_outline: bool,
 
+    /// Mask eligible conditional branches with bounded quadratic-residue guards.
+    /// Adds arithmetic cost; known outcomes remain recoverable by analysis.
+    #[arg(long = "opaque-predicates")]
+    opaque_predicates: bool,
+
     /// Flatten eligible bounded whole-function CFGs through a stack-state
     /// switch dispatcher. Adds runtime and memory cost; unsupported inputs stay intact.
     #[arg(long = "control-flow-flatten")]
@@ -246,6 +251,9 @@ fn main() -> Result<()> {
     if args.block_outline {
         passes.push("Block Outlining");
     }
+    if args.opaque_predicates {
+        passes.push("Opaque Predicates");
+    }
     if args.control_flow_flatten {
         passes.push("Control Flow Flattening");
     }
@@ -266,7 +274,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
+            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -403,6 +411,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     }
     if args.block_outline {
         obf_flags.push("--block-outline");
+    }
+    if args.opaque_predicates {
+        obf_flags.push("--opaque-predicates");
     }
     if args.control_flow_flatten {
         obf_flags.push("--control-flow-flatten");
@@ -926,6 +937,7 @@ struct ObfuscateFlags {
     string_enc: bool,
     function_clone: bool,
     block_outline: bool,
+    opaque_predicates: bool,
     control_flow_flatten: bool,
     shuffle_blocks: bool,
     indirect_branch: bool,
@@ -983,6 +995,11 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
             .apply_block_outline()
             .context("Block outlining failed")?;
     }
+    if flags.opaque_predicates {
+        obfuscator
+            .apply_opaque_predicates()
+            .context("Opaque predicates failed")?;
+    }
     if flags.control_flow_flatten {
         obfuscator
             .apply_control_flow_flatten()
@@ -1035,6 +1052,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
             "--string-enc" => flags.string_enc = true,
             "--function-clone" => flags.function_clone = true,
             "--block-outline" => flags.block_outline = true,
+            "--opaque-predicates" => flags.opaque_predicates = true,
             "--control-flow-flatten" => flags.control_flow_flatten = true,
             "--shuffle-blocks" => flags.shuffle_blocks = true,
             "--indirect-branch" => flags.indirect_branch = true,
@@ -1051,12 +1069,13 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
         input.display(),
         output.display(),
         flags.string_enc,
         flags.function_clone,
         flags.block_outline,
+        flags.opaque_predicates,
         flags.control_flow_flatten,
         flags.shuffle_blocks,
         flags.indirect_branch,

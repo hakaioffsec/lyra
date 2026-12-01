@@ -13,7 +13,8 @@
 // only proven-defined scalar integer expressions.
 //
 // The old BCF, CFF and instruction-substitution implementations were removed for
-// correctness reasons. The bounded control-flow flattening pass is independent.
+// correctness reasons. Bounded flattening and opaque predicates are independent;
+// opaque predicates mask existing conditions without shared-global BCF or fake edges.
 
 pub mod advanced_mba;
 pub mod block_outline;
@@ -23,6 +24,7 @@ pub mod function_clone;
 pub mod indirect_branch;
 pub mod indirect_call;
 pub mod mba;
+pub mod opaque_predicates;
 pub mod seed;
 pub mod shuffle_blocks;
 pub mod string_encryption;
@@ -50,6 +52,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_block_outline(&mut self) -> Result<()> {
         block_outline::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_opaque_predicates(&mut self) -> Result<()> {
+        opaque_predicates::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

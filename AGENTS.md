@@ -5,7 +5,7 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: eight passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: nine passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `build.rs`: LLVM C++ outlining bridge.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
@@ -80,8 +80,8 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
   --output "<new-absolute-startup-directory>"
 ```
 
-These are Linux fresh-thread and pre-constructor probes, including all eight passes
-with legacy MBA (`all-eight`) and advanced MBA (`all-eight-advanced`), not native
+These are Linux fresh-thread and pre-constructor probes, including all nine passes
+with legacy MBA (`all-nine`) and advanced MBA (`all-nine-advanced`), not native
 Windows or macOS loader qualification. To verify retained textual IR:
 
 ```sh
@@ -117,9 +117,9 @@ environment; it is not a general local installer.
 
 ## Invariants
 
-- Pass order is string encryption, function cloning, outlining, control-flow
-  flattening, block shuffle, indirect branch, indirect call, then MBA. All eight
-  are opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of that
+- Pass order is string encryption, function cloning, outlining, opaque predicates,
+  control-flow flattening, block shuffle, indirect branch, indirect call, then MBA.
+  All nine are opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of that
   final stage; reject both flags in the public and internal CLI before loading
   or mutating IR. Ordering changes need composition tests.
 - Function cloning independently uses the unchanged small fixed-identity,
@@ -131,6 +131,24 @@ environment; it is not a general local installer.
   per module, 128 instructions per original, and a conservative total of 512 added
   instructions including up to five instructions of rewrite growth per clone.
   Backend retention and analysis resistance are not guaranteed.
+- Opaque predicates mask only nonconstant conditional branches with `condition AND
+  true_guard` or `condition OR false_guard`, using the original condition once.
+  Use only dominating `noundef` scalar integer parameters of width 8/16/32/64;
+  never infer definedness for unknown loads, and skip constant/undef/poison conditions.
+  For seeded `mixed = x XOR salt`, half-width-mask `z` before squaring: `z*z`
+  fits the operand width. Its unsigned remainder modulo nonzero prime 3/5/7
+  cannot equal a quadratic nonresidue (respectively 2; 2/3; 3/5/6).
+  Keep all arithmetic unflagged, the branch instruction/metadata/successors/PHIs
+  intact, and add no CFG edges/blocks, memory, globals, volatile operations,
+  calls, traps, or `freeze`. Retain common function exclusions and reject
+  `naked`, `returns_twice`, `convergent`, `presplitcoroutine`, and `optnone`.
+  Cap guards at four/function and 32/module, six new IR instructions/guard
+  (24/function, 192/module); use seed domain `opaque_predicates`, coverage pass
+  `opaque-predicates`, and unit `conditional_branches`. Either final MBA mode
+  may transform the arithmetic further. This is expression masking, not
+  flattening or resurrection of shared-global BCF. Arithmetic has runtime cost;
+  outcomes are recoverable and optimizers may simplify them. Keep standalone,
+  opaque-branch, opaque-basic, opaque-advanced, and all-pass advanced profiles.
 - Control-flow flattening selects whole functions, never arbitrary fragments:
   at most four per module, each with 4–32 reachable blocks, at most 256
   instructions, a conditional branch and a non-entry branch, and only
