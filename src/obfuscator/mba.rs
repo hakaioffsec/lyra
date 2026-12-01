@@ -266,7 +266,7 @@ pub(super) fn collect_targets<'ctx>(
     out
 }
 
-fn is_candidate_opcode(opcode: InstructionOpcode) -> bool {
+pub(super) fn is_candidate_opcode(opcode: InstructionOpcode) -> bool {
     matches!(
         opcode,
         InstructionOpcode::Add

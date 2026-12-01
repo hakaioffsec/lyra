@@ -2,9 +2,13 @@
 
 Correctness comes before broader coverage, then compatibility and measured cost.
 The items below are backlog, not support guarantees. The eight opt-in passes,
-including bounded MBA-diversified function cloning independent of `--mba` and
-selective whole-function control-flow flattening, are implemented; see
-[README.md](README.md#passes) for their fixed order, supported subsets, and budgets.
+including bounded MBA-diversified function cloning and selective whole-function
+control-flow flattening, are implemented. The final MBA stage offers mutually
+exclusive legacy `--mba` and implemented, seeded truth-table-generated linear
+`--mba-advanced` modes; function cloning's independent fixed-identity MBA is
+unchanged. See [README.md](README.md#passes) for their fixed order, supported
+subsets, and IR-growth budgets. Advanced MBA does not promise semantic secrecy:
+LLVM or other simplifiers may recover the equations.
 
 ## Compatibility and correctness
 
@@ -29,6 +33,9 @@ selective whole-function control-flow flattening, are implemented; see
   reducing requested coverage.
 - Measure stack spills and switch-dispatch overhead from control-flow flattening,
   and assess dispatcher recovery and native retention without assuming resistance.
+- Compare legacy and advanced MBA costs, generated-expression simplification,
+  and native retention under their declared IR budgets rather than assuming
+  that variable coefficients imply stronger analysis resistance.
 - Evaluate analysis impact with reproducible tools and held-out behavioral
   checks. Changed hashes, larger disassembly, and tool failures are not proof
   of increased resistance.

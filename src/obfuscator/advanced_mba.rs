@@ -1,0 +1,607 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Seeded linear MBA synthesis, not extra rounds of the fixed identity catalog.
+//!
+//! Index the Boolean input rows by 2*x_bit + y_bit. The four minterms with truth
+//! masks 1, 2, 4, 8 form a basis. Choose three other Boolean functions and small
+//! nonzero signed coefficients, then solve the four residual coefficients so
+//! each row equals the original operation: add=[0,1,1,2], sub=[0,-1,1,0], etc.
+//! Multiplying each row equality by its bit weight and summing proves equality
+//! for complete words modulo 2^width, including carries/borrows. No SMT solver or
+//! floating-point algebra is involved. Linear MBA simplifiers can recover it.
+//!
+//! The existing MBA defined-operand proof is mandatory: duplication of undef
+//! values is not ordinary integer algebra. No freeze, flags promising no-wrap,
+//! globals, or volatile operations are introduced. Original candidates are
+//! visited once; generated expressions are not recursively expanded.
+
+use anyhow::{ensure, Result};
+use inkwell::builder::Builder;
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::values::{
+    AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue, Operand,
+};
+use rand::{seq::SliceRandom, RngExt};
+
+use super::coverage::{self, Counts};
+use super::{mba, seed, util};
+
+const MAX_REWRITES: usize = 8;
+const FUNCTION_GROWTH: usize = 128;
+const MODULE_GROWTH: usize = 1024;
+// At most 12 cached Boolean instructions + 7 coefficient multiplications + 6
+// additions are needed. Reserve 32 new instructions (31 net) conservatively.
+const MAX_NEW: usize = 32;
+const RESERVATION: usize = MAX_NEW - 1;
+const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
+const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
+
+#[derive(Default)]
+struct Stats {
+    functions: usize,
+    rewritten: usize,
+    instructions_added: usize,
+}
+
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    println!("[*] Applying Advanced MBA...");
+    let mut rng = seed::for_pass(
+        "mba_advanced",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let result = transform(context, module, &mut rng, counts.as_mut());
+    if let Some(counts) = counts.as_mut() {
+        if result.is_err() {
+            counts.skip(
+                "pass_aborted",
+                counts.considered - counts.transformed - counts.skipped,
+            );
+        }
+        let extra = match &result {
+            Ok(stats) => format!(
+                "\"complete\":true,\"mode\":\"generated_linear\",\"functions\":{},\"instructions_added\":{},",
+                stats.functions, stats.instructions_added
+            ),
+            Err(_) => "\"complete\":false,\"mode\":\"generated_linear\",".to_owned(),
+        };
+        counts.emit(
+            "mba-advanced",
+            "candidate_instructions",
+            module.get_name().to_str().unwrap_or("module"),
+            &extra,
+        );
+    }
+    let stats = result?;
+    println!(
+        "        Generated {} expression(s) in {} function(s), added {} IR instruction(s)",
+        stats.rewritten, stats.functions, stats.instructions_added
+    );
+    Ok(())
+}
+
+fn transform<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    let builder = context.create_builder();
+    let mut stats = Stats::default();
+    for function in module.get_functions() {
+        let exclusion = if util::should_skip_function(&function) {
+            Some("function_exclusion")
+        } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+            Some("module_budget")
+        } else {
+            None
+        };
+        if let Some(reason) = exclusion {
+            if let Some(counts) = counts.as_deref_mut() {
+                for block in function.get_basic_block_iter() {
+                    for inst in block.get_instructions() {
+                        if mba::is_candidate_opcode(inst.get_opcode()) {
+                            counts.considered += 1;
+                            counts.skip(reason, 1);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut targets = mba::collect_targets(context, &function, counts.as_deref_mut());
+        targets.shuffle(rng);
+        let mut function_growth = 0;
+        let mut rewritten = 0;
+        for inst in targets {
+            let reason =
+                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
+                    Some("function_budget")
+                } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+                    Some("module_budget")
+                } else if inst.get_first_use().is_none() {
+                    Some("dead_instruction")
+                } else {
+                    let (lhs, rhs) = integer_operands(inst)?;
+                    if lhs.is_constant_int() && rhs.is_constant_int() {
+                        Some("constant_operands")
+                    } else if let Some(growth) = substitute(&builder, inst, lhs, rhs, rng)? {
+                        function_growth += growth;
+                        stats.instructions_added += growth;
+                        rewritten += 1;
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.transformed += 1;
+                        }
+                        None
+                    } else {
+                        Some("substitution_declined")
+                    }
+                };
+            if let (Some(reason), Some(counts)) = (reason, counts.as_deref_mut()) {
+                counts.skip(reason, 1);
+            }
+        }
+        stats.rewritten += rewritten;
+        stats.functions += usize::from(rewritten != 0);
+    }
+    module
+        .verify()
+        .map_err(|error| anyhow::anyhow!("advanced MBA verification failed: {error}"))?;
+    Ok(stats)
+}
+
+fn integer_operands(inst: InstructionValue<'_>) -> Result<(IntValue<'_>, IntValue<'_>)> {
+    match (inst.get_operand(0), inst.get_operand(1)) {
+        (
+            Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+            Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+        ) => Ok((lhs, rhs)),
+        _ => anyhow::bail!("advanced MBA received unsupported operands"),
+    }
+}
+
+fn synthesize(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
+    let mut residual = match opcode {
+        InstructionOpcode::Add => [0, 1, 1, 2],
+        InstructionOpcode::Sub => [0, -1, 1, 0],
+        InstructionOpcode::Xor => [0, 1, 1, 0],
+        InstructionOpcode::And => [0, 0, 0, 1],
+        InstructionOpcode::Or => [0, 1, 1, 1],
+        _ => unreachable!("MBA eligibility restricts the opcode"),
+    };
+    let mut masks = FREE_MASKS;
+    masks.shuffle(rng);
+    let mut coefficients = [0; 16];
+    for &mask in &masks[..3] {
+        let coefficient = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
+        coefficients[mask as usize] = coefficient;
+        for (row, value) in residual.iter_mut().enumerate() {
+            *value -= coefficient * i64::from((mask >> row) & 1);
+        }
+    }
+    for (row, coefficient) in residual.into_iter().enumerate() {
+        coefficients[1 << row] = coefficient;
+    }
+    coefficients
+}
+
+// Each truth mask is materialized at most once per replacement. Values x/y are
+// free; other used masks each add one instruction after their dependencies.
+// The cache is a fixed stack array, not a map.
+fn boolean<'ctx>(
+    mask: u8,
+    builder: &Builder<'ctx>,
+    cache: &mut [Option<IntValue<'ctx>>; 16],
+) -> Result<IntValue<'ctx>> {
+    if let Some(value) = cache[mask as usize] {
+        return Ok(value);
+    }
+    let (left, right, opcode) = match mask {
+        1 => (14, None, InstructionOpcode::Xor),
+        2 => (3, Some(10), InstructionOpcode::And),
+        3 => (12, None, InstructionOpcode::Xor),
+        4 => (12, Some(5), InstructionOpcode::And),
+        5 => (10, None, InstructionOpcode::Xor),
+        6 => (12, Some(10), InstructionOpcode::Xor),
+        7 => (8, None, InstructionOpcode::Xor),
+        8 => (12, Some(10), InstructionOpcode::And),
+        9 => (6, None, InstructionOpcode::Xor),
+        11 => (3, Some(10), InstructionOpcode::Or),
+        13 => (12, Some(5), InstructionOpcode::Or),
+        14 => (12, Some(10), InstructionOpcode::Or),
+        _ => unreachable!("leaf Boolean values are cached"),
+    };
+    let lhs = boolean(left, builder, cache)?;
+    let value = if let Some(right) = right {
+        let rhs = boolean(right, builder, cache)?;
+        match opcode {
+            InstructionOpcode::And => builder.build_and(lhs, rhs, ""),
+            InstructionOpcode::Or => builder.build_or(lhs, rhs, ""),
+            InstructionOpcode::Xor => builder.build_xor(lhs, rhs, ""),
+            _ => unreachable!(),
+        }?
+    } else {
+        builder.build_not(lhs, "")?
+    };
+    cache[mask as usize] = Some(value);
+    Ok(value)
+}
+
+fn substitute<'ctx>(
+    builder: &Builder<'ctx>,
+    inst: InstructionValue<'ctx>,
+    lhs: IntValue<'ctx>,
+    rhs: IntValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<Option<usize>> {
+    let coefficients = synthesize(inst.get_opcode(), rng);
+    let ty = lhs.get_type();
+    let width = ty.get_bit_width();
+    let mut masks = [0u8; 7];
+    let mut terms = 0;
+    for (mask, &coefficient) in coefficients.iter().enumerate() {
+        // Normalize zero coefficients modulo the operand width before building
+        // anything. In particular, nonzero integer coefficients can vanish at i2.
+        if coefficient != 0 && !(width < 64 && (coefficient as u64 & ((1u64 << width) - 1)) == 0) {
+            ensure!(terms < masks.len(), "advanced MBA term bound exceeded");
+            masks[terms] = mask as u8;
+            terms += 1;
+        }
+    }
+    masks[..terms].shuffle(rng);
+    let previous = inst.get_previous_instruction();
+    builder.position_before(&inst);
+    let mut cache = [None; 16];
+    cache[10] = Some(rhs);
+    cache[12] = Some(lhs);
+    let mut sum = None;
+    for &mask in &masks[..terms] {
+        let value = boolean(mask, builder, &mut cache)?;
+        let coefficient = coefficients[mask as usize];
+        let unit =
+            coefficient == 1 || (width < 64 && (coefficient as u64 & ((1u64 << width) - 1)) == 1);
+        let term = if unit {
+            value
+        } else {
+            // Sign-extension is essential for negative coefficients at widths >64.
+            builder.build_int_mul(value, ty.const_int(coefficient as u64, true), "")?
+        };
+        sum = Some(if let Some(sum) = sum {
+            builder.build_int_add(sum, term, "")?
+        } else {
+            term
+        });
+    }
+    let sum = sum.ok_or_else(|| anyhow::anyhow!("empty advanced MBA expression"))?;
+    let mut inserted = [None; MAX_NEW];
+    let mut count = 0;
+    let mut current = inst.get_previous_instruction();
+    while current != previous {
+        let instruction =
+            current.ok_or_else(|| anyhow::anyhow!("lost advanced MBA insertion boundary"))?;
+        ensure!(count < MAX_NEW, "advanced MBA expansion exceeded its bound");
+        inserted[count] = Some(instruction);
+        count += 1;
+        current = instruction.get_previous_instruction();
+    }
+    if count <= 1 || !inserted[..count].contains(&sum.as_instruction_value()) {
+        // Builder folding can make a generated expression trivial. Remove the
+        // temporary DAG in reverse insertion order, leaving the original intact.
+        for instruction in inserted[..count].iter().flatten() {
+            unsafe { llvm_sys::core::LLVMInstructionEraseFromParent(instruction.as_value_ref()) };
+        }
+        return Ok(None);
+    }
+    unsafe {
+        llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), sum.as_value_ref());
+        llvm_sys::core::LLVMInstructionEraseFromParent(inst.as_value_ref());
+    }
+    builder.clear_insertion_position();
+    Ok(Some(count - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const OPERATIONS: [(&str, InstructionOpcode); 5] = [
+        ("add", InstructionOpcode::Add),
+        ("sub", InstructionOpcode::Sub),
+        ("xor", InstructionOpcode::Xor),
+        ("and", InstructionOpcode::And),
+        ("or", InstructionOpcode::Or),
+    ];
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "advanced-mba-test",
+            ))
+            .unwrap();
+        module.verify().unwrap();
+        module
+    }
+
+    fn expected(op: &str, a: u128, b: u128) -> u128 {
+        match op {
+            "add" => a.wrapping_add(b),
+            "sub" => a.wrapping_sub(b),
+            "xor" => a ^ b,
+            "and" => a & b,
+            "or" => a | b,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn generated_coefficients_satisfy_every_boolean_row() {
+        for seed in 0..128 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for (name, opcode) in OPERATIONS {
+                let coefficients = synthesize(opcode, &mut rng);
+                for x in 0..=1 {
+                    for y in 0..=1 {
+                        let row = 2 * x + y;
+                        let actual: i64 = coefficients
+                            .iter()
+                            .enumerate()
+                            .map(|(mask, coefficient)| coefficient * ((mask >> row) & 1) as i64)
+                            .sum();
+                        let oracle = if name == "sub" {
+                            x as i64 - y as i64
+                        } else {
+                            expected(name, x as u128, y as u128) as i64
+                        };
+                        assert_eq!(actual, oracle, "{name}, row {row}, seed {seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_generated_mba_matches_modular_arithmetic_across_widths() {
+        let widths = [2, 3, 4, 8, 16, 32, 64, 128];
+        let mut ir = String::new();
+        for bits in widths {
+            for (name, _) in OPERATIONS {
+                // Pointer I/O avoids narrow/i128 host calling-convention assumptions.
+                let (inputs, output, lhs, rhs, result) = if bits == 128 {
+                    (String::new(), String::new(), "raw_a", "raw_b", "r")
+                } else {
+                    (
+                        format!("%a = trunc i128 %raw_a to i{bits}\n%b = trunc i128 %raw_b to i{bits}\n"),
+                        format!("%wide = zext i{bits} %r to i128\n"),
+                        "a", "b", "wide",
+                    )
+                };
+                ir.push_str(&format!(
+                    "define void @{name}_{bits}(ptr %lhs, ptr %rhs, ptr %out) {{\n\
+                     %raw_a = load i128, ptr %lhs, align 1, !noundef !0\n\
+                     %raw_b = load i128, ptr %rhs, align 1, !noundef !0\n\
+                     {inputs}%r = {name} i{bits} %{lhs}, %{rhs}\n{output}\
+                     store i128 %{result}, ptr %out, align 1\nret void\n}}\n"
+                ));
+            }
+        }
+        ir.push_str("!0 = !{}\n");
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                util::set_native_test_target(&module);
+                let baseline = module.clone();
+                let reference = baseline.create_jit_execution_engine(level).unwrap();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &context,
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(stats.rewritten, widths.len() * OPERATIONS.len());
+                assert_eq!(counts.considered, counts.transformed + counts.skipped);
+                assert_eq!(counts.skipped, 0);
+                let engine = module.create_jit_execution_engine(level).unwrap();
+                for bits in widths {
+                    let mask = u128::MAX >> (128 - bits);
+                    let values: Vec<u128> = if bits <= 8 {
+                        (0..=mask).collect()
+                    } else {
+                        vec![
+                            0,
+                            1,
+                            2,
+                            mask >> 1,
+                            (mask >> 1) + 1,
+                            mask - 1,
+                            mask,
+                            0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA & mask,
+                            0x55555555555555555555555555555555 & mask,
+                        ]
+                    };
+                    for (name, _) in OPERATIONS {
+                        type Call = unsafe extern "C" fn(*const u128, *const u128, *mut u128);
+                        let name_with_width = format!("{name}_{bits}");
+                        let plain =
+                            unsafe { reference.get_function::<Call>(&name_with_width).unwrap() };
+                        let obfuscated =
+                            unsafe { engine.get_function::<Call>(&name_with_width).unwrap() };
+                        for &a in &values {
+                            for &b in &values {
+                                let oracle = expected(name, a, b) & mask;
+                                let (mut original, mut actual) = (0, 0);
+                                unsafe {
+                                    plain.call(&a, &b, &mut original);
+                                    obfuscated.call(&a, &b, &mut actual);
+                                }
+                                assert_eq!(original, oracle);
+                                assert_eq!(
+                                    actual, oracle,
+                                    "{name} i{bits}({a}, {b}), seed {seed}, {level:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unproven_poison_float_vector_and_boolean_inputs_stay_intact() {
+        let ir = r#"
+            define i64 @masked() {
+                %r = and i8 undef, 0
+                %wide = zext i8 %r to i64
+                ret i64 %wide
+            }
+            define i64 @filled() {
+                %r = or i8 undef, -1
+                %wide = zext i8 %r to i64
+                ret i64 %wide
+            }
+            define i64 @frozen() {
+                %a = freeze i8 undef
+                %r = or i8 %a, -1
+                %wide = zext i8 %r to i64
+                ret i64 %wide
+            }
+            define i64 @unproven(i64 %x) {
+                %r = add i64 %x, 1
+                ret i64 %r
+            }
+            define i64 @poisoned() {
+                %r = add i64 poison, 1
+                ret i64 %r
+            }
+            define double @floating(double %x, double %y) {
+                %r = fadd double %x, %y
+                ret double %r
+            }
+            define <2 x i32> @vector(<2 x i32> noundef %x, <2 x i32> noundef %y) {
+                %r = add <2 x i32> %x, %y
+                ret <2 x i32> %r
+            }
+            define i1 @boolean(i1 noundef %x, i1 noundef %y) {
+                %r = xor i1 %x, %y
+                ret i1 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let before = module.print_to_string();
+        let mut counts = Counts::default();
+        let stats = transform(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(stats.rewritten, 0);
+        assert_eq!(counts.considered, counts.skipped);
+        assert_eq!(module.print_to_string(), before);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            for (name, oracle) in [("masked", 0), ("filled", 255), ("frozen", 255)] {
+                assert_eq!(
+                    engine
+                        .get_function::<unsafe extern "C" fn() -> u64>(name)
+                        .unwrap()
+                        .call(),
+                    oracle
+                );
+            }
+            let floating = engine
+                .get_function::<unsafe extern "C" fn(f64, f64) -> f64>("floating")
+                .unwrap();
+            assert_eq!(floating.call(-0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+            assert_eq!(floating.call(1.5, 2.25).to_bits(), 3.75f64.to_bits());
+            assert!(floating.call(f64::NAN, 0.0).is_nan());
+        }
+    }
+
+    fn instruction_count(module: &Module<'_>) -> usize {
+        module
+            .get_functions()
+            .flat_map(|function| function.get_basic_block_iter())
+            .flat_map(|block| block.get_instructions())
+            .count()
+    }
+
+    #[test]
+    fn deterministic_single_visit_growth_budgets() {
+        let mut ir = String::new();
+        for function in 0..40 {
+            ir.push_str(&format!(
+                "define i64 @f{function}(i64 noundef %x, i64 noundef %y) {{\n\
+                 %v0 = add i64 %x, %y\n"
+            ));
+            for instruction in 1..16 {
+                ir.push_str(&format!(
+                    "%v{instruction} = xor i64 %v{}, %y\n",
+                    instruction - 1
+                ));
+            }
+            ir.push_str("ret i64 %v15\n}\n");
+        }
+        let context = Context::create();
+        let mut module = parse(&context, &ir);
+        let mut repeat = parse(&context, &ir);
+        let mut different = parse(&context, &ir);
+        let before = instruction_count(&module);
+        let mut counts = Counts::default();
+        let stats = transform(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        transform(&context, &mut repeat, &mut StdRng::seed_from_u64(42), None).unwrap();
+        transform(
+            &context,
+            &mut different,
+            &mut StdRng::seed_from_u64(43),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            counts.considered,
+            40 * 16,
+            "generated instructions must not become new candidates"
+        );
+        assert_eq!(counts.considered, counts.transformed + counts.skipped);
+        assert!(stats.rewritten > 0 && stats.rewritten <= 40 * MAX_REWRITES);
+        assert!(stats.instructions_added <= MODULE_GROWTH);
+        assert_eq!(
+            instruction_count(&module) - before,
+            stats.instructions_added
+        );
+        assert!(counts.skip_reasons["function_budget"] > 0);
+        assert!(counts.skip_reasons["module_budget"] > 0);
+        for function in module.get_functions() {
+            let after: usize = function
+                .get_basic_block_iter()
+                .map(|block| block.get_instructions().count())
+                .sum();
+            assert!(after - 17 <= FUNCTION_GROWTH);
+        }
+        assert_eq!(module.print_to_string(), repeat.print_to_string());
+        assert_ne!(module.print_to_string(), different.print_to_string());
+    }
+}

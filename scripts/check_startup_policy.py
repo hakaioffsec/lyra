@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from ci_smoke import FLAGS, ROOT, clean_environment, require
+from ci_smoke import ADVANCED_FLAGS, FLAGS, ROOT, clean_environment, require
 
 
 def main():
@@ -34,7 +34,8 @@ def main():
         subprocess.run([str(llvm / 'clang'), '--target=x86_64-unknown-linux-gnu', '-O1',
                         '-emit-llvm', '-S', str(ROOT / 'tests' / (fixture + '.c')),
                         '-o', str(original)], check=True, env=environment)
-        for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']), ('all-eight', FLAGS)]:
+        for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']),
+                               ('all-eight', FLAGS), ('all-eight-advanced', ADVANCED_FLAGS)]:
             prefix = output / (fixture + '-' + profile)
             ir = original
             records = []
