@@ -5,7 +5,7 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: seven passes, eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: eight passes, eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `build.rs`: LLVM C++ outlining bridge.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
@@ -80,7 +80,7 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
   --output "<new-absolute-startup-directory>"
 ```
 
-These are Linux fresh-thread and pre-constructor probes, including all seven passes,
+These are Linux fresh-thread and pre-constructor probes, including all eight passes,
 not native Windows or macOS loader qualification. To verify retained textual IR:
 
 ```sh
@@ -116,9 +116,9 @@ environment; it is not a general local installer.
 
 ## Invariants
 
-- Pass order is string encryption, function cloning, outlining, block shuffle,
-  indirect branch, indirect call, then MBA. All are opt-in. Ordering changes need
-  composition tests.
+- Pass order is string encryption, function cloning, outlining, control-flow
+  flattening, block shuffle, indirect branch, indirect call, then MBA. All eight
+  are opt-in. Ordering changes need composition tests.
 - Function cloning independently uses proven-defined MBA diversification: only
   private/internal, non-address-taken, call-free leaves with at least two safe
   ordinary direct calls qualify. Keep the original plus at most one clone, both
@@ -127,6 +127,18 @@ environment; it is not a general local installer.
   per module, 128 instructions per original, and a conservative total of 512 added
   instructions including up to five instructions of rewrite growth per clone.
   Backend retention and analysis resistance are not guaranteed.
+- Control-flow flattening selects whole functions, never arbitrary fragments:
+  at most four per module, each with 4–32 reachable blocks, at most 256
+  instructions, a conditional branch and a non-entry branch, and only
+  `br`/`ret`/`unreachable` terminators. LLVM demotion handles loops and PHIs.
+  Bound each function to 64 dispatcher cases after critical-edge splitting,
+  32 spill slots plus one per-invocation `i32` state slot, and 512 added IR
+  instructions (2,048 per module). No shared state globals, new volatile
+  operations, `freeze`, or ABI rewrites. Skip unsafe/EH/frame/coroutine/GC,
+  address-taken, and unsupported constructs intact. Dispatch and spills add
+  runtime and memory cost; switch recovery is possible and native retention
+  and analysis resistance are not guaranteed. Keep flatten-only, branch,
+  call/MBA, and all-pass native composition coverage.
 - Preserve PHIs, dominance, ABI attributes, unwind behavior, volatile/atomic
   effects, pointer semantics, and constructor ordering. Unsupported IR stays intact.
 - MBA requires proven-defined scalar integer operands wider than one bit. Do not

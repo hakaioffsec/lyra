@@ -1,0 +1,303 @@
+// Copyright (c) 2025 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "llvm-c/Core.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/CFG.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/CBindingWrapping.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include <cstdint>
+
+using namespace llvm;
+
+namespace {
+// Keep this C ABI and the reason values in sync with control_flow_flatten.rs.
+struct FlattenStats {
+  uint64_t reason;
+  uint64_t blocks;
+  uint64_t spill_slots;
+  uint64_t instructions_added;
+};
+enum Reason : uint64_t {
+  Success = 0,
+  UnsafeFunction = 1,
+  BlockBudget = 2,
+  InstructionBudget = 3,
+  UnsupportedTerminator = 4,
+  UnreachableBlock = 5,
+  UnsupportedValue = 6,
+  SpillBudget = 7,
+  NoControlFlow = 8,
+  GrowthBudget = 9,
+};
+
+bool unsupportedCallingConvention(CallingConv::ID CC) {
+  return CC != CallingConv::C && CC != CallingConv::Fast &&
+         CC != CallingConv::Cold;
+}
+
+bool unsupportedAttributes(AttributeList Attrs) {
+  return Attrs.hasFnAttr(Attribute::Naked) ||
+         Attrs.hasFnAttr(Attribute::ReturnsTwice) ||
+         Attrs.hasFnAttr(Attribute::Convergent) ||
+         Attrs.hasFnAttr(Attribute::NoDuplicate) ||
+         Attrs.hasFnAttr(Attribute::PresplitCoroutine) || Attrs.hasFnAttr("thunk");
+}
+
+bool unsupportedParameter(AttributeSet Attrs) {
+  return Attrs.hasAttribute(Attribute::InAlloca) ||
+         Attrs.hasAttribute(Attribute::Preallocated) ||
+         Attrs.hasAttribute(Attribute::SwiftError) ||
+         Attrs.hasAttribute(Attribute::SwiftAsync) ||
+         Attrs.hasAttribute(Attribute::Nest);
+}
+
+bool unsafeFunction(const Function &F) {
+  if (unsupportedCallingConvention(F.getCallingConv()) || F.isVarArg() ||
+      F.hasPersonalityFn() || F.hasGC() || F.getAddressSpace() != 0 ||
+      F.hasSection() || F.hasPrefixData() || F.hasPrologueData() ||
+      unsupportedAttributes(F.getAttributes()) ||
+      F.getDataLayout().getAllocaAddrSpace() != 0)
+    return true;
+  for (unsigned I = 0, E = F.arg_size(); I != E; ++I)
+    if (unsupportedParameter(F.getAttributes().getParamAttrs(I)))
+      return true;
+  return false;
+}
+
+bool unsafeCall(const CallBase &CB) {
+  if (unsupportedCallingConvention(CB.getCallingConv()) ||
+      CB.getFunctionType()->isVarArg() || CB.isInlineAsm() ||
+      CB.hasOperandBundles() || unsupportedAttributes(CB.getAttributes()))
+    return true;
+  if (const auto *CI = dyn_cast<CallInst>(&CB))
+    if (CI->isMustTailCall())
+      return true;
+  // Resolve aliases too: call-site attributes need not repeat the callee's ABI.
+  const auto *Callee =
+      dyn_cast<Function>(CB.getCalledOperand()->stripPointerCastsAndAliases());
+  if (Callee &&
+      (Callee->isIntrinsic() || Callee->isVarArg() ||
+       unsupportedCallingConvention(Callee->getCallingConv()) ||
+       unsupportedAttributes(Callee->getAttributes())))
+    return true;
+  // Conservatively reject every intrinsic, including lifetime/debug calls.
+  // This avoids frame, stack, coroutine, GC, deoptimization, register and
+  // convergence contracts without maintaining a fragile intrinsic name list.
+  for (unsigned I = 0, E = CB.arg_size(); I != E; ++I)
+    if (unsupportedParameter(CB.getAttributes().getParamAttrs(I)) ||
+        (Callee && I < Callee->arg_size() &&
+         unsupportedParameter(Callee->getAttributes().getParamAttrs(I))))
+      return true;
+  return false;
+}
+
+bool spillType(Type *T, const DataLayout &DL) {
+  if (!T->isSized())
+    return false;
+  if (const auto *IT = dyn_cast<IntegerType>(T))
+    return IT->getBitWidth() <= 128;
+  if (T->isFloatTy() || T->isDoubleTy())
+    return true;
+  if (auto *PT = dyn_cast<PointerType>(T))
+    return PT->getAddressSpace() == 0 && !DL.isNonIntegralPointerType(PT);
+  return false;
+}
+} // namespace
+
+// Stats is required. Expected exclusions leave the entire function untouched.
+// Invalid API inputs return -1; an invariant failure after mutation is fatal,
+// since the caller must never continue with a partially transformed module.
+extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
+                                        FlattenStats *Stats) {
+  if (!Stats)
+    return -1;
+  *Stats = {};
+  if (!FRef)
+    return -1;
+  auto *F = dyn_cast<Function>(unwrap(FRef));
+  if (!F || F->isDeclaration() || !F->getParent())
+    return -1;
+  auto Skip = [&](Reason R) {
+    Stats->reason = R;
+    return int32_t{0};
+  };
+  if (unsafeFunction(*F))
+    return Skip(UnsafeFunction);
+  const uint64_t OriginalBlocks = F->size();
+  if (OriginalBlocks < 4 || OriginalBlocks > 32)
+    return Skip(BlockBudget);
+  const uint64_t Before = F->getInstructionCount();
+  if (Before > 256)
+    return Skip(InstructionBudget);
+
+  BasicBlock &Entry = F->getEntryBlock();
+  if (!pred_empty(&Entry) || !Entry.phis().empty())
+    return Skip(UnsafeFunction);
+  const DataLayout &DL = F->getDataLayout();
+  SmallVector<Instruction *, 32> Registers;
+  SmallVector<PHINode *, 32> Phis;
+  uint64_t Branches = 0;
+  uint64_t CriticalEdges = 0;
+  uint64_t GrowthBound = 0;
+  bool HasConditional = false;
+  bool HasNonEntryBranch = false;
+
+  for (BasicBlock &BB : *F) {
+    if (BB.hasAddressTaken() || BB.isEHPad())
+      return Skip(UnsafeFunction);
+    Instruction *Term = BB.getTerminator();
+    if (!Term || !isa<UncondBrInst, CondBrInst, ReturnInst, UnreachableInst>(Term))
+      return Skip(UnsupportedTerminator);
+    if (isa<UncondBrInst, CondBrInst>(Term)) {
+      ++Branches;
+      HasNonEntryBranch |= &BB != &Entry;
+      if (isa<CondBrInst>(Term)) {
+        HasConditional = true;
+        // Match SplitAllCriticalEdges' defaults: no identical-edge merging,
+        // unreachable-destination exclusions or loop-analysis preservation.
+        for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I)
+          CriticalEdges += isCriticalEdge(Term, I, false);
+      }
+    }
+    for (Instruction &I : BB) {
+      if (const auto *A = dyn_cast<AllocaInst>(&I))
+        if (!A->isStaticAlloca() || A->getParent() != &Entry ||
+            A->getAddressSpace() != 0 || A->isUsedWithInAlloca() ||
+            A->isSwiftError() || !A->getAllocatedType()->isSized() ||
+            DL.getTypeAllocSize(A->getAllocatedType()).isScalable())
+          return Skip(UnsafeFunction);
+      if (isa<VAArgInst>(I))
+        return Skip(UnsafeFunction);
+      if (const auto *CB = dyn_cast<CallBase>(&I))
+        if (unsafeCall(*CB))
+          return Skip(UnsafeFunction);
+
+      bool Escapes = false;
+      for (const User *U : I.users()) {
+        const auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          return Skip(UnsupportedValue);
+        if (UI->getParent() != &BB || isa<PHINode>(UI))
+          Escapes = true;
+      }
+      auto *Phi = dyn_cast<PHINode>(&I);
+      if ((Escapes || Phi) && !spillType(I.getType(), DL))
+        return Skip(UnsupportedValue);
+      // Entry executes exactly once and still dominates the dispatcher. Its
+      // definitions need no spill, including values used by non-entry PHIs.
+      const bool DemoteRegister = &BB != &Entry && Escapes;
+      // An escaping PHI deliberately counts twice: Reg2Mem first demotes its
+      // users, then demotes the PHI itself to preserve parallel/cyclic copies.
+      if (Registers.size() + Phis.size() + DemoteRegister + (Phi != nullptr) > 32)
+        return Skip(SpillBudget);
+      if (DemoteRegister) {
+        Registers.push_back(&I);
+        GrowthBound += 2 + I.getNumUses();
+      }
+      if (Phi) {
+        Phis.push_back(Phi);
+        GrowthBound += 2 + Phi->getNumIncomingValues();
+      }
+    }
+  }
+  if (!HasConditional || !HasNonEntryBranch)
+    return Skip(NoControlFlow);
+
+  SmallPtrSet<BasicBlock *, 32> Reachable;
+  SmallVector<BasicBlock *, 32> Pending;
+  Reachable.insert(&Entry);
+  Pending.push_back(&Entry);
+  while (!Pending.empty())
+    for (BasicBlock *Successor : successors(Pending.pop_back_val()))
+      if (Reachable.insert(Successor).second)
+        Pending.push_back(Successor);
+  if (Reachable.size() != OriginalBlocks)
+    return Skip(UnreachableBlock);
+  if (OriginalBlocks - 1 + CriticalEdges > 64)
+    return Skip(BlockBudget);
+  GrowthBound += CriticalEdges + 2 * (Branches + CriticalEdges) + 4;
+  if (GrowthBound > 512)
+    return Skip(GrowthBudget);
+
+  // No IR mutation occurs above this boundary. With only br/ret/unreachable,
+  // no EH pads and no analysis objects, every counted critical edge splits
+  // into exactly one helper block and one unconditional branch, without PHIs.
+  if (SplitAllCriticalEdges(*F) != CriticalEdges)
+    report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
+  auto AllocaPoint = Entry.begin();
+  while (isa<AllocaInst>(*AllocaPoint))
+    ++AllocaPoint;
+  // Unlike a temporary marker instruction, this entry instruction stays alive
+  // throughout both demotion phases, even when all non-entry PHIs are deleted.
+  uint64_t Spills = 0;
+  for (auto I = Registers.rbegin(), E = Registers.rend(); I != E; ++I)
+    Spills += DemoteRegToStack(**I, false, AllocaPoint) != nullptr;
+  for (auto I = Phis.rbegin(), E = Phis.rend(); I != E; ++I)
+    Spills += DemotePHIToStack(*I, AllocaPoint) != nullptr;
+
+  const uint64_t Cases = F->size() - 1;
+  if (Cases != OriginalBlocks - 1 + CriticalEdges || Spills > 32)
+    report_fatal_error("control-flow-flatten: demotion plan mismatch");
+  LLVMContext &Context = F->getContext();
+  IntegerType *StateType = Type::getInt32Ty(Context);
+  IRBuilder<> EntryBuilder(&*AllocaPoint);
+  AllocaInst *State =
+      EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.state");
+  BasicBlock *Dispatch = BasicBlock::Create(Context, "lyra.flatten.dispatch", F);
+  BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
+  IRBuilder<> DispatchBuilder(Dispatch);
+  Value *Current =
+      DispatchBuilder.CreateLoad(StateType, State, "lyra.flatten.current");
+  SwitchInst *Switch = DispatchBuilder.CreateSwitch(Current, Invalid, Cases);
+  IRBuilder<>(Invalid).CreateUnreachable();
+
+  // Wrapping affine arithmetic with an odd stride is a bijection on i32.
+  // All case IDs are unique, deterministic and independent of object addresses.
+  const uint32_t Base = static_cast<uint32_t>(Seed);
+  const uint32_t Stride = static_cast<uint32_t>(Seed >> 32) | uint32_t{1};
+  uint32_t Index = 0;
+  SmallDenseMap<BasicBlock *, ConstantInt *, 128> IDs;
+  for (BasicBlock &BB : *F) {
+    if (&BB == &Entry || &BB == Dispatch || &BB == Invalid)
+      continue;
+    ConstantInt *ID = ConstantInt::get(StateType, Base + Index++ * Stride);
+    IDs.insert({&BB, ID});
+    Switch->addCase(ID, &BB);
+  }
+  for (BasicBlock &BB : *F) {
+    Instruction *Term = BB.getTerminator();
+    if (!isa<UncondBrInst, CondBrInst>(Term))
+      continue;
+    IRBuilder<> Builder(Term);
+    Value *Next = IDs.lookup(Term->getSuccessor(0));
+    if (const auto *Conditional = dyn_cast<CondBrInst>(Term))
+      Next = Builder.CreateSelect(Conditional->getCondition(), Next,
+                                  IDs.lookup(Term->getSuccessor(1)),
+                                  "lyra.flatten.next");
+    Builder.CreateStore(Next, State);
+    // IRBuilder retains the old branch's debug location, but none of its loop,
+    // profile or edge metadata is valid on the new dispatcher edge.
+    Builder.CreateBr(Dispatch);
+    Term->eraseFromParent();
+  }
+
+  const uint64_t After = F->getInstructionCount();
+  const uint64_t Added = After > Before ? After - Before : 0;
+  if (Added > GrowthBound || Added > 512)
+    report_fatal_error("control-flow-flatten: instruction growth plan exceeded");
+  Stats->reason = Success;
+  Stats->blocks = Cases;
+  Stats->spill_slots = Spills;
+  Stats->instructions_added = Added;
+  return 1;
+}

@@ -115,6 +115,11 @@ struct Args {
     #[arg(long = "block-outline")]
     block_outline: bool,
 
+    /// Flatten eligible bounded whole-function CFGs through a stack-state
+    /// switch dispatcher. Adds runtime and memory cost; unsupported inputs stay intact.
+    #[arg(long = "control-flow-flatten")]
+    control_flow_flatten: bool,
+
     /// Enable basic-block shuffling. Permutes textual block order within
     /// each eligible function (entry block stays first). Final layout effects
     /// depend on LLVM's backend; CFG semantics are unchanged.
@@ -235,6 +240,9 @@ fn main() -> Result<()> {
     if args.block_outline {
         passes.push("Block Outlining");
     }
+    if args.control_flow_flatten {
+        passes.push("Control Flow Flattening");
+    }
     if args.shuffle_blocks {
         passes.push("Shuffle Blocks");
     }
@@ -249,7 +257,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --shuffle-blocks, --indirect-branch, --indirect-call, --mba)"
+            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -386,6 +394,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     }
     if args.block_outline {
         obf_flags.push("--block-outline");
+    }
+    if args.control_flow_flatten {
+        obf_flags.push("--control-flow-flatten");
     }
     if args.shuffle_blocks {
         obf_flags.push("--shuffle-blocks");
@@ -903,6 +914,7 @@ struct ObfuscateFlags {
     string_enc: bool,
     function_clone: bool,
     block_outline: bool,
+    control_flow_flatten: bool,
     shuffle_blocks: bool,
     indirect_branch: bool,
     indirect_call: bool,
@@ -958,6 +970,11 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
             .apply_block_outline()
             .context("Block outlining failed")?;
     }
+    if flags.control_flow_flatten {
+        obfuscator
+            .apply_control_flow_flatten()
+            .context("Control flow flattening failed")?;
+    }
     if flags.shuffle_blocks {
         obfuscator
             .apply_shuffle_blocks()
@@ -1001,6 +1018,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
             "--string-enc" => flags.string_enc = true,
             "--function-clone" => flags.function_clone = true,
             "--block-outline" => flags.block_outline = true,
+            "--control-flow-flatten" => flags.control_flow_flatten = true,
             "--shuffle-blocks" => flags.shuffle_blocks = true,
             "--indirect-branch" => flags.indirect_branch = true,
             "--indirect-call" => flags.indirect_call = true,
@@ -1011,12 +1029,13 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={})",
         input.display(),
         output.display(),
         flags.string_enc,
         flags.function_clone,
         flags.block_outline,
+        flags.control_flow_flatten,
         flags.shuffle_blocks,
         flags.indirect_branch,
         flags.indirect_call,

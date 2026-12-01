@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
-FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -378,6 +378,18 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    def control_flow_flattening(self):
+        source = (ROOT / "tests/control_flow_flattening.ir").read_text()
+        profiles = [("no-passes", []), ("control-flow-flatten", ["--control-flow-flatten"]),
+                    ("flatten-branch", ["--control-flow-flatten", "--indirect-branch"]),
+                    ("flatten-call-mba", ["--control-flow-flatten", "--indirect-call", "--mba"]),
+                    ("all-passes", FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                self.case(f"control-flow-flattening/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           {"control-flow-flatten": 3} if flags else None))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -403,6 +415,7 @@ def main():
             runner.indirect_call_abi()
             runner.block_outlining()
             runner.function_cloning()
+            runner.control_flow_flattening()
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":

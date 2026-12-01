@@ -8,13 +8,14 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All seven passes default to off and run in this order:
+All eight passes default to off and run in this order:
 
 | Flag | Transformation |
 |---|---|
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
 | `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of `--mba`. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
+| `--control-flow-flatten` | Replace selected bounded whole-function CFGs with a per-invocation stack-state switch dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks; final layout depends on code generation. |
 | `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
 | `--indirect-call` | Route eligible private/internal calls through encoded pointer entries, preserving their ABI. |
@@ -34,6 +35,20 @@ includes up to five instructions of rewrite growth per clone. Unsupported
 constructs are skipped; a clone without positive diversification growth is
 discarded. Neither backend retention of both variants nor analysis resistance
 is guaranteed.
+
+Control-flow flattening selects at most four functions per module, each with
+4–32 reachable blocks, at most 256 instructions, at least one conditional branch
+and a non-entry branch, and only `br`/`ret`/`unreachable` terminators. Loops and
+PHIs are handled through LLVM register demotion, not arbitrary fragment extraction.
+After critical-edge splitting, each function is limited to 64 dispatcher cases,
+32 spill slots plus one `i32` state slot, and 512 added IR instructions
+(2,048 per module). State is local to each invocation, never a shared global.
+The pass preserves source memory effects and ABI, adds no volatile operations or
+`freeze`, and skips unsafe, EH, frame, coroutine, GC, address-taken, and other
+unsupported constructs intact. Dispatch and spills add runtime and memory overhead.
+The switch dispatcher is recognizable and recoverable; neither native retention
+nor resistance to analysis is guaranteed. Composition tests cover flattening
+alone, with indirect branches, with indirect calls and MBA, and with all passes.
 
 ## Build and install
 
@@ -75,7 +90,7 @@ for PowerShell setup and the CI setup tool.
 
 ```sh
 target/release/lyra --project ./test_project --output ./test_obf \
-  --string-enc --function-clone --block-outline --shuffle-blocks \
+  --string-enc --function-clone --block-outline --control-flow-flatten --shuffle-blocks \
   --indirect-branch --indirect-call --mba --seed 42
 ```
 

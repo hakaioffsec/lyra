@@ -38,6 +38,9 @@ fn main() {
     for header in [
         "llvm/Transforms/Utils/CodeExtractor.h",
         "llvm/Transforms/Utils/Cloning.h",
+        "llvm/Analysis/CFG.h",
+        "llvm/Transforms/Utils/BasicBlockUtils.h",
+        "llvm/Transforms/Utils/Local.h",
         "llvm/Config/abi-breaking.h",
     ] {
         let path = include.join(header);
@@ -51,6 +54,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", config.display());
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
 
     let mut build = cc::Build::new();
     build
@@ -58,7 +62,8 @@ fn main() {
         .std("c++17")
         .include(&include)
         .file("src/obfuscator/block_outline.cpp")
-        .file("src/obfuscator/function_clone.cpp");
+        .file("src/obfuscator/function_clone.cpp")
+        .file("src/obfuscator/control_flow_flatten.cpp");
     let msvc = build.get_compiler().is_like_msvc();
     if msvc {
         // The supported Windows LLVM bundle uses the static CRT (/MT).
