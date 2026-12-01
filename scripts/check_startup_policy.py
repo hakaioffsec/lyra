@@ -35,7 +35,7 @@ def main():
                         '-emit-llvm', '-S', str(ROOT / 'tests' / (fixture + '.c')),
                         '-o', str(original)], check=True, env=environment)
         for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']),
-                               ('all-eight', FLAGS), ('all-eight-advanced', ADVANCED_FLAGS)]:
+                               ('all-nine', FLAGS), ('all-nine-advanced', ADVANCED_FLAGS)]:
             prefix = output / (fixture + '-' + profile)
             ir = original
             records = []

@@ -8,7 +8,7 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All eight passes default to off and run in this order. The final MBA stage has
+All nine passes default to off and run in this order. The final MBA stage has
 two mutually exclusive modes, not two stacked passes:
 
 | Flag | Transformation |
@@ -16,6 +16,7 @@ two mutually exclusive modes, not two stacked passes:
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
 | `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either final MBA mode. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
+| `--opaque-predicates` | Mask existing conditional branches with bounded, always-true/false quadratic-residue predicates; do not add fake CFG edges. |
 | `--control-flow-flatten` | Replace selected bounded whole-function CFGs with a per-invocation stack-state switch dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks; final layout depends on code generation. |
 | `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
@@ -55,6 +56,28 @@ includes up to five instructions of rewrite growth per clone. Unsupported
 constructs are skipped; a clone without positive diversification growth is
 discarded. Neither backend retention of both variants nor analysis resistance
 is guaranteed.
+
+Opaque predicates use only dominating `noundef` scalar integer function parameters
+of width 8, 16, 32, or 64, never inferred-defined unknown loads. Constant, `undef`,
+and poison branch conditions stay unchanged. For a seeded salt, let
+`z = (x XOR salt) & ((1 << (width / 2)) - 1)`. Its square fits the operand width
+without unsigned overflow. Thus `r = (z * z) urem p`, for nonzero prime
+`p` in `{3, 5, 7}`, cannot equal a quadratic nonresidue `k`: choose `{2}` for 3,
+`{2, 3}` for 5, or `{3, 5, 6}` for 7. The guard is always true (`r != k`) or
+always false (`r == k`); the original condition is used once as `condition AND
+true_guard` or `condition OR false_guard`, with unflagged arithmetic.
+
+This masks the original conditional expression, not the CFG: the existing branch,
+its metadata, successors, and PHIs remain intact. No blocks, fake edges, memory
+operations, globals, volatile operations, calls, traps, or `freeze` are added.
+Common function exclusions still apply, as do `naked`, `returns_twice`,
+`convergent`, `presplitcoroutine`, and `optnone`. The pass adds at most four guards
+per function and 32 per module, each with at most six new IR instructions
+(24 per function, 192 per module). Either final MBA mode may further transform
+the arithmetic. These are upper bounds on IR growth, not runtime overhead:
+guards add arithmetic cost, their outcomes are recoverable, and optimizers may
+simplify them. This does not resurrect shared-global bogus control flow or
+guarantee backend retention or analysis resistance.
 
 Control-flow flattening selects at most four functions per module, each with
 4–32 reachable blocks, at most 256 instructions, at least one conditional branch
@@ -110,13 +133,13 @@ for PowerShell setup and the CI setup tool.
 
 ```sh
 target/release/lyra --project ./test_project --output ./test_obf \
-  --string-enc --function-clone --block-outline --control-flow-flatten --shuffle-blocks \
-  --indirect-branch --indirect-call --mba --seed 42
+  --string-enc --function-clone --block-outline --opaque-predicates \
+  --control-flow-flatten --shuffle-blocks --indirect-branch --indirect-call --mba --seed 42
 ```
 
 To choose generated linear MBA instead, replace `--mba` with `--mba-advanced`.
 Both the public CLI and internal IR entry point reject supplying both flags;
-the all-pass configuration still runs eight passes.
+the all-pass configuration still runs nine passes.
 
 Use `--bin <name>` for a multi-binary project, `--crate-type cdylib` for a C-ABI
 shared library, and repeat `--obfuscate-crate <name>` to select dependency crates.

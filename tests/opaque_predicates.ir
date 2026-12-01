@@ -1,0 +1,177 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Exactly four eligible conditional branches, one per supported integer width.
+; External definitions prevent cloning; call-containing arms and tiny PHI joins
+; prevent outlining from moving or duplicating those sites. Each diamond remains
+; eligible for flattening after opaque guards are inserted. The identity calls
+; exercise indirect-call composition without adding conditional branches.
+; main checks both outcomes at zero, signed extrema and the unsigned maximum,
+; including signext/zeroext ABI, PHIs, volatile writes and atomic updates.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+define internal i64 @opaque_identity(i64 %x) noinline {
+entry:
+  ret i64 %x
+}
+
+define signext i8 @opaque_i8(i8 noundef signext %x) noinline {
+entry:
+  %negative = icmp slt i8 %x, 0
+  br i1 %negative, label %yes, label %no
+yes:
+  %wide_yes = sext i8 %x to i64
+  %call_yes = call i64 @opaque_identity(i64 %wide_yes)
+  %narrow_yes = trunc i64 %call_yes to i8
+  %plus = add i8 %narrow_yes, 1
+  br label %join
+no:
+  %wide_no = sext i8 %x to i64
+  %call_no = call i64 @opaque_identity(i64 %wide_no)
+  %narrow_no = trunc i64 %call_no to i8
+  %minus = sub i8 %narrow_no, 1
+  br label %join
+join:
+  %result = phi i8 [ %plus, %yes ], [ %minus, %no ]
+  ret i8 %result
+}
+
+define zeroext i16 @opaque_i16(i16 noundef zeroext %x) noinline {
+entry:
+  %upper = icmp uge i16 %x, 32768
+  br i1 %upper, label %yes, label %no
+yes:
+  %wide_yes = zext i16 %x to i64
+  %call_yes = call i64 @opaque_identity(i64 %wide_yes)
+  %narrow_yes = trunc i64 %call_yes to i16
+  %flipped = xor i16 %narrow_yes, 255
+  br label %join
+no:
+  %wide_no = zext i16 %x to i64
+  %call_no = call i64 @opaque_identity(i64 %wide_no)
+  %narrow_no = trunc i64 %call_no to i16
+  %plus = add i16 %narrow_no, 1
+  br label %join
+join:
+  %result = phi i16 [ %flipped, %yes ], [ %plus, %no ]
+  ret i16 %result
+}
+
+define i32 @opaque_i32(i32 noundef %x, ptr %cell) noinline {
+entry:
+  %negative = icmp slt i32 %x, 0
+  br i1 %negative, label %yes, label %no
+yes:
+  %wide_yes = sext i32 %x to i64
+  %call_yes = call i64 @opaque_identity(i64 %wide_yes)
+  %narrow_yes = trunc i64 %call_yes to i32
+  %plus = add i32 %narrow_yes, 7
+  store volatile i32 %plus, ptr %cell, align 4
+  br label %join
+no:
+  %wide_no = sext i32 %x to i64
+  %call_no = call i64 @opaque_identity(i64 %wide_no)
+  %narrow_no = trunc i64 %call_no to i32
+  %minus = sub i32 %narrow_no, 7
+  store volatile i32 %minus, ptr %cell, align 4
+  br label %join
+join:
+  %result = phi i32 [ %plus, %yes ], [ %minus, %no ]
+  ret i32 %result
+}
+
+define i64 @opaque_i64(i64 noundef %x, ptr %counter) noinline {
+entry:
+  %upper = icmp ugt i64 %x, 9223372036854775807
+  br i1 %upper, label %yes, label %no
+yes:
+  %call_yes = call i64 @opaque_identity(i64 %x)
+  %flipped = xor i64 %call_yes, 255
+  %old_yes = atomicrmw add ptr %counter, i64 3 seq_cst, align 8
+  br label %join
+no:
+  %call_no = call i64 @opaque_identity(i64 %x)
+  %plus = add i64 %call_no, 1
+  %old_no = atomicrmw add ptr %counter, i64 1 seq_cst, align 8
+  br label %join
+join:
+  %result = phi i64 [ %flipped, %yes ], [ %plus, %no ]
+  ret i64 %result
+}
+
+define i32 @main() {
+entry:
+  %cell = alloca i32, align 4
+  %counter = alloca i64, align 8
+  store atomic i64 0, ptr %counter seq_cst, align 8
+
+  %a0 = call signext i8 @opaque_i8(i8 noundef signext 0)
+  %a1 = call signext i8 @opaque_i8(i8 noundef signext 127)
+  %a2 = call signext i8 @opaque_i8(i8 noundef signext -128)
+  %a3 = call signext i8 @opaque_i8(i8 noundef signext -1)
+  %a0_ok = icmp eq i8 %a0, -1
+  %a1_ok = icmp eq i8 %a1, 126
+  %a2_ok = icmp eq i8 %a2, -127
+  %a3_ok = icmp eq i8 %a3, 0
+  %a_low = and i1 %a0_ok, %a1_ok
+  %a_high = and i1 %a2_ok, %a3_ok
+  %a_ok = and i1 %a_low, %a_high
+
+  %b0 = call zeroext i16 @opaque_i16(i16 noundef zeroext 0)
+  %b1 = call zeroext i16 @opaque_i16(i16 noundef zeroext 32767)
+  %b2 = call zeroext i16 @opaque_i16(i16 noundef zeroext 32768)
+  %b3 = call zeroext i16 @opaque_i16(i16 noundef zeroext 65535)
+  %b0_ok = icmp eq i16 %b0, 1
+  %b1_ok = icmp eq i16 %b1, 32768
+  %b2_ok = icmp eq i16 %b2, 33023
+  %b3_ok = icmp eq i16 %b3, 65280
+  %b_low = and i1 %b0_ok, %b1_ok
+  %b_high = and i1 %b2_ok, %b3_ok
+  %b_ok = and i1 %b_low, %b_high
+
+  %c0 = call i32 @opaque_i32(i32 noundef 0, ptr %cell)
+  %v0 = load volatile i32, ptr %cell, align 4
+  %c1 = call i32 @opaque_i32(i32 noundef 2147483647, ptr %cell)
+  %v1 = load volatile i32, ptr %cell, align 4
+  %c2 = call i32 @opaque_i32(i32 noundef -2147483648, ptr %cell)
+  %v2 = load volatile i32, ptr %cell, align 4
+  %c3 = call i32 @opaque_i32(i32 noundef -1, ptr %cell)
+  %v3 = load volatile i32, ptr %cell, align 4
+  %c0_ok = icmp eq i32 %c0, -7
+  %c1_ok = icmp eq i32 %c1, 2147483640
+  %c2_ok = icmp eq i32 %c2, -2147483641
+  %c3_ok = icmp eq i32 %c3, 6
+  %c_low = and i1 %c0_ok, %c1_ok
+  %c_high = and i1 %c2_ok, %c3_ok
+  %c_ok = and i1 %c_low, %c_high
+  %v0_ok = icmp eq i32 %v0, -7
+  %v1_ok = icmp eq i32 %v1, 2147483640
+  %v2_ok = icmp eq i32 %v2, -2147483641
+  %v3_ok = icmp eq i32 %v3, 6
+  %v_low = and i1 %v0_ok, %v1_ok
+  %v_high = and i1 %v2_ok, %v3_ok
+  %v_ok = and i1 %v_low, %v_high
+
+  %d0 = call i64 @opaque_i64(i64 noundef 0, ptr %counter)
+  %d1 = call i64 @opaque_i64(i64 noundef 9223372036854775807, ptr %counter)
+  %d2 = call i64 @opaque_i64(i64 noundef -9223372036854775808, ptr %counter)
+  %d3 = call i64 @opaque_i64(i64 noundef -1, ptr %counter)
+  %count = load atomic i64, ptr %counter seq_cst, align 8
+  %d0_ok = icmp eq i64 %d0, 1
+  %d1_ok = icmp eq i64 %d1, -9223372036854775808
+  %d2_ok = icmp eq i64 %d2, 9223372036854776063
+  %d3_ok = icmp eq i64 %d3, -256
+  %count_ok = icmp eq i64 %count, 8
+  %d_low = and i1 %d0_ok, %d1_ok
+  %d_high = and i1 %d2_ok, %d3_ok
+  %d_ok = and i1 %d_low, %d_high
+
+  %ab_ok = and i1 %a_ok, %b_ok
+  %cd_ok = and i1 %c_ok, %d_ok
+  %values_ok = and i1 %ab_ok, %cd_ok
+  %memory_ok = and i1 %v_ok, %count_ok
+  %ok = and i1 %values_ok, %memory_ok
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}

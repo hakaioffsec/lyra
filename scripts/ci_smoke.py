@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
-FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--opaque-predicates", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
 ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in FLAGS]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
@@ -396,17 +396,40 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    def opaque_predicates(self):
+        source = (ROOT / "tests/opaque_predicates.ir").read_text()
+        profiles = [("no-passes", []), ("opaque-predicates", ["--opaque-predicates"]),
+                    ("opaque-branch", ["--opaque-predicates", "--indirect-branch"]),
+                    ("opaque-mba", ["--opaque-predicates", "--mba"]),
+                    ("opaque-advanced", ["--opaque-predicates", "--mba-advanced"]),
+                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"opaque-predicates": 4} if flags else {}
+                if "--indirect-call" in flags:
+                    expected["indirect-call"] = 8
+                self.case(f"opaque-predicates/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected))
+
     def control_flow_flattening(self):
         source = (ROOT / "tests/control_flow_flattening.ir").read_text()
         profiles = [("no-passes", []), ("control-flow-flatten", ["--control-flow-flatten"]),
                     ("flatten-branch", ["--control-flow-flatten", "--indirect-branch"]),
                     ("flatten-call-mba", ["--control-flow-flatten", "--indirect-call", "--mba"]),
+                    ("opaque-flatten", ["--opaque-predicates", "--control-flow-flatten"]),
+                    ("opaque-flatten-advanced", ["--opaque-predicates", "--control-flow-flatten",
+                                                 "--indirect-branch", "--indirect-call", "--mba-advanced"]),
                     ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"control-flow-flatten": 3} if flags else {}
+                if "--opaque-predicates" in flags:
+                    # This fixture has no noundef scalar integer parameters.
+                    expected["opaque-predicates"] = 0
                 self.case(f"control-flow-flattening/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
-                                                           {"control-flow-flatten": 3} if flags else None))
+                                                           expected))
 
 
 def main():
@@ -434,6 +457,7 @@ def main():
             runner.advanced_mba()
             runner.block_outlining()
             runner.function_cloning()
+            runner.opaque_predicates()
             runner.control_flow_flattening()
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
