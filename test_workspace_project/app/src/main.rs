@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 fn main() {
+    for (input, expected) in [(0, 0x0f0f_0f15), (11, 0x0f0f_0efa)] {
+        assert_eq!(hyphen_lib::vm_probe(std::hint::black_box(input)), expected);
+    }
     println!("LYRA_HYPHEN_BINARY_CANARY");
     println!("{}", hyphen_lib::message());
     println!("{}", hyphen_lib::adjusted(std::hint::black_box(11)));

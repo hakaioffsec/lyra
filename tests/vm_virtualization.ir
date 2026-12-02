@@ -1,0 +1,174 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Keep these four eligible definitions first: every VM profile must transform 4.
+; No target triple/layout: the runner supplies its native target.
+
+define i32 @vm_cycle(i32 %n, i32 %a, i32 %b) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %x = phi i32 [ %a, %entry ], [ %y, %body ]
+  %y = phi i32 [ %b, %entry ], [ %x, %body ]
+  %more = icmp slt i32 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  %scaled = mul i32 %x, 100
+  %result = add i32 %scaled, %y
+  ret i32 %result
+}
+
+define i32 @vm_memory(ptr %left, ptr %right, ptr %counter, i32 %choose) noinline {
+entry:
+  %slot = alloca ptr
+  %test = icmp ne i32 %choose, 0
+  %selected = select i1 %test, ptr %left, ptr %right
+  store ptr %selected, ptr %slot
+  %reloaded = load ptr, ptr %slot
+  br i1 %test, label %yes, label %no
+ yes:
+  br label %join
+ no:
+  br label %join
+join:
+  %base = phi ptr [ %reloaded, %yes ], [ %right, %no ]
+  %source = getelementptr inbounds i32, ptr %left, i64 1
+  %destination = getelementptr inbounds i32, ptr %base, i64 1
+  %observe = getelementptr inbounds i32, ptr %right, i64 1
+  %old = load i32, ptr %source, align 4
+  %updated = add i32 %old, 7
+  store volatile i32 %updated, ptr %destination, align 4
+  %observed = load volatile i32, ptr %observe, align 4
+  %count = load atomic i32, ptr %counter monotonic, align 4
+  %incremented = add i32 %count, 1
+  store atomic i32 %incremented, ptr %counter release, align 4
+  %published = load atomic i32, ptr %counter acquire, align 4
+  %result = add i32 %observed, %published
+  ret i32 %result
+}
+
+define i64 @vm_width(i64 %input, i32 %shift, i32 %divisor) noinline {
+entry:
+  %small = trunc i64 %input to i8
+  %signed = sext i8 %small to i64
+  %medium = trunc i64 %input to i16
+  %unsigned = zext i16 %medium to i64
+  %odd = trunc i64 %input to i7
+  %odd_signed = sext i7 %odd to i64
+  %bit = trunc i64 %input to i1
+  %bit_value = zext i1 %bit to i64
+  %amount32 = and i32 %shift, 7
+  %amount = zext i32 %amount32 to i64
+  %arithmetic = ashr i64 %signed, %amount
+  %logical = lshr i64 %unsigned, %amount
+  %shifted = shl i64 %bit_value, %amount
+  %safe = icmp ne i32 %divisor, 0
+  br i1 %safe, label %divide, label %zero
+ divide:
+  %wide_divisor = sext i32 %divisor to i64
+  %quotient = sdiv i64 %signed, %wide_divisor
+  %remainder = srem i64 %signed, %wide_divisor
+  %sum = add i64 %quotient, %remainder
+  br label %exit
+ zero:
+  br label %exit
+exit:
+  %division = phi i64 [ %sum, %divide ], [ 99, %zero ]
+  %r0 = add i64 %arithmetic, %logical
+  %r1 = add i64 %r0, %shifted
+  %r2 = add i64 %r1, %odd_signed
+  %result = add i64 %r2, %division
+  ret i64 %result
+}
+
+define i32 @vm_calls(i32 %n, ptr %callback) noinline {
+entry:
+  %stop = icmp sle i32 %n, 0
+  br i1 %stop, label %base, label %step
+base:
+  ret i32 3
+step:
+  %next = sub i32 %n, 1
+  %prior = call i32 @vm_calls(i32 %next, ptr %callback)
+  %direct = call i32 @native_step(i32 %n)
+  %indirect = call i32 %callback(i32 %n)
+  %sum = add i32 %prior, %direct
+  %result = add i32 %sum, %indirect
+  ret i32 %result
+}
+
+define internal i32 @native_step(i32 %n) noinline {
+entry:
+  %scaled = mul i32 %n, 3
+  %result = add i32 %scaled, 1
+  ret i32 %result
+}
+
+define i32 @native_callback(i32 %n) noinline {
+entry:
+  %scaled = mul i32 %n, 2
+  %result = add i32 %scaled, 5
+  ret i32 %result
+}
+
+; The oracle intentionally stays native; no inferred comparison with itself.
+define i32 @main() noinline optnone {
+entry:
+  %left = alloca [2 x i32], align 4
+  %right = alloca [2 x i32], align 4
+  %counter = alloca i32, align 4
+  %l1 = getelementptr inbounds [2 x i32], ptr %left, i32 0, i32 1
+  %r1 = getelementptr inbounds [2 x i32], ptr %right, i32 0, i32 1
+  store i32 10, ptr %l1, align 4
+  store i32 20, ptr %r1, align 4
+  store i32 8, ptr %counter, align 4
+  %cycle0 = call i32 @vm_cycle(i32 0, i32 1, i32 3)
+  %cycle1 = call i32 @vm_cycle(i32 7, i32 1, i32 3)
+  %cycle2 = call i32 @vm_cycle(i32 8, i32 1, i32 3)
+  %c0 = icmp eq i32 %cycle0, 103
+  %c1 = icmp eq i32 %cycle1, 301
+  %c2 = icmp eq i32 %cycle2, 103
+  %memory = call i32 @vm_memory(ptr %left, ptr %right, ptr %counter, i32 1)
+  %left_after = load i32, ptr %l1, align 4
+  %right_after = load i32, ptr %r1, align 4
+  %counter_after = load i32, ptr %counter, align 4
+  %m0 = icmp eq i32 %memory, 29
+  %m1 = icmp eq i32 %left_after, 17
+  %m2 = icmp eq i32 %right_after, 20
+  %m3 = icmp eq i32 %counter_after, 9
+  store i32 10, ptr %l1, align 4
+  store i32 8, ptr %counter, align 4
+  %alias = call i32 @vm_memory(ptr %left, ptr %left, ptr %counter, i32 0)
+  %alias_after = load i32, ptr %l1, align 4
+  %a0 = icmp eq i32 %alias, 26
+  %a1 = icmp eq i32 %alias_after, 17
+  %width0 = call i64 @vm_width(i64 -1, i32 1, i32 3)
+  %width1 = call i64 @vm_width(i64 255, i32 0, i32 0)
+  %w0 = icmp eq i64 %width0, 32766
+  %w1 = icmp eq i64 %width1, 353
+  %calls0 = call i32 @vm_calls(i32 0, ptr @native_callback)
+  %calls3 = call i32 @vm_calls(i32 3, ptr @native_callback)
+  %calls6 = call i32 @vm_calls(i32 6, ptr @native_callback)
+  %n0 = icmp eq i32 %calls0, 3
+  %n1 = icmp eq i32 %calls3, 51
+  %n2 = icmp eq i32 %calls6, 144
+  %ok0 = and i1 %c0, %c1
+  %ok1 = and i1 %ok0, %c2
+  %ok2 = and i1 %ok1, %m0
+  %ok3 = and i1 %ok2, %m1
+  %ok4 = and i1 %ok3, %m2
+  %ok5 = and i1 %ok4, %m3
+  %ok6 = and i1 %ok5, %a0
+  %ok7 = and i1 %ok6, %a1
+  %ok8 = and i1 %ok7, %w0
+  %ok9 = and i1 %ok8, %w1
+  %ok10 = and i1 %ok9, %n0
+  %ok11 = and i1 %ok10, %n1
+  %ok12 = and i1 %ok11, %n2
+  %status = select i1 %ok12, i32 0, i32 1
+  ret i32 %status
+}

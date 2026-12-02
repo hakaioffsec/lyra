@@ -1,0 +1,14 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; An ordinary call may unwind through a VM without an invoke/EH region inside it.
+; The separately compiled C++ caller catches the exception outside the VM.
+declare i32 @native_throw(i32)
+
+define i32 @vm_unwind(i32 %value) noinline uwtable {
+entry:
+  %argument = add i32 %value, 1
+  %called = call i32 @native_throw(i32 %argument)
+  %result = xor i32 %called, 7
+  ret i32 %result
+}

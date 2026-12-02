@@ -8,12 +8,13 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All nine passes default to off and run in this order. The final MBA stage has
+All ten passes default to off and run in this order. The final MBA stage has
 two mutually exclusive modes, not two stacked passes:
 
 | Flag | Transformation |
 |---|---|
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
+| `--virtualize` | Interpret selected bounded functions as seeded instruction bytecode with native pointer memory access and native calls. |
 | `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either final MBA mode. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
 | `--opaque-predicates` | Mask existing conditional branches with bounded, always-true/false quadratic-residue predicates; do not add fake CFG edges. |
@@ -25,6 +26,50 @@ two mutually exclusive modes, not two stacked passes:
 
 Unsupported constructs remain unchanged. `--seed <u64>` makes transformation
 choices repeatable for fixed module inputs, not necessarily final artifact bytes.
+
+Virtualization is a per-function instruction VM, not block dispatch renamed as a
+VM. A private immutable bytecode stream uses seeded opcodes and register-index
+operands; typed per-invocation registers and an interpreter loop live inside the
+original function. Its symbol, signature, linkage, calling convention, and ABI
+attributes are preserved, without an extra wrapper call or external runtime.
+Successful transformations become `noinline` and are excluded from subsequent
+passes and repeated virtualization. Other eligible functions still receive the
+remaining requested passes; ten enabled passes do not mean ten rewrites per function.
+
+The bounded subset includes scalar integers of 1–64 bits, ordinary address-space-zero
+pointers, void returns, integer arithmetic/comparisons/casts, scalar selects,
+GEP, loads/stores, ordinary direct and indirect native calls, branches, PHIs,
+loops, returns, and entry static allocas. Pointer registers remain pointers:
+the VM does not encode their provenance as integers or reconstruct GEP through
+integer arithmetic. Source pointer/integer casts require integral pointers.
+Memory accesses retain alignment, volatility, atomic ordering, and synchronization
+scope. Calls retain their native types, calling conventions, and ABI attributes,
+including supported `byval`/`sret` contracts without extra invocation copies.
+Calls may unwind normally; recursion and callback reentry use separate VM state.
+Operations execute only on their original paths, and PHI edges use parallel
+copies rather than sequential overwrites.
+
+Unsupported functions stay intact, including floating-point, vector, and aggregate
+operations; varargs; `invoke`/EH; LLVM intrinsics; coroutine, GC, or frame-sensitive
+contracts; inline assembly; operand bundles; block addresses; `musttail`;
+dynamic or non-entry allocas; mismatched native call prototypes; special stack
+ABI attributes; unsafe calling conventions; and `naked`, `returns_twice`,
+`convergent`, `noduplicate`, `presplitcoroutine`, or `optnone` functions.
+TLS-dependent and `undef`/poison
+constant operands are excluded. The pass does not add `freeze`, shared mutable
+state, or volatile VM storage to broaden eligibility. It is not a sandbox:
+native pointers and calls retain the original program's authority and effects.
+
+At most four functions per module are virtualized, each with 4–128 original
+instructions and at most 32 reachable source blocks. Each function is limited
+to 256 total typed register slots (including constants and PHI scratch), 512
+bytecode records of 16 `i32` words (32 KiB; 128 KiB per module), and 4,096 net
+added IR instructions (16,384 per module). Records allow up to 12 ordinary
+instruction operands. Unsupported or over-budget candidates remain unchanged.
+Dispatch, decoding, and register storage add runtime, stack, code, and data cost;
+these caps are not overhead guarantees. Bytecode and native call targets remain
+recoverable, and optimizers may simplify the interpreter. Seed diversity does
+not guarantee native retention, semantic secrecy, or resistance to analysis.
 
 `--mba` retains its existing two-round identity-catalog substitutions.
 `--mba-advanced` instead generates seeded, variable-coefficient linear combinations
@@ -133,13 +178,13 @@ for PowerShell setup and the CI setup tool.
 
 ```sh
 target/release/lyra --project ./test_project --output ./test_obf \
-  --string-enc --function-clone --block-outline --opaque-predicates \
+  --string-enc --virtualize --function-clone --block-outline --opaque-predicates \
   --control-flow-flatten --shuffle-blocks --indirect-branch --indirect-call --mba --seed 42
 ```
 
 To choose generated linear MBA instead, replace `--mba` with `--mba-advanced`.
 Both the public CLI and internal IR entry point reject supplying both flags;
-the all-pass configuration still runs nine passes.
+the all-pass configuration still runs ten passes.
 
 Use `--bin <name>` for a multi-binary project, `--crate-type cdylib` for a C-ABI
 shared library, and repeat `--obfuscate-crate <name>` to select dependency crates.
@@ -170,6 +215,12 @@ python3 scripts/ci_smoke.py --suite full --lyra "$PWD/target/release/lyra" \
 
 Checks compare real execution with plain references and explicit expected
 results. Validate artifacts in their intended runtime before distributing them.
+Native regressions retain nine-pass `all-native`/`all-native-advanced` profiles
+alongside all-ten profiles. VM fixtures exercise standalone, branch/call, both
+MBA modes, and all-ten compositions at seeds 0, 1, and 42. The optional
+`scripts/measure_passes.py` exposes these VM and native profiles for cost and
+coverage measurements. Check that the timed functions were actually virtualized;
+module-level coverage alone cannot establish VM overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,
 [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules, and
 [ROADMAP.md](ROADMAP.md) for remaining work.

@@ -18,6 +18,7 @@
 // passes. The `#![allow(dead_code)]` is intentional.
 #![allow(dead_code)]
 
+use inkwell::attributes::AttributeLoc;
 use inkwell::module::Module;
 use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode};
 
@@ -50,6 +51,8 @@ pub(crate) fn set_native_test_target(module: &Module) {
 ///
 /// Skip rules:
 /// - Declarations (no body).
+/// - Virtualized functions (`lyra.vm`): their interpreter and register state
+///   form one execution model, not new candidates for subsequent passes.
 /// - LLVM intrinsics (`llvm.*`).
 /// - `rust_eh_personality` (the Rust language runtime personality
 ///   function — touching it breaks unwinding).
@@ -61,7 +64,11 @@ pub(crate) fn set_native_test_target(module: &Module) {
 ///   runs much later in the pipeline and expects the IR in a very
 ///   specific shape.
 pub fn should_skip_function(function: &FunctionValue) -> bool {
-    if function.count_basic_blocks() == 0 {
+    if function.count_basic_blocks() == 0
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some()
+    {
         return true;
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hakai Offensive Security.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Measure existing native pass profiles using the CI runner and public fixtures.
+"""Measure native and VM pass profiles using the CI runner and public fixtures.
 
 Builds use cold target directories, warm/offline Cargo downloads, LTO off and
 one codegen unit, matching ci_smoke.py. Runtime samples use warmups and one
@@ -9,6 +9,10 @@ available CPU where affinity is supported. No OS caches or governors are changed
 Native work_ns excludes process startup; process wall time includes spawning,
 loading, argument parsing and output. The cdylib probe also includes Python and
 ABI checks, so its wall time is not isolated dlopen or function-call latency.
+VM dispatch and typed register storage can dominate tiny native operations.
+Coverage identifies selected functions; module-level counts do not prove the
+timed workload entered the VM. Inspect retained code before attributing costs;
+bytecode diversity and dispatch retention are not analysis-resistance guarantees.
 """
 
 import argparse
@@ -24,7 +28,8 @@ import statistics
 import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
-from ci_smoke import ADVANCED_FLAGS, CANARIES, EXE, FLAGS, ROOT, Runner, require
+from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, NATIVE_ADVANCED_FLAGS,
+                      NATIVE_FLAGS, ROOT, Runner, require)
 
 
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
@@ -43,14 +48,19 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "clone-call-mba": ["--function-clone", "--indirect-call", "--mba"],
             "flatten-call-mba-advanced": ["--control-flow-flatten", "--indirect-call", "--mba-advanced"],
             "clone-call-mba-advanced": ["--function-clone", "--indirect-call", "--mba-advanced"],
-            "all-passes": FLAGS, "all-passes-advanced": ADVANCED_FLAGS}
+            "vm-branch-call": ["--virtualize", "--indirect-branch", "--indirect-call"],
+            "vm-basic": ["--virtualize", "--mba"],
+            "vm-advanced": ["--virtualize", "--mba-advanced"],
+            "all-native": NATIVE_FLAGS, "all-native-advanced": NATIVE_ADVANCED_FLAGS,
+            "all-ten": FLAGS, "all-ten-advanced": ADVANCED_FLAGS}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
                     "control-flow-flatten", "flatten-branch", "flatten-call-mba",
-                    "block-outline", "outline-call", "all-passes",
+                    "block-outline", "outline-call", "all-native", "all-ten",
                     "mba-advanced", "branch-mba-advanced", "call-mba-advanced",
-                    "clone-call-mba-advanced", "flatten-call-mba-advanced", "all-passes-advanced"}
+                    "clone-call-mba-advanced", "flatten-call-mba-advanced", "all-native-advanced",
+                    "virtualize", "vm-branch-call", "vm-basic", "vm-advanced", "all-ten-advanced"}
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 

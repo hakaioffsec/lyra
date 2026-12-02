@@ -1,0 +1,990 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded instruction-bytecode virtualization. The native bridge retains the
+//! original ABI and uses per-invocation, exactly typed registers, including
+//! native pointer registers. Unsupported functions remain unchanged.
+
+use anyhow::{ensure, Result};
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::values::AsValueRef;
+use llvm_sys::prelude::LLVMValueRef;
+use rand::RngExt;
+
+use super::coverage::{self, Counts};
+use super::{seed, util};
+
+const MAX_FUNCTIONS: usize = 4;
+const MAX_RECORDS: u64 = 512;
+const MAX_REGISTERS: u64 = 256;
+const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
+const REASONS: [&str; 9] = [
+    "unsafe_function",
+    "block_budget",
+    "instruction_budget",
+    "unsupported_instruction",
+    "unsupported_type",
+    "register_budget",
+    "bytecode_budget",
+    "growth_budget",
+    "unreachable_block",
+];
+
+// Fixed-width layout and reason order shared with virtualization.cpp.
+#[repr(C)]
+#[derive(Default)]
+struct VirtualizationStats {
+    reason: u64,
+    bytecode_records: u64,
+    register_slots: u64,
+    handlers: u64,
+    instructions_added: u64,
+}
+
+unsafe extern "C" {
+    fn lyra_virtualize_function(
+        function: LLVMValueRef,
+        seed: u64,
+        stats: *mut VirtualizationStats,
+    ) -> i32;
+}
+
+#[derive(Default)]
+struct Stats {
+    functions: usize,
+    bytecode_records: u64,
+    register_slots: u64,
+    handlers: u64,
+    instructions_added: u64,
+}
+
+pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    println!("[*] Applying VM Virtualization...");
+    let mut rng = seed::for_pass(
+        "virtualization",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let result = transform(module, &mut rng, counts.as_mut());
+    if let Some(counts) = counts.as_mut() {
+        if result.is_err() {
+            counts.skip(
+                "transformation_error",
+                counts.considered - counts.transformed - counts.skipped,
+            );
+        }
+        let extra = match &result {
+            Ok(stats) => format!(
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},",
+                stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added
+            ),
+            Err(_) => "\"complete\":false,".to_owned(),
+        };
+        counts.emit(
+            "virtualize",
+            "functions",
+            module.get_name().to_str().unwrap_or("module"),
+            &extra,
+        );
+    }
+    let stats = result?;
+    println!(
+        "        Virtualized {} function(s), emitted {} bytecode records, {} registers, {} handlers and {} added IR instructions",
+        stats.functions, stats.bytecode_records, stats.register_slots, stats.handlers,
+        stats.instructions_added
+    );
+    Ok(())
+}
+
+fn transform(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    let mut total = Stats::default();
+    // The bridge deletes its temporary candidate before returning, so no
+    // module-sized function snapshot or live instruction wrappers are needed.
+    for function in module.get_functions() {
+        if function.count_basic_blocks() == 0 {
+            continue;
+        }
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.considered += 1;
+        }
+        let skip = if util::should_skip_function(&function) {
+            Some("function_exclusion")
+        } else if total.functions == MAX_FUNCTIONS {
+            Some("module_budget")
+        } else {
+            let mut stats = VirtualizationStats::default();
+            let status = unsafe {
+                lyra_virtualize_function(function.as_value_ref(), rng.random(), &mut stats)
+            };
+            ensure!(
+                status == 0 || status == 1,
+                "virtualize failed in {}",
+                function.get_name().to_string_lossy()
+            );
+            if status == 0 {
+                ensure!(
+                    (1..=REASONS.len() as u64).contains(&stats.reason),
+                    "invalid virtualize skip reason"
+                );
+                Some(REASONS[stats.reason as usize - 1])
+            } else {
+                ensure!(
+                    stats.reason == 0
+                        && (1..=MAX_RECORDS).contains(&stats.bytecode_records)
+                        && stats.register_slots <= MAX_REGISTERS
+                        && (1..=stats.bytecode_records).contains(&stats.handlers)
+                        && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS,
+                    "virtualize bridge exceeded its bounds"
+                );
+                total.functions += 1;
+                total.bytecode_records += stats.bytecode_records;
+                total.register_slots += stats.register_slots;
+                total.handlers += stats.handlers;
+                total.instructions_added += stats.instructions_added;
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.eligible += 1;
+                    counts.transformed += 1;
+                }
+                None
+            }
+        };
+        if let (Some(reason), Some(counts)) = (skip, counts.as_deref_mut()) {
+            counts.skip(reason, 1);
+        }
+    }
+    module
+        .verify()
+        .map_err(|error| anyhow::anyhow!("virtualize verification failed: {error}"))?;
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::attributes::AttributeLoc;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::{AnyValue, InstructionOpcode};
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const FIXTURE: &str = include_str!("../../tests/vm_virtualization.ir");
+    const VM_FUNCTIONS: [&str; 4] = ["vm_cycle", "vm_memory", "vm_width", "vm_calls"];
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "virtualization-test",
+            ))
+            .unwrap();
+        module.verify().unwrap();
+        module
+    }
+
+    fn opcode_count(module: &Module<'_>, opcode: InstructionOpcode) -> usize {
+        module
+            .get_functions()
+            .flat_map(|function| function.get_basic_block_iter())
+            .flat_map(|block| block.get_instructions())
+            .filter(|instruction| instruction.get_opcode() == opcode)
+            .count()
+    }
+
+    fn body(module: &Module<'_>, name: &str) -> String {
+        module
+            .get_function(name)
+            .unwrap()
+            .print_to_string()
+            .to_string()
+    }
+
+    fn globals(module: &Module<'_>) -> Vec<String> {
+        module
+            .get_globals()
+            .map(|global| global.print_to_string().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn native_optimized_fixture_preserves_typed_registers_effects_and_calls() {
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, FIXTURE);
+                util::set_native_test_target(&module);
+                let baseline = module.clone();
+                let reference = baseline.create_jit_execution_engine(level).unwrap();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 4);
+                assert_eq!(counts.transformed, 4);
+                assert_eq!(counts.eligible, 4);
+                assert_eq!(counts.considered, counts.transformed + counts.skipped);
+                assert!(stats.bytecode_records <= 4 * MAX_RECORDS);
+                assert!(stats.register_slots <= 4 * MAX_REGISTERS);
+                assert!(stats.instructions_added <= 4 * MAX_ADDED_INSTRUCTIONS);
+                assert_eq!(opcode_count(&module, InstructionOpcode::Freeze), 0);
+                assert_eq!(opcode_count(&module, InstructionOpcode::PtrToInt), 0);
+                assert_eq!(opcode_count(&module, InstructionOpcode::IntToPtr), 0);
+                assert_eq!(
+                    module.get_functions().count(),
+                    baseline.get_functions().count()
+                );
+                assert_eq!(module.get_globals().count(), 4);
+                for global in module.get_globals() {
+                    assert!(global.is_constant(), "bytecode must be immutable");
+                }
+                for name in VM_FUNCTIONS {
+                    let function = module.get_function(name).unwrap();
+                    assert!(function
+                        .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                        .is_some());
+                    assert!(util::should_skip_function(&function));
+                    let instruction_count = |function: inkwell::values::FunctionValue<'_>| {
+                        function
+                            .get_basic_block_iter()
+                            .map(|block| block.get_instructions().count())
+                            .sum::<usize>()
+                    };
+                    let original = baseline.get_function(name).unwrap();
+                    assert!(
+                        instruction_count(function).saturating_sub(instruction_count(original))
+                            <= MAX_ADDED_INSTRUCTIONS as usize
+                    );
+                }
+                let engine = module.create_jit_execution_engine(level).unwrap();
+                unsafe {
+                    type Main = unsafe extern "C" fn() -> i32;
+                    assert_eq!(reference.get_function::<Main>("main").unwrap().call(), 0);
+                    assert_eq!(engine.get_function::<Main>("main").unwrap().call(), 0);
+                    type Cycle = unsafe extern "C" fn(i32, i32, i32) -> i32;
+                    for execution in [&reference, &engine] {
+                        let cycle = execution.get_function::<Cycle>("vm_cycle").unwrap();
+                        for n in [-3, 0, 1, 2, 7, 8, 33] {
+                            for (a, b) in [(1i32, 3i32), (-17, 99), (i32::MIN, i32::MAX)] {
+                                let (x, y) = if n > 0 && n % 2 == 1 { (b, a) } else { (a, b) };
+                                assert_eq!(
+                                    cycle.call(n, a, b),
+                                    x.wrapping_mul(100).wrapping_add(y)
+                                );
+                            }
+                        }
+                        type Memory =
+                            unsafe extern "C" fn(*mut i32, *mut i32, *mut i32, i32) -> i32;
+                        let memory = execution.get_function::<Memory>("vm_memory").unwrap();
+                        for choose in [0, 1, -1] {
+                            for initial in [10i32, i32::MAX, i32::MIN] {
+                                for alias in [false, true] {
+                                    let mut left = [4, initial];
+                                    let mut right = [6, 20];
+                                    let mut counter = i32::MAX;
+                                    let left_ptr = left.as_mut_ptr();
+                                    let right_ptr =
+                                        if alias { left_ptr } else { right.as_mut_ptr() };
+                                    let updated = initial.wrapping_add(7);
+                                    let observed = if alias || choose == 0 { updated } else { 20 };
+                                    assert_eq!(
+                                        memory.call(left_ptr, right_ptr, &mut counter, choose),
+                                        observed.wrapping_add(i32::MIN)
+                                    );
+                                    assert_eq!(counter, i32::MIN);
+                                    assert_eq!(
+                                        left,
+                                        [
+                                            4,
+                                            if alias || choose != 0 {
+                                                updated
+                                            } else {
+                                                initial
+                                            }
+                                        ]
+                                    );
+                                    assert_eq!(
+                                        right,
+                                        [6, if !alias && choose == 0 { updated } else { 20 }]
+                                    );
+                                }
+                            }
+                        }
+                        type Width = unsafe extern "C" fn(i64, i32, i32) -> i64;
+                        let width = execution.get_function::<Width>("vm_width").unwrap();
+                        for input in [
+                            i64::MIN,
+                            -129,
+                            -128,
+                            -65,
+                            -1,
+                            0,
+                            1,
+                            63,
+                            64,
+                            127,
+                            128,
+                            255,
+                            i64::MAX,
+                        ] {
+                            for shift in [-1, 0, 1, 7, 8, 31] {
+                                for divisor in [i32::MIN, -3, -1, 0, 1, 3, i32::MAX] {
+                                    let signed = input as i8 as i64;
+                                    let unsigned = input as u16 as i64;
+                                    let odd_signed =
+                                        ((input as u8 & 127) as i8).wrapping_shl(1) as i64 >> 1;
+                                    let amount = shift & 7;
+                                    let division = if divisor == 0 {
+                                        99
+                                    } else {
+                                        signed / divisor as i64 + signed % divisor as i64
+                                    };
+                                    let expected = (signed >> amount)
+                                        + (unsigned >> amount)
+                                        + ((input & 1) << amount)
+                                        + odd_signed
+                                        + division;
+                                    assert_eq!(width.call(input, shift, divisor), expected);
+                                }
+                            }
+                        }
+                        type Calls = unsafe extern "C" fn(i32, usize) -> i32;
+                        let calls = execution.get_function::<Calls>("vm_calls").unwrap();
+                        let callback = execution.get_function_address("native_callback").unwrap();
+                        for n in [-2, 0, 1, 3, 6, 12] {
+                            let expected = if n <= 0 {
+                                3
+                            } else {
+                                5 * n * (n + 1) / 2 + 6 * n + 3
+                            };
+                            assert_eq!(calls.call(n, callback), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_external_call_and_unreached_hazards() {
+        unsafe extern "C" fn external(value: i32) -> i32 {
+            value.wrapping_mul(9).wrapping_sub(4)
+        }
+        let ir = r#"
+            declare i32 @external(i32)
+            define i32 @candidate(i32 %x, i32 %take, ptr %p) {
+            entry:
+                %test = icmp ne i32 %take, 0
+                br i1 %test, label %hazard, label %safe
+            hazard:
+                %loaded = load i32, ptr %p
+                %quotient = sdiv i32 %loaded, %x
+                ret i32 %quotient
+            safe:
+                %called = call i32 @external(i32 %x)
+                %result = xor i32 %called, 37
+                ret i32 %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            assert_eq!(
+                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
+                    .unwrap()
+                    .functions,
+                1
+            );
+            for executable in [&baseline, &module] {
+                let engine = executable
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                engine.add_global_mapping(
+                    &executable.get_function("external").unwrap(),
+                    external as *const () as usize,
+                );
+                unsafe {
+                    type Call = unsafe extern "C" fn(i32, i32, *const i32) -> i32;
+                    let call = engine.get_function::<Call>("candidate").unwrap();
+                    for x in [0i32, -3, 17, i32::MAX] {
+                        assert_eq!(
+                            call.call(x, 0, std::ptr::null()),
+                            x.wrapping_mul(9).wrapping_sub(4) ^ 37
+                        );
+                    }
+                    assert_eq!(call.call(3, 1, &99), 33);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_byval_sret_and_callsite_attributes_preserve_copies() {
+        let ir = r#"
+            %Pair = type { i64, i64 }
+            define void @copy(ptr sret(%Pair) align 8 %out, ptr byval(%Pair) align 8 %in) noinline {
+                %a = load i64, ptr %in, align 8
+                %p = getelementptr inbounds %Pair, ptr %in, i32 0, i32 1
+                %b = load i64, ptr %p, align 8
+                store i64 999, ptr %in, align 8
+                %sum = add i64 %a, %b
+                store i64 %sum, ptr %out, align 8
+                %q = getelementptr inbounds %Pair, ptr %out, i32 0, i32 1
+                store i64 %a, ptr %q, align 8
+                ret void
+            }
+            define i64 @invoke_copy(i64 %a, i64 %b) noinline {
+                %in = alloca %Pair, align 8
+                %out = alloca %Pair, align 8
+                %p = getelementptr inbounds %Pair, ptr %in, i32 0, i32 1
+                store i64 %a, ptr %in, align 8
+                store i64 %b, ptr %p, align 8
+                call void @copy(ptr sret(%Pair) align 8 %out, ptr byval(%Pair) align 8 %in)
+                %original = load i64, ptr %in, align 8
+                %sum = load i64, ptr %out, align 8
+                %q = getelementptr inbounds %Pair, ptr %out, i32 0, i32 1
+                %first = load i64, ptr %q, align 8
+                %r0 = add i64 %sum, %original
+                %result = add i64 %r0, %first
+                ret i64 %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            assert_eq!(
+                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
+                    .unwrap()
+                    .functions,
+                2
+            );
+            for executable in [&baseline, &module] {
+                let engine = executable
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let call = engine
+                        .get_function::<unsafe extern "C" fn(i64, i64) -> i64>("invoke_copy")
+                        .unwrap();
+                    for (a, b) in [(7i64, 11i64), (-99, 42), (i64::MAX, 1), (i64::MIN, -1)] {
+                        assert_eq!(call.call(a, b), a.wrapping_mul(3).wrapping_add(b));
+                    }
+                }
+            }
+        }
+    }
+
+    fn candidate(name: &str, attributes: &str, prefix: &str) -> String {
+        format!("define i32 @{name}(i32 %x) {attributes} {{\nentry:\n{prefix}\n%a = add i32 %x, 3\n%b = xor i32 %a, 7\n%c = sub i32 %b, 1\nret i32 %c\n}}\n")
+    }
+
+    #[test]
+    fn exclusions_and_failed_budget_plans_leave_whole_modules_intact() {
+        let plain = candidate("candidate", "", "");
+        let mut inputs = vec![
+            (candidate("candidate", "noinline optnone", ""), None),
+            (candidate("candidate", "returns_twice", ""), None),
+            (candidate("candidate", "convergent", ""), None),
+            (candidate("candidate", "noduplicate", ""), None),
+            (candidate("candidate", "", "%p = alloca i8, i32 %x"), None),
+            (
+                candidate("candidate", "", "%f = fadd double 1.0, 2.0"),
+                Some("unsupported_type"),
+            ),
+            (
+                candidate("candidate", "", "%wide = add i128 1, 2"),
+                Some("unsupported_type"),
+            ),
+            (
+                candidate("candidate", "", "%frozen = freeze i32 %x"),
+                Some("unsupported_instruction"),
+            ),
+            (plain.replace("i32 %x)", "i32 %x, ...)"), None),
+            (plain.replace("add i32 %x, 3", "add i32 %x, poison"), None),
+            (plain.replace("add i32 %x, 3", "add i32 %x, undef"), None),
+            (
+                plain.replace("ret i32 %c", "ret i32 %c\ndead:\nret i32 1"),
+                Some("unreachable_block"),
+            ),
+            (
+                "declare i32 @llvm.ctpop.i32(i32)\n".to_owned()
+                    + &candidate("candidate", "", "%pop = call i32 @llvm.ctpop.i32(i32 %x)"),
+                None,
+            ),
+            (
+                "@tls = thread_local global i32 0\n".to_owned()
+                    + &candidate("candidate", "", "%tlsvalue = load i32, ptr @tls"),
+                None,
+            ),
+            (
+                "declare i32 @callee(i32) returns_twice\n".to_owned()
+                    + &candidate("candidate", "", "%called = call i32 @callee(i32 %x)"),
+                None,
+            ),
+            (
+                "declare i32 @callee(i32)\n".to_owned()
+                    + &candidate(
+                        "candidate",
+                        "",
+                        "%called = call i32 @callee(i32 %x) [ \"deopt\"(i32 %x) ]",
+                    ),
+                None,
+            ),
+            (
+                candidate("candidate", "", "call void asm sideeffect \"\", \"\"()"),
+                None,
+            ),
+            (
+                candidate("candidate", "", "%value = load i32, ptr addrspace(1) null"),
+                None,
+            ),
+            (
+                plain.replace(
+                    "ret i32 %c",
+                    "switch i32 %c, label %out [ i32 0, label %out ]\nout:\nret i32 %c",
+                ),
+                None,
+            ),
+            (
+                "declare i32 @callee(i32)\n".to_owned()
+                    + &plain.replace(
+                        "%c = sub i32 %b, 1",
+                        "%c = musttail call i32 @callee(i32 %b)",
+                    ),
+                None,
+            ),
+        ];
+        let instructions: String = (0..129)
+            .map(|i| format!("%v{i} = add i32 %x, {i}\n"))
+            .collect();
+        inputs.push((
+            candidate("candidate", "", &instructions),
+            Some("instruction_budget"),
+        ));
+        let blocks: String = (0..33)
+            .map(|i| {
+                if i == 32 {
+                    format!("b{i}:\nret i32 %x\n")
+                } else {
+                    format!("b{i}:\nbr label %b{}\n", i + 1)
+                }
+            })
+            .collect();
+        inputs.push((
+            format!("define i32 @candidate(i32 %x) {{\n{blocks}}}\n"),
+            Some("block_budget"),
+        ));
+        for (ir, reason) in inputs {
+            let context = Context::create();
+            let mut module = parse(&context, &ir);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0, "{ir}");
+            assert_eq!(counts.considered, counts.skipped);
+            assert_eq!(module.print_to_string(), before, "{ir}");
+            if let Some(reason) = reason {
+                assert_eq!(counts.skip_reasons.get(reason), Some(&1), "{ir}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
+        let mut stats = VirtualizationStats::default();
+        assert_eq!(
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, &mut stats) },
+            -1
+        );
+    }
+
+    #[test]
+    fn seeded_bytecode_module_budget_and_repeat_application() {
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let source: String = (0..6)
+                .map(|i| candidate(&format!("f{i}"), "", ""))
+                .collect();
+            let mut module = parse(&context, &source);
+            let mut repeat = parse(&context, &source);
+            let mut different = parse(&context, &source);
+            let before_tail = [body(&module, "f4"), body(&module, "f5")];
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+            )
+            .unwrap();
+            transform(&mut repeat, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            transform(&mut different, &mut StdRng::seed_from_u64(seed + 1), None).unwrap();
+            assert_eq!(stats.functions, MAX_FUNCTIONS);
+            assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
+            assert_eq!([body(&module, "f4"), body(&module, "f5")], before_tail);
+            assert_eq!(module.print_to_string(), repeat.print_to_string());
+            assert_ne!(globals(&module), globals(&different));
+            // Generated VM bodies are excluded, and the module-wide cap also
+            // prevents a repeated invocation from growing beyond four VMs.
+            let mut fixture = parse(&context, FIXTURE);
+            transform(&mut fixture, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            let before = fixture.print_to_string();
+            let mut repeated = Counts::default();
+            assert_eq!(
+                transform(
+                    &mut fixture,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut repeated)
+                )
+                .unwrap()
+                .functions,
+                0
+            );
+            assert_eq!(repeated.skip_reasons.get("function_exclusion"), Some(&4));
+            assert_eq!(fixture.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn register_and_bytecode_budgets_are_transactional() {
+        let parameters: String = (0..257)
+            .map(|i| format!("i32 %x{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let registers = format!(
+            "define i32 @candidate({parameters}) {{\n\
+             %a = add i32 %x0, 1\n%b = xor i32 %a, 2\n\
+             %c = sub i32 %b, 3\nret i32 %c\n}}\n"
+        );
+        let phis: String = (0..100)
+            .map(|i| format!("%p{i} = phi i32 [ 0, %left ], [ 1, %middle ], [ 2, %right ]\n"))
+            .collect();
+        let records = format!(
+            "define i32 @candidate(i32 %x) {{\n\
+             entry:\n%c0 = icmp eq i32 %x, 0\nbr i1 %c0, label %left, label %choose\n\
+             choose:\n%c1 = icmp eq i32 %x, 1\nbr i1 %c1, label %middle, label %right\n\
+             left:\nbr label %join\nmiddle:\nbr label %join\nright:\nbr label %join\n\
+             join:\n{phis}ret i32 %p0\n}}\n"
+        );
+        // Distinct native callees require distinct ABI-correct handlers. This
+        // stays below source/register/bytecode caps but exceeds generated IR.
+        let arguments = std::iter::repeat_n("i32", 11)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let declarations: String = (0..100)
+            .map(|i| format!("declare i32 @native{i}({arguments})\n"))
+            .collect();
+        let calls: String = (0..100)
+            .map(|i| {
+                let value = if i == 0 {
+                    "%x".to_owned()
+                } else {
+                    format!("%v{}", i - 1)
+                };
+                let arguments = std::iter::repeat_n(format!("i32 {value}"), 11)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("%v{i} = call i32 @native{i}({arguments})\n")
+            })
+            .collect();
+        let growth =
+            format!("{declarations}define i32 @candidate(i32 %x) {{\n{calls}ret i32 %v99\n}}\n");
+        for (source, reason) in [
+            (registers, "register_budget"),
+            (records, "bytecode_budget"),
+            (growth, "growth_budget"),
+        ] {
+            let context = Context::create();
+            let mut module = parse(&context, &source);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            assert_eq!(
+                transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(42),
+                    Some(&mut counts)
+                )
+                .unwrap()
+                .functions,
+                0
+            );
+            assert_eq!(counts.skip_reasons.get(reason), Some(&1));
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn zero_register_control_flow_does_not_abort_other_functions() {
+        let ir = "define void @empty() {\nentry:\nbr label %a\na:\nbr label %b\nb:\nbr label %exit\nexit:\nret void\n}\n".to_owned()
+            + &candidate("candidate", "", "call void @empty()");
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, &ir);
+            util::set_native_test_target(&module);
+            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(stats.functions, 2);
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let call = engine
+                    .get_function::<unsafe extern "C" fn(i32) -> i32>("candidate")
+                    .unwrap();
+                for value in [i32::MIN, -1, 0, 17, i32::MAX] {
+                    assert_eq!(
+                        call.call(value),
+                        (value.wrapping_add(3) ^ 7).wrapping_sub(1)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_duplicate_successors_and_pointer_returns() {
+        let ir = r#"
+            define ptr @candidate(i32 %choose, ptr %left, ptr %right) {
+            entry:
+                %condition = icmp ne i32 %choose, 0
+                %selected = select i1 %condition, ptr %left, ptr %right
+                br i1 %condition, label %join, label %join
+            join:
+                %result = phi ptr [ %selected, %entry ], [ %selected, %entry ]
+                ret ptr %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            assert_eq!(
+                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
+                    .unwrap()
+                    .functions,
+                1
+            );
+            for executable in [&baseline, &module] {
+                let engine = executable
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type Call = unsafe extern "C" fn(i32, *mut i32, *mut i32) -> *mut i32;
+                    let call = engine.get_function::<Call>("candidate").unwrap();
+                    let (mut left, mut right) = (11, 29);
+                    for choose in [0, 1, -1] {
+                        let pointer = call.call(choose, &mut left, &mut right);
+                        assert_eq!(
+                            pointer,
+                            if choose == 0 {
+                                &mut right as *mut i32
+                            } else {
+                                &mut left as *mut i32
+                            }
+                        );
+                        *pointer += 1;
+                    }
+                    assert_eq!((left, right), (13, 30));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn later_passes_preserve_vm_bodies_and_bytecode_while_transforming_native_code() {
+        use super::super::{
+            advanced_mba, block_outline, control_flow_flatten, function_clone, indirect_branch,
+            indirect_call, mba, opaque_predicates, shuffle_blocks,
+        };
+
+        let native = r#"
+            define internal i32 @native_leaf(i32 noundef %x) {
+                %a = add i32 %x, 3
+                %b = xor i32 %a, 7
+                %c = sub i32 %b, 1
+                ret i32 %c
+            }
+            define i32 @native_invoke(i32 noundef %x) {
+                %a = call i32 @native_leaf(i32 %x)
+                %b = call i32 @native_leaf(i32 %x)
+                %result = add i32 %a, %b
+                ret i32 %result
+            }
+            define i32 @native_diamond(i32 noundef %x) {
+            entry:
+                %condition = icmp sgt i32 %x, 0
+                br i1 %condition, label %yes, label %no
+            yes:
+                %a0 = add i32 %x, 1
+                %a1 = xor i32 %a0, 2
+                %a2 = add i32 %a1, 3
+                %a3 = xor i32 %a2, 4
+                %a4 = add i32 %a3, 5
+                %a5 = xor i32 %a4, 6
+                %a6 = add i32 %a5, 7
+                %a7 = xor i32 %a6, 8
+                br label %join
+            no:
+                %other = sub i32 %x, 9
+                br label %join
+            join:
+                %result = phi i32 [ %a7, %yes ], [ %other, %no ]
+                ret i32 %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut source = parse(&context, &(FIXTURE.to_owned() + native));
+            util::set_native_test_target(&source);
+            assert_eq!(
+                transform(&mut source, &mut StdRng::seed_from_u64(seed), None)
+                    .unwrap()
+                    .functions,
+                4
+            );
+            let protected: Vec<_> = VM_FUNCTIONS
+                .iter()
+                .map(|name| body(&source, name))
+                .collect();
+            let bytecode = globals(&source);
+            type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> Result<()>;
+            let passes: [(&str, Pass); 9] = [
+                ("clone", function_clone::apply),
+                ("outline", block_outline::apply),
+                ("opaque", opaque_predicates::apply),
+                ("flatten", control_flow_flatten::apply),
+                ("shuffle", shuffle_blocks::apply),
+                ("branch", indirect_branch::apply),
+                ("call", indirect_call::apply),
+                ("mba", mba::apply),
+                ("advanced", advanced_mba::apply),
+            ];
+            for (name, pass) in passes {
+                let mut module = source.clone();
+                let before = module.print_to_string();
+                pass(&context, &mut module).unwrap();
+                module.verify().unwrap();
+                for (function, original) in VM_FUNCTIONS.iter().zip(&protected) {
+                    assert_eq!(&body(&module, function), original, "{name}: {function}");
+                }
+                // Other passes may legitimately add globals; each original
+                // bytecode object must retain its initializer and properties.
+                let after_globals = globals(&module);
+                for original in &bytecode {
+                    assert!(after_globals.contains(original), "{name}: changed bytecode");
+                }
+                // A shuffle's identity permutation is a valid outcome. All
+                // instruction-changing passes have eligible native witnesses.
+                if name != "shuffle" {
+                    assert_ne!(
+                        module.print_to_string(),
+                        before,
+                        "{name}: native witnesses unchanged"
+                    );
+                }
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    assert_eq!(
+                        engine
+                            .get_function::<unsafe extern "C" fn() -> i32>("main")
+                            .unwrap()
+                            .call(),
+                        0,
+                        "{name}"
+                    );
+                    type Native = unsafe extern "C" fn(i32) -> i32;
+                    let invoke = engine.get_function::<Native>("native_invoke").unwrap();
+                    let diamond = engine.get_function::<Native>("native_diamond").unwrap();
+                    for x in [i32::MIN, -1, 0, 1, 17, i32::MAX] {
+                        let leaf = (x.wrapping_add(3) ^ 7).wrapping_sub(1);
+                        assert_eq!(invoke.call(x), leaf.wrapping_mul(2), "{name}");
+                        let expected = if x > 0 {
+                            let a = x.wrapping_add(1) ^ 2;
+                            let b = a.wrapping_add(3) ^ 4;
+                            let c = b.wrapping_add(5) ^ 6;
+                            c.wrapping_add(7) ^ 8
+                        } else {
+                            x.wrapping_sub(9)
+                        };
+                        assert_eq!(diamond.call(x), expected, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_narrow_fastcc_calls_preserve_sign_and_zero_extension() {
+        let ir = r#"
+            define internal fastcc signext i8 @narrow(i8 signext %x, i16 zeroext %y) alwaysinline {
+                %small = trunc i16 %y to i8
+                %sum = add i8 %x, %small
+                %result = ashr i8 %sum, 1
+                ret i8 %result
+            }
+            define i32 @candidate(i32 %x, i32 %y) {
+                %a = trunc i32 %x to i8
+                %b = trunc i32 %y to i16
+                %called = call fastcc signext i8 @narrow(i8 signext %a, i16 zeroext %b)
+                %result = sext i8 %called to i32
+                ret i32 %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            assert_eq!(
+                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
+                    .unwrap()
+                    .functions,
+                2
+            );
+            let narrow = module.get_function("narrow").unwrap();
+            for (attribute, present) in [("alwaysinline", false), ("noinline", true)] {
+                let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(attribute);
+                assert_eq!(
+                    narrow
+                        .get_enum_attribute(AttributeLoc::Function, kind)
+                        .is_some(),
+                    present
+                );
+            }
+            for executable in [&baseline, &module] {
+                let engine = executable
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type Call = unsafe extern "C" fn(i32, i32) -> i32;
+                    let call = engine.get_function::<Call>("candidate").unwrap();
+                    for x in [i32::MIN, -129, -128, -1, 0, 1, 127, 128, i32::MAX] {
+                        for y in [-1, 0, 1, 127, 255, 32768, 65535] {
+                            let expected = ((x as i8).wrapping_add(y as i8) >> 1) as i32;
+                            assert_eq!(call.call(x, y), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
