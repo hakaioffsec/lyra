@@ -304,7 +304,7 @@ class Runner:
                             self.env["LYRA_COVERAGE"] = previous
                     if "--virtualize" in flags:
                         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
-                                   for line in (directory / "lyra.stdout.log").read_text().splitlines()
+                                   for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                    if line.startswith("LYRA_COVERAGE ")]
                         virtualized = [row for row in records if row["pass"] == "virtualize"]
                         require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
