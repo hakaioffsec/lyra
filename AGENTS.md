@@ -5,8 +5,8 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: nine passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `build.rs`: LLVM C++ outlining bridge.
+- `src/obfuscator/`: ten passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `build.rs`: LLVM C++ bridges.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
@@ -19,7 +19,7 @@
 Use Rust **1.100.0**, Python **3.12+**, and the prepared LLVM **23.1.6** SDK.
 Mixed LLVM versions are unsupported. `LLVM_SYS_231_PREFIX` selects
 libraries and headers; `LYRA_LLVM_BIN` must be that same prefix's `bin` directory.
-The outlining bridge must use those C++ headers and an ABI-compatible compiler.
+The outlining and VM bridges must use those C++ headers and an ABI-compatible compiler.
 Keep all three Lyra executables together and from the same build.
 
 Stock LLVM 23.1.6 can cycle in CodeGenPrepare while unmerging static-alloca GEPs
@@ -70,6 +70,10 @@ For release qualification, use `--suite full` in a fresh output directory.
 Smoke covers no-pass and combined profiles; full adds individual passes and
 seeds 0, 1, and 42. Run native jobs for Linux x86-64, macOS ARM64, and Windows
 x86-64 MSVC. A result on one host does not qualify another target or artifact type.
+Retain nine-native-pass `all-native`/`all-native-advanced` fixture coverage and
+exact transformed-site counts alongside all-ten Cargo and VM profiles. The VM
+fixture checks four transformed functions in standalone, branch/call, basic MBA,
+advanced MBA, and both all-ten compositions at seeds 0, 1, and 42.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
 
@@ -80,9 +84,10 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
   --output "<new-absolute-startup-directory>"
 ```
 
-These are Linux fresh-thread and pre-constructor probes, including all nine passes
-with legacy MBA (`all-nine`) and advanced MBA (`all-nine-advanced`), not native
-Windows or macOS loader qualification. To verify retained textual IR:
+These are Linux fresh-thread and pre-constructor probes, including all nine native
+passes with legacy MBA (`all-nine`) and advanced MBA (`all-nine-advanced`), plus
+`all-ten` and `all-ten-advanced` with virtualization, not native Windows or macOS
+loader qualification. To verify retained textual IR:
 
 ```sh
 "$LYRA_LLVM_BIN/opt" --non-global-value-max-name-size=-1 \
@@ -117,11 +122,41 @@ environment; it is not a general local installer.
 
 ## Invariants
 
-- Pass order is string encryption, function cloning, outlining, opaque predicates,
-  control-flow flattening, block shuffle, indirect branch, indirect call, then MBA.
-  All nine are opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of that
-  final stage; reject both flags in the public and internal CLI before loading
-  or mutating IR. Ordering changes need composition tests.
+- Pass order is string encryption, virtualization, function cloning, outlining,
+  opaque predicates, control-flow flattening, block shuffle, indirect branch,
+  indirect call, then MBA. All ten are opt-in. `--mba` and `--mba-advanced` are
+  mutually exclusive modes of that final stage; reject both flags in the public
+  and internal CLI before loading or mutating IR. Ordering changes need composition tests.
+- Virtualization emits instruction bytecode with seeded opcodes and register
+  indices, not one native handler per source block. Keep an interpreter loop in
+  the original function, preserving symbol/signature/linkage/calling convention
+  and ABI attributes without a wrapper call. Use private immutable bytecode and
+  typed per-invocation registers, including native AS0 pointer slots; never
+  integer-encode pointer provenance. Preserve GEP semantics, memory alignment,
+  source volatility and atomic ordering/sync scope, and ordinary direct/indirect
+  native call types and ABI attributes. Preserve supported `byval`/`sret` without
+  extra invocation copies and normal unwinding, recursion, and callback reentry.
+  Execute source operations only on reached paths; use parallel PHI edge copies.
+- VM eligibility is bounded scalar integers of 1–64 bits, ordinary AS0 pointers,
+  void returns, integer operations/casts/selects, GEP/load/store, ordinary calls,
+  branches/PHIs/returns, and entry static allocas. Reject floating/vector/aggregate
+  operations, varargs, EH/invoke, all LLVM intrinsics, frame/coroutine/GC contracts,
+  blockaddress, inline asm, operand bundles, musttail, TLS-dependent or undef/poison
+  constants, dynamic/non-entry allocas, unsafe calling conventions and special
+  stack ABI attributes. Keep unsafe function attributes excluded. Do not add
+  freeze, shared mutable state, volatile VM storage, or an external runtime.
+- Virtualize at most four functions/module, each with 4–128 original instructions
+  and at most 32 reachable blocks, 256 typed register slots including constants
+  and scratch, 512 records of 16 i32 words (32 KiB/function, 128 KiB/module), and
+  4,096 net new IR instructions (16,384/module). Allow at most 12 ordinary operands
+  per record. Plan and verify transactionally: rejected or over-budget functions
+  stay intact and temporary artifacts are removed. Mark successful functions
+  `lyra.vm` and `noinline`, remove conflicting `alwaysinline`, and skip them in
+  later passes and repeated virtualization. Use seed domain `virtualization`,
+  coverage pass `virtualize`, and unit `functions`; count only actual changes.
+  Dispatch, decoding, and register storage have runtime/stack/code/data costs.
+  Bytecode is recoverable; native retention and analysis resistance are not
+  guaranteed. Native memory and calls retain authority: this is not a sandbox.
 - Function cloning independently uses the unchanged small fixed-identity,
   proven-defined MBA diversification, regardless of the final MBA mode: only
   private/internal, non-address-taken, call-free leaves with at least two safe

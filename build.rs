@@ -55,6 +55,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/virtualization.cpp");
 
     let mut build = cc::Build::new();
     build
@@ -63,7 +64,8 @@ fn main() {
         .include(&include)
         .file("src/obfuscator/block_outline.cpp")
         .file("src/obfuscator/function_clone.cpp")
-        .file("src/obfuscator/control_flow_flatten.cpp");
+        .file("src/obfuscator/control_flow_flatten.cpp")
+        .file("src/obfuscator/virtualization.cpp");
     let msvc = build.get_compiler().is_like_msvc();
     if msvc {
         // The supported Windows LLVM bundle uses the static CRT (/MT).

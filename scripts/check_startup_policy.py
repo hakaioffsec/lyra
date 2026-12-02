@@ -11,7 +11,8 @@ import os
 from pathlib import Path
 import subprocess
 
-from ci_smoke import ADVANCED_FLAGS, FLAGS, ROOT, clean_environment, require
+from ci_smoke import (ADVANCED_FLAGS, FLAGS, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS,
+                      ROOT, clean_environment, require)
 
 
 def main():
@@ -35,7 +36,8 @@ def main():
                         '-emit-llvm', '-S', str(ROOT / 'tests' / (fixture + '.c')),
                         '-o', str(original)], check=True, env=environment)
         for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']),
-                               ('all-nine', FLAGS), ('all-nine-advanced', ADVANCED_FLAGS)]:
+                               ('all-nine', NATIVE_FLAGS), ('all-nine-advanced', NATIVE_ADVANCED_FLAGS),
+                               ('all-ten', FLAGS), ('all-ten-advanced', ADVANCED_FLAGS)]:
             prefix = output / (fixture + '-' + profile)
             ir = original
             records = []

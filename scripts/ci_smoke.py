@@ -20,7 +20,9 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
-FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--opaque-predicates", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+NATIVE_FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--opaque-predicates", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
+NATIVE_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in NATIVE_FLAGS]
+FLAGS = [NATIVE_FLAGS[0], "--virtualize", *NATIVE_FLAGS[1:]]
 ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in FLAGS]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
@@ -218,8 +220,8 @@ class Runner:
             if suite == "full":
                 profiles += [(flag[2:], [flag]) for flag in FLAGS]
                 profiles.append(("mba-advanced", ["--mba-advanced"]))
-            profiles.append(("all-passes", FLAGS))
-            profiles.append(("all-passes-advanced", ADVANCED_FLAGS))
+            profiles += [("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS),
+                         ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -278,19 +280,35 @@ class Runner:
             if not self.case("hyphenated-workspace/baseline/seed-0", baseline):
                 return
             profiles = [
-                ("default-bin", [], {"hyphen_app"}),
-                ("hyphenated-crates", ["hyphen-app", "hyphen-lib"], {"hyphen_app", "hyphen_lib"}),
-                ("normalized-crates", ["hyphen_app", "hyphen_lib"], {"hyphen_app", "hyphen_lib"}),
-                ("library-only", ["hyphen-lib"], {"hyphen_lib"}),
+                ("default-bin", [], {"hyphen_app"}, ["--string-enc"]),
+                ("hyphenated-crates", ["hyphen-app", "hyphen-lib"], {"hyphen_app", "hyphen_lib"}, ["--string-enc"]),
+                ("normalized-crates", ["hyphen_app", "hyphen_lib"], {"hyphen_app", "hyphen_lib"}, ["--string-enc"]),
+                ("library-only", ["hyphen-lib"], {"hyphen_lib"}, ["--string-enc"]),
+                ("library-vm", ["hyphen-lib"], set(), ["--virtualize"]),
             ]
-            for profile, crates, selected in profiles:
+            for profile, crates, selected, flags in profiles:
                 def transformed(directory):
                     artifact = directory / artifact_name
                     command = [self.lyra, "--project", project, "--output", artifact, "--target", self.target,
-                               "--bin", "hyphen-app", "--seed", "0", "--string-enc", "--keep-temps"]
+                               "--bin", "hyphen-app", "--seed", "0", "--keep-temps", *flags]
                     for crate in crates:
                         command += ["--obfuscate-crate", crate]
-                    self.run(directory, "lyra", command, cwd=project)
+                    previous = self.env.get("LYRA_COVERAGE")
+                    self.env["LYRA_COVERAGE"] = "1"
+                    try:
+                        self.run(directory, "lyra", command, cwd=project)
+                    finally:
+                        if previous is None:
+                            self.env.pop("LYRA_COVERAGE")
+                        else:
+                            self.env["LYRA_COVERAGE"] = previous
+                    if "--virtualize" in flags:
+                        records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                                   for line in (directory / "lyra.stdout.log").read_text().splitlines()
+                                   if line.startswith("LYRA_COVERAGE ")]
+                        virtualized = [row for row in records if row["pass"] == "virtualize"]
+                        require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
+                                "VM must transform the selected target library, not its host build dependency")
                     check_artifact(directory, artifact, selected)
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
@@ -303,7 +321,7 @@ class Runner:
             if target.exists():
                 shutil.rmtree(target)
 
-    def native_ir(self, directory, source, flags, seed, expected_transformed=None):
+    def native_ir(self, directory, source, flags, seed, expected_transformed=None, support_source=None):
         original = directory / "original.ll"
         original.write_text(source)
         output = directory / "transformed.ll"
@@ -331,8 +349,10 @@ class Runner:
                  "--non-global-value-max-name-size=-1", f"-mtriple={self.target}",
                  "--relocation-model=pic", "-filetype=obj", output, "-o", object_file])
         executable = directory / ("native" + EXE)
-        self.run(directory, "link", [self.llvm_bin / ("clang" + EXE),
-                 f"--target={self.target}", object_file, "-o", executable])
+        driver = "clang++" if support_source else "clang"
+        support = ["-fexceptions", "-fcxx-exceptions", support_source] if support_source else []
+        self.run(directory, "link", [self.llvm_bin / (driver + EXE),
+                 f"--target={self.target}", *support, object_file, "-o", executable])
         # Each fixture's main returns zero only after checking explicit native results.
         self.run(directory, "native-oracle", [executable], timeout=30)
         shutil.rmtree(directory / "tmp")
@@ -341,14 +361,14 @@ class Runner:
 
     def ir_name_boundary(self):
         source = (ROOT / "tests/long_names.ir.in").read_text().replace("__LONG_LABEL__", "L" * 1024)
-        for profile, flags in (("no-passes", []), ("all-passes", FLAGS)):
+        for profile, flags in (("no-passes", []), ("all-native", NATIVE_FLAGS), ("all-ten", FLAGS)):
             self.case(f"long-ir-names/{profile}/seed-0",
                       lambda directory: self.native_ir(directory, source, flags, 0))
 
     def indirect_call_abi(self):
         source = (ROOT / "tests/indirect_calls.ir").read_text()
         profiles = [("no-passes", []), ("indirect-call", ["--indirect-call"]),
-                    ("call-mba", ["--indirect-call", "--mba"]), ("all-passes", FLAGS)]
+                    ("call-mba", ["--indirect-call", "--mba"]), ("all-native", NATIVE_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 self.case(f"indirect-call-abi/{profile}/seed-{seed}",
@@ -360,7 +380,7 @@ class Runner:
         profiles = [("no-passes", []), ("basic-mba", ["--mba"]),
                     ("mba-advanced", ["--mba-advanced"]),
                     ("call-advanced", ["--indirect-call", "--mba-advanced"]),
-                    ("all-passes-advanced", ADVANCED_FLAGS)]
+                    ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"mba-advanced": 5} if "--mba-advanced" in flags else {}
@@ -373,7 +393,7 @@ class Runner:
     def block_outlining(self):
         source = (ROOT / "tests/block_outlining.ir").read_text()
         profiles = [("no-passes", []), ("block-outline", ["--block-outline"]),
-                    ("outline-call", ["--block-outline", "--indirect-call"]), ("all-passes", FLAGS)]
+                    ("outline-call", ["--block-outline", "--indirect-call"]), ("all-native", NATIVE_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"block-outline": 4} if flags else {}
@@ -388,7 +408,7 @@ class Runner:
         profiles = [("no-passes", []), ("function-clone", ["--function-clone"]),
                     ("clone-outline", ["--function-clone", "--block-outline"]),
                     ("clone-call-mba", ["--function-clone", "--indirect-call", "--mba"]),
-                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
+                    ("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in (0, 1, 42):
                 expected = {"function-clone": 1} if "--function-clone" in flags else None
@@ -402,7 +422,7 @@ class Runner:
                     ("opaque-branch", ["--opaque-predicates", "--indirect-branch"]),
                     ("opaque-mba", ["--opaque-predicates", "--mba"]),
                     ("opaque-advanced", ["--opaque-predicates", "--mba-advanced"]),
-                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
+                    ("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"opaque-predicates": 4} if flags else {}
@@ -420,7 +440,7 @@ class Runner:
                     ("opaque-flatten", ["--opaque-predicates", "--control-flow-flatten"]),
                     ("opaque-flatten-advanced", ["--opaque-predicates", "--control-flow-flatten",
                                                  "--indirect-branch", "--indirect-call", "--mba-advanced"]),
-                    ("all-passes", FLAGS), ("all-passes-advanced", ADVANCED_FLAGS)]
+                    ("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"control-flow-flatten": 3} if flags else {}
@@ -430,6 +450,32 @@ class Runner:
                 self.case(f"control-flow-flattening/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
+
+    def virtualization(self):
+        source = (ROOT / "tests/vm_virtualization.ir").read_text()
+        profiles = [("no-passes", []), ("virtualize", ["--virtualize"]),
+                    ("vm-branch-call", ["--virtualize", "--indirect-branch", "--indirect-call"]),
+                    ("vm-basic", ["--virtualize", "--mba"]),
+                    ("vm-advanced", ["--virtualize", "--mba-advanced"]),
+                    ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"virtualize": 4} if flags else None
+                self.case(f"vm-virtualization/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected))
+
+    def virtualization_unwind(self):
+        source = (ROOT / "tests/vm_unwind.ir").read_text()
+        support = ROOT / "tests/vm_unwind.cpp"
+        profiles = [("no-passes", []), ("virtualize", ["--virtualize"]),
+                    ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"virtualize": 1} if flags else None
+                self.case(f"vm-unwind/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected, support))
 
 
 def main():
@@ -459,6 +505,8 @@ def main():
             runner.function_cloning()
             runner.opaque_predicates()
             runner.control_flow_flattening()
+            runner.virtualization()
+            runner.virtualization_unwind()
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":

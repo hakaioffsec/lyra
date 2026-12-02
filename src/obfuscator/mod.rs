@@ -29,6 +29,7 @@ pub mod seed;
 pub mod shuffle_blocks;
 pub mod string_encryption;
 pub mod util;
+pub mod virtualization;
 
 use anyhow::Result;
 use inkwell::context::Context;
@@ -42,6 +43,11 @@ pub struct Obfuscator<'ctx> {
 impl<'ctx> Obfuscator<'ctx> {
     pub fn apply_string_encryption(&mut self) -> Result<()> {
         string_encryption::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_virtualization(&mut self) -> Result<()> {
+        virtualization::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

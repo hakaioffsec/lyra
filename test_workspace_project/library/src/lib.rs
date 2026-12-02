@@ -10,3 +10,8 @@ pub fn message() -> &'static str {
 pub fn adjusted(value: u32) -> u32 {
     value.wrapping_mul(3).wrapping_add(7)
 }
+
+#[inline(never)]
+pub fn vm_probe(value: u32) -> u32 {
+    (value ^ 0x5a5a_5a5a).wrapping_mul(3).wrapping_add(7)
+}

@@ -105,6 +105,11 @@ struct Args {
     #[arg(long = "string-enc")]
     string_enc: bool,
 
+    /// Interpret eligible bounded functions as seeded instruction bytecode.
+    /// Preserves native memory/calls; adds dispatch and register-storage cost.
+    #[arg(long)]
+    virtualize: bool,
+
     /// Diversify eligible local leaf functions with one MBA-rewritten clone,
     /// independently of either MBA mode. Split direct calls between two noinline variants.
     #[arg(long = "function-clone")]
@@ -245,6 +250,9 @@ fn main() -> Result<()> {
     if args.string_enc {
         passes.push("String Encryption");
     }
+    if args.virtualize {
+        passes.push("VM Virtualization");
+    }
     if args.function_clone {
         passes.push("Function Cloning");
     }
@@ -274,7 +282,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
+            "[*] Passes : none (use --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -405,6 +413,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     let mut obf_flags: Vec<&str> = Vec::new();
     if args.string_enc {
         obf_flags.push("--string-enc");
+    }
+    if args.virtualize {
+        obf_flags.push("--virtualize");
     }
     if args.function_clone {
         obf_flags.push("--function-clone");
@@ -935,6 +946,7 @@ fn find_self_bin(name: &str) -> Result<PathBuf> {
 #[derive(Clone, Copy, Default)]
 struct ObfuscateFlags {
     string_enc: bool,
+    virtualize: bool,
     function_clone: bool,
     block_outline: bool,
     opaque_predicates: bool,
@@ -984,6 +996,11 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
         obfuscator
             .apply_string_encryption()
             .context("String encryption failed")?;
+    }
+    if flags.virtualize {
+        obfuscator
+            .apply_virtualization()
+            .context("VM virtualization failed")?;
     }
     if flags.function_clone {
         obfuscator
@@ -1050,6 +1067,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--string-enc" => flags.string_enc = true,
+            "--virtualize" => flags.virtualize = true,
             "--function-clone" => flags.function_clone = true,
             "--block-outline" => flags.block_outline = true,
             "--opaque-predicates" => flags.opaque_predicates = true,
@@ -1069,10 +1087,11 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
         input.display(),
         output.display(),
         flags.string_enc,
+        flags.virtualize,
         flags.function_clone,
         flags.block_outline,
         flags.opaque_predicates,
