@@ -8,14 +8,14 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All ten passes default to off and run in this order. The final MBA stage has
-two mutually exclusive modes, not two stacked passes:
+All eleven passes default to off and run in this order. The penultimate MBA stage
+has two mutually exclusive modes, not two stacked passes; constant blinding runs last:
 
 | Flag | Transformation |
 |---|---|
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
 | `--virtualize` | Interpret selected bounded functions as seeded instruction bytecode with native pointer memory access and native calls. |
-| `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either final MBA mode. |
+| `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either MBA mode. |
 | `--block-outline` | Move at most one eligible acyclic block per function into an internal helper. |
 | `--opaque-predicates` | Mask existing conditional branches with bounded, always-true/false quadratic-residue predicates; do not add fake CFG edges. |
 | `--control-flow-flatten` | Replace selected bounded whole-function CFGs with a per-invocation stack-state switch dispatcher. |
@@ -23,6 +23,7 @@ two mutually exclusive modes, not two stacked passes:
 | `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
 | `--indirect-call` | Route eligible private/internal calls through encoded pointer entries, preserving their ABI. |
 | `--mba` or `--mba-advanced` | Rewrite proven-defined scalar integer expressions using the legacy identity catalog or generated linear MBA, respectively; leave floating-point arithmetic unchanged. |
+| `--constant-blind` | Reconstruct selected scalar integer literals with seeded XOR encoding and pure tied-register compiler barriers. |
 
 Unsupported constructs remain unchanged. `--seed <u64>` makes transformation
 choices repeatable for fixed module inputs, not necessarily final artifact bytes.
@@ -34,7 +35,7 @@ original function. Its symbol, signature, linkage, calling convention, and ABI
 attributes are preserved, without an extra wrapper call or external runtime.
 Successful transformations become `noinline` and are excluded from subsequent
 passes and repeated virtualization. Other eligible functions still receive the
-remaining requested passes; ten enabled passes do not mean ten rewrites per function.
+remaining requested passes; eleven enabled passes do not mean eleven rewrites per function.
 
 The bounded subset includes scalar integers of 1–64 bits, ordinary address-space-zero
 pointers, void returns, integer arithmetic/comparisons/casts, scalar selects,
@@ -89,10 +90,40 @@ before the nominal caps. These are IR-growth budgets, not runtime-overhead or
 security guarantees. LLVM or other simplifiers may recover the original equations;
 generated diversity does not promise semantic secrecy or analysis resistance.
 
+`--constant-blind` supports literal `i8`, `i16`, `i32`, and `i64` operands on
+module triples naming x86-64 or AArch64/ARM64. A missing or unsupported triple
+leaves the module unchanged; standalone IR never silently inherits the host target.
+For each selected constant `C`, a seeded key `K` is neither zero nor `C`. The
+encoded value `C XOR K` passes through an empty inline-assembly expression with
+tied output/input constraints `=r,0`, then a native XOR reconstructs `C`.
+The initialized register is unchanged by that expression, but LLVM cannot fold
+through it as an ordinary identity. This is a pure register compiler barrier,
+not a volatile memory access: it adds no globals, memory operations, constructors,
+helpers, native call frames, or CFG edges, and preserves memory and ABI contracts.
+
+Eligible sites are integer arithmetic/bitwise/shift operands, integer comparisons,
+select values, integer casts, stored values, and returned values. Zero, one,
+all-ones, and signed extrema are supported without changing the original operation's
+flags or metadata. Conditions of width one, PHIs, GEP indices, allocation sizes,
+switch cases, call/intrinsic/assembly operands, required immediates, pointer,
+floating-point, vector, aggregate, `undef`, and poison constants stay unchanged.
+Common unsafe-function exclusions apply, including VM-marked bodies, `naked`,
+`returns_twice`, `convergent`, `noduplicate`, `presplitcoroutine`, `optnone`,
+thunks, and functions containing `musttail`.
+
+Blinding replaces at most eight literal operand sites per function and 128 per
+module, with two new IR instructions per site (16/function, 256/module).
+Retained annotated decoders count toward those limits on repeated application;
+newly emitted decoder constants are not recursively selected. These bounds do
+not predict final code size or runtime cost. Keys and values remain recoverable
+from the program; the pass does not provide encryption secrecy. Measure optimized
+native decode retention and workload cost on each deployment target rather than
+assuming an IR change guarantees either resistance to analysis or low overhead.
+
 Function cloning requires private/internal, non-address-taken, call-free leaf
 functions with at least two safe ordinary direct call sites and an eligible
 proven-defined integer expression. Its small fixed-identity MBA diversification
-is unchanged by either final MBA mode. It keeps two live IR variants (the original
+is unchanged by either MBA mode. It keeps two live IR variants (the original
 plus one copy), marks both `noinline`, and preserves their signature and ABI
 attributes. Calls are split deterministically with seeded parity. The pass
 clones at most four original functions per module, each with at most 128 IR
@@ -118,7 +149,7 @@ operations, globals, volatile operations, calls, traps, or `freeze` are added.
 Common function exclusions still apply, as do `naked`, `returns_twice`,
 `convergent`, `presplitcoroutine`, and `optnone`. The pass adds at most four guards
 per function and 32 per module, each with at most six new IR instructions
-(24 per function, 192 per module). Either final MBA mode may further transform
+(24 per function, 192 per module). Either MBA mode may further transform
 the arithmetic. These are upper bounds on IR growth, not runtime overhead:
 guards add arithmetic cost, their outcomes are recoverable, and optimizers may
 simplify them. This does not resurrect shared-global bogus control flow or
@@ -179,12 +210,12 @@ for PowerShell setup and the CI setup tool.
 ```sh
 target/release/lyra --project ./test_project --output ./test_obf \
   --string-enc --virtualize --function-clone --block-outline --opaque-predicates \
-  --control-flow-flatten --shuffle-blocks --indirect-branch --indirect-call --mba --seed 42
+  --control-flow-flatten --shuffle-blocks --indirect-branch --indirect-call --mba --constant-blind --seed 42
 ```
 
 To choose generated linear MBA instead, replace `--mba` with `--mba-advanced`.
 Both the public CLI and internal IR entry point reject supplying both flags;
-the all-pass configuration still runs ten passes.
+the all-pass configuration runs eleven stages, with constant blinding after MBA.
 
 Use `--bin <name>` for a multi-binary project, `--crate-type cdylib` for a C-ABI
 shared library, and repeat `--obfuscate-crate <name>` to select dependency crates.
@@ -215,12 +246,16 @@ python3 scripts/ci_smoke.py --suite full --lyra "$PWD/target/release/lyra" \
 
 Checks compare real execution with plain references and explicit expected
 results. Validate artifacts in their intended runtime before distributing them.
-Native regressions retain nine-pass `all-native`/`all-native-advanced` profiles
-alongside all-ten profiles. VM fixtures exercise standalone, branch/call, both
-MBA modes, and all-ten compositions at seeds 0, 1, and 42. The optional
-`scripts/measure_passes.py` exposes these VM and native profiles for cost and
-coverage measurements. Check that the timed functions were actually virtualized;
-module-level coverage alone cannot establish VM overhead on a workload.
+Native regressions retain nine-pass `all-native`/`all-native-advanced` and ten-pass
+`all-ten`/`all-ten-advanced` baselines alongside `all-eleven`/`all-eleven-advanced`.
+VM fixtures exercise standalone, branch/call, both MBA modes, constant blinding,
+and both ten- and eleven-stage compositions at seeds 0, 1, and 42. Constant
+fixtures cover standalone blinding, both MBA modes, VM, and both eleven-stage
+compositions at the same seeds. A selected-library-only regression checks archive
+replacement without transforming its host build dependency. The optional
+`scripts/measure_passes.py` exposes these profiles for cost and coverage measurements.
+Check that timed functions and literal sites were actually selected; module-level
+coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,
 [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules, and
 [ROADMAP.md](ROADMAP.md) for remaining work.

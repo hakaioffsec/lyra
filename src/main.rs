@@ -160,6 +160,11 @@ struct Args {
     #[arg(long = "mba-advanced", conflicts_with = "mba")]
     mba_advanced: bool,
 
+    /// Blind selected i8/i16/i32/i64 literals through pure tied-register barriers.
+    /// Runs after MBA on x86_64/AArch64; bounded decoding cost, not secrecy.
+    #[arg(long = "constant-blind")]
+    constant_blind: bool,
+
     /// Keep intermediate files for debugging
     #[arg(long)]
     keep_temps: bool,
@@ -280,9 +285,12 @@ fn main() -> Result<()> {
     if args.mba_advanced {
         passes.push("Advanced MBA");
     }
+    if args.constant_blind {
+        passes.push("Integer Constant Blinding");
+    }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced)"
+            "[*] Passes : none (use --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -443,6 +451,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     }
     if args.mba_advanced {
         obf_flags.push("--mba-advanced");
+    }
+    if args.constant_blind {
+        obf_flags.push("--constant-blind");
     }
 
     // `cargo clean` ensures the wrapper is invoked for every crate we care
@@ -956,6 +967,7 @@ struct ObfuscateFlags {
     indirect_call: bool,
     mba: bool,
     mba_advanced: bool,
+    constant_blind: bool,
 }
 
 fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlags) -> Result<()> {
@@ -1044,6 +1056,11 @@ fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlag
             .apply_advanced_mba()
             .context("Advanced MBA failed")?;
     }
+    if flags.constant_blind {
+        obfuscator
+            .apply_constant_blinding()
+            .context("Integer constant blinding failed")?;
+    }
 
     obfuscator
         .module
@@ -1077,6 +1094,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
             "--indirect-call" => flags.indirect_call = true,
             "--mba" => flags.mba = true,
             "--mba-advanced" => flags.mba_advanced = true,
+            "--constant-blind" => flags.constant_blind = true,
             other => anyhow::bail!("unknown flag '{other}' in __obfuscate-ir"),
         }
         i += 1;
@@ -1087,7 +1105,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={})",
+        "[lyra __obfuscate-ir] {} -> {} (string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.string_enc,
@@ -1101,6 +1119,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
         flags.indirect_call,
         flags.mba,
         flags.mba_advanced,
+        flags.constant_blind,
     );
     // This single-use CLI entry point configures LLVM before creating modules.
     // Rust can emit local names beyond LLVM's default 1024-byte limit; truncating

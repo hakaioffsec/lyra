@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 
 from ci_smoke import (ADVANCED_FLAGS, FLAGS, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS,
-                      ROOT, clean_environment, require)
+                      ROOT, TEN_ADVANCED_FLAGS, TEN_FLAGS, clean_environment, require)
 
 
 def main():
@@ -37,7 +37,8 @@ def main():
                         '-o', str(original)], check=True, env=environment)
         for profile, flags in [('baseline', []), ('string-enc', ['--string-enc']),
                                ('all-nine', NATIVE_FLAGS), ('all-nine-advanced', NATIVE_ADVANCED_FLAGS),
-                               ('all-ten', FLAGS), ('all-ten-advanced', ADVANCED_FLAGS)]:
+                               ('all-ten', TEN_FLAGS), ('all-ten-advanced', TEN_ADVANCED_FLAGS),
+                               ('all-eleven', FLAGS), ('all-eleven-advanced', ADVANCED_FLAGS)]:
             prefix = output / (fixture + '-' + profile)
             ir = original
             records = []

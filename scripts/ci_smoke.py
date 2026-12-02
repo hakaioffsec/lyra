@@ -22,8 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
 NATIVE_FLAGS = ["--string-enc", "--function-clone", "--block-outline", "--opaque-predicates", "--control-flow-flatten", "--shuffle-blocks", "--indirect-branch", "--indirect-call", "--mba"]
 NATIVE_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in NATIVE_FLAGS]
-FLAGS = [NATIVE_FLAGS[0], "--virtualize", *NATIVE_FLAGS[1:]]
-ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in FLAGS]
+TEN_FLAGS = [NATIVE_FLAGS[0], "--virtualize", *NATIVE_FLAGS[1:]]
+TEN_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in TEN_FLAGS]
+FLAGS = [*TEN_FLAGS, "--constant-blind"]
+ADVANCED_FLAGS = [*TEN_ADVANCED_FLAGS, "--constant-blind"]
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -221,7 +223,8 @@ class Runner:
                 profiles += [(flag[2:], [flag]) for flag in FLAGS]
                 profiles.append(("mba-advanced", ["--mba-advanced"]))
             profiles += [("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS),
-                         ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
+                         ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
+                         ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -285,6 +288,7 @@ class Runner:
                 ("normalized-crates", ["hyphen_app", "hyphen_lib"], {"hyphen_app", "hyphen_lib"}, ["--string-enc"]),
                 ("library-only", ["hyphen-lib"], {"hyphen_lib"}, ["--string-enc"]),
                 ("library-vm", ["hyphen-lib"], set(), ["--virtualize"]),
+                ("library-constant-blind", ["hyphen-lib"], set(), ["--constant-blind"]),
             ]
             for profile, crates, selected, flags in profiles:
                 def transformed(directory):
@@ -302,13 +306,18 @@ class Runner:
                             self.env.pop("LYRA_COVERAGE")
                         else:
                             self.env["LYRA_COVERAGE"] = previous
-                    if "--virtualize" in flags:
+                    if "--virtualize" in flags or "--constant-blind" in flags:
                         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                                    for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                    if line.startswith("LYRA_COVERAGE ")]
-                        virtualized = [row for row in records if row["pass"] == "virtualize"]
-                        require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
-                                "VM must transform the selected target library, not its host build dependency")
+                        if "--virtualize" in flags:
+                            virtualized = [row for row in records if row["pass"] == "virtualize"]
+                            require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
+                                    "VM must transform the selected target library, not its host build dependency")
+                        if "--constant-blind" in flags:
+                            blinded = [row for row in records if row["pass"] == "constant-blind"]
+                            require(len(blinded) == 1 and blinded[0]["transformed"] == 5,
+                                    "constant blinding must transform five target-library literals, not its host build dependency")
                     check_artifact(directory, artifact, selected)
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
@@ -361,7 +370,8 @@ class Runner:
 
     def ir_name_boundary(self):
         source = (ROOT / "tests/long_names.ir.in").read_text().replace("__LONG_LABEL__", "L" * 1024)
-        for profile, flags in (("no-passes", []), ("all-native", NATIVE_FLAGS), ("all-ten", FLAGS)):
+        for profile, flags in (("no-passes", []), ("all-native", NATIVE_FLAGS),
+                               ("all-ten", TEN_FLAGS), ("all-eleven", FLAGS)):
             self.case(f"long-ir-names/{profile}/seed-0",
                       lambda directory: self.native_ir(directory, source, flags, 0))
 
@@ -457,7 +467,9 @@ class Runner:
                     ("vm-branch-call", ["--virtualize", "--indirect-branch", "--indirect-call"]),
                     ("vm-basic", ["--virtualize", "--mba"]),
                     ("vm-advanced", ["--virtualize", "--mba-advanced"]),
-                    ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
+                    ("vm-constant", ["--virtualize", "--constant-blind"]),
+                    ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
+                    ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"virtualize": 4} if flags else None
@@ -467,15 +479,43 @@ class Runner:
 
     def virtualization_unwind(self):
         source = (ROOT / "tests/vm_unwind.ir").read_text()
+        source = f'target triple = "{self.target}"\n' + source
         support = ROOT / "tests/vm_unwind.cpp"
-        profiles = [("no-passes", []), ("virtualize", ["--virtualize"]),
-                    ("all-ten", FLAGS), ("all-ten-advanced", ADVANCED_FLAGS)]
+        profiles = [("no-passes", []), ("constant-blind", ["--constant-blind"]),
+                    ("virtualize", ["--virtualize"]),
+                    ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
+                    ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
-                expected = {"virtualize": 1} if flags else None
+                expected = {}
+                if "--virtualize" in flags:
+                    expected["virtualize"] = 1
+                if "--constant-blind" in flags:
+                    expected["constant-blind"] = 0 if "--virtualize" in flags else 2
                 self.case(f"vm-unwind/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected, support))
+
+    def constant_blinding(self):
+        source = (ROOT / "tests/constant_blinding.ir").read_text(encoding="utf-8")
+        source = source.replace("__LYRA_TARGET__", self.target)
+        profiles = [("no-passes", []), ("constant-blind", ["--constant-blind"]),
+                    ("constant-basic", ["--mba", "--constant-blind"]),
+                    ("constant-advanced", ["--mba-advanced", "--constant-blind"]),
+                    ("constant-vm", ["--virtualize", "--constant-blind"]),
+                    ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {}
+                if "--constant-blind" in flags:
+                    # Both native witnesses saturate their eight-site budgets.
+                    # VM selection removes the third function's three literal sites.
+                    expected["constant-blind"] = 16 if "--virtualize" in flags else 19
+                if "--virtualize" in flags:
+                    expected["virtualize"] = 1
+                self.case(f"constant-blinding/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected))
 
 
 def main():
@@ -507,6 +547,7 @@ def main():
             runner.control_flow_flattening()
             runner.virtualization()
             runner.virtualization_unwind()
+            runner.constant_blinding()
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":
