@@ -29,7 +29,7 @@ import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
 from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, NATIVE_ADVANCED_FLAGS,
-                      NATIVE_FLAGS, ROOT, Runner, require)
+                      NATIVE_FLAGS, ROOT, Runner, TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
 
 
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
@@ -51,8 +51,12 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "vm-branch-call": ["--virtualize", "--indirect-branch", "--indirect-call"],
             "vm-basic": ["--virtualize", "--mba"],
             "vm-advanced": ["--virtualize", "--mba-advanced"],
+            "constant-basic": ["--mba", "--constant-blind"],
+            "constant-advanced": ["--mba-advanced", "--constant-blind"],
+            "constant-vm": ["--virtualize", "--constant-blind"],
             "all-native": NATIVE_FLAGS, "all-native-advanced": NATIVE_ADVANCED_FLAGS,
-            "all-ten": FLAGS, "all-ten-advanced": ADVANCED_FLAGS}
+            "all-ten": TEN_FLAGS, "all-ten-advanced": TEN_ADVANCED_FLAGS,
+            "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
@@ -60,7 +64,9 @@ INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", 
                     "block-outline", "outline-call", "all-native", "all-ten",
                     "mba-advanced", "branch-mba-advanced", "call-mba-advanced",
                     "clone-call-mba-advanced", "flatten-call-mba-advanced", "all-native-advanced",
-                    "virtualize", "vm-branch-call", "vm-basic", "vm-advanced", "all-ten-advanced"}
+                    "virtualize", "vm-branch-call", "vm-basic", "vm-advanced", "all-ten-advanced",
+                    "constant-blind", "constant-basic", "constant-advanced", "constant-vm",
+                    "all-eleven", "all-eleven-advanced"}
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 

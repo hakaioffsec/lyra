@@ -1,21 +1,27 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The ten opt-in passes,
+The items below are backlog, not support guarantees. The eleven opt-in passes,
 including bounded instruction-bytecode virtualization, MBA-diversified function
-cloning, quadratic-residue opaque predicates, and selective whole-function
-control-flow flattening, are implemented.
-The final MBA stage offers mutually
-exclusive legacy `--mba` and implemented, seeded truth-table-generated linear
-`--mba-advanced` modes; function cloning's independent fixed-identity MBA is
-unchanged. See [README.md](README.md#passes) for their fixed order, supported
-subsets, and IR-growth budgets. Advanced MBA does not promise semantic secrecy:
+cloning, quadratic-residue opaque predicates, selective whole-function
+control-flow flattening, and integer constant blinding, are implemented.
+The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
+truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
+either mode. Function cloning's independent fixed-identity MBA is unchanged.
+See [README.md](README.md#passes) for their fixed order, supported subsets, and
+IR-growth budgets. Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
 Virtualization includes native pointer memory access and ordinary native calls,
 not a sandbox or integer-only evaluator. It retains the original function ABI
 and uses private bytecode and per-invocation typed register storage, with bounded
 function selection and IR growth. Unsupported functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
+Constant blinding uses a pure tied-register barrier and XOR decoding for literal
+8/16/32/64-bit integers on x86-64 and AArch64/ARM64 module triples, with no host
+fallback for missing or unsupported targets. Its eight-site/function and
+128-site/module limits add at most 16 and 256 IR instructions respectively.
+It leaves required immediates, unsupported values, and unsafe or VM bodies intact;
+keys and decoded values remain recoverable.
 
 ## Compatibility and correctness
 
@@ -43,7 +49,7 @@ floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded
 - Measure VM instruction dispatch, decoding, typed-register stack use, and bytecode
   size separately from native passes. Confirm timed functions are selected under
   the four-function/module budget; compare standalone, branch/call, both MBA modes,
-  and all-ten profiles against the retained nine-native-pass profiles.
+  and retained all-ten and new all-eleven profiles against nine-native-pass baselines.
 - Assess bytecode recovery and optimized interpreter retention without assuming
   seeded opcode diversity hides semantics or native call targets.
 - Measure opaque-predicate arithmetic overhead and recovery/simplification of its
@@ -53,6 +59,10 @@ floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded
 - Compare legacy and advanced MBA costs, generated-expression simplification,
   and native retention under their declared IR budgets rather than assuming
   that variable coefficients imply stronger analysis resistance.
+- Measure constant-blinding decode retention after full LLVM optimization and its
+  native runtime/code-size cost across supported targets. Pure register barriers
+  preserve memory contracts but still incur decoding/register-pressure costs;
+  bounded IR growth and seeded keys do not imply secrecy or negligible overhead.
 - Evaluate analysis impact with reproducible tools and held-out behavioral
   checks. Changed hashes, larger disassembly, and tool failures are not proof
   of increased resistance.

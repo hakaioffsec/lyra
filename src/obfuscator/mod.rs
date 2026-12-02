@@ -9,8 +9,8 @@
 //
 // Passes are opt-in; see ROADMAP.md for supported subsets and measured limits.
 // String encryption changes selected globals, block shuffle changes layout,
-// indirect branches/calls change selected control transfers, and MBA rewrites
-// only proven-defined scalar integer expressions.
+// indirect branches/calls change selected control transfers, MBA rewrites only
+// proven-defined scalar integer expressions, and constant blinding decodes literals.
 //
 // The old BCF, CFF and instruction-substitution implementations were removed for
 // correctness reasons. Bounded flattening and opaque predicates are independent;
@@ -18,6 +18,7 @@
 
 pub mod advanced_mba;
 pub mod block_outline;
+pub mod constant_blinding;
 pub mod control_flow_flatten;
 mod coverage;
 pub mod function_clone;
@@ -93,6 +94,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_advanced_mba(&mut self) -> Result<()> {
         advanced_mba::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_constant_blinding(&mut self) -> Result<()> {
+        constant_blinding::apply(self.context, &mut self.module)?;
         Ok(())
     }
 }

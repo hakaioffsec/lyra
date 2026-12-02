@@ -5,7 +5,7 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: ten passes (two alternative final MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: eleven passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `build.rs`: LLVM C++ bridges.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
@@ -70,10 +70,14 @@ For release qualification, use `--suite full` in a fresh output directory.
 Smoke covers no-pass and combined profiles; full adds individual passes and
 seeds 0, 1, and 42. Run native jobs for Linux x86-64, macOS ARM64, and Windows
 x86-64 MSVC. A result on one host does not qualify another target or artifact type.
-Retain nine-native-pass `all-native`/`all-native-advanced` fixture coverage and
-exact transformed-site counts alongside all-ten Cargo and VM profiles. The VM
-fixture checks four transformed functions in standalone, branch/call, basic MBA,
-advanced MBA, and both all-ten compositions at seeds 0, 1, and 42.
+Retain nine-native-pass `all-native`/`all-native-advanced` and explicit ten-pass
+`all-ten`/`all-ten-advanced` baselines alongside eleven-pass Cargo and VM profiles.
+The VM fixture checks four transformed functions in standalone, branch/call,
+basic MBA, advanced MBA, constant-blinding, and both ten- and eleven-pass
+compositions at seeds 0, 1, and 42. Constant fixtures exercise standalone, both
+MBA modes, VM, and both eleven-pass compositions at those seeds. Preserve exact
+transformed-site assertions and selected-library-only archive coverage while
+keeping host build dependencies untransformed.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
 
@@ -86,8 +90,9 @@ python3 scripts/check_startup_policy.py --lyra "$PWD/target/release/lyra" \
 
 These are Linux fresh-thread and pre-constructor probes, including all nine native
 passes with legacy MBA (`all-nine`) and advanced MBA (`all-nine-advanced`), plus
-`all-ten` and `all-ten-advanced` with virtualization, not native Windows or macOS
-loader qualification. To verify retained textual IR:
+`all-ten` and `all-ten-advanced` with virtualization, and `all-eleven` and
+`all-eleven-advanced` with constant blinding, not native Windows or macOS loader
+qualification. To verify retained textual IR:
 
 ```sh
 "$LYRA_LLVM_BIN/opt" --non-global-value-max-name-size=-1 \
@@ -124,9 +129,10 @@ environment; it is not a general local installer.
 
 - Pass order is string encryption, virtualization, function cloning, outlining,
   opaque predicates, control-flow flattening, block shuffle, indirect branch,
-  indirect call, then MBA. All ten are opt-in. `--mba` and `--mba-advanced` are
-  mutually exclusive modes of that final stage; reject both flags in the public
-  and internal CLI before loading or mutating IR. Ordering changes need composition tests.
+  indirect call, MBA, then constant blinding. All eleven are opt-in. `--mba` and
+  `--mba-advanced` are mutually exclusive modes of one penultimate stage; reject
+  both flags in the public and internal CLI before loading or mutating IR.
+  Ordering changes need composition tests.
 - Virtualization emits instruction bytecode with seeded opcodes and register
   indices, not one native handler per source block. Keep an interpreter loop in
   the original function, preserving symbol/signature/linkage/calling convention
@@ -158,7 +164,7 @@ environment; it is not a general local installer.
   Bytecode is recoverable; native retention and analysis resistance are not
   guaranteed. Native memory and calls retain authority: this is not a sandbox.
 - Function cloning independently uses the unchanged small fixed-identity,
-  proven-defined MBA diversification, regardless of the final MBA mode: only
+  proven-defined MBA diversification, regardless of the MBA mode: only
   private/internal, non-address-taken, call-free leaves with at least two safe
   ordinary direct calls qualify. Keep the original plus at most one clone, both
   `noinline` only after successful diversification, with calls split between them.
@@ -179,7 +185,7 @@ environment; it is not a general local installer.
   `naked`, `returns_twice`, `convergent`, `presplitcoroutine`, and `optnone`.
   Cap guards at four/function and 32/module, six new IR instructions/guard
   (24/function, 192/module); use seed domain `opaque_predicates`, coverage pass
-  `opaque-predicates`, and unit `conditional_branches`. Either final MBA mode
+  `opaque-predicates`, and unit `conditional_branches`. Either MBA mode
   may transform the arithmetic further. This is expression masking, not
   flattening or resurrection of shared-global BCF. Arithmetic has runtime cost;
   outcomes are recoverable and optimizers may simplify them. Keep standalone,
@@ -218,6 +224,27 @@ environment; it is not a general local installer.
   with considered/eligible/transformed/skipped counts. Keep standalone,
   branch/call, clone, flattening, and all-pass advanced profiles alongside legacy
   profiles in native coverage and measurements; never stack both MBA modes.
+- Constant blinding uses seeded XOR encoding, a pure empty tied-register inline
+  assembly barrier (`=r,0`), and XOR decoding for literal i8/i16/i32/i64 values.
+  Support x86_64 and aarch64/arm64 module triples only; never guess a host target
+  for missing or unsupported triples. Keep the barrier `memory(none)`, `nounwind`,
+  and `willreturn`, without `returned`, side effects, clobbers, memory operations,
+  globals, helpers, constructors, native call frames, CFG changes, or `freeze`.
+  Preserve existing memory/ABI contracts, arithmetic flags, and metadata.
+- Select only literal operands of integer arithmetic/bitwise/shifts, comparisons,
+  select values, trunc/zext/sext, stores, and returns. Exclude i1, PHIs, GEPs,
+  alloca sizes, switch cases, calls/intrinsics/asm, required immediates, pointers,
+  floats, vectors, aggregates, undef/poison, unsafe functions, VM bodies, thunks,
+  and functions containing musttail. Do not exclude independent literals merely
+  because a harmless intrinsic occurs elsewhere in the function.
+- Cap constant blinding at eight sites/function and 128/module, exactly two added
+  IR instructions/site (16/function, 256/module). Count retained marked decoders
+  toward cumulative budgets; never reselect generated decoder constants. Use seed
+  domain `constant_blinding`, coverage pass `constant-blind`, unit
+  `constant_operands`, and count rewritten operand sites, not functions.
+  Keys and values remain recoverable. Verify real native XOR reconstruction after
+  full LLVM optimization and measure target-specific runtime/code-size costs;
+  neither IR budgets nor compiler barriers establish low overhead or secrecy.
 - Transform only explicitly targeted rustc invocations. Host build dependencies
   must stay host code even when the same crate is selected for the deployment target.
 - Preserve explicit `-C linker` selection and last-option precedence; use

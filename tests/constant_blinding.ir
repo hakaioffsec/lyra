@@ -1,0 +1,115 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; The runner supplies its actual deployment target, never an implicit host fallback.
+source_filename = "constant-blinding"
+target triple = "__LYRA_TARGET__"
+
+declare i64 @llvm.bswap.i64(i64)
+declare i32 @llvm.bswap.i32(i32)
+
+; This body is virtualized in VM profiles and then excluded from constant blinding.
+define i32 @vm_candidate(i32 %x) noinline {
+entry:
+  %a = add i32 %x, 37
+  %b = xor i32 %a, 90
+  %c = mul i32 %b, 3
+  ret i32 %c
+}
+
+; Intrinsic operands stay untouched. Independent integer literals remain eligible.
+; Nine literal sites exercise the eight-site function cap, including both select arms.
+define i64 @blind_mix(i64 %x, ptr %out, i32 %pick) noinline {
+entry:
+  %swapped = call i64 @llvm.bswap.i64(i64 %x)
+  %a = xor i64 %swapped, -1
+  %b = add i64 %a, 0
+  %c = mul i64 %b, 1
+  %d = and i64 %c, 9223372036854775807
+  %e = or i64 %d, -9223372036854775808
+  %top = lshr i64 %e, 63
+  %test = icmp eq i32 %pick, 0
+  %selected = select i1 %test, i64 0, i64 -1
+  %base = add i64 %b, %top
+  %result = add i64 %base, %selected
+  store i64 %result, ptr %out, align 8
+  ret i64 %result
+}
+
+; Exactly eight literal sites span i8/i16/i32/i64 and safe shift/divisor operands.
+define i64 @blind_widths(i32 %input, ptr %out) noinline {
+entry:
+  %swapped = call i32 @llvm.bswap.i32(i32 %input)
+  %small = trunc i32 %swapped to i8
+  %signed = add i8 %small, -128
+  %flipped = xor i8 %signed, -1
+  %a = sext i8 %flipped to i64
+  %medium = trunc i32 %swapped to i16
+  %flip = xor i16 %medium, -32768
+  %b = zext i16 %flip to i64
+  %large = xor i32 %swapped, -2147483648
+  %c = zext i32 %large to i64
+  %masked = and i64 %c, -1
+  %seven = urem i64 %masked, 7
+  %shifted = shl i64 %seven, 1
+  %biased = add i64 %shifted, 9223372036854775807
+  %sum = add i64 %a, %b
+  %result = add i64 %biased, %sum
+  store i64 %result, ptr %out, align 8
+  ret i64 %result
+}
+
+; Keep the oracle native and compare explicit values, not transformed code to itself.
+define i32 @main() noinline optnone {
+entry:
+  %out = alloca i64, align 8
+  %v0 = call i32 @vm_candidate(i32 5)
+  %v1 = call i32 @vm_candidate(i32 -37)
+  %vc0 = icmp eq i32 %v0, 336
+  %vc1 = icmp eq i32 %v1, 270
+  %m0 = call i64 @blind_mix(i64 0, ptr %out, i32 0)
+  %s0 = load i64, ptr %out, align 8
+  %mc0 = icmp eq i64 %m0, 0
+  %sc0 = icmp eq i64 %s0, 0
+  %m1 = call i64 @blind_mix(i64 0, ptr %out, i32 1)
+  %s1 = load i64, ptr %out, align 8
+  %mc1 = icmp eq i64 %m1, -1
+  %sc1 = icmp eq i64 %s1, -1
+  %m2 = call i64 @blind_mix(i64 -1, ptr %out, i32 0)
+  %s2 = load i64, ptr %out, align 8
+  %mc2 = icmp eq i64 %m2, 1
+  %sc2 = icmp eq i64 %s2, 1
+  %m3 = call i64 @blind_mix(i64 -1, ptr %out, i32 1)
+  %s3 = load i64, ptr %out, align 8
+  %mc3 = icmp eq i64 %m3, 0
+  %sc3 = icmp eq i64 %s3, 0
+  %w0 = call i64 @blind_widths(i32 0, ptr %out)
+  %ws0 = load i64, ptr %out, align 8
+  %wc0 = icmp eq i64 %w0, -9223372036854742910
+  %wsc0 = icmp eq i64 %ws0, -9223372036854742910
+  %w1 = call i64 @blind_widths(i32 -1, ptr %out)
+  %ws1 = load i64, ptr %out, align 8
+  %wc1 = icmp eq i64 %w1, -9223372036854743168
+  %wsc1 = icmp eq i64 %ws1, -9223372036854743168
+  %w2 = call i64 @blind_widths(i32 1, ptr %out)
+  %ws2 = load i64, ptr %out, align 8
+  %wc2 = icmp eq i64 %w2, -9223372036854742908
+  %wsc2 = icmp eq i64 %ws2, -9223372036854742908
+  %ok0 = and i1 %vc0, %vc1
+  %ok1 = and i1 %ok0, %mc0
+  %ok2 = and i1 %ok1, %sc0
+  %ok3 = and i1 %ok2, %mc1
+  %ok4 = and i1 %ok3, %sc1
+  %ok5 = and i1 %ok4, %mc2
+  %ok6 = and i1 %ok5, %sc2
+  %ok7 = and i1 %ok6, %mc3
+  %ok8 = and i1 %ok7, %sc3
+  %ok9 = and i1 %ok8, %wc0
+  %ok10 = and i1 %ok9, %wsc0
+  %ok11 = and i1 %ok10, %wc1
+  %ok12 = and i1 %ok11, %wsc1
+  %ok13 = and i1 %ok12, %wc2
+  %ok14 = and i1 %ok13, %wsc2
+  %status = select i1 %ok14, i32 0, i32 1
+  ret i32 %status
+}
