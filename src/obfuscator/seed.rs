@@ -49,13 +49,49 @@ pub fn for_pass(pass_name: &str, module_name: &str, module_source: &str) -> StdR
     StdRng::from_rng(&mut os)
 }
 
+/// Post-link randomness uses explicit CLI seed and stable image metadata, not
+/// process environment, output paths, linker timestamps, or IR module names.
+pub fn for_post_link(master: Option<u64>, pass_name: &str, input: &[u8]) -> StdRng {
+    if let Some(master) = master {
+        let domain = fnv1a64(pass_name);
+        let keyed = extend_fnv1a64(domain, &master.to_le_bytes());
+        return StdRng::seed_from_u64(extend_fnv1a64(keyed, input));
+    }
+    StdRng::from_rng(&mut rand::rng())
+}
+
 fn fnv1a64(input: &str) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
+    extend_fnv1a64(0xcbf29ce484222325, input.as_bytes())
+}
+
+fn extend_fnv1a64(mut h: u64, input: &[u8]) -> u64 {
     const PRIME: u64 = 0x100000001b3;
-    let mut h = OFFSET;
-    for &b in input.as_bytes() {
+    for &b in input {
         h ^= b as u64;
         h = h.wrapping_mul(PRIME);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngExt;
+
+    #[test]
+    fn existing_fnv_identity_stays_unchanged() {
+        assert_eq!(fnv1a64(""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64("hello"), 0xa430d84680aabd0b);
+    }
+
+    #[test]
+    fn post_link_stream_is_repeatable_and_separated_by_seed_domain_and_input() {
+        let sample =
+            |seed, domain, input| for_post_link(Some(seed), domain, input).random::<[u8; 32]>();
+        let first = sample(0, "pe_section_names", b"section table");
+        assert_eq!(first, sample(0, "pe_section_names", b"section table"));
+        assert_ne!(first, sample(1, "pe_section_names", b"section table"));
+        assert_ne!(first, sample(0, "another_domain", b"section table"));
+        assert_ne!(first, sample(0, "pe_section_names", b"other table"));
+    }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "pe-section-probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pe_section_probe"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "pe-section-probe"
+path = "src/main.rs"
+
+[profile.release]
+panic = "unwind"

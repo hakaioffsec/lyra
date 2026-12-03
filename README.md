@@ -3,7 +3,7 @@
 Lyra applies opt-in LLVM IR obfuscation to selected Rust crates through Cargo,
 without changing their source. It transforms compiler output, lowers it to
 objects, and replaces the selected linker inputs or library archive members.
-An optional post-link step strips validated Rich build metadata from Windows PE outputs.
+Optional post-link steps strip Rich build metadata and randomize standard section labels in Windows PE outputs.
 Obfuscation changes representation; it does not guarantee resistance to analysis
 or keep runtime plaintext secret.
 
@@ -267,8 +267,8 @@ change code/data, remove imports or alter the entry point. File size and overlay
 bytes stay unchanged. An existing nonzero PE checksum is recomputed; a zero
 checksum stays zero.
 
-Valid unsigned images without a Rich Header are copied unchanged and reported
-as absent, not transformed. Malformed or ambiguous structures are errors, with
+With Rich stripping alone, valid unsigned images without a Rich Header are copied
+unchanged and reported as absent, not transformed. Malformed or ambiguous Rich structures are errors, with
 bounded parsing: the PE signature must lie within the first 1 MiB, with at most
 64 marker/candidate attempts, 1–96 sections, and a file size at most 4 GiB−1.
 Signed images
@@ -285,6 +285,45 @@ libraries are copied as before and are not stripped.
 This removes one source of build provenance. Rich absence is itself observable;
 timestamps, PDB paths, imports and other fingerprints remain. It is neither
 anonymization nor a guarantee against identification or detection.
+
+## PE section-name randomization
+
+`--randomize-section-names` changes **labels only**, after linking, in the final
+native Windows EXE/DLL copy. It is not an LLVM pass or section reordering. Combine
+it with Rich Header stripping in one validated, staged output transaction:
+
+```sh
+lyra --project ./app --output ./app-clean.exe \
+  --target x86_64-pc-windows-msvc \
+  --randomize-section-names --strip-rich-header --seed 42
+```
+
+Only exact canonical, NUL-padded `.text`, `.rdata`, `.data`, `.bss`, `.pdata`,
+`.xdata`, `.rsrc`, `.reloc`, `.idata` and `.edata` labels qualify. Every eligible
+eight-byte `Name` field becomes a dot plus seven lowercase ASCII letters/digits,
+distinct from all original names and other generated names. TLS/CRT, custom,
+unknown, case-variant, unusually padded and COFF string-table names stay intact.
+No eligible sections means an explicitly reported no-op.
+
+Section count/order, RVAs, file offsets, sizes, permissions, entry point,
+directories, code/data and overlays remain unchanged. This does not hide section
+meaning: permissions and directory addresses still identify their roles. Programs
+or tools that inspect their own section labels are **outside the contract**, even
+if they depend on a conventional name such as `.text`.
+
+`--seed` uses a separate `pe_section_names` domain and the **original section
+table**, not output paths, linker timestamps, Rich bytes or the PE checksum.
+The same seed/table gives the same names, with Rich stripping on or off.
+Without a seed, choices use OS entropy; no uniqueness across builds is promised.
+Already randomized names are not in the allowlist and normally remain unchanged.
+
+The existing PE bounds, signature refusal, checksum policy and atomic publication
+rules apply. Section naming additionally requires native user-mode GUI/CUI
+images; system, driver and managed/CLR images are refused. Use before embedded
+or catalog signing. A names-only operation neither parses nor modifies Rich
+metadata; when both options are selected, absent Rich metadata does not prevent
+section renaming. Both operations report their own results, with one checksum
+repair if needed. The Cargo source and DLL import libraries are preserved.
 
 ## Build and install
 
@@ -388,6 +427,12 @@ Rich Header checks have a focused `--suite rich-header` entrypoint. Native Windo
 cases inspect genuine MSVC headers, compare every byte outside the allowed patch
 locations, and execute EXE/DLL reference and stripped outputs. Other native hosts
 check early CLI rejection; portable Rust tests cover PE parsing and publication.
+`--suite pe-section-names` adds fixed-seed/repeat/unseeded and composed PE profiles.
+The native Windows fixture checks resources, thread-local isolation, caught
+unwinding, static pointers and DLL relocation away from its preferred image base.
+An independent oracle permits changes only in eligible name fields, an explicitly
+selected Rich record and an existing nonzero checksum. Other hosts exercise
+early CLI refusal rather than claiming Windows loader qualification.
 Check that timed functions and literal sites were actually selected; module-level
 coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,

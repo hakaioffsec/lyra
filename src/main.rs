@@ -6,7 +6,7 @@
 // version. See LICENSE and the generated-output permission in LICENSE-EXCEPTION.md.
 
 mod obfuscator;
-mod pe_rich;
+mod pe;
 
 use obfuscator::import_obfuscation::{validate_mappings, ImportMapping};
 
@@ -71,7 +71,7 @@ impl CrateKind {
 #[command(
     name = "lyra",
     about = "LLVM-based code obfuscator for Rust",
-    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates and optional Rich Header stripping to final Windows PE outputs. Coverage, runtime cost, and analysis resistance depend on the pass and workload."
+    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates and optional metadata cleanup to final Windows PE outputs. Coverage, runtime cost, and analysis resistance depend on the pass and workload."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -183,6 +183,11 @@ struct Args {
     #[arg(long)]
     strip_rich_header: bool,
 
+    /// Randomize standard section labels in the final native Windows EXE/DLL copy.
+    /// Preserves TLS/CRT/custom names and layout; rejects signed/managed/system images.
+    #[arg(long)]
+    randomize_section_names: bool,
+
     /// Keep intermediate files for debugging
     #[arg(long)]
     keep_temps: bool,
@@ -206,8 +211,8 @@ struct Args {
     #[arg(long)]
     verbose_link: bool,
 
-    /// Master RNG seed for all randomised passes. If set, every pass
-    /// derives its RNG deterministically from the seed and module inputs.
+    /// Master RNG seed for IR passes and PE section names. If set, every pass
+    /// derives its RNG from the seed and IR module inputs or original PE section table.
     /// Without this flag, passes use fresh OS entropy. Neither setting
     /// guarantees artifact uniqueness on every build.
     #[arg(long, value_name = "U64")]
@@ -262,18 +267,22 @@ impl Args {
 }
 
 fn validate_post_link_options(args: &Args) -> Result<()> {
-    if args.strip_rich_header {
-        anyhow::ensure!(
-            args.target
-                .as_deref()
-                .is_some_and(|target| target.contains("-windows-")),
-            "--strip-rich-header requires a Windows target"
-        );
-        anyhow::ensure!(
-            args.effective_kind() != CrateKind::Staticlib,
-            "--strip-rich-header does not support staticlib archives; select a linked EXE or DLL"
-        );
-    }
+    let flags = match (args.strip_rich_header, args.randomize_section_names) {
+        (false, false) => return Ok(()),
+        (true, false) => "--strip-rich-header",
+        (false, true) => "--randomize-section-names",
+        (true, true) => "--strip-rich-header and --randomize-section-names",
+    };
+    anyhow::ensure!(
+        args.target
+            .as_deref()
+            .is_some_and(|target| target.contains("-windows-")),
+        "{flags} requires a Windows target"
+    );
+    anyhow::ensure!(
+        args.effective_kind() != CrateKind::Staticlib,
+        "{flags} does not support staticlib archives; select a linked EXE or DLL"
+    );
     Ok(())
 }
 
@@ -371,6 +380,9 @@ fn main() -> Result<()> {
     }
     if args.strip_rich_header {
         println!("[*] Post-link: Rich Header stripping (final PE output only)");
+    }
+    if args.randomize_section_names {
+        println!("[*] Post-link: PE section-name randomization (standard labels only)");
     }
     println!();
 
@@ -555,18 +567,31 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
             cargo_out.display()
         );
     }
-    if args.strip_rich_header {
-        match pe_rich::copy_stripped(&cargo_out, &args.output)? {
-            pe_rich::StripOutcome::Absent => {
-                println!("[lyra] Rich header: absent; copied without changes");
+    if args.strip_rich_header || args.randomize_section_names {
+        let report = pe::copy_processed(
+            &cargo_out,
+            &args.output,
+            pe::Options {
+                strip_rich_header: args.strip_rich_header,
+                randomize_section_names: args.randomize_section_names,
+                seed: args.seed,
+            },
+        )?;
+        if let Some(rich) = report.rich {
+            match rich {
+                pe::RichOutcome::Absent => println!("[lyra] Rich header: absent; no Rich bytes changed"),
+                pe::RichOutcome::Stripped { offset, bytes } => println!(
+                    "[lyra] Rich header: stripped {bytes} bytes at file offset 0x{offset:x} (PE checksum updated: {})",
+                    report.checksum_updated,
+                ),
             }
-            pe_rich::StripOutcome::Stripped {
-                offset,
-                bytes,
-                checksum_updated,
-            } => println!(
-                "[lyra] Rich header: stripped {bytes} bytes at file offset 0x{offset:x} (PE checksum updated: {checksum_updated})"
-            ),
+        }
+        if let Some(sections) = report.sections {
+            println!(
+                "[lyra] PE section names: renamed {}/{} sections; preserved {} names (PE checksum updated: {})",
+                sections.renamed, sections.considered, sections.considered - sections.renamed,
+                report.checksum_updated,
+            );
         }
     } else {
         if let Some(parent) = args.output.parent() {
@@ -1235,6 +1260,49 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_names_require_windows_linked_outputs_alone_or_composed() {
+        for flags in [
+            vec!["--randomize-section-names"],
+            vec!["--randomize-section-names", "--strip-rich-header"],
+        ] {
+            for target in [
+                "aarch64-apple-darwin",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-pc-windows-msvc",
+                "x86_64-pc-windows-gnu",
+                "x86_64-pc-windows-gnullvm",
+            ] {
+                for kind in ["bin", "cdylib", "dylib", "staticlib"] {
+                    let args = Args::try_parse_from(
+                        [
+                            "lyra",
+                            "--project",
+                            ".",
+                            "--output",
+                            "out",
+                            "--target",
+                            target,
+                            "--crate-type",
+                            kind,
+                        ]
+                        .into_iter()
+                        .chain(flags.iter().copied()),
+                    )
+                    .unwrap();
+                    let result = validate_post_link_options(&args);
+                    if !target.contains("-windows-") {
+                        assert!(result.unwrap_err().to_string().contains("Windows target"));
+                    } else if kind == "staticlib" {
+                        assert!(result.unwrap_err().to_string().contains("staticlib"));
+                    } else {
+                        result.unwrap();
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rich_header_stripping_requires_windows_linked_output() {
