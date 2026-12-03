@@ -8,6 +8,7 @@
 - `src/obfuscator/`: twelve passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `build.rs`: LLVM C++ bridges.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
+- `src/pe_rich.rs`: bounded Rich Header validation and transactional PE output cleanup.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
@@ -307,6 +308,23 @@ environment; it is not a general local installer.
   `gnullvm` target selection while using LLVM's Windows GNU ABI spelling for lowering.
 - Keep LTO off and one codegen unit for the main-object substitution contract.
   Mixed `cdylib`/`rlib` outputs need both replacements. `staticlib` is pass-through.
+- `--strip-rich-header` is post-link metadata cleanup, not an LLVM pass. Validate
+  Windows linked-output scope before Cargo work; reject `staticlib` and non-Windows
+  targets. Do not forward this flag into IR processing or count it among the twelve
+  IR stages. Only strip the delivered EXE/DLL copy; retain the Cargo original and
+  unmodified import libraries. No stripping defaults or seed-dependent behavior.
+- Validate PE32/PE32+ image/header/section bounds and a unique, checksum-valid Rich
+  structure before publication. Bound DOS-area scanning and candidate work. Zero
+  only encoded DanS/padding/records and the Rich/key trailer, preserving other DOS
+  bytes, e_lfanew, section offsets, imports/exports, entry point, payload and overlays.
+  Recompute a nonzero PE checksum; preserve zero. Absent headers are byte-identical
+  no-ops, never transformed coverage. Malformed/ambiguous inputs fail closed.
+- Refuse embedded certificate-table entries rather than invalidating or removing
+  Authenticode. Strip before embedded or catalog signing. Stage a private sibling
+  file and publish atomically, preserving permissions, source and existing output
+  on failure; reject output paths resolving to the source. Test real MSVC EXE/DLL
+  runtime equivalence and exact allowed byte differences, plus portable parser,
+  checksum, signature, ambiguity and publication failure cases.
 - Preserve full LLVM local names, including names sharing a 1,024-byte prefix.
 - String encryption excludes TLS templates and marked pre-constructor dependencies.
   Annotate each cross-module pre-constructor entry definition with

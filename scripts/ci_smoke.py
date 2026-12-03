@@ -17,6 +17,8 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 
+from rich_header_oracle import compare_stripped
+
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
@@ -122,7 +124,8 @@ class Runner:
         # Only log harness-controlled variables; never serialize the host environment.
         relevant = {key: env[key] for key in ("LYRA_LLVM_BIN", "CARGO_PROFILE_RELEASE_LTO",
                     "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_NET_OFFLINE", "TMPDIR", "TEMP", "TMP")}
-        relevant.update({key: env[key] for key in ("RUSTUP_TOOLCHAIN", "LYRA_COVERAGE", "LYRA_SEED") if key in env})
+        relevant.update({key: env[key] for key in ("RUSTUP_TOOLCHAIN", "LYRA_COVERAGE", "LYRA_SEED",
+                                                  "CARGO_ENCODED_RUSTFLAGS") if key in env})
         argv = [str(arg) for arg in argv]
         metadata = {"argv": argv, "cwd": str(cwd), "env": relevant, "timeout_seconds": timeout}
         command_log = directory / f"{label}.command.json"
@@ -202,9 +205,9 @@ class Runner:
         for binary in (self.lyra, self.lyra.with_name("lyra_wrapper" + EXE), self.lyra.with_name("lyra_linker" + EXE)):
             require(binary.is_file(), f"missing native binary: {binary}; build cargo --bins first")
 
-    def execute(self, directory, artifact, fixture):
+    def execute(self, directory, artifact, fixture, *, label="runtime"):
         command = [artifact] if fixture == "test_project" else [sys.executable, ROOT / "scripts/probe_cdylib.py", artifact]
-        actual, stderr = self.run(directory, "runtime", command, cwd=directory, timeout=30, capture=True)
+        actual, stderr = self.run(directory, label, command, cwd=directory, timeout=30, capture=True)
         expected = STDOUT if fixture == "test_project" else b"cdylib ABI and loader-time greeting passed\n"
         # Windows Python writes CRLF; accept only that platform's newline encoding.
         if os.name == "nt":
@@ -267,6 +270,162 @@ class Runner:
             target = project / "target"
             if target.exists():
                 shutil.rmtree(target)
+
+    def rich_header_rejection(self, directory, target, kind):
+        sentinel = b"untouched Rich rejection sentinel\n"
+        project = directory / "project with spaces"
+        output = directory / "uncreated output" / "artifact"
+        command = [self.lyra, "--project", project, "--output", output, "--target", target,
+                   "--crate-type", kind, "--strip-rich-header"]
+        reason = b"staticlib" if kind == "staticlib" else b"windows"
+        # A nonexistent project proves validation precedes metadata/Cargo access;
+        # a populated target cache and destination prove rejection is non-destructive.
+        for state in ("missing", "existing"):
+            if state == "existing":
+                (project / "target").mkdir(parents=True)
+                (project / "Cargo.toml").write_bytes(sentinel)
+                (project / "target" / "preserve").write_bytes(sentinel)
+                output.parent.mkdir()
+                output.write_bytes(sentinel)
+            stdout, stderr = self.run(directory, state, command, cwd=directory, timeout=30,
+                                      capture=True, expected_codes=(1, 2))
+            diagnostic = (stdout + stderr).lower()
+            require(b"--strip-rich-header" in diagnostic and reason in diagnostic,
+                    f"expected early Rich configuration rejection, got {diagnostic!r}")
+            require(b"unknown flag" not in diagnostic and b"unexpected argument" not in diagnostic,
+                    "public --strip-rich-header was not recognized")
+            if state == "missing":
+                require(not project.exists() and not output.parent.exists(),
+                        "invalid Rich configuration created a project or output directory")
+            else:
+                contents = {path.relative_to(project).as_posix(): path.read_bytes()
+                            for path in project.rglob("*") if path.is_file()}
+                require(contents == {"Cargo.toml": sentinel, "target/preserve": sentinel}
+                        and output.read_bytes() == sentinel,
+                        "invalid Rich configuration mutated the project, Cargo cache or output")
+
+    def rich_header_ir_rejection(self, directory):
+        original = directory / "original.ll"
+        output = directory / "output.ll"
+        source = b"define i32 @main() { ret i32 0 }\n"
+        sentinel = b"untouched IR output\n"
+        original.write_bytes(source)
+        output.write_bytes(sentinel)
+        stdout, stderr = self.run(directory, "reject-ir", [self.lyra, "__obfuscate-ir", original,
+                                 output, "--strip-rich-header"], timeout=30, capture=True,
+                                 expected_codes=(1, 2))
+        diagnostic = (stdout + stderr).lower()
+        require(b"--strip-rich-header" in diagnostic and b"unknown flag" in diagnostic,
+                f"post-link flag was not rejected as an IR flag: {diagnostic!r}")
+        require(original.read_bytes() == source and output.read_bytes() == sentinel,
+                "rejected post-link IR flag mutated its input or output")
+
+    def rich_header_fixture(self, fixture):
+        project = self.output / "rich-header" / fixture / "project with spaces"
+        is_bin = fixture == "test_project"
+        artifact_name = "test_project.exe" if is_bin else "test_dll.dll"
+        baseline_stdout = None
+
+        def baseline(directory):
+            nonlocal baseline_stdout
+            shutil.copytree(ROOT / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
+            self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release",
+                     "--target", self.target, *(["--bin", "test_project"] if is_bin else ["--lib"])],
+                     cwd=project)
+            artifact = directory / artifact_name
+            shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
+            require(CANARIES[fixture] in artifact.read_bytes(), "baseline lacks its plaintext canary")
+            baseline_stdout = self.execute(directory, artifact, fixture)
+
+        try:
+            if not self.case(f"rich-header/{fixture}/baseline", baseline):
+                return
+            profiles = (("strip-only", [], False),
+                        ("strip-string-constant-checksum", ["--string-enc", "--constant-blind"], True))
+            for profile, flags, checksum_required in profiles:
+                def transformed(directory):
+                    artifact = directory / artifact_name
+                    command = [self.lyra, "--project", project, "--output", artifact,
+                               "--target", self.target, "--crate-type", "bin" if is_bin else "cdylib",
+                               "--seed", "0", "--keep-temps", "--strip-rich-header", *flags]
+                    if is_bin:
+                        command += ["--bin", "test_project"]
+                    # MSVC /RELEASE asks the actual linker to emit a nonzero PE checksum;
+                    # no binary patching or private transformation entrypoint is involved.
+                    previous = self.env.get("CARGO_ENCODED_RUSTFLAGS")
+                    if checksum_required:
+                        self.env["CARGO_ENCODED_RUSTFLAGS"] = "-Clink-arg=/RELEASE"
+                    try:
+                        self.run(directory, "lyra", command, cwd=project)
+                    finally:
+                        if previous is None:
+                            self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                        else:
+                            self.env["CARGO_ENCODED_RUSTFLAGS"] = previous
+                    cargo_source = project / "target" / self.target / "release" / artifact_name
+                    reference = directory / "cargo-source"
+                    reference.mkdir()
+                    shutil.copy2(cargo_source, reference / artifact_name)
+                    source, delivered = cargo_source.read_bytes(), artifact.read_bytes()
+                    require(not cargo_source.samefile(artifact), "delivery aliases the Cargo source")
+                    evidence = compare_stripped(source, delivered, checksum_required=checksum_required)
+                    summary = (directory / "lyra.stdout.log").read_text(encoding="utf-8")
+                    outcome = re.search(r"Rich header: stripped (\d+) bytes at file offset 0x([0-9a-f]+)"
+                                        r" \(PE checksum updated: (true|false)\)", summary)
+                    require(outcome is not None
+                            and int(outcome[1]) == evidence["rich_bytes"]
+                            and int(outcome[2], 16) == evidence["rich_offset"]
+                            and (outcome[3] == "true") == checksum_required,
+                            "public CLI did not accurately report the actual Rich transformation")
+                    require((CANARIES[fixture] not in source) == ("--string-enc" in flags),
+                            "combined/strip-only profile did not preserve the requested IR behavior")
+                    if not is_bin:
+                        import_source = cargo_source.with_suffix(".dll.lib")
+                        import_output = artifact.with_suffix(".dll.lib")
+                        require(import_source.is_file() and import_output.is_file(),
+                                "MSVC DLL profile did not retain and deliver its import library")
+                        import_bytes = import_source.read_bytes()
+                        require(import_output.read_bytes() == import_bytes,
+                                "delivered DLL import library differs from Cargo's original")
+                        shutil.copy2(import_source, reference / import_source.name)
+                        evidence["import_library_bytes"] = len(import_bytes)
+                    original_stdout = self.execute(directory, cargo_source, fixture, label="cargo-source-runtime")
+                    stripped_stdout = self.execute(directory, artifact, fixture, label="stripped-runtime")
+                    require(original_stdout == stripped_stdout == baseline_stdout,
+                            "Rich stripping or combined IR passes changed native runtime results")
+                    require(cargo_source.read_bytes() == source,
+                            "the original Rich-bearing Cargo image was not preserved")
+                    if not is_bin:
+                        require(import_source.read_bytes() == import_bytes,
+                                "the original Cargo import library was not preserved")
+                    ir_files = sorted((directory / "tmp").rglob("*.obf.ll"))
+                    require(bool(ir_files), "Rich profile did not exercise the public Cargo pipeline")
+                    for index, ir in enumerate(ir_files):
+                        self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
+                                 "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir],
+                                 timeout=60)
+                    evidence.update(source=str(reference / artifact_name), delivered=str(artifact),
+                                    profile=profile, native_target=self.target)
+                    (directory / "rich-header.json").write_text(
+                        json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+                    shutil.rmtree(directory / "tmp")
+                self.case(f"rich-header/{fixture}/{profile}/seed-0", transformed)
+        finally:
+            # Retain source snapshots and delivered binaries in each case, not the build cache.
+            target = project / "target"
+            if target.exists():
+                shutil.rmtree(target)
+
+    def rich_header(self):
+        for kind in ("bin", "cdylib", "dylib"):
+            self.case(f"rich-header/reject-non-windows-{kind}",
+                      lambda directory: self.rich_header_rejection(directory, "x86_64-unknown-linux-gnu", kind))
+        self.case("rich-header/reject-staticlib",
+                  lambda directory: self.rich_header_rejection(directory, "x86_64-pc-windows-msvc", "staticlib"))
+        self.case("rich-header/reject-ir", self.rich_header_ir_rejection)
+        if os.name == "nt":
+            for fixture in CANARIES:
+                self.rich_header_fixture(fixture)
 
     def hyphenated_workspace(self):
         project = self.output / "hyphenated-workspace" / "project with spaces"
@@ -813,7 +972,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "imports"), default="smoke")
+    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header"), default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
@@ -830,10 +989,19 @@ def main():
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
     runner = Runner(args.output, llvm_bin, args.lyra.resolve())
     try:
+        if args.suite == "rich-header":
+            def rich_preflight(directory):
+                require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
+                if os.name == "nt":
+                    runner.preflight(directory)
+            if runner.case("preflight", rich_preflight):
+                runner.rich_header()
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
             runner.import_obfuscation()
             if args.suite == "imports":
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            runner.rich_header()
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.advanced_mba()
