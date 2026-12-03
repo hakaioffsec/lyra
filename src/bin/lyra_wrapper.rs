@@ -39,6 +39,7 @@
 //                           `lyra __obfuscate-ir` (e.g. "--string-enc")
 //   LYRA_DEBUG              if set, print extra diagnostics
 
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,9 @@ use std::process::{exit, Command};
 
 #[path = "../audit.rs"]
 mod audit;
+
+#[path = "../import_link_options.rs"]
+mod import_link_options;
 
 fn main() {
     let all: Vec<String> = env::args().skip(1).collect();
@@ -81,9 +85,8 @@ fn main() {
 
     let targets = env::var("LYRA_OBFUSCATE_CRATES").unwrap_or_default();
 
-    let should_obfuscate = targets.split(',').any(|target| target.trim() == crate_name)
-        && find_opt_value(rustc_args, "--target")
-            .is_some_and(|target| env::var("LYRA_TARGET").is_ok_and(|expected| target == expected));
+    let target = env::var("LYRA_TARGET").unwrap_or_default();
+    let should_obfuscate = is_selected_target(rustc_args, &crate_name, &targets, &target);
     // Cargo compiles build dependencies for the host without --target. Never
     // lower those with the deployment target, even when the package is selected.
 
@@ -117,6 +120,23 @@ fn main() {
         .iter()
         .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
     let is_rlib_output = crate_types.iter().any(|t| t == "lib" || t == "rlib");
+
+    let import_mode = import_link_options::import_mode_enabled(
+        &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
+    );
+    let configured = match import_rustc_args(
+        rustc_args,
+        is_linked_output || is_rlib_output,
+        &target,
+        import_mode,
+    ) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("lyra_wrapper: {error}");
+            exit(1);
+        }
+    };
+    let rustc_args = configured.as_ref();
 
     if debug {
         eprintln!(
@@ -633,6 +653,52 @@ fn compile_ir_to_obj(
 // rustc arg parsing helpers
 // ---------------------------------------------------------------------------
 
+fn is_selected_target(args: &[String], crate_name: &str, crates: &str, target: &str) -> bool {
+    crates.split(',').any(|name| name.trim() == crate_name)
+        && find_opt_value(args, "--target").is_some_and(|actual| actual == target)
+}
+
+/// Add native dependencies to rustc itself, including rlib metadata. Appending
+/// only at the final linker would lose them in unselected downstream consumers.
+fn import_rustc_args<'a>(
+    args: &'a [String],
+    selected: bool,
+    target: &str,
+    enabled: bool,
+) -> Result<Cow<'a, [String]>, &'static str> {
+    if !selected || !enabled {
+        return Ok(Cow::Borrowed(args));
+    }
+    let library = if target.contains("windows") {
+        // Link arguments are additive: inspect every value, not only the last.
+        for option in codegen_options(args) {
+            if option
+                .strip_prefix("link-arg=")
+                .or_else(|| option.strip_prefix("link-args="))
+                .is_some_and(import_link_options::has_windows_delay_load)
+            {
+                return Err("--import-obfuscate does not support Windows delay-load configuration");
+            }
+        }
+        "kernel32"
+    } else if target.contains("linux") || target.contains("darwin") {
+        if reloc_model_for(args) != "pic" {
+            return Err("--import-obfuscate requires PIC relocation on POSIX; explicit non-PIC flags are not overridden");
+        }
+        if target.contains("darwin") {
+            "System"
+        } else {
+            "dl"
+        }
+    } else {
+        return Ok(Cow::Borrowed(args));
+    };
+    let mut configured = args.to_vec();
+    configured.push("-l".to_owned());
+    configured.push(format!("dylib={library}"));
+    Ok(Cow::Owned(configured))
+}
+
 fn find_opt_value(args: &[String], name: &str) -> Option<String> {
     // Accept both "--name VALUE" and "--name=VALUE"
     let mut i = 0;
@@ -680,14 +746,23 @@ fn reloc_model_for(rustc_args: &[String]) -> String {
     }
 }
 
-/// Find `-C KEY=VAL` or `-CKEY=VAL`, with rustc's last-option precedence.
-fn find_c_value(args: &[String], key: &str) -> Option<String> {
-    args.iter().enumerate().rev().find_map(|(index, argument)| {
-        let option = if argument == "-C" {
-            args.get(index + 1)?.as_str()
+/// rustc accepts short and long codegen-option spellings. Keep the original
+/// sequence so additive link-args and last-wins options use the same parser.
+fn codegen_options(args: &[String]) -> impl DoubleEndedIterator<Item = &str> {
+    args.iter().enumerate().filter_map(|(index, argument)| {
+        if argument == "-C" || argument == "--codegen" {
+            args.get(index + 1).map(String::as_str)
         } else {
-            argument.strip_prefix("-C")?
-        };
+            argument
+                .strip_prefix("-C")
+                .or_else(|| argument.strip_prefix("--codegen="))
+        }
+    })
+}
+
+/// Find a codegen option with rustc's last-option precedence.
+fn find_c_value(args: &[String], key: &str) -> Option<String> {
+    codegen_options(args).rev().find_map(|option| {
         option
             .strip_prefix(key)?
             .strip_prefix('=')
@@ -766,6 +841,124 @@ fn merge_emit_with_llvm_ir(existing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_runtime_is_target_only_and_retained_in_rlib_arguments() {
+        for (target, library) in [
+            ("x86_64-unknown-linux-gnu", "dylib=dl"),
+            ("aarch64-apple-darwin", "dylib=System"),
+            ("x86_64-pc-windows-msvc", "dylib=kernel32"),
+            ("x86_64-pc-windows-gnu", "dylib=kernel32"),
+            ("x86_64-pc-windows-gnullvm", "dylib=kernel32"),
+        ] {
+            let host = [
+                "--crate-name=provider_user",
+                "--crate-type=rlib",
+                "--emit=link",
+            ]
+            .map(str::to_owned);
+            let host_selected = is_selected_target(&host, "provider_user", "provider_user", target);
+            assert!(!host_selected);
+            assert_eq!(
+                import_rustc_args(&host, host_selected, target, true)
+                    .unwrap()
+                    .as_ref(),
+                host.as_slice()
+            );
+            let mut args = host.to_vec();
+            args.push(format!("--target={target}"));
+            args.extend(
+                ["-C", "linker=tool path/driver", "-Clink-arg=ordinary.lib"].map(str::to_owned),
+            );
+            let selected = is_selected_target(&args, "provider_user", "provider_user", target);
+            assert!(selected);
+            let configured = import_rustc_args(&args, selected, target, true).unwrap();
+            assert_eq!(&configured[..args.len()], args.as_slice());
+            assert_eq!(&configured[args.len()..], ["-l", library]);
+            assert_eq!(
+                find_c_value(&configured, "linker").as_deref(),
+                Some("tool path/driver")
+            );
+            assert_eq!(
+                import_rustc_args(&args, selected, target, false)
+                    .unwrap()
+                    .as_ref(),
+                args.as_slice()
+            );
+            assert!(!is_selected_target(&args, "provider_user", "other", target));
+            assert!(!is_selected_target(
+                &args,
+                "provider_user",
+                "provider_user",
+                "other-target"
+            ));
+        }
+    }
+
+    #[test]
+    fn import_pic_validation_uses_last_explicit_relocation_without_overriding_it() {
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            for model in ["static", "dynamic-no-pic", "ropi", "rwpi"] {
+                let args = [
+                    "-Crelocation-model=pic".to_owned(),
+                    format!("-Crelocation-model={model}"),
+                ];
+                assert!(import_rustc_args(&args, true, target, true).is_err());
+                assert!(import_rustc_args(&args, false, target, true).is_ok());
+                assert!(import_rustc_args(&args, true, target, false).is_ok());
+            }
+            for model in ["pic", "pie"] {
+                let args = [
+                    "-Crelocation-model=static".to_owned(),
+                    "-C".to_owned(),
+                    format!("relocation-model={model}"),
+                ];
+                let configured = import_rustc_args(&args, true, target, true).unwrap();
+                assert_eq!(&configured[..args.len()], args.as_slice());
+                assert_eq!(reloc_model_for(&configured), "pic");
+            }
+        }
+    }
+
+    #[test]
+    fn import_windows_rejects_each_additive_visible_delay_argument() {
+        for flag in [
+            "-Clink-arg=/DELAYLOAD:provider.dll",
+            "-Clink-args=ordinary.lib -Wl,--delayload,provider.dll",
+        ] {
+            let args = [flag, "-C", "link-arg=ordinary.lib"].map(str::to_owned);
+            assert!(import_rustc_args(&args, true, "x86_64-pc-windows-msvc", true).is_err());
+            assert!(import_rustc_args(&args, true, "x86_64-pc-windows-msvc", false).is_ok());
+            assert!(import_rustc_args(&args, false, "x86_64-pc-windows-msvc", true).is_ok());
+        }
+        let args = ["-C", "link-arg=/delayload:provider.dll"].map(str::to_owned);
+        assert!(import_rustc_args(&args, true, "x86_64-pc-windows-msvc", true).is_err());
+        // This is not a Windows link; do not interpret unrelated platform flags.
+        assert!(import_rustc_args(&args, true, "x86_64-unknown-linux-gnu", true).is_ok());
+        let args = [
+            "--codegen",
+            "link-args=/DELAYLOAD:provider.dll",
+            "-Clink-arg=ordinary.lib",
+        ]
+        .map(str::to_owned);
+        assert!(import_rustc_args(&args, true, "x86_64-pc-windows-msvc", true).is_err());
+        let args = ["--codegen=relocation-model=static"].map(str::to_owned);
+        assert!(import_rustc_args(&args, true, "aarch64-apple-darwin", true).is_err());
+        let args = [
+            "-Crelocation-model=static",
+            "--codegen=relocation-model=pie",
+            "-Clinker=old",
+            "--codegen",
+            "linker=tool path/driver",
+        ]
+        .map(str::to_owned);
+        let configured = import_rustc_args(&args, true, "aarch64-apple-darwin", true).unwrap();
+        assert_eq!(reloc_model_for(&configured), "pic");
+        assert_eq!(
+            find_c_value(&configured, "linker").as_deref(),
+            Some("tool path/driver")
+        );
+    }
 
     #[test]
     fn codegen_options_preserve_last_explicit_linker_and_relocation() {

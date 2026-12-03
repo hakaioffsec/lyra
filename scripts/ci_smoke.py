@@ -26,6 +26,21 @@ TEN_FLAGS = [NATIVE_FLAGS[0], "--virtualize", *NATIVE_FLAGS[1:]]
 TEN_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in TEN_FLAGS]
 FLAGS = [*TEN_FLAGS, "--constant-blind"]
 ADVANCED_FLAGS = [*TEN_ADVANCED_FLAGS, "--constant-blind"]
+IMPORT_TARGETS = ("lyra_secret_scalar_7C9A", "lyra_secret_aggregate_7C9A",
+                  "lyra_secret_error_7C9A", "lyra_secret_throw_7C9A")
+IMPORT_EXCLUSIONS = tuple("lyra_excluded_" + name for name in
+                          ("startup", "pure", "const", "address", "weak", "data", "variadic"))
+
+
+def import_flags(targets=IMPORT_TARGETS):
+    return ["--import-obfuscate", *[arg for name in targets
+                                  for arg in ("--import-map", name + "=lyra_provider_anchor")]]
+
+
+IMPORT_PROFILES = {"import-only": import_flags(),
+                   "import-constant": [*import_flags(), "--constant-blind"],
+                   "all-twelve": [*import_flags(), *FLAGS],
+                   "all-twelve-advanced": [*import_flags(), *ADVANCED_FLAGS]}
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -99,7 +114,7 @@ class Runner:
         print(f"{result['status'].upper()}: {name}", flush=True)
         return result["status"] == "passed"
 
-    def run(self, directory, label, argv, cwd=ROOT, timeout=600, capture=False):
+    def run(self, directory, label, argv, cwd=ROOT, timeout=600, capture=False, expected_codes=(0,)):
         temporary = directory / "tmp"
         temporary.mkdir(exist_ok=True)
         overrides = {key: str(temporary) for key in ("TMPDIR", "TEMP", "TMP")}
@@ -157,7 +172,7 @@ class Runner:
                     ending = stream.read()
                 path.write_bytes(beginning + b"\n[log truncated]\n" + ending)
         require(not metadata.get("timed_out"), f"{label} exceeded {timeout}s; see {command_log}")
-        require(process.returncode == 0, f"{label} exited {process.returncode}; see {stderr}")
+        require(process.returncode in expected_codes, f"{label} exited {process.returncode}; expected {expected_codes}; see {stderr}")
         if capture:
             require(stdout.stat().st_size <= 65536 and stderr.stat().st_size <= 65536,
                     f"{label} produced unexpectedly large runtime/version output")
@@ -517,10 +532,288 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    def import_toolchain(self, directory):
+        flags = [f"--target={self.target}"]
+        if sys.platform == "darwin":
+            sdk, _ = self.run(directory, "native-sdk", ["xcrun", "--show-sdk-path"], capture=True)
+            flags += ["-isysroot", sdk.decode().strip()]
+        return flags
+
+    def import_shared_name(self, stem):
+        return stem + ".dll" if os.name == "nt" else "lib" + stem + (
+            ".dylib" if sys.platform == "darwin" else ".so")
+
+    def import_link(self, directory, label, inputs, artifact, toolchain, *, shared=False, provider=None, extra=()):
+        flags = list(toolchain)
+        if shared:
+            flags += ["-dynamiclib" if sys.platform == "darwin" else "-shared"]
+            if sys.platform == "darwin":
+                flags += ["-Wl,-install_name,@rpath/" + artifact.name]
+            elif os.name == "nt":
+                flags += ["-Wl,/IMPLIB:" + str(artifact.with_suffix(".lib"))]
+            else:
+                flags += ["-Wl,-soname," + artifact.name]
+        if os.name != "nt":
+            flags += ["-pthread", "-Wl,-rpath," + ("@loader_path" if sys.platform == "darwin" else "$ORIGIN")]
+        libraries = ([str(provider.with_suffix(".lib"))] if os.name == "nt" else [str(provider)]) if provider else []
+        if os.name != "nt" and sys.platform != "darwin":
+            libraries += ["-ldl"]
+        self.run(directory, label, [self.llvm_bin / ("clang++" + EXE), *flags,
+                                   *inputs, *libraries, *extra, "-o", artifact])
+
+    def import_prepare(self, directory):
+        toolchain = self.import_toolchain(directory)
+        clang = self.llvm_bin / ("clang++" + EXE)
+        common = [*toolchain, "-O1", *(["-fPIC"] if os.name != "nt" else []),
+                  "-fexceptions", "-fcxx-exceptions", "-std=c++17"]
+        provider = directory / self.import_shared_name("lyra_import_provider")
+        self.import_link(directory, "provider", [ROOT / "tests/import_provider.cpp"], provider,
+                         common, shared=True)
+        original = directory / "original.ll"
+        self.run(directory, "consumer-ir", [clang, *common, "-S", "-emit-llvm",
+                 ROOT / "tests/import_consumer.cpp", "-o", original])
+        # These TUs never reference the selected provider names.
+        driver = directory / "driver.o"
+        self.run(directory, "driver-object", [clang, *common, "-c",
+                 ROOT / "tests/import_driver.cpp", "-o", driver])
+        loader = directory / ("unload-oracle" + EXE)
+        self.import_link(directory, "unload-driver", [ROOT / "tests/import_driver.cpp"], loader,
+                         common, extra=["-DLYRA_DYNAMIC_DRIVER"])
+        return {"directory": directory, "toolchain": toolchain, "common": common,
+                "provider": provider, "original": original, "driver": driver, "loader": loader}
+
+    def import_transform(self, directory, original, flags, seed, transformed, calls, *, exclusions=False):
+        output = directory / "transformed.ll"
+        previous = {key: self.env.get(key) for key in ("LYRA_SEED", "LYRA_COVERAGE")}
+        self.env.update(LYRA_SEED=str(seed), LYRA_COVERAGE="1")
+        try:
+            stdout, _ = self.run(directory, "lyra", [self.lyra, "__obfuscate-ir",
+                                  original, output, *flags], capture=True)
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    self.env.pop(key)
+                else:
+                    self.env[key] = value
+        rows = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
+        rows = [row for row in rows if row["pass"] == "import-obfuscate"]
+        require(len(rows) == 1, "expected exactly one import coverage record")
+        row = rows[0]
+        count = len(IMPORT_EXCLUSIONS) if exclusions else len(IMPORT_TARGETS)
+        require(row["unit"] == "configured_imports" and row["considered"] == count
+                and row["transformed"] == transformed and row["skipped"] == count - transformed
+                and row["calls_rewritten"] == calls, f"unexpected import coverage: {row}")
+        if exclusions:
+            require(row["skip_reasons"].get("startup_dependency", 0) == 1,
+                    "startup call and ordinary caller of the same import must both remain untouched")
+            require(row["skip_reasons"].get("effect_contract", 0) == 2,
+                    "ordinary pure/readonly callers must be excluded")
+        self.run(directory, "opt-o2", [self.llvm_bin / ("opt" + EXE),
+                 "--non-global-value-max-name-size=-1", "-passes=default<O2>,verify",
+                 "-S", output, "-o", directory / "optimized.ll"])
+        return directory / "optimized.ll"
+
+    def import_inspect(self, directory, label, artifact, *, hidden=True, targets=IMPORT_TARGETS):
+        if os.name == "nt":
+            command = [self.llvm_bin / ("llvm-readobj" + EXE), "--coff-imports", artifact]
+        elif sys.platform == "darwin":
+            command = [self.llvm_bin / ("llvm-objdump" + EXE), "--macho", "--bind",
+                       "--lazy-bind", "--dylibs-used", artifact]
+        else:
+            command = [self.llvm_bin / ("llvm-readobj" + EXE), "--dyn-symbols", "--needed-libs", artifact]
+        self.run(directory, label, command)
+        metadata = (directory / (label + ".stdout.log")).read_bytes()
+        if sys.platform == "darwin":
+            # Modern Apple linkers can use chained fixups instead of bind opcodes;
+            # undefined Mach-O symbols still enumerate the imported names.
+            self.run(directory, label + "-undefined", [self.llvm_bin / ("llvm-nm" + EXE),
+                     "--undefined-only", "--just-symbol-name", artifact])
+            metadata += (directory / (label + "-undefined.stdout.log")).read_bytes()
+        binary = artifact.read_bytes()
+        for name in targets:
+            require((name.encode() not in metadata) == hidden, f"{name}: wrong dynamic import visibility")
+            require((name.encode() not in binary) == hidden, f"{name}: wrong full-byte visibility after O2")
+        require(b"lyra_provider_anchor" in metadata and b"lyra_import_provider" in metadata,
+                "anchor import and provider dependency must remain visible")
+        if hidden:
+            runtime = ("GetLastError", "SetLastError", "GetModuleHandleExW", "GetProcAddress", "ExitProcess") if os.name == "nt" else (
+                "dladdr", "dlopen", "dlsym", "dlclose", "_exit", "__error" if sys.platform == "darwin" else "__errno_location")
+            require(all(name.encode() in metadata for name in runtime), "resolver runtime imports disappeared")
+
+    def import_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        provider = directory / prepared["provider"].name
+        shutil.copy2(prepared["provider"], provider)
+        if os.name == "nt":
+            shutil.copy2(prepared["provider"].with_suffix(".lib"), provider.with_suffix(".lib"))
+        if flags:
+            ir = self.import_transform(directory, prepared["original"], flags, seed, 4, 4)
+        else:
+            ir = directory / "optimized.ll"
+            self.run(directory, "baseline-o2", [self.llvm_bin / ("opt" + EXE),
+                     "-passes=default<O2>,verify", "-S", prepared["original"], "-o", ir])
+        obj = directory / "consumer.o"
+        self.run(directory, "llc", [self.llvm_bin / ("llc" + EXE),
+                 "--non-global-value-max-name-size=-1", "-relocation-model=pic", "-filetype=obj", ir, "-o", obj])
+        artifact = directory / ("import-oracle" + EXE)
+        self.import_link(directory, "link-executable", [obj, prepared["driver"]], artifact,
+                         prepared["toolchain"], provider=provider)
+        shared = directory / self.import_shared_name("lyra_import_consumer")
+        self.import_link(directory, "link-consumer", [obj], shared, prepared["toolchain"],
+                         shared=True, provider=provider)
+        self.import_inspect(directory, "executable-imports", artifact, hidden=bool(flags))
+        self.import_inspect(directory, "shared-imports", shared, hidden=bool(flags))
+        self.run(directory, "abi-errors-threads-exceptions", [artifact], cwd=directory, timeout=30)
+        self.run(directory, "provider-unload", [prepared["loader"], shared], cwd=directory, timeout=30)
+        samples = []
+        for repeat in range(cost_runs):
+            stdout, _ = self.run(directory, f"per-call-cost-{repeat}", [artifact, "cost"],
+                                 cwd=directory, timeout=30, capture=True)
+            sample = json.loads(stdout)
+            require(sample["calls"] == 2000 and sample["checksum"] == 6011000
+                    and sample["nanoseconds"] > 0 and sample["cold_nanoseconds"] >= 0,
+                    "invalid cold/cached import cost oracle")
+            samples.append(sample)
+        return {"file_bytes": artifact.stat().st_size, "samples": samples,
+                "calls_per_sample": 2000, "includes": "cold_nanoseconds: first binding; nanoseconds: cached lookup, provider call and loop",
+                "artifact": str(artifact.relative_to(self.output))}
+
+    def import_failures(self, directory, prepared):
+        ir = self.import_transform(directory, prepared["original"], import_flags(), 0, 4, 4)
+        obj = directory / "consumer.o"
+        self.run(directory, "llc", [self.llvm_bin / ("llc" + EXE), "-relocation-model=pic",
+                 "-filetype=obj", ir, "-o", obj])
+        for variant in ("missing", "wrong-provider"):
+            sub = directory / variant
+            sub.mkdir()
+            provider = sub / prepared["provider"].name
+            extra = ["-DLYRA_OMIT_SCALAR"]
+            if variant == "wrong-provider":
+                decoy = sub / self.import_shared_name("lyra_import_decoy")
+                self.import_link(sub, "decoy", [ROOT / "tests/import_decoy.cpp"], decoy,
+                                 prepared["common"], shared=True)
+                extra += ["-DLYRA_WRONG_PROVIDER"]
+                if os.name == "nt":
+                    definition = sub / "forwarder.def"
+                    definition.write_text("EXPORTS\nlyra_secret_scalar_7C9A=lyra_import_decoy.lyra_secret_scalar_7C9A\n")
+                    extra += [str(decoy.with_suffix(".lib")), "-Wl,/DEF:" + str(definition)]
+                elif sys.platform == "darwin":
+                    extra += ["-Wl,-reexport_library," + str(decoy)]
+                else:
+                    extra += [str(decoy)]
+            self.import_link(sub, "provider", [ROOT / "tests/import_provider.cpp"], provider,
+                             prepared["common"], shared=True, extra=extra)
+            artifact = sub / ("failure-oracle" + EXE)
+            self.import_link(sub, "link", [obj, prepared["driver"]], artifact,
+                             prepared["toolchain"], provider=provider)
+            self.import_inspect(sub, "imports", artifact)
+            self.run(sub, "exit-127", [artifact], cwd=sub, timeout=30, expected_codes=(127,))
+
+    def import_exclusions(self, directory, prepared):
+        original = directory / "original.ll"
+        self.run(directory, "exclusion-ir", [self.llvm_bin / ("clang" + EXE),
+                 *prepared["toolchain"], "-O1", *(["-fPIC"] if os.name != "nt" else []), "-S", "-emit-llvm",
+                 ROOT / "tests/import_exclusions.c", "-o", original])
+        ir = self.import_transform(directory, original, import_flags(IMPORT_EXCLUSIONS), 0, 0, 0,
+                                   exclusions=True)
+        text = ir.read_text(encoding="utf-8")
+        require(all("@" + name in text for name in IMPORT_EXCLUSIONS),
+                "an excluded import was removed")
+        artifact = directory / ("exclusion-oracle" + EXE)
+        provider = directory / prepared["provider"].name
+        shutil.copy2(prepared["provider"], provider)
+        if os.name == "nt":
+            shutil.copy2(prepared["provider"].with_suffix(".lib"), provider.with_suffix(".lib"))
+        self.import_link(directory, "link", [ir], artifact, prepared["toolchain"], provider=provider)
+        self.run(directory, "startup-and-effects", [artifact], cwd=directory, timeout=30)
+        invalid = [[], ["bad-name=lyra_provider_anchor"],
+                   ["lyra_secret_scalar_7C9A=lyra_secret_scalar_7C9A"],
+                   ["lyra_secret_scalar_7C9A=lyra_provider_anchor"] * 2,
+                   ["lyra_secret_scalar_7C9A=lyra_provider_anchor", "lyra_provider_anchor=other"]]
+        for index, maps in enumerate(invalid):
+            output = directory / f"invalid-{index}.ll"
+            output.write_text("untouched configuration sentinel\n")
+            args = [arg for mapping in maps for arg in ("--import-map", mapping)]
+            self.run(directory, f"invalid-{index}", [self.lyra, "__obfuscate-ir", original,
+                     output, "--import-obfuscate", *args], expected_codes=(1, 2))
+            require(output.read_text() == "untouched configuration sentinel\n",
+                    "invalid mapping configuration mutated output")
+
+    def import_cargo(self, directory, prepared):
+        project = directory / "project with spaces"
+        shutil.copytree(ROOT / "test_import_project", project, ignore=shutil.ignore_patterns("target", ".git"))
+        provider_dir = prepared["directory"]
+        loader_var = "PATH" if os.name == "nt" else "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        previous = {key: self.env.get(key) for key in ("IMPORT_PROVIDER_DIR", loader_var, "LYRA_COVERAGE")}
+        self.env.update(IMPORT_PROVIDER_DIR=str(provider_dir), LYRA_COVERAGE="1")
+        self.env[loader_var] = str(provider_dir) + os.pathsep + self.env.get(loader_var, "")
+        artifact = directory / ("import-app" + EXE)
+        try:
+            self.run(directory, "lyra", [self.lyra, "--project", project, "--output", artifact,
+                     "--target", self.target, "--bin", "import-app", "--obfuscate-crate", "import-library",
+                     "--seed", "42", "--keep-temps", *import_flags(IMPORT_TARGETS[:1])], cwd=project)
+            stdout, stderr = self.run(directory, "runtime", [artifact], cwd=directory, timeout=30, capture=True)
+            require(stdout.replace(b"\r\n", b"\n") == b"import rlib and host isolation: 40\n" and not stderr,
+                    "selected rlib or host build dependency returned the wrong value")
+            self.import_inspect(directory, "target-imports", artifact, targets=IMPORT_TARGETS[:1])
+            records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
+                       (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines() if line.startswith("LYRA_COVERAGE ")]
+            rows = [row for row in records if row["pass"] == "import-obfuscate"]
+            require(len(rows) == 1 and rows[0]["considered"] == 1 and rows[0]["transformed"] == 1
+                    and rows[0]["calls_rewritten"] == 1, "only the selected target rlib must be transformed")
+            host_build = project / "target" / "release" / "build"
+            host_scripts = [
+                path for path in host_build.rglob("build*" + EXE)
+                if path.name in ("build-script-build" + EXE, "build_script_build" + EXE)
+                and any(part == "import-app" or part.startswith("import-app-")
+                        for part in path.relative_to(host_build).parts[:-1])
+            ]
+            require(bool(host_scripts), "host build-script executable was not retained")
+            for index, script in enumerate(host_scripts):
+                self.import_inspect(directory, f"host-imports-{index}", script, hidden=False, targets=IMPORT_TARGETS[:1])
+            for scope, root, hidden in (
+                    ("target", project / "target" / self.target / "release", True),
+                    ("host", project / "target" / "release", False)):
+                archives = list(root.rglob("libimport_library-*.rlib"))
+                require(bool(archives), f"{scope} import-library rlib was not retained")
+                for index, archive in enumerate(archives):
+                    label = f"{scope}-rlib-{index}"
+                    self.run(directory, label, [self.llvm_bin / ("llvm-nm" + EXE),
+                             "--undefined-only", "--just-symbol-name", archive])
+                    symbols = (directory / (label + ".stdout.log")).read_bytes()
+                    require((IMPORT_TARGETS[0].encode() not in symbols) == hidden
+                            and b"lyra_provider_anchor" in symbols,
+                            f"{scope} rlib replacement/isolation has incorrect provider references")
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    self.env.pop(key)
+                else:
+                    self.env[key] = value
+
+    def import_obfuscation(self, *, profiles=None, seeds=(0, 1, 42), cost_runs=0, cargo=True):
+        state = {}
+        if not self.case("import-native/setup", lambda directory: state.update(self.import_prepare(directory))):
+            return
+        selected = IMPORT_PROFILES if profiles is None else profiles
+        measurements = {}
+        self.case("import-native/baseline", lambda directory: measurements.update(
+            baseline=self.import_probe(directory, state, [], 0, cost_runs=cost_runs)))
+        for profile, flags in selected.items():
+            for seed in seeds:
+                self.case(f"import-native/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.import_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+        self.case("import-native/failures", lambda directory: self.import_failures(directory, state))
+        self.case("import-native/exclusions", lambda directory: self.import_exclusions(directory, state))
+        if cargo:
+            self.case("import-native/cargo-rlib", lambda directory: self.import_cargo(directory, state))
+        self.report["import_probe"] = {"profiles": selected, "measurements": measurements,
+                                      "native_target": self.target}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full"), default="smoke")
+    parser.add_argument("--suite", choices=("smoke", "full", "imports"), default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
@@ -528,7 +821,7 @@ def main():
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
-    if any(args.output.is_relative_to(ROOT / fixture) for fixture in (*CANARIES, "test_workspace_project")):
+    if any(args.output.is_relative_to(ROOT / fixture) for fixture in (*CANARIES, "test_workspace_project", "test_import_project")):
         parser.error("--output must not be inside a sample source project")
     args.output.mkdir(parents=True)
     configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")
@@ -538,6 +831,9 @@ def main():
     runner = Runner(args.output, llvm_bin, args.lyra.resolve())
     try:
         if runner.case("preflight", runner.preflight):
+            runner.import_obfuscation()
+            if args.suite == "imports":
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.advanced_mba()

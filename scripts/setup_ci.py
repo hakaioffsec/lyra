@@ -32,6 +32,10 @@ WINDOWS_LLVM_URL = (
 )
 WINDOWS_LLVM_SHA256 = "16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2"
 APT_KEY_FINGERPRINT = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+# Both LLVM and LLD are 23.1.6 in this Homebrew/core snapshot.
+# Keep formulae, bottle digests, and dependency recipes together.
+MACOS_CORE_REVISION = "ccea6598a2f2d81578b554139608a7b15e3047e7"
+MACOS_CORE_URL = "https://github.com/Homebrew/homebrew-core.git"
 TARGETS = {
     ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
     ("Darwin", "arm64"): "aarch64-apple-darwin",
@@ -124,15 +128,43 @@ def install_linux(temp: Path) -> Path:
     return Path(f"/usr/lib/llvm-{LLVM_MAJOR}")
 
 
+def pin_homebrew_core(core: Path, remote: str, revision: str) -> None:
+    core.mkdir(parents=True, exist_ok=True)
+    if not (core / ".git").is_dir():
+        if any(core.iterdir()):
+            raise RuntimeError(f"Refusing to replace a non-Git Homebrew/core directory: {core}")
+        run("git", "init", str(core))
+        run("git", "-C", str(core), "remote", "add", "origin", remote)
+    elif run("git", "-C", str(core), "status", "--porcelain",
+             "--untracked-files=all", capture=True):
+        raise RuntimeError(f"Refusing to change a dirty Homebrew/core checkout: {core}")
+    run("git", "-C", str(core), "fetch", "--depth=1", remote, revision)
+    run("git", "-C", str(core), "checkout", "--detach", revision)
+
+
 def install_macos() -> Path:
     export("SDKROOT", run("xcrun", "--sdk", "macosx", "--show-sdk-path", capture=True))
     run("brew", "update")
-    formulae = (f"llvm@{LLVM_MAJOR}", f"lld@{LLVM_MAJOR}")
+    # Use the immutable Git recipes, not the rolling formula API. Disable later
+    # automatic updates and unrelated dependent upgrades on this disposable CI runner.
+    export("HOMEBREW_NO_AUTO_UPDATE", "1")
+    export("HOMEBREW_NO_INSTALL_FROM_API", "1")
+    export("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")
+    core = Path(run("brew", "--repository", capture=True)) / "Library/Taps/homebrew/homebrew-core"
+    pin_homebrew_core(core, MACOS_CORE_URL, MACOS_CORE_REVISION)
+    formulae = ("llvm", "lld")
     info = json.loads(run("brew", "info", "--json=v2", *formulae, capture=True))
-    for formula in info["formulae"]:
-        if formula["versions"]["stable"] != LLVM_VERSION:
-            raise RuntimeError(f"Expected Homebrew {formula['name']} {LLVM_VERSION}, got {formula['versions']['stable']}")
-    run("brew", "install", "--force-bottle", *formulae, "cmake", "ninja", "pkgconf")
+    by_name = {formula["name"]: formula for formula in info["formulae"]}
+    for name in formulae:
+        version = by_name[name]["versions"]["stable"]
+        if version != LLVM_VERSION:
+            raise RuntimeError(f"Expected Homebrew {name} {LLVM_VERSION}, got {version}")
+    run("brew", "install", "--force-bottle", "cmake", "ninja", "pkgconf")
+    for name in formulae:
+        # A runner can already have a newer keg. Reinstall from the pinned
+        # recipe rather than accepting Homebrew's 'already installed' result.
+        action = "reinstall" if by_name[name]["installed"] else "install"
+        run("brew", action, "--force-bottle", name)
     prefix = Path(run("brew", "--prefix", formulae[0], capture=True))
     libraries = []
     for dependency in run("brew", "deps", "--installed", formulae[0], capture=True).splitlines():

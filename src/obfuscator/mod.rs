@@ -22,6 +22,7 @@ pub mod constant_blinding;
 pub mod control_flow_flatten;
 mod coverage;
 pub mod function_clone;
+pub mod import_obfuscation;
 pub mod indirect_branch;
 pub mod indirect_call;
 pub mod mba;
@@ -42,6 +43,13 @@ pub struct Obfuscator<'ctx> {
 }
 
 impl<'ctx> Obfuscator<'ctx> {
+    pub fn apply_import_obfuscation(
+        &mut self,
+        mappings: &[import_obfuscation::ImportMapping],
+    ) -> Result<()> {
+        import_obfuscation::apply(self.context, &mut self.module, mappings)
+    }
+
     pub fn apply_string_encryption(&mut self) -> Result<()> {
         string_encryption::apply(self.context, &mut self.module)?;
         Ok(())

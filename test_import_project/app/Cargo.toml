@@ -1,0 +1,10 @@
+[package]
+name = "import-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+import-library = { path = "../library" }
+
+[build-dependencies]
+import-library = { path = "../library" }
