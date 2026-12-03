@@ -3,6 +3,7 @@
 Lyra applies opt-in LLVM IR obfuscation to selected Rust crates through Cargo,
 without changing their source. It transforms compiler output, lowers it to
 objects, and replaces the selected linker inputs or library archive members.
+An optional post-link step strips validated Rich build metadata from Windows PE outputs.
 Obfuscation changes representation; it does not guarantee resistance to analysis
 or keep runtime plaintext secret.
 
@@ -248,6 +249,43 @@ The switch dispatcher is recognizable and recoverable; neither native retention
 nor resistance to analysis is guaranteed. Composition tests cover flattening
 alone, with indirect branches, with indirect calls and MBA, and with all passes.
 
+## Rich Header stripping
+
+`--strip-rich-header` removes the optional MSVC Rich Header from the **final
+Windows EXE or DLL copy**, after linking. It is separate from the twelve LLVM IR
+passes and works with or without them:
+
+```sh
+lyra --project ./app --output ./app-clean.exe \
+  --target x86_64-pc-windows-msvc --strip-rich-header
+```
+
+The Rich Header records linker/compiler product IDs, build versions and object
+counts. This option zeroes only its validated encoded `DanS` record through the
+`Rich` marker and key. It does not move the DOS stub, PE headers or sections,
+change code/data, remove imports or alter the entry point. File size and overlay
+bytes stay unchanged. An existing nonzero PE checksum is recomputed; a zero
+checksum stays zero.
+
+Valid unsigned images without a Rich Header are copied unchanged and reported
+as absent, not transformed. Malformed or ambiguous structures are errors, with
+bounded parsing: the PE signature must lie within the first 1 MiB, with at most
+64 marker/candidate attempts, 1–96 sections, and a file size at most 4 GiB−1.
+Signed images
+(a nonempty certificate-table directory) are refused: **strip before signing**,
+since changing these bytes would invalidate Authenticode. Externally managed
+catalog signatures must also be created only after stripping.
+
+Only Windows linked outputs are accepted; non-Windows targets and `staticlib`
+archives are rejected before building. Cargo's original artifact is retained;
+the delivered file is staged and replaced only after validation and successful
+copying. The output must not resolve to the original Cargo artifact. Import
+libraries are copied as before and are not stripped.
+
+This removes one source of build provenance. Rich absence is itself observable;
+timestamps, PDB paths, imports and other fingerprints remain. It is neither
+anonymization nor a guarantee against identification or detection.
+
 ## Build and install
 
 Use **Rust 1.100.0** and patched **LLVM/Clang 23.1.6**. Stock LLVM needs the
@@ -346,6 +384,10 @@ and legacy/advanced all-twelve compositions at seeds 0, 1, and 42. They require
 native loader execution, import/name inspection, error-state and ABI oracles,
 failure-127 subprocesses, and provider lifetime checks. Cross-target lowering
 alone is not native loader qualification. Normal Lyra use needs no Python runtime.
+Rich Header checks have a focused `--suite rich-header` entrypoint. Native Windows
+cases inspect genuine MSVC headers, compare every byte outside the allowed patch
+locations, and execute EXE/DLL reference and stripped outputs. Other native hosts
+check early CLI rejection; portable Rust tests cover PE parsing and publication.
 Check that timed functions and literal sites were actually selected; module-level
 coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,

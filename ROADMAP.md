@@ -35,6 +35,12 @@ imports, with at most eight resolvers and 32 rewritten calls per module.
 Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
 Generic all-eleven profiles remain; all-twelve profiles require fixture-specific maps.
 
+`--strip-rich-header` is a separate, opt-in post-link PE metadata cleanup, not an
+additional IR pass. It validates and zeros MSVC Rich provenance in the delivered
+Windows EXE/DLL copy, preserves layout and unrelated bytes, and updates an existing
+PE checksum. Absent headers are no-ops; malformed, ambiguous and signed inputs are
+refused. Run it before signing. It does not remove other build fingerprints.
+
 ## Compatibility and correctness
 
 - Track the upstream CodeGenPrepare fix and remove the local patch only after
@@ -47,6 +53,8 @@ Generic all-eleven profiles remain; all-twelve profiles require fixture-specific
   it currently passes through without archive obfuscation.
 - Expand pass eligibility only with LLVM-semantic and optimized native
   regressions for the newly supported constructs.
+- Keep post-link PE cleanup narrow: qualify native EXE/DLL loading, checksum
+  handling and exact byte preservation before broadening supported metadata.
 
 ## Cost and analysis
 
