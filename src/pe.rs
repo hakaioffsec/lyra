@@ -21,6 +21,7 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Options {
     pub strip_rich_header: bool,
     pub randomize_section_names: bool,
+    pub jitter_section_sizes: bool,
     pub seed: Option<u64>,
 }
 
@@ -37,9 +38,23 @@ pub(crate) struct SectionOutcome {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JitterOutcome {
+    Unchanged {
+        reason: &'static str,
+    },
+    Padded {
+        section: usize,
+        old_raw_size: u32,
+        new_raw_size: u32,
+        bytes_added: u32,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Report {
     pub rich: Option<RichOutcome>,
     pub sections: Option<SectionOutcome>,
+    pub jitter: Option<JitterOutcome>,
     pub checksum_updated: bool,
 }
 
@@ -48,10 +63,37 @@ struct NameChange {
     name: [u8; 8],
 }
 
+struct DwordChange {
+    offset: usize,
+    value: u32,
+}
+
+struct JitterPlan {
+    outcome: JitterOutcome,
+    changes: Option<[DwordChange; 2]>,
+}
+
+impl JitterPlan {
+    fn unchanged(reason: &'static str) -> Self {
+        Self {
+            outcome: JitterOutcome::Unchanged { reason },
+            changes: None,
+        }
+    }
+
+    fn bytes_added(&self) -> u32 {
+        match self.outcome {
+            JitterOutcome::Padded { bytes_added, .. } => bytes_added,
+            JitterOutcome::Unchanged { .. } => 0,
+        }
+    }
+}
+
 struct Header {
     rich: Option<Range<usize>>,
     names: Vec<NameChange>,
     section_count: usize,
+    jitter: Option<JitterPlan>,
     checksum_offset: usize,
     checksum: u32,
     edits_end: usize,
@@ -132,6 +174,167 @@ fn dword(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    // Callers use validated power-of-two u32 alignments and u32 values.
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+fn plan_jitter(
+    headers: &[u8],
+    optional_size: usize,
+    optional_offset: usize,
+    length: u64,
+    master: Option<u64>,
+) -> Result<JitterPlan> {
+    let file_alignment = u64::from(dword(headers, 36));
+    let section_alignment = u64::from(dword(headers, 32));
+    ensure!(
+        file_alignment.is_power_of_two() && (512..=65536).contains(&file_alignment),
+        "unsupported PE jitter geometry: FileAlignment must be a power of two in 512..=65536"
+    );
+    ensure!(
+        section_alignment.is_power_of_two()
+            && section_alignment >= 4096
+            && section_alignment >= file_alignment,
+        "unsupported PE jitter geometry: SectionAlignment must be paged and at least FileAlignment"
+    );
+    let size_of_headers = u64::from(dword(headers, 60));
+    let size_of_image = u64::from(dword(headers, 56));
+    let mapped_headers = align_up(size_of_headers, section_alignment);
+    ensure!(
+        size_of_headers % file_alignment == 0
+            && size_of_image % section_alignment == 0
+            && mapped_headers <= size_of_image,
+        "invalid PE jitter geometry: unaligned or out-of-bounds headers/image"
+    );
+    ensure!(
+        u64::from(dword(headers, 16)) < size_of_image,
+        "invalid PE jitter geometry: entry point exceeds image bounds"
+    );
+    let table = &headers[optional_size..];
+    let mut raw_ranges = [(0u64, 0u64); 96];
+    let mut virtual_ranges = [(0u64, 0u64); 96];
+    let mut raw_tail = None;
+    let mut virtual_tail = None;
+    let mut raw_end = 0;
+    let mut virtual_end = 0;
+    for (index, section) in table.chunks_exact(40).enumerate() {
+        let raw_size = u64::from(dword(section, 16));
+        let raw_start = u64::from(dword(section, 20));
+        if raw_size != 0 {
+            let end = raw_start + raw_size;
+            ensure!(
+                raw_start % file_alignment == 0
+                    && raw_size % file_alignment == 0
+                    && raw_start >= size_of_headers
+                    && end <= length,
+                "invalid PE jitter geometry: unaligned or out-of-bounds raw section"
+            );
+            ensure!(
+                raw_ranges[..index]
+                    .iter()
+                    .all(|&(start, previous_end)| end <= start || raw_start >= previous_end),
+                "invalid PE jitter geometry: overlapping raw sections"
+            );
+            raw_ranges[index] = (raw_start, end);
+            if end > raw_end {
+                raw_end = end;
+                raw_tail = Some(index);
+            }
+        }
+        let virtual_size = u64::from(dword(section, 8));
+        let span = align_up(virtual_size.max(raw_size), section_alignment);
+        if span != 0 {
+            let start = u64::from(dword(section, 12));
+            let end = start + span;
+            ensure!(
+                start % section_alignment == 0
+                    && start >= mapped_headers
+                    && end <= size_of_image,
+                "invalid PE jitter geometry: unaligned, overflowing or out-of-bounds virtual section"
+            );
+            ensure!(
+                virtual_ranges[..index]
+                    .iter()
+                    .all(|&(previous_start, previous_end)| {
+                        end <= previous_start || start >= previous_end
+                    }),
+                "invalid PE jitter geometry: overlapping virtual sections"
+            );
+            virtual_ranges[index] = (start, end);
+            if end > virtual_end {
+                virtual_end = end;
+                virtual_tail = Some(index);
+            }
+        }
+    }
+    let Some(index) = raw_tail else {
+        return Ok(JitterPlan::unchanged("no-terminal-data-section"));
+    };
+    if raw_end < length {
+        return Ok(JitterPlan::unchanged("overlay"));
+    }
+    let section = &table[index * 40..index * 40 + 40];
+    let virtual_size = u64::from(dword(section, 8));
+    let raw_size = u64::from(dword(section, 16));
+    let flags = dword(section, 36);
+    if virtual_tail != Some(index)
+        || !matches!(
+            &section[..8],
+            b".rdata\0\0"
+                | b".data\0\0\0"
+                | b".pdata\0\0"
+                | b".xdata\0\0"
+                | b".rsrc\0\0\0"
+                | b".reloc\0\0"
+                | b".idata\0\0"
+                | b".edata\0\0"
+        )
+        || flags & 0x40 == 0
+        || flags & (0x20 | 0x80 | 0x20000000) != 0
+        || virtual_size == 0
+        || virtual_size > raw_size
+    {
+        return Ok(JitterPlan::unchanged("no-terminal-data-section"));
+    }
+    let canonical_raw = align_up(virtual_size, file_alignment);
+    let mapped_span = virtual_ranges[index].1 - virtual_ranges[index].0;
+    let max_raw = mapped_span
+        .min(canonical_raw + 4096)
+        // SectionAlignment may exceed the loader's 4 KiB page granularity.
+        // Never make another page raw-backed, even inside the same allocation.
+        .min(align_up(raw_size, 4096))
+        .min(raw_size + (u64::from(u32::MAX) - length));
+    let available = max_raw.saturating_sub(raw_size) / file_alignment;
+    if available == 0 {
+        return Ok(JitterPlan::unchanged("no-padding-room"));
+    }
+    let mut rng = seed::for_post_link(master, "pe_section_size_jitter", table);
+    let delta = (rng.random_range(1..=available) * file_alignment) as u32;
+    let new_raw_size = raw_size as u32 + delta;
+    let initialized = dword(headers, 8)
+        .checked_add(delta)
+        .context("invalid PE jitter geometry: SizeOfInitializedData overflow")?;
+    Ok(JitterPlan {
+        outcome: JitterOutcome::Padded {
+            section: index,
+            old_raw_size: raw_size as u32,
+            new_raw_size,
+            bytes_added: delta,
+        },
+        changes: Some([
+            DwordChange {
+                offset: optional_offset + optional_size + index * 40 + 16,
+                value: new_raw_size,
+            },
+            DwordChange {
+                offset: optional_offset + 8,
+                value: initialized,
+            },
+        ]),
+    })
 }
 
 fn read_header(file: &mut File, length: u64, options: Options) -> Result<Header> {
@@ -225,16 +428,16 @@ fn read_header(file: &mut File, length: u64, options: Options) -> Result<Header>
             "signed PE input: certificate table is nonzero; apply PE cleanup before signing"
         );
     }
-    if options.randomize_section_names {
+    if options.randomize_section_names || options.jitter_section_sizes {
         ensure!(
             matches!(word(&headers, 68), 2 | 3) && word(&coff, 22) & 0x1000 == 0,
-            "unsupported PE section naming: only native user-mode GUI/CUI images are supported"
+            "unsupported PE section edits: only native user-mode GUI/CUI images are supported"
         );
         if directories > 14 {
             let clr = directory_start + 14 * 8;
             ensure!(
                 dword(&headers, clr) == 0 && dword(&headers, clr + 4) == 0,
-                "unsupported PE section naming: managed/CLR images are not supported"
+                "unsupported PE section edits: managed/CLR images are not supported"
             );
         }
     }
@@ -279,6 +482,10 @@ fn read_header(file: &mut File, length: u64, options: Options) -> Result<Header>
             Vec::new()
         },
         section_count: sections,
+        jitter: options
+            .jitter_section_sizes
+            .then(|| plan_jitter(&headers, optional_size, pe + 24, length, options.seed))
+            .transpose()?,
         checksum_offset: pe + 24 + 64,
         checksum: dword(&headers, 64),
         edits_end: table_end,
@@ -474,6 +681,16 @@ fn zero_overlap(bytes: &mut [u8], offset: u64, span: &Range<usize>) {
     }
 }
 
+fn patch_overlap(bytes: &mut [u8], offset: u64, patch_offset: usize, patch: &[u8]) {
+    let start = offset.max(patch_offset as u64);
+    let end = (offset + bytes.len() as u64).min(patch_offset as u64 + patch.len() as u64);
+    if start < end {
+        bytes[(start - offset) as usize..(end - offset) as usize].copy_from_slice(
+            &patch[(start - patch_offset as u64) as usize..(end - patch_offset as u64) as usize],
+        );
+    }
+}
+
 /// Apply selected post-link metadata edits in one validated, staged PE copy.
 /// Rich parsing is conditional; section naming never interprets or changes it.
 /// Signed images are rejected and source/output aliases cannot be published.
@@ -504,8 +721,9 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
     input
         .seek(SeekFrom::Start(0))
         .context("rewinding PE source")?;
-    let update_checksum =
-        (header.rich.is_some() || !header.names.is_empty()) && header.checksum != 0;
+    let bytes_added = header.jitter.as_ref().map_or(0, JitterPlan::bytes_added);
+    let update_checksum = (header.rich.is_some() || !header.names.is_empty() || bytes_added != 0)
+        && header.checksum != 0;
     let checksum_span = header.checksum_offset..header.checksum_offset + 4;
     let mut checksum = PeChecksum::default();
     let mut buffer = [0; 64 * 1024];
@@ -525,13 +743,15 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
                 zero_overlap(bytes, copied, span);
             }
             for change in &header.names {
-                let start = copied.max(change.offset as u64);
-                let end = (copied + size as u64).min(change.offset as u64 + 8);
-                if start < end {
-                    bytes[(start - copied) as usize..(end - copied) as usize].copy_from_slice(
-                        &change.name[(start - change.offset as u64) as usize
-                            ..(end - change.offset as u64) as usize],
-                    );
+                patch_overlap(bytes, copied, change.offset, &change.name);
+            }
+            if let Some(changes) = header
+                .jitter
+                .as_ref()
+                .and_then(|plan| plan.changes.as_ref())
+            {
+                for change in changes {
+                    patch_overlap(bytes, copied, change.offset, &change.value.to_le_bytes());
                 }
             }
         }
@@ -546,6 +766,16 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
         copied == metadata.len(),
         "PE source changed length while copying"
     );
+    if bytes_added != 0 {
+        let zeros = &mut buffer[..bytes_added as usize];
+        zeros.fill(0);
+        file.write_all(zeros)
+            .context("appending PE section padding")?;
+        if update_checksum {
+            checksum.update(zeros);
+        }
+        copied += u64::from(bytes_added);
+    }
     if update_checksum {
         file.seek(SeekFrom::Start(header.checksum_offset as u64))
             .context("seeking staged PE checksum")?;
@@ -570,6 +800,7 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
             considered: header.section_count,
             renamed: header.names.len(),
         }),
+        jitter: header.jitter.map(|plan| plan.outcome),
         checksum_updated: update_checksum,
     })
 }
@@ -581,6 +812,7 @@ mod tests {
     const RICH_OPTIONS: Options = Options {
         strip_rich_header: true,
         randomize_section_names: false,
+        jitter_section_sizes: false,
         seed: None,
     };
 
@@ -595,6 +827,7 @@ mod tests {
                 None => RichOutcome::Absent,
             }),
             sections: None,
+            jitter: None,
             checksum_updated,
         }
     }
@@ -678,6 +911,7 @@ mod tests {
                         let options = Options {
                             strip_rich_header,
                             randomize_section_names: true,
+                            jitter_section_sizes: false,
                             seed: master,
                         };
                         let report = copy_processed(&source, &output, options).unwrap();
@@ -689,6 +923,7 @@ mod tests {
                             })
                         );
                         assert_eq!(report.checksum_updated, nonzero);
+                        assert_eq!(report.jitter, None);
                         assert_eq!(
                             report.rich,
                             strip_rich_header.then_some(RichOutcome::Stripped {
@@ -765,6 +1000,7 @@ mod tests {
                 Options {
                     strip_rich_header,
                     randomize_section_names: true,
+                    jitter_section_sizes: false,
                     seed: Some(master),
                 },
             )
@@ -871,6 +1107,7 @@ mod tests {
                         Options {
                             strip_rich_header,
                             randomize_section_names: true,
+                            jitter_section_sizes: false,
                             seed: Some(42),
                         },
                     );
@@ -1079,10 +1316,14 @@ mod tests {
 
     // Independent byte-weighted one's-complement oracle, not a word/carry fold.
     fn checksum_oracle(bytes: &[u8]) -> u32 {
+        checksum_oracle_at(bytes, CHECKSUM)
+    }
+
+    fn checksum_oracle_at(bytes: &[u8], checksum_offset: usize) -> u32 {
         let sum: u64 = bytes
             .iter()
             .enumerate()
-            .filter(|(at, _)| !(CHECKSUM..CHECKSUM + 4).contains(at))
+            .filter(|(at, _)| !(checksum_offset..checksum_offset + 4).contains(at))
             .map(|(at, &byte)| u64::from(byte) * if at % 2 == 0 { 1 } else { 256 })
             .sum();
         let reduced = if sum != 0 && sum % 65535 == 0 {
@@ -1512,5 +1753,726 @@ mod tests {
         );
         assert_eq!(fs::read(&other).unwrap(), b"other target");
         assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    const JITTER_OPTIONS: Options = Options {
+        strip_rich_header: false,
+        randomize_section_names: false,
+        jitter_section_sizes: true,
+        seed: Some(0),
+    };
+
+    fn jitter_fixture(pe64: bool, checksum: u32) -> (Vec<u8>, usize) {
+        let mut bytes = fixture(pe64, true, checksum);
+        bytes.resize(RAW + 0x400, 0x5a);
+        let table = PE + 24 + if pe64 { 240 } else { 224 };
+        put16(&mut bytes, PE + 6, 2);
+        put32(&mut bytes, PE + 24 + 8, 0x200);
+        put32(&mut bytes, PE + 24 + 56, 0x3000);
+        let tail = table + 40;
+        bytes[tail..tail + 8].copy_from_slice(b".data\0\0\0");
+        put32(&mut bytes, tail + 8, 0x180);
+        put32(&mut bytes, tail + 12, 0x2000);
+        put32(&mut bytes, tail + 16, 0x200);
+        put32(&mut bytes, tail + 20, (RAW + 0x200) as u32);
+        put32(&mut bytes, tail + 36, 0xc0000040);
+        (bytes, table)
+    }
+
+    // Independent division-based loader allocation oracle.
+    fn mapped_spans(bytes: &[u8], optional: usize, table: usize) -> Vec<(u64, u64)> {
+        let alignment = u64::from(dword(bytes, optional + 32));
+        (0..usize::from(word(bytes, optional - 18)))
+            .map(|index| {
+                let at = table + index * 40;
+                let size = u64::from(dword(bytes, at + 8).max(dword(bytes, at + 16)));
+                let start = u64::from(dword(bytes, at + 12));
+                (start, start + size.div_ceil(alignment) * alignment)
+            })
+            .collect()
+    }
+
+    fn assert_padding(
+        original: &[u8],
+        result: &[u8],
+        report: &Report,
+        options: Options,
+        pe: usize,
+        table: usize,
+    ) -> u32 {
+        let Some(JitterOutcome::Padded {
+            section,
+            old_raw_size,
+            new_raw_size,
+            bytes_added,
+        }) = report.jitter.as_ref()
+        else {
+            panic!("expected positive padding, got {:?}", report.jitter);
+        };
+        let optional = pe + 24;
+        let at = table + section * 40;
+        let alignment = dword(original, optional + 36);
+        let canonical = dword(original, at + 8).div_ceil(alignment) * alignment;
+        assert!(*bytes_added > 0 && *bytes_added <= 4096);
+        assert_eq!(bytes_added % alignment, 0);
+        assert_eq!(*old_raw_size, dword(original, at + 16));
+        assert_eq!(*new_raw_size, old_raw_size + bytes_added);
+        assert!(*new_raw_size <= canonical + 4096);
+        assert_eq!(old_raw_size.div_ceil(4096), new_raw_size.div_ceil(4096));
+        assert_eq!(dword(result, at + 16), *new_raw_size);
+        assert_eq!(result.len(), original.len() + *bytes_added as usize);
+        assert!(result[original.len()..].iter().all(|&byte| byte == 0));
+        assert_eq!(
+            dword(result, optional + 8),
+            dword(original, optional + 8) + bytes_added
+        );
+        assert_eq!(
+            mapped_spans(original, optional, table),
+            mapped_spans(result, optional, table)
+        );
+        let checksum_at = optional + 64;
+        let nonzero = dword(original, checksum_at) != 0;
+        assert_eq!(report.checksum_updated, nonzero);
+        assert_eq!(
+            dword(result, checksum_at),
+            if nonzero {
+                checksum_oracle_at(result, checksum_at)
+            } else {
+                0
+            }
+        );
+        let count = usize::from(word(original, pe + 6));
+        for offset in 0..original.len() {
+            let name = options.randomize_section_names
+                && (0..count)
+                    .any(|index| (table + index * 40..table + index * 40 + 8).contains(&offset));
+            let rich = options.strip_rich_header && (START..START + 48).contains(&offset);
+            if rich {
+                assert_eq!(result[offset], 0);
+            } else if !name
+                && !(at + 16..at + 20).contains(&offset)
+                && !(optional + 8..optional + 12).contains(&offset)
+                && !(nonzero && (checksum_at..checksum_at + 4).contains(&offset))
+            {
+                assert_eq!(result[offset], original[offset], "byte {offset:#x}");
+            }
+        }
+        *bytes_added
+    }
+
+    #[test]
+    fn jitter_padding_preserves_payload_mapping_and_checksums_and_composes() {
+        for pe64 in [false, true] {
+            for checksum in [0, 0x12345678] {
+                for seed in [Some(0), Some(1), Some(42), None] {
+                    let dir = FixtureDir::new();
+                    let source = dir.path("source.exe");
+                    let output = dir.path("output.exe");
+                    let (original, table) = jitter_fixture(pe64, checksum);
+                    fs::write(&source, &original).unwrap();
+                    let mut baseline = None;
+                    let mut named = None;
+                    for (strip_rich_header, randomize_section_names) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let options = Options {
+                            strip_rich_header,
+                            randomize_section_names,
+                            seed,
+                            ..JITTER_OPTIONS
+                        };
+                        let report = copy_processed(&source, &output, options).unwrap();
+                        let result = fs::read(&output).unwrap();
+                        assert_eq!(
+                            report.rich,
+                            strip_rich_header.then_some(RichOutcome::Stripped {
+                                offset: START as u64,
+                                bytes: 48,
+                            })
+                        );
+                        assert_eq!(
+                            report.sections,
+                            randomize_section_names.then_some(SectionOutcome {
+                                considered: 2,
+                                renamed: 2,
+                            })
+                        );
+                        let delta = assert_padding(&original, &result, &report, options, PE, table);
+                        if seed.is_some() {
+                            if let Some(previous) = baseline {
+                                assert_eq!(delta, previous);
+                            }
+                            baseline = Some(delta);
+                            let repeat = dir.path("repeat.exe");
+                            copy_processed(&source, &repeat, options).unwrap();
+                            assert_eq!(fs::read(repeat).unwrap(), result);
+                            if randomize_section_names {
+                                let generated = names_at(&result, table, 2);
+                                if let Some(previous) = &named {
+                                    assert_eq!(&generated, previous);
+                                }
+                                named = Some(generated);
+                                copy_processed(
+                                    &source,
+                                    &output,
+                                    Options {
+                                        jitter_section_sizes: false,
+                                        ..options
+                                    },
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    names_at(&fs::read(&output).unwrap(), table, 2),
+                                    named.clone().unwrap()
+                                );
+                            }
+                        }
+                        assert_eq!(fs::read(&source).unwrap(), original);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_jitter_unchanged(bytes: &[u8], reason: &'static str) {
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, bytes).unwrap();
+        let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+        assert_eq!(report.jitter, Some(JitterOutcome::Unchanged { reason }));
+        assert!(!report.checksum_updated);
+        assert_eq!(fs::read(output).unwrap(), bytes);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn jitter_uses_only_exact_standard_initialized_data_tail() {
+        for pe64 in [false, true] {
+            let (original, table) = jitter_fixture(pe64, 1);
+            let tail = table + 40;
+            for name in STANDARD_NAMES.into_iter().chain(PRESERVED_NAMES).chain([
+                *b".data\0XY",
+                *b".DATA\0\0\0",
+                *b".rdata$x",
+            ]) {
+                let mut bytes = original.clone();
+                bytes[tail..tail + 8].copy_from_slice(&name);
+                if STANDARD_NAMES[1..].contains(&name) && name != *b".bss\0\0\0\0" {
+                    let dir = FixtureDir::new();
+                    let source = dir.path("source.exe");
+                    let output = dir.path("output.exe");
+                    fs::write(&source, &bytes).unwrap();
+                    let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+                    assert_padding(
+                        &bytes,
+                        &fs::read(output).unwrap(),
+                        &report,
+                        JITTER_OPTIONS,
+                        PE,
+                        table,
+                    );
+                } else {
+                    assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+                }
+            }
+            for flags in [0xc0000000, 0xc0000060, 0xc00000c0, 0xe0000040] {
+                let mut bytes = original.clone();
+                put32(&mut bytes, tail + 36, flags);
+                assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+            }
+            for virtual_size in [0, 0x201] {
+                let mut bytes = original.clone();
+                put32(&mut bytes, tail + 8, virtual_size);
+                assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+            }
+            // An earlier eligible section must not be selected as a fallback.
+            let mut bytes = original.clone();
+            bytes[table..table + 8].copy_from_slice(b".rdata\0\0");
+            put32(&mut bytes, table + 36, 0x40000040);
+            bytes[tail..tail + 8].copy_from_slice(b".custom1");
+            assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+            // Physical and virtual order are independent, not table order.
+            let mut bytes = original.clone();
+            put32(&mut bytes, table + 12, 0x2000);
+            put32(&mut bytes, tail + 12, 0x1000);
+            assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+            let mut bytes = original.clone();
+            let first: [u8; 40] = bytes[table..tail].try_into().unwrap();
+            bytes.copy_within(tail..tail + 40, table);
+            bytes[tail..tail + 40].copy_from_slice(&first);
+            let dir = FixtureDir::new();
+            let source = dir.path("source.exe");
+            let output = dir.path("output.exe");
+            fs::write(&source, &bytes).unwrap();
+            let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+            assert!(matches!(
+                report.jitter,
+                Some(JitterOutcome::Padded { section: 0, .. })
+            ));
+            assert_padding(
+                &bytes,
+                &fs::read(output).unwrap(),
+                &report,
+                JITTER_OPTIONS,
+                PE,
+                table,
+            );
+        }
+    }
+
+    #[test]
+    fn jitter_overlay_and_empty_raw_layout_are_noops() {
+        let (mut bytes, table) = jitter_fixture(false, 1);
+        bytes.extend_from_slice(b"do not consume this overlay");
+        assert_jitter_unchanged(&bytes, "overlay");
+        // Other selected edits still act when padding is skipped.
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        let options = Options {
+            strip_rich_header: true,
+            randomize_section_names: true,
+            ..JITTER_OPTIONS
+        };
+        let report = copy_processed(&source, &output, options).unwrap();
+        assert_eq!(
+            report.jitter,
+            Some(JitterOutcome::Unchanged { reason: "overlay" })
+        );
+        assert!(report.checksum_updated);
+        let result = fs::read(&output).unwrap();
+        copy_processed(
+            &source,
+            &output,
+            Options {
+                jitter_section_sizes: false,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(output).unwrap(), result);
+        assert_eq!(&result[RAW..], &bytes[RAW..]);
+        let (mut bytes, _) = jitter_fixture(false, 1);
+        for index in 0..2 {
+            put32(&mut bytes, table + index * 40 + 16, 0);
+        }
+        bytes.truncate(RAW);
+        assert_jitter_unchanged(&bytes, "no-terminal-data-section");
+    }
+
+    #[test]
+    fn jitter_capacity_is_alignment_and_cumulative_bound_limited() {
+        for (virtual_size, old_raw, section_alignment) in [
+            (0x1000, 0x1000, 0x1000),
+            (0x180, 0x1000, 0x2000),
+            (0x180, 0x1200, 0x2000),
+            (0x180, 0x1400, 0x2000),
+        ] {
+            let (mut bytes, table) = jitter_fixture(false, 1);
+            let tail = table + 40;
+            put32(&mut bytes, tail + 8, virtual_size);
+            put32(&mut bytes, tail + 16, old_raw);
+            put32(&mut bytes, PE + 24 + 32, section_alignment);
+            put32(&mut bytes, table + 12, section_alignment);
+            put32(&mut bytes, tail + 12, section_alignment * 2);
+            put32(&mut bytes, PE + 24 + 56, section_alignment * 3);
+            bytes.resize(RAW + 0x200 + old_raw as usize, 0x5a);
+            assert_jitter_unchanged(&bytes, "no-padding-room");
+        }
+        let (mut bytes, table) = jitter_fixture(true, 1);
+        put32(&mut bytes, PE + 24 + 32, 0x2000);
+        put32(&mut bytes, table + 12, 0x2000);
+        put32(&mut bytes, table + 40 + 12, 0x4000);
+        put32(&mut bytes, PE + 24 + 56, 0x6000);
+        let initial = bytes.clone();
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        let mut exhausted = false;
+        for _ in 0..9 {
+            fs::write(&source, &bytes).unwrap();
+            let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+            let result = fs::read(&output).unwrap();
+            if matches!(
+                report.jitter,
+                Some(JitterOutcome::Unchanged {
+                    reason: "no-padding-room"
+                })
+            ) {
+                assert_eq!(result, bytes);
+                exhausted = true;
+                break;
+            }
+            assert_padding(&bytes, &result, &report, JITTER_OPTIONS, PE, table);
+            assert!(result.len() <= initial.len() + 4096);
+            bytes = result;
+        }
+        assert!(exhausted);
+        assert_eq!(dword(&bytes, table + 40 + 16), 0x1000);
+        assert_eq!(
+            mapped_spans(&initial, PE + 24, table),
+            mapped_spans(&bytes, PE + 24, table)
+        );
+    }
+
+    fn jitter_rejection_preserves(bytes: &[u8]) {
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, bytes).unwrap();
+        fs::write(&output, b"keep destination").unwrap();
+        for options in [
+            JITTER_OPTIONS,
+            Options {
+                strip_rich_header: true,
+                randomize_section_names: true,
+                ..JITTER_OPTIONS
+            },
+        ] {
+            assert!(copy_processed(&source, &output, options).is_err());
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+            assert_eq!(fs::read(&output).unwrap(), b"keep destination");
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+            let missing = dir.path("not-created/output.exe");
+            assert!(copy_processed(&source, &missing, options).is_err());
+            assert!(!missing.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn jitter_rejects_malformed_alignment_overlaps_bounds_and_aggregate_overflow() {
+        for pe64 in [false, true] {
+            let (original, table) = jitter_fixture(pe64, 0);
+            let optional = PE + 24;
+            let tail = table + 40;
+            for (at, value) in [
+                (optional + 36, 0),
+                (optional + 36, 256),
+                (optional + 36, 768),
+                (optional + 36, 0x20000),
+                (optional + 36, 0x2000),
+                (optional + 32, 0),
+                (optional + 32, 0x200),
+                (optional + 32, 0x1800),
+                (optional + 60, RAW as u32 + 1),
+                (optional + 56, 0),
+                (optional + 56, 0x3001),
+                (optional + 56, 0x2000),
+                (optional + 16, 0x3000),
+                (tail + 20, (RAW + 1) as u32),
+                (tail + 20, RAW as u32),
+                (tail + 20, u32::MAX),
+                (tail + 16, 0x1ff),
+                (tail + 16, u32::MAX),
+                (tail + 12, 0x2001),
+                (tail + 12, 0x1000),
+                (tail + 12, 0),
+                (tail + 12, 0xfffff000),
+                (tail + 8, u32::MAX),
+                (optional + 8, u32::MAX),
+            ] {
+                let mut bytes = original.clone();
+                put32(&mut bytes, at, value);
+                jitter_rejection_preserves(&bytes);
+            }
+            // Rounded allocation, not just VirtualSize, must be disjoint.
+            let mut bytes = original.clone();
+            put32(&mut bytes, table + 8, 0x1001);
+            jitter_rejection_preserves(&bytes);
+        }
+    }
+
+    #[test]
+    fn jitter_rejects_signatures_managed_and_system_images() {
+        for pe64 in [false, true] {
+            let (original, _) = jitter_fixture(pe64, 0);
+            let directories = PE + 24 + if pe64 { 112 } else { 96 };
+            for at in [
+                directories + 4 * 8,
+                directories + 4 * 8 + 4,
+                directories + 14 * 8,
+                directories + 14 * 8 + 4,
+            ] {
+                let mut bytes = original.clone();
+                put32(&mut bytes, at, 1);
+                jitter_rejection_preserves(&bytes);
+            }
+            for (at, value) in [(PE + 24 + 68, 1), (PE + 24 + 68, 10), (PE + 22, 0x1102)] {
+                let mut bytes = original.clone();
+                put16(&mut bytes, at, value);
+                jitter_rejection_preserves(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_only_bypasses_rich_parsing_and_disabled_geometry_is_unchanged() {
+        let (mut bytes, table) = jitter_fixture(false, 0);
+        bytes[START + 4] ^= 1;
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+        assert_padding(
+            &bytes,
+            &fs::read(&output).unwrap(),
+            &report,
+            JITTER_OPTIONS,
+            PE,
+            table,
+        );
+        let before = fs::read(&output).unwrap();
+        assert!(copy_processed(
+            &source,
+            &output,
+            Options {
+                strip_rich_header: true,
+                ..JITTER_OPTIONS
+            }
+        )
+        .is_err());
+        assert_eq!(fs::read(&output).unwrap(), before);
+        put32(&mut bytes, PE + 24 + 36, 3);
+        fs::write(&source, &bytes).unwrap();
+        let report = copy_processed(&source, &output, Options::default()).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                rich: None,
+                sections: None,
+                jitter: None,
+                checksum_updated: false
+            }
+        );
+        assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn jitter_patches_and_payload_cross_stream_boundaries() {
+        // Place each four-byte size patch across a copy-chunk boundary.
+        for pe in [65534 - 24 - 224 - 40 - 16, 65535 - 24 - 8] {
+            let (base, old_table) = jitter_fixture(false, 1);
+            let table = pe + 24 + 224;
+            let raw = 0x10400;
+            let mut bytes = vec![0; raw + 0x400];
+            bytes[..PE].copy_from_slice(&base[..PE]);
+            bytes[pe..table + 80].copy_from_slice(&base[PE..old_table + 80]);
+            bytes[raw..].copy_from_slice(&base[RAW..]);
+            put32(&mut bytes, 0x3c, pe as u32);
+            put32(&mut bytes, pe + 24 + 60, raw as u32);
+            put32(&mut bytes, pe + 24 + 16, 0x20000);
+            put32(&mut bytes, pe + 24 + 56, 0x22000);
+            put32(&mut bytes, table + 12, 0x20000);
+            put32(&mut bytes, table + 20, raw as u32);
+            put32(&mut bytes, table + 40 + 12, 0x21000);
+            put32(&mut bytes, table + 40 + 20, raw as u32 + 0x200);
+            let options = Options {
+                strip_rich_header: true,
+                randomize_section_names: true,
+                ..JITTER_OPTIONS
+            };
+            let dir = FixtureDir::new();
+            let source = dir.path("source.exe");
+            let output = dir.path("output.exe");
+            fs::write(&source, &bytes).unwrap();
+            let report = copy_processed(&source, &output, options).unwrap();
+            assert_padding(
+                &bytes,
+                &fs::read(output).unwrap(),
+                &report,
+                options,
+                pe,
+                table,
+            );
+            assert_eq!(fs::read(source).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn jitter_preserves_alias_and_publication_failure_guarantees() {
+        let (bytes, _) = jitter_fixture(false, 1);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        fs::write(&source, &bytes).unwrap();
+        for output in [source.clone(), dir.path("new-directory/../source.exe")] {
+            assert!(copy_processed(&source, &output, JITTER_OPTIONS)
+                .unwrap_err()
+                .to_string()
+                .contains("aliases"));
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+        }
+        let output = dir.path("existing-directory");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("sentinel"), b"keep").unwrap();
+        assert!(copy_processed(&source, &output, JITTER_OPTIONS).is_err());
+        assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"keep");
+        let hardlink = dir.path("hardlink.exe");
+        fs::hard_link(&source, &hardlink).unwrap();
+        let report = copy_processed(&source, &hardlink, JITTER_OPTIONS).unwrap();
+        assert!(matches!(report.jitter, Some(JitterOutcome::Padded { .. })));
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(fs::read_dir(&dir.0).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lyra-pe-")
+        }));
+    }
+
+    #[test]
+    fn jitter_larger_section_alignment_fills_only_an_existing_partial_page() {
+        let (mut bytes, table) = jitter_fixture(true, 1);
+        let tail = table + 40;
+        put32(&mut bytes, PE + 24 + 32, 0x10000);
+        put32(&mut bytes, table + 12, 0x10000);
+        put32(&mut bytes, tail + 12, 0x20000);
+        put32(&mut bytes, PE + 24 + 56, 0x30000);
+        put32(&mut bytes, tail + 16, 0xe00);
+        bytes.resize(RAW + 0x200 + 0xe00, 0x5a);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+        let result = fs::read(output).unwrap();
+        assert_eq!(
+            assert_padding(&bytes, &result, &report, JITTER_OPTIONS, PE, table),
+            0x200
+        );
+        assert_jitter_unchanged(&result, "no-padding-room");
+    }
+
+    #[test]
+    fn jitter_file_alignment_and_checksum_length_limit_bound_whole_units() {
+        let (mut bytes, table) = jitter_fixture(false, 1);
+        put32(&mut bytes, PE + 24 + 36, 0x400);
+        put32(&mut bytes, PE + 24 + 8, 0x400);
+        put32(&mut bytes, table + 16, 0x400);
+        put32(&mut bytes, table + 40 + 16, 0x400);
+        put32(&mut bytes, table + 40 + 20, 0x800);
+        bytes.resize(0xc00, 0x5a);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+        assert_padding(
+            &bytes,
+            &fs::read(output).unwrap(),
+            &report,
+            JITTER_OPTIONS,
+            PE,
+            table,
+        );
+
+        // Exercise 32-bit length arithmetic with bounded headers, not a 4 GiB file.
+        for (length, expected) in [(0xfffffc00u64, Some(512)), (0xfffffe00, None)] {
+            let (mut bytes, table) = jitter_fixture(false, 0);
+            put32(&mut bytes, table + 40 + 20, (length - 512) as u32);
+            let plan =
+                plan_jitter(&bytes[PE + 24..table + 80], 224, PE + 24, length, Some(0)).unwrap();
+            match expected {
+                Some(delta) => {
+                    assert_eq!(plan.bytes_added(), delta);
+                    assert!(length + u64::from(delta) <= u64::from(u32::MAX));
+                }
+                None => assert_eq!(
+                    plan.outcome,
+                    JitterOutcome::Unchanged {
+                        reason: "no-padding-room"
+                    }
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_seed_ignores_timestamp_checksum_and_output_path() {
+        let (original, _) = jitter_fixture(true, 0);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        for seed in [0, 1, 42] {
+            let mut baseline = None;
+            for index in 0..3 {
+                let mut bytes = original.clone();
+                put32(&mut bytes, PE + 8, 100 + index);
+                put32(&mut bytes, CHECKSUM, index);
+                fs::write(&source, &bytes).unwrap();
+                let report = copy_processed(
+                    &source,
+                    &dir.path(&format!("output-{index}.exe")),
+                    Options {
+                        seed: Some(seed),
+                        ..JITTER_OPTIONS
+                    },
+                )
+                .unwrap();
+                if let Some(previous) = &baseline {
+                    assert_eq!(&report.jitter, previous);
+                }
+                baseline = Some(report.jitter);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jitter_keeps_permissions_and_symlink_targets_intact() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (bytes, _) = jitter_fixture(true, 1);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        let other = dir.path("other.exe");
+        fs::write(&source, &bytes).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o551)).unwrap();
+        symlink(&source, &output).unwrap();
+        assert!(copy_processed(&source, &output, JITTER_OPTIONS)
+            .unwrap_err()
+            .to_string()
+            .contains("aliases"));
+        fs::remove_file(&output).unwrap();
+        fs::write(&other, b"keep target").unwrap();
+        symlink(&other, &output).unwrap();
+        let report = copy_processed(&source, &output, JITTER_OPTIONS).unwrap();
+        assert!(matches!(report.jitter, Some(JitterOutcome::Padded { .. })));
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o551
+        );
+        assert!(!fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(other).unwrap(), b"keep target");
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jitter_readonly_source_failed_publication_cleans_staging() {
+        let (bytes, _) = jitter_fixture(true, 1);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("existing-directory");
+        fs::write(&source, &bytes).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("sentinel"), b"keep").unwrap();
+        let writable = fs::metadata(&source).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&source, readonly).unwrap();
+        let result = copy_processed(&source, &output, JITTER_OPTIONS);
+        let still_readonly = fs::metadata(&source).unwrap().permissions().readonly();
+        fs::set_permissions(&source, writable).unwrap();
+        assert!(result.is_err());
+        assert!(still_readonly);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 }

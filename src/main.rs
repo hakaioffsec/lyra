@@ -71,7 +71,7 @@ impl CrateKind {
 #[command(
     name = "lyra",
     about = "LLVM-based code obfuscator for Rust",
-    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates and optional metadata cleanup to final Windows PE outputs. Coverage, runtime cost, and analysis resistance depend on the pass and workload."
+    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates and optional post-link processing to final Windows PE outputs. Coverage, runtime cost, and analysis resistance depend on the pass and workload."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -188,6 +188,11 @@ struct Args {
     #[arg(long)]
     randomize_section_names: bool,
 
+    /// Add bounded aligned zero padding to an eligible terminal PE data section.
+    /// Preserves RVAs and mapped extents; skips overlays and unsupported tail sections.
+    #[arg(long)]
+    jitter_section_sizes: bool,
+
     /// Keep intermediate files for debugging
     #[arg(long)]
     keep_temps: bool,
@@ -211,7 +216,7 @@ struct Args {
     #[arg(long)]
     verbose_link: bool,
 
-    /// Master RNG seed for IR passes and PE section names. If set, every pass
+    /// Master RNG seed for IR passes and PE section names/sizes. If set, every pass
     /// derives its RNG from the seed and IR module inputs or original PE section table.
     /// Without this flag, passes use fresh OS entropy. Neither setting
     /// guarantees artifact uniqueness on every build.
@@ -267,22 +272,24 @@ impl Args {
 }
 
 fn validate_post_link_options(args: &Args) -> Result<()> {
-    let flags = match (args.strip_rich_header, args.randomize_section_names) {
-        (false, false) => return Ok(()),
-        (true, false) => "--strip-rich-header",
-        (false, true) => "--randomize-section-names",
-        (true, true) => "--strip-rich-header and --randomize-section-names",
-    };
-    anyhow::ensure!(
-        args.target
-            .as_deref()
-            .is_some_and(|target| target.contains("-windows-")),
-        "{flags} requires a Windows target"
-    );
-    anyhow::ensure!(
-        args.effective_kind() != CrateKind::Staticlib,
-        "{flags} does not support staticlib archives; select a linked EXE or DLL"
-    );
+    for (enabled, flag) in [
+        (args.strip_rich_header, "--strip-rich-header"),
+        (args.randomize_section_names, "--randomize-section-names"),
+        (args.jitter_section_sizes, "--jitter-section-sizes"),
+    ] {
+        if enabled {
+            anyhow::ensure!(
+                args.target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("-windows-")),
+                "{flag} requires a Windows target"
+            );
+            anyhow::ensure!(
+                args.effective_kind() != CrateKind::Staticlib,
+                "{flag} does not support staticlib archives; select a linked EXE or DLL"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -383,6 +390,9 @@ fn main() -> Result<()> {
     }
     if args.randomize_section_names {
         println!("[*] Post-link: PE section-name randomization (standard labels only)");
+    }
+    if args.jitter_section_sizes {
+        println!("[*] Post-link: PE section-size jitter (up to 4 KiB terminal data padding)");
     }
     println!();
 
@@ -567,13 +577,14 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
             cargo_out.display()
         );
     }
-    if args.strip_rich_header || args.randomize_section_names {
+    if args.strip_rich_header || args.randomize_section_names || args.jitter_section_sizes {
         let report = pe::copy_processed(
             &cargo_out,
             &args.output,
             pe::Options {
                 strip_rich_header: args.strip_rich_header,
                 randomize_section_names: args.randomize_section_names,
+                jitter_section_sizes: args.jitter_section_sizes,
                 seed: args.seed,
             },
         )?;
@@ -592,6 +603,24 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
                 sections.renamed, sections.considered, sections.considered - sections.renamed,
                 report.checksum_updated,
             );
+        }
+        if let Some(jitter) = report.jitter {
+            match jitter {
+                pe::JitterOutcome::Unchanged { reason } => {
+                    println!("[lyra] PE section-size jitter: unchanged ({reason})");
+                }
+                pe::JitterOutcome::Padded {
+                    section,
+                    old_raw_size,
+                    new_raw_size,
+                    bytes_added,
+                } => {
+                    println!(
+                        "[lyra] PE section-size jitter: added {bytes_added} bytes to section {section} (raw size {old_raw_size} -> {new_raw_size}; PE checksum updated: {})",
+                        report.checksum_updated,
+                    );
+                }
+            }
         }
     } else {
         if let Some(parent) = args.output.parent() {
@@ -1262,10 +1291,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn section_names_require_windows_linked_outputs_alone_or_composed() {
+    fn pe_layout_options_require_windows_linked_outputs_alone_or_composed() {
         for flags in [
             vec!["--randomize-section-names"],
             vec!["--randomize-section-names", "--strip-rich-header"],
+            vec!["--jitter-section-sizes"],
+            vec!["--jitter-section-sizes", "--strip-rich-header"],
+            vec!["--jitter-section-sizes", "--randomize-section-names"],
+            vec![
+                "--jitter-section-sizes",
+                "--randomize-section-names",
+                "--strip-rich-header",
+            ],
         ] {
             for target in [
                 "aarch64-apple-darwin",

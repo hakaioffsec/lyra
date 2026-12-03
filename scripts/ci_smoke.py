@@ -17,7 +17,8 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 
-from pe_oracle import check_section_report, compare_section_names, compare_stripped, pe_sections
+from pe_oracle import (check_section_report, check_section_size_report, compare_section_names,
+                       compare_section_sizes, compare_stripped, pe_sections, section_size_budget)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -440,8 +441,9 @@ class Runner:
                 f"PE runtime stdout mismatch: {actual!r}")
         return actual
 
-    def pe_section_fixture(self, kind):
-        prefix = f"pe-section-names/{kind}"
+    def pe_section_fixture(self, kind, *, sizes=False):
+        suite = "pe-section-sizes" if sizes else "pe-section-names"
+        prefix = f"{suite}/{kind}"
         project = self.output / prefix / "project with spaces"
         artifact_name = "pe-section-probe.exe" if kind == "bin" else "pe_section_probe.dll"
         baseline_stdout = None
@@ -461,6 +463,8 @@ class Runner:
             expected = {name.ljust(8, b"\0") for name in
                         (b".text", b".rdata", b".pdata", b".reloc", b".rsrc")}
             require(expected <= set(names), "real PE baseline lacks required native sections")
+            if sizes:
+                section_size_budget(artifact.read_bytes())
             baseline_stdout = self.execute_pe(directory, artifact, kind, label="baseline-runtime")
             (directory / "baseline.json").write_text(json.dumps(
                 {"native_target": self.target, "names": [name.hex() for name in names]},
@@ -470,19 +474,22 @@ class Runner:
             return  # Preserve even an incomplete Cargo build on failure.
         profiles = (("seed-0", 0, False), ("seed-1", 1, False), ("seed-42", 42, False),
                     ("repeat-seed-0", 0, False), ("unseeded", None, False),
-                    ("rich-names-release-seed-0", 0, True))
+                    ("rich-names-sizes-release-seed-0" if sizes else "rich-names-release-seed-0",
+                     0, True))
         for profile, seed, combined in profiles:
             def transformed(directory):
                 artifact = directory / artifact_name
                 command = [self.lyra, "--project", project, "--output", artifact,
                            "--target", self.target, "--crate-type", kind, "--keep-temps",
-                           "--randomize-section-names"]
+                           "--jitter-section-sizes" if sizes else "--randomize-section-names"]
                 if kind == "bin":
                     command += ["--bin", "pe-section-probe"]
                 if seed is not None:
                     command += ["--seed", str(seed)]
                 if combined:
                     command += ["--strip-rich-header"]
+                    if sizes:
+                        command += ["--randomize-section-names"]
                 previous = self.env.get("CARGO_ENCODED_RUSTFLAGS")
                 if combined:
                     self.env["CARGO_ENCODED_RUSTFLAGS"] = "-Clink-arg=/RELEASE"
@@ -499,33 +506,44 @@ class Runner:
                 shutil.copy2(cargo_source, reference / artifact_name)
                 source, delivered = cargo_source.read_bytes(), artifact.read_bytes()
                 require(not cargo_source.samefile(artifact), "delivery aliases the Cargo source")
-                evidence = compare_section_names(source, delivered, strip_rich=combined,
-                                                 checksum_required=combined)
+                if sizes:
+                    evidence = compare_section_sizes(source, delivered, randomize_names=combined,
+                                                     strip_rich=combined, checksum_required=combined)
+                else:
+                    evidence = compare_section_names(source, delivered, strip_rich=combined,
+                                                     checksum_required=combined)
                 # Write structural evidence before later checks/runtime can fail.
                 evidence.update(source=str(reference / artifact_name), delivered=str(artifact),
                                 profile=profile, seed=seed, native_target=self.target)
-                evidence_path = directory / "pe-section-names.json"
+                evidence_path = directory / f"{suite}.json"
                 evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-                require(evidence["renamed"] > 0, "no-op section processing is not native coverage")
-                check_section_report((directory / "lyra.stdout.log").read_text(encoding="utf-8"),
-                                     evidence, strip_rich=combined)
+                summary = (directory / "lyra.stdout.log").read_text(encoding="utf-8")
+                if sizes:
+                    require(evidence["bytes_added"] > 0, "no-op size processing is not native coverage")
+                    check_section_size_report(summary, evidence, randomize_names=combined,
+                                              strip_rich=combined)
+                else:
+                    require(evidence["renamed"] > 0, "no-op section processing is not native coverage")
+                    check_section_report(summary, evidence, strip_rich=combined)
                 if combined:
                     require(evidence["rich_bytes"] > 0,
                             "combined MSVC fixture did not exercise actual Rich removal")
                 # /RELEASE is a different rustc flag set and may change codegen
                 # layout. Compare repeatability only within the fixed-input,
-                # names-only cohort; same-image Rich composition is unit-tested.
+                # single-option cohort; same-image composition is unit-tested.
                 if seed is not None and not combined:
                     if seeded:
                         first = next(iter(seeded.values()))
                         require(evidence["original_section_table"] == first["original_section_table"],
                                 "seed profiles did not use the same original section-table layout")
                     if seed in seeded:
-                        require(evidence["names"] == seeded[seed]["names"],
-                                "same seed/table changed names across builds or Rich composition")
+                        field = "bytes_added" if sizes else "names"
+                        require(evidence[field] == seeded[seed][field],
+                                "same seed/table changed the selected PE transformation")
                     else:
-                        require(all(evidence["names"] != prior["names"] for prior in seeded.values()),
-                                "fixed native seed samples did not produce distinct names")
+                        if not sizes:
+                            require(all(evidence["names"] != prior["names"] for prior in seeded.values()),
+                                    "fixed native seed samples did not produce distinct names")
                         seeded[seed] = evidence
                 if kind == "cdylib":
                     import_source = cargo_source.with_suffix(".dll.lib")
@@ -540,7 +558,7 @@ class Runner:
                 original_stdout = self.execute_pe(directory, cargo_source, kind, label="cargo-source-runtime")
                 processed_stdout = self.execute_pe(directory, artifact, kind, label="processed-runtime")
                 require(original_stdout == processed_stdout == baseline_stdout,
-                        "section renaming changed resource/TLS/unwind/relocation probe results")
+                        "PE processing changed resource/TLS/unwind/relocation probe results")
                 require(cargo_source.read_bytes() == source, "the original Cargo image was not preserved")
                 if kind == "cdylib":
                     require(import_source.read_bytes() == import_bytes,
@@ -572,6 +590,23 @@ class Runner:
         if os.name == "nt":
             for kind in ("bin", "cdylib"):
                 self.pe_section_fixture(kind)
+
+    def pe_section_sizes(self):
+        for profile, flags in (
+                ("sizes", ["--jitter-section-sizes"]),
+                ("combined", ["--jitter-section-sizes", "--randomize-section-names", "--strip-rich-header"])):
+            for kind in ("bin", "cdylib", "dylib"):
+                self.case(f"pe-section-sizes/{profile}/reject-non-windows-{kind}",
+                          lambda directory: self.pe_rejection(
+                              directory, "x86_64-unknown-linux-gnu", kind, flags))
+            self.case(f"pe-section-sizes/{profile}/reject-staticlib",
+                      lambda directory: self.pe_rejection(
+                          directory, "x86_64-pc-windows-msvc", "staticlib", flags))
+            self.case(f"pe-section-sizes/{profile}/reject-ir",
+                      lambda directory: self.pe_ir_rejection(directory, flags))
+        if os.name == "nt":
+            for kind in ("bin", "cdylib"):
+                self.pe_section_fixture(kind, sizes=True)
 
     def hyphenated_workspace(self):
         project = self.output / "hyphenated-workspace" / "project with spaces"
@@ -1118,7 +1153,8 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header", "pe-section-names"),
+    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header", "pe-section-names",
+                                           "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -1137,7 +1173,7 @@ def main():
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
     runner = Runner(args.output, llvm_bin, args.lyra.resolve())
     try:
-        if args.suite in ("rich-header", "pe-section-names"):
+        if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
             def pe_preflight(directory):
                 require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
                 if os.name == "nt":
@@ -1145,8 +1181,10 @@ def main():
             if runner.case("preflight", pe_preflight):
                 if args.suite == "rich-header":
                     runner.rich_header()
-                else:
+                elif args.suite == "pe-section-names":
                     runner.pe_section_names()
+                else:
+                    runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
             runner.import_obfuscation()
@@ -1154,6 +1192,7 @@ def main():
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
             runner.rich_header()
             runner.pe_section_names()
+            runner.pe_section_sizes()
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.advanced_mba()

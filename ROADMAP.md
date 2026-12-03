@@ -46,8 +46,16 @@ native Windows code/data/import/resource/unwind/relocation sections. TLS/CRT and
 custom labels stay intact; section layout, flags, contents and entry point do not
 move. It composes with Rich stripping in one transaction and has an independent
 seed domain. Signed, managed and system images, plus name-sensitive consumers,
-are outside its contract. Section reordering, entry-point relocation and size
-jitter remain separate future work; randomized labels do not hide section roles.
+are outside its contract. Section reordering and entry-point relocation remain
+separate future work; randomized labels do not hide section roles.
+
+`--jitter-section-sizes` adds bounded aligned zero padding to one eligible
+terminal initialized-data section, within its existing mapped and raw-backed
+page extent. RVAs, virtual sizes, image size and old payload do not move.
+Overlays, unsupported tails and exhausted padding capacity produce no-op reports.
+It composes with the other PE operations before signing; file/section-size-sensitive
+consumers are unsupported. Finite padding choices do not imply unique builds or
+defeat size-based detection.
 
 ## Compatibility and correctness
 
