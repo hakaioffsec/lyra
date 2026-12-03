@@ -28,7 +28,7 @@ import statistics
 import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
-from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, NATIVE_ADVANCED_FLAGS,
+from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, IMPORT_PROFILES, NATIVE_ADVANCED_FLAGS,
                       NATIVE_FLAGS, ROOT, Runner, TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
 
 
@@ -356,6 +356,14 @@ def main():
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--ida-python", type=Path)
     parser.add_argument("--ida-dir", type=Path)
+    parser.add_argument("--import-probe", action="store_true",
+                        help="also measure configured native imports; generic fixtures remain eleven-stage")
+    parser.add_argument("--import-only", action="store_true",
+                        help="run only the real-provider import probe, not generic benchmarks")
+    parser.add_argument("--import-profiles", nargs="+", choices=list(IMPORT_PROFILES),
+                        default=list(IMPORT_PROFILES))
+    parser.add_argument("--import-cost-runs", type=int, default=5,
+                        help="separate first-binding latency and 2000-call cached samples per native import profile")
     args = parser.parse_args()
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
@@ -366,6 +374,8 @@ def main():
         parser.error("runs/build-runs must be positive, warmups nonnegative, and seeds u64")
     if bool(args.ida_python) != bool(args.ida_dir):
         parser.error("--ida-python and --ida-dir must be supplied together")
+    if args.import_cost_runs < 1:
+        parser.error("--import-cost-runs must be positive")
     args.profiles, args.fixtures, args.seeds = (list(dict.fromkeys(values)) for values in
                                                (args.profiles, args.fixtures, args.seeds))
     if args.ida_python:
@@ -382,6 +392,11 @@ def main():
     try:
         if not runner.case("preflight", runner.preflight):
             return 1
+        if args.import_probe or args.import_only:
+            runner.import_obfuscation(profiles={name: IMPORT_PROFILES[name] for name in args.import_profiles},
+                                      seeds=args.seeds, cost_runs=args.import_cost_runs, cargo=False)
+            if args.import_only:
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
         state = {}
         if not runner.case("provenance", lambda directory: state.update(cpu=provenance(runner, directory, args))):
             return 1

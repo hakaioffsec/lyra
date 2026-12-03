@@ -5,8 +5,9 @@
 - `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: eleven passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `build.rs`: LLVM C++ bridges.
+- `src/obfuscator/`: twelve passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `build.rs`: LLVM C++ bridges.
+- `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
@@ -19,7 +20,7 @@
 Use Rust **1.100.0**, Python **3.12+**, and the prepared LLVM **23.1.6** SDK.
 Mixed LLVM versions are unsupported. `LLVM_SYS_231_PREFIX` selects
 libraries and headers; `LYRA_LLVM_BIN` must be that same prefix's `bin` directory.
-The outlining and VM bridges must use those C++ headers and an ABI-compatible compiler.
+The outlining, VM, and import bridges must use those C++ headers and an ABI-compatible compiler.
 Keep all three Lyra executables together and from the same build.
 
 Stock LLVM 23.1.6 can cycle in CodeGenPrepare while unmerging static-alloca GEPs
@@ -78,6 +79,14 @@ compositions at seeds 0, 1, and 42. Constant fixtures exercise standalone, both
 MBA modes, VM, and both eleven-pass compositions at those seeds. Preserve exact
 transformed-site assertions and selected-library-only archive coverage while
 keeping host build dependencies untransformed.
+Keep generic all-eleven profiles unchanged. Import-only, import-plus-constant,
+and legacy/advanced all-twelve profiles require explicit fixture mappings.
+Native import checks must inspect imports and bytes, exercise ABI/unwinding,
+thread error state, concurrent calls, and shared-consumer unload/provider lifetime,
+and run missing-export/wrong-provider exit-127 cases in subprocesses. Preserve
+the selected-rlib/unselected-executable case with target loader-library metadata
+and an untouched host build dependency. Qualification needs real native Windows,
+Linux, and macOS loader APIs; lowering alone is insufficient.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
 
@@ -127,12 +136,56 @@ environment; it is not a general local installer.
 
 ## Invariants
 
-- Pass order is string encryption, virtualization, function cloning, outlining,
-  opaque predicates, control-flow flattening, block shuffle, indirect branch,
-  indirect call, MBA, then constant blinding. All eleven are opt-in. `--mba` and
-  `--mba-advanced` are mutually exclusive modes of one penultimate stage; reject
-  both flags in the public and internal CLI before loading or mutating IR.
-  Ordering changes need composition tests.
+- Pass order is import obfuscation, string encryption, virtualization, function
+  cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
+  indirect branch, indirect call, MBA, then constant blinding. All twelve are
+  opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of one
+  penultimate stage. Validate import mappings and flag dependencies, and reject
+  MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
+- Import obfuscation requires `--import-obfuscate` plus repeated
+  `--import-map SYMBOL=ANCHOR`, with shared public/internal validation of at most
+  64 mappings, ASCII C identifiers of 1–128 bytes, unique targets, no self anchors,
+  and no selected target used as an anchor. Internal flags accept both value
+  syntaxes; whitespace-safe forwarding must retain every mapping. Missing imports
+  in a module are accounted skips, not errors or transformations.
+- Import resolution binds each ordinary C call to the already-loaded image
+  containing its separate, unhidden normal imported anchor. Never load an absent
+  provider, guess DLL paths, fallback, or pin handles. Balance POSIX
+  `RTLD_NOLOAD` handles and leave Windows reference counts unchanged. Verify the
+  resolved pointer belongs to that image. Restrict to ordinary default-version
+  exports; interposition, symbol versions, IFUNCs, weak/ordinal/delay-load imports,
+  and cross-image forwarding/reexports are unsupported. Failure exits 127 with
+  no in-process recovery, deliberately changing binding/failure timing.
+  Cache only the successfully verified function pointer in a private, aligned
+  atomic slot owned by the consumer module: acquire reads, release publication
+  after handle cleanup/error restoration. Concurrent cold lookups may resolve
+  independently; each must balance its own handles. No lock, spin-wait, cached
+  module handle or constructor. The static anchor owns provider lifetime, and
+  unloading the consumer discards the cache. Bound cache payload to 64 bytes/module.
+- Preserve original call/return/parameter ABI, evaluation order, metadata, and
+  ordinary unwinding. Save/restore `errno` or `LastError` before calling the real
+  target; `dlerror` state may change. Exclude entire imports with unsupported uses
+  or restrictive effect contracts in callers and their reachable in-module
+  ancestors; never strip ABI/effect attributes to gain eligibility. Unknown
+  external callers must satisfy the same runtime-effects contract.
+- Exclude transitive startup/shutdown dependencies, loader entries, marked early
+  sections, and `lyra.no_imports` functions. Cross-module early/signal entries
+  need preserved exclusion boundaries; loader-lock, async-signal, custom-loader,
+  and lock-order-sensitive contexts are unsupported. POSIX import code requires
+  PIC IR and actual PIC lowering. Reject explicit non-PIC selected target options
+  and visible Windows delay-load switches before transformation. Expand linker
+  response files once, then validate before the codegen callback; do not override
+  explicit flags or parse hidden configuration speculatively.
+- Bound import work cumulatively to eight resolvers and 32 rewritten calls per
+  module, 1,024 instructions per resolver and 8,224 added instructions/module.
+  Generated helpers use `lyra.runtime` and stay out of subsequent passes, without
+  excluding ordinary consumer functions. Count only whole-import successful
+  rewrites; skip unsupported imports intact. First-binding loader work is costly;
+  measure cached-call overhead separately. Names and cached targets remain
+  recoverable, with anchors/APIs discoverable.
+  Verify optimized native name removal and measure cost rather than inferring
+  either from IR. Add `dl`/`System`/`kernel32` only to selected target rustc
+  invocations, including rlib native-library metadata; never host build dependencies.
 - Virtualization emits instruction bytecode with seeded opcodes and register
   indices, not one native handler per source block. Keep an interpreter loop in
   the original function, preserving symbol/signature/linkage/calling convention

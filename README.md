@@ -8,11 +8,12 @@ or keep runtime plaintext secret.
 
 ## Passes
 
-All eleven passes default to off and run in this order. The penultimate MBA stage
+All twelve passes default to off and run in this order. The penultimate MBA stage
 has two mutually exclusive modes, not two stacked passes; constant blinding runs last:
 
 | Flag | Transformation |
 |---|---|
+| `--import-obfuscate` + repeated `--import-map SYMBOL=ANCHOR` | Remove eligible selected import names and resolve each call in the already-loaded provider containing the unhidden anchor. |
 | `--string-enc` | Encrypt eligible byte-array globals; decrypt them at startup. TLS and marked pre-initialization dependencies remain plaintext. |
 | `--virtualize` | Interpret selected bounded functions as seeded instruction bytecode with native pointer memory access and native calls. |
 | `--function-clone` | Split direct calls between an original local leaf function and one MBA-diversified clone, independently of either MBA mode. |
@@ -28,6 +29,84 @@ has two mutually exclusive modes, not two stacked passes; constant blinding runs
 Unsupported constructs remain unchanged. `--seed <u64>` makes transformation
 choices repeatable for fixed module inputs, not necessarily final artifact bytes.
 
+### Import obfuscation contract
+
+Opt in with `--import-obfuscate --import-map selected_export=provider_anchor`;
+repeat `--import-map` for additional symbols. Both names must be ordinary ASCII
+C identifiers of 1–128 bytes. At most 64 mappings are accepted; target names
+must be unique, must differ from their anchor, and cannot themselves be anchors.
+The flag and mappings require each other. Invalid configuration fails before IR
+loading or output mutation. A mapping absent from a selected crate is an accounted
+skip, so the same configuration can cover several selected crates.
+
+The anchor must already be a separate, nonweak ordinary imported function in
+that module. It remains a normal, visible import that retains the provider
+dependency and lifetime. Lyra uses its actual address to identify the already-loaded
+image and resolves the selected name **only in that image**, verifying that the
+result belongs to it. It never guesses a library path, loads an absent provider,
+falls back to another provider, or pins a library. POSIX
+`RTLD_NOLOAD` handles are balanced on every path; Windows lookup leaves reference
+counts unchanged. No initializer is registered. The supported ordinary-export
+contract excludes indirect resolvers and cross-image forwarding; violating it
+can trigger loader work before a mismatched result is rejected.
+
+This is explicit provider binding, **not transparent platform-loader emulation**.
+ELF interposition and original default-version selection, explicit symbol
+versions, IFUNCs, weak/ordinal/delay-load imports, and Mach-O reexports are outside
+the contract. Use ordinary exports with the exact expected C ABI and default
+version. A Windows forwarded anchor identifies its implementation image; a
+selected export forwarded outside that image fails. Missing exports, wrong-image
+results, and other resolver failures terminate with exit status **127**, rather
+than returning null or recovering through an alternate binding. This changes
+failure timing from link/load time to first affected execution. There is no
+in-process recovery; disable the mapping or fix the provider and rebuild.
+
+The first successful lookup decodes the name on the stack and caches the verified
+function pointer in a private, module-local atomic slot. Subsequent calls use an
+acquire load; a release store publishes only a validated result after handle cleanup
+and error restoration. Concurrent cold callers may resolve independently, each
+balancing its temporary references. No lock, spin-wait, cached module handle, or
+initializer is introduced. The normal anchor dependency owns provider lifetime;
+unloading the consumer also discards its cache. Measure first-binding latency and
+cached-call cost separately. Signatures,
+calling conventions, argument evaluation, return/parameter ABI attributes, and
+ordinary target unwinding are preserved without copying user arguments. The
+resolver saves and restores thread `errno` or Windows `LastError` **before**
+the target executes, leaving the target's own error result untouched. POSIX
+loader diagnostic state (`dlerror`) may change and is not preserved.
+
+Do not use mapped calls under the loader lock, in async-signal handlers,
+lock-order-sensitive code, custom loader entry paths, or across restrictive
+memory/synchronization effect promises. Known startup/shutdown dependencies and
+in-module restrictive callers are excluded, not made eligible by stripping ABI
+or effect attributes. Hidden external callers cannot be inferred: annotate
+cross-module early/signal entry definitions with the preinitialization section
+described in [AGENTS.md](AGENTS.md#invariants), or use the LLVM function attribute
+`lyra.no_imports`, preserving the boundary against inlining.
+
+Eligibility is all-or-nothing per import: ordinary direct, nonvariadic C calls
+only; unsupported uses, address-taking, aliases, data/TLS, unsafe ABI/effect
+contracts, or startup reachability leave the whole import unchanged.
+Active CFI/CFG/KCFI, pointer-authentication and return-signing contracts are
+excluded rather than silently introducing unchecked calls or unsigned helpers.
+Supported targets are 64-bit x86-64 Windows MSVC/GNU/gnullvm, x86-64/AArch64 GNU/Linux, and
+x86-64/AArch64 macOS with integral AS0 pointers. POSIX requires PIC IR and object
+lowering; explicit non-PIC relocation and visible Windows delay-load options are
+rejected before transformation, not silently overridden. Selected rustc invocations
+record the target loader library (`dl`, `System`, or `kernel32`), including rlib
+native-dependency metadata; host build dependencies remain untouched.
+
+At most eight resolvers and 32 rewritten calls are allowed per module, with at
+most 1,024 instructions per resolver and 8,224 added instructions per module.
+Each resolver adds one eight-byte pointer slot (at most 64 payload bytes/module).
+Limits are cumulative on retained marked IR. Names and cached targets remain
+recoverable; anchors, providers, and loader APIs remain discoverable.
+Only successfully transformed imports lose their names in the selected module;
+other objects may still import them. Inspect optimized native imports and bytes,
+not just IR. No generic secrecy or backend-retention guarantee is implied.
+
+### Other passes
+
 Virtualization is a per-function instruction VM, not block dispatch renamed as a
 VM. A private immutable bytecode stream uses seeded opcodes and register-index
 operands; typed per-invocation registers and an interpreter loop live inside the
@@ -35,7 +114,7 @@ original function. Its symbol, signature, linkage, calling convention, and ABI
 attributes are preserved, without an extra wrapper call or external runtime.
 Successful transformations become `noinline` and are excluded from subsequent
 passes and repeated virtualization. Other eligible functions still receive the
-remaining requested passes; eleven enabled passes do not mean eleven rewrites per function.
+remaining requested passes; twelve enabled passes do not mean twelve rewrites per function.
 
 The bounded subset includes scalar integers of 1–64 bits, ordinary address-space-zero
 pointers, void returns, integer arithmetic/comparisons/casts, scalar selects,
@@ -215,7 +294,10 @@ target/release/lyra --project ./test_project --output ./test_obf \
 
 To choose generated linear MBA instead, replace `--mba` with `--mba-advanced`.
 Both the public CLI and internal IR entry point reject supplying both flags;
-the all-pass configuration runs eleven stages, with constant blinding after MBA.
+the generic all-eleven configuration keeps import obfuscation off. All-twelve
+configurations additionally require explicit, fixture-specific import mappings;
+never add an empty import stage to a generic profile. Import resolution runs
+first, before string encryption, and constant blinding remains last.
 
 Use `--bin <name>` for a multi-binary project, `--crate-type cdylib` for a C-ABI
 shared library, and repeat `--obfuscate-crate <name>` to select dependency crates.
@@ -254,6 +336,11 @@ fixtures cover standalone blinding, both MBA modes, VM, and both eleven-stage
 compositions at the same seeds. A selected-library-only regression checks archive
 replacement without transforming its host build dependency. The optional
 `scripts/measure_passes.py` exposes these profiles for cost and coverage measurements.
+Import fixtures use explicit maps for import-only, import-plus-constant-blinding,
+and legacy/advanced all-twelve compositions at seeds 0, 1, and 42. They require
+native loader execution, import/name inspection, error-state and ABI oracles,
+failure-127 subprocesses, and provider lifetime checks. Cross-target lowering
+alone is not native loader qualification. Normal Lyra use needs no Python runtime.
 Check that timed functions and literal sites were actually selected; module-level
 coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,

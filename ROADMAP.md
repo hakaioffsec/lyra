@@ -1,10 +1,10 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The eleven opt-in passes,
-including bounded instruction-bytecode virtualization, MBA-diversified function
-cloning, quadratic-residue opaque predicates, selective whole-function
-control-flow flattening, and integer constant blinding, are implemented.
+The items below are backlog, not support guarantees. The twelve opt-in passes,
+including anchored import obfuscation, bounded instruction-bytecode virtualization,
+MBA-diversified function cloning, quadratic-residue opaque predicates, selective
+whole-function control-flow flattening, and integer constant blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
 truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
 either mode. Function cloning's independent fixed-identity MBA is unchanged.
@@ -22,6 +22,18 @@ fallback for missing or unsupported targets. Its eight-site/function and
 128-site/module limits add at most 16 and 256 IR instructions respectively.
 It leaves required immediates, unsupported values, and unsafe or VM bodies intact;
 keys and decoded values remain recoverable.
+
+Import obfuscation runs first and requires explicit `SYMBOL=ANCHOR` mappings.
+It binds ordinary C calls to the already-loaded anchor provider, not arbitrary
+interposed/versioned/reexported targets. A validated first lookup populates a
+module-local atomic pointer cache; the normal anchor owns provider lifetime.
+Lookup preserves `errno`/`LastError` but not `dlerror`, and exits 127 on failure
+without fallback, handle pinning, or loading an absent provider. Loader-lock,
+signal, and restrictive effect contexts are
+outside its contract. It preserves ABI/effect attributes by excluding unsafe
+imports, with at most eight resolvers and 32 rewritten calls per module.
+Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
+Generic all-eleven profiles remain; all-twelve profiles require fixture-specific maps.
 
 ## Compatibility and correctness
 
@@ -63,6 +75,12 @@ keys and decoded values remain recoverable.
   native runtime/code-size cost across supported targets. Pure register barriers
   preserve memory contracts but still incur decoding/register-pressure costs;
   bounded IR growth and seeded keys do not imply secrecy or negligible overhead.
+- Measure first-binding lookup/decoding latency and steady cached-call overhead
+  independently from other passes. Qualify actual ELF, PE, and Mach-O loader behavior, error-state handling,
+  provider lifetime, failure timing, ABI/unwinding, and optimized import-name
+  removal; cross-target object emission alone is not native qualification.
+  Broader versioning/interposition/reexport or startup-context support requires a
+  new explicit contract, not silent fallback, lifetime extension, or attribute weakening.
 - Evaluate analysis impact with reproducible tools and held-out behavioral
   checks. Changed hashes, larger disassembly, and tool failures are not proof
   of increased resistance.

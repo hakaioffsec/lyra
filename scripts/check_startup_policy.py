@@ -11,15 +11,17 @@ import os
 from pathlib import Path
 import subprocess
 
-from ci_smoke import (ADVANCED_FLAGS, FLAGS, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS,
-                      ROOT, TEN_ADVANCED_FLAGS, TEN_FLAGS, clean_environment, require)
+from ci_smoke import (ADVANCED_FLAGS, EXE, FLAGS, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS,
+                      ROOT, Runner, TEN_ADVANCED_FLAGS, TEN_FLAGS, clean_environment, require)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new evidence directory')
-    parser.add_argument('--lyra', type=Path, default=ROOT / 'target/release/lyra')
+    parser.add_argument('--lyra', type=Path, default=ROOT / 'target/release' / ('lyra' + EXE))
     parser.add_argument('--llvm-bin', type=Path, default=os.environ.get('LYRA_LLVM_BIN'))
+    parser.add_argument('--native-imports-only', action='store_true',
+                        help='check native real-provider import startup/effect exclusions instead of Linux string probes')
     args = parser.parse_args()
     if args.llvm_bin is None:
         parser.error('set LYRA_LLVM_BIN or pass --llvm-bin for the patched LLVM 23 SDK')
@@ -29,6 +31,14 @@ def main():
     executable = args.lyra.resolve()
     environment = clean_environment(llvm)
     environment.update(LYRA_SEED='0', LYRA_COVERAGE='1')
+    if args.native_imports_only:
+        runner = Runner(output, llvm, executable)
+        state = {}
+        if runner.case('preflight', runner.preflight):
+            if runner.case('provider', lambda directory: state.update(runner.import_prepare(directory))):
+                runner.case('import-startup-policy', lambda directory: runner.import_exclusions(directory, state))
+        runner.save_report()
+        raise SystemExit(int(any(row['status'] == 'failed' for row in runner.report['results'])))
     results = []
     for fixture in ['string_tls', 'string_preinit']:
         original = output / (fixture + '.ll')

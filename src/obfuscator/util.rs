@@ -53,6 +53,8 @@ pub(crate) fn set_native_test_target(module: &Module) {
 /// - Declarations (no body).
 /// - Virtualized functions (`lyra.vm`): their interpreter and register state
 ///   form one execution model, not new candidates for subsequent passes.
+/// - Generated runtime helpers (`lyra.runtime`), whose loader contracts must
+///   not be changed by subsequent obfuscation passes.
 /// - LLVM intrinsics (`llvm.*`).
 /// - `rust_eh_personality` (the Rust language runtime personality
 ///   function — touching it breaks unwinding).
@@ -67,6 +69,9 @@ pub fn should_skip_function(function: &FunctionValue) -> bool {
     if function.count_basic_blocks() == 0
         || function
             .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.runtime")
             .is_some()
     {
         return true;

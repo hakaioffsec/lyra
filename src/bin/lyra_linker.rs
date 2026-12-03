@@ -27,6 +27,9 @@ use std::process::{exit, Command};
 #[path = "../audit.rs"]
 mod audit;
 
+#[path = "../import_link_options.rs"]
+mod import_link_options;
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let debug = env::var("LYRA_DEBUG").is_ok();
@@ -34,34 +37,10 @@ fn main() {
     let real_linker = env::var("LYRA_REAL_LINKER").expect("lyra_linker: LYRA_REAL_LINKER not set");
     let codegen = env::var("LYRA_LINK_CODEGEN").expect("lyra_linker: missing codegen callback");
     let linked_crate = env::var("LYRA_LINK_CRATE").expect("lyra_linker: missing linked crate");
-    let output = fs::File::create(
-        env::var("LYRA_LINK_STDOUT").expect("lyra_linker: missing codegen output path"),
-    )
-    .expect("lyra_linker: create codegen output");
-    let generated = Command::new(codegen)
-        .arg("__link-codegen")
-        .stdout(output)
-        .status()
-        .expect("lyra_linker: start codegen callback");
-    if !generated.success() {
-        exit(generated.code().unwrap_or(1));
-    }
 
     let crates: Vec<String> = env::var("LYRA_OBFUSCATE_CRATES")
         .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
-
-    // Build the per-crate obj map
-    let mut obj_map: HashMap<String, PathBuf> = HashMap::new();
-    if let Ok(obf_dir) = env::var("LYRA_OBF_DIR") {
-        let d = PathBuf::from(obf_dir);
-        for c in &crates {
-            let p = d.join(format!("{c}.obf.o"));
-            if p.exists() {
-                obj_map.insert(c.clone(), p);
-            }
-        }
-    }
 
     // Always write a log (regardless of LYRA_DEBUG) so we can diagnose
     // whether the shim actually matched anything and what was substituted.
@@ -83,7 +62,6 @@ fn main() {
     logln!("=== lyra_linker invoked ===");
     logln!("real_linker={real_linker}");
     logln!("crates={:?}", crates);
-    logln!("obj_map={:?}", obj_map);
 
     // MSVC link.exe (and LLVM lld-link) accept `@responsefile` to read
     // command-line arguments from a file, and rustc uses this routinely on
@@ -91,6 +69,31 @@ fn main() {
     // We need to expand these so we can see (and potentially substitute)
     // the .rcgu.o paths inside.
     let expanded = expand_response_files(&raw_args, &mut log, debug);
+    if env::var("LYRA_TARGET").is_ok_and(|target| target.contains("windows"))
+        && import_link_options::import_mode_enabled(
+            &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
+        )
+        && expanded
+            .iter()
+            .any(|arg| import_link_options::has_windows_delay_load(arg))
+    {
+        eprintln!(
+            "lyra_linker: --import-obfuscate does not support Windows delay-load configuration"
+        );
+        exit(1);
+    }
+    let output = fs::File::create(
+        env::var("LYRA_LINK_STDOUT").expect("lyra_linker: missing codegen output path"),
+    )
+    .expect("lyra_linker: create codegen output");
+    let generated = Command::new(codegen)
+        .arg("__link-codegen")
+        .stdout(output)
+        .status()
+        .expect("lyra_linker: start codegen callback");
+    if !generated.success() {
+        exit(generated.code().unwrap_or(1));
+    }
     if let Err(error) = audit::run(
         "link",
         std::iter::once(real_linker.as_str()).chain(expanded.iter().map(String::as_str)),
@@ -98,6 +101,18 @@ fn main() {
         eprintln!("[lyra-linker] original-input audit failed: {error}");
         exit(1);
     }
+    // Build the per-crate obj map
+    let mut obj_map: HashMap<String, PathBuf> = HashMap::new();
+    if let Ok(obf_dir) = env::var("LYRA_OBF_DIR") {
+        let d = PathBuf::from(obf_dir);
+        for c in &crates {
+            let p = d.join(format!("{c}.obf.o"));
+            if p.exists() {
+                obj_map.insert(c.clone(), p);
+            }
+        }
+    }
+    logln!("obj_map={:?}", obj_map);
 
     logln!("expanded argv ({} tokens):", expanded.len());
     for (i, a) in expanded.iter().enumerate() {
@@ -347,4 +362,40 @@ fn match_workspace_crate_object(arg: &str, crates: &[String]) -> Option<String> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_response_delay_load_is_visible_before_codegen() {
+        let directory = env::temp_dir().join(format!(
+            "lyra-import-response-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let response = directory.join("link args.rsp");
+        let body = "\"ordinary object.obj\" /DeLaYlOaD:provider.dll /OUT:program.exe";
+        let bytes: Vec<_> = std::iter::once(0xfeffu16)
+            .chain(body.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&response, bytes).unwrap();
+        let args = [format!("@{}", response.display())];
+        let expanded = expand_response_files(&args, &mut None, false);
+        assert_eq!(
+            expanded,
+            [
+                "ordinary object.obj",
+                "/DeLaYlOaD:provider.dll",
+                "/OUT:program.exe"
+            ]
+        );
+        assert!(expanded
+            .iter()
+            .any(|arg| import_link_options::has_windows_delay_load(arg)));
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
