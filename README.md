@@ -284,6 +284,11 @@ LLVM, Rust, and the C++ shim must use the static CRT; Rust also needs explicit
 SDK library search paths. See [AGENTS.md](AGENTS.md#windows-build-environment)
 for PowerShell setup and the CI setup tool.
 
+On the disposable macOS CI runner, `scripts/setup_ci.py` installs LLVM and LLD
+from a commit-pinned Homebrew/core snapshot, with formula API lookup and subsequent
+automatic updates disabled. New Homebrew patch releases do not change the required
+23.1.6 SDK. This CI setup is not a general-purpose local Homebrew installer.
+
 ## Use
 
 ```sh
