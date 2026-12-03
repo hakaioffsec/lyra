@@ -1,0 +1,1 @@
+LYRA_PE_RESOURCE_101: actual Windows loader resource bytes.

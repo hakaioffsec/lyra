@@ -17,7 +17,7 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 
-from rich_header_oracle import compare_stripped
+from pe_oracle import check_section_report, compare_section_names, compare_stripped, pe_sections
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -271,12 +271,12 @@ class Runner:
             if target.exists():
                 shutil.rmtree(target)
 
-    def rich_header_rejection(self, directory, target, kind):
-        sentinel = b"untouched Rich rejection sentinel\n"
+    def pe_rejection(self, directory, target, kind, flags):
+        sentinel = b"untouched PE rejection sentinel\n"
         project = directory / "project with spaces"
         output = directory / "uncreated output" / "artifact"
         command = [self.lyra, "--project", project, "--output", output, "--target", target,
-                   "--crate-type", kind, "--strip-rich-header"]
+                   "--crate-type", kind, *flags]
         reason = b"staticlib" if kind == "staticlib" else b"windows"
         # A nonexistent project proves validation precedes metadata/Cargo access;
         # a populated target cache and destination prove rejection is non-destructive.
@@ -290,21 +290,21 @@ class Runner:
             stdout, stderr = self.run(directory, state, command, cwd=directory, timeout=30,
                                       capture=True, expected_codes=(1, 2))
             diagnostic = (stdout + stderr).lower()
-            require(b"--strip-rich-header" in diagnostic and reason in diagnostic,
-                    f"expected early Rich configuration rejection, got {diagnostic!r}")
+            require(any(flag.encode() in diagnostic for flag in flags) and reason in diagnostic,
+                    f"expected early PE configuration rejection, got {diagnostic!r}")
             require(b"unknown flag" not in diagnostic and b"unexpected argument" not in diagnostic,
-                    "public --strip-rich-header was not recognized")
+                    "public PE flag was not recognized")
             if state == "missing":
                 require(not project.exists() and not output.parent.exists(),
-                        "invalid Rich configuration created a project or output directory")
+                        "invalid PE configuration created a project or output directory")
             else:
                 contents = {path.relative_to(project).as_posix(): path.read_bytes()
                             for path in project.rglob("*") if path.is_file()}
                 require(contents == {"Cargo.toml": sentinel, "target/preserve": sentinel}
                         and output.read_bytes() == sentinel,
-                        "invalid Rich configuration mutated the project, Cargo cache or output")
+                        "invalid PE configuration mutated the project, Cargo cache or output")
 
-    def rich_header_ir_rejection(self, directory):
+    def pe_ir_rejection(self, directory, flags):
         original = directory / "original.ll"
         output = directory / "output.ll"
         source = b"define i32 @main() { ret i32 0 }\n"
@@ -312,10 +312,10 @@ class Runner:
         original.write_bytes(source)
         output.write_bytes(sentinel)
         stdout, stderr = self.run(directory, "reject-ir", [self.lyra, "__obfuscate-ir", original,
-                                 output, "--strip-rich-header"], timeout=30, capture=True,
+                                 output, *flags], timeout=30, capture=True,
                                  expected_codes=(1, 2))
         diagnostic = (stdout + stderr).lower()
-        require(b"--strip-rich-header" in diagnostic and b"unknown flag" in diagnostic,
+        require(any(flag.encode() in diagnostic for flag in flags) and b"unknown flag" in diagnostic,
                 f"post-link flag was not rejected as an IR flag: {diagnostic!r}")
         require(original.read_bytes() == source and output.read_bytes() == sentinel,
                 "rejected post-link IR flag mutated its input or output")
@@ -419,13 +419,159 @@ class Runner:
     def rich_header(self):
         for kind in ("bin", "cdylib", "dylib"):
             self.case(f"rich-header/reject-non-windows-{kind}",
-                      lambda directory: self.rich_header_rejection(directory, "x86_64-unknown-linux-gnu", kind))
+                      lambda directory: self.pe_rejection(directory, "x86_64-unknown-linux-gnu",
+                                                          kind, ["--strip-rich-header"]))
         self.case("rich-header/reject-staticlib",
-                  lambda directory: self.rich_header_rejection(directory, "x86_64-pc-windows-msvc", "staticlib"))
-        self.case("rich-header/reject-ir", self.rich_header_ir_rejection)
+                  lambda directory: self.pe_rejection(directory, "x86_64-pc-windows-msvc",
+                                                      "staticlib", ["--strip-rich-header"]))
+        self.case("rich-header/reject-ir",
+                  lambda directory: self.pe_ir_rejection(directory, ["--strip-rich-header"]))
         if os.name == "nt":
             for fixture in CANARIES:
                 self.rich_header_fixture(fixture)
+
+    def execute_pe(self, directory, artifact, kind, *, label):
+        command = ([artifact] if kind == "bin" else
+                   [sys.executable, ROOT / "scripts/probe_pe.py", artifact])
+        actual, stderr = self.run(directory, label, command, cwd=directory, timeout=30, capture=True)
+        expected = b"PE section probe: resources, TLS, unwind and pointers passed\n"
+        require(stderr == b"", f"PE runtime wrote unexpected stderr: {stderr!r}")
+        require(actual.replace(b"\r\n", b"\n") == expected,
+                f"PE runtime stdout mismatch: {actual!r}")
+        return actual
+
+    def pe_section_fixture(self, kind):
+        prefix = f"pe-section-names/{kind}"
+        project = self.output / prefix / "project with spaces"
+        artifact_name = "pe-section-probe.exe" if kind == "bin" else "pe_section_probe.dll"
+        baseline_stdout = None
+        seeded = {}
+        all_passed = True
+
+        def baseline(directory):
+            nonlocal baseline_stdout
+            shutil.copytree(ROOT / "test_pe_project", project,
+                            ignore=shutil.ignore_patterns("target", ".git"))
+            self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release",
+                     "--target", self.target, *(["--bin", "pe-section-probe"] if kind == "bin" else ["--lib"])],
+                     cwd=project)
+            artifact = directory / artifact_name
+            shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
+            _, names = pe_sections(artifact.read_bytes())
+            expected = {name.ljust(8, b"\0") for name in
+                        (b".text", b".rdata", b".pdata", b".reloc", b".rsrc")}
+            require(expected <= set(names), "real PE baseline lacks required native sections")
+            baseline_stdout = self.execute_pe(directory, artifact, kind, label="baseline-runtime")
+            (directory / "baseline.json").write_text(json.dumps(
+                {"native_target": self.target, "names": [name.hex() for name in names]},
+                indent=2) + "\n", encoding="utf-8")
+
+        if not self.case(f"{prefix}/baseline", baseline):
+            return  # Preserve even an incomplete Cargo build on failure.
+        profiles = (("seed-0", 0, False), ("seed-1", 1, False), ("seed-42", 42, False),
+                    ("repeat-seed-0", 0, False), ("unseeded", None, False),
+                    ("rich-names-release-seed-0", 0, True))
+        for profile, seed, combined in profiles:
+            def transformed(directory):
+                artifact = directory / artifact_name
+                command = [self.lyra, "--project", project, "--output", artifact,
+                           "--target", self.target, "--crate-type", kind, "--keep-temps",
+                           "--randomize-section-names"]
+                if kind == "bin":
+                    command += ["--bin", "pe-section-probe"]
+                if seed is not None:
+                    command += ["--seed", str(seed)]
+                if combined:
+                    command += ["--strip-rich-header"]
+                previous = self.env.get("CARGO_ENCODED_RUSTFLAGS")
+                if combined:
+                    self.env["CARGO_ENCODED_RUSTFLAGS"] = "-Clink-arg=/RELEASE"
+                try:
+                    self.run(directory, "lyra", command, cwd=project)
+                finally:
+                    if previous is None:
+                        self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                    else:
+                        self.env["CARGO_ENCODED_RUSTFLAGS"] = previous
+                cargo_source = project / "target" / self.target / "release" / artifact_name
+                reference = directory / "cargo-source"
+                reference.mkdir()
+                shutil.copy2(cargo_source, reference / artifact_name)
+                source, delivered = cargo_source.read_bytes(), artifact.read_bytes()
+                require(not cargo_source.samefile(artifact), "delivery aliases the Cargo source")
+                evidence = compare_section_names(source, delivered, strip_rich=combined,
+                                                 checksum_required=combined)
+                # Write structural evidence before later checks/runtime can fail.
+                evidence.update(source=str(reference / artifact_name), delivered=str(artifact),
+                                profile=profile, seed=seed, native_target=self.target)
+                evidence_path = directory / "pe-section-names.json"
+                evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+                require(evidence["renamed"] > 0, "no-op section processing is not native coverage")
+                check_section_report((directory / "lyra.stdout.log").read_text(encoding="utf-8"),
+                                     evidence, strip_rich=combined)
+                if combined:
+                    require(evidence["rich_bytes"] > 0,
+                            "combined MSVC fixture did not exercise actual Rich removal")
+                # /RELEASE is a different rustc flag set and may change codegen
+                # layout. Compare repeatability only within the fixed-input,
+                # names-only cohort; same-image Rich composition is unit-tested.
+                if seed is not None and not combined:
+                    if seeded:
+                        first = next(iter(seeded.values()))
+                        require(evidence["original_section_table"] == first["original_section_table"],
+                                "seed profiles did not use the same original section-table layout")
+                    if seed in seeded:
+                        require(evidence["names"] == seeded[seed]["names"],
+                                "same seed/table changed names across builds or Rich composition")
+                    else:
+                        require(all(evidence["names"] != prior["names"] for prior in seeded.values()),
+                                "fixed native seed samples did not produce distinct names")
+                        seeded[seed] = evidence
+                if kind == "cdylib":
+                    import_source = cargo_source.with_suffix(".dll.lib")
+                    import_output = artifact.with_suffix(".dll.lib")
+                    require(import_source.is_file() and import_output.is_file(),
+                            "MSVC DLL profile did not retain and deliver its import library")
+                    import_bytes = import_source.read_bytes()
+                    shutil.copy2(import_source, reference / import_source.name)
+                    require(import_output.read_bytes() == import_bytes,
+                            "delivered DLL import library differs from Cargo's original")
+                    evidence["import_library_bytes"] = len(import_bytes)
+                original_stdout = self.execute_pe(directory, cargo_source, kind, label="cargo-source-runtime")
+                processed_stdout = self.execute_pe(directory, artifact, kind, label="processed-runtime")
+                require(original_stdout == processed_stdout == baseline_stdout,
+                        "section renaming changed resource/TLS/unwind/relocation probe results")
+                require(cargo_source.read_bytes() == source, "the original Cargo image was not preserved")
+                if kind == "cdylib":
+                    require(import_source.read_bytes() == import_bytes,
+                            "the original Cargo import library was not preserved")
+                evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+                shutil.rmtree(directory / "tmp")
+            passed = self.case(f"{prefix}/{profile}", transformed)
+            all_passed = passed and all_passed
+            if not passed:
+                # A later public build cleans its Cargo target. Preserve it first.
+                target = project / "target"
+                if target.exists():
+                    shutil.move(str(target), self.output / prefix / profile / "failed-cargo-target")
+        if all_passed:
+            shutil.rmtree(project / "target")
+
+    def pe_section_names(self):
+        for profile, flags in (("names", ["--randomize-section-names"]),
+                               ("combined", ["--randomize-section-names", "--strip-rich-header"])):
+            for kind in ("bin", "cdylib", "dylib"):
+                self.case(f"pe-section-names/{profile}/reject-non-windows-{kind}",
+                          lambda directory: self.pe_rejection(
+                              directory, "x86_64-unknown-linux-gnu", kind, flags))
+            self.case(f"pe-section-names/{profile}/reject-staticlib",
+                      lambda directory: self.pe_rejection(
+                          directory, "x86_64-pc-windows-msvc", "staticlib", flags))
+            self.case(f"pe-section-names/{profile}/reject-ir",
+                      lambda directory: self.pe_ir_rejection(directory, flags))
+        if os.name == "nt":
+            for kind in ("bin", "cdylib"):
+                self.pe_section_fixture(kind)
 
     def hyphenated_workspace(self):
         project = self.output / "hyphenated-workspace" / "project with spaces"
@@ -972,7 +1118,8 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header"), default="smoke")
+    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header", "pe-section-names"),
+                        default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
@@ -980,7 +1127,8 @@ def main():
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
-    if any(args.output.is_relative_to(ROOT / fixture) for fixture in (*CANARIES, "test_workspace_project", "test_import_project")):
+    if any(args.output.is_relative_to(ROOT / fixture) for fixture in
+           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project")):
         parser.error("--output must not be inside a sample source project")
     args.output.mkdir(parents=True)
     configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")
@@ -989,19 +1137,23 @@ def main():
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
     runner = Runner(args.output, llvm_bin, args.lyra.resolve())
     try:
-        if args.suite == "rich-header":
-            def rich_preflight(directory):
+        if args.suite in ("rich-header", "pe-section-names"):
+            def pe_preflight(directory):
                 require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
                 if os.name == "nt":
                     runner.preflight(directory)
-            if runner.case("preflight", rich_preflight):
-                runner.rich_header()
+            if runner.case("preflight", pe_preflight):
+                if args.suite == "rich-header":
+                    runner.rich_header()
+                else:
+                    runner.pe_section_names()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
             runner.import_obfuscation()
             if args.suite == "imports":
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
             runner.rich_header()
+            runner.pe_section_names()
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.advanced_mba()

@@ -41,6 +41,14 @@ Windows EXE/DLL copy, preserves layout and unrelated bytes, and updates an exist
 PE checksum. Absent headers are no-ops; malformed, ambiguous and signed inputs are
 refused. Run it before signing. It does not remove other build fingerprints.
 
+`--randomize-section-names` adds bounded post-link label changes for canonical
+native Windows code/data/import/resource/unwind/relocation sections. TLS/CRT and
+custom labels stay intact; section layout, flags, contents and entry point do not
+move. It composes with Rich stripping in one transaction and has an independent
+seed domain. Signed, managed and system images, plus name-sensitive consumers,
+are outside its contract. Section reordering, entry-point relocation and size
+jitter remain separate future work; randomized labels do not hide section roles.
+
 ## Compatibility and correctness
 
 - Track the upstream CodeGenPrepare fix and remove the local patch only after

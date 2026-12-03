@@ -2,7 +2,9 @@
 // Licensed under GNU GPL version 3 or later (see LICENSE).
 // Generated-output permission: see LICENSE-EXCEPTION.md.
 
+use crate::obfuscator::seed;
 use anyhow::{bail, ensure, Context, Result};
+use rand::RngExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -15,20 +17,108 @@ const DANS: u32 = u32::from_le_bytes(*b"DanS");
 const RICH: u32 = u32::from_le_bytes(*b"Rich");
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Options {
+    pub strip_rich_header: bool,
+    pub randomize_section_names: bool,
+    pub seed: Option<u64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StripOutcome {
+pub(crate) enum RichOutcome {
     Absent,
-    Stripped {
-        offset: u64,
-        bytes: u64,
-        checksum_updated: bool,
-    },
+    Stripped { offset: u64, bytes: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SectionOutcome {
+    pub considered: usize,
+    pub renamed: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Report {
+    pub rich: Option<RichOutcome>,
+    pub sections: Option<SectionOutcome>,
+    pub checksum_updated: bool,
+}
+
+struct NameChange {
+    offset: usize,
+    name: [u8; 8],
 }
 
 struct Header {
     rich: Option<Range<usize>>,
+    names: Vec<NameChange>,
+    section_count: usize,
     checksum_offset: usize,
     checksum: u32,
+    edits_end: usize,
+}
+
+fn eligible_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b".text\0\0\0"
+            | b".rdata\0\0"
+            | b".data\0\0\0"
+            | b".bss\0\0\0\0"
+            | b".pdata\0\0"
+            | b".xdata\0\0"
+            | b".rsrc\0\0\0"
+            | b".reloc\0\0"
+            | b".idata\0\0"
+            | b".edata\0\0"
+    )
+}
+
+const NAME_ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+const NAME_SPACE: u64 = 36u64.pow(7);
+
+fn unique_name(mut code: u64, occupied: &[[u8; 8]]) -> [u8; 8] {
+    // At most 192 occupied names, versus 36^7 candidates. Walking distinct
+    // candidates guarantees a free name within occupied.len() + 1 attempts.
+    for _ in 0..=occupied.len() {
+        let mut name = [b'.'; 8];
+        let mut digits = code;
+        for byte in name[1..].iter_mut().rev() {
+            *byte = NAME_ALPHABET[(digits % 36) as usize];
+            digits /= 36;
+        }
+        if !occupied.contains(&name) {
+            return name;
+        }
+        code = (code + 1) % NAME_SPACE;
+    }
+    unreachable!("the bounded occupied set cannot exhaust the name space")
+}
+
+fn plan_names(table: &[u8], table_offset: usize, master: Option<u64>) -> Vec<NameChange> {
+    let eligible = table
+        .chunks_exact(40)
+        .filter(|section| eligible_name(&section[..8]))
+        .count();
+    if eligible == 0 {
+        return Vec::new();
+    }
+    let mut occupied = Vec::with_capacity(table.len() / 40 + eligible);
+    occupied.extend(table.chunks_exact(40).map(|section| {
+        <[u8; 8]>::try_from(&section[..8]).expect("section header has eight name bytes")
+    }));
+    let mut rng = seed::for_post_link(master, "pe_section_names", table);
+    let mut changes = Vec::with_capacity(eligible);
+    for (index, section) in table.chunks_exact(40).enumerate() {
+        if eligible_name(&section[..8]) {
+            let name = unique_name(rng.random_range(0..NAME_SPACE), &occupied);
+            occupied.push(name);
+            changes.push(NameChange {
+                offset: table_offset + index * 40,
+                name,
+            });
+        }
+    }
+    changes
 }
 
 fn word(bytes: &[u8], offset: usize) -> u16 {
@@ -44,7 +134,7 @@ fn dword(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-fn read_header(file: &mut File, length: u64) -> Result<Header> {
+fn read_header(file: &mut File, length: u64, options: Options) -> Result<Header> {
     ensure!(
         length <= u32::MAX as u64,
         "unsupported PE bounds: file exceeds 32-bit checksum length"
@@ -80,10 +170,17 @@ fn read_header(file: &mut File, length: u64) -> Result<Header> {
         "invalid PE: DOS relocations exceed DOS area"
     );
 
-    let mut dos = vec![0; pe];
-    dos[..64].copy_from_slice(&dos_header);
-    file.read_exact(&mut dos[64..])
-        .context("reading bounded PE DOS area")?;
+    let dos = if options.strip_rich_header {
+        let mut dos = vec![0; pe];
+        dos[..64].copy_from_slice(&dos_header);
+        file.read_exact(&mut dos[64..])
+            .context("reading bounded PE DOS area")?;
+        Some(dos)
+    } else {
+        file.seek(SeekFrom::Start(pe as u64))
+            .context("seeking PE signature")?;
+        None
+    };
     let mut coff = [0; 24];
     file.read_exact(&mut coff)
         .context("reading PE/COFF header")?;
@@ -125,8 +222,21 @@ fn read_header(file: &mut File, length: u64) -> Result<Header> {
         let certificate = directory_start + 4 * 8;
         ensure!(
             dword(&headers, certificate) == 0 && dword(&headers, certificate + 4) == 0,
-            "signed PE input: certificate table is nonzero; strip Rich metadata before signing"
+            "signed PE input: certificate table is nonzero; apply PE cleanup before signing"
         );
+    }
+    if options.randomize_section_names {
+        ensure!(
+            matches!(word(&headers, 68), 2 | 3) && word(&coff, 22) & 0x1000 == 0,
+            "unsupported PE section naming: only native user-mode GUI/CUI images are supported"
+        );
+        if directories > 14 {
+            let clr = directory_start + 14 * 8;
+            ensure!(
+                dword(&headers, clr) == 0 && dword(&headers, clr + 4) == 0,
+                "unsupported PE section naming: managed/CLR images are not supported"
+            );
+        }
     }
     let size_of_headers = dword(&headers, 60) as u64;
     ensure!(
@@ -154,9 +264,24 @@ fn read_header(file: &mut File, length: u64) -> Result<Header> {
         reloc_start..reloc_end
     };
     Ok(Header {
-        rich: find_rich(&dos, dos_end, relocations)?,
+        rich: dos
+            .as_deref()
+            .map(|dos| find_rich(dos, dos_end, relocations))
+            .transpose()?
+            .flatten(),
+        names: if options.randomize_section_names {
+            plan_names(
+                &headers[optional_size..],
+                pe + 24 + optional_size,
+                options.seed,
+            )
+        } else {
+            Vec::new()
+        },
+        section_count: sections,
         checksum_offset: pe + 24 + 64,
         checksum: dword(&headers, 64),
+        edits_end: table_end,
     })
 }
 
@@ -299,7 +424,7 @@ impl Staging {
     fn create(parent: &Path) -> Result<Self> {
         for _ in 0..16 {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".lyra-rich-{}-{serial}.tmp", std::process::id()));
+            let path = parent.join(format!(".lyra-pe-{}-{serial}.tmp", std::process::id()));
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -316,12 +441,10 @@ impl Staging {
                     })
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error).context("creating sibling Rich output staging file")
-                }
+                Err(error) => return Err(error).context("creating sibling PE output staging file"),
             }
         }
-        bail!("could not create unique Rich output staging file after 16 collisions")
+        bail!("could not create unique PE output staging file after 16 collisions")
     }
 }
 
@@ -351,10 +474,10 @@ fn zero_overlap(bytes: &mut [u8], offset: u64, span: &Range<usize>) {
     }
 }
 
-/// Copy an unsigned, sectioned PE32/PE32+ image and remove only validated Rich
-/// provenance. DOS areas above 1 MiB, over 64 candidates, and files above 4 GiB-1
-/// are unsupported. The source and existing destination survive any failure.
-pub(crate) fn copy_stripped(source: &Path, output: &Path) -> Result<StripOutcome> {
+/// Apply selected post-link metadata edits in one validated, staged PE copy.
+/// Rich parsing is conditional; section naming never interprets or changes it.
+/// Signed images are rejected and source/output aliases cannot be published.
+pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> Result<Report> {
     let mut input =
         File::open(source).with_context(|| format!("opening PE source {}", source.display()))?;
     let metadata = input.metadata().context("reading PE source metadata")?;
@@ -362,26 +485,27 @@ pub(crate) fn copy_stripped(source: &Path, output: &Path) -> Result<StripOutcome
         metadata.is_file(),
         "invalid PE: source is not a regular file"
     );
-    let header = read_header(&mut input, metadata.len())?;
+    let header = read_header(&mut input, metadata.len(), options)?;
     let source_path = fs::canonicalize(source).context("resolving PE source path")?;
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).context("creating Rich output directory")?;
+    fs::create_dir_all(parent).context("creating PE output directory")?;
     // Creating a missing component can make `new/../source.exe` resolve to
     // the original. Check the final path after its parents exist, before staging.
     match fs::canonicalize(output) {
-        Ok(path) => ensure!(path != source_path, "Rich output aliases the source path"),
+        Ok(path) => ensure!(path != source_path, "PE output aliases the source path"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("resolving Rich output path"),
+        Err(error) => return Err(error).context("resolving PE output path"),
     }
     let mut staging = Staging::create(parent)?;
     let file = staging.file.as_mut().expect("new staging file is open");
     input
         .seek(SeekFrom::Start(0))
         .context("rewinding PE source")?;
-    let update_checksum = header.rich.is_some() && header.checksum != 0;
+    let update_checksum =
+        (header.rich.is_some() || !header.names.is_empty()) && header.checksum != 0;
     let checksum_span = header.checksum_offset..header.checksum_offset + 4;
     let mut checksum = PeChecksum::default();
     let mut buffer = [0; 64 * 1024];
@@ -396,8 +520,20 @@ pub(crate) fn copy_stripped(source: &Path, output: &Path) -> Result<StripOutcome
             "PE source changed length while copying"
         );
         let bytes = &mut buffer[..size];
-        if let Some(span) = &header.rich {
-            zero_overlap(bytes, copied, span);
+        if copied < header.edits_end as u64 {
+            if let Some(span) = &header.rich {
+                zero_overlap(bytes, copied, span);
+            }
+            for change in &header.names {
+                let start = copied.max(change.offset as u64);
+                let end = (copied + size as u64).min(change.offset as u64 + 8);
+                if start < end {
+                    bytes[(start - copied) as usize..(end - copied) as usize].copy_from_slice(
+                        &change.name[(start - change.offset as u64) as usize
+                            ..(end - change.offset as u64) as usize],
+                    );
+                }
+            }
         }
         if update_checksum {
             zero_overlap(bytes, copied, &checksum_span);
@@ -420,21 +556,413 @@ pub(crate) fn copy_stripped(source: &Path, output: &Path) -> Result<StripOutcome
     file.set_permissions(metadata.permissions())
         .context("preserving PE source permissions")?;
     staging.file.take();
-    fs::rename(&staging.path, output).context("atomically publishing stripped PE image")?;
+    fs::rename(&staging.path, output).context("atomically publishing processed PE image")?;
     staging.published = true;
-    Ok(match header.rich {
-        Some(span) => StripOutcome::Stripped {
-            offset: span.start as u64,
-            bytes: span.len() as u64,
-            checksum_updated: update_checksum,
-        },
-        None => StripOutcome::Absent,
+    Ok(Report {
+        rich: options.strip_rich_header.then(|| match header.rich {
+            Some(span) => RichOutcome::Stripped {
+                offset: span.start as u64,
+                bytes: span.len() as u64,
+            },
+            None => RichOutcome::Absent,
+        }),
+        sections: options.randomize_section_names.then_some(SectionOutcome {
+            considered: header.section_count,
+            renamed: header.names.len(),
+        }),
+        checksum_updated: update_checksum,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RICH_OPTIONS: Options = Options {
+        strip_rich_header: true,
+        randomize_section_names: false,
+        seed: None,
+    };
+
+    fn strip(source: &Path, output: &Path) -> Result<Report> {
+        copy_processed(source, output, RICH_OPTIONS)
+    }
+
+    fn rich_report(span: Option<(u64, u64)>, checksum_updated: bool) -> Report {
+        Report {
+            rich: Some(match span {
+                Some((offset, bytes)) => RichOutcome::Stripped { offset, bytes },
+                None => RichOutcome::Absent,
+            }),
+            sections: None,
+            checksum_updated,
+        }
+    }
+
+    const STANDARD_NAMES: [[u8; 8]; 10] = [
+        *b".text\0\0\0",
+        *b".rdata\0\0",
+        *b".data\0\0\0",
+        *b".bss\0\0\0\0",
+        *b".pdata\0\0",
+        *b".xdata\0\0",
+        *b".rsrc\0\0\0",
+        *b".reloc\0\0",
+        *b".idata\0\0",
+        *b".edata\0\0",
+    ];
+    const PRESERVED_NAMES: [[u8; 8]; 6] = [
+        *b".tls\0\0\0\0",
+        *b".CRT\0\0\0\0",
+        *b".custom1",
+        *b"/4\0\0\0\0\0\0",
+        *b".TEXT\0\0\0",
+        *b".text\0XY",
+    ];
+
+    fn names_fixture(pe64: bool, rich: bool, names: &[[u8; 8]], checksum: u32) -> (Vec<u8>, usize) {
+        let base = fixture(pe64, rich, checksum);
+        let table = PE + 24 + if pe64 { 240 } else { 224 };
+        let raw = 0x2000;
+        let mut bytes = vec![0; raw + 0x205];
+        bytes[..table].copy_from_slice(&base[..table]);
+        bytes[raw..].copy_from_slice(&base[RAW..]);
+        put16(&mut bytes, PE + 6, names.len() as u16);
+        put32(&mut bytes, PE + 24 + 60, raw as u32);
+        put32(&mut bytes, PE + 24 + 16, 0x10000);
+        put32(&mut bytes, PE + 24 + 56, (17 + names.len() as u32) * 0x1000);
+        for (index, name) in names.iter().enumerate() {
+            let at = table + index * 40;
+            bytes[at..at + 8].copy_from_slice(name);
+            put32(&mut bytes, at + 12, 0x10000 + index as u32 * 0x1000);
+            if index == 0 {
+                put32(&mut bytes, at + 8, 0x200);
+                put32(&mut bytes, at + 16, 0x200);
+                put32(&mut bytes, at + 20, raw as u32);
+            }
+            put32(&mut bytes, at + 36, 0x60000020);
+        }
+        (bytes, table)
+    }
+
+    fn names_at(bytes: &[u8], table: usize, count: usize) -> Vec<[u8; 8]> {
+        (0..count)
+            .map(|index| {
+                bytes[table + index * 40..table + index * 40 + 8]
+                    .try_into()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn valid_random_name(name: &[u8; 8]) -> bool {
+        name[0] == b'.'
+            && name[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    }
+
+    #[test]
+    fn section_names_preserve_every_other_byte_and_compose_with_rich() {
+        let names: Vec<_> = STANDARD_NAMES.into_iter().chain(PRESERVED_NAMES).collect();
+        for pe64 in [false, true] {
+            for nonzero in [false, true] {
+                for master in [Some(0), Some(1), Some(42), None] {
+                    for strip_rich_header in [false, true] {
+                        let dir = FixtureDir::new();
+                        let source = dir.path("source.exe");
+                        let output = dir.path("output.exe");
+                        let (original, table) =
+                            names_fixture(pe64, true, &names, u32::from(nonzero));
+                        fs::write(&source, &original).unwrap();
+                        let options = Options {
+                            strip_rich_header,
+                            randomize_section_names: true,
+                            seed: master,
+                        };
+                        let report = copy_processed(&source, &output, options).unwrap();
+                        assert_eq!(
+                            report.sections,
+                            Some(SectionOutcome {
+                                considered: 16,
+                                renamed: 10
+                            })
+                        );
+                        assert_eq!(report.checksum_updated, nonzero);
+                        assert_eq!(
+                            report.rich,
+                            strip_rich_header.then_some(RichOutcome::Stripped {
+                                offset: START as u64,
+                                bytes: 48
+                            })
+                        );
+                        let result = fs::read(&output).unwrap();
+                        let generated = names_at(&result, table, names.len());
+                        for index in 0..10 {
+                            assert!(valid_random_name(&generated[index]));
+                            assert!(!names.contains(&generated[index]));
+                            assert!(!generated[..index].contains(&generated[index]));
+                        }
+                        assert_eq!(&generated[10..], &PRESERVED_NAMES);
+                        assert_eq!(result.len(), original.len());
+                        for at in 0..original.len() {
+                            let in_name = (0..10).any(|index| {
+                                (table + index * 40..table + index * 40 + 8).contains(&at)
+                            });
+                            if strip_rich_header && (START..START + 48).contains(&at) {
+                                assert_eq!(result[at], 0);
+                            } else if !in_name
+                                && !(nonzero && (CHECKSUM..CHECKSUM + 4).contains(&at))
+                            {
+                                assert_eq!(result[at], original[at], "byte {at:#x}");
+                            }
+                        }
+                        assert_eq!(
+                            dword(&result, CHECKSUM),
+                            if nonzero { checksum_oracle(&result) } else { 0 }
+                        );
+                        assert_eq!(fs::read(&source).unwrap(), original);
+                        if master.is_some() {
+                            let repeat = dir.path("other-output-path.exe");
+                            copy_processed(&source, &repeat, options).unwrap();
+                            assert_eq!(fs::read(repeat).unwrap(), result);
+                        }
+                        let again = dir.path("again.exe");
+                        let repeated = copy_processed(&output, &again, options).unwrap();
+                        assert_eq!(
+                            repeated.sections,
+                            Some(SectionOutcome {
+                                considered: 16,
+                                renamed: 0
+                            })
+                        );
+                        assert!(!repeated.checksum_updated);
+                        assert_eq!(fs::read(again).unwrap(), result);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn name_seed_ignores_timestamp_checksum_path_and_rich_selection() {
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let (original, table) = names_fixture(true, true, &STANDARD_NAMES, 0);
+        let mut choices = Vec::new();
+        for (index, (master, strip_rich_header)) in [(0, false), (0, true), (1, false), (42, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bytes = original.clone();
+            put32(&mut bytes, PE + 8, 100 + index as u32);
+            put32(&mut bytes, CHECKSUM, index as u32);
+            fs::write(&source, bytes).unwrap();
+            let output = dir.path(&format!("output-{index}.exe"));
+            copy_processed(
+                &source,
+                &output,
+                Options {
+                    strip_rich_header,
+                    randomize_section_names: true,
+                    seed: Some(master),
+                },
+            )
+            .unwrap();
+            choices.push(names_at(
+                &fs::read(output).unwrap(),
+                table,
+                STANDARD_NAMES.len(),
+            ));
+        }
+        assert_eq!(choices[0], choices[1]);
+        assert_ne!(choices[0], choices[2]);
+        assert_ne!(choices[0], choices[3]);
+    }
+
+    #[test]
+    fn unknown_names_are_noops_and_names_only_never_parses_rich() {
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        let (mut bytes, _) = names_fixture(false, true, &PRESERVED_NAMES, 0x12345678);
+        bytes[START + 4] ^= 1; // Malformed Rich metadata is not this operation's input.
+        fs::write(&source, &bytes).unwrap();
+        let options = Options {
+            randomize_section_names: true,
+            seed: Some(0),
+            ..Options::default()
+        };
+        let report = copy_processed(&source, &output, options).unwrap();
+        assert_eq!(report.rich, None);
+        assert_eq!(
+            report.sections,
+            Some(SectionOutcome {
+                considered: 6,
+                renamed: 0
+            })
+        );
+        assert!(!report.checksum_updated);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        assert!(copy_processed(
+            &source,
+            &output,
+            Options {
+                strip_rich_header: true,
+                ..options
+            }
+        )
+        .is_err());
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+
+        let (mut malformed, table) = names_fixture(true, true, &STANDARD_NAMES, 0);
+        malformed[START + 4] ^= 1;
+        fs::write(&source, &malformed).unwrap();
+        let report = copy_processed(&source, &output, options).unwrap();
+        assert_eq!(report.sections.unwrap().renamed, 10);
+        let result = fs::read(&output).unwrap();
+        assert_eq!(&result[..table], &malformed[..table]);
+
+        let (absent, _) = names_fixture(true, false, &STANDARD_NAMES, 1);
+        fs::write(&source, &absent).unwrap();
+        let report = copy_processed(
+            &source,
+            &output,
+            Options {
+                strip_rich_header: true,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(report.rich, Some(RichOutcome::Absent));
+        assert_eq!(report.sections.unwrap().renamed, 10);
+        assert!(report.checksum_updated);
+    }
+
+    #[test]
+    fn section_naming_rejects_signed_managed_and_system_images_without_publication() {
+        for pe64 in [false, true] {
+            let (original, _) = names_fixture(pe64, true, &STANDARD_NAMES, 0);
+            let directories = PE + 24 + if pe64 { 112 } else { 96 };
+            for (at, value, width) in [
+                (directories + 4 * 8, 1, 4),
+                (directories + 4 * 8 + 4, 1, 4),
+                (directories + 14 * 8, 1, 4),
+                (directories + 14 * 8 + 4, 1, 4),
+                (PE + 24 + 68, 1, 2),
+                (PE + 24 + 68, 10, 2),
+                (PE + 22, 0x1002, 2),
+            ] {
+                let dir = FixtureDir::new();
+                let source = dir.path("source.exe");
+                let output = dir.path("output.exe");
+                let mut bytes = original.clone();
+                if width == 2 {
+                    put16(&mut bytes, at, value as u16);
+                } else {
+                    put32(&mut bytes, at, value);
+                }
+                fs::write(&source, &bytes).unwrap();
+                fs::write(&output, b"preserve existing destination").unwrap();
+                for strip_rich_header in [false, true] {
+                    let result = copy_processed(
+                        &source,
+                        &output,
+                        Options {
+                            strip_rich_header,
+                            randomize_section_names: true,
+                            seed: Some(42),
+                        },
+                    );
+                    assert!(result.is_err());
+                    assert_eq!(fs::read(&source).unwrap(), bytes);
+                    assert_eq!(fs::read(&output).unwrap(), b"preserve existing destination");
+                    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_original_names_and_collision_walk_remain_unique() {
+        let mut occupied = vec![unique_name(0, &[]), unique_name(NAME_SPACE - 1, &[])];
+        for _ in 0..96 {
+            let name = unique_name(NAME_SPACE - 1, &occupied);
+            assert!(valid_random_name(&name));
+            assert!(!occupied.contains(&name));
+            occupied.push(name);
+        }
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        let originals = [STANDARD_NAMES[0]; 96];
+        let (bytes, table) = names_fixture(true, false, &originals, 0);
+        fs::write(&source, bytes).unwrap();
+        let report = copy_processed(
+            &source,
+            &output,
+            Options {
+                randomize_section_names: true,
+                seed: Some(42),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.sections,
+            Some(SectionOutcome {
+                considered: 96,
+                renamed: 96
+            })
+        );
+        let names = names_at(&fs::read(output).unwrap(), table, 96);
+        for (index, name) in names.iter().enumerate() {
+            assert!(valid_random_name(name));
+            assert!(!originals.contains(name) && !names[..index].contains(name));
+        }
+    }
+
+    #[test]
+    fn name_patch_crosses_stream_chunk_boundary_without_touching_adjacent_bytes() {
+        let dir = FixtureDir::new();
+        let base = fixture(false, true, 0);
+        let pe = 0xff00;
+        let optional_size = 228; // Valid optional-header padding puts Name at 65532.
+        let table = pe + 24 + optional_size;
+        let raw = 0x10400;
+        let mut bytes = vec![0; raw + 0x205];
+        bytes[..PE].copy_from_slice(&base[..PE]);
+        bytes[pe..pe + 24 + 224].copy_from_slice(&base[PE..PE + 24 + 224]);
+        bytes[table..table + 40].copy_from_slice(&base[PE + 24 + 224..PE + 24 + 224 + 40]);
+        bytes[raw..].copy_from_slice(&base[RAW..]);
+        put32(&mut bytes, 0x3c, pe as u32);
+        put16(&mut bytes, pe + 20, optional_size as u16);
+        put32(&mut bytes, pe + 24 + 60, raw as u32);
+        put32(&mut bytes, pe + 24 + 16, 0x20000);
+        put32(&mut bytes, pe + 24 + 56, 0x21000);
+        put32(&mut bytes, table + 12, 0x20000);
+        put32(&mut bytes, table + 20, raw as u32);
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        let report = copy_processed(
+            &source,
+            &output,
+            Options {
+                randomize_section_names: true,
+                seed: Some(0),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.sections.unwrap().renamed, 1);
+        let result = fs::read(output).unwrap();
+        assert_eq!(&result[..table], &bytes[..table]);
+        assert_eq!(&result[table + 8..], &bytes[table + 8..]);
+        assert!(valid_random_name(
+            &result[table..table + 8].try_into().unwrap()
+        ));
+    }
 
     const PE: usize = 0x180;
     const START: usize = 0x90;
@@ -571,13 +1099,13 @@ mod tests {
         let output = dir.path("output.exe");
         fs::write(&source, bytes).unwrap();
         fs::write(&output, b"existing output").unwrap();
-        let error = copy_stripped(&source, &output).unwrap_err().to_string();
+        let error = strip(&source, &output).unwrap_err().to_string();
         assert!(error.contains(message), "{error}");
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_eq!(fs::read(&output).unwrap(), b"existing output");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
         let nested = dir.path("not-created/output.exe");
-        assert!(copy_stripped(&source, &nested).is_err());
+        assert!(strip(&source, &nested).is_err());
         assert!(!nested.parent().unwrap().exists());
     }
 
@@ -593,12 +1121,8 @@ mod tests {
                 fs::write(&source, &original).unwrap();
                 let span = START..START + 48;
                 assert_eq!(
-                    copy_stripped(&source, &output).unwrap(),
-                    StripOutcome::Stripped {
-                        offset: START as u64,
-                        bytes: 48,
-                        checksum_updated: nonzero,
-                    }
+                    strip(&source, &output).unwrap(),
+                    rich_report(Some((START as u64, 48)), nonzero)
                 );
                 let stripped = fs::read(&output).unwrap();
                 assert_eq!(stripped.len(), original.len());
@@ -618,10 +1142,7 @@ mod tests {
                     }
                 );
                 assert_eq!(fs::read(&source).unwrap(), original);
-                assert_eq!(
-                    copy_stripped(&output, &again).unwrap(),
-                    StripOutcome::Absent
-                );
+                assert_eq!(strip(&output, &again).unwrap(), rich_report(None, false));
                 assert_eq!(fs::read(&again).unwrap(), stripped);
             }
         }
@@ -636,10 +1157,7 @@ mod tests {
             let bytes = fixture(pe64, false, 0x12345678);
             fs::write(&source, &bytes).unwrap();
             fs::write(&output, b"old destination").unwrap();
-            assert_eq!(
-                copy_stripped(&source, &output).unwrap(),
-                StripOutcome::Absent
-            );
+            assert_eq!(strip(&source, &output).unwrap(), rich_report(None, false));
             assert_eq!(fs::read(&output).unwrap(), bytes);
         }
     }
@@ -801,12 +1319,8 @@ mod tests {
         let output = dir.path("output.exe");
         fs::write(&source, &bytes).unwrap();
         assert_eq!(
-            copy_stripped(&source, &output).unwrap(),
-            StripOutcome::Stripped {
-                offset: START as u64,
-                bytes: span.len() as u64,
-                checksum_updated: false,
-            }
+            strip(&source, &output).unwrap(),
+            rich_report(Some((START as u64, span.len() as u64)), false)
         );
         let stripped = fs::read(output).unwrap();
         assert!(stripped[span.clone()].iter().all(|&byte| byte == 0));
@@ -847,12 +1361,8 @@ mod tests {
         let output = dir.path("output.exe");
         fs::write(&source, &bytes).unwrap();
         assert_eq!(
-            copy_stripped(&source, &output).unwrap(),
-            StripOutcome::Stripped {
-                offset: span.start as u64,
-                bytes: span.len() as u64,
-                checksum_updated: false,
-            }
+            strip(&source, &output).unwrap(),
+            rich_report(Some((span.start as u64, span.len() as u64)), false)
         );
         assert_eq!(fs::read(&source).unwrap(), bytes);
         bytes[span].fill(0);
@@ -866,7 +1376,7 @@ mod tests {
         let bytes = fixture(false, true, 0);
         fs::write(&source, &bytes).unwrap();
         let mut file = File::open(&source).unwrap();
-        let error = read_header(&mut file, u64::from(u32::MAX) + 1)
+        let error = read_header(&mut file, u64::from(u32::MAX) + 1, RICH_OPTIONS)
             .err()
             .unwrap();
         assert!(error.to_string().contains("unsupported PE bounds"));
@@ -880,14 +1390,14 @@ mod tests {
         let source = dir.path("source.exe");
         let bytes = fixture(false, true, 0);
         fs::write(&source, &bytes).unwrap();
-        assert!(copy_stripped(&source, &source)
+        assert!(strip(&source, &source)
             .unwrap_err()
             .to_string()
             .contains("aliases"));
         let output = dir.path("existing-directory");
         fs::create_dir(&output).unwrap();
         fs::write(output.join("sentinel"), b"keep").unwrap();
-        assert!(copy_stripped(&source, &output).is_err());
+        assert!(strip(&source, &output).is_err());
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"keep");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
@@ -900,7 +1410,7 @@ mod tests {
         let output = dir.path("new-directory/../source.exe");
         let bytes = fixture(false, true, 0);
         fs::write(&source, &bytes).unwrap();
-        let error = copy_stripped(&source, &output).unwrap_err();
+        let error = strip(&source, &output).unwrap_err();
         assert!(error.to_string().contains("aliases"));
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert!(fs::read_dir(&dir.0).unwrap().all(|entry| {
@@ -908,7 +1418,7 @@ mod tests {
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".lyra-rich-")
+                .starts_with(".lyra-pe-")
         }));
     }
 
@@ -921,8 +1431,8 @@ mod tests {
         fs::write(&source, &bytes).unwrap();
         fs::hard_link(&source, &output).unwrap();
         assert!(matches!(
-            copy_stripped(&source, &output).unwrap(),
-            StripOutcome::Stripped { .. }
+            strip(&source, &output).unwrap().rich,
+            Some(RichOutcome::Stripped { .. })
         ));
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_ne!(fs::read(&output).unwrap(), bytes);
@@ -962,7 +1472,7 @@ mod tests {
         let mut readonly = writable.clone();
         readonly.set_readonly(true);
         fs::set_permissions(&source, readonly).unwrap();
-        let result = copy_stripped(&source, &output);
+        let result = strip(&source, &output);
         let source_still_readonly = fs::metadata(&source).unwrap().permissions().readonly();
         fs::set_permissions(&source, writable).unwrap();
         assert!(result.is_err());
@@ -984,14 +1494,14 @@ mod tests {
         fs::write(&source, &bytes).unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
         symlink(&source, &output).unwrap();
-        assert!(copy_stripped(&source, &output)
+        assert!(strip(&source, &output)
             .unwrap_err()
             .to_string()
             .contains("aliases"));
         fs::remove_file(&output).unwrap();
         fs::write(&other, b"other target").unwrap();
         symlink(&other, &output).unwrap();
-        copy_stripped(&source, &output).unwrap();
+        strip(&source, &output).unwrap();
         assert!(!fs::symlink_metadata(&output)
             .unwrap()
             .file_type()
