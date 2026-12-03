@@ -8,7 +8,7 @@
 - `src/obfuscator/`: twelve passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `build.rs`: LLVM C++ bridges.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
-- `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming and transactional output.
+- `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
@@ -308,8 +308,8 @@ environment; it is not a general local installer.
   `gnullvm` target selection while using LLVM's Windows GNU ABI spelling for lowering.
 - Keep LTO off and one codegen unit for the main-object substitution contract.
   Mixed `cdylib`/`rlib` outputs need both replacements. `staticlib` is pass-through.
-- `--strip-rich-header` and `--randomize-section-names` are post-link metadata
-  options, not LLVM passes. Validate Windows linked-output scope before Cargo
+- `--strip-rich-header`, `--randomize-section-names` and `--jitter-section-sizes`
+  are post-link PE options, not LLVM passes. Validate Windows linked-output scope before Cargo
   work; reject `staticlib` and non-Windows targets. Never forward these flags
   into IR processing or count them among the twelve stages. Modify only the
   delivered EXE/DLL copy; retain the Cargo original and import libraries.
@@ -328,19 +328,40 @@ environment; it is not a general local installer.
   consumers are unsupported, including custom uses of conventional labels.
 - Derive section names from explicit CLI seed, `pe_section_names` and original
   section-table bytes, not timestamps, output paths, Rich or checksum fields.
-  No seed uses OS entropy. Preserve existing IR seed streams. Plan both PE
+  No seed uses OS entropy. Preserve existing IR seed streams. Plan all selected PE
   operations on the original input and publish one copy, recomputing a nonzero
   checksum once only when bytes changed; preserve zero checksums and no-op bytes.
-  Keep PE32/PE32+ bounds, section count/order/RVAs/sizes/flags, DOS/PE layout,
-  imports/exports, entry point, payload and overlays intact.
+  Keep PE32/PE32+ bounds, section count/order/RVAs/flags, DOS/PE layout, imports/
+  exports and entry point intact. Naming/Rich cleanup do not change file size.
+- Section-size jitter selects at most one original canonical terminal initialized
+  data section: `.rdata`, `.data`, `.pdata`, `.xdata`, `.rsrc`, `.reloc`, `.idata`
+  or `.edata`, neither code/executable nor uninitialized, with nonzero VirtualSize
+  no larger than raw size. It must be last in both nonempty raw and virtual
+  allocation order, and its raw extent must end at EOF. Never move/consume overlays,
+  materialize virtual zero-fill, add/reorder sections or relocate an entry point.
+  No candidate, an overlay or no full padding unit means a reported no-op.
+- Require paged GUI/CUI image geometry, valid power-of-two file/section alignment,
+  disjoint aligned raw and virtual ranges, and bounds within file/SizeOfImage.
+  Append zero-filled FileAlignment units only, within the old mapped span AND
+  old raw-backed 4 KiB page span, and at most 4096 bytes above
+  align_up(VirtualSize, FileAlignment). The cap remains fixed on repeated runs.
+  Preserve VirtualSize, SizeOfImage, all old payload bytes/offsets and directory
+  pointers; update only the tail SizeOfRawData, SizeOfInitializedData, appended
+  zeros and an existing nonzero checksum, plus other explicitly selected metadata.
+  Reject arithmetic overflow. Use independent seed domain pe_section_size_jitter
+  and original section-table bytes; bounds additionally depend on image geometry.
+  Finite choices may collide across seeds; do not promise unique sizes or evasion.
+  Size-sensitive consumers and signed/system/CLR images are unsupported.
 - Refuse embedded certificate-table entries rather than invalidating or removing
   Authenticode. Strip before embedded or catalog signing. Stage a private sibling
   file and publish atomically, preserving permissions, source and existing output
   on failure; reject output paths resolving to the source. Test real MSVC EXE/DLL
   runtime equivalence and exact allowed byte differences, plus portable parser,
   checksum, signature, ambiguity and publication failure cases.
-  Section-name runtime probes additionally cover resources, TLS, caught unwind,
-  static pointers and forced DLL relocation, with an independent byte oracle.
+  Section-name and size-jitter runtime probes additionally cover resources, TLS,
+  caught unwind, static pointers and forced DLL relocation, with an independent
+  byte oracle. Padding profiles must prove actual positive growth and unchanged
+  mapped extents rather than counting skips as transformed coverage.
 - Preserve full LLVM local names, including names sharing a 1,024-byte prefix.
 - String encryption excludes TLS templates and marked pre-constructor dependencies.
   Annotate each cross-module pre-constructor entry definition with

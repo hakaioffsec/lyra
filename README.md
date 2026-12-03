@@ -3,7 +3,7 @@
 Lyra applies opt-in LLVM IR obfuscation to selected Rust crates through Cargo,
 without changing their source. It transforms compiler output, lowers it to
 objects, and replaces the selected linker inputs or library archive members.
-Optional post-link steps strip Rich build metadata and randomize standard section labels in Windows PE outputs.
+Optional post-link steps strip Rich build metadata, randomize standard section labels and add bounded terminal-data padding in Windows PE outputs.
 Obfuscation changes representation; it does not guarantee resistance to analysis
 or keep runtime plaintext secret.
 
@@ -263,9 +263,9 @@ lyra --project ./app --output ./app-clean.exe \
 The Rich Header records linker/compiler product IDs, build versions and object
 counts. This option zeroes only its validated encoded `DanS` record through the
 `Rich` marker and key. It does not move the DOS stub, PE headers or sections,
-change code/data, remove imports or alter the entry point. File size and overlay
-bytes stay unchanged. An existing nonzero PE checksum is recomputed; a zero
-checksum stays zero.
+change code/data, remove imports or alter the entry point. Rich stripping itself
+preserves file size and overlays; separately selected size jitter may append padding.
+An existing nonzero PE checksum is recomputed; a zero checksum stays zero.
 
 With Rich stripping alone, valid unsigned images without a Rich Header are copied
 unchanged and reported as absent, not transformed. Malformed or ambiguous Rich structures are errors, with
@@ -305,8 +305,8 @@ distinct from all original names and other generated names. TLS/CRT, custom,
 unknown, case-variant, unusually padded and COFF string-table names stay intact.
 No eligible sections means an explicitly reported no-op.
 
-Section count/order, RVAs, file offsets, sizes, permissions, entry point,
-directories, code/data and overlays remain unchanged. This does not hide section
+Section naming itself preserves count/order, RVAs, file offsets, sizes, permissions,
+entry point, directories, code/data and overlays. This does not hide section
 meaning: permissions and directory addresses still identify their roles. Programs
 or tools that inspect their own section labels are **outside the contract**, even
 if they depend on a conventional name such as `.text`.
@@ -321,9 +321,54 @@ The existing PE bounds, signature refusal, checksum policy and atomic publicatio
 rules apply. Section naming additionally requires native user-mode GUI/CUI
 images; system, driver and managed/CLR images are refused. Use before embedded
 or catalog signing. A names-only operation neither parses nor modifies Rich
-metadata; when both options are selected, absent Rich metadata does not prevent
-section renaming. Both operations report their own results, with one checksum
-repair if needed. The Cargo source and DLL import libraries are preserved.
+metadata. Absent Rich metadata does not prevent another selected PE operation.
+Each operation reports its own results, with one checksum repair if needed.
+The Cargo source and DLL import libraries are preserved.
+
+## Bounded PE section-size jitter
+
+`--jitter-section-sizes` appends aligned **zero padding** to at most one eligible
+terminal initialized-data section in the delivered native Windows EXE/DLL.
+It is post-link processing, not another LLVM pass, arbitrary insertion, section
+reordering or entry-point relocation:
+
+```sh
+lyra --project ./app --output ./app-padded.exe \
+  --target x86_64-pc-windows-msvc --jitter-section-sizes --seed 42
+```
+
+The section must be last both on disk and in virtual allocation order, with
+its raw bytes ending exactly at EOF. Only canonical `.rdata`, `.data`, `.pdata`,
+`.xdata`, `.rsrc`, `.reloc`, `.idata` and `.edata` labels qualify. Executable,
+code, uninitialized, TLS/CRT and custom sections are excluded; virtual zero-fill
+data is not materialized. Overlays are never moved or consumed.
+
+Padding is a positive multiple of `FileAlignment`, limited by the existing
+mapped extent, the current raw-backed **4 KiB page boundary**, and a stable cap
+of `align_up(VirtualSize, FileAlignment) + 4096` raw bytes. Repeated processing
+cannot exceed that cap. Normal paged image alignment is required; malformed,
+overlapping or overflowing section layouts are rejected. If no eligible tail
+exists, an overlay is present, or no full aligned unit fits, the result is an
+explicit no-op rather than a fallback to another section.
+
+Only the selected `SizeOfRawData`, aggregate `SizeOfInitializedData`, appended
+zeros and an existing nonzero PE checksum change. Original payload bytes and
+positions, section count/order/flags, RVAs, `VirtualSize`, `SizeOfImage`,
+directories and entry point remain intact. No additional program instructions
+are emitted. File/section-size-sensitive consumers are outside this contract.
+
+`--seed` uses the independent `pe_section_size_jitter` domain and original section
+table; the chosen amount also depends on alignment and available padding space.
+The same seed/input layout repeats; without a seed, choices use OS entropy.
+The small finite amount range means different seeds or builds can have the same
+size. This does not guarantee defeat of size-based rules or semantic matching.
+
+Combine with `--randomize-section-names` and `--strip-rich-header`: all plans use
+the original image and share one staged publication and checksum repair. A jitter
+no-op does not prevent those other operations. Signed, managed and system images
+are refused; static archives and non-Windows targets are rejected before building.
+Apply before embedded or catalog signing. Cargo originals and import libraries
+remain untouched.
 
 ## Build and install
 
@@ -433,6 +478,11 @@ unwinding, static pointers and DLL relocation away from its preferred image base
 An independent oracle permits changes only in eligible name fields, an explicitly
 selected Rich record and an existing nonzero checksum. Other hosts exercise
 early CLI refusal rather than claiming Windows loader qualification.
+`--suite pe-section-sizes` reuses the native resource/TLS/unwind/relocation fixture
+for seeded, repeated, unseeded and composed padding profiles. Its independent
+oracle checks positive bounded growth, appended zeros, unchanged mapped spans and
+old payload, plus exact permitted header/checksum edits. No-op padding is not
+counted as native transformed coverage.
 Check that timed functions and literal sites were actually selected; module-level
 coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,
