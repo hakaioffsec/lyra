@@ -78,8 +78,8 @@ defeat size-based detection.
   redistributable workloads, including large multi-crate workspaces.
 - Compare plain builds, no-pass Lyra, individual passes, and compositions with
   declared budgets, repeated samples, and transformed/skipped coverage.
-- Investigate indirect-branch overhead without weakening correctness or silently
-  reducing requested coverage.
+- Investigate indirect-branch overhead, including bounded switch compare/select
+  chains, without weakening correctness or silently reducing requested coverage.
 - Measure stack spills and switch-dispatch overhead from control-flow flattening,
   and assess dispatcher recovery and native retention without assuming resistance.
 - Measure VM instruction dispatch, decoding, typed-register stack use, and bytecode

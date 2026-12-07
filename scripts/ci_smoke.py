@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import statistics
 import sys
 import time
 import traceback
@@ -29,6 +30,11 @@ TEN_FLAGS = [NATIVE_FLAGS[0], "--virtualize", *NATIVE_FLAGS[1:]]
 TEN_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in TEN_FLAGS]
 FLAGS = [*TEN_FLAGS, "--constant-blind"]
 ADVANCED_FLAGS = [*TEN_ADVANCED_FLAGS, "--constant-blind"]
+SWITCH_PROFILES = {"indirect-branch": ["--indirect-branch"],
+                   "branch-mba": ["--indirect-branch", "--mba"],
+                   "branch-mba-advanced": ["--indirect-branch", "--mba-advanced"],
+                   "branch-constant": ["--indirect-branch", "--constant-blind"],
+                   "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
 IMPORT_TARGETS = ("lyra_secret_scalar_7C9A", "lyra_secret_aggregate_7C9A",
                   "lyra_secret_error_7C9A", "lyra_secret_throw_7C9A")
 IMPORT_EXCLUSIONS = tuple("lyra_excluded_" + name for name in
@@ -685,9 +691,7 @@ class Runner:
             if target.exists():
                 shutil.rmtree(target)
 
-    def native_ir(self, directory, source, flags, seed, expected_transformed=None, support_source=None):
-        original = directory / "original.ll"
-        original.write_text(source)
+    def native_transform(self, directory, original, flags, seed):
         output = directory / "transformed.ll"
         previous = {key: self.env.get(key) for key in ("LYRA_SEED", "LYRA_COVERAGE")}
         self.env.update(LYRA_SEED=str(seed), LYRA_COVERAGE="1")
@@ -699,29 +703,153 @@ class Runner:
                     self.env.pop(key)
                 else:
                     self.env[key] = value
-        if expected_transformed:
-            records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
-                       for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
-            for name, expected in expected_transformed.items():
-                matching = [row for row in records if row["pass"] == name]
-                require(len(matching) == 1 and matching[0]["transformed"] == expected,
-                        f"native regression did not exercise the required {name} sites")
+        records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                   for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
+        (directory / "coverage.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        return output, records
+
+    def native_build(self, directory, ir, support_source=None, *, optimize=False,
+                     support_objects=(), toolchain=None):
         self.run(directory, "verify", [self.llvm_bin / ("opt" + EXE),
-                 "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", output])
+                 "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir])
+        if optimize:
+            optimized = directory / "optimized.ll"
+            self.run(directory, "opt-o2", [self.llvm_bin / ("opt" + EXE),
+                     "--non-global-value-max-name-size=-1", f"-mtriple={self.target}",
+                     "-passes=default<O2>,verify", "-S", ir, "-o", optimized])
+            ir = optimized
         object_file = directory / "native.o"
         self.run(directory, "llc", [self.llvm_bin / ("llc" + EXE),
                  "--non-global-value-max-name-size=-1", f"-mtriple={self.target}",
-                 "--relocation-model=pic", "-filetype=obj", output, "-o", object_file])
+                 "--relocation-model=pic", "-filetype=obj", ir, "-o", object_file])
         executable = directory / ("native" + EXE)
         driver = "clang++" if support_source else "clang"
         support = ["-fexceptions", "-fcxx-exceptions", support_source] if support_source else []
         self.run(directory, "link", [self.llvm_bin / (driver + EXE),
-                 f"--target={self.target}", *support, object_file, "-o", executable])
+                 *(toolchain if toolchain is not None else [f"--target={self.target}"]),
+                 *support, object_file, *support_objects, "-o", executable])
+        return executable
+
+    def native_ir(self, directory, source, flags, seed, expected_transformed=None, support_source=None,
+                  *, optimize=False, retain=False, require_switches=False):
+        original = directory / "original.ll"
+        original.write_text(source, encoding="utf-8")
+        output, records = self.native_transform(directory, original, flags, seed)
+        for name, expected in (expected_transformed or {}).items():
+            matching = [row for row in records if row["pass"] == name]
+            require(len(matching) == 1 and matching[0]["transformed"] == expected,
+                    f"native regression did not exercise the required {name} sites: {matching}")
+        if require_switches:
+            self.switch_coverage(output, records)
+        executable = self.native_build(directory, output, support_source, optimize=optimize)
         # Each fixture's main returns zero only after checking explicit native results.
         self.run(directory, "native-oracle", [executable], timeout=30)
-        shutil.rmtree(directory / "tmp")
-        for path in (original, output, object_file, executable):
-            path.unlink()
+        if not retain:
+            shutil.rmtree(directory / "tmp")
+            for path in (original, output, directory / "native.o", executable):
+                path.unlink()
+            if optimize:
+                (directory / "optimized.ll").unlink()
+
+    def switch_coverage(self, ir, records, *, expected=None, functions=None):
+        rows = [row for row in records if row["pass"] == "indirect-branch"]
+        require(len(rows) == 1, f"expected exactly one indirect-branch coverage record: {rows}")
+        row = rows[0]
+        require(row["schema_version"] == 1 and row.get("complete", True)
+                and row["unit"] == "branch_terminators", f"invalid branch coverage schema: {row}")
+        counters = ("switches_considered", "switches_transformed", "switch_cases",
+                    "switch_instructions_added", "switch_table_entries")
+        require(all(type(row[key]) is int and row[key] >= 0 for key in counters),
+                f"invalid switch coverage counters: {row}")
+        transformed = row["switches_transformed"]
+        require(0 < transformed <= row["switches_considered"] <= row["considered"]
+                and transformed <= row["transformed"] <= row["eligible"] <= row["considered"]
+                and row["considered"] == row["transformed"] + row["skipped"],
+                f"missing switch rewrites or invalid branch coverage totals: {row}")
+        require(transformed <= 32 and row["switch_cases"] <= 16 * transformed
+                and row["switch_instructions_added"] <= 35 * transformed
+                and row["switch_table_entries"] == row["switch_cases"] + transformed,
+                f"switch rewrite exceeded its bounded instruction/table budget: {row}")
+        for key, value in (expected or {}).items():
+            require(row[key] == value, f"expected {key}={value}, got {row[key]}: {row}")
+        text = ir.read_text(encoding="utf-8")
+        marker = r"^\s*indirectbr\b[^\n]*!lyra\.ib\.switch !\d+"
+        require(len(re.findall(marker, text, re.MULTILINE)) == transformed,
+                "reported switch transformations do not match retained marked indirectbr instructions")
+        for name, rewritten in (functions or {}).items():
+            match = re.search(r"^define\b[^\n]*@" + re.escape(name)
+                              + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL)
+            require(match is not None, f"switch fixture lost exported function {name}")
+            body = match.group(1)
+            markers = len(re.findall(marker, body, re.MULTILINE))
+            switches = len(re.findall(r"^\s*switch\b", body, re.MULTILINE))
+            require((markers, switches) == ((1, 0) if rewritten else (0, 1)),
+                    f"{name}: expected {'rewritten' if rewritten else 'preserved'} switch, "
+                    f"found {markers} marked indirectbr and {switches} switch instructions")
+        return row
+
+    def switch_prepare(self, directory):
+        original = directory / "original.ll"
+        driver = directory / "driver.c"
+        shutil.copy2(ROOT / "tests/indirect_switch.ir", original)
+        shutil.copy2(ROOT / "tests/indirect_switch_driver.c", driver)
+        toolchain = self.import_toolchain(directory)
+        obj = directory / "driver.o"
+        self.run(directory, "driver-object", [self.llvm_bin / ("clang" + EXE), *toolchain,
+                 "-O2", "-std=c11", *(["-fPIC"] if os.name != "nt" else []), "-c", driver, "-o", obj])
+        return {"original": original, "driver": obj, "toolchain": toolchain}
+
+    def switch_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records = original, []
+        coverage = None
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(flags) and {row["pass"] for row in records}
+                    == {flag[2:] for flag in flags}, "missing or unexpected switch profile coverage records")
+            functions = {name: True for name in ("switch_sparse", "switch_duplicates", "switch_loop",
+                         "switch_wide", "switch_i1", "switch_empty", "switch_i16", "switch_max")}
+            functions.update(switch_wide128=False, switch_overlimit=False)
+            expected = {"switches_considered": 10, "switches_transformed": 8, "switch_cases": 35}
+            coverage = self.switch_coverage(ir, records, functions=functions,
+                                           expected=expected if flags == ["--indirect-branch"] else None)
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        # The C oracle checks explicit return values, memory effects and callback counts.
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory,
+                                  timeout=30, capture=True)
+        actual = stdout.replace(b"\r\n", b"\n") if os.name == "nt" else stdout
+        require(actual == b"indirect switches ok\n" and not stderr,
+                f"unexpected switch oracle output: stdout={stdout!r}, stderr={stderr!r}")
+        samples = []
+        for repeat in range(cost_runs):
+            stdout, stderr = self.run(directory, f"switch-max-cost-{repeat}", [artifact, "cost"],
+                                      cwd=directory, timeout=30, capture=True)
+            sample = json.loads(stdout)
+            require(not stderr and sample["calls"] == 1000000
+                    and type(sample["ticks"]) is int and sample["ticks"] >= 0
+                    and type(sample["clocks_per_second"]) is int and sample["clocks_per_second"] > 0
+                    and sample["checksum"] == 626600000, "invalid switch_max cost oracle")
+            samples.append(sample)
+        seconds = [sample["ticks"] / sample["clocks_per_second"] for sample in samples]
+        return {"coverage": records, "switch_coverage": coverage, "samples": samples,
+                "calls_per_sample": 1000000, "median_seconds": statistics.median(seconds) if seconds else None,
+                "includes": "clock() CPU time for switch_max calls and the input/checksum loop; excludes process startup",
+                "artifact": str(artifact.relative_to(self.output)), "file_bytes": artifact.stat().st_size}
+
+    def indirect_switches(self, *, cost_runs=0):
+        state, measurements = {}, {}
+        self.report["switch_probe"] = {"profiles": SWITCH_PROFILES, "seeds": [0, 1, 42],
+                                      "measurements": measurements, "native_target": self.target}
+        if not self.case("switch-native/setup", lambda directory: state.update(self.switch_prepare(directory))):
+            return
+        self.case("switch-native/baseline", lambda directory: measurements.update(
+            baseline=self.switch_probe(directory, state, None, 0, cost_runs=cost_runs)))
+        for profile, flags in SWITCH_PROFILES.items():
+            for seed in (0, 1, 42):
+                self.case(f"switch-native/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.switch_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
 
     def ir_name_boundary(self):
         source = (ROOT / "tests/long_names.ir.in").read_text().replace("__LONG_LABEL__", "L" * 1024)
@@ -797,15 +925,22 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
-    def control_flow_flattening(self):
+    def control_flow_flattening(self, *, switches_only=False):
         source = (ROOT / "tests/control_flow_flattening.ir").read_text()
         profiles = [("no-passes", []), ("control-flow-flatten", ["--control-flow-flatten"]),
                     ("flatten-branch", ["--control-flow-flatten", "--indirect-branch"]),
+                    ("flatten-branch-mba", ["--control-flow-flatten", "--indirect-branch", "--mba"]),
+                    ("flatten-branch-advanced", ["--control-flow-flatten", "--indirect-branch", "--mba-advanced"]),
+                    ("flatten-branch-constant", ["--control-flow-flatten", "--indirect-branch", "--constant-blind"]),
                     ("flatten-call-mba", ["--control-flow-flatten", "--indirect-call", "--mba"]),
                     ("opaque-flatten", ["--opaque-predicates", "--control-flow-flatten"]),
                     ("opaque-flatten-advanced", ["--opaque-predicates", "--control-flow-flatten",
                                                  "--indirect-branch", "--indirect-call", "--mba-advanced"]),
                     ("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
+        if switches_only:
+            profiles = [(profile, flags) for profile, flags in profiles if profile in
+                        ("no-passes", "flatten-branch", "flatten-branch-mba",
+                         "flatten-branch-advanced", "flatten-branch-constant")]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"control-flow-flatten": 3} if flags else {}
@@ -814,7 +949,8 @@ class Runner:
                     expected["opaque-predicates"] = 0
                 self.case(f"control-flow-flattening/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
-                                                           expected))
+                                                           expected, optimize=True, retain=True,
+                                                           require_switches="--indirect-branch" in flags))
 
     def virtualization(self):
         source = (ROOT / "tests/vm_virtualization.ir").read_text()
@@ -1153,13 +1289,19 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "imports", "rich-header", "pe-section-names",
+    parser.add_argument("--suite", choices=("smoke", "full", "switches", "imports", "rich-header", "pe-section-names",
                                            "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
+    parser.add_argument("--switch-cost-runs", type=int, default=0,
+                        help="optional 0..9 million-call switch_max samples per switch profile (default: 0)")
     args = parser.parse_args()
+    if not 0 <= args.switch_cost_runs <= 9:
+        parser.error("--switch-cost-runs must be between 0 and 9")
+    if args.switch_cost_runs and args.suite not in ("switches", "smoke", "full"):
+        parser.error("--switch-cost-runs requires --suite switches, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -1187,6 +1329,10 @@ def main():
                     runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite == "switches":
+                runner.indirect_switches(cost_runs=args.switch_cost_runs)
+                runner.control_flow_flattening(switches_only=True)
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             runner.import_obfuscation()
             if args.suite == "imports":
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
@@ -1199,6 +1345,7 @@ def main():
             runner.block_outlining()
             runner.function_cloning()
             runner.opaque_predicates()
+            runner.indirect_switches(cost_runs=args.switch_cost_runs)
             runner.control_flow_flattening()
             runner.virtualization()
             runner.virtualization_unwind()

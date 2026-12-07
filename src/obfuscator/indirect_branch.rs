@@ -9,8 +9,8 @@
 //
 // What it does
 // ------------
-// Rewrites every direct `br` terminator inside eligible functions so the
-// destination goes through a per-function block-address dispatch table:
+// Rewrites direct `br` and bounded `switch` terminators inside eligible functions
+// so destinations go through block-address dispatch tables:
 //
 //   @lyra_ib_tbl_<fn> = private constant [N x ptr] [
 //       ptr blockaddress(@<fn>, %b1),
@@ -41,7 +41,8 @@
 // runtime index computations remain available to analysis. Native measurements
 // and decompiler observations must be scoped to the workload, engine and settings.
 //
-//   * `switch` terminators are left alone.
+//   * Bounded switches use separate per-site tables and compare/select indices.
+//     Successor order/multiplicity, PHIs and supported debug/profile metadata stay intact.
 //   * Conditional branches use offset-biased select operands with a
 //     runtime add, giving the MBA pass an instruction to transform.
 //   * Unconditional branches use a volatile-loaded key + icmp + select
@@ -53,6 +54,9 @@
 //   * GEPs of a rewritten function lose `nuw`: LLVM 22 and earlier rebase a
 //     GEP onto a sibling from an `indirectbr` block and keep the flag, which
 //     makes the rebased GEP poison (`drop_gep_nuw_flags`).
+
+#[path = "indirect_switch.rs"]
+mod switches;
 
 use anyhow::{Context as _, Result};
 use inkwell::basic_block::BasicBlock;
@@ -85,8 +89,8 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     let mut counts = coverage::enabled().then(Counts::default);
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
-    for function in functions {
-        if should_skip_function(&function) {
+    for function in &functions {
+        if should_skip_function(function) {
             if let Some(counts) = counts.as_mut() {
                 for block in function.get_basic_blocks() {
                     if block
@@ -101,7 +105,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             continue;
         }
 
-        match transform_function(context, module, &function, &mut rng, counts.as_mut()) {
+        match transform_function(context, module, function, &mut rng, counts.as_mut()) {
             Ok(Some(stats)) => {
                 total_fns += 1;
                 total_uncond += stats.uncond;
@@ -124,17 +128,22 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             }
         }
     }
+    let switch_stats = switches::apply(context, module, &functions, counts.as_mut())?;
 
     println!(
-        "        ✓ Rewrote {} unconditional + {} conditional br in {} function(s)",
-        total_uncond, total_cond, total_fns
+        "        ✓ Rewrote {} unconditional + {} conditional br and {} switch ({} br functions, {} switch functions)",
+        total_uncond, total_cond, switch_stats.transformed, total_fns, switch_stats.functions
     );
     if let Some(counts) = counts {
         counts.emit(
             "indirect-branch",
-            "direct_br_terminators",
+            "branch_terminators",
             module.get_name().to_str().unwrap_or("module"),
-            "",
+            &format!(
+                "\"switches_considered\":{},\"switches_transformed\":{},\"switch_cases\":{},\"switch_instructions_added\":{},\"switch_table_entries\":{},",
+                switch_stats.considered, switch_stats.transformed, switch_stats.cases,
+                switch_stats.instructions_added, switch_stats.table_entries,
+            ),
         );
     }
     Ok(())
@@ -153,8 +162,8 @@ fn transform_function<'ctx>(
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
 ) -> Result<Option<Stats>> {
-    // Gather all `br` terminators (conditional + unconditional). Skip
-    // `switch`, `indirectbr`, `ret`, `invoke`, `unreachable`, etc.
+    // This is the unchanged legacy `br` path. The switch path runs afterward
+    // with its own tables and seed stream.
     let mut uncond_brs: Vec<(BasicBlock<'ctx>, InstructionValue<'ctx>, BasicBlock<'ctx>)> =
         Vec::new();
     let mut cond_brs: Vec<(

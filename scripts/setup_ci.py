@@ -31,7 +31,11 @@ WINDOWS_LLVM_URL = (
     f"clang%2Bllvm-{LLVM_VERSION}-x86_64-pc-windows-msvc.tar.xz"
 )
 WINDOWS_LLVM_SHA256 = "16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2"
-APT_KEY_FINGERPRINT = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+LINUX_LLVM_URL = (
+    f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
+    f"LLVM-{LLVM_VERSION}-Linux-X64.tar.xz"
+)
+LINUX_LLVM_SHA256 = "bd4d1c434ff69ef06d19e7934c04708da677e5f2eb51f5bcf052ab91818f0094"
 # Both LLVM and LLD are 23.1.6 in this Homebrew/core snapshot.
 # Keep formulae, bottle digests, and dependency recipes together.
 MACOS_CORE_REVISION = "ccea6598a2f2d81578b554139608a7b15e3047e7"
@@ -88,44 +92,14 @@ def install_linux(temp: Path) -> Path:
     if release.get("ID") != "ubuntu" or release.get("VERSION_CODENAME") != "noble":
         raise RuntimeError(f"Expected Ubuntu noble, got {release}")
     run("sudo", "apt-get", "update")
-    run("sudo", "apt-get", "install", "-y", "--no-install-recommends", "ca-certificates", "gnupg")
-    key = temp / "apt-llvm.asc"
-    download("https://apt.llvm.org/llvm-snapshot.gpg.key", key)
-    key_info = run("gpg", "--batch", "--show-keys", "--with-colons", str(key), capture=True)
-    fingerprints = [line.split(":")[9] for line in key_info.splitlines() if line.startswith("fpr:")]
-    if not fingerprints or fingerprints[0] != APT_KEY_FINGERPRINT:
-        raise RuntimeError(f"Unexpected apt.llvm.org signing key: {fingerprints}")
-    run("sudo", "install", "-m", "644", str(key), "/usr/share/keyrings/apt-llvm.asc")
-    source = temp / "apt-llvm.list"
-    source.write_text(
-        "deb [arch=amd64 signed-by=/usr/share/keyrings/apt-llvm.asc] "
-        f"https://apt.llvm.org/noble/ llvm-toolchain-noble-{LLVM_MAJOR} main\n",
-        encoding="utf-8",
-    )
-    run("sudo", "install", "-m", "644", str(source), "/etc/apt/sources.list.d/apt-llvm.list")
-    run("sudo", "apt-get", "update")
-    packages = [
-        f"clang-{LLVM_MAJOR}", f"lld-{LLVM_MAJOR}", f"llvm-{LLVM_MAJOR}",
-        f"llvm-{LLVM_MAJOR}-dev", f"llvm-{LLVM_MAJOR}-tools",
-        f"libpolly-{LLVM_MAJOR}-dev", f"libclang-rt-{LLVM_MAJOR}-dev",
-    ]
-    pinned = []
-    for package in packages:
-        versions = run("apt-cache", "madison", package, capture=True)
-        matches = [
-            line.split("|")[1].strip() for line in versions.splitlines()
-            if len(line.split("|")) >= 3
-            and line.split("|")[1].strip().split(":")[-1].split("~")[0].split("-")[0] == LLVM_VERSION
-        ]
-        if not matches:
-            raise RuntimeError(f"No exact LLVM {LLVM_VERSION} package available: {package}")
-        pinned.append(f"{package}={matches[0]}")
+    # Distribution packages supply system dependencies only. apt.llvm.org's
+    # moving package index does not retain the exact LLVM patch release.
     run(
         "sudo", "apt-get", "install", "-y", "--no-install-recommends",
-        "build-essential", "pkg-config", "cmake", "ninja-build", *pinned,
+        "ca-certificates", "build-essential", "pkg-config", "cmake", "ninja-build",
         "libffi-dev", "libzstd-dev", "zlib1g-dev", "libxml2-dev", "libedit-dev", "libncurses-dev",
     )
-    return Path(f"/usr/lib/llvm-{LLVM_MAJOR}")
+    return install_archive(temp, LINUX_LLVM_URL, LINUX_LLVM_SHA256)
 
 
 def pin_homebrew_core(core: Path, remote: str, revision: str) -> None:
@@ -210,10 +184,9 @@ def initialize_msvc(temp: Path) -> None:
     run("where.exe", "lib.exe")
 
 
-def install_windows(temp: Path) -> Path:
-    initialize_msvc(temp)
+def install_archive(temp: Path, url: str, digest: str) -> Path:
     archive = temp / f"llvm-{LLVM_VERSION}.tar.xz"
-    download(WINDOWS_LLVM_URL, archive, WINDOWS_LLVM_SHA256)
+    download(url, archive, digest)
     prefix = temp / "stock"
     unpacked = temp / "llvm-unpack"
     unpacked.mkdir()
@@ -233,6 +206,11 @@ def install_windows(temp: Path) -> Path:
     print("LLVM archive extraction complete", flush=True)
     archive.unlink()
     return prefix
+
+
+def install_windows(temp: Path) -> Path:
+    initialize_msvc(temp)
+    return install_archive(temp, WINDOWS_LLVM_URL, WINDOWS_LLVM_SHA256)
 
 
 def configure_windows_linker(prefix: Path) -> None:
