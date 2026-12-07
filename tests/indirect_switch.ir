@@ -1,0 +1,244 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Ten switches: eight eligible sites / 35 cases, plus two bounded skips.
+; Keep narrow integer selectors internal to the portable C ABI.
+
+declare i32 @switch_selector_once(i32 noundef, ptr noundef)
+
+define i32 @switch_sparse(i32 noundef %input) noinline {
+entry:
+  switch i32 %input, label %default [
+    i32 -2147483648, label %minimum
+    i32 -1, label %negative
+    i32 0, label %zero
+    i32 42, label %answer
+    i32 2147483647, label %maximum
+  ]
+minimum:
+  ret i32 101
+negative:
+  ret i32 102
+zero:
+  ret i32 103
+answer:
+  ret i32 104
+maximum:
+  ret i32 105
+default:
+  ret i32 199
+}
+
+define i32 @switch_duplicates(i32 noundef %input, ptr noundef %state) noinline {
+entry:
+  %selector = trunc i32 %input to i8
+  switch i8 %selector, label %shared [
+    i8 0, label %shared
+    i8 -1, label %shared
+    i8 7, label %side
+  ], !prof !0
+shared:
+  %result = phi i32 [ 11, %entry ], [ 11, %entry ], [ 11, %entry ]
+  ret i32 %result
+side:
+  %old = load volatile i32, ptr %state, align 4
+  %new = add i32 %old, 5
+  store volatile i32 %new, ptr %state, align 4
+  %side.result = add i32 %new, 70
+  ret i32 %side.result
+}
+
+define i64 @switch_loop(i32 noundef %limit, ptr noundef %state) noinline {
+entry:
+  %empty = icmp sle i32 %limit, 0
+  br i1 %empty, label %zero, label %loop
+zero:
+  ret i64 0
+loop:
+  %iteration = phi i32 [ 0, %entry ], [ %next, %loop ], [ %next, %loop ]
+  %sum = phi i64 [ 0, %entry ], [ %new.sum, %loop ], [ %new.sum, %loop ]
+  %old = load volatile i32, ptr %state, align 4
+  %new = add i32 %old, 3
+  store volatile i32 %new, ptr %state, align 4
+  %next = add i32 %iteration, 1
+  %term = zext i32 %next to i64
+  %new.sum = add i64 %sum, %term
+  %continue = icmp slt i32 %next, %limit
+  %parity = and i32 %next, 1
+  %selector = select i1 %continue, i32 %parity, i32 2
+  switch i32 %selector, label %done [
+    i32 0, label %loop
+    i32 1, label %loop
+  ]
+done:
+  ret i64 %new.sum
+}
+
+define i32 @switch_wide(i64 noundef %input) noinline {
+entry:
+  switch i64 %input, label %default [
+    i64 -9223372036854775808, label %high
+    i64 -1, label %all
+    i64 4294967297, label %sparse
+    i64 81985529216486895, label %pattern
+  ]
+high:
+  ret i32 201
+all:
+  ret i32 202
+sparse:
+  ret i32 203
+pattern:
+  ret i32 204
+default:
+  ret i32 299
+}
+
+define i32 @switch_i1(i32 noundef %input) noinline {
+entry:
+  %selector = trunc i32 %input to i1
+  switch i1 %selector, label %default [
+    i1 0, label %zero
+    i1 1, label %one
+  ]
+zero:
+  ret i32 301
+one:
+  ret i32 302
+default:
+  ret i32 399
+}
+
+define i32 @switch_empty(i64 noundef %input) noinline {
+entry:
+  switch i64 %input, label %default [ ]
+default:
+  ret i32 401
+}
+
+define i32 @switch_i16(i32 noundef %input, ptr noundef %calls) noinline {
+entry:
+  %computed = call i32 @switch_selector_once(i32 noundef %input, ptr noundef %calls)
+  %selector = trunc i32 %computed to i16
+  switch i16 %selector, label %default [
+    i16 0, label %zero
+    i16 -32768, label %high
+    i16 -1, label %all
+  ]
+zero:
+  ret i32 501
+high:
+  ret i32 502
+all:
+  ret i32 503
+default:
+  ret i32 599
+}
+
+define i32 @switch_max(i32 noundef %input) noinline {
+entry:
+  switch i32 %input, label %default [
+    i32 -2147483648, label %c0
+    i32 -1000000000, label %c1
+    i32 -65537, label %c2
+    i32 -4096, label %c3
+    i32 -257, label %c4
+    i32 -17, label %c5
+    i32 -1, label %c6
+    i32 0, label %c7
+    i32 1, label %c8
+    i32 7, label %c9
+    i32 42, label %c10
+    i32 255, label %c11
+    i32 4096, label %c12
+    i32 65537, label %c13
+    i32 1000000000, label %c14
+    i32 2147483647, label %c15
+  ]
+c0:
+  ret i32 601
+c1:
+  ret i32 602
+c2:
+  ret i32 603
+c3:
+  ret i32 604
+c4:
+  ret i32 605
+c5:
+  ret i32 606
+c6:
+  ret i32 607
+c7:
+  ret i32 608
+c8:
+  ret i32 609
+c9:
+  ret i32 610
+c10:
+  ret i32 611
+c11:
+  ret i32 612
+c12:
+  ret i32 613
+c13:
+  ret i32 614
+c14:
+  ret i32 615
+c15:
+  ret i32 616
+default:
+  ret i32 699
+}
+
+; Unsupported selector width, with no nonportable i128 exported parameters.
+define i32 @switch_wide128(i64 noundef %low, i64 noundef %high) noinline {
+entry:
+  %lo = zext i64 %low to i128
+  %hi = zext i64 %high to i128
+  %shifted = shl i128 %hi, 64
+  %selector = or i128 %lo, %shifted
+  switch i128 %selector, label %default [
+    i128 0, label %zero
+    i128 18446744073709551616, label %upper
+    i128 -1, label %all
+  ]
+zero:
+  ret i32 701
+upper:
+  ret i32 702
+all:
+  ret i32 703
+default:
+  ret i32 799
+}
+
+; Unsupported case count, even though every case shares a destination.
+define i32 @switch_overlimit(i32 noundef %input) noinline {
+entry:
+  switch i32 %input, label %default [
+    i32 0, label %hit
+    i32 1, label %hit
+    i32 2, label %hit
+    i32 3, label %hit
+    i32 4, label %hit
+    i32 5, label %hit
+    i32 6, label %hit
+    i32 7, label %hit
+    i32 8, label %hit
+    i32 9, label %hit
+    i32 10, label %hit
+    i32 11, label %hit
+    i32 12, label %hit
+    i32 13, label %hit
+    i32 14, label %hit
+    i32 15, label %hit
+    i32 16, label %hit
+  ]
+hit:
+  %result = add i32 %input, 801
+  ret i32 %result
+default:
+  ret i32 899
+}
+
+!0 = !{!"branch_weights", i32 3, i32 5, i32 7, i32 11}

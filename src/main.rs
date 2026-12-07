@@ -149,8 +149,8 @@ struct Args {
     #[arg(long = "shuffle-blocks")]
     shuffle_blocks: bool,
 
-    /// Enable indirect-branch obfuscation. Rewrites direct `br` terminators
-    /// through per-function block-address dispatch tables. Switch is unchanged.
+    /// Enable indirect-branch obfuscation. Rewrites direct `br` and bounded
+    /// integer switches through block-address dispatch tables.
     /// Analysis impact depends on the workload, tool, and settings.
     #[arg(long = "indirect-branch")]
     indirect_branch: bool,

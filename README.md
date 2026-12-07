@@ -22,7 +22,7 @@ has two mutually exclusive modes, not two stacked passes; constant blinding runs
 | `--opaque-predicates` | Mask existing conditional branches with bounded, always-true/false quadratic-residue predicates; do not add fake CFG edges. |
 | `--control-flow-flatten` | Replace selected bounded whole-function CFGs with a per-invocation stack-state switch dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks; final layout depends on code generation. |
-| `--indirect-branch` | Replace eligible direct branches with block-address dispatch; leave switches unchanged. |
+| `--indirect-branch` | Replace eligible direct branches and bounded integer switches with block-address dispatch. |
 | `--indirect-call` | Route eligible private/internal calls through encoded pointer entries, preserving their ABI. |
 | `--mba` or `--mba-advanced` | Rewrite proven-defined scalar integer expressions using the legacy identity catalog or generated linear MBA, respectively; leave floating-point arithmetic unchanged. |
 | `--constant-blind` | Reconstruct selected scalar integer literals with seeded XOR encoding and pure tied-register compiler barriers. |
@@ -105,6 +105,27 @@ recoverable; anchors, providers, and loader APIs remain discoverable.
 Only successfully transformed imports lose their names in the selected module;
 other objects may still import them. Inspect optimized native imports and bytes,
 not just IR. No generic secrecy or backend-retention guarantee is implied.
+
+### Indirect branch switches
+
+`--indirect-branch` also handles integer switches with 1–64-bit selectors and
+up to 16 explicit cases. A seeded compare/select chain chooses an entry in a
+private immutable block-address table. Sparse and high-bit values do not expand
+into a table covering their numeric range. The selector is computed once.
+Default destinations, duplicate edges, PHIs, loops, debug locations and supported
+branch weights are preserved. Unsupported widths, attached debug records, other
+metadata and unsafe functions remain unchanged.
+
+Switch rewriting is limited to eight sites/function and 32/module, cumulatively
+on retained marked IR. Each site adds at most 35 net instructions and 17 table
+entries: at most 280 instructions/136 entries per function and 1,120/544 per
+module. It adds no blocks, calls, writable state, constructors or `freeze`.
+The existing direct-branch algorithm and seed stream are unchanged.
+
+This is part of the existing pass, not a thirteenth stage. Coverage uses unit
+`branch_terminators`, with separate switch, case, instruction and table-entry
+counters. Compare/select work and table dispatch have runtime/data costs;
+optimizers and analysis tools may recover the original switch.
 
 ### Other passes
 
@@ -483,6 +504,12 @@ for seeded, repeated, unseeded and composed padding profiles. Its independent
 oracle checks positive bounded growth, appended zeros, unchanged mapped spans and
 old payload, plus exact permitted header/checksum edits. No-op padding is not
 counted as native transformed coverage.
+`--suite switches` checks sparse/narrow/wide selectors, default and duplicate
+edges, PHIs, loops, volatile memory and selector evaluation counts after full
+LLVM O2 optimization. It includes both MBA modes, constant blinding, all-eleven
+compositions and flattening-generated dispatchers at seeds 0, 1 and 42.
+Optional `--switch-cost-runs 3` records repeated CPU-time samples for a bounded
+sixteen-case call loop, plus executable sizes; these are workload-specific costs.
 Check that timed functions and literal sites were actually selected; module-level
 coverage alone cannot establish the overhead on a workload.
 See [AGENTS.md](AGENTS.md) for startup checks and maintenance,

@@ -256,6 +256,19 @@ environment; it is not a general local installer.
   runtime and memory cost; switch recovery is possible and native retention
   and analysis resistance are not guaranteed. Keep flatten-only, branch,
   call/MBA, and all-pass native composition coverage.
+- Indirect branching additionally handles switches with 1–64-bit integer selectors
+  and at most 16 explicit cases. Preserve the original successor order and edge
+  multiplicity, PHIs, debug locations and supported branch weights. Skip attached
+  debug records, other metadata, explicit undef/poison selectors and unsafe
+  functions. Use a private immutable table and a compare/select index; never
+  expand sparse numeric ranges or repeat the selector's defining operation.
+  Keep the legacy br algorithm/seed stream unchanged; use `indirect_switch`.
+  Bound retained marked switch rewrites to eight/function and 32/module, at most
+  35 net instructions and 17 table entries/site (280/136 per function,
+  1,120/544 per module). No new blocks, calls, writable state or freeze.
+  Coverage unit `branch_terminators` includes br and switch, with separate switch
+  metrics. Keep optimized native duplicate/default/loop PHIs, volatile memory,
+  single-evaluation, both MBA modes, constant blinding and flattening compositions.
 - Preserve PHIs, dominance, ABI attributes, unwind behavior, volatile/atomic
   effects, pointer semantics, and constructor ordering. Unsupported IR stays intact.
 - MBA requires proven-defined scalar integer operands wider than one bit. Do not
