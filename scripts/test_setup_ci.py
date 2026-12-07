@@ -1,10 +1,13 @@
-"""Pinned macOS package recipes must survive moving upstream versions safely."""
+"""Pinned native SDK sources must survive moving upstream versions safely."""
+import hashlib
+import io
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
-from setup_ci import pin_homebrew_core
+from setup_ci import install_archive, pin_homebrew_core
 
 
 class HomebrewSnapshotTests(unittest.TestCase):
@@ -83,6 +86,74 @@ class HomebrewSnapshotTests(unittest.TestCase):
             self.pin()
         self.assertEqual(path.read_text(), "local changes\n")
         self.assertFalse((self.core / ".git").exists())
+
+
+class SDKArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.temp = self.root / "toolchain"
+        self.temp.mkdir()
+
+    def bundle(self, entries):
+        archive = self.root / "sdk.tar.xz"
+        with tarfile.open(archive, "w:xz") as bundle:
+            for name, data, link in entries:
+                member = tarfile.TarInfo(name)
+                if link is not None:
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = link
+                    bundle.addfile(member)
+                else:
+                    member.size = len(data)
+                    member.mode = 0o755 if "/bin/" in name else 0o644
+                    bundle.addfile(member, io.BytesIO(data))
+        return archive.as_uri(), hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    def test_verified_development_bundle_preserves_headers_libraries_and_links(self):
+        entries = [
+            ("sdk/bin/clang", b"compiler fixture\n", None),
+            ("sdk/bin/clang++", b"", "clang"),
+            ("sdk/include/llvm/Config/abi-breaking.h", b"#define LLVM_ENABLE_ABI_BREAKING_CHECKS 0\n", None),
+            ("sdk/lib/libLLVMCodeGen.a", b"!<arch>\n", None),
+        ]
+        prefix = install_archive(self.temp, *self.bundle(entries))
+        self.assertEqual(prefix, self.temp / "stock")
+        for name, data, link in entries:
+            path = prefix / name.removeprefix("sdk/")
+            if link is not None:
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(path.read_bytes(), b"compiler fixture\n")
+            else:
+                self.assertEqual(path.read_bytes(), data)
+        self.assertFalse((self.temp / "llvm-unpack").exists())
+
+    def test_checksum_mismatch_prevents_extraction(self):
+        url, _ = self.bundle([("sdk/bin/clang", b"untrusted", None)])
+        with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
+            install_archive(self.temp, url, "0" * 64)
+        self.assertFalse((self.temp / "stock").exists())
+        self.assertFalse((self.temp / "llvm-unpack").exists())
+
+    def test_path_and_symlink_escapes_are_rejected(self):
+        for name, link in [("../escaped", None), ("sdk/link", "../../escaped")]:
+            with self.subTest(name=name):
+                # Each failed extraction retains its own diagnostic directory.
+                temp = self.root / ("path-case" if link is None else "link-case")
+                temp.mkdir()
+                with self.assertRaises(tarfile.FilterError):
+                    install_archive(temp, *self.bundle([(name, b"unsafe", link)]))
+                self.assertFalse((temp / "stock").exists())
+                self.assertFalse((self.root / "escaped").exists())
+
+    def test_multiple_roots_do_not_publish_sdk(self):
+        with self.assertRaisesRegex(RuntimeError, "one top-level"):
+            install_archive(self.temp, *self.bundle([
+                ("sdk/bin/clang", b"compiler", None),
+                ("unexpected/file", b"extra", None),
+            ]))
+        self.assertFalse((self.temp / "stock").exists())
 
 
 if __name__ == "__main__":
