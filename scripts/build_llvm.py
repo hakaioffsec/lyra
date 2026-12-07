@@ -163,7 +163,9 @@ def sdk_configuration(prefix):
 
 def replacement_flags(metadata, windows):
     mode, assertions = metadata["build_mode"], metadata["assertions"]
-    if mode not in ("Release", "RelWithDebInfo", "MinSizeRel") or assertions not in ("ON", "OFF"):
+    # CMake build types are case-insensitive; official Linux bundles report RELEASE.
+    mode = mode.lower()
+    if mode not in ("release", "relwithdebinfo", "minsizerel") or assertions not in ("ON", "OFF"):
         raise RuntimeError(
             f"Unsupported base SDK configuration: build mode {mode!r}, assertions {assertions!r}; "
             "targeted preparation requires Release, RelWithDebInfo, or MinSizeRel with "
@@ -173,16 +175,16 @@ def replacement_flags(metadata, windows):
     # flags. Installed generated headers remain authoritative for ABI checks.
     flags = arguments(metadata["cxxflags"])
     if windows:
-        flags += ["/std:c++17", "/O1" if mode == "MinSizeRel" else "/O2",
+        flags += ["/std:c++17", "/O1" if mode == "minsizerel" else "/O2",
                   "/UNDEBUG" if assertions == "ON" else "/DNDEBUG",
                   "/MT", "/DLLVM_BUILD_STATIC"]
-        if mode == "RelWithDebInfo":
+        if mode == "relwithdebinfo":
             flags += ["/Zi"]
     else:
-        flags += ["-Os" if mode == "MinSizeRel" else "-O2",
+        flags += ["-Os" if mode == "minsizerel" else "-O2",
                   "-UNDEBUG" if assertions == "ON" else "-DNDEBUG",
                   "-fPIC", "-fvisibility-inlines-hidden", "-DLLVM_BUILD_STATIC"]
-        if mode == "RelWithDebInfo":
+        if mode == "relwithdebinfo":
             flags += ["-g"]
     return flags
 

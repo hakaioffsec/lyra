@@ -36,6 +36,19 @@ class SdkConfigurationTests(unittest.TestCase):
                         self.assertIn(prefix + ("UNDEBUG" if assertions == "ON" else "DNDEBUG"), flags)
                         self.assertNotIn(prefix + ("DNDEBUG" if assertions == "ON" else "UNDEBUG"), flags)
 
+    def test_build_mode_case_preserves_optimization_and_debug_flags(self):
+        for canonical in ("Release", "RelWithDebInfo", "MinSizeRel"):
+            for mode in (canonical, canonical.upper(), canonical.lower()):
+                for windows in (False, True):
+                    with self.subTest(mode=mode, windows=windows):
+                        flags = replacement_flags({"build_mode": mode, "assertions": "OFF",
+                                                   "cxxflags": ""}, windows)
+                        size = canonical == "MinSizeRel"
+                        optimization = ("/O1" if size else "/O2") if windows else ("-Os" if size else "-O2")
+                        self.assertIn(optimization, flags)
+                        self.assertEqual("/Zi" in flags if windows else "-g" in flags,
+                                         canonical == "RelWithDebInfo")
+
     def test_preserves_reported_rtti_and_exception_configuration(self):
         stock = "-std=c++17 -fno-rtti -fexceptions -D_GLIBCXX_USE_CXX11_ABI=0"
         flags = replacement_flags({"build_mode": "Release", "assertions": "ON",
@@ -45,7 +58,8 @@ class SdkConfigurationTests(unittest.TestCase):
         self.assertNotIn("-frtti", flags)
 
     def test_unsupported_configuration_has_actionable_error(self):
-        for mode, assertions in (("Debug", "ON"), ("", "OFF"), ("Release", "UNKNOWN")):
+        for mode, assertions in (("Debug", "ON"), ("DEBUG", "OFF"), ("release-extra", "OFF"),
+                                 ("", "OFF"), ("Release", "UNKNOWN")):
             with self.subTest(mode=mode, assertions=assertions):
                 with self.assertRaisesRegex(RuntimeError, "omit --base-prefix"):
                     replacement_flags({"build_mode": mode, "assertions": assertions,
