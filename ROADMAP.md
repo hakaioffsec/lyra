@@ -1,11 +1,11 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The fourteen opt-in passes,
+The items below are backlog, not support guarantees. The fifteen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
 MBA-diversified function cloning, quadratic-residue opaque predicates, selective
 whole-function control-flow flattening, indirect global access, GEP-offset obfuscation,
-and integer constant blinding, are implemented.
+read-only array encoding, and integer constant blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
 truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
 either mode. Function cloning's independent fixed-identity MBA is unchanged.
@@ -43,6 +43,14 @@ direct. Bounds cover sites, distinct globals, table payload and inserted IR.
 Pointer tables, targets and slot decodes remain recoverable; native loads and
 register pressure have costs that must be measured on the deployed workload.
 
+`--array-encode` keeps supported closed local constant arrays encoded, decoding
+ordinary integer reads and bounded fixed-size copies at their use sites. It runs
+after import obfuscation and before string encryption and VM selection.
+Escapes, unknown readers, unsafe memory operations and startup dependencies
+exclude the whole array. There is no startup decryptor or shared plaintext cache;
+storage stays immutable. Register decoding and expanded copies have runtime/code
+costs; keys and contents remain recoverable.
+
 Import obfuscation runs first and requires explicit `SYMBOL=ANCHOR` mappings.
 It binds ordinary C calls to the already-loaded anchor provider, not arbitrary
 interposed/versioned/reexported targets. A validated first lookup populates a
@@ -55,8 +63,9 @@ imports, with at most eight resolvers and 32 rewritten calls per module.
 Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
 Generic all-eleven profiles remain; mapped all-twelve baselines are unchanged.
 Explicit all-twelve-gep and mapped all-thirteen profiles remain GEP baselines.
-New all-thirteen-global profiles add global indirection without imports; mapped
-all-fourteen profiles exercise the complete pipeline with real import maps.
+All-thirteen-global and mapped all-fourteen profiles remain global-indirection
+baselines. New all-fourteen-array profiles add array encoding without imports;
+mapped all-fifteen profiles use real import mappings.
 
 `--strip-rich-header` is a separate, opt-in post-link PE metadata cleanup, not an
 additional IR pass. It validates and zeros MSVC Rich provenance in the delivered
@@ -99,9 +108,6 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **Read-only data/array encoding:** protect eligible non-string tables and
-  constant arrays, including explicitly supported copy operations. Bound decoding
-  cost and handle escaping addresses, aliases, initialization and concurrency.
 - **VM super-instructions and handler diversification:** fuse bounded operation
   sequences and diversify handler implementations. Preserve reached-only effects,
   typed pointers and native call behavior; measure dispatch savings and code growth.

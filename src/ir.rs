@@ -24,6 +24,9 @@ pub(crate) struct PassOptions {
     /// Bind SYMBOL to the provider of an ordinary imported ANCHOR (repeatable).
     #[arg(long, value_name = "SYMBOL=ANCHOR", requires = "import_obfuscate")]
     pub(crate) import_map: Vec<ImportMapping>,
+    /// Encode closed local constant arrays and decode supported reads/copies.
+    #[arg(long)]
+    pub(crate) array_encode: bool,
     /// Encrypt eligible local strings with a global-constructor decrypt stub.
     #[arg(long)]
     pub(crate) string_enc: bool,
@@ -84,9 +87,10 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 15] {
+    fn switches(&self) -> [(bool, &'static str); 16] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
+            (self.array_encode, "--array-encode"),
             (self.string_enc, "--string-enc"),
             (self.virtualize, "--virtualize"),
             (self.function_clone, "--function-clone"),
@@ -292,6 +296,11 @@ pub(crate) fn process_file(
         obfuscator
             .apply_import_obfuscation(&passes.import_map)
             .context("Import obfuscation failed")?;
+    }
+    if passes.array_encode {
+        obfuscator
+            .apply_array_encoding()
+            .context("Array encoding failed")?;
     }
     if passes.string_enc {
         obfuscator

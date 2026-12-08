@@ -227,6 +227,7 @@ lyra --project "$env:USERPROFILE\src\lyra-hello" `
 
 - `--bin <name>` selects a binary in a multi-binary project.
 - `--crate-type cdylib` builds a C-ABI shared library.
+- `--features <names>` forwards Cargo feature selection; repeat or separate names with commas.
 - Repeat `--obfuscate-crate <name>` to select specific crates. Explicit selection
   replaces the default application-crate selection; host build dependencies stay untouched.
 - `--target <triple>` selects a target; the default is the host. Cross-compilation
@@ -309,6 +310,7 @@ mean every function will be transformed.
 | Flag | What it does |
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
+| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies. |
 | `--string-enc` | Encrypt eligible strings and decrypt them at startup. |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
@@ -328,6 +330,12 @@ supports bounded integer/pointer code, including switches with up to 16 cases;
 floating-point, vector and exception-handling instructions remain outside its subset.
 VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
+
+Array encoding supports closed local integer arrays on x86-64/AArch64, without
+a startup decryptor or shared plaintext cache. Escaping pointers, unknown readers,
+volatile/atomic accesses and startup-sensitive arrays leave the whole array unchanged.
+Decoding costs instructions; keys and contents remain recoverable.
+
 Flattening supports integer switches with up to 16 cases, at most eight switches
 per function, within its existing whole-function limits. Unsupported or over-budget
 functions stay intact; this extends the existing pass, not the pipeline length.
@@ -379,7 +387,7 @@ Read the [import safety rules](AGENTS.md#invariants) before enabling this option
 
 ## Windows PE options
 
-These run **after linking**, separately from the fourteen IR passes:
+These run **after linking**, separately from the fifteen IR passes:
 
 | Flag | What changes |
 |---|---|

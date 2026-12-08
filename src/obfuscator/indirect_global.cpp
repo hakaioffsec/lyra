@@ -46,7 +46,8 @@ bool sourceGlobal(const GlobalVariable &G) {
     SmallVector<StringRef, 32> Names;
     G.getContext().getMDKindNames(Names);
     for (const auto &Entry : Metadata)
-      if (Names[Entry.first].starts_with("lyra."))
+      if (Names[Entry.first].starts_with("lyra.") &&
+          Names[Entry.first] != "lyra.array_encode")
         return false;
   }
   return true;

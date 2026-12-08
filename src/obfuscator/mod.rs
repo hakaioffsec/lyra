@@ -17,6 +17,7 @@
 // opaque predicates mask existing conditions without shared-global BCF or fake edges.
 
 pub mod advanced_mba;
+pub mod array_encoding;
 pub mod block_outline;
 pub mod constant_blinding;
 pub mod control_flow_flatten;
@@ -51,6 +52,10 @@ impl<'ctx> Obfuscator<'ctx> {
         mappings: &[import_obfuscation::ImportMapping],
     ) -> Result<()> {
         import_obfuscation::apply(self.context, &mut self.module, mappings)
+    }
+
+    pub fn apply_array_encoding(&mut self) -> Result<()> {
+        array_encoding::apply(self.context, &mut self.module)
     }
 
     pub fn apply_string_encryption(&mut self) -> Result<()> {

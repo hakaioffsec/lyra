@@ -1,0 +1,1044 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Immutable arrays with a closed pointer-use graph. A uniform nonzero byte XOR
+//! permits scalar reads of any supported width/alignment, independently of byte
+//! order. Cipher loads feed the shared pure register barrier, then XOR; bounded
+//! copies store decoded source chunks directly to their original destination.
+//!
+//! The native planner accepts whole globals only: 8 arrays/module, 4096 bytes
+//! per array/16384 per module, 32 loads and 4 copies per array/128 and 16 per
+//! module. Growth is charged cumulatively at 2 per scalar and at most 6 per
+//! 8/4/2/1-byte copy chunk minus the intrinsic (zero-length copies charge zero),
+//! bounded by 256/function and 2048/module. Typed versioned metadata retains
+//! charges through reparsing/repeated runs; malformed state fails closed.
+
+use anyhow::{anyhow, Result};
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::values::{AsValueRef, GlobalValue, InstructionValue, IntValue};
+use llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
+use rand::RngExt;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use super::coverage::{self, Counts};
+use super::integer_decoder::{Decoder, Exclusions};
+use super::{seed, util};
+
+pub(super) const MARKER: &str = "lyra.array_encode";
+type DecodeCallback =
+    unsafe extern "C" fn(*mut c_void, LLVMValueRef, LLVMValueRef, u64) -> LLVMValueRef;
+
+unsafe extern "C" {
+    fn lyra_array_encoding_create(module: LLVMModuleRef) -> *mut c_void;
+    fn lyra_array_encoding_destroy(handle: *mut c_void);
+    fn lyra_array_encoding_exclude(handle: *mut c_void, function: LLVMValueRef);
+    fn lyra_array_encoding_plan(handle: *mut c_void, global: LLVMValueRef) -> u32;
+    fn lyra_array_encoding_materialize(
+        handle: *mut c_void,
+        key: u8,
+        decode: DecodeCallback,
+        state: *mut c_void,
+        added: *mut i64,
+    ) -> bool;
+    fn lyra_array_encoding_is_encoded(global: LLVMValueRef) -> bool;
+}
+
+struct Policy(*mut c_void);
+impl Drop for Policy {
+    fn drop(&mut self) {
+        unsafe { lyra_array_encoding_destroy(self.0) };
+    }
+}
+
+pub(super) fn is_encoded(global: GlobalValue<'_>) -> bool {
+    unsafe { lyra_array_encoding_is_encoded(global.as_value_ref()) }
+}
+
+struct Callback<'ctx> {
+    decoder: Decoder<'ctx>,
+    error: Option<anyhow::Error>,
+}
+
+// C++ supplies only supported integer values and a live insertion instruction.
+// Catch both builder errors and Rust panics here; no unwind crosses the C ABI.
+// A failure invalidates the in-progress transformation: apply returns Err and
+// the caller must not emit that module. The policy is still released by Drop.
+unsafe extern "C" fn decode(
+    state: *mut c_void,
+    before: LLVMValueRef,
+    value: LLVMValueRef,
+    key: u64,
+) -> LLVMValueRef {
+    let state = unsafe { &mut *state.cast::<Callback<'_>>() };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        state.decoder.emit_value(
+            unsafe { InstructionValue::new(before) },
+            unsafe { IntValue::new(value) },
+            key,
+        )
+    }));
+    match result {
+        Ok(Ok(value)) => value.as_value_ref(),
+        Ok(Err(error)) => {
+            state.error = Some(error);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            state.error = Some(anyhow!("array decoder panicked"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Added {
+    arrays: usize,
+    bytes: i64,
+    loads: i64,
+    copies: i64,
+    instructions: i64,
+}
+
+fn reason(code: u32) -> &'static str {
+    match code {
+        1 => "already_encoded",
+        2 => "unsupported_target",
+        3 => "inline_assembly",
+        4 => "invalid_state",
+        5 => "unsupported_global",
+        6 => "startup_dependency",
+        7 => "unsupported_use",
+        8 => "unsupported_copy",
+        9 => "array_budget",
+        10 => "no_readers",
+        11 => "module_budget",
+        12 => "function_budget",
+        _ => unreachable!("unknown array encoding policy reason"),
+    }
+}
+
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    println!("[*] Applying Array Encoding...");
+    let mut rng = seed::for_pass(
+        "array_encoding",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let result = transform(context, module, &mut rng, counts.as_mut());
+    if let Some(counts) = counts.as_mut() {
+        if result.is_err() {
+            counts.skip(
+                "pass_aborted",
+                counts.considered - counts.transformed - counts.skipped,
+            );
+        }
+        let empty = Added::default();
+        let added = result.as_ref().unwrap_or(&empty);
+        counts.emit(
+            "array-encode",
+            "globals",
+            module.get_name().to_str().unwrap_or("module"),
+            &format!(
+                "\"complete\":{},\"encoded_bytes\":{},\"scalar_loads\":{},\"copies\":{},\"instructions_added\":{},",
+                result.is_ok(), added.bytes, added.loads, added.copies, added.instructions
+            ),
+        );
+    }
+    let added = result?;
+    println!(
+        "        Encoded {} array(s), {} byte(s)",
+        added.arrays, added.bytes
+    );
+    Ok(())
+}
+
+fn transform<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<Added> {
+    let policy = Policy(unsafe { lyra_array_encoding_create(module.as_mut_ptr()) });
+    let exclusions = Exclusions::new();
+    for function in module.get_functions() {
+        if exclusions.reason(function).is_some() {
+            unsafe { lyra_array_encoding_exclude(policy.0, function.as_value_ref()) };
+        }
+    }
+    let mut callback = Callback {
+        decoder: Decoder::new(
+            context,
+            context.get_kind_id(MARKER),
+            c"array.opaque",
+            "array.decode",
+        ),
+        error: None,
+    };
+    let mut added = Added::default();
+    // Materialization adds no globals/functions; the live iterator remains valid.
+    for global in module.get_globals() {
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.considered += 1;
+        }
+        let code = unsafe { lyra_array_encoding_plan(policy.0, global.as_value_ref()) };
+        if let Some(counts) = counts.as_deref_mut() {
+            if matches!(code, 0 | 9 | 11 | 12) {
+                counts.eligible += 1;
+            }
+        }
+        if code != 0 {
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.skip(reason(code), 1);
+            }
+            continue;
+        }
+        // Draw only for an accepted whole global. Avoid zero without retries.
+        let key = rng.random_range(1..=u8::MAX);
+        let mut delta = [0i64; 4];
+        let success = unsafe {
+            lyra_array_encoding_materialize(
+                policy.0,
+                key,
+                decode,
+                (&mut callback as *mut Callback<'_>).cast(),
+                delta.as_mut_ptr(),
+            )
+        };
+        if !success {
+            return Err(callback
+                .error
+                .take()
+                .unwrap_or_else(|| anyhow!("array materialization failed")));
+        }
+        added.arrays += 1;
+        added.bytes += delta[0];
+        added.loads += delta[1];
+        added.copies += delta[2];
+        added.instructions += delta[3];
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.transformed += 1;
+        }
+    }
+    util::verify_module(module)?;
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::{AnyValue, InstructionOpcode};
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "array-test",
+            ))
+            .unwrap();
+        module.verify().unwrap();
+        module
+    }
+
+    fn targeted<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        parse(
+            context,
+            &format!(
+                "target triple = \"x86_64-unknown-linux-gnu\"\n\
+                 target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\"\n{ir}"
+            ),
+        )
+    }
+
+    fn run<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>, seed: u64) -> (Counts, Added) {
+        let before = instruction_count(module);
+        let mut counts = Counts::default();
+        let added = transform(
+            context,
+            module,
+            &mut StdRng::seed_from_u64(seed),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(counts.considered, counts.transformed + counts.skipped);
+        assert_eq!(counts.transformed, added.arrays);
+        assert_eq!(instruction_count(module) - before, added.instructions);
+        (counts, added)
+    }
+
+    fn instruction_count(module: &Module<'_>) -> i64 {
+        module
+            .get_functions()
+            .flat_map(|f| f.get_basic_block_iter().collect::<Vec<_>>())
+            .flat_map(|b| b.get_instructions().collect::<Vec<_>>())
+            .count() as i64
+    }
+
+    fn reader(name: &str, global: &str, width: u32) -> String {
+        let tail = if width == 64 {
+            "ret i64 %v".to_owned()
+        } else {
+            format!("%wide = zext i{width} %v to i64\nret i64 %wide")
+        };
+        format!(
+            "define i64 @{name}(i64 %index) memory(read) nounwind willreturn {{\n\
+             %p = getelementptr i8, ptr @{global}, i64 %index\n\
+             %v = load i{width}, ptr %p, align 1\n{tail}\n}}\n"
+        )
+    }
+
+    fn byte_array(name: &str, length: usize) -> String {
+        let values = (0..length)
+            .map(|i| format!("i8 {}", (i * 37 + 19) % 256))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("@{name} = private constant [{length} x i8] [{values}], align 8\n")
+    }
+
+    #[test]
+    fn native_dynamic_widths_subranges_nested_and_rust_storage() {
+        let mut ir = byte_array("bytes", 32);
+        ir.push_str(
+            "@shorts = internal constant [4 x i16] [i16 0, i16 65535, i16 32768, i16 3]\n\
+             @words = private constant [2 x i32] [i32 2147483648, i32 3735928559]\n\
+             @longs = private constant [2 x i64] [i64 -1, i64 -9223372036854775808]\n\
+             @nested = private constant [2 x [2 x i32]] [[2 x i32] [i32 5, i32 7], [2 x i32] [i32 11, i32 13]]\n\
+             @rust = private constant <{ [16 x i8] }> <{ [16 x i8] c\"Rust byte backed\" }>, align 8\n",
+        );
+        let mut cases = Vec::new();
+        for (global, size) in [
+            ("bytes", 32),
+            ("shorts", 8),
+            ("words", 8),
+            ("longs", 16),
+            ("nested", 16),
+            ("rust", 16),
+        ] {
+            for width in [8, 16, 32, 64] {
+                let name = format!("{global}{width}");
+                ir.push_str(&reader(&name, global, width));
+                cases.push((name, size - width / 8 + 1));
+            }
+        }
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, &ir);
+            util::set_native_test_target(&module);
+            let plain_module = module.clone();
+            let plain = plain_module.create_jit_execution_engine(level).unwrap();
+            let functions = module.get_functions().count();
+            let (counts, added) = run(&context, &mut module, 42);
+            assert_eq!(counts.transformed, 6);
+            assert_eq!(
+                (added.bytes, added.loads, added.copies, added.instructions),
+                (96, 24, 0, 48)
+            );
+            assert_eq!(module.get_functions().count(), functions);
+            assert_eq!(module.get_globals().count(), 6);
+            assert!(module
+                .get_globals()
+                .all(|g| g.is_constant() && is_encoded(g)));
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            type Read = unsafe extern "C" fn(u64) -> u64;
+            for (name, length) in &cases {
+                unsafe {
+                    let original = plain.get_function::<Read>(name).unwrap();
+                    let changed = encoded.get_function::<Read>(name).unwrap();
+                    for index in 0..*length {
+                        assert_eq!(
+                            changed.call(index as u64),
+                            original.call(index as u64),
+                            "{name}:{index}"
+                        );
+                    }
+                }
+            }
+            // Keep both engines alive across concurrent readers; only addresses
+            // (not the non-Send engine handles) cross the thread boundary.
+            let a = plain.get_function_address("bytes64").unwrap();
+            let b = encoded.get_function_address("bytes64").unwrap();
+            std::thread::scope(|scope| {
+                for lane in 0..4 {
+                    scope.spawn(move || unsafe {
+                        let original: Read = std::mem::transmute(a);
+                        let changed: Read = std::mem::transmute(b);
+                        for turn in 0..128 {
+                            let index = (turn + lane) % 25;
+                            assert_eq!(changed(index), original(index));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn native_copy_tails_subranges_and_writeonly_destinations() {
+        for length in [0u64, 1, 2, 3, 7, 8, 9, 13, 63, 64] {
+            for inline in [false, true] {
+                let intrinsic = if inline {
+                    "llvm.memcpy.inline.p0.p0.i64"
+                } else {
+                    "llvm.memcpy.p0.p0.i64"
+                };
+                let ir = format!(
+                    "{}\n\
+                     declare void @{intrinsic}(ptr noalias writeonly, ptr noalias readonly, i64{}, i1 immarg)\n\
+                     define void @copy(ptr noundef writeonly %out) memory(argmem: write) nounwind {{\n\
+                     %src = getelementptr i8, ptr @data, i64 7\n\
+                     call void @{intrinsic}(ptr align 1 %out, ptr align 1 %src, i64 {length}, i1 false)\n\
+                     ret void\n}}\n",
+                    format!("{}{}", byte_array("data", 80), if length == 0 { reader("read", "data", 8) } else { String::new() }),
+                    if inline { " immarg" } else { "" },
+                );
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                util::set_native_test_target(&module);
+                let (counts, added) = run(&context, &mut module, 123);
+                let chunks = length / 8
+                    + u64::from(length & 4 != 0)
+                    + u64::from(length & 2 != 0)
+                    + (length & 1);
+                assert_eq!(counts.transformed, 1);
+                assert_eq!((added.loads, added.copies), (i64::from(length == 0), 1));
+                assert_eq!(
+                    added.instructions,
+                    if chunks == 0 {
+                        1
+                    } else {
+                        6 * chunks as i64 - 3
+                    }
+                );
+                let function = module.get_function("copy").unwrap();
+                let loads = function
+                    .get_basic_block_iter()
+                    .flat_map(|b| b.get_instructions())
+                    .filter(|i| i.get_opcode() == InstructionOpcode::Load)
+                    .count();
+                assert_eq!(loads, chunks as usize);
+                // No temporary alloca, destination read, helper or extra frame.
+                assert!(function
+                    .get_basic_block_iter()
+                    .flat_map(|b| b.get_instructions())
+                    .all(|i| i.get_opcode() != InstructionOpcode::Alloca));
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                type Copy = unsafe extern "C" fn(*mut u8);
+                let copy = unsafe { engine.get_function::<Copy>("copy").unwrap() };
+                for _ in 0..3 {
+                    let mut output = [0xa5u8; 82];
+                    unsafe { copy.call(output.as_mut_ptr().add(1)) };
+                    assert_eq!(output[0], 0xa5);
+                    for i in 0..length as usize {
+                        assert_eq!(output[i + 1], (((i + 7) * 37 + 19) % 256) as u8);
+                    }
+                    assert!(output[length as usize + 1..].iter().all(|&b| b == 0xa5));
+                }
+                // Reusing output and the immutable global never needs a lifetime
+                // protocol or constructor. Retained metadata forbids reencoding.
+                assert_eq!(run(&context, &mut module, 999).1, Added::default());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_unsupported_readers_leave_entire_initializer_and_ir_untouched() {
+        let bad_uses = [
+            "define ptr @bad() { ret ptr @data }",
+            "define i1 @bad(ptr %p) { %v = icmp eq ptr @data, %p\nret i1 %v }",
+            "@alias = internal alias [16 x i8], ptr @data",
+            "@escape = private constant ptr @data",
+            "define i8 @bad() { %v = load volatile i8, ptr @data\nret i8 %v }",
+            "define i8 @bad() { %v = load atomic i8, ptr @data monotonic, align 1\nret i8 %v }",
+            "define float @bad() { %v = load float, ptr @data, align 1\nret float %v }",
+            "define ptr @bad() { %v = load ptr, ptr @data, align 1\nret ptr %v }",
+            "define <2 x i8> @bad() { %v = load <2 x i8>, ptr @data, align 1\nret <2 x i8> %v }",
+            "define i128 @bad() { %v = load i128, ptr @data, align 1\nret i128 %v }",
+            "define i8 @bad() { %v = load i8, ptr @data, !range !0\nret i8 %v }\n!0 = !{i8 0, i8 100}",
+            "define i8 @bad(i1 %c, ptr %other) { %p = select i1 %c, ptr @data, ptr %other\n%v = load i8, ptr %p\nret i8 %v }",
+            "define i8 @bad(i1 %c, ptr %other) { br i1 %c, label %a, label %b\na: br label %end\nb: br label %end\nend: %p = phi ptr [@data, %a], [%other, %b]\n%v = load i8, ptr %p\nret i8 %v }",
+            "declare void @unknown(ptr)\ndefine void @bad() { call void @unknown(ptr @data)\nret void }",
+            "define void @bad() { store i8 1, ptr @data\nret void }",
+        ];
+        for bad in bad_uses {
+            let context = Context::create();
+            let mut module = targeted(
+                &context,
+                &format!(
+                    "{}{}{bad}\n",
+                    byte_array("data", 16),
+                    reader("good", "data", 8)
+                ),
+            );
+            let before = module.print_to_string();
+            assert_eq!(run(&context, &mut module, 42).1, Added::default(), "{bad}");
+            assert_eq!(module.print_to_string(), before, "{bad}");
+        }
+    }
+
+    #[test]
+    fn unsupported_copies_do_not_partially_encode_scalar_readers() {
+        let bad_calls = [
+            (
+                "ptr noundef %out, i64 %n",
+                "ptr %out, ptr @data, i64 %n, i1 false",
+            ),
+            ("ptr noundef %out", "ptr %out, ptr @data, i64 65, i1 false"),
+            ("ptr noundef %out", "ptr %out, ptr @data, i64 8, i1 true"),
+            ("ptr %out", "ptr %out, ptr @data, i64 8, i1 false"),
+            (
+                "ptr noundef %out",
+                "ptr %out, ptr getelementptr (i8, ptr @data, i64 60), i64 8, i1 false",
+            ),
+            (
+                "ptr noundef %out",
+                "ptr %out, ptr getelementptr (i8, ptr @data, i64 -1), i64 8, i1 false",
+            ),
+        ];
+        for (args, operands) in bad_calls {
+            let context = Context::create();
+            let ir = format!(
+                "{}{}\n\
+                 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n\
+                 define void @bad({args}) {{\ncall void @llvm.memcpy.p0.p0.i64({operands})\nret void\n}}\n",
+                byte_array("data", 64), reader("good", "data", 32),
+            );
+            let mut module = targeted(&context, &ir);
+            let before = module.print_to_string();
+            assert_eq!(run(&context, &mut module, 42).1, Added::default());
+            assert_eq!(module.print_to_string(), before);
+        }
+        for intrinsic in [
+            "llvm.memmove.p0.p0.i64",
+            "llvm.memcpy.element.unordered.atomic.p0.p0.i64",
+        ] {
+            let atomic = intrinsic.contains("atomic");
+            let context = Context::create();
+            let ir = format!(
+                "{}{}\ndeclare void @{intrinsic}(ptr, ptr, i64, {})\n\
+                 define void @bad(ptr noundef %out) {{ call void @{intrinsic}(ptr align 1 %out, ptr align 1 @data, i64 8, {})\nret void }}",
+                byte_array("data", 16), reader("good", "data", 8),
+                if atomic { "i32 immarg" } else { "i1 immarg" },
+                if atomic { "i32 1" } else { "i1 false" },
+            );
+            let mut module = targeted(&context, &ir);
+            let before = module.print_to_string();
+            assert_eq!(run(&context, &mut module, 1).1, Added::default());
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn startup_tls_comdat_external_and_annotation_boundaries() {
+        for definition in [
+            "@data = private thread_local constant [4 x i8] c\"abcd\"",
+            "$g = comdat any\n@data = internal constant [4 x i8] c\"abcd\", comdat($g)",
+            "@data = private constant [4 x i8] c\"abcd\", section \".rodata\"",
+            "@data = private externally_initialized constant [4 x i8] c\"abcd\"",
+            "@data = constant [4 x i8] c\"abcd\"",
+            "@data = external constant [4 x i8]",
+            "@data = private global [4 x i8] c\"abcd\"",
+            "@data = private constant [4 x i8] [i8 1, i8 undef, i8 2, i8 3]",
+            "@data = private constant [4 x i8] [i8 1, i8 poison, i8 2, i8 3]",
+            "@data = private constant { [4 x i8], i32 } { [4 x i8] c\"abcd\", i32 0 }",
+            "@data = private constant [1 x ptr] [ptr @good]",
+            "@data = private constant [1 x [1 x [1 x [1 x [4 x i8]]]]] zeroinitializer",
+            "@data = private constant [4 x i8] c\"abcd\", !lyra.runtime !0\n!0 = !{}",
+            "@data = private constant [4 x i8] c\"abcd\", !lyra.no_arrays !0\n!0 = !{}",
+            "@data = private constant [0 x i8] zeroinitializer",
+            "@data = private constant [18446744073709551615 x [0 x i8]] zeroinitializer",
+            "@data = private constant [4294967296 x [4294967296 x i8]] zeroinitializer",
+        ] {
+            let context = Context::create();
+            let mut module = targeted(
+                &context,
+                &format!("{definition}\n{}", reader("good", "data", 8)),
+            );
+            let before = module.print_to_string();
+            assert_eq!(
+                run(&context, &mut module, 42).1,
+                Added::default(),
+                "{definition}"
+            );
+            assert_eq!(module.print_to_string(), before);
+        }
+        for boundary in [
+            "@llvm.global_ctors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @early, ptr null}]",
+            "@llvm.global_dtors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @early, ptr null}]",
+            "@loader = private constant ptr @early, section \".init_array\"",
+            "define void @DllMain() { call void @early()\nret void }",
+            "define void @boundary() \"lyra.no_arrays\" { call void @early()\nret void }",
+        ] {
+            let context = Context::create();
+            let ir = format!("{}{}\n{boundary}\ndefine void @early() {{ %v = call i64 @good(i64 0)\nret void }}", byte_array("data", 16), reader("good", "data", 8));
+            let mut module = targeted(&context, &ir);
+            let before = module.print_to_string();
+            assert_eq!(run(&context, &mut module, 1).1, Added::default());
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn hidden_asm_references_and_unsupported_layouts_fail_closed() {
+        for extra in [
+            "module asm \".globl hidden\"",
+            "define void @asm() { call void asm sideeffect \"nop\", \"\"()\nret void }",
+        ] {
+            let context = Context::create();
+            let mut module = targeted(
+                &context,
+                &format!(
+                    "{extra}\n{}{}",
+                    byte_array("data", 8),
+                    reader("good", "data", 8)
+                ),
+            );
+            let before = module.print_to_string();
+            let (counts, added) = run(&context, &mut module, 42);
+            assert_eq!(added, Added::default());
+            assert_eq!(counts.skip_reasons.get("inline_assembly"), Some(&1));
+            assert_eq!(module.print_to_string(), before);
+        }
+        for (triple, layout, accepted) in [
+            ("x86_64-unknown-linux-gnu", "e-p:64:64-i64:64", true),
+            ("aarch64-unknown-linux-gnu", "E-p:64:64-i64:64", true),
+            ("arm64-apple-darwin", "e-p:32:32-i64:64", true),
+            ("x86_64-unknown-linux-gnu", "e-p:64:64:64:32-i64:64", true),
+            ("riscv64-unknown-linux-gnu", "e-p:64:64", false),
+            ("x86_64-unknown-linux-gnu", "", false),
+            ("x86_64-unknown-linux-gnu", "e-p:16:16", false),
+        ] {
+            let context = Context::create();
+            let ir = format!(
+                "target triple = \"{triple}\"\ntarget datalayout = \"{layout}\"\n{}{}",
+                byte_array("data", 8),
+                reader("good", "data", 8)
+            );
+            let mut module = parse(&context, &ir);
+            assert_eq!(
+                run(&context, &mut module, 42).1.arrays,
+                usize::from(accepted)
+            );
+        }
+    }
+
+    #[test]
+    fn whole_global_limits_and_persistent_reparse_budgets() {
+        // Only eight arrays can be admitted; serialized state also accounts for
+        // transformations whose original load sites no longer exist.
+        let context = Context::create();
+        let ir = (0..9)
+            .map(|i| {
+                format!(
+                    "{}{}",
+                    byte_array(&format!("a{i}"), 8),
+                    reader(&format!("f{i}"), &format!("a{i}"), 8)
+                )
+            })
+            .collect::<String>();
+        let mut module = targeted(&context, &ir);
+        let (counts, added) = run(&context, &mut module, 42);
+        assert_eq!((added.arrays, added.bytes, added.loads), (8, 64, 8));
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&1));
+        let encoded = module.print_to_string();
+        let mut reparsed = parse(&context, encoded.to_str().unwrap());
+        let (again, delta) = run(&context, &mut reparsed, 99);
+        assert_eq!(delta, Added::default());
+        assert_eq!(again.skip_reasons.get("already_encoded"), Some(&8));
+        assert_eq!(again.skip_reasons.get("module_budget"), Some(&1));
+        assert_eq!(reparsed.print_to_string(), encoded);
+
+        // The 4096-byte per-array and 16384-byte cumulative bounds are exact.
+        let ir = (0..5)
+            .map(|i| {
+                format!(
+                    "@b{i} = private constant [4096 x i8] zeroinitializer\n{}",
+                    reader(&format!("g{i}"), &format!("b{i}"), 8)
+                )
+            })
+            .collect::<String>();
+        let mut module = targeted(&context, &ir);
+        let (counts, added) = run(&context, &mut module, 42);
+        assert_eq!((added.arrays, added.bytes), (4, 16384));
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&1));
+        let mut module = targeted(
+            &context,
+            &format!(
+                "@large = private constant [4097 x i8] zeroinitializer\n{}",
+                reader("read", "large", 8)
+            ),
+        );
+        assert_eq!(run(&context, &mut module, 42).1, Added::default());
+
+        // No partial encoding when the 33rd scalar load exceeds an array cap.
+        for loads in [32, 33] {
+            let ir = format!(
+                "{}{}",
+                byte_array("data", 8),
+                (0..loads)
+                    .map(|i| reader(&format!("read{i}"), "data", 8))
+                    .collect::<String>()
+            );
+            let mut module = targeted(&context, &ir);
+            let before = module.print_to_string();
+            let (_, added) = run(&context, &mut module, 42);
+            assert_eq!(added.arrays, usize::from(loads == 32));
+            if loads == 33 {
+                assert_eq!(module.print_to_string(), before);
+            }
+        }
+
+        // At most 128 scalar sites across distinct arrays/functions.
+        let ir = (0..5)
+            .map(|i| {
+                format!(
+                    "{}{}",
+                    byte_array(&format!("c{i}"), 8),
+                    (0..32)
+                        .map(|j| reader(&format!("r{i}_{j}"), &format!("c{i}"), 8))
+                        .collect::<String>()
+                )
+            })
+            .collect::<String>();
+        let mut module = targeted(&context, &ir);
+        let (counts, added) = run(&context, &mut module, 42);
+        assert_eq!((added.arrays, added.loads), (4, 128));
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&1));
+    }
+
+    #[test]
+    fn copy_caps_and_function_growth_use_full_tail_chunk_charge() {
+        let context = Context::create();
+        for copies in [4, 5] {
+            let calls = (0..copies)
+                .map(|_| {
+                    "call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data, i64 63, i1 false)\n"
+                })
+                .collect::<String>();
+            let ir = format!("{}\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\ndefine void @copy(ptr noundef %out) {{ {calls} ret void }}", byte_array("data", 64));
+            let mut module = targeted(&context, &ir);
+            let before = module.print_to_string();
+            let (_, added) = run(&context, &mut module, 42);
+            assert_eq!(added.arrays, usize::from(copies == 4));
+            if copies == 4 {
+                assert_eq!((added.copies, added.instructions), (4, 4 * 57));
+            } else {
+                assert_eq!(module.print_to_string(), before);
+            }
+        }
+        // Four 63-byte copies cost 236; eleven scalar loads would make 258.
+        // The mixed whole global is rejected, not reduced to a smaller subset.
+        let loads = (0..11)
+            .map(|i| format!("%v{i} = load i8, ptr @data\n"))
+            .collect::<String>();
+        let calls =
+            "call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data, i64 63, i1 false)\n".repeat(4);
+        let ir = format!("{}\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\ndefine i8 @copy(ptr noundef %out) {{ {loads}{calls} ret i8 %v10 }}", byte_array("data", 64));
+        let mut module = targeted(&context, &ir);
+        let before = module.print_to_string();
+        let (counts, added) = run(&context, &mut module, 42);
+        assert_eq!(added, Added::default());
+        assert_eq!(counts.skip_reasons.get("function_budget"), Some(&1));
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn seed_determinism_and_composition_preserve_dynamic_readers() {
+        let ir = format!("{}{}", byte_array("data", 32), reader("read", "data", 32));
+        let context = Context::create();
+        let mut first = targeted(&context, &ir);
+        let mut same = targeted(&context, &ir);
+        let mut different = targeted(&context, &ir);
+        run(&context, &mut first, 42);
+        run(&context, &mut same, 42);
+        run(&context, &mut different, 43);
+        assert_eq!(first.print_to_string(), same.print_to_string());
+        assert_ne!(
+            first.get_global("data").unwrap().get_initializer(),
+            different.get_global("data").unwrap().get_initializer()
+        );
+
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let baseline = module.clone();
+        let plain = baseline
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        run(&context, &mut module, 42);
+        let cipher = module.get_global("data").unwrap().print_to_string();
+        super::super::string_encryption::apply(&context, &mut module).unwrap();
+        assert_eq!(module.get_global("data").unwrap().print_to_string(), cipher);
+        assert!(module.get_global("llvm.global_ctors").is_none());
+        super::super::indirect_global::apply(&context, &mut module).unwrap();
+        super::super::gep_offset::apply(&context, &mut module).unwrap();
+        let marker = context.get_kind_id(MARKER);
+        let generated: Vec<_> = module
+            .get_function("read")
+            .unwrap()
+            .get_basic_block_iter()
+            .flat_map(|b| b.get_instructions())
+            .filter(|i| i.get_metadata(marker).is_some())
+            .map(|i| (i, i.print_to_string()))
+            .collect();
+        super::super::constant_blinding::apply(&context, &mut module).unwrap();
+        for (instruction, original) in generated {
+            assert_eq!(instruction.print_to_string(), original);
+        }
+        assert!(module.get_globals().any(|g| g
+            .get_name()
+            .to_bytes()
+            .starts_with(b"lyra.indirect_global.table")));
+        assert_eq!(run(&context, &mut module, 100).1, Added::default());
+        let encoded = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type Read = unsafe extern "C" fn(u64) -> u64;
+        unsafe {
+            let a = plain.get_function::<Read>("read").unwrap();
+            let b = encoded.get_function::<Read>("read").unwrap();
+            for i in 0..29 {
+                assert_eq!(a.call(i), b.call(i));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_records_definedness_and_memory_metadata_survive_cipher_loads() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @data = private constant [2 x i32] [i32 12345, i32 67890], align 8
+            define i32 @read(i64 %index) !dbg !4 {
+                %p = getelementptr [2 x i32], ptr @data, i64 0, i64 %index
+                %value = load i32, ptr %p, align 4, !dbg !7, !noundef !8, !invariant.load !8, !alias.scope !13, !noalias !15, !tbaa !18
+                #dbg_value(i32 %value, !9, !DIExpression(), !7)
+                ret i32 %value, !dbg !7
+            }
+            !llvm.dbg.cu = !{!0}
+            !llvm.module.flags = !{!1}
+            !0 = distinct !DICompileUnit(language: DW_LANG_C, file: !2, producer: "lyra-test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+            !1 = !{i32 2, !"Debug Info Version", i32 3}
+            !2 = !DIFile(filename: "array.c", directory: ".")
+            !3 = !DISubroutineType(types: !5)
+            !4 = distinct !DISubprogram(name: "read", scope: !2, file: !2, line: 1, type: !3, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+            !5 = !{!6}
+            !6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+            !7 = !DILocation(line: 2, column: 1, scope: !4)
+            !8 = !{}
+            !9 = !DILocalVariable(name: "value", scope: !4, file: !2, line: 2, type: !6)
+            !10 = distinct !{!10, !"domain"}
+            !11 = distinct !{!11, !10, !"source"}
+            !12 = distinct !{!12, !10, !"other"}
+            !13 = !{!11}
+            !15 = !{!12}
+            !16 = !{!"root"}
+            !17 = !{!"int", !16, i64 0}
+            !18 = !{!17, !17, i64 0}
+        "#,
+        );
+        util::set_native_test_target(&module);
+        let function = module.get_function("read").unwrap();
+        let original = function
+            .get_basic_block_iter()
+            .flat_map(|b| b.get_instructions())
+            .find(|i| i.get_opcode() == InstructionOpcode::Load)
+            .unwrap();
+        let kinds = [
+            "dbg",
+            "noundef",
+            "invariant.load",
+            "alias.scope",
+            "noalias",
+            "tbaa",
+        ]
+        .map(|name| context.get_kind_id(name));
+        let metadata = kinds.map(|kind| original.get_metadata(kind).unwrap());
+        assert_eq!(run(&context, &mut module, 42).1.loads, 1);
+        let cipher = function
+            .get_basic_block_iter()
+            .flat_map(|b| b.get_instructions())
+            .find(|i| i.get_opcode() == InstructionOpcode::Load)
+            .unwrap();
+        for (kind, expected) in kinds.into_iter().zip(metadata) {
+            assert_eq!(cipher.get_metadata(kind), Some(expected));
+        }
+        assert_eq!(
+            unsafe { llvm_sys::core::LLVMGetAlignment(cipher.as_value_ref()) },
+            4
+        );
+        let text = function.print_to_string().to_string();
+        assert!(text.contains("%value = xor"));
+        assert!(text.contains("#dbg_value(i32 %value,"));
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type Read = unsafe extern "C" fn(u64) -> u32;
+        unsafe {
+            let read = engine.get_function::<Read>("read").unwrap();
+            assert_eq!(read.call(0), 12345);
+            assert_eq!(read.call(1), 67890);
+        }
+    }
+
+    #[test]
+    fn padded_integer_storage_and_zero_copy_only_globals_are_not_encoded() {
+        let context = Context::create();
+        let mut module = parse(&context, &format!(
+            "target triple = \"x86_64-unknown-linux-gnu\"\ntarget datalayout = \"e-p:64:64-i16:32\"\n\
+             @data = private constant [2 x i16] [i16 1, i16 2]\n{}", reader("read", "data", 16)));
+        let before = module.print_to_string();
+        assert_eq!(run(&context, &mut module, 1).1, Added::default());
+        assert_eq!(module.print_to_string(), before);
+        let mut module = targeted(&context, &format!(
+            "{}\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n\
+             define void @copy(ptr noundef %out) {{ call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data, i64 0, i1 false)\nret void }}",
+            byte_array("data", 8)));
+        let before = module.print_to_string();
+        let (counts, added) = run(&context, &mut module, 1);
+        assert_eq!(added, Added::default());
+        assert_eq!(counts.skip_reasons.get("no_readers"), Some(&1));
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn malformed_retained_state_fails_closed_without_consuming_plaintext() {
+        for state in [
+            "!lyra.array_encode.budget = !{!0}\n!0 = !{i64 2, i64 0, i64 0, i64 0, i64 0, i64 0}",
+            "!lyra.array_encode.budget = !{!0}\n!0 = !{i64 1, i64 9, i64 0, i64 0, i64 0, i64 0}",
+            "!lyra.array_encode.budget = !{!0}\n!0 = !{i64 1, i64 0}",
+            "@marked = private constant [8 x i8] zeroinitializer, !lyra.array_encode !0\n!0 = !{}",
+            "@marked = private constant [8 x i8] zeroinitializer, !lyra.array_encode !0\n!0 = !{i64 1, i64 8, i64 1, i64 0, i64 2}",
+        ] {
+            let context = Context::create();
+            let mut module = targeted(&context, &format!("{}{}\n{state}", byte_array("data", 8), reader("read", "data", 8)));
+            let before = module.print_to_string();
+            let (counts, added) = run(&context, &mut module, 1);
+            assert_eq!(added, Added::default());
+            assert_eq!(counts.skip_reasons.get("invalid_state"), Some(&counts.considered));
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn module_copy_budget_and_function_growth_remain_charged_after_reparse() {
+        let context = Context::create();
+        let mut ir = "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n".to_owned();
+        for i in 0..5 {
+            ir.push_str(&byte_array(&format!("data{i}"), 8));
+            ir.push_str(&format!("define void @copy{i}(ptr noundef %out) {{\n"));
+            for _ in 0..4 {
+                ir.push_str(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data{i}, i64 8, i1 false)\n"
+                ));
+            }
+            ir.push_str("ret void\n}\n");
+        }
+        let mut module = targeted(&context, &ir);
+        let (counts, added) = run(&context, &mut module, 1);
+        assert_eq!(
+            (added.arrays, added.copies, added.instructions),
+            (4, 16, 48)
+        );
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&1));
+        let text = module.print_to_string();
+        let mut reparsed = parse(&context, text.to_str().unwrap());
+        assert_eq!(run(&context, &mut reparsed, 2).1, Added::default());
+        assert_eq!(reparsed.print_to_string(), text);
+
+        let mut ir = "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n".to_owned();
+        for i in 0..3 {
+            ir.push_str(&byte_array(&format!("data{i}"), 64));
+        }
+        ir.push_str("define void @copy(ptr noundef %out) {\n");
+        for i in 0..3 {
+            for _ in 0..2 {
+                ir.push_str(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data{i}, i64 63, i1 false)\n"
+                ));
+            }
+        }
+        ir.push_str("ret void\n}\n");
+        let mut module = targeted(&context, &ir);
+        let (counts, added) = run(&context, &mut module, 1);
+        assert_eq!(
+            (added.arrays, added.copies, added.instructions),
+            (2, 4, 228)
+        );
+        assert_eq!(counts.skip_reasons.get("function_budget"), Some(&1));
+        let text = module.print_to_string();
+        let mut reparsed = parse(&context, text.to_str().unwrap());
+        let (counts, added) = run(&context, &mut reparsed, 2);
+        assert_eq!(added, Added::default());
+        assert_eq!(counts.skip_reasons.get("function_budget"), Some(&1));
+        assert_eq!(reparsed.print_to_string(), text);
+    }
+
+    #[test]
+    fn copies_preserve_raw_pointer_address_spaces_and_reject_unknown_metadata() {
+        let context = Context::create();
+        for body in [
+            "declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1 immarg)\n\
+             define void @copy(ptr noundef %out) {\n\
+             %p = addrspacecast ptr %out to ptr addrspace(1)\n\
+             call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) %p, ptr @data, i64 8, i1 false)\nret void }",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n\
+             define void @copy(ptr noundef %out) {\n\
+             call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @data, i64 8, i1 false), !custom !0\nret void }\n!0 = !{}",
+        ] {
+            let mut module = targeted(&context, &format!("{}{}{body}", byte_array("data", 8), reader("read", "data", 8)));
+            let before = module.print_to_string();
+            assert_eq!(run(&context, &mut module, 1).1, Added::default());
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn native_alloca_copy_destinations_and_pure_scalar_functions() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @data = private constant [2 x i64] [i64 123456789, i64 99887766], align 8
+            declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+            define i64 @local() {
+                %out = alloca [2 x i64], align 8
+                call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 @data, i64 16, i1 false)
+                %p = getelementptr i64, ptr %out, i64 1
+                %v = load i64, ptr %p, align 8
+                ret i64 %v
+            }
+            define i64 @pure() memory(none) nounwind willreturn {
+                %v = load i64, ptr @data, align 8
+                ret i64 %v
+            }
+        "#,
+        );
+        util::set_native_test_target(&module);
+        let (_, added) = run(&context, &mut module, 42);
+        assert_eq!(
+            (added.arrays, added.loads, added.copies, added.instructions),
+            (1, 1, 1, 11)
+        );
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type Read = unsafe extern "C" fn() -> u64;
+        unsafe {
+            assert_eq!(
+                engine.get_function::<Read>("local").unwrap().call(),
+                99887766
+            );
+            assert_eq!(
+                engine.get_function::<Read>("pure").unwrap().call(),
+                123456789
+            );
+        }
+    }
+}

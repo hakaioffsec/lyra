@@ -319,6 +319,12 @@ fn preinit_dependencies(module: &Module<'_>) -> HashSet<usize> {
 }
 
 fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
+    // Array encoding is immutable and decoded at each closed-graph use. A
+    // startup decryptor would corrupt those readers and make the source mutable.
+    if super::array_encoding::is_encoded(*g) {
+        return Some("array_encoded");
+    }
+
     // A process constructor cannot decrypt every thread's TLS template.
     // It only edits the loading thread's instance, leaving subsequent threads
     // with encrypted state (including Rust runtime structs encoded as bytes).

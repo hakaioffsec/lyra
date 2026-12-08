@@ -28,8 +28,8 @@ import statistics
 import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
-from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, GEP_PROFILES, GLOBAL_PROFILES,
-                      IMPORT_GEP_PROFILES, IMPORT_GLOBAL_PROFILES, IMPORT_PROFILES,
+from ci_smoke import (ADVANCED_FLAGS, ARRAY_PROFILES, CANARIES, EXE, FLAGS, GEP_PROFILES, GLOBAL_PROFILES,
+                      IMPORT_ARRAY_PROFILES, IMPORT_GEP_PROFILES, IMPORT_GLOBAL_PROFILES, IMPORT_PROFILES,
                       NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
                       TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
 
@@ -61,7 +61,9 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
 PROFILES.update({name: flags for name, flags in GEP_PROFILES.items() if name not in ("plain", "no-passes")})
 PROFILES.update({name: flags for name, flags in GLOBAL_PROFILES.items() if name not in ("plain", "no-passes")})
-MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES}
+PROFILES.update({name: flags for name, flags in ARRAY_PROFILES.items() if name not in ("plain", "no-passes")})
+MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES, **IMPORT_ARRAY_PROFILES}
+PROFILES["array-baseline"] = None
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
@@ -74,6 +76,7 @@ INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", 
                     "all-eleven", "all-eleven-advanced"}
 INSPECT_PROFILES.update(GEP_PROFILES)
 INSPECT_PROFILES.update(GLOBAL_PROFILES)
+INSPECT_PROFILES.update(ARRAY_PROFILES)
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 
@@ -184,6 +187,13 @@ def coverage_records(stdout, flags):
                     and 0 <= record["switches"] <= 32 * record["transformed"]
                     and 0 <= record["switch_cases"] <= 16 * record["switches"],
                     "invalid successful-source VM switch coverage")
+        if record["pass"] == "array-encode":
+            require(record["unit"] == "globals"
+                    and all(type(record[key]) is int and record[key] >= 0
+                            for key in ("encoded_bytes", "scalar_loads", "copies"))
+                    and type(record["instructions_added"]) is int
+                    and -record["copies"] <= record["instructions_added"] <= 2048,
+                    "invalid successful-source array encoding coverage")
     return records
 
 
@@ -206,13 +216,15 @@ def artifact_name(fixture):
     return "test_dll.dll" if os.name == "nt" else "libtest_dll.dylib" if sys.platform == "darwin" else "libtest_dll.so"
 
 
-def build(runner, directory, project, fixture, flags, seed, *, coverage=False):
+def build(runner, directory, project, fixture, flags, seed, *, coverage=False, array_probe=False):
     directory.mkdir(parents=True)
     runner.run(directory, "clean", ["cargo", "clean"], cwd=project, capture=True)
     artifact = directory / artifact_name(fixture)
+    array_probe = array_probe or "--array-encode" in (flags or [])
     if flags is None:
         runner.run(directory, "build", ["cargo", "build", "--locked", "--release", "--target", runner.target,
-                   *( ["--bin", "test_project"] if fixture == "test_project" else ["--lib"])],
+                   *(["--features", "array-probe"] if array_probe else []),
+                   *(["--bin", "test_project"] if fixture == "test_project" else ["--lib"])],
                    cwd=project, capture=True)
         shutil.copy2(project / "target" / runner.target / "release" / artifact.name, artifact)
         stdout = b""
@@ -220,6 +232,8 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False):
         command = [runner.lyra, "--project", project, "--output", artifact, "--target", runner.target,
                    "--crate-type", "bin" if fixture == "test_project" else "cdylib",
                    "--seed", str(seed), "--keep-temps", *flags]
+        if array_probe:
+            command += ["--features", "array-probe"]
         if fixture == "test_project":
             command += ["--bin", "test_project"]
         if coverage:
@@ -229,7 +243,7 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False):
         finally:
             runner.env.pop("LYRA_COVERAGE", None)
     seconds = command_seconds(directory, "build")
-    runner.execute(directory, artifact, fixture)
+    runner.execute(directory, artifact, fixture, array_probe=array_probe)
     require((CANARIES[fixture] not in artifact.read_bytes()) if flags and "--string-enc" in flags
             else (CANARIES[fixture] in artifact.read_bytes()), "artifact plaintext canary check failed")
     ir_hashes = {}
@@ -256,6 +270,8 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False):
         require(bool(rows) and all(row["unit"] == "global_operand_sites" for row in rows)
                 and sum(row["transformed"] for row in rows) == sites and sites > 0,
                 "measured Cargo global coverage must match retained transformed operand loads")
+    if coverage and "--array-encode" in flags:
+        runner.array_cargo_coverage(list(ir_dir.glob("transformed-*.ll")), records)
     return artifact, {"seconds": seconds, "artifact": str(artifact.relative_to(runner.output)),
                       "size": section_sizes(runner, directory, "sections", artifact),
                       "transformed_ir_sha256": ir_hashes, "coverage": records}
@@ -306,7 +322,7 @@ def runtime_samples(runner, directory, artifact, fixture, cpu, args, expected):
     return results
 
 
-def prepare_inspection(runner, directory, artifact, fixture):
+def prepare_inspection(runner, directory, artifact, fixture, *, array_probe=False):
     directory.mkdir()
     runner.run(directory, "symbols", [runner.llvm_bin / ("llvm-nm" + EXE), "--defined-only",
                "--print-size", "--format=posix", "--radix=x", artifact], timeout=30)
@@ -323,7 +339,7 @@ def prepare_inspection(runner, directory, artifact, fixture):
     stripped = inputs / artifact.name
     runner.run(directory, "strip", [runner.llvm_bin / ("llvm-strip" + EXE), "--strip-all", "-o", stripped, artifact])
     shutil.copymode(artifact, stripped)
-    runner.execute(directory, stripped, fixture)
+    runner.execute(directory, stripped, fixture, array_probe=array_probe)
     return {"artifact": str(stripped.relative_to(runner.output)), "size": section_sizes(runner, directory, "sections", stripped),
             "strip_mode": "--strip-all; dynamic ABI exports may remain", "entries": correspondence}
 
@@ -376,7 +392,7 @@ def main():
     parser.add_argument("--ida-python", type=Path)
     parser.add_argument("--ida-dir", type=Path)
     parser.add_argument("--import-probe", action="store_true",
-                        help="also measure configured native imports, including explicit mapped all13/all14 profiles")
+                        help="also measure configured native imports, including explicit mapped all13/all14/all15 profiles")
     parser.add_argument("--import-only", action="store_true",
                         help="run only the real-provider import probe, not generic benchmarks")
     parser.add_argument("--import-profiles", nargs="+", choices=list(MAPPED_IMPORT_PROFILES),
@@ -398,6 +414,13 @@ def main():
                         default=list(GLOBAL_PROFILES))
     parser.add_argument("--indirect-global-cost-runs", type=int, default=1,
                         help="0..9 million-call pointer-getter samples; used only with --indirect-global-probe/--indirect-global-only")
+    parser.add_argument("--array-probe", action="store_true",
+                        help="also run the tiny native array oracle, scalar decoder inspection and runtime/code/data samples")
+    parser.add_argument("--array-only", action="store_true",
+                        help="run only the native array probe, not generic Cargo benchmarks")
+    parser.add_argument("--array-profiles", nargs="+", choices=list(ARRAY_PROFILES), default=list(ARRAY_PROFILES))
+    parser.add_argument("--array-cost-runs", type=int, default=1,
+                        help="0..9 million-call dynamic lookup samples; used only with --array-probe/--array-only")
     args = parser.parse_args()
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
@@ -414,8 +437,10 @@ def main():
         parser.error("--gep-cost-runs must be between 0 and 9")
     if not 0 <= args.indirect_global_cost_runs <= 9:
         parser.error("--indirect-global-cost-runs must be between 0 and 9")
-    if sum((args.gep_only, args.import_only, args.indirect_global_only)) > 1:
-        parser.error("--gep-only, --import-only and --indirect-global-only are mutually exclusive")
+    if not 0 <= args.array_cost_runs <= 9:
+        parser.error("--array-cost-runs must be between 0 and 9")
+    if sum((args.gep_only, args.import_only, args.indirect_global_only, args.array_only)) > 1:
+        parser.error("--gep-only, --import-only, --indirect-global-only and --array-only are mutually exclusive")
     args.profiles, args.fixtures, args.seeds = (list(dict.fromkeys(values)) for values in
                                                (args.profiles, args.fixtures, args.seeds))
     if args.ida_python:
@@ -432,6 +457,11 @@ def main():
     try:
         if not runner.case("preflight", runner.preflight):
             return 1
+        if args.array_probe or args.array_only:
+            runner.array_encoding(profiles={name: ARRAY_PROFILES[name] for name in args.array_profiles},
+                                  seeds=args.seeds, cost_runs=args.array_cost_runs)
+            if args.array_only:
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.indirect_global_probe or args.indirect_global_only:
             runner.indirect_globals(profiles={name: GLOBAL_PROFILES[name] for name in args.indirect_global_profiles},
                                     seeds=args.seeds, cost_runs=args.indirect_global_cost_runs)
@@ -462,18 +492,21 @@ def main():
                            for path in sorted(project.rglob("*")) if path.is_file()},
             }
             matrix = [(profile, seed) for profile in args.profiles for seed in
-                      ([None] if profile == "plain" else args.seeds)]
+                      ([None] if profile in ("plain", "array-baseline") else args.seeds)]
             order.shuffle(matrix)
             for profile, seed in matrix:
                 flags = PROFILES[profile]
+                array_probe = profile == "array-baseline" or "--array-encode" in (flags or [])
                 name = f"{fixture}/{profile}/seed-{seed if seed is not None else 'none'}"
                 row = {"fixture": fixture, "profile": profile, "seed": seed, "flags": flags,
+                       "cargo_features": ["array-probe"] if array_probe else [],
                        "status": "running", "case": name, "builds": []}
                 runner.report["measurement"]["rows"].append(row)
 
                 def measure(directory):
                     for repeat in range(args.build_runs):
-                        artifact, measured = build(runner, directory / f"build-{repeat}", project, fixture, flags, seed)
+                        artifact, measured = build(runner, directory / f"build-{repeat}", project, fixture, flags, seed,
+                                                   array_probe=array_probe)
                         row["builds"].append(measured)
                     row["build_wall"] = summarize([item["seconds"] for item in row["builds"]])
                     row["runtime_artifact"] = str(artifact.relative_to(runner.output))
@@ -486,7 +519,8 @@ def main():
                     else:
                         row["coverage"] = None
                     row["runtime"] = runtime_samples(runner, directory / "runtime", artifact, fixture, state["cpu"], args, expected)
-                    row["stripped"] = prepare_inspection(runner, directory / "inspection", artifact, fixture)
+                    row["stripped"] = prepare_inspection(runner, directory / "inspection", artifact, fixture,
+                                                        array_probe=array_probe)
                     if args.ida_python and profile in INSPECT_PROFILES and seed in (None, 0):
                         inspections.append(row)
 
@@ -500,11 +534,12 @@ def main():
             runner.case(row["case"] + "/ida-check", analyze)
         rows = runner.report["measurement"]["rows"]
         for row in rows:
+            baseline_profile = "array-baseline" if row["cargo_features"] else "plain"
             baseline = next((base for base in rows if base["fixture"] == row["fixture"]
-                             and base["profile"] == "plain" and base["status"] == "passed"), None)
+                             and base["profile"] == baseline_profile and base["status"] == "passed"), None)
             if row["status"] != "passed" or baseline is None:
                 continue
-            row["ratios_to_plain"] = {
+            row["ratios_to_array_baseline" if row["cargo_features"] else "ratios_to_plain"] = {
                 "build_wall_median": row["build_wall"]["median"] / baseline["build_wall"]["median"],
                 "file_bytes": row["builds"][-1]["size"]["file_bytes"] / baseline["builds"][-1]["size"]["file_bytes"],
                 "stripped_file_bytes": row["stripped"]["size"]["file_bytes"] / baseline["stripped"]["size"]["file_bytes"],

@@ -76,6 +76,7 @@ def check_float_arithmetic(library):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
+    parser.add_argument("--array-probe", action="store_true")
     args = parser.parse_args()
     library = ctypes.CDLL(str(args.library.resolve()))
     library.greeting.argtypes = []
@@ -133,6 +134,14 @@ def main():
                 "indirected global no longer aliases its original storage")
         require(ctypes.addressof(library.global_address().contents) == ctypes.addressof(pointer.contents),
                 "global pointer identity changed between calls")
+    if args.array_probe:
+        library.array_lookup.argtypes = [ctypes.c_uint32]
+        library.array_lookup.restype = ctypes.c_uint32
+        expected = (0, 0xffffffff, 0x04030201, 0xefcdab89,
+                    0x80, 0xffffff7f, 0xdf9b5713, 0xe0ac6824)
+        for index in range(32):
+            require(library.array_lookup(index) == expected[index & 7],
+                    f"array_lookup({index}) returned ciphertext or incorrect data")
     print("cdylib ABI and loader-time greeting passed")
 
 

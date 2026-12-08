@@ -8,8 +8,8 @@
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: fourteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
+- `src/obfuscator/`: fifteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
@@ -170,13 +170,60 @@ environment; it is not a general local installer.
   Qualify C++ exception/RAII, RTTI, virtual/member calls, constructors, fresh-thread
   TLS, inline-variable/template identity, shared-library ABI and CMake depfile/
   incremental rebuild behavior with real native code.
-- Pass order is import obfuscation, string encryption, virtualization, function
-  cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
+- Pass order is import obfuscation, array encoding, string encryption, virtualization,
+  function cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
   indirect branch, indirect global access, indirect call, GEP-offset obfuscation,
-  MBA, then constant blinding. All fourteen are opt-in.
+  MBA, then constant blinding. All fifteen are opt-in.
   `--mba` and `--mba-advanced` are mutually exclusive modes of one
   penultimate stage. Validate import mappings and flag dependencies, and reject
   MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
+- Array encoding runs before string encryption and VM selection. Accept only
+  private/internal, constant, non-TLS AS0 arrays of defined i8/i16/i32/i64 values,
+  nested at most four levels, or a single-array-field wrapper without padding.
+  Require explicit x86_64/aarch64/arm64 triples and DataLayout with 32/64-bit
+  pointer storage/index widths. Reject sectioned/coalesced/imported/externally
+  initialized storage, relocations, undef/poison, padding and runtime globals.
+- Plan each array's entire pointer-use graph before mutation. Follow ordinary
+  scalar GEP/bitcast derivations; accept ordinary scalar integer loads and
+  supported memcpy sources only. Escapes, aliases, pointer PHIs/selects, unknown
+  readers, volatile/atomic/vector loads and value-dependent load metadata such
+  as range exclude the whole array. Preserve alignment, valid memory metadata,
+  debug information, original address computations and their flags.
+  Exclude startup/shutdown/loader dependencies and `lyra.no_arrays` boundaries;
+  cross-module early definitions need preserved boundaries. Nonempty module or
+  instruction assembly rejects encoding because hidden symbol uses cannot be
+  enumerated. Empty assembly with an escaping array pointer is still unsupported.
+- XOR every stored byte with one seeded nonzero byte key per array; scalar
+  ciphertext loads feed the shared pure tied-register barrier, then XOR with
+  the repeated-byte mask. Keep storage immutable, without startup decryption,
+  plaintext caches, extra buffers, helpers, constructors, CFG changes or freeze.
+  The barrier retains the existing memory(none), nounwind, willreturn contract.
+  Scalar decoding adds two net instructions/read. Keys/data remain recoverable.
+- Support nonvolatile `llvm.memcpy`/`llvm.memcpy.inline` with constant lengths
+  at most 64 bytes, proven in-bounds constant source subranges and defined AS0
+  destinations. Decode source chunks of 8/4/2/1 bytes and store directly to the
+  original destination; never read the destination or add another copy/buffer.
+  Preserve alignment/effects; reject unsupported metadata and operand bundles.
+  Zero-length copies add no accesses and do not alone qualify an array.
+- Bound work cumulatively to eight arrays/module, 4096 bytes/array and 16384
+  bytes/module, 32 scalar loads/four copies per array and 128 loads/16 copies per
+  module. Charge at most six instructions/copy chunk minus the removed call,
+  with 256 net added instructions/function and 2048/module; a 63-byte copy needs
+  ten chunks. Versioned metadata retains conservative charges through reparsing.
+  Mark encoded globals/operations `lyra.array_encode`, skip repeat encoding, and
+  keep string encryption and constant blinding from reselecting encoded storage
+  or decoder literals. These globals are internal encoded IR, not a new API for
+  adding raw plaintext-pointer uses after transformation.
+- Use seed domain `array_encoding`, coverage pass `array-encode`, unit `globals`;
+  count only successful whole-array changes and actual scalar loads/copies.
+  Preserve existing profiles and add array-specific Cargo features so historical
+  selected-library counts and host-build-dependency exclusions remain unchanged.
+  Qualify optimized native scalar/copy decoding, concurrent readers, ABI and
+  actual encoded payloads at seeds 0/1/42. Retain mapped all-fourteen baselines;
+  add explicit non-import all-fourteen-array and mapped all-fifteen compositions.
+  Array readers containing decoder assembly remain outside the VM subset;
+  qualify coexistence with separate VM witnesses. Measure runtime/code/data
+  costs separately; encoded IR alone does not establish native retention.
 - Import obfuscation requires `--import-obfuscate` plus repeated
   `--import-map SYMBOL=ANCHOR`, with shared public/internal validation of at most
   64 mappings, ASCII C identifiers of 1–128 bytes, unique targets, no self anchors,
@@ -444,7 +491,7 @@ environment; it is not a general local installer.
 - `--strip-rich-header`, `--randomize-section-names` and `--jitter-section-sizes`
   are post-link PE options, not LLVM passes. Validate Windows linked-output scope before Cargo
   work; reject `staticlib` and non-Windows targets. Never forward these flags
-  into IR processing or count them among the fourteen stages. Modify only the
+  into IR processing or count them among the fifteen stages. Modify only the
   delivered EXE/DLL copy; retain the Cargo original and import libraries.
 - Rich stripping validates one checksum-correct structure before publication.
   Bound DOS scanning/candidate work and zero only encoded DanS/padding/records

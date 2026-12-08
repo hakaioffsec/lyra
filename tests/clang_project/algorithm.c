@@ -17,6 +17,13 @@ static volatile uint64_t ig_c_value;
 NOINLINE void lyra_c_global_store(uint64_t value) { ig_c_value = value; }
 NOINLINE uint64_t lyra_c_global_load(void) { return ig_c_value; }
 NOINLINE volatile uint64_t *lyra_c_global_address(void) { return &ig_c_value; }
+static const uint32_t array_c_values[8] = {
+    0, 0xffffffffu, 0x01020304u, 0x89abcdefu,
+    0x80000000u, 0x7fffffffu, 0x13579bdfu, 0x2468ace0u
+};
+NOINLINE uint32_t lyra_c_array_lookup(uint32_t index) {
+    return __builtin_bswap32(array_c_values[index & 7u]);
+}
 // Two live direct call sites make this local leaf an actual clone candidate.
 NOINLINE static uint32_t lyra_local_mix(uint32_t value, uint32_t salt) {
     return (value ^ salt) + ((value & salt) << 1u);

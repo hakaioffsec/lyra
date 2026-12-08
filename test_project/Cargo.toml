@@ -3,6 +3,9 @@ name = "test_project"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+array-probe = []
+
 [dependencies]
 
 [profile.release]
