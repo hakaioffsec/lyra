@@ -26,3 +26,20 @@ pub struct FieldPair {
 pub fn field_address(pair: &FieldPair) -> *const u64 {
     std::ptr::addr_of!(pair.value)
 }
+
+static INDIRECT_VALUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(never)]
+pub fn global_store(value: u64) {
+    INDIRECT_VALUE.store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+pub fn global_load() -> u64 {
+    INDIRECT_VALUE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[inline(never)]
+pub fn global_address() -> *const std::sync::atomic::AtomicU64 {
+    std::ptr::addr_of!(INDIRECT_VALUE)
+}

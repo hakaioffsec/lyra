@@ -8,8 +8,8 @@
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: thirteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/gep_offset.cpp`, `build.rs`: LLVM C++ bridges.
+- `src/obfuscator/`: fourteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
@@ -172,8 +172,9 @@ environment; it is not a general local installer.
   incremental rebuild behavior with real native code.
 - Pass order is import obfuscation, string encryption, virtualization, function
   cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
-  indirect branch, indirect call, GEP-offset obfuscation, MBA, then constant blinding. All thirteen are
-  opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of one
+  indirect branch, indirect global access, indirect call, GEP-offset obfuscation,
+  MBA, then constant blinding. All fourteen are opt-in.
+  `--mba` and `--mba-advanced` are mutually exclusive modes of one
   penultimate stage. Validate import mappings and flag dependencies, and reject
   MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
 - Import obfuscation requires `--import-obfuscate` plus repeated
@@ -347,6 +348,43 @@ environment; it is not a general local installer.
   with considered/eligible/transformed/skipped counts. Keep standalone,
   branch/call, clone, flattening, and all-pass advanced profiles alongside legacy
   profiles in native coverage and measurements; never stack both MBA modes.
+- Indirect global access uses private immutable typed-pointer tables and seeded
+  register-decoded slot indices on explicit x86_64/aarch64/arm64 targets with
+  explicit DataLayout, AS0 globals, 32/64-bit pointer/index widths and natural
+  pointer ABI alignment. Never integer-encode data pointers. Preserve target
+  initializers/linkage/storage, pointer identity, provenance and original
+  memory-operation alignment/volatility/atomic ordering. Table loads are ordinary,
+  not volatile: LLVM permits constant-memory reads under `memory(none)` and
+  restricted memory contracts. Do not weaken function or call-site attributes.
+- Select ordinary pointer operands of loads/stores/atomics/GEPs/selects/comparisons/
+  returns and ordinary call arguments. Exclude PHI-edge operands, call targets,
+  bundles, intrinsics, inline asm and unsafe/EH/frame/VM/runtime functions.
+  Defined private/internal non-TLS, non-COMDAT data only; skip imported, aliased,
+  externally initialized, explicit-section and generated-runtime globals.
+  Materialize at most four scalar AS0 constant GEP/bitcast expressions at a
+  selected use; preserve their flags and reject inrange, pointer-integer and
+  address-space casts. Never mutate shared constant expressions.
+- Exclude transitive constructor/destructor, loader-entry, early-section and
+  `lyra.no_globals` dependencies, including callback/global-initializer tables.
+  Share startup reachability with import analysis without changing its separate
+  `lyra.no_imports` contract. Run before indirect-call obfuscation, while source
+  calls remain visible; shared target tables otherwise over-approximate startup
+  reachability. Cross-module early/signal or custom-loader contexts
+  require preserved definition-side exclusions; unknown external reachability
+  is not inferred. No new constructors, runtime calls, mutable state or freeze.
+- Bound global indirection cumulatively to eight operand sites/function and
+  128/module, 16 distinct source globals, 16 tables and 32 pointer entries
+  (at most 256 bytes/module). Reuse retained marked table entries; include one
+  null padding slot in each new shuffled table and create no empty artifacts.
+  Direct operands add four IR instructions; bounded constant-expression chains
+  add at most eight/site, 64/function and 1,024/module. Mark generated tables
+  and instructions `lyra.indirect_global`, count marked pointer loads as sites,
+  and exclude generated decoder literals from later constant blinding without
+  charging its budget. Do not mark whole consumer functions or source operations.
+  Use seed `indirect_global`, coverage `indirect-global`, unit `global_operand_sites`.
+  Verify optimized native pointer-table retention, identity/aliasing, effects,
+  startup/TLS exclusions and mapped all-fourteen compositions; measure lookup
+  cost and code/data growth separately. References and targets remain recoverable.
 - GEP-offset obfuscation supports scalar AS0 GEP instructions with all-constant
   indices and nonzero offsets on explicit x86_64/aarch64/arm64 module triples.
   Require an explicit DataLayout and 32/64-bit pointer storage/index widths;
@@ -406,7 +444,7 @@ environment; it is not a general local installer.
 - `--strip-rich-header`, `--randomize-section-names` and `--jitter-section-sizes`
   are post-link PE options, not LLVM passes. Validate Windows linked-output scope before Cargo
   work; reject `staticlib` and non-Windows targets. Never forward these flags
-  into IR processing or count them among the thirteen stages. Modify only the
+  into IR processing or count them among the fourteen stages. Modify only the
   delivered EXE/DLL copy; retain the Cargo original and import libraries.
 - Rich stripping validates one checksum-correct structure before publication.
   Bound DOS scanning/candidate work and zero only encoded DanS/padding/records

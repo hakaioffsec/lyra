@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "startup_analysis.h"
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -27,6 +28,7 @@
 using namespace llvm;
 
 namespace {
+using lyra::reachable;
 // This layout and the reason values are the bulk C ABI used by the Rust driver.
 struct ImportSpec {
   const char *symbol;
@@ -193,36 +195,6 @@ bool restrictiveEffects(AttributeList A) {
          A.hasFnAttr(Attribute::WillReturn) || A.hasFnAttr(Attribute::NoCallback);
 }
 
-bool startupSection(StringRef S) {
-  return S.starts_with(".init_array") || S.starts_with(".preinit_array") ||
-         S.starts_with(".fini_array") || S.starts_with(".CRT") ||
-         S.contains("mod_init") || S.contains("mod_term") ||
-         S == ".text.lyra.preinit" || S == "__TEXT,__lyra_preinit";
-}
-
-// Follow function bodies and constant/global initializer tables, not just call
-// edges: a constructor can hand a callback table to an external runtime.
-void reachable(SmallVectorImpl<const Value *> &Work,
-               SmallPtrSetImpl<const Value *> &Seen) {
-  while (!Work.empty()) {
-    const Value *V = Work.pop_back_val();
-    if (!Seen.insert(V).second)
-      continue;
-    if (const auto *F = dyn_cast<Function>(V)) {
-      for (const BasicBlock &BB : *F)
-        for (const Instruction &I : BB)
-          for (const Use &U : I.operands())
-            if (isa<Constant>(U.get()))
-              Work.push_back(U.get());
-    } else if (const auto *G = dyn_cast<GlobalVariable>(V)) {
-      if (G->hasInitializer())
-        Work.push_back(G->getInitializer());
-    } else if (const auto *C = dyn_cast<Constant>(V)) {
-      for (const Use &U : C->operands())
-        Work.push_back(U.get());
-    }
-  }
-}
 
 struct Analysis {
   SmallPtrSet<const Value *, 32> Startup;
@@ -233,17 +205,10 @@ struct Analysis {
   Analysis(Module &M, const StringSet<> &Selected) {
     SmallVector<const Value *, 32> StartupRoots, EffectRoots;
     bool RestrictiveIndirect = false;
-    for (const GlobalVariable &G : M.globals())
-      if (G.getName() == "llvm.global_ctors" ||
-          G.getName() == "llvm.global_dtors" || startupSection(G.getSection()))
-        StartupRoots.push_back(&G);
+    lyra::startupRoots(M, "lyra.no_imports", StartupRoots);
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
-      if (F.getName() == "DllMain" || F.getName() == "_DllMainCRTStartup" ||
-          F.getName() == "DllMainCRTStartup" ||
-          F.hasFnAttribute("lyra.no_imports") || startupSection(F.getSection()))
-        StartupRoots.push_back(&F);
       if (restrictiveEffects(F.getAttributes()))
         EffectRoots.push_back(&F);
       bool Bad = unsafeAttributes(F.getAttributes()) || F.hasFnAttribute("lyra.vm") ||

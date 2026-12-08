@@ -26,6 +26,7 @@ pub mod gep_offset;
 pub mod import_obfuscation;
 pub mod indirect_branch;
 pub mod indirect_call;
+pub mod indirect_global;
 mod integer_decoder;
 pub mod mba;
 pub mod opaque_predicates;
@@ -95,6 +96,10 @@ impl<'ctx> Obfuscator<'ctx> {
     pub fn apply_indirect_call(&mut self) -> Result<()> {
         indirect_call::apply(self.context, &mut self.module)?;
         Ok(())
+    }
+
+    pub fn apply_indirect_global(&mut self) -> Result<()> {
+        indirect_global::apply(self.context, &mut self.module)
     }
 
     pub fn apply_gep_offset(&mut self) -> Result<()> {

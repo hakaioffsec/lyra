@@ -48,6 +48,9 @@ pub(crate) struct PassOptions {
     /// Rewrite eligible branches and switches through block-address tables.
     #[arg(long)]
     pub(crate) indirect_branch: bool,
+    /// Route eligible local data references through immutable pointer tables.
+    #[arg(long)]
+    pub(crate) indirect_global: bool,
     /// Route eligible calls to local functions through encoded pointers.
     #[arg(long)]
     pub(crate) indirect_call: bool,
@@ -81,7 +84,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 14] {
+    fn switches(&self) -> [(bool, &'static str); 15] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.string_enc, "--string-enc"),
@@ -92,6 +95,7 @@ impl PassOptions {
             (self.control_flow_flatten, "--control-flow-flatten"),
             (self.shuffle_blocks, "--shuffle-blocks"),
             (self.indirect_branch, "--indirect-branch"),
+            (self.indirect_global, "--indirect-global"),
             (self.indirect_call, "--indirect-call"),
             (self.gep_offset, "--gep-offset"),
             (self.mba, "--mba"),
@@ -328,6 +332,13 @@ pub(crate) fn process_file(
         obfuscator
             .apply_indirect_branch()
             .context("Indirect branch failed")?;
+    }
+    // Analyze startup reachability before indirect-call shares target tables
+    // across unrelated functions and obscures the original call graph.
+    if passes.indirect_global {
+        obfuscator
+            .apply_indirect_global()
+            .context("Indirect global access failed")?;
     }
     if passes.indirect_call {
         obfuscator

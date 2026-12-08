@@ -28,3 +28,18 @@ unsigned *import_gep_probe(unsigned *values, unsigned *swapped) {
     return values + 1;
 }
 #endif
+
+#ifdef LYRA_INDIRECT_GLOBAL_PROBE
+// Only mapped all14 adds this source; historical all12/all13 inputs are intact.
+static unsigned import_global_value = 0x11223344u;
+extern "C" CONSUMER_API __attribute__((noinline))
+unsigned *import_global_probe(unsigned *swapped) {
+    *swapped = __builtin_bswap32(import_global_value);
+    return &import_global_value;
+}
+// Clang infers nonnull + memory(none) before Lyra sees this pointer getter.
+extern "C" CONSUMER_API __attribute__((noinline))
+unsigned *import_global_identity() {
+    return &import_global_value;
+}
+#endif

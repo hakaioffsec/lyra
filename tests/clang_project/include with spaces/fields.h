@@ -13,6 +13,12 @@ extern "C" {
 #endif
 uint32_t *lyra_c_field_address(struct LyraFields *fields);
 uint64_t *lyra_cpp_field_address(struct LyraFields *fields);
+void lyra_c_global_store(uint64_t value);
+uint64_t lyra_c_global_load(void);
+volatile uint64_t *lyra_c_global_address(void);
+void lyra_cpp_global_store(uint64_t value);
+uint64_t lyra_cpp_global_load(void);
+volatile uint64_t *lyra_cpp_global_address(void);
 #ifdef __cplusplus
 }
 #endif

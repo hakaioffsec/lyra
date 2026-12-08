@@ -26,6 +26,22 @@ static int exercise_gep(Gep probe) {
     return values[0] == 0x11223344u && values[1] == 41 ? 0 : 28;
 }
 #endif
+#ifdef LYRA_INDIRECT_GLOBAL_PROBE
+using Global = unsigned *(*)(unsigned *);
+using GlobalIdentity = unsigned *(*)();
+static int exercise_global(Global probe, GlobalIdentity identity) {
+    unsigned swapped = 0;
+    unsigned *original = identity();
+    if (!original || *original != 0x11223344u ||
+        probe(&swapped) != original || swapped != 0x44332211u)
+        return 30;
+    *probe(&swapped) = 0x12345678u;
+    if (identity() != original || probe(&swapped) != original || swapped != 0x78563412u)
+        return 31;
+    *original = 0x11223344u;
+    return 0;
+}
+#endif
 #ifndef LYRA_DYNAMIC_DRIVER
 extern "C" int import_scalar_probe(int);
 extern "C" ImportAggregate import_aggregate_probe(ImportAggregate, uint64_t);
@@ -34,6 +50,10 @@ extern "C" int import_throw_probe(int);
 extern "C" void import_anchor_probe(int *);
 #ifdef LYRA_GEP_OFFSET_PROBE
 extern "C" unsigned *import_gep_probe(unsigned *, unsigned *);
+#endif
+#ifdef LYRA_INDIRECT_GLOBAL_PROBE
+extern "C" unsigned *import_global_probe(unsigned *);
+extern "C" unsigned *import_global_identity();
 #endif
 #endif
 static void set_error(unsigned value) {
@@ -113,6 +133,14 @@ int main(int argc, char **argv) {
         if (!import_gep_probe) return 29;
         if (!result) result = exercise_gep(import_gep_probe);
 #endif
+#ifdef LYRA_INDIRECT_GLOBAL_PROBE
+        Global import_global_probe = nullptr;
+        GlobalIdentity import_global_identity = nullptr;
+        import_global_probe = LOOKUP(import_global_probe);
+        import_global_identity = LOOKUP(import_global_identity);
+        if (!import_global_probe || !import_global_identity) return 32;
+        if (!result) result = exercise_global(import_global_probe, import_global_identity);
+#endif
 #ifdef _WIN32
         if (!FreeLibrary(module)) return 23;
 #else
@@ -126,6 +154,9 @@ int main(int argc, char **argv) {
     import_anchor_probe(nullptr);
 #ifdef LYRA_GEP_OFFSET_PROBE
     if (int result = exercise_gep(import_gep_probe)) return result;
+#endif
+#ifdef LYRA_INDIRECT_GLOBAL_PROBE
+    if (int result = exercise_global(import_global_probe, import_global_identity)) return result;
 #endif
     if (argc == 2 && std::strcmp(argv[1], "cost") == 0) {
         constexpr int calls = 2000;

@@ -132,7 +132,7 @@ class ClangSuite:
                     f"no positive {name} transformation coverage; see {label}-coverage.json")
         return records
 
-    def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False):
+    def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False, indirect_global=False):
         originals = list(directory.rglob("original.ll"))
         transformed = list(directory.rglob("transformed.ll"))
         require(originals and transformed, "--keep-temps did not retain original/transformed textual IR")
@@ -162,6 +162,16 @@ class ClangSuite:
                                                 + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL))]
                 require(bodies and all("!lyra.gep_offset" in body for body in bodies),
                         f"{name}: compiler launcher did not obfuscate the actual field address")
+        if indirect_global:
+            for language in ("c", "cpp"):
+                for operation in ("store", "load", "address"):
+                    name = f"lyra_{language}_global_{operation}"
+                    bodies = [match.group(1) for text in transformed_text
+                              if (match := re.search(r"^define[^\n]*@" + name
+                                                    + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL))]
+                    require(bodies and all(re.search(r" = load ptr,[^\n]*!lyra\.indirect_global", body)
+                                           for body in bodies),
+                            f"{name}: compiler launcher did not indirect the executed global operand")
         for index, path in enumerate(transformed):
             self.run(directory, f"verify-{index}", [self.runner.llvm_bin / ("opt" + EXE),
                      "-passes=verify", "-disable-output", path])
@@ -177,13 +187,14 @@ class ClangSuite:
             self.reference = stdout
         if flags:
             expected = tuple(flag[2:] for flag in
-                             ("--string-enc", "--virtualize", "--constant-blind", "--gep-offset")
+                             ("--string-enc", "--virtualize", "--constant-blind", "--gep-offset", "--indirect-global")
                              if flag in flags)
             if "--function-clone" in flags and "--virtualize" not in flags:
                 expected += ("function-clone",)
             self.coverage(directory, "build", expected)
             self.ir_evidence(directory, virtualized="--virtualize" in flags,
-                             encrypted="--string-enc" in flags, gep="--gep-offset" in flags)
+                             encrypted="--string-enc" in flags, gep="--gep-offset" in flags,
+                             indirect_global="--indirect-global" in flags)
         if incremental:
             objects = list(build.rglob("algorithm.c.o")) + list(build.rglob("algorithm.c.obj"))
             require(objects, "CMake did not produce the C object dependency witness")
@@ -396,7 +407,11 @@ def run_suite(runner, *, full=True):
                                ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS),
                                ("gep-offset", ["--gep-offset"]),
                                ("all-twelve-gep", [*FLAGS, "--gep-offset"]),
-                               ("all-twelve-gep-advanced", [*ADVANCED_FLAGS, "--gep-offset"])):
+                               ("all-twelve-gep-advanced", [*ADVANCED_FLAGS, "--gep-offset"]),
+                               ("indirect-global", ["--indirect-global"]),
+                               ("global-gep", ["--indirect-global", "--gep-offset"]),
+                               ("all-thirteen-global", [*FLAGS, "--indirect-global", "--gep-offset"]),
+                               ("all-thirteen-global-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset"])):
             for seed in ((0, 1, 42) if full else (0,)):
                 runner.case(f"clang/{profile}/seed-{seed}",
                             lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))

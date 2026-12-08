@@ -28,8 +28,9 @@ import statistics
 import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
-from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, GEP_PROFILES, IMPORT_GEP_PROFILES,
-                      IMPORT_PROFILES, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
+from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, GEP_PROFILES, GLOBAL_PROFILES,
+                      IMPORT_GEP_PROFILES, IMPORT_GLOBAL_PROFILES, IMPORT_PROFILES,
+                      NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
                       TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
 
 
@@ -59,7 +60,8 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "all-ten": TEN_FLAGS, "all-ten-advanced": TEN_ADVANCED_FLAGS,
             "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
 PROFILES.update({name: flags for name, flags in GEP_PROFILES.items() if name not in ("plain", "no-passes")})
-MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES}
+PROFILES.update({name: flags for name, flags in GLOBAL_PROFILES.items() if name not in ("plain", "no-passes")})
+MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
@@ -71,6 +73,7 @@ INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", 
                     "constant-blind", "constant-basic", "constant-advanced", "constant-vm",
                     "all-eleven", "all-eleven-advanced"}
 INSPECT_PROFILES.update(GEP_PROFILES)
+INSPECT_PROFILES.update(GLOBAL_PROFILES)
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 
@@ -246,6 +249,13 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False):
     # Retain binaries and original/transformed IR, not all duplicated linker temps.
     shutil.rmtree(directory / "tmp")
     records = coverage_records(stdout, flags) if coverage else []
+    if coverage and "--indirect-global" in flags:
+        rows = [row for row in records if row["pass"] == "indirect-global"]
+        sites = sum(runner.global_marked_sites(path.read_text(encoding="utf-8"))
+                    for path in ir_dir.glob("transformed-*.ll"))
+        require(bool(rows) and all(row["unit"] == "global_operand_sites" for row in rows)
+                and sum(row["transformed"] for row in rows) == sites and sites > 0,
+                "measured Cargo global coverage must match retained transformed operand loads")
     return artifact, {"seconds": seconds, "artifact": str(artifact.relative_to(runner.output)),
                       "size": section_sizes(runner, directory, "sections", artifact),
                       "transformed_ir_sha256": ir_hashes, "coverage": records}
@@ -366,7 +376,7 @@ def main():
     parser.add_argument("--ida-python", type=Path)
     parser.add_argument("--ida-dir", type=Path)
     parser.add_argument("--import-probe", action="store_true",
-                        help="also measure configured native imports, including explicit mapped all13 profiles")
+                        help="also measure configured native imports, including explicit mapped all13/all14 profiles")
     parser.add_argument("--import-only", action="store_true",
                         help="run only the real-provider import probe, not generic benchmarks")
     parser.add_argument("--import-profiles", nargs="+", choices=list(MAPPED_IMPORT_PROFILES),
@@ -380,6 +390,14 @@ def main():
     parser.add_argument("--gep-profiles", nargs="+", choices=list(GEP_PROFILES), default=list(GEP_PROFILES))
     parser.add_argument("--gep-cost-runs", type=int, default=1,
                         help="0..9 million-call native GEP samples; used only with --gep-probe/--gep-only")
+    parser.add_argument("--indirect-global-probe", action="store_true",
+                        help="also run the tiny native global oracle, pointer-load inspection and runtime/code/data samples")
+    parser.add_argument("--indirect-global-only", action="store_true",
+                        help="run only the native indirect-global probe, not generic Cargo benchmarks")
+    parser.add_argument("--indirect-global-profiles", nargs="+", choices=list(GLOBAL_PROFILES),
+                        default=list(GLOBAL_PROFILES))
+    parser.add_argument("--indirect-global-cost-runs", type=int, default=1,
+                        help="0..9 million-call pointer-getter samples; used only with --indirect-global-probe/--indirect-global-only")
     args = parser.parse_args()
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
@@ -394,8 +412,10 @@ def main():
         parser.error("--import-cost-runs must be positive")
     if not 0 <= args.gep_cost_runs <= 9:
         parser.error("--gep-cost-runs must be between 0 and 9")
-    if args.gep_only and args.import_only:
-        parser.error("--gep-only and --import-only are mutually exclusive")
+    if not 0 <= args.indirect_global_cost_runs <= 9:
+        parser.error("--indirect-global-cost-runs must be between 0 and 9")
+    if sum((args.gep_only, args.import_only, args.indirect_global_only)) > 1:
+        parser.error("--gep-only, --import-only and --indirect-global-only are mutually exclusive")
     args.profiles, args.fixtures, args.seeds = (list(dict.fromkeys(values)) for values in
                                                (args.profiles, args.fixtures, args.seeds))
     if args.ida_python:
@@ -412,6 +432,11 @@ def main():
     try:
         if not runner.case("preflight", runner.preflight):
             return 1
+        if args.indirect_global_probe or args.indirect_global_only:
+            runner.indirect_globals(profiles={name: GLOBAL_PROFILES[name] for name in args.indirect_global_profiles},
+                                    seeds=args.seeds, cost_runs=args.indirect_global_cost_runs)
+            if args.indirect_global_only:
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.gep_probe or args.gep_only:
             runner.gep_offsets(profiles={name: GEP_PROFILES[name] for name in args.gep_profiles},
                                seeds=args.seeds, cost_runs=args.gep_cost_runs)

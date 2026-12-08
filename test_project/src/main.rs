@@ -21,6 +21,23 @@ fn field_address(pair: &FieldPair) -> *const u64 {
     std::ptr::addr_of!(pair.value)
 }
 
+static INDIRECT_VALUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(never)]
+fn global_store(value: u64) {
+    INDIRECT_VALUE.store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn global_load() -> u64 {
+    INDIRECT_VALUE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[inline(never)]
+fn global_address() -> *const std::sync::atomic::AtomicU64 {
+    std::ptr::addr_of!(INDIRECT_VALUE)
+}
+
 #[inline(never)]
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
@@ -100,6 +117,17 @@ fn main() {
     let field = field_address(&pair);
     assert_eq!(field, std::ptr::addr_of!(pair.value));
     assert_eq!(unsafe { *field }, 91);
+    global_store(black_box(91));
+    let global = global_address();
+    assert!(!global.is_null());
+    assert_eq!(global_load(), 91);
+    assert_eq!(
+        unsafe { (*global).load(std::sync::atomic::Ordering::SeqCst) },
+        91
+    );
+    unsafe { (*global).store(109, std::sync::atomic::Ordering::SeqCst) };
+    assert_eq!(global_load(), 109);
+    assert_eq!(global_address(), global);
 
     let secret_string = "This is a secret message that should be encrypted.";
     println!("{}", secret_string);
