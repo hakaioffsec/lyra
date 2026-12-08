@@ -436,6 +436,13 @@ def _extract_source(archive, source, targeted):
                         ("LICENSE", "NOTICE", "COPYING"))))]
             if not required.issubset(member.name for member in members):
                 raise RuntimeError("Pinned source archive lacks targeted compiler sources")
+        if os.name == "nt":
+            # Extended paths do not translate '/'. tarfile normalizes ordinary
+            # file writes, but not directory fixups or link-target lookups.
+            # Normalize the complete member index so link fallbacks still match.
+            for member in tar.getmembers():
+                member.name = member.name.replace("/", "\\")
+                member.linkname = member.linkname.replace("/", "\\")
         tar.extractall(_filesystem_path(source.parent), members=members, filter="data")
 
 

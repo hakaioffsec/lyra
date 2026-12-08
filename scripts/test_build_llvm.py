@@ -147,9 +147,20 @@ class SourceExtractionTests(unittest.TestCase):
         shutil.rmtree(_filesystem_path(self.root))
         self.temporary.cleanup()
 
-    def write_archive(self, members):
+    def write_archive(self, members, *, directory_headers=False):
         with tarfile.open(self.archive, "w:xz") as archive:
+            directories = set()
             for name, content in members:
+                if directory_headers:
+                    parts = name.split("/")
+                    for end in range(1, len(parts)):
+                        directory_name = "/".join(parts[:end])
+                        if directory_name not in directories:
+                            directory = tarfile.TarInfo(directory_name)
+                            directory.type = tarfile.DIRTYPE
+                            directory.mtime = 1_700_000_000
+                            archive.addfile(directory)
+                            directories.add(directory_name)
                 member = tarfile.TarInfo(name)
                 member.size = len(content)
                 archive.addfile(member, io.BytesIO(content))
@@ -159,14 +170,41 @@ class SourceExtractionTests(unittest.TestCase):
         destination = self.source / relative
         self.assertGreater(len(str(destination)), 260)
         payload = b"exact archived bytes\x00\xff\n"
-        self.write_archive([(f"{self.source.name}/{relative}", payload)])
+        self.write_archive([(f"{self.source.name}/{relative}", payload)], directory_headers=True)
         _extract_source(self.archive, self.source, False)
         self.assertEqual(Path(_filesystem_path(destination)).read_bytes(), payload)
+        self.assertEqual(Path(_filesystem_path(destination.parent)).stat().st_mtime,
+                         1_700_000_000)
 
         self.write_archive([(f"{self.source.name}/replacement.bin", b"new source")])
         _extract_source(self.archive, self.source, False)
         self.assertFalse(os.path.exists(_filesystem_path(destination)))
         self.assertEqual((self.source / "replacement.bin").read_bytes(), b"new source")
+
+    def test_extracts_valid_internal_symbolic_and_hard_links(self):
+        payload = b"shared source bytes\x00\xff\n"
+        with tarfile.open(self.archive, "w:xz") as archive:
+            directory = tarfile.TarInfo(f"{self.source.name}/nested")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+            member = tarfile.TarInfo(f"{self.source.name}/nested/value.bin")
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+            for name, target, kind in (
+                    ("nested/hard.bin", f"{self.source.name}/nested/value.bin", tarfile.LNKTYPE),
+                    ("alias.bin", "nested/value.bin", tarfile.SYMTYPE),
+                    ("nested/parent-alias.bin", "../nested/value.bin", tarfile.SYMTYPE)):
+                member = tarfile.TarInfo(f"{self.source.name}/{name}")
+                member.type = kind
+                member.linkname = target
+                archive.addfile(member)
+        _extract_source(self.archive, self.source, False)
+        for name in ("nested/value.bin", "nested/hard.bin", "alias.bin", "nested/parent-alias.bin"):
+            self.assertEqual(Path(_filesystem_path(self.source / name)).read_bytes(), payload)
+        for name in ("alias.bin", "nested/parent-alias.bin"):
+            self.assertTrue(Path(_filesystem_path(self.source / name)).is_symlink())
+        self.assertTrue(Path(_filesystem_path(self.source / "nested/hard.bin")).samefile(
+            self.source / "nested/value.bin"))
 
     def test_rejects_traversal_without_overwriting_sibling(self):
         outside = self.root / "outside.bin"
