@@ -1,12 +1,16 @@
 """Private SDK configuration and filesystem regressions."""
+import io
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
-from build_llvm import clone_sdk, replacement_flags, write_msvc_response
+from build_llvm import (VERSION, _extract_source, _filesystem_path, clone_sdk,
+                        replacement_flags, write_msvc_response)
 
 
 class SdkConfigurationTests(unittest.TestCase):
@@ -127,6 +131,79 @@ class SdkOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "real directory"):
             clone_sdk(self.base, self.prefix)
         self.assertEqual((self.base / "bin/llvm-config").read_bytes(), b"stock contents")
+
+
+class SourceExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.addCleanup(self.cleanup)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.source = self.work / f"llvm-project-{VERSION}.src"
+        self.archive = self.root / "source.tar.xz"
+
+    def cleanup(self):
+        shutil.rmtree(_filesystem_path(self.root))
+        self.temporary.cleanup()
+
+    def write_archive(self, members):
+        with tarfile.open(self.archive, "w:xz") as archive:
+            for name, content in members:
+                member = tarfile.TarInfo(name)
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+
+    def test_extracts_long_members_and_cleans_incomplete_source(self):
+        relative = "/".join(["long-directory-" + "x" * 24] * 8) + "/payload.bin"
+        destination = self.source / relative
+        self.assertGreater(len(str(destination)), 260)
+        payload = b"exact archived bytes\x00\xff\n"
+        self.write_archive([(f"{self.source.name}/{relative}", payload)])
+        _extract_source(self.archive, self.source, False)
+        self.assertEqual(Path(_filesystem_path(destination)).read_bytes(), payload)
+
+        self.write_archive([(f"{self.source.name}/replacement.bin", b"new source")])
+        _extract_source(self.archive, self.source, False)
+        self.assertFalse(os.path.exists(_filesystem_path(destination)))
+        self.assertEqual((self.source / "replacement.bin").read_bytes(), b"new source")
+
+    def test_rejects_traversal_without_overwriting_sibling(self):
+        outside = self.root / "outside.bin"
+        outside.write_bytes(b"preserve sibling")
+        self.write_archive([(f"{self.source.name}/../../outside.bin", b"overwrite")])
+        with self.assertRaises(tarfile.OutsideDestinationError):
+            _extract_source(self.archive, self.source, False)
+        self.assertEqual(outside.read_bytes(), b"preserve sibling")
+
+    def test_rejects_escaping_link(self):
+        outside = self.root / "outside.bin"
+        outside.write_bytes(b"preserve sibling")
+        with tarfile.open(self.archive, "w:xz") as archive:
+            member = tarfile.TarInfo(f"{self.source.name}/escape")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "../../outside.bin"
+            archive.addfile(member)
+        with self.assertRaises(tarfile.LinkOutsideDestinationError):
+            _extract_source(self.archive, self.source, False)
+        self.assertEqual(outside.read_bytes(), b"preserve sibling")
+        self.assertFalse(os.path.lexists(_filesystem_path(self.source / "escape")))
+
+    def test_rejects_unexpected_archive_root(self):
+        self.write_archive([("other-root/file.bin", b"unexpected")])
+        with self.assertRaisesRegex(RuntimeError, "Unexpected source archive entry"):
+            _extract_source(self.archive, self.source, False)
+        self.assertFalse((self.work / "other-root").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows namespace paths")
+    def test_drive_unc_and_extended_paths(self):
+        for original, expected in (
+                ("C:\\source\\tree", "\\\\?\\C:\\source\\tree"),
+                ("\\\\server\\share\\tree", "\\\\?\\UNC\\server\\share\\tree"),
+                ("\\\\?\\C:\\source\\tree", "\\\\?\\C:\\source\\tree"),
+                ("\\\\?\\UNC\\server\\share\\tree", "\\\\?\\UNC\\server\\share\\tree")):
+            with self.subTest(path=original):
+                self.assertEqual(_filesystem_path(original), expected)
 
 
 if __name__ == "__main__":

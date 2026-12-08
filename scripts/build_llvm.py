@@ -400,6 +400,45 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
         "boundary": "Patched llc and static LLVMCodeGen; clang/opt/shared LLVM remain stock"}
 
 
+def _filesystem_path(path):
+    """Use extended Windows paths for archive I/O, not compiler arguments."""
+    if os.name != "nt":
+        return path
+    path = os.path.abspath(path)
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def _extract_source(archive, source, targeted):
+    filesystem_source = _filesystem_path(source)
+    if os.path.exists(filesystem_source):
+        shutil.rmtree(filesystem_source)
+    print("Extracting verified LLVM source", flush=True)
+    with tarfile.open(archive, "r:xz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            if not Path(member.name).parts or Path(member.name).parts[0] != source.name:
+                raise RuntimeError(f"Unexpected source archive entry: {member.name}")
+        if targeted:
+            required = {f"{source.name}/llvm/{name}" for name in (
+                "lib/CodeGen/CodeGenPrepare.cpp", "tools/llc/llc.cpp",
+                "tools/llc/NewPMDriver.cpp", "tools/llc/NewPMDriver.h")}
+            configure_trees = {f"{source.name}/{name}" for name in
+                               ("llvm", "cmake", "third-party")} if os.name == "nt" else set()
+            members = [member for member in members if (
+                any(member.name == tree or member.name.startswith(tree + "/")
+                    for tree in configure_trees)
+                or member.isfile() and (member.name in required
+                    or Path(member.name).name.upper().startswith(
+                        ("LICENSE", "NOTICE", "COPYING"))))]
+            if not required.issubset(member.name for member in members):
+                raise RuntimeError("Pinned source archive lacks targeted compiler sources")
+        tar.extractall(_filesystem_path(source.parent), members=members, filter="data")
+
+
 def main():
     if sys.version_info < (3, 12):
         raise RuntimeError("Python 3.12 or newer is required")
@@ -476,29 +515,7 @@ def main():
     source = work / f"llvm-project-{VERSION}.src"
     extracted = work / "source-ready.json"
     if not extracted.exists():
-        if source.exists():
-            shutil.rmtree(source)
-        print("Extracting verified LLVM source", flush=True)
-        with tarfile.open(archive, "r:xz") as tar:
-            members = tar.getmembers()
-            for member in members:
-                if not Path(member.name).parts or Path(member.name).parts[0] != source.name:
-                    raise RuntimeError(f"Unexpected source archive entry: {member.name}")
-            if base:
-                required = {f"{source.name}/llvm/{name}" for name in (
-                    "lib/CodeGen/CodeGenPrepare.cpp", "tools/llc/llc.cpp",
-                    "tools/llc/NewPMDriver.cpp", "tools/llc/NewPMDriver.h")}
-                configure_trees = {f"{source.name}/{name}" for name in
-                                   ("llvm", "cmake", "third-party")} if os.name == "nt" else set()
-                members = [member for member in members if (
-                    any(member.name == tree or member.name.startswith(tree + "/")
-                        for tree in configure_trees)
-                    or member.isfile() and (member.name in required
-                        or Path(member.name).name.upper().startswith(
-                            ("LICENSE", "NOTICE", "COPYING"))))]
-                if not required.issubset(member.name for member in members):
-                    raise RuntimeError("Pinned source archive lacks targeted compiler sources")
-            tar.extractall(work, members=members, filter="data")
+        _extract_source(archive, source, base is not None)
         # This intentionally supports only this single exact-context patch.
         lines = PATCH.read_text(encoding="utf-8").splitlines(keepends=True)[3:]
         before = "".join(line[1:] for line in lines if line.startswith((" ", "-")))
