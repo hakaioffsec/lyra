@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "include with spaces/fields.h"
 static const char expected_canary[] = "LYRA_PRIVATE_NATIVE_CANARY_9F27";
 extern "C" {
 std::uint32_t lyra_c_algorithm(std::uint32_t);
@@ -20,6 +21,13 @@ int main(int argc, char **) {
     if (std::strcmp(lyra_private_string(), expected_canary) != 0
         || std::strcmp(lyra_definition(), "definition with spaces") != 0) {
         std::fputs("C string or compiler definition mismatch\n", stderr);
+        return 1;
+    }
+    LyraFields fields{3, {11, 22, 33}, 44};
+    auto *cell = lyra_c_field_address(&fields);
+    auto *tail = lyra_cpp_field_address(&fields);
+    if (cell != &fields.cells[1] || tail != &fields.tail || *cell != 22 || *tail != 44) {
+        std::fputs("C/C++ field address mismatch\n", stderr);
         return 1;
     }
     std::printf("clang native: %u revision=%d\n", lyra_c_algorithm(static_cast<unsigned>(argc)), lyra_revision());

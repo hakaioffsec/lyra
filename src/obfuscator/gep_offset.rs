@@ -1,0 +1,741 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Decode layout-derived byte offsets in registers, then use an i8 GEP from the
+//! original pointer. LLVM computes layout and index-width modulo arithmetic;
+//! Rust owns source-order selection and independent cumulative site budgets.
+
+use anyhow::Result;
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode, InstructionValue};
+use llvm_sys::core::LLVMSetMetadata;
+use llvm_sys::prelude::LLVMValueRef;
+use rand::RngExt;
+
+use super::coverage::{self, Counts};
+use super::integer_decoder::{self, Decoder, Exclusions};
+use super::{seed, util};
+
+const FUNCTION_LIMIT: usize = 8;
+const MODULE_LIMIT: usize = 128;
+pub(super) const MARKER: &str = "lyra.gep_offset";
+
+unsafe extern "C" {
+    fn lyra_gep_offset_plan(value: LLVMValueRef, width: *mut u32, bits: *mut u64) -> u32;
+    fn lyra_gep_offset_replace(original: LLVMValueRef, decoded: LLVMValueRef) -> LLVMValueRef;
+}
+
+struct Site<'ctx> {
+    instruction: InstructionValue<'ctx>,
+    width: u32,
+    bits: u64,
+}
+
+fn plan(instruction: InstructionValue<'_>) -> std::result::Result<(u32, u64), &'static str> {
+    let mut width = 0;
+    let mut bits = 0;
+    let reason = unsafe { lyra_gep_offset_plan(instruction.as_value_ref(), &mut width, &mut bits) };
+    match reason {
+        0 => Ok((width, bits)),
+        1 => Err("unsupported_shape"),
+        2 => Err("address_space"),
+        3 => Err("unsupported_type"),
+        4 => Err("dynamic_indices"),
+        5 => Err("unsupported_width"),
+        6 => Err("unsupported_offset"),
+        7 => Err("zero_offset"),
+        _ => unreachable!("unknown GEP planner reason"),
+    }
+}
+
+fn retained(function: FunctionValue<'_>, marker: u32) -> usize {
+    function
+        .get_basic_block_iter()
+        .flat_map(|b| b.get_instructions())
+        .filter(|i| {
+            i.get_opcode() == InstructionOpcode::GetElementPtr && i.get_metadata(marker).is_some()
+        })
+        .count()
+}
+
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    println!("[*] Applying GEP Offset Obfuscation...");
+    let mut rng = seed::for_pass(
+        "gep_offset",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let result = transform(context, module, &mut rng, counts.as_mut());
+    if let Some(counts) = counts.as_mut() {
+        if result.is_err() {
+            counts.skip(
+                "pass_aborted",
+                counts.considered - counts.transformed - counts.skipped,
+            );
+        }
+        counts.emit(
+            "gep-offset",
+            "gep_instructions",
+            module.get_name().to_str().unwrap_or("module"),
+            &format!(
+                "\"complete\":{},\"instructions_added\":{},",
+                result.is_ok(),
+                counts.transformed * 2
+            ),
+        );
+    }
+    println!("        Obfuscated {} GEP offset(s)", result?);
+    Ok(())
+}
+
+fn transform<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<usize> {
+    let module_exclusion = if !integer_decoder::supported_target(module) {
+        Some("unsupported_target")
+    } else if module.get_data_layout().as_str().to_bytes().is_empty() {
+        Some("missing_layout")
+    } else {
+        None
+    };
+    if module_exclusion.is_some() && counts.is_none() {
+        return Ok(0);
+    }
+    let marker = context.get_kind_id(MARKER);
+    let annotation = context.metadata_node(&[]);
+    let mut decoder = Decoder::new(context, marker, c"gep.opaque", "gep.decode");
+    let exclusions = Exclusions::new();
+    let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
+    let mut transformed = 0;
+    for function in module.get_functions() {
+        let function_used = retained(function, marker);
+        let exclusion = module_exclusion.or_else(|| exclusions.reason(function));
+        // Only selected sites are stored, never all candidates in a large input.
+        let mut sites = Vec::new();
+        for block in function.get_basic_block_iter() {
+            for instruction in block.get_instructions() {
+                if instruction.get_opcode() != InstructionOpcode::GetElementPtr
+                    || instruction.get_metadata(marker).is_some()
+                {
+                    continue;
+                }
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.considered += 1;
+                }
+                let candidate = match exclusion {
+                    Some(reason) => Err(reason),
+                    None => plan(instruction),
+                };
+                let (width, bits) = match candidate {
+                    Ok(offset) => offset,
+                    Err(reason) => {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip(reason, 1);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.eligible += 1;
+                }
+                let budget = if module_used + sites.len() >= MODULE_LIMIT {
+                    Some("module_budget")
+                } else if function_used + sites.len() >= FUNCTION_LIMIT {
+                    Some("function_budget")
+                } else {
+                    None
+                };
+                if let Some(reason) = budget {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.skip(reason, 1);
+                    }
+                } else {
+                    if sites.capacity() == 0 {
+                        sites.reserve_exact(FUNCTION_LIMIT);
+                    }
+                    sites.push(Site {
+                        instruction,
+                        width,
+                        bits,
+                    });
+                }
+            }
+        }
+        for site in sites {
+            let ty = if site.width == 32 {
+                context.i32_type()
+            } else {
+                context.i64_type()
+            };
+            let decoded = decoder.emit(site.instruction, ty, site.bits, rng)?;
+            let replacement = unsafe {
+                lyra_gep_offset_replace(site.instruction.as_value_ref(), decoded.as_value_ref())
+            };
+            unsafe { LLVMSetMetadata(replacement, marker, annotation.as_value_ref()) };
+            transformed += 1;
+            module_used += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.transformed += 1;
+            }
+        }
+    }
+    util::verify_module(module)?;
+    Ok(transformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::types::AsTypeRef;
+    use inkwell::values::{AnyValue, IntValue};
+    use inkwell::OptimizationLevel;
+    use llvm_sys::core::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const LAYOUT: &str = "e-p:64:64-i64:64-n8:16:32:64";
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "gep-test",
+            ))
+            .unwrap();
+        module.verify().unwrap();
+        module
+    }
+
+    fn targeted<'ctx>(context: &'ctx Context, layout: &str, ir: &str) -> Module<'ctx> {
+        parse(
+            context,
+            &format!(
+                "target triple = \"x86_64-unknown-linux-gnu\"\ntarget datalayout = \"{layout}\"\n{ir}"
+            ),
+        )
+    }
+
+    fn run<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>, seed: u64) -> Counts {
+        let mut counts = Counts::default();
+        transform(
+            context,
+            module,
+            &mut StdRng::seed_from_u64(seed),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(counts.considered, counts.transformed + counts.skipped);
+        counts
+    }
+
+    fn geps(function: FunctionValue<'_>) -> Vec<InstructionValue<'_>> {
+        function
+            .get_basic_block_iter()
+            .flat_map(|b| b.get_instructions())
+            .filter(|i| i.get_opcode() == InstructionOpcode::GetElementPtr)
+            .collect()
+    }
+
+    fn instruction_count(module: &Module<'_>) -> usize {
+        module
+            .get_functions()
+            .flat_map(|f| f.get_basic_block_iter())
+            .flat_map(|b| b.get_instructions())
+            .count()
+    }
+
+    // Inspect the actual decoded index used by the replacement, not the plan.
+    fn decoded_bits(gep: InstructionValue<'_>) -> (u32, u64) {
+        unsafe {
+            let decoded = LLVMGetOperand(gep.as_value_ref(), 1);
+            let opaque = LLVMGetOperand(decoded, 0);
+            let encoded = IntValue::new(LLVMGetOperand(opaque, 0));
+            let key = IntValue::new(LLVMGetOperand(decoded, 1));
+            let encoded = encoded.get_zero_extended_constant().unwrap();
+            let key_bits = key.get_zero_extended_constant().unwrap();
+            assert_ne!(encoded, 0);
+            assert_ne!(key_bits, 0);
+            (key.get_type().get_bit_width(), encoded ^ key_bits)
+        }
+    }
+
+    #[test]
+    fn native_layouts_flags_wide_indices_and_pointer_identity() {
+        let cases = [
+            ("struct", "inbounds { i8, i64 }, ptr %base, i64 0, i32 1", 8),
+            (
+                "packed",
+                "inbounds <{ i8, i64 }>, ptr %base, i32 0, i32 1",
+                1,
+            ),
+            (
+                "nested",
+                "inbounds { i8, { i16, i64 }, [3 x i32] }, ptr %base, i64 0, i32 1, i32 1",
+                16,
+            ),
+            ("array", "inbounds [7 x i32], ptr %base, i16 0, i32 3", 12),
+            ("negative", "i32, ptr %base, i8 -2", -8),
+            (
+                "onepast",
+                "inbounds [16 x i8], ptr %base, i64 0, i64 16",
+                16,
+            ),
+            ("nusw", "nusw i16, ptr %base, i64 -3", -6),
+            ("nuw", "nuw i16, ptr %base, i64 3", 6),
+            ("both", "inbounds nuw i64, ptr %base, i64 1", 8),
+            ("wide", "i8, ptr %base, i128 18446744073709551621", 5),
+            (
+                "product_wrap",
+                "i64, ptr %base, i128 2305843009213693953",
+                8,
+            ),
+        ];
+        let ir = cases
+            .iter()
+            .map(|(name, gep, _)| format!("define ptr @{name}(ptr %base) memory(none) {{\n%field = getelementptr {gep}\nret ptr %field\n}}\n"))
+            .collect::<String>();
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, &ir);
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            let flags = cases.map(|(name, _, _)| unsafe {
+                LLVMGEPGetNoWrapFlags(geps(module.get_function(name).unwrap())[0].as_value_ref())
+            });
+            let before = instruction_count(&module);
+            let counts = run(&context, &mut module, 42);
+            assert_eq!(counts.transformed, cases.len());
+            assert_eq!(instruction_count(&module), before + 2 * cases.len());
+            assert_eq!(module.get_globals().count(), 0);
+            assert_eq!(module.get_functions().count(), cases.len());
+            for ((name, _, offset), flags) in cases.iter().zip(flags) {
+                let function = module.get_function(name).unwrap();
+                assert_eq!(function.count_basic_blocks(), 1);
+                let gep = geps(function)[0];
+                assert_eq!(decoded_bits(gep), (64, *offset as u64));
+                assert_eq!(unsafe { LLVMGEPGetNoWrapFlags(gep.as_value_ref()) }, flags);
+                for instruction in function
+                    .get_basic_block_iter()
+                    .flat_map(|b| b.get_instructions())
+                {
+                    assert!(!matches!(
+                        instruction.get_opcode(),
+                        InstructionOpcode::PtrToInt
+                            | InstructionOpcode::IntToPtr
+                            | InstructionOpcode::Alloca
+                            | InstructionOpcode::Load
+                            | InstructionOpcode::Store
+                    ));
+                }
+            }
+            let plain = baseline.create_jit_execution_engine(level).unwrap();
+            let rewritten = module.create_jit_execution_engine(level).unwrap();
+            let mut allocation = [0u8; 96];
+            let base = unsafe { allocation.as_mut_ptr().add(32) };
+            for (name, _, offset) in cases {
+                type Call = unsafe extern "C" fn(*mut u8) -> *mut u8;
+                let expected = base.wrapping_offset(offset as isize);
+                unsafe {
+                    assert_eq!(
+                        plain.get_function::<Call>(name).unwrap().call(base),
+                        expected
+                    );
+                    assert_eq!(
+                        rewritten.get_function::<Call>(name).unwrap().call(base),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_width_modulo_truncation_sign_extension_and_layout_padding() {
+        let cases = [
+            ("i8, ptr %p, i128 4294967303", 7u64),
+            ("i8, ptr %p, i128 18446744073709551623", 7),
+            ("i8, ptr %p, i64 -4294967295", 1),
+            ("i8, ptr %p, i8 -1", u32::MAX as u64),
+            ("i64, ptr %p, i64 536870913", 8),
+            ("[3 x i32], ptr %p, i64 357913942, i16 1", 12),
+            ("{ i8, i64 }, ptr %p, i128 268435456, i32 1", 8),
+            ("<{ i8, i64 }>, ptr %p, i64 0, i32 1", 1),
+            ("inbounds i64, ptr %p, i64 1", 8),
+            ("nuw i8, ptr %p, i128 7", 7),
+            ("nusw i8, ptr %p, i64 -1", u32::MAX as u64),
+        ];
+        let source = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (gep, _))| {
+                format!("define ptr @f{i}(ptr %p) {{ %q = getelementptr {gep}\nret ptr %q }}\n")
+            })
+            .collect::<String>();
+        let context = Context::create();
+        for (triple, layout) in [
+            ("x86_64-unknown-linux-gnu", "e-p:64:64:64:32-i64:64"),
+            ("aarch64-unknown-linux-gnu", "e-p:64:64:64:32-i64:64"),
+            ("arm64-apple-darwin", "e-p:64:64:64:32-i64:64"),
+            ("x86_64-unknown-linux-gnux32", "e-p:32:32-i64:64"),
+        ] {
+            let mut module = targeted(&context, layout, &source);
+            module.set_triple(&inkwell::targets::TargetTriple::create(triple));
+            let flags: Vec<_> = (0..cases.len())
+                .map(|i| unsafe {
+                    LLVMGEPGetNoWrapFlags(
+                        geps(module.get_function(&format!("f{i}")).unwrap())[0].as_value_ref(),
+                    )
+                })
+                .collect();
+            for (i, (_, expected)) in cases.iter().enumerate() {
+                assert_eq!(
+                    plan(geps(module.get_function(&format!("f{i}")).unwrap())[0]),
+                    Ok((32, *expected))
+                );
+            }
+            assert_eq!(run(&context, &mut module, 9).transformed, cases.len());
+            for (i, (_, expected)) in cases.iter().enumerate() {
+                let function = module.get_function(&format!("f{i}")).unwrap();
+                let gep = geps(function)[0];
+                assert_eq!(decoded_bits(gep), (32, *expected));
+                assert_eq!(
+                    unsafe { LLVMGEPGetNoWrapFlags(gep.as_value_ref()) },
+                    flags[i]
+                );
+                // A byte GEP retains the full original pointer, including the
+                // upper 32 bits with a narrower index. Only address arithmetic
+                // is modulo 2^32; the pointer is never narrowed to that width.
+                assert_eq!(
+                    unsafe { LLVMGetOperand(gep.as_value_ref(), 0) },
+                    function.get_first_param().unwrap().as_value_ref()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_memory_uses_keep_atomicity_volatility_alignment_and_equality() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            define i64 @access(ptr %base, ptr %expected) {
+                %field = getelementptr inbounds i64, ptr %base, i32 2
+                store atomic volatile i64 73, ptr %field seq_cst, align 8
+                %value = load atomic volatile i64, ptr %field seq_cst, align 8
+                %same = icmp eq ptr %field, %expected
+                %bit = zext i1 %same to i64
+                %answer = add i64 %value, %bit
+                ret i64 %answer
+            }
+        "#,
+        );
+        util::set_native_test_target(&module);
+        let baseline = module.clone();
+        let uses: Vec<_> = module
+            .get_function("access")
+            .unwrap()
+            .get_basic_block_iter()
+            .flat_map(|b| b.get_instructions())
+            .filter(|i| {
+                matches!(
+                    i.get_opcode(),
+                    InstructionOpcode::Load | InstructionOpcode::Store
+                )
+            })
+            .collect();
+        let properties: Vec<_> = uses
+            .iter()
+            .map(|i| unsafe {
+                (
+                    LLVMGetAlignment(i.as_value_ref()),
+                    LLVMGetVolatile(i.as_value_ref()),
+                    LLVMGetOrdering(i.as_value_ref()),
+                )
+            })
+            .collect();
+        assert_eq!(run(&context, &mut module, 42).transformed, 1);
+        for (instruction, before) in uses.into_iter().zip(properties) {
+            assert_eq!(
+                unsafe {
+                    (
+                        LLVMGetAlignment(instruction.as_value_ref()),
+                        LLVMGetVolatile(instruction.as_value_ref()),
+                        LLVMGetOrdering(instruction.as_value_ref()),
+                    )
+                },
+                before
+            );
+        }
+        for source in [baseline, module] {
+            let engine = source
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            type Call = unsafe extern "C" fn(*mut u64, *mut u64) -> u64;
+            unsafe {
+                let call = engine.get_function::<Call>("access").unwrap();
+                let mut values = [11u64; 4];
+                let base = values.as_mut_ptr();
+                assert_eq!(call.call(base, base.add(2)), 74);
+                assert_eq!(values, [11, 11, 73, 11]);
+                assert_eq!(call.call(base, base.add(1)), 73);
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_debug_locations_records_and_result_names_survive() {
+        let context = Context::create();
+        let mut module = targeted(
+            &context,
+            LAYOUT,
+            r#"
+            define ptr @candidate(ptr %base) !dbg !4 {
+            entry:
+                #dbg_value(ptr %base, !9, !DIExpression(), !7)
+                %field = getelementptr inbounds { i8, i64 }, ptr %base, i64 0, i32 1, !dbg !7, !custom !8
+                #dbg_value(ptr %field, !10, !DIExpression(), !7)
+                ret ptr %field, !dbg !7
+            }
+            !llvm.dbg.cu = !{!0}
+            !llvm.module.flags = !{!1}
+            !0 = distinct !DICompileUnit(language: DW_LANG_C, file: !2, producer: "lyra-test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+            !1 = !{i32 2, !"Debug Info Version", i32 3}
+            !2 = !DIFile(filename: "gep.c", directory: ".")
+            !3 = !DISubroutineType(types: !5)
+            !4 = distinct !DISubprogram(name: "candidate", scope: !2, file: !2, line: 1, type: !3, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+            !5 = !{!6, !6}
+            !6 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)
+            !7 = !DILocation(line: 2, column: 1, scope: !4)
+            !8 = !{i32 81}
+            !9 = !DILocalVariable(name: "base", arg: 1, scope: !4, file: !2, line: 1, type: !6)
+            !10 = !DILocalVariable(name: "field", scope: !4, file: !2, line: 2, type: !6)
+        "#,
+        );
+        let function = module.get_function("candidate").unwrap();
+        let original = geps(function)[0];
+        let kinds = ["dbg", "custom"].map(|name| context.get_kind_id(name));
+        let metadata = kinds.map(|kind| original.get_metadata(kind).unwrap());
+        assert_eq!(run(&context, &mut module, 42).transformed, 1);
+        let replacement = geps(function)[0];
+        for (kind, before) in kinds.into_iter().zip(metadata) {
+            assert_eq!(replacement.get_metadata(kind), Some(before));
+        }
+        let text = function.print_to_string().to_string();
+        assert!(text.contains("%field = getelementptr inbounds i8"));
+        assert_eq!(text.matches("#dbg_value(").count(), 2);
+        assert!(text.contains("#dbg_value(ptr %base,"));
+        assert!(text.contains("#dbg_value(ptr %field,"));
+        let ret = function
+            .get_first_basic_block()
+            .unwrap()
+            .get_terminator()
+            .unwrap();
+        assert_eq!(
+            unsafe { LLVMGetOperand(ret.as_value_ref(), 0) },
+            replacement.as_value_ref()
+        );
+    }
+
+    #[test]
+    fn unsupported_shapes_dynamic_scalable_spaces_and_zero_offsets_stay_unchanged() {
+        let context = Context::create();
+        let mut module = targeted(
+            &context,
+            "e-p:64:64-p1:64:64-ni:1",
+            r#"
+            @array = global [4 x i8] zeroinitializer
+            define ptr @dynamic(ptr %p, i64 %index) { %q = getelementptr i8, ptr %p, i64 %index
+                ret ptr %q }
+            define <2 x ptr> @vector_index(ptr %p) { %q = getelementptr i8, ptr %p, <2 x i64> <i64 1, i64 2>
+                ret <2 x ptr> %q }
+            define <2 x ptr> @vector_base(<2 x ptr> %p) { %q = getelementptr i8, <2 x ptr> %p, i64 1
+                ret <2 x ptr> %q }
+            define ptr addrspace(1) @nonintegral(ptr addrspace(1) %p) { %q = getelementptr i8, ptr addrspace(1) %p, i64 1
+                ret ptr addrspace(1) %q }
+            define ptr @scalable(ptr %p) { %q = getelementptr <vscale x 4 x i32>, ptr %p, i64 1
+                ret ptr %q }
+            define ptr @zero(ptr %p) { %q = getelementptr i8, ptr %p, i64 0
+                ret ptr %q }
+            define ptr @cancel(ptr %p) { %q = getelementptr [4 x i8], ptr %p, i64 1, i64 -4
+                ret ptr %q }
+            define ptr @overflow_zero(ptr %p) { %q = getelementptr i64, ptr %p, i128 2305843009213693952
+                ret ptr %q }
+            define ptr @expression() { ret ptr getelementptr ([4 x i8], ptr @array, i64 0, i64 1) }
+        "#,
+        );
+        let expression = module
+            .get_function("expression")
+            .unwrap()
+            .get_first_basic_block()
+            .unwrap()
+            .get_terminator()
+            .unwrap();
+        let expression = unsafe { LLVMGetOperand(expression.as_value_ref(), 0) };
+        let mut width = 0;
+        let mut bits = 0;
+        assert_eq!(
+            unsafe { lyra_gep_offset_plan(expression, &mut width, &mut bits) },
+            1
+        );
+        let before = module.print_to_string();
+        let counts = run(&context, &mut module, 0);
+        assert_eq!(counts.considered, 8);
+        assert_eq!(counts.transformed, 0);
+        for (reason, expected) in [
+            ("dynamic_indices", 1),
+            ("unsupported_shape", 2),
+            ("address_space", 1),
+            ("unsupported_type", 1),
+            ("zero_offset", 3),
+        ] {
+            assert_eq!(counts.skip_reasons[reason], expected);
+        }
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn unsized_source_is_rejected_before_layout_queries() {
+        let context = Context::create();
+        let module = targeted(&context, LAYOUT, "define ptr @f(ptr %p) { ret ptr %p }\n");
+        let function = module.get_function("f").unwrap();
+        let builder = context.create_builder();
+        builder.position_before(
+            &function
+                .get_first_basic_block()
+                .unwrap()
+                .get_terminator()
+                .unwrap(),
+        );
+        // Assembly rejects unsized sources, but the instruction construction
+        // API can represent one before verification. Never ask DataLayout to
+        // size it, and remove it again after exercising the planner guard.
+        let ty = context.opaque_struct_type("Opaque");
+        let mut index = context.i32_type().const_int(1, false).as_value_ref();
+        let mut width = 0;
+        let mut bits = 0;
+        unsafe {
+            let gep = LLVMBuildGEP2(
+                builder.as_mut_ptr(),
+                ty.as_type_ref(),
+                function.get_first_param().unwrap().as_value_ref(),
+                &mut index,
+                1,
+                c"unsized".as_ptr(),
+            );
+            assert_eq!(lyra_gep_offset_plan(gep, &mut width, &mut bits), 3);
+            LLVMInstructionEraseFromParent(gep);
+        }
+        module.verify().unwrap();
+    }
+
+    #[test]
+    fn missing_layout_target_unsupported_width_and_architecture_are_untouched() {
+        let context = Context::create();
+        let ir = "define ptr @f(ptr %p) { %q = getelementptr i8, ptr %p, i64 1\nret ptr %q }\n";
+        for (header, reason) in [
+            (String::new(), "unsupported_target"),
+            (format!("target datalayout = \"{LAYOUT}\"\n"), "unsupported_target"),
+            ("target triple = \"x86_64-unknown-linux-gnu\"\n".to_owned(), "missing_layout"),
+            (format!("target triple = \"riscv64-unknown-linux-gnu\"\ntarget datalayout = \"{LAYOUT}\"\n"), "unsupported_target"),
+            ("target triple = \"x86_64-unknown-linux-gnu\"\ntarget datalayout = \"e-p:64:64:64:16\"\n".to_owned(), "unsupported_width"),
+            ("target triple = \"x86_64-unknown-linux-gnu\"\ntarget datalayout = \"e-p:128:128:128:64\"\n".to_owned(), "unsupported_width"),
+        ] {
+            let mut module = parse(&context, &(header + ir));
+            let before = module.print_to_string();
+            let counts = run(&context, &mut module, 1);
+            assert_eq!(counts.transformed, 0);
+            assert_eq!(counts.skip_reasons[reason], 1);
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn special_function_attributes_helpers_and_musttail_are_untouched() {
+        let context = Context::create();
+        let mut ir =
+            "@bytes = global [2 x i8] zeroinitializer\ndeclare ptr @callee(ptr)\n".to_owned();
+        for (i, attribute) in [
+            "naked",
+            "returns_twice",
+            "convergent",
+            "noduplicate",
+            "presplitcoroutine",
+            "noinline optnone",
+            "\"thunk\"",
+            "\"lyra.vm\"",
+            "\"lyra.runtime\"",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = if attribute == "naked" { "@bytes" } else { "%p" };
+            ir.push_str(&format!("define ptr @excluded{i}(ptr %p) {attribute} {{ %q = getelementptr i8, ptr {base}, i32 1\nret ptr %q }}\n"));
+        }
+        ir.push_str("define ptr @tail(ptr %p) { %q = getelementptr i8, ptr %p, i64 1\n%v = musttail call ptr @callee(ptr %q)\nret ptr %v }\n");
+        let mut module = targeted(&context, LAYOUT, &ir);
+        let before = module.print_to_string();
+        let counts = run(&context, &mut module, 0);
+        assert_eq!(counts.skip_reasons["function_exclusion"], 9);
+        assert_eq!(counts.skip_reasons["musttail"], 1);
+        assert_eq!(counts.transformed, 0);
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn budgets_seed_determinism_and_reapplication_count_retained_geps_only() {
+        let context = Context::create();
+        let mut ir = String::new();
+        for f in 0..20 {
+            ir.push_str(&format!("define ptr @f{f}(ptr %p) {{\n"));
+            for i in 0..10 {
+                ir.push_str(&format!(
+                    "%q{i} = getelementptr i8, ptr %p, i64 {}\n",
+                    i + 1
+                ));
+            }
+            ir.push_str("ret ptr %q9\n}\n");
+        }
+        let mut first = targeted(&context, LAYOUT, &ir);
+        let mut second = first.clone();
+        let mut different = first.clone();
+        let before = instruction_count(&first);
+        let counts = run(&context, &mut first, 42);
+        assert_eq!(counts.transformed, MODULE_LIMIT);
+        assert_eq!(instruction_count(&first), before + 2 * MODULE_LIMIT);
+        assert!(counts.skip_reasons["function_budget"] > 0);
+        assert!(counts.skip_reasons["module_budget"] > 0);
+        run(&context, &mut second, 42);
+        run(&context, &mut different, 43);
+        assert_eq!(first.print_to_string(), second.print_to_string());
+        assert_ne!(first.print_to_string(), different.print_to_string());
+        let serialized = first.print_to_string();
+        let mut reparsed = parse(&context, serialized.to_str().unwrap());
+        assert_eq!(run(&context, &mut reparsed, 99).transformed, 0);
+        assert_eq!(reparsed.print_to_string(), serialized);
+        for function in reparsed.get_functions() {
+            assert!(retained(function, context.get_kind_id(MARKER)) <= FUNCTION_LIMIT);
+        }
+        let mut partial = targeted(
+            &context,
+            LAYOUT,
+            "define ptr @early(ptr %p) { %q = getelementptr i8, ptr %p, i64 1\nret ptr %q }\n",
+        );
+        assert_eq!(run(&context, &mut partial, 1).transformed, 1);
+        let source = format!("{}\ndefine ptr @later(ptr %p) {{ %q = getelementptr i8, ptr %p, i64 3\nret ptr %q }}\n", partial.print_to_string().to_str().unwrap());
+        let mut extended = parse(&context, &source);
+        assert_eq!(run(&context, &mut extended, 2).transformed, 1);
+        assert_eq!(
+            extended
+                .get_functions()
+                .map(|f| retained(f, context.get_kind_id(MARKER)))
+                .sum::<usize>(),
+            2
+        );
+    }
+}

@@ -28,8 +28,9 @@ import statistics
 import sys
 
 from benchmark_workloads import WORKLOADS, expected_checksum
-from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, IMPORT_PROFILES, NATIVE_ADVANCED_FLAGS,
-                      NATIVE_FLAGS, ROOT, Runner, TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
+from ci_smoke import (ADVANCED_FLAGS, CANARIES, EXE, FLAGS, GEP_PROFILES, IMPORT_GEP_PROFILES,
+                      IMPORT_PROFILES, NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
+                      TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
 
 
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
@@ -57,6 +58,8 @@ PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAG
             "all-native": NATIVE_FLAGS, "all-native-advanced": NATIVE_ADVANCED_FLAGS,
             "all-ten": TEN_FLAGS, "all-ten-advanced": TEN_ADVANCED_FLAGS,
             "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
+PROFILES.update({name: flags for name, flags in GEP_PROFILES.items() if name not in ("plain", "no-passes")})
+MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES}
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
@@ -67,6 +70,7 @@ INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", 
                     "virtualize", "vm-branch-call", "vm-basic", "vm-advanced", "all-ten-advanced",
                     "constant-blind", "constant-basic", "constant-advanced", "constant-vm",
                     "all-eleven", "all-eleven-advanced"}
+INSPECT_PROFILES.update(GEP_PROFILES)
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 
@@ -362,13 +366,20 @@ def main():
     parser.add_argument("--ida-python", type=Path)
     parser.add_argument("--ida-dir", type=Path)
     parser.add_argument("--import-probe", action="store_true",
-                        help="also measure configured native imports; generic fixtures remain eleven-stage")
+                        help="also measure configured native imports, including explicit mapped all13 profiles")
     parser.add_argument("--import-only", action="store_true",
                         help="run only the real-provider import probe, not generic benchmarks")
-    parser.add_argument("--import-profiles", nargs="+", choices=list(IMPORT_PROFILES),
-                        default=list(IMPORT_PROFILES))
+    parser.add_argument("--import-profiles", nargs="+", choices=list(MAPPED_IMPORT_PROFILES),
+                        default=list(MAPPED_IMPORT_PROFILES))
     parser.add_argument("--import-cost-runs", type=int, default=5,
                         help="separate first-binding latency and 2000-call cached samples per native import profile")
+    parser.add_argument("--gep-probe", action="store_true",
+                        help="also run the tiny native GEP oracle, decoding inspection and separate runtime/size samples")
+    parser.add_argument("--gep-only", action="store_true",
+                        help="run only the native GEP probe, not generic Cargo benchmarks")
+    parser.add_argument("--gep-profiles", nargs="+", choices=list(GEP_PROFILES), default=list(GEP_PROFILES))
+    parser.add_argument("--gep-cost-runs", type=int, default=1,
+                        help="0..9 million-call native GEP samples; used only with --gep-probe/--gep-only")
     args = parser.parse_args()
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
@@ -381,6 +392,10 @@ def main():
         parser.error("--ida-python and --ida-dir must be supplied together")
     if args.import_cost_runs < 1:
         parser.error("--import-cost-runs must be positive")
+    if not 0 <= args.gep_cost_runs <= 9:
+        parser.error("--gep-cost-runs must be between 0 and 9")
+    if args.gep_only and args.import_only:
+        parser.error("--gep-only and --import-only are mutually exclusive")
     args.profiles, args.fixtures, args.seeds = (list(dict.fromkeys(values)) for values in
                                                (args.profiles, args.fixtures, args.seeds))
     if args.ida_python:
@@ -397,8 +412,13 @@ def main():
     try:
         if not runner.case("preflight", runner.preflight):
             return 1
+        if args.gep_probe or args.gep_only:
+            runner.gep_offsets(profiles={name: GEP_PROFILES[name] for name in args.gep_profiles},
+                               seeds=args.seeds, cost_runs=args.gep_cost_runs)
+            if args.gep_only:
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.import_probe or args.import_only:
-            runner.import_obfuscation(profiles={name: IMPORT_PROFILES[name] for name in args.import_profiles},
+            runner.import_obfuscation(profiles={name: MAPPED_IMPORT_PROFILES[name] for name in args.import_profiles},
                                       seeds=args.seeds, cost_runs=args.import_cost_runs, cargo=False)
             if args.import_only:
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))

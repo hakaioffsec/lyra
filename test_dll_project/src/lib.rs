@@ -9,6 +9,19 @@
 //   4. Has its string literals encrypted on disk (verified by `strings`)
 //      and correctly decrypted at runtime (observed via `greeting`).
 
+#[repr(C)]
+pub struct FieldPair {
+    pub prefix: u64,
+    pub value: u64,
+}
+
+// The caller supplies a live, aligned FieldPair; return its field without
+// copying or integer-encoding the pointer across the C ABI.
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn field_address(pair: *const FieldPair) -> *const u64 {
+    unsafe { std::ptr::addr_of!((*pair).value) }
+}
 /// Simple math export. Exercise basic control flow across an exported
 /// function, with some branches to give `shuffle-blocks` and
 /// `indirect-branch` something to do.

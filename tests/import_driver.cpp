@@ -16,12 +16,25 @@ using Scalar = int (*)(int);
 using Aggregate = ImportAggregate (*)(ImportAggregate, uint64_t);
 using Error = int (*)(unsigned, unsigned);
 using Anchor = void (*)(int *);
+#ifdef LYRA_GEP_OFFSET_PROBE
+using Gep = unsigned *(*)(unsigned *, unsigned *);
+static int exercise_gep(Gep probe) {
+    unsigned values[2] = {0x11223344u, 19}, swapped = 0;
+    if (probe(values, &swapped) != &values[1] || swapped != 0x44332211u)
+        return 27;
+    *probe(values, &swapped) = 41;
+    return values[0] == 0x11223344u && values[1] == 41 ? 0 : 28;
+}
+#endif
 #ifndef LYRA_DYNAMIC_DRIVER
 extern "C" int import_scalar_probe(int);
 extern "C" ImportAggregate import_aggregate_probe(ImportAggregate, uint64_t);
 extern "C" int import_error_probe(unsigned, unsigned);
 extern "C" int import_throw_probe(int);
 extern "C" void import_anchor_probe(int *);
+#ifdef LYRA_GEP_OFFSET_PROBE
+extern "C" unsigned *import_gep_probe(unsigned *, unsigned *);
+#endif
 #endif
 static void set_error(unsigned value) {
 #ifdef _WIN32
@@ -94,6 +107,12 @@ int main(int argc, char **argv) {
             !import_error_probe || !import_anchor_probe) return 22;
         import_anchor_probe(&notification);
         int result = exercise(import_scalar_probe, import_aggregate_probe, import_error_probe, import_throw_probe);
+#ifdef LYRA_GEP_OFFSET_PROBE
+        Gep import_gep_probe = nullptr;
+        import_gep_probe = LOOKUP(import_gep_probe);
+        if (!import_gep_probe) return 29;
+        if (!result) result = exercise_gep(import_gep_probe);
+#endif
 #ifdef _WIN32
         if (!FreeLibrary(module)) return 23;
 #else
@@ -105,6 +124,9 @@ int main(int argc, char **argv) {
     return 0;
 #else
     import_anchor_probe(nullptr);
+#ifdef LYRA_GEP_OFFSET_PROBE
+    if (int result = exercise_gep(import_gep_probe)) return result;
+#endif
     if (argc == 2 && std::strcmp(argv[1], "cost") == 0) {
         constexpr int calls = 2000;
         int checksum = 0;

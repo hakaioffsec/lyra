@@ -161,8 +161,8 @@ pub fn verify_module(module: &Module) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::obfuscator::{
-        advanced_mba, block_outline, constant_blinding, control_flow_flatten, indirect_branch,
-        indirect_call, mba, opaque_predicates, shuffle_blocks,
+        advanced_mba, block_outline, constant_blinding, control_flow_flatten, gep_offset,
+        indirect_branch, indirect_call, mba, opaque_predicates, shuffle_blocks,
     };
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
@@ -170,11 +170,12 @@ mod tests {
     #[test]
     fn coalesced_definitions_retain_bodies_and_have_no_private_tables() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [Pass; 9] = [
+        let passes: [Pass; 10] = [
             advanced_mba::apply,
             block_outline::apply,
             constant_blinding::apply,
             control_flow_flatten::apply,
+            gep_offset::apply,
             indirect_branch::apply,
             indirect_call::apply,
             mba::apply,
@@ -199,8 +200,9 @@ mod tests {
         .enumerate()
         {
             ir.push_str(&format!(
-                "define {linkage} i32 @f{index}(i32 noundef %x, i32 noundef %y) {group} {{\n\
-                 entry:\n%a = add i32 %x, %y\n%c = icmp eq i32 %a, 42\n\
+                "define {linkage} i32 @f{index}(i32 noundef %x, i32 noundef %y, ptr %base) {group} {{\n\
+                 entry:\n%field = getelementptr i32, ptr %base, i64 1\n%loaded = load i32, ptr %field\n\
+                 %sum = add i32 %x, %y\n%a = add i32 %sum, %loaded\n%c = icmp eq i32 %a, 42\n\
                  br i1 %c, label %yes, label %no\n\
                  yes:\n%r = call i32 @callee(i32 %a)\nret i32 %r\n\
                  no:\n%v = xor i32 %a, 12345\nret i32 %v\n}}\n"
@@ -217,6 +219,7 @@ mod tests {
                 ))
                 .unwrap();
             module.verify().unwrap();
+            set_native_test_target(&module);
             let before = module.print_to_string();
             pass(&context, &mut module).unwrap();
             module.verify().unwrap();

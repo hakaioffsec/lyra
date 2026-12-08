@@ -18,3 +18,13 @@ extern "C" CONSUMER_API __attribute__((noinline)) int import_error_probe(unsigne
 extern "C" CONSUMER_API __attribute__((noinline)) int import_throw_probe(int value) {
     return lyra_secret_throw_7C9A(value);
 }
+
+#ifdef LYRA_GEP_OFFSET_PROBE
+// Only the new mapped-all13 profiles compile this witness; all12 inputs remain
+// unchanged. bswap prevents VM selection while leaving one native field GEP.
+extern "C" CONSUMER_API __attribute__((noinline))
+unsigned *import_gep_probe(unsigned *values, unsigned *swapped) {
+    *swapped = __builtin_bswap32(values[0]);
+    return values + 1;
+}
+#endif

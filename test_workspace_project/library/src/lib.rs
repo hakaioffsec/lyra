@@ -15,3 +15,14 @@ pub fn adjusted(value: u32) -> u32 {
 pub fn vm_probe(value: u32) -> u32 {
     (value ^ 0x5a5a_5a5a).wrapping_mul(3).wrapping_add(7)
 }
+
+#[repr(C)]
+pub struct FieldPair {
+    pub prefix: u64,
+    pub value: u64,
+}
+
+#[inline(never)]
+pub fn field_address(pair: &FieldPair) -> *const u64 {
+    std::ptr::addr_of!(pair.value)
+}

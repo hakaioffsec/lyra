@@ -51,6 +51,9 @@ pub(crate) struct PassOptions {
     /// Route eligible calls to local functions through encoded pointers.
     #[arg(long)]
     pub(crate) indirect_call: bool,
+    /// Decode constant field/array GEP offsets without integer-encoding pointers.
+    #[arg(long)]
+    pub(crate) gep_offset: bool,
     /// Apply two rounds of scalar integer Mixed Boolean-Arithmetic substitution.
     #[arg(long)]
     pub(crate) mba: bool,
@@ -78,7 +81,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 13] {
+    fn switches(&self) -> [(bool, &'static str); 14] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.string_enc, "--string-enc"),
@@ -90,6 +93,7 @@ impl PassOptions {
             (self.shuffle_blocks, "--shuffle-blocks"),
             (self.indirect_branch, "--indirect-branch"),
             (self.indirect_call, "--indirect-call"),
+            (self.gep_offset, "--gep-offset"),
             (self.mba, "--mba"),
             (self.mba_advanced, "--mba-advanced"),
             (self.constant_blind, "--constant-blind"),
@@ -329,6 +333,11 @@ pub(crate) fn process_file(
         obfuscator
             .apply_indirect_call()
             .context("Indirect call failed")?;
+    }
+    if passes.gep_offset {
+        obfuscator
+            .apply_gep_offset()
+            .context("GEP offset obfuscation failed")?;
     }
     if passes.mba {
         obfuscator.apply_mba().context("MBA failed")?;

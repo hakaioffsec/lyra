@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "identity.h"
+#include "include with spaces/fields.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,7 @@ static int constructed;
 static int tls_live;
 static int tls_destroyed;
 static bool completed;
+static LyraFields startup_fields{3, {11, 22, 33}, 44};
 static const char early_string[] = "LYRA_EARLY_CTOR_6A09";
 #ifndef _MSC_VER
 __attribute__((constructor(0))) static void early_constructor() {
@@ -26,6 +28,10 @@ struct Lifetime {
 #endif
         if (constructed != 1) std::abort();
         constructed = 2;
+        auto *cell = lyra_c_field_address(&startup_fields);
+        auto *tail = lyra_cpp_field_address(&startup_fields);
+        if (cell != &startup_fields.cells[1] || tail != &startup_fields.tail
+            || *cell != 22 || *tail != 44) std::abort();
     }
     ~Lifetime() {
         if (!completed || tls_live != 0 || tls_destroyed != 3) {
@@ -79,7 +85,16 @@ extern "C" int lyra_cpp_effects() {
     int values[2] = {0, 0};
     // Sequential joins keep the TLS lifetime oracle race-free without shared atomics.
     for (int i = 0; i != 2; ++i) {
-        std::thread worker([&values, i] { values[i] = thread_value.value++; });
+        std::thread worker([&values, i] {
+            static thread_local LyraFields fields{3, {11, 22, 33}, 44};
+            auto *cell = lyra_c_field_address(&fields);
+            auto *tail = lyra_cpp_field_address(&fields);
+            if (cell != &fields.cells[1] || tail != &fields.tail
+                || *cell != 22 || *tail != 44) std::abort();
+            ++*cell;
+            ++*tail;
+            values[i] = thread_value.value++;
+        });
         worker.join();
     }
     if (values[0] != 13 || values[1] != 13 || thread_value.value != 13

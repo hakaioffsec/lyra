@@ -1,10 +1,10 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The twelve opt-in passes,
+The items below are backlog, not support guarantees. The thirteen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
 MBA-diversified function cloning, quadratic-residue opaque predicates, selective
-whole-function control-flow flattening, and integer constant blinding, are implemented.
+whole-function control-flow flattening, GEP-offset obfuscation, and integer constant blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
 truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
 either mode. Function cloning's independent fixed-identity MBA is unchanged.
@@ -25,6 +25,14 @@ fallback for missing or unsupported targets. Its eight-site/function and
 It leaves required immediates, unsupported values, and unsafe or VM bodies intact;
 keys and decoded values remain recoverable.
 
+`--gep-offset` decodes nonzero constant byte offsets for scalar AS0 GEP instructions
+using LLVM's layout, before MBA and constant blinding. It preserves the base
+pointer and address-calculation flags rather than integer-encoding pointers.
+The supported subset is fixed structure/array/buffer indexing on x86-64/AArch64;
+dynamic indices, unsupported pointer representations and scalable/vector GEPs
+stay intact. Eight sites/function and 128/module add two IR instructions/site.
+Register decoding and extra register pressure cost time/code; offsets remain recoverable.
+
 Import obfuscation runs first and requires explicit `SYMBOL=ANCHOR` mappings.
 It binds ordinary C calls to the already-loaded anchor provider, not arbitrary
 interposed/versioned/reexported targets. A validated first lookup populates a
@@ -35,7 +43,9 @@ signal, and restrictive effect contexts are
 outside its contract. It preserves ABI/effect attributes by excluding unsafe
 imports, with at most eight resolvers and 32 rewritten calls per module.
 Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
-Generic all-eleven profiles remain; all-twelve profiles require fixture-specific maps.
+Generic all-eleven profiles remain; mapped all-twelve baselines are unchanged.
+Explicit all-twelve-gep profiles add offsets without imports; mapped all-thirteen
+profiles exercise the complete pipeline with fixture-specific import maps.
 
 `--strip-rich-header` is a separate, opt-in post-link PE metadata cleanup, not an
 additional IR pass. It validates and zeros MSVC Rich provenance in the delivered
@@ -78,9 +88,6 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **Field/GEP-offset obfuscation:** obscure eligible structure and buffer offsets.
-  Preserve pointer provenance, address spaces, index widths, alignment and
-  `inbounds` semantics; do not simply enable ordinary literal blinding on GEPs.
 - **Indirect global/alias access:** obscure selected references through bounded
   pointer-based access structures. Preserve provenance, alias/effect contracts,
   TLS exclusions and startup behavior; extra indirection is not data encryption.
@@ -103,6 +110,9 @@ measured costs for each addition.
 - Broaden flattening eligibility only with semantic and optimized native regressions.
   Bounded source switches now ship; native indirect branching and VM switches
   remain separate transformations, not substitutes for flattening coverage.
+- Extend GEP-offset coverage beyond constant-offset scalar instructions only with
+  pointer-provenance, layout/index-width, no-wrap and optimized native proofs.
+  Dynamic-index expressions and broader pointer representations need separate qualification.
 - Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
   Rust `'static` references, thread safety and startup boundaries. Do not promise
   memory secrecy after decoding.

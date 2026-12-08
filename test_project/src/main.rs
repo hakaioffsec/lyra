@@ -10,6 +10,17 @@ use std::hint::black_box;
 
 mod benchmark;
 
+#[repr(C)]
+struct FieldPair {
+    prefix: u64,
+    value: u64,
+}
+
+#[inline(never)]
+fn field_address(pair: &FieldPair) -> *const u64 {
+    std::ptr::addr_of!(pair.value)
+}
+
 #[inline(never)]
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
@@ -82,6 +93,13 @@ fn main() {
     if benchmark::run_cli() {
         return;
     }
+    let pair = black_box(FieldPair {
+        prefix: 17,
+        value: 91,
+    });
+    let field = field_address(&pair);
+    assert_eq!(field, std::ptr::addr_of!(pair.value));
+    assert_eq!(unsafe { *field }, 91);
 
     let secret_string = "This is a secret message that should be encrypted.";
     println!("{}", secret_string);

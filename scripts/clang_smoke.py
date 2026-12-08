@@ -132,7 +132,7 @@ class ClangSuite:
                     f"no positive {name} transformation coverage; see {label}-coverage.json")
         return records
 
-    def ir_evidence(self, directory, *, virtualized=False):
+    def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False):
         originals = list(directory.rglob("original.ll"))
         transformed = list(directory.rglob("transformed.ll"))
         require(originals and transformed, "--keep-temps did not retain original/transformed textual IR")
@@ -140,7 +140,8 @@ class ClangSuite:
         transformed_text = [path.read_text(encoding="utf-8") for path in transformed]
         require(any(CANARY in text and "lyra_c_algorithm" in text for text in original_text),
                 "private C string/eligible C function witness was not compiled")
-        require(all(CANARY not in text for text in transformed_text), "eligible private string remained plaintext")
+        if encrypted:
+            require(all(CANARY not in text for text in transformed_text), "eligible private string remained plaintext")
         # C++ debug metadata must survive, not merely metadata from the tiny C TU.
         require(any("lyra_cpp_effects" in text and "!DICompileUnit(" in text
                     and "!DISubprogram(" in text for text in transformed_text),
@@ -154,6 +155,13 @@ class ClangSuite:
                 for match in re.finditer(r"^define[^\n]*@(?:lyra_c_algorithm|lyra_local_mix)\([^\n]*#(\d+)", text, re.MULTILINE):
                     selected |= '"lyra.vm"' in attrs.get(match.group(1), "")
             require(selected, "VM coverage came only from helpers, not the C algorithm witness")
+        if gep:
+            for name in ("lyra_c_field_address", "lyra_cpp_field_address"):
+                bodies = [match.group(1) for text in transformed_text
+                          if (match := re.search(r"^define[^\n]*@" + name
+                                                + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL))]
+                require(bodies and all("!lyra.gep_offset" in body for body in bodies),
+                        f"{name}: compiler launcher did not obfuscate the actual field address")
         for index, path in enumerate(transformed):
             self.run(directory, f"verify-{index}", [self.runner.llvm_bin / ("opt" + EXE),
                      "-passes=verify", "-disable-output", path])
@@ -168,9 +176,14 @@ class ClangSuite:
         if not launcher:
             self.reference = stdout
         if flags:
-            expected = ("string-enc", "virtualize", "constant-blind") if "--virtualize" in flags else ("string-enc", "function-clone")
+            expected = tuple(flag[2:] for flag in
+                             ("--string-enc", "--virtualize", "--constant-blind", "--gep-offset")
+                             if flag in flags)
+            if "--function-clone" in flags and "--virtualize" not in flags:
+                expected += ("function-clone",)
             self.coverage(directory, "build", expected)
-            self.ir_evidence(directory, virtualized="--virtualize" in flags)
+            self.ir_evidence(directory, virtualized="--virtualize" in flags,
+                             encrypted="--string-enc" in flags, gep="--gep-offset" in flags)
         if incremental:
             objects = list(build.rglob("algorithm.c.o")) + list(build.rglob("algorithm.c.obj"))
             require(objects, "CMake did not produce the C object dependency witness")
@@ -380,7 +393,10 @@ def run_suite(runner, *, full=True):
         runner.case("clang/selected/seed-42", lambda directory: suite.project(directory, SELECTED, 42, incremental=True))
         for profile, flags in (("native-composed", NATIVE_FLAGS),
                                ("native-advanced", NATIVE_ADVANCED_FLAGS),
-                               ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)):
+                               ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS),
+                               ("gep-offset", ["--gep-offset"]),
+                               ("all-twelve-gep", [*FLAGS, "--gep-offset"]),
+                               ("all-twelve-gep-advanced", [*ADVANCED_FLAGS, "--gep-offset"])):
             for seed in ((0, 1, 42) if full else (0,)):
                 runner.case(f"clang/{profile}/seed-{seed}",
                             lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))

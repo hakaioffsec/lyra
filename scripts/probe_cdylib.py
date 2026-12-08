@@ -108,6 +108,17 @@ def main():
             require(actual == expected, f"add({a}, {b}): expected {expected}, got {actual}")
         check_greeting()
     check_float_arithmetic(library)
+    class FieldPair(ctypes.Structure):
+        _fields_ = [("prefix", ctypes.c_uint64), ("value", ctypes.c_uint64)]
+    library.field_address.argtypes = [ctypes.POINTER(FieldPair)]
+    library.field_address.restype = ctypes.c_void_p
+    pair = FieldPair(17, 91)
+    address = library.field_address(ctypes.byref(pair))
+    require(address == ctypes.addressof(pair) + FieldPair.value.offset, "field pointer identity changed")
+    field = ctypes.cast(address, ctypes.POINTER(ctypes.c_uint64))
+    require(field.contents.value == 91, "field pointer reads the wrong value")
+    pair.value = 109
+    require(field.contents.value == 109, "field pointer no longer aliases caller storage")
     print("cdylib ABI and loader-time greeting passed")
 
 
