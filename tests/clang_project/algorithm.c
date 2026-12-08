@@ -24,6 +24,9 @@ static const uint32_t array_c_values[8] = {
 NOINLINE uint32_t lyra_c_array_lookup(uint32_t index) {
     return __builtin_bswap32(array_c_values[index & 7u]);
 }
+NOINLINE uint32_t lyra_c_vm_probe(uint32_t value) {
+    return (value ^ 0x5a5a5a5au) * 3u + 7u;
+}
 // Two live direct call sites make this local leaf an actual clone candidate.
 NOINLINE static uint32_t lyra_local_mix(uint32_t value, uint32_t salt) {
     return (value ^ salt) + ((value & salt) << 1u);

@@ -17,3 +17,6 @@ static const uint32_t array_cpp_values[8] = {
 extern "C" LYRA_NOINLINE uint32_t lyra_cpp_array_lookup(uint32_t index) {
     return __builtin_bswap32(array_cpp_values[index & 7u]);
 }
+extern "C" LYRA_NOINLINE uint32_t lyra_cpp_vm_probe(uint32_t value) {
+    return (value ^ 0x5a5a5a5au) * 3u + 7u;
+}

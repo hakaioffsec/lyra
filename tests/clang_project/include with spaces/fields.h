@@ -21,6 +21,8 @@ uint64_t lyra_cpp_global_load(void);
 volatile uint64_t *lyra_cpp_global_address(void);
 uint32_t lyra_c_array_lookup(uint32_t index);
 uint32_t lyra_cpp_array_lookup(uint32_t index);
+uint32_t lyra_c_vm_probe(uint32_t value);
+uint32_t lyra_cpp_vm_probe(uint32_t value);
 #ifdef __cplusplus
 }
 #endif

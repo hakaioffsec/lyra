@@ -43,12 +43,16 @@ struct VirtualizationStats {
     instructions_added: u64,
     switches: u64,
     switch_cases: u64,
+    superinstructions: u64,
+    superinstruction_handlers: u64,
+    unfused_bytecode_records: u64,
 }
 
 unsafe extern "C" {
     fn lyra_virtualize_function(
         function: LLVMValueRef,
         seed: u64,
+        enable_superinstructions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 }
@@ -62,9 +66,16 @@ struct Stats {
     instructions_added: u64,
     switches: u64,
     switch_cases: u64,
+    superinstructions: u64,
+    superinstruction_handlers: u64,
+    unfused_bytecode_records: u64,
 }
 
-pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+pub fn apply<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    superinstructions: bool,
+) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
         "virtualization",
@@ -72,7 +83,7 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(module, &mut rng, counts.as_mut());
+    let result = transform(module, &mut rng, counts.as_mut(), superinstructions);
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -82,9 +93,10 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
-                stats.switches, stats.switch_cases
+                stats.switches, stats.switch_cases, stats.superinstructions,
+                stats.superinstruction_handlers, stats.unfused_bytecode_records
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -101,6 +113,12 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         stats.functions, stats.switches, stats.switch_cases, stats.bytecode_records,
         stats.register_slots, stats.handlers, stats.instructions_added
     );
+    if superinstructions {
+        println!(
+            "        Fused {} pair(s) into {} shared super-instruction handlers ({} records without fusion)",
+            stats.superinstructions, stats.superinstruction_handlers, stats.unfused_bytecode_records
+        );
+    }
     Ok(())
 }
 
@@ -108,6 +126,7 @@ fn transform(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
+    superinstructions: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     // The bridge deletes its temporary candidate before returning, so no
@@ -126,7 +145,12 @@ fn transform(
         } else {
             let mut stats = VirtualizationStats::default();
             let status = unsafe {
-                lyra_virtualize_function(function.as_value_ref(), rng.random(), &mut stats)
+                lyra_virtualize_function(
+                    function.as_value_ref(),
+                    rng.random(),
+                    u32::from(superinstructions),
+                    &mut stats,
+                )
             };
             ensure!(
                 status == 0 || status == 1,
@@ -147,7 +171,13 @@ fn transform(
                         && (1..=stats.bytecode_records).contains(&stats.handlers)
                         && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS
                         && stats.switches <= 32
-                        && stats.switch_cases <= 16 * stats.switches,
+                        && stats.switch_cases <= 16 * stats.switches
+                        && stats.superinstructions <= if superinstructions { 16 } else { 0 }
+                        && stats.superinstruction_handlers <= 8
+                        && stats.superinstruction_handlers <= stats.superinstructions
+                        && (stats.superinstructions == 0) == (stats.superinstruction_handlers == 0)
+                        && stats.unfused_bytecode_records
+                            == stats.bytecode_records + stats.superinstructions,
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -157,6 +187,9 @@ fn transform(
                 total.instructions_added += stats.instructions_added;
                 total.switches += stats.switches;
                 total.switch_cases += stats.switch_cases;
+                total.superinstructions += stats.superinstructions;
+                total.superinstruction_handlers += stats.superinstruction_handlers;
+                total.unfused_bytecode_records += stats.unfused_bytecode_records;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -222,7 +255,8 @@ mod tests {
                 let context = Context::create();
                 let mut module = parse(&context, &ir);
                 util::set_native_test_target(&module);
-                let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+                let stats =
+                    transform(&mut module, &mut StdRng::seed_from_u64(seed), None, false).unwrap();
                 assert_eq!(stats.functions, 1);
                 assert_eq!(
                     (stats.switches, stats.switch_cases),
@@ -313,11 +347,17 @@ mod tests {
                 ret i32 %result
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
-            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
             assert_eq!(stats.functions, 4);
             assert_eq!((stats.switches, stats.switch_cases), (4, 6));
             assert_eq!(opcode_count(&module, InstructionOpcode::PtrToInt), 0);
@@ -398,11 +438,17 @@ mod tests {
                 ret i32 %quotient
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
-            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
             assert_eq!(stats.functions, 1);
             assert_eq!((stats.switches, stats.switch_cases), (2, 5));
             let engine = module
@@ -457,7 +503,7 @@ mod tests {
         let context = Context::create();
         let mut module = parse(&context, &switch_chain(15));
         util::set_native_test_target(&module);
-        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None, false).unwrap();
         assert_eq!(stats.functions, 1);
         assert_eq!(stats.bytecode_records, MAX_RECORDS);
         assert_eq!((stats.switches, stats.switch_cases), (31, 496));
@@ -514,6 +560,7 @@ mod tests {
                 &mut module,
                 &mut StdRng::seed_from_u64(42),
                 Some(&mut counts),
+                false,
             )
             .unwrap();
             assert_eq!(stats.functions, 0);
@@ -526,6 +573,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         &mut bridge,
                     )
                 },
@@ -557,10 +605,17 @@ mod tests {
                 &mut module,
                 &mut StdRng::seed_from_u64(seed),
                 Some(&mut counts),
+                false,
             )
             .unwrap();
-            transform(&mut repeat, &mut StdRng::seed_from_u64(seed), None).unwrap();
-            transform(&mut different, &mut StdRng::seed_from_u64(seed + 1), None).unwrap();
+            transform(&mut repeat, &mut StdRng::seed_from_u64(seed), None, false).unwrap();
+            transform(
+                &mut different,
+                &mut StdRng::seed_from_u64(seed + 1),
+                None,
+                false,
+            )
+            .unwrap();
             assert_eq!(stats.functions, 4);
             assert_eq!((stats.switches, stats.switch_cases), (4, 4));
             assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
@@ -568,7 +623,8 @@ mod tests {
             assert_eq!(module.print_to_string(), repeat.print_to_string());
             assert_ne!(globals(&module), globals(&different));
             let before = module.print_to_string();
-            let repeated = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            let repeated =
+                transform(&mut module, &mut StdRng::seed_from_u64(seed), None, false).unwrap();
             assert_eq!(repeated.functions, 0);
             assert_eq!((repeated.switches, repeated.switch_cases), (0, 0));
             assert_eq!(module.print_to_string(), before);
@@ -612,10 +668,410 @@ mod tests {
             .collect()
     }
 
+    fn modes() -> impl Iterator<Item = (u64, bool)> {
+        [0, 1, 42]
+            .into_iter()
+            .flat_map(|seed| [false, true].map(|enabled| (seed, enabled)))
+    }
+
+    fn bytecode_records(module: &Module<'_>) -> u64 {
+        module
+            .get_globals()
+            .filter(|global| {
+                global
+                    .get_name()
+                    .to_string_lossy()
+                    .ends_with(".lyra.vm.bytecode")
+            })
+            .map(|global| u64::from(global.get_value_type().into_array_type().len()))
+            .sum()
+    }
+
+    #[test]
+    fn superinstructions_typed_forwarding_and_compare_branches_execute() {
+        for width in [1, 7, 8, 16, 31, 32, 63, 64] {
+            let mask = u64::MAX >> (64 - width);
+            let input = if width == 64 { "%x" } else { "%narrow" };
+            let narrow = if width == 64 {
+                String::new()
+            } else {
+                format!("%narrow = trunc i64 %x to i{width}\n")
+            };
+            let result = if width == 64 {
+                "ret i64 %d".to_owned()
+            } else {
+                format!("%wide = zext i{width} %d to i64\nret i64 %wide")
+            };
+            let k = 7 & mask;
+            let m = 3 & mask;
+            let ir = format!(
+                "define i64 @candidate(i64 %x) {{\nentry:\n{narrow}\
+                 %a = add i{width} {input}, 1\n%b = xor i{width} %a, {k}\n\
+                 %c = mul i{width} %b, {m}\n%d = sub i{width} {k}, %c\n\
+                 %test = icmp ult i{width} %d, {m}\n\
+                 br i1 %test, label %yes, label %no\n\
+                 yes:\nret i64 77\nno:\n{result}\n}}\n"
+            );
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let plain = parse(&context, &ir);
+                util::set_native_test_target(&plain);
+                let mut ordinary = plain.clone();
+                let mut fused = plain.clone();
+                let old = transform(&mut ordinary, &mut StdRng::seed_from_u64(seed), None, false)
+                    .unwrap();
+                let new =
+                    transform(&mut fused, &mut StdRng::seed_from_u64(seed), None, true).unwrap();
+                assert_eq!(
+                    (new.superinstructions, new.superinstruction_handlers),
+                    (3, 3)
+                );
+                assert_eq!(old.superinstructions, 0);
+                assert_eq!(old.superinstruction_handlers, 0);
+                assert_eq!(old.unfused_bytecode_records, old.bytecode_records);
+                assert_eq!(new.unfused_bytecode_records, old.bytecode_records);
+                assert_eq!(old.register_slots - new.register_slots, 3);
+                assert_eq!(bytecode_records(&ordinary) - bytecode_records(&fused), 3);
+                for module in [&plain, &ordinary, &fused] {
+                    let engine = module
+                        .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                        .unwrap();
+                    unsafe {
+                        let call = engine
+                            .get_function::<unsafe extern "C" fn(u64) -> u64>("candidate")
+                            .unwrap();
+                        for x in [0u64, 1, 2, 3, 7, 127, 128, u64::MAX, 1 << 63] {
+                            let b = (x.wrapping_add(1) & mask) ^ k;
+                            let d = k.wrapping_sub(b.wrapping_mul(m)) & mask;
+                            let expected = if d < m { 77 } else { d };
+                            assert_eq!(call.call(x), expected, "i{width}, seed {seed}, x={x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superinstructions_share_exact_shapes_and_respect_both_caps() {
+        for distinct in [false, true] {
+            let sites = if distinct { 11 } else { 20 };
+            let mut operations = String::new();
+            let mut previous = "%x".to_owned();
+            for site in 0..sites {
+                let metadata = if distinct {
+                    format!(", !shape !{}", if site == 10 { 0 } else { site })
+                } else {
+                    String::new()
+                };
+                operations.push_str(&format!(
+                    "%a{site} = add i64 {previous}, 1{metadata}\n\
+                     %b{site} = xor i64 %a{site}, 7\n"
+                ));
+                previous = format!("%b{site}");
+            }
+            let metadata: String = if distinct {
+                (0..10)
+                    .map(|i| format!("!{i} = !{{!\"shape{i}\"}}\n"))
+                    .collect()
+            } else {
+                String::new()
+            };
+            let ir = format!(
+                "define i64 @candidate(i64 %x) {{\n{operations}ret i64 {previous}\n}}\n{metadata}"
+            );
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                util::set_native_test_target(&module);
+                let mut ordinary = module.clone();
+                let old = transform(&mut ordinary, &mut StdRng::seed_from_u64(seed), None, false)
+                    .unwrap();
+                let new =
+                    transform(&mut module, &mut StdRng::seed_from_u64(seed), None, true).unwrap();
+                let (pairs, shapes) = if distinct { (9, 8) } else { (16, 1) };
+                assert_eq!(
+                    (new.superinstructions, new.superinstruction_handlers),
+                    (pairs, shapes)
+                );
+                assert_eq!(old.register_slots - new.register_slots, pairs);
+                assert_eq!(old.bytecode_records - new.bytecode_records, pairs);
+                assert_eq!(
+                    bytecode_records(&ordinary) - bytecode_records(&module),
+                    pairs
+                );
+                assert_eq!(new.unfused_bytecode_records, 2 * sites + 1);
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let call = engine
+                        .get_function::<unsafe extern "C" fn(u64) -> u64>("candidate")
+                        .unwrap();
+                    for x in [0u64, 1, 17, u64::MAX] {
+                        let expected = (0..sites).fold(x, |value, _| value.wrapping_add(1) ^ 7);
+                        assert_eq!(call.call(x), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superinstructions_preserve_flags_and_distinguish_forwarding() {
+        // All inputs exercised below satisfy the signed/unsigned overflow and
+        // disjoint promises; flags on either half remain part of the shape.
+        let variants = [
+            ("add", "xor", false),
+            ("add nsw", "xor", false),
+            ("add nuw", "xor", false),
+            ("add nuw nsw", "xor", false),
+            ("add", "sub nsw", false),
+            ("add", "sub nuw", true),
+            ("and", "or disjoint", false),
+            ("and", "or", false),
+        ];
+        for (producer, consumer, right) in variants {
+            let (left, right_arg) = if right { ("12", "%a") } else { ("%a", "8") };
+            let first_constant = if producer == "and" { 7 } else { 1 };
+            let ir = format!(
+                "define i64 @candidate(i64 %x) {{\n\
+                 %a = {producer} i64 %x, {first_constant}\n\
+                 %b = {consumer} i64 {left}, {right_arg}\n\
+                 %c = xor i64 %b, 3\nret i64 %c\n}}\n"
+            );
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let plain = parse(&context, &ir);
+                util::set_native_test_target(&plain);
+                let mut module = plain.clone();
+                let stats =
+                    transform(&mut module, &mut StdRng::seed_from_u64(seed), None, true).unwrap();
+                assert_eq!(
+                    (stats.superinstructions, stats.superinstruction_handlers),
+                    (1, 1)
+                );
+                let expected_ir = body(&module, "candidate");
+                assert!(expected_ir.contains(&format!("{producer} i64")));
+                assert!(expected_ir.contains(&format!("{consumer} i64")));
+                let reference = plain
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type Call = unsafe extern "C" fn(u64) -> u64;
+                    let original = reference.get_function::<Call>("candidate").unwrap();
+                    let transformed = engine.get_function::<Call>("candidate").unwrap();
+                    for x in 0..8 {
+                        assert_eq!(
+                            transformed.call(x),
+                            original.call(x),
+                            "{producer}, {consumer}"
+                        );
+                    }
+                }
+            }
+        }
+        // Pair shapes differ by producer flags, consumer flags, and forwarding,
+        // not merely by the operation names or source result type.
+        let ir = r#"
+            define i32 @candidate(i32 %x) {
+                %a = add i32 %x, 1
+                %b = sub i32 %a, 2
+                %c = add nsw i32 %b, 1
+                %d = sub i32 %c, 2
+                %e = add i32 %d, 1
+                %f = sub nsw i32 %e, 2
+                %g = add i32 %f, 1
+                %h = sub i32 2, %g
+                ret i32 %h
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+        assert_eq!(
+            (stats.superinstructions, stats.superinstruction_handlers),
+            (4, 4)
+        );
+    }
+
+    #[test]
+    fn superinstructions_do_not_cross_effects_blocks_or_multiple_uses() {
+        for source in [
+            "%unused = sub i32 %x, 7\n%a = add i32 %x, 1\n%b = xor i32 %a, %a\nret i32 %b",
+            "%a = add i32 %x, 1\n%gap = sub i32 %x, 3\n%b = xor i32 %a, 2\nret i32 %b",
+            "%a = add i32 %x, 1\n%gap = load volatile i32, ptr %p\n%b = xor i32 %a, 2\nret i32 %b",
+            "%a = add i32 %x, 1\nstore volatile i32 %x, ptr %p\n%b = xor i32 %a, 2\nret i32 %b",
+            "%a = add i32 %x, 1\n%gap = call i32 @external(i32 %x)\n%b = xor i32 %a, 2\nret i32 %b",
+            "%a = add i32 %x, 1\nbr label %next\nnext:\n%b = xor i32 %a, 2\nret i32 %b",
+            "%a = add i32 %x, 1\n%b = udiv i32 %a, 2\n%c = xor i32 %b, 3\nret i32 %c",
+            "%a = add i32 %x, 1\n%b = shl i32 %a, 2\n%c = xor i32 %b, 3\nret i32 %c",
+            "%a = icmp eq ptr %p, null\nbr i1 %a, label %yes, label %no\nyes:\nret i32 1\nno:\nret i32 0",
+            "%a = icmp eq i32 %x, 0\n%b = select i1 %a, i32 1, i32 2\nbr i1 %a, label %yes, label %no\nyes:\nret i32 %b\nno:\nret i32 0",
+        ] {
+            let ir = format!("declare i32 @external(i32)\ndefine i32 @candidate(i32 %x, ptr %p) {{\n{source}\n}}\n");
+            let context = Context::create();
+            let mut ordinary = parse(&context, &ir);
+            let mut fused = ordinary.clone();
+            let old = transform(&mut ordinary, &mut StdRng::seed_from_u64(42), None, false).unwrap();
+            let new = transform(&mut fused, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+            assert_eq!(new.functions, 1, "{source}");
+            assert_eq!((new.superinstructions, new.superinstruction_handlers), (0, 0), "{source}");
+            assert_eq!(new.register_slots, old.register_slots);
+            assert_eq!(fused.print_to_string(), ordinary.print_to_string());
+        }
+    }
+
+    #[test]
+    fn superinstructions_use_actual_record_and_register_budgets() {
+        let parameters = (0..240)
+            .map(|i| format!("i32 %x{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut operations = String::new();
+        let mut previous = "%x0".to_owned();
+        for i in 0..20 {
+            operations.push_str(&format!("%v{i} = add i32 {previous}, 1\n"));
+            previous = format!("%v{i}");
+        }
+        let registers =
+            format!("define i32 @candidate({parameters}) {{\n{operations}ret i32 {previous}\n}}\n");
+        for (source, reason, pairs) in [
+            (switch_chain(30), "bytecode_budget", 15),
+            (registers, "register_budget", 10),
+        ] {
+            let context = Context::create();
+            let arguments = if reason == "bytecode_budget" {
+                "i32 11".to_owned()
+            } else {
+                (0..240)
+                    .map(|i| format!("i32 {}", if i == 0 { 11 } else { 0 }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let source = format!("{source}\ndefine i32 @budget_probe() {{\n%r = call i32 @candidate({arguments})\nret i32 %r\n}}\n");
+            let mut ordinary = parse(&context, &source);
+            util::set_native_test_target(&ordinary);
+            let mut fused = ordinary.clone();
+            let before = ordinary.print_to_string();
+            let mut counts = Counts::default();
+            let old = transform(
+                &mut ordinary,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+                false,
+            )
+            .unwrap();
+            assert_eq!(old.functions, 0);
+            assert_eq!(counts.skip_reasons.get(reason), Some(&1));
+            assert_eq!(ordinary.print_to_string(), before);
+            let new = transform(&mut fused, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+            assert_eq!(new.functions, 1);
+            assert_eq!(new.superinstructions, pairs);
+            if reason == "bytecode_budget" {
+                assert_eq!(new.bytecode_records, 512);
+                assert_eq!(new.unfused_bytecode_records, 527);
+            } else {
+                assert_eq!(new.register_slots, 251);
+            }
+            for module in [&ordinary, &fused] {
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let call = engine
+                        .get_function::<unsafe extern "C" fn() -> i32>("budget_probe")
+                        .unwrap();
+                    assert_eq!(
+                        call.call(),
+                        if reason == "bytecode_budget" { 41 } else { 31 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superinstructions_branch_metadata_and_duplicate_phi_edges() {
+        let ir = r#"
+            define i32 @candidate(i32 %x) {
+            entry:
+                %condition = icmp eq i32 %x, 0, !annotation !0
+                br i1 %condition, label %join, label %join, !prof !1
+            join:
+                %result = phi i32 [ %x, %entry ], [ %x, %entry ]
+                ret i32 %result
+            }
+            !0 = !{!"compare"}
+            !1 = !{!"branch_weights", i32 7, i32 11}
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut ordinary = parse(&context, ir);
+            util::set_native_test_target(&ordinary);
+            let mut fused = ordinary.clone();
+            let old =
+                transform(&mut ordinary, &mut StdRng::seed_from_u64(seed), None, false).unwrap();
+            let new = transform(&mut fused, &mut StdRng::seed_from_u64(seed), None, true).unwrap();
+            assert_eq!(
+                (new.superinstructions, new.superinstruction_handlers),
+                (1, 1)
+            );
+            assert_eq!(old.bytecode_records - new.bytecode_records, 1);
+            assert_eq!(old.register_slots - new.register_slots, 1);
+            let ir = fused.print_to_string().to_str().unwrap().to_owned();
+            assert!(ir.contains("!annotation"));
+            assert!(ir.contains("!prof"));
+            assert!(ir.contains("!\"branch_weights\", i32 7, i32 11"));
+            let engine = fused
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let call = engine
+                    .get_function::<unsafe extern "C" fn(i32) -> i32>("candidate")
+                    .unwrap();
+                for x in [i32::MIN, -1, 0, 1, i32::MAX] {
+                    assert_eq!(call.call(x), x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superinstructions_leave_cfg_and_unknown_branch_metadata_unfused() {
+        for metadata in [
+            "!llvm.loop !0\n}\n!0 = distinct !{!0}",
+            "!make.implicit !0\n}\n!0 = !{}",
+            "!custom !0\n}\n!0 = !{!\"unknown\"}",
+        ] {
+            let ir = format!(
+                "define i32 @candidate(i32 %x) {{\nentry:\n\
+                 %a = add i32 %x, 1\nbr label %loop\nloop:\n\
+                 %condition = icmp eq i32 %a, 0\n\
+                 br i1 %condition, label %loop, label %exit, {}",
+                metadata.replace("\n}", "\nexit:\nret i32 %a\n}")
+            );
+            let context = Context::create();
+            let mut ordinary = parse(&context, &ir);
+            let mut fused = ordinary.clone();
+            transform(&mut ordinary, &mut StdRng::seed_from_u64(42), None, false).unwrap();
+            let stats = transform(&mut fused, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(
+                (stats.superinstructions, stats.superinstruction_handlers),
+                (0, 0)
+            );
+            assert_eq!(fused.print_to_string(), ordinary.print_to_string());
+        }
+    }
+
     #[test]
     fn native_optimized_fixture_preserves_typed_registers_effects_and_calls() {
         for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
-            for seed in [0, 1, 42] {
+            for (seed, superinstructions) in modes() {
                 let context = Context::create();
                 let mut module = parse(&context, FIXTURE);
                 util::set_native_test_target(&module);
@@ -626,6 +1082,7 @@ mod tests {
                     &mut module,
                     &mut StdRng::seed_from_u64(seed),
                     Some(&mut counts),
+                    superinstructions,
                 )
                 .unwrap();
                 assert_eq!(stats.functions, 4);
@@ -794,15 +1251,20 @@ mod tests {
                 ret i32 %result
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
             let baseline = module.clone();
             assert_eq!(
-                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
-                    .unwrap()
-                    .functions,
+                transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions
+                )
+                .unwrap()
+                .functions,
                 1
             );
             for executable in [&baseline, &module] {
@@ -859,15 +1321,20 @@ mod tests {
                 ret i64 %result
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
             let baseline = module.clone();
             assert_eq!(
-                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
-                    .unwrap()
-                    .functions,
+                transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions
+                )
+                .unwrap()
+                .functions,
                 2
             );
             for executable in [&baseline, &module] {
@@ -993,22 +1460,25 @@ mod tests {
             Some("block_budget"),
         ));
         for (ir, reason) in inputs {
-            let context = Context::create();
-            let mut module = parse(&context, &ir);
-            let before = module.print_to_string();
-            let mut counts = Counts::default();
-            let stats = transform(
-                &mut module,
-                &mut StdRng::seed_from_u64(42),
-                Some(&mut counts),
-            )
-            .unwrap();
-            assert_eq!(stats.functions, 0, "{ir}");
-            assert_eq!((stats.switches, stats.switch_cases), (0, 0));
-            assert_eq!(counts.considered, counts.skipped);
-            assert_eq!(module.print_to_string(), before, "{ir}");
-            if let Some(reason) = reason {
-                assert_eq!(counts.skip_reasons.get(reason), Some(&1), "{ir}");
+            for superinstructions in [false, true] {
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                let before = module.print_to_string();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(42),
+                    Some(&mut counts),
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 0, "{ir}");
+                assert_eq!((stats.switches, stats.switch_cases), (0, 0));
+                assert_eq!(counts.considered, counts.skipped);
+                assert_eq!(module.print_to_string(), before, "{ir}");
+                if let Some(reason) = reason {
+                    assert_eq!(counts.skip_reasons.get(reason), Some(&1), "{ir}");
+                }
             }
         }
     }
@@ -1017,14 +1487,29 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, &mut stats) },
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, &mut stats) },
             -1
         );
+        let context = Context::create();
+        let module = parse(&context, &candidate("candidate", "", ""));
+        let before = module.print_to_string();
+        assert_eq!(
+            unsafe {
+                lyra_virtualize_function(
+                    module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
+                    2,
+                    &mut stats,
+                )
+            },
+            -1
+        );
+        assert_eq!(module.print_to_string(), before);
     }
 
     #[test]
     fn seeded_bytecode_module_budget_and_repeat_application() {
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let source: String = (0..6)
                 .map(|i| candidate(&format!("f{i}"), "", ""))
@@ -1038,10 +1523,23 @@ mod tests {
                 &mut module,
                 &mut StdRng::seed_from_u64(seed),
                 Some(&mut counts),
+                superinstructions,
             )
             .unwrap();
-            transform(&mut repeat, &mut StdRng::seed_from_u64(seed), None).unwrap();
-            transform(&mut different, &mut StdRng::seed_from_u64(seed + 1), None).unwrap();
+            transform(
+                &mut repeat,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            transform(
+                &mut different,
+                &mut StdRng::seed_from_u64(seed + 1),
+                None,
+                superinstructions,
+            )
+            .unwrap();
             assert_eq!(stats.functions, MAX_FUNCTIONS);
             assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
             assert_eq!([body(&module, "f4"), body(&module, "f5")], before_tail);
@@ -1050,14 +1548,21 @@ mod tests {
             // Generated VM bodies are excluded, and the module-wide cap also
             // prevents a repeated invocation from growing beyond four VMs.
             let mut fixture = parse(&context, FIXTURE);
-            transform(&mut fixture, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            transform(
+                &mut fixture,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
             let before = fixture.print_to_string();
             let mut repeated = Counts::default();
             assert_eq!(
                 transform(
                     &mut fixture,
                     &mut StdRng::seed_from_u64(seed),
-                    Some(&mut repeated)
+                    Some(&mut repeated),
+                    superinstructions,
                 )
                 .unwrap()
                 .functions,
@@ -1110,8 +1615,11 @@ mod tests {
                 format!("%v{i} = call i32 @native{i}({arguments})\n")
             })
             .collect();
-        let growth =
-            format!("{declarations}define i32 @candidate(i32 %x) {{\n{calls}ret i32 %v99\n}}\n");
+        let growth = format!(
+            "{declarations}define i32 @candidate(i32 %x) {{\n\
+             %pair_first = add i32 %x, 1\n%pair_second = xor i32 %pair_first, 7\n\
+             {calls}ret i32 %v99\n}}\n"
+        );
         for (source, reason) in [
             (
                 registers.replace(
@@ -1131,20 +1639,23 @@ mod tests {
             (records, "bytecode_budget"),
             (growth, "growth_budget"),
         ] {
-            let context = Context::create();
-            let mut module = parse(&context, &source);
-            let before = module.print_to_string();
-            let mut counts = Counts::default();
-            let stats = transform(
-                &mut module,
-                &mut StdRng::seed_from_u64(42),
-                Some(&mut counts),
-            )
-            .unwrap();
-            assert_eq!(stats.functions, 0);
-            assert_eq!((stats.switches, stats.switch_cases), (0, 0));
-            assert_eq!(counts.skip_reasons.get(reason), Some(&1));
-            assert_eq!(module.print_to_string(), before);
+            for superinstructions in [false, true] {
+                let context = Context::create();
+                let mut module = parse(&context, &source);
+                let before = module.print_to_string();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(42),
+                    Some(&mut counts),
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 0);
+                assert_eq!((stats.switches, stats.switch_cases), (0, 0));
+                assert_eq!(counts.skip_reasons.get(reason), Some(&1));
+                assert_eq!(module.print_to_string(), before);
+            }
         }
     }
 
@@ -1152,11 +1663,17 @@ mod tests {
     fn zero_register_control_flow_does_not_abort_other_functions() {
         let ir = "define void @empty() {\nentry:\nbr label %a\na:\nbr label %b\nb:\nbr label %exit\nexit:\nret void\n}\n".to_owned()
             + &candidate("candidate", "", "call void @empty()");
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, &ir);
             util::set_native_test_target(&module);
-            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
             assert_eq!(stats.functions, 2);
             let engine = module
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
@@ -1188,15 +1705,20 @@ mod tests {
                 ret ptr %result
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
             let baseline = module.clone();
             assert_eq!(
-                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
-                    .unwrap()
-                    .functions,
+                transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions
+                )
+                .unwrap()
+                .functions,
                 1
             );
             for executable in [&baseline, &module] {
@@ -1280,14 +1802,19 @@ mod tests {
                 ret i64 %value
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut source = parse(&context, &(FIXTURE.to_owned() + native));
             util::set_native_test_target(&source);
             assert_eq!(
-                transform(&mut source, &mut StdRng::seed_from_u64(seed), None)
-                    .unwrap()
-                    .functions,
+                transform(
+                    &mut source,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions
+                )
+                .unwrap()
+                .functions,
                 4
             );
             let protected: Vec<_> = VM_FUNCTIONS
@@ -1401,15 +1928,20 @@ mod tests {
                 ret i32 %result
             }
         "#;
-        for seed in [0, 1, 42] {
+        for (seed, superinstructions) in modes() {
             let context = Context::create();
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
             let baseline = module.clone();
             assert_eq!(
-                transform(&mut module, &mut StdRng::seed_from_u64(seed), None)
-                    .unwrap()
-                    .functions,
+                transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions
+                )
+                .unwrap()
+                .functions,
                 2
             );
             let narrow = module.get_function("narrow").unwrap();

@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 array-probe = []
+vm-super-probe = []
 
 [lib]
 name = "test_dll"

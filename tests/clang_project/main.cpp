@@ -48,6 +48,12 @@ int main(int argc, char **) {
         if (lyra_c_array_lookup(index) != array_expected[index & 7u]
             || lyra_cpp_array_lookup(index) != array_expected[index & 7u]) return 4;
     }
+    const uint32_t vm_inputs[] = {0, 11, 0xffffffffu};
+    const uint32_t vm_expected[] = {0x0f0f0f15u, 0x0f0f0efau, 0xf0f0f0f6u};
+    for (unsigned i = 0; i != 3; ++i) {
+        if (lyra_c_vm_probe(vm_inputs[i]) != vm_expected[i]
+            || lyra_cpp_vm_probe(vm_inputs[i]) != vm_expected[i]) return 5;
+    }
     std::printf("clang native: %u revision=%d\n", lyra_c_algorithm(static_cast<unsigned>(argc)), lyra_revision());
     return 0;
 }

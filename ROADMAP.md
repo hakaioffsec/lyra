@@ -19,6 +19,12 @@ evaluator. It retains the original function ABI
 and uses private bytecode and per-invocation typed register storage, with bounded
 function selection and IR growth. Unsupported functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
+Optional `--vm-superinstructions` requires `--virtualize` and fuses adjacent
+integer-operation or integer compare/branch pairs within a block. It removes
+one bytecode record and intermediate register per selected pair, sharing exact
+handler shapes. Existing unfused VM behavior remains available; memory/call
+boundaries, source semantics and VM budgets remain intact. Native runtime and
+code-size tradeoffs need measurement; fusion does not hide recovered semantics.
 Constant blinding uses a pure tied-register barrier and XOR decoding for literal
 8/16/32/64-bit integers on x86-64 and AArch64/ARM64 module triples, with no host
 fallback for missing or unsupported targets. Its eight-site/function and
@@ -108,9 +114,9 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **VM super-instructions and handler diversification:** fuse bounded operation
-  sequences and diversify handler implementations. Preserve reached-only effects,
-  typed pointers and native call behavior; measure dispatch savings and code growth.
+- **VM handler diversification:** diversify implementations of shared VM handlers.
+  Bounded super-instructions now ship as an optional VM modifier; broader fusion
+  patterns need separate semantic and cost qualification.
 - **Bounded block duplication:** diversify equivalent regions within a function,
   distinct from whole-function cloning. Repair PHIs/dominance and preserve effects;
   do not import external RNG calls or shared runtime state merely to choose a path.

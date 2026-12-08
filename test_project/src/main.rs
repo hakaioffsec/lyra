@@ -56,6 +56,12 @@ fn array_lookup(index: u32) -> u32 {
     ARRAY_VALUES[(index & 7) as usize].swap_bytes()
 }
 
+#[cfg(feature = "vm-super-probe")]
+#[inline(never)]
+fn vm_super_probe(value: u32) -> u32 {
+    (value ^ 0x5a5a_5a5a).wrapping_mul(3).wrapping_add(7)
+}
+
 #[inline(never)]
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
@@ -127,6 +133,10 @@ fn secret_check(val: i32) -> bool {
 fn main() {
     if benchmark::run_cli() {
         return;
+    }
+    #[cfg(feature = "vm-super-probe")]
+    for (input, expected) in [(0, 0x0f0f_0f15), (11, 0x0f0f_0efa), (u32::MAX, 0xf0f0_f0f6)] {
+        assert_eq!(vm_super_probe(black_box(input)), expected);
     }
     #[cfg(feature = "array-probe")]
     for (index, expected) in [

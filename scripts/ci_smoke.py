@@ -116,6 +116,21 @@ ARRAY_PROFILES = {"plain": None, "no-passes": [],
                   "all-fourteen-array-advanced": ARRAY_ADVANCED_FLAGS}
 IMPORT_ARRAY_PROFILES = {"all-fifteen": [*import_flags(), *ARRAY_FLAGS],
                          "all-fifteen-advanced": [*import_flags(), *ARRAY_ADVANCED_FLAGS]}
+IMPORT_ARRAY_PROFILES.update({name + "-super": [*flags, "--vm-superinstructions"]
+                              for name, flags in IMPORT_ARRAY_PROFILES.items()})
+VM_SUPER_PROFILES = {
+    "vm-super": ["--virtualize", "--vm-superinstructions"],
+    **{name + "-super": [*flags, "--vm-superinstructions"]
+       for name, flags in VM_SWITCH_PROFILES.items() if name != "virtualize"},
+    "all-twelve-gep-super": [*GEP_FLAGS, "--vm-superinstructions"],
+    "all-twelve-gep-advanced-super": [*GEP_ADVANCED_FLAGS, "--vm-superinstructions"],
+    "all-thirteen-global-super": [*GLOBAL_FLAGS, "--vm-superinstructions"],
+    "all-thirteen-global-advanced-super": [*GLOBAL_ADVANCED_FLAGS, "--vm-superinstructions"],
+    "all-fourteen-array-super": [*ARRAY_FLAGS, "--vm-superinstructions"],
+    "all-fourteen-array-advanced-super": [*ARRAY_ADVANCED_FLAGS, "--vm-superinstructions"],
+}
+VM_SWITCH_PROFILES.update(VM_SUPER_PROFILES)
+VM_SUPER_FUNCTIONS = ("vm_super_timed", "vm_super_effects", "vm_super_calls", "vm_super_switch")
 ARRAY_GLOBALS = ("array_bytes", "array_halves", "array_words", "array_longs",
                  "array_nested", "array_rust", "array_copies", "array_memorynone")
 ARRAY_READERS = ("array_timed", "array_read16", "array_read32", "array_read64",
@@ -147,6 +162,27 @@ CANARIES = {
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+def coverage_passes(flags):
+    return {flag[2:] for flag in flags if flag != "--vm-superinstructions"}
+
+
+def validate_vm_stats(row, enabled):
+    count = row["transformed"]
+    for key, bound in (("bytecode_records", 512), ("register_slots", 256),
+                       ("handlers", 512), ("instructions_added", 4096),
+                       ("superinstructions", 16), ("superinstruction_handlers", 8)):
+        require(type(row[key]) is int and 0 <= row[key] <= bound * count,
+                f"VM exceeded {key} successful-function budget: {row}")
+    require(row["superinstruction_handlers"] <= row["superinstructions"]
+            and row["superinstruction_handlers"] <= row["handlers"]
+            and type(row["unfused_bytecode_records"]) is int
+            and row["unfused_bytecode_records"] == row["bytecode_records"] + row["superinstructions"],
+            f"invalid VM fusion accounting: {row}")
+    if not enabled:
+        require(row["superinstructions"] == row["superinstruction_handlers"] == 0,
+                f"legacy VM unexpectedly fused source operations: {row}")
+
 
 
 def clean_environment(llvm_bin):
@@ -291,10 +327,11 @@ class Runner:
         for binary in (self.lyra, self.lyra.with_name("lyra_wrapper" + EXE), self.lyra.with_name("lyra_linker" + EXE)):
             require(binary.is_file(), f"missing native binary: {binary}; build cargo --bins first")
 
-    def execute(self, directory, artifact, fixture, *, label="runtime", array_probe=False):
+    def execute(self, directory, artifact, fixture, *, label="runtime", array_probe=False, vm_super_probe=False):
         command = [artifact] if fixture == "test_project" else [
             sys.executable, ROOT / "scripts/probe_cdylib.py", artifact,
-            *(["--array-probe"] if array_probe else [])]
+            *(["--array-probe"] if array_probe else []),
+            *(["--vm-super-probe"] if vm_super_probe else [])]
         actual, stderr = self.run(directory, label, command, cwd=directory, timeout=30, capture=True)
         expected = STDOUT if fixture == "test_project" else b"cdylib ABI and loader-time greeting passed\n"
         # Windows Python writes CRLF; accept only that platform's newline encoding.
@@ -336,6 +373,21 @@ class Runner:
 
             if not self.case(f"{fixture}/array-baseline/seed-0", array_baseline):
                 return
+            def super_baseline(directory):
+                for array in (False, True):
+                    features = "vm-super-probe,array-probe" if array else "vm-super-probe"
+                    self.run(directory, f"cargo-super-baseline-{array}",
+                             ["cargo", "build", "--locked", "--release", "--target", self.target,
+                              "--features", features, *(["--bin", "test_project"] if is_bin else ["--lib"])],
+                             cwd=project)
+                    artifact = directory / artifact_name
+                    shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
+                    require(self.execute(directory, artifact, fixture, label=f"runtime-{array}",
+                                         array_probe=array, vm_super_probe=True) == baseline_stdout,
+                            "feature-enabled VM super baseline changed public output")
+
+            if not self.case(f"{fixture}/vm-super-baseline/seed-0", super_baseline):
+                return
             profiles = [("no-passes", [])]
             if suite == "full":
                 profiles += [(flag[2:], [flag]) for flag in FLAGS]
@@ -351,6 +403,7 @@ class Runner:
                          ("all-thirteen-global-advanced", GLOBAL_ADVANCED_FLAGS),
                          *[(name, flags) for name, flags in ARRAY_PROFILES.items()
                            if name not in ("plain", "no-passes")]]
+            profiles += list(VM_SUPER_PROFILES.items())
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -359,10 +412,14 @@ class Runner:
                                    "--crate-type", "bin" if is_bin else "cdylib", "--seed", str(seed), "--keep-temps", *flags]
                         if is_bin:
                             command += ["--bin", "test_project"]
-                        if "--array-encode" in flags:
-                            command += ["--features", "array-probe"]
+                        features = (["array-probe"] if "--array-encode" in flags else [])
+                        if "--vm-superinstructions" in flags:
+                            features.append("vm-super-probe")
+                        if features:
+                            command += ["--features", ",".join(features)]
                         previous = self.env.get("LYRA_COVERAGE")
-                        if any(flag in flags for flag in ("--gep-offset", "--indirect-global", "--array-encode")):
+                        if any(flag in flags for flag in ("--gep-offset", "--indirect-global", "--array-encode",
+                                                          "--vm-superinstructions")):
                             self.env["LYRA_COVERAGE"] = "1"
                         try:
                             self.run(directory, "lyra", command, cwd=project)
@@ -400,10 +457,16 @@ class Runner:
                                        (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                        if line.startswith("LYRA_COVERAGE ")]
                             self.array_cargo_coverage(ir_files, records)
+                        if "--vm-superinstructions" in flags:
+                            records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
+                                       (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
+                                       if line.startswith("LYRA_COVERAGE ")]
+                            self.vm_super_cargo_coverage(ir_files, records)
                         for index, ir in enumerate(ir_files):
                             self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
                                      "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
-                        actual = self.execute(directory, artifact, fixture, array_probe="--array-encode" in flags)
+                        actual = self.execute(directory, artifact, fixture, array_probe="--array-encode" in flags,
+                                              vm_super_probe="--vm-superinstructions" in flags)
                         require(actual == baseline_stdout, "transformed runtime differs from baseline")
                         if "--string-enc" in flags:
                             require(CANARIES[fixture] not in artifact.read_bytes(), "encrypted artifact retains the full plaintext canary")
@@ -798,6 +861,7 @@ class Runner:
                 ("normalized-crates", ["hyphen_app", "hyphen_lib"], {"hyphen_app", "hyphen_lib"}, ["--string-enc"]),
                 ("library-only", ["hyphen-lib"], {"hyphen_lib"}, ["--string-enc"]),
                 ("library-vm", ["hyphen-lib"], set(), ["--virtualize"]),
+                ("library-vm-super", ["hyphen-lib"], set(), ["--virtualize", "--vm-superinstructions"]),
                 ("library-constant-blind", ["hyphen-lib"], set(), ["--constant-blind"]),
                 ("library-gep-offset", ["hyphen-lib"], set(), ["--gep-offset"]),
                 ("library-indirect-global", ["hyphen-lib"], set(), ["--indirect-global"]),
@@ -830,6 +894,11 @@ class Runner:
                             virtualized = [row for row in records if row["pass"] == "virtualize"]
                             require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
                                     "VM must transform the selected target library, not its host build dependency")
+                            validate_vm_stats(virtualized[0], "--vm-superinstructions" in flags)
+                            require(virtualized[0]["superinstructions"]
+                                    == virtualized[0]["superinstruction_handlers"]
+                                    == (1 if "--vm-superinstructions" in flags else 0),
+                                    "selected library's three-ALU vm_probe must yield exactly one pair/handler")
                         if "--constant-blind" in flags:
                             blinded = [row for row in records if row["pass"] == "constant-blind"]
                             require(len(blinded) == 1 and blinded[0]["transformed"] == 5,
@@ -883,6 +952,9 @@ class Runner:
                     self.env[key] = value
         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                    for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
+        for row in records:
+            if row["pass"] == "virtualize":
+                validate_vm_stats(row, "--vm-superinstructions" in flags)
         (directory / "coverage.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
         return output, records
 
@@ -989,8 +1061,8 @@ class Runner:
         coverage = None
         if flags is not None:
             ir, records = self.native_transform(directory, original, flags, seed)
-            require(len(records) == len(flags) and {row["pass"] for row in records}
-                    == {flag[2:] for flag in flags}, "missing or unexpected switch profile coverage records")
+            require(len(records) == len(coverage_passes(flags)) and {row["pass"] for row in records}
+                    == coverage_passes(flags), "missing or unexpected switch profile coverage records")
             functions = {name: True for name in ("switch_sparse", "switch_duplicates", "switch_loop",
                          "switch_wide", "switch_i1", "switch_empty", "switch_i16", "switch_max")}
             functions.update(switch_wide128=False, switch_overlimit=False)
@@ -1094,8 +1166,8 @@ class Runner:
         ir, records, coverage = original, [], None
         if flags is not None:
             ir, records = self.native_transform(directory, original, flags, seed)
-            require(len(records) == len(flags) and {row["pass"] for row in records}
-                    == {flag[2:] for flag in flags}, "missing or unexpected VM switch profile coverage records")
+            require(len(records) == len(coverage_passes(flags)) and {row["pass"] for row in records}
+                    == coverage_passes(flags), "missing or unexpected VM switch profile coverage records")
             coverage = self.vm_coverage(ir, records, VM_SWITCH_FUNCTIONS, switches=8, cases=31)
             if flags == ["--virtualize"]:
                 require(coverage["considered"] == 6 and coverage["skipped"] == 2
@@ -1130,6 +1202,154 @@ class Runner:
             for seed in (0, 1, 42):
                 self.case(f"vm-switches/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.vm_switch_probe(directory, state, flags, seed)}))
+
+    def vm_super_cargo_coverage(self, ir_files, records):
+        rows = [row for row in records if row["pass"] == "virtualize"]
+        require(bool(rows), "feature-enabled Cargo profile emitted no VM coverage")
+        for row in rows:
+            validate_vm_stats(row, True)
+        require(sum(row["superinstructions"] for row in rows) > 0,
+                "feature-enabled Cargo profile did not fuse any actual source operations")
+        found = False
+        for ir in ir_files:
+            text = ir.read_text(encoding="utf-8")
+            for match in re.finditer(r"^define\b[^\n]*@([^\n(]*vm_super_probe[^\n(]*)\([^\n]*\n(.*?)^}",
+                                     text, re.MULTILINE | re.DOTALL):
+                if "vm.super.binary" in match[2] and ".lyra.vm.bytecode" in match[2]:
+                    found = True
+        require(found, "feature-enabled Cargo probe itself must retain a paired VM handler")
+
+    def vm_super_prepare(self, directory):
+        prepared = self.switch_prepare(directory, "vm_superinstructions")
+        if os.name != "nt":
+            prepared["toolchain"] = [*prepared["toolchain"], "-pthread"]
+        return prepared
+
+    def vm_super_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records, coverage = original, [], None
+        enabled = "--vm-superinstructions" in (flags or [])
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(coverage_passes(flags))
+                    and {row["pass"] for row in records} == coverage_passes(flags),
+                    "VM super modifier must not produce a separate coverage stage")
+            coverage = self.vm_coverage(ir, records, VM_SUPER_FUNCTIONS, switches=1, cases=3)
+            require(coverage["superinstructions"] == (22 if enabled else 0)
+                    and coverage["superinstruction_handlers"] == (7 if enabled else 0),
+                    f"wrong exact source-order capped pair/shared-shape counts: {coverage}")
+            text = ir.read_text(encoding="utf-8")
+            register_slots = {}
+            for name, expected in zip(VM_SUPER_FUNCTIONS, (1, 2, 2, 2)):
+                body = self.gep_function(text, name)
+                handlers = len(re.findall(r"^vm\.super\.(?:binary|branch)[\w.]*:", body, re.MULTILINE))
+                require(handlers == (expected if enabled else 0),
+                        f"{name}: expected shared handlers, not per-site native growth: {handlers}")
+                register_slots[name] = sum(int(count) for count in re.findall(
+                    r"%vm\.registers[\w.]* = alloca \[(\d+) x (?:i\d+|ptr)\]", body))
+            require(sum(register_slots.values()) == coverage["register_slots"],
+                    "actual typed-register arrays differ from VM slot coverage")
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory,
+                                  timeout=30, capture=True)
+        actual = stdout.replace(b"\r\n", b"\n") if os.name == "nt" else stdout
+        require(actual == b"VM superinstructions ok\n" and not stderr,
+                f"VM super optimized ABI/effect/reentry/concurrency oracle failed: {stdout!r}, {stderr!r}")
+        optimized = (directory / "optimized.ll").read_text(encoding="utf-8")
+        timed = self.gep_function(optimized, "vm_super_timed")
+        interpreter = ".lyra.vm.bytecode" in timed and bool(re.search(r"\bswitch i32\b", timed))
+        paired = bool(re.search(r"^vm\.super\.binary[\w.]*:", timed, re.MULTILINE))
+        if flags is not None:
+            require(interpreter and paired == enabled,
+                    "actual timed function lost its optimized interpreter or paired handler")
+        if enabled:
+            pair = re.search(r"^vm\.super\.binary[\w.]*:[^\n]*\n(.*?)(?=^\S|\Z)",
+                             timed, re.MULTILINE | re.DOTALL)
+            require(pair is not None and re.search(r"\badd i32\b", pair[1])
+                    and re.search(r"\bxor i32\b", pair[1]),
+                    "timed optimized paired handler must retain both original ALU operations")
+        disassembly, _ = self.run(directory, "native-disassembly",
+                                 [self.llvm_bin / ("llvm-objdump" + EXE), "--disassemble", "--show-all-symbols",
+                                  directory / "native.o"], timeout=30, capture=True)
+        machine = re.search(r"^([0-9a-f]+) <_?vm_super_timed>:\n"
+                            r"(?:\n*\1 <[^>]+>:\n)*(.*?)(?=^[0-9a-f]+ <|\Z)",
+                            disassembly.decode(), re.MULTILINE | re.DOTALL)
+        require(machine is not None, "native disassembly lost the actual timed function")
+        encoded = re.findall(r"^\s*[0-9a-f]+:\s+((?:(?:[0-9a-f]{8}|[0-9a-f]{2})\s+)+)",
+                             machine[2], re.MULTILINE)
+        timed_code_bytes = sum(len("".join(raw.split())) // 2 for raw in encoded)
+        require(timed_code_bytes > 0, "timed native disassembly has no instruction-byte evidence")
+        size_text, _ = self.run(directory, "native-sections",
+                                [self.llvm_bin / ("llvm-size" + EXE), "--format=sysv", "--radix=10",
+                                 directory / "native.o"], timeout=30, capture=True)
+        sections = {}
+        for line in size_text.decode().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
+                sections[fields[0]] = int(fields[1])
+        require(bool(sections), "missing native object section-size evidence")
+        bytecode = {}
+        for name, count in re.findall(r"^@(\w+)\.lyra\.vm\.bytecode\s*=\s*[^\n]*?\[(\d+) x \[16 x i32\]\]",
+                                      ir.read_text(encoding="utf-8"), re.MULTILINE):
+            bytecode[name] = int(count) * 64
+        if coverage:
+            require(set(bytecode) == set(VM_SUPER_FUNCTIONS)
+                    and sum(bytecode.values()) == coverage["bytecode_records"] * 64,
+                    "emitted bytecode data must match actual coverage records")
+        samples = []
+        for repeat in range(cost_runs):
+            output, err = self.run(directory, f"timed-{repeat}", [artifact, "--bench"],
+                                   cwd=directory, timeout=10, capture=True)
+            sample = json.loads(output)
+            require(not err and sample["calls"] == 2000 and sample["rounds"] == 4
+                    and type(sample["work_ns"]) is int and sample["work_ns"] > 0,
+                    "invalid timed function microbenchmark")
+            samples.append(sample)
+        return {"coverage": records, "vm_coverage": coverage, "oracle_stdout": actual.decode(),
+                "timed_function": "vm_super_timed", "optimized_interpreter": interpreter,
+                "optimized_paired_handler": paired, "bytecode_bytes_by_function": bytecode,
+                "register_slots": coverage["register_slots"] if coverage else 0,
+                "register_slots_by_function": register_slots if coverage else {},
+                "timed_native_instruction_bytes_including_padding": timed_code_bytes,
+                "section_bytes": sections, "file_bytes": artifact.stat().st_size,
+                "native_work_samples": samples, "disassembly": str((directory / "native-disassembly.stdout.log")
+                                                                   .relative_to(self.output)),
+                "optimized_ir": str((directory / "optimized.ll").relative_to(self.output))}
+
+    def virtualization_superinstructions(self, *, seeds=(0, 1, 42), profiles=None, cost_runs=0):
+        profiles = profiles if profiles is not None else {"plain": None, "vm": ["--virtualize"],
+                                                          **VM_SUPER_PROFILES}
+        state, measurements = {}, {}
+        self.report["vm_super_probe"] = {"profiles": profiles, "seeds": list(seeds),
+                                        "measurements": measurements, "native_target": self.target,
+                                        "timing_scope": "2000 direct vm_super_timed calls, four rounds each; no speedup claim"}
+        if not self.case("vm-superinstructions/setup", lambda directory: state.update(self.vm_super_prepare(directory))):
+            return
+        for profile, flags in profiles.items():
+            for seed in ((0,) if flags is None else seeds):
+                def probe(directory):
+                    result = self.vm_super_probe(directory, state, flags, seed, cost_runs=cost_runs)
+                    baseline = measurements.get("plain/seed-0")
+                    if baseline:
+                        require(result["oracle_stdout"] == baseline["oracle_stdout"],
+                                "VM super oracle differs from plain optimized execution")
+                    legacy = measurements.get(f"vm/seed-{seed}")
+                    if legacy and "--vm-superinstructions" in (flags or []):
+                        before, after = legacy["vm_coverage"], result["vm_coverage"]
+                        require(before["bytecode_records"] - after["bytecode_records"] == 22
+                                and before["register_slots"] - after["register_slots"] == 22
+                                and before["bytecode_records"] == after["unfused_bytecode_records"],
+                                "fusion must eliminate exactly one register and record per selected pair")
+                        for name, saved in zip(VM_SUPER_FUNCTIONS, (16, 2, 2, 2)):
+                            require(legacy["register_slots_by_function"][name]
+                                    - result["register_slots_by_function"][name] == saved
+                                    and legacy["bytecode_bytes_by_function"][name]
+                                    - result["bytecode_bytes_by_function"][name] == saved * 64,
+                                    f"{name}: incorrect per-function intermediate-slot/bytecode savings")
+                    measurements[f"{profile}/seed-{seed}"] = result
+                self.case(f"vm-superinstructions/{profile}/seed-{seed}", probe)
 
     def ir_name_boundary(self):
         source = (ROOT / "tests/long_names.ir.in").read_text().replace("__LONG_LABEL__", "L" * 1024)
@@ -1265,12 +1485,13 @@ class Runner:
                     ("vm-constant", ["--virtualize", "--constant-blind"]),
                     ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
                     ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
+        profiles += list(VM_SUPER_PROFILES.items())
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"virtualize": 4} if flags else None
                 self.case(f"vm-virtualization/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
-                                                           expected))
+                                                           expected, optimize="--vm-superinstructions" in flags))
 
     def virtualization_unwind(self):
         source = (ROOT / "tests/vm_unwind.ir").read_text()
@@ -1280,6 +1501,7 @@ class Runner:
                     ("virtualize", ["--virtualize"]),
                     ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
                     ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
+        profiles += list(VM_SUPER_PROFILES.items())
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {}
@@ -1289,7 +1511,7 @@ class Runner:
                     expected["constant-blind"] = 0 if "--virtualize" in flags else 2
                 self.case(f"vm-unwind/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
-                                                           expected, support))
+                                                           expected, support, optimize="--vm-superinstructions" in flags))
 
     def constant_blinding(self):
         source = (ROOT / "tests/constant_blinding.ir").read_text(encoding="utf-8")
@@ -1438,8 +1660,8 @@ class Runner:
         ir, records = original, []
         if flags is not None:
             ir, records = self.native_transform(directory, original, flags, seed)
-            require(len(records) == len(flags) and {row["pass"] for row in records}
-                    == {flag[2:] for flag in flags}, "missing or unexpected GEP profile coverage")
+            require(len(records) == len(coverage_passes(flags)) and {row["pass"] for row in records}
+                    == coverage_passes(flags), "missing or unexpected GEP profile coverage")
         coverage = self.gep_coverage(ir, records, flags)
         if flags == ["--gep-offset"]:
             before = len(re.findall(r"^  [^ ;\n]", original.read_text(encoding="utf-8"), re.MULTILINE))
@@ -1649,8 +1871,8 @@ class Runner:
         ir, records = original, []
         if flags is not None:
             ir, records = self.native_transform(directory, original, flags, seed)
-            require(len(records) == len(flags) and {row["pass"] for row in records}
-                    == {flag[2:] for flag in flags}, "missing or unexpected global profile coverage")
+            require(len(records) == len(coverage_passes(flags)) and {row["pass"] for row in records}
+                    == coverage_passes(flags), "missing or unexpected global profile coverage")
         coverage = self.global_coverage(ir, records, flags)
         if flags == ["--indirect-global"]:
             before, after = original.read_text(encoding="utf-8"), ir.read_text(encoding="utf-8")
@@ -1875,8 +2097,8 @@ class Runner:
         ir, records = original, []
         if flags is not None:
             ir, records = self.native_transform(directory, original, flags, seed)
-            require(len(records) == len(flags) and {row["pass"] for row in records}
-                    == {flag[2:] for flag in flags}, "missing or unexpected array profile coverage")
+            require(len(records) == len(coverage_passes(flags)) and {row["pass"] for row in records}
+                    == coverage_passes(flags), "missing or unexpected array profile coverage")
         coverage = self.array_coverage(ir, records, flags)
         if flags == ["--array-encode"]:
             before, after = original.read_text(encoding="utf-8"), ir.read_text(encoding="utf-8")
@@ -2285,7 +2507,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
-                                           "vm-switches", "gep-offset", "indirect-global", "array-encoding",
+                                           "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2362,6 +2584,15 @@ def main():
                 runner.gep_offsets(cost_runs=args.gep_cost_runs)
                 runner.import_obfuscation(profiles=IMPORT_GEP_PROFILES, cargo=False)
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite == "vm-superinstructions":
+                runner.virtualization_superinstructions()
+                runner.virtualization()
+                runner.virtualization_switches()
+                runner.virtualization_unwind()
+                runner.import_obfuscation(
+                    profiles={name: flags for name, flags in IMPORT_ARRAY_PROFILES.items()
+                              if "--vm-superinstructions" in flags}, cargo=False)
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "vm-switches":
                 runner.virtualization_switches()
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
@@ -2390,6 +2621,7 @@ def main():
             runner.virtualization()
             runner.virtualization_switches()
             runner.virtualization_unwind()
+            runner.virtualization_superinstructions()
             runner.constant_blinding()
             runner.gep_offsets(cost_runs=args.gep_cost_runs)
             runner.indirect_globals(cost_runs=args.indirect_global_cost_runs)

@@ -33,6 +33,9 @@ pub(crate) struct PassOptions {
     /// Interpret eligible bounded functions as seeded instruction bytecode.
     #[arg(long)]
     pub(crate) virtualize: bool,
+    /// Fuse bounded adjacent VM operations; requires --virtualize.
+    #[arg(long, requires = "virtualize")]
+    pub(crate) vm_superinstructions: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -78,6 +81,10 @@ impl PassOptions {
             "--mba and --mba-advanced are mutually exclusive"
         );
         anyhow::ensure!(
+            !self.vm_superinstructions || self.virtualize,
+            "--vm-superinstructions requires --virtualize"
+        );
+        anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
             "--import-obfuscate requires --import-map SYMBOL=ANCHOR and vice versa"
         );
@@ -87,12 +94,13 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 16] {
+    fn switches(&self) -> [(bool, &'static str); 17] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
             (self.string_enc, "--string-enc"),
             (self.virtualize, "--virtualize"),
+            (self.vm_superinstructions, "--vm-superinstructions"),
             (self.function_clone, "--function-clone"),
             (self.block_outline, "--block-outline"),
             (self.opaque_predicates, "--opaque-predicates"),
@@ -309,7 +317,7 @@ pub(crate) fn process_file(
     }
     if passes.virtualize {
         obfuscator
-            .apply_virtualization()
+            .apply_virtualization(passes.vm_superinstructions)
             .context("VM virtualization failed")?;
     }
     if passes.function_clone {
@@ -476,12 +484,19 @@ entry:
                 }],
                 ..Default::default()
             },
+            PassOptions {
+                vm_superinstructions: true,
+                ..Default::default()
+            },
         ] {
             let error = process_file(&input, &output, &passes, false)
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("--mba") || error.contains("import") || error.contains("anchor"),
+                error.contains("--mba")
+                    || error.contains("import")
+                    || error.contains("anchor")
+                    || error.contains("--vm-superinstructions"),
                 "{error}"
             );
             assert_eq!(fs::read(&output).unwrap(), b"untouched");
@@ -577,6 +592,7 @@ entry:
             vec!["--mba", "--mba-advanced"],
             vec!["--strip-rich-header"],
             vec!["--import-obfuscate"],
+            vec!["--vm-superinstructions"],
             vec!["--seed", "-1"],
         ] {
             assert!(IrArgs::try_parse_from(

@@ -331,6 +331,11 @@ floating-point, vector and exception-handling instructions remain outside its su
 VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
 
+With `--virtualize`, add `--vm-superinstructions` to fuse bounded adjacent integer
+operations or compare/branch pairs into shared handlers. This removes interpreter
+dispatches and temporary registers, not source operations. It is a VM modifier,
+not a sixteenth pass; code-size and runtime effects depend on the workload.
+
 Array encoding supports closed local integer arrays on x86-64/AArch64, without
 a startup decryptor or shared plaintext cache. Escaping pointers, unknown readers,
 volatile/atomic accesses and startup-sensitive arrays leave the whole array unchanged.

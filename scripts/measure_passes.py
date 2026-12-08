@@ -31,7 +31,7 @@ from benchmark_workloads import WORKLOADS, expected_checksum
 from ci_smoke import (ADVANCED_FLAGS, ARRAY_PROFILES, CANARIES, EXE, FLAGS, GEP_PROFILES, GLOBAL_PROFILES,
                       IMPORT_ARRAY_PROFILES, IMPORT_GEP_PROFILES, IMPORT_GLOBAL_PROFILES, IMPORT_PROFILES,
                       NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
-                      TEN_ADVANCED_FLAGS, TEN_FLAGS, require)
+                      TEN_ADVANCED_FLAGS, TEN_FLAGS, VM_SUPER_PROFILES, coverage_passes, require, validate_vm_stats)
 
 
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
@@ -64,6 +64,9 @@ PROFILES.update({name: flags for name, flags in GLOBAL_PROFILES.items() if name 
 PROFILES.update({name: flags for name, flags in ARRAY_PROFILES.items() if name not in ("plain", "no-passes")})
 MAPPED_IMPORT_PROFILES = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES, **IMPORT_ARRAY_PROFILES}
 PROFILES["array-baseline"] = None
+PROFILES.update(VM_SUPER_PROFILES)
+PROFILES["vm-super-baseline"] = None
+PROFILES["vm-super-array-baseline"] = None
 INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", "call-mba",
                     "function-clone", "clone-outline", "clone-call-mba",
                     "opaque-predicates", "opaque-branch", "opaque-basic", "opaque-advanced",
@@ -77,6 +80,7 @@ INSPECT_PROFILES = {"plain", "no-passes", "mba", "branch-mba", "indirect-call", 
 INSPECT_PROFILES.update(GEP_PROFILES)
 INSPECT_PROFILES.update(GLOBAL_PROFILES)
 INSPECT_PROFILES.update(ARRAY_PROFILES)
+INSPECT_PROFILES.update(VM_SUPER_PROFILES)
 SYMBOLS = {"test_project": ["bench_integer_step", "bench_text", "bench_fft"],
            "test_dll_project": ["add", "float_add_f64"]}
 
@@ -169,7 +173,7 @@ def provenance(runner, directory, args):
 def coverage_records(stdout, flags):
     records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                for line in stdout.decode("utf-8").split("\n") if line.startswith("LYRA_COVERAGE ")]
-    expected = {flag[2:] for flag in flags}
+    expected = coverage_passes(flags)
     require({record["pass"] for record in records} == expected, "missing or unexpected pass coverage records")
     for record in records:
         require(record["schema_version"] == 1 and bool(record["unit"]), "unsupported coverage schema/unit")
@@ -183,6 +187,7 @@ def coverage_records(stdout, flags):
                     "invalid coverage skip reasons")
             require(sum(counts["skip_reasons"].values()) == counts["skipped"], "skip reasons do not account for skips")
         if record["pass"] == "virtualize":
+            validate_vm_stats(record, "--vm-superinstructions" in flags)
             require(type(record["switches"]) is int and type(record["switch_cases"]) is int
                     and 0 <= record["switches"] <= 32 * record["transformed"]
                     and 0 <= record["switch_cases"] <= 16 * record["switches"],
@@ -216,14 +221,17 @@ def artifact_name(fixture):
     return "test_dll.dll" if os.name == "nt" else "libtest_dll.dylib" if sys.platform == "darwin" else "libtest_dll.so"
 
 
-def build(runner, directory, project, fixture, flags, seed, *, coverage=False, array_probe=False):
+def build(runner, directory, project, fixture, flags, seed, *, coverage=False, array_probe=False,
+          vm_super_probe=False):
     directory.mkdir(parents=True)
     runner.run(directory, "clean", ["cargo", "clean"], cwd=project, capture=True)
     artifact = directory / artifact_name(fixture)
     array_probe = array_probe or "--array-encode" in (flags or [])
+    vm_super_probe = vm_super_probe or "--vm-superinstructions" in (flags or [])
+    features = (["array-probe"] if array_probe else []) + (["vm-super-probe"] if vm_super_probe else [])
     if flags is None:
         runner.run(directory, "build", ["cargo", "build", "--locked", "--release", "--target", runner.target,
-                   *(["--features", "array-probe"] if array_probe else []),
+                   *(["--features", ",".join(features)] if features else []),
                    *(["--bin", "test_project"] if fixture == "test_project" else ["--lib"])],
                    cwd=project, capture=True)
         shutil.copy2(project / "target" / runner.target / "release" / artifact.name, artifact)
@@ -232,8 +240,8 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False, a
         command = [runner.lyra, "--project", project, "--output", artifact, "--target", runner.target,
                    "--crate-type", "bin" if fixture == "test_project" else "cdylib",
                    "--seed", str(seed), "--keep-temps", *flags]
-        if array_probe:
-            command += ["--features", "array-probe"]
+        if features:
+            command += ["--features", ",".join(features)]
         if fixture == "test_project":
             command += ["--bin", "test_project"]
         if coverage:
@@ -243,7 +251,7 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False, a
         finally:
             runner.env.pop("LYRA_COVERAGE", None)
     seconds = command_seconds(directory, "build")
-    runner.execute(directory, artifact, fixture, array_probe=array_probe)
+    runner.execute(directory, artifact, fixture, array_probe=array_probe, vm_super_probe=vm_super_probe)
     require((CANARIES[fixture] not in artifact.read_bytes()) if flags and "--string-enc" in flags
             else (CANARIES[fixture] in artifact.read_bytes()), "artifact plaintext canary check failed")
     ir_hashes = {}
@@ -272,12 +280,14 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False, a
                 "measured Cargo global coverage must match retained transformed operand loads")
     if coverage and "--array-encode" in flags:
         runner.array_cargo_coverage(list(ir_dir.glob("transformed-*.ll")), records)
+    if coverage and vm_super_probe:
+        runner.vm_super_cargo_coverage(list(ir_dir.glob("transformed-*.ll")), records)
     return artifact, {"seconds": seconds, "artifact": str(artifact.relative_to(runner.output)),
                       "size": section_sizes(runner, directory, "sections", artifact),
                       "transformed_ir_sha256": ir_hashes, "coverage": records}
 
 
-def runtime_samples(runner, directory, artifact, fixture, cpu, args, expected):
+def runtime_samples(runner, directory, artifact, fixture, cpu, args, expected, *, vm_super_probe=False):
     directory.mkdir()
     results = {}
     workloads = WORKLOADS if fixture == "test_project" else [
@@ -293,7 +303,8 @@ def runtime_samples(runner, directory, artifact, fixture, cpu, args, expected):
                 if fixture == "test_project":
                     command = [artifact, "--bench", name, str(workload["iterations"]), str(workload["seed"])]
                 else:
-                    command = [sys.executable, ROOT / "scripts/probe_cdylib.py", artifact]
+                    command = [sys.executable, ROOT / "scripts/probe_cdylib.py", artifact,
+                               *(["--vm-super-probe"] if vm_super_probe else [])]
                 stdout, stderr = runner.run(case, label, command, cwd=case, timeout=120, capture=True)
                 require(stderr == b"", f"{name} wrote stderr: {stderr!r}")
                 body_seconds = None
@@ -322,7 +333,7 @@ def runtime_samples(runner, directory, artifact, fixture, cpu, args, expected):
     return results
 
 
-def prepare_inspection(runner, directory, artifact, fixture, *, array_probe=False):
+def prepare_inspection(runner, directory, artifact, fixture, *, array_probe=False, vm_super_probe=False):
     directory.mkdir()
     runner.run(directory, "symbols", [runner.llvm_bin / ("llvm-nm" + EXE), "--defined-only",
                "--print-size", "--format=posix", "--radix=x", artifact], timeout=30)
@@ -339,7 +350,7 @@ def prepare_inspection(runner, directory, artifact, fixture, *, array_probe=Fals
     stripped = inputs / artifact.name
     runner.run(directory, "strip", [runner.llvm_bin / ("llvm-strip" + EXE), "--strip-all", "-o", stripped, artifact])
     shutil.copymode(artifact, stripped)
-    runner.execute(directory, stripped, fixture, array_probe=array_probe)
+    runner.execute(directory, stripped, fixture, array_probe=array_probe, vm_super_probe=vm_super_probe)
     return {"artifact": str(stripped.relative_to(runner.output)), "size": section_sizes(runner, directory, "sections", stripped),
             "strip_mode": "--strip-all; dynamic ABI exports may remain", "entries": correspondence}
 
@@ -421,6 +432,10 @@ def main():
     parser.add_argument("--array-profiles", nargs="+", choices=list(ARRAY_PROFILES), default=list(ARRAY_PROFILES))
     parser.add_argument("--array-cost-runs", type=int, default=1,
                         help="0..9 million-call dynamic lookup samples; used only with --array-probe/--array-only")
+    parser.add_argument("--vm-super-only", action="store_true",
+                        help="only optimized native plain/VM/VM-super seed-0 microbenchmarks and retained-handler evidence")
+    parser.add_argument("--vm-super-cost-runs", type=int, default=3,
+                        help="1..9 samples of 2000 direct timed-function calls (default: 3)")
     args = parser.parse_args()
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
@@ -439,8 +454,10 @@ def main():
         parser.error("--indirect-global-cost-runs must be between 0 and 9")
     if not 0 <= args.array_cost_runs <= 9:
         parser.error("--array-cost-runs must be between 0 and 9")
-    if sum((args.gep_only, args.import_only, args.indirect_global_only, args.array_only)) > 1:
-        parser.error("--gep-only, --import-only, --indirect-global-only and --array-only are mutually exclusive")
+    if not 1 <= args.vm_super_cost_runs <= 9:
+        parser.error("--vm-super-cost-runs must be between 1 and 9")
+    if sum((args.gep_only, args.import_only, args.indirect_global_only, args.array_only, args.vm_super_only)) > 1:
+        parser.error("the --*-only modes are mutually exclusive")
     args.profiles, args.fixtures, args.seeds = (list(dict.fromkeys(values)) for values in
                                                (args.profiles, args.fixtures, args.seeds))
     if args.ida_python:
@@ -457,6 +474,12 @@ def main():
     try:
         if not runner.case("preflight", runner.preflight):
             return 1
+        if args.vm_super_only:
+            runner.virtualization_superinstructions(
+                seeds=(0,), profiles={"plain": None, "vm": ["--virtualize"],
+                                      "vm-super": ["--virtualize", "--vm-superinstructions"]},
+                cost_runs=args.vm_super_cost_runs)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.array_probe or args.array_only:
             runner.array_encoding(profiles={name: ARRAY_PROFILES[name] for name in args.array_profiles},
                                   seeds=args.seeds, cost_runs=args.array_cost_runs)
@@ -492,35 +515,38 @@ def main():
                            for path in sorted(project.rglob("*")) if path.is_file()},
             }
             matrix = [(profile, seed) for profile in args.profiles for seed in
-                      ([None] if profile in ("plain", "array-baseline") else args.seeds)]
+                      ([None] if PROFILES[profile] is None else args.seeds)]
             order.shuffle(matrix)
             for profile, seed in matrix:
                 flags = PROFILES[profile]
-                array_probe = profile == "array-baseline" or "--array-encode" in (flags or [])
+                array_probe = profile in ("array-baseline", "vm-super-array-baseline") or "--array-encode" in (flags or [])
+                vm_super_probe = profile in ("vm-super-baseline", "vm-super-array-baseline") or "--vm-superinstructions" in (flags or [])
                 name = f"{fixture}/{profile}/seed-{seed if seed is not None else 'none'}"
                 row = {"fixture": fixture, "profile": profile, "seed": seed, "flags": flags,
-                       "cargo_features": ["array-probe"] if array_probe else [],
+                       "cargo_features": (["array-probe"] if array_probe else []) + (["vm-super-probe"] if vm_super_probe else []),
                        "status": "running", "case": name, "builds": []}
                 runner.report["measurement"]["rows"].append(row)
 
                 def measure(directory):
                     for repeat in range(args.build_runs):
                         artifact, measured = build(runner, directory / f"build-{repeat}", project, fixture, flags, seed,
-                                                   array_probe=array_probe)
+                                                   array_probe=array_probe, vm_super_probe=vm_super_probe)
                         row["builds"].append(measured)
                     row["build_wall"] = summarize([item["seconds"] for item in row["builds"]])
                     row["runtime_artifact"] = str(artifact.relative_to(runner.output))
                     row["observed_identical_build_hashes"] = len({item["size"]["sha256"] for item in row["builds"]}) == 1
                     if flags:
-                        _, coverage = build(runner, directory / "coverage", project, fixture, flags, seed, coverage=True)
+                        _, coverage = build(runner, directory / "coverage", project, fixture, flags, seed, coverage=True,
+                                            array_probe=array_probe, vm_super_probe=vm_super_probe)
                         require(coverage["transformed_ir_sha256"] == row["builds"][-1]["transformed_ir_sha256"],
                                 "coverage collection changed emitted IR for the same inputs/seed")
                         row["coverage"] = coverage
                     else:
                         row["coverage"] = None
-                    row["runtime"] = runtime_samples(runner, directory / "runtime", artifact, fixture, state["cpu"], args, expected)
+                    row["runtime"] = runtime_samples(runner, directory / "runtime", artifact, fixture, state["cpu"], args,
+                                                     expected, vm_super_probe=vm_super_probe)
                     row["stripped"] = prepare_inspection(runner, directory / "inspection", artifact, fixture,
-                                                        array_probe=array_probe)
+                                                        array_probe=array_probe, vm_super_probe=vm_super_probe)
                     if args.ida_python and profile in INSPECT_PROFILES and seed in (None, 0):
                         inspections.append(row)
 
@@ -534,12 +560,14 @@ def main():
             runner.case(row["case"] + "/ida-check", analyze)
         rows = runner.report["measurement"]["rows"]
         for row in rows:
-            baseline_profile = "array-baseline" if row["cargo_features"] else "plain"
+            features = row["cargo_features"]
+            baseline_profile = ("vm-super-array-baseline" if "array-probe" in features else "vm-super-baseline") \
+                if "vm-super-probe" in features else ("array-baseline" if features else "plain")
             baseline = next((base for base in rows if base["fixture"] == row["fixture"]
                              and base["profile"] == baseline_profile and base["status"] == "passed"), None)
             if row["status"] != "passed" or baseline is None:
                 continue
-            row["ratios_to_array_baseline" if row["cargo_features"] else "ratios_to_plain"] = {
+            row["ratios_to_" + baseline_profile.replace("-", "_")] = {
                 "build_wall_median": row["build_wall"]["median"] / baseline["build_wall"]["median"],
                 "file_bytes": row["builds"][-1]["size"]["file_bytes"] / baseline["builds"][-1]["size"]["file_bytes"],
                 "stripped_file_bytes": row["stripped"]["size"]["file_bytes"] / baseline["stripped"]["size"]["file_bytes"],
