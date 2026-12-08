@@ -1229,7 +1229,8 @@ mod tests {
     fn later_passes_preserve_vm_bodies_and_bytecode_while_transforming_native_code() {
         use super::super::{
             advanced_mba, block_outline, control_flow_flatten, function_clone, gep_offset,
-            indirect_branch, indirect_call, mba, opaque_predicates, shuffle_blocks,
+            indirect_branch, indirect_call, indirect_global, mba, opaque_predicates,
+            shuffle_blocks,
         };
 
         let native = r#"
@@ -1270,6 +1271,14 @@ mod tests {
                 %field = getelementptr inbounds i64, ptr %base, i64 1
                 ret ptr %field
             }
+            @native_global = internal global i64 19
+            define ptr @native_global_address() memory(none) {
+                ret ptr @native_global
+            }
+            define i64 @native_global_read() memory(read) {
+                %value = load i64, ptr @native_global
+                ret i64 %value
+            }
         "#;
         for seed in [0, 1, 42] {
             let context = Context::create();
@@ -1287,7 +1296,7 @@ mod tests {
                 .collect();
             let bytecode = globals(&source);
             type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> Result<()>;
-            let passes: [(&str, Pass); 10] = [
+            let passes: [(&str, Pass); 11] = [
                 ("clone", function_clone::apply),
                 ("outline", block_outline::apply),
                 ("opaque", opaque_predicates::apply),
@@ -1295,6 +1304,7 @@ mod tests {
                 ("shuffle", shuffle_blocks::apply),
                 ("branch", indirect_branch::apply),
                 ("call", indirect_call::apply),
+                ("global", indirect_global::apply),
                 ("gep", gep_offset::apply),
                 ("mba", mba::apply),
                 ("advanced", advanced_mba::apply),
@@ -1341,6 +1351,18 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(field.call(cells.as_ptr()), cells.as_ptr().add(1), "{name}");
+                    let global = engine
+                        .get_function::<unsafe extern "C" fn() -> *mut u64>("native_global_address")
+                        .unwrap();
+                    let read_global = engine
+                        .get_function::<unsafe extern "C" fn() -> u64>("native_global_read")
+                        .unwrap();
+                    let address = global.call();
+                    assert!(!address.is_null(), "{name}");
+                    assert_eq!(*address, 19, "{name}");
+                    *address = 23;
+                    assert_eq!(read_global.call(), 23, "{name}");
+                    assert_eq!(global.call(), address, "{name}");
                     type Native = unsafe extern "C" fn(i32) -> i32;
                     let invoke = engine.get_function::<Native>("native_invoke").unwrap();
                     let diamond = engine.get_function::<Native>("native_diamond").unwrap();

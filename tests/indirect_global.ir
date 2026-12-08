@@ -1,0 +1,197 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+source_filename = "indirect-global"
+target datalayout = "__LYRA_DATALAYOUT__"
+target triple = "__LYRA_TARGET__"
+
+@global_scalar = internal global i32 20, align 4
+@global_array = private global [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+@global_volatile = internal global i32 7, align 4
+@global_atomic = internal global i32 11, align 4
+; The untransformed driver reads original relocations, not another transformed
+; getter, so pointer identity and writes through returned pointers are observable.
+@global_originals = constant [4 x ptr] [ptr @global_scalar, ptr @global_array, ptr @global_volatile, ptr @global_atomic], align 8
+
+@global_startup_value = internal global i32 1, align 4
+@global_sensitive_value = internal global i32 13, align 4
+@global_tls_value = internal thread_local global i32 5, align 4
+@global_weak_value = weak global i32 9, align 4
+@global_external_value = external global i32, align 4
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @global_ctor, ptr null }]
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @global_dtor, ptr null }]
+
+declare void @llvm.assume(i1 noundef)
+declare i32 @global_callback(ptr, i32)
+
+; Intrinsics keep these executed witnesses native in VM profiles. All eligible
+; consumers are external, so function cloning cannot inflate operand counts.
+define ptr @global_identity() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  ret ptr @global_scalar
+}
+
+; This exact pointer getter is timed. Immutable table loads are valid under
+; memory(none); nonnull must not let O2 fold a uniform table back to the source.
+define nonnull ptr @global_timed() noinline nounwind memory(none) {
+entry:
+  call void @llvm.assume(i1 true)
+  ret ptr @global_scalar
+}
+
+define i32 @global_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @global_scalar, align 4
+  ret i32 %value
+}
+
+define void @global_write(i32 %value) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  store i32 %value, ptr @global_scalar, align 4
+  ret void
+}
+
+define i32 @global_effects() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %old = load volatile i32, ptr @global_volatile, align 4
+  %next = add i32 %old, 7
+  store volatile i32 %next, ptr @global_volatile, align 4
+  %atomic.old = atomicrmw add ptr @global_atomic, i32 5 seq_cst, align 4
+  %atomic.new = load atomic i32, ptr @global_atomic seq_cst, align 4
+  %sum = add i32 %next, %atomic.old
+  %result = add i32 %sum, %atomic.new
+  ret i32 %result
+}
+
+; The ConstantExpr must be materialized only at this selected operand.
+define ptr @global_field() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  ret ptr getelementptr inbounds ([4 x i32], ptr @global_array, i64 0, i32 2)
+}
+
+define ptr @global_gep() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %field = getelementptr inbounds [4 x i32], ptr @global_array, i64 0, i32 3
+  ret ptr %field
+}
+
+define ptr @global_select(i1 %choose) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %selected = select i1 %choose, ptr @global_scalar, ptr @global_volatile
+  ret ptr %selected
+}
+
+define i1 @global_compare(ptr %other) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %same = icmp eq ptr %other, @global_scalar
+  ret i1 %same
+}
+
+define i32 @global_call(i32 %bias) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %result = call i32 @global_callback(ptr @global_scalar, i32 %bias)
+  ret i32 %result
+}
+
+define internal i32 @global_local_callback(ptr %element, i32 %bias) noinline {
+entry:
+  %value = call i32 @global_callback(ptr %element, i32 %bias)
+  ret i32 %value
+}
+
+; Real native CFG and two eligible internal calls exercise composition.
+define i32 @global_cfg(i32 noundef %input) noinline {
+entry:
+  %element = getelementptr inbounds [4 x i32], ptr @global_array, i64 0, i32 3
+  %floating = sitofp i32 %input to double
+  %negative = fcmp olt double %floating, 0.0
+  br i1 %negative, label %left, label %right
+left:
+  %a = call i32 @global_local_callback(ptr %element, i32 11)
+  br label %join
+right:
+  %b = call i32 @global_local_callback(ptr %element, i32 23)
+  br label %join
+join:
+  %result = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %result
+}
+
+; The only VM candidate is separate from all fifteen native global sites.
+define i32 @global_vm_candidate(i32 %input) noinline {
+entry:
+  %sum = add i32 %input, 37
+  %mixed = xor i32 %sum, 19
+  %result = add i32 %mixed, 5
+  ret i32 %result
+}
+
+define void @global_startup_leaf() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  store volatile i32 17, ptr @global_startup_value, align 4
+  ret void
+}
+
+define internal void @global_ctor() noinline {
+entry:
+  call void @global_startup_leaf()
+  ret void
+}
+
+define internal void @global_dtor() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  store volatile i32 23, ptr @global_startup_value, align 4
+  ret void
+}
+
+; An ordinary non-startup caller of a startup dependency must also stay direct.
+define i32 @global_startup_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @global_startup_value, align 4
+  ret i32 %value
+}
+
+define i32 @global_sensitive() noinline "lyra.no_globals" {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @global_sensitive_value, align 4
+  ret i32 %value
+}
+
+define i32 @global_sensitive_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @global_sensitive_value, align 4
+  ret i32 %value
+}
+
+define ptr @global_tls() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  ret ptr @global_tls_value
+}
+
+define i32 @global_weak() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @global_weak_value, align 4
+  ret i32 %value
+}
+
+define i32 @global_external() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @global_external_value, align 4
+  ret i32 %value
+}

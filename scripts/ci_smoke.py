@@ -77,6 +77,30 @@ GEP_FUNCTION_SITES = {"gep_padded": 1, "gep_packed": 1, "gep_nested": 1,
                       "gep_effects": 2, "gep_timed": 1, "gep_cfg": 1,
                       "gep_vm_candidate": 1}
 GEP_UNCHANGED_FUNCTIONS = ("gep_dynamic", "gep_vector", "gep_zero", "gep_weak", "gep_nondefault")
+GLOBAL_FLAGS = [flag for old in GEP_FLAGS for flag in
+                (["--indirect-global", old] if old == "--indirect-call" else [old])]
+GLOBAL_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in GLOBAL_FLAGS]
+GLOBAL_PROFILES = {"plain": None, "no-passes": [],
+                   "indirect-global": ["--indirect-global"],
+                   "global-gep": ["--indirect-global", "--gep-offset"],
+                   "global-basic": ["--indirect-global", "--mba"],
+                   "global-advanced": ["--indirect-global", "--mba-advanced"],
+                   "global-constant": ["--indirect-global", "--constant-blind"],
+                   "global-cfg": ["--control-flow-flatten", "--indirect-branch", "--indirect-call", "--indirect-global"],
+                   "global-vm": ["--virtualize", "--indirect-global"],
+                   "all-thirteen-global": GLOBAL_FLAGS,
+                   "all-thirteen-global-advanced": GLOBAL_ADVANCED_FLAGS}
+IMPORT_GLOBAL_PROFILES = {"all-fourteen": [*import_flags(), *GLOBAL_FLAGS],
+                          "all-fourteen-advanced": [*import_flags(), *GLOBAL_ADVANCED_FLAGS]}
+GLOBAL_FUNCTION_SITES = {"global_identity": 1, "global_timed": 1, "global_read": 1,
+                         "global_write": 1, "global_effects": 4, "global_field": 1,
+                         "global_gep": 1, "global_select": 2, "global_compare": 1,
+                         "global_call": 1, "global_cfg": 1}
+GLOBAL_EXCLUDED_FUNCTIONS = {
+    "global_startup_leaf": "global_startup_value", "global_dtor": "global_startup_value",
+    "global_startup_read": "global_startup_value", "global_sensitive": "global_sensitive_value",
+    "global_sensitive_read": "global_sensitive_value", "global_tls": "global_tls_value",
+    "global_weak": "global_weak_value", "global_external": "global_external_value"}
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -278,7 +302,11 @@ class Runner:
                          ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
                          ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS),
                          ("gep-offset", ["--gep-offset"]), ("all-twelve-gep", GEP_FLAGS),
-                         ("all-twelve-gep-advanced", GEP_ADVANCED_FLAGS)]
+                         ("all-twelve-gep-advanced", GEP_ADVANCED_FLAGS),
+                         ("indirect-global", ["--indirect-global"]),
+                         ("global-gep", ["--indirect-global", "--gep-offset"]),
+                         ("all-thirteen-global", GLOBAL_FLAGS),
+                         ("all-thirteen-global-advanced", GLOBAL_ADVANCED_FLAGS)]
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -288,7 +316,7 @@ class Runner:
                         if is_bin:
                             command += ["--bin", "test_project"]
                         previous = self.env.get("LYRA_COVERAGE")
-                        if "--gep-offset" in flags:
+                        if any(flag in flags for flag in ("--gep-offset", "--indirect-global")):
                             self.env["LYRA_COVERAGE"] = "1"
                         try:
                             self.run(directory, "lyra", command, cwd=project)
@@ -310,6 +338,17 @@ class Runner:
                                     and sum(row["transformed"] for row in rows) == actual_sites
                                     and actual_sites > 0,
                                     "Cargo GEP coverage must match actual retained transformed target sites")
+                        if "--indirect-global" in flags:
+                            records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
+                                       (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
+                                       if line.startswith("LYRA_COVERAGE ")]
+                            rows = [row for row in records if row["pass"] == "indirect-global"]
+                            actual_sites = sum(self.global_marked_sites(ir.read_text(encoding="utf-8"))
+                                               for ir in ir_files)
+                            require(bool(rows) and all(row["unit"] == "global_operand_sites" for row in rows)
+                                    and sum(row["transformed"] for row in rows) == actual_sites
+                                    and actual_sites > 0,
+                                    "Cargo global coverage must match retained target pointer loads")
                         for index, ir in enumerate(ir_files):
                             self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
                                      "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
@@ -700,6 +739,7 @@ class Runner:
                 ("library-vm", ["hyphen-lib"], set(), ["--virtualize"]),
                 ("library-constant-blind", ["hyphen-lib"], set(), ["--constant-blind"]),
                 ("library-gep-offset", ["hyphen-lib"], set(), ["--gep-offset"]),
+                ("library-indirect-global", ["hyphen-lib"], set(), ["--indirect-global"]),
             ]
             for profile, crates, selected, flags in profiles:
                 def transformed(directory):
@@ -717,7 +757,7 @@ class Runner:
                             self.env.pop("LYRA_COVERAGE")
                         else:
                             self.env["LYRA_COVERAGE"] = previous
-                    if any(flag in flags for flag in ("--virtualize", "--constant-blind", "--gep-offset")):
+                    if any(flag in flags for flag in ("--virtualize", "--constant-blind", "--gep-offset", "--indirect-global")):
                         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                                    for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                    if line.startswith("LYRA_COVERAGE ")]
@@ -737,6 +777,15 @@ class Runner:
                                     and sum(self.gep_marked_sites(ir.read_text(encoding="utf-8"))
                                             for ir in ir_files) == 1,
                                     "GEP offset must transform exactly one selected target-library field, not its host dependency")
+                        if "--indirect-global" in flags:
+                            rows = [row for row in records if row["pass"] == "indirect-global"]
+                            ir_files = sorted((directory / "tmp").rglob("*.obf.ll"))
+                            text = "\n".join(ir.read_text(encoding="utf-8") for ir in ir_files)
+                            tables = self.global_tables(text)
+                            require(len(rows) == 1 and rows[0]["unit"] == "global_operand_sites"
+                                    and rows[0]["transformed"] == self.global_marked_sites(text) == 3
+                                    and len(tables) == 1 and tables[0]["entries"] == 2,
+                                    "global indirection must rewrite three target-library operands, not the host dependency")
                     check_artifact(directory, artifact, selected)
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
@@ -1201,7 +1250,7 @@ class Runner:
     def gep_function(text, name):
         match = re.search(r"^define\b[^\n]*@" + re.escape(name)
                           + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL)
-        require(match is not None, f"GEP fixture lost exported function {name}")
+        require(match is not None, f"native fixture lost exported function {name}")
         return match.group(1)
 
     def gep_coverage(self, ir, records, flags, *, mapped=False):
@@ -1263,8 +1312,8 @@ class Runner:
                     "GEP composition lost an original volatile/atomic effect or alignment")
         return rows[0] if rows else None
 
-    def gep_prepare(self, directory):
-        prepared = self.switch_prepare(directory, "gep_offset")
+    def gep_prepare(self, directory, fixture="gep_offset"):
+        prepared = self.switch_prepare(directory, fixture)
         # Query clang's real deployment DataLayout instead of guessing padding,
         # native symbol mangling, or the pointer index width in the harness.
         layout_ir = directory / "driver.ll"
@@ -1361,6 +1410,218 @@ class Runner:
                 self.case(f"gep-native/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.gep_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
 
+    @staticmethod
+    def global_marked_sites(text):
+        return len(re.findall(r"^\s*%[^\n=]+ = load ptr,[^\n]*!lyra\.indirect_global !\d+",
+                              text, re.MULTILINE))
+
+    @staticmethod
+    def global_tables(text):
+        tables = []
+        for name, definition in re.findall(r"^(@\S+) = ([^\n]*!lyra\.indirect_global !\d+[^\n]*)",
+                                          text, re.MULTILINE):
+            match = re.search(r"\bprivate\b.*\bconstant \[(\d+) x ptr\] \[(.*?)\]", definition)
+            require(match is not None, f"{name}: global table must be private immutable typed pointers")
+            entries, values = int(match[1]), match[2]
+            targets = re.findall(r"ptr (@[^,\s]+)", values)
+            require(values.count("ptr null") == 1 and len(targets) + 1 == entries,
+                    f"{name}: expected source pointers and exactly one null padding slot")
+            tables.append({"name": name, "entries": entries, "targets": targets})
+        return tables
+
+    @staticmethod
+    def native_attributes(text, name):
+        header = re.search(r"^define\b[^\n]*@" + re.escape(name) + r"\([^\n]*", text, re.MULTILINE)
+        require(header is not None, f"missing native function {name}")
+        attributes = dict(re.findall(r"^attributes #(\d+) = \{(.*?)\}$", text, re.MULTILINE))
+        return header[0] + " ".join(attributes[number] for number in re.findall(r"#(\d+)", header[0]))
+
+    def global_coverage(self, ir, records, flags, *, mapped=False):
+        text = ir.read_text(encoding="utf-8")
+        rows = [row for row in records if row["pass"] == "indirect-global"]
+        enabled = "--indirect-global" in (flags or [])
+        actual = self.global_marked_sites(text)
+        tables = self.global_tables(text)
+        if enabled:
+            require(len(rows) == 1, f"expected one indirect-global coverage record: {rows}")
+            row = rows[0]
+            require(row["schema_version"] == 1 and row.get("complete", True)
+                    and row["unit"] == "global_operand_sites"
+                    and row["transformed"] == actual
+                    and 0 <= actual <= row["eligible"] <= row["considered"]
+                    and row["considered"] == actual + row["skipped"]
+                    and sum(row["skip_reasons"].values()) == row["skipped"],
+                    f"global coverage does not match retained pointer loads: {row}, actual={actual}")
+        else:
+            require(not rows and actual == 0 and not tables,
+                    "disabled global profile created a table/load or reported coverage")
+        expected = (3 if mapped else 15) if enabled else 0
+        require(actual == expected, f"expected exactly {expected} global operand rewrites, got {actual}")
+        require(len(tables) == int(enabled)
+                and sum(table["entries"] for table in tables) == ((2 if mapped else 5) if enabled else 0),
+                f"unexpected global table/entry count: {tables}")
+        if mapped:
+            for name, count in (("import_global_probe", 2), ("import_global_identity", 1)):
+                require(self.global_marked_sites(self.gep_function(text, name)) == count,
+                        f"{name}: missing executed mapped-all14 global witness")
+            return rows[0]
+        if enabled:
+            require(set(tables[0]["targets"]) == {"@global_scalar", "@global_array",
+                                                 "@global_volatile", "@global_atomic"},
+                    "global table included an excluded or generated source global")
+        if flags == ["--indirect-global"]:
+            require({key: rows[0][key] for key in ("considered", "eligible", "transformed", "skipped")}
+                    == {"considered": 23, "eligible": 15, "transformed": 15, "skipped": 8},
+                    f"standalone global operand coverage changed: {rows[0]}")
+        for name, count in GLOBAL_FUNCTION_SITES.items():
+            body = self.gep_function(text, name)
+            require(self.global_marked_sites(body) == (count if enabled else 0),
+                    f"{name}: wrong retained global pointer-load count")
+            if enabled:
+                require(not re.search(r"@global_(?:scalar|array|volatile|atomic)\b", body),
+                        f"{name}: selected source-global operand remained direct")
+            require(not re.search(r"^\s*(?:ret |store |%[^\n=]+ = (?:load (?:volatile |atomic )?i32|select|icmp))"
+                                  r"[^\n]*!lyra\.indirect_global", body, re.MULTILINE),
+                    f"{name}: the original consumer instruction was incorrectly marked")
+            require('"lyra.indirect_global"' not in self.native_attributes(text, name),
+                    f"{name}: whole consumer function was incorrectly marked")
+        for name, source in GLOBAL_EXCLUDED_FUNCTIONS.items():
+            body = self.gep_function(text, name)
+            require(self.global_marked_sites(body) == 0 and "@" + source in body,
+                    f"{name}: startup/TLS/import/coalesced global must remain direct")
+        effects = self.gep_function(text, "global_effects")
+        for pattern in (r"load volatile i32,[^\n]*align 4", r"store volatile i32[^\n]*align 4",
+                        r"atomicrmw add [^\n]*seq_cst[^\n]*align 4",
+                        r"load atomic i32[^\n]*seq_cst[^\n]*align 4"):
+            require(len(re.findall(pattern, effects)) == 1,
+                    "global composition changed an original volatile/atomic effect or alignment")
+        require(not re.search(r"load (?:volatile|atomic) ptr,[^\n]*!lyra\.indirect_global", text),
+                "global indirection introduced a volatile/atomic pointer load")
+        require("memory(none)" in self.native_attributes(text, "global_timed"),
+                "global indirection stripped the original pointer getter memory contract")
+        if "--virtualize" in (flags or []):
+            self.vm_coverage(ir, records, ("global_vm_candidate",), switches=0, cases=0)
+        for flag, count in (("--control-flow-flatten", 1), ("--indirect-call", 2), ("--opaque-predicates", 1)):
+            if flag in (flags or []):
+                matching = [row for row in records if row["pass"] == flag[2:]]
+                require(len(matching) == 1 and matching[0]["transformed"] == count,
+                        f"{flag}: missing executed global CFG/call composition: {matching}")
+        if "--gep-offset" in (flags or []):
+            matching = [row for row in records if row["pass"] == "gep-offset"]
+            require(len(matching) == 1 and matching[0]["transformed"] == self.gep_marked_sites(text) == 3,
+                    "GEP composition must transform both original GEPs and the materialized ConstantExpr")
+            for name in ("global_field", "global_gep", "global_cfg"):
+                require(self.gep_marked_sites(self.gep_function(text, name)) == 1,
+                        f"{name}: original field GEP was not transformed")
+        return rows[0] if rows else None
+
+    def global_retention(self, text, names):
+        for name in names:
+            body = self.gep_function(text, name)
+            require(self.global_marked_sites(body) == 1
+                    and re.search(r"getelementptr\b[^\n]*i(?:32|64) %", body)
+                    and 'asm "' in body
+                    and not re.search(r"\b(?:ptrtoint|inttoptr)\b", body),
+                    f"O2 erased {name}'s ordinary native pointer-table indirection")
+            attrs = self.native_attributes(text, name)
+            require("memory(none)" in attrs and "nonnull" in attrs,
+                    f"O2 pointer-table getter lost its nonnull/memory(none) contract: {name}")
+
+    def global_inspect(self, directory, flags):
+        enabled = "--indirect-global" in (flags or [])
+        text = (directory / "optimized.ll").read_text(encoding="utf-8")
+        if enabled:
+            self.global_retention(text, ("global_timed",))
+        self.run(directory, "native-disassembly", [self.llvm_bin / ("llvm-objdump" + EXE),
+                 "-d", "--no-show-raw-insn", directory / "native.o"], timeout=30)
+        disassembly = (directory / "native-disassembly.stdout.log").read_text(encoding="utf-8")
+        match = re.search(r"^[0-9a-fA-F]+ <_?global_timed>:\n(.*?)(?=^[0-9a-fA-F]+ <|\Z)",
+                          disassembly, re.MULTILINE | re.DOTALL)
+        require(match is not None, "llvm-objdump did not retain the actual timed pointer getter")
+        body = match[1]
+        require(not re.search(r"\b(?:callq?|bl|blr)\s", body),
+                "global pointer decoding acquired a native call frame")
+        if enabled:
+            load = (r"\bldr\s+x\d+,\s*\[" if self.target.startswith(("aarch64-", "arm64-")) else
+                    r"\bmov[a-z]*\s+[^\n]*\([^)\n]+\),\s*%r\w+")
+            require(re.search(load, body), "actual timed native getter has no pointer-table load")
+        sizes, _ = self.run(directory, "native-sections", [self.llvm_bin / ("llvm-size" + EXE),
+                            "--format=sysv", "--radix=10", directory / "native.o"],
+                            timeout=30, capture=True)
+        sections = {}
+        for line in sizes.decode().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
+                sections[fields[0]] = int(fields[1])
+        require(bool(sections), "llvm-size produced no recognizable native section sizes")
+        code = {name: size for name, size in sections.items() if name.lstrip("._").startswith("text")}
+        data = {name: size for name, size in sections.items()
+                if name.lstrip("._").startswith(("data", "rodata", "rdata", "const", "bss", "thread",
+                                                "tls", "tdata", "tbss", "mod_init", "mod_term",
+                                                "init_array", "fini_array", "CRT"))}
+        require(bool(code) and bool(data), "native code/data size classification found no sections")
+        return {"object_section_bytes": sections, "code_bytes": sum(code.values()),
+                "data_bytes": sum(data.values()), "code_sections": code, "data_sections": data,
+                "object_file_bytes": (directory / "native.o").stat().st_size,
+                "pointer_table_entries": 5 if enabled else 0,
+                "pointer_table_bytes": 40 if enabled else 0,
+                "timed_function": "global_timed", "timed_global_transformed": enabled,
+                "disassembly": "native-disassembly.stdout.log"}
+
+    def global_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records = original, []
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(flags) and {row["pass"] for row in records}
+                    == {flag[2:] for flag in flags}, "missing or unexpected global profile coverage")
+        coverage = self.global_coverage(ir, records, flags)
+        if flags == ["--indirect-global"]:
+            before, after = original.read_text(encoding="utf-8"), ir.read_text(encoding="utf-8")
+            added = len(re.findall(r"^  [^ ;\n]", after, re.MULTILINE)) - len(
+                re.findall(r"^  [^ ;\n]", before, re.MULTILINE))
+            require(0 < added <= 61, "fifteen global sites plus one CE exceeded the instruction budget")
+            for name in ("global_scalar", "global_array", "global_volatile", "global_atomic", "global_originals"):
+                definitions = [re.search(r"^@" + name + r" = ([^\n]*)", text, re.MULTILINE)[1]
+                               for text in (before, after)]
+                require(definitions[0] == definitions[1], f"{name}: source identity/initializer/linkage/alignment changed")
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory, timeout=30, capture=True)
+        require(stdout.replace(b"\r\n", b"\n") == b"Indirect globals ok\n" and not stderr,
+                f"unexpected global oracle output: stdout={stdout!r}, stderr={stderr!r}")
+        size = self.global_inspect(directory, flags)
+        samples = []
+        for repeat in range(cost_runs):
+            stdout, stderr = self.run(directory, f"global-timed-cost-{repeat}", [artifact, "cost"],
+                                      cwd=directory, timeout=5, capture=True)
+            sample = json.loads(stdout)
+            require(not stderr and sample["calls"] == 1000000 and sample["checksum"] == 20000000
+                    and type(sample["ticks"]) is int and sample["ticks"] >= 0
+                    and type(sample["clocks_per_second"]) is int and sample["clocks_per_second"] > 0,
+                    "invalid global_timed cost oracle")
+            samples.append(sample)
+        seconds = [sample["ticks"] / sample["clocks_per_second"] for sample in samples]
+        return {"coverage": records, "global_coverage": coverage, "size": size,
+                "runtime": {"samples": samples, "calls_per_sample": 1000000,
+                            "median_seconds": statistics.median(seconds) if seconds else None,
+                            "includes": "clock() CPU time for global_timed pointer getters, original volatile loads and checksum loop; excludes process startup"},
+                "artifact": str(artifact.relative_to(self.output)), "file_bytes": artifact.stat().st_size}
+
+    def indirect_globals(self, *, seeds=(0, 1, 42), profiles=None, cost_runs=0):
+        selected = GLOBAL_PROFILES if profiles is None else profiles
+        state, measurements = {}, {}
+        self.report["indirect_global_probe"] = {"profiles": selected, "seeds": list(seeds),
+                                               "measurements": measurements, "native_target": self.target}
+        if not self.case("global-native/setup", lambda directory: state.update(
+                self.gep_prepare(directory, "indirect_global"))):
+            return
+        for profile, flags in selected.items():
+            for seed in seeds:
+                self.case(f"global-native/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.global_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+
     def import_toolchain(self, directory):
         flags = [f"--target={self.target}"]
         if sys.platform == "darwin":
@@ -1390,12 +1651,13 @@ class Runner:
         self.run(directory, label, [self.llvm_bin / ("clang++" + EXE), *flags,
                                    *inputs, *libraries, *extra, "-o", artifact])
 
-    def import_prepare(self, directory, *, gep=False):
+    def import_prepare(self, directory, *, gep=False, indirect_global=False):
         toolchain = self.import_toolchain(directory)
         clang = self.llvm_bin / ("clang++" + EXE)
         common = [*toolchain, "-O1", *(["-fPIC"] if os.name != "nt" else []),
                   "-fexceptions", "-fcxx-exceptions", "-std=c++17",
-                  *(["-DLYRA_GEP_OFFSET_PROBE"] if gep else [])]
+                  *(["-DLYRA_GEP_OFFSET_PROBE"] if gep else []),
+                  *(["-DLYRA_INDIRECT_GLOBAL_PROBE"] if indirect_global else [])]
         provider = directory / self.import_shared_name("lyra_import_provider")
         self.import_link(directory, "provider", [ROOT / "tests/import_provider.cpp"], provider,
                          common, shared=True)
@@ -1429,6 +1691,11 @@ class Runner:
                 for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
         if "--gep-offset" in flags:
             self.gep_coverage(output, rows, flags, mapped=True)
+        if "--indirect-global" in flags:
+            self.global_coverage(output, rows, flags, mapped=True)
+            attrs = self.native_attributes(original.read_text(encoding="utf-8"), "import_global_identity")
+            require("nonnull" in attrs and "memory(none)" in attrs,
+                    "clang did not infer the mapped pointer getter's nonnull/memory(none) contract")
         rows = [row for row in rows if row["pass"] == "import-obfuscate"]
         require(len(rows) == 1, "expected exactly one import coverage record")
         row = rows[0]
@@ -1444,6 +1711,9 @@ class Runner:
         self.run(directory, "opt-o2", [self.llvm_bin / ("opt" + EXE),
                  "--non-global-value-max-name-size=-1", "-passes=default<O2>,verify",
                  "-S", output, "-o", directory / "optimized.ll"])
+        if "--indirect-global" in flags:
+            self.global_retention((directory / "optimized.ll").read_text(encoding="utf-8"),
+                                  ("import_global_identity",))
         return directory / "optimized.ll"
 
     def import_inspect(self, directory, label, artifact, *, hidden=True, targets=IMPORT_TARGETS):
@@ -1627,20 +1897,29 @@ class Runner:
         state = {}
         if not self.case("import-native/setup", lambda directory: state.update(self.import_prepare(directory))):
             return
-        selected = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES} if profiles is None else profiles
+        selected = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES} if profiles is None else profiles
         gep_state = {}
-        if any("--gep-offset" in flags for flags in selected.values()):
+        if any("--gep-offset" in flags and "--indirect-global" not in flags for flags in selected.values()):
             if not self.case("import-native/gep-setup",
                              lambda directory: gep_state.update(self.import_prepare(directory, gep=True))):
+                return
+        global_state = {}
+        if any("--indirect-global" in flags for flags in selected.values()):
+            if not self.case("import-native/global-setup", lambda directory: global_state.update(
+                    self.import_prepare(directory, gep=True, indirect_global=True))):
                 return
         measurements = {}
         self.case("import-native/baseline", lambda directory: measurements.update(
             baseline=self.import_probe(directory, state, [], 0, cost_runs=cost_runs)))
+        if global_state:
+            self.case("import-native/global-baseline", lambda directory: measurements.update(
+                global_baseline=self.import_probe(directory, global_state, [], 0, cost_runs=cost_runs)))
         for profile, flags in selected.items():
             for seed in seeds:
                 self.case(f"import-native/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.import_probe(
-                        directory, gep_state if "--gep-offset" in flags else state,
+                        directory, global_state if "--indirect-global" in flags else
+                        gep_state if "--gep-offset" in flags else state,
                         flags, seed, cost_runs=cost_runs)}))
         self.case("import-native/failures", lambda directory: self.import_failures(directory, state))
         self.case("import-native/exclusions", lambda directory: self.import_exclusions(directory, state))
@@ -1653,7 +1932,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
-                                           "vm-switches", "gep-offset", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
+                                           "vm-switches", "gep-offset", "indirect-global", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -1662,6 +1941,8 @@ def main():
                         help="optional 0..9 million-call switch_max samples per switch profile (default: 0)")
     parser.add_argument("--gep-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call gep_timed samples per GEP profile (default: 0)")
+    parser.add_argument("--indirect-global-cost-runs", type=int, default=0,
+                        help="optional 0..9 million-call global_timed samples per global profile (default: 0)")
     args = parser.parse_args()
     if not 0 <= args.switch_cost_runs <= 9:
         parser.error("--switch-cost-runs must be between 0 and 9")
@@ -1671,6 +1952,10 @@ def main():
         parser.error("--gep-cost-runs must be between 0 and 9")
     if args.gep_cost_runs and args.suite not in ("gep-offset", "smoke", "full"):
         parser.error("--gep-cost-runs requires --suite gep-offset, smoke, or full")
+    if not 0 <= args.indirect_global_cost_runs <= 9:
+        parser.error("--indirect-global-cost-runs must be between 0 and 9")
+    if args.indirect_global_cost_runs and args.suite not in ("indirect-global", "smoke", "full"):
+        parser.error("--indirect-global-cost-runs requires --suite indirect-global, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -1705,6 +1990,10 @@ def main():
             if args.suite in ("smoke", "full"):
                 from clang_smoke import run_suite
                 run_suite(runner, full=args.suite == "full")
+            if args.suite == "indirect-global":
+                runner.indirect_globals(cost_runs=args.indirect_global_cost_runs)
+                runner.import_obfuscation(profiles=IMPORT_GLOBAL_PROFILES, cargo=False)
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "gep-offset":
                 runner.gep_offsets(cost_runs=args.gep_cost_runs)
                 runner.import_obfuscation(profiles=IMPORT_GEP_PROFILES, cargo=False)
@@ -1739,6 +2028,7 @@ def main():
             runner.virtualization_unwind()
             runner.constant_blinding()
             runner.gep_offsets(cost_runs=args.gep_cost_runs)
+            runner.indirect_globals(cost_runs=args.indirect_global_cost_runs)
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":

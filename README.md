@@ -317,6 +317,7 @@ mean every function will be transformed.
 | `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks before code generation. |
 | `--indirect-branch` | Route branches and bounded switches through block-address tables. |
+| `--indirect-global` | Route eligible local data references through immutable pointer tables. |
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
 | `--gep-offset` | Encode constant structure-field and array/buffer offsets while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` | Replace integer expressions with equivalent mixed Boolean/arithmetic expressions. |
@@ -334,6 +335,11 @@ functions stay intact; this extends the existing pass, not the pipeline length.
 GEP-offset obfuscation supports fixed, nonzero offsets on x86-64/AArch64, bounded
 to eight sites/function and 128/module. Dynamic-index and unsupported GEPs stay
 unchanged. It adds register decoding, not pointer encryption; offsets remain recoverable.
+
+Indirect global access supports local, non-TLS data on x86-64/AArch64. It adds
+ordinary pointer-table reads, not data encryption or integer-encoded pointers.
+Startup/shutdown dependencies, imported/coalesced globals and aliases stay direct;
+cross-module early entry definitions need preserved exclusion boundaries.
 
 ### Import obfuscation contract
 
@@ -373,7 +379,7 @@ Read the [import safety rules](AGENTS.md#invariants) before enabling this option
 
 ## Windows PE options
 
-These run **after linking**, separately from the thirteen IR passes:
+These run **after linking**, separately from the fourteen IR passes:
 
 | Flag | What changes |
 |---|---|

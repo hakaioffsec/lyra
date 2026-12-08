@@ -22,6 +22,27 @@ pub struct FieldPair {
 pub unsafe extern "C" fn field_address(pair: *const FieldPair) -> *const u64 {
     unsafe { std::ptr::addr_of!((*pair).value) }
 }
+
+static INDIRECT_VALUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn global_store(value: u64) {
+    INDIRECT_VALUE.store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn global_load() -> u64 {
+    INDIRECT_VALUE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn global_address() -> *const std::sync::atomic::AtomicU64 {
+    std::ptr::addr_of!(INDIRECT_VALUE)
+}
+
 /// Simple math export. Exercise basic control flow across an exported
 /// function, with some branches to give `shuffle-blocks` and
 /// `indirect-branch` something to do.

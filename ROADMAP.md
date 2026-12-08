@@ -1,10 +1,11 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The thirteen opt-in passes,
+The items below are backlog, not support guarantees. The fourteen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
 MBA-diversified function cloning, quadratic-residue opaque predicates, selective
-whole-function control-flow flattening, GEP-offset obfuscation, and integer constant blinding, are implemented.
+whole-function control-flow flattening, indirect global access, GEP-offset obfuscation,
+and integer constant blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
 truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
 either mode. Function cloning's independent fixed-identity MBA is unchanged.
@@ -33,6 +34,15 @@ dynamic indices, unsupported pointer representations and scalable/vector GEPs
 stay intact. Eight sites/function and 128/module add two IR instructions/site.
 Register decoding and extra register pressure cost time/code; offsets remain recoverable.
 
+`--indirect-global` replaces selected local-data pointer operands with ordinary
+loads from private immutable pointer tables, using seeded register-decoded slots.
+It preserves original pointers, global storage and source memory operations; no
+volatile lookup, pointer-to-integer conversion or runtime initialization is added.
+TLS, imports/aliases/coalesced storage and startup/shutdown dependencies stay
+direct. Bounds cover sites, distinct globals, table payload and inserted IR.
+Pointer tables, targets and slot decodes remain recoverable; native loads and
+register pressure have costs that must be measured on the deployed workload.
+
 Import obfuscation runs first and requires explicit `SYMBOL=ANCHOR` mappings.
 It binds ordinary C calls to the already-loaded anchor provider, not arbitrary
 interposed/versioned/reexported targets. A validated first lookup populates a
@@ -44,8 +54,9 @@ outside its contract. It preserves ABI/effect attributes by excluding unsafe
 imports, with at most eight resolvers and 32 rewritten calls per module.
 Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
 Generic all-eleven profiles remain; mapped all-twelve baselines are unchanged.
-Explicit all-twelve-gep profiles add offsets without imports; mapped all-thirteen
-profiles exercise the complete pipeline with fixture-specific import maps.
+Explicit all-twelve-gep and mapped all-thirteen profiles remain GEP baselines.
+New all-thirteen-global profiles add global indirection without imports; mapped
+all-fourteen profiles exercise the complete pipeline with real import maps.
 
 `--strip-rich-header` is a separate, opt-in post-link PE metadata cleanup, not an
 additional IR pass. It validates and zeros MSVC Rich provenance in the delivered
@@ -88,9 +99,6 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **Indirect global/alias access:** obscure selected references through bounded
-  pointer-based access structures. Preserve provenance, alias/effect contracts,
-  TLS exclusions and startup behavior; extra indirection is not data encryption.
 - **Read-only data/array encoding:** protect eligible non-string tables and
   constant arrays, including explicitly supported copy operations. Bound decoding
   cost and handle escaping addresses, aliases, initialization and concurrency.
@@ -113,6 +121,8 @@ measured costs for each addition.
 - Extend GEP-offset coverage beyond constant-offset scalar instructions only with
   pointer-provenance, layout/index-width, no-wrap and optimized native proofs.
   Dynamic-index expressions and broader pointer representations need separate qualification.
+- Broaden indirect-global operand/alias coverage only with preserved identity,
+  effect contracts, startup boundaries and optimized native indirection evidence.
 - Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
   Rust `'static` references, thread safety and startup boundaries. Do not promise
   memory secrecy after decoding.

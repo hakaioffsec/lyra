@@ -96,6 +96,7 @@ fn transform<'ctx>(
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
+    let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
     let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
@@ -109,6 +110,7 @@ fn transform<'ctx>(
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
+                    || instruction.get_metadata(global_marker).is_some()
                 {
                     continue;
                 }

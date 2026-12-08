@@ -13,6 +13,10 @@ NOINLINE const char *lyra_private_string(void) { return private_canary; }
 NOINLINE const char *lyra_definition(void) { return LYRA_MESSAGE; }
 NOINLINE int lyra_revision(void) { return LYRA_NATIVE_REVISION; }
 NOINLINE uint32_t *lyra_c_field_address(struct LyraFields *fields) { return &fields->cells[1]; }
+static volatile uint64_t ig_c_value;
+NOINLINE void lyra_c_global_store(uint64_t value) { ig_c_value = value; }
+NOINLINE uint64_t lyra_c_global_load(void) { return ig_c_value; }
+NOINLINE volatile uint64_t *lyra_c_global_address(void) { return &ig_c_value; }
 // Two live direct call sites make this local leaf an actual clone candidate.
 NOINLINE static uint32_t lyra_local_mix(uint32_t value, uint32_t salt) {
     return (value ^ salt) + ((value & salt) << 1u);

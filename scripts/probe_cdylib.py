@@ -119,6 +119,20 @@ def main():
     require(field.contents.value == 91, "field pointer reads the wrong value")
     pair.value = 109
     require(field.contents.value == 109, "field pointer no longer aliases caller storage")
+    library.global_store.argtypes = [ctypes.c_uint64]
+    library.global_store.restype = None
+    library.global_load.argtypes = []
+    library.global_load.restype = ctypes.c_uint64
+    library.global_address.argtypes = []
+    library.global_address.restype = ctypes.POINTER(ctypes.c_uint64)
+    pointer = library.global_address()
+    require(bool(pointer), "global address is null")
+    for value in (91, 109, 2**64 - 1):
+        library.global_store(value)
+        require(library.global_load() == value and pointer.contents.value == value,
+                "indirected global no longer aliases its original storage")
+        require(ctypes.addressof(library.global_address().contents) == ctypes.addressof(pointer.contents),
+                "global pointer identity changed between calls")
     print("cdylib ABI and loader-time greeting passed")
 
 

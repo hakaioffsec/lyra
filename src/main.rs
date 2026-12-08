@@ -259,6 +259,9 @@ fn main() -> Result<()> {
     if args.passes.indirect_branch {
         passes.push("Indirect Branch");
     }
+    if args.passes.indirect_global {
+        passes.push("Indirect Global Access");
+    }
     if args.passes.indirect_call {
         passes.push("Indirect Call");
     }
@@ -276,7 +279,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --gep-offset, --mba or --mba-advanced, --constant-blind)"
+            "[*] Passes : none (use --import-obfuscate with --import-map, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -987,7 +990,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1000,6 +1003,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.control_flow_flatten,
         flags.shuffle_blocks,
         flags.indirect_branch,
+        flags.indirect_global,
         flags.indirect_call,
         flags.gep_offset,
         flags.mba,
@@ -1142,6 +1146,7 @@ mod tests {
             "first=provider_anchor",
             "--import-map=second=provider_anchor",
             "--string-enc",
+            "--indirect-global",
             "--gep-offset",
             "--constant-blind",
         ])
@@ -1158,6 +1163,7 @@ mod tests {
         assert!(
             parsed.import_obfuscate
                 && parsed.string_enc
+                && parsed.indirect_global
                 && parsed.gep_offset
                 && parsed.constant_blind
         );
