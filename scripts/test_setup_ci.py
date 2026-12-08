@@ -26,8 +26,8 @@ class HomebrewSnapshotTests(unittest.TestCase):
         return subprocess.check_output(
             ["git", "--git-dir", str(self.remote), "-c", "user.name=SDK fixture",
              "-c", "user.email=sdk@example.invalid", "-c", "commit.gpgsign=false", *args],
-            input=text, text=True, stderr=subprocess.STDOUT,
-        ).strip()
+            input=text.encode("utf-8") if text is not None else None, stderr=subprocess.STDOUT,
+        ).decode("utf-8").strip()
 
     def publish(self, version, parent=None):
         blob = self.git("hash-object", "-w", "--stdin", text=version + "\n")
