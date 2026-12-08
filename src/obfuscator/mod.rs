@@ -22,9 +22,11 @@ pub mod constant_blinding;
 pub mod control_flow_flatten;
 mod coverage;
 pub mod function_clone;
+pub mod gep_offset;
 pub mod import_obfuscation;
 pub mod indirect_branch;
 pub mod indirect_call;
+mod integer_decoder;
 pub mod mba;
 pub mod opaque_predicates;
 pub mod seed;
@@ -93,6 +95,10 @@ impl<'ctx> Obfuscator<'ctx> {
     pub fn apply_indirect_call(&mut self) -> Result<()> {
         indirect_call::apply(self.context, &mut self.module)?;
         Ok(())
+    }
+
+    pub fn apply_gep_offset(&mut self) -> Result<()> {
+        gep_offset::apply(self.context, &mut self.module)
     }
 
     pub fn apply_mba(&mut self) -> Result<()> {

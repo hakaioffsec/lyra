@@ -38,6 +38,7 @@ fn main() {
     for header in [
         "llvm/Transforms/Utils/CodeExtractor.h",
         "llvm/Transforms/Utils/Cloning.h",
+        "llvm/IR/DataLayout.h",
         "llvm/Analysis/CFG.h",
         "llvm/Transforms/Utils/BasicBlockUtils.h",
         "llvm/Transforms/Utils/Local.h",
@@ -57,6 +58,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/virtualization.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/import_obfuscation.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/gep_offset.cpp");
 
     let mut build = cc::Build::new();
     build
@@ -67,7 +69,8 @@ fn main() {
         .file("src/obfuscator/function_clone.cpp")
         .file("src/obfuscator/control_flow_flatten.cpp")
         .file("src/obfuscator/virtualization.cpp")
-        .file("src/obfuscator/import_obfuscation.cpp");
+        .file("src/obfuscator/import_obfuscation.cpp")
+        .file("src/obfuscator/gep_offset.cpp");
     let msvc = build.get_compiler().is_like_msvc();
     if msvc {
         // The supported Windows LLVM bundle uses the static CRT (/MT).

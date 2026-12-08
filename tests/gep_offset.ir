@@ -1,0 +1,157 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; The native runner obtains both fields from clang for the deployment target.
+source_filename = "gep-offset"
+target datalayout = "__LYRA_DATALAYOUT__"
+target triple = "__LYRA_TARGET__"
+
+%Padded = type { i8, i32, i8, [2 x [3 x i16]] }
+%Packed = type <{ i8, i32, i16 }>
+
+declare void @llvm.assume(i1 noundef)
+declare i32 @llvm.bswap.i32(i32)
+declare i32 @gep_callback(ptr, i32)
+
+; Intrinsics keep the native witnesses out of the VM, without adding work at O2.
+; All functions are externally visible: cloning cannot change the site counts.
+define ptr @gep_padded(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %field = getelementptr inbounds nuw %Padded, ptr %base, i64 0, i32 1
+  ret ptr %field
+}
+
+define ptr @gep_packed(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %field = getelementptr inbounds %Packed, ptr %base, i32 0, i32 1
+  ret ptr %field
+}
+
+define ptr @gep_nested(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr inbounds %Padded, ptr %base, i16 0, i32 3, i8 1, i64 2
+  ret ptr %element
+}
+
+define ptr @gep_negative(ptr %middle) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %previous = getelementptr inbounds i32, ptr %middle, i8 -2
+  ret ptr %previous
+}
+
+define ptr @gep_onepast(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %end = getelementptr inbounds [4 x i32], ptr %base, i16 0, i32 4
+  ret ptr %end
+}
+
+; A 128-bit source index truncates to three in the native 64-bit index domain.
+define ptr @gep_wide_index(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr i32, ptr %base, i128 18446744073709551619
+  ret ptr %element
+}
+
+define i32 @gep_effects(ptr %state) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %volatile.slot = getelementptr inbounds i32, ptr %state, i32 1
+  %atomic.slot = getelementptr inbounds i32, ptr %state, i64 2
+  %old = load volatile i32, ptr %volatile.slot, align 4
+  %next = add i32 %old, 7
+  store volatile i32 %next, ptr %volatile.slot, align 4
+  %atomic.old = atomicrmw add ptr %atomic.slot, i32 5 seq_cst, align 4
+  %atomic.new = load atomic i32, ptr %atomic.slot seq_cst, align 4
+  %sum = add i32 %next, %atomic.old
+  %result = add i32 %sum, %atomic.new
+  ret i32 %result
+}
+
+; This exact function, not a separate untransformed reference, is timed.
+define i32 @gep_timed(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr inbounds i32, ptr %base, i32 1
+  %value = load volatile i32, ptr %element, align 4
+  ret i32 %value
+}
+
+; A floating comparison keeps this four-block native CFG out of the VM while
+; allowing real flattening/opaque/indirect-branch composition. The local wrapper
+; supplies two eligible indirect-call sites without changing callback effects.
+define internal i32 @gep_local_callback(ptr %element, i32 %bias) noinline {
+entry:
+  %value = call i32 @gep_callback(ptr %element, i32 %bias)
+  ret i32 %value
+}
+
+define i32 @gep_cfg(ptr %base, i32 noundef %input) noinline {
+entry:
+  %element = getelementptr inbounds i32, ptr %base, i32 3
+  %floating = sitofp i32 %input to double
+  %negative = fcmp olt double %floating, 0.0
+  br i1 %negative, label %left, label %right
+left:
+  %a = call i32 @gep_local_callback(ptr %element, i32 11)
+  br label %join
+right:
+  %b = call i32 @gep_local_callback(ptr %element, i32 23)
+  br label %join
+join:
+  %result = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %result
+}
+
+; This body alone is selected by VM profiles. Its interpreter GEPs must never
+; become GEP-offset candidates; the ten native sites above remain transformed.
+define i32 @gep_vm_candidate(ptr %base, i32 %input) noinline {
+entry:
+  %element = getelementptr inbounds i32, ptr %base, i32 2
+  %value = load i32, ptr %element, align 4
+  %sum = add i32 %value, %input
+  %result = add i32 %sum, 37
+  ret i32 %result
+}
+
+; Unsupported and zero-offset witnesses are executed but retain their GEPs.
+define ptr @gep_dynamic(ptr %base, i64 %index) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr i32, ptr %base, i64 %index
+  ret ptr %element
+}
+
+define ptr @gep_vector(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %elements = getelementptr i32, ptr %base, <2 x i32> <i32 1, i32 3>
+  %element = extractelement <2 x ptr> %elements, i32 1
+  ret ptr %element
+}
+
+define ptr @gep_zero(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr inbounds i32, ptr %base, i64 0
+  ret ptr %element
+}
+
+define weak ptr @gep_weak(ptr %base) noinline {
+entry:
+  %element = getelementptr i32, ptr %base, i32 1
+  ret ptr %element
+}
+
+; Non-AS0 has no portable C ABI, so this is an IR-only native-codegen witness.
+define ptr addrspace(1) @gep_nondefault(ptr addrspace(1) %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %element = getelementptr i32, ptr addrspace(1) %base, i64 1
+  ret ptr addrspace(1) %element
+}

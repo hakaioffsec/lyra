@@ -262,6 +262,9 @@ fn main() -> Result<()> {
     if args.passes.indirect_call {
         passes.push("Indirect Call");
     }
+    if args.passes.gep_offset {
+        passes.push("GEP Offset Obfuscation");
+    }
     if args.passes.mba {
         passes.push("MBA");
     }
@@ -273,7 +276,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --mba or --mba-advanced, --constant-blind)"
+            "[*] Passes : none (use --import-obfuscate with --import-map, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --gep-offset, --mba or --mba-advanced, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -984,7 +987,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -998,6 +1001,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.shuffle_blocks,
         flags.indirect_branch,
         flags.indirect_call,
+        flags.gep_offset,
         flags.mba,
         flags.mba_advanced,
         flags.constant_blind,
@@ -1138,6 +1142,7 @@ mod tests {
             "first=provider_anchor",
             "--import-map=second=provider_anchor",
             "--string-enc",
+            "--gep-offset",
             "--constant-blind",
         ])
         .unwrap();
@@ -1150,7 +1155,12 @@ mod tests {
             .map(str::to_owned)
             .collect();
         let parsed = parse_obfuscate_flags(&transported).unwrap();
-        assert!(parsed.import_obfuscate && parsed.string_enc && parsed.constant_blind);
+        assert!(
+            parsed.import_obfuscate
+                && parsed.string_enc
+                && parsed.gep_offset
+                && parsed.constant_blind
+        );
         assert_eq!(parsed.import_map[0].symbol, "first");
         assert_eq!(parsed.import_map[1].symbol, "second");
         assert!(parsed

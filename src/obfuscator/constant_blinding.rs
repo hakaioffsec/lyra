@@ -9,17 +9,14 @@
 //! and poison behavior (including exact/nsw/nuw and unknown other operands).
 
 use anyhow::Result;
-use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::types::AsTypeRef;
-use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode, InstructionValue, IntValue};
+use inkwell::values::{AsValueRef, InstructionOpcode, InstructionValue, IntValue};
 use llvm_sys::core::*;
-use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
-use llvm_sys::{LLVMAttributeFunctionIndex, LLVMInlineAsmDialect, LLVMTailCallKind};
 use rand::RngExt;
 
 use super::coverage::{self, Counts};
+use super::integer_decoder::{self, Decoder, Exclusions};
 use super::{seed, util};
 
 const FUNCTION_LIMIT: usize = 8;
@@ -92,63 +89,27 @@ fn transform<'ctx>(
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
 ) -> Result<usize> {
-    let triple = module.get_triple();
-    let architecture = triple
-        .as_str()
-        .to_str()
-        .unwrap_or("")
-        .split('-')
-        .next()
-        .unwrap_or("");
-    let supported = matches!(architecture, "x86_64" | "aarch64" | "arm64");
+    let supported = integer_decoder::supported_target(module);
     if !supported && counts.is_none() {
         return Ok(0);
     }
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
-    let annotation = context.metadata_node(&[]);
-    let builder = context.create_builder();
-    // Four context-owned asm values and function types, reused across functions.
-    let mut cache: [Option<(LLVMTypeRef, LLVMValueRef)>; 4] = [None; 4];
-    let attributes = ["memory", "nounwind", "willreturn"]
-        .map(|name| context.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0));
-    let exclusions = [
-        "naked",
-        "returns_twice",
-        "convergent",
-        "noduplicate",
-        "presplitcoroutine",
-        "optnone",
-    ]
-    .map(Attribute::get_named_enum_kind_id);
+    let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
+    let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
+    let exclusions = Exclusions::new();
     let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
     for function in module.get_functions() {
         let function_used = retained(function, marker);
-        let excluded = util::should_skip_function(&function)
-            || exclusions.iter().any(|&kind| {
-                function
-                    .get_enum_attribute(AttributeLoc::Function, kind)
-                    .is_some()
-            })
-            || function
-                .get_string_attribute(AttributeLoc::Function, "thunk")
-                .is_some();
-        let musttail = function
-            .get_basic_block_iter()
-            .flat_map(|b| b.get_instructions())
-            .any(|i| {
-                i.get_opcode() == InstructionOpcode::Call
-                    && unsafe {
-                        LLVMGetTailCallKind(i.as_value_ref())
-                            == LLVMTailCallKind::LLVMTailCallKindMustTail
-                    }
-            });
+        let exclusion = exclusions.reason(function);
         // Snapshot source-order operands before insertion, never the new decoder.
         // Capacity and length stay bounded even for enormous input functions.
         let mut sites = Vec::new();
         for block in function.get_basic_block_iter() {
             for instruction in block.get_instructions() {
-                if instruction.get_metadata(marker).is_some() {
+                if instruction.get_metadata(marker).is_some()
+                    || instruction.get_metadata(gep_marker).is_some()
+                {
                     continue;
                 }
                 for index in 0..instruction.get_num_operands() {
@@ -165,10 +126,8 @@ fn transform<'ctx>(
                     let width = literal.get_type().get_bit_width();
                     let reason = if !supported {
                         Some("unsupported_target")
-                    } else if excluded {
-                        Some("function_exclusion")
-                    } else if musttail {
-                        Some("musttail")
+                    } else if let Some(reason) = exclusion {
+                        Some(reason)
                     } else if !allowed(instruction.get_opcode(), index) {
                         Some("unsupported_context")
                     } else if !matches!(width, 8 | 16 | 32 | 64) {
@@ -210,69 +169,8 @@ fn transform<'ctx>(
             }
         }
         for site in sites {
-            let ty = site.literal.get_type();
-            let width = ty.get_bit_width();
-            let mask = u64::MAX >> (64 - width);
-            let mut key = rng.random::<u64>() & mask;
-            // Bounded selection, including an adversarial RNG: two forbidden
-            // values in a space of at least 256 require at most two increments.
-            while key == 0 || key == site.bits {
-                key = key.wrapping_add(1) & mask;
-            }
-            let slot = match width {
-                8 => 0,
-                16 => 1,
-                32 => 2,
-                64 => 3,
-                _ => unreachable!(),
-            };
-            let (fn_ty, asm) = *cache[slot].get_or_insert_with(|| {
-                let fn_ty = ty.fn_type(&[ty.into()], false).as_type_ref();
-                let asm = unsafe {
-                    LLVMGetInlineAsm(
-                        fn_ty,
-                        c"".as_ptr(),
-                        0,
-                        c"=r,0".as_ptr(),
-                        4,
-                        0,
-                        0,
-                        LLVMInlineAsmDialect::LLVMInlineAsmDialectATT,
-                        0,
-                    )
-                };
-                (fn_ty, asm)
-            });
-            builder.position_before(&site.instruction);
-            let mut encoded = ty.const_int(site.bits ^ key, false).as_value_ref();
-            let raw = unsafe {
-                LLVMBuildCall2(
-                    builder.as_mut_ptr(),
-                    fn_ty,
-                    asm,
-                    &mut encoded,
-                    1,
-                    c"blind.opaque".as_ptr(),
-                )
-            };
-            // memory(none) is encoded by zero, not the old readnone attribute.
-            // No returned attribute: that would expose the identity to LLVM.
-            for attribute in attributes {
-                unsafe {
-                    LLVMAddCallSiteAttribute(
-                        raw,
-                        LLVMAttributeFunctionIndex,
-                        attribute.as_mut_ptr(),
-                    )
-                };
-            }
-            let opaque = unsafe { IntValue::new(raw) };
-            let decoded = builder.build_xor(opaque, ty.const_int(key, false), "blind.decode")?;
-            unsafe { LLVMSetMetadata(raw, marker, annotation.as_value_ref()) };
-            decoded
-                .as_instruction_value()
-                .unwrap()
-                .set_metadata(annotation, marker)?;
+            let decoded =
+                decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
             assert!(site.instruction.set_operand(site.index, decoded));
             transformed += 1;
             if let Some(counts) = counts.as_deref_mut() {
@@ -283,6 +181,89 @@ fn transform<'ctx>(
     }
     util::verify_module(module)?;
     Ok(transformed)
+}
+
+#[cfg(test)]
+#[test]
+fn gep_decoders_are_not_recursively_blinded_and_budgets_are_independent() {
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AnyValue;
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let context = Context::create();
+    let mut ir = "define i64 @composed(ptr %p) {\n".to_owned();
+    for i in 0..8 {
+        let base = if i == 0 {
+            "%p".to_owned()
+        } else {
+            format!("%q{}", i - 1)
+        };
+        ir.push_str(&format!(
+            "%q{i} = getelementptr inbounds i64, ptr {base}, i64 1\n"
+        ));
+    }
+    ir.push_str("%loaded = load volatile i64, ptr %q7, align 8\n");
+    for i in 0..8 {
+        let value = if i == 0 {
+            "%loaded".to_owned()
+        } else {
+            format!("%v{}", i - 1)
+        };
+        ir.push_str(&format!("%v{i} = add i64 {value}, {}\n", i + 1));
+    }
+    ir.push_str("ret i64 %v7\n}\n");
+    let mut module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(),
+            "gep-composition",
+        ))
+        .unwrap();
+    util::set_native_test_target(&module);
+    super::gep_offset::apply(&context, &mut module).unwrap();
+    let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
+    super::mba::apply(&context, &mut module).unwrap();
+    let function = module.get_function("composed").unwrap();
+    let gep_instructions: Vec<_> = function
+        .get_basic_block_iter()
+        .flat_map(|b| b.get_instructions())
+        .filter(|i| i.get_metadata(gep_marker).is_some())
+        .map(|i| (i, i.print_to_string()))
+        .collect();
+    assert_eq!(gep_instructions.len(), 24);
+    let mut counts = Counts::default();
+    transform(
+        &context,
+        &mut module,
+        &mut StdRng::seed_from_u64(42),
+        Some(&mut counts),
+    )
+    .unwrap();
+    assert_eq!(
+        (counts.considered, counts.eligible, counts.transformed),
+        (8, 8, 8)
+    );
+    assert_eq!(retained(function, context.get_kind_id(MARKER)), 8);
+    for (instruction, before) in gep_instructions {
+        assert_eq!(instruction.print_to_string(), before);
+    }
+    let before = module.print_to_string();
+    assert_eq!(
+        transform(&context, &mut module, &mut StdRng::seed_from_u64(9), None).unwrap(),
+        0
+    );
+    assert_eq!(module.print_to_string(), before);
+    let engine = module
+        .create_jit_execution_engine(OptimizationLevel::Aggressive)
+        .unwrap();
+    unsafe {
+        type Call = unsafe extern "C" fn(*const u64) -> u64;
+        let call = engine.get_function::<Call>("composed").unwrap();
+        for value in [0, 73, u64::MAX] {
+            let input = [value; 9];
+            assert_eq!(call.call(input.as_ptr()), value.wrapping_add(36));
+        }
+    }
 }
 
 #[cfg(test)]

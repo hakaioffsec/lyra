@@ -8,8 +8,8 @@
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: twelve passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `build.rs`: LLVM C++ bridges.
+- `src/obfuscator/`: thirteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/gep_offset.cpp`, `build.rs`: LLVM C++ bridges.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
@@ -172,7 +172,7 @@ environment; it is not a general local installer.
   incremental rebuild behavior with real native code.
 - Pass order is import obfuscation, string encryption, virtualization, function
   cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
-  indirect branch, indirect call, MBA, then constant blinding. All twelve are
+  indirect branch, indirect call, GEP-offset obfuscation, MBA, then constant blinding. All thirteen are
   opt-in. `--mba` and `--mba-advanced` are mutually exclusive modes of one
   penultimate stage. Validate import mappings and flag dependencies, and reject
   MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
@@ -347,6 +347,32 @@ environment; it is not a general local installer.
   with considered/eligible/transformed/skipped counts. Keep standalone,
   branch/call, clone, flattening, and all-pass advanced profiles alongside legacy
   profiles in native coverage and measurements; never stack both MBA modes.
+- GEP-offset obfuscation supports scalar AS0 GEP instructions with all-constant
+  indices and nonzero offsets on explicit x86_64/aarch64/arm64 module triples.
+  Require an explicit DataLayout and 32/64-bit pointer storage/index widths;
+  allow narrower index widths without changing the pointer's other bits.
+  Reject unstable/external-state pointer representations, dynamic indices,
+  vector/scalable/unsized types and unsupported address spaces intact.
+  LLVM DataLayout/APInt computes the byte offset, including padding, negative
+  indices and index-width truncation/wrapping. Never guess field offsets or
+  replace a required constant structure index with a variable.
+- Rebuild as an i8 GEP from the same base pointer and decoded index-width offset.
+  Preserve original inbounds/no-wrap flags, metadata/debug records, pointer
+  identity/provenance, and unchanged memory-use alignment/volatile/atomic effects.
+  Never round-trip pointers through integers. Constant-expression GEPs stay intact.
+  Use the shared pure tied-register integer decoder; no new globals, helpers,
+  constructors, memory operations, native call frames, CFG changes or freeze.
+  Preserve common function exclusions and the decoder's unsafe-attribute/musttail exclusions.
+- Bound GEP-offset work to eight sites/function and 128/module cumulatively on
+  retained marked GEPs, exactly two net added IR instructions/site (16/function,
+  256/module). Mark GEPs and decoders with `lyra.gep_offset`; repeated application
+  does not re-encode them, and later constant blinding does not reselect their
+  decoder literals. Its budget is independent of constant blinding. Use seed
+  domain `gep_offset`, coverage pass `gep-offset`, unit `gep_instructions`.
+  Verify actual optimized native decoding, pointer identities and memory effects;
+  measure runtime/code-size costs separately. Keys and offsets remain recoverable.
+  Retain existing nine/ten/eleven and mapped twelve-pass baselines; add explicit
+  GEP compositions and mapped thirteen-pass profiles with real fixture mappings.
 - Constant blinding uses seeded XOR encoding, a pure empty tied-register inline
   assembly barrier (`=r,0`), and XOR decoding for literal i8/i16/i32/i64 values.
   Support x86_64 and aarch64/arm64 module triples only; never guess a host target
@@ -380,7 +406,7 @@ environment; it is not a general local installer.
 - `--strip-rich-header`, `--randomize-section-names` and `--jitter-section-sizes`
   are post-link PE options, not LLVM passes. Validate Windows linked-output scope before Cargo
   work; reject `staticlib` and non-Windows targets. Never forward these flags
-  into IR processing or count them among the twelve stages. Modify only the
+  into IR processing or count them among the thirteen stages. Modify only the
   delivered EXE/DLL copy; retain the Cargo original and import libraries.
 - Rich stripping validates one checksum-correct structure before publication.
   Bound DOS scanning/candidate work and zero only encoded DanS/padding/records

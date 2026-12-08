@@ -58,6 +58,25 @@ IMPORT_PROFILES = {"import-only": import_flags(),
                    "import-constant": [*import_flags(), "--constant-blind"],
                    "all-twelve": [*import_flags(), *FLAGS],
                    "all-twelve-advanced": [*import_flags(), *ADVANCED_FLAGS]}
+
+# Keep the native9/10/11 and mapped all12 baselines unchanged.
+GEP_FLAGS = [*TEN_FLAGS[:-1], "--gep-offset", TEN_FLAGS[-1], "--constant-blind"]
+GEP_ADVANCED_FLAGS = [flag if flag != "--mba" else "--mba-advanced" for flag in GEP_FLAGS]
+GEP_PROFILES = {"plain": None, "no-passes": [],
+                "gep-offset": ["--gep-offset"],
+                "gep-basic": ["--gep-offset", "--mba"],
+                "gep-advanced": ["--gep-offset", "--mba-advanced"],
+                "gep-constant": ["--gep-offset", "--constant-blind"],
+                "gep-cfg": ["--control-flow-flatten", "--indirect-branch", "--indirect-call", "--gep-offset"],
+                "gep-vm": ["--virtualize", "--gep-offset"],
+                "all-twelve-gep": GEP_FLAGS, "all-twelve-gep-advanced": GEP_ADVANCED_FLAGS}
+IMPORT_GEP_PROFILES = {"all-thirteen": [*import_flags(), *GEP_FLAGS],
+                       "all-thirteen-advanced": [*import_flags(), *GEP_ADVANCED_FLAGS]}
+GEP_FUNCTION_SITES = {"gep_padded": 1, "gep_packed": 1, "gep_nested": 1,
+                      "gep_negative": 1, "gep_onepast": 1, "gep_wide_index": 1,
+                      "gep_effects": 2, "gep_timed": 1, "gep_cfg": 1,
+                      "gep_vm_candidate": 1}
+GEP_UNCHANGED_FUNCTIONS = ("gep_dynamic", "gep_vector", "gep_zero", "gep_weak", "gep_nondefault")
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -257,7 +276,9 @@ class Runner:
                 profiles.append(("mba-advanced", ["--mba-advanced"]))
             profiles += [("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS),
                          ("all-ten", TEN_FLAGS), ("all-ten-advanced", TEN_ADVANCED_FLAGS),
-                         ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
+                         ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS),
+                         ("gep-offset", ["--gep-offset"]), ("all-twelve-gep", GEP_FLAGS),
+                         ("all-twelve-gep-advanced", GEP_ADVANCED_FLAGS)]
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -266,9 +287,29 @@ class Runner:
                                    "--crate-type", "bin" if is_bin else "cdylib", "--seed", str(seed), "--keep-temps", *flags]
                         if is_bin:
                             command += ["--bin", "test_project"]
-                        self.run(directory, "lyra", command, cwd=project)
+                        previous = self.env.get("LYRA_COVERAGE")
+                        if "--gep-offset" in flags:
+                            self.env["LYRA_COVERAGE"] = "1"
+                        try:
+                            self.run(directory, "lyra", command, cwd=project)
+                        finally:
+                            if previous is None:
+                                self.env.pop("LYRA_COVERAGE", None)
+                            else:
+                                self.env["LYRA_COVERAGE"] = previous
                         ir_files = sorted((directory / "tmp").rglob("*.obf.ll"))
                         require(bool(ir_files), "no intercepted obfuscated IR was produced")
+                        if "--gep-offset" in flags:
+                            records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
+                                       (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
+                                       if line.startswith("LYRA_COVERAGE ")]
+                            rows = [row for row in records if row["pass"] == "gep-offset"]
+                            actual_sites = sum(self.gep_marked_sites(ir.read_text(encoding="utf-8"))
+                                               for ir in ir_files)
+                            require(bool(rows) and all(row["unit"] == "gep_instructions" for row in rows)
+                                    and sum(row["transformed"] for row in rows) == actual_sites
+                                    and actual_sites > 0,
+                                    "Cargo GEP coverage must match actual retained transformed target sites")
                         for index, ir in enumerate(ir_files):
                             self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
                                      "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
@@ -658,6 +699,7 @@ class Runner:
                 ("library-only", ["hyphen-lib"], {"hyphen_lib"}, ["--string-enc"]),
                 ("library-vm", ["hyphen-lib"], set(), ["--virtualize"]),
                 ("library-constant-blind", ["hyphen-lib"], set(), ["--constant-blind"]),
+                ("library-gep-offset", ["hyphen-lib"], set(), ["--gep-offset"]),
             ]
             for profile, crates, selected, flags in profiles:
                 def transformed(directory):
@@ -675,7 +717,7 @@ class Runner:
                             self.env.pop("LYRA_COVERAGE")
                         else:
                             self.env["LYRA_COVERAGE"] = previous
-                    if "--virtualize" in flags or "--constant-blind" in flags:
+                    if any(flag in flags for flag in ("--virtualize", "--constant-blind", "--gep-offset")):
                         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                                    for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                    if line.startswith("LYRA_COVERAGE ")]
@@ -687,6 +729,14 @@ class Runner:
                             blinded = [row for row in records if row["pass"] == "constant-blind"]
                             require(len(blinded) == 1 and blinded[0]["transformed"] == 5,
                                     "constant blinding must transform five target-library literals, not its host build dependency")
+                        if "--gep-offset" in flags:
+                            rows = [row for row in records if row["pass"] == "gep-offset"]
+                            ir_files = sorted((directory / "tmp").rglob("*.obf.ll"))
+                            require(len(rows) == 1 and rows[0]["unit"] == "gep_instructions"
+                                    and rows[0]["transformed"] == 1
+                                    and sum(self.gep_marked_sites(ir.read_text(encoding="utf-8"))
+                                            for ir in ir_files) == 1,
+                                    "GEP offset must transform exactly one selected target-library field, not its host dependency")
                     check_artifact(directory, artifact, selected)
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
@@ -877,7 +927,7 @@ class Runner:
         row = rows[0]
         require(row["schema_version"] == 1 and row.get("complete") is True
                 and row["unit"] == "functions", f"invalid VM coverage schema: {row}")
-        require(row["transformed"] == len(functions) == 4
+        require(row["transformed"] == len(functions)
                 and row["switches"] == switches and row["switch_cases"] == cases,
                 f"wrong actual VM function/source-switch/case counts: {row}")
         require(row["transformed"] <= row["eligible"] <= row["considered"]
@@ -906,7 +956,7 @@ class Runner:
             require(len(re.findall(r"^\s*switch\b", body, re.MULTILINE)) == 1,
                     f"{name}: expected only the interpreter opcode dispatch")
         bytecode = re.findall(r"^@(\w+)\.lyra\.vm\.bytecode = [^\n]*constant\b", text, re.MULTILINE)
-        require(marked == set(functions) and len(bytecode) == 4 and set(bytecode) == marked,
+        require(marked == set(functions) and len(bytecode) == len(functions) and set(bytecode) == marked,
                 f"wrong marked VM bodies or bytecode globals: bodies={marked}, bytecode={bytecode}")
         return row
 
@@ -1142,6 +1192,175 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    @staticmethod
+    def gep_marked_sites(text):
+        return len(re.findall(r"^\s*%[^\n=]+ = getelementptr\b[^\n]*!lyra\.gep_offset !\d+",
+                              text, re.MULTILINE))
+
+    @staticmethod
+    def gep_function(text, name):
+        match = re.search(r"^define\b[^\n]*@" + re.escape(name)
+                          + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL)
+        require(match is not None, f"GEP fixture lost exported function {name}")
+        return match.group(1)
+
+    def gep_coverage(self, ir, records, flags, *, mapped=False):
+        text = ir.read_text(encoding="utf-8")
+        rows = [row for row in records if row["pass"] == "gep-offset"]
+        actual = self.gep_marked_sites(text)
+        enabled = "--gep-offset" in (flags or [])
+        if enabled:
+            require(len(rows) == 1, f"expected one GEP coverage record: {rows}")
+            row = rows[0]
+            require(row["schema_version"] == 1 and row.get("complete", True)
+                    and row["unit"] == "gep_instructions"
+                    and row["transformed"] == actual
+                    and 0 <= actual <= row["eligible"] <= row["considered"]
+                    and row["considered"] == actual + row["skipped"]
+                    and sum(row["skip_reasons"].values()) == row["skipped"],
+                    f"GEP coverage does not match actual retained sites: {row}, actual={actual}")
+            require(row["considered"] == len(re.findall(r" = getelementptr\b", text)),
+                    "GEP coverage did not account for every actual input GEP instruction")
+        else:
+            require(not rows and actual == 0, "disabled GEP profile rewrote a site or reported coverage")
+        if mapped:
+            require(actual == 1
+                    and self.gep_marked_sites(self.gep_function(text, "import_gep_probe")) == 1,
+                    "all13 must transform exactly the one executed mapped-import field witness")
+            return rows[0]
+        virtualized = "--virtualize" in (flags or [])
+        expected = (10 if virtualized else 11) if enabled else 0
+        require(actual == expected, f"expected exactly {expected} transformed GEPs, found {actual}")
+        if flags == ["--gep-offset"]:
+            require({key: rows[0][key] for key in ("considered", "eligible", "transformed", "skipped")}
+                    == {"considered": 16, "eligible": 11, "transformed": 11, "skipped": 5},
+                    f"standalone GEP fixture coverage changed: {rows[0]}")
+        for name, count in GEP_FUNCTION_SITES.items():
+            body = self.gep_function(text, name)
+            wanted = count if enabled and not (virtualized and name == "gep_vm_candidate") else 0
+            require(self.gep_marked_sites(body) == wanted,
+                    f"{name}: expected exactly {wanted} retained transformed GEPs")
+        for name in GEP_UNCHANGED_FUNCTIONS:
+            body = self.gep_function(text, name)
+            require(self.gep_marked_sites(body) == 0
+                    and len(re.findall(r" = getelementptr\b", body)) == 1,
+                    f"{name}: unsupported/zero GEP must remain untouched")
+        if virtualized:
+            self.vm_coverage(ir, records, ("gep_vm_candidate",), switches=0, cases=0)
+        for flag, expected_count in (("--control-flow-flatten", 1), ("--indirect-call", 2),
+                                     ("--opaque-predicates", 1)):
+            if flag in (flags or []):
+                matching = [row for row in records if row["pass"] == flag[2:]]
+                require(len(matching) == 1 and matching[0]["transformed"] == expected_count,
+                        f"{flag}: composition did not transform its executed CFG/call witness: {matching}")
+        # Check effects on the actual transformed body, before O2 can reorder them.
+        effects = self.gep_function(text, "gep_effects")
+        for pattern in (r"load volatile i32,[^\n]*align 4",
+                        r"store volatile i32[^\n]*align 4",
+                        r"atomicrmw add [^\n]*seq_cst[^\n]*align 4",
+                        r"load atomic i32[^\n]*seq_cst[^\n]*align 4"):
+            require(len(re.findall(pattern, effects)) == 1,
+                    "GEP composition lost an original volatile/atomic effect or alignment")
+        return rows[0] if rows else None
+
+    def gep_prepare(self, directory):
+        prepared = self.switch_prepare(directory, "gep_offset")
+        # Query clang's real deployment DataLayout instead of guessing padding,
+        # native symbol mangling, or the pointer index width in the harness.
+        layout_ir = directory / "driver.ll"
+        self.run(directory, "native-layout", [self.llvm_bin / ("clang" + EXE),
+                 *prepared["toolchain"], "-std=c11", "-S", "-emit-llvm",
+                 directory / "driver.c", "-o", layout_ir])
+        match = re.search(r'^target datalayout = "([^"]+)"', layout_ir.read_text(encoding="utf-8"), re.MULTILINE)
+        require(match is not None, "clang did not emit an explicit native DataLayout")
+        original = prepared["original"]
+        original.write_text(original.read_text(encoding="utf-8")
+                            .replace("__LYRA_DATALAYOUT__", match[1])
+                            .replace("__LYRA_TARGET__", self.target), encoding="utf-8")
+        return prepared
+
+    def gep_inspect(self, directory, flags):
+        text = (directory / "optimized.ll").read_text(encoding="utf-8")
+        body = self.gep_function(text, "gep_timed")
+        enabled = "--gep-offset" in (flags or [])
+        if enabled:
+            require('asm "' in body and '"=r,0"' in body
+                    and re.search(r"getelementptr\b[^\n]*i64 %", body),
+                    "O2 erased the timed function's opaque native GEP decoder")
+        self.run(directory, "native-disassembly", [self.llvm_bin / ("llvm-objdump" + EXE),
+                 "-d", "--no-show-raw-insn", directory / "native.o"], timeout=30)
+        disassembly = (directory / "native-disassembly.stdout.log").read_text(encoding="utf-8")
+        match = re.search(r"^[0-9a-fA-F]+ <_?gep_timed>:\n(.*?)(?=^[0-9a-fA-F]+ <|\Z)",
+                          disassembly, re.MULTILINE | re.DOTALL)
+        require(match is not None, "llvm-objdump did not retain the timed native symbol")
+        machine_body = match[1]
+        require(not re.search(r"\b(?:callq?|bl|blr)\s", machine_body),
+                "the GEP timed witness acquired a native call frame")
+        if enabled and not any(flag in (flags or []) for flag in ("--mba", "--mba-advanced")):
+            require(re.search(r"\b(?:xor[a-z]*|eor)\s", machine_body),
+                    "optimized native GEP-only decoding has no integer XOR instruction")
+        sizes, _ = self.run(directory, "native-sections", [self.llvm_bin / ("llvm-size" + EXE),
+                            "--format=sysv", "--radix=10", directory / "native.o"],
+                            timeout=30, capture=True)
+        sections = {}
+        for line in sizes.decode().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
+                sections[fields[0]] = int(fields[1])
+        require(bool(sections), "llvm-size produced no recognizable native section sizes")
+        return {"object_section_bytes": sections, "object_file_bytes": (directory / "native.o").stat().st_size,
+                "timed_function": "gep_timed", "timed_gep_transformed": enabled,
+                "disassembly": "native-disassembly.stdout.log"}
+
+    def gep_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records = original, []
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(flags) and {row["pass"] for row in records}
+                    == {flag[2:] for flag in flags}, "missing or unexpected GEP profile coverage")
+        coverage = self.gep_coverage(ir, records, flags)
+        if flags == ["--gep-offset"]:
+            before = len(re.findall(r"^  [^ ;\n]", original.read_text(encoding="utf-8"), re.MULTILINE))
+            after = len(re.findall(r"^  [^ ;\n]", ir.read_text(encoding="utf-8"), re.MULTILINE))
+            require(after - before == 22, "eleven standalone GEP rewrites must add exactly 22 IR instructions")
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory,
+                                  timeout=30, capture=True)
+        require(stdout.replace(b"\r\n", b"\n") == b"GEP offsets ok\n" and not stderr,
+                f"unexpected GEP oracle output: stdout={stdout!r}, stderr={stderr!r}")
+        size = self.gep_inspect(directory, flags)
+        samples = []
+        for repeat in range(cost_runs):
+            stdout, stderr = self.run(directory, f"gep-timed-cost-{repeat}", [artifact, "cost"],
+                                      cwd=directory, timeout=5, capture=True)
+            sample = json.loads(stdout)
+            require(not stderr and sample["calls"] == 1000000 and sample["checksum"] == 20000000
+                    and type(sample["ticks"]) is int and sample["ticks"] >= 0
+                    and type(sample["clocks_per_second"]) is int and sample["clocks_per_second"] > 0,
+                    "invalid gep_timed cost oracle")
+            samples.append(sample)
+        seconds = [sample["ticks"] / sample["clocks_per_second"] for sample in samples]
+        return {"coverage": records, "gep_coverage": coverage, "size": size,
+                "runtime": {"samples": samples, "calls_per_sample": 1000000,
+                            "median_seconds": statistics.median(seconds) if seconds else None,
+                            "includes": "clock() CPU time for gep_timed calls, volatile loads and checksum loop; excludes process startup"},
+                "artifact": str(artifact.relative_to(self.output)), "file_bytes": artifact.stat().st_size}
+
+    def gep_offsets(self, *, seeds=(0, 1, 42), profiles=None, cost_runs=0):
+        selected = GEP_PROFILES if profiles is None else profiles
+        state, measurements = {}, {}
+        self.report["gep_probe"] = {"profiles": selected, "seeds": list(seeds),
+                                   "measurements": measurements, "native_target": self.target}
+        if not self.case("gep-native/setup", lambda directory: state.update(self.gep_prepare(directory))):
+            return
+        for profile, flags in selected.items():
+            for seed in seeds:
+                self.case(f"gep-native/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.gep_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+
     def import_toolchain(self, directory):
         flags = [f"--target={self.target}"]
         if sys.platform == "darwin":
@@ -1171,11 +1390,12 @@ class Runner:
         self.run(directory, label, [self.llvm_bin / ("clang++" + EXE), *flags,
                                    *inputs, *libraries, *extra, "-o", artifact])
 
-    def import_prepare(self, directory):
+    def import_prepare(self, directory, *, gep=False):
         toolchain = self.import_toolchain(directory)
         clang = self.llvm_bin / ("clang++" + EXE)
         common = [*toolchain, "-O1", *(["-fPIC"] if os.name != "nt" else []),
-                  "-fexceptions", "-fcxx-exceptions", "-std=c++17"]
+                  "-fexceptions", "-fcxx-exceptions", "-std=c++17",
+                  *(["-DLYRA_GEP_OFFSET_PROBE"] if gep else [])]
         provider = directory / self.import_shared_name("lyra_import_provider")
         self.import_link(directory, "provider", [ROOT / "tests/import_provider.cpp"], provider,
                          common, shared=True)
@@ -1207,6 +1427,8 @@ class Runner:
                     self.env[key] = value
         rows = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                 for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
+        if "--gep-offset" in flags:
+            self.gep_coverage(output, rows, flags, mapped=True)
         rows = [row for row in rows if row["pass"] == "import-obfuscate"]
         require(len(rows) == 1, "expected exactly one import coverage record")
         row = rows[0]
@@ -1405,14 +1627,21 @@ class Runner:
         state = {}
         if not self.case("import-native/setup", lambda directory: state.update(self.import_prepare(directory))):
             return
-        selected = IMPORT_PROFILES if profiles is None else profiles
+        selected = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES} if profiles is None else profiles
+        gep_state = {}
+        if any("--gep-offset" in flags for flags in selected.values()):
+            if not self.case("import-native/gep-setup",
+                             lambda directory: gep_state.update(self.import_prepare(directory, gep=True))):
+                return
         measurements = {}
         self.case("import-native/baseline", lambda directory: measurements.update(
             baseline=self.import_probe(directory, state, [], 0, cost_runs=cost_runs)))
         for profile, flags in selected.items():
             for seed in seeds:
                 self.case(f"import-native/{profile}/seed-{seed}", lambda directory: measurements.update(
-                    {f"{profile}/seed-{seed}": self.import_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+                    {f"{profile}/seed-{seed}": self.import_probe(
+                        directory, gep_state if "--gep-offset" in flags else state,
+                        flags, seed, cost_runs=cost_runs)}))
         self.case("import-native/failures", lambda directory: self.import_failures(directory, state))
         self.case("import-native/exclusions", lambda directory: self.import_exclusions(directory, state))
         if cargo:
@@ -1424,18 +1653,24 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
-                                           "vm-switches", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
+                                           "vm-switches", "gep-offset", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
     parser.add_argument("--switch-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call switch_max samples per switch profile (default: 0)")
+    parser.add_argument("--gep-cost-runs", type=int, default=0,
+                        help="optional 0..9 million-call gep_timed samples per GEP profile (default: 0)")
     args = parser.parse_args()
     if not 0 <= args.switch_cost_runs <= 9:
         parser.error("--switch-cost-runs must be between 0 and 9")
     if args.switch_cost_runs and args.suite not in ("switches", "smoke", "full"):
         parser.error("--switch-cost-runs requires --suite switches, smoke, or full")
+    if not 0 <= args.gep_cost_runs <= 9:
+        parser.error("--gep-cost-runs must be between 0 and 9")
+    if args.gep_cost_runs and args.suite not in ("gep-offset", "smoke", "full"):
+        parser.error("--gep-cost-runs requires --suite gep-offset, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -1470,6 +1705,10 @@ def main():
             if args.suite in ("smoke", "full"):
                 from clang_smoke import run_suite
                 run_suite(runner, full=args.suite == "full")
+            if args.suite == "gep-offset":
+                runner.gep_offsets(cost_runs=args.gep_cost_runs)
+                runner.import_obfuscation(profiles=IMPORT_GEP_PROFILES, cargo=False)
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "vm-switches":
                 runner.virtualization_switches()
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
@@ -1499,6 +1738,7 @@ def main():
             runner.virtualization_switches()
             runner.virtualization_unwind()
             runner.constant_blinding()
+            runner.gep_offsets(cost_runs=args.gep_cost_runs)
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":
