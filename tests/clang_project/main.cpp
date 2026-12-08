@@ -11,9 +11,16 @@ int lyra_revision();
 int lyra_cpp_effects();
 }
 int main(int argc, char **) {
-    if (lyra_cpp_effects() != 0
-        || std::strcmp(lyra_private_string(), "LYRA_PRIVATE_NATIVE_CANARY_9F27") != 0
-        || std::strcmp(lyra_definition(), "definition with spaces") != 0) return 1;
+    int effects = lyra_cpp_effects();
+    if (effects != 0) {
+        std::fprintf(stderr, "C++ effects failed: %d\n", effects);
+        return 1;
+    }
+    if (std::strcmp(lyra_private_string(), "LYRA_PRIVATE_NATIVE_CANARY_9F27") != 0
+        || std::strcmp(lyra_definition(), "definition with spaces") != 0) {
+        std::fputs("C string or compiler definition mismatch\n", stderr);
+        return 1;
+    }
     std::printf("clang native: %u revision=%d\n", lyra_c_algorithm(static_cast<unsigned>(argc)), lyra_revision());
     return 0;
 }

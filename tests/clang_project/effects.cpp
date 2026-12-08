@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "identity.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -26,7 +27,13 @@ struct Lifetime {
         if (constructed != 1) std::abort();
         constructed = 2;
     }
-    ~Lifetime() { if (!completed || tls_live != 0 || tls_destroyed != 2) std::abort(); }
+    ~Lifetime() {
+        if (!completed || tls_live != 0 || tls_destroyed != 3) {
+            std::fprintf(stderr, "C++ lifetime failure: completed=%d live=%d destroyed=%d\n",
+                         static_cast<int>(completed), tls_live, tls_destroyed);
+            std::abort();
+        }
+    }
 };
 static Lifetime lifetime;
 struct ThreadValue {
@@ -65,13 +72,18 @@ extern "C" int lyra_cpp_effects() {
     if (peer_inline_address() != lyra_inline_identity
         || peer_template_address() != lyra_template_identity<int>()
         || peer_function_address() != &lyra_template_identity<int>) return 3;
+    // Namespace-scope TLS may initialize eagerly on Windows. Explicitly use
+    // the main-thread instance so both eager and lazy implementations have
+    // exactly three instances: this thread plus the two workers below.
+    if (thread_value.value != 13 || tls_live != 1 || tls_destroyed != 0) return 4;
     int values[2] = {0, 0};
     // Sequential joins keep the TLS lifetime oracle race-free without shared atomics.
     for (int i = 0; i != 2; ++i) {
         std::thread worker([&values, i] { values[i] = thread_value.value++; });
         worker.join();
     }
-    if (values[0] != 13 || values[1] != 13 || tls_live != 0 || tls_destroyed != 2) return 4;
+    if (values[0] != 13 || values[1] != 13 || thread_value.value != 13
+        || tls_live != 1 || tls_destroyed != 2) return 5;
     completed = true;
     return 0;
 }
