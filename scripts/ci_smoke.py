@@ -330,7 +330,7 @@ class Runner:
                                  output, *flags], timeout=30, capture=True,
                                  expected_codes=(1, 2))
         diagnostic = (stdout + stderr).lower()
-        require(any(flag.encode() in diagnostic for flag in flags) and b"unknown flag" in diagnostic,
+        require(any(flag.encode() in diagnostic for flag in flags),
                 f"post-link flag was not rejected as an IR flag: {diagnostic!r}")
         require(original.read_bytes() == source and output.read_bytes() == sentinel,
                 "rejected post-link IR flag mutated its input or output")

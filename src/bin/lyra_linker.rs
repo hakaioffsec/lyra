@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -165,7 +165,10 @@ fn main() {
         let resp_file = env::var("LYRA_OBF_DIR")
             .map(|d| PathBuf::from(d).join("lyra_linker_args.rsp"))
             .unwrap_or_else(|_| std::env::temp_dir().join("lyra_linker_args.rsp"));
-        if let Err(error) = write_response_file(&resp_file, &new_args) {
+        let msvc = env::var("LYRA_TARGET")
+            .expect("lyra_linker: LYRA_TARGET not set")
+            .contains("-windows-msvc");
+        if let Err(error) = write_response_file(&resp_file, &new_args, msvc) {
             eprintln!(
                 "[lyra-linker] failed to write response file {}: {error}",
                 resp_file.display()
@@ -265,64 +268,97 @@ fn decode_response_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Tokenise an MSVC link.exe response-file body into individual arguments.
-/// Supports double-quoted strings and `\"` escapes inside quotes; separators
-/// are whitespace (space, tab, CR, LF).
+/// Decode MSVC response quoting, including escaped quotes and trailing slashes.
 fn tokenize_response_file(body: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
     let mut chars = body.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                // toggle quote mode
-                in_quote = !in_quote;
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') && !quoted {
+            chars.next();
+            if started {
+                tokens.push(std::mem::take(&mut current));
+                started = false;
             }
-            '\\' if in_quote => {
-                // Backslash escaping is NOT universal in MSVC response files,
-                // but rustc writes `\\` for path backslashes only when
-                // emitting JSON-like strings. For .rsp files it normally
-                // uses literal `\`. We treat `\<anything>` as literal `\<anything>`.
-                cur.push('\\');
+            continue;
+        }
+        started = true;
+        let mut slashes = 0;
+        while chars.peek() == Some(&'\\') {
+            chars.next();
+            slashes += 1;
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            current.extend(std::iter::repeat_n('\\', slashes / 2));
+            if slashes % 2 != 0 {
+                current.push('"');
+            } else if quoted && chars.peek() == Some(&'"') {
+                chars.next();
+                current.push('"');
+            } else {
+                quoted = !quoted;
             }
-            ch if ch.is_whitespace() && !in_quote => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(c),
+        } else if slashes != 0 {
+            current.extend(std::iter::repeat_n('\\', slashes));
+        } else if let Some(ch) = chars.next() {
+            current.push(ch);
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
+    if started {
+        tokens.push(current);
     }
     tokens
 }
 
-/// Write a response file accepted by both MSVC `link.exe` and GCC/MinGW.
-///
-/// GCC response files treat `\` as an escape character, so Windows paths
-/// like `C:\Users\...` arrive at `ld` as `C:Users...` with all backslashes
-/// stripped. Both `link.exe` and GCC/MinGW accept forward slashes in paths
-/// on Windows, so we normalise `\` → `/` unconditionally.
-fn write_response_file(path: &Path, args: &[String]) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
-    for a in args {
-        // Normalise path separators so GCC does not interpret `\` as escape.
-        let a = a.replace('\\', "/");
-        let needs_quote = a.chars().any(|c| c == ' ' || c == '\t');
-        if needs_quote {
-            // Escape embedded quotes by doubling them; sufficient for both
-            // link.exe and GCC @file parsers.
-            let escaped = a.replace('"', "\"\"");
-            writeln!(f, "\"{escaped}\"")?;
+/// Quote one Windows argument without changing filesystem path semantics.
+fn quote_windows_argument(argument: &str) -> String {
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    let mut slashes = 0;
+    for ch in argument.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        quoted.extend(std::iter::repeat_n(
+            '\\',
+            if ch == '"' { slashes * 2 + 1 } else { slashes },
+        ));
+        quoted.push(ch);
+        slashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+/// MSVC uses Windows quoting/UTF-16; GNU drivers use backslash-escaped UTF-8.
+/// Never turn a verbatim \\?\ path into a //?/ linker option.
+fn write_response_file(path: &Path, args: &[String], msvc: bool) -> std::io::Result<()> {
+    let mut file = BufWriter::new(fs::File::create(path)?);
+    if msvc {
+        file.write_all(&[0xff, 0xfe])?;
+    }
+    for argument in args {
+        if msvc {
+            for word in quote_windows_argument(argument)
+                .encode_utf16()
+                .chain(std::iter::once(u16::from(b'\n')))
+            {
+                file.write_all(&word.to_le_bytes())?;
+            }
         } else {
-            writeln!(f, "{a}")?;
+            write!(
+                file,
+                "\"{}\"\n",
+                argument.replace('\\', "\\\\").replace('"', "\\\"")
+            )?;
         }
     }
-    Ok(())
+    file.flush()
 }
 
 /// Determine whether `arg` looks like a codegen-unit object that belongs
@@ -367,6 +403,54 @@ fn match_workspace_crate_object(arg: &str, crates: &[String]) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_files_preserve_verbatim_paths_quotes_and_empty_arguments() {
+        let directory = env::temp_dir().join(format!(
+            "lyra-response-codec-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let response = directory.join("quoted args.rsp");
+        let args: Vec<String> = [
+            r"\\?\D:\source with spaces\selected.obf.o",
+            r"\\?\UNC\server\share\selected.obf.o",
+            r"/LIBPATH:C:\SDK directory\",
+            "/OUT:C:\\output directory\\program.exe",
+            "quoted \"value\"",
+            "unicode-λ.obj",
+            "",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        write_response_file(&response, &args, true).unwrap();
+        let bytes = fs::read(&response).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xfe]));
+        let decoded = decode_response_bytes(&bytes);
+        assert_eq!(tokenize_response_file(&decoded), args);
+        assert!(!decoded.contains("//?/"));
+        write_response_file(&response, &args, false).unwrap();
+        let decoded = fs::read_to_string(&response).unwrap();
+        assert_eq!(shlex::split(&decoded).unwrap(), args);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn windows_response_parser_handles_literal_backslashes_and_doubled_quotes() {
+        assert_eq!(
+            tokenize_response_file(r#"one "two three" "C:\SDK path\\" "a""b" "" "\\?\D:\x.obj""#),
+            [
+                "one",
+                "two three",
+                "C:\\SDK path\\",
+                "a\"b",
+                "",
+                "\\\\?\\D:\\x.obj"
+            ],
+        );
+    }
 
     #[test]
     fn windows_response_delay_load_is_visible_before_codegen() {

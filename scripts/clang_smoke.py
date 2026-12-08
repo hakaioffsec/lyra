@@ -82,7 +82,9 @@ class ClangSuite:
                    "-DCMAKE_C_COMPILER=" + str(self.driver),
                    "-DCMAKE_CXX_COMPILER=" + str(self.cxx)]
         if os.name == "nt":
-            command += ["-DCMAKE_C_FLAGS_DEBUG=/O1 /Z7", "-DCMAKE_CXX_FLAGS_DEBUG=/O1 /Z7"]
+            # Debug symbols do not require the non-redistributable debug CRT.
+            command += ["-DCMAKE_C_FLAGS_DEBUG=/O1 /Z7", "-DCMAKE_CXX_FLAGS_DEBUG=/O1 /Z7",
+                        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"]
         if self.sdk:
             command += ["-DCMAKE_OSX_SYSROOT=" + self.sdk]
         if launcher:
@@ -343,6 +345,14 @@ def run_suite(runner, *, full=True):
     suite = ClangSuite(runner)
     old_coverage = runner.env.get("LYRA_COVERAGE")
     runner.env["LYRA_COVERAGE"] = "1"
+    old_error_mode = None
+    if os.name == "nt":
+        import ctypes
+        set_error_mode = ctypes.WinDLL("kernel32", use_last_error=True).SetErrorMode
+        set_error_mode.argtypes = [ctypes.c_uint]
+        set_error_mode.restype = ctypes.c_uint
+        # Fail with the real exit status instead of waiting on invisible loader/WER dialogs.
+        old_error_mode = set_error_mode(0x0001 | 0x0002 | 0x8000)
     try:
         if not runner.case("clang/preflight", suite.preflight):
             return
@@ -359,6 +369,8 @@ def run_suite(runner, *, full=True):
         runner.case("clang/driver-contract", suite.manual)
         runner.case("clang/mapped-import", suite.imports)
     finally:
+        if old_error_mode is not None:
+            set_error_mode(old_error_mode)
         if old_coverage is None:
             runner.env.pop("LYRA_COVERAGE", None)
         else:
