@@ -199,12 +199,25 @@ environment; it is not a general local installer.
   Execute source operations only on reached paths; use parallel PHI edge copies.
 - VM eligibility is bounded scalar integers of 1–64 bits, ordinary AS0 pointers,
   void returns, integer operations/casts/selects, GEP/load/store, ordinary calls,
-  branches/PHIs/returns, and entry static allocas. Reject floating/vector/aggregate
+  branches/bounded switches/PHIs/returns, and entry static allocas. Reject floating/vector/aggregate
   operations, varargs, EH/invoke, all LLVM intrinsics, frame/coroutine/GC contracts,
   blockaddress, inline asm, operand bundles, musttail, TLS-dependent or undef/poison
   constants, dynamic/non-entry allocas, unsafe calling conventions and special
   stack ABI attributes. Keep unsafe function attributes excluded. Do not add
   freeze, shared mutable state, volatile VM storage, or an external runtime.
+- VM switches accept 1–64-bit integer selectors and at most 16 explicit cases.
+  Emit comparison/transition bytecode records with one shared handler per exact
+  selector type, never a native handler per case or source block. Store case bits
+  in bounded record immediates, not a dense range table or extra constant registers.
+  Preserve default/case selection, duplicate edges, single source evaluation and
+  reached-only parallel PHI copies, including integer/pointer cycles. Default-only
+  switches use an ordinary jump. Keep all existing register/record/growth budgets;
+  the ordinary 12-operand bound is not a switch-case bound. Over-limit switches
+  reject the whole function with `switch_case_budget`, without temporary artifacts.
+  Coverage adds actual successful-source `switches` and `switch_cases` counts.
+  Keep dedicated optimized native switch fixtures at seeds 0/1/42 alongside the
+  unchanged original VM fixture. Preserve all-ten/all-eleven profiles and later
+  indirect-branch exclusions for newly VM-marked source functions.
 - Virtualize at most four functions/module, each with 4–128 original instructions
   and at most 32 reachable blocks, 256 typed register slots including constants
   and scratch, 512 records of 16 i32 words (32 KiB/function, 128 KiB/module), and
@@ -398,6 +411,11 @@ New eligibility needs both LLVM-semantic reasoning and optimized backend tests.
 Measure final code and cost separately from claims about analysis resistance.
 
 ## Contribution workflow
+
+Keep README user-facing and concise: installation, usage, available options,
+essential limitations and links. Detailed LLVM contracts, instruction budgets,
+implementation notes and test matrices belong in this guide or focused source/test
+documentation, not in README.
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branch, title, review, and merge rules.
 The policy job runs `python scripts/check_contribution.py` with the GitHub event

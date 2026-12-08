@@ -1,0 +1,228 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Four eligible functions: eight source switches / 31 explicit cases.
+; Rejections precede them so the module cap cannot mask their skip reasons.
+; Narrow and i128 selectors stay internal to a portable C ABI.
+
+declare i32 @vm_selector_once(i32, ptr, ptr)
+
+define i32 @vm_switch_overlimit(i32 %input) noinline {
+entry:
+  switch i32 %input, label %default [
+    i32 0, label %hit
+    i32 1, label %hit
+    i32 2, label %hit
+    i32 3, label %hit
+    i32 4, label %hit
+    i32 5, label %hit
+    i32 6, label %hit
+    i32 7, label %hit
+    i32 8, label %hit
+    i32 9, label %hit
+    i32 10, label %hit
+    i32 11, label %hit
+    i32 12, label %hit
+    i32 13, label %hit
+    i32 14, label %hit
+    i32 15, label %hit
+    i32 16, label %hit
+  ]
+hit:
+  %result = add i32 %input, 801
+  ret i32 %result
+default:
+  ret i32 899
+}
+
+define i32 @vm_switch_wide128(i64 %low, i64 %high) noinline {
+entry:
+  %lo = zext i64 %low to i128
+  %hi = zext i64 %high to i128
+  %shifted = shl i128 %hi, 64
+  %selector = or i128 %lo, %shifted
+  switch i128 %selector, label %default [
+    i128 0, label %zero
+    i128 18446744073709551616, label %upper
+    i128 -1, label %all
+  ]
+zero:
+  ret i32 701
+upper:
+  ret i32 702
+all:
+  ret i32 703
+default:
+  ret i32 799
+}
+
+define i32 @vm_switch_widths(i32 %input) noinline {
+entry:
+  %bit = trunc i32 %input to i1
+  switch i1 %bit, label %bit.default [
+    i1 0, label %bit.zero
+    i1 1, label %bit.one
+  ]
+bit.zero:
+  br label %byte
+bit.one:
+  br label %byte
+bit.default:
+  br label %byte
+byte:
+  %bit.value = phi i32 [ 100, %bit.zero ], [ 200, %bit.one ], [ 900, %bit.default ]
+  %small = trunc i32 %input to i8
+  switch i8 %small, label %byte.default [
+    i8 -128, label %byte.high
+    i8 -1, label %byte.all
+    i8 0, label %byte.zero
+  ]
+byte.high:
+  br label %word
+byte.all:
+  br label %word
+byte.zero:
+  br label %word
+byte.default:
+  br label %word
+word:
+  %byte.value = phi i32 [ 10, %byte.high ], [ 20, %byte.all ], [ 30, %byte.zero ], [ 40, %byte.default ]
+  %medium = trunc i32 %input to i16
+  switch i16 %medium, label %word.default [
+    i16 -32768, label %word.high
+    i16 -1, label %word.all
+    i16 0, label %word.zero
+  ]
+word.high:
+  br label %empty
+word.all:
+  br label %empty
+word.zero:
+  br label %empty
+word.default:
+  br label %empty
+empty:
+  %word.value = phi i32 [ 1, %word.high ], [ 2, %word.all ], [ 3, %word.zero ], [ 4, %word.default ]
+  switch i32 %input, label %constant [ ]
+constant:
+  switch i8 -1, label %wrong [ i8 -1, label %done ]
+wrong:
+  ret i32 -999
+done:
+  %partial = add i32 %bit.value, %byte.value
+  %result = add i32 %partial, %word.value
+  ret i32 %result
+}
+
+define i32 @vm_switch_sparse(i64 %input) noinline {
+entry:
+  switch i64 %input, label %default [
+    i64 -9223372036854775808, label %c0
+    i64 -9223372036854775807, label %c1
+    i64 -4294967297, label %c2
+    i64 -2147483648, label %c3
+    i64 -65537, label %c4
+    i64 -17, label %c5
+    i64 -1, label %c6
+    i64 0, label %c7
+    i64 1, label %c8
+    i64 7, label %c9
+    i64 42, label %c10
+    i64 4294967296, label %c11
+    i64 4294967297, label %c12
+    i64 81985529216486895, label %c13
+    i64 9223372036854775806, label %c14
+    i64 9223372036854775807, label %c15
+  ]
+c0:
+  ret i32 201
+c1:
+  ret i32 202
+c2:
+  ret i32 203
+c3:
+  ret i32 204
+c4:
+  ret i32 205
+c5:
+  ret i32 206
+c6:
+  ret i32 207
+c7:
+  ret i32 208
+c8:
+  ret i32 209
+c9:
+  ret i32 210
+c10:
+  ret i32 211
+c11:
+  ret i32 212
+c12:
+  ret i32 213
+c13:
+  ret i32 214
+c14:
+  ret i32 215
+c15:
+  ret i32 216
+default:
+  ret i32 299
+}
+
+; Both cases are self-edges. Integer and pointer PHIs must swap in parallel.
+define i32 @vm_switch_loop(i32 %limit, ptr %left, ptr %right) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ], [ %next, %loop ]
+  %x = phi i32 [ 2, %entry ], [ %y, %loop ], [ %y, %loop ]
+  %y = phi i32 [ 7, %entry ], [ %x, %loop ], [ %x, %loop ]
+  %p = phi ptr [ %left, %entry ], [ %q, %loop ], [ %q, %loop ]
+  %q = phi ptr [ %right, %entry ], [ %p, %loop ], [ %p, %loop ]
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %i, %limit
+  %parity = and i32 %next, 1
+  %selector = select i1 %more, i32 %parity, i32 2
+  switch i32 %selector, label %exit [
+    i32 0, label %loop
+    i32 1, label %loop
+  ]
+exit:
+  %a = load i32, ptr %p, align 4
+  %b = load i32, ptr %q, align 4
+  %xs = mul i32 %x, 100
+  %as = mul i32 %a, 10
+  %xy = add i32 %xs, %y
+  %ab = add i32 %as, %b
+  %result = add i32 %xy, %ab
+  ret i32 %result
+}
+
+; The callback changes source after the volatile read; neither is re-evaluated.
+; Unchosen cases must not load a null pointer, divide by zero or touch state.
+define i32 @vm_switch_effects(ptr %source, ptr %calls, ptr %state, ptr %hazard, i32 %divisor) noinline {
+entry:
+  %loaded = load volatile i32, ptr %source, align 4
+  %selector = call i32 @vm_selector_once(i32 %loaded, ptr %calls, ptr %source)
+  switch i32 %selector, label %shared [
+    i32 -1, label %shared
+    i32 0, label %shared
+    i32 7, label %side
+    i32 8, label %hazardous
+  ]
+shared:
+  %result = phi i32 [ 41, %entry ], [ 41, %entry ], [ 41, %entry ]
+  ret i32 %result
+side:
+  %old = load volatile i32, ptr %state, align 4
+  %new = add i32 %old, 5
+  store volatile i32 %new, ptr %state, align 4
+  %side.result = add i32 %new, 70
+  ret i32 %side.result
+hazardous:
+  %quotient = sdiv i32 84, %divisor
+  %value = load volatile i32, ptr %hazard, align 4
+  %hazard.result = add i32 %quotient, %value
+  ret i32 %hazard.result
+}

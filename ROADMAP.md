@@ -8,11 +8,13 @@ whole-function control-flow flattening, and integer constant blinding, are imple
 The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
 truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
 either mode. Function cloning's independent fixed-identity MBA is unchanged.
-See [README.md](README.md#passes) for their fixed order, supported subsets, and
-IR-growth budgets. Advanced MBA does not promise semantic secrecy:
+See [README.md](README.md#passes) for their fixed order and user-facing options,
+and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budgets.
+Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
-Virtualization includes native pointer memory access and ordinary native calls,
-not a sandbox or integer-only evaluator. It retains the original function ABI
+Virtualization includes native pointer memory access, ordinary native calls and
+bounded switches with up to 16 explicit cases, not a sandbox or integer-only
+evaluator. It retains the original function ABI
 and uses private bytecode and per-invocation typed register storage, with bounded
 function selection and IR growth. Unsupported functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.

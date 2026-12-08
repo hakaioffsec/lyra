@@ -33,6 +33,8 @@ struct VirtualizationStats {
   uint64_t register_slots;
   uint64_t handlers;
   uint64_t instructions_added;
+  uint64_t switches;
+  uint64_t switch_cases;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -45,11 +47,13 @@ enum Reason : uint64_t {
   BytecodeBudget = 7,
   GrowthBudget = 8,
   UnreachableBlock = 9,
+  SwitchCaseBudget = 10,
 };
 constexpr unsigned MaxRegisters = 256;
 constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
+constexpr unsigned MaxSwitchCases = 16;
 
 bool safeType(Type *T) {
   if (auto *I = dyn_cast<IntegerType>(T))
@@ -268,7 +272,7 @@ struct Pool {
   Type *Ty;
   unsigned Count = 0;
 };
-enum class Kind { Operation, Copy, Jump, Branch, Return, Unreachable };
+enum class Kind { Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable };
 struct Handler {
   Kind K;
   Instruction *Source;
@@ -298,6 +302,8 @@ struct Plan {
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
   unsigned Slots = 0;
+  unsigned Switches = 0;
+  unsigned SwitchCases = 0;
   Reason Failure = Success;
 
   explicit Plan(Function &F) : F(F) {}
@@ -368,7 +374,7 @@ struct Plan {
       if (BB.hasAddressTaken() || BB.isEHPad())
         return UnsafeFunction;
       if (!BB.getTerminator() ||
-          !isa<UncondBrInst, CondBrInst, ReturnInst, UnreachableInst>(
+          !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst, UnreachableInst>(
               BB.getTerminator()))
         return UnsupportedInstruction;
       for (Instruction &I : BB) {
@@ -393,6 +399,16 @@ struct Plan {
           Allocas.push_back(A);
         } else if (auto *P = dyn_cast<PHINode>(&I)) {
           Scratch.insert({P, allocate(P->getType())});
+        } else if (auto *S = dyn_cast<SwitchInst>(&I)) {
+          if (!safeType(S->getCondition()->getType()))
+            return UnsupportedType;
+          if (S->getNumCases() > MaxSwitchCases)
+            return SwitchCaseBudget;
+          for (auto Case : S->cases())
+            if (Case.getCaseValue()->getType() != S->getCondition()->getType())
+              return UnsupportedType;
+          ++Switches;
+          SwitchCases += S->getNumCases();
         } else if (auto *C = dyn_cast<CallInst>(&I)) {
           if (unsafeCall(*C))
             return UnsupportedInstruction;
@@ -407,7 +423,7 @@ struct Plan {
         if (scalarCast(I.getOpcode()) &&
             !integralCast(I.getOpcode(), I.getOperand(0)->getType(), I.getType(), DL))
           return UnsupportedType;
-        if (!isa<PHINode>(I) && I.getNumOperands() > MaxOperands)
+        if (!isa<PHINode, SwitchInst>(I) && I.getNumOperands() > MaxOperands)
           return UnsupportedInstruction;
         for (const Use &U : I.operands()) {
           Value *V = U.get();
@@ -431,6 +447,10 @@ struct Plan {
       for (Instruction &I : BB) {
         if (isa<PHINode, AllocaInst>(I))
           continue;
+        auto *S = dyn_cast<SwitchInst>(&I);
+        unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
+        if (Needed > MaxRecords - Records.size())
+          return BytecodeBudget;
         if (auto *B = dyn_cast<UncondBrInst>(&I)) {
           unsigned R = append(handler(Kind::Jump));
           Edges.push_back({&BB, B->getSuccessor(), R, 2});
@@ -439,6 +459,26 @@ struct Plan {
           Records[R].Words[2] = reg(B->getCondition()).Index;
           Edges.push_back({&BB, B->getSuccessor(0), R, 3});
           Edges.push_back({&BB, B->getSuccessor(1), R, 4});
+        } else if (S) {
+          if (!S->getNumCases()) {
+            unsigned R = append(handler(Kind::Jump));
+            Edges.push_back({&BB, S->getDefaultDest(), R, 2});
+          } else {
+            Type *Ty = S->getCondition()->getType();
+            Register Selector = reg(S->getCondition());
+            unsigned H = handler(Kind::SwitchCase, nullptr, Ty);
+            for (auto Case : S->cases()) {
+              unsigned R = append(H);
+              uint64_t Bits = Case.getCaseValue()->getValue().getZExtValue();
+              Records[R].Words[2] = Selector.Index;
+              Records[R].Words[3] = static_cast<uint32_t>(Bits);
+              Records[R].Words[4] = static_cast<uint32_t>(Bits >> 32);
+              Edges.push_back({&BB, Case.getCaseSuccessor(), R, 5});
+              Records[R].Words[6] = R + 1;
+            }
+            Edges.push_back({&BB, S->getDefaultDest(),
+                             static_cast<unsigned>(Records.size() - 1), 6});
+          }
         } else if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
           unsigned R = append(handler(Kind::Return, nullptr, F.getReturnType()));
           if (Value *V = Ret->getReturnValue())
@@ -462,6 +502,13 @@ struct Plan {
         Records[E.RecordIndex].Words[E.Word] = BlockPC.lookup(E.To);
         continue;
       }
+      unsigned Needed = 1;
+      for (PHINode &P : E.To->phis()) {
+        (void)P;
+        Needed += 2;
+      }
+      if (Needed > MaxRecords - Records.size())
+        return BytecodeBudget;
       Records[E.RecordIndex].Words[E.Word] = Records.size();
       // Each edge first snapshots every incoming value. Only then may a PHI
       // destination be overwritten: loops can swap or rotate their registers.
@@ -473,10 +520,8 @@ struct Plan {
       Records[R].Words[2] = BlockPC.lookup(E.To);
       if (Failure != Success)
         return Failure;
-      if (Records.size() > MaxRecords)
-        return BytecodeBudget;
     }
-    return Records.size() > MaxRecords ? BytecodeBudget : Success;
+    return Success;
   }
 
   // Validate every compiler-generated index before constructing any IR. A
@@ -518,6 +563,16 @@ struct Plan {
             R.Words[3] >= Records.size() || R.Words[4] >= Records.size())
           return false;
         break;
+      case Kind::SwitchCase: {
+        auto *Ty = dyn_cast<IntegerType>(H.Ty);
+        uint64_t Bits = uint64_t{R.Words[3]} | (uint64_t{R.Words[4]} << 32);
+        if (!Ty || Ty->getBitWidth() > 64 ||
+            !ValidReg(Ty, R.Words[2]) || R.Words[5] >= Records.size() ||
+            R.Words[6] >= Records.size() ||
+            (Ty->getBitWidth() < 64 && (Bits >> Ty->getBitWidth()) != 0))
+          return false;
+        break;
+      }
       case Kind::Return:
         if (!H.Ty->isVoidTy() && !ValidReg(H.Ty, R.Words[2]))
           return false;
@@ -676,6 +731,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Next = B.CreateSelect(Condition, TruePC, FalsePC, "vm.next");
       break;
     }
+    case Kind::SwitchCase: {
+      Value *Selector = ReadReg(H.Ty, Field(2));
+      Value *Low = B.CreateZExt(Field(3), B.getInt64Ty());
+      Value *High = B.CreateZExt(Field(4), B.getInt64Ty());
+      Value *Bits = B.CreateOr(Low, B.CreateShl(High, B.getInt64(32)));
+      Value *Immediate = B.CreateZExtOrTrunc(Bits, H.Ty);
+      Value *Matches = B.CreateICmpEQ(Selector, Immediate);
+      Value *MatchPC = Field(5);
+      Value *MissPC = Field(6);
+      Next = B.CreateSelect(Matches, MatchPC, MissPC, "vm.next");
+      break;
+    }
     case Kind::Return:
       if (H.Ty->isVoidTy())
         B.CreateRetVoid();
@@ -731,6 +798,12 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
       continue;
     if (!BB->getTerminator())
       return Skip(UnsupportedInstruction);
+    if (auto *S = dyn_cast<SwitchInst>(BB->getTerminator())) {
+      if (!safeType(S->getCondition()->getType()))
+        return Skip(UnsupportedType);
+      if (S->getNumCases() > MaxSwitchCases)
+        return Skip(SwitchCaseBudget);
+    }
     for (BasicBlock *Next : successors(BB))
       Work.push_back(Next);
   }
@@ -771,5 +844,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->register_slots = P.Slots;
   Stats->handlers = P.Handlers.size();
   Stats->instructions_added = Added;
+  Stats->switches = P.Switches;
+  Stats->switch_cases = P.SwitchCases;
   return 1;
 }

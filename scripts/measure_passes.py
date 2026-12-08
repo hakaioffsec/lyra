@@ -172,6 +172,11 @@ def coverage_records(stdout, flags):
             require(all(type(value) is int and value >= 0 for value in counts["skip_reasons"].values()),
                     "invalid coverage skip reasons")
             require(sum(counts["skip_reasons"].values()) == counts["skipped"], "skip reasons do not account for skips")
+        if record["pass"] == "virtualize":
+            require(type(record["switches"]) is int and type(record["switch_cases"]) is int
+                    and 0 <= record["switches"] <= 32 * record["transformed"]
+                    and 0 <= record["switch_cases"] <= 16 * record["switches"],
+                    "invalid successful-source VM switch coverage")
     return records
 
 
