@@ -38,6 +38,24 @@ fn global_address() -> *const std::sync::atomic::AtomicU64 {
     std::ptr::addr_of!(INDIRECT_VALUE)
 }
 
+#[cfg(feature = "array-probe")]
+static ARRAY_VALUES: [u32; 8] = [
+    0,
+    0xffff_ffff,
+    0x0102_0304,
+    0x89ab_cdef,
+    0x8000_0000,
+    0x7fff_ffff,
+    0x1357_9bdf,
+    0x2468_ace0,
+];
+
+#[cfg(feature = "array-probe")]
+#[inline(never)]
+fn array_lookup(index: u32) -> u32 {
+    ARRAY_VALUES[(index & 7) as usize].swap_bytes()
+}
+
 #[inline(never)]
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
@@ -109,6 +127,23 @@ fn secret_check(val: i32) -> bool {
 fn main() {
     if benchmark::run_cli() {
         return;
+    }
+    #[cfg(feature = "array-probe")]
+    for (index, expected) in [
+        0,
+        0xffff_ffff,
+        0x0403_0201,
+        0xefcd_ab89,
+        0x0000_0080,
+        0xffff_ff7f,
+        0xdf9b_5713,
+        0xe0ac_6824,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(array_lookup(black_box(index as u32)), expected);
+        assert_eq!(array_lookup(black_box(index as u32 + 8)), expected);
     }
     let pair = black_box(FieldPair {
         prefix: 17,

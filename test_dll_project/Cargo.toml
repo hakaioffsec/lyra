@@ -3,6 +3,9 @@ name = "test_dll"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+array-probe = []
+
 [lib]
 name = "test_dll"
 crate-type = ["cdylib"]

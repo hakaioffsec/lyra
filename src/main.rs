@@ -133,6 +133,10 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     bin: Option<String>,
 
+    /// Cargo features to enable; repeat or use a comma/space-separated list.
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
+
     /// Select Rust crates to obfuscate (repeatable; hyphens normalize to underscores).
     /// Defaults to the bin/cdylib target when omitted; an explicit list replaces
     /// that default. Lib-style crates have their rlib patched in place; the
@@ -235,6 +239,9 @@ fn main() -> Result<()> {
     if args.passes.import_obfuscate {
         passes.push("Import Obfuscation");
     }
+    if args.passes.array_encode {
+        passes.push("Read-only Array Encoding");
+    }
     if args.passes.string_enc {
         passes.push("String Encryption");
     }
@@ -279,7 +286,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced, --constant-blind)"
+            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -456,6 +463,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     cmd.args(["build", "--release", "--target", target]);
     for a in kind.cargo_build_arg(&target_name) {
         cmd.arg(a);
+    }
+    for features in &args.features {
+        cmd.arg("--features").arg(features);
     }
 
     let status = cmd.status().context("cargo build via RUSTC_WRAPPER")?;
@@ -990,11 +1000,12 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
         flags.import_map.len(),
+        flags.array_encode,
         flags.string_enc,
         flags.virtualize,
         flags.function_clone,
@@ -1145,6 +1156,7 @@ mod tests {
             "--import-map",
             "first=provider_anchor",
             "--import-map=second=provider_anchor",
+            "--array-encode",
             "--string-enc",
             "--indirect-global",
             "--gep-offset",
@@ -1162,6 +1174,7 @@ mod tests {
         let parsed = parse_obfuscate_flags(&transported).unwrap();
         assert!(
             parsed.import_obfuscate
+                && parsed.array_encode
                 && parsed.string_enc
                 && parsed.indirect_global
                 && parsed.gep_offset

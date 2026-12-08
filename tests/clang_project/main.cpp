@@ -40,6 +40,14 @@ int main(int argc, char **) {
     *cpp_global = 127;
     if (lyra_c_global_load() != 109 || lyra_cpp_global_load() != 127
         || lyra_c_global_address() != c_global || lyra_cpp_global_address() != cpp_global) return 3;
+    const uint32_t array_expected[8] = {
+        0, 0xffffffffu, 0x04030201u, 0xefcdab89u,
+        0x80u, 0xffffff7fu, 0xdf9b5713u, 0xe0ac6824u
+    };
+    for (uint32_t index = 0; index != 32; ++index) {
+        if (lyra_c_array_lookup(index) != array_expected[index & 7u]
+            || lyra_cpp_array_lookup(index) != array_expected[index & 7u]) return 4;
+    }
     std::printf("clang native: %u revision=%d\n", lyra_c_algorithm(static_cast<unsigned>(argc)), lyra_revision());
     return 0;
 }

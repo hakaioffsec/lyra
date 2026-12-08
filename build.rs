@@ -58,6 +58,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/virtualization.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/import_obfuscation.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/array_encoding.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/gep_offset.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/indirect_global.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/startup_analysis.h");
@@ -72,6 +73,7 @@ fn main() {
         .file("src/obfuscator/control_flow_flatten.cpp")
         .file("src/obfuscator/virtualization.cpp")
         .file("src/obfuscator/import_obfuscation.cpp")
+        .file("src/obfuscator/array_encoding.cpp")
         .file("src/obfuscator/gep_offset.cpp")
         .file("src/obfuscator/indirect_global.cpp");
     let msvc = build.get_compiler().is_like_msvc();

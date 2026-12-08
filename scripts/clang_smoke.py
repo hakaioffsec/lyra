@@ -132,7 +132,8 @@ class ClangSuite:
                     f"no positive {name} transformation coverage; see {label}-coverage.json")
         return records
 
-    def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False, indirect_global=False):
+    def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False,
+                    indirect_global=False, array=False):
         originals = list(directory.rglob("original.ll"))
         transformed = list(directory.rglob("transformed.ll"))
         require(originals and transformed, "--keep-temps did not retain original/transformed textual IR")
@@ -172,6 +173,18 @@ class ClangSuite:
                     require(bodies and all(re.search(r" = load ptr,[^\n]*!lyra\.indirect_global", body)
                                            for body in bodies),
                             f"{name}: compiler launcher did not indirect the executed global operand")
+        if array:
+            for language in ("c", "cpp"):
+                name = f"lyra_{language}_array_lookup"
+                bodies = [match.group(1) for text in transformed_text
+                          if (match := re.search(r"^define[^\n]*@" + name
+                                                + r"\([^\n]*\n(.*?)^}", text, re.MULTILINE | re.DOTALL))]
+                require(bodies and all("!lyra.array_encode" in body and "asm" in body for body in bodies),
+                        f"{name}: compiler launcher did not decode the executed array read")
+                require(any(re.search(r"^@[^\n]*array_" + language
+                                      + r"_values[^\n]*constant[^\n]*!lyra\.array_encode", text, re.MULTILINE)
+                            for text in transformed_text),
+                        f"{name}: encoded source storage is missing or no longer constant")
         for index, path in enumerate(transformed):
             self.run(directory, f"verify-{index}", [self.runner.llvm_bin / ("opt" + EXE),
                      "-passes=verify", "-disable-output", path])
@@ -187,14 +200,14 @@ class ClangSuite:
             self.reference = stdout
         if flags:
             expected = tuple(flag[2:] for flag in
-                             ("--string-enc", "--virtualize", "--constant-blind", "--gep-offset", "--indirect-global")
+                             ("--array-encode", "--string-enc", "--virtualize", "--constant-blind", "--gep-offset", "--indirect-global")
                              if flag in flags)
             if "--function-clone" in flags and "--virtualize" not in flags:
                 expected += ("function-clone",)
             self.coverage(directory, "build", expected)
             self.ir_evidence(directory, virtualized="--virtualize" in flags,
                              encrypted="--string-enc" in flags, gep="--gep-offset" in flags,
-                             indirect_global="--indirect-global" in flags)
+                             indirect_global="--indirect-global" in flags, array="--array-encode" in flags)
         if incremental:
             objects = list(build.rglob("algorithm.c.o")) + list(build.rglob("algorithm.c.obj"))
             require(objects, "CMake did not produce the C object dependency witness")
@@ -411,7 +424,10 @@ def run_suite(runner, *, full=True):
                                ("indirect-global", ["--indirect-global"]),
                                ("global-gep", ["--indirect-global", "--gep-offset"]),
                                ("all-thirteen-global", [*FLAGS, "--indirect-global", "--gep-offset"]),
-                               ("all-thirteen-global-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset"])):
+                               ("all-thirteen-global-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset"]),
+                               ("array-encode", ["--array-encode"]),
+                               ("all-fourteen-array", [*FLAGS, "--indirect-global", "--gep-offset", "--array-encode"]),
+                               ("all-fourteen-array-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset", "--array-encode"])):
             for seed in ((0, 1, 42) if full else (0,)):
                 runner.case(f"clang/{profile}/seed-{seed}",
                             lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))

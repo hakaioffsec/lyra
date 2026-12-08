@@ -1,0 +1,270 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+source_filename = "array-encoding"
+target datalayout = "__LYRA_DATALAYOUT__"
+target triple = "__LYRA_TARGET__"
+
+; A rejected use rejects its entire global, including otherwise valid reads.
+@array_unknown = private constant [4 x i32] [i32 101, i32 103, i32 107, i32 109], align 4
+@array_escape = private constant [4 x i32] [i32 113, i32 127, i32 131, i32 137], align 4
+@array_volatile = private constant [4 x i32] [i32 139, i32 149, i32 151, i32 157], align 4
+@array_atomic = private constant [4 x i32] [i32 163, i32 167, i32 173, i32 179], align 4
+@array_startup = private constant [4 x i32] [i32 181, i32 191, i32 193, i32 197], align 4
+@array_tls = internal thread_local constant [4 x i32] [i32 199, i32 211, i32 223, i32 227], align 4
+@array_sensitive = private constant [4 x i32] [i32 229, i32 233, i32 239, i32 241], align 4
+@array_select = private constant [4 x i32] [i32 251, i32 257, i32 263, i32 269], align 4
+@array_range = private constant [4 x i32] [i32 271, i32 277, i32 281, i32 283], align 4
+@array_badcopy = private constant [4 x i32] [i32 293, i32 307, i32 311, i32 313], align 4
+; Eight whole globals, eleven scalar reads, four copies, 232 encoded bytes.
+@array_bytes = private constant [64 x i8] c"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!?", align 8
+@array_halves = internal constant [4 x i16] [i16 258, i16 772, i16 1286, i16 1800], align 2
+@array_words = private constant [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+@array_longs = internal constant [4 x i64] [i64 4294967297, i64 8589934594, i64 12884901891, i64 17179869188], align 8
+@array_nested = private constant [2 x [2 x i32]] [[2 x i32] [i32 11, i32 13], [2 x i32] [i32 17, i32 19]], align 4
+@array_rust = private constant { [16 x i8] } { [16 x i8] c"RustByteBacked!?" }, align 1
+@array_copies = internal constant [64 x i8] c"Copy payload: readonly source never becomes a plaintext cache!!$", align 8
+@array_memorynone = private constant [4 x i32] [i32 71, i32 73, i32 79, i32 83], align 4
+
+@array_string = private constant [25 x i8] c"Array string composition\00", align 1
+
+@array_startup_sink = external global i32
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @array_ctor, ptr null }]
+
+declare void @llvm.assume(i1 noundef)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.memcpy.inline.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64 immarg, i1 immarg)
+declare i32 @array_unknown_callback(ptr)
+declare i32 @array_callback(i32, i32)
+declare i32 @array_string_callback(ptr)
+
+; The driver times THIS dynamic read, not a different constant-index witness.
+define zeroext i8 @array_timed(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds [64 x i8], ptr @array_bytes, i64 0, i64 %index
+  %value = load i8, ptr %element, align 1
+  ret i8 %value
+}
+
+define zeroext i16 @array_read16(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds i8, ptr @array_bytes, i64 %index
+  %value = load i16, ptr %element, align 1
+  ret i16 %value
+}
+
+define i32 @array_read32(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds i8, ptr @array_bytes, i64 %index
+  %value = load i32, ptr %element, align 1
+  ret i32 %value
+}
+
+define i64 @array_read64(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds i8, ptr @array_bytes, i64 %index
+  %value = load i64, ptr %element, align 1
+  ret i64 %value
+}
+
+define zeroext i16 @array_half(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds [4 x i16], ptr @array_halves, i64 0, i64 %index
+  %value = load i16, ptr %element, align 2
+  ret i16 %value
+}
+
+define i32 @array_word(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds [4 x i32], ptr @array_words, i64 0, i64 %index
+  %value = load i32, ptr %element, align 4
+  ret i32 %value
+}
+
+define i64 @array_long(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds [4 x i64], ptr @array_longs, i64 0, i64 %index
+  %value = load i64, ptr %element, align 8
+  ret i64 %value
+}
+
+define i32 @array_nested_read(i64 %row, i64 %column) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds [2 x [2 x i32]], ptr @array_nested, i64 0, i64 %row, i64 %column
+  %value = load i32, ptr %element, align 4
+  ret i32 %value
+}
+
+define i32 @array_rust_read(i64 %index) noinline nounwind memory(read) {
+entry:
+  %element = getelementptr inbounds { [16 x i8] }, ptr @array_rust, i64 0, i32 0, i64 %index
+  %value = load i32, ptr %element, align 1
+  ret i32 %value
+}
+
+; Reads of immutable storage do not violate memory(none).
+define i32 @array_none() noinline nounwind memory(none) {
+entry:
+  %value = load i32, ptr getelementptr inbounds ([4 x i32], ptr @array_memorynone, i64 0, i64 2), align 4
+  ret i32 %value
+}
+
+; Sources are immutable. Only the defined destination argument is written;
+; copying must not read it, add a temporary buffer, or weaken argmem:write.
+define void @array_copy_full(ptr noundef nocapture writeonly %destination) noinline nounwind memory(argmem: write) {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %destination, ptr align 8 @array_copies, i64 64, i1 false)
+  ret void
+}
+
+define void @array_copy_partial(ptr noundef nocapture writeonly %destination) noinline nounwind memory(argmem: write) {
+entry:
+  %source = getelementptr inbounds [64 x i8], ptr @array_copies, i64 0, i64 3
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %destination, ptr align 1 %source, i64 13, i1 false)
+  ret void
+}
+
+define void @array_copy_tail(ptr noundef nocapture writeonly %destination) noinline nounwind memory(argmem: write) {
+entry:
+  %source = getelementptr inbounds [64 x i8], ptr @array_copies, i64 0, i64 1
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %destination, ptr align 1 %source, i64 63, i1 false)
+  ret void
+}
+
+define void @array_copy_inline(ptr noundef nocapture writeonly %destination) noinline nounwind memory(argmem: write) {
+entry:
+  %source = getelementptr inbounds { [16 x i8] }, ptr @array_rust, i64 0, i32 0, i64 2
+  call void @llvm.memcpy.inline.p0.p0.i64(ptr align 1 %destination, ptr align 1 %source, i64 9, i1 false)
+  ret void
+}
+
+define internal i32 @array_local_callback(i32 %value, i32 %bias) noinline {
+entry:
+  %result = call i32 @array_callback(i32 %value, i32 %bias)
+  ret i32 %result
+}
+
+; Constant-offset reader for GEP composition.
+define i32 @array_cfg(i32 noundef %input) noinline {
+entry:
+  %element = getelementptr inbounds [4 x i32], ptr @array_words, i64 0, i32 3
+  %value = load i32, ptr %element, align 4
+  ret i32 %value
+}
+
+; CFG transforms reject inline asm, so the executed CFG witness is separate.
+define i32 @array_control_flow(i32 noundef %input) noinline {
+entry:
+  %floating = sitofp i32 %input to double
+  %negative = fcmp olt double %floating, 0.0
+  br i1 %negative, label %left, label %right
+left:
+  %a = call i32 @array_local_callback(i32 40, i32 11)
+  br label %join
+right:
+  %b = call i32 @array_local_callback(i32 40, i32 23)
+  br label %join
+join:
+  %result = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %result
+}
+
+; Separate witness: encoded readers stay native because of the identity asm.
+define i32 @array_vm_candidate(i32 noundef %input) noinline {
+entry:
+  %sum = add i32 %input, 37
+  %mixed = xor i32 %sum, 19
+  %result = add i32 %mixed, 5
+  ret i32 %result
+}
+
+define i32 @array_string_read() noinline {
+entry:
+  %result = call i32 @array_string_callback(ptr @array_string)
+  ret i32 %result
+}
+
+define i32 @array_unknown_read() noinline {
+entry:
+  %result = call i32 @array_unknown_callback(ptr @array_unknown)
+  %value = load i32, ptr @array_unknown, align 4
+  %sum = add i32 %result, %value
+  ret i32 %sum
+}
+
+define ptr @array_escape_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  ret ptr @array_escape
+}
+
+define i32 @array_escape_value() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @array_escape, align 4
+  ret i32 %value
+}
+
+define i32 @array_volatile_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load volatile i32, ptr @array_volatile, align 4
+  ret i32 %value
+}
+
+define i32 @array_atomic_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load atomic i32, ptr @array_atomic seq_cst, align 4
+  ret i32 %value
+}
+
+define i32 @array_startup_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @array_startup, align 4
+  ret i32 %value
+}
+
+define internal void @array_ctor() noinline {
+entry:
+  %value = call i32 @array_startup_read()
+  store volatile i32 %value, ptr @array_startup_sink, align 4
+  ret void
+}
+
+define i32 @array_tls_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @array_tls, align 4
+  ret i32 %value
+}
+
+define i32 @array_sensitive_read() noinline "lyra.no_arrays" {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @array_sensitive, align 4
+  ret i32 %value
+}
+
+define i32 @array_select_read(i1 %choice) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %address = select i1 %choice, ptr @array_select, ptr getelementptr ([4 x i32], ptr @array_select, i64 0, i64 1)
+  %value = load i32, ptr %address, align 4
+  ret i32 %value
+}
+
+define i32 @array_range_read() noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %value = load i32, ptr @array_range, align 4, !range !0
+  ret i32 %value
+}
+
+define void @array_badcopy_read(ptr noundef %destination, i64 %length) noinline {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %destination, ptr @array_badcopy, i64 %length, i1 false)
+  ret void
+}
+
+!0 = !{i32 270, i32 284}

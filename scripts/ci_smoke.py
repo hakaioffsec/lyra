@@ -101,6 +101,34 @@ GLOBAL_EXCLUDED_FUNCTIONS = {
     "global_startup_read": "global_startup_value", "global_sensitive": "global_sensitive_value",
     "global_sensitive_read": "global_sensitive_value", "global_tls": "global_tls_value",
     "global_weak": "global_weak_value", "global_external": "global_external_value"}
+ARRAY_FLAGS = ["--array-encode", *GLOBAL_FLAGS]
+ARRAY_ADVANCED_FLAGS = ["--array-encode", *GLOBAL_ADVANCED_FLAGS]
+ARRAY_PROFILES = {"plain": None, "no-passes": [],
+                  "array-encode": ["--array-encode"],
+                  "array-string": ["--array-encode", "--string-enc"],
+                  "array-global-gep": ["--array-encode", "--indirect-global", "--gep-offset"],
+                  "array-basic": ["--array-encode", "--mba"],
+                  "array-advanced": ["--array-encode", "--mba-advanced"],
+                  "array-constant": ["--array-encode", "--constant-blind"],
+                  "array-cfg": ["--array-encode", "--control-flow-flatten", "--indirect-branch", "--indirect-call"],
+                  "array-vm": ["--array-encode", "--virtualize"],
+                  "all-fourteen-array": ARRAY_FLAGS,
+                  "all-fourteen-array-advanced": ARRAY_ADVANCED_FLAGS}
+IMPORT_ARRAY_PROFILES = {"all-fifteen": [*import_flags(), *ARRAY_FLAGS],
+                         "all-fifteen-advanced": [*import_flags(), *ARRAY_ADVANCED_FLAGS]}
+ARRAY_GLOBALS = ("array_bytes", "array_halves", "array_words", "array_longs",
+                 "array_nested", "array_rust", "array_copies", "array_memorynone")
+ARRAY_READERS = ("array_timed", "array_read16", "array_read32", "array_read64",
+                 "array_half", "array_word", "array_long", "array_nested_read",
+                 "array_rust_read", "array_none", "array_cfg")
+ARRAY_COPIES = {"array_copy_full": 8, "array_copy_partial": 3,
+                "array_copy_tail": 10, "array_copy_inline": 2}
+ARRAY_EXCLUDED = ("array_unknown", "array_escape", "array_volatile", "array_atomic",
+                  "array_startup", "array_tls", "array_sensitive", "array_select",
+                  "array_range", "array_badcopy")
+ARRAY_PAYLOADS = (b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!?",
+                  b"Copy payload: readonly source never becomes a plaintext cache!!$",
+                  b"RustByteBacked!?")
 STDOUT = (
     "This is a secret message that should be encrypted.\n"
     "Calculation result: 7\n"
@@ -263,8 +291,10 @@ class Runner:
         for binary in (self.lyra, self.lyra.with_name("lyra_wrapper" + EXE), self.lyra.with_name("lyra_linker" + EXE)):
             require(binary.is_file(), f"missing native binary: {binary}; build cargo --bins first")
 
-    def execute(self, directory, artifact, fixture, *, label="runtime"):
-        command = [artifact] if fixture == "test_project" else [sys.executable, ROOT / "scripts/probe_cdylib.py", artifact]
+    def execute(self, directory, artifact, fixture, *, label="runtime", array_probe=False):
+        command = [artifact] if fixture == "test_project" else [
+            sys.executable, ROOT / "scripts/probe_cdylib.py", artifact,
+            *(["--array-probe"] if array_probe else [])]
         actual, stderr = self.run(directory, label, command, cwd=directory, timeout=30, capture=True)
         expected = STDOUT if fixture == "test_project" else b"cdylib ABI and loader-time greeting passed\n"
         # Windows Python writes CRLF; accept only that platform's newline encoding.
@@ -294,6 +324,18 @@ class Runner:
         try:
             if not self.case(f"{fixture}/baseline/seed-0", baseline):
                 return
+
+            def array_baseline(directory):
+                self.run(directory, "cargo-array-baseline", ["cargo", "build", "--locked", "--release",
+                         "--target", self.target, "--features", "array-probe",
+                         *(["--bin", "test_project"] if is_bin else ["--lib"])], cwd=project)
+                artifact = directory / artifact_name
+                shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
+                require(self.execute(directory, artifact, fixture, array_probe=True) == baseline_stdout,
+                        "feature-enabled array baseline changed public output")
+
+            if not self.case(f"{fixture}/array-baseline/seed-0", array_baseline):
+                return
             profiles = [("no-passes", [])]
             if suite == "full":
                 profiles += [(flag[2:], [flag]) for flag in FLAGS]
@@ -306,7 +348,9 @@ class Runner:
                          ("indirect-global", ["--indirect-global"]),
                          ("global-gep", ["--indirect-global", "--gep-offset"]),
                          ("all-thirteen-global", GLOBAL_FLAGS),
-                         ("all-thirteen-global-advanced", GLOBAL_ADVANCED_FLAGS)]
+                         ("all-thirteen-global-advanced", GLOBAL_ADVANCED_FLAGS),
+                         *[(name, flags) for name, flags in ARRAY_PROFILES.items()
+                           if name not in ("plain", "no-passes")]]
             for profile, flags in profiles:
                 for seed in ([0] if suite == "smoke" else [0, 1, 42]):
                     def transformed(directory):
@@ -315,8 +359,10 @@ class Runner:
                                    "--crate-type", "bin" if is_bin else "cdylib", "--seed", str(seed), "--keep-temps", *flags]
                         if is_bin:
                             command += ["--bin", "test_project"]
+                        if "--array-encode" in flags:
+                            command += ["--features", "array-probe"]
                         previous = self.env.get("LYRA_COVERAGE")
-                        if any(flag in flags for flag in ("--gep-offset", "--indirect-global")):
+                        if any(flag in flags for flag in ("--gep-offset", "--indirect-global", "--array-encode")):
                             self.env["LYRA_COVERAGE"] = "1"
                         try:
                             self.run(directory, "lyra", command, cwd=project)
@@ -349,10 +395,15 @@ class Runner:
                                     and sum(row["transformed"] for row in rows) == actual_sites
                                     and actual_sites > 0,
                                     "Cargo global coverage must match retained target pointer loads")
+                        if "--array-encode" in flags:
+                            records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
+                                       (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
+                                       if line.startswith("LYRA_COVERAGE ")]
+                            self.array_cargo_coverage(ir_files, records)
                         for index, ir in enumerate(ir_files):
                             self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
                                      "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
-                        actual = self.execute(directory, artifact, fixture)
+                        actual = self.execute(directory, artifact, fixture, array_probe="--array-encode" in flags)
                         require(actual == baseline_stdout, "transformed runtime differs from baseline")
                         if "--string-enc" in flags:
                             require(CANARIES[fixture] not in artifact.read_bytes(), "encrypted artifact retains the full plaintext canary")
@@ -731,6 +782,16 @@ class Runner:
         try:
             if not self.case("hyphenated-workspace/baseline/seed-0", baseline):
                 return
+
+            def array_baseline(directory):
+                self.run(directory, "cargo-array-baseline", ["cargo", "build", "--locked", "--release",
+                         "--target", self.target, "--bin", "hyphen-app", "--features", "array-probe"], cwd=project)
+                artifact = directory / artifact_name
+                shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
+                check_artifact(directory, artifact, set())
+
+            if not self.case("hyphenated-workspace/array-baseline/seed-0", array_baseline):
+                return
             profiles = [
                 ("default-bin", [], {"hyphen_app"}, ["--string-enc"]),
                 ("hyphenated-crates", ["hyphen-app", "hyphen-lib"], {"hyphen_app", "hyphen_lib"}, ["--string-enc"]),
@@ -740,12 +801,15 @@ class Runner:
                 ("library-constant-blind", ["hyphen-lib"], set(), ["--constant-blind"]),
                 ("library-gep-offset", ["hyphen-lib"], set(), ["--gep-offset"]),
                 ("library-indirect-global", ["hyphen-lib"], set(), ["--indirect-global"]),
+                ("library-array-encode", ["hyphen-lib"], set(), ["--array-encode"]),
             ]
             for profile, crates, selected, flags in profiles:
                 def transformed(directory):
                     artifact = directory / artifact_name
                     command = [self.lyra, "--project", project, "--output", artifact, "--target", self.target,
                                "--bin", "hyphen-app", "--seed", "0", "--keep-temps", *flags]
+                    if "--array-encode" in flags:
+                        command += ["--features", "array-probe"]
                     for crate in crates:
                         command += ["--obfuscate-crate", crate]
                     previous = self.env.get("LYRA_COVERAGE")
@@ -757,7 +821,8 @@ class Runner:
                             self.env.pop("LYRA_COVERAGE")
                         else:
                             self.env["LYRA_COVERAGE"] = previous
-                    if any(flag in flags for flag in ("--virtualize", "--constant-blind", "--gep-offset", "--indirect-global")):
+                    if any(flag in flags for flag in ("--virtualize", "--constant-blind", "--gep-offset",
+                                                       "--indirect-global", "--array-encode")):
                         records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
                                    for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
                                    if line.startswith("LYRA_COVERAGE ")]
@@ -786,6 +851,12 @@ class Runner:
                                     and rows[0]["transformed"] == self.global_marked_sites(text) == 3
                                     and len(tables) == 1 and tables[0]["entries"] == 2,
                                     "global indirection must rewrite three target-library operands, not the host dependency")
+                        if "--array-encode" in flags:
+                            ir_files = sorted((directory / "tmp").rglob("*.obf.ll"))
+                            totals = self.array_cargo_coverage(ir_files, records)
+                            require(totals == {"globals": 1, "encoded_bytes": 32, "scalar_loads": 1,
+                                               "copies": 0, "copy_chunks": 0},
+                                    f"array encoding must select only the target-library lookup: {totals}")
                     check_artifact(directory, artifact, selected)
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
@@ -1455,15 +1526,19 @@ class Runner:
         else:
             require(not rows and actual == 0 and not tables,
                     "disabled global profile created a table/load or reported coverage")
-        expected = (3 if mapped else 15) if enabled else 0
+        mapped_array = mapped and "--array-encode" in (flags or [])
+        expected = (4 if mapped_array else 3 if mapped else 15) if enabled else 0
         require(actual == expected, f"expected exactly {expected} global operand rewrites, got {actual}")
         require(len(tables) == int(enabled)
-                and sum(table["entries"] for table in tables) == ((2 if mapped else 5) if enabled else 0),
+                and sum(table["entries"] for table in tables) == ((3 if mapped_array else 2 if mapped else 5) if enabled else 0),
                 f"unexpected global table/entry count: {tables}")
         if mapped:
             for name, count in (("import_global_probe", 2), ("import_global_identity", 1)):
                 require(self.global_marked_sites(self.gep_function(text, name)) == count,
                         f"{name}: missing executed mapped-all14 global witness")
+            if mapped_array:
+                require(self.global_marked_sites(self.gep_function(text, "import_array_probe")) == 1,
+                        "all15 must hide the encoded original array's address")
             return rows[0]
         if enabled:
             require(set(tables[0]["targets"]) == {"@global_scalar", "@global_array",
@@ -1622,6 +1697,267 @@ class Runner:
                 self.case(f"global-native/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.global_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
 
+    @staticmethod
+    def array_load_sites(text, kind, *, metadata=None):
+        nodes = set(re.findall(r'^!(\d+) = !\{!"' + re.escape(kind) + r'"\}$',
+                               text if metadata is None else metadata, re.MULTILINE))
+        return sum(node in nodes for node in re.findall(
+            r"^\s*%[^\n=]+ = load i(?:8|16|32|64),[^\n]*!lyra\.array_encode !(\d+)",
+            text, re.MULTILINE))
+
+    @staticmethod
+    def array_counts(text):
+        metadata = dict(re.findall(r"^!(\d+) = !\{(.*)\}$", text, re.MULTILINE))
+        globals_ = re.findall(r"^@[^\n]*!lyra\.array_encode !(\d+)", text, re.MULTILINE)
+        totals = {"globals": len(globals_), "encoded_bytes": 0, "scalar_loads": 0, "copies": 0,
+                  "copy_chunks": Runner.array_load_sites(text, "copy")}
+        for node in globals_:
+            fields = re.fullmatch(r"i(?:32|64) 1, i(?:32|64) (\d+), i(?:32|64) (\d+), "
+                                  r"i(?:32|64) (\d+), i(?:32|64) (\d+)", metadata.get(node, ""))
+            require(fields is not None, "unsupported persistent array encoding metadata")
+            for key, value in zip(("encoded_bytes", "scalar_loads", "copies"), fields.groups()[:3]):
+                totals[key] += int(value)
+        require(totals["scalar_loads"] == Runner.array_load_sites(text, "scalar"),
+                "whole-global metadata does not match actual encoded scalar loads")
+        return totals
+
+    def array_cargo_coverage(self, ir_files, records):
+        rows = [row for row in records if row["pass"] == "array-encode"]
+        counts = [self.array_counts(path.read_text(encoding="utf-8")) for path in ir_files]
+        totals = {key: sum(count[key] for count in counts)
+                  for key in ("globals", "encoded_bytes", "scalar_loads", "copies", "copy_chunks")}
+        require(bool(rows) and all(row["unit"] == "globals" for row in rows)
+                and sum(row["transformed"] for row in rows) == totals["globals"] > 0
+                and all(sum(row[key] for row in rows) == totals[key]
+                        for key in ("encoded_bytes", "scalar_loads", "copies")),
+                f"Cargo array coverage does not match retained whole globals and reads: {rows}, {totals}")
+        return totals
+
+    def array_coverage(self, ir, records, flags, *, mapped=False):
+        text = ir.read_text(encoding="utf-8")
+        enabled = "--array-encode" in (flags or [])
+        counts = self.array_counts(text)
+        rows = [row for row in records if row["pass"] == "array-encode"]
+        expected = ({"globals": 1, "encoded_bytes": 32, "scalar_loads": 1, "copies": 0, "copy_chunks": 0}
+                    if mapped else
+                    {"globals": 8, "encoded_bytes": 232, "scalar_loads": 11, "copies": 4, "copy_chunks": 23})
+        require(counts == (expected if enabled else dict.fromkeys(expected, 0)),
+                f"unexpected whole-global/scalar/copy coverage: {counts}")
+        if enabled:
+            require(len(rows) == 1, f"expected exactly one array coverage record: {rows}")
+            row = rows[0]
+            require(row["schema_version"] == 1 and row.get("complete", True) and row["unit"] == "globals"
+                    and row["transformed"] == counts["globals"]
+                    and all(type(row[key]) is int and row[key] == counts[key]
+                            for key in ("encoded_bytes", "scalar_loads", "copies"))
+                    and type(row["instructions_added"]) is int and 0 < row["instructions_added"] <= 2048
+                    and row["transformed"] <= row["eligible"] <= row["considered"]
+                    and row["considered"] == row["transformed"] + row["skipped"]
+                    and sum(row["skip_reasons"].values()) == row["skipped"],
+                    f"invalid array coverage: {row}")
+        else:
+            require(not rows, "disabled array pass reported coverage")
+        if mapped:
+            require(self.array_load_sites(self.gep_function(text, "import_array_probe"), "scalar", metadata=text) == 1,
+                    "mapped all15 did not encode the executed dynamic array lookup")
+            return rows[0]
+        for name in ARRAY_GLOBALS:
+            definition = re.search(r"^@" + name + r" = ([^\n]*)", text, re.MULTILINE)
+            require(definition is not None and " constant " in " " + definition[1]
+                    and ("!lyra.array_encode" in definition[1]) == enabled,
+                    f"{name}: original readonly array missing or wrongly annotated")
+        for name in ARRAY_EXCLUDED:
+            definition = re.search(r"^@" + name + r" = ([^\n]*)", text, re.MULTILINE)
+            require(definition is not None and "!lyra.array_encode" not in definition[1],
+                    f"{name}: rejected use graph was partially encoded")
+        for name in ARRAY_READERS:
+            body = self.gep_function(text, name)
+            require(self.array_load_sites(body, "scalar", metadata=text) == int(enabled),
+                    f"{name}: missing original scalar-load decoder")
+        for name, chunks in ARRAY_COPIES.items():
+            body = self.gep_function(text, name)
+            require(self.array_load_sites(body, "copy", metadata=text) == (chunks if enabled else 0),
+                    f"{name}: wrong full/subrange/tail copy expansion")
+            require("memory(argmem: write)" in self.native_attributes(text, name)
+                    and "writeonly" in self.native_attributes(text, name),
+                    f"{name}: lost write-only destination contract")
+            if enabled:
+                require("@llvm.memcpy" not in body and "alloca " not in body
+                        and not re.search(r"load\b[^\n]*%destination\b", body),
+                        f"{name}: copy retained intrinsic, scratch storage or destination reads")
+                require(len(re.findall(r"^\s*store i(?:8|16|32|64)\b", body, re.MULTILINE)) == chunks,
+                        f"{name}: decoded bytes were not stored directly to the destination")
+        require("memory(none)" in self.native_attributes(text, "array_none")
+                and "memory(read)" in self.native_attributes(text, "array_timed"),
+                "array encoding weakened original immutable-read memory contracts")
+        if "--virtualize" in (flags or []):
+            # Source readers are explicit witnesses. A generated string decryptor
+            # may also qualify; do not pin its implementation-dependent eligibility.
+            generated = [name for name in re.findall(
+                r"^define internal void @(__lyra_dec_strings_\w+__)\(", text, re.MULTILINE)
+                if '"lyra.vm"' in self.native_attributes(text, name)]
+            self.vm_coverage(ir, records, ("array_vm_candidate", "array_unknown_read", *generated),
+                             switches=0, cases=0)
+        for flag, count in (("--control-flow-flatten", 1), ("--opaque-predicates", 1)):
+            if flag in (flags or []):
+                matching = [row for row in records if row["pass"] == flag[2:]]
+                require(len(matching) == 1 and matching[0]["transformed"] == count,
+                        f"{flag}: missing executed array CFG/call witness: {matching}")
+        if "--indirect-call" in (flags or []):
+            matching = [row for row in records if row["pass"] == "indirect-call"]
+            calls = re.findall(r"\bcall i32 %[^(\n]+\(", self.gep_function(text, "array_control_flow"))
+            require(len(matching) == 1 and matching[0]["transformed"] >= 2 and len(calls) == 2,
+                    "indirect-call must rewrite both executed CFG calls, independently of generated helpers")
+        for mode in ("--mba", "--mba-advanced"):
+            if mode in (flags or []):
+                require(any(row["pass"] == mode[2:] and row["transformed"] > 0 for row in records),
+                        f"{mode}: array composition did not transform any executed integer expression")
+        if "--string-enc" in (flags or []):
+            matching = [row for row in records if row["pass"] == "string-enc"]
+            require(len(matching) == 1 and matching[0]["transformed"] == 1,
+                    "string composition must encrypt the escaping string, not the eight encoded arrays")
+        if "--indirect-global" in (flags or []):
+            require(self.global_marked_sites(self.gep_function(text, "array_timed")) == 1,
+                    "global indirection skipped the original encoded array")
+        if "--gep-offset" in (flags or []):
+            require(self.gep_marked_sites(self.gep_function(text, "array_cfg")) == 1,
+                    "GEP composition skipped the original encoded constant-index read")
+        return rows[0] if rows else None
+
+    def array_inspect(self, directory, flags):
+        enabled = "--array-encode" in (flags or [])
+        text = (directory / "optimized.ll").read_text(encoding="utf-8")
+        body = self.gep_function(text, "array_timed")
+        if enabled:
+            require('asm ""' in body and '"=r,0"' in body
+                    and re.search(r"\bload i8,", body) and "asm sideeffect" not in body,
+                    "O2 erased the actual timed dynamic scalar decoder or added side effects")
+        self.run(directory, "native-disassembly", [self.llvm_bin / ("llvm-objdump" + EXE),
+                 "-d", "--show-all-symbols", "--no-show-raw-insn", directory / "native.o"], timeout=30)
+        disassembly = (directory / "native-disassembly.stdout.log").read_text(encoding="utf-8")
+        # Mach-O can give the first instruction a section-local alias. Retain all
+        # labels and skip only aliases at the same address as the named reader.
+        match = re.search(r"^([0-9a-fA-F]+) <_?array_timed>:\n"
+                          r"(?:\n*\1 <[^>]+>:\n)*(.*?)(?=^[0-9a-fA-F]+ <|\Z)",
+                          disassembly, re.MULTILINE | re.DOTALL)
+        require(match is not None, "actual timed array lookup is absent from native object")
+        machine_body = match[2]
+        require(not re.search(r"\b(?:callq?|bl|blr)\s", machine_body),
+                "array scalar decoding acquired a native call frame")
+        if enabled and not any(flag in (flags or []) for flag in ("--mba", "--mba-advanced")):
+            require(re.search(r"\b(?:xor[a-z]*|eor)\s", machine_body),
+                    "actual timed native scalar decoder lost its XOR")
+        native = (directory / "native.o").read_bytes()
+        require(all(payload not in native for payload in ARRAY_PAYLOADS) if enabled else ARRAY_PAYLOADS[0] in native,
+                "encoded native data retains plaintext, or the baseline dynamic lookup payload was lost")
+        sizes, _ = self.run(directory, "native-sections", [self.llvm_bin / ("llvm-size" + EXE),
+                            "--format=sysv", "--radix=10", directory / "native.o"], timeout=30, capture=True)
+        sections = {}
+        for line in sizes.decode().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
+                sections[fields[0]] = int(fields[1])
+        code = {name: size for name, size in sections.items() if name.lstrip("._").startswith("text")}
+        data = {name: size for name, size in sections.items()
+                if name.lstrip("._").startswith(("data", "rodata", "rdata", "const", "bss", "thread",
+                                                "tls", "tdata", "tbss", "mod_init", "mod_term",
+                                                "init_array", "fini_array", "CRT", "literal", "cstring"))}
+        require(bool(code) and bool(data), "array native code/data size classification found no sections")
+        return {"object_section_bytes": sections, "code_bytes": sum(code.values()),
+                "data_bytes": sum(data.values()), "code_sections": code, "data_sections": data,
+                "object_file_bytes": len(native), "encoded_source_bytes": 232 if enabled else 0,
+                "timed_function": "array_timed", "timed_scalar_transformed": enabled,
+                "disassembly": "native-disassembly.stdout.log"}
+
+    def array_probe(self, directory, prepared, flags, seed, *, cost_runs=0):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records = original, []
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(flags) and {row["pass"] for row in records}
+                    == {flag[2:] for flag in flags}, "missing or unexpected array profile coverage")
+        coverage = self.array_coverage(ir, records, flags)
+        if flags == ["--array-encode"]:
+            before, after = original.read_text(encoding="utf-8"), ir.read_text(encoding="utf-8")
+            require(set(re.findall(r"^@([^ =]+) =", before, re.MULTILINE))
+                    == set(re.findall(r"^@([^ =]+) =", after, re.MULTILINE))
+                    and set(re.findall(r"^define\b[^\n]*@([^(]+)\(", before, re.MULTILINE))
+                    == set(re.findall(r"^define\b[^\n]*@([^(]+)\(", after, re.MULTILINE)),
+                    "array encoding introduced a cache global or helper/initializer function")
+            added = len(re.findall(r"^  [^ ;\n]", after, re.MULTILINE)) - len(
+                re.findall(r"^  [^ ;\n]", before, re.MULTILINE))
+            require(added == coverage["instructions_added"] == 148,
+                    "array instruction accounting must match eleven scalar reads and twenty-three copy chunks")
+            for name in ARRAY_EXCLUDED:
+                definitions = [re.search(r"^@" + name + r" = ([^\n]*)", text, re.MULTILINE)[1]
+                               for text in (before, after)]
+                require(definitions[0] == definitions[1], f"{name}: unsupported whole array changed")
+            for name, opcode in (("array_volatile_read", "load volatile i32"),
+                                 ("array_atomic_read", "load atomic i32")):
+                body = self.gep_function(after, name)
+                require(opcode in body and "align 4" in body,
+                        f"{name}: rejected ordinary effects or alignment changed")
+            require("seq_cst" in self.gep_function(after, "array_atomic_read")
+                    and "!range" in self.gep_function(after, "array_range_read"),
+                    "atomic ordering or rejected value-dependent metadata was lost")
+            for name in ARRAY_READERS:
+                old, new = (self.gep_function(text, name) for text in (before, after))
+                require(len(re.findall(r"^  [^ ;\n]", new, re.MULTILINE))
+                        - len(re.findall(r"^  [^ ;\n]", old, re.MULTILINE)) == 2,
+                        f"{name}: scalar decoder did not add exactly two instructions")
+            repeated = directory / "repeated"
+            repeated.mkdir()
+            repeated_ir, repeated_rows = self.native_transform(repeated, ir, flags, seed)
+            row = next(row for row in repeated_rows if row["pass"] == "array-encode")
+            repeated_text = repeated_ir.read_text(encoding="utf-8")
+            require(row["transformed"] == row["scalar_loads"] == row["copies"] == row["encoded_bytes"] == 0
+                    and self.array_counts(repeated_text) == self.array_counts(after),
+                    "annotated output was encoded twice or persistent coverage was lost")
+            for name in ARRAY_GLOBALS:
+                definitions = [re.search(r"^@" + name + r" = ([^\n]*)", text, re.MULTILINE)[1]
+                               for text in (after, repeated_text)]
+                require(re.sub(r", !lyra\.array_encode !\d+", "", definitions[0])
+                        == re.sub(r", !lyra\.array_encode !\d+", "", definitions[1]),
+                        f"{name}: repeat encoding changed ciphertext or readonly storage")
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory, timeout=30, capture=True)
+        require(stdout.replace(b"\r\n", b"\n") == b"Array encoding ok\n" and not stderr,
+                f"unexpected array oracle output: stdout={stdout!r}, stderr={stderr!r}")
+        size = self.array_inspect(directory, flags)
+        samples = []
+        for repeat in range(cost_runs):
+            stdout, stderr = self.run(directory, f"array-timed-cost-{repeat}", [artifact, "cost"],
+                                      cwd=directory, timeout=5, capture=True)
+            sample = json.loads(stdout)
+            require(not stderr and sample["calls"] == 1000000 and sample["checksum"] == 85671875
+                    and type(sample["ticks"]) is int and sample["ticks"] >= 0
+                    and type(sample["clocks_per_second"]) is int and sample["clocks_per_second"] > 0,
+                    "invalid actual array_timed cost oracle")
+            samples.append(sample)
+        seconds = [sample["ticks"] / sample["clocks_per_second"] for sample in samples]
+        return {"coverage": records, "array_coverage": coverage, "size": size,
+                "runtime": {"samples": samples, "calls_per_sample": 1000000,
+                            "median_seconds": statistics.median(seconds) if seconds else None,
+                            "includes": "clock() CPU time for array_timed dynamic lookup calls and checksum loop; excludes startup"},
+                "artifact": str(artifact.relative_to(self.output)), "file_bytes": artifact.stat().st_size}
+
+    def array_encoding(self, *, seeds=(0, 1, 42), profiles=None, cost_runs=0):
+        selected = ARRAY_PROFILES if profiles is None else profiles
+        state, measurements = {}, {}
+        self.report["array_probe"] = {"profiles": selected, "seeds": list(seeds),
+                                      "measurements": measurements, "native_target": self.target}
+        if not self.case("array-native/setup", lambda directory: state.update(
+                self.gep_prepare(directory, "array_encoding"))):
+            return
+        if os.name != "nt":
+            state["toolchain"] = [*state["toolchain"], "-pthread"]
+        for profile, flags in selected.items():
+            for seed in seeds:
+                self.case(f"array-native/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.array_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+
     def import_toolchain(self, directory):
         flags = [f"--target={self.target}"]
         if sys.platform == "darwin":
@@ -1651,13 +1987,14 @@ class Runner:
         self.run(directory, label, [self.llvm_bin / ("clang++" + EXE), *flags,
                                    *inputs, *libraries, *extra, "-o", artifact])
 
-    def import_prepare(self, directory, *, gep=False, indirect_global=False):
+    def import_prepare(self, directory, *, gep=False, indirect_global=False, array_encode=False):
         toolchain = self.import_toolchain(directory)
         clang = self.llvm_bin / ("clang++" + EXE)
         common = [*toolchain, "-O1", *(["-fPIC"] if os.name != "nt" else []),
                   "-fexceptions", "-fcxx-exceptions", "-std=c++17",
                   *(["-DLYRA_GEP_OFFSET_PROBE"] if gep else []),
-                  *(["-DLYRA_INDIRECT_GLOBAL_PROBE"] if indirect_global else [])]
+                  *(["-DLYRA_INDIRECT_GLOBAL_PROBE"] if indirect_global else []),
+                  *(["-DLYRA_ARRAY_ENCODING_PROBE"] if array_encode else [])]
         provider = directory / self.import_shared_name("lyra_import_provider")
         self.import_link(directory, "provider", [ROOT / "tests/import_provider.cpp"], provider,
                          common, shared=True)
@@ -1696,6 +2033,8 @@ class Runner:
             attrs = self.native_attributes(original.read_text(encoding="utf-8"), "import_global_identity")
             require("nonnull" in attrs and "memory(none)" in attrs,
                     "clang did not infer the mapped pointer getter's nonnull/memory(none) contract")
+        if "--array-encode" in flags:
+            self.array_coverage(output, rows, flags, mapped=True)
         rows = [row for row in rows if row["pass"] == "import-obfuscate"]
         require(len(rows) == 1, "expected exactly one import coverage record")
         row = rows[0]
@@ -1714,6 +2053,10 @@ class Runner:
         if "--indirect-global" in flags:
             self.global_retention((directory / "optimized.ll").read_text(encoding="utf-8"),
                                   ("import_global_identity",))
+        if "--array-encode" in flags:
+            body = self.gep_function((directory / "optimized.ll").read_text(encoding="utf-8"), "import_array_probe")
+            require('asm ""' in body and '"=r,0"' in body and re.search(r"\bload i32,", body),
+                    "optimized all15 lost the executed mapped array decoder")
         return directory / "optimized.ll"
 
     def import_inspect(self, directory, label, artifact, *, hidden=True, targets=IMPORT_TARGETS):
@@ -1897,16 +2240,22 @@ class Runner:
         state = {}
         if not self.case("import-native/setup", lambda directory: state.update(self.import_prepare(directory))):
             return
-        selected = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES} if profiles is None else profiles
+        selected = {**IMPORT_PROFILES, **IMPORT_GEP_PROFILES, **IMPORT_GLOBAL_PROFILES,
+                    **IMPORT_ARRAY_PROFILES} if profiles is None else profiles
         gep_state = {}
         if any("--gep-offset" in flags and "--indirect-global" not in flags for flags in selected.values()):
             if not self.case("import-native/gep-setup",
                              lambda directory: gep_state.update(self.import_prepare(directory, gep=True))):
                 return
         global_state = {}
-        if any("--indirect-global" in flags for flags in selected.values()):
+        if any("--indirect-global" in flags and "--array-encode" not in flags for flags in selected.values()):
             if not self.case("import-native/global-setup", lambda directory: global_state.update(
                     self.import_prepare(directory, gep=True, indirect_global=True))):
+                return
+        array_state = {}
+        if any("--array-encode" in flags for flags in selected.values()):
+            if not self.case("import-native/array-setup", lambda directory: array_state.update(
+                    self.import_prepare(directory, gep=True, indirect_global=True, array_encode=True))):
                 return
         measurements = {}
         self.case("import-native/baseline", lambda directory: measurements.update(
@@ -1914,11 +2263,15 @@ class Runner:
         if global_state:
             self.case("import-native/global-baseline", lambda directory: measurements.update(
                 global_baseline=self.import_probe(directory, global_state, [], 0, cost_runs=cost_runs)))
+        if array_state:
+            self.case("import-native/array-baseline", lambda directory: measurements.update(
+                array_baseline=self.import_probe(directory, array_state, [], 0, cost_runs=cost_runs)))
         for profile, flags in selected.items():
             for seed in seeds:
                 self.case(f"import-native/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.import_probe(
-                        directory, global_state if "--indirect-global" in flags else
+                        directory, array_state if "--array-encode" in flags else
+                        global_state if "--indirect-global" in flags else
                         gep_state if "--gep-offset" in flags else state,
                         flags, seed, cost_runs=cost_runs)}))
         self.case("import-native/failures", lambda directory: self.import_failures(directory, state))
@@ -1932,7 +2285,8 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
-                                           "vm-switches", "gep-offset", "indirect-global", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
+                                           "vm-switches", "gep-offset", "indirect-global", "array-encoding",
+                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -1943,6 +2297,8 @@ def main():
                         help="optional 0..9 million-call gep_timed samples per GEP profile (default: 0)")
     parser.add_argument("--indirect-global-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call global_timed samples per global profile (default: 0)")
+    parser.add_argument("--array-cost-runs", type=int, default=0,
+                        help="optional 0..9 million-call array_timed samples per array profile (default: 0)")
     args = parser.parse_args()
     if not 0 <= args.switch_cost_runs <= 9:
         parser.error("--switch-cost-runs must be between 0 and 9")
@@ -1956,6 +2312,10 @@ def main():
         parser.error("--indirect-global-cost-runs must be between 0 and 9")
     if args.indirect_global_cost_runs and args.suite not in ("indirect-global", "smoke", "full"):
         parser.error("--indirect-global-cost-runs requires --suite indirect-global, smoke, or full")
+    if not 0 <= args.array_cost_runs <= 9:
+        parser.error("--array-cost-runs must be between 0 and 9")
+    if args.array_cost_runs and args.suite not in ("array-encoding", "smoke", "full"):
+        parser.error("--array-cost-runs requires --suite array-encoding, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -1990,6 +2350,10 @@ def main():
             if args.suite in ("smoke", "full"):
                 from clang_smoke import run_suite
                 run_suite(runner, full=args.suite == "full")
+            if args.suite == "array-encoding":
+                runner.array_encoding(cost_runs=args.array_cost_runs)
+                runner.import_obfuscation(profiles=IMPORT_ARRAY_PROFILES, cargo=False)
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "indirect-global":
                 runner.indirect_globals(cost_runs=args.indirect_global_cost_runs)
                 runner.import_obfuscation(profiles=IMPORT_GLOBAL_PROFILES, cargo=False)
@@ -2029,6 +2393,7 @@ def main():
             runner.constant_blinding()
             runner.gep_offsets(cost_runs=args.gep_cost_runs)
             runner.indirect_globals(cost_runs=args.indirect_global_cost_runs)
+            runner.array_encoding(cost_runs=args.array_cost_runs)
             for fixture in (*CANARIES, "test_workspace_project"):
                 try:
                     if fixture == "test_workspace_project":

@@ -43,3 +43,15 @@ unsigned *import_global_identity() {
     return &import_global_value;
 }
 #endif
+
+#ifdef LYRA_ARRAY_ENCODING_PROBE
+// Only mapped all15 adds this source; historical all12/all13/all14 stay intact.
+static const unsigned import_array_values[8] = {
+    0x10203040u, 0x11223344u, 0x21324354u, 0x31425364u,
+    0x41526374u, 0x51627384u, 0x61728394u, 0x718293a4u
+};
+extern "C" CONSUMER_API __attribute__((noinline))
+unsigned import_array_probe(unsigned index) {
+    return __builtin_bswap32(import_array_values[index & 7]);
+}
+#endif

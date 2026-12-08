@@ -42,6 +42,18 @@ static int exercise_global(Global probe, GlobalIdentity identity) {
     return 0;
 }
 #endif
+#ifdef LYRA_ARRAY_ENCODING_PROBE
+using Array = unsigned (*)(unsigned);
+static int exercise_array(Array probe) {
+    const unsigned expected[8] = {
+        0x40302010u, 0x44332211u, 0x54433221u, 0x64534231u,
+        0x74635241u, 0x84736251u, 0x94837261u, 0xa4938271u
+    };
+    for (unsigned index = 0; index < 32; ++index)
+        if (probe(index) != expected[index & 7]) return 33;
+    return 0;
+}
+#endif
 #ifndef LYRA_DYNAMIC_DRIVER
 extern "C" int import_scalar_probe(int);
 extern "C" ImportAggregate import_aggregate_probe(ImportAggregate, uint64_t);
@@ -54,6 +66,9 @@ extern "C" unsigned *import_gep_probe(unsigned *, unsigned *);
 #ifdef LYRA_INDIRECT_GLOBAL_PROBE
 extern "C" unsigned *import_global_probe(unsigned *);
 extern "C" unsigned *import_global_identity();
+#endif
+#ifdef LYRA_ARRAY_ENCODING_PROBE
+extern "C" unsigned import_array_probe(unsigned);
 #endif
 #endif
 static void set_error(unsigned value) {
@@ -141,6 +156,12 @@ int main(int argc, char **argv) {
         if (!import_global_probe || !import_global_identity) return 32;
         if (!result) result = exercise_global(import_global_probe, import_global_identity);
 #endif
+#ifdef LYRA_ARRAY_ENCODING_PROBE
+        Array import_array_probe = nullptr;
+        import_array_probe = LOOKUP(import_array_probe);
+        if (!import_array_probe) return 34;
+        if (!result) result = exercise_array(import_array_probe);
+#endif
 #ifdef _WIN32
         if (!FreeLibrary(module)) return 23;
 #else
@@ -157,6 +178,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef LYRA_INDIRECT_GLOBAL_PROBE
     if (int result = exercise_global(import_global_probe, import_global_identity)) return result;
+#endif
+#ifdef LYRA_ARRAY_ENCODING_PROBE
+    if (int result = exercise_array(import_array_probe)) return result;
 #endif
     if (argc == 2 && std::strcmp(argv[1], "cost") == 0) {
         constexpr int calls = 2000;

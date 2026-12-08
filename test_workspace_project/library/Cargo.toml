@@ -4,5 +4,8 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+array-probe = []
+
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -117,13 +117,6 @@ impl<'ctx> Decoder<'ctx> {
         rng: &mut impl RngExt,
     ) -> Result<IntValue<'ctx>> {
         let width = ty.get_bit_width();
-        let slot = match width {
-            8 => 0,
-            16 => 1,
-            32 => 2,
-            64 => 3,
-            _ => unreachable!("unsupported decoder width"),
-        };
         let mask = u64::MAX >> (64 - width);
         let mut key = rng.random::<u64>() & mask;
         // Preserve the original constant-blinding draw and bounded adjustment:
@@ -131,6 +124,26 @@ impl<'ctx> Decoder<'ctx> {
         while key == 0 || key == bits {
             key = key.wrapping_add(1) & mask;
         }
+        self.emit_value(before, ty.const_int(bits ^ key, false), key)
+    }
+
+    /// Decode a runtime integer without consuming randomness. The caller owns
+    /// the encoding and supplies the exact key; literal consumers retain their
+    /// historical draw/adjustment sequence in `emit`.
+    pub(super) fn emit_value(
+        &mut self,
+        before: InstructionValue<'ctx>,
+        encoded: IntValue<'ctx>,
+        key: u64,
+    ) -> Result<IntValue<'ctx>> {
+        let ty = encoded.get_type();
+        let slot = match ty.get_bit_width() {
+            8 => 0,
+            16 => 1,
+            32 => 2,
+            64 => 3,
+            _ => anyhow::bail!("unsupported dynamic decoder width"),
+        };
         let (fn_ty, asm) = *self.cache[slot].get_or_insert_with(|| {
             let fn_ty = ty.fn_type(&[ty.into()], false).as_type_ref();
             let asm = unsafe {
@@ -149,7 +162,7 @@ impl<'ctx> Decoder<'ctx> {
             (fn_ty, asm)
         });
         self.builder.position_before(&before);
-        let mut encoded = ty.const_int(bits ^ key, false).as_value_ref();
+        let mut encoded = encoded.as_value_ref();
         let raw = unsafe {
             LLVMBuildCall2(
                 self.builder.as_mut_ptr(),

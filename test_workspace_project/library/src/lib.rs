@@ -43,3 +43,21 @@ pub fn global_load() -> u64 {
 pub fn global_address() -> *const std::sync::atomic::AtomicU64 {
     std::ptr::addr_of!(INDIRECT_VALUE)
 }
+
+#[cfg(feature = "array-probe")]
+static ARRAY_VALUES: [u32; 8] = [
+    0,
+    0xffff_ffff,
+    0x0102_0304,
+    0x89ab_cdef,
+    0x8000_0000,
+    0x7fff_ffff,
+    0x1357_9bdf,
+    0x2468_ace0,
+];
+
+#[cfg(feature = "array-probe")]
+#[inline(never)]
+pub fn array_lookup(index: u32) -> u32 {
+    ARRAY_VALUES[(index & 7) as usize].swap_bytes()
+}

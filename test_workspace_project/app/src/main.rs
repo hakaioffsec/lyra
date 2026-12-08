@@ -2,6 +2,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 fn main() {
+    #[cfg(feature = "array-probe")]
+    for (index, expected) in [
+        0,
+        0xffff_ffff,
+        0x0403_0201,
+        0xefcd_ab89,
+        0x0000_0080,
+        0xffff_ff7f,
+        0xdf9b_5713,
+        0xe0ac_6824,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            hyphen_lib::array_lookup(std::hint::black_box(index as u32)),
+            expected
+        );
+        assert_eq!(
+            hyphen_lib::array_lookup(std::hint::black_box(index as u32 + 8)),
+            expected
+        );
+    }
     for (input, expected) in [(0, 0x0f0f_0f15), (11, 0x0f0f_0efa)] {
         assert_eq!(hyphen_lib::vm_probe(std::hint::black_box(input)), expected);
     }
