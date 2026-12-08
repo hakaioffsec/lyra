@@ -17,7 +17,7 @@ use super::coverage::{self, Counts};
 use super::{seed, util};
 
 const MAX_FUNCTIONS: usize = 4;
-const REASONS: [&str; 9] = [
+const REASONS: [&str; 12] = [
     "unsafe_function",
     "block_budget",
     "instruction_budget",
@@ -27,6 +27,9 @@ const REASONS: [&str; 9] = [
     "spill_budget",
     "no_control_flow",
     "growth_budget",
+    "switch_budget",
+    "unsupported_switch",
+    "already_flattened",
 ];
 
 // Fixed-width layout shared with control_flow_flatten.cpp.
@@ -37,6 +40,8 @@ struct FlattenStats {
     blocks: u64,
     spill_slots: u64,
     instructions_added: u64,
+    source_switches: u64,
+    source_switch_cases: u64,
 }
 
 unsafe extern "C" {
@@ -49,6 +54,8 @@ struct Stats {
     blocks: u64,
     spill_slots: u64,
     instructions_added: u64,
+    source_switches: u64,
+    source_switch_cases: u64,
 }
 
 pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
@@ -69,8 +76,9 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},",
-                stats.blocks, stats.spill_slots, stats.instructions_added
+                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},",
+                stats.blocks, stats.spill_slots, stats.instructions_added,
+                stats.source_switches, stats.source_switch_cases
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -128,13 +136,17 @@ fn transform(
                     stats.reason == 0
                         && (3..=64).contains(&stats.blocks)
                         && stats.spill_slots <= 32
-                        && stats.instructions_added <= 512,
+                        && stats.instructions_added <= 512
+                        && stats.source_switches <= 8
+                        && stats.source_switch_cases <= 16 * stats.source_switches,
                     "control-flow-flatten bridge exceeded its bounds"
                 );
                 total.functions += 1;
                 total.blocks += stats.blocks;
                 total.spill_slots += stats.spill_slots;
                 total.instructions_added += stats.instructions_added;
+                total.source_switches += stats.source_switches;
+                total.source_switch_cases += stats.source_switch_cases;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -355,7 +367,7 @@ mod tests {
         ];
         inputs[3] = plain.replace(
             "br i1 %c, label %yes, label %no",
-            "switch i32 %x, label %no [ i32 0, label %yes ]",
+            "%wide = zext i32 %x to i65\nswitch i65 %wide, label %no [ i65 0, label %yes ]",
         );
         inputs.push(plain.replace("yes:\n", "dead:\nret i32 42\nyes:\n"));
         inputs.push(plain.replace("i32 %x)", "i32 %x, ...)"));
@@ -402,6 +414,279 @@ mod tests {
         assert!(stats.spill_slots <= 4 * 32);
         assert_eq!(module.print_to_string(), repeat.print_to_string());
         assert_ne!(module.print_to_string(), other_seed.print_to_string());
+    }
+
+    fn switch_diamond(name: &str, cases: usize) -> String {
+        let cases: String = (0..cases)
+            .map(|value| format!("i64 {value}, label %yes\n"))
+            .collect();
+        format!(
+            "define i32 @{name}(i64 %x) {{\nentry:\n\
+             switch i64 %x, label %no [ {cases} ]\n\
+             yes:\nbr label %join\nno:\nbr label %join\n\
+             join:\n%r = phi i32 [11, %yes], [22, %no]\nret i32 %r\n}}\n"
+        )
+    }
+
+    fn default_switch_chain(switches: usize) -> String {
+        let mut source = "define i32 @candidate(i1 %choose, i8 %x) {\nentry:\n\
+                          br i1 %choose, label %s0, label %exit\n"
+            .to_owned();
+        for i in 0..switches {
+            let next = if i + 1 == switches {
+                "exit".to_owned()
+            } else {
+                format!("s{}", i + 1)
+            };
+            source.push_str(&format!("s{i}:\nswitch i8 %x, label %{next} []\n"));
+        }
+        source.push_str("exit:\nret i32 9\n}\n");
+        source
+    }
+
+    #[test]
+    fn native_switch_defaults_duplicates_loops_widths_and_effects() {
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(
+                    &context,
+                    include_str!("../../tests/control_flow_flattening_switch.ir"),
+                );
+                util::set_native_test_target(&module);
+                let baseline = module.clone();
+                let reference = baseline.create_jit_execution_engine(level).unwrap();
+                let globals = module.get_globals().count();
+                let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+                assert_eq!(
+                    (
+                        stats.functions,
+                        stats.source_switches,
+                        stats.source_switch_cases
+                    ),
+                    (4, 6, 26)
+                );
+                assert_eq!(module.get_globals().count(), globals);
+                assert_eq!(opcode_count(&module, InstructionOpcode::Switch), 4);
+                assert_eq!(opcode_count(&module, InstructionOpcode::Phi), 0);
+                assert_eq!(opcode_count(&module, InstructionOpcode::Freeze), 0);
+                let engine = module.create_jit_execution_engine(level).unwrap();
+                unsafe {
+                    type Main = unsafe extern "C" fn() -> i32;
+                    assert_eq!(reference.get_function::<Main>("main").unwrap().call(), 0);
+                    assert_eq!(engine.get_function::<Main>("main").unwrap().call(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switch_limits_seeded_ids_and_repeat_application() {
+        let context = Context::create();
+        let source: String = (0..4)
+            .map(|i| switch_diamond(&format!("f{i}"), 16))
+            .collect();
+        let mut module = parse(&context, &source);
+        let mut repeat = parse(&context, &source);
+        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(
+            (
+                stats.functions,
+                stats.source_switches,
+                stats.source_switch_cases
+            ),
+            (4, 4, 64)
+        );
+        assert!(
+            stats.blocks <= 4 * 64
+                && stats.spill_slots <= 4 * 32
+                && stats.instructions_added <= 2048
+        );
+        transform(&mut repeat, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(module.print_to_string(), repeat.print_to_string());
+        let before = module.print_to_string();
+        let mut counts = Counts::default();
+        let stats = transform(
+            &mut module,
+            &mut StdRng::seed_from_u64(1),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 0);
+        assert_eq!(counts.skip_reasons.get("already_flattened"), Some(&4));
+        assert_eq!(module.print_to_string(), before);
+
+        let mut boundary = parse(&context, &default_switch_chain(8));
+        let stats = transform(&mut boundary, &mut StdRng::seed_from_u64(0), None).unwrap();
+        assert_eq!(
+            (
+                stats.functions,
+                stats.source_switches,
+                stats.source_switch_cases
+            ),
+            (1, 8, 0)
+        );
+    }
+
+    #[test]
+    fn unsupported_switches_and_expanded_cfg_budgets_leave_whole_functions_intact() {
+        let context = Context::create();
+        let small = switch_diamond("candidate", 1);
+        let mut dispatcher_overflow = "define i32 @candidate(i64 %x) {\n".to_owned();
+        for (label, default, case) in [
+            ("entry", "a", "b"),
+            ("a", "b", "c"),
+            ("b", "c", "a"),
+            ("c", "exit", "a"),
+        ] {
+            dispatcher_overflow.push_str(&format!("{label}:\nswitch i64 %x, label %{default} [\n"));
+            for i in 0..16 {
+                dispatcher_overflow.push_str(&format!("i64 {i}, label %{case}\n"));
+            }
+            dispatcher_overflow.push_str("]\n");
+        }
+        dispatcher_overflow.push_str("exit:\nret i32 0\n}\n");
+
+        // 32 demotion spills are allowed, but their incoming copies/uses plus
+        // switch edge splitting exceed the existing 512-instruction growth cap.
+        let mut growth = "define i32 @candidate(i1 %choose, i8 %x) {\nentry:\n\
+                          br i1 %choose, label %yes, label %no\nyes:\n\
+                          switch i8 %x, label %join [\n"
+            .to_owned();
+        for i in 0..16 {
+            growth.push_str(&format!("i8 {i}, label %join\n"));
+        }
+        growth.push_str("]\nno:\nswitch i8 %x, label %join []\njoin:\n");
+        for i in 0..16 {
+            let incoming = vec![format!("[{i}, %yes]"); 17].join(", ");
+            growth.push_str(&format!("%p{i} = phi i32 {incoming}, [{}, %no]\n", i + 1));
+        }
+        growth.push_str("br label %exit\nexit:\n%u0 = add i32 %p0, %p1\n");
+        for i in 1..200 {
+            growth.push_str(&format!("%u{i} = add i32 %u{}, %p{}\n", i - 1, i % 16));
+        }
+        growth.push_str("ret i32 %u199\n}\n");
+
+        for (source, reason) in [
+            (switch_diamond("candidate", 17), "switch_budget"),
+            (default_switch_chain(9), "switch_budget"),
+            (small.replace("i64", "i65"), "unsupported_switch"),
+            (
+                small.replace("switch i64 %x", "switch i64 undef"),
+                "unsupported_switch",
+            ),
+            (
+                small.replace("switch i64 %x", "switch i64 poison"),
+                "unsupported_switch",
+            ),
+            (
+                small.replace("]\nyes:", "], !annotation !0\nyes:") + "!0 = !{!\"keep\"}\n",
+                "unsupported_switch",
+            ),
+            (dispatcher_overflow, "block_budget"),
+            (growth, "growth_budget"),
+        ] {
+            let mut module = parse(&context, &source);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    stats.functions,
+                    stats.source_switches,
+                    stats.source_switch_cases
+                ),
+                (0, 0, 0),
+                "{reason}"
+            );
+            assert_eq!(
+                counts.skip_reasons.get(reason),
+                Some(&1),
+                "{reason}: {:?}",
+                counts.skip_reasons
+            );
+            assert_eq!(module.print_to_string(), before, "{reason}");
+        }
+    }
+
+    #[test]
+    fn switch_debug_locations_survive_but_debug_records_reject() {
+        let source = r#"
+            define i32 @candidate(i32 %x) !dbg !4 {
+            entry:
+                switch i32 %x, label %no [i32 0, label %yes], !dbg !7, !prof !8
+            yes: br label %join, !dbg !7
+            no: br label %join, !dbg !7
+            join: ret i32 1, !dbg !7
+            }
+            !llvm.dbg.cu = !{!0}
+            !llvm.module.flags = !{!1}
+            !0 = distinct !DICompileUnit(language: DW_LANG_C, file: !2, producer: "lyra-test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+            !1 = !{i32 2, !"Debug Info Version", i32 3}
+            !2 = !DIFile(filename: "switch.c", directory: ".")
+            !3 = !DISubroutineType(types: !5)
+            !4 = distinct !DISubprogram(name: "candidate", scope: !2, file: !2, line: 1, type: !3, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+            !5 = !{!6, !6}
+            !6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+            !7 = !DILocation(line: 2, column: 1, scope: !4)
+            !8 = !{!"branch_weights", !"expected", i32 1, i32 9}
+            !9 = !DILocalVariable(name: "x", arg: 1, scope: !4, file: !2, line: 1, type: !6)
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, source);
+        let entry = module
+            .get_function("candidate")
+            .unwrap()
+            .get_first_basic_block()
+            .unwrap();
+        let debug = entry
+            .get_terminator()
+            .unwrap()
+            .get_metadata(context.get_kind_id("dbg"))
+            .unwrap();
+        assert_eq!(
+            transform(&mut module, &mut StdRng::seed_from_u64(0), None)
+                .unwrap()
+                .functions,
+            1
+        );
+        assert_eq!(
+            entry
+                .get_terminator()
+                .unwrap()
+                .get_metadata(context.get_kind_id("dbg")),
+            Some(debug)
+        );
+        // Old edge weights do not describe the new state-store/dispatcher edge.
+        assert!(entry
+            .get_terminator()
+            .unwrap()
+            .get_metadata(context.get_kind_id("prof"))
+            .is_none());
+        let with_record = source.replace(
+            "entry:",
+            "entry:\n #dbg_value(i32 %x, !9, !DIExpression(), !7)",
+        );
+        let mut module = parse(&context, &with_record);
+        let before = module.print_to_string();
+        let mut counts = Counts::default();
+        assert_eq!(
+            transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(0),
+                Some(&mut counts)
+            )
+            .unwrap()
+            .functions,
+            0
+        );
+        assert_eq!(counts.skip_reasons.get("unsupported_switch"), Some(&1));
+        assert_eq!(module.print_to_string(), before);
     }
 
     #[test]

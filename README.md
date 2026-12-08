@@ -314,7 +314,7 @@ mean every function will be transformed.
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
 | `--block-outline` | Move eligible blocks into separate helper functions. |
 | `--opaque-predicates` | Add known-outcome arithmetic guards to existing conditions. |
-| `--control-flow-flatten` | Route selected functions through a state-based dispatcher. |
+| `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher. |
 | `--shuffle-blocks` | Shuffle non-entry blocks before code generation. |
 | `--indirect-branch` | Route branches and bounded switches through block-address tables. |
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
@@ -326,6 +326,9 @@ supports bounded integer/pointer code, including switches with up to 16 cases;
 floating-point, vector and exception-handling instructions remain outside its subset.
 VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
+Flattening supports integer switches with up to 16 cases, at most eight switches
+per function, within its existing whole-function limits. Unsupported or over-budget
+functions stay intact; this extends the existing pass, not the pipeline length.
 
 ### Import obfuscation contract
 

@@ -292,16 +292,26 @@ environment; it is not a general local installer.
   opaque-branch, opaque-basic, opaque-advanced, and all-pass advanced profiles.
 - Control-flow flattening selects whole functions, never arbitrary fragments:
   at most four per module, each with 4–32 reachable blocks, at most 256
-  instructions, a conditional branch and a non-entry branch, and only
-  `br`/`ret`/`unreachable` terminators. LLVM demotion handles loops and PHIs.
+  instructions, a conditional branch or nonempty switch and a non-entry transfer.
+  Accept `br`/`switch`/`ret`/`unreachable` terminators; source switches use i1–i64
+  selectors with at most 16 explicit cases each and eight switches/function.
+  Plan every switch and critical edge before mutation, including duplicate edges.
+  Equality/select chains choose destination state IDs from the original selector;
+  default-only switches choose the default state. LLVM demotion preserves loops,
+  pointer/integer PHIs and parallel copies. Preserve reached-only source effects.
   Bound each function to 64 dispatcher cases after critical-edge splitting,
   32 spill slots plus one per-invocation `i32` state slot, and 512 added IR
   instructions (2,048 per module). No shared state globals, new volatile
   operations, `freeze`, or ABI rewrites. Skip unsafe/EH/frame/coroutine/GC,
   address-taken, and unsupported constructs intact. Dispatch and spills add
   runtime and memory cost; switch recovery is possible and native retention
-  and analysis resistance are not guaranteed. Keep flatten-only, branch,
-  call/MBA, and all-pass native composition coverage.
+  and analysis resistance are not guaranteed. Reject explicit undef/poison switch
+  selectors, attached debug records and unsupported metadata. Preserve debug
+  locations; discard old edge/branch-weight hints on new dispatcher transfers.
+  Mark successful functions `lyra.flatten`; repeated flattening skips them.
+  Coverage reports only successful whole-function source_switches/source_switch_cases.
+  Keep flatten-only, branch, both MBA modes, constants, opaque and all-native
+  switch compositions at seeds 0/1/42 alongside existing branch-only coverage.
 - Indirect branching additionally handles switches with 1–64-bit integer selectors
   and at most 16 explicit cases. Preserve the original successor order and edge
   multiplicity, PHIs, debug locations and supported branch weights. Skip attached
