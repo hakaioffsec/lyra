@@ -386,6 +386,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn coalesced_callers_do_not_gain_private_clone_dependencies() {
+        for (linkage, group) in [
+            ("linkonce", ""),
+            ("linkonce_odr", ""),
+            ("weak", ""),
+            ("weak_odr", ""),
+            ("available_externally", ""),
+            ("", "comdat($exact)"),
+            ("", "comdat($sized)"),
+        ] {
+            let context = Context::create();
+            let mut module = parse(
+                &context,
+                &format!(
+                    "$exact = comdat exactmatch\n$sized = comdat samesize\n\
+                     define internal i32 @candidate(i32 noundef %a, i32 noundef %b) {{\n\
+                     %r = add i32 %a, %b\nret i32 %r\n}}\n\
+                     define {linkage} i32 @coalesced(i32 %a, i32 %b) {group} {{\n\
+                     %r = call i32 @candidate(i32 %a, i32 %b) alwaysinline\nret i32 %r\n}}\n\
+                     define i32 @ordinary(i32 %a, i32 %b) {{\n\
+                     %r = call i32 @candidate(i32 %a, i32 %b)\nret i32 %r\n}}\n"
+                ),
+            );
+            let before = module.print_to_string();
+            let stats =
+                transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+            assert_eq!(stats.functions, 0);
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
     fn budget_fixture(operations: usize) -> String {
         let mut ir = String::new();
         for index in 0..6 {

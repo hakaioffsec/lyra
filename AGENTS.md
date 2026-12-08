@@ -2,7 +2,10 @@
 
 ## Project map
 
-- `src/main.rs`: CLI, Cargo orchestration, and fixed pass pipeline.
+- `src/main.rs`: public mode dispatch and Cargo orchestration.
+- `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
+- `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
+- `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
 - `src/obfuscator/`: twelve passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
@@ -12,6 +15,7 @@
 - `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
+- `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
 - `scripts/check_startup_policy.py`, `tests/string_tls.c`, `tests/string_preinit.c`: startup safety.
 - `test_project/`, `test_dll_project/`, `test_workspace_project/`: portable Cargo fixtures.
 - `scripts/measure_passes.py`: optional cost/coverage measurements, not a correctness substitute.
@@ -137,6 +141,35 @@ environment; it is not a general local installer.
 
 ## Invariants
 
+- Public `ir` and `cc` modes share the same pass-option validation and fixed
+  pipeline as Cargo. Reject invalid mappings/MBA conflicts before input mutation;
+  verify IR before and after transformation. New frontends preserve debug metadata
+  unless `--strip-debug`; Cargo's internal path retains its existing stripping.
+  Use private owned staging, reject source/output aliases and preserve outputs on
+  failure. Never execute compiler arguments through a shell.
+- The Clang launcher requires the prepared LLVM 23.1.6 SDK and uses its resolved
+  `-###` job plan. Transform only supported single-TU C/C++ object compilation:
+  original frontend flags to textual IR, shared passes, patched llc to an object.
+  Preserve target/CPU/features, relocation/code model, optimization, ABI, debug,
+  section options, dependency output targets and original linker/runtime selection.
+  Never substitute stock Clang code generation for the patched backend.
+  Queries/preprocessing/link-only actions do not claim transformed coverage.
+  Reject unsupported multi-source/compile-and-link, LTO, embedded-bitcode,
+  offload and modules/PCH generation rather than ignore their semantics.
+- C/C++ import obfuscation requires PIC on POSIX and the original anchored-binding
+  contract. The link launcher adds only the selected target's loader library and
+  rejects visible delay-load options. Compiler-only use cannot infer a future
+  external link: manual consumers must supply required libraries and obey the
+  unsupported-linkage contract. CMake import users configure both compile and link
+  launchers. PE post-link options remain outside compiler/IR argument forwarding.
+- Preserve coalesced definitions and cross-TU identity. Common function passes
+  skip COMDAT, weak/linkonce and available-externally bodies; cloning/import
+  processing must not mutate those bodies indirectly through call sites.
+  String encryption accepts only private/internal non-COMDAT storage. Never
+  internalize or clear COMDAT on exported/coalesced strings to gain eligibility.
+  Qualify C++ exception/RAII, RTTI, virtual/member calls, constructors, fresh-thread
+  TLS, inline-variable/template identity, shared-library ABI and CMake depfile/
+  incremental rebuild behavior with real native code.
 - Pass order is import obfuscation, string encryption, virtualization, function
   cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
   indirect branch, indirect call, MBA, then constant blinding. All twelve are
@@ -389,7 +422,8 @@ environment; it is not a general local installer.
   byte oracle. Padding profiles must prove actual positive growth and unchanged
   mapped extents rather than counting skips as transformed coverage.
 - Preserve full LLVM local names, including names sharing a 1,024-byte prefix.
-- String encryption excludes TLS templates and marked pre-constructor dependencies.
+- String encryption excludes TLS templates, marked pre-constructor dependencies
+  and dependencies of priority-zero global constructors that may precede decryption.
   Annotate each cross-module pre-constructor entry definition with
   `#[unsafe(link_section = ".text.lyra.preinit")]` and `#[inline(never)]` so its
   boundary survives. Preserve transitive helpers/data; ordinary strings stay eligible.

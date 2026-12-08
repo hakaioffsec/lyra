@@ -5,15 +5,16 @@
 // Free Software Foundation, either version 3 or (at your option) any later
 // version. See LICENSE and the generated-output permission in LICENSE-EXCEPTION.md.
 
+mod clang;
+mod ir;
 mod obfuscator;
 mod pe;
+mod workdir;
 
-use obfuscator::import_obfuscation::{validate_mappings, ImportMapping};
+use ir::PassOptions;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use inkwell::context::Context as LLVMContext;
-use inkwell::memory_buffer::MemoryBuffer;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,8 +71,9 @@ impl CrateKind {
 #[derive(Parser, Debug)]
 #[command(
     name = "lyra",
-    about = "LLVM-based code obfuscator for Rust",
-    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates and optional post-link processing to final Windows PE outputs. Coverage, runtime cost, and analysis resistance depend on the pass and workload."
+    about = "LLVM-based code obfuscator for Rust, C and C++",
+    long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates, C/C++ compiler jobs and textual LLVM IR, with optional post-link processing for Cargo Windows PE outputs.",
+    after_help = "Additional commands:\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS]\n  lyra cc [PASS FLAGS] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n\nRun lyra ir --help or lyra cc --help for details."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -103,80 +105,8 @@ struct Args {
     #[arg(long, conflicts_with_all = ["bin", "crate_type"])]
     lib: bool,
 
-    /// Resolve selected imports in the already-loaded provider containing ANCHOR.
-    /// Adds first-use loader work and cached indirect calls; requires explicit mappings.
-    #[arg(long, requires = "import_map")]
-    import_obfuscate: bool,
-
-    /// Bind SYMBOL to the provider of an existing ordinary imported ANCHOR.
-    /// Repeat for each selected C identifier; no library is loaded automatically.
-    #[arg(long, value_name = "SYMBOL=ANCHOR", requires = "import_obfuscate")]
-    import_map: Vec<ImportMapping>,
-
-    /// Enable string encryption (per-byte random XOR + global-ctor
-    /// decrypt stub).
-    #[arg(long = "string-enc")]
-    string_enc: bool,
-
-    /// Interpret eligible bounded functions as seeded instruction bytecode.
-    /// Preserves native memory/calls; adds dispatch and register-storage cost.
-    #[arg(long)]
-    virtualize: bool,
-
-    /// Diversify eligible local leaf functions with one MBA-rewritten clone,
-    /// independently of either MBA mode. Split direct calls between two noinline variants.
-    #[arg(long = "function-clone")]
-    function_clone: bool,
-
-    /// Outline at most one eligible acyclic block per function into an internal
-    /// noinline helper. Calls/live values add cost; unsupported regions stay intact.
-    #[arg(long = "block-outline")]
-    block_outline: bool,
-
-    /// Mask eligible conditional branches with bounded quadratic-residue guards.
-    /// Adds arithmetic cost; known outcomes remain recoverable by analysis.
-    #[arg(long = "opaque-predicates")]
-    opaque_predicates: bool,
-
-    /// Flatten eligible bounded whole-function CFGs through a stack-state
-    /// switch dispatcher. Adds runtime and memory cost; unsupported inputs stay intact.
-    #[arg(long = "control-flow-flatten")]
-    control_flow_flatten: bool,
-
-    /// Enable basic-block shuffling. Permutes textual block order within
-    /// each eligible function (entry block stays first). Final layout effects
-    /// depend on LLVM's backend; CFG semantics are unchanged.
-    #[arg(long = "shuffle-blocks")]
-    shuffle_blocks: bool,
-
-    /// Enable indirect-branch obfuscation. Rewrites direct `br` and bounded
-    /// integer switches through block-address dispatch tables.
-    /// Analysis impact depends on the workload, tool, and settings.
-    #[arg(long = "indirect-branch")]
-    indirect_branch: bool,
-
-    /// Route eligible calls to defined private/internal functions through
-    /// encoded function-pointer entries. Unsupported ABI shapes are unchanged.
-    /// Call targets remain recoverable through analysis or execution.
-    #[arg(long = "indirect-call")]
-    indirect_call: bool,
-
-    /// Enable Mixed Boolean-Arithmetic substitution for scalar integer
-    /// add/sub/xor/and/or with proven-defined operands (2 rounds).
-    /// Uncertain operands and floating-point arithmetic are left unchanged.
-    #[arg(long = "mba")]
-    mba: bool,
-
-    /// Generate seeded truth-table-derived linear MBA for proven-defined scalar
-    /// integer add/sub/xor/and/or. Bounded IR growth; floats stay unchanged.
-    /// Alternative to --mba, not an additional pass.
-    #[arg(long = "mba-advanced", conflicts_with = "mba")]
-    mba_advanced: bool,
-
-    /// Blind selected i8/i16/i32/i64 literals through pure tied-register barriers.
-    /// Runs after MBA on x86_64/AArch64; bounded decoding cost, not secrecy.
-    #[arg(long = "constant-blind")]
-    constant_blind: bool,
+    #[command(flatten)]
+    passes: PassOptions,
 
     /// Strip validated Rich build metadata from the final Windows EXE/DLL copy.
     /// Post-link, not an IR pass. Rejects signed images; use before signing.
@@ -234,41 +164,6 @@ impl Args {
             self.crate_type
         }
     }
-
-    fn obfuscation_flags(&self) -> String {
-        let mut flags = String::new();
-        if self.import_obfuscate {
-            flags.push_str("--import-obfuscate");
-            for mapping in &self.import_map {
-                flags.push_str(" --import-map=");
-                flags.push_str(&mapping.symbol);
-                flags.push('=');
-                flags.push_str(&mapping.anchor);
-            }
-        }
-        for (enabled, flag) in [
-            (self.string_enc, "--string-enc"),
-            (self.virtualize, "--virtualize"),
-            (self.function_clone, "--function-clone"),
-            (self.block_outline, "--block-outline"),
-            (self.opaque_predicates, "--opaque-predicates"),
-            (self.control_flow_flatten, "--control-flow-flatten"),
-            (self.shuffle_blocks, "--shuffle-blocks"),
-            (self.indirect_branch, "--indirect-branch"),
-            (self.indirect_call, "--indirect-call"),
-            (self.mba, "--mba"),
-            (self.mba_advanced, "--mba-advanced"),
-            (self.constant_blind, "--constant-blind"),
-        ] {
-            if enabled {
-                if !flags.is_empty() {
-                    flags.push(' ');
-                }
-                flags.push_str(flag);
-            }
-        }
-        flags
-    }
 }
 
 fn validate_post_link_options(args: &Args) -> Result<()> {
@@ -294,18 +189,16 @@ fn validate_post_link_options(args: &Args) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    // Internal mode dispatch: the lyra_wrapper binary calls us as
-    //     lyra __obfuscate-ir <in.ll> <out.ll> [--string-enc]
-    // This bypasses clap so we can keep the public CLI clean.
-    {
-        let raw: Vec<String> = std::env::args().collect();
-        if raw.len() >= 4 && raw[1] == "__obfuscate-ir" {
-            return run_internal_obfuscate(&raw[2..]);
-        }
+    let raw: Vec<_> = std::env::args_os().collect();
+    match raw.get(1).and_then(|arg| arg.to_str()) {
+        Some("cc") => return clang::run(&raw[2..]),
+        Some("ir") => return ir::run(&raw[2..]),
+        Some("__obfuscate-ir") => return run_internal_obfuscate(&raw[2..]),
+        _ => {}
     }
 
-    let mut args = Args::parse();
-    validate_import_options(args.import_obfuscate, &args.import_map)?;
+    let mut args = Args::parse_from(raw);
+    args.passes.validate()?;
 
     if args.target.is_none() {
         args.target = Some(detect_host_triple()?);
@@ -339,43 +232,43 @@ fn main() -> Result<()> {
     }
 
     let mut passes: Vec<&str> = Vec::new();
-    if args.import_obfuscate {
+    if args.passes.import_obfuscate {
         passes.push("Import Obfuscation");
     }
-    if args.string_enc {
+    if args.passes.string_enc {
         passes.push("String Encryption");
     }
-    if args.virtualize {
+    if args.passes.virtualize {
         passes.push("VM Virtualization");
     }
-    if args.function_clone {
+    if args.passes.function_clone {
         passes.push("Function Cloning");
     }
-    if args.block_outline {
+    if args.passes.block_outline {
         passes.push("Block Outlining");
     }
-    if args.opaque_predicates {
+    if args.passes.opaque_predicates {
         passes.push("Opaque Predicates");
     }
-    if args.control_flow_flatten {
+    if args.passes.control_flow_flatten {
         passes.push("Control Flow Flattening");
     }
-    if args.shuffle_blocks {
+    if args.passes.shuffle_blocks {
         passes.push("Shuffle Blocks");
     }
-    if args.indirect_branch {
+    if args.passes.indirect_branch {
         passes.push("Indirect Branch");
     }
-    if args.indirect_call {
+    if args.passes.indirect_call {
         passes.push("Indirect Call");
     }
-    if args.mba {
+    if args.passes.mba {
         passes.push("MBA");
     }
-    if args.mba_advanced {
+    if args.passes.mba_advanced {
         passes.push("Advanced MBA");
     }
-    if args.constant_blind {
+    if args.passes.constant_blind {
         passes.push("Integer Constant Blinding");
     }
     if passes.is_empty() {
@@ -396,16 +289,8 @@ fn main() -> Result<()> {
     }
     println!();
 
-    let temp_dir = std::env::temp_dir().join(format!("lyra_{}", std::process::id()));
-    fs::create_dir_all(&temp_dir).context("create temp directory")?;
-
-    run_native_flow(&args, &temp_dir)?;
-
-    if !args.keep_temps {
-        let _ = fs::remove_dir_all(&temp_dir);
-    } else {
-        println!("\n[*] Intermediate files kept in: {}", temp_dir.display());
-    }
+    let temp_dir = workdir::WorkDir::create(&std::env::temp_dir(), args.keep_temps)?;
+    run_native_flow(&args, temp_dir.path())?;
 
     println!("\n╔═══════════════════════════════════════╗");
     println!("║         BUILD SUCCESSFUL! ✓           ║");
@@ -541,7 +426,10 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     cmd.env("LYRA_LLC", &llc_abs);
     cmd.env("LYRA_LLVM_AR", &llvm_ar_abs);
     cmd.env("LYRA_TARGET", target);
-    cmd.env("LYRA_OBFUSCATE_FLAGS", args.obfuscation_flags());
+    cmd.env(
+        "LYRA_OBFUSCATE_FLAGS",
+        args.passes.internal_args().join(" "),
+    );
     cmd.env("LYRA_LINKER_SHIM", &shim_path);
     cmd.env("LYRA_REAL_LINKER", &real_linker);
     // Force LTO off across the whole build. Our obfuscated .o files are
@@ -1058,197 +946,42 @@ fn find_self_bin(name: &str) -> Result<PathBuf> {
 // IR obfuscation
 // ===========================================================================
 
-/// Flags for a standalone IR obfuscation call (used by the internal
-/// `__obfuscate-ir` subcommand invoked by `lyra_wrapper`). Only the
-/// passes currently implemented appear here. New flags are added as
-/// new passes land (see ROADMAP.md).
-#[derive(Clone, Default)]
-struct ObfuscateFlags {
-    import_obfuscate: bool,
-    import_map: Vec<ImportMapping>,
-    string_enc: bool,
-    virtualize: bool,
-    function_clone: bool,
-    block_outline: bool,
-    opaque_predicates: bool,
-    control_flow_flatten: bool,
-    shuffle_blocks: bool,
-    indirect_branch: bool,
-    indirect_call: bool,
-    mba: bool,
-    mba_advanced: bool,
-    constant_blind: bool,
+#[derive(Parser)]
+#[command(
+    name = "__obfuscate-ir",
+    disable_help_flag = true,
+    args_override_self = true
+)]
+struct InternalPassArgs {
+    #[command(flatten)]
+    passes: PassOptions,
 }
 
-fn validate_import_options(enabled: bool, mappings: &[ImportMapping]) -> Result<()> {
-    if enabled == mappings.is_empty() {
-        anyhow::bail!("--import-obfuscate requires --import-map SYMBOL=ANCHOR and vice versa");
-    }
-    if enabled {
-        validate_mappings(mappings)?;
-    }
-    Ok(())
-}
-
-fn obfuscate_ir_file(input_path: &Path, output_path: &Path, flags: ObfuscateFlags) -> Result<()> {
-    validate_import_options(flags.import_obfuscate, &flags.import_map)?;
-    let input_ir = fs::read_to_string(input_path).context("read IR file")?;
-    let file_name = input_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("input.ll");
-
-    let context = LLVMContext::create();
-    // inkwell 0.9's `create_from_memory_range_copy` asserts the input byte
-    // slice is null-terminated (panics with `input byte slice must terminate
-    // with a nul byte` otherwise). `fs::read_to_string` gives us bytes ending
-    // in whatever the file ends in (typically `\n`), so append a `\0`
-    // explicitly here.
-    let mut input_bytes = input_ir.into_bytes();
-    if !input_bytes.ends_with(b"\0") {
-        input_bytes.push(0);
-    }
-    let buffer = MemoryBuffer::create_from_memory_range_copy(&input_bytes, file_name);
-    let module = context
-        .create_module_from_ir(buffer)
-        .map_err(|e| anyhow::anyhow!("parse IR: {}", e))?;
-
-    // Strip debug info first so the obfuscation passes don't have to deal
-    // with `!dbg` metadata and file/line maps.
-    unsafe {
-        use inkwell::llvm_sys::debuginfo::LLVMStripModuleDebugInfo;
-        LLVMStripModuleDebugInfo(module.as_mut_ptr());
-    }
-
-    let mut obfuscator = obfuscator::Obfuscator {
-        context: &context,
-        module,
-    };
-
-    if flags.import_obfuscate {
-        obfuscator
-            .apply_import_obfuscation(&flags.import_map)
-            .context("Import obfuscation failed")?;
-    }
-
-    if flags.string_enc {
-        obfuscator
-            .apply_string_encryption()
-            .context("String encryption failed")?;
-    }
-    if flags.virtualize {
-        obfuscator
-            .apply_virtualization()
-            .context("VM virtualization failed")?;
-    }
-    if flags.function_clone {
-        obfuscator
-            .apply_function_clone()
-            .context("Function cloning failed")?;
-    }
-    if flags.block_outline {
-        obfuscator
-            .apply_block_outline()
-            .context("Block outlining failed")?;
-    }
-    if flags.opaque_predicates {
-        obfuscator
-            .apply_opaque_predicates()
-            .context("Opaque predicates failed")?;
-    }
-    if flags.control_flow_flatten {
-        obfuscator
-            .apply_control_flow_flatten()
-            .context("Control flow flattening failed")?;
-    }
-    if flags.shuffle_blocks {
-        obfuscator
-            .apply_shuffle_blocks()
-            .context("Shuffle blocks failed")?;
-    }
-    if flags.indirect_branch {
-        obfuscator
-            .apply_indirect_branch()
-            .context("Indirect branch failed")?;
-    }
-    if flags.indirect_call {
-        obfuscator
-            .apply_indirect_call()
-            .context("Indirect call failed")?;
-    }
-    if flags.mba {
-        obfuscator.apply_mba().context("MBA failed")?;
-    } else if flags.mba_advanced {
-        obfuscator
-            .apply_advanced_mba()
-            .context("Advanced MBA failed")?;
-    }
-    if flags.constant_blind {
-        obfuscator
-            .apply_constant_blinding()
-            .context("Integer constant blinding failed")?;
-    }
-
-    obfuscator
-        .module
-        .print_to_file(output_path)
-        .map_err(|e| anyhow::anyhow!("write obfuscated IR: {}", e))?;
-    Ok(())
-}
-
-fn parse_obfuscate_flags(args: &[String]) -> Result<ObfuscateFlags> {
-    let mut flags = ObfuscateFlags::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--import-obfuscate" => flags.import_obfuscate = true,
-            "--import-map" => {
-                i += 1;
-                let value = args.get(i).context("--import-map requires SYMBOL=ANCHOR")?;
-                flags
-                    .import_map
-                    .push(value.parse().map_err(anyhow::Error::msg)?);
-            }
-            other if other.starts_with("--import-map=") => {
-                flags.import_map.push(
-                    other["--import-map=".len()..]
-                        .parse()
-                        .map_err(anyhow::Error::msg)?,
-                );
-            }
-            "--string-enc" => flags.string_enc = true,
-            "--virtualize" => flags.virtualize = true,
-            "--function-clone" => flags.function_clone = true,
-            "--block-outline" => flags.block_outline = true,
-            "--opaque-predicates" => flags.opaque_predicates = true,
-            "--control-flow-flatten" => flags.control_flow_flatten = true,
-            "--shuffle-blocks" => flags.shuffle_blocks = true,
-            "--indirect-branch" => flags.indirect_branch = true,
-            "--indirect-call" => flags.indirect_call = true,
-            "--mba" => flags.mba = true,
-            "--mba-advanced" => flags.mba_advanced = true,
-            "--constant-blind" => flags.constant_blind = true,
-            other => anyhow::bail!("unknown flag '{other}' in __obfuscate-ir"),
-        }
-        i += 1;
-    }
-
-    if flags.mba && flags.mba_advanced {
-        anyhow::bail!("--mba and --mba-advanced are mutually exclusive");
-    }
-    validate_import_options(flags.import_obfuscate, &flags.import_map)?;
-    Ok(flags)
+fn parse_obfuscate_flags(args: &[String]) -> Result<PassOptions> {
+    let parsed = InternalPassArgs::try_parse_from(
+        std::iter::once("__obfuscate-ir").chain(args.iter().map(String::as_str)),
+    )?;
+    parsed.passes.validate()?;
+    Ok(parsed.passes)
 }
 
 /// Internal entry point invoked by `lyra_wrapper`:
 ///   lyra __obfuscate-ir <in.ll> <out.ll> [FLAGS]
-fn run_internal_obfuscate(args: &[String]) -> Result<()> {
+fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     if args.len() < 2 {
         anyhow::bail!("usage: lyra __obfuscate-ir <in.ll> <out.ll> [FLAGS]");
     }
     let input = PathBuf::from(&args[0]);
     let output = PathBuf::from(&args[1]);
-    let flags = parse_obfuscate_flags(&args[2..])?;
+    let options: Vec<_> = args[2..]
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .context("IR pass flags must be UTF-8")
+        })
+        .collect::<Result<_>>()?;
+    let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
         "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_call={}, mba={}, mba_advanced={}, constant_blind={})",
@@ -1269,21 +1002,7 @@ fn run_internal_obfuscate(args: &[String]) -> Result<()> {
         flags.mba_advanced,
         flags.constant_blind,
     );
-    // This single-use CLI entry point configures LLVM before creating modules.
-    // Rust can emit local names beyond LLVM's default 1024-byte limit; truncating
-    // a cloned block's suffix can merge distinct blocks while parsing text IR.
-    let llvm_args = [
-        c"lyra".as_ptr(),
-        c"--non-global-value-max-name-size=-1".as_ptr(),
-    ];
-    unsafe {
-        inkwell::llvm_sys::support::LLVMParseCommandLineOptions(
-            llvm_args.len() as i32,
-            llvm_args.as_ptr(),
-            std::ptr::null(),
-        );
-    }
-    obfuscate_ir_file(&input, &output, flags)
+    ir::process_file(&input, &output, &flags, true)
 }
 
 #[cfg(test)]
@@ -1422,9 +1141,11 @@ mod tests {
             "--constant-blind",
         ])
         .unwrap();
-        validate_import_options(args.import_obfuscate, &args.import_map).unwrap();
+        args.passes.validate().unwrap();
         let transported: Vec<_> = args
-            .obfuscation_flags()
+            .passes
+            .internal_args()
+            .join(" ")
             .split_whitespace()
             .map(str::to_owned)
             .collect();
@@ -1479,7 +1200,7 @@ mod tests {
             let args: Vec<_> = [input.to_str().unwrap(), output.to_str().unwrap()]
                 .into_iter()
                 .chain(options)
-                .map(str::to_owned)
+                .map(std::ffi::OsString::from)
                 .collect();
             let error = run_internal_obfuscate(&args).unwrap_err().to_string();
             assert!(!error.contains("read IR"), "{error}");
@@ -1493,8 +1214,8 @@ mod tests {
         for mode in ["--mba", "--mba-advanced"] {
             let args =
                 Args::try_parse_from(["lyra", "--project", ".", "--output", "out", mode]).unwrap();
-            assert_eq!(args.mba, mode == "--mba");
-            assert_eq!(args.mba_advanced, mode == "--mba-advanced");
+            assert_eq!(args.passes.mba, mode == "--mba");
+            assert_eq!(args.passes.mba_advanced, mode == "--mba-advanced");
         }
         for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
             let error = Args::try_parse_from([
@@ -1525,10 +1246,10 @@ mod tests {
         fs::write(&output, b"preserve existing output").unwrap();
         for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
             let args = vec![
-                input.to_str().unwrap().to_owned(),
-                output.to_str().unwrap().to_owned(),
-                modes[0].to_owned(),
-                modes[1].to_owned(),
+                input.clone().into_os_string(),
+                output.clone().into_os_string(),
+                modes[0].into(),
+                modes[1].into(),
             ];
             assert!(run_internal_obfuscate(&args).is_err());
             assert_eq!(fs::read(&output).unwrap(), b"preserve existing output");

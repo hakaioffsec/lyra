@@ -535,6 +535,28 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_callers_keep_direct_imports_without_private_resolvers() {
+        for (linkage, group) in [
+            ("linkonce", ""),
+            ("linkonce_odr", ""),
+            ("weak", ""),
+            ("weak_odr", ""),
+            ("available_externally", ""),
+            ("", "comdat($exact)"),
+            ("", "comdat($sized)"),
+        ] {
+            unchanged(
+                &format!(
+                    "$exact = comdat exactmatch\n$sized = comdat samesize\n{BASIC}\n\
+                     define {linkage} i32 @coalesced(i32 %x) {group} {{\n\
+                     %v = call i32 @hidden(i32 %x)\nret i32 %v\n}}\n"
+                ),
+                "unsupported_use",
+            );
+        }
+    }
+
+    #[test]
     fn zero_and_partial_mapping_transformation_are_distinct() {
         unchanged(
             "declare i32 @hidden(i32)\ndeclare i32 @anchor()",

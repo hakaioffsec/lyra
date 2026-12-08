@@ -1394,7 +1394,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "switches", "vm-switches", "imports", "rich-header",
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "vm-switches", "imports", "rich-header",
                                            "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -1411,7 +1411,7 @@ def main():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
     if any(args.output.is_relative_to(ROOT / fixture) for fixture in
-           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project")):
+           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project", "tests/clang_project")):
         parser.error("--output must not be inside a sample source project")
     args.output.mkdir(parents=True)
     configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")
@@ -1420,6 +1420,10 @@ def main():
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
     runner = Runner(args.output, llvm_bin, args.lyra.resolve())
     try:
+        if args.suite == "clang":
+            from clang_smoke import run_suite
+            run_suite(runner)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
             def pe_preflight(directory):
                 require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
@@ -1434,6 +1438,9 @@ def main():
                     runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite in ("smoke", "full"):
+                from clang_smoke import run_suite
+                run_suite(runner, full=args.suite == "full")
             if args.suite == "vm-switches":
                 runner.virtualization_switches()
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
