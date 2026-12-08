@@ -35,6 +35,14 @@ SWITCH_PROFILES = {"indirect-branch": ["--indirect-branch"],
                    "branch-mba-advanced": ["--indirect-branch", "--mba-advanced"],
                    "branch-constant": ["--indirect-branch", "--constant-blind"],
                    "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
+VM_SWITCH_PROFILES = {"virtualize": ["--virtualize"],
+                      "vm-branch-call": ["--virtualize", "--indirect-branch", "--indirect-call"],
+                      "vm-basic": ["--virtualize", "--mba"],
+                      "vm-advanced": ["--virtualize", "--mba-advanced"],
+                      "vm-constant": ["--virtualize", "--constant-blind"],
+                      "all-ten": TEN_FLAGS, "all-ten-advanced": TEN_ADVANCED_FLAGS,
+                      "all-eleven": FLAGS, "all-eleven-advanced": ADVANCED_FLAGS}
+VM_SWITCH_FUNCTIONS = ("vm_switch_widths", "vm_switch_sparse", "vm_switch_loop", "vm_switch_effects")
 IMPORT_TARGETS = ("lyra_secret_scalar_7C9A", "lyra_secret_aggregate_7C9A",
                   "lyra_secret_error_7C9A", "lyra_secret_throw_7C9A")
 IMPORT_EXCLUSIONS = tuple("lyra_excluded_" + name for name in
@@ -788,11 +796,11 @@ class Runner:
                     f"found {markers} marked indirectbr and {switches} switch instructions")
         return row
 
-    def switch_prepare(self, directory):
+    def switch_prepare(self, directory, fixture="indirect_switch"):
         original = directory / "original.ll"
         driver = directory / "driver.c"
-        shutil.copy2(ROOT / "tests/indirect_switch.ir", original)
-        shutil.copy2(ROOT / "tests/indirect_switch_driver.c", driver)
+        shutil.copy2(ROOT / f"tests/{fixture}.ir", original)
+        shutil.copy2(ROOT / f"tests/{fixture}_driver.c", driver)
         toolchain = self.import_toolchain(directory)
         obj = directory / "driver.o"
         self.run(directory, "driver-object", [self.llvm_bin / ("clang" + EXE), *toolchain,
@@ -811,9 +819,16 @@ class Runner:
             functions = {name: True for name in ("switch_sparse", "switch_duplicates", "switch_loop",
                          "switch_wide", "switch_i1", "switch_empty", "switch_i16", "switch_max")}
             functions.update(switch_wide128=False, switch_overlimit=False)
-            expected = {"switches_considered": 10, "switches_transformed": 8, "switch_cases": 35}
-            coverage = self.switch_coverage(ir, records, functions=functions,
-                                           expected=expected if flags == ["--indirect-branch"] else None)
+            if "--virtualize" in flags:
+                virtualized = ("switch_sparse", "switch_duplicates", "switch_loop", "switch_wide")
+                self.vm_coverage(ir, records, virtualized, switches=4, cases=14)
+                for name in virtualized:
+                    del functions[name]
+                # The four interpreter opcode switches are considered but excluded.
+                expected = {"switches_considered": 10, "switches_transformed": 4, "switch_cases": 21}
+            else:
+                expected = {"switches_considered": 10, "switches_transformed": 8, "switch_cases": 35}
+            coverage = self.switch_coverage(ir, records, functions=functions, expected=expected)
         artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
                                      toolchain=prepared["toolchain"])
         # The C oracle checks explicit return values, memory effects and callback counts.
@@ -850,6 +865,96 @@ class Runner:
             for seed in (0, 1, 42):
                 self.case(f"switch-native/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.switch_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
+
+    def vm_coverage(self, ir, records, functions, *, switches, cases):
+        rows = [row for row in records if row["pass"] == "virtualize"]
+        require(len(rows) == 1, f"expected exactly one VM coverage record: {rows}")
+        row = rows[0]
+        require(row["schema_version"] == 1 and row.get("complete") is True
+                and row["unit"] == "functions", f"invalid VM coverage schema: {row}")
+        require(row["transformed"] == len(functions) == 4
+                and row["switches"] == switches and row["switch_cases"] == cases,
+                f"wrong actual VM function/source-switch/case counts: {row}")
+        require(row["transformed"] <= row["eligible"] <= row["considered"]
+                and row["considered"] == row["transformed"] + row["skipped"]
+                and sum(row["skip_reasons"].values()) == row["skipped"],
+                f"invalid VM coverage partition: {row}")
+        for key, bound in (("bytecode_records", 512), ("register_slots", 256),
+                           ("handlers", 512), ("instructions_added", 4096)):
+            require(type(row[key]) is int and 0 < row[key] <= bound * len(functions),
+                    f"VM exceeded its {key} budget: {row}")
+        text = ir.read_text(encoding="utf-8")
+        attributes = dict(re.findall(r"^attributes #(\d+) = \{(.*?)\}$", text, re.MULTILINE))
+        marked = set()
+        for match in re.finditer(r"^(define\b[^\n]*@(\w+)\([^\n]*\{)\n(.*?)^}",
+                                 text, re.MULTILINE | re.DOTALL):
+            header, name, body = match.groups()
+            attrs = header + " ".join(attributes[number] for number in re.findall(r"#(\d+)", header))
+            if '"lyra.vm"' not in attrs:
+                continue
+            marked.add(name)
+            require("noinline" in attrs and f"@{name}.lyra.vm.bytecode" in body,
+                    f"{name}: missing VM marker contract or instruction bytecode reference")
+            require(re.search(r"^\s*indirectbr\b", body, re.MULTILINE) is None,
+                    f"{name}: a later native branch pass rewrote a VM body")
+            # A single seeded interpreter opcode switch is not a retained source switch.
+            require(len(re.findall(r"^\s*switch\b", body, re.MULTILINE)) == 1,
+                    f"{name}: expected only the interpreter opcode dispatch")
+        bytecode = re.findall(r"^@(\w+)\.lyra\.vm\.bytecode = [^\n]*constant\b", text, re.MULTILINE)
+        require(marked == set(functions) and len(bytecode) == 4 and set(bytecode) == marked,
+                f"wrong marked VM bodies or bytecode globals: bodies={marked}, bytecode={bytecode}")
+        return row
+
+    def vm_switch_prepare(self, directory):
+        prepared = self.switch_prepare(directory, "vm_switch")
+        canonical = directory / "canonical.ll"
+        self.run(directory, "canonical-ir", [self.llvm_bin / ("opt" + EXE),
+                 "-passes=verify", "-S", prepared["original"], "-o", canonical])
+        prepared["original"] = canonical
+        return prepared
+
+    def vm_switch_probe(self, directory, prepared, flags, seed):
+        original = directory / "original.ll"
+        shutil.copy2(prepared["original"], original)
+        ir, records, coverage = original, [], None
+        if flags is not None:
+            ir, records = self.native_transform(directory, original, flags, seed)
+            require(len(records) == len(flags) and {row["pass"] for row in records}
+                    == {flag[2:] for flag in flags}, "missing or unexpected VM switch profile coverage records")
+            coverage = self.vm_coverage(ir, records, VM_SWITCH_FUNCTIONS, switches=8, cases=31)
+            if flags == ["--virtualize"]:
+                require(coverage["considered"] == 6 and coverage["skipped"] == 2
+                        and coverage["skip_reasons"] == {"switch_case_budget": 1, "unsupported_type": 1},
+                        f"unsupported switch witnesses were not rejected for their actual bounds: {coverage}")
+                before, after = original.read_text(encoding="utf-8"), ir.read_text(encoding="utf-8")
+                for name in ("vm_switch_overlimit", "vm_switch_wide128"):
+                    pattern = r"^define\b[^\n]*@" + name + r"\([^\n]*\n(.*?)^}"
+                    old = re.search(pattern, before, re.MULTILINE | re.DOTALL)
+                    new = re.search(pattern, after, re.MULTILINE | re.DOTALL)
+                    require(old is not None and new is not None and old.group(1) == new.group(1),
+                            f"{name}: unsupported switch body changed under standalone virtualization")
+        artifact = self.native_build(directory, ir, optimize=True, support_objects=[prepared["driver"]],
+                                     toolchain=prepared["toolchain"])
+        stdout, stderr = self.run(directory, "native-oracle", [artifact], cwd=directory,
+                                  timeout=30, capture=True)
+        actual = stdout.replace(b"\r\n", b"\n") if os.name == "nt" else stdout
+        require(actual == b"VM switches ok\n" and not stderr,
+                f"unexpected VM switch oracle output: stdout={stdout!r}, stderr={stderr!r}")
+        return {"coverage": records, "vm_coverage": coverage,
+                "artifact": str(artifact.relative_to(self.output)), "file_bytes": artifact.stat().st_size}
+
+    def virtualization_switches(self):
+        state, measurements = {}, {}
+        self.report["vm_switch_probe"] = {"profiles": VM_SWITCH_PROFILES, "seeds": [0, 1, 42],
+                                         "measurements": measurements, "native_target": self.target}
+        if not self.case("vm-switches/setup", lambda directory: state.update(self.vm_switch_prepare(directory))):
+            return
+        self.case("vm-switches/baseline", lambda directory: measurements.update(
+            baseline=self.vm_switch_probe(directory, state, None, 0)))
+        for profile, flags in VM_SWITCH_PROFILES.items():
+            for seed in (0, 1, 42):
+                self.case(f"vm-switches/{profile}/seed-{seed}", lambda directory: measurements.update(
+                    {f"{profile}/seed-{seed}": self.vm_switch_probe(directory, state, flags, seed)}))
 
     def ir_name_boundary(self):
         source = (ROOT / "tests/long_names.ir.in").read_text().replace("__LONG_LABEL__", "L" * 1024)
@@ -1289,8 +1394,8 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "switches", "imports", "rich-header", "pe-section-names",
-                                           "pe-section-sizes"),
+    parser.add_argument("--suite", choices=("smoke", "full", "switches", "vm-switches", "imports", "rich-header",
+                                           "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -1329,6 +1434,9 @@ def main():
                     runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite == "vm-switches":
+                runner.virtualization_switches()
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "switches":
                 runner.indirect_switches(cost_runs=args.switch_cost_runs)
                 runner.control_flow_flattening(switches_only=True)
@@ -1348,6 +1456,7 @@ def main():
             runner.indirect_switches(cost_runs=args.switch_cost_runs)
             runner.control_flow_flattening()
             runner.virtualization()
+            runner.virtualization_switches()
             runner.virtualization_unwind()
             runner.constant_blinding()
             for fixture in (*CANARIES, "test_workspace_project"):

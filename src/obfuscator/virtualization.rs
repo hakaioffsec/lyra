@@ -19,7 +19,7 @@ const MAX_FUNCTIONS: usize = 4;
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
-const REASONS: [&str; 9] = [
+const REASONS: [&str; 10] = [
     "unsafe_function",
     "block_budget",
     "instruction_budget",
@@ -29,6 +29,7 @@ const REASONS: [&str; 9] = [
     "bytecode_budget",
     "growth_budget",
     "unreachable_block",
+    "switch_case_budget",
 ];
 
 // Fixed-width layout and reason order shared with virtualization.cpp.
@@ -40,6 +41,8 @@ struct VirtualizationStats {
     register_slots: u64,
     handlers: u64,
     instructions_added: u64,
+    switches: u64,
+    switch_cases: u64,
 }
 
 unsafe extern "C" {
@@ -57,6 +60,8 @@ struct Stats {
     register_slots: u64,
     handlers: u64,
     instructions_added: u64,
+    switches: u64,
+    switch_cases: u64,
 }
 
 pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
@@ -77,8 +82,9 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},",
-                stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},",
+                stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
+                stats.switches, stats.switch_cases
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -91,9 +97,9 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
     }
     let stats = result?;
     println!(
-        "        Virtualized {} function(s), emitted {} bytecode records, {} registers, {} handlers and {} added IR instructions",
-        stats.functions, stats.bytecode_records, stats.register_slots, stats.handlers,
-        stats.instructions_added
+        "        Virtualized {} function(s), including {} source switches and {} cases, emitted {} bytecode records, {} registers, {} handlers and {} added IR instructions",
+        stats.functions, stats.switches, stats.switch_cases, stats.bytecode_records,
+        stats.register_slots, stats.handlers, stats.instructions_added
     );
     Ok(())
 }
@@ -139,7 +145,9 @@ fn transform(
                         && (1..=MAX_RECORDS).contains(&stats.bytecode_records)
                         && stats.register_slots <= MAX_REGISTERS
                         && (1..=stats.bytecode_records).contains(&stats.handlers)
-                        && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS,
+                        && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS
+                        && stats.switches <= 32
+                        && stats.switch_cases <= 16 * stats.switches,
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -147,6 +155,8 @@ fn transform(
                 total.register_slots += stats.register_slots;
                 total.handlers += stats.handlers;
                 total.instructions_added += stats.instructions_added;
+                total.switches += stats.switches;
+                total.switch_cases += stats.switch_cases;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -175,6 +185,395 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../../tests/vm_virtualization.ir");
     const VM_FUNCTIONS: [&str; 4] = ["vm_cycle", "vm_memory", "vm_width", "vm_calls"];
+
+    #[test]
+    fn native_switch_source_widths_and_sparse_high_bits() {
+        for width in [1, 7, 8, 16, 31, 32, 33, 63, 64] {
+            let mask = u64::MAX >> (64 - width);
+            let high = 1u64 << (width - 1);
+            let mut cases = vec![0, high, mask, high - 1];
+            if width >= 8 {
+                cases.extend((1..=12).map(|i| (i * 17) & mask));
+            }
+            cases.sort_unstable();
+            cases.dedup();
+            assert!(cases.len() <= 16);
+            let entries: String = cases
+                .iter()
+                .enumerate()
+                .map(|(i, value)| format!("i{width} {value}, label %case{i}\n"))
+                .collect();
+            let destinations: String = cases
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("case{i}:\nret i32 {}\n", 100 + i))
+                .collect();
+            let selector = if width == 64 {
+                "%selector = add i64 %x, 0".to_owned()
+            } else {
+                format!("%selector = trunc i64 %x to i{width}")
+            };
+            let ir = format!(
+                "define i32 @candidate(i64 %x) {{\nentry:\n{selector}\n\
+                 switch i{width} %selector, label %default [ {entries} ]\n\
+                 default:\nret i32 -7\n{destinations}}}\n"
+            );
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                util::set_native_test_target(&module);
+                let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+                assert_eq!(stats.functions, 1);
+                assert_eq!(
+                    (stats.switches, stats.switch_cases),
+                    (1, cases.len() as u64)
+                );
+                // One selector operation, one typed comparison/transition and
+                // one return handler, regardless of source blocks or cases.
+                assert_eq!(stats.handlers, 3);
+                assert_eq!(opcode_count(&module, InstructionOpcode::Switch), 1);
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let call = engine
+                        .get_function::<unsafe extern "C" fn(u64) -> i32>("candidate")
+                        .unwrap();
+                    for value in
+                        cases
+                            .iter()
+                            .copied()
+                            .chain([1, 2, 42, high + 1, u64::MAX, i64::MAX as u64])
+                    {
+                        let expected = cases
+                            .iter()
+                            .position(|case| *case == value & mask)
+                            .map_or(-7, |i| 100 + i as i32);
+                        assert_eq!(call.call(value), expected, "i{width}, {value}, seed {seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_switch_empty_constant_duplicate_and_self_loop_phis() {
+        let ir = r#"
+            define i32 @empty(i32 %x) {
+            entry:
+                %a = add i32 %x, 7
+                switch i32 123, label %exit []
+            exit:
+                %b = xor i32 %a, 3
+                ret i32 %b
+            }
+            define i32 @constant() {
+            entry:
+                switch i64 -9223372036854775808, label %miss [
+                    i64 -1, label %miss
+                    i64 -9223372036854775808, label %hit
+                ]
+            hit:
+                ret i32 51
+            miss:
+                %unused = add i32 7, 8
+                ret i32 %unused
+            }
+            define ptr @duplicate(i32 %x, ptr %left, ptr %right) {
+            entry:
+                %test = icmp slt i32 %x, 0
+                %selected = select i1 %test, ptr %left, ptr %right
+                switch i32 %x, label %join [
+                    i32 0, label %join
+                    i32 -1, label %join
+                ]
+            join:
+                %p = phi ptr [ %selected, %entry ], [ %selected, %entry ], [ %selected, %entry ]
+                ret ptr %p
+            }
+            define i32 @loop(i32 %n, ptr %left, ptr %right) {
+            entry:
+                br label %cycle
+            cycle:
+                %remaining = phi i32 [ %n, %entry ], [ %next, %cycle ], [ %next, %cycle ]
+                %a = phi i32 [ 3, %entry ], [ %b, %cycle ], [ %b, %cycle ]
+                %b = phi i32 [ 7, %entry ], [ %a, %cycle ], [ %a, %cycle ]
+                %p = phi ptr [ %left, %entry ], [ %q, %cycle ], [ %q, %cycle ]
+                %q = phi ptr [ %right, %entry ], [ %p, %cycle ], [ %p, %cycle ]
+                %next = sub i32 %remaining, 1
+                switch i32 %remaining, label %cycle [
+                    i32 0, label %exit
+                    i32 2, label %cycle
+                ]
+            exit:
+                %value = load i32, ptr %p
+                %tens = mul i32 %a, 10
+                %digits = add i32 %tens, %b
+                %result = add i32 %digits, %value
+                ret i32 %result
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(stats.functions, 4);
+            assert_eq!((stats.switches, stats.switch_cases), (4, 6));
+            assert_eq!(opcode_count(&module, InstructionOpcode::PtrToInt), 0);
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let empty = engine
+                    .get_function::<unsafe extern "C" fn(i32) -> i32>("empty")
+                    .unwrap();
+                for x in [i32::MIN, -7, 0, 1, i32::MAX] {
+                    assert_eq!(empty.call(x), x.wrapping_add(7) ^ 3);
+                }
+                let constant = engine
+                    .get_function::<unsafe extern "C" fn() -> i32>("constant")
+                    .unwrap();
+                assert_eq!(constant.call(), 51);
+                type Duplicate = unsafe extern "C" fn(i32, *const i32, *const i32) -> *const i32;
+                let duplicate = engine.get_function::<Duplicate>("duplicate").unwrap();
+                let (left, right) = (100, 200);
+                for x in [i32::MIN, -2, -1, 0, 1, i32::MAX] {
+                    assert_eq!(
+                        duplicate.call(x, &left, &right),
+                        if x < 0 {
+                            &left as *const i32
+                        } else {
+                            &right as *const i32
+                        }
+                    );
+                }
+                type Loop = unsafe extern "C" fn(i32, *const i32, *const i32) -> i32;
+                let cycle = engine.get_function::<Loop>("loop").unwrap();
+                for n in [0, 1, 2, 3, 8, 17] {
+                    assert_eq!(
+                        cycle.call(n, &left, &right),
+                        if n % 2 == 0 { 137 } else { 273 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_switch_selector_effects_once_and_unreached_hazards() {
+        unsafe extern "C" fn selector(counter: *mut i32, source: *mut i32) -> i32 {
+            unsafe {
+                *counter += 1;
+                let value = std::ptr::read_volatile(source);
+                std::ptr::write_volatile(source, value.wrapping_add(1));
+                value
+            }
+        }
+        let ir = r#"
+            declare i32 @selector(ptr, ptr)
+            define i32 @candidate(ptr %counter, ptr %source, ptr %hazard) {
+            entry:
+                %loaded = load volatile i32, ptr %source
+                %called = call i32 @selector(ptr %counter, ptr %source)
+                switch i32 %loaded, label %safe [
+                    i32 0, label %safe
+                    i32 17, label %safe
+                    i32 99, label %danger
+                ]
+            safe:
+                switch i32 %called, label %other [
+                    i32 0, label %zero
+                    i32 17, label %seventeen
+                ]
+            zero:
+                ret i32 11
+            seventeen:
+                ret i32 23
+            other:
+                ret i32 37
+            danger:
+                %value = load i32, ptr %hazard
+                %quotient = sdiv i32 %value, %called
+                ret i32 %quotient
+            }
+        "#;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let stats = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!((stats.switches, stats.switch_cases), (2, 5));
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            engine.add_global_mapping(
+                &module.get_function("selector").unwrap(),
+                selector as *const () as usize,
+            );
+            unsafe {
+                type Call = unsafe extern "C" fn(*mut i32, *mut i32, *const i32) -> i32;
+                let call = engine.get_function::<Call>("candidate").unwrap();
+                for (x, expected) in [(0, 11), (17, 23), (98, 37), (-1, 37), (i32::MAX, 37)] {
+                    let mut counter = 0;
+                    let mut source = x;
+                    assert_eq!(
+                        call.call(&mut counter, &mut source, std::ptr::null()),
+                        expected
+                    );
+                    assert_eq!(counter, 1);
+                    assert_eq!(source, x.wrapping_add(1));
+                }
+                let mut counter = 0;
+                let mut source = 99;
+                assert_eq!(call.call(&mut counter, &mut source, &297), 3);
+                assert_eq!((counter, source), (1, 100));
+            }
+        }
+    }
+
+    fn switch_chain(operations: usize) -> String {
+        let blocks: String = (0..31)
+            .map(|i| {
+                let next = i + 1;
+                let cases: String = (0..16)
+                    .map(|case| format!("i32 {case}, label %b{next}\n"))
+                    .collect();
+                format!("b{i}:\nswitch i32 %x, label %b{next} [ {cases} ]\n")
+            })
+            .collect();
+        let mut tail = String::new();
+        let mut previous = "%x".to_owned();
+        for i in 0..operations {
+            tail.push_str(&format!("%v{i} = add i32 {previous}, 1\n"));
+            previous = format!("%v{i}");
+        }
+        format!("define i32 @candidate(i32 %x) {{\n{blocks}b31:\n{tail}ret i32 {previous}\n}}\n")
+    }
+
+    #[test]
+    fn switch_record_limit_and_shared_handlers_across_sites() {
+        let context = Context::create();
+        let mut module = parse(&context, &switch_chain(15));
+        util::set_native_test_target(&module);
+        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(stats.functions, 1);
+        assert_eq!(stats.bytecode_records, MAX_RECORDS);
+        assert_eq!((stats.switches, stats.switch_cases), (31, 496));
+        assert_eq!(stats.handlers, 3);
+        // Case immediates are not register constants: x, 15 results and 1.
+        assert_eq!(stats.register_slots, 17);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let call = engine
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("candidate")
+                .unwrap();
+            for x in [i32::MIN, -1, 0, 7, 15, 16, i32::MAX] {
+                assert_eq!(call.call(x), x.wrapping_add(15));
+            }
+        }
+    }
+
+    #[test]
+    fn switch_rejections_are_transactional_and_do_not_report_success_counts() {
+        let phis: String = (0..15)
+            .map(|i| {
+                let incoming = std::iter::repeat_n("[ %x, %entry ]", 17)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("%p{i} = phi i32 {incoming}\n")
+            })
+            .collect();
+        let edges: String = (0..16).map(|i| format!("i32 {i}, label %join\n")).collect();
+        let edge_budget = format!(
+            "define i32 @candidate(i32 %x) {{\nentry:\n\
+             switch i32 %x, label %join [ {edges} ]\njoin:\n{phis}ret i32 %p0\n}}\n"
+        );
+        let invalid_selector = |ty: &str, value: &str| {
+            format!(
+                "define i32 @candidate() {{\nentry:\n\
+                 %a = add i32 1, 2\nswitch {ty} {value}, label %default \
+                 [ {ty} 0, label %zero ]\ndefault:\nret i32 %a\nzero:\nret i32 7\n}}\n"
+            )
+        };
+        for (source, reason) in [
+            (switch_chain(16), "bytecode_budget"),
+            (edge_budget, "bytecode_budget"),
+            (invalid_selector("i128", "0"), "unsupported_type"),
+            (invalid_selector("i32", "undef"), "unsupported_instruction"),
+            (invalid_selector("i32", "poison"), "unsupported_instruction"),
+        ] {
+            let context = Context::create();
+            let mut module = parse(&context, &source);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0);
+            assert_eq!((stats.switches, stats.switch_cases), (0, 0));
+            assert_eq!(counts.skip_reasons.get(reason), Some(&1));
+            assert_eq!(module.print_to_string(), before);
+            let mut bridge = VirtualizationStats::default();
+            assert_eq!(
+                unsafe {
+                    lyra_virtualize_function(
+                        module.get_function("candidate").unwrap().as_value_ref(),
+                        42,
+                        &mut bridge,
+                    )
+                },
+                0
+            );
+            assert_eq!((bridge.switches, bridge.switch_cases), (0, 0));
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn switch_seed_repeatability_module_cap_and_repeat_application() {
+        let source: String = (0..6)
+            .map(|i| {
+                candidate(&format!("f{i}"), "", "").replace(
+                    "ret i32 %c",
+                    "switch i32 %c, label %out [ i32 0, label %out ]\nout:\nret i32 %c",
+                )
+            })
+            .collect();
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, &source);
+            let mut repeat = parse(&context, &source);
+            let mut different = parse(&context, &source);
+            let tail = [body(&module, "f4"), body(&module, "f5")];
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+            )
+            .unwrap();
+            transform(&mut repeat, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            transform(&mut different, &mut StdRng::seed_from_u64(seed + 1), None).unwrap();
+            assert_eq!(stats.functions, 4);
+            assert_eq!((stats.switches, stats.switch_cases), (4, 4));
+            assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
+            assert_eq!([body(&module, "f4"), body(&module, "f5")], tail);
+            assert_eq!(module.print_to_string(), repeat.print_to_string());
+            assert_ne!(globals(&module), globals(&different));
+            let before = module.print_to_string();
+            let repeated = transform(&mut module, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(repeated.functions, 0);
+            assert_eq!((repeated.switches, repeated.switch_cases), (0, 0));
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
 
     fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
         let mut bytes = ir.as_bytes().to_vec();
@@ -554,9 +953,15 @@ mod tests {
             (
                 plain.replace(
                     "ret i32 %c",
-                    "switch i32 %c, label %out [ i32 0, label %out ]\nout:\nret i32 %c",
+                    &format!(
+                        "switch i32 %c, label %out [ {} ]\nout:\nret i32 %c",
+                        (0..17)
+                            .map(|i| format!("i32 {i}, label %out"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
                 ),
-                None,
+                Some("switch_case_budget"),
             ),
             (
                 "declare i32 @callee(i32)\n".to_owned()
@@ -599,6 +1004,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(stats.functions, 0, "{ir}");
+            assert_eq!((stats.switches, stats.switch_cases), (0, 0));
             assert_eq!(counts.considered, counts.skipped);
             assert_eq!(module.print_to_string(), before, "{ir}");
             if let Some(reason) = reason {
@@ -707,6 +1113,20 @@ mod tests {
         let growth =
             format!("{declarations}define i32 @candidate(i32 %x) {{\n{calls}ret i32 %v99\n}}\n");
         for (source, reason) in [
+            (
+                registers.replace(
+                    "ret i32 %c",
+                    "switch i32 %c, label %out [ i32 0, label %out ]\nout:\nret i32 %c",
+                ),
+                "register_budget",
+            ),
+            (
+                growth.replace(
+                    "ret i32 %v99",
+                    "switch i32 %v99, label %out [ i32 0, label %out ]\nout:\nret i32 %v99",
+                ),
+                "growth_budget",
+            ),
             (registers, "register_budget"),
             (records, "bytecode_budget"),
             (growth, "growth_budget"),
@@ -715,16 +1135,14 @@ mod tests {
             let mut module = parse(&context, &source);
             let before = module.print_to_string();
             let mut counts = Counts::default();
-            assert_eq!(
-                transform(
-                    &mut module,
-                    &mut StdRng::seed_from_u64(42),
-                    Some(&mut counts)
-                )
-                .unwrap()
-                .functions,
-                0
-            );
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0);
+            assert_eq!((stats.switches, stats.switch_cases), (0, 0));
             assert_eq!(counts.skip_reasons.get(reason), Some(&1));
             assert_eq!(module.print_to_string(), before);
         }
