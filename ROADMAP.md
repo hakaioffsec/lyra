@@ -100,8 +100,9 @@ measured costs for each addition.
 
 ### Existing-pass upgrades
 
-- Add bounded source-switch eligibility to control-flow flattening. Native
-  indirect branching and VM switch support do not already provide this coverage.
+- Broaden flattening eligibility only with semantic and optimized native regressions.
+  Bounded source switches now ship; native indirect branching and VM switches
+  remain separate transformations, not substitutes for flattening coverage.
 - Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
   Rust `'static` references, thread safety and startup boundaries. Do not promise
   memory secrecy after decoding.

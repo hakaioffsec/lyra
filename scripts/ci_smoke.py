@@ -739,7 +739,7 @@ class Runner:
         return executable
 
     def native_ir(self, directory, source, flags, seed, expected_transformed=None, support_source=None,
-                  *, optimize=False, retain=False, require_switches=False):
+                  *, optimize=False, retain=False, require_switches=False, expected_extra=None):
         original = directory / "original.ll"
         original.write_text(source, encoding="utf-8")
         output, records = self.native_transform(directory, original, flags, seed)
@@ -747,6 +747,11 @@ class Runner:
             matching = [row for row in records if row["pass"] == name]
             require(len(matching) == 1 and matching[0]["transformed"] == expected,
                     f"native regression did not exercise the required {name} sites: {matching}")
+        for name, fields in (expected_extra or {}).items():
+            matching = [row for row in records if row["pass"] == name]
+            require(len(matching) == 1 and all(matching[0].get(key) == value
+                                             for key, value in fields.items()),
+                    f"native regression expected {name} coverage {fields}: {matching}")
         if require_switches:
             self.switch_coverage(output, records)
         executable = self.native_build(directory, output, support_source, optimize=optimize)
@@ -1056,6 +1061,30 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected, optimize=True, retain=True,
                                                            require_switches="--indirect-branch" in flags))
+
+    def control_flow_flattening_switches(self):
+        source = (ROOT / "tests/control_flow_flattening_switch.ir").read_text()
+        profiles = [("no-passes", []), ("control-flow-flatten", ["--control-flow-flatten"]),
+                    ("flatten-branch", ["--control-flow-flatten", "--indirect-branch"]),
+                    ("flatten-branch-mba", ["--control-flow-flatten", "--indirect-branch", "--mba"]),
+                    ("flatten-branch-advanced", ["--control-flow-flatten", "--indirect-branch", "--mba-advanced"]),
+                    ("flatten-branch-constant", ["--control-flow-flatten", "--indirect-branch", "--constant-blind"]),
+                    ("opaque-flatten", ["--opaque-predicates", "--control-flow-flatten"]),
+                    ("all-native", NATIVE_FLAGS), ("all-native-advanced", NATIVE_ADVANCED_FLAGS)]
+        for profile, flags in profiles:
+            for seed in ([0, 1, 42] if flags else [0]):
+                expected = {"control-flow-flatten": 4} if flags else {}
+                if "--opaque-predicates" in flags:
+                    expected["opaque-predicates"] = 1
+                extra = {"control-flow-flatten": {
+                    "complete": True, "unit": "functions",
+                    "source_switches": 6, "source_switch_cases": 26,
+                }} if flags else {}
+                self.case(f"flatten-switches/{profile}/seed-{seed}",
+                          lambda directory: self.native_ir(directory, source, flags, seed,
+                                                           expected, optimize=True, retain=True,
+                                                           require_switches="--indirect-branch" in flags,
+                                                           expected_extra=extra))
 
     def virtualization(self):
         source = (ROOT / "tests/vm_virtualization.ir").read_text()
@@ -1394,8 +1423,8 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "vm-switches", "imports", "rich-header",
-                                           "pe-section-names", "pe-section-sizes"),
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
+                                           "vm-switches", "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -1444,6 +1473,9 @@ def main():
             if args.suite == "vm-switches":
                 runner.virtualization_switches()
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite == "flatten-switches":
+                runner.control_flow_flattening_switches()
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "switches":
                 runner.indirect_switches(cost_runs=args.switch_cost_runs)
                 runner.control_flow_flattening(switches_only=True)
@@ -1462,6 +1494,7 @@ def main():
             runner.opaque_predicates()
             runner.indirect_switches(cost_runs=args.switch_cost_runs)
             runner.control_flow_flattening()
+            runner.control_flow_flattening_switches()
             runner.virtualization()
             runner.virtualization_switches()
             runner.virtualization_unwind()

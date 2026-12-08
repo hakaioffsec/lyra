@@ -1,0 +1,320 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Exactly four flattening candidates: six source switches / 26 explicit cases.
+; Helpers and main have one block. Narrow selectors stay inside the native IR.
+; Expected results are independent constants, not another transformed switch.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+@switch_left = global i32 5, align 4
+@switch_right = global i32 7, align 4
+@switch_count = global i32 10, align 4
+@switch_source = global i32 0, align 4
+@switch_calls = global i32 0, align 4
+
+; The maximum sixteen cases include adjacent high-bit values and sparse values
+; with equal low words. Every destination and the default are checked by main.
+define i32 @flatten_switch_sparse(i64 %input) noinline {
+entry:
+  switch i64 %input, label %default [
+    i64 -9223372036854775808, label %c0
+    i64 -9223372036854775807, label %c1
+    i64 -4294967297, label %c2
+    i64 -2147483648, label %c3
+    i64 -65537, label %c4
+    i64 -17, label %c5
+    i64 -1, label %c6
+    i64 0, label %c7
+    i64 1, label %c8
+    i64 7, label %c9
+    i64 42, label %c10
+    i64 4294967296, label %c11
+    i64 4294967297, label %c12
+    i64 81985529216486895, label %c13
+    i64 9223372036854775806, label %c14
+    i64 9223372036854775807, label %c15
+  ]
+c0:
+  ret i32 201
+c1:
+  ret i32 202
+c2:
+  ret i32 203
+c3:
+  ret i32 204
+c4:
+  ret i32 205
+c5:
+  ret i32 206
+c6:
+  ret i32 207
+c7:
+  ret i32 208
+c8:
+  ret i32 209
+c9:
+  ret i32 210
+c10:
+  ret i32 211
+c11:
+  ret i32 212
+c12:
+  ret i32 213
+c13:
+  ret i32 214
+c14:
+  ret i32 215
+c15:
+  br label %last
+last:
+  ret i32 216
+default:
+  ret i32 299
+}
+
+; Both i1 values, signed-looking i8 cases, and a default-only switch.
+define i32 @flatten_switch_widths(i32 %input) noinline {
+entry:
+  %bit = trunc i32 %input to i1
+  switch i1 %bit, label %one [ i1 0, label %zero ]
+zero:
+  br label %byte
+one:
+  br label %byte
+byte:
+  %bit.value = phi i32 [ 100, %zero ], [ 200, %one ]
+  %small = trunc i32 %input to i8
+  switch i8 %small, label %other [
+    i8 -128, label %high
+    i8 -1, label %all
+    i8 0, label %low
+  ]
+high:
+  br label %empty
+all:
+  br label %empty
+low:
+  br label %empty
+other:
+  br label %empty
+empty:
+  %byte.value = phi i32 [ 10, %high ], [ 20, %all ], [ 30, %low ], [ 40, %other ]
+  switch i32 %input, label %done [ ]
+done:
+  %result = add i32 %bit.value, %byte.value
+  ret i32 %result
+}
+
+; Duplicate switch self-edges swap both integer and pointer PHIs in parallel.
+; The noundef limit also lets opaque+flatten exercise a real opaque guard.
+define i32 @flatten_switch_loop(i32 noundef %limit, ptr %left, ptr %right) noinline {
+entry:
+  %run = icmp sge i32 %limit, 0
+  br i1 %run, label %loop, label %done
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ], [ %next, %loop ]
+  %x = phi i32 [ 2, %entry ], [ %y, %loop ], [ %y, %loop ]
+  %y = phi i32 [ 7, %entry ], [ %x, %loop ], [ %x, %loop ]
+  %p = phi ptr [ %left, %entry ], [ %q, %loop ], [ %q, %loop ]
+  %q = phi ptr [ %right, %entry ], [ %p, %loop ], [ %p, %loop ]
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %i, %limit
+  %parity = and i32 %next, 1
+  %selector = select i1 %more, i32 %parity, i32 2
+  switch i32 %selector, label %exit [
+    i32 0, label %loop
+    i32 1, label %loop
+  ]
+exit:
+  %a = load i32, ptr %p, align 4
+  %b = load i32, ptr %q, align 4
+  %xs = mul i32 %x, 100
+  %as = mul i32 %a, 10
+  %xy = add i32 %xs, %y
+  %ab = add i32 %as, %b
+  %value = add i32 %xy, %ab
+  br label %done
+done:
+  %result = phi i32 [ -1, %entry ], [ %value, %exit ]
+  ret i32 %result
+}
+
+; The selector callback overwrites its source with the hazardous case. It must
+; execute once, and dispatch must use the value already read, not reload it.
+define internal i32 @flatten_selector_once(i32 %value, ptr %source, ptr %calls) noinline {
+entry:
+  %old = load volatile i32, ptr %calls, align 4
+  %next = add i32 %old, 1
+  store volatile i32 %next, ptr %calls, align 4
+  store volatile i32 8, ptr %source, align 4
+  ret i32 %value
+}
+
+; Default and two cases share a PHI edge; the side path supplies another
+; pointer. Unreached paths must not perform volatile/atomic effects or faults.
+define i32 @flatten_switch_effects(ptr %source, ptr %calls, ptr %left, ptr %right, ptr %count, ptr %hazard, i32 %divisor) noinline {
+entry:
+  %loaded = load volatile i32, ptr %source, align 4
+  %selector = call i32 @flatten_selector_once(i32 %loaded, ptr %source, ptr %calls)
+  switch i32 %selector, label %shared [
+    i32 -1, label %shared
+    i32 0, label %shared
+    i32 7, label %side
+    i32 8, label %hazardous
+  ]
+side:
+  %old = atomicrmw add ptr %count, i32 1 seq_cst
+  store volatile i32 75, ptr %right, align 4
+  br label %shared
+shared:
+  %cell = phi ptr [ %left, %entry ], [ %left, %entry ], [ %left, %entry ], [ %right, %side ]
+  %base = phi i32 [ 41, %entry ], [ 41, %entry ], [ 41, %entry ], [ %old, %side ]
+  %value = load volatile i32, ptr %cell, align 4
+  %result = add i32 %base, %value
+  ret i32 %result
+hazardous:
+  %quotient = sdiv i32 84, %divisor
+  %hazard.value = load volatile i32, ptr %hazard, align 4
+  %hazard.result = add i32 %quotient, %hazard.value
+  ret i32 %hazard.result
+}
+
+; One-block oracle helper resets and checks every observable cell per call.
+define internal i1 @check_switch_effects(i32 %input, i32 %expected, i32 %expected.count, i32 %expected.right, ptr %hazard, i32 %divisor) noinline {
+entry:
+  store volatile i32 %input, ptr @switch_source, align 4
+  store volatile i32 0, ptr @switch_calls, align 4
+  store volatile i32 5, ptr @switch_left, align 4
+  store volatile i32 7, ptr @switch_right, align 4
+  store atomic i32 10, ptr @switch_count seq_cst, align 4
+  %result = call i32 @flatten_switch_effects(ptr @switch_source, ptr @switch_calls, ptr @switch_left, ptr @switch_right, ptr @switch_count, ptr %hazard, i32 %divisor)
+  %source = load volatile i32, ptr @switch_source, align 4
+  %calls = load volatile i32, ptr @switch_calls, align 4
+  %left = load volatile i32, ptr @switch_left, align 4
+  %right = load volatile i32, ptr @switch_right, align 4
+  %count = load atomic i32, ptr @switch_count seq_cst, align 4
+  %result.ok = icmp eq i32 %result, %expected
+  %source.ok = icmp eq i32 %source, 8
+  %calls.ok = icmp eq i32 %calls, 1
+  %left.ok = icmp eq i32 %left, 5
+  %right.ok = icmp eq i32 %right, %expected.right
+  %count.ok = icmp eq i32 %count, %expected.count
+  %a = and i1 %result.ok, %source.ok
+  %b = and i1 %calls.ok, %left.ok
+  %c = and i1 %right.ok, %count.ok
+  %ab = and i1 %a, %b
+  %ok = and i1 %ab, %c
+  ret i1 %ok
+}
+
+define i32 @main() {
+entry:
+  %s0 = call i32 @flatten_switch_sparse(i64 -9223372036854775808)
+  %s1 = call i32 @flatten_switch_sparse(i64 -9223372036854775807)
+  %s2 = call i32 @flatten_switch_sparse(i64 -4294967297)
+  %s3 = call i32 @flatten_switch_sparse(i64 -2147483648)
+  %s4 = call i32 @flatten_switch_sparse(i64 -65537)
+  %s5 = call i32 @flatten_switch_sparse(i64 -17)
+  %s6 = call i32 @flatten_switch_sparse(i64 -1)
+  %s7 = call i32 @flatten_switch_sparse(i64 0)
+  %s8 = call i32 @flatten_switch_sparse(i64 1)
+  %s9 = call i32 @flatten_switch_sparse(i64 7)
+  %s10 = call i32 @flatten_switch_sparse(i64 42)
+  %s11 = call i32 @flatten_switch_sparse(i64 4294967296)
+  %s12 = call i32 @flatten_switch_sparse(i64 4294967297)
+  %s13 = call i32 @flatten_switch_sparse(i64 81985529216486895)
+  %s14 = call i32 @flatten_switch_sparse(i64 9223372036854775806)
+  %s15 = call i32 @flatten_switch_sparse(i64 9223372036854775807)
+  %sd0 = call i32 @flatten_switch_sparse(i64 2)
+  %sd1 = call i32 @flatten_switch_sparse(i64 -9223372036854775806)
+  %s0.ok = icmp eq i32 %s0, 201
+  %s1.ok = icmp eq i32 %s1, 202
+  %s2.ok = icmp eq i32 %s2, 203
+  %s3.ok = icmp eq i32 %s3, 204
+  %s4.ok = icmp eq i32 %s4, 205
+  %s5.ok = icmp eq i32 %s5, 206
+  %s6.ok = icmp eq i32 %s6, 207
+  %s7.ok = icmp eq i32 %s7, 208
+  %s8.ok = icmp eq i32 %s8, 209
+  %s9.ok = icmp eq i32 %s9, 210
+  %s10.ok = icmp eq i32 %s10, 211
+  %s11.ok = icmp eq i32 %s11, 212
+  %s12.ok = icmp eq i32 %s12, 213
+  %s13.ok = icmp eq i32 %s13, 214
+  %s14.ok = icmp eq i32 %s14, 215
+  %s15.ok = icmp eq i32 %s15, 216
+  %sd0.ok = icmp eq i32 %sd0, 299
+  %sd1.ok = icmp eq i32 %sd1, 299
+  %sa1 = and i1 %s0.ok, %s1.ok
+  %sa2 = and i1 %sa1, %s2.ok
+  %sa3 = and i1 %sa2, %s3.ok
+  %sa4 = and i1 %sa3, %s4.ok
+  %sa5 = and i1 %sa4, %s5.ok
+  %sa6 = and i1 %sa5, %s6.ok
+  %sa7 = and i1 %sa6, %s7.ok
+  %sa8 = and i1 %sa7, %s8.ok
+  %sa9 = and i1 %sa8, %s9.ok
+  %sa10 = and i1 %sa9, %s10.ok
+  %sa11 = and i1 %sa10, %s11.ok
+  %sa12 = and i1 %sa11, %s12.ok
+  %sa13 = and i1 %sa12, %s13.ok
+  %sa14 = and i1 %sa13, %s14.ok
+  %sa15 = and i1 %sa14, %s15.ok
+  %sa16 = and i1 %sa15, %sd0.ok
+  %sparse.ok = and i1 %sa16, %sd1.ok
+  %w0 = call i32 @flatten_switch_widths(i32 0)
+  %w1 = call i32 @flatten_switch_widths(i32 1)
+  %w2 = call i32 @flatten_switch_widths(i32 128)
+  %w3 = call i32 @flatten_switch_widths(i32 255)
+  %w4 = call i32 @flatten_switch_widths(i32 256)
+  %w5 = call i32 @flatten_switch_widths(i32 -128)
+  %w6 = call i32 @flatten_switch_widths(i32 -1)
+  %w7 = call i32 @flatten_switch_widths(i32 2)
+  %w0.ok = icmp eq i32 %w0, 130
+  %w1.ok = icmp eq i32 %w1, 240
+  %w2.ok = icmp eq i32 %w2, 110
+  %w3.ok = icmp eq i32 %w3, 220
+  %w4.ok = icmp eq i32 %w4, 130
+  %w5.ok = icmp eq i32 %w5, 110
+  %w6.ok = icmp eq i32 %w6, 220
+  %w7.ok = icmp eq i32 %w7, 140
+  %wa1 = and i1 %w0.ok, %w1.ok
+  %wa2 = and i1 %wa1, %w2.ok
+  %wa3 = and i1 %wa2, %w3.ok
+  %wa4 = and i1 %wa3, %w4.ok
+  %wa5 = and i1 %wa4, %w5.ok
+  %wa6 = and i1 %wa5, %w6.ok
+  %widths.ok = and i1 %wa6, %w7.ok
+  %l0 = call i32 @flatten_switch_loop(i32 0, ptr @switch_left, ptr @switch_right)
+  %l1 = call i32 @flatten_switch_loop(i32 1, ptr @switch_left, ptr @switch_right)
+  %l2 = call i32 @flatten_switch_loop(i32 2, ptr @switch_left, ptr @switch_right)
+  %l3 = call i32 @flatten_switch_loop(i32 5, ptr @switch_left, ptr @switch_right)
+  %l4 = call i32 @flatten_switch_loop(i32 6, ptr @switch_left, ptr @switch_right)
+  %l5 = call i32 @flatten_switch_loop(i32 -1, ptr @switch_left, ptr @switch_right)
+  %l0.ok = icmp eq i32 %l0, 264
+  %l1.ok = icmp eq i32 %l1, 777
+  %l2.ok = icmp eq i32 %l2, 264
+  %l3.ok = icmp eq i32 %l3, 777
+  %l4.ok = icmp eq i32 %l4, 264
+  %l5.ok = icmp eq i32 %l5, -1
+  %la1 = and i1 %l0.ok, %l1.ok
+  %la2 = and i1 %la1, %l2.ok
+  %la3 = and i1 %la2, %l3.ok
+  %la4 = and i1 %la3, %l4.ok
+  %loops.ok = and i1 %la4, %l5.ok
+  %e0 = call i1 @check_switch_effects(i32 123, i32 46, i32 10, i32 7, ptr null, i32 0)
+  %e1 = call i1 @check_switch_effects(i32 -1, i32 46, i32 10, i32 7, ptr null, i32 0)
+  %e2 = call i1 @check_switch_effects(i32 0, i32 46, i32 10, i32 7, ptr null, i32 0)
+  %e3 = call i1 @check_switch_effects(i32 7, i32 85, i32 11, i32 75, ptr null, i32 0)
+  %e4 = call i1 @check_switch_effects(i32 8, i32 17, i32 10, i32 7, ptr @switch_left, i32 7)
+  %ea1 = and i1 %e0, %e1
+  %ea2 = and i1 %ea1, %e2
+  %ea3 = and i1 %ea2, %e3
+  %effects.ok = and i1 %ea3, %e4
+  %switches.ok = and i1 %sparse.ok, %widths.ok
+  %state.ok = and i1 %loops.ok, %effects.ok
+  %ok = and i1 %switches.ok, %state.ok
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}

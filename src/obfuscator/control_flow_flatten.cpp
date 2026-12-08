@@ -7,9 +7,11 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -26,6 +28,8 @@ struct FlattenStats {
   uint64_t blocks;
   uint64_t spill_slots;
   uint64_t instructions_added;
+  uint64_t source_switches;
+  uint64_t source_switch_cases;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -38,6 +42,9 @@ enum Reason : uint64_t {
   SpillBudget = 7,
   NoControlFlow = 8,
   GrowthBudget = 9,
+  SwitchBudget = 10,
+  UnsupportedSwitch = 11,
+  AlreadyFlattened = 12,
 };
 
 bool unsupportedCallingConvention(CallingConv::ID CC) {
@@ -112,6 +119,43 @@ bool spillType(Type *T, const DataLayout &DL) {
     return PT->getAddressSpace() == 0 && !DL.isNonIntegralPointerType(PT);
   return false;
 }
+
+bool unsupportedSwitch(const SwitchInst &SI) {
+  const Value *Selector = SI.getCondition();
+  const auto *SelectorType = dyn_cast<IntegerType>(Selector->getType());
+  if (!SelectorType || SelectorType->getBitWidth() > 64 ||
+      isa<UndefValue, PoisonValue>(Selector) || SI.hasDbgRecords())
+    return true;
+
+  // Only debug locations and well-formed branch-weight hints are safe to drop.
+  // Do not let metadata readers assume valid operand shapes during preflight.
+  SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
+  SI.getAllMetadataOtherThanDebugLoc(Metadata);
+  for (const auto &Attachment : Metadata) {
+    const MDNode *Node = Attachment.second;
+    if (Attachment.first != LLVMContext::MD_prof || Node->getNumOperands() < 2)
+      return true;
+    const auto *Kind = dyn_cast_or_null<MDString>(Node->getOperand(0).get());
+    if (!Kind || Kind->getString() != "branch_weights")
+      return true;
+    unsigned FirstWeight = 1;
+    if (const auto *Origin =
+            dyn_cast_or_null<MDString>(Node->getOperand(1).get())) {
+      if (Origin->getString() != "expected")
+        return true;
+      ++FirstWeight;
+    }
+    if (Node->getNumOperands() != FirstWeight + SI.getNumSuccessors())
+      return true;
+    for (unsigned I = FirstWeight, E = Node->getNumOperands(); I != E; ++I) {
+      const auto *Weight =
+          mdconst::dyn_extract_or_null<ConstantInt>(Node->getOperand(I));
+      if (!Weight || !Weight->getType()->isIntegerTy(32))
+        return true;
+    }
+  }
+  return false;
+}
 } // namespace
 
 // Stats is required. Expected exclusions leave the entire function untouched.
@@ -131,6 +175,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Stats->reason = R;
     return int32_t{0};
   };
+  if (F->hasFnAttribute("lyra.flatten"))
+    return Skip(AlreadyFlattened);
   if (unsafeFunction(*F))
     return Skip(UnsafeFunction);
   const uint64_t OriginalBlocks = F->size();
@@ -146,28 +192,40 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   const DataLayout &DL = F->getDataLayout();
   SmallVector<Instruction *, 32> Registers;
   SmallVector<PHINode *, 32> Phis;
-  uint64_t Branches = 0;
+  uint64_t Transfers = 0;
+  uint64_t SourceSwitches = 0;
+  uint64_t SourceSwitchCases = 0;
   uint64_t CriticalEdges = 0;
   uint64_t GrowthBound = 0;
   bool HasConditional = false;
-  bool HasNonEntryBranch = false;
+  bool HasNonEntryTransfer = false;
 
   for (BasicBlock &BB : *F) {
     if (BB.hasAddressTaken() || BB.isEHPad())
       return Skip(UnsafeFunction);
     Instruction *Term = BB.getTerminator();
-    if (!Term || !isa<UncondBrInst, CondBrInst, ReturnInst, UnreachableInst>(Term))
+    if (!Term ||
+        !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst, UnreachableInst>(
+            Term))
       return Skip(UnsupportedTerminator);
-    if (isa<UncondBrInst, CondBrInst>(Term)) {
-      ++Branches;
-      HasNonEntryBranch |= &BB != &Entry;
-      if (isa<CondBrInst>(Term)) {
-        HasConditional = true;
-        // Match SplitAllCriticalEdges' defaults: no identical-edge merging,
-        // unreachable-destination exclusions or loop-analysis preservation.
+    if (const auto *SI = dyn_cast<SwitchInst>(Term)) {
+      if (++SourceSwitches > 8 || SI->getNumCases() > 16)
+        return Skip(SwitchBudget);
+      if (unsupportedSwitch(*SI))
+        return Skip(UnsupportedSwitch);
+      SourceSwitchCases += SI->getNumCases();
+      HasConditional |= SI->getNumCases() != 0;
+    }
+    if (isa<UncondBrInst, CondBrInst, SwitchInst>(Term)) {
+      ++Transfers;
+      HasNonEntryTransfer |= &BB != &Entry;
+      HasConditional |= isa<CondBrInst>(Term);
+      // Match SplitAllCriticalEdges' defaults, counting successor indices,
+      // including duplicate destinations, rather than distinct destinations.
+      // There are no EH pads or analysis objects requiring special handling.
+      if (Term->getNumSuccessors() > 1)
         for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I)
           CriticalEdges += isCriticalEdge(Term, I, false);
-      }
     }
     for (Instruction &I : BB) {
       if (const auto *A = dyn_cast<AllocaInst>(&I))
@@ -210,7 +268,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       }
     }
   }
-  if (!HasConditional || !HasNonEntryBranch)
+  if (!HasConditional || !HasNonEntryTransfer)
     return Skip(NoControlFlow);
 
   SmallPtrSet<BasicBlock *, 32> Reachable;
@@ -225,13 +283,18 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     return Skip(UnreachableBlock);
   if (OriginalBlocks - 1 + CriticalEdges > 64)
     return Skip(BlockBudget);
-  GrowthBound += CriticalEdges + 2 * (Branches + CriticalEdges) + 4;
+  // Each source case needs at most one equality comparison and one select.
+  // The transfer allowance also covers the store for a default-only switch.
+  GrowthBound += CriticalEdges + 2 * (Transfers + CriticalEdges) +
+                 2 * SourceSwitchCases + 4;
   if (GrowthBound > 512)
     return Skip(GrowthBudget);
 
-  // No IR mutation occurs above this boundary. With only br/ret/unreachable,
-  // no EH pads and no analysis objects, every counted critical edge splits
-  // into exactly one helper block and one unconditional branch, without PHIs.
+  // No IR mutation occurs above this boundary. With only br/switch/ret/
+  // unreachable, no EH pads and no analysis objects, every counted critical
+  // edge splits into one helper block and one unconditional branch, without
+  // adding PHIs. In particular, duplicate switch edges stay distinct so PHI
+  // demotion can place each incoming copy on its own edge.
   if (SplitAllCriticalEdges(*F) != CriticalEdges)
     report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
   auto AllocaPoint = Entry.begin();
@@ -275,8 +338,10 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Switch->addCase(ID, &BB);
   }
   for (BasicBlock &BB : *F) {
+    if (&BB == Dispatch || &BB == Invalid)
+      continue;
     Instruction *Term = BB.getTerminator();
-    if (!isa<UncondBrInst, CondBrInst>(Term))
+    if (!isa<UncondBrInst, CondBrInst, SwitchInst>(Term))
       continue;
     IRBuilder<> Builder(Term);
     Value *Next = IDs.lookup(Term->getSuccessor(0));
@@ -284,9 +349,20 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Next = Builder.CreateSelect(Conditional->getCondition(), Next,
                                   IDs.lookup(Term->getSuccessor(1)),
                                   "lyra.flatten.next");
+    else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
+      // Reuse the selector SSA value: do not reevaluate, freeze or spill it
+      // per case. Successors already include any critical-edge helper blocks.
+      Value *Selector = SI->getCondition();
+      for (const auto &Case : SI->cases()) {
+        Value *Matches = Builder.CreateICmpEQ(
+            Selector, Case.getCaseValue(), "lyra.flatten.match");
+        Next = Builder.CreateSelect(Matches, IDs.lookup(Case.getCaseSuccessor()),
+                                    Next, "lyra.flatten.next");
+      }
+    }
     Builder.CreateStore(Next, State);
-    // IRBuilder retains the old branch's debug location, but none of its loop,
-    // profile or edge metadata is valid on the new dispatcher edge.
+    // IRBuilder retains the old terminator's debug location, but none of its
+    // loop, profile or edge metadata is valid on the new dispatcher edge.
     Builder.CreateBr(Dispatch);
     Term->eraseFromParent();
   }
@@ -295,9 +371,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   const uint64_t Added = After > Before ? After - Before : 0;
   if (Added > GrowthBound || Added > 512)
     report_fatal_error("control-flow-flatten: instruction growth plan exceeded");
+  F->addFnAttr("lyra.flatten");
   Stats->reason = Success;
   Stats->blocks = Cases;
   Stats->spill_slots = Spills;
   Stats->instructions_added = Added;
+  Stats->source_switches = SourceSwitches;
+  Stats->source_switch_cases = SourceSwitchCases;
   return 1;
 }
