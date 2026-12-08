@@ -32,23 +32,46 @@ class ClangSuite:
         self.driver = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang") + EXE)
         self.cxx = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang++") + EXE)
         self.reference = None
+        # An ARM64 SDK driver can still emit x86-64 Mach-O for Rosetta.
+        self.compiler_target = ("x86_64-apple-darwin"
+                                if sys.platform == "darwin" and platform.machine().lower() == "x86_64"
+                                else None)
 
     def run(self, directory, label, argv, **kwargs):
+        if self.compiler_target:
+            argv = list(argv)
+            for index, argument in enumerate(argv):
+                if str(argument) in (str(self.driver), str(self.cxx)):
+                    argv.insert(index + 1, "--target=" + self.compiler_target)
+                    break
         return self.runner.run(directory, label, argv, timeout=120, **kwargs)
 
     def preflight(self, directory):
         machine = platform.machine().lower()
-        supported = ((sys.platform == "darwin" and machine in ("arm64", "aarch64"))
-                     or (sys.platform.startswith("linux") and machine in ("x86_64", "amd64"))
+        supported = ((sys.platform == "darwin" and machine in ("arm64", "aarch64", "x86_64"))
+                     or (sys.platform.startswith("linux") and machine in ("x86_64", "amd64", "aarch64", "arm64"))
                      or (os.name == "nt" and machine in ("amd64", "x86_64")))
-        require(supported, f"native Clang suite is not validated on {sys.platform}/{machine}")
+        require(supported, f"unsupported Clang qualification platform {sys.platform}/{machine}")
         require(self.runner.lyra.is_file(), f"missing Lyra executable: {self.runner.lyra}")
         receipt_path = self.runner.llvm_bin.parent / ".lyra-llvm-sdk.json"
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         require(receipt.get("complete") is True, f"SDK receipt is incomplete: {receipt_path}")
         shutil.copy2(receipt_path, directory / "sdk-receipt.json")
         versions = self.runner.report.setdefault("clang", {})
-        versions.update(platform=sys.platform, machine=machine, native_only=True)
+        translated = False
+        if sys.platform == "darwin" and machine == "x86_64":
+            import ctypes
+            import errno
+            value = ctypes.c_int()
+            size = ctypes.c_size_t(ctypes.sizeof(value))
+            libc = ctypes.CDLL(None, use_errno=True)
+            result = libc.sysctlbyname(b"sysctl.proc_translated", ctypes.byref(value),
+                                      ctypes.byref(size), None, 0)
+            require(result == 0 or ctypes.get_errno() == errno.ENOENT,
+                    "cannot determine whether the x86-64 process is translated")
+            translated = result == 0 and value.value == 1
+        versions.update(platform=sys.platform, machine=machine, native_only=not translated,
+                        execution="rosetta2" if translated else "native")
         tools = {"cc": self.driver, "cxx": self.cxx,
                  "llc": self.runner.llvm_bin / ("llc" + EXE),
                  "opt": self.runner.llvm_bin / ("opt" + EXE),
@@ -87,6 +110,12 @@ class ClangSuite:
                         "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"]
         if self.sdk:
             command += ["-DCMAKE_OSX_SYSROOT=" + self.sdk]
+        if self.compiler_target:
+            command += ["-DCMAKE_OSX_ARCHITECTURES=x86_64",
+                        "-DCMAKE_C_COMPILER_TARGET=" + self.compiler_target,
+                        "-DCMAKE_CXX_COMPILER_TARGET=" + self.compiler_target,
+                        "-DCMAKE_AR=" + str(self.runner.llvm_bin / "llvm-ar"),
+                        "-DCMAKE_RANLIB=" + str(self.runner.llvm_bin / "llvm-ranlib")]
         if launcher:
             launcher_args = self.cc(flags, seed)
             value = ";".join(str(arg) for arg in launcher_args)
@@ -101,8 +130,9 @@ class ClangSuite:
         self.run(directory, "configure", command)
 
     def build(self, directory, build, label="build"):
-        # Two jobs bound memory while still exercising private per-TU staging.
-        self.run(directory, label, ["cmake", "--build", build, "--parallel", "2", "--verbose"])
+        # Default to two jobs, but respect the caller's CMake resource limit.
+        jobs = self.runner.env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "2"
+        self.run(directory, label, ["cmake", "--build", build, "--parallel", jobs, "--verbose"])
 
     def execute(self, directory, build, *, label="runtime", expected=None):
         outputs = []

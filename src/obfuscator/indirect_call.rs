@@ -369,7 +369,9 @@ mod tests {
                 %r = add i64 %ab, %cd
                 ret i64 %r
             }
-            define i64 @integers(i8 signext %a, i16 zeroext %b, i32 %c, i64 %d) {
+            define i64 @integers(i32 %input_a, i32 %input_b, i32 %c, i64 %d) {
+                %a = trunc i32 %input_a to i8
+                %b = trunc i32 %input_b to i16
                 %r = call i64 @narrow(i8 signext %a, i16 zeroext %b, i32 %c, i64 %d)
                 ret i64 %r
             }
@@ -470,6 +472,7 @@ mod tests {
             let context = Context::create();
             let mut module = parse(&context, ir);
             super::super::util::set_native_test_target(&module);
+            let reference = module.clone();
             let mut counts = Counts::default();
             transform(
                 &context,
@@ -482,12 +485,19 @@ mod tests {
                 (counts.considered, counts.transformed, counts.skipped),
                 (9, 9, 0)
             );
+            let reference_engine = reference
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
             let engine = module
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
                 .unwrap();
             unsafe {
-                let integer = engine
-                    .get_function::<unsafe extern "C" fn(i8, u16, i32, i64) -> i64>("integers")
+                // AAPCS64 and Darwin differ on narrow C-ABI argument extension.
+                // Keep that explicit contract inside IR, not at the Rust/JIT boundary.
+                type Integers = unsafe extern "C" fn(i32, u32, i32, i64) -> i64;
+                let integer = engine.get_function::<Integers>("integers").unwrap();
+                let original = reference_engine
+                    .get_function::<Integers>("integers")
                     .unwrap();
                 for (a, b, c, d) in [
                     (-128, 65535, i32::MIN, i64::MAX),
@@ -495,6 +505,7 @@ mod tests {
                     (-1, 19, -27, 37),
                     (0, 0, 0, 0),
                 ] {
+                    assert_eq!(integer.call(a, b, c, d), original.call(a, b, c, d));
                     assert_eq!(
                         integer.call(a, b, c, d),
                         (a as i64)
