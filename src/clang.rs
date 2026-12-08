@@ -16,6 +16,9 @@ use crate::workdir::WorkDir;
 #[path = "import_link_options.rs"]
 mod import_link_options;
 
+#[path = "linker_response.rs"]
+mod linker_response;
+
 const LLVM_VERSION: &str = "23.1.6";
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
 
@@ -36,8 +39,11 @@ struct CcArgs {
     /// Explicitly discard debug metadata (otherwise preserve requested debug info).
     #[arg(long)]
     strip_debug: bool,
-    /// Pinned clang, clang++, or clang-cl, followed by its arguments.
-    #[arg(last = true, required = true, num_args = 1.., value_name = "COMPILER ARG...")]
+    /// Run a direct MSVC-style link.exe/lld-link launcher (no IR compilation).
+    #[arg(long)]
+    linker: bool,
+    /// Compiler (or MSVC linker with --linker), followed by its arguments.
+    #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM ARG...")]
     compiler: Vec<OsString>,
 }
 
@@ -53,6 +59,9 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     args.passes.validate()?;
+    if args.linker {
+        return direct_msvc_link(&args);
+    }
     let sdk = Sdk::resolve(&args.compiler[0])?;
     let driver_args = &args.compiler[1..];
     // Driver probes must remain probes, even if they describe a compile action.
@@ -324,6 +333,99 @@ fn is_linker(program: &str) -> bool {
         || name.ends_with("-ld.lld")
 }
 
+fn direct_msvc_link(args: &CcArgs) -> Result<()> {
+    let program = &args.compiler[0];
+    let name = Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("MSVC linker name must be UTF-8")?
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(
+            name.as_str(),
+            "link" | "link.exe" | "lld-link" | "lld-link.exe"
+        ),
+        "--linker expects link.exe or lld-link, not {name}"
+    );
+    if args.passes.import_obfuscate {
+        validate_msvc_link_environment()?;
+    }
+    let expanded = msvc_link_arguments(&args.compiler[1..], args.passes.import_obfuscate)?;
+    let output = expanded.iter().rev().find_map(|arg| {
+        let (key, value) = arg.split_once(':')?;
+        (key.eq_ignore_ascii_case("/out") || key.eq_ignore_ascii_case("-out"))
+            .then_some(Path::new(value))
+    });
+    let parent = output
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    let response = work.path().join("link.rsp");
+    // Execute the validated expansion, not the original files a second time.
+    // A private response also avoids Windows' process command-line length limit.
+    linker_response::write_response_file(&response, &expanded, true)?;
+    execute(
+        Command::new(program).arg(format!("@{}", response.display())),
+        "MSVC link",
+    )
+}
+
+fn msvc_link_arguments(raw: &[OsString], imports: bool) -> Result<Vec<String>> {
+    let args = raw
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .context("non-UTF-8 linker argument")
+                .map(str::to_owned)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut expanded = expand_msvc_responses(args, &mut Vec::new())?;
+    if imports {
+        validate_import_link_options("windows-msvc", &expanded)?;
+        if !expanded.iter().any(|arg| {
+            arg.rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("kernel32.lib"))
+        }) {
+            expanded.push("kernel32.lib".into());
+        }
+    }
+    Ok(expanded)
+}
+
+fn expand_msvc_responses(args: Vec<String>, active: &mut Vec<PathBuf>) -> Result<Vec<String>> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.strip_prefix('@') {
+            let path = fs::canonicalize(path)
+                .with_context(|| format!("resolve linker response {path}"))?;
+            ensure!(
+                active.len() < 32 && !active.contains(&path),
+                "recursive or excessively nested linker response: {}",
+                path.display()
+            );
+            let bytes = fs::read(&path)
+                .with_context(|| format!("read linker response {}", path.display()))?;
+            let tokens = linker_response::tokenize_response_file(
+                &linker_response::decode_response_bytes(&bytes),
+            );
+            active.push(path);
+            expanded.extend(expand_msvc_responses(tokens, active)?);
+            active.pop();
+        } else {
+            expanded.push(arg);
+        }
+    }
+    Ok(expanded)
+}
+
+fn validate_msvc_link_environment() -> Result<()> {
+    ensure!(["LINK", "_LINK_"].iter().all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty())),
+        "--import-obfuscate cannot validate hidden LINK/_LINK_ environment options; pass linker flags visibly");
+    Ok(())
+}
+
 fn link(sdk: &Sdk, raw: &[OsString], plan: &Plan, imports: bool) -> Result<()> {
     let mut command = Command::new(&sdk.driver);
     if !imports {
@@ -336,8 +438,7 @@ fn link(sdk: &Sdk, raw: &[OsString], plan: &Plan, imports: bool) -> Result<()> {
     ensure!(!raw.iter().any(|arg| arg == "--"), "--import-obfuscate link launcher cannot append loader libraries after a driver -- separator");
     validate_import_link_options(target, &plan.jobs[0][1..])?;
     if target.contains("windows") {
-        ensure!(["LINK", "_LINK_"].iter().all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty())),
-            "--import-obfuscate cannot validate hidden LINK/_LINK_ environment options; pass linker flags visibly");
+        validate_msvc_link_environment()?;
         let linker = Path::new(&plan.jobs[0][0])
             .file_stem()
             .and_then(OsStr::to_str)
@@ -863,6 +964,41 @@ mod tests {
             &["provider_delayload.lib".into()]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn direct_msvc_link_expands_responses_and_rejects_hidden_delay_load() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let inner = work.path().join("inner arguments.rsp");
+        let outer = work.path().join("outer arguments.rsp");
+        let args = vec![
+            r"\\?\C:\object directory\input.obj".into(),
+            "/OUT:program.exe".into(),
+        ];
+        linker_response::write_response_file(&inner, &args, true).unwrap();
+        fs::write(&outer, format!("\"@{}\"", inner.display())).unwrap();
+        let raw = [OsString::from(format!("@{}", outer.display()))];
+        assert_eq!(msvc_link_arguments(&raw, false).unwrap(), args);
+        let mut with_runtime = args.clone();
+        with_runtime.push("kernel32.lib".into());
+        assert_eq!(msvc_link_arguments(&raw, true).unwrap(), with_runtime);
+        linker_response::write_response_file(&inner, &with_runtime, true).unwrap();
+        assert_eq!(msvc_link_arguments(&raw, true).unwrap(), with_runtime);
+        with_runtime.push("/DeLaYlOaD:provider.dll".into());
+        linker_response::write_response_file(&inner, &with_runtime, true).unwrap();
+        assert!(msvc_link_arguments(&raw, true)
+            .unwrap_err()
+            .to_string()
+            .contains("delay-load"));
+        assert_eq!(msvc_link_arguments(&raw, false).unwrap(), with_runtime);
+        linker_response::write_response_file(&inner, &[format!("@{}", outer.display())], true)
+            .unwrap();
+        assert!(msvc_link_arguments(&raw, false)
+            .unwrap_err()
+            .to_string()
+            .contains("recursive"));
+        fs::remove_file(&inner).unwrap();
+        assert!(msvc_link_arguments(&raw, false).is_err());
     }
 
     #[test]

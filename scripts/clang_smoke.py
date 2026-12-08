@@ -88,11 +88,16 @@ class ClangSuite:
         if self.sdk:
             command += ["-DCMAKE_OSX_SYSROOT=" + self.sdk]
         if launcher:
-            value = ";".join(str(arg) for arg in self.cc(flags, seed))
+            launcher_args = self.cc(flags, seed)
+            value = ";".join(str(arg) for arg in launcher_args)
             command += ["-DCMAKE_C_COMPILER_LAUNCHER=" + value,
                         "-DCMAKE_CXX_COMPILER_LAUNCHER=" + value]
             if imports:
-                command += ["-DCMAKE_C_LINKER_LAUNCHER=" + value]
+                link_value = (";".join(str(arg) for arg in [*launcher_args[:-1], "--linker", "--"])
+                              if os.name == "nt" else value)
+                command += ["-DCMAKE_C_LINKER_LAUNCHER=" + link_value]
+                if os.name == "nt":
+                    command += ["-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON"]
         self.run(directory, "configure", command)
 
     def build(self, directory, build, label="build"):
@@ -268,7 +273,9 @@ class ClangSuite:
                      backend_source, *self.output_options(obj)], expected_codes=(1, 2))
             require(obj.read_bytes() == sentinel, "backend failure changed existing output")
         originals = list(directory.rglob("original.ll"))
-        original_ir = next((path for path in originals if CANARY in path.read_text(encoding="utf-8")), None)
+        original_ir = next((path for path in originals
+                            if CANARY in (text := path.read_text(encoding="utf-8"))
+                            and re.search(r"^define[^\n]*@lyra_c_algorithm\(", text, re.MULTILINE)), None)
         require(original_ir is not None, "response compilation did not retain original C IR")
         public_output = directory / "public-output.ll"
         for label, options in (("public-ir", []), ("public-ir-stripped", ["--strip-debug"])):
@@ -337,6 +344,17 @@ class ClangSuite:
             self.run(directory, "reject-delay-load", [*self.cc(flags), self.driver, obj,
                      "/Fe" + str(output), "/link", "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
             require(output.read_bytes() == b"untouched delay-load output", "delay-load rejection changed output")
+            direct = [*self.cc(flags)[:-1], "--linker", "--", self.runner.llvm_bin / "lld-link.exe"]
+            self.run(directory, "reject-direct-delay-load", [*direct, obj,
+                     "/OUT:" + str(output), "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
+            require(output.read_bytes() == b"untouched delay-load output", "direct delay-load rejection changed output")
+            inner = directory / "delayed link.rsp"
+            inner.write_text(subprocess.list2cmdline([str(obj), "/OUT:" + str(output),
+                             "/DELAYLOAD:native_provider.dll"]), encoding="utf-16")
+            outer = directory / "nested link.rsp"
+            outer.write_text(subprocess.list2cmdline(["@" + str(inner)]), encoding="utf-8")
+            self.run(directory, "reject-response-delay-load", [*direct, "@" + str(outer)], expected_codes=(1, 2))
+            require(output.read_bytes() == b"untouched delay-load output", "response delay-load rejection changed output")
 
 
 def run_suite(runner, *, full=True):

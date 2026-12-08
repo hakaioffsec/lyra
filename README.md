@@ -352,6 +352,11 @@ For C/C++, pass the same import options to both compiler and linker launchers.
 For example, invoke `lyra cc --import-obfuscate --import-map selected_export=provider_anchor -- clang++ ...`
 for each compilation and the final object-only link. CMake has corresponding
 `CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` settings.
+On Windows, CMake invokes `link.exe`/`lld-link.exe` directly: add `--linker`
+to the **linker** launcher only (for example, `lyra;cc;--linker;--import-obfuscate;--import-map;selected_export=provider_anchor;--`).
+This mode expands MSVC response files, rejects delay-load options for mapped
+imports, and keeps the original linker selection. Compiler launchers still use
+ordinary `lyra cc`.
 If linking manually without Lyra, supply `-ldl` on Linux or `kernel32.lib` on
 Windows as needed, and do not use delay-loaded imports. The compiler launcher
 cannot inspect a later link performed outside it.
