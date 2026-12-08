@@ -77,6 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--array-probe", action="store_true")
+    parser.add_argument("--vm-super-probe", action="store_true")
     args = parser.parse_args()
     library = ctypes.CDLL(str(args.library.resolve()))
     library.greeting.argtypes = []
@@ -142,6 +143,12 @@ def main():
         for index in range(32):
             require(library.array_lookup(index) == expected[index & 7],
                     f"array_lookup({index}) returned ciphertext or incorrect data")
+    if args.vm_super_probe:
+        library.vm_super_probe.argtypes = [ctypes.c_uint32]
+        library.vm_super_probe.restype = ctypes.c_uint32
+        for value, expected in ((0, 0x0f0f0f15), (11, 0x0f0f0efa), (0xffffffff, 0xf0f0f0f6)):
+            require(library.vm_super_probe(value) == expected,
+                    f"vm_super_probe({value}) changed integer semantics across the C ABI")
     print("cdylib ABI and loader-time greeting passed")
 
 

@@ -299,6 +299,39 @@ environment; it is not a general local installer.
   Keep dedicated optimized native switch fixtures at seeds 0/1/42 alongside the
   unchanged original VM fixture. Preserve all-ten/all-eleven profiles and later
   indirect-branch exclusions for newly VM-marked source functions.
+- `--vm-superinstructions` is an optional modifier requiring `--virtualize`, not
+  another stage. Reject the dependency violation before input access/mutation.
+  Keep ordinary VM output and seed consumption unchanged with the modifier off.
+  Fuse only immediately adjacent, nonoverlapping source pairs in one block:
+  same-width i1–i64 add/sub/mul/and/or/xor chains, or integer icmp followed by
+  its conditional branch. The producer has exactly one use in the consumer.
+  Support either binary operand position; do not fuse shifts/division, casts,
+  pointer comparisons, memory/calls, PHIs, nonadjacent or cross-block operations.
+- Clone both source operations without algebraic rewriting, preserving flags,
+  predicates and supported metadata, including conditional branch metadata.
+  Branch fusion accepts only debug locations, well-formed branch weights and
+  unpredictable hints; CFG-specific or unknown branch metadata stays unfused.
+  Keep the intermediate as a handler-local SSA value, without a VM register
+  store/reload. No speculation, extra source evaluation, freeze, pointer encoding
+  or shared state. Emit one record per pair; rebuild block PCs and edge targets
+  while retaining reached-only parallel PHI copies and duplicate switch edges.
+  Validate every original instruction even when its record is fused away.
+- Select in deterministic source order, at most 16 fused records and eight shared
+  fused handler shapes/function (64/32 per module under the existing four-function
+  bound). Sharing requires exact types, operations, flags, metadata and forwarding
+  position. Never emit a native handler per source site. Leave remaining operations
+  as ordinary records at the fusion caps; keep all register/record/growth budgets
+  and transactional rejection. Do not allocate eliminated intermediate registers.
+- Coverage remains `virtualize`/`functions`, with successful `superinstructions`,
+  `superinstruction_handlers`, and `unfused_bytecode_records`. The last is conceptual:
+  actual records plus selected pairs, not dynamic dispatch counts or an extra
+  allocation. Bound actual bytecode, not this hypothetical unfused size. Keep
+  historical profiles unchanged; add explicit modifier profiles at seeds 0/1/42.
+  Compare plain, unfused VM and fused VM on the same executed timed function,
+  checking optimized interpreter/handler retention, runtime and code/data size.
+  Preserve ABI, recursion/reentry, ordinary unwinding, volatile/atomic effects,
+  untaken-path safety and integer/pointer PHI cycles. Record reduction alone
+  does not establish speedup, low overhead or improved analysis resistance.
 - Virtualize at most four functions/module, each with 4–128 original instructions
   and at most 32 reachable blocks, 256 typed register slots including constants
   and scratch, 512 records of 16 i32 words (32 KiB/function, 128 KiB/module), and

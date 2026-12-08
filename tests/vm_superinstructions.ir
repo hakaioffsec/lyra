@@ -1,0 +1,116 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Four selected functions. The timed chain has 18 identical pair sites; only
+; the first 16 fuse, sharing one handler. Its trailing compare stays ordinary.
+; The other functions each have one binary and one compare/branch pair.
+
+define i32 @vm_super_timed(i32 %input, i32 %rounds) noinline {
+entry:
+  br label %body
+body:
+  %x = phi i32 [ %input, %entry ], [ %v18, %body ]
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %a1 = add i32 %x, 3
+  %v1 = xor i32 %a1, 5
+  %a2 = add i32 %v1, 3
+  %v2 = xor i32 %a2, 5
+  %a3 = add i32 %v2, 3
+  %v3 = xor i32 %a3, 5
+  %a4 = add i32 %v3, 3
+  %v4 = xor i32 %a4, 5
+  %a5 = add i32 %v4, 3
+  %v5 = xor i32 %a5, 5
+  %a6 = add i32 %v5, 3
+  %v6 = xor i32 %a6, 5
+  %a7 = add i32 %v6, 3
+  %v7 = xor i32 %a7, 5
+  %a8 = add i32 %v7, 3
+  %v8 = xor i32 %a8, 5
+  %a9 = add i32 %v8, 3
+  %v9 = xor i32 %a9, 5
+  %a10 = add i32 %v9, 3
+  %v10 = xor i32 %a10, 5
+  %a11 = add i32 %v10, 3
+  %v11 = xor i32 %a11, 5
+  %a12 = add i32 %v11, 3
+  %v12 = xor i32 %a12, 5
+  %a13 = add i32 %v12, 3
+  %v13 = xor i32 %a13, 5
+  %a14 = add i32 %v13, 3
+  %v14 = xor i32 %a14, 5
+  %a15 = add i32 %v14, 3
+  %v15 = xor i32 %a15, 5
+  %a16 = add i32 %v15, 3
+  %v16 = xor i32 %a16, 5
+  %a17 = add i32 %v16, 3
+  %v17 = xor i32 %a17, 5
+  %a18 = add i32 %v17, 3
+  %v18 = xor i32 %a18, 5
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %rounds
+  br i1 %more, label %body, label %exit
+exit:
+  ret i32 %v18
+}
+
+define i32 @vm_super_effects(ptr %cell, ptr %counter, i32 %take, i32 %input) noinline {
+entry:
+  %reached = icmp ne i32 %take, 0
+  br i1 %reached, label %effect, label %skip
+skip:
+  ret i32 91
+effect:
+  %a = add nuw nsw i32 %input, 3
+  %b = mul nuw nsw i32 2, %a
+  store volatile i32 %b, ptr %cell, align 4
+  %before = add i32 %b, 5
+  %observed = load volatile i32, ptr %cell, align 4
+  %after = xor i32 %before, %observed
+  store atomic i32 %after, ptr %counter release, align 4
+  %published = load atomic i32, ptr %counter acquire, align 4
+  %result = add i32 %observed, %published
+  ret i32 %result
+}
+
+define i32 @vm_super_calls(i32 %n, ptr %callback) noinline {
+entry:
+  %stop = icmp eq i32 %n, 0
+  br i1 %stop, label %base, label %step
+base:
+  ret i32 3
+step:
+  %next = sub i32 %n, 1
+  %prior = call i32 @vm_super_calls(i32 %next, ptr %callback)
+  %external = call i32 %callback(i32 %n)
+  %sum = add i32 %prior, %external
+  %result = mul i32 2, %sum
+  ret i32 %result
+}
+
+define i32 @vm_super_switch(i32 %n, i32 %selector) noinline {
+entry:
+  switch i32 %selector, label %join [
+    i32 0, label %join
+    i32 1, label %join
+    i32 2, label %other
+  ]
+other:
+  br label %join
+join:
+  %seed = phi i32 [ 7, %entry ], [ 7, %entry ], [ 7, %entry ], [ 9, %other ]
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %join ], [ %next, %body ]
+  %x = phi i32 [ %seed, %join ], [ %y, %body ]
+  %y = phi i32 [ 11, %join ], [ %x, %body ]
+  %more = icmp ult i32 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %next = add i32 %i, 1
+  br label %loop
+exit:
+  %scaled = mul i32 %x, 100
+  %result = add i32 %scaled, %y
+  ret i32 %result
+}

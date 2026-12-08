@@ -246,7 +246,11 @@ fn main() -> Result<()> {
         passes.push("String Encryption");
     }
     if args.passes.virtualize {
-        passes.push("VM Virtualization");
+        passes.push(if args.passes.vm_superinstructions {
+            "VM Virtualization (super-instructions)"
+        } else {
+            "VM Virtualization"
+        });
     }
     if args.passes.function_clone {
         passes.push("Function Cloning");
@@ -1000,7 +1004,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1008,6 +1012,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.array_encode,
         flags.string_enc,
         flags.virtualize,
+        flags.vm_superinstructions,
         flags.function_clone,
         flags.block_outline,
         flags.opaque_predicates,
@@ -1158,6 +1163,8 @@ mod tests {
             "--import-map=second=provider_anchor",
             "--array-encode",
             "--string-enc",
+            "--virtualize",
+            "--vm-superinstructions",
             "--indirect-global",
             "--gep-offset",
             "--constant-blind",
@@ -1176,6 +1183,8 @@ mod tests {
             parsed.import_obfuscate
                 && parsed.array_encode
                 && parsed.string_enc
+                && parsed.virtualize
+                && parsed.vm_superinstructions
                 && parsed.indirect_global
                 && parsed.gep_offset
                 && parsed.constant_blind

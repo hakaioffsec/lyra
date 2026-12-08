@@ -20,6 +20,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <array>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,9 @@ struct VirtualizationStats {
   uint64_t instructions_added;
   uint64_t switches;
   uint64_t switch_cases;
+  uint64_t superinstructions;
+  uint64_t superinstruction_handlers;
+  uint64_t unfused_bytecode_records;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -54,6 +58,8 @@ constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
 constexpr unsigned MaxSwitchCases = 16;
+constexpr unsigned MaxSuperinstructions = 16;
+constexpr unsigned MaxSuperinstructionHandlers = 8;
 
 bool safeType(Type *T) {
   if (auto *I = dyn_cast<IntegerType>(T))
@@ -166,6 +172,22 @@ bool integerOpcode(unsigned Op) {
   }
 }
 
+bool superBinary(const Instruction &I) {
+  if (!I.getType()->isIntegerTy() || !safeType(I.getType()))
+    return false;
+  switch (I.getOpcode()) {
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Mul:
+  case Instruction::And:
+  case Instruction::Or:
+  case Instruction::Xor:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool scalarCast(unsigned Op) {
   return Op == Instruction::Trunc || Op == Instruction::ZExt ||
          Op == Instruction::SExt || Op == Instruction::BitCast ||
@@ -226,6 +248,43 @@ bool safeMetadata(const Metadata *M, const DataLayout &DL,
 
 using MetadataList = SmallVector<std::pair<unsigned, MDNode *>, 8>;
 
+// Only metadata whose meaning survives replacing the source successors with
+// interpreter exits belongs on the cloned branch. CFG-specific or unknown
+// metadata keeps the original two ordinary records instead.
+bool superBranchMetadata(const Instruction &I) {
+  MetadataList MD;
+  I.getAllMetadataOtherThanDebugLoc(MD);
+  for (const auto &Entry : MD) {
+    const MDNode *Node = Entry.second;
+    if (Entry.first == LLVMContext::MD_unpredictable) {
+      if (Node->getNumOperands() != 0)
+        return false;
+      continue;
+    }
+    if (Entry.first != LLVMContext::MD_prof ||
+        (Node->getNumOperands() != 3 && Node->getNumOperands() != 4))
+      return false;
+    const auto *Tag = dyn_cast_or_null<MDString>(Node->getOperand(0).get());
+    if (!Tag || Tag->getString() != "branch_weights")
+      return false;
+    unsigned Start = 1;
+    if (Node->getNumOperands() == 4) {
+      const auto *Expected = dyn_cast_or_null<MDString>(Node->getOperand(1).get());
+      if (!Expected || Expected->getString() != "expected")
+        return false;
+      Start = 2;
+    }
+    for (unsigned N = Start; N != Node->getNumOperands(); ++N) {
+      const auto *Value = dyn_cast_or_null<ConstantAsMetadata>(
+          Node->getOperand(N).get());
+      if (!Value || !isa<ConstantInt>(Value->getValue()) ||
+          !Value->getValue()->getType()->isIntegerTy(32))
+        return false;
+    }
+  }
+  return true;
+}
+
 // Struct member indices are part of the handler's type contract, not dynamic
 // register operands. All other GEP indices keep their exact integer widths.
 bool fixedOperand(const Instruction &I, unsigned Operand) {
@@ -272,12 +331,17 @@ struct Pool {
   Type *Ty;
   unsigned Count = 0;
 };
-enum class Kind { Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable };
+enum class Kind {
+  Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable,
+  SuperBinary, SuperBranch
+};
 struct Handler {
   Kind K;
   Instruction *Source;
   Type *Ty;
   uint32_t Opcode = 0;
+  Instruction *Second = nullptr;
+  unsigned Forward = 0;
 };
 struct Record {
   unsigned HandlerIndex;
@@ -301,6 +365,10 @@ struct Plan {
   std::vector<Record> Records;
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
+  DenseMap<Instruction *, unsigned> FusionStarts;
+  SmallPtrSet<Instruction *, 16> FusionSeconds;
+  unsigned Superinstructions = 0;
+  unsigned SuperinstructionHandlers = 0;
   unsigned Slots = 0;
   unsigned Switches = 0;
   unsigned SwitchCases = 0;
@@ -355,6 +423,57 @@ struct Plan {
     Records[R].Words[2] = From.Index;
   }
 
+  void selectSuperinstructions() {
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (Superinstructions == MaxSuperinstructions)
+          return;
+        if (FusionSeconds.contains(&I) || !I.hasOneUse())
+          continue;
+        Instruction *Second = I.getNextNode();
+        if (!Second)
+          continue;
+        Kind K;
+        unsigned Forward = 0;
+        if (superBinary(I) && superBinary(*Second) &&
+            I.getType() == Second->getType()) {
+          if (Second->getOperand(0) == &I)
+            Forward = 0;
+          else if (Second->getOperand(1) == &I)
+            Forward = 1;
+          else
+            continue;
+          K = Kind::SuperBinary;
+        } else if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+          auto *Branch = dyn_cast<CondBrInst>(Second);
+          if (!Cmp->getOperand(0)->getType()->isIntegerTy() ||
+              !safeType(Cmp->getOperand(0)->getType()) || !Branch ||
+              Branch->getCondition() != Cmp || !superBranchMetadata(*Branch))
+            continue;
+          K = Kind::SuperBranch;
+        } else {
+          continue;
+        }
+        unsigned H = 0;
+        for (; H != Handlers.size(); ++H) {
+          const Handler &Old = Handlers[H];
+          if (Old.K == K && Old.Forward == Forward &&
+              sameOperation(*Old.Source, I) &&
+              sameOperation(*Old.Second, *Second))
+            break;
+        }
+        if (H == Handlers.size()) {
+          if (SuperinstructionHandlers == MaxSuperinstructionHandlers)
+            continue;
+          Handlers.push_back({K, &I, nullptr, 0, Second, Forward});
+          ++SuperinstructionHandlers;
+        }
+        FusionStarts.insert({&I, H});
+        FusionSeconds.insert(Second);
+        ++Superinstructions;
+      }
+    }
+  }
   Reason prepare() {
     const DataLayout &DL = F.getDataLayout();
     SmallPtrSet<const Metadata *, 32> MetadataSeen;
@@ -381,7 +500,8 @@ struct Plan {
         if (!I.getType()->isVoidTy()) {
           if (!safeType(I.getType()))
             return UnsupportedType;
-          reg(&I);
+          if (!FusionStarts.count(&I))
+            reg(&I);
           if (Failure != Success)
             return Failure;
         }
@@ -445,13 +565,28 @@ struct Plan {
     for (BasicBlock &BB : F) {
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
-        if (isa<PHINode, AllocaInst>(I))
+        if (isa<PHINode, AllocaInst>(I) || FusionSeconds.contains(&I))
           continue;
         auto *S = dyn_cast<SwitchInst>(&I);
         unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
         if (Needed > MaxRecords - Records.size())
           return BytecodeBudget;
-        if (auto *B = dyn_cast<UncondBrInst>(&I)) {
+        auto Fusion = FusionStarts.find(&I);
+        if (Fusion != FusionStarts.end()) {
+          unsigned R = append(Fusion->second);
+          const Handler &H = Handlers[Fusion->second];
+          Instruction *Second = I.getNextNode();
+          Records[R].Words[2] = reg(I.getOperand(0)).Index;
+          Records[R].Words[3] = reg(I.getOperand(1)).Index;
+          if (H.K == Kind::SuperBinary) {
+            Records[R].Words[1] = reg(Second).Index;
+            Records[R].Words[4] = reg(Second->getOperand(1 - H.Forward)).Index;
+          } else {
+            auto *Branch = cast<CondBrInst>(Second);
+            Edges.push_back({&BB, Branch->getSuccessor(0), R, 4});
+            Edges.push_back({&BB, Branch->getSuccessor(1), R, 5});
+          }
+        } else if (auto *B = dyn_cast<UncondBrInst>(&I)) {
           unsigned R = append(handler(Kind::Jump));
           Edges.push_back({&BB, B->getSuccessor(), R, 2});
         } else if (auto *B = dyn_cast<CondBrInst>(&I)) {
@@ -539,6 +674,22 @@ struct Plan {
         return false;
       const Handler &H = Handlers[R.HandlerIndex];
       switch (H.K) {
+      case Kind::SuperBinary:
+      case Kind::SuperBranch:
+        if (!ValidReg(H.Source->getOperand(0)->getType(), R.Words[2]) ||
+            !ValidReg(H.Source->getOperand(1)->getType(), R.Words[3]))
+          return false;
+        if (H.K == Kind::SuperBinary) {
+          if (!ValidReg(H.Second->getType(), R.Words[1]) ||
+              !ValidReg(H.Second->getOperand(1 - H.Forward)->getType(),
+                        R.Words[4]) ||
+              N + 1 == Records.size())
+            return false;
+        } else if (R.Words[4] >= Records.size() ||
+                   R.Words[5] >= Records.size()) {
+          return false;
+        }
+        break;
       case Kind::Operation:
         if (!H.Source->getType()->isVoidTy() &&
             !ValidReg(H.Source->getType(), R.Words[1]))
@@ -692,11 +843,53 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   B.CreateUnreachable();
 
   for (const Handler &H : P.Handlers) {
-    BasicBlock *Block = BasicBlock::Create(C, "vm.handler", &T);
+    const char *Name = H.K == Kind::SuperBinary ? "vm.super.binary" :
+                       H.K == Kind::SuperBranch ? "vm.super.branch" :
+                                                 "vm.handler";
+    BasicBlock *Block = BasicBlock::Create(C, Name, &T);
     Switch->addCase(B.getInt32(H.Opcode), Block);
     B.SetInsertPoint(Block);
     Value *Next = nullptr;
     switch (H.K) {
+    case Kind::SuperBinary:
+    case Kind::SuperBranch: {
+      Instruction *First = H.Source->clone();
+      First->setDebugLoc(DebugLoc());
+      First->dropDbgRecords();
+      for (unsigned O = 0; O != 2; ++O)
+        First->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(),
+                                    Field(2 + O)));
+      B.Insert(First);
+      Instruction *Second = H.Second->clone();
+      Second->setDebugLoc(DebugLoc());
+      Second->dropDbgRecords();
+      if (H.K == Kind::SuperBinary) {
+        Second->setOperand(H.Forward, First);
+        Second->setOperand(1 - H.Forward,
+                          ReadReg(Second->getType(), Field(4)));
+        B.Insert(Second);
+        B.CreateStore(Second, Address(Second->getType(), Field(1)));
+        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+      } else {
+        Value *TruePC = Field(4);
+        Value *FalsePC = Field(5);
+        auto *Branch = cast<CondBrInst>(Second);
+        Branch->setCondition(First);
+        BasicBlock *Taken = BasicBlock::Create(C, "vm.taken", &T);
+        BasicBlock *NotTaken = BasicBlock::Create(C, "vm.not_taken", &T);
+        Branch->setSuccessor(0, Taken);
+        Branch->setSuccessor(1, NotTaken);
+        B.Insert(Branch);
+        B.SetInsertPoint(Taken);
+        B.CreateBr(Dispatch);
+        PC->addIncoming(TruePC, Taken);
+        B.SetInsertPoint(NotTaken);
+        B.CreateBr(Dispatch);
+        PC->addIncoming(FalsePC, NotTaken);
+        continue;
+      }
+      break;
+    }
     case Kind::Operation: {
       Instruction *Clone = H.Source->clone();
       Clone->setDebugLoc(DebugLoc());
@@ -761,11 +954,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
 extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint64_t Seed,
+                                           uint32_t EnableSuperinstructions,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
-  if (!FunctionRef)
+  if (!FunctionRef || EnableSuperinstructions > 1)
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -811,6 +1005,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     return Skip(UnreachableBlock);
 
   Plan P(*F);
+  if (EnableSuperinstructions)
+    P.selectSuperinstructions();
   Reason R = P.prepare();
   if (R != Success)
     return Skip(R);
@@ -840,11 +1036,16 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   F->removeFnAttr(Attribute::AlwaysInline);
   F->addFnAttr(Attribute::NoInline);
   F->addFnAttr("lyra.vm");
+  if (P.Superinstructions)
+    F->addFnAttr("lyra.vm.superinstructions", std::to_string(P.Superinstructions));
   Stats->bytecode_records = P.Records.size();
   Stats->register_slots = P.Slots;
   Stats->handlers = P.Handlers.size();
   Stats->instructions_added = Added;
   Stats->switches = P.Switches;
   Stats->switch_cases = P.SwitchCases;
+  Stats->superinstructions = P.Superinstructions;
+  Stats->superinstruction_handlers = P.SuperinstructionHandlers;
+  Stats->unfused_bytecode_records = P.Records.size() + P.Superinstructions;
   return 1;
 }

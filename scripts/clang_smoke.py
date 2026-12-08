@@ -133,7 +133,7 @@ class ClangSuite:
         return records
 
     def ir_evidence(self, directory, *, virtualized=False, encrypted=True, gep=False,
-                    indirect_global=False, array=False):
+                    indirect_global=False, array=False, superinstructions=False):
         originals = list(directory.rglob("original.ll"))
         transformed = list(directory.rglob("transformed.ll"))
         require(originals and transformed, "--keep-temps did not retain original/transformed textual IR")
@@ -156,6 +156,15 @@ class ClangSuite:
                 for match in re.finditer(r"^define[^\n]*@(?:lyra_c_algorithm|lyra_local_mix)\([^\n]*#(\d+)", text, re.MULTILINE):
                     selected |= '"lyra.vm"' in attrs.get(match.group(1), "")
             require(selected, "VM coverage came only from helpers, not the C algorithm witness")
+        if superinstructions:
+            for language in ("c", "cpp"):
+                name = f"lyra_{language}_vm_probe"
+                witnesses = [text for text in transformed_text
+                             if re.search(r"^define[^\n]*@" + name + r"\(", text, re.MULTILINE)]
+                require(witnesses and all('"lyra.vm"' in self.runner.native_attributes(text, name)
+                                          and "vm.super.binary" in self.runner.gep_function(text, name)
+                                          for text in witnesses),
+                        f"{name}: compiler launcher did not fuse the executed integer chain")
         if gep:
             for name in ("lyra_c_field_address", "lyra_cpp_field_address"):
                 bodies = [match.group(1) for text in transformed_text
@@ -204,10 +213,15 @@ class ClangSuite:
                              if flag in flags)
             if "--function-clone" in flags and "--virtualize" not in flags:
                 expected += ("function-clone",)
-            self.coverage(directory, "build", expected)
+            records = self.coverage(directory, "build", expected)
+            if "--vm-superinstructions" in flags:
+                require(any(row["pass"] == "virtualize" and row["superinstructions"] > 0
+                            and row["unfused_bytecode_records"] > row["bytecode_records"] for row in records),
+                        "compiler launcher did not reduce VM bytecode dispatches")
             self.ir_evidence(directory, virtualized="--virtualize" in flags,
                              encrypted="--string-enc" in flags, gep="--gep-offset" in flags,
-                             indirect_global="--indirect-global" in flags, array="--array-encode" in flags)
+                             indirect_global="--indirect-global" in flags, array="--array-encode" in flags,
+                             superinstructions="--vm-superinstructions" in flags)
         if incremental:
             objects = list(build.rglob("algorithm.c.o")) + list(build.rglob("algorithm.c.obj"))
             require(objects, "CMake did not produce the C object dependency witness")
@@ -427,7 +441,10 @@ def run_suite(runner, *, full=True):
                                ("all-thirteen-global-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset"]),
                                ("array-encode", ["--array-encode"]),
                                ("all-fourteen-array", [*FLAGS, "--indirect-global", "--gep-offset", "--array-encode"]),
-                               ("all-fourteen-array-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset", "--array-encode"])):
+                               ("all-fourteen-array-advanced", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset", "--array-encode"]),
+                               ("vm-super", ["--virtualize", "--vm-superinstructions"]),
+                               ("all-fourteen-array-super", [*FLAGS, "--indirect-global", "--gep-offset", "--array-encode", "--vm-superinstructions"]),
+                               ("all-fourteen-array-advanced-super", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset", "--array-encode", "--vm-superinstructions"])):
             for seed in ((0, 1, 42) if full else (0,)):
                 runner.case(f"clang/{profile}/seed-{seed}",
                             lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))

@@ -62,6 +62,13 @@ pub extern "C" fn array_lookup(index: u32) -> u32 {
     ARRAY_VALUES[(index & 7) as usize].swap_bytes()
 }
 
+#[cfg(feature = "vm-super-probe")]
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn vm_super_probe(value: u32) -> u32 {
+    (value ^ 0x5a5a_5a5a).wrapping_mul(3).wrapping_add(7)
+}
+
 /// Simple math export. Exercise basic control flow across an exported
 /// function, with some branches to give `shuffle-blocks` and
 /// `indirect-branch` something to do.
