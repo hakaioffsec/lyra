@@ -20,9 +20,9 @@
 // - Both C-style `[N x i8]` globals and Rust/C++-style struct-wrapped
 //   string globals (e.g. `alloc_XXX = private constant <{ [N x i8] }>`)
 //   are handled.
-// - Globals are converted from `constant` to mutable, and LinkOnce/Weak
-//   linkages are demoted to `Internal` with the COMDAT cleared so the
-//   encrypted initializer isn't undone by another TU at link time.
+// - Only private/internal storage outside COMDAT is encrypted. Coalesced and
+//   exported globals retain their initializer, linkage and address identity.
+//   Eligible globals become mutable and lose unnamed_addr to prevent merging.
 // - No `.str`-name filter is applied: Rust globals are named `alloc_XXX`.
 // - No thread-safety flag is used; the ctor runs once before `main`.
 //
@@ -30,17 +30,14 @@
 // for the lyra "old asm-stub" architecture.
 
 use anyhow::{Context as _, Result};
-use inkwell::comdat::Comdat;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::values::{
     ArrayValue, AsValueRef, BasicValueEnum, FunctionValue, GlobalValue, UnnamedAddress,
 };
 use inkwell::AddressSpace;
-use inkwell::GlobalVisibility;
 use rand::{Rng, RngExt};
 use std::collections::HashSet;
-use std::ptr::null_mut;
 
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::seed;
@@ -182,8 +179,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
                 let new_init = stru.get_type().const_named_struct(&new_fields);
                 global.set_initializer(&new_init);
 
-                // Demote linkage / unnamed_addr so the init survives linking
-                demote_for_write(&global);
+                make_writable(&global);
                 if let Some(counts) = counts.as_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -253,24 +249,40 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 // Candidate filtering
 // -----------------------------------------------------------------------------
 
-/// Functions in this section may run before the generated decryptor. Keep
-/// their transitive data dependencies readable, including constants reached
-/// through helper calls, aliases and constant-expression pointer tables.
-/// Cross-module entry points must each carry the annotation on their definition.
+/// Annotated entry points and priority-zero constructors may run before the
+/// generated decryptor: ordering between equal-priority constructors is undefined.
+/// Keep transitive data dependencies readable through calls, aliases and tables.
+/// Cross-module early entry points still require an annotation on each definition.
 fn preinit_dependencies(module: &Module<'_>) -> HashSet<usize> {
     use llvm_sys::core::{
-        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetInitializer, LLVMGetNextBasicBlock,
-        LLVMGetNextInstruction, LLVMGetNumOperands, LLVMGetOperand, LLVMGetSection,
-        LLVMIsAConstant, LLVMIsAFunction, LLVMIsAGlobalVariable, LLVMIsAInstruction,
+        LLVMConstIntGetZExtValue, LLVMGetAggregateElement, LLVMGetFirstBasicBlock,
+        LLVMGetFirstInstruction, LLVMGetInitializer, LLVMGetNextBasicBlock, LLVMGetNextInstruction,
+        LLVMGetNumOperands, LLVMGetOperand, LLVMGetSection, LLVMIsAConstant, LLVMIsAFunction,
+        LLVMIsAGlobalVariable, LLVMIsAInstruction,
     };
     let mut pending = Vec::new();
     for function in module.get_functions() {
         let raw = function.as_value_ref();
         let section = unsafe { LLVMGetSection(raw) };
-        if !section.is_null()
-            && unsafe { std::ffi::CStr::from_ptr(section) }.to_bytes() == b".text.lyra.preinit"
-        {
-            pending.push(raw);
+        if !section.is_null() {
+            let section = unsafe { std::ffi::CStr::from_ptr(section) }.to_bytes();
+            if matches!(section, b".text.lyra.preinit" | b"__TEXT,__lyra_preinit") {
+                pending.push(raw);
+            }
+        }
+    }
+    if let Some(BasicValueEnum::ArrayValue(ctors)) = module
+        .get_global("llvm.global_ctors")
+        .and_then(|global| global.get_initializer())
+    {
+        for index in 0..ctors.get_type().len() {
+            unsafe {
+                let entry = LLVMGetAggregateElement(ctors.as_value_ref(), index);
+                let priority = LLVMGetAggregateElement(entry, 0);
+                if LLVMConstIntGetZExtValue(priority) == 0 {
+                    pending.push(LLVMGetAggregateElement(entry, 1));
+                }
+            }
         }
     }
     let mut visited = HashSet::new();
@@ -319,9 +331,13 @@ fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
         return Some("declaration");
     }
 
-    // Skip external linkage
-    if matches!(g.get_linkage(), Linkage::External) {
-        return Some("external_linkage");
+    // Local keys and constructor writes cannot preserve inter-TU coalescing,
+    // exported address identity, or COMDAT selection constraints.
+    if !matches!(g.get_linkage(), Linkage::Private | Linkage::Internal) {
+        return Some("nonlocal_linkage");
+    }
+    if !unsafe { llvm_sys::comdat::LLVMGetComdat(g.as_value_ref()) }.is_null() {
+        return Some("comdat");
     }
 
     // Skip things in llvm.metadata section (debug / stackmaps / etc.)
@@ -382,26 +398,11 @@ fn string_bytes<'a>(arr: &'a ArrayValue<'a>) -> Option<&'a [u8]> {
 // Encryption helpers
 // -----------------------------------------------------------------------------
 
-fn demote_for_write<'ctx>(g: &GlobalValue<'ctx>) {
+fn make_writable<'ctx>(g: &GlobalValue<'ctx>) {
     // Make the storage writable so the decryptor can patch it in place.
     g.set_constant(false);
     // Prevent LLVM from merging identical globals (our keys differ!).
     g.set_unnamed_address(UnnamedAddress::None);
-
-    let link = g.get_linkage();
-    if matches!(
-        link,
-        Linkage::LinkOnceAny
-            | Linkage::LinkOnceODR
-            | Linkage::WeakAny
-            | Linkage::WeakODR
-            | Linkage::Common
-    ) {
-        g.set_linkage(Linkage::Internal);
-        // Clear any COMDAT so linker doesn't deduplicate encrypted copies
-        g.set_comdat(unsafe { Comdat::new(null_mut()) });
-        g.set_visibility(GlobalVisibility::Default);
-    }
 }
 
 fn create_key_global<'ctx>(
@@ -475,7 +476,7 @@ fn encrypt_array_global<'ctx>(
     // Overwrite the global's initializer with the ciphertext.
     let new_arr = context.const_string(&ciphertext, false);
     global.set_initializer(&new_arr);
-    demote_for_write(&global);
+    make_writable(&global);
 
     let key_global = create_key_global(context, module, &global, 0, &key);
 
@@ -725,4 +726,216 @@ fn append_to_global_ctors<'ctx>(
     new_global.set_initializer(&arr_init);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::OptimizationLevel;
+    use llvm_sys::core::LLVMGetOperand;
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "string-safety",
+            ))
+            .unwrap();
+        module.verify().unwrap();
+        module
+    }
+
+    #[test]
+    fn coalesced_exported_and_tls_storage_remains_intact() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            $group = comdat any
+            @once = linkonce constant [4 x i8] c"one\00"
+            @odr = linkonce_odr hidden constant [4 x i8] c"two\00", comdat($group)
+            @weak = weak constant [4 x i8] c"tri\00"
+            @weak_odr = weak_odr protected constant { [4 x i8] } { [4 x i8] c"for\00" }
+            @exported = constant [4 x i8] c"pub\00"
+            @available = available_externally constant [4 x i8] c"ext\00"
+            @common = common global [4 x i8] zeroinitializer
+            @group_local = internal constant [4 x i8] c"grp\00", comdat($group)
+            @tls = internal thread_local constant [4 x i8] c"tls\00"
+            @tls_struct = internal thread_local constant { [4 x i8] } { [4 x i8] c"thr\00" }
+            @private = private constant [4 x i8] c"yes\00"
+            @internal = internal constant { [4 x i8] } { [4 x i8] c"loc\00" }
+            "#,
+        );
+        let protected: Vec<_> = module
+            .get_globals()
+            .filter(|global| !matches!(global.get_name().to_str(), Ok("private" | "internal")))
+            .map(|global| {
+                (
+                    global,
+                    global.get_initializer(),
+                    global.get_linkage(),
+                    global.get_visibility(),
+                    unsafe { llvm_sys::comdat::LLVMGetComdat(global.as_value_ref()) },
+                )
+            })
+            .collect();
+        let local_initializers: Vec<_> = ["private", "internal"]
+            .map(|name| {
+                let global = module.get_global(name).unwrap();
+                (global, global.get_initializer(), global.get_linkage())
+            })
+            .into_iter()
+            .collect();
+        apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        for (global, initializer, linkage, visibility, comdat) in protected {
+            assert_eq!(global.get_initializer(), initializer);
+            assert_eq!(global.get_linkage(), linkage);
+            assert_eq!(global.get_visibility(), visibility);
+            assert_eq!(
+                unsafe { llvm_sys::comdat::LLVMGetComdat(global.as_value_ref()) },
+                comdat
+            );
+        }
+        for (global, initializer, linkage) in local_initializers {
+            assert_ne!(global.get_initializer(), initializer);
+            assert!(!global.is_constant());
+            assert_eq!(global.get_linkage(), linkage);
+        }
+    }
+
+    #[test]
+    fn separately_transformed_inline_storage_has_one_linked_address() {
+        let context = Context::create();
+        let mut units = Vec::new();
+        for name in ["left", "right"] {
+            let mut module = parse(
+                &context,
+                &format!(
+                    "$inline_text = comdat any\n\
+                     @inline_text = linkonce_odr constant [4 x i8] c\"odr\\00\", comdat\n\
+                     @local = private constant [4 x i8] c\"yes\\00\"\n\
+                     define ptr @{name}() {{ ret ptr @inline_text }}\n"
+                ),
+            );
+            apply(&context, &mut module).unwrap();
+            units.push(module);
+        }
+        let mut linked = units.remove(0);
+        linked.link_in_module(units.pop().unwrap()).unwrap();
+        linked.verify().unwrap();
+        let canonical = linked.get_global("inline_text").unwrap();
+        assert_eq!(canonical.get_linkage(), Linkage::LinkOnceODR);
+        for name in ["left", "right"] {
+            let ret = linked
+                .get_function(name)
+                .unwrap()
+                .get_first_basic_block()
+                .unwrap()
+                .get_terminator()
+                .unwrap();
+            assert_eq!(
+                unsafe { LLVMGetOperand(ret.as_value_ref(), 0) },
+                canonical.as_value_ref(),
+                "{name} must return the shared inline variable, not a TU-local copy"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_zero_dependencies_stay_readable_before_private_string_decryption() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @early_text = private constant [6 x i8] c"early\00"
+            @normal_text = private constant [6 x i8] c"later\00"
+            @wrapped_text = private constant { [5 x i8] } { [5 x i8] c"wrap\00" }
+            @table = internal constant [1 x ptr] [ptr @early_text]
+            @helper_alias = internal alias i8 (), ptr @helper
+            @early_seen = global i8 0
+            @late_seen = global i8 0
+            @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [
+              { i32, ptr, ptr } { i32 0, ptr @early, ptr null },
+              { i32, ptr, ptr } { i32 65535, ptr @late, ptr null }]
+            define internal i8 @helper() {
+              %p = load ptr, ptr @table
+              %v = load i8, ptr %p
+              ret i8 %v
+            }
+            define void @early() {
+              %v = call i8 @helper_alias()
+              store i8 %v, ptr @early_seen
+              ret void
+            }
+            define internal void @late() {
+              %v = load i8, ptr @normal_text
+              store i8 %v, ptr @late_seen
+              ret void
+            }
+            define i32 @result() {
+              %a = load i8, ptr @early_seen
+              %b = load i8, ptr @late_seen
+              %c = load i8, ptr @wrapped_text
+              %ac = icmp eq i8 %a, 101
+              %bc = icmp eq i8 %b, 108
+              %cc = icmp eq i8 %c, 119
+              %ab = and i1 %ac, %bc
+              %ok = and i1 %ab, %cc
+              %r = zext i1 %ok to i32
+              ret i32 %r
+            }
+            "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        let early = module.get_global("early_text").unwrap();
+        let normal = module.get_global("normal_text").unwrap();
+        let early_initializer = early.get_initializer();
+        let normal_initializer = normal.get_initializer();
+        apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        assert_eq!(early.get_initializer(), early_initializer);
+        assert!(early.is_constant());
+        assert_ne!(normal.get_initializer(), normal_initializer);
+        // Dispatch in native priority order rather than relying on MCJIT's
+        // array-order constructor runner. Stable sorting exercises the worst
+        // tie: the user's priority-zero ctor runs before our appended stub.
+        let ctors = module
+            .get_global("llvm.global_ctors")
+            .unwrap()
+            .get_initializer()
+            .unwrap()
+            .into_array_value();
+        let mut callbacks: Vec<_> = (0..ctors.get_type().len())
+            .map(|index| unsafe {
+                use llvm_sys::core::{LLVMConstIntGetZExtValue, LLVMGetAggregateElement};
+                let entry = LLVMGetAggregateElement(ctors.as_value_ref(), index);
+                let priority = LLVMConstIntGetZExtValue(LLVMGetAggregateElement(entry, 0));
+                let function = FunctionValue::new(LLVMGetAggregateElement(entry, 1)).unwrap();
+                (priority, function.get_name().to_str().unwrap().to_owned())
+            })
+            .collect();
+        callbacks.sort_by_key(|(priority, _)| *priority);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        unsafe {
+            for (_, name) in callbacks {
+                engine
+                    .get_function::<unsafe extern "C" fn()>(&name)
+                    .unwrap()
+                    .call();
+            }
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> i32>("result")
+                    .unwrap()
+                    .call(),
+                1
+            );
+        }
+    }
 }

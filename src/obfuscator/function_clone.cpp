@@ -79,6 +79,12 @@ Reason checkCalls(const Function &F, uint64_t &Count) {
         CI->getMetadata(LLVMContext::MD_prof) ||
         CI->getMetadata(LLVMContext::MD_callee_type))
       return UnsupportedUse;
+    // Rewriting even one callee operand can break COMDAT ExactMatch/SameSize,
+    // or make a discardable definition depend on a TU-private randomized clone.
+    const Function *Caller = CI->getFunction();
+    if (Caller->hasComdat() ||
+        (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
+      return UnsupportedUse;
     for (unsigned I = 0; I != CI->arg_size(); ++I)
       if (CI->paramHasAttr(I, Attribute::InAlloca) ||
           CI->paramHasAttr(I, Attribute::Preallocated) ||

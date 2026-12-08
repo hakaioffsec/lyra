@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Real pinned-Clang launcher oracles; every command and intermediate is retained."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "tests/clang_project"
+EXE = ".exe" if os.name == "nt" else ""
+CANARY = "LYRA_PRIVATE_NATIVE_CANARY_9F27"
+SELECTED = ["--string-enc", "--function-clone"]
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class ClangSuite:
+    def __init__(self, runner):
+        self.runner = runner
+        self.driver = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang") + EXE)
+        self.cxx = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang++") + EXE)
+        self.reference = None
+
+    def run(self, directory, label, argv, **kwargs):
+        return self.runner.run(directory, label, argv, timeout=120, **kwargs)
+
+    def preflight(self, directory):
+        machine = platform.machine().lower()
+        supported = ((sys.platform == "darwin" and machine in ("arm64", "aarch64"))
+                     or (sys.platform.startswith("linux") and machine in ("x86_64", "amd64"))
+                     or (os.name == "nt" and machine in ("amd64", "x86_64")))
+        require(supported, f"native Clang suite is not validated on {sys.platform}/{machine}")
+        require(self.runner.lyra.is_file(), f"missing Lyra executable: {self.runner.lyra}")
+        receipt_path = self.runner.llvm_bin.parent / ".lyra-llvm-sdk.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        require(receipt.get("complete") is True, f"SDK receipt is incomplete: {receipt_path}")
+        shutil.copy2(receipt_path, directory / "sdk-receipt.json")
+        versions = self.runner.report.setdefault("clang", {})
+        versions.update(platform=sys.platform, machine=machine, native_only=True)
+        tools = {"cc": self.driver, "cxx": self.cxx,
+                 "llc": self.runner.llvm_bin / ("llc" + EXE),
+                 "opt": self.runner.llvm_bin / ("opt" + EXE),
+                 "llvm-nm": self.runner.llvm_bin / ("llvm-nm" + EXE)}
+        for name, tool in tools.items():
+            require(tool.is_file(), f"missing prepared SDK tool: {tool}")
+            stdout, stderr = self.run(directory, name + "-version", [tool, "--version"], capture=True)
+            text = (stdout + stderr).decode("utf-8", errors="replace")
+            require(re.search(r"(?:LLVM|clang) version 23\.1\.6(?:\s|$)", text, re.I),
+                    f"{tool} is not pinned LLVM 23.1.6")
+            versions[name] = text
+        for tool in ("cmake", "ninja"):
+            require(shutil.which(tool, path=self.runner.env.get("PATH")), f"missing {tool}")
+            stdout, _ = self.run(directory, tool + "-version", [tool, "--version"], capture=True)
+            versions[tool] = stdout.decode("utf-8", errors="replace")
+        if sys.platform == "darwin":
+            sdk, _ = self.run(directory, "macos-sdk", ["xcrun", "--show-sdk-path"], capture=True)
+            self.sdk = sdk.decode().strip()
+        else:
+            self.sdk = None
+        # The wrapper must be discoverable without invoking Cargo or a compiler.
+        help_text, _ = self.run(directory, "lyra-help", [self.runner.lyra, "--help"], capture=True)
+        require(b"cc" in help_text and b"ir" in help_text, "root help does not discover cc and ir")
+
+    def cc(self, flags=(), seed=0):
+        return [self.runner.lyra, "cc", *flags, "--seed", str(seed), "--keep-temps", "--"]
+
+    def configure(self, directory, source, build, flags, seed, *, launcher=True, imports=False):
+        command = ["cmake", "-G", "Ninja", "-S", source, "-B", build,
+                   "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                   "-DCMAKE_C_COMPILER=" + str(self.driver),
+                   "-DCMAKE_CXX_COMPILER=" + str(self.cxx)]
+        if os.name == "nt":
+            # Debug symbols do not require the non-redistributable debug CRT.
+            command += ["-DCMAKE_C_FLAGS_DEBUG=/O1 /Z7", "-DCMAKE_CXX_FLAGS_DEBUG=/O1 /Z7",
+                        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"]
+        if self.sdk:
+            command += ["-DCMAKE_OSX_SYSROOT=" + self.sdk]
+        if launcher:
+            launcher_args = self.cc(flags, seed)
+            value = ";".join(str(arg) for arg in launcher_args)
+            command += ["-DCMAKE_C_COMPILER_LAUNCHER=" + value,
+                        "-DCMAKE_CXX_COMPILER_LAUNCHER=" + value]
+            if imports:
+                link_value = (";".join(str(arg) for arg in [*launcher_args[:-1], "--linker", "--"])
+                              if os.name == "nt" else value)
+                command += ["-DCMAKE_C_LINKER_LAUNCHER=" + link_value]
+                if os.name == "nt":
+                    command += ["-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON"]
+        self.run(directory, "configure", command)
+
+    def build(self, directory, build, label="build"):
+        # Two jobs bound memory while still exercising private per-TU staging.
+        self.run(directory, label, ["cmake", "--build", build, "--parallel", "2", "--verbose"])
+
+    def execute(self, directory, build, *, label="runtime", expected=None):
+        outputs = []
+        for kind in ("direct", "static", "shared"):
+            stdout, stderr = self.run(directory, label + "-" + kind,
+                                      [build / "bin" / ("consumer_" + kind + EXE)], capture=True)
+            stdout = stdout.replace(b"\r\n", b"\n")
+            require(not stderr, f"{kind} consumer wrote stderr: {stderr!r}")
+            require(re.fullmatch(rb"clang native: \d+ revision=\d+\n", stdout),
+                    f"unexpected native oracle stdout: {stdout!r}")
+            if expected is not None:
+                require(stdout == expected, f"{kind} consumer disagrees with plain Clang: {stdout!r}")
+            outputs.append(stdout)
+        require(outputs[0] == outputs[1] == outputs[2], "executable/archive/shared ABI results differ")
+        return outputs[0]
+
+    def coverage(self, directory, label, expected):
+        records = []
+        for stream in ("stdout", "stderr"):
+            for line in (directory / f"{label}.{stream}.log").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("LYRA_COVERAGE "):
+                    records.append(json.loads(line.removeprefix("LYRA_COVERAGE ")))
+        (directory / (label + "-coverage.json")).write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        for name in expected:
+            rows = [row for row in records if row["pass"] == name]
+            require(rows and sum(row["transformed"] for row in rows) > 0,
+                    f"no positive {name} transformation coverage; see {label}-coverage.json")
+        return records
+
+    def ir_evidence(self, directory, *, virtualized=False):
+        originals = list(directory.rglob("original.ll"))
+        transformed = list(directory.rglob("transformed.ll"))
+        require(originals and transformed, "--keep-temps did not retain original/transformed textual IR")
+        original_text = [path.read_text(encoding="utf-8") for path in originals]
+        transformed_text = [path.read_text(encoding="utf-8") for path in transformed]
+        require(any(CANARY in text and "lyra_c_algorithm" in text for text in original_text),
+                "private C string/eligible C function witness was not compiled")
+        require(all(CANARY not in text for text in transformed_text), "eligible private string remained plaintext")
+        # C++ debug metadata must survive, not merely metadata from the tiny C TU.
+        require(any("lyra_cpp_effects" in text and "!DICompileUnit(" in text
+                    and "!DISubprogram(" in text for text in transformed_text),
+                "debug-enabled transformed C++ lost debug metadata")
+        require(any("LYRA_INLINE_IDENTITY_8B31" in text for text in transformed_text),
+                "coalesced inline storage was not preserved")
+        if virtualized:
+            selected = False
+            for text in transformed_text:
+                attrs = dict(re.findall(r"^attributes #(\d+) = \{(.*?)\}$", text, re.MULTILINE))
+                for match in re.finditer(r"^define[^\n]*@(?:lyra_c_algorithm|lyra_local_mix)\([^\n]*#(\d+)", text, re.MULTILINE):
+                    selected |= '"lyra.vm"' in attrs.get(match.group(1), "")
+            require(selected, "VM coverage came only from helpers, not the C algorithm witness")
+        for index, path in enumerate(transformed):
+            self.run(directory, f"verify-{index}", [self.runner.llvm_bin / ("opt" + EXE),
+                     "-passes=verify", "-disable-output", path])
+
+    def project(self, directory, flags, seed, *, launcher=True, incremental=False):
+        source = directory / "project with spaces"
+        shutil.copytree(FIXTURE, source)
+        build = directory / "build with spaces"
+        self.configure(directory, source, build, flags, seed, launcher=launcher)
+        self.build(directory, build)
+        stdout = self.execute(directory, build, expected=self.reference)
+        if not launcher:
+            self.reference = stdout
+        if flags:
+            expected = ("string-enc", "virtualize", "constant-blind") if "--virtualize" in flags else ("string-enc", "function-clone")
+            self.coverage(directory, "build", expected)
+            self.ir_evidence(directory, virtualized="--virtualize" in flags)
+        if incremental:
+            objects = list(build.rglob("algorithm.c.o")) + list(build.rglob("algorithm.c.obj"))
+            require(objects, "CMake did not produce the C object dependency witness")
+            before = {path: path.stat().st_mtime_ns for path in objects}
+            self.build(directory, build, "no-change-build")
+            require(all(path.stat().st_mtime_ns == stamp for path, stamp in before.items()),
+                    "no-change CMake build unexpectedly recompiled the C object")
+            header = source / "include with spaces/revision.h"
+            header.write_text(header.read_text(encoding="utf-8").replace("REVISION 7", "REVISION 19"), encoding="utf-8")
+            self.build(directory, build, "header-rebuild")
+            require(all(path.stat().st_mtime_ns != stamp for path, stamp in before.items()),
+                    "included header edit did not rebuild the C object")
+            self.execute(directory, build, label="rebuilt-runtime", expected=stdout.replace(b"revision=7", b"revision=19"))
+            self.run(directory, "ninja-dependencies", ["ninja", "-C", build, "-t", "deps"])
+            deps = (directory / "ninja-dependencies.stdout.log").read_text(encoding="utf-8", errors="replace")
+            require("revision.h" in deps, "Ninja did not retain the header dependency")
+
+    def source_options(self, source):
+        if os.name == "nt":
+            return ["/nologo", "/I" + str(source / "include with spaces"),
+                    '/DLYRA_MESSAGE="definition with spaces"', "/O1", "/Z7"]
+        return ["-I", source / "include with spaces", '-DLYRA_MESSAGE="definition with spaces"',
+                "-O1", "-g", "-fPIC", *(["-isysroot", self.sdk] if self.sdk else [])]
+
+    def output_options(self, output):
+        return ["/Fo" + str(output)] if os.name == "nt" else ["-o", output]
+
+    def manual(self, directory):
+        source = directory / "source with spaces"
+        shutil.copytree(FIXTURE, source)
+        obj = directory / ("response object.obj" if os.name == "nt" else "response object.o")
+        dep = directory / "dependencies with spaces.d"
+        common = self.source_options(source)
+        if os.name == "nt":
+            compile_args = [*common, "/TC", "/c", source / "algorithm.c", *self.output_options(obj)]
+        else:
+            compile_args = [*common, "-x", "c", "-c", source / "algorithm.c", "-MMD", "-MF", dep,
+                            "-MT", "original-object-target", *self.output_options(obj)]
+        response = directory / "compiler arguments.rsp"
+        words = [str(word) for word in compile_args]
+        response.write_text(subprocess.list2cmdline(words) if os.name == "nt" else shlex.join(words), encoding="utf-8")
+        self.run(directory, "response-compile", [*self.cc(SELECTED, 42), self.driver, "@" + str(response)])
+        require(obj.is_file() and obj.stat().st_size > 0, "response-file compilation produced no object")
+        self.coverage(directory, "response-compile", ("string-enc", "function-clone"))
+        if os.name != "nt":
+            text = dep.read_text(encoding="utf-8")
+            require(text.startswith("original-object-target:") and "revision.h" in text
+                    and "original.ll" not in text and "transformed.ll" not in text,
+                    "depfile lost its requested target/header or leaked staging IR")
+        cpp = directory / ("explicit cpp.obj" if os.name == "nt" else "explicit cpp.o")
+        language = ["/TP", "/c"] if os.name == "nt" else ["-x", "c++", "-c"]
+        self.run(directory, "explicit-cxx", [*self.cc(SELECTED), self.cxx, *common, *language,
+                 source / "main.cpp", *self.output_options(cpp)])
+        require(cpp.is_file(), "explicit C++ language compilation produced no object")
+        probes = [("version", ["--version"]),
+                  ("preprocess", [*common, "/E" if os.name == "nt" else "-E", source / "algorithm.c"]),
+                  ("syntax", [*common, "/Zs" if os.name == "nt" else "-fsyntax-only", source / "algorithm.c"])]
+        if os.name != "nt":
+            probes.append(("dependencies", [*common, "-M", source / "algorithm.c"]))
+        for name, args in probes:
+            plain = self.run(directory, "plain-" + name, [self.driver, *args], capture=True)
+            wrapped = self.run(directory, "wrapped-" + name, [*self.cc(SELECTED), self.driver, *args], capture=True)
+            require(plain == wrapped, f"{name} passthrough differs from real Clang")
+        if os.name == "nt":
+            unsupported = [("lto", ["/clang:-flto"]), ("thinlto", ["/clang:-flto=thin"]),
+                           ("pch", ["/Yc"]), ("emit-ir", ["/clang:-emit-llvm"])]
+            compile_flag = "/c"
+        else:
+            unsupported = [("lto", ["-flto"]), ("thinlto", ["-flto=thin"]),
+                           ("bitcode", ["-fembed-bitcode"]), ("emit-ir", ["-emit-llvm"]),
+                           ("assembly", ["-S"]), ("backend", ["-mllvm", "-unroll-count=3"]),
+                           ("sanitizer", ["-fsanitize=address"])]
+            compile_flag = "-c"
+        sentinel = b"existing output must survive\x00\xff\n"
+        for name, options in unsupported:
+            obj.write_bytes(sentinel)
+            self.run(directory, "reject-" + name, [*self.cc(SELECTED), self.driver, *common,
+                     compile_flag, source / "algorithm.c", *options, *self.output_options(obj)], expected_codes=(1, 2))
+            require(obj.read_bytes() == sentinel, f"{name} failure overwrote the existing object")
+        obj.write_bytes(sentinel)
+        self.run(directory, "reject-multiple-sources", [*self.cc(SELECTED), self.driver, *common,
+                 compile_flag, source / "algorithm.c", source / "main.cpp", *self.output_options(obj)], expected_codes=(1, 2))
+        require(obj.read_bytes() == sentinel, "multi-source failure changed existing output")
+        link_output = ["/Fe" + str(obj)] if os.name == "nt" else ["-o", obj]
+        self.run(directory, "reject-compile-and-link", [*self.cc(SELECTED), self.driver, *common,
+                 source / "algorithm.c", *link_output], expected_codes=(1, 2))
+        require(obj.read_bytes() == sentinel, "compile-and-link failure changed existing output")
+        broken = directory / "broken.c"
+        broken.write_text("#error intentional real frontend failure\n", encoding="utf-8")
+        self.run(directory, "frontend-failure", [*self.cc(SELECTED), self.driver, compile_flag,
+                 broken, *self.output_options(obj)], expected_codes=(1, 2))
+        require(obj.read_bytes() == sentinel, "frontend failure changed existing output")
+        if os.name != "nt":
+            backend_source = directory / "backend-failure.c"
+            backend_source.write_text('void invalid_assembly(void) { __asm__ volatile("lyra_invalid_opcode_9f27"); }\n',
+                                      encoding="utf-8")
+            self.run(directory, "backend-input-ir", [self.driver, "-S", "-emit-llvm", backend_source,
+                     "-o", directory / "backend-input.ll"])
+            self.run(directory, "backend-failure", [*self.cc(SELECTED), self.driver, "-c",
+                     backend_source, *self.output_options(obj)], expected_codes=(1, 2))
+            require(obj.read_bytes() == sentinel, "backend failure changed existing output")
+        originals = list(directory.rglob("original.ll"))
+        original_ir = next((path for path in originals
+                            if CANARY in (text := path.read_text(encoding="utf-8"))
+                            and re.search(r"^define[^\n]*@lyra_c_algorithm\(", text, re.MULTILINE)), None)
+        require(original_ir is not None, "response compilation did not retain original C IR")
+        public_output = directory / "public-output.ll"
+        for label, options in (("public-ir", []), ("public-ir-stripped", ["--strip-debug"])):
+            self.run(directory, label, [self.runner.lyra, "ir", "--input", original_ir,
+                     "--output", public_output, *SELECTED, "--seed", "0", *options])
+            text = public_output.read_text(encoding="utf-8")
+            require(CANARY not in text, "public ir did not transform its private string")
+            require(("!DICompileUnit(" in text) == (not options),
+                    "public ir debug preservation/explicit stripping contract failed")
+            self.run(directory, label + "-verify", [self.runner.llvm_bin / ("opt" + EXE),
+                     "-passes=verify", "-disable-output", public_output])
+        invalid_ir = directory / "invalid.ll"
+        invalid_ir.write_text("this is not LLVM IR\n", encoding="utf-8")
+        for label, input_ir, options in (
+                ("invalid-ir", invalid_ir, []),
+                ("invalid-mapping", original_ir, ["--import-obfuscate", "--import-map", "missing-equals"]),
+                ("conflicting-mba", original_ir, ["--mba", "--mba-advanced"])):
+            public_output.write_bytes(sentinel)
+            self.run(directory, label, [self.runner.lyra, "ir", "--input", input_ir,
+                     "--output", public_output, *options], expected_codes=(1, 2))
+            require(public_output.read_bytes() == sentinel, f"{label} changed existing public IR output")
+        original_bytes = original_ir.read_bytes()
+        self.run(directory, "reject-ir-alias", [self.runner.lyra, "ir", "--input", original_ir,
+                 "--output", original_ir, *SELECTED], expected_codes=(1, 2))
+        require(original_ir.read_bytes() == original_bytes, "public IR alias rejection changed its input")
+        original = (source / "algorithm.c").read_bytes()
+        self.run(directory, "reject-source-alias", [*self.cc(SELECTED), self.driver, *common,
+                 compile_flag, source / "algorithm.c", *self.output_options(source / "algorithm.c")], expected_codes=(1, 2))
+        require((source / "algorithm.c").read_bytes() == original, "source/output alias damaged source")
+        late_alias = source / "new-output-parent" / ".." / "algorithm.c"
+        self.run(directory, "reject-source-alias-after-parent-creation",
+                 [*self.cc(SELECTED), self.driver, *common, compile_flag,
+                  source / "algorithm.c", *self.output_options(late_alias)], expected_codes=(1, 2))
+        require((source / "algorithm.c").read_bytes() == original,
+                "creating the output parent allowed a source alias overwrite")
+
+    def imports(self, directory):
+        source = directory / "import project with spaces"
+        shutil.copytree(FIXTURE / "imports", source)
+        build = directory / "import build with spaces"
+        flags = ["--import-obfuscate", "--import-map", "lyra_native_secret_4E21=lyra_native_anchor"]
+        self.configure(directory, source, build, flags, 42, imports=True)
+        self.build(directory, build)
+        stdout, stderr = self.run(directory, "runtime", [build / "bin" / ("import_consumer" + EXE)], capture=True)
+        require(stdout.replace(b"\r\n", b"\n") == b"clang mapped import: 10\n" and not stderr,
+                "mapped import did not bind its explicit resident provider")
+        self.coverage(directory, "build", ("import-obfuscate",))
+        objects = list(build.rglob("consumer.c.o")) + list(build.rglob("consumer.c.obj"))
+        require(len(objects) == 1, "missing mapped import consumer object")
+        self.run(directory, "undefined-imports", [self.runner.llvm_bin / ("llvm-nm" + EXE),
+                 "--undefined-only", objects[0]])
+        names = (directory / "undefined-imports.stdout.log").read_bytes()
+        require(b"lyra_native_secret_4E21" not in names and b"lyra_native_anchor" in names,
+                "mapped target stayed directly imported or provider anchor disappeared")
+        runtime = b"GetProcAddress" if os.name == "nt" else b"dlsym"
+        require(runtime in names, "mapped consumer does not use its target loader")
+        if os.name != "nt":
+            # No fixture target adds libdl/System: this link must be supplied by cc link-only mode.
+            links = [entry for entry in json.loads((build / "compile_commands.json").read_text())
+                     if entry["file"].endswith("consumer.c")]
+            require(links, "CMake did not record its mapped consumer compile command")
+        else:
+            obj = objects[0]
+            output = directory / "preserved.exe"
+            output.write_bytes(b"untouched delay-load output")
+            self.run(directory, "reject-delay-load", [*self.cc(flags), self.driver, obj,
+                     "/Fe" + str(output), "/link", "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
+            require(output.read_bytes() == b"untouched delay-load output", "delay-load rejection changed output")
+            direct = [*self.cc(flags)[:-1], "--linker", "--", self.runner.llvm_bin / "lld-link.exe"]
+            self.run(directory, "reject-direct-delay-load", [*direct, obj,
+                     "/OUT:" + str(output), "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
+            require(output.read_bytes() == b"untouched delay-load output", "direct delay-load rejection changed output")
+            inner = directory / "delayed link.rsp"
+            inner.write_text(subprocess.list2cmdline([str(obj), "/OUT:" + str(output),
+                             "/DELAYLOAD:native_provider.dll"]), encoding="utf-16")
+            outer = directory / "nested link.rsp"
+            outer.write_text(subprocess.list2cmdline(["@" + str(inner)]), encoding="utf-8")
+            self.run(directory, "reject-response-delay-load", [*direct, "@" + str(outer)], expected_codes=(1, 2))
+            require(output.read_bytes() == b"untouched delay-load output", "response delay-load rejection changed output")
+
+
+def run_suite(runner, *, full=True):
+    # Import here so ci_smoke can call this module without a circular module import.
+    from ci_smoke import NATIVE_FLAGS, NATIVE_ADVANCED_FLAGS, FLAGS, ADVANCED_FLAGS
+    suite = ClangSuite(runner)
+    old_coverage = runner.env.get("LYRA_COVERAGE")
+    runner.env["LYRA_COVERAGE"] = "1"
+    old_error_mode = None
+    if os.name == "nt":
+        import ctypes
+        set_error_mode = ctypes.WinDLL("kernel32", use_last_error=True).SetErrorMode
+        set_error_mode.argtypes = [ctypes.c_uint]
+        set_error_mode.restype = ctypes.c_uint
+        # Fail with the real exit status instead of waiting on invisible loader/WER dialogs.
+        old_error_mode = set_error_mode(0x0001 | 0x0002 | 0x8000)
+    try:
+        if not runner.case("clang/preflight", suite.preflight):
+            return
+        if not runner.case("clang/plain", lambda directory: suite.project(directory, [], 0, launcher=False)):
+            return
+        runner.case("clang/no-pass", lambda directory: suite.project(directory, [], 0))
+        runner.case("clang/selected/seed-42", lambda directory: suite.project(directory, SELECTED, 42, incremental=True))
+        for profile, flags in (("native-composed", NATIVE_FLAGS),
+                               ("native-advanced", NATIVE_ADVANCED_FLAGS),
+                               ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)):
+            for seed in ((0, 1, 42) if full else (0,)):
+                runner.case(f"clang/{profile}/seed-{seed}",
+                            lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))
+        runner.case("clang/driver-contract", suite.manual)
+        runner.case("clang/mapped-import", suite.imports)
+    finally:
+        if old_error_mode is not None:
+            set_error_mode(old_error_mode)
+        if old_coverage is None:
+            runner.env.pop("LYRA_COVERAGE", None)
+        else:
+            runner.env["LYRA_COVERAGE"] = old_coverage
+
+
+def main():
+    from ci_smoke import Runner
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--llvm-bin", type=Path)
+    parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true", help="use only seed 0 for the composed profile")
+    args = parser.parse_args()
+    output = args.output.resolve()
+    if not args.output.is_absolute() or output.exists() or output.is_relative_to(FIXTURE):
+        parser.error("--output must be a new absolute directory outside the fixture")
+    configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")
+    if not configured and os.environ.get("LLVM_SYS_231_PREFIX"):
+        configured = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin"
+    if not configured:
+        parser.error("set LYRA_LLVM_BIN or pass --llvm-bin for the prepared LLVM 23.1.6 SDK")
+    output.mkdir(parents=True)
+    runner = Runner(output, Path(configured).resolve(), args.lyra.resolve())
+    try:
+        run_suite(runner, full=not args.smoke)
+    finally:
+        runner.save_report()
+    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

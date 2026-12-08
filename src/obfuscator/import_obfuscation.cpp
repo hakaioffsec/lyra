@@ -247,7 +247,8 @@ struct Analysis {
       if (restrictiveEffects(F.getAttributes()))
         EffectRoots.push_back(&F);
       bool Bad = unsafeAttributes(F.getAttributes()) || F.hasFnAttribute("lyra.vm") ||
-                 F.hasFnAttribute("lyra.runtime") || F.isIntrinsic() ||
+                 F.hasFnAttribute("lyra.runtime") || F.isIntrinsic() || F.hasComdat() ||
+                 (!F.hasLocalLinkage() && !F.hasExternalLinkage()) ||
                  F.getName() == "rust_eh_personality" || F.hasGC() ||
                  F.getAddressSpace() != 0 ||
                  specialABI(F.getAttributes(), F.arg_size());
@@ -297,6 +298,18 @@ bool ordinaryDeclaration(const Function &F) {
          !F.hasGC() && !unsafeAttributes(F.getAttributes());
 }
 
+bool unsupportedDeclarationMetadata(const Function &F) {
+  SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
+  F.getAllMetadata(Metadata);
+  // Clang attaches a DISubprogram to optimized declarations under -g.
+  // It describes the removed declaration, not a runtime ABI/effect contract.
+  // Original call-site debug locations remain on the rewritten calls.
+  for (const auto &Entry : Metadata)
+    if (Entry.first != LLVMContext::MD_dbg)
+      return true;
+  return false;
+}
+
 bool runtimeName(StringRef Name) {
   return Name == "GetLastError" || Name == "SetLastError" ||
          Name == "GetModuleHandleExW" || Name == "GetProcAddress" ||
@@ -322,7 +335,7 @@ Reason prepare(Module &M, const ImportSpec &Spec, Platform OS,
   if (OS == Platform::Unsupported)
     return UnsupportedTarget;
   Function &F = *P.Target;
-  if (!ordinaryDeclaration(F) || F.isUsedByMetadata() || F.hasMetadata() ||
+  if (!ordinaryDeclaration(F) || F.isUsedByMetadata() || unsupportedDeclarationMetadata(F) ||
       runtimeName(F.getName()) || !M.getModuleInlineAsm().empty())
     return UnsafeSymbol;
   if (OS == Platform::Windows && !F.hasDLLImportStorageClass())

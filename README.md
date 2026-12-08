@@ -1,44 +1,228 @@
 # Lyra
 
-Lyra obfuscates selected Rust crates through Cargo without changing their source.
-It transforms LLVM IR and can also clean up selected metadata in Windows PE outputs.
+Lyra obfuscates Rust crates through Cargo and C/C++ translation units through
+Clang, without changing application source. It transforms LLVM IR and can also
+clean up selected metadata in Windows PE outputs produced through the Cargo workflow.
 Obfuscation changes representation; it does not guarantee secrecy or detection evasion.
 
 ## Build and install
 
-Use **Rust 1.100.0**, **Python 3.12+**, and an exact **LLVM/Clang 23.1.6 development
-SDK** with static libraries and headers. You also need Git, CMake, Ninja, a native
-C++ compiler and your platform's SDK.
+Lyra requires **Rust 1.100.0**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6**
+SDK. The instructions below build LLVM from source, including Lyra's required
+compiler patch. You do **not** need an existing LLVM installation for this route.
 
-Prepare a private, patched LLVM installation, then build all three Lyra binaries:
+### What the LLVM directories mean
+
+| Directory | Meaning |
+|---|---|
+| **Stock SDK** (`--base-prefix`, optional) | An untouched upstream LLVM 23.1.6 installation containing `bin/llvm-config`, headers and static libraries. Not an LLVM source checkout or just its `bin` directory. |
+| **Private SDK** (`--prefix`) | The patched installation created for Lyra. `LLVM_SYS_231_PREFIX` points here; `LYRA_LLVM_BIN` points to its `bin` directory. |
+| **Work directory** (`--work-dir`) | Downloaded source and compiler build files. Keep it separate from both SDK directories. |
+
+“Absolute” simply means a complete path, such as `/home/alice/.local/opt/lyra-llvm-23.1.6`.
+The commands use `$HOME` or `$env:USERPROFILE` to create complete paths automatically.
+Use fresh directories: the builder refuses unrelated files or an SDK prepared with
+different inputs rather than overwriting them.
+
+### 1. Install prerequisites on Linux or macOS
+
+**Ubuntu 24.04:**
 
 ```sh
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-export RUSTUP_TOOLCHAIN=1.100.0
-export LLVM_SYS_231_PREFIX="<absolute-private-prefix>"
-python3 scripts/build_llvm.py --base-prefix "<absolute-stock-prefix>" \
-  --prefix "$LLVM_SYS_231_PREFIX" --jobs 4
-export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
-cargo build --release --locked --bins
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build python3 git curl \
+  ca-certificates xz-utils pkg-config libffi-dev libzstd-dev zlib1g-dev \
+  libxml2-dev libedit-dev libncurses-dev
+python3 --version
 ```
 
-On macOS, first set `export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"`.
-On Windows, use the [Visual Studio/PowerShell setup](AGENTS.md#windows-build-environment).
-The compiler patch is required; keep libraries, headers and tools on the same
-LLVM version. On Unix, keep the stock SDK installed because the private SDK links to it.
+**macOS:** install the Command Line Tools, then install [Homebrew](https://brew.sh/)
+if it is not already available:
 
-Keep `lyra`, `lyra_wrapper` and `lyra_linker` from the same build together.
-Optionally install them with `cargo install --path . --locked`.
-See the [build guide](AGENTS.md#toolchain-and-compiler-patch) for SDK requirements
-and full-source builds.
+```sh
+xcode-select --install
+# After the Command Line Tools installation finishes:
+brew install cmake ninja python@3.12 git
+export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+python3 --version
+```
+
+Continue with the following steps on either platform. Windows instructions follow
+in their own section.
+
+### 2. Install Rust and get Lyra
+
+If rustup is not installed, install it from the official Rust installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --default-toolchain none
+```
+
+Then prepare the pinned toolchain and checkout:
+
+```sh
+. "$HOME/.cargo/env"
+rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+export RUSTUP_TOOLCHAIN=1.100.0
+
+mkdir -p "$HOME/src"
+git clone https://github.com/hakaioffsec/lyra.git "$HOME/src/lyra"
+cd "$HOME/src/lyra"
+```
+
+### 3. Build the patched LLVM SDK
+
+```sh
+export LLVM_SYS_231_PREFIX="$HOME/.local/opt/lyra-llvm-23.1.6"
+python3 scripts/build_llvm.py \
+  --prefix "$LLVM_SYS_231_PREFIX" \
+  --work-dir "$HOME/.cache/lyra-llvm-23.1.6-build" \
+  --jobs 4
+
+export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
+"$LYRA_LLVM_BIN/llvm-config" --version
+"$LYRA_LLVM_BIN/clang" --version
+```
+
+The script downloads and verifies the pinned source archive, applies the compiler
+patch, builds LLVM/Clang and runs the compiler regressions. `llvm-config` must print
+`23.1.6`. This is a substantial compiler build; allow time and disk space, and
+reduce `--jobs` if memory is limited.
+
+Do not substitute an unpatched LLVM or a different patch release. Mixing LLVM
+libraries, headers and tools is unsupported.
+
+### 4. Build and install Lyra
+
+```sh
+cargo build --release --locked --bins
+cargo test --release --locked --bins
+cargo install --path . --locked
+
+lyra --help
+lyra ir --help
+lyra cc --help
+```
+
+The build produces `lyra`, `lyra_wrapper` and `lyra_linker`. Keep all three together
+and from the same build. `cargo install` puts them in `$HOME/.cargo/bin`; alternatively,
+run them directly from `target/release`.
+
+Keep the environment settings for later terminals:
+
+```sh
+export RUSTUP_TOOLCHAIN=1.100.0
+export LLVM_SYS_231_PREFIX="$HOME/.local/opt/lyra-llvm-23.1.6"
+export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
+# macOS only:
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+```
+
+### Windows: complete build from source
+
+Install Git, Python 3.12+, CMake, Ninja, rustup and **Visual Studio 2022 Build Tools**
+with the **Desktop development with C++** workload and a Windows SDK. For example,
+from PowerShell with [winget](https://learn.microsoft.com/windows/package-manager/winget/):
+
+```powershell
+winget install --id Git.Git --exact
+winget install --id Python.Python.3.12 --exact
+winget install --id Kitware.CMake --exact
+winget install --id Ninja-build.Ninja --exact
+winget install --id Rustlang.Rustup --exact
+winget install --id Microsoft.VisualStudio.2022.BuildTools --exact `
+  --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+After installation, open **x64 Native Tools Command Prompt for VS 2022**, then run
+`powershell` inside it. This gives PowerShell the real x64 compiler and Windows SDK
+environment; a regular PowerShell window is not sufficient.
+
+```powershell
+where.exe cl
+python --version
+rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+$env:RUSTUP_TOOLCHAIN = "1.100.0"
+
+New-Item -ItemType Directory -Force "$env:USERPROFILE\src" | Out-Null
+git clone https://github.com/hakaioffsec/lyra.git "$env:USERPROFILE\src\lyra"
+Set-Location "$env:USERPROFILE\src\lyra"
+
+$env:LLVM_SYS_231_PREFIX = "$env:USERPROFILE\lyra-tools\llvm-23.1.6"
+python scripts/build_llvm.py `
+  --prefix "$env:LLVM_SYS_231_PREFIX" `
+  --work-dir "$env:USERPROFILE\lyra-tools\llvm-23.1.6-build" `
+  --jobs 4
+$env:LYRA_LLVM_BIN = "$env:LLVM_SYS_231_PREFIX\bin"
+& "$env:LYRA_LLVM_BIN\llvm-config.exe" --version
+```
+
+Before building Lyra, match LLVM's static MSVC runtime and expose the SDK library
+directories to Rust. Run these commands in the same developer PowerShell:
+
+```powershell
+$flags = @("-C", "target-feature=+crt-static", "-Lnative=$env:LLVM_SYS_231_PREFIX\lib")
+$flags += ($env:LIB -split ";" | Where-Object { $_ } | ForEach-Object { "-Lnative=$_" })
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+
+cargo build --release --locked --bins
+cargo test --release --locked --bins
+cargo install --path . --locked
+lyra --help
+lyra cc --help
+```
+
+In a new developer terminal, restore `RUSTUP_TOOLCHAIN`, `LLVM_SYS_231_PREFIX`,
+`LYRA_LLVM_BIN` and the encoded Rust flags above. Keep the three `.exe` files together.
+
+### Faster alternative: reuse an exact stock SDK
+
+If you already have a complete, optimized LLVM 23.1.6 development SDK, the builder
+can rebuild just the affected code generation instead of all LLVM:
+
+```sh
+# This directory must already contain the extracted/installed stock SDK.
+STOCK="$HOME/.local/opt/llvm-23.1.6-stock"
+"$STOCK/bin/llvm-config" --version
+
+# Use different, fresh directories from the source-build route.
+export LLVM_SYS_231_PREFIX="$HOME/.local/opt/lyra-llvm-23.1.6-targeted"
+python3 scripts/build_llvm.py --base-prefix "$STOCK" \
+  --prefix "$LLVM_SYS_231_PREFIX" \
+  --work-dir "$HOME/.cache/lyra-llvm-23.1.6-targeted-build" --jobs 4
+export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
+```
+
+The stock SDK must contain static libraries and generated headers, not just
+`clang`. Official development archives are available from the
+[LLVM 23.1.6 release](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6).
+On Windows, use the `clang+llvm-23.1.6-x86_64-pc-windows-msvc` development archive,
+not the compiler-only installer; pass its extracted root as `--base-prefix` in
+developer PowerShell. On Unix, keep the stock SDK installed: unchanged files are linked.
+Never patch a shared stock installation in place.
 
 ## Use
 
-Start with a small set of passes and test the result:
+### Rust
+
+Create a small application outside Lyra's checkout and obfuscate it:
 
 ```sh
-target/release/lyra --project ./app --output ./app-obfuscated \
+cargo new --bin "$HOME/src/lyra-hello"
+lyra --project "$HOME/src/lyra-hello" --output "$HOME/src/lyra-hello-obf" \
   --string-enc --indirect-branch --seed 42
+"$HOME/src/lyra-hello-obf"
+```
+
+On Windows, use PowerShell paths and an `.exe` output:
+
+```powershell
+cargo new --bin "$env:USERPROFILE\src\lyra-hello"
+lyra --project "$env:USERPROFILE\src\lyra-hello" `
+  --output "$env:USERPROFILE\src\lyra-hello-obf.exe" --string-enc --seed 42
+& "$env:USERPROFILE\src\lyra-hello-obf.exe"
 ```
 
 - `--bin <name>` selects a binary in a multi-binary project.
@@ -47,10 +231,74 @@ target/release/lyra --project ./app --output ./app-obfuscated \
   replaces the default application-crate selection; host build dependencies stay untouched.
 - `--target <triple>` selects a target; the default is the host. Cross-compilation
   still needs that target's Rust standard library, linker and SDK.
-- `--seed <u64>` repeats transformation choices for fixed inputs, not necessarily
-  final binary bytes.
-- `--keep-temps` retains intermediate IR for inspection. Review it before sharing.
-- `--help` lists all options.
+
+### C and C++
+
+Use the prepared SDK's Clang to compile one translation unit at a time, then link
+normally with the Clang driver. Create `example.cpp` in a separate working directory:
+
+```cpp
+#include <cstdio>
+static const char message[] = "Hello from Lyra C++";
+int main() { return std::puts(message) < 0 ? 1 : 0; }
+```
+
+On Linux/macOS:
+
+```sh
+lyra cc --string-enc --constant-blind --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -std=c++17 -O2 -c example.cpp -o example.o
+"$LYRA_LLVM_BIN/clang++" example.o -o example
+./example
+```
+
+Use `clang` for C. On Windows:
+
+```powershell
+lyra cc --string-enc --constant-blind --seed 42 -- `
+  "$env:LYRA_LLVM_BIN\clang-cl.exe" /nologo /O2 /EHsc /c example.cpp /Foexample.obj
+& "$env:LYRA_LLVM_BIN\clang-cl.exe" /nologo example.obj /Feexample.exe
+.\example.exe
+```
+
+For a CMake project, run the following from the directory containing its
+`CMakeLists.txt` (Unix shell, Ninja generator):
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_C_COMPILER="$LYRA_LLVM_BIN/clang" \
+  -DCMAKE_CXX_COMPILER="$LYRA_LLVM_BIN/clang++" \
+  "-DCMAKE_C_COMPILER_LAUNCHER=lyra;cc;--string-enc;--constant-blind;--seed;42;--" \
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=lyra;cc;--string-enc;--constant-blind;--seed;42;--"
+cmake --build build
+```
+
+The launcher preserves the original frontend arguments and emits transformed
+objects with patched `llc`. It is not a GCC or MSVC `cl.exe` plugin. Ordinary
+link-only and compiler-query/preprocessing actions pass through without claiming
+obfuscation. Unsupported LTO, offloading, modules/PCH generation and combined
+source-compile-and-link actions are rejected rather than silently weakened.
+Use separate `-c`/`/c` compilation and linking.
+
+Debug metadata is retained unless `--strip-debug` is requested; transformed code
+may have less precise source mappings. C++ exceptions/RTTI stay enabled. Unsafe
+EH/frame constructs and coalesced definitions remain outside relevant pass subsets.
+Static C/C++ libraries can contain transformed objects; this is distinct from
+Rust's currently untransformed `staticlib` crate path.
+
+### LLVM IR
+
+```sh
+lyra ir --input input.ll --output output.ll --virtualize --seed 42
+```
+
+This processes textual LLVM 23 IR, not source code or arbitrary binary files.
+Use `lyra cc` for compiler-driver integration and object generation. PE post-link
+options belong to the Cargo delivery workflow, not `ir` or `cc`.
+
+For all frontends, `--seed <u64>` repeats transformation choices for fixed inputs,
+not necessarily final binary bytes. `--keep-temps` retains Cargo/compiler-launcher
+intermediates for inspection; review them before sharing. `--help` lists options.
 
 ## Passes
 
@@ -84,7 +332,7 @@ pre-initialization code remain plaintext.
 Import obfuscation needs explicit mappings:
 
 ```sh
-target/release/lyra --project ./app --output ./app-obfuscated \
+lyra --project ./app --output ./app-obfuscated \
   --import-obfuscate --import-map selected_export=provider_anchor
 ```
 
@@ -100,6 +348,19 @@ provider loaded. This is **explicit binding**, not transparent loader emulation.
   startup/shutdown paths. Cross-module exclusions need explicit boundaries.
 - POSIX requires PIC. Names and resolved targets remain recoverable.
 
+For C/C++, pass the same import options to both compiler and linker launchers.
+For example, invoke `lyra cc --import-obfuscate --import-map selected_export=provider_anchor -- clang++ ...`
+for each compilation and the final object-only link. CMake has corresponding
+`CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` settings.
+On Windows, CMake invokes `link.exe`/`lld-link.exe` directly: add `--linker`
+to the **linker** launcher only (for example, `lyra;cc;--linker;--import-obfuscate;--import-map;selected_export=provider_anchor;--`).
+This mode expands MSVC response files, rejects delay-load options for mapped
+imports, and keeps the original linker selection. Compiler launchers still use
+ordinary `lyra cc`.
+If linking manually without Lyra, supply `-ldl` on Linux or `kernel32.lib` on
+Windows as needed, and do not use delay-loaded imports. The compiler launcher
+cannot inspect a later link performed outside it.
+
 Read the [import safety rules](AGENTS.md#invariants) before enabling this option.
 
 ## Windows PE options
@@ -113,7 +374,7 @@ These run **after linking**, separately from the twelve IR passes:
 | `--jitter-section-sizes` | Adds bounded zero padding to an eligible terminal data section. |
 
 ```sh
-target/release/lyra --project ./app --output ./app-clean.exe \
+lyra --project ./app --output ./app-clean.exe \
   --target x86_64-pc-windows-msvc \
   --strip-rich-header --randomize-section-names --seed 42
 ```
@@ -128,17 +389,32 @@ Cargo's original output and DLL import libraries are preserved.
 
 Native CI covers **Linux x86-64, macOS ARM64 and Windows x86-64 MSVC**.
 Other target/artifact combinations need their own runtime validation.
-`staticlib` archives currently pass through **without obfuscation**.
+Rust `--crate-type staticlib` archives currently pass through **without obfuscation**.
 
 Passes can increase runtime, stack use, build time and binary size. Measure on
 your workload and test the final artifact on its intended platform before shipping.
 The VM is not a sandbox, and runtime strings, constants and targets remain recoverable.
 
+From the Lyra checkout on Linux/macOS:
+
 ```sh
 cargo test --release --locked --bins
+CHECKS="$(mktemp -d)"
 python3 scripts/ci_smoke.py --suite smoke --lyra "$PWD/target/release/lyra" \
-  --output "<new-absolute-output-directory>"
+  --output "$CHECKS/evidence"
 ```
+
+In the Windows developer PowerShell:
+
+```powershell
+cargo test --release --locked --bins
+$checks = Join-Path $env:TEMP ("lyra-checks-" + [guid]::NewGuid().ToString("N"))
+python scripts/ci_smoke.py --suite smoke --lyra "$PWD\target\release\lyra.exe" `
+  --output "$checks\evidence"
+```
+
+Use `--suite clang` for focused C/C++ checks. Each run needs a fresh output
+directory; logs and failing intermediates are retained there.
 
 Detailed eligibility, budgets and platform checks: [maintainer guide](AGENTS.md).
 Planned work: [roadmap](ROADMAP.md). Contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md).

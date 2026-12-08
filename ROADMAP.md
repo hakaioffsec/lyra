@@ -59,6 +59,107 @@ It composes with the other PE operations before signing; file/section-size-sensi
 consumers are unsupported. Finite padding choices do not imply unique builds or
 defeat size-based detection.
 
+## Research-driven priorities
+
+These are candidates to evaluate, not promised protection or enabled-by-default
+features. Keep a bounded supported subset, optimized native semantic tests and
+measured costs for each addition.
+
+### Frontends and selection
+
+- Extend qualification of the Clang C/C++ launcher and public textual-IR
+  interface, which share the existing pipeline without loading a plugin into
+  rustc. Preserve exceptions/RAII, RTTI/virtual calls, constructors, TLS,
+  COMDAT/inline identity and shared-library ABI boundaries across added targets.
+- Add per-function include/exclude controls and reproducible configuration for
+  Rust and C/C++. Do not confuse source annotations with a stable Rust attribute API.
+- Extend compiler-driver coverage only with real build-system regressions:
+  LTO, modules/PCH and offloading need separate contracts, not ignored flags.
+
+### Highest-value transformation candidates
+
+- **Field/GEP-offset obfuscation:** obscure eligible structure and buffer offsets.
+  Preserve pointer provenance, address spaces, index widths, alignment and
+  `inbounds` semantics; do not simply enable ordinary literal blinding on GEPs.
+- **Indirect global/alias access:** obscure selected references through bounded
+  pointer-based access structures. Preserve provenance, alias/effect contracts,
+  TLS exclusions and startup behavior; extra indirection is not data encryption.
+- **Read-only data/array encoding:** protect eligible non-string tables and
+  constant arrays, including explicitly supported copy operations. Bound decoding
+  cost and handle escaping addresses, aliases, initialization and concurrency.
+- **VM super-instructions and handler diversification:** fuse bounded operation
+  sequences and diversify handler implementations. Preserve reached-only effects,
+  typed pointers and native call behavior; measure dispatch savings and code growth.
+- **Bounded block duplication:** diversify equivalent regions within a function,
+  distinct from whole-function cloning. Repair PHIs/dominance and preserve effects;
+  do not import external RNG calls or shared runtime state merely to choose a path.
+  Basic-block splitting is a composition tool, not independent protection evidence.
+- **Selective function merging:** combine small compatible private functions
+  behind a shared dispatcher. Start with non-address-taken, compatible signatures;
+  recursion, callbacks, ABI attributes and unwinding require explicit qualification.
+
+### Existing-pass upgrades
+
+- Add bounded source-switch eligibility to control-flow flattening. Native
+  indirect branching and VM switch support do not already provide this coverage.
+- Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
+  Rust `'static` references, thread safety and startup boundaries. Do not promise
+  memory secrecy after decoding.
+- Add eligible UTF-16/UTF-32 string coverage, particularly for Windows and C++;
+  recognize literal storage without treating arbitrary integer arrays as strings.
+- Evaluate constant-argument specialization as a bounded alternative cloning mode,
+  not a new stage or a reason to change argument evaluation. Check that useful
+  variants survive optimization and justify their code-size cost.
+- Investigate broader VM operations and outlining regions only with semantic
+  proofs and optimized runtime tests. Preserve current conservative exclusions.
+- Explore richer integer representations/nonlinear MBA as an alternative mode,
+  not a reason to weaken definedness checks or stack equivalent MBA stages.
+
+### Deferred experiments
+
+- SIMD-based representation changes and integer-in-floating-point carriers need
+  target-feature, floating-environment, poison and cost analysis. They are not
+  blanket support for obfuscating arbitrary floating-point source operations.
+- Function wrappers, parameter packing and calling-convention diversification
+  need a demonstrated benefit beyond existing outlining/cloning/indirect calls,
+  with preserved public ABI and controlled stack/call overhead.
+- Evaluate keyed/distributed dispatcher variants within existing CFG passes,
+  keeping state per invocation and respecting memory/concurrency attributes.
+  Added volatile loads or runtime keys are not secrecy guarantees.
+- Explore function/instruction layout diversification before final linking.
+  Preserve dependencies, COMDAT/ODR rules and constructor ordering; verify final
+  native layout instead of assuming LLVM or the linker retains textual order.
+- Module-wide continuation-based flattening is high risk: logical frames,
+  allocation failure, recursion, reentry, thread safety and unwind cleanup need
+  their own runtime contract.
+- Anti-debug/anti-hook behavior remains lower priority than correctness and
+  coverage. Platform-specific probes, forced exits and stack-confusion tricks
+  must not be presented as transparent or portable transformations.
+- PE section reordering remains deferred pending a conforming design. Raw-only
+  permutation violates the documented RVA ordering requirement; loader tolerance
+  on a tested system is not general PE compliance. Entry-point relocation is separate.
+
+### Reference implementations
+
+- [Amice](https://github.com/fuqiuluo/amice): alias/field-offset access, string
+  modes, VM profiles and function-level selection. Check its language support
+  matrix: custom calling conventions are a placeholder, and several C++ features
+  are not Rust-qualified.
+- [Ensia](https://github.com/Apich-Organization/ensia): SIMD representations,
+  wrappers and constant/MBA variations. Treat strength claims as hypotheses.
+- [eShard OLLVM](https://github.com/eshard/obfuscator-llvm): Rust/Clang plugin
+  integration and classic splitting/BCF/substitution baselines.
+- [YANSOllvm](https://github.com/emc2314/YANSOllvm): array encoding, super-operations,
+  function merging and experimental module-wide flattening; its documented
+  concurrency/EH gaps are part of the comparison.
+- [O-MVLL](https://github.com/open-obfuscator/o-mvll): field access, block
+  duplication and fine-grained policy; primarily a mobile Clang reference.
+- [Hikari](https://github.com/HikariObfuscator/Hikari): deprecated historical
+  reference, not a current toolchain compatibility baseline.
+
+Review file-level licenses before porting code. Project labels, pass counts and
+published feature lists are not independent correctness or resilience evidence.
+
 ## Compatibility and correctness
 
 - Track the upstream CodeGenPrepare fix and remove the local patch only after

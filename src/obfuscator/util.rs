@@ -19,7 +19,7 @@
 #![allow(dead_code)]
 
 use inkwell::attributes::AttributeLoc;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode};
 
 /// Native execution fixtures need the host ABI and symbol mangling, not only
@@ -51,6 +51,9 @@ pub(crate) fn set_native_test_target(module: &Module) {
 ///
 /// Skip rules:
 /// - Declarations (no body).
+/// - COMDAT and non-unique definitions (weak/linkonce/available-externally).
+///   Private tables or blockaddresses must not outlive a discarded definition,
+///   and randomized bodies must not violate ExactMatch/SameSize selection.
 /// - Virtualized functions (`lyra.vm`): their interpreter and register state
 ///   form one execution model, not new candidates for subsequent passes.
 /// - Generated runtime helpers (`lyra.runtime`), whose loader contracts must
@@ -67,6 +70,11 @@ pub(crate) fn set_native_test_target(module: &Module) {
 ///   specific shape.
 pub fn should_skip_function(function: &FunctionValue) -> bool {
     if function.count_basic_blocks() == 0
+        || !matches!(
+            function.get_linkage(),
+            Linkage::External | Linkage::Internal | Linkage::Private
+        )
+        || !unsafe { llvm_sys::comdat::LLVMGetComdat(function.as_value_ref()) }.is_null()
         || function
             .get_string_attribute(AttributeLoc::Function, "lyra.vm")
             .is_some()
@@ -147,4 +155,80 @@ pub fn verify_module(module: &Module) -> anyhow::Result<()> {
     module
         .verify()
         .map_err(|e| anyhow::anyhow!("module verification failed: {}", e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obfuscator::{
+        advanced_mba, block_outline, constant_blinding, control_flow_flatten, indirect_branch,
+        indirect_call, mba, opaque_predicates, shuffle_blocks,
+    };
+    use inkwell::context::Context;
+    use inkwell::memory_buffer::MemoryBuffer;
+
+    #[test]
+    fn coalesced_definitions_retain_bodies_and_have_no_private_tables() {
+        type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
+        let passes: [Pass; 9] = [
+            advanced_mba::apply,
+            block_outline::apply,
+            constant_blinding::apply,
+            control_flow_flatten::apply,
+            indirect_branch::apply,
+            indirect_call::apply,
+            mba::apply,
+            opaque_predicates::apply,
+            shuffle_blocks::apply,
+        ];
+        let mut ir = String::from(
+            "$any = comdat any\n$exact = comdat exactmatch\n$sized = comdat samesize\n\
+             declare i32 @callee(i32)\n",
+        );
+        for (index, (linkage, group)) in [
+            ("linkonce", ""),
+            ("linkonce_odr", ""),
+            ("weak", ""),
+            ("weak_odr", ""),
+            ("available_externally", ""),
+            ("", "comdat($any)"),
+            ("", "comdat($exact)"),
+            ("", "comdat($sized)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ir.push_str(&format!(
+                "define {linkage} i32 @f{index}(i32 noundef %x, i32 noundef %y) {group} {{\n\
+                 entry:\n%a = add i32 %x, %y\n%c = icmp eq i32 %a, 42\n\
+                 br i1 %c, label %yes, label %no\n\
+                 yes:\n%r = call i32 @callee(i32 %a)\nret i32 %r\n\
+                 no:\n%v = xor i32 %a, 12345\nret i32 %v\n}}\n"
+            ));
+        }
+        for pass in passes {
+            let context = Context::create();
+            let mut bytes = ir.as_bytes().to_vec();
+            bytes.push(0);
+            let mut module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes,
+                    "coalesced-functions",
+                ))
+                .unwrap();
+            module.verify().unwrap();
+            let before = module.print_to_string();
+            pass(&context, &mut module).unwrap();
+            module.verify().unwrap();
+            assert_eq!(module.print_to_string(), before);
+            // Ordinary exported definitions must remain eligible.
+            let external =
+                module.add_function("exported", context.void_type().fn_type(&[], false), None);
+            let block = context.append_basic_block(external, "entry");
+            let builder = context.create_builder();
+            builder.position_at_end(block);
+            builder.build_return(None).unwrap();
+            assert!(!should_skip_function(&external));
+        }
+    }
 }

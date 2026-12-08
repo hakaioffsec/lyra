@@ -1,0 +1,1059 @@
+// Copyright (c) 2025 Hakai Offensive Security.
+// Licensed under GNU GPL version 3 or later (see LICENSE).
+// Generated-output permission: see LICENSE-EXCEPTION.md.
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::Parser;
+
+use crate::ir::{self, PassOptions};
+use crate::workdir::WorkDir;
+
+#[path = "import_link_options.rs"]
+mod import_link_options;
+
+#[path = "linker_response.rs"]
+mod linker_response;
+
+const LLVM_VERSION: &str = "23.1.6";
+const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "lyra cc",
+    about = "Transform a single Clang C/C++ object compilation; pass probes and linking through"
+)]
+struct CcArgs {
+    #[command(flatten)]
+    passes: PassOptions,
+    /// Reproducible transformation seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Retain private original/transformed LLVM IR and backend output.
+    #[arg(long)]
+    keep_temps: bool,
+    /// Explicitly discard debug metadata (otherwise preserve requested debug info).
+    #[arg(long)]
+    strip_debug: bool,
+    /// Run a direct MSVC-style link.exe/lld-link launcher (no IR compilation).
+    #[arg(long)]
+    linker: bool,
+    /// Compiler (or MSVC linker with --linker), followed by its arguments.
+    #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM ARG...")]
+    compiler: Vec<OsString>,
+}
+
+pub(crate) fn run(raw: &[OsString]) -> Result<()> {
+    let args = match CcArgs::try_parse_from(
+        std::iter::once(OsString::from("lyra cc")).chain(raw.iter().cloned()),
+    ) {
+        Ok(args) => args,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            error.print()?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    args.passes.validate()?;
+    if args.linker {
+        return direct_msvc_link(&args);
+    }
+    let sdk = Sdk::resolve(&args.compiler[0])?;
+    let driver_args = &args.compiler[1..];
+    // Driver probes must remain probes, even if they describe a compile action.
+    if driver_args.iter().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("-###" | "--version" | "--help" | "-help" | "/?")
+        )
+    }) {
+        return execute(Command::new(&sdk.driver).args(driver_args), "Clang probe");
+    }
+    let output = Command::new(&sdk.driver)
+        .arg("-###")
+        .args(driver_args)
+        .output()
+        .context("start pinned Clang driver planning (-###)")?;
+    let text = std::str::from_utf8(&output.stderr)
+        .context("Clang driver plan is not UTF-8; non-UTF-8 job paths are unsupported")?;
+    ensure!(
+        output.status.success(),
+        "Clang driver planning failed ({}):\n{text}",
+        output.status
+    );
+    let plan = Plan::parse(text)?;
+    let frontends: Vec<_> = plan
+        .jobs
+        .iter()
+        .filter(|job| job.iter().any(|arg| arg == "-cc1"))
+        .collect();
+    if frontends.is_empty() {
+        if plan.jobs.is_empty() {
+            return execute(Command::new(&sdk.driver).args(driver_args), "Clang probe");
+        }
+        ensure!(plan.jobs.len() == 1 && is_linker(&plan.jobs[0][0]),
+            "unsupported Clang action: expected one C/C++ frontend or a link-only job (assembly/offloading is unsupported)");
+        return link(&sdk, driver_args, &plan, args.passes.import_obfuscate);
+    }
+    if frontends.len() == plan.jobs.len()
+        && frontends.iter().all(|job| {
+            job.iter()
+                .any(|arg| matches!(arg.as_str(), "-E" | "-Eonly" | "-fsyntax-only"))
+        })
+    {
+        return execute(
+            Command::new(&sdk.driver).args(driver_args),
+            "Clang preprocessing/dependency/syntax check",
+        );
+    }
+    ensure!(plan.jobs.len() == 1 && frontends.len() == 1,
+        "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver");
+    let job = frontends[0];
+    ensure!(job.iter().any(|arg| arg == "-emit-obj"),
+        "unsupported Clang emission mode: only -c (/c) C/C++ object compilation is transformed; LLVM emission, assembly, PCH and modules are unsupported");
+    ensure!(
+        fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
+            == fs::canonicalize(&sdk.driver)?,
+        "driver selected a frontend outside the prepared LLVM SDK"
+    );
+    let backend = Backend::from_job(job)?;
+    if args.passes.import_obfuscate {
+        require_import_pic(&backend)?;
+    }
+    emit_driver_diagnostics(text);
+    let output_path = PathBuf::from(required_value(job, "-o")?);
+    let source = PathBuf::from(job.last().context("missing Clang source input")?);
+    ensure!(
+        source != Path::new("-") && output_path != Path::new("-"),
+        "stdin sources and stdout object output are unsupported; use explicit source/object paths"
+    );
+    ensure!(
+        !source.as_os_str().is_empty() && !output_path.as_os_str().is_empty(),
+        "empty source/object path"
+    );
+    ensure!(
+        fs::metadata(&source)
+            .with_context(|| format!("inspect source {}", source.display()))?
+            .is_file(),
+        "source input must be a regular file, not stdin, a device or a pipe"
+    );
+    ensure!(
+        !output_path.exists() || fs::metadata(&output_path)?.is_file(),
+        "object output must be a regular file path, not stdout, a device or a directory"
+    );
+    ir::reject_alias(&source, &output_path)?;
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    // Creating a parent can make new/../source resolve to the input.
+    ir::reject_alias(&source, &output_path)?;
+    for flag in ["-dependency-file", "-serialize-diagnostic-file"] {
+        if let Some(side_output) = value(job, flag) {
+            let side_output = Path::new(side_output);
+            ir::reject_alias(&source, side_output)?;
+            ensure!(destination_identity(&output_path)? != destination_identity(side_output)?,
+                "{flag} aliases the object output; refusing to overwrite it before successful code generation");
+            if output_path.exists() {
+                ir::reject_alias(&output_path, side_output)?;
+            }
+        }
+    }
+    let original = work.path().join("original.ll");
+    let transformed = work.path().join("transformed.ll");
+    let object = work.path().join("output.o");
+    if let Some(seed) = args.seed {
+        std::env::set_var("LYRA_SEED", seed.to_string());
+    }
+    let mut frontend = Command::new(&job[0]);
+    let mut index = 1;
+    while index < job.len() {
+        match job[index].as_str() {
+            "-emit-obj" => {
+                frontend.arg("-emit-llvm");
+            }
+            "-o" => {
+                frontend.arg("-o").arg(&original);
+                index += 1;
+            }
+            other => {
+                frontend.arg(other);
+            }
+        }
+        index += 1;
+    }
+    execute(&mut frontend, "Clang LLVM frontend")?;
+    ir::process_file(&original, &transformed, &args.passes, args.strip_debug)
+        .context("transform Clang LLVM IR")?;
+    execute(
+        Command::new(&sdk.llc)
+            .args(&backend.args)
+            .arg(&transformed)
+            .arg("-o")
+            .arg(&object),
+        "patched LLVM llc",
+    )?;
+    ensure!(
+        object.is_file(),
+        "patched llc did not produce an object file"
+    );
+    fs::rename(&object, &output_path)
+        .with_context(|| format!("atomically publish object {}", output_path.display()))?;
+    Ok(())
+}
+
+struct Sdk {
+    driver: PathBuf,
+    llc: PathBuf,
+}
+
+impl Sdk {
+    fn resolve(requested: &OsStr) -> Result<Self> {
+        let bin = PathBuf::from(std::env::var_os("LYRA_LLVM_BIN")
+            .context("lyra cc requires LYRA_LLVM_BIN pointing to the prepared LLVM 23.1.6 SDK's bin directory")?)
+            .canonicalize().context("resolve LYRA_LLVM_BIN")?;
+        let receipt_path = bin
+            .parent()
+            .context("LLVM bin has no SDK prefix")?
+            .join(".lyra-llvm-sdk.json");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).with_context(|| {
+                format!(
+                    "read prepared SDK receipt {}; run scripts/build_llvm.py",
+                    receipt_path.display()
+                )
+            })?)?;
+        validate_receipt(&receipt)?;
+        let requested_path = Path::new(requested);
+        let name = requested_path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("compiler name must be UTF-8")?;
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        ensure!(
+            matches!(name, "clang" | "clang++" | "clang-cl"),
+            "expected clang, clang++, or clang-cl from LYRA_LLVM_BIN, not {name}"
+        );
+        let driver = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        if requested_path.components().count() > 1 {
+            ensure!(
+                requested_path
+                    .canonicalize()
+                    .context("resolve requested Clang")?
+                    == driver.canonicalize().context("resolve SDK Clang")?,
+                "requested compiler does not match LYRA_LLVM_BIN; use the prepared SDK's {name}"
+            );
+        }
+        let llc = bin.join(format!("llc{}", std::env::consts::EXE_SUFFIX));
+        require_version(&driver, "clang version ")?;
+        require_version(&llc, "LLVM version ")?;
+        Ok(Self { driver, llc })
+    }
+}
+
+fn validate_receipt(receipt: &serde_json::Value) -> Result<()> {
+    let identity = &receipt["identity"];
+    ensure!(receipt["complete"] == true
+        && matches!(identity["schema"].as_u64(), Some(2 | 3))
+        && identity["version"] == LLVM_VERSION
+        && identity["patch_sha256"] == PATCH_SHA256
+        && matches!(identity["mode"].as_str(), Some("source" | "targeted"))
+        && receipt["regressions"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item == "static_alloca") && items.iter().any(|item| item == "nonstatic_control")
+        }), "LLVM SDK receipt is incomplete or does not identify Lyra's required LLVM 23.1.6 compiler patch; prepare it with scripts/build_llvm.py");
+    Ok(())
+}
+
+fn require_version(tool: &Path, marker: &str) -> Result<()> {
+    let output = Command::new(tool)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("inspect {} version", tool.display()))?;
+    let text = std::str::from_utf8(&output.stdout).context("tool version is not UTF-8")?;
+    ensure!(
+        output.status.success()
+            && text.lines().any(|line| line
+                .split_once(marker)
+                .is_some_and(|(_, tail)| tail.split_whitespace().next() == Some(LLVM_VERSION))),
+        "{} must report exact LLVM/Clang {LLVM_VERSION}, matching the prepared SDK",
+        tool.display()
+    );
+    Ok(())
+}
+
+fn execute(command: &mut Command, stage: &str) -> Result<()> {
+    let status = command.status().with_context(|| format!("start {stage}"))?;
+    ensure!(status.success(), "{stage} failed ({status})");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Plan {
+    jobs: Vec<Vec<String>>,
+    target: Option<String>,
+}
+
+impl Plan {
+    fn parse(text: &str) -> Result<Self> {
+        let mut jobs = Vec::new();
+        let mut target = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("Target: ") {
+                target = Some(value.trim().to_owned());
+            } else if line.starts_with('"') {
+                let argv = shlex::split(line)
+                    .context("invalid quoting in Clang -### job; no shell commands are executed")?;
+                ensure!(
+                    !argv.is_empty() && !argv[0].is_empty(),
+                    "empty Clang driver job"
+                );
+                jobs.push(argv);
+            }
+        }
+        Ok(Self { jobs, target })
+    }
+}
+
+fn is_linker(program: &str) -> bool {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    matches!(
+        name,
+        "ld" | "ld.lld" | "ld64.lld" | "ld.gold" | "ld.bfd" | "link" | "lld-link" | "lld"
+    ) || name.ends_with("-ld")
+        || name.ends_with("-ld.lld")
+}
+
+fn direct_msvc_link(args: &CcArgs) -> Result<()> {
+    let program = &args.compiler[0];
+    let name = Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("MSVC linker name must be UTF-8")?
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(
+            name.as_str(),
+            "link" | "link.exe" | "lld-link" | "lld-link.exe"
+        ),
+        "--linker expects link.exe or lld-link, not {name}"
+    );
+    if args.passes.import_obfuscate {
+        validate_msvc_link_environment()?;
+    }
+    let expanded = msvc_link_arguments(&args.compiler[1..], args.passes.import_obfuscate)?;
+    let output = expanded.iter().rev().find_map(|arg| {
+        let (key, value) = arg.split_once(':')?;
+        (key.eq_ignore_ascii_case("/out") || key.eq_ignore_ascii_case("-out"))
+            .then_some(Path::new(value))
+    });
+    let parent = output
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    let response = work.path().join("link.rsp");
+    // Execute the validated expansion, not the original files a second time.
+    // A private response also avoids Windows' process command-line length limit.
+    linker_response::write_response_file(&response, &expanded, true)?;
+    execute(
+        Command::new(program).arg(format!("@{}", response.display())),
+        "MSVC link",
+    )
+}
+
+fn msvc_link_arguments(raw: &[OsString], imports: bool) -> Result<Vec<String>> {
+    let args = raw
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .context("non-UTF-8 linker argument")
+                .map(str::to_owned)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut expanded = expand_msvc_responses(args, &mut Vec::new())?;
+    if imports {
+        validate_import_link_options("windows-msvc", &expanded)?;
+        if !expanded.iter().any(|arg| {
+            arg.rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("kernel32.lib"))
+        }) {
+            expanded.push("kernel32.lib".into());
+        }
+    }
+    Ok(expanded)
+}
+
+fn expand_msvc_responses(args: Vec<String>, active: &mut Vec<PathBuf>) -> Result<Vec<String>> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.strip_prefix('@') {
+            let path = fs::canonicalize(path)
+                .with_context(|| format!("resolve linker response {path}"))?;
+            ensure!(
+                active.len() < 32 && !active.contains(&path),
+                "recursive or excessively nested linker response: {}",
+                path.display()
+            );
+            let bytes = fs::read(&path)
+                .with_context(|| format!("read linker response {}", path.display()))?;
+            let tokens = linker_response::tokenize_response_file(
+                &linker_response::decode_response_bytes(&bytes),
+            );
+            active.push(path);
+            expanded.extend(expand_msvc_responses(tokens, active)?);
+            active.pop();
+        } else {
+            expanded.push(arg);
+        }
+    }
+    Ok(expanded)
+}
+
+fn validate_msvc_link_environment() -> Result<()> {
+    ensure!(["LINK", "_LINK_"].iter().all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty())),
+        "--import-obfuscate cannot validate hidden LINK/_LINK_ environment options; pass linker flags visibly");
+    Ok(())
+}
+
+fn link(sdk: &Sdk, raw: &[OsString], plan: &Plan, imports: bool) -> Result<()> {
+    let mut command = Command::new(&sdk.driver);
+    if !imports {
+        return execute(command.args(raw), "Clang link");
+    }
+    let target = plan
+        .target
+        .as_deref()
+        .context("cannot identify link target for --import-obfuscate")?;
+    ensure!(!raw.iter().any(|arg| arg == "--"), "--import-obfuscate link launcher cannot append loader libraries after a driver -- separator");
+    validate_import_link_options(target, &plan.jobs[0][1..])?;
+    if target.contains("windows") {
+        validate_msvc_link_environment()?;
+        let linker = Path::new(&plan.jobs[0][0])
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or("");
+        if matches!(linker, "link" | "lld-link") {
+            // -Xlinker works in both GNU and CL driver modes. Put it
+            // before user arguments so even a response-file /link cannot
+            // turn it into an unrecognized link.exe option.
+            command.args(["-Xlinker", "kernel32.lib"]).args(raw);
+        } else {
+            command.args(raw).arg("-lkernel32");
+        }
+    } else if target.contains("apple") || target.contains("darwin") {
+        command.args(raw).arg("-lSystem");
+    } else if target.contains("linux") {
+        command.args(raw).arg("-ldl");
+    } else {
+        bail!("unsupported import-loader link target: {target}");
+    }
+    execute(&mut command, "Clang link")
+}
+
+fn validate_import_link_options(target: &str, args: &[String]) -> Result<()> {
+    for arg in args {
+        ensure!(
+            !arg.starts_with('@') && !arg.starts_with("-Wl,@") && arg != "-filelist",
+            "--import-obfuscate rejects hidden linker response/file-list indirection"
+        );
+        if target.contains("windows") {
+            ensure!(
+                !import_link_options::has_windows_delay_load(arg),
+                "--import-obfuscate does not support Windows delay-load configuration"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn require_import_pic(backend: &Backend) -> Result<()> {
+    ensure!(backend.triple.contains("windows") || backend.relocation == "pic",
+        "--import-obfuscate requires resolved PIC on POSIX; compile with -fPIC or -fPIE (do not override it with -fno-pic)");
+    Ok(())
+}
+
+fn emit_driver_diagnostics(plan: &str) {
+    // Jobs are executed directly below, not through another driver. Preserve
+    // driver diagnostics (including unused-option warnings) without printing
+    // the synthetic -### command listing or its version banner.
+    for line in plan.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('"')
+            || trimmed == "(in-process)"
+            || trimmed.contains("clang version ")
+            || [
+                "Target: ",
+                "Thread model: ",
+                "InstalledDir: ",
+                "Configuration file: ",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            continue;
+        }
+        eprintln!("{line}");
+    }
+}
+
+fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .rev()
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+fn required_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str> {
+    value(args, flag).with_context(|| format!("Clang plan lacks required {flag}"))
+}
+
+struct Backend {
+    args: Vec<String>,
+    triple: String,
+    relocation: String,
+}
+
+impl Backend {
+    fn from_job(job: &[String]) -> Result<Self> {
+        ensure!(!job.iter().any(|arg| arg.starts_with('@')),
+            "unresolved frontend response indirection; compiler responses must be resolved by the driver");
+        let language = required_value(job, "-x")?;
+        ensure!(matches!(language, "c" | "c++" | "cpp-output" | "c++-cpp-output"),
+            "unsupported frontend language {language}; only ordinary C/C++ translation units are supported");
+        let triple = required_value(job, "-triple")?.to_owned();
+        ensure!(
+            triple.starts_with("x86_64-")
+                || triple.starts_with("aarch64-")
+                || triple.starts_with("arm64-"),
+            "unsupported object target {triple}; this frontend supports x86_64 and AArch64 plans"
+        );
+        let relocation = value(job, "-mrelocation-model")
+            .unwrap_or("static")
+            .to_owned();
+        let mut args = vec![
+            "-filetype=obj".to_owned(),
+            format!("-mtriple={triple}"),
+            format!("-relocation-model={relocation}"),
+            "-O0".to_owned(),
+        ];
+        args.push("--non-global-value-max-name-size=-1".to_owned());
+        for (cc1, llc) in [
+            ("-target-cpu", "-mcpu"),
+            ("-target-abi", "-target-abi"),
+            ("-tune-cpu", "-mtune"),
+        ] {
+            if let Some(value) = value(job, cc1) {
+                args.push(format!("{llc}={value}"));
+            }
+        }
+        let features: Vec<_> = job
+            .windows(2)
+            .filter(|pair| pair[0] == "-target-feature")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        if !features.is_empty() {
+            args.push(format!("-mattr={}", features.join(",")));
+        }
+        // cc1's absent -faddrsig means false, while llc's default is target
+        // dependent. Make the resolved setting explicit in both directions.
+        args.push(format!(
+            "-addrsig={}",
+            job.iter().any(|arg| arg == "-faddrsig")
+        ));
+        args.push(format!(
+            "-enable-tlsdesc={}",
+            job.iter().any(|arg| arg == "-enable-tlsdesc")
+        ));
+        let mut index = 1;
+        while index + 1 < job.len() {
+            let arg = job[index].as_str();
+            match arg {
+                "-O0" | "-O1" | "-O2" | "-O3" => args[3] = arg.to_owned(),
+                "-Os" | "-Oz" => args[3] = "-O2".to_owned(),
+                "-Og" => args[3] = "-O1".to_owned(),
+                "-ffunction-sections" => args.push("-function-sections".into()),
+                "-fdata-sections" => args.push("-data-sections".into()),
+                "-mrelax-all" => args.push("-mc-relax-all".into()),
+                "-mstackrealign" => args.push("-stackrealign".into()),
+                "-femulated-tls" => args.push("-emulated-tls".into()),
+                "-gstrict-dwarf" => args.push("-strict-dwarf".into()),
+                "-fno-zero-initialized-in-bss" => args.push("-nozero-initialized-in-bss".into()),
+                _ if arg.starts_with("-mframe-pointer=") => {
+                    args.push(arg.replacen("-mframe-pointer=", "-frame-pointer=", 1))
+                }
+                _ if arg.starts_with("-exception-model=") => args.push(arg.to_owned()),
+                _ if arg.starts_with("-mcmodel=") => {
+                    args.push(arg.replacen("-mcmodel=", "-code-model=", 1))
+                }
+                _ if arg.starts_with("-mlarge-data-threshold=") => {
+                    args.push(arg.replacen("-mlarge-data-threshold=", "-large-data-threshold=", 1))
+                }
+                _ if arg.starts_with("-dwarf-version=") => args.push(arg.to_owned()),
+                _ if arg.starts_with("-debugger-tuning=") => {
+                    args.push(arg.replacen("-debugger-tuning=", "-debugger-tune=", 1))
+                }
+                "-mllvm" => {
+                    index += 1;
+                    let option = job.get(index).context("missing -mllvm option")?;
+                    ensure!(matches!(option.as_str(), "-x86-asm-syntax=intel" | "-x86-asm-syntax=att"),
+                        "unsupported backend option -mllvm {option}; refusing to silently drop code generation controls");
+                    args.push(option.clone());
+                }
+                _ => {
+                    reject_unsupported_codegen(arg)?;
+                    // Do not mistake include paths, macro values or Make
+                    // targets for compiler options.
+                    if takes_frontend_value(arg) {
+                        index += 1;
+                    }
+                }
+            }
+            index += 1;
+        }
+        Ok(Self {
+            args,
+            triple,
+            relocation,
+        })
+    }
+}
+
+fn reject_unsupported_codegen(arg: &str) -> Result<()> {
+    // These driver defaults are frontend/IR metadata, not enabled LTO or
+    // coverage instrumentation. In particular clang-cl emits the first even
+    // for ordinary non-LTO /c compilations.
+    if arg == "-flto-visibility-public-std" || arg.starts_with("-fcoverage-compilation-dir=") {
+        return Ok(());
+    }
+    // These modes need extra jobs, side outputs or backend state that is not
+    // represented by ordinary frontend IR. Do not pretend they survive llc.
+    const PREFIXES: &[&str] = &[
+        "-flto",
+        "-fembed-bitcode",
+        "-fmodule",
+        "-fimplicit-module",
+        "-fprebuilt-module",
+        "-include-pch",
+        "-include-pth",
+        "-emit-pch",
+        "-emit-module",
+        "-fopenmp",
+        "-fopenacc",
+        "-fcuda",
+        "-fhip",
+        "-fsycl",
+        "-fprofile",
+        "-fcoverage",
+        "-ftest-coverage",
+        "-fcs-profile",
+        "-fmemory-profile",
+        "-fsanitize",
+        "-fxray",
+        "-fpatchable-function",
+        "-fsplit-machine",
+        "-fbasic-block-sections",
+        "-funique-basic-block",
+        "-fbasic-block-address",
+        "-fstack-size-section",
+        "-fstack-usage",
+        "-fcall-graph",
+        "-fembed-offload",
+        "-foffload",
+        "-fthinlto",
+        "-fembed-object",
+        "-foptimization-record",
+        "-opt-record",
+        "-split-dwarf",
+        "-gsplit-dwarf",
+        "-fexperimental-new-pass-manager",
+        "-flegacy-pass-manager",
+        "-fno-integrated-as",
+        "-no-integrated-as",
+        "-fglobal-isel",
+        "-fexperimental-isel",
+        "-faddrsig=",
+        "-falign-functions",
+        "-falign-loops",
+        "-falign-jumps",
+        "-falign-labels",
+        "-fno-unique-section-names",
+        "-fstack-clash-protection",
+        "-fstack-check",
+        "-fzero-call-used-regs",
+        "-ftrivial-auto-var-init-stop-after",
+        "-objc",
+        "-load",
+        "-plugin",
+        "-add-plugin",
+        "-ast-merge",
+        "-working-directory",
+        "-fpass-plugin",
+        "-fdebug-pass-manager",
+        "-ftime-trace",
+        "-ftime-report",
+        "-stats-file",
+        "-finstrument",
+        "-pg",
+        "-coverage-",
+        "-dump-coverage",
+        "-stack-usage-file",
+        "-fexperimental-call-graph",
+        "-fpartition-static-data",
+        "-fseparate-named-sections",
+        "-fpch",
+        "-fno-use-init-array",
+        "-fno-emulated-tls",
+        "-fsplit-stack",
+        "-fenable-new-pm-codegen",
+        "-fno-enable-new-pm-codegen",
+        "-compress-debug-sections",
+        "-gdwarf64",
+        "-gcodeview-ghash",
+        "--gsframe",
+        "-fforce-dwarf-frame",
+        "-femit-dwarf-unwind",
+        "-dwarf-ext-refs",
+        "-fno-dwarf",
+        "-dependency-dot",
+        "-header-include-file",
+        "-module-dependency-dir",
+        "-fmodules-cache-path",
+    ];
+    ensure!(!PREFIXES.iter().any(|prefix| arg.starts_with(prefix)),
+        "unsupported Clang code generation mode {arg}; use ordinary non-LTO C/C++ -c (/c) compilation");
+    if arg.starts_with("-m")
+        && !matches!(
+            arg,
+            "-main-file-name"
+                | "-mrelocation-model"
+                | "-mconstructor-aliases"
+                | "-mthread-model"
+                | "-mms-bitfields"
+        )
+    {
+        bail!("unsupported resolved backend control {arg}; refusing to lose target/code-generation semantics");
+    }
+    Ok(())
+}
+
+fn takes_frontend_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-triple"
+            | "-target-cpu"
+            | "-target-abi"
+            | "-target-feature"
+            | "-tune-cpu"
+            | "-target-linker-version"
+            | "-mrelocation-model"
+            | "-mthread-model"
+            | "-pic-level"
+            | "-main-file-name"
+            | "-o"
+            | "-x"
+            | "-D"
+            | "-U"
+            | "-I"
+            | "-F"
+            | "-include"
+            | "-imacros"
+            | "-isystem"
+            | "-isysroot"
+            | "-iquote"
+            | "-idirafter"
+            | "-iframework"
+            | "-iframeworkwithsysroot"
+            | "-internal-isystem"
+            | "-internal-externc-isystem"
+            | "-internal-iframework"
+            | "-resource-dir"
+            | "-ivfsoverlay"
+            | "-dependency-file"
+            | "-MT"
+            | "-MQ"
+            | "-serialize-diagnostic-file"
+            | "-ferror-limit"
+            | "-fmacro-backtrace-limit"
+            | "-fmessage-length"
+            | "-fdiagnostics-format"
+            | "-stack-protector"
+            | "-stack-protector-buffer-size"
+    )
+}
+
+fn destination_identity(path: &Path) -> Result<PathBuf> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute.parent().context("output has no parent")?;
+    Ok(parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_owned())
+        .join(absolute.file_name().context("output has no file name")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(extra: &[&str]) -> Vec<String> {
+        [
+            "/sdk/bin/clang",
+            "-cc1",
+            "-triple",
+            "x86_64-unknown-linux-gnu",
+            "-emit-obj",
+            "-mrelocation-model",
+            "pic",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .chain(["-o", "output.o", "-x", "c++", "source.cpp"])
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn parses_quoted_driver_paths_without_shell_execution() {
+        let plan = Plan::parse("clang version 23.1.6\nTarget: x86_64-pc-windows-msvc\n \"C:\\\\LLVM SDK\\\\bin\\\\clang.exe\" \"-cc1\" \"-DNAME=hello world\" \"-o\" \"a b.obj\" \"a b.cpp\"\n").unwrap();
+        assert_eq!(plan.jobs[0][0], "C:\\LLVM SDK\\bin\\clang.exe");
+        assert_eq!(plan.jobs[0][2], "-DNAME=hello world");
+        assert_eq!(plan.jobs[0][4], "a b.obj");
+        assert_eq!(plan.target.as_deref(), Some("x86_64-pc-windows-msvc"));
+        assert!(Plan::parse(" \"clang\" \"unterminated").is_err());
+        assert_eq!(
+            Plan::parse(" \"ld\" \"@hidden.rsp\"").unwrap().jobs[0][1],
+            "@hidden.rsp"
+        );
+        assert!(Backend::from_job(&job(&["@hidden.rsp"])).is_err());
+    }
+
+    #[test]
+    fn preserves_resolved_backend_controls_and_precedence() {
+        let backend = Backend::from_job(&job(&[
+            "-target-cpu",
+            "x86-64-v3",
+            "-tune-cpu",
+            "haswell",
+            "-target-feature",
+            "+avx2",
+            "-target-feature",
+            "-avx2",
+            "-mcmodel=large",
+            "-mlarge-data-threshold=0",
+            "-O1",
+            "-O3",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-faddrsig",
+            "-mllvm",
+            "-x86-asm-syntax=intel",
+        ]))
+        .unwrap();
+        for expected in [
+            "-mcpu=x86-64-v3",
+            "-mtune=haswell",
+            "-mattr=+avx2,-avx2",
+            "-code-model=large",
+            "-large-data-threshold=0",
+            "-O3",
+            "-function-sections",
+            "-data-sections",
+            "-addrsig=true",
+            "-x86-asm-syntax=intel",
+            "-relocation-model=pic",
+        ] {
+            assert!(backend.args.iter().any(|arg| arg == expected), "{expected}");
+        }
+        assert!(!backend.args.iter().any(|arg| arg == "-O1"));
+        let plain = Backend::from_job(&job(&[])).unwrap();
+        assert!(plain.args.iter().any(|arg| arg == "-addrsig=false"));
+    }
+
+    #[test]
+    fn accepts_resolved_darwin_and_msvc_metadata_without_losing_debug() {
+        for metadata in [
+            vec![
+                "-mframe-pointer=non-leaf-no-reserve",
+                "-enable-tlsdesc",
+                "-target-abi",
+                "darwinpcs",
+                "-fobjc-msgsend-selector-stubs",
+                "-fdebug-compilation-dir=/path with spaces",
+                "-fcoverage-compilation-dir=/path with spaces",
+                "-dwarf-version=5",
+                "-debugger-tuning=lldb",
+            ],
+            vec![
+                "-flto-visibility-public-std",
+                "-gcodeview",
+                "-object-file-name=C:\\path with spaces\\output.obj",
+                "--dependent-lib=libcmt",
+            ],
+        ] {
+            let backend = Backend::from_job(&job(&metadata)).unwrap();
+            if metadata.contains(&"-enable-tlsdesc") {
+                for expected in [
+                    "-target-abi=darwinpcs",
+                    "-enable-tlsdesc=true",
+                    "-dwarf-version=5",
+                    "-debugger-tune=lldb",
+                ] {
+                    assert!(backend.args.iter().any(|arg| arg == expected), "{expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_unhandled_backend_and_instrumentation_modes() {
+        for option in [
+            "-flto=thin",
+            "-fembed-bitcode=all",
+            "-fsanitize=address",
+            "-fprofile-instrument=clang",
+            "-fmodules",
+            "-fopenmp",
+            "-split-dwarf-file",
+            "-mbranch-protection=pac-ret",
+            "-fstack-usage",
+            "-fpass-plugin=plugin.so",
+        ] {
+            assert!(Backend::from_job(&job(&[option])).is_err(), "{option}");
+        }
+        assert!(Backend::from_job(&job(&["-mllvm", "-enable-unsafe-fp-math"])).is_err());
+    }
+
+    #[test]
+    fn import_contract_rejects_non_pic_delay_load_and_hidden_linker_responses() {
+        let pic = Backend::from_job(&job(&[])).unwrap();
+        assert!(require_import_pic(&pic).is_ok());
+        let non_pic = Backend::from_job(&job(&["-mrelocation-model", "static"])).unwrap();
+        assert!(require_import_pic(&non_pic).is_err());
+        for option in [
+            "/DELAYLOAD:provider.dll",
+            "-delayload:provider.dll",
+            "/DELAY:UNLOAD",
+            "@hidden.rsp",
+            "-filelist",
+        ] {
+            assert!(
+                validate_import_link_options("x86_64-pc-windows-msvc", &[option.into()]).is_err(),
+                "{option}"
+            );
+        }
+        assert!(
+            validate_import_link_options("x86_64-unknown-linux-gnu", &["@hidden.rsp".into()])
+                .is_err()
+        );
+        assert!(validate_import_link_options(
+            "x86_64-pc-windows-msvc",
+            &["provider_delayload.lib".into()]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn direct_msvc_link_expands_responses_and_rejects_hidden_delay_load() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let inner = work.path().join("inner arguments.rsp");
+        let outer = work.path().join("outer arguments.rsp");
+        let args = vec![
+            r"\\?\C:\object directory\input.obj".into(),
+            "/OUT:program.exe".into(),
+        ];
+        linker_response::write_response_file(&inner, &args, true).unwrap();
+        fs::write(&outer, format!("\"@{}\"", inner.display())).unwrap();
+        let raw = [OsString::from(format!("@{}", outer.display()))];
+        assert_eq!(msvc_link_arguments(&raw, false).unwrap(), args);
+        let mut with_runtime = args.clone();
+        with_runtime.push("kernel32.lib".into());
+        assert_eq!(msvc_link_arguments(&raw, true).unwrap(), with_runtime);
+        linker_response::write_response_file(&inner, &with_runtime, true).unwrap();
+        assert_eq!(msvc_link_arguments(&raw, true).unwrap(), with_runtime);
+        with_runtime.push("/DeLaYlOaD:provider.dll".into());
+        linker_response::write_response_file(&inner, &with_runtime, true).unwrap();
+        assert!(msvc_link_arguments(&raw, true)
+            .unwrap_err()
+            .to_string()
+            .contains("delay-load"));
+        assert_eq!(msvc_link_arguments(&raw, false).unwrap(), with_runtime);
+        linker_response::write_response_file(&inner, &[format!("@{}", outer.display())], true)
+            .unwrap();
+        assert!(msvc_link_arguments(&raw, false)
+            .unwrap_err()
+            .to_string()
+            .contains("recursive"));
+        fs::remove_file(&inner).unwrap();
+        assert!(msvc_link_arguments(&raw, false).is_err());
+    }
+
+    #[test]
+    fn keeps_option_like_dependency_targets_as_values() {
+        let backend = Backend::from_job(&job(&[
+            "-MT",
+            "-mnot-a-codegen-flag",
+            "-I",
+            "-fmodules",
+            "-mframe-pointer=all",
+            "-exception-model=sjlj",
+        ]))
+        .unwrap();
+        assert!(backend.args.iter().any(|arg| arg == "-frame-pointer=all"));
+        assert!(backend
+            .args
+            .iter()
+            .any(|arg| arg == "-exception-model=sjlj"));
+    }
+
+    #[test]
+    fn rejects_source_aliases_without_touching_existing_files() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let source = work.path().join("source.c");
+        let object = work.path().join("source.o");
+        fs::write(&source, b"int untouched;").unwrap();
+        fs::write(&object, b"previous object").unwrap();
+        assert!(ir::reject_alias(&source, &source).is_err());
+        assert!(ir::reject_alias(&source, &object).is_ok());
+        assert_eq!(fs::read(&source).unwrap(), b"int untouched;");
+        assert_eq!(fs::read(&object).unwrap(), b"previous object");
+        let absent = work.path().join("future.o");
+        assert_eq!(
+            destination_identity(&absent).unwrap(),
+            destination_identity(&work.path().join(".").join("future.o")).unwrap()
+        );
+        let alias = work.path().join("alias.o");
+        fs::hard_link(&source, &alias).unwrap();
+        assert!(ir::reject_alias(&source, &alias).is_err());
+    }
+
+    #[test]
+    fn rejects_incomplete_or_wrong_patch_receipts() {
+        let mut receipt = serde_json::json!({"complete": true, "identity": {"schema": 3, "version": LLVM_VERSION, "patch_sha256": PATCH_SHA256, "mode": "targeted"}, "regressions": ["static_alloca", "nonstatic_control"]});
+        for schema in [2, 3] {
+            receipt["identity"]["schema"] = schema.into();
+            assert!(validate_receipt(&receipt).is_ok());
+        }
+        receipt["identity"]["schema"] = 1.into();
+        assert!(validate_receipt(&receipt).is_err());
+        receipt["identity"]["schema"] = 3.into();
+        receipt["complete"] = false.into();
+        assert!(validate_receipt(&receipt).is_err());
+        receipt["complete"] = true.into();
+        receipt["identity"]["patch_sha256"] = "stock".into();
+        assert!(validate_receipt(&receipt).is_err());
+    }
+}
