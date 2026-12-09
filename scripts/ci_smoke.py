@@ -2512,7 +2512,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "clang", "switches", "flatten-switches",
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
@@ -2561,6 +2561,10 @@ def main():
             from clang_smoke import run_suite
             run_suite(runner)
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
+        if args.suite == "dylib":
+            from dylib_smoke import run_suite
+            run_suite(runner)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
             def pe_preflight(directory):
                 require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
@@ -2578,6 +2582,8 @@ def main():
             if args.suite in ("smoke", "full"):
                 from clang_smoke import run_suite
                 run_suite(runner, full=args.suite == "full")
+                from dylib_smoke import run_suite as run_dylib_suite
+                run_dylib_suite(runner, full=args.suite == "full")
             if args.suite == "array-encoding":
                 runner.array_encoding(cost_runs=args.array_cost_runs)
                 runner.import_obfuscation(profiles=IMPORT_ARRAY_PROFILES, cargo=False)

@@ -1,0 +1,18 @@
+[package]
+name = "lyra_rust_dylib"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["dylib"]
+
+[build-dependencies]
+dylib_host_probe = { path = "host_probe" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "unwind"
+
+[workspace]
