@@ -263,6 +263,8 @@ pub(crate) fn resolve_destination_path(path: &Path) -> Result<PathBuf> {
     let mut destination = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
+            // A Windows drive/UNC prefix is not yet an absolute filesystem path.
+            std::path::Component::Prefix(prefix) => destination.push(prefix.as_os_str()),
             std::path::Component::ParentDir => {
                 destination.pop();
             }
@@ -700,6 +702,34 @@ mod tests {
             assert!(format!("{error:#}").contains("aliases"), "{error:#}");
             assert_eq!(fs::read(&profile).unwrap(), content);
             assert!(!work.path().join("new").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_destinations_accept_drive_and_verbatim_paths_without_creation() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let canonical = fs::canonicalize(work.path()).unwrap();
+        let profile = canonical.join("profile.json");
+        let content = br#"{"version":1,"seed":7,"passes":[]}"#;
+        fs::write(&profile, content).unwrap();
+        let passes = PassOptions {
+            profile: Some(profile.clone()),
+            ..PassOptions::default()
+        };
+        for root in [
+            dunce::simplified(&canonical).to_path_buf(),
+            canonical.clone(),
+        ] {
+            let output = root.join("missing").join("output.ll");
+            assert_eq!(
+                resolve_destination_path(&output).unwrap(),
+                canonical.join("missing").join("output.ll")
+            );
+            passes.protect_profile(&output).unwrap();
+            assert!(passes.protect_profile(&root.join("profile.json")).is_err());
+            assert!(!root.join("missing").exists());
+            assert_eq!(fs::read(&profile).unwrap(), content);
         }
     }
 
