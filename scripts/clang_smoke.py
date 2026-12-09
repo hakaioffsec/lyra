@@ -100,10 +100,11 @@ class ClangSuite:
         return [self.runner.lyra, "cc", *flags, "--seed", str(seed), "--keep-temps", "--"]
 
     def configure(self, directory, source, build, flags, seed, *, launcher=True, imports=False):
+        # CMake writes these values into scripts; native backslashes can become escapes.
         command = ["cmake", "-G", "Ninja", "-S", source, "-B", build,
                    "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-                   "-DCMAKE_C_COMPILER=" + str(self.driver),
-                   "-DCMAKE_CXX_COMPILER=" + str(self.cxx)]
+                   "-DCMAKE_C_COMPILER=" + self.driver.as_posix(),
+                   "-DCMAKE_CXX_COMPILER=" + self.cxx.as_posix()]
         if os.name == "nt":
             # Debug symbols do not require the non-redistributable debug CRT.
             command += ["-DCMAKE_C_FLAGS_DEBUG=/O1 /Z7", "-DCMAKE_CXX_FLAGS_DEBUG=/O1 /Z7",
@@ -114,15 +115,16 @@ class ClangSuite:
             command += ["-DCMAKE_OSX_ARCHITECTURES=x86_64",
                         "-DCMAKE_C_COMPILER_TARGET=" + self.compiler_target,
                         "-DCMAKE_CXX_COMPILER_TARGET=" + self.compiler_target,
-                        "-DCMAKE_AR=" + str(self.runner.llvm_bin / "llvm-ar"),
-                        "-DCMAKE_RANLIB=" + str(self.runner.llvm_bin / "llvm-ranlib")]
+                        "-DCMAKE_AR=" + (self.runner.llvm_bin / "llvm-ar").as_posix(),
+                        "-DCMAKE_RANLIB=" + (self.runner.llvm_bin / "llvm-ranlib").as_posix()]
         if launcher:
-            launcher_args = self.cc(flags, seed)
-            value = ";".join(str(arg) for arg in launcher_args)
+            launcher_args = [arg.as_posix() if isinstance(arg, Path) else str(arg)
+                             for arg in self.cc(flags, seed)]
+            value = ";".join(launcher_args)
             command += ["-DCMAKE_C_COMPILER_LAUNCHER=" + value,
                         "-DCMAKE_CXX_COMPILER_LAUNCHER=" + value]
             if imports:
-                link_value = (";".join(str(arg) for arg in [*launcher_args[:-1], "--linker", "--"])
+                link_value = (";".join([*launcher_args[:-1], "--linker", "--"])
                               if os.name == "nt" else value)
                 command += ["-DCMAKE_C_LINKER_LAUNCHER=" + link_value]
                 if os.name == "nt":
@@ -419,22 +421,35 @@ class ClangSuite:
                      if entry["file"].endswith("consumer.c")]
             require(links, "CMake did not record its mapped consumer compile command")
         else:
+            cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
+            linker_entry = re.search(r"^CMAKE_LINKER:FILEPATH=(.+)$", cache, re.MULTILINE)
+            require(linker_entry is not None, "CMake did not record its real Windows linker")
+            linker = Path(linker_entry.group(1))
+            require(linker.is_file() and linker.name.lower() in ("link", "link.exe", "lld-link", "lld-link.exe"),
+                    f"CMake linker is not an existing supported MSVC-style tool: {linker}")
+            diagnostic = b"--import-obfuscate does not support Windows delay-load configuration"
             obj = objects[0]
             output = directory / "preserved.exe"
             output.write_bytes(b"untouched delay-load output")
-            self.run(directory, "reject-delay-load", [*self.cc(flags), self.driver, obj,
-                     "/Fe" + str(output), "/link", "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
+            _, stderr = self.run(directory, "reject-delay-load", [*self.cc(flags), self.driver, obj,
+                     "/Fe" + str(output), "/link", "/DELAYLOAD:native_provider.dll"],
+                     expected_codes=(1, 2), capture=True)
+            require(diagnostic in stderr, f"compiler did not reject the delay-load policy: {stderr!r}")
             require(output.read_bytes() == b"untouched delay-load output", "delay-load rejection changed output")
-            direct = [*self.cc(flags)[:-1], "--linker", "--", self.runner.llvm_bin / "lld-link.exe"]
-            self.run(directory, "reject-direct-delay-load", [*direct, obj,
-                     "/OUT:" + str(output), "/DELAYLOAD:native_provider.dll"], expected_codes=(1, 2))
+            direct = [*self.cc(flags)[:-1], "--linker", "--", linker]
+            _, stderr = self.run(directory, "reject-direct-delay-load", [*direct, obj,
+                     "/OUT:" + str(output), "/DELAYLOAD:native_provider.dll"],
+                     expected_codes=(1, 2), capture=True)
+            require(diagnostic in stderr, f"direct linker did not reject the delay-load policy: {stderr!r}")
             require(output.read_bytes() == b"untouched delay-load output", "direct delay-load rejection changed output")
             inner = directory / "delayed link.rsp"
             inner.write_text(subprocess.list2cmdline([str(obj), "/OUT:" + str(output),
                              "/DELAYLOAD:native_provider.dll"]), encoding="utf-16")
             outer = directory / "nested link.rsp"
             outer.write_text(subprocess.list2cmdline(["@" + str(inner)]), encoding="utf-8")
-            self.run(directory, "reject-response-delay-load", [*direct, "@" + str(outer)], expected_codes=(1, 2))
+            _, stderr = self.run(directory, "reject-response-delay-load", [*direct, "@" + str(outer)],
+                                expected_codes=(1, 2), capture=True)
+            require(diagnostic in stderr, f"response file did not expose the delay-load policy: {stderr!r}")
             require(output.read_bytes() == b"untouched delay-load output", "response delay-load rejection changed output")
 
 
