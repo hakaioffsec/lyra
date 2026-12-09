@@ -18,6 +18,7 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 
+from build_llvm import _filesystem_path
 from pe_oracle import (check_section_report, check_section_size_report, compare_section_names,
                        compare_section_sizes, compare_stripped, pe_sections, section_size_budget)
 
@@ -199,6 +200,11 @@ def clean_environment(llvm_bin):
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1", CARGO_NET_OFFLINE="true",
                CARGO_TERM_COLOR="never")
     return env
+
+
+def remove_tree(path, *, ignore_errors=False):
+    """Remove an owned fixture tree without Windows MAX_PATH truncation."""
+    shutil.rmtree(_filesystem_path(path), ignore_errors=ignore_errors)
 
 
 class Runner:
@@ -471,14 +477,14 @@ class Runner:
                         if "--string-enc" in flags:
                             require(CANARIES[fixture] not in artifact.read_bytes(), "encrypted artifact retains the full plaintext canary")
                         # Successful cases retain logs; failed cases retain their binary and IR.
-                        shutil.rmtree(directory / "tmp")
+                        remove_tree(directory / "tmp")
                         artifact.unlink()
                     self.case(f"{fixture}/{profile}/seed-{seed}", transformed)
         finally:
             # Cargo cleans only this disposable copy. Never upload its target cache.
             target = project / "target"
             if target.exists():
-                shutil.rmtree(target)
+                remove_tree(target)
 
     def pe_rejection(self, directory, target, kind, flags):
         sentinel = b"untouched PE rejection sentinel\n"
@@ -617,13 +623,13 @@ class Runner:
                                     profile=profile, native_target=self.target)
                     (directory / "rich-header.json").write_text(
                         json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-                    shutil.rmtree(directory / "tmp")
+                    remove_tree(directory / "tmp")
                 self.case(f"rich-header/{fixture}/{profile}/seed-0", transformed)
         finally:
             # Retain source snapshots and delivered binaries in each case, not the build cache.
             target = project / "target"
             if target.exists():
-                shutil.rmtree(target)
+                remove_tree(target)
 
     def rich_header(self):
         for kind in ("bin", "cdylib", "dylib"):
@@ -772,7 +778,7 @@ class Runner:
                     require(import_source.read_bytes() == import_bytes,
                             "the original Cargo import library was not preserved")
                 evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-                shutil.rmtree(directory / "tmp")
+                remove_tree(directory / "tmp")
             passed = self.case(f"{prefix}/{profile}", transformed)
             all_passed = passed and all_passed
             if not passed:
@@ -781,7 +787,7 @@ class Runner:
                 if target.exists():
                     shutil.move(str(target), self.output / prefix / profile / "failed-cargo-target")
         if all_passed:
-            shutil.rmtree(project / "target")
+            remove_tree(project / "target")
 
     def pe_section_names(self):
         for profile, flags in (("names", ["--randomize-section-names"]),
@@ -930,13 +936,13 @@ class Runner:
                     for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
                         self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
                                  "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
-                    shutil.rmtree(directory / "tmp")
+                    remove_tree(directory / "tmp")
                     artifact.unlink()
                 self.case(f"hyphenated-workspace/{profile}/seed-0", transformed)
         finally:
             target = project / "target"
             if target.exists():
-                shutil.rmtree(target)
+                remove_tree(target)
 
     def native_transform(self, directory, original, flags, seed):
         output = directory / "transformed.ll"
@@ -1000,7 +1006,7 @@ class Runner:
         # Each fixture's main returns zero only after checking explicit native results.
         self.run(directory, "native-oracle", [executable], timeout=30)
         if not retain:
-            shutil.rmtree(directory / "tmp")
+            remove_tree(directory / "tmp")
             for path in (original, output, directory / "native.o", executable):
                 path.unlink()
             if optimize:
