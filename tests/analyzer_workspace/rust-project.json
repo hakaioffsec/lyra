@@ -1,0 +1,15 @@
+{
+  "sysroot": null,
+  "crates": [
+    {
+      "display_name": "analyzer_workload",
+      "root_module": "lib.rs",
+      "edition": "2024",
+      "deps": [],
+      "cfg": [],
+      "env": {},
+      "is_workspace_member": true,
+      "source": { "include_dirs": ["."], "exclude_dirs": [] }
+    }
+  ]
+}
