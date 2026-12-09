@@ -16,6 +16,7 @@
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
 - `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
+- `scripts/dylib_smoke.py`, `tests/rust_dylib_project/`: pinned Rust-dylib producer/consumer ABI and lifetime qualification.
 - `scripts/check_startup_policy.py`, `tests/string_tls.c`, `tests/string_preinit.c`: startup safety.
 - `test_project/`, `test_dll_project/`, `test_workspace_project/`: portable Cargo fixtures.
 - `scripts/measure_passes.py`: optional cost/coverage measurements, not a correctness substitute.
@@ -94,6 +95,57 @@ and an untouched host build dependency. Qualification needs real native Windows,
 Linux, and macOS loader APIs; lowering alone is insufficient.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
+
+### Rust dylib qualification
+
+`dylib` carries Rust metadata and Rust ABI exports; it is not the C-ABI `cdylib`
+tested by the Python shared-library probe. Use the same Rust 1.100.0 installation
+for producer, consumer and dynamic standard library. The focused native oracle is:
+
+```sh
+python3 scripts/dylib_smoke.py --suite full \
+  --lyra "$PWD/target/release/lyra" --output "<new-absolute-output-directory>"
+```
+
+`--llvm-bin` selects the prepared SDK; otherwise the usual LLVM environment
+variables apply. `ci_smoke.py --suite dylib` runs this full focused matrix.
+MSVC 17.9 can reject long paths to Rust-generated import libraries; use a short,
+owned output root while retaining the fixture's paths with spaces.
+The regular `smoke` and `full` suites include the corresponding dylib matrix:
+smoke runs one plain build, no-pass seed 0 and advanced-MBA/constant-blinding
+seed 0 (three producer/consumer pairs); full runs one plain build plus no-pass,
+constant-blinding, advanced MBA and their composition at seeds 0, 1 and 42
+(thirteen pairs). The seed-independent plain result is shared within the run.
+These selected profiles do not qualify the other passes for Rust dylibs.
+
+The consumer uses only the delivered dylib's embedded metadata and native import
+library where required, never an rlib or C-ABI substitute. It checks the owning
+loaded image against the delivered path, Rust enum/struct/trait and generic
+metadata use, cross-boundary String/Vec allocation and drop, borrowed references,
+producer-returned function-pointer calls and static identity, callbacks/reentry,
+fresh-thread TLS initialization and destruction, and caught Rust panics in both
+directions with destructor counts.
+All three intended native targets require unwinding; abort is not a substitute.
+On Windows, a consumer-side function address may name a local import stub.
+Loaded-image checks therefore use the producer-returned pointer and execute both
+the direct import and that pointer; they do not require thunk-address equality.
+Integer-only profiles leave a floating-point witness unchanged. Target-only
+interception is checked with an explicitly selected host build dependency whose
+executed witness must retain exactly the plain build's machine instructions.
+Reported pass counts are retained, constant-blinding counts must equal retained
+decoder sites, and the executed witness must change in both IR and delivered
+machine code relative to the matched no-pass build.
+
+Consumers use process-local `LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on
+macOS, and a local `PATH` prefix on Windows, plus explicit POSIX rpaths.
+Compiler tools retain their SDK dependency paths; loader-injection variables
+are removed. No global runtime installation or loader fallback is performed.
+Keep reports, command logs, search-path records, disassembly and compiler
+intermediates on failure. Qualification is native Linux x86-64, macOS ARM64 and
+Windows x86-64 MSVC independently; one host's result is not evidence for another,
+cross-version Rust ABI, arbitrary plugins/unload, or mixed compiler builds.
+
+### Startup qualification
 
 Startup-policy checks additionally require Zig and Docker with Linux containers:
 

@@ -227,6 +227,12 @@ lyra --project "$env:USERPROFILE\src\lyra-hello" `
 
 - `--bin <name>` selects a binary in a multi-binary project.
 - `--crate-type cdylib` builds a C-ABI shared library.
+- `--crate-type dylib` builds a Rust-ABI shared library, not a C-ABI `cdylib`.
+  Use the same pinned compiler for its Rust consumers, with runtime search paths
+  for the delivered library and that compiler's dynamic standard library.
+  Cross-version Rust ABI compatibility is not promised.
+  Automatic library selection uses the project package or workspace default
+  members; use a package directory to resolve ambiguous libraries.
 - `--features <names>` forwards Cargo feature selection; repeat or separate names with commas.
 - Repeat `--obfuscate-crate <name>` to select specific crates. Explicit selection
   replaces the default application-crate selection; host build dependencies stay untouched.
