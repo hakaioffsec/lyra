@@ -78,7 +78,7 @@ pub(super) fn is_protected_global(global: GlobalValue<'_>) -> bool {
 ///   runs much later in the pipeline and expects the IR in a very
 ///   specific shape.
 pub fn should_skip_function(function: &FunctionValue) -> bool {
-    if function.count_basic_blocks() == 0
+    if function.get_first_basic_block().is_none()
         || !matches!(
             function.get_linkage(),
             Linkage::External | Linkage::Internal | Linkage::Private
@@ -103,7 +103,7 @@ pub fn should_skip_function(function: &FunctionValue) -> bool {
         }
     }
 
-    for bb in function.get_basic_blocks() {
+    for bb in function.get_basic_block_iter() {
         for inst in bb.get_instructions() {
             match inst.get_opcode() {
                 InstructionOpcode::LandingPad
