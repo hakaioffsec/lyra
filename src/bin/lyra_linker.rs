@@ -180,7 +180,12 @@ fn main() {
             exit(1);
         }
         logln!("wrote response file: {}", resp_file.display());
-        command.arg(format!("@{}", resp_file.display()));
+        let argument_path = response_file_path(&resp_file, msvc);
+        logln!(
+            "response filename passed to linker: {}",
+            argument_path.display()
+        );
+        command.arg(format!("@{}", argument_path.display()));
     } else {
         // Driver wrappers must see their arguments. Hiding them in a response
         // file bypasses cargo-zigbuild's .def and other linker-flag adaptation.
@@ -192,6 +197,16 @@ fn main() {
 
     logln!("real linker exit={:?}", status.code());
     exit(status.code().unwrap_or(1));
+}
+
+/// GNU response readers reject verbatim filenames. Simplify only when the
+/// filesystem meaning is unchanged; MSVC paths and response contents stay intact.
+fn response_file_path(path: &Path, msvc: bool) -> &Path {
+    if msvc {
+        path
+    } else {
+        dunce::simplified(path)
+    }
 }
 
 /// Recursively expand MSVC-style `@responsefile` arguments by reading each
@@ -285,6 +300,45 @@ fn match_workspace_crate_object(arg: &str, crates: &[String]) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn gnu_response_filename_preserves_the_created_file() {
+        let directory = env::temp_dir().join(format!(
+            "lyra-response-path-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let response = directory.join("quoted unicode-λ args.rsp");
+        fs::write(&response, b"\"-fno-use-linker-plugin\"\n").unwrap();
+        let canonical = response.canonicalize().unwrap();
+        let argument = response_file_path(&canonical, false);
+        assert!(!argument.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(fs::read(argument).unwrap(), fs::read(&canonical).unwrap());
+        assert_eq!(response_file_path(&canonical, true), canonical);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_only_response_names_do_not_alias_normal_names() {
+        let directory = env::temp_dir().join(format!(
+            "lyra-response-identity-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let canonical = directory.canonicalize().unwrap();
+        let normal = canonical.join("response");
+        let verbatim = canonical.join("response.");
+        fs::write(&normal, b"normal").unwrap();
+        fs::write(&verbatim, b"verbatim").unwrap();
+        let argument = response_file_path(&verbatim, false);
+        assert_eq!(fs::read(argument).unwrap(), b"verbatim");
+        assert_eq!(fs::read(&normal).unwrap(), b"normal");
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn response_files_preserve_verbatim_paths_quotes_and_empty_arguments() {

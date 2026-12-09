@@ -47,6 +47,7 @@ llvm-sys = { version = "231", features = ["force-static"] }
 cc = "1"
 shlex = "2"
 serde_json = "1"
+dunce = "1.0.5"
 
 [build-dependencies]
 cc = "1"
