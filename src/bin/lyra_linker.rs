@@ -67,13 +67,12 @@ fn main() {
     logln!("real_linker={real_linker}");
     logln!("crates={:?}", crates);
 
-    // MSVC link.exe (and LLVM lld-link) accept `@responsefile` to read
-    // command-line arguments from a file, and rustc uses this routinely on
-    // Windows because its full linker command is usually > 32kB.
-    // We need to expand these so we can see (and potentially substitute)
-    // the .rcgu.o paths inside.
-    let expanded = expand_response_files(&raw_args, &mut log, debug);
-    if env::var("LYRA_TARGET").is_ok_and(|target| target.contains("windows"))
+    // Rustc uses response files with target-specific quoting. Expand them before
+    // validating linker options or substituting crate objects.
+    let target = env::var("LYRA_TARGET").expect("lyra_linker: LYRA_TARGET not set");
+    let msvc = target.contains("-windows-msvc");
+    let expanded = expand_response_files(&raw_args, &mut log, debug, msvc);
+    if target.contains("windows")
         && import_link_options::import_mode_enabled(
             &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
         )
@@ -169,9 +168,6 @@ fn main() {
         let resp_file = env::var("LYRA_OBF_DIR")
             .map(|d| PathBuf::from(d).join("lyra_linker_args.rsp"))
             .unwrap_or_else(|_| std::env::temp_dir().join("lyra_linker_args.rsp"));
-        let msvc = env::var("LYRA_TARGET")
-            .expect("lyra_linker: LYRA_TARGET not set")
-            .contains("-windows-msvc");
         if let Err(error) = write_response_file(&resp_file, &new_args, msvc) {
             eprintln!(
                 "[lyra-linker] failed to write response file {}: {error}",
@@ -209,13 +205,52 @@ fn response_file_path(path: &Path, msvc: bool) -> &Path {
     }
 }
 
-/// Recursively expand MSVC-style `@responsefile` arguments by reading each
-/// response file and tokenising its contents. Non-`@` args are passed
-/// through unchanged.
+/// GNU @files use whitespace separators, single/double quotes, and a backslash
+/// escape for any following character. Unlike shell syntax, # is not a comment.
+fn tokenize_gnu_response_file(body: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in body.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+            started = true;
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_ascii_whitespace() || ch == '\u{b}' {
+            if started {
+                tokens.push(std::mem::take(&mut current));
+                started = false;
+            }
+        } else {
+            current.push(ch);
+            started = true;
+        }
+    }
+    if started {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Recursively expand target-quoted @files without changing ordinary arguments.
 fn expand_response_files(
     args: &[String],
     log: &mut Option<std::fs::File>,
     debug: bool,
+    msvc: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
@@ -239,9 +274,13 @@ fn expand_response_files(
                         bytes.len(),
                         body.len()
                     ));
-                    let tokens = tokenize_response_file(&body);
+                    let tokens = if msvc {
+                        tokenize_response_file(&body)
+                    } else {
+                        tokenize_gnu_response_file(&body)
+                    };
                     diag(&format!("  tokenised into {} tokens", tokens.len()));
-                    let expanded = expand_response_files(&tokens, log, debug);
+                    let expanded = expand_response_files(&tokens, log, debug, msvc);
                     out.extend(expanded);
                 }
                 Err(e) => {
@@ -369,7 +408,7 @@ mod tests {
         assert!(!decoded.contains("//?/"));
         write_response_file(&response, &args, false).unwrap();
         let decoded = fs::read_to_string(&response).unwrap();
-        assert_eq!(shlex::split(&decoded).unwrap(), args);
+        assert_eq!(tokenize_gnu_response_file(&decoded), args);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -404,7 +443,7 @@ mod tests {
             .collect();
         fs::write(&response, bytes).unwrap();
         let args = [format!("@{}", response.display())];
-        let expanded = expand_response_files(&args, &mut None, false);
+        let expanded = expand_response_files(&args, &mut None, false, true);
         assert_eq!(
             expanded,
             [
@@ -416,6 +455,49 @@ mod tests {
         assert!(expanded
             .iter()
             .any(|arg| import_link_options::has_windows_delay_load(arg)));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn gnu_response_files_preserve_escaped_paths_and_nested_arguments() {
+        let directory = env::temp_dir().join(format!(
+            "lyra-gnu-response-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let inner = directory.join("nested arguments.rsp");
+        let outer = directory.join("outer.rsp");
+        fs::write(
+            &inner,
+            r#"-o C:\\output\ directory\\program.exe "" 'two words' "quoted\"value" #literal unicode-λ "C:\\trailing\\""#,
+        )
+        .unwrap();
+        write_response_file(
+            &outer,
+            &[
+                format!("@{}", inner.display()),
+                "-fno-use-linker-plugin".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        let expanded =
+            expand_response_files(&[format!("@{}", outer.display())], &mut None, false, false);
+        assert_eq!(
+            expanded,
+            [
+                "-o",
+                r"C:\output directory\program.exe",
+                "",
+                "two words",
+                "quoted\"value",
+                "#literal",
+                "unicode-λ",
+                "C:\\trailing\\",
+                "-fno-use-linker-plugin",
+            ]
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }
