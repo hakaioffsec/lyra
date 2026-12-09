@@ -83,6 +83,10 @@ class PchCMakeSuite:
                    "-DCMAKE_CXX_FLAGS=" + native_flags,
                    "-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g",
                    "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"]
+        if os.name == "nt" and self.runner.target.endswith("-msvc"):
+            # GNU-style Clang makes older CMake select lld-link by default.
+            # The supported MSVC environment supplies the real Microsoft linker.
+            command += ["-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=link"]
         if sys.platform == "darwin":
             sdk_index = self.toolchain.index("-isysroot")
             command += ["-DCMAKE_OSX_SYSROOT=" + self.toolchain[sdk_index + 1],

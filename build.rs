@@ -82,12 +82,17 @@ fn main() {
         .file("src/obfuscator/array_encoding.cpp")
         .file("src/obfuscator/gep_offset.cpp")
         .file("src/obfuscator/indirect_global.cpp");
-    let msvc = build.get_compiler().is_like_msvc();
+    let compiler = build.get_compiler();
+    let msvc = compiler.is_like_msvc();
     if msvc {
         // The supported Windows LLVM bundle uses the static CRT (/MT).
         // cc otherwise follows Rust's default /MD and mixes two C++ runtimes
         // when this shim is linked with LLVM's static libraries.
         build.static_crt(true);
+        if !compiler.is_like_clang_cl() {
+            // Clang's generated option table requires conforming macro expansion.
+            build.flag("/Zc:preprocessor");
+        }
     }
     let libdir = PathBuf::from(llvm_config(&config, "--libdir"));
     let clang_options = libdir.join(if msvc {
