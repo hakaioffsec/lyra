@@ -261,9 +261,17 @@ class LtoSuite:
         require(system_linker and Path(system_linker).is_file(), "missing real unqualified linker for rejection oracle")
         output = case / ("preserved" + EXE)
         output.write_bytes(SENTINEL)
-        self.run(case, "reject", [*self.prefix([], 0, link=True), self.c_driver, *self.toolchain,
-                 "--ld-path=" + str(system_linker), directory / "last-full/output with spaces.o",
-                 "-o", output], expected_codes=(1,))
+        # MSVC Clang ignores --ld-path, and some SDKs default to LLD.
+        # Override even an explicit LLD choice and prove the real planned linker.
+        selection = (["-fuse-ld=lld", "-fuse-ld=link"] if self.msvc
+                     else ["--ld-path=" + str(system_linker)])
+        command = [self.c_driver, *self.toolchain, *selection,
+                   directory / "last-full/output with spaces.o", "-o", output]
+        _, plan = self.run(case, "unqualified-link-plan", [*command, "-###"], capture=True)
+        validate_lto_plan(plan.decode("utf-8"), Path(system_linker))
+        require(Path(system_linker).resolve() != self.linker.resolve(),
+                "rejection oracle selected the qualified linker")
+        self.run(case, "reject", [*self.prefix([], 0, link=True), *command], expected_codes=(1,))
         require(output.read_bytes() == SENTINEL, "unqualified LTO linker rejection changed existing output")
         unchanged(original, "full-LTO planning and rejection cases")
         if self.msvc:
