@@ -31,7 +31,8 @@ from benchmark_workloads import WORKLOADS, expected_checksum
 from ci_smoke import (ADVANCED_FLAGS, ARRAY_PROFILES, CANARIES, EXE, FLAGS, GEP_PROFILES, GLOBAL_PROFILES,
                       IMPORT_ARRAY_PROFILES, IMPORT_GEP_PROFILES, IMPORT_GLOBAL_PROFILES, IMPORT_PROFILES,
                       NATIVE_ADVANCED_FLAGS, NATIVE_FLAGS, ROOT, Runner,
-                      TEN_ADVANCED_FLAGS, TEN_FLAGS, VM_SUPER_PROFILES, coverage_passes, require, validate_vm_stats)
+                      TEN_ADVANCED_FLAGS, TEN_FLAGS, VM_SUPER_PROFILES, coverage_passes, remove_tree,
+                      require, validate_vm_stats)
 
 
 PROFILES = {"plain": None, "no-passes": [], **{flag[2:]: [flag] for flag in FLAGS},
@@ -269,7 +270,7 @@ def build(runner, directory, project, fixture, flags, seed, *, coverage=False, a
         for index, path in enumerate(sorted((project / "target").rglob("*.ll"))):
             shutil.copy2(path, ir_dir / f"original-{index}-{path.name}")
     # Retain binaries and original/transformed IR, not all duplicated linker temps.
-    shutil.rmtree(directory / "tmp")
+    remove_tree(directory / "tmp")
     records = coverage_records(stdout, flags) if coverage else []
     if coverage and "--indirect-global" in flags:
         rows = [row for row in records if row["pass"] == "indirect-global"]
@@ -552,7 +553,7 @@ def main():
 
                 row["status"] = "passed" if runner.case(name, measure) else "failed"
                 runner.save_report()
-            shutil.rmtree(project / "target", ignore_errors=True)
+            remove_tree(project / "target", ignore_errors=True)
         # Keep analysis tool load out of all measured build/runtime phases.
         for row in inspections:
             def analyze(case):
