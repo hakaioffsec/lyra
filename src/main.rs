@@ -7,6 +7,7 @@
 
 mod argument_codec;
 mod clang;
+mod clang_args;
 mod ir;
 mod obfuscator;
 mod pe;

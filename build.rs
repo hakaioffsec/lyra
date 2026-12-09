@@ -31,11 +31,15 @@ fn main() {
     ));
     let version = llvm_config(&config, "--version");
     assert!(
-        version.starts_with("23."),
-        "native obfuscation bridges require LLVM 23, got {version}"
+        version == "23.1.6",
+        "native bridges require the pinned LLVM 23.1.6 SDK, got {version}"
     );
     let include = PathBuf::from(llvm_config(&config, "--includedir"));
     for header in [
+        "clang/Options/Options.h",
+        "clang/Options/Options.inc",
+        "llvm/Support/CommandLine.h",
+        "llvm/Option/ArgList.h",
         "llvm/Transforms/Utils/CodeExtractor.h",
         "llvm/Transforms/Utils/Cloning.h",
         "llvm/IR/DataLayout.h",
@@ -53,6 +57,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-changed={}", config.display());
+    println!("cargo:rerun-if-changed=src/clang_args.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
@@ -68,6 +73,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .include(&include)
+        .file("src/clang_args.cpp")
         .file("src/obfuscator/block_outline.cpp")
         .file("src/obfuscator/function_clone.cpp")
         .file("src/obfuscator/control_flow_flatten.cpp")
@@ -83,6 +89,18 @@ fn main() {
         // when this shim is linked with LLVM's static libraries.
         build.static_crt(true);
     }
+    let libdir = PathBuf::from(llvm_config(&config, "--libdir"));
+    let clang_options = libdir.join(if msvc {
+        "clangOptions.lib"
+    } else {
+        "libclangOptions.a"
+    });
+    assert!(
+        clang_options.is_file(),
+        "Clang static option table missing: {}",
+        clang_options.display()
+    );
+    println!("cargo:rerun-if-changed={}", clang_options.display());
     let flags = llvm_config(&config, "--cxxflags");
     // Windows llvm-config can emit quoted native paths. Forward slashes retain
     // their meaning to MSVC/clang-cl without POSIX shell unescaping backslashes.
@@ -114,4 +132,6 @@ fn main() {
         }
     }
     build.compile("lyra_obfuscator");
+    println!("cargo:rustc-link-search=native={}", libdir.display());
+    println!("cargo:rustc-link-lib=static=clangOptions");
 }

@@ -267,7 +267,37 @@ environment; it is not a general local installer.
   Never substitute stock Clang code generation for the patched backend.
   Queries/preprocessing/link-only actions do not claim transformed coverage.
   Reject unsupported multi-source/compile-and-link, LTO, embedded-bitcode,
-  offload and modules/PCH generation rather than ignore their semantics.
+  offload, modules and header units rather than ignore their semantics.
+- Ordinary single-job C/C++ header PCH creation uses the original pinned cc1
+  `-emit-pch` action and a private staged primary output, not LLVM passes or stock
+  object code generation. PCH contents remain unobfuscated compiler AST data.
+  Consuming one regular-file `-include-pch` input preserves the original frontend
+  arguments and follows the verified IR/pass/patched-llc object pipeline.
+  Keep compiler target/language/ABI/debug/include/macro settings authoritative;
+  let Clang validate the PCH rather than bypassing stale or incompatible inputs.
+  Reject chained generation, multiple resolved PCH inputs, PTH, modules/header
+  units, PCH codegen/debug sidecars, through-header/hdrstop modes and disabled
+  PCH validation. Do not claim support by dropping their flags.
+- Protect primary source, explicit PCH input and profile against primary,
+  dependency and diagnostic output aliases; reject colliding side outputs too.
+  Retain original dependency targets and debug/source identities. Preserve inputs
+  and existing primary outputs on failure; compiler diagnostics/dependencies keep
+  their original frontend behavior. PCH generation is not transformed coverage.
+  Qualify actual C/C++ consuming code, cross-TU identity, constructors, TLS,
+  exceptions/RAII, spaced paths, unchanged builds and header-triggered PCH/consumer
+  rebuilds with `scripts/ci_smoke.py --suite pch`. The dedicated native and CMake
+  fixtures in `tests/pch_native/` and `tests/pch_cmake_project/` also run in smoke/full.
+- Clang's driver can open serialized diagnostics even during `-###`. Keep that
+  planning output private, restore requested cc1 diagnostic destinations before
+  alias checks, and preserve actual frontend diagnostic serialization. Use the
+  pinned LLVM response tokenizer and Clang static option table (`clangOptions`),
+  not a guessed option parser. Preserve GNU/Windows response grammar, clang-cl
+  EOL markers, initial driver mode and CL/_CL_ ordering; do not parse configuration
+  files speculatively. Reject `CCC_OVERRIDE_OPTIONS` and CL/_CL_ tokens beginning
+  `@`, whose late injection cannot be faithfully re-expanded by private response
+  transport. Serialized diagnostics require a file, not stdout. Native alias
+  regressions must include response/config inputs and prove source/profile/PCH
+  files survive planning, not only failures after the compiler is launched.
 - C/C++ import obfuscation requires PIC on POSIX and the original anchored-binding
   contract. The link launcher adds only the selected target's loader library and
   rejects visible delay-load options. Compiler-only use cannot infer a future

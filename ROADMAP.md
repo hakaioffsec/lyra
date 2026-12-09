@@ -111,8 +111,11 @@ measured costs for each addition.
   share the Rust, C/C++ and textual-IR pipeline. Selection only restricts existing
   eligibility; it does not add a stage or a stable custom Rust attribute API.
   Keep exclusion boundaries and profile/CLI equivalence when extending policy.
-- Extend compiler-driver coverage only with real build-system regressions:
-  LTO, modules/PCH and offloading need separate contracts, not ignored flags.
+- Ordinary Clang PCH creation/consumption supports native C/C++ and CMake
+  incremental builds. Serialized headers are not obfuscated; consuming objects
+  use the same verified pipeline. Special PCH modes remain outside that subset.
+- Extend other compiler-driver coverage only with real build-system regressions:
+  LTO, modules/header units and offloading need separate contracts, not ignored flags.
 
 ### Highest-value transformation candidates
 
