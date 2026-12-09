@@ -14,7 +14,7 @@ from unittest import mock
 from build_llvm import (VERSION, _extract_source, _filesystem_path, claim, clone_sdk,
                         lld_dependencies, lld_link_evidence, lld_options,
                         lld_targets, lto_paths, lto_receipt, private_lld_cmake,
-                        publish_lld, replacement_flags, validate_cached_lto,
+                        planned_linker_path, publish_lld, replacement_flags, validate_cached_lto,
                         validate_lto_plan, write_msvc_response)
 
 
@@ -367,6 +367,30 @@ class LldQualificationTests(unittest.TestCase):
                         return_value=self.command(["link", "@" + str(response)])):
             lld_link_evidence(self.build, self.archive, self.linker)
 
+    def test_link_evidence_unwraps_cmake_cmd_without_using_post_link_inputs(self):
+        response = self.build / "link inputs.rsp"
+        native_map = self.build / "lyra-lld.map"
+        native_map.write_text(f"{self.archive.stem}:CodeGenPrepare.cpp.obj\n", encoding="utf-8")
+        link = subprocess.list2cmdline([
+            str(self.root / "SDK && tools" / "cmake.exe"), "-E", "vs_link_exe",
+            "--", "link.exe", "@" + str(response)])
+        post = subprocess.list2cmdline(["copy", str(self.archive), "unused-copy.lib"])
+        command = f'C:\\Windows\\system32\\cmd.exe /C "cd . && {link} && cmd.exe /C "cd . && {post}""'
+        response.write_text(self.command([self.archive]), encoding="utf-8-sig")
+        with mock.patch("build_llvm.capture", return_value=command):
+            lld_link_evidence(self.build, self.archive, self.linker)
+        for wrong in (self.root / self.archive.name, self.root / "Other.lib"):
+            response.write_text(self.command([wrong]), encoding="utf-8")
+            with mock.patch("build_llvm.capture", return_value=command):
+                with self.assertRaisesRegex(RuntimeError, "exactly the patched"):
+                    lld_link_evidence(self.build, self.archive, self.linker)
+
+    def test_link_evidence_rejects_unknown_shell_working_directory(self):
+        command = 'cmd.exe /C "cd /D elsewhere && link.exe @inputs.rsp"'
+        with mock.patch("build_llvm.capture", return_value=command):
+            with self.assertRaises(RuntimeError):
+                lld_link_evidence(self.build, self.archive, self.linker)
+
     def test_link_plan_rejects_ir_recompilation_and_wrong_linker(self):
         # Clang quotes driver jobs even on Unix; -lto_library is obsolete in LLD.
         selected = self.prefix / lto_paths()[2]["macho"]
@@ -377,6 +401,19 @@ class LldQualificationTests(unittest.TestCase):
             with self.subTest(plan=invalid):
                 with self.assertRaisesRegex(RuntimeError, "directly"):
                     validate_lto_plan(invalid, selected)
+
+    def test_windows_plan_resolves_only_the_same_explicit_executable(self):
+        for name in ("lld-link", "ld.lld", "ld64.lld"):
+            planned = self.prefix / "bin" / name
+            executable = planned.with_name(name + ".exe")
+            executable.write_bytes(b"prepared executable fixture")
+            self.assertEqual(planned_linker_path(planned, windows=True), executable.resolve())
+            self.assertEqual(planned_linker_path(executable, windows=True), executable.resolve())
+            planned.write_bytes(b"ambiguous extensionless file")
+            with self.assertRaises(RuntimeError):
+                planned_linker_path(planned, windows=True)
+        with self.assertRaises(RuntimeError):
+            planned_linker_path("lld-link", windows=True)
 
     def test_native_dependencies_reject_shared_codegen_and_msvc_runtime(self):
         for dependency in ("libLLVM.so.23", "/sdk/libLLVM.23.1.dylib",
@@ -493,32 +530,40 @@ class SourceExtractionTests(unittest.TestCase):
             "lld/CMakeLists.txt", "lld/ELF/Driver.cpp", "lld/docs/CMakeLists.txt",
             "lld/docs/large.rst", "lld/test/large.test", "lld/unittests/Test.cpp",
             "cmake/Modules/CMakePolicy.cmake", "clang/lib/Unneeded.cpp",
+            "libunwind/include/mach-o/compact_unwind_encoding.h",
             "llvm/lib/Unneeded.cpp", "llvm/LICENSE.TXT")]
 
     def test_targeted_lld_extracts_only_build_inputs_and_licenses(self):
         self.write_archive(self.targeted_members(), directory_headers=True)
-        _extract_source(self.archive, self.source, True, with_lld=True)
+        _extract_source(self.archive, self.source, True, with_lld=True, windows_repair=False)
         for relative in ("lld/ELF/Driver.cpp", "lld/docs/CMakeLists.txt",
                          "cmake/Modules/CMakePolicy.cmake", "llvm/LICENSE.TXT",
+                         "libunwind/include/mach-o/compact_unwind_encoding.h",
                          "llvm/lib/CodeGen/CodeGenPrepare.cpp"):
             self.assertEqual((self.source / relative).read_bytes(), relative.encode())
         for relative in ("lld/test/large.test", "lld/unittests/Test.cpp",
                          "lld/docs/large.rst", "clang/lib/Unneeded.cpp"):
             self.assertFalse((self.source / relative).exists())
-        if os.name != "nt":  # Windows already needs LLVM configure-only sources.
-            self.assertFalse((self.source / "llvm/lib/Unneeded.cpp").exists())
+        self.assertFalse((self.source / "llvm/lib/Unneeded.cpp").exists())
 
     def test_ordinary_targeted_sdk_does_not_extract_lld(self):
         self.write_archive(self.targeted_members())
         _extract_source(self.archive, self.source, True)
         self.assertFalse((self.source / "lld").exists())
         self.assertTrue((self.source / "llvm/tools/llc/llc.cpp").is_file())
+        self.assertEqual((self.source / "llvm/lib/Unneeded.cpp").exists(), os.name == "nt")
 
     def test_targeted_lld_requires_common_configuration_sources(self):
         self.write_archive([(name, data) for name, data in self.targeted_members()
                             if not name.endswith("CMakePolicy.cmake")])
         with self.assertRaisesRegex(RuntimeError, "lacks targeted compiler sources"):
             _extract_source(self.archive, self.source, True, with_lld=True)
+
+    def test_targeted_lld_requires_pinned_compact_unwind_header(self):
+        self.write_archive([(name, data) for name, data in self.targeted_members()
+                            if not name.endswith("compact_unwind_encoding.h")])
+        with self.assertRaisesRegex(RuntimeError, "lacks targeted compiler sources"):
+            _extract_source(self.archive, self.source, True, with_lld=True, windows_repair=False)
 
     def test_targeted_lld_rejects_escaping_source_link(self):
         self.write_archive(self.targeted_members())

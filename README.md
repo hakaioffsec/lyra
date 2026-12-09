@@ -177,7 +177,7 @@ lyra cc --help
 In a new developer terminal, restore `RUSTUP_TOOLCHAIN`, `LLVM_SYS_231_PREFIX`,
 `LYRA_LLVM_BIN` and the encoded Rust flags above. Keep the three `.exe` files together.
 
-### Faster alternative: reuse an exact stock SDK
+### Faster alternative: reuse an exact SDK
 
 If you already have a complete, optimized LLVM 23.1.6 development SDK, the builder
 can rebuild just the affected code generation instead of all LLVM:
@@ -202,6 +202,11 @@ On Windows, use the `clang+llvm-23.1.6-x86_64-pc-windows-msvc` development archi
 not the compiler-only installer; pass its extracted root as `--base-prefix` in
 developer PowerShell. On Unix, keep the stock SDK installed: unchanged files are linked.
 Never patch a shared stock installation in place.
+
+A matching source-built Windows SDK can also be reused when zlib, zstd and
+libxml2 are all disabled. Their disabled configuration is preserved; use a fresh
+destination and an ABI-compatible native compiler. Mixed optional-dependency
+configurations are not supported by the Windows repair path.
 
 For optional C/C++ full LTO, add `--with-lld` to either SDK build route, using
 fresh private/build directories. This also builds a linker with Lyra's patched
@@ -339,8 +344,17 @@ LTO_LINKER="$LYRA_LLVM_BIN/ld.lld"
 lyra cc --constant-blind --seed 42 -- \
   "$LYRA_LLVM_BIN/clang++" -O2 -flto=full -c example.cpp -o example.o
 lyra cc --full-lto-link -- \
-  "$LYRA_LLVM_BIN/clang++" -flto=full --ld-path="$LTO_LINKER" example.o -o example
+  "$LYRA_LLVM_BIN/clang++" -flto=full -fuse-ld=lld --ld-path="$LTO_LINKER" example.o -o example
 ```
+
+MSVC Clang requires `-fuse-ld=lld`; `--ld-path` is ignored in that driver mode.
+Use the prepared SDK's Clang and omit `--ld-path` for MSVC. Lyra validates the
+actual SDK linker selected by the driver, including its Windows `.exe` suffix.
+
+For x86 macOS full-LTO executables that exchange C++ types/exceptions with
+shared libraries, explicitly add `-Wl,-export_dynamic` to the link command.
+Without it, RTTI internalization can break exception matching. This exports more
+executable symbols; Lyra never adds it automatically.
 
 Passes run before link-time optimization, which can simplify their results.
 `--full-lto-link` validates the prepared linker; it does not enable LTO or replace

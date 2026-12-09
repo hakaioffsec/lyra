@@ -138,12 +138,32 @@ fn sha256(path: &Path) -> Result<String> {
 
 fn resolve_program(program: &Path) -> Result<PathBuf> {
     if program.components().count() > 1 || program.is_absolute() {
+        if cfg!(windows)
+            && program
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    ["lld-link", "ld.lld", "ld64.lld"]
+                        .iter()
+                        .any(|flavor| name.eq_ignore_ascii_case(flavor))
+                })
+        {
+            ensure!(
+                !program
+                    .try_exists()
+                    .context("inspect suffix-free Windows linker")?,
+                "ambiguous suffix-free Windows linker path; select the explicit prepared .exe"
+            );
+            let mut executable = program.as_os_str().to_owned();
+            executable.push(".exe");
+            return Ok(PathBuf::from(executable));
+        }
         return Ok(program.to_owned());
     }
     // Windows process search also includes implicit OS/application locations.
     // Do not replace that selection with a guessed PATH-only search.
     ensure!(!cfg!(windows),
-        "full LTO requires an explicit selected linker path on Windows; use --ld-path or the prepared lld-link.exe path");
+        "full LTO requires an explicit selected linker path on Windows; use -fuse-ld=lld with the prepared SDK's Clang or an explicit prepared lld-link.exe path");
     let paths =
         std::env::var_os("PATH").context("PATH is unset; select an explicit prepared LLD path")?;
     for directory in std::env::split_paths(&paths) {
@@ -384,6 +404,24 @@ mod tests {
         // Compilation validates provenance metadata only, never hashes the linker.
         assert!(Receipt::validate(&prefix, &receipt).is_ok());
         assert!(qualified.validate_linker(&selected).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_lto_windows_plans_resolve_the_prepared_exe_without_path_search() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let prefix = work.path().canonicalize().unwrap();
+        let receipt = prepared(&prefix);
+        let qualified = Receipt::validate(&prefix, &receipt).unwrap();
+        for name in ["lld-link", "ld.lld", "ld64.lld"] {
+            let planned = prefix.join("bin").join(name);
+            let executable = prefix.join("bin").join(format!("{name}.exe"));
+            assert_eq!(qualified.validate_linker(&planned).unwrap(), executable);
+            fs::write(&planned, b"ambiguous suffix-free executable").unwrap();
+            assert!(qualified.validate_linker(&planned).is_err());
+            assert!(qualified.validate_linker(&executable).is_ok());
+        }
+        assert!(qualified.validate_linker(Path::new("lld-link")).is_err());
     }
 
     #[test]

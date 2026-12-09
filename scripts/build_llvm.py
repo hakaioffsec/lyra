@@ -279,7 +279,7 @@ def clone_sdk(base, prefix):
 def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
     clone_sdk(base, prefix)
     preparation = {}
-    if os.name == "nt":
+    if os.name == "nt" and metadata["windows_dependency_repair"]:
         from windows_llvm_sdk import prepare
         preparation = prepare(base, prefix, work, source, metadata, run, capture)
     if (Path(config(prefix, "--prefix")).resolve() != prefix.resolve()
@@ -295,6 +295,9 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
         if private_configuration[key] != metadata[key]:
             raise RuntimeError(f"Private SDK changed base {key}: "
                                f"{metadata[key]!r} -> {private_configuration[key]!r}")
+    if (os.name == "nt" and not metadata["windows_dependency_repair"]
+            and private_configuration["system_libs"] != metadata["system_libs"]):
+        raise RuntimeError("Copied Windows SDK changed its disabled-dependency configuration")
     ar = sdk_tool(base, "llvm-ar")
     members = capture([ar, "t", codegen]).splitlines()
     matches = [(index, name) for index, name in enumerate(members) if re.fullmatch(
@@ -530,12 +533,12 @@ def lld_targets(build, metadata=None, archive=None):
     return codegen, linker
 
 
-def build_targeted_lld(prefix, work, source, logs, jobs):
+def build_targeted_lld(prefix, work, source, logs, jobs, *, windows_repair=False):
     metadata = sdk_configuration(prefix)
     cmake_dir = private_lld_cmake(prefix)
     build = work / "lld-build"
     options = lld_options(metadata, os.name == "nt")
-    if os.name == "nt":
+    if os.name == "nt" and windows_repair:
         # Reuse the already-built dependencies, not stock machine-specific paths.
         installs = work / "windows-dependencies"
         options += [
@@ -559,16 +562,46 @@ def build_targeted_lld(prefix, work, source, logs, jobs):
     return build
 
 
+def link_command_arguments(command):
+    # CMake's cmd /C quotes enclose a shell program, not one Windows argv
+    # argument. Remove that envelope before applying native argument quoting.
+    wrapper = re.fullmatch(r'\s*(?:"([^"]+)"|(\S+))\s+/C\s+"(.*)"\s*',
+                           command, re.IGNORECASE | re.DOTALL)
+    if wrapper and (wrapper[1] or wrapper[2]).replace("\\", "/").rsplit("/", 1)[-1].lower() == "cmd.exe":
+        body = wrapper[3]
+        start = re.match(r"\s*cd\s+\.\s*&&\s*", body, re.IGNORECASE)
+        if not start:
+            raise RuntimeError("Unsupported CMake link wrapper working directory")
+        body = body[start.end():]
+        quoted = False
+        for index, character in enumerate(body):
+            if character == '"':
+                quoted = not quoted
+            elif not quoted and character == "^":
+                raise RuntimeError("Unsupported escaping in CMake link wrapper")
+            elif not quoted and body.startswith("&&", index):
+                # Post-link alias/copy commands are not evidence of link inputs.
+                body = body[:index]
+                break
+        if quoted:
+            raise RuntimeError("Unterminated quoting in CMake link command")
+        return arguments(body)
+    tokens = arguments(command)
+    if tokens and tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() == "cmd.exe":
+        raise RuntimeError("Unsupported CMake command-shell link wrapper")
+    return tokens
+
+
 def lld_link_evidence(build, archive, linker):
     command = capture(["ninja", "-C", build, "-t", "commands", "-s",
                        linker.relative_to(build).as_posix()])
-    tokens = arguments(command)
+    tokens = link_command_arguments(command)
     # MSVC's final native link commonly uses a Ninja response file.
     for token in tuple(tokens):
         if token.startswith("@"):
             response = Path(token[1:])
             tokens.extend(arguments((response if response.is_absolute() else build / response)
-                                    .read_text(encoding="utf-8")))
+                                    .read_text(encoding="utf-8-sig")))
     archives = {(Path(token) if Path(token).is_absolute() else build / token).resolve()
                 for token in tokens if Path(token).name == archive.name}
     if archives != {archive.resolve()}:
@@ -611,11 +644,24 @@ def publish_lld(prefix, linker):
         temporary.replace(destination)
 
 
+def planned_linker_path(program, *, windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    path = Path(program)
+    if windows:
+        if not path.is_absolute() and path.parent == Path("."):
+            raise RuntimeError("A qualified Windows linker plan requires an explicit path")
+        if path.name.lower() in ("lld-link", "ld.lld", "ld64.lld"):
+            if path.exists():
+                raise RuntimeError("Ambiguous suffix-free Windows linker path")
+            path = path.with_name(path.name + ".exe")
+    return path.resolve()
+
+
 def validate_lto_plan(text, linker):
     commands = [arguments(line.strip()) for line in text.splitlines()
                 if line.lstrip().startswith('"')]
     if (len(commands) != 1 or not commands[0]
-            or Path(commands[0][0]).resolve() != linker.resolve()
+            or planned_linker_path(commands[0][0]) != linker.resolve()
             or any(token in ("-cc1", "-cc1as") for command in commands for token in command)):
         raise RuntimeError("Full-LTO oracle must link bitcode directly with the prepared LLD")
 
@@ -642,8 +688,9 @@ def regress_full_lto(prefix, logs):
             if stream.read(4) not in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"):
                 raise RuntimeError("Full-LTO oracle compilation did not produce LLVM bitcode")
     executable = directory / ("oracle.exe" if os.name == "nt" else "oracle")
-    command = [sdk_tool(prefix, "clang"), "-O2", "-flto=full",
-               "--ld-path=" + str(linker), *objects, "-o", executable]
+    command = [sdk_tool(prefix, "clang"), "-O2", "-flto=full", "-fuse-ld=lld",
+               *([] if flavor == "coff" else ["--ld-path=" + str(linker)]),
+               *objects, "-o", executable]
     plan = subprocess.run(list(map(str, [*command, "-###"])), check=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           timeout=30).stdout
@@ -697,7 +744,7 @@ def _filesystem_path(path):
     return "\\\\?\\" + path
 
 
-def _extract_source(archive, source, targeted, with_lld=False):
+def _extract_source(archive, source, targeted, with_lld=False, *, windows_repair=True):
     filesystem_source = _filesystem_path(source)
     if os.path.exists(filesystem_source):
         shutil.rmtree(filesystem_source)
@@ -712,11 +759,12 @@ def _extract_source(archive, source, targeted, with_lld=False):
                 "lib/CodeGen/CodeGenPrepare.cpp", "tools/llc/llc.cpp",
                 "tools/llc/NewPMDriver.cpp", "tools/llc/NewPMDriver.h")}
             configure_trees = {f"{source.name}/{name}" for name in
-                               ("llvm", "cmake", "third-party")} if os.name == "nt" else set()
+                               ("llvm", "cmake", "third-party")} if os.name == "nt" and windows_repair else set()
             if with_lld:
                 configure_trees.update(f"{source.name}/{name}" for name in ("lld", "cmake"))
                 required.update(f"{source.name}/{name}" for name in
-                                ("lld/CMakeLists.txt", "cmake/Modules/CMakePolicy.cmake"))
+                                ("lld/CMakeLists.txt", "cmake/Modules/CMakePolicy.cmake",
+                                 "libunwind/include/mach-o/compact_unwind_encoding.h"))
             if with_lld:
                 # LLD always configures docs/, but disabled docs need no prose,
                 # test corpus, test utilities or unit-test sources.
@@ -775,6 +823,16 @@ def main():
     metadata, libraries, codegen = base_sdk(base) if base else (None, None, None)
     if metadata:
         replacement_flags(metadata, os.name == "nt")
+    if base and os.name == "nt":
+        from windows_llvm_sdk import requires_dependency_repair
+        metadata["windows_dependency_repair"] = requires_dependency_repair(
+            (base / "lib/cmake/llvm/LLVMConfig.cmake").read_text(encoding="utf-8"),
+            metadata["system_libs"])
+    if os.name == "nt":
+        # Keep CMake's compiler probes aligned with the native targeted build,
+        # even when the cloned SDK's clang appears earlier on PATH.
+        os.environ.setdefault("CC", "cl")
+        os.environ.setdefault("CXX", "cl")
     compiler = arguments(os.environ.get("CXX", "cl" if os.name == "nt" else "c++"))
     compiler_version = subprocess.run(
         [*compiler, *([] if os.name == "nt" else ["--version"])],
@@ -833,7 +891,8 @@ def main():
     source = work / f"llvm-project-{VERSION}.src"
     extracted = work / "source-ready.json"
     if not extracted.exists():
-        _extract_source(archive, source, base is not None, args.with_lld)
+        _extract_source(archive, source, base is not None, args.with_lld,
+                        windows_repair=bool(metadata and metadata.get("windows_dependency_repair")))
         # This intentionally supports only this single exact-context patch.
         lines = PATCH.read_text(encoding="utf-8").splitlines(keepends=True)[3:]
         before = "".join(line[1:] for line in lines if line.startswith((" ", "-")))
@@ -849,7 +908,9 @@ def main():
     if base:
         state.update(targeted(base, prefix, work, source, logs, metadata, libraries, codegen))
         if args.with_lld:
-            build = build_targeted_lld(prefix, work, source, logs, args.jobs)
+            build = build_targeted_lld(
+                prefix, work, source, logs, args.jobs,
+                windows_repair=metadata.get("windows_dependency_repair", False))
     else:
         build = work / "build"
         run(["cmake", "-S", source / "llvm", "-B", build, "-G", "Ninja",

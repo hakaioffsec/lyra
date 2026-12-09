@@ -6,12 +6,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 
-from function_policy_smoke import require
+from build_llvm import validate_lto_plan
+from function_policy_smoke import functions, require
 from pch_smoke import coverage, response_text, semantic_bodies, snapshot, unchanged
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +29,9 @@ def bitcode(path):
 
 
 class LtoSuite:
-    def __init__(self, runner):
+    def __init__(self, runner, *, export_dynamic=False):
         self.runner = runner
+        self.export_dynamic = export_dynamic
 
     def run(self, directory, label, argv, **kwargs):
         return self.runner.run(directory, label, argv, cwd=directory, timeout=120, **kwargs)
@@ -45,6 +48,8 @@ class LtoSuite:
                 "SDK lacks its static-backend native LTO prerequisite")
         shutil.copy2(receipt_path, directory / "sdk-receipt.json")
         target = self.runner.target
+        require(not self.export_dynamic or "apple" in target,
+                "--lto-export-dynamic is a Mach-O executable-link qualification option")
         self.msvc = target.endswith("windows-msvc")
         self.flavor = "coff" if self.msvc else "macho" if "apple" in target else "elf"
         self.linker = self.runner.llvm_bin.parent / receipt["lto"]["flavors"][self.flavor]
@@ -54,10 +59,12 @@ class LtoSuite:
         self.toolchain = self.runner.import_toolchain(directory)
         self.common = [*self.toolchain, "-O2", "-g",
                        *([] if os.name == "nt" else ["-fPIC", "-pthread"])]
-        self.link_flags = [*self.toolchain, "-O2", "-flto=full", "--ld-path=" + str(self.linker),
+        self.link_flags = [*self.toolchain, "-O2", "-flto=full", "-fuse-ld=lld",
+                           *([] if self.msvc else ["--ld-path=" + str(self.linker)]),
                            *([] if os.name == "nt" else ["-pthread"])]
         self.runner.report["full_lto"] = {
             "target": target, "linker": str(self.linker), "flavor": self.flavor,
+            "explicit_export_dynamic": self.export_dynamic,
             "coverage": "pre-link source changes; native disassembly is retained separately",
             "cases": [],
         }
@@ -109,6 +116,8 @@ class LtoSuite:
 
     def link(self, directory, label, inputs, output, flags, seed, *, shared=False, provider=None):
         options = list(self.link_flags)
+        if self.export_dynamic and not shared:
+            options.append("-Wl,-export_dynamic")
         if shared:
             options.append("-dynamiclib" if sys.platform == "darwin" else "-shared")
             if sys.platform == "darwin":
@@ -124,9 +133,7 @@ class LtoSuite:
         command = [self.driver, *options, *inputs, *libraries, "-o", output]
         self.run(directory, label + "-plan", [*command, "-###"])
         plan = (directory / (label + "-plan.stderr.log")).read_text(encoding="utf-8")
-        jobs = [line for line in plan.splitlines() if line.lstrip().startswith('"')]
-        require(len(jobs) == 1 and '"-cc1"' not in jobs[0] and self.linker.name in jobs[0],
-                "full-LTO link did not go directly to the selected genuine LLD flavor")
+        validate_lto_plan(plan, self.linker)
         self.run(directory, label, [*self.prefix(flags, seed, link=True), *command])
         self.run(directory, label + "-native", [self.runner.llvm_bin / ("llvm-objdump" + EXE),
                  "--disassemble", output])
@@ -175,21 +182,35 @@ class LtoSuite:
             require(any(row["transformed"] > 0 for row in rows), "requested full-LTO profile transformed no sites")
         else:
             require(all(row["transformed"] == 0 for row in rows), "plain/no-pass full LTO claimed transformations")
+        exclusion_reason = None
         if flags and "--import-obfuscate" in flags:
             imports = [row for row in consumer_rows if row["pass"] == "import-obfuscate"]
             require(len(imports) == 1, "missing whole-import coverage record")
             record = imports[0]
             if import_excluded:
-                require(record["transformed"] == record["calls_rewritten"] == 0 and
-                        record["skipped"] == 1 and record["skip_reasons"].get("effect_contract") == 1,
-                        "an EH ancestor must keep the whole import unchanged")
+                originals = list((directory / "consumer").rglob("original.ll"))
+                require(len(originals) == 1, "missing original C++ exclusion evidence")
+                before = functions(originals[0].read_text(encoding="utf-8"))
+                after = functions((directory / "consumer/serialized-module.ll").read_text(encoding="utf-8"))
+                require("main" in before and re.search(
+                    r"^\s*(?:%[^=\n]+\s*=\s*)?(?:landingpad|catchpad|cleanuppad)\b",
+                    before["main"][1], re.M), "C++ exclusion fixture lost its EH ancestor")
+                typed_before = {name for name, (header, _) in before.items() if "!type " in header}
+                typed_after = {name for name, (header, _) in after.items() if "!type " in header}
+                require(typed_before == typed_after, "function type metadata was stripped to gain eligibility")
+                # Module-level type metadata is rejected before caller-effect analysis.
+                exclusion_reason = "unsupported_target" if typed_before else "effect_contract"
+                require(record["considered"] == record["skipped"] == 1 and
+                        record["eligible"] == record["transformed"] == record["calls_rewritten"] == 0 and
+                        record["skip_reasons"] == {exclusion_reason: 1},
+                        "the evidenced C++ contract must keep the whole import unchanged")
             else:
                 require(record["transformed"] == 1 and record["calls_rewritten"] == 1,
                         "mapped ordinary C full LTO did not rewrite the executed import")
         unchanged(protected, "full-LTO native fixture")
         self.runner.report["full_lto"]["cases"].append({
             "kind": kind, "profile": name, "seed": seed, "pch": pch, "coverage": rows,
-            "consumer": consumer_name, "import_effect_exclusion": import_excluded,
+            "consumer": consumer_name, "import_exclusion_reason": exclusion_reason,
             "artifact": str(artifact.relative_to(self.runner.output)),
         })
 
@@ -275,9 +296,9 @@ class LtoSuite:
             require(out == err == b"", "clang-cl full-LTO oracle changed output")
 
 
-def run_suite(runner, *, full=False):
+def run_suite(runner, *, full=False, export_dynamic=False):
     from ci_smoke import ARRAY_FLAGS, ARRAY_ADVANCED_FLAGS
-    suite = LtoSuite(runner)
+    suite = LtoSuite(runner, export_dynamic=export_dynamic)
     previous = runner.env.get("LYRA_COVERAGE")
     runner.env["LYRA_COVERAGE"] = "1"
     try:
@@ -304,10 +325,10 @@ def run_suite(runner, *, full=False):
                                 lambda directory, kind=kind, name=name, flags=flags, seed=seed,
                                 consumer_name=consumer_name:
                                 suite.positive(directory, kind, name, flags, seed, consumer_name=consumer_name))
-        # The C++ main contains EH pads. Keep that exclusion explicit rather than
-        # stripping attributes or hiding its ancestry to force a positive import.
-        runner.case("lto/native/mapped-cxx-effect-contract", lambda directory:
-                    suite.positive(directory, "shared", "mapped-cxx-effect-contract",
+        # Keep both EH ancestry and any stronger module-level type contract intact.
+        # Neither exclusion may be stripped to force positive import coverage.
+        runner.case("lto/native/mapped-cxx-contract-exclusion", lambda directory:
+                    suite.positive(directory, "shared", "mapped-cxx-contract-exclusion",
                                    [*mappings, "--constant-blind"], 42, import_excluded=True))
         runner.case("lto/native/pch", lambda directory:
                     suite.positive(directory, "archive", "selected-constant", selected, 42, pch=True))

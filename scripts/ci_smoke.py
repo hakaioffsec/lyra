@@ -2519,6 +2519,8 @@ def main():
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
+    parser.add_argument("--lto-export-dynamic", action="store_true",
+                        help="explicitly qualify Mach-O LTO executable links with -export_dynamic")
     parser.add_argument("--switch-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call switch_max samples per switch profile (default: 0)")
     parser.add_argument("--gep-cost-runs", type=int, default=0,
@@ -2528,6 +2530,8 @@ def main():
     parser.add_argument("--array-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call array_timed samples per array profile (default: 0)")
     args = parser.parse_args()
+    if args.lto_export_dynamic and args.suite != "lto":
+        parser.error("--lto-export-dynamic requires --suite lto")
     if not 0 <= args.switch_cost_runs <= 9:
         parser.error("--switch-cost-runs must be between 0 and 9")
     if args.switch_cost_runs and args.suite not in ("switches", "smoke", "full"):
@@ -2571,7 +2575,7 @@ def main():
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite == "lto":
             from lto_smoke import run_suite
-            run_suite(runner, full=True)
+            run_suite(runner, full=True, export_dynamic=args.lto_export_dynamic)
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
             def pe_preflight(directory):
