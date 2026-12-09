@@ -64,6 +64,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     }
     let sdk = Sdk::resolve(&args.compiler[0])?;
     let driver_args = &args.compiler[1..];
+    let prepared = crate::clang_args::prepare(&sdk.driver, driver_args, args.keep_temps)?;
     // Driver probes must remain probes, even if they describe a compile action.
     if driver_args.iter().any(|arg| {
         matches!(
@@ -71,11 +72,17 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             Some("-###" | "--version" | "--help" | "-help" | "/?")
         )
     }) {
-        return execute(Command::new(&sdk.driver).args(driver_args), "Clang probe");
+        return execute(
+            &mut prepared.command(
+                &sdk.driver,
+                driver_args,
+                prepared.diagnostic_output().is_some(),
+            ),
+            "Clang probe",
+        );
     }
-    let output = Command::new(&sdk.driver)
-        .arg("-###")
-        .args(driver_args)
+    let output = prepared
+        .command(&sdk.driver, driver_args, true)
         .output()
         .context("start pinned Clang driver planning (-###)")?;
     let text = std::str::from_utf8(&output.stderr)
@@ -85,7 +92,11 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         "Clang driver planning failed ({}):\n{text}",
         output.status
     );
-    let plan = Plan::parse(text)?;
+    let mut plan = Plan::parse(text)?;
+    prepared.restore(&mut plan.jobs)?;
+    if let Some(diagnostics) = prepared.diagnostic_output() {
+        args.passes.protect_profile(diagnostics)?;
+    }
     for job in &plan.jobs {
         protect_job_outputs(&args.passes, job)?;
     }
@@ -94,9 +105,19 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         .iter()
         .filter(|job| job.iter().any(|arg| arg == "-cc1"))
         .collect();
+    for job in &frontends {
+        protect_frontend_diagnostics(job, prepared.diagnostic_output())?;
+    }
     if frontends.is_empty() {
         if plan.jobs.is_empty() {
-            return execute(Command::new(&sdk.driver).args(driver_args), "Clang probe");
+            return execute(
+                &mut prepared.command(
+                    &sdk.driver,
+                    driver_args,
+                    prepared.diagnostic_output().is_some(),
+                ),
+                "Clang probe",
+            );
         }
         ensure!(plan.jobs.len() == 1 && is_linker(&plan.jobs[0][0]),
             "unsupported Clang action: expected one C/C++ frontend or a link-only job (assembly/offloading is unsupported)");
@@ -116,27 +137,42 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     ensure!(plan.jobs.len() == 1 && frontends.len() == 1,
         "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver");
     let job = frontends[0];
-    ensure!(job.iter().any(|arg| arg == "-emit-obj"),
-        "unsupported Clang emission mode: only -c (/c) C/C++ object compilation is transformed; LLVM emission, assembly, PCH and modules are unsupported");
+    let pch_output = matches!(compile_output(job)?, CompileOutput::Pch);
     ensure!(
         fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
             == fs::canonicalize(&sdk.driver)?,
         "driver selected a frontend outside the prepared LLVM SDK"
     );
-    let backend = Backend::from_job(job)?;
-    if args.passes.import_obfuscate {
-        require_import_pic(&backend)?;
+    let pch = pch_input(job)?;
+    let backend = if pch_output {
+        ensure!(pch.is_none(), "chained PCH generation is unsupported");
+        validate_pch_job(job)?;
+        None
+    } else {
+        let backend = Backend::from_job(job)?;
+        if args.passes.import_obfuscate {
+            require_import_pic(&backend)?;
+        }
+        Some(backend)
+    };
+    if let Some(pch) = pch {
+        ensure!(
+            fs::metadata(pch)
+                .with_context(|| format!("inspect PCH input {}", pch.display()))?
+                .is_file(),
+            "PCH input must be a regular file"
+        );
     }
     emit_driver_diagnostics(text);
     let output_path = PathBuf::from(required_value(job, "-o")?);
     let source = PathBuf::from(job.last().context("missing Clang source input")?);
     ensure!(
         source != Path::new("-") && output_path != Path::new("-"),
-        "stdin sources and stdout object output are unsupported; use explicit source/object paths"
+        "stdin sources and stdout output are unsupported; use explicit source/output paths"
     );
     ensure!(
         !source.as_os_str().is_empty() && !output_path.as_os_str().is_empty(),
-        "empty source/object path"
+        "empty source/output path"
     );
     ensure!(
         fs::metadata(&source)
@@ -146,53 +182,89 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     );
     ensure!(
         !output_path.exists() || fs::metadata(&output_path)?.is_file(),
-        "object output must be a regular file path, not stdout, a device or a directory"
+        "compiler output must be a regular file path, not stdout, a device or a directory"
     );
-    ir::reject_alias(&source, &output_path)?;
+    reject_compile_aliases(&source, pch, &output_path)?;
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let work = WorkDir::create(parent, args.keep_temps)?;
     // Creating a parent can make new/../source resolve to the input.
-    ir::reject_alias(&source, &output_path)?;
+    reject_compile_aliases(&source, pch, &output_path)?;
     args.passes.protect_profile(&output_path)?;
     for flag in ["-dependency-file", "-serialize-diagnostic-file"] {
         if let Some(side_output) = value(job, flag) {
             let side_output = Path::new(side_output);
-            ir::reject_alias(&source, side_output)?;
+            reject_compile_aliases(&source, pch, side_output)?;
             args.passes.protect_profile(side_output)?;
             ensure!(destination_identity(&output_path)? != destination_identity(side_output)?,
-                "{flag} aliases the object output; refusing to overwrite it before successful code generation");
+                "{flag} aliases the primary output; refusing to overwrite it before successful compilation");
             if output_path.exists() {
                 ir::reject_alias(&output_path, side_output)?;
             }
         }
     }
-    let original = work.path().join("original.ll");
-    let transformed = work.path().join("transformed.ll");
-    let object = work.path().join("output.o");
-    if let Some(seed) = args.seed {
-        std::env::set_var("LYRA_SEED", seed.to_string());
+    if let (Some(dependency), Some(diagnostics)) = (
+        value(job, "-dependency-file"),
+        value(job, "-serialize-diagnostic-file"),
+    ) {
+        let dependency = Path::new(dependency);
+        let diagnostics = Path::new(diagnostics);
+        ensure!(
+            destination_identity(dependency)? != destination_identity(diagnostics)?,
+            "dependency and diagnostic outputs alias one another"
+        );
+        if dependency.exists() {
+            ir::reject_alias(dependency, diagnostics)
+                .context("dependency and diagnostic outputs alias one another")?;
+        }
+    }
+    let original = work.path().join(if pch_output {
+        "output.pch"
+    } else {
+        "original.ll"
+    });
+    if backend.is_some() {
+        if let Some(seed) = args.seed {
+            std::env::set_var("LYRA_SEED", seed.to_string());
+        }
     }
     let mut frontend = Command::new(&job[0]);
-    let mut index = 1;
-    while index < job.len() {
-        match job[index].as_str() {
+    for (arg, value) in frontend_options(job) {
+        match arg {
             "-emit-obj" => {
                 frontend.arg("-emit-llvm");
             }
             "-o" => {
                 frontend.arg("-o").arg(&original);
-                index += 1;
             }
             other => {
                 frontend.arg(other);
+                if let Some(value) = value {
+                    frontend.arg(value);
+                }
             }
         }
-        index += 1;
     }
-    execute(&mut frontend, "Clang LLVM frontend")?;
+    frontend.arg(&source);
+    execute(
+        &mut frontend,
+        if pch_output {
+            "Clang PCH frontend"
+        } else {
+            "Clang LLVM frontend"
+        },
+    )?;
+    let Some(backend) = backend else {
+        ensure!(original.is_file(), "Clang did not produce a PCH file");
+        fs::rename(&original, &output_path)
+            .with_context(|| format!("atomically publish PCH {}", output_path.display()))?;
+        eprintln!("lyra cc: created a compiler PCH; LLVM passes apply to consuming object jobs");
+        return Ok(());
+    };
+    let transformed = work.path().join("transformed.ll");
+    let object = work.path().join("output.o");
     ir::process_file(&original, &transformed, &args.passes, args.strip_debug)
         .context("transform Clang LLVM IR")?;
     execute(
@@ -570,6 +642,152 @@ fn required_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str> {
     value(args, flag).with_context(|| format!("Clang plan lacks required {flag}"))
 }
 
+enum CompileOutput {
+    Object,
+    Pch,
+}
+
+fn frontend_options(job: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut index = 1;
+    std::iter::from_fn(move || {
+        if index + 1 >= job.len() {
+            return None;
+        }
+        let arg = job[index].as_str();
+        index += 1;
+        let value = if takes_frontend_value(arg) {
+            let value = job[index].as_str();
+            index += 1;
+            Some(value)
+        } else {
+            None
+        };
+        Some((arg, value))
+    })
+}
+
+fn compile_output(job: &[String]) -> Result<CompileOutput> {
+    let (mut object, mut pch) = (false, false);
+    for (arg, _) in frontend_options(job) {
+        match arg {
+            "-emit-obj" => object = true,
+            "-emit-pch" => pch = true,
+            _ => {}
+        }
+    }
+    ensure!(object != pch,
+        "unsupported Clang emission mode: expected one C/C++ object or ordinary header PCH job; LLVM emission, assembly and modules are unsupported");
+    Ok(if pch {
+        CompileOutput::Pch
+    } else {
+        CompileOutput::Object
+    })
+}
+
+fn validate_llvm_option(option: &str) -> Result<()> {
+    ensure!(matches!(option, "-x86-asm-syntax=intel" | "-x86-asm-syntax=att"),
+        "unsupported backend option -mllvm {option}; refusing to silently drop code generation controls");
+    Ok(())
+}
+
+fn frontend_target(job: &[String], header: bool) -> Result<&str> {
+    ensure!(!job.iter().any(|arg| arg.starts_with('@')),
+        "unresolved frontend response indirection; compiler responses must be resolved by the driver");
+    let language = required_value(job, "-x")?;
+    let supported = if header {
+        matches!(language, "c-header" | "c++-header")
+    } else {
+        matches!(language, "c" | "c++" | "cpp-output" | "c++-cpp-output")
+    };
+    ensure!(
+        supported,
+        "unsupported frontend language {language} for this compiler action"
+    );
+    let triple = required_value(job, "-triple")?;
+    ensure!(
+        triple.starts_with("x86_64-")
+            || triple.starts_with("aarch64-")
+            || triple.starts_with("arm64-"),
+        "unsupported compiler target {triple}; this frontend supports x86_64 and AArch64 plans"
+    );
+    Ok(triple)
+}
+
+fn validate_pch_job(job: &[String]) -> Result<()> {
+    frontend_target(job, true)?;
+    for (arg, value) in frontend_options(job) {
+        if arg == "-mllvm" {
+            validate_llvm_option(value.context("missing -mllvm option")?)?;
+        } else {
+            reject_unsupported_codegen(arg)?;
+        }
+    }
+    Ok(())
+}
+
+fn pch_input(job: &[String]) -> Result<Option<&Path>> {
+    let mut input = None;
+    for (arg, value) in frontend_options(job) {
+        if arg == "-include-pch" {
+            ensure!(input.is_none(), "multiple PCH inputs are unsupported");
+            input = Some(Path::new(value.context("Clang plan lacks PCH input")?));
+        }
+    }
+    Ok(input)
+}
+
+fn reject_compile_aliases(source: &Path, pch: Option<&Path>, output: &Path) -> Result<()> {
+    ir::reject_alias(source, output)?;
+    if let Some(pch) = pch {
+        ir::reject_alias(pch, output).context("output aliases the PCH input")?;
+    }
+    Ok(())
+}
+
+fn protect_frontend_diagnostics(job: &[String], requested: Option<&Path>) -> Result<()> {
+    let actual = value(job, "-serialize-diagnostic-file").map(Path::new);
+    if requested.is_none() && actual.is_none() {
+        return Ok(());
+    }
+    let pch = pch_input(job)?;
+    for output in requested
+        .into_iter()
+        .chain(actual.filter(|path| Some(*path) != requested))
+    {
+        if output.as_os_str().is_empty() {
+            continue;
+        }
+        ensure!(
+            output != Path::new("-"),
+            "serialized diagnostics require a file output, not stdout"
+        );
+        let resolved = ir::resolve_destination_path(output)?;
+        if let Some(source) = job.last().filter(|source| source.as_str() != "-") {
+            ir::reject_alias(Path::new(source), output)?;
+            ir::reject_alias(Path::new(source), &resolved)?;
+        }
+        if let Some(pch) = pch {
+            ir::reject_alias(pch, output).context("diagnostics alias the PCH input")?;
+            ir::reject_alias(pch, &resolved).context("diagnostics alias the PCH input")?;
+        }
+        for flag in ["-o", "-dependency-file"] {
+            if let Some(other) = value(job, flag).filter(|value| !value.is_empty() && *value != "-")
+            {
+                let other = Path::new(other);
+                ensure!(
+                    ir::resolve_destination_path(other)? != resolved,
+                    "serialized diagnostics alias another compiler output"
+                );
+                if other.exists() {
+                    ir::reject_alias(other, output)
+                        .context("serialized diagnostics alias another compiler output")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Backend {
     args: Vec<String>,
     triple: String,
@@ -578,18 +796,7 @@ struct Backend {
 
 impl Backend {
     fn from_job(job: &[String]) -> Result<Self> {
-        ensure!(!job.iter().any(|arg| arg.starts_with('@')),
-            "unresolved frontend response indirection; compiler responses must be resolved by the driver");
-        let language = required_value(job, "-x")?;
-        ensure!(matches!(language, "c" | "c++" | "cpp-output" | "c++-cpp-output"),
-            "unsupported frontend language {language}; only ordinary C/C++ translation units are supported");
-        let triple = required_value(job, "-triple")?.to_owned();
-        ensure!(
-            triple.starts_with("x86_64-")
-                || triple.starts_with("aarch64-")
-                || triple.starts_with("arm64-"),
-            "unsupported object target {triple}; this frontend supports x86_64 and AArch64 plans"
-        );
+        let triple = frontend_target(job, false)?.to_owned();
         let relocation = value(job, "-mrelocation-model")
             .unwrap_or("static")
             .to_owned();
@@ -660,8 +867,7 @@ impl Backend {
                 "-mllvm" => {
                     index += 1;
                     let option = job.get(index).context("missing -mllvm option")?;
-                    ensure!(matches!(option.as_str(), "-x86-asm-syntax=intel" | "-x86-asm-syntax=att"),
-                        "unsupported backend option -mllvm {option}; refusing to silently drop code generation controls");
+                    validate_llvm_option(option)?;
                     args.push(option.clone());
                 }
                 _ => {
@@ -683,11 +889,14 @@ impl Backend {
     }
 }
 
-fn reject_unsupported_codegen(arg: &str) -> Result<()> {
+fn reject_unsupported_mode(arg: &str) -> Result<()> {
     // These driver defaults are frontend/IR metadata, not enabled LTO or
     // coverage instrumentation. In particular clang-cl emits the first even
     // for ordinary non-LTO /c compilations.
-    if arg == "-flto-visibility-public-std" || arg.starts_with("-fcoverage-compilation-dir=") {
+    if arg == "-flto-visibility-public-std"
+        || arg == "-fpch-instantiate-templates"
+        || arg.starts_with("-fcoverage-compilation-dir=")
+    {
         return Ok(());
     }
     // These modes need extra jobs, side outputs or backend state that is not
@@ -698,9 +907,7 @@ fn reject_unsupported_codegen(arg: &str) -> Result<()> {
         "-fmodule",
         "-fimplicit-module",
         "-fprebuilt-module",
-        "-include-pch",
         "-include-pth",
-        "-emit-pch",
         "-emit-module",
         "-fopenmp",
         "-fopenacc",
@@ -766,6 +973,8 @@ fn reject_unsupported_codegen(arg: &str) -> Result<()> {
         "-fpartition-static-data",
         "-fseparate-named-sections",
         "-fpch",
+        "-pch-through-",
+        "-fno-validate-pch",
         "-fno-emulated-tls",
         "-fsplit-stack",
         "-fenable-new-pm-codegen",
@@ -783,8 +992,15 @@ fn reject_unsupported_codegen(arg: &str) -> Result<()> {
         "-module-dependency-dir",
         "-fmodules-cache-path",
     ];
-    ensure!(!PREFIXES.iter().any(|prefix| arg.starts_with(prefix)),
-        "unsupported Clang code generation mode {arg}; use ordinary non-LTO C/C++ -c (/c) compilation");
+    ensure!(
+        !PREFIXES.iter().any(|prefix| arg.starts_with(prefix)),
+        "unsupported Clang mode {arg}; use ordinary non-LTO C/C++ object or header compilation"
+    );
+    Ok(())
+}
+
+fn reject_unsupported_codegen(arg: &str) -> Result<()> {
+    reject_unsupported_mode(arg)?;
     if arg.starts_with("-m")
         && !matches!(
             arg,
@@ -793,7 +1009,13 @@ fn reject_unsupported_codegen(arg: &str) -> Result<()> {
                 | "-mconstructor-aliases"
                 | "-mthread-model"
                 | "-mms-bitfields"
+                | "-mrelax-all"
+                | "-mstackrealign"
         )
+        && !arg.starts_with("-mframe-pointer=")
+        && !arg.starts_with("-mcmodel=")
+        && !arg.starts_with("-mlarge-data-threshold=")
+        && !arg.starts_with("-module-file-deps=")
     {
         bail!("unsupported resolved backend control {arg}; refusing to lose target/code-generation semantics");
     }
@@ -815,11 +1037,14 @@ fn takes_frontend_value(arg: &str) -> bool {
             | "-main-file-name"
             | "-o"
             | "-x"
+            | "-dumpdir"
+            | "-mllvm"
             | "-D"
             | "-U"
             | "-I"
             | "-F"
             | "-include"
+            | "-include-pch"
             | "-imacros"
             | "-isystem"
             | "-isysroot"
@@ -876,6 +1101,65 @@ mod tests {
         .chain(["-o", "output.o", "-x", "c++", "source.cpp"])
         .map(str::to_owned)
         .collect()
+    }
+
+    #[test]
+    fn pch_inputs_do_not_reinterpret_include_filenames_as_options() {
+        let plan = job(&[
+            "-include",
+            "-include-pch",
+            "-include-pch",
+            "cached header.pch",
+        ]);
+        assert_eq!(
+            pch_input(&plan).unwrap(),
+            Some(Path::new("cached header.pch"))
+        );
+        assert!(Backend::from_job(&plan).is_ok());
+        assert!(pch_input(&job(&[
+            "-include-pch",
+            "first.pch",
+            "-include-pch",
+            "second.pch"
+        ]))
+        .is_err());
+        assert!(matches!(
+            compile_output(&plan).unwrap(),
+            CompileOutput::Object
+        ));
+        let action_named_include = job(&["-include", "-emit-pch"]);
+        assert!(matches!(
+            compile_output(&action_named_include).unwrap(),
+            CompileOutput::Object
+        ));
+        let replay: Vec<_> = frontend_options(&action_named_include).collect();
+        assert!(replay.contains(&("-include", Some("-emit-pch"))));
+    }
+
+    #[test]
+    fn pch_creation_retains_unsupported_mode_boundaries() {
+        let header = |extra: &[&str]| {
+            let mut plan = job(extra);
+            plan[4] = "-emit-pch".into();
+            let language = plan.iter().rposition(|arg| arg == "-x").unwrap() + 1;
+            plan[language] = "c++-header".into();
+            plan
+        };
+        assert!(validate_pch_job(&header(&["-fpch-instantiate-templates"])).is_ok());
+        for mode in [
+            "-flto=thin",
+            "-fmodules",
+            "-fopenmp",
+            "-fpch-codegen",
+            "-fpch-debuginfo",
+            "-pch-through-header=header.hpp",
+            "-fno-validate-pch",
+        ] {
+            assert!(validate_pch_job(&header(&[mode])).is_err(), "{mode}");
+        }
+        assert!(validate_pch_job(&job(&[])).is_err());
+        assert!(Backend::from_job(&header(&[])).is_err());
+        assert!(validate_pch_job(&header(&["-mllvm", "-enable-unsafe-fp-math"])).is_err());
     }
 
     #[test]

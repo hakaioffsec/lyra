@@ -304,9 +304,18 @@ cmake --build build
 The launcher preserves the original frontend arguments and emits transformed
 objects with patched `llc`. It is not a GCC or MSVC `cl.exe` plugin. Ordinary
 link-only and compiler-query/preprocessing actions pass through without claiming
-obfuscation. Unsupported LTO, offloading, modules/PCH generation and combined
+obfuscation. Unsupported LTO, offloading, modules/header units and combined
 source-compile-and-link actions are rejected rather than silently weakened.
 Use separate `-c`/`/c` compilation and linking.
+
+Ordinary C/C++ PCH creation (`-x c-header` / `-x c++-header`) and consuming one
+`-include-pch` input are supported, including CMake `target_precompile_headers`.
+PCH files remain **unobfuscated Clang AST artifacts**; passes run on their consuming
+object jobs. Match compiler settings between creation and consumption.
+Chained PCH generation, PCH codegen/debug sidecars and clang-cl through-header
+modes remain unsupported.
+Serialized diagnostics must name files. Hidden argument rewriting through
+`CCC_OVERRIDE_OPTIONS` and response markers in `CL` / `_CL_` are unsupported.
 
 Debug metadata is retained unless `--strip-debug` is requested; transformed code
 may have less precise source mappings. C++ exceptions/RTTI stay enabled. Unsafe
