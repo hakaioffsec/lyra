@@ -266,8 +266,53 @@ environment; it is not a general local installer.
   section options, dependency output targets and original linker/runtime selection.
   Never substitute stock Clang code generation for the patched backend.
   Queries/preprocessing/link-only actions do not claim transformed coverage.
-  Reject unsupported multi-source/compile-and-link, LTO, embedded-bitcode,
+  Reject unsupported multi-source/compile-and-link, ThinLTO, fat/embedded-bitcode,
   offload, modules and header units rather than ignore their semantics.
+- Explicit C/C++ full LTO serializes verified pre-link IR through the unchanged
+  pipeline, without eager native code generation or another optimization pass.
+  Preserve debug, target/ABI contracts and dependency targets. Native object and
+  public textual-IR behavior remain unchanged; Cargo keeps LTO off.
+- Full-LTO SDKs require `scripts/build_llvm.py --with-lld` in fresh owned paths.
+  Build genuine LLD from the same pinned source and patched static LLVMCodeGen,
+  preserve assertions/RTTI/native compiler ABI and static MSVC CRT, and verify no
+  shared LLVM dependency. Stock-symlinked CMake metadata can resolve the stock
+  prefix through REALPATH and override static-link flags: make owned metadata
+  private before changing it, never write through an SDK symlink.
+  Retain archive/link-map/dependency evidence, receipt output hashes, existing
+  compiler regressions and the independent two-TU native LTO prerequisite.
+- Windows source-built bases with zlib/zstd/libxml2 all disabled retain their
+  existing native llvm-config and system-library set; do not force those features
+  on through the stock dependency repair. Reject inconsistent or mixed dependency
+  configurations before claiming an output directory. Extract only targeted
+  compiler/LLD inputs when no configure-only dependency repair is required.
+- `--full-lto-link` is a link-only validation guard, not a request to enable LTO.
+  Require the selected real SDK-owned LLD flavor and matching receipt/digest;
+  never substitute the original linker. GNU-style MinGW uses `ld.lld.exe`, not
+  MSVC argument syntax. Require explicit Windows linker paths. Reject unresolved
+  linker response indirection; preserve compiler responses and expand direct
+  MSVC responses once. Bitcode magic does not identify ThinLTO, and hidden
+  archives/scripts or future external links cannot be certified by inspection.
+  Qualified archive/manual workflows use the explicit guard and full-LTO inputs.
+  Select the LLD driver flavor explicitly with `-fuse-ld=lld`; MSVC Clang does
+  not treat `--ld-path` alone as LTO flavor selection. Its absolute planned
+  `lld-link` name may omit `.exe`: resolve only that same explicit executable,
+  reject ambiguous suffix-free files, and never guess through PATH.
+- x86 macOS full-LTO executables exchanging C++ types/exceptions across dylibs
+  use an explicitly requested `-Wl,-export_dynamic` link workflow. Without it,
+  RTTI internalization can break exception matching even in plain references.
+  This exports additional globals: never insert the flag in Lyra automatically.
+  Keep the original failure evidence separate from the qualified explicit recipe.
+  `ci_smoke.py --suite lto --lto-export-dynamic` requests that recipe in the native
+  harness and records it; it is restricted to Mach-O and changes only executable
+  link commands. Plain and transformed references must use the same recipe.
+- Run `scripts/ci_smoke.py --suite lto` with the LLD-enabled SDK separately from
+  ordinary smoke/full qualification. Preserve plain/no-pass references, seeds
+  0/1/42, actual archive and shared-library calls, C++ ABI/RTTI/unwinding,
+  constructor/TLS behavior, cross-TU identity, reached effects, PCH consumption,
+  compiler response/option precedence and output-preservation failures.
+  Record positive source sites and native disassembly separately: later LTO can
+  recover or remove transformations, so neither a successful link nor pre-link
+  coverage establishes native retention or analysis resistance.
 - Ordinary single-job C/C++ header PCH creation uses the original pinned cc1
   `-emit-pch` action and a private staged primary output, not LLVM passes or stock
   object code generation. PCH contents remain unobfuscated compiler AST data.

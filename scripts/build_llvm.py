@@ -5,6 +5,7 @@ With --base-prefix, rebuild CodeGenPrepare and statically relink upstream llc.
 Only llc and the static LLVM libraries are patched; copied clang/opt codegen
 internals and shared LLVM libraries are unchanged. Consumers must link statically.
 Without --base-prefix, build the complete SDK from the pinned source archive.
+With --with-lld, also build and qualify LLD against that patched static archive.
 """
 
 import argparse
@@ -244,6 +245,8 @@ def clone_sdk(base, prefix):
             else:
                 entries = (source,)
             for entry in entries:
+                if entry == base / "share/lyra-llvm-source-licenses":
+                    continue  # Regenerated from this build's verified source and patch.
                 target = destination / entry.name if entry != source else destination
                 if target.is_symlink() or target.is_file():
                     target.unlink()
@@ -276,7 +279,7 @@ def clone_sdk(base, prefix):
 def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
     clone_sdk(base, prefix)
     preparation = {}
-    if os.name == "nt":
+    if os.name == "nt" and metadata["windows_dependency_repair"]:
         from windows_llvm_sdk import prepare
         preparation = prepare(base, prefix, work, source, metadata, run, capture)
     if (Path(config(prefix, "--prefix")).resolve() != prefix.resolve()
@@ -292,6 +295,9 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
         if private_configuration[key] != metadata[key]:
             raise RuntimeError(f"Private SDK changed base {key}: "
                                f"{metadata[key]!r} -> {private_configuration[key]!r}")
+    if (os.name == "nt" and not metadata["windows_dependency_repair"]
+            and private_configuration["system_libs"] != metadata["system_libs"]):
+        raise RuntimeError("Copied Windows SDK changed its disabled-dependency configuration")
     ar = sdk_tool(base, "llvm-ar")
     members = capture([ar, "t", codegen]).splitlines()
     matches = [(index, name) for index, name in enumerate(members) if re.fullmatch(
@@ -400,6 +406,332 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
         "boundary": "Patched llc and static LLVMCodeGen; clang/opt/shared LLVM remain stock"}
 
 
+def lto_paths(windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    suffix = ".exe" if windows else ""
+    return ("lib/LLVMCodeGen.lib" if windows else "lib/libLLVMCodeGen.a",
+            "bin/lld" + suffix,
+            {flavor: "bin/" + name + suffix for flavor, name in
+             (("elf", "ld.lld"), ("macho", "ld64.lld"), ("coff", "lld-link"))})
+
+
+def lto_receipt(outputs):
+    archive, linker, flavors = lto_paths()
+    required = (archive, linker, *flavors.values())
+    if any(not re.fullmatch(r"[0-9a-f]{64}", outputs.get(name, "")) for name in required):
+        raise RuntimeError("Incomplete LTO output hashes")
+    if any(outputs[name] != outputs[linker] for name in flavors.values()):
+        raise RuntimeError("LLD flavor differs from the qualified linker")
+    return {"schema": 1, "llvm_linkage": "static", "codegen_archive": archive,
+            "codegen_sha256": outputs[archive], "linker": linker,
+            "linker_sha256": outputs[linker], "flavors": flavors,
+            "regressions": ["full_lto_native"]}
+
+
+def validate_cached_lto(prefix, state):
+    expected = lto_receipt(state.get("outputs", {}))
+    if state.get("lto") != expected:
+        raise RuntimeError("Cached SDK LTO receipt is missing or inconsistent")
+    for name in (expected["codegen_archive"], expected["linker"], *expected["flavors"].values()):
+        path = prefix / name
+        if not path.resolve().is_relative_to(prefix.resolve()):
+            raise RuntimeError(f"Cached LTO output escapes the private SDK: {name}")
+
+
+def private_lld_cmake(prefix):
+    """Materialize metadata before editing: REALPATH must see our SDK, not stock."""
+    directory = prefix / "lib/cmake"
+    if (prefix / "lib").is_symlink():
+        raise RuntimeError("SDK lib container must be a real directory")
+    if not (directory / "llvm/LLVMConfig.cmake").is_file():
+        raise RuntimeError("--with-lld requires installed LLVM CMake metadata")
+    temporary = prefix / "lib/.lyra-lld-cmake"
+    if temporary.exists() or temporary.is_symlink():
+        raise RuntimeError(f"Remove incomplete private CMake staging directory: {temporary}")
+    shutil.copytree(directory, temporary, symlinks=False)
+    # copyfile creates new inodes, even for a tree of hard links; stock stays untouched.
+    config_file = temporary / "llvm/LLVMConfig.cmake"
+    text = config_file.read_text(encoding="utf-8")
+    for name, value in (("LLVM_LINK_LLVM_DYLIB", "OFF"),
+                        ("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")):
+        pattern = r"(?m)^set\(" + name + r"\s+[^\r\n]*\)\s*$"
+        text, count = re.subn(pattern, f"set({name} {value})", text)
+        if count > 1:
+            raise RuntimeError(f"Ambiguous installed CMake setting: {name}")
+        if count == 0:
+            text += f"\nset({name} {value})\n"
+    config_file.chmod(config_file.stat().st_mode | 0o200)
+    config_file.write_text(text, encoding="utf-8")
+    if directory.is_symlink():
+        directory.unlink()
+    else:
+        shutil.rmtree(directory)
+    temporary.replace(directory)
+    return directory / "llvm"
+
+
+def lld_options(metadata, windows):
+    flags = replacement_flags(metadata, windows)
+    if metadata["rtti"] not in ("YES", "NO"):
+        raise RuntimeError("Unsupported base SDK RTTI configuration")
+    mode = {"release": "Release", "relwithdebinfo": "RelWithDebInfo",
+            "minsizerel": "MinSizeRel"}[metadata["build_mode"].lower()]
+    return [
+        "-DCMAKE_BUILD_TYPE=" + mode,
+        "-DCMAKE_CXX_FLAGS=" + (subprocess.list2cmdline(flags) if windows else shlex.join(flags)),
+        "-DLLVM_ENABLE_ASSERTIONS=" + metadata["assertions"],
+        "-DLLVM_ENABLE_RTTI=" + ("ON" if metadata["rtti"] == "YES" else "OFF"),
+        "-DLLVM_INCLUDE_TESTS=OFF", "-DLLVM_INCLUDE_DOCS=OFF",
+        "-DLLVM_ENABLE_SPHINX=OFF", "-DLLVM_ENABLE_DOXYGEN=OFF",
+        "-DLLVM_LINK_LLVM_DYLIB=OFF", "-DLLVM_BUILD_LLVM_DYLIB=OFF",
+        "-DBUILD_SHARED_LIBS=OFF", "-DLLVM_TOOL_LLVM_DRIVER_BUILD=OFF",
+        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+        "-DLLVM_USE_CRT_RELEASE=MT", "-DLLVM_USE_CRT_RELWITHDEBINFO=MT",
+        "-DLLVM_USE_CRT_MINSIZEREL=MT",
+    ]
+
+
+def lld_probe(work):
+    # Run at the end of the top-level configure, once all target properties exist.
+    # The generated target path and native link map are evidence, not cache flags.
+    probe = work / "lld-provenance.cmake"
+    probe.write_text(r'''if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  function(lyra_lld_provenance)
+    get_target_property(kind LLVMCodeGen TYPE)
+    if(NOT kind STREQUAL "STATIC_LIBRARY" OR LLVM_LINK_LLVM_DYLIB OR BUILD_SHARED_LIBS)
+      message(FATAL_ERROR "LLD must use static LLVMCodeGen")
+    endif()
+    if(MSVC AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded")
+      message(FATAL_ERROR "LLD requires the static release MSVC CRT")
+    endif()
+    if(MSVC)
+      target_link_options(lld PRIVATE "/MAP:${CMAKE_BINARY_DIR}/lyra-lld.map")
+    elseif(APPLE)
+      target_link_options(lld PRIVATE "LINKER:-map,${CMAKE_BINARY_DIR}/lyra-lld.map")
+    else()
+      target_link_options(lld PRIVATE "LINKER:-Map,${CMAKE_BINARY_DIR}/lyra-lld.map")
+    endif()
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/lyra-lld-targets.txt"
+      CONTENT "$<TARGET_FILE:LLVMCodeGen>\n$<TARGET_FILE:lld>\n${LLVM_ENABLE_ASSERTIONS}\n${LLVM_ENABLE_RTTI}\n")
+  endfunction()
+  cmake_language(DEFER CALL lyra_lld_provenance)
+endif()
+''', encoding="utf-8")
+    return "-DCMAKE_PROJECT_INCLUDE=" + probe.as_posix()
+
+
+def lld_targets(build, metadata=None, archive=None):
+    records = (build / "lyra-lld-targets.txt").read_text(encoding="utf-8").splitlines()
+    if len(records) != 4:
+        raise RuntimeError("Missing LLD target provenance")
+    codegen, linker = map(Path, records[:2])
+    if archive is not None and codegen.resolve() != archive.resolve():
+        raise RuntimeError("LLD selected a different LLVMCodeGen archive")
+    if metadata is not None and records[2:] != [
+            metadata["assertions"], "ON" if metadata["rtti"] == "YES" else "OFF"]:
+        raise RuntimeError("LLD changed the prepared SDK assertion/RTTI ABI")
+    return codegen, linker
+
+
+def build_targeted_lld(prefix, work, source, logs, jobs, *, windows_repair=False):
+    metadata = sdk_configuration(prefix)
+    cmake_dir = private_lld_cmake(prefix)
+    build = work / "lld-build"
+    options = lld_options(metadata, os.name == "nt")
+    if os.name == "nt" and windows_repair:
+        # Reuse the already-built dependencies, not stock machine-specific paths.
+        installs = work / "windows-dependencies"
+        options += [
+            f"-DZLIB_INCLUDE_DIR={(installs / 'zlib-install/include').as_posix()}",
+            f"-DZLIB_LIBRARY={(prefix / 'lib/zs.lib').as_posix()}",
+            f"-DZLIB_LIBRARY_RELEASE={(prefix / 'lib/zs.lib').as_posix()}",
+            f"-Dzstd_INCLUDE_DIR={(installs / 'zstd-install/include').as_posix()}",
+            f"-Dzstd_LIBRARY={(prefix / 'lib/zstd_static.lib').as_posix()}",
+            f"-Dzstd_STATIC_LIBRARY={(prefix / 'lib/zstd_static.lib').as_posix()}",
+            f"-DLIBXML2_INCLUDE_DIR={(installs / 'libxml2-install/include/libxml2').as_posix()}",
+            f"-DLIBXML2_LIBRARIES={(prefix / 'lib/libxml2s.lib').as_posix()}",
+        ]
+    run(["cmake", "-S", source / "lld", "-B", build, "-G", "Ninja",
+         f"-DLLVM_DIR={cmake_dir.as_posix()}", f"-DLLVM_CMAKE_DIR={cmake_dir.as_posix()}",
+         f"-DCMAKE_INSTALL_PREFIX={prefix.as_posix()}", *options, lld_probe(work)],
+        logs / "lld-configure.log")
+    archive = prefix / lto_paths()[0]
+    lld_targets(build, metadata, archive)
+    run(["cmake", "--build", build, "--target", "lld", "--parallel", jobs,
+         "--", "-d", "keeprsp"], logs / "lld-build.log")
+    return build
+
+
+def link_command_arguments(command):
+    # CMake's cmd /C quotes enclose a shell program, not one Windows argv
+    # argument. Remove that envelope before applying native argument quoting.
+    wrapper = re.fullmatch(r'\s*(?:"([^"]+)"|(\S+))\s+/C\s+"(.*)"\s*',
+                           command, re.IGNORECASE | re.DOTALL)
+    if wrapper and (wrapper[1] or wrapper[2]).replace("\\", "/").rsplit("/", 1)[-1].lower() == "cmd.exe":
+        body = wrapper[3]
+        start = re.match(r"\s*cd\s+\.\s*&&\s*", body, re.IGNORECASE)
+        if not start:
+            raise RuntimeError("Unsupported CMake link wrapper working directory")
+        body = body[start.end():]
+        quoted = False
+        for index, character in enumerate(body):
+            if character == '"':
+                quoted = not quoted
+            elif not quoted and character == "^":
+                raise RuntimeError("Unsupported escaping in CMake link wrapper")
+            elif not quoted and body.startswith("&&", index):
+                # Post-link alias/copy commands are not evidence of link inputs.
+                body = body[:index]
+                break
+        if quoted:
+            raise RuntimeError("Unterminated quoting in CMake link command")
+        return arguments(body)
+    tokens = arguments(command)
+    if tokens and tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() == "cmd.exe":
+        raise RuntimeError("Unsupported CMake command-shell link wrapper")
+    return tokens
+
+
+def lld_link_evidence(build, archive, linker):
+    command = capture(["ninja", "-C", build, "-t", "commands", "-s",
+                       linker.relative_to(build).as_posix()])
+    tokens = link_command_arguments(command)
+    # MSVC's final native link commonly uses a Ninja response file.
+    for token in tuple(tokens):
+        if token.startswith("@"):
+            response = Path(token[1:])
+            tokens.extend(arguments((response if response.is_absolute() else build / response)
+                                    .read_text(encoding="utf-8-sig")))
+    archives = {(Path(token) if Path(token).is_absolute() else build / token).resolve()
+                for token in tokens if Path(token).name == archive.name}
+    if archives != {archive.resolve()}:
+        raise RuntimeError("LLD link command does not select exactly the patched CodeGen archive")
+    link_map = (build / "lyra-lld.map").read_text(encoding="utf-8", errors="replace")
+    if not any(archive.stem in line and "CodeGenPrepare" in line
+               for line in link_map.splitlines()):
+        raise RuntimeError("LLD native link map lacks the CodeGenPrepare archive member")
+    return command
+
+
+def lld_dependencies(prefix, logs):
+    linker = sdk_tool(prefix, "lld")
+    command = (["otool", "-L", linker] if platform.system() == "Darwin" else
+               [sdk_tool(prefix, "llvm-readobj"),
+                "--coff-imports" if os.name == "nt" else "--needed-libs", linker])
+    dependencies = capture(command)
+    (logs / "lld-dependencies.log").write_text(dependencies + "\n", encoding="utf-8")
+    if re.search(r"(?:lib(?:LLVM|LTO)[^\s/]*\.(?:so|dylib)|(?:LLVM|LTO)[^\s/]*\.dll)",
+                 dependencies, re.IGNORECASE):
+        raise RuntimeError("LLD depends on shared LLVM code generation")
+    if os.name == "nt" and re.search(
+            r"(?:msvcrt|msvcp|vcruntime|ucrtbase)\w*\.dll|api-ms-win-crt-",
+            dependencies, re.IGNORECASE):
+        raise RuntimeError("LLD depends on a shared MSVC CRT")
+
+
+def publish_lld(prefix, linker):
+    if (prefix / "bin").is_symlink():
+        raise RuntimeError("SDK bin container must be a real directory")
+    _, name, flavors = lto_paths()
+    # Do not invoke upstream install over an overlay: a stock alias can be
+    # followed by file(INSTALL). Rename private copies over every destination.
+    for relative in (name, *flavors.values()):
+        destination = prefix / relative
+        temporary = destination.with_name(destination.name + ".lyra-new")
+        temporary.unlink(missing_ok=True)
+        shutil.copyfile(linker, temporary)
+        shutil.copymode(linker, temporary)
+        temporary.replace(destination)
+
+
+def planned_linker_path(program, *, windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    path = Path(program)
+    if windows:
+        if not path.is_absolute() and path.parent == Path("."):
+            raise RuntimeError("A qualified Windows linker plan requires an explicit path")
+        if path.name.lower() in ("lld-link", "ld.lld", "ld64.lld"):
+            if path.exists():
+                raise RuntimeError("Ambiguous suffix-free Windows linker path")
+            path = path.with_name(path.name + ".exe")
+    return path.resolve()
+
+
+def validate_lto_plan(text, linker):
+    commands = [arguments(line.strip()) for line in text.splitlines()
+                if line.lstrip().startswith('"')]
+    if (len(commands) != 1 or not commands[0]
+            or planned_linker_path(commands[0][0]) != linker.resolve()
+            or any(token in ("-cc1", "-cc1as") for command in commands for token in command)):
+        raise RuntimeError("Full-LTO oracle must link bitcode directly with the prepared LLD")
+
+
+def regress_full_lto(prefix, logs):
+    directory = logs / "full-lto-native"
+    directory.mkdir(exist_ok=True)
+    first, second = directory / "value.c", directory / "main.c"
+    first.write_text("volatile int input = 19;\nint value(int x) { return x * 2 + 4; }\n",
+                     encoding="utf-8")
+    second.write_text('#include <stdio.h>\nextern volatile int input;\n'
+                      'extern int value(int);\nint main(void) { int n = value(input);\n'
+                      'printf("full-lto:%d\\n", n); return n != 42; }\n', encoding="utf-8")
+    host = config(prefix, "--host-target").lower()
+    flavor = "macho" if platform.system() == "Darwin" else (
+        "coff" if os.name == "nt" or "windows" in host else "elf")
+    linker = prefix / lto_paths()[2][flavor]
+    objects = [directory / (name + (".obj" if os.name == "nt" else ".o"))
+               for name in ("value", "main")]
+    log = logs / "full-lto-native.log"
+    for source, obj in zip((first, second), objects):
+        run([sdk_tool(prefix, "clang"), "-O2", "-flto=full", "-c", source, "-o", obj], log, 60)
+        with obj.open("rb") as stream:
+            if stream.read(4) not in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"):
+                raise RuntimeError("Full-LTO oracle compilation did not produce LLVM bitcode")
+    executable = directory / ("oracle.exe" if os.name == "nt" else "oracle")
+    command = [sdk_tool(prefix, "clang"), "-O2", "-flto=full", "-fuse-ld=lld",
+               *([] if flavor == "coff" else ["--ld-path=" + str(linker)]),
+               *objects, "-o", executable]
+    plan = subprocess.run(list(map(str, [*command, "-###"])), check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          timeout=30).stdout
+    (directory / "link-plan.log").write_text(plan, encoding="utf-8")
+    validate_lto_plan(plan, linker)
+    run(command, log, 60)
+    result = capture([executable])
+    (directory / "stdout.log").write_text(result + "\n", encoding="utf-8")
+    if result != "full-lto:42":
+        raise RuntimeError("Independent two-TU full-LTO native oracle failed")
+
+
+def finish_lld(prefix, build, logs, state):
+    archive, linker = lld_targets(build)
+    installed_archive = prefix / lto_paths()[0]
+    checksum = digest(installed_archive)
+    if archive.is_symlink() or digest(archive) != checksum:
+        raise RuntimeError("LLD CodeGen archive differs from the patched SDK archive")
+    recorded = state.get("outputs", {}).get(lto_paths()[0])
+    if recorded is not None and recorded != checksum:
+        raise RuntimeError("Patched CodeGen archive changed before LLD qualification")
+    command = lld_link_evidence(build, archive, linker)
+    (logs / "lld-link-command.log").write_text(command + "\n", encoding="utf-8")
+    shutil.copyfile(build / "lyra-lld.map", logs / "lld-link.map")
+    shutil.copyfile(build / "lyra-lld-targets.txt", logs / "lld-targets.txt")
+    shutil.copyfile(build / "CMakeCache.txt", logs / "lld-CMakeCache.txt")
+    publish_lld(prefix, linker)
+    lld_dependencies(prefix, logs)
+    regress_full_lto(prefix, logs)
+    outputs = state.setdefault("outputs", {})
+    codegen_name, linker_name, flavors = lto_paths()
+    outputs[codegen_name] = checksum
+    for name in (linker_name, *flavors.values()):
+        outputs[name] = digest(prefix / name)
+    # Materialized metadata is part of the cached build identity as well.
+    for path in (prefix / "lib/cmake").rglob("*"):
+        if path.is_file():
+            outputs[path.relative_to(prefix).as_posix()] = digest(path)
+    state["lto"] = lto_receipt(outputs)
+
+
 def _filesystem_path(path):
     """Use extended Windows paths for archive I/O, not compiler arguments."""
     if os.name != "nt":
@@ -412,7 +744,7 @@ def _filesystem_path(path):
     return "\\\\?\\" + path
 
 
-def _extract_source(archive, source, targeted):
+def _extract_source(archive, source, targeted, with_lld=False, *, windows_repair=True):
     filesystem_source = _filesystem_path(source)
     if os.path.exists(filesystem_source):
         shutil.rmtree(filesystem_source)
@@ -427,7 +759,22 @@ def _extract_source(archive, source, targeted):
                 "lib/CodeGen/CodeGenPrepare.cpp", "tools/llc/llc.cpp",
                 "tools/llc/NewPMDriver.cpp", "tools/llc/NewPMDriver.h")}
             configure_trees = {f"{source.name}/{name}" for name in
-                               ("llvm", "cmake", "third-party")} if os.name == "nt" else set()
+                               ("llvm", "cmake", "third-party")} if os.name == "nt" and windows_repair else set()
+            if with_lld:
+                configure_trees.update(f"{source.name}/{name}" for name in ("lld", "cmake"))
+                required.update(f"{source.name}/{name}" for name in
+                                ("lld/CMakeLists.txt", "cmake/Modules/CMakePolicy.cmake",
+                                 "libunwind/include/mach-o/compact_unwind_encoding.h"))
+            if with_lld:
+                # LLD always configures docs/, but disabled docs need no prose,
+                # test corpus, test utilities or unit-test sources.
+                lld_root = f"{source.name}/lld/"
+                members = [member for member in members if not (
+                    member.name.startswith((lld_root + "test/", lld_root + "unittests/"))
+                    or member.name.startswith(lld_root + "docs/")
+                    and member.name != lld_root + "docs/CMakeLists.txt"
+                    and not Path(member.name).name.upper().startswith(
+                        ("LICENSE", "NOTICE", "COPYING")))]
             members = [member for member in members if (
                 any(member.name == tree or member.name.startswith(tree + "/")
                     for tree in configure_trees)
@@ -452,11 +799,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--base-prefix", type=Path,
-                        help="Exact stock 23.1.6 SDK; patch static CodeGen and relink llc only")
+                        help="Exact 23.1.6 SDK; patch static CodeGen and relink llc")
     parser.add_argument("--source-archive", type=Path,
                         help="Reuse a local source archive (size and SHA-256 are verified)")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--jobs", type=int, default=min(5, os.cpu_count() or 1))
+    parser.add_argument("--with-lld", action="store_true",
+                        help="Build a static patched LLD and run a native two-TU full-LTO oracle")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -474,20 +823,36 @@ def main():
     metadata, libraries, codegen = base_sdk(base) if base else (None, None, None)
     if metadata:
         replacement_flags(metadata, os.name == "nt")
+    if base and os.name == "nt":
+        from windows_llvm_sdk import requires_dependency_repair
+        metadata["windows_dependency_repair"] = requires_dependency_repair(
+            (base / "lib/cmake/llvm/LLVMConfig.cmake").read_text(encoding="utf-8"),
+            metadata["system_libs"])
+    if os.name == "nt":
+        # Keep CMake's compiler probes aligned with the native targeted build,
+        # even when the cloned SDK's clang appears earlier on PATH.
+        os.environ.setdefault("CC", "cl")
+        os.environ.setdefault("CXX", "cl")
     compiler = arguments(os.environ.get("CXX", "cl" if os.name == "nt" else "c++"))
     compiler_version = subprocess.run(
         [*compiler, *([] if os.name == "nt" else ["--version"])],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False).stdout
+    options = list(OPTIONS)
+    if args.with_lld:
+        options[options.index("-DLLVM_ENABLE_PROJECTS=clang")] = "-DLLVM_ENABLE_PROJECTS=clang;lld"
+        options += ["-DLLVM_TOOL_LLVM_DRIVER_BUILD=OFF", "-DLLVM_INCLUDE_DOCS=OFF"]
     identity = {"schema": 3, "mode": "targeted" if base else "source",
                 "builder_sha256": digest(Path(__file__)),
                 "version": VERSION, "source_url": URL,
                 "source_sha256": SHA256, "source_size": SIZE,
-                "patch_sha256": digest(PATCH), "cmake_options": OPTIONS if not base else None,
+                "patch_sha256": digest(PATCH), "cmake_options": options if not base else None,
                 "base_sdk": metadata, "compiler": compiler, "compiler_version": compiler_version,
                 "platform": platform.system(), "architecture": platform.machine(),
                 "compiler_environment": {key: os.environ.get(key) for key in
                     ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
                      "MACOSX_DEPLOYMENT_TARGET", "INCLUDE", "LIB", "CL", "_CL_")}}
+    if args.with_lld:
+        identity["with_lld"] = True
     if base and os.name == "nt":
         identity["windows_helper_sha256"] = digest(Path(__file__).with_name("windows_llvm_sdk.py"))
     state = claim(prefix, identity)
@@ -497,10 +862,14 @@ def main():
         for name, checksum in state.get("outputs", {}).items():
             if digest(prefix / name) != checksum:
                 raise RuntimeError(f"Cached patched SDK output changed: {name}")
+        if args.with_lld:
+            validate_cached_lto(prefix, state)
+            lld_dependencies(prefix, logs)
+            regress_full_lto(prefix, logs)
         regress(prefix, logs)
         print(f"Verified cached LLVM SDK: {prefix}", flush=True)
         return
-    for executable in (("cmake", "ninja") if not base or os.name == "nt" else ()):
+    for executable in (("cmake", "ninja") if not base or os.name == "nt" or args.with_lld else ()):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Missing prerequisite: {executable}")
     if not any(shutil.which(name) for name in ("clang++", "g++", "cl")):
@@ -522,7 +891,8 @@ def main():
     source = work / f"llvm-project-{VERSION}.src"
     extracted = work / "source-ready.json"
     if not extracted.exists():
-        _extract_source(archive, source, base is not None)
+        _extract_source(archive, source, base is not None, args.with_lld,
+                        windows_repair=bool(metadata and metadata.get("windows_dependency_repair")))
         # This intentionally supports only this single exact-context patch.
         lines = PATCH.read_text(encoding="utf-8").splitlines(keepends=True)[3:]
         before = "".join(line[1:] for line in lines if line.startswith((" ", "-")))
@@ -537,14 +907,22 @@ def main():
         raise RuntimeError("Extracted source identity mismatch")
     if base:
         state.update(targeted(base, prefix, work, source, logs, metadata, libraries, codegen))
+        if args.with_lld:
+            build = build_targeted_lld(
+                prefix, work, source, logs, args.jobs,
+                windows_repair=metadata.get("windows_dependency_repair", False))
     else:
         build = work / "build"
         run(["cmake", "-S", source / "llvm", "-B", build, "-G", "Ninja",
-             f"-DCMAKE_INSTALL_PREFIX={prefix}", *OPTIONS], logs / "configure.log")
-        run(["cmake", "--build", build, "--parallel", args.jobs], logs / "build.log")
+             f"-DCMAKE_INSTALL_PREFIX={prefix}", *options,
+             *([lld_probe(work)] if args.with_lld else [])], logs / "configure.log")
+        run(["cmake", "--build", build, "--parallel", args.jobs,
+             *(["--", "-d", "keeprsp"] if args.with_lld else [])], logs / "build.log")
         run(["cmake", "--install", build], logs / "install.log")
         shutil.copy2(build / "CMakeCache.txt", logs / "CMakeCache.txt")
     regress(prefix, logs)
+    if args.with_lld:
+        finish_lld(prefix, build, logs, state)
     state["complete"] = True
     state["regressions"] = ["static_alloca", "nonstatic_control"]
     save(prefix / MARKER, state)

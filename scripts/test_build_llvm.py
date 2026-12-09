@@ -3,14 +3,19 @@ import io
 import os
 from pathlib import Path
 import shutil
+import shlex
 import stat
 import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
-from build_llvm import (VERSION, _extract_source, _filesystem_path, clone_sdk,
-                        replacement_flags, write_msvc_response)
+from build_llvm import (VERSION, _extract_source, _filesystem_path, claim, clone_sdk,
+                        lld_dependencies, lld_link_evidence, lld_options,
+                        lld_targets, lto_paths, lto_receipt, private_lld_cmake,
+                        planned_linker_path, publish_lld, replacement_flags, validate_cached_lto,
+                        validate_lto_plan, write_msvc_response)
 
 
 class SdkConfigurationTests(unittest.TestCase):
@@ -133,6 +138,291 @@ class SdkOverlayTests(unittest.TestCase):
         self.assertEqual((self.base / "bin/llvm-config").read_bytes(), b"stock contents")
 
 
+    def test_private_cmake_materializes_parent_and_leaf_symlinks(self):
+        cmake = self.base / "lib/cmake/llvm"
+        cmake.mkdir(parents=True)
+        stock = cmake / "LLVMConfig.cmake"
+        stock.write_text('set(LLVM_LINK_LLVM_DYLIB ON)\n'
+                         'set(CMAKE_MSVC_RUNTIME_LIBRARY )\n'
+                         'set(LLVM_ENABLE_ASSERTIONS ON)\n', encoding="utf-8")
+        (cmake / "LLVMExports.cmake").symlink_to(stock)
+        stock.chmod(0o444)
+        clone_sdk(self.base, self.prefix)
+        private = private_lld_cmake(self.prefix)
+        self.assertEqual(stock.read_text(encoding="utf-8"),
+                         'set(LLVM_LINK_LLVM_DYLIB ON)\n'
+                         'set(CMAKE_MSVC_RUNTIME_LIBRARY )\n'
+                         'set(LLVM_ENABLE_ASSERTIONS ON)\n')
+        for name in ("LLVMConfig.cmake", "LLVMExports.cmake"):
+            self.assertFalse((private / name).is_symlink())
+            self.assertTrue((private / name).resolve().is_relative_to(self.prefix))
+            self.assertFalse(os.path.samefile(private / name, stock))
+        text = (private / "LLVMConfig.cmake").read_text(encoding="utf-8")
+        self.assertIn("set(LLVM_LINK_LLVM_DYLIB OFF)", text)
+        self.assertIn("set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)", text)
+        self.assertIn("set(LLVM_ENABLE_ASSERTIONS ON)", text)
+
+    def test_publishing_lld_replaces_stock_aliases_without_following_them(self):
+        stock = self.base / "bin/lld"
+        stock.write_bytes(b"stock linker")
+        _, name, flavors = lto_paths()
+        for relative in flavors.values():
+            (self.base / relative).symlink_to(stock)
+        clone_sdk(self.base, self.prefix)
+        built = self.prefix / "built-lld"
+        built.write_bytes(b"built linker bytes")
+        built.chmod(0o755)
+        publish_lld(self.prefix, built)
+        self.assertEqual(stock.read_bytes(), b"stock linker")
+        for relative in (name, *flavors.values()):
+            self.assertEqual((self.prefix / relative).read_bytes(), built.read_bytes())
+            self.assertFalse((self.prefix / relative).is_symlink())
+            self.assertFalse(os.path.samefile(self.prefix / relative, stock))
+            self.assertEqual(stat.S_IMODE((self.prefix / relative).stat().st_mode), 0o755)
+
+    def test_prepared_base_license_directory_remains_owned_by_base(self):
+        stock = self.base / "share/lyra-llvm-source-licenses"
+        stock.mkdir()
+        (stock / "LICENSE").write_bytes(b"old prepared license")
+        clone_sdk(self.base, self.prefix)
+        private = self.prefix / stock.relative_to(self.base)
+        self.assertFalse(private.exists())
+        private.mkdir()
+        (private / "LICENSE").write_bytes(b"new license")
+        self.assertEqual((stock / "LICENSE").read_bytes(), b"old prepared license")
+
+
+class LldQualificationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.prefix = self.root / "private SDK"
+        for directory in ("bin", "lib"):
+            (self.prefix / directory).mkdir(parents=True)
+        self.build = self.root / "lld build"
+        self.build.mkdir()
+        self.archive = self.prefix / lto_paths()[0]
+        self.archive.write_bytes(b"archive fixture")
+        self.linker = self.build / "bin" / Path(lto_paths()[1]).name
+        self.linker.parent.mkdir()
+
+    def command(self, tokens):
+        return (subprocess.list2cmdline(list(map(str, tokens))) if os.name == "nt"
+                else shlex.join(list(map(str, tokens))))
+
+    def outputs(self):
+        archive, linker, flavors = lto_paths()
+        return {archive: "a" * 64, **{name: "b" * 64 for name in (linker, *flavors.values())}}
+
+    def test_private_cmake_supplies_omitted_static_link_settings(self):
+        for index, settings in enumerate(("", "set(LLVM_LINK_LLVM_DYLIB OFF)\n",
+                                          "set(CMAKE_MSVC_RUNTIME_LIBRARY )\n")):
+            with self.subTest(settings=settings):
+                prefix = self.root / f"metadata {index}"
+                directory = prefix / "lib/cmake/llvm"
+                directory.mkdir(parents=True)
+                (directory / "LLVMConfig.cmake").write_text(
+                    settings + "set(LLVM_ENABLE_ASSERTIONS ON)\n", encoding="utf-8")
+                private = private_lld_cmake(prefix)
+                consumer = prefix / "consumer.cmake"
+                consumer.write_text(
+                    f'include("{(private / "LLVMConfig.cmake").as_posix()}")\n'
+                    'if(LLVM_LINK_LLVM_DYLIB OR NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded" '
+                    'OR NOT LLVM_ENABLE_ASSERTIONS)\n'
+                    '  message(FATAL_ERROR "private SDK changed ABI or selected shared LLVM")\n'
+                    'endif()\n', encoding="utf-8")
+                result = subprocess.run(["cmake", "-P", consumer], text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_lto_paths_are_portable_receipt_paths(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                archive, linker, flavors = lto_paths(windows)
+                self.assertEqual(archive, "lib/LLVMCodeGen.lib" if windows else "lib/libLLVMCodeGen.a")
+                self.assertEqual(linker, "bin/lld.exe" if windows else "bin/lld")
+                self.assertEqual(flavors["macho"], "bin/ld64.lld" + (".exe" if windows else ""))
+                self.assertEqual(set(flavors), {"elf", "macho", "coff"})
+                self.assertTrue(all("\\" not in value for value in flavors.values()))
+
+    def test_receipt_rejects_missing_or_different_flavor_hashes(self):
+        for relative in self.outputs():
+            with self.subTest(relative=relative):
+                outputs = self.outputs()
+                del outputs[relative]
+                with self.assertRaisesRegex(RuntimeError, "Incomplete LTO"):
+                    lto_receipt(outputs)
+        outputs = self.outputs()
+        outputs[lto_paths()[2]["coff"]] = "c" * 64
+        with self.assertRaisesRegex(RuntimeError, "flavor differs"):
+            lto_receipt(outputs)
+
+    def test_cached_receipt_must_agree_with_recorded_outputs(self):
+        outputs = self.outputs()
+        receipt = lto_receipt(outputs)
+        validate_cached_lto(self.prefix, {"outputs": outputs, "lto": receipt})
+        for field in ("codegen_sha256", "llvm_linkage", "regressions", "schema", "flavors"):
+            with self.subTest(field=field):
+                modified = dict(receipt)
+                modified[field] = None
+                with self.assertRaisesRegex(RuntimeError, "receipt"):
+                    validate_cached_lto(self.prefix, {"outputs": outputs, "lto": modified})
+        with self.assertRaisesRegex(RuntimeError, "receipt"):
+            validate_cached_lto(self.prefix, {"outputs": outputs})
+
+    @unittest.skipIf(os.name == "nt", "Unprivileged Unix symlinks")
+    def test_cached_identical_stock_alias_is_not_owned(self):
+        stock = self.root / "stock-lld"
+        stock.write_bytes(b"same bytes")
+        (self.prefix / lto_paths()[1]).symlink_to(stock)
+        outputs = self.outputs()
+        with self.assertRaisesRegex(RuntimeError, "escapes"):
+            validate_cached_lto(self.prefix, {"outputs": outputs, "lto": lto_receipt(outputs)})
+
+    def test_optional_component_is_part_of_claimed_identity(self):
+        path = self.root / "claimed"
+        identity = {"schema": 3, "mode": "targeted"}
+        claim(path, identity)
+        with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+            claim(path, {**identity, "with_lld": True})
+
+    def test_private_cmake_breaks_hardlinks_before_changing_metadata(self):
+        stock = self.root / "stock-config.cmake"
+        original = ('set(LLVM_LINK_LLVM_DYLIB ON)\n'
+                    'set(CMAKE_MSVC_RUNTIME_LIBRARY "")\n')
+        stock.write_text(original, encoding="utf-8")
+        cmake = self.prefix / "lib/cmake/llvm"
+        cmake.mkdir(parents=True)
+        os.link(stock, cmake / "LLVMConfig.cmake")
+        private_lld_cmake(self.prefix)
+        self.assertEqual(stock.read_text(encoding="utf-8"), original)
+        self.assertFalse(os.path.samefile(stock, cmake / "LLVMConfig.cmake"))
+
+    def test_ambiguous_cmake_setting_fails_without_modifying_original(self):
+        cmake = self.prefix / "lib/cmake/llvm"
+        cmake.mkdir(parents=True)
+        original = ("set(LLVM_LINK_LLVM_DYLIB ON)\n" * 2
+                    + "set(CMAKE_MSVC_RUNTIME_LIBRARY )\n")
+        (cmake / "LLVMConfig.cmake").write_text(original, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            private_lld_cmake(self.prefix)
+        self.assertEqual((cmake / "LLVMConfig.cmake").read_text(encoding="utf-8"), original)
+
+    def test_lld_configuration_keeps_base_abi_and_optimized_mode(self):
+        metadata = {"build_mode": "RELWITHDEBINFO", "assertions": "ON", "rtti": "YES",
+                    "cxxflags": "-D_GLIBCXX_USE_CXX11_ABI=0 -fexceptions"}
+        options = lld_options(metadata, False)
+        self.assertIn("-DCMAKE_BUILD_TYPE=RelWithDebInfo", options)
+        self.assertIn("-DLLVM_ENABLE_ASSERTIONS=ON", options)
+        self.assertIn("-DLLVM_ENABLE_RTTI=ON", options)
+        flags = shlex.split(next(option.split("=", 1)[1] for option in options
+                                 if option.startswith("-DCMAKE_CXX_FLAGS=")))
+        self.assertIn("-D_GLIBCXX_USE_CXX11_ABI=0", flags)
+        self.assertIn("-fexceptions", flags)
+        self.assertNotIn("-fno-exceptions", flags)
+        self.assertIn("-UNDEBUG", flags)
+        self.assertIn("-g", flags)
+
+    def test_lld_windows_configuration_never_selects_dynamic_crt(self):
+        options = lld_options({"build_mode": "MinSizeRel", "assertions": "OFF",
+                               "rtti": "NO", "cxxflags": ""}, True)
+        self.assertIn("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", options)
+        self.assertIn("-DLLVM_USE_CRT_MINSIZEREL=MT", options)
+        self.assertIn("-DLLVM_ENABLE_RTTI=OFF", options)
+        flags = next(option for option in options if option.startswith("-DCMAKE_CXX_FLAGS="))
+        self.assertIn("/MT", flags)
+        self.assertNotIn("/MD", flags)
+
+    def test_configured_target_cannot_redirect_to_stock_archive(self):
+        records = self.build / "lyra-lld-targets.txt"
+        records.write_text(f"{self.root / self.archive.name}\n{self.linker}\nOFF\nON\n",
+                           encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "different LLVMCodeGen"):
+            lld_targets(self.build, archive=self.archive)
+        records.write_text(f"{self.archive}\n{self.linker}\nOFF\nON\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "assertion/RTTI"):
+            lld_targets(self.build, {"assertions": "ON", "rtti": "YES"}, self.archive)
+
+    def test_link_evidence_requires_both_archive_path_and_used_member(self):
+        native_map = self.build / "lyra-lld.map"
+        native_map.write_text(f"{self.archive}(CodeGenPrepare.cpp.o)\n", encoding="utf-8")
+        with mock.patch("build_llvm.capture", return_value=self.command(["c++", self.archive])):
+            self.assertIn(self.archive.name, lld_link_evidence(
+                self.build, self.archive, self.linker))
+        stock = self.root / self.archive.name
+        with mock.patch("build_llvm.capture", return_value=self.command(["c++", stock])):
+            with self.assertRaisesRegex(RuntimeError, "exactly the patched"):
+                lld_link_evidence(self.build, self.archive, self.linker)
+        native_map.write_text(f"{self.archive}(Other.cpp.o)\n", encoding="utf-8")
+        with mock.patch("build_llvm.capture", return_value=self.command(["c++", self.archive])):
+            with self.assertRaisesRegex(RuntimeError, "CodeGenPrepare archive member"):
+                lld_link_evidence(self.build, self.archive, self.linker)
+
+    def test_link_evidence_reads_kept_native_response_file(self):
+        response = self.build / "link inputs.rsp"
+        response.write_text(self.command([self.archive]), encoding="utf-8")
+        (self.build / "lyra-lld.map").write_text(
+            f"{self.archive.stem}:CodeGenPrepare.cpp.obj\n", encoding="utf-8")
+        with mock.patch("build_llvm.capture",
+                        return_value=self.command(["link", "@" + str(response)])):
+            lld_link_evidence(self.build, self.archive, self.linker)
+
+    def test_link_evidence_unwraps_cmake_cmd_without_using_post_link_inputs(self):
+        response = self.build / "link inputs.rsp"
+        native_map = self.build / "lyra-lld.map"
+        native_map.write_text(f"{self.archive.stem}:CodeGenPrepare.cpp.obj\n", encoding="utf-8")
+        link = subprocess.list2cmdline([
+            str(self.root / "SDK && tools" / "cmake.exe"), "-E", "vs_link_exe",
+            "--", "link.exe", "@" + str(response)])
+        post = subprocess.list2cmdline(["copy", str(self.archive), "unused-copy.lib"])
+        command = f'C:\\Windows\\system32\\cmd.exe /C "cd . && {link} && cmd.exe /C "cd . && {post}""'
+        response.write_text(self.command([self.archive]), encoding="utf-8-sig")
+        with mock.patch("build_llvm.capture", return_value=command):
+            lld_link_evidence(self.build, self.archive, self.linker)
+        for wrong in (self.root / self.archive.name, self.root / "Other.lib"):
+            response.write_text(self.command([wrong]), encoding="utf-8")
+            with mock.patch("build_llvm.capture", return_value=command):
+                with self.assertRaisesRegex(RuntimeError, "exactly the patched"):
+                    lld_link_evidence(self.build, self.archive, self.linker)
+
+    def test_link_evidence_rejects_unknown_shell_working_directory(self):
+        command = 'cmd.exe /C "cd /D elsewhere && link.exe @inputs.rsp"'
+        with mock.patch("build_llvm.capture", return_value=command):
+            with self.assertRaises(RuntimeError):
+                lld_link_evidence(self.build, self.archive, self.linker)
+
+    def test_link_plan_rejects_ir_recompilation_and_wrong_linker(self):
+        # Clang quotes driver jobs even on Unix; -lto_library is obsolete in LLD.
+        selected = self.prefix / lto_paths()[2]["macho"]
+        plan = f' "{selected}" "a.o" "b.o" "-lto_library" "/stock/libLTO.dylib"\n'
+        validate_lto_plan(plan, selected)
+        for invalid in (' "clang" "-cc1" "-emit-llvm-bc" "a.bc"\n' + plan,
+                        f' "{self.root / "stock-lld"}" "a.o" "b.o"\n', ""):
+            with self.subTest(plan=invalid):
+                with self.assertRaisesRegex(RuntimeError, "directly"):
+                    validate_lto_plan(invalid, selected)
+
+    def test_windows_plan_resolves_only_the_same_explicit_executable(self):
+        for name in ("lld-link", "ld.lld", "ld64.lld"):
+            planned = self.prefix / "bin" / name
+            executable = planned.with_name(name + ".exe")
+            executable.write_bytes(b"prepared executable fixture")
+            self.assertEqual(planned_linker_path(planned, windows=True), executable.resolve())
+            self.assertEqual(planned_linker_path(executable, windows=True), executable.resolve())
+            planned.write_bytes(b"ambiguous extensionless file")
+            with self.assertRaises(RuntimeError):
+                planned_linker_path(planned, windows=True)
+        with self.assertRaises(RuntimeError):
+            planned_linker_path("lld-link", windows=True)
+
+    def test_native_dependencies_reject_shared_codegen_and_msvc_runtime(self):
+        for dependency in ("libLLVM.so.23", "/sdk/libLLVM.23.1.dylib",
+                           "LLVM-C.dll", "libLTO.dylib"):
+            with self.subTest(dependency=dependency), mock.patch(
+                    "build_llvm.capture", return_value=dependency):
+                with self.assertRaisesRegex(RuntimeError, "shared LLVM"):
+                    lld_dependencies(self.prefix, self.root)
+
 class SourceExtractionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -232,6 +522,63 @@ class SourceExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unexpected source archive entry"):
             _extract_source(self.archive, self.source, False)
         self.assertFalse((self.work / "other-root").exists())
+
+    def targeted_members(self):
+        return [(f"{self.source.name}/" + name, name.encode()) for name in (
+            "llvm/lib/CodeGen/CodeGenPrepare.cpp", "llvm/tools/llc/llc.cpp",
+            "llvm/tools/llc/NewPMDriver.cpp", "llvm/tools/llc/NewPMDriver.h",
+            "lld/CMakeLists.txt", "lld/ELF/Driver.cpp", "lld/docs/CMakeLists.txt",
+            "lld/docs/large.rst", "lld/test/large.test", "lld/unittests/Test.cpp",
+            "cmake/Modules/CMakePolicy.cmake", "clang/lib/Unneeded.cpp",
+            "libunwind/include/mach-o/compact_unwind_encoding.h",
+            "llvm/lib/Unneeded.cpp", "llvm/LICENSE.TXT")]
+
+    def test_targeted_lld_extracts_only_build_inputs_and_licenses(self):
+        self.write_archive(self.targeted_members(), directory_headers=True)
+        _extract_source(self.archive, self.source, True, with_lld=True, windows_repair=False)
+        for relative in ("lld/ELF/Driver.cpp", "lld/docs/CMakeLists.txt",
+                         "cmake/Modules/CMakePolicy.cmake", "llvm/LICENSE.TXT",
+                         "libunwind/include/mach-o/compact_unwind_encoding.h",
+                         "llvm/lib/CodeGen/CodeGenPrepare.cpp"):
+            self.assertEqual((self.source / relative).read_bytes(), relative.encode())
+        for relative in ("lld/test/large.test", "lld/unittests/Test.cpp",
+                         "lld/docs/large.rst", "clang/lib/Unneeded.cpp"):
+            self.assertFalse((self.source / relative).exists())
+        self.assertFalse((self.source / "llvm/lib/Unneeded.cpp").exists())
+
+    def test_ordinary_targeted_sdk_does_not_extract_lld(self):
+        self.write_archive(self.targeted_members())
+        _extract_source(self.archive, self.source, True)
+        self.assertFalse((self.source / "lld").exists())
+        self.assertTrue((self.source / "llvm/tools/llc/llc.cpp").is_file())
+        self.assertEqual((self.source / "llvm/lib/Unneeded.cpp").exists(), os.name == "nt")
+
+    def test_targeted_lld_requires_common_configuration_sources(self):
+        self.write_archive([(name, data) for name, data in self.targeted_members()
+                            if not name.endswith("CMakePolicy.cmake")])
+        with self.assertRaisesRegex(RuntimeError, "lacks targeted compiler sources"):
+            _extract_source(self.archive, self.source, True, with_lld=True)
+
+    def test_targeted_lld_requires_pinned_compact_unwind_header(self):
+        self.write_archive([(name, data) for name, data in self.targeted_members()
+                            if not name.endswith("compact_unwind_encoding.h")])
+        with self.assertRaisesRegex(RuntimeError, "lacks targeted compiler sources"):
+            _extract_source(self.archive, self.source, True, with_lld=True, windows_repair=False)
+
+    def test_targeted_lld_rejects_escaping_source_link(self):
+        self.write_archive(self.targeted_members())
+        # Repack the small fixture to include a selected, escaping link.
+        with tarfile.open(self.archive, "r:xz") as archive:
+            members = [(member, archive.extractfile(member).read()) for member in archive]
+        with tarfile.open(self.archive, "w:xz") as archive:
+            for member, data in members:
+                archive.addfile(member, io.BytesIO(data))
+            link = tarfile.TarInfo(f"{self.source.name}/lld/escape")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../../outside"
+            archive.addfile(link)
+        with self.assertRaises(tarfile.LinkOutsideDestinationError):
+            _extract_source(self.archive, self.source, True, with_lld=True)
 
     @unittest.skipUnless(os.name == "nt", "Windows namespace paths")
     def test_drive_unc_and_extended_paths(self):

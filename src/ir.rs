@@ -373,6 +373,32 @@ pub(crate) fn process_file(
     passes: &PassOptions,
     strip_debug: bool,
 ) -> Result<()> {
+    process_file_as(input, output, passes, strip_debug, Serialization::Text)
+}
+
+/// The Clang full-LTO path shares parsing, passes and verification with public IR.
+pub(crate) fn process_file_bitcode(
+    input: &Path,
+    output: &Path,
+    passes: &PassOptions,
+    strip_debug: bool,
+) -> Result<()> {
+    process_file_as(input, output, passes, strip_debug, Serialization::Bitcode)
+}
+
+#[derive(Clone, Copy)]
+enum Serialization {
+    Text,
+    Bitcode,
+}
+
+fn process_file_as(
+    input: &Path,
+    output: &Path,
+    passes: &PassOptions,
+    strip_debug: bool,
+    serialization: Serialization,
+) -> Result<()> {
     passes.validate()?;
     passes.protect_profile(output)?;
     reject_alias(input, output)?;
@@ -510,16 +536,25 @@ pub(crate) fn process_file(
     reject_alias(input, output)?;
     passes.protect_profile(output)?;
     let staging = WorkDir::create(parent, false)?;
-    let staged = staging.path().join("output.ll");
+    let staged = staging.path().join(match serialization {
+        Serialization::Text => "output.ll",
+        Serialization::Bitcode => "output.bc",
+    });
     // LLVM's file-printing binding requires a UTF-8 path.
     anyhow::ensure!(
         staged.to_str().is_some(),
         "IR output directory must have a UTF-8 path"
     );
-    obfuscator
-        .module
-        .print_to_file(&staged)
-        .map_err(|error| anyhow::anyhow!("write staged IR: {error}"))?;
+    match serialization {
+        Serialization::Text => obfuscator
+            .module
+            .print_to_file(&staged)
+            .map_err(|error| anyhow::anyhow!("write staged IR: {error}"))?,
+        Serialization::Bitcode => anyhow::ensure!(
+            obfuscator.module.write_bitcode_to_path(&staged),
+            "write staged LLVM bitcode"
+        ),
+    }
     fs::rename(&staged, output).context("atomically publishing transformed IR")?;
     Ok(())
 }
@@ -810,6 +845,68 @@ entry:
             assert!(transformed.contains("ret i32 42"));
         }
         assert_eq!(fs::read_to_string(input).unwrap(), DEBUG_IR);
+    }
+
+    #[test]
+    fn full_lto_bitcode_preserves_debug_and_applies_the_verified_pipeline() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("input.ll");
+        let output = work.path().join("output.o");
+        fs::write(
+            &input,
+            format!("target triple = \"x86_64-unknown-linux-gnu\"\n{DEBUG_IR}"),
+        )
+        .unwrap();
+        let passes = PassOptions {
+            constant_blind: true,
+            ..Default::default()
+        };
+        for strip in [false, true] {
+            process_file_bitcode(&input, &output, &passes, strip).unwrap();
+            let bytes = fs::read(&output).unwrap();
+            assert_eq!(&bytes[..4], b"BC\xc0\xde");
+            let context = LLVMContext::create();
+            let buffer = MemoryBuffer::create_from_memory_range_copy(&bytes, "LTO output");
+            let module =
+                inkwell::module::Module::parse_bitcode_from_buffer(&buffer, &context).unwrap();
+            module.verify().unwrap();
+            let ir = module.print_to_string().to_string();
+            assert_eq!(ir.contains("!DICompileUnit"), !strip);
+            assert!(ir.contains("lyra.constant_blind"), "{ir}");
+            assert!(ir.contains("asm"), "{ir}");
+            assert!(ir.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+        }
+    }
+
+    #[test]
+    fn full_lto_bitcode_preserves_long_names_and_existing_outputs_on_failure() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("input.ll");
+        let output = work.path().join("output.o");
+        let prefix = "local".repeat(220);
+        let first = format!("{prefix}_first");
+        let second = format!("{prefix}_second");
+        fs::write(&input, format!("define i32 @answer(i1 %condition) {{ entry: br i1 %condition, label %{first}, label %{second}\n{first}: ret i32 1\n{second}: ret i32 2\n}}")).unwrap();
+        process_file_bitcode(&input, &output, &PassOptions::default(), false).unwrap();
+        let original = fs::read(&output).unwrap();
+        let context = LLVMContext::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&original, "LTO output");
+        let module = inkwell::module::Module::parse_bitcode_from_buffer(&buffer, &context).unwrap();
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains(&first) && ir.contains(&second));
+        for invalid in [
+            "not LLVM IR",
+            "define i32 @bad() { entry: br label %entry }",
+        ] {
+            fs::write(&input, invalid).unwrap();
+            assert!(process_file_bitcode(&input, &output, &PassOptions::default(), false).is_err());
+            assert_eq!(fs::read(&output).unwrap(), original);
+        }
+        assert!(process_file_bitcode(&input, &input, &PassOptions::default(), false).is_err());
+        assert_eq!(
+            fs::read_to_string(&input).unwrap(),
+            "define i32 @bad() { entry: br label %entry }"
+        );
     }
 
     #[test]

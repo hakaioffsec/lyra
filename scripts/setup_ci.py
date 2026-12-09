@@ -97,7 +97,7 @@ def install_linux(temp: Path) -> Path:
     run(
         "sudo", "apt-get", "install", "-y", "--no-install-recommends",
         "ca-certificates", "build-essential", "pkg-config", "cmake", "ninja-build",
-        "libffi-dev", "libzstd-dev", "zlib1g-dev", "libxml2-dev", "libedit-dev", "libncurses-dev",
+        "libffi-dev", "libzstd-dev", "zlib1g-dev", "libxml2-dev", "liblzma-dev", "libedit-dev", "libncurses-dev",
     )
     return install_archive(temp, LINUX_LLVM_URL, LINUX_LLVM_SHA256)
 
@@ -263,7 +263,7 @@ def main() -> None:
     try:
         run(
             sys.executable, str(ROOT / "scripts/build_llvm.py"),
-            "--prefix", str(prefix), "--base-prefix", str(stock),
+            "--prefix", str(prefix), "--base-prefix", str(stock), "--with-lld",
             "--work-dir", str(temp / "build"), "--source-archive", str(source), "--jobs", "4",
         )
     finally:

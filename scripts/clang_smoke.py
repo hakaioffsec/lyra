@@ -347,11 +347,11 @@ class ClangSuite:
             wrapped = self.run(directory, "wrapped-" + name, [*self.cc(SELECTED), self.driver, *args], capture=True)
             require(plain == wrapped, f"{name} passthrough differs from real Clang")
         if os.name == "nt":
-            unsupported = [("lto", ["/clang:-flto"]), ("thinlto", ["/clang:-flto=thin"]),
+            unsupported = [("thinlto", ["/clang:-flto=thin"]),
                            ("pch", ["/Yc"]), ("emit-ir", ["/clang:-emit-llvm"])]
             compile_flag = "/c"
         else:
-            unsupported = [("lto", ["-flto"]), ("thinlto", ["-flto=thin"]),
+            unsupported = [("thinlto", ["-flto=thin"]),
                            ("bitcode", ["-fembed-bitcode"]), ("emit-ir", ["-emit-llvm"]),
                            ("assembly", ["-S"]), ("backend", ["-mllvm", "-unroll-count=3"]),
                            ("sanitizer", ["-fsanitize=address"])]

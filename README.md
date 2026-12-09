@@ -32,7 +32,7 @@ different inputs rather than overwriting them.
 sudo apt-get update
 sudo apt-get install -y build-essential cmake ninja-build python3 git curl \
   ca-certificates xz-utils pkg-config libffi-dev libzstd-dev zlib1g-dev \
-  libxml2-dev libedit-dev libncurses-dev
+  libxml2-dev liblzma-dev libedit-dev libncurses-dev
 python3 --version
 ```
 
@@ -177,7 +177,7 @@ lyra cc --help
 In a new developer terminal, restore `RUSTUP_TOOLCHAIN`, `LLVM_SYS_231_PREFIX`,
 `LYRA_LLVM_BIN` and the encoded Rust flags above. Keep the three `.exe` files together.
 
-### Faster alternative: reuse an exact stock SDK
+### Faster alternative: reuse an exact SDK
 
 If you already have a complete, optimized LLVM 23.1.6 development SDK, the builder
 can rebuild just the affected code generation instead of all LLVM:
@@ -202,6 +202,15 @@ On Windows, use the `clang+llvm-23.1.6-x86_64-pc-windows-msvc` development archi
 not the compiler-only installer; pass its extracted root as `--base-prefix` in
 developer PowerShell. On Unix, keep the stock SDK installed: unchanged files are linked.
 Never patch a shared stock installation in place.
+
+A matching source-built Windows SDK can also be reused when zlib, zstd and
+libxml2 are all disabled. Their disabled configuration is preserved; use a fresh
+destination and an ABI-compatible native compiler. Mixed optional-dependency
+configurations are not supported by the Windows repair path.
+
+For optional C/C++ full LTO, add `--with-lld` to either SDK build route, using
+fresh private/build directories. This also builds a linker with Lyra's patched
+LLVM backend; an existing stock LLD is not a substitute.
 
 ## Use
 
@@ -304,7 +313,7 @@ cmake --build build
 The launcher preserves the original frontend arguments and emits transformed
 objects with patched `llc`. It is not a GCC or MSVC `cl.exe` plugin. Ordinary
 link-only and compiler-query/preprocessing actions pass through without claiming
-obfuscation. Unsupported LTO, offloading, modules/header units and combined
+obfuscation. ThinLTO, fat objects, offloading, modules/header units and combined
 source-compile-and-link actions are rejected rather than silently weakened.
 Use separate `-c`/`/c` compilation and linking.
 
@@ -322,6 +331,37 @@ may have less precise source mappings. C++ exceptions/RTTI stay enabled. Unsafe
 EH/frame constructs and coalesced definitions remain outside relevant pass subsets.
 Static C/C++ libraries can contain transformed objects; this is distinct from
 Rust's currently untransformed `staticlib` crate path.
+
+#### Full LTO
+
+With an SDK prepared using `--with-lld`, compile each source to full-LTO bitcode,
+then explicitly validate the selected linker:
+
+```sh
+# Linux: ld.lld; macOS: ld64.lld.
+# Windows GNU: ld.lld.exe; Windows MSVC: lld-link.exe.
+LTO_LINKER="$LYRA_LLVM_BIN/ld.lld"
+lyra cc --constant-blind --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -O2 -flto=full -c example.cpp -o example.o
+lyra cc --full-lto-link -- \
+  "$LYRA_LLVM_BIN/clang++" -flto=full -fuse-ld=lld --ld-path="$LTO_LINKER" example.o -o example
+```
+
+MSVC Clang requires `-fuse-ld=lld`; `--ld-path` is ignored in that driver mode.
+Use the prepared SDK's Clang and omit `--ld-path` for MSVC. Lyra validates the
+actual SDK linker selected by the driver, including its Windows `.exe` suffix.
+
+For x86 macOS full-LTO executables that exchange C++ types/exceptions with
+shared libraries, explicitly add `-Wl,-export_dynamic` to the link command.
+Without it, RTTI internalization can break exception matching. This exports more
+executable symbols; Lyra never adds it automatically.
+
+Passes run before link-time optimization, which can simplify their results.
+`--full-lto-link` validates the prepared linker; it does not enable LTO or replace
+your linker choice. Use it for archive-only links too. Manual external links
+must obey the same prepared-linker contract; hidden archives/scripts are not
+inspected. Windows requires an explicit linker path. Unresolved linker response
+files, ThinLTO and fat objects remain unsupported. Cargo's LTO policy is unchanged.
 
 ### LLVM IR
 

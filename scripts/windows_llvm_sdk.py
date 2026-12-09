@@ -93,6 +93,29 @@ def _cmake_value(text, name):
     return values[0].strip().strip('"')
 
 
+def requires_dependency_repair(cmake, system_libraries):
+    """Preserve dependency-free source SDKs; repair the stock dependency set."""
+    enabled = []
+    for name in ("LLVM_ENABLE_ZLIB", "LLVM_ENABLE_ZSTD", "LLVM_ENABLE_LIBXML2"):
+        value = _cmake_value(cmake, name).upper()
+        if value in ("ON", "TRUE", "YES", "1", "FORCE_ON"):
+            enabled.append(True)
+        elif value in ("", "OFF", "FALSE", "NO", "0"):
+            enabled.append(False)
+        else:
+            raise RuntimeError(f"Unsupported Windows SDK dependency setting: {name}={value}")
+    if any(enabled) and not all(enabled):
+        raise RuntimeError("Windows SDK repair requires all three optional dependencies enabled or disabled")
+    if not any(enabled):
+        optional = {entry["library"].lower() for entry in DEPENDENCIES} | {"xml2s.lib"}
+        names = {name.replace("\\", "/").rsplit("/", 1)[-1].strip('"').lower()
+                 for name in system_libraries.split()}
+        if optional & names:
+            raise RuntimeError("Disabled Windows SDK features still report optional dependency libraries")
+        return False
+    return True
+
+
 def is_release_static_crt(directives):
     text = directives.replace('"', "")
     static = re.search(
