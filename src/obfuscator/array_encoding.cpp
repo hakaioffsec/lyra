@@ -514,3 +514,8 @@ extern "C" bool lyra_array_encoding_materialize(void *Handle, uint8_t Key,
 extern "C" bool lyra_array_encoding_is_encoded(LLVMValueRef G) {
   return cast<GlobalVariable>(unwrap(G))->getMetadata(Marker) != nullptr;
 }
+
+// Shared by storage passes; the C API only offers a copying metadata query.
+extern "C" bool lyra_global_is_protected(LLVMValueRef G) {
+  return cast<GlobalVariable>(unwrap(G))->getMetadata("lyra.no_obfuscate") != nullptr;
+}

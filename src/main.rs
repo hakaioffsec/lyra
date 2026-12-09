@@ -5,10 +5,13 @@
 // Free Software Foundation, either version 3 or (at your option) any later
 // version. See LICENSE and the generated-output permission in LICENSE-EXCEPTION.md.
 
+mod argument_codec;
 mod clang;
 mod ir;
 mod obfuscator;
 mod pe;
+mod profile;
+mod selection;
 mod workdir;
 
 use ir::PassOptions;
@@ -202,12 +205,27 @@ fn main() -> Result<()> {
     }
 
     let mut args = Args::parse_from(raw);
-    args.passes.validate()?;
+    args.seed = args.passes.resolve_profile(args.seed)?;
+    args.passes.protect_profile(&args.output)?;
 
     if args.target.is_none() {
         args.target = Some(detect_host_triple()?);
     }
     validate_post_link_options(&args)?;
+    if matches!(args.effective_kind(), CrateKind::Cdylib | CrateKind::Dylib)
+        && args
+            .target
+            .as_deref()
+            .is_some_and(|target| target.contains("windows"))
+    {
+        let extension = if args.target.as_deref().unwrap().contains("gnu") {
+            "dll.a"
+        } else {
+            "dll.lib"
+        };
+        args.passes
+            .protect_profile(&args.output.with_extension(extension))?;
+    }
 
     if !args.project.exists() {
         anyhow::bail!(
@@ -350,14 +368,20 @@ fn main() -> Result<()> {
 fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     let kind = args.effective_kind();
     let target = args.target.as_deref().unwrap();
+    let metadata = read_cargo_metadata(&args.project)?;
+    // Directory discovery uses Cargo's effective configuration, not guesses at
+    // .cargo files or environment precedence. Metadata itself may resolve or
+    // update Cargo state; this guarantee is before clean/build, not before Cargo.
+    protect_profile_from_cargo_cleanup(&args.passes, &metadata)?;
+    let target_directory = cargo_target_directory(&metadata)?;
 
     // Resolve the target name (bin name or lib name) from CLI + cargo metadata.
     let target_name = match kind {
-        CrateKind::Bin => args
-            .bin
-            .clone()
-            .or_else(|| detect_default_target(&args.project, kind).ok())
-            .context("Could not determine bin crate name; pass --bin <NAME>")?,
+        CrateKind::Bin => match &args.bin {
+            Some(name) => name.clone(),
+            None => detect_default_target(&args.project, &metadata, kind)
+                .context("Could not determine bin crate name; pass --bin <NAME>")?,
+        },
         CrateKind::Cdylib | CrateKind::Dylib | CrateKind::Staticlib => {
             if args.bin.is_some() {
                 anyhow::bail!(
@@ -365,10 +389,16 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
                     kind.label()
                 );
             }
-            detect_default_target(&args.project, kind)
+            detect_default_target(&args.project, &metadata, kind)
                 .context("Could not determine lib crate name from Cargo.toml")?
         }
     };
+    args.passes.protect_profile(&cargo_target_output_path(
+        target_directory,
+        target,
+        &target_name,
+        kind,
+    ))?;
 
     // Cargo target names may contain hyphens; rustc crate names use underscores.
     // Keep the Cargo name for target selection and artifact paths.
@@ -445,7 +475,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     cmd.env("LYRA_TARGET", target);
     cmd.env(
         "LYRA_OBFUSCATE_FLAGS",
-        args.passes.internal_args().join(" "),
+        argument_codec::encode(&args.passes.internal_args())?,
     );
     cmd.env("LYRA_LINKER_SHIM", &shim_path);
     cmd.env("LYRA_REAL_LINKER", &real_linker);
@@ -478,13 +508,14 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     }
 
     println!("[ 3/3 ] Copying final artefact to output...");
-    let cargo_out = cargo_target_output_path(&args.project, target, &target_name, kind);
+    let cargo_out = cargo_target_output_path(target_directory, target, &target_name, kind);
     if !cargo_out.exists() {
         anyhow::bail!(
             "expected cargo output at {} but file does not exist",
             cargo_out.display()
         );
     }
+    args.passes.protect_profile(&args.output)?;
     if args.strip_rich_header || args.randomize_section_names || args.jitter_section_sizes {
         let report = pe::copy_processed(
             &cargo_out,
@@ -536,6 +567,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
                 fs::create_dir_all(parent).ok();
             }
         }
+        args.passes.protect_profile(&args.output)?;
         fs::copy(&cargo_out, &args.output).with_context(|| {
             format!(
                 "copying {} -> {}",
@@ -578,6 +610,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
         if let Some(src) = import_src {
             let ext = if is_gnu { "dll.a" } else { "dll.lib" };
             let dst = args.output.with_extension(ext);
+            args.passes.protect_profile(&dst)?;
             if let Err(e) = fs::copy(&src, &dst) {
                 eprintln!(
                     "[lyra] warning: could not copy import lib {} -> {}: {}",
@@ -731,12 +764,12 @@ fn has_llc(dir: &Path) -> bool {
 /// The `lib` prefix on Unix is added by cargo/rustc for linkable
 /// artefacts (matches standard Unix library naming).
 fn cargo_target_output_path(
-    project_dir: &Path,
+    target_directory: &Path,
     target: &str,
     name: &str,
     kind: CrateKind,
 ) -> PathBuf {
-    let release_dir = project_dir.join("target").join(target).join("release");
+    let release_dir = target_directory.join(target).join("release");
     let is_windows = target.contains("windows");
     let is_macos = target.contains("darwin") || target.contains("apple");
 
@@ -768,9 +801,7 @@ fn cargo_target_output_path(
     release_dir.join(filename)
 }
 
-/// Resolve the same package scope as `cargo build`: the current package, or a
-/// virtual workspace's default members. Dependencies never select the output.
-fn detect_default_target(project_dir: &Path, kind: CrateKind) -> Result<String> {
+fn read_cargo_metadata(project_dir: &Path) -> Result<serde_json::Value> {
     let out = Command::new("cargo")
         .current_dir(project_dir)
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -779,8 +810,68 @@ fn detect_default_target(project_dir: &Path, kind: CrateKind) -> Result<String> 
     if !out.status.success() {
         anyhow::bail!("cargo metadata failed");
     }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("parse cargo metadata")?;
+    serde_json::from_slice(&out.stdout).context("parse cargo metadata")
+}
+
+fn cargo_target_directory(metadata: &serde_json::Value) -> Result<&Path> {
+    let directory = Path::new(
+        metadata["target_directory"]
+            .as_str()
+            .context("cargo metadata has no target directory")?,
+    );
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "cargo target directory is not absolute"
+    );
+    Ok(directory)
+}
+
+fn protect_profile_from_cargo_cleanup(
+    passes: &PassOptions,
+    metadata: &serde_json::Value,
+) -> Result<()> {
+    let Some(profile) = &passes.profile else {
+        return Ok(());
+    };
+    let target = cargo_target_directory(metadata)?;
+    let build = metadata
+        .get("build_directory")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_str()
+                .context("cargo metadata has an invalid build directory")
+        })
+        .transpose()?
+        .map(Path::new)
+        .filter(|directory| *directory != target);
+    let profile = std::path::absolute(profile)?;
+    for directory in std::iter::once(target).chain(build) {
+        anyhow::ensure!(
+            directory.is_absolute(),
+            "cargo build directory is not absolute"
+        );
+        let directory = ir::resolve_destination_path(directory)?;
+        // Include the access-path ancestors: a symlink inside a cleanup tree
+        // must not disappear even when its final destination is outside the tree.
+        for ancestor in profile.ancestors() {
+            let resolved =
+                fs::canonicalize(ancestor).context("resolve profile cleanup boundary")?;
+            anyhow::ensure!(!resolved.starts_with(&directory),
+                "pass profile is inside Cargo cleanup directory {}; move it outside Cargo's target/build directories",
+                directory.display());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the same package scope as `cargo build`: the current package, or a
+/// virtual workspace's default members. Dependencies never select the output.
+fn detect_default_target(
+    project_dir: &Path,
+    metadata: &serde_json::Value,
+    kind: CrateKind,
+) -> Result<String> {
     let packages = metadata["packages"]
         .as_array()
         .context("cargo metadata has no packages")?;
@@ -802,7 +893,7 @@ fn detect_default_target(project_dir: &Path, kind: CrateKind) -> Result<String> 
             break;
         }
     }
-    select_metadata_target(&metadata, selected_package, kind)
+    select_metadata_target(metadata, selected_package, kind)
 }
 
 fn select_metadata_target(
@@ -999,6 +1090,10 @@ fn parse_obfuscate_flags(args: &[String]) -> Result<PassOptions> {
     let parsed = InternalPassArgs::try_parse_from(
         std::iter::once("__obfuscate-ir").chain(args.iter().map(String::as_str)),
     )?;
+    anyhow::ensure!(
+        parsed.passes.profile.is_none(),
+        "profiles must be resolved by the public frontend"
+    );
     parsed.passes.validate()?;
     Ok(parsed.passes)
 }
@@ -1050,6 +1145,181 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_cleanup_rejects_profiles_in_real_default_and_configured_directories() {
+        for configured in [false, true] {
+            let work = workdir::WorkDir::create(&std::env::temp_dir(), false).unwrap();
+            let project = work.path().join("project");
+            fs::create_dir_all(project.join("src")).unwrap();
+            fs::write(project.join("Cargo.toml"),
+                "[package]\nname = \"cleanup_guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+            fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let target = if configured {
+                work.path().join("configured target")
+            } else {
+                project.join("target")
+            };
+            let build = if configured {
+                work.path().join("separate build")
+            } else {
+                target.clone()
+            };
+            if configured {
+                fs::create_dir(project.join(".cargo")).unwrap();
+                fs::write(
+                    project.join(".cargo/config.toml"),
+                    format!(
+                        "[build]\ntarget-dir = {}\nbuild-dir = {}\n",
+                        serde_json::to_string(&target).unwrap(),
+                        serde_json::to_string(&build).unwrap(),
+                    ),
+                )
+                .unwrap();
+            }
+            let cargo_home = work.path().join("cargo-home");
+            fs::create_dir(&cargo_home).unwrap();
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&project)
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--no-deps",
+                    "--offline",
+                ])
+                .env("CARGO_HOME", &cargo_home)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .env_remove("CARGO_BUILD_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                ir::resolve_destination_path(cargo_target_directory(&metadata).unwrap()).unwrap(),
+                ir::resolve_destination_path(&target).unwrap()
+            );
+            assert_eq!(
+                ir::resolve_destination_path(Path::new(
+                    metadata["build_directory"].as_str().unwrap()
+                ))
+                .unwrap(),
+                ir::resolve_destination_path(&build).unwrap()
+            );
+            let destination = work.path().join("existing-output");
+            fs::write(&destination, b"keep output").unwrap();
+            for directory in [&target, &build] {
+                let profile = directory.join("nested/profile.json");
+                fs::create_dir_all(profile.parent().unwrap()).unwrap();
+                let original = br#"{"version":1,"seed":7,"passes":[]}"#;
+                fs::write(&profile, original).unwrap();
+                let mut args = Args::try_parse_from([
+                    "lyra",
+                    "--project",
+                    project.to_str().unwrap(),
+                    "--output",
+                    destination.to_str().unwrap(),
+                    "--profile",
+                    profile.to_str().unwrap(),
+                    "--bin",
+                    "cleanup_guard",
+                ])
+                .unwrap();
+                args.passes.resolve_profile(None).unwrap();
+                let error =
+                    protect_profile_from_cargo_cleanup(&args.passes, &metadata).unwrap_err();
+                assert!(
+                    error.to_string().contains("Cargo cleanup directory"),
+                    "{error:#}"
+                );
+                assert_eq!(fs::read(&profile).unwrap(), original);
+                assert_eq!(fs::read(&destination).unwrap(), b"keep output");
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_cleanup_uses_directory_identity_not_textual_prefixes() {
+        let work = workdir::WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let target = work.path().join("target");
+        let sibling = work.path().join("target-sibling");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let profile = sibling.join("profile.json");
+        let original = br#"{"version":1,"seed":7,"passes":[]}"#;
+        fs::write(&profile, original).unwrap();
+        let metadata = serde_json::json!({
+            "target_directory": target,
+            "build_directory": work.path().join("not-created-yet")
+        });
+        let mut args = Args::try_parse_from([
+            "lyra",
+            "--project",
+            ".",
+            "--output",
+            "out",
+            "--profile",
+            profile.to_str().unwrap(),
+        ])
+        .unwrap();
+        args.passes.resolve_profile(None).unwrap();
+        protect_profile_from_cargo_cleanup(&args.passes, &metadata).unwrap();
+        #[cfg(unix)]
+        {
+            let inside = target.join("profile-link.json");
+            std::os::unix::fs::symlink(&profile, &inside).unwrap();
+            args.passes.profile = Some(inside.clone());
+            assert!(protect_profile_from_cargo_cleanup(&args.passes, &metadata).is_err());
+            assert_eq!(fs::read(&inside).unwrap(), original);
+            let outside = sibling.join("target-link");
+            std::os::unix::fs::symlink(&target, &outside).unwrap();
+            let protected = target.join("profile.json");
+            fs::write(&protected, original).unwrap();
+            args.passes.profile = Some(outside.join("profile.json"));
+            assert!(protect_profile_from_cargo_cleanup(&args.passes, &metadata).is_err());
+            assert_eq!(fs::read(&protected).unwrap(), original);
+        }
+        assert_eq!(fs::read(&profile).unwrap(), original);
+    }
+
+    #[test]
+    fn internal_transport_preserves_exact_names_and_rejects_profiles() {
+        let names = vec![
+            " leading trailing ".to_owned(),
+            "tabs\tand\nlines".into(),
+            "quotes'\"slash\\雪".into(),
+            "--import-obfuscate".into(),
+            format!("{}a", "x".repeat(1100)),
+            format!("{}b", "x".repeat(1100)),
+            "x".repeat(4096),
+        ];
+        let flags: Vec<_> = names
+            .iter()
+            .map(|name| format!("--include-function={name}"))
+            .chain(
+                names
+                    .iter()
+                    .map(|name| format!("--exclude-function={name}")),
+            )
+            .collect();
+        let parsed = parse_obfuscate_flags(
+            &argument_codec::decode(&argument_codec::encode(&flags).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.include_function, names);
+        assert_eq!(parsed.exclude_function, names);
+        assert!(!parsed.import_obfuscate);
+        assert!(parse_obfuscate_flags(&["--profile=missing.json".into()]).is_err());
+        for invalid in ["", "nul\0name", &"雪".repeat(1366)] {
+            assert!(parse_obfuscate_flags(&[format!("--include-function={invalid}")]).is_err());
+        }
+    }
 
     #[test]
     fn metadata_target_selection_excludes_host_members_and_other_artifact_types() {
@@ -1197,6 +1467,8 @@ mod tests {
                     .into_iter()
                     .chain(options)
             )
+            .map_err(anyhow::Error::from)
+            .and_then(|args| args.passes.validate())
             .is_err());
         }
     }
@@ -1223,13 +1495,9 @@ mod tests {
         ])
         .unwrap();
         args.passes.validate().unwrap();
-        let transported: Vec<_> = args
-            .passes
-            .internal_args()
-            .join(" ")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        let transported =
+            argument_codec::decode(&argument_codec::encode(&args.passes.internal_args()).unwrap())
+                .unwrap();
         let parsed = parse_obfuscate_flags(&transported).unwrap();
         assert!(
             parsed.import_obfuscate

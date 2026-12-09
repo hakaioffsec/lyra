@@ -20,7 +20,7 @@
 
 use inkwell::attributes::AttributeLoc;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode};
+use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionOpcode};
 
 /// Native execution fixtures need the host ABI and symbol mangling, not only
 /// a pointer width. In particular, Mach-O JIT symbols require its `m:o` layout.
@@ -46,11 +46,20 @@ pub(crate) fn set_native_test_target(module: &Module) {
     module.set_data_layout(&machine.get_target_data().get_data_layout());
 }
 
+/// Global metadata lookup stays in LLVM rather than copying every attachment.
+pub(super) fn is_protected_global(global: GlobalValue<'_>) -> bool {
+    unsafe extern "C" {
+        fn lyra_global_is_protected(global: llvm_sys::prelude::LLVMValueRef) -> bool;
+    }
+    unsafe { lyra_global_is_protected(global.as_value_ref()) }
+}
+
 /// Returns true if the function should be left alone entirely by a pass
 /// that alters control flow or instruction selection.
 ///
 /// Skip rules:
 /// - Declarations (no body).
+/// - Explicit or temporary policy opt-outs (`lyra.no_obfuscate`).
 /// - COMDAT and non-unique definitions (weak/linkonce/available-externally).
 ///   Private tables or blockaddresses must not outlive a discarded definition,
 ///   and randomized bodies must not violate ExactMatch/SameSize selection.
@@ -75,6 +84,9 @@ pub fn should_skip_function(function: &FunctionValue) -> bool {
             Linkage::External | Linkage::Internal | Linkage::Private
         )
         || !unsafe { llvm_sys::comdat::LLVMGetComdat(function.as_value_ref()) }.is_null()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+            .is_some()
         || function
             .get_string_attribute(AttributeLoc::Function, "lyra.vm")
             .is_some()
@@ -163,10 +175,114 @@ mod tests {
     use crate::obfuscator::{
         advanced_mba, array_encoding, block_outline, constant_blinding, control_flow_flatten,
         gep_offset, indirect_branch, indirect_call, indirect_global, mba, opaque_predicates,
-        shuffle_blocks,
+        shuffle_blocks, virtualization,
     };
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AnyValue;
+    use inkwell::OptimizationLevel;
+
+    #[test]
+    fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
+        type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
+        let passes: [(&str, Pass); 12] = [
+            ("mba", mba::apply),
+            ("advanced-mba", advanced_mba::apply),
+            ("outline", block_outline::apply),
+            ("constant", constant_blinding::apply),
+            ("flatten", control_flow_flatten::apply),
+            ("gep", gep_offset::apply),
+            ("branch", indirect_branch::apply),
+            ("call", indirect_call::apply),
+            ("global", indirect_global::apply),
+            ("opaque", opaque_predicates::apply),
+            ("vm", |context, module| {
+                virtualization::apply(context, module, false)
+            }),
+            ("vm-superinstructions", |context, module| {
+                virtualization::apply(context, module, true)
+            }),
+        ];
+        let mut ir = String::from(
+            "@cell = internal global i32 17\n\
+             define internal i32 @leaf(i32 %x) { ret i32 %x }\n",
+        );
+        for (name, attributes) in [("protected", "\"lyra.no_obfuscate\""), ("selected", "")] {
+            ir.push_str(&format!(
+                "define i32 @{name}(i32 noundef %x, i32 noundef %y, ptr %base) {attributes} {{\n\
+                 entry:\n\
+                 %ptr = getelementptr i32, ptr %base, i64 1\n\
+                 %loaded = load i32, ptr %ptr\n\
+                 %global = load i32, ptr @cell\n\
+                 %call = call i32 @leaf(i32 %x)\n\
+                 %condition = icmp ult i32 %x, %y\n\
+                 br i1 %condition, label %yes, label %no\n\
+                 yes:\n\
+                 %a = add i32 %x, %y\n%b = xor i32 %a, 90\n\
+                 %c = add i32 %b, %x\n%d = xor i32 %c, %y\n\
+                 %e = add i32 %d, 17\n%f = xor i32 %e, 33\n\
+                 %g = add i32 %f, %x\n%h = xor i32 %g, %y\n\
+                 br label %end\n\
+                 no:\n%other = sub i32 %x, %y\nbr label %end\n\
+                 end:\n%choice = phi i32 [%h, %yes], [%other, %no]\n\
+                 %r0 = add i32 %choice, %loaded\n%r1 = add i32 %r0, %global\n\
+                 %r2 = add i32 %r1, %call\nret i32 %r2\n}}\n"
+            ));
+        }
+        for (name, pass) in passes {
+            let context = Context::create();
+            let mut module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    ir.as_bytes(),
+                    "function-policy",
+                ))
+                .unwrap();
+            set_native_test_target(&module);
+            module.verify().unwrap();
+            let plain_module = module.clone();
+            let plain = plain_module
+                .create_jit_execution_engine(OptimizationLevel::None)
+                .unwrap();
+            let protected = module.get_function("protected").unwrap();
+            let selected = module.get_function("selected").unwrap();
+            let protected_before = protected.print_to_string();
+            let selected_before = selected.print_to_string();
+            pass(&context, &mut module).unwrap();
+            module.verify().unwrap();
+            assert_eq!(protected.print_to_string(), protected_before, "{name}");
+            assert_ne!(selected.print_to_string(), selected_before, "{name}");
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::None)
+                .unwrap();
+            unsafe {
+                type Probe = unsafe extern "C" fn(u32, u32, *const u32) -> u32;
+                for function in ["protected", "selected"] {
+                    let original = plain.get_function::<Probe>(function).unwrap();
+                    let transformed = engine.get_function::<Probe>(function).unwrap();
+                    for x in [0u32, 1, 42, u32::MAX] {
+                        for y in [0u32, 7, u32::MAX] {
+                            let branch = if x < y {
+                                let a = x.wrapping_add(y) ^ 90;
+                                let b = a.wrapping_add(x) ^ y;
+                                let c = b.wrapping_add(17) ^ 33;
+                                c.wrapping_add(x) ^ y
+                            } else {
+                                x.wrapping_sub(y)
+                            };
+                            let expected = branch.wrapping_add(30).wrapping_add(x);
+                            let data = [99, 13];
+                            assert_eq!(original.call(x, y, data.as_ptr()), expected);
+                            assert_eq!(
+                                transformed.call(x, y, data.as_ptr()),
+                                expected,
+                                "{name}: {function}({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn coalesced_definitions_retain_bodies_and_have_no_private_tables() {

@@ -45,6 +45,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+#[path = "../argument_codec.rs"]
+mod argument_codec;
+
 #[path = "../audit.rs"]
 mod audit;
 
@@ -121,9 +124,15 @@ fn main() {
         .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
     let is_rlib_output = crate_types.iter().any(|t| t == "lib" || t == "rlib");
 
-    let import_mode = import_link_options::import_mode_enabled(
+    let import_mode = match import_link_options::import_mode_enabled(
         &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
-    );
+    ) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            eprintln!("lyra_wrapper: {error}");
+            exit(1);
+        }
+    };
     let configured = match import_rustc_args(
         rustc_args,
         is_linked_output || is_rlib_output,
@@ -371,11 +380,14 @@ fn generate_object(
     let lyra = env::var("LYRA_LYRA_EXE").expect("missing LYRA_LYRA_EXE");
     let llc = env::var("LYRA_LLC").expect("missing LYRA_LLC");
     let target = env::var("LYRA_TARGET").expect("missing LYRA_TARGET");
-    let flags: Vec<String> = env::var("LYRA_OBFUSCATE_FLAGS")
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let flags = match argument_codec::decode(&env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default())
+    {
+        Ok(flags) => flags,
+        Err(error) => {
+            eprintln!("lyra_wrapper: {error}");
+            return None;
+        }
+    };
     let ir = obf_dir.join(format!("{crate_name}.obf.ll"));
     if !run_obfuscate_subprocess(&lyra, input, &ir, &flags, debug) {
         return None;

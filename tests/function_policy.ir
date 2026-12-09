@@ -1,0 +1,89 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+; The native runner supplies the deployment triple. Selection must not protect
+; a selected callee's private data merely because an excluded main calls it.
+target triple = "__LYRA_TARGET__"
+
+@selected_values = private constant [4 x i32] [i32 11, i32 22, i32 33, i32 44], align 4
+@shared_values = private constant [4 x i32] [i32 5, i32 6, i32 7, i32 8], align 4
+@selected_text = private constant [9 x i8] c"SELECT42\00", align 1
+@shared_text = private constant [9 x i8] c"SHARED42\00", align 1
+@source_excluded_values = private constant [2 x i64] [i64 77, i64 88], align 8
+
+define internal i64 @clone_leaf(i64 noundef %x) noinline {
+entry:
+  %a = add i64 %x, 17
+  %b = xor i64 %a, 90
+  ret i64 %b
+}
+
+define i64 @selection_selected(i64 noundef %x) noinline {
+entry:
+  %value = load i32, ptr getelementptr ([4 x i32], ptr @selected_values, i64 0, i64 2), align 4, !noundef !0
+  %shared = load i32, ptr getelementptr ([4 x i32], ptr @shared_values, i64 0, i64 1), align 4, !noundef !0
+  %letter = load i8, ptr getelementptr ([9 x i8], ptr @selected_text, i64 0, i64 1), align 1, !noundef !0
+  %shared_letter = load i8, ptr getelementptr ([9 x i8], ptr @shared_text, i64 0, i64 1), align 1, !noundef !0
+  %a = call i64 @clone_leaf(i64 %x)
+  %next = add i64 %x, 1
+  %b = call i64 @clone_leaf(i64 %next)
+  %v = zext i32 %value to i64
+  %s = zext i32 %shared to i64
+  %l = zext i8 %letter to i64
+  %sl = zext i8 %shared_letter to i64
+  %ab = add i64 %a, %b
+  %vs = add i64 %v, %s
+  %ls = add i64 %l, %sl
+  %data = add i64 %vs, %ls
+  %result = add i64 %ab, %data
+  ret i64 %result
+}
+
+define i64 @selection_excluded(i64 noundef %x) noinline {
+entry:
+  %shared = load i32, ptr getelementptr ([4 x i32], ptr @shared_values, i64 0, i64 1), align 4, !noundef !0
+  %letter = load i8, ptr getelementptr ([9 x i8], ptr @shared_text, i64 0, i64 1), align 1, !noundef !0
+  %a = call i64 @clone_leaf(i64 %x)
+  %next = add i64 %x, 2
+  %b = call i64 @clone_leaf(i64 %next)
+  %s = zext i32 %shared to i64
+  %l = zext i8 %letter to i64
+  %ab = add i64 %a, %b
+  %data = add i64 %s, %l
+  %result = add i64 %ab, %data
+  ret i64 %result
+}
+
+define i64 @selection_arithmetic(i64 noundef %x) noinline {
+entry:
+  %a = add i64 %x, 37
+  %b = xor i64 %a, 90
+  %c = mul i64 %b, 3
+  %d = add i64 %c, 5
+  ret i64 %d
+}
+
+define i64 @selection_source_excluded(i64 noundef %x) noinline "lyra.no_obfuscate" {
+entry:
+  %value = load i64, ptr getelementptr ([2 x i64], ptr @source_excluded_values, i64 0, i64 0), align 8, !noundef !0
+  %result = add i64 %x, %value
+  ret i64 %result
+}
+
+define i32 @main() {
+entry:
+  %selected = call i64 @selection_selected(i64 7)
+  %excluded = call i64 @selection_excluded(i64 7)
+  %arithmetic = call i64 @selection_arithmetic(i64 5)
+  %source_excluded = call i64 @selection_source_excluded(i64 5)
+  %a = icmp eq i64 %selected, 313
+  %b = icmp eq i64 %excluded, 208
+  %c = icmp eq i64 %arithmetic, 341
+  %d = icmp eq i64 %source_excluded, 82
+  %ab = and i1 %a, %b
+  %cd = and i1 %c, %d
+  %ok = and i1 %ab, %cd
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}
+
+!0 = !{}

@@ -24,6 +24,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+#[path = "../argument_codec.rs"]
+mod argument_codec;
+
 #[path = "../audit.rs"]
 mod audit;
 
@@ -72,10 +75,17 @@ fn main() {
     let target = env::var("LYRA_TARGET").expect("lyra_linker: LYRA_TARGET not set");
     let msvc = target.contains("-windows-msvc");
     let expanded = expand_response_files(&raw_args, &mut log, debug, msvc);
+    let import_mode = match import_link_options::import_mode_enabled(
+        &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
+    ) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            eprintln!("lyra_linker: {error}");
+            exit(1);
+        }
+    };
     if target.contains("windows")
-        && import_link_options::import_mode_enabled(
-            &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
-        )
+        && import_mode
         && expanded
             .iter()
             .any(|arg| import_link_options::has_windows_delay_load(arg))

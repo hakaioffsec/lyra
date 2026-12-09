@@ -51,19 +51,40 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let (total_functions, total_blocks_moved) = transform(module, &mut rng, counts.as_mut());
+
+    println!(
+        "        ✓ Shuffled {} block(s) across {} function(s)",
+        total_blocks_moved, total_functions
+    );
+    if let Some(counts) = counts {
+        counts.emit(
+            "shuffle-blocks",
+            "functions_with_bodies",
+            module.get_name().to_str().unwrap_or("module"),
+            "",
+        );
+    }
+    Ok(())
+}
+
+fn transform(
+    module: &Module<'_>,
+    rng: &mut impl Rng,
+    mut counts: Option<&mut Counts>,
+) -> (usize, usize) {
     let mut total_functions = 0usize;
     let mut total_blocks_moved = 0usize;
-    let mut counts = coverage::enabled().then(Counts::default);
-
-    let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
+    let functions: Vec<_> = module.get_functions().collect();
     for function in functions {
-        if let Some(counts) = counts.as_mut() {
+        if let Some(counts) = counts.as_deref_mut() {
             if function.count_basic_blocks() != 0 {
                 counts.considered += 1;
             }
         }
         if should_skip_function(&function) {
-            if let Some(counts) = counts.as_mut() {
+            if let Some(counts) = counts.as_deref_mut() {
                 if function.count_basic_blocks() != 0 {
                     counts.skip("function_exclusion", 1);
                 }
@@ -71,8 +92,8 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
             continue;
         }
 
-        let moved = shuffle_function_blocks(&function, &mut rng);
-        if let Some(counts) = counts.as_mut() {
+        let moved = shuffle_function_blocks(&function, rng);
+        if let Some(counts) = counts.as_deref_mut() {
             if function.count_basic_blocks() < MIN_BLOCKS as u32 {
                 counts.skip("fewer_than_three_blocks", 1);
             } else {
@@ -89,20 +110,7 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
             total_blocks_moved += moved;
         }
     }
-
-    println!(
-        "        ✓ Shuffled {} block(s) across {} function(s)",
-        total_blocks_moved, total_functions
-    );
-    if let Some(counts) = counts {
-        counts.emit(
-            "shuffle-blocks",
-            "functions_with_bodies",
-            module.get_name().to_str().unwrap_or("module"),
-            "",
-        );
-    }
-    Ok(())
+    (total_functions, total_blocks_moved)
 }
 
 /// Permute the non-entry basic blocks of `function`. Returns the number
@@ -148,4 +156,71 @@ fn shuffle_function_blocks<'ctx>(function: &FunctionValue<'ctx>, rng: &mut impl 
         .zip(original.iter())
         .filter(|(a, b)| a != b)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AnyValue;
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn function_policy_keeps_excluded_layout_and_shuffles_selected_neighbors() {
+        let mut ir = String::new();
+        for (name, attributes) in [("protected", "\"lyra.no_obfuscate\""), ("selected", "")] {
+            ir.push_str(&format!(
+                "define i32 @{name}(i32 %x) {attributes} {{\n\
+                 entry:\n%c = icmp ult i32 %x, 5\nbr i1 %c, label %yes, label %no\n\
+                 yes:\n%a = add i32 %x, 10\nbr label %end\n\
+                 no:\n%b = sub i32 %x, 10\nbr label %end\n\
+                 end:\n%r = phi i32 [%a, %yes], [%b, %no]\nret i32 %r\n}}\n"
+            ));
+        }
+        let mut changed = false;
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    ir.as_bytes(),
+                    "shuffle-policy",
+                ))
+                .unwrap();
+            super::super::util::set_native_test_target(&module);
+            let protected = module.get_function("protected").unwrap();
+            let selected = module.get_function("selected").unwrap();
+            let protected_before = protected.print_to_string();
+            let selected_before = selected.print_to_string();
+            let mut counts = Counts::default();
+            let (functions, _) =
+                transform(&module, &mut StdRng::seed_from_u64(seed), Some(&mut counts));
+            module.verify().unwrap();
+            assert_eq!(protected.print_to_string(), protected_before);
+            assert_eq!(counts.skip_reasons.get("function_exclusion"), Some(&1));
+            assert_eq!(
+                functions,
+                usize::from(selected.print_to_string() != selected_before)
+            );
+            changed |= functions == 1;
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::None)
+                .unwrap();
+            unsafe {
+                type Probe = unsafe extern "C" fn(u32) -> u32;
+                for name in ["protected", "selected"] {
+                    let function = engine.get_function::<Probe>(name).unwrap();
+                    for x in [0u32, 4, 5, 42, u32::MAX] {
+                        let expected = if x < 5 {
+                            x.wrapping_add(10)
+                        } else {
+                            x.wrapping_sub(10)
+                        };
+                        assert_eq!(function.call(x), expected);
+                    }
+                }
+            }
+        }
+        assert!(changed, "selected layouts must actually be permuted");
+    }
 }

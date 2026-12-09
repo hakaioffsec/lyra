@@ -448,6 +448,103 @@ mod tests {
     }
 
     #[test]
+    fn function_policy_preserves_shared_readers_copies_and_marked_storage() {
+        let context = Context::create();
+        let mut ir = String::from(
+            "@shared = private constant [4 x i8] c\"abcd\"\n\
+             @copied = private constant [4 x i8] c\"efgh\"\n\
+             @marked = private constant [4 x i8] c\"ijkl\", !lyra.no_obfuscate !0\n\
+             @selected = private constant [4 x i8] c\"mnop\"\n\
+             declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n\
+             !0 = !{!\"source opt-out\"}\n",
+        );
+        ir.push_str(&reader("excluded", "shared", 8).replace(
+            "nounwind willreturn",
+            "nounwind willreturn \"lyra.no_obfuscate\"",
+        ));
+        for (name, global) in [
+            ("shared_reader", "shared"),
+            ("copied_reader", "copied"),
+            ("marked_reader", "marked"),
+            ("selected_reader", "selected"),
+        ] {
+            ir.push_str(&reader(name, global, 8));
+        }
+        for (name, global, attributes) in [
+            ("excluded_copy", "copied", "\"lyra.no_obfuscate\""),
+            ("selected_copy", "selected", ""),
+        ] {
+            ir.push_str(&format!(
+                "define void @{name}(ptr noundef %out) {attributes} {{\n\
+                 call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr @{global}, i64 4, i1 false)\n\
+                 ret void\n}}\n"
+            ));
+        }
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let storage: Vec<_> = ["shared", "copied", "marked"]
+            .into_iter()
+            .map(|name| {
+                let global = module.get_global(name).unwrap();
+                (global, global.print_to_string())
+            })
+            .collect();
+        let bodies: Vec<_> = [
+            "excluded",
+            "excluded_copy",
+            "shared_reader",
+            "copied_reader",
+            "marked_reader",
+        ]
+        .into_iter()
+        .map(|name| {
+            let function = module.get_function(name).unwrap();
+            (function, function.print_to_string())
+        })
+        .collect();
+        let selected = module.get_global("selected").unwrap();
+        let initializer = selected.get_initializer();
+        let (counts, added) = run(&context, &mut module, 42);
+        assert_eq!((counts.transformed, added.loads, added.copies), (1, 1, 1));
+        assert_ne!(selected.get_initializer(), initializer);
+        assert!(selected.is_constant());
+        for (global, before) in storage {
+            assert_eq!(global.print_to_string(), before);
+        }
+        for (function, before) in bodies {
+            assert_eq!(function.print_to_string(), before);
+        }
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Read = unsafe extern "C" fn(u64) -> u64;
+            for (name, expected) in [
+                ("excluded", b"abcd"),
+                ("shared_reader", b"abcd"),
+                ("copied_reader", b"efgh"),
+                ("marked_reader", b"ijkl"),
+                ("selected_reader", b"mnop"),
+            ] {
+                let function = engine.get_function::<Read>(name).unwrap();
+                for (index, byte) in expected.iter().enumerate() {
+                    assert_eq!(function.call(index as u64), u64::from(*byte), "{name}");
+                }
+            }
+            type Copy = unsafe extern "C" fn(*mut u8);
+            for (name, expected) in [("excluded_copy", b"efgh"), ("selected_copy", b"mnop")] {
+                let mut bytes = [0xa5; 6];
+                engine
+                    .get_function::<Copy>(name)
+                    .unwrap()
+                    .call(bytes.as_mut_ptr().add(1));
+                assert_eq!(&bytes[1..5], expected);
+                assert_eq!((bytes[0], bytes[5]), (0xa5, 0xa5));
+            }
+        }
+    }
+
+    #[test]
     fn mixed_unsupported_readers_leave_entire_initializer_and_ir_untouched() {
         let bad_uses = [
             "define ptr @bad() { ret ptr @data }",

@@ -28,7 +28,8 @@ enum Reason : uint32_t {
 bool unsafeFunction(const Function &F) {
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
       F.hasSection() || F.hasGC() || F.hasPersonalityFn() || F.isVarArg() ||
-      F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData())
+      F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
+      F.hasFnAttribute("lyra.no_obfuscate"))
     return true;
   if (F.getCallingConv() != CallingConv::C &&
       F.getCallingConv() != CallingConv::Fast &&
@@ -82,7 +83,7 @@ Reason checkCalls(const Function &F, uint64_t &Count) {
     // Rewriting even one callee operand can break COMDAT ExactMatch/SameSize,
     // or make a discardable definition depend on a TU-private randomized clone.
     const Function *Caller = CI->getFunction();
-    if (Caller->hasComdat() ||
+    if (Caller->hasFnAttribute("lyra.no_obfuscate") || Caller->hasComdat() ||
         (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
       return UnsupportedUse;
     for (unsigned I = 0; I != CI->arg_size(); ++I)

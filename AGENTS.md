@@ -21,6 +21,7 @@ programs against LLM-led analysis while preserving practical performance.
 
 - `src/main.rs`: public mode dispatch and Cargo orchestration.
 - `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
+- `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
@@ -34,6 +35,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
 - `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
 - `scripts/dylib_smoke.py`, `tests/rust_dylib_project/`: pinned Rust-dylib producer/consumer ABI and lifetime qualification.
+- `scripts/function_policy_smoke.py`, `tests/function_policy*`: native IR, Clang and Cargo selection/profile contracts.
 - `scripts/check_startup_policy.py`, `tests/string_tls.c`, `tests/string_preinit.c`: startup safety.
 - `test_project/`, `test_dll_project/`, `test_workspace_project/`: portable Cargo fixtures.
 - `scripts/measure_passes.py`: optional cost/coverage measurements, not a correctness substitute.
@@ -112,6 +114,47 @@ and an untouched host build dependency. Qualification needs real native Windows,
 Linux, and macOS loader APIs; lowering alone is insufficient.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
+
+### Function policy qualification
+
+Cargo, public IR and Clang modes share exact, case-sensitive UTF-8 LLVM linkage
+name selection. Empty includes mean all otherwise-eligible definitions; excludes
+win. Names missing from a module are no-matches, not errors or transformations.
+These are not wildcards, demangled names or a custom stable Rust attribute API.
+Bound each selector list to 256 entries and names to 1–4096 UTF-8 bytes without
+NUL. Preserve whitespace, quotes, Unicode, leading hyphens and long common prefixes.
+
+Version-1 JSON profiles require `version`, `seed` and `passes`; optional arrays
+are `import-map`, `include-functions` and `exclude-functions`. Pass names omit
+the leading `--`. Limit profiles to 4 MiB and reject duplicate/unknown object
+keys, pass names and invalid types. CLI-enabled passes, selectors and mappings
+are additive; explicit CLI seeds win. Validate the effective configuration,
+including existing MBA/import/VM dependencies, before input mutation. Resolve
+profiles once and forward effective arguments with the shared quoting codec,
+never shell execution or whitespace splitting. Protect profile/output aliases
+and profiles in Cargo cleanup directories.
+Cargo cleanup-directory discovery uses authoritative Cargo metadata; that query
+retains Cargo's potential lockfile/cache effects. Reject unsafe profile locations
+before cleanup/build, rather than promising the query has no Cargo side effects.
+
+Selection only restricts eligibility; it never changes pass order, existing
+budgets, ABI/effect contracts or source names. Source-authored function attributes
+`lyra.no_obfuscate` remain persistent opt-outs. Policy-added attributes and
+protected-global metadata of that name are temporary and must be restored on
+success and failure. Protect data reached through excluded functions' constant
+operands, aliases and global initializers, but do not traverse a selected callee
+merely because an excluded caller invokes it.
+Cloning must not redirect excluded callers, and imports with excluded callers
+remain wholly unchanged. Protected constructor tables cannot be extended by
+string decryption. Preserve existing source metadata and helper/VM exclusions.
+This is IR selection, not a promise of unchanged final addresses or native layout.
+
+Run `python3 scripts/ci_smoke.py --suite policy --lyra <lyra> --output <new-directory>`
+with the usual prepared SDK environment. The regular smoke/full suites include
+these checks. Controls must demonstrate actual unfiltered changes before claiming
+that selection preserves a body or storage; selected neighbors must still change.
+Keep native results, quoted-name Cargo/Clang forwarding, profile/CLI equivalence,
+seed and exclusion precedence, invalid-profile sentinels, and source opt-outs.
 
 ### Rust dylib qualification
 

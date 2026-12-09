@@ -18,11 +18,22 @@ use std::sync::Once;
 /// The shared opt-in IR pass configuration for every frontend.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct PassOptions {
+    /// Load a bounded version-1 JSON pass profile; CLI options add to its policy.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) profile: Option<PathBuf>,
+    #[arg(skip)]
+    profile_resolved: bool,
+    /// Select exact UTF-8 LLVM linkage names (repeatable; empty means all).
+    #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+    pub(crate) include_function: Vec<String>,
+    /// Exclude exact LLVM linkage names; exclusions override includes.
+    #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+    pub(crate) exclude_function: Vec<String>,
     /// Resolve selected imports in the already-loaded provider containing ANCHOR.
-    #[arg(long, requires = "import_map")]
+    #[arg(long)]
     pub(crate) import_obfuscate: bool,
     /// Bind SYMBOL to the provider of an ordinary imported ANCHOR (repeatable).
-    #[arg(long, value_name = "SYMBOL=ANCHOR", requires = "import_obfuscate")]
+    #[arg(long, value_name = "SYMBOL=ANCHOR")]
     pub(crate) import_map: Vec<ImportMapping>,
     /// Encode closed local constant arrays and decode supported reads/copies.
     #[arg(long)]
@@ -34,7 +45,7 @@ pub(crate) struct PassOptions {
     #[arg(long)]
     pub(crate) virtualize: bool,
     /// Fuse bounded adjacent VM operations; requires --virtualize.
-    #[arg(long, requires = "virtualize")]
+    #[arg(long)]
     pub(crate) vm_superinstructions: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
@@ -77,6 +88,12 @@ pub(crate) struct PassOptions {
 impl PassOptions {
     pub(crate) fn validate(&self) -> Result<()> {
         anyhow::ensure!(
+            self.profile.is_none() || self.profile_resolved,
+            "resolve the public profile before processing IR"
+        );
+        crate::selection::validate_names(&self.include_function)?;
+        crate::selection::validate_names(&self.exclude_function)?;
+        anyhow::ensure!(
             !(self.mba && self.mba_advanced),
             "--mba and --mba-advanced are mutually exclusive"
         );
@@ -90,6 +107,63 @@ impl PassOptions {
         );
         if self.import_obfuscate {
             validate_mappings(&self.import_map)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve once, then validate the additive union rather than either half.
+    pub(crate) fn resolve_profile(&mut self, cli_seed: Option<u64>) -> Result<Option<u64>> {
+        let Some(path) = &self.profile else {
+            self.validate()?;
+            return Ok(cli_seed);
+        };
+        anyhow::ensure!(!self.profile_resolved, "profile already resolved");
+        let profile = crate::profile::load(path)?;
+        crate::selection::validate_names(&profile.include_functions)?;
+        crate::selection::validate_names(&profile.exclude_functions)?;
+        crate::selection::validate_names(&self.include_function)?;
+        crate::selection::validate_names(&self.exclude_function)?;
+        let allowed = Self::default().switches();
+        let mut seen = std::collections::HashSet::new();
+        let mut flags = Vec::new();
+        for pass in &profile.passes {
+            anyhow::ensure!(
+                allowed.iter().any(|(_, flag)| &flag[2..] == pass),
+                "unknown profile pass: {pass}"
+            );
+            anyhow::ensure!(seen.insert(pass), "duplicate profile pass: {pass}");
+            flags.push(format!("--{pass}"));
+        }
+        for (flag, values) in [
+            ("--import-map", &profile.import_map),
+            ("--include-function", &profile.include_functions),
+            ("--exclude-function", &profile.exclude_functions),
+        ] {
+            flags.extend(values.iter().map(|value| format!("{flag}={value}")));
+        }
+        flags.extend(self.internal_args());
+        #[derive(Parser)]
+        #[command(args_override_self = true)]
+        struct Resolved {
+            #[command(flatten)]
+            passes: PassOptions,
+        }
+        let mut resolved =
+            Resolved::try_parse_from(std::iter::once("profile".to_owned()).chain(flags))?.passes;
+        resolved.profile = self.profile.clone();
+        resolved.profile_resolved = true;
+        resolved.validate()?;
+        *self = resolved;
+        Ok(cli_seed.or(Some(profile.seed)))
+    }
+
+    pub(crate) fn protect_profile(&self, output: &Path) -> Result<()> {
+        if let Some(profile) = &self.profile {
+            reject_alias(profile, output).context("output aliases the pass profile")?;
+            // Resolve existing symlinks and normalize missing components without
+            // creating directories just to detect `new/../profile.json`.
+            let destination = resolve_destination_path(output)?;
+            reject_alias(profile, &destination).context("output aliases the pass profile")?;
         }
         Ok(())
     }
@@ -122,12 +196,20 @@ impl PassOptions {
             .into_iter()
             .filter_map(|(enabled, flag)| enabled.then(|| flag.to_owned()))
             .collect();
-        // Mapping validation restricts both names to C identifiers, preserving
-        // the Cargo wrapper's whitespace-delimited environment transport.
         args.extend(
             self.import_map
                 .iter()
                 .map(|mapping| format!("--import-map={}={}", mapping.symbol, mapping.anchor)),
+        );
+        args.extend(
+            self.include_function
+                .iter()
+                .map(|name| format!("--include-function={name}")),
+        );
+        args.extend(
+            self.exclude_function
+                .iter()
+                .map(|name| format!("--exclude-function={name}")),
         );
         args
     }
@@ -154,7 +236,7 @@ struct IrArgs {
 }
 
 pub(crate) fn run(raw: &[OsString]) -> Result<()> {
-    let args = match IrArgs::try_parse_from(
+    let mut args = match IrArgs::try_parse_from(
         std::iter::once(OsString::from("lyra ir")).chain(raw.iter().cloned()),
     ) {
         Ok(args) => args,
@@ -168,11 +250,34 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    args.passes.validate()?;
+    args.seed = args.passes.resolve_profile(args.seed)?;
+    args.passes.protect_profile(&args.output)?;
     if let Some(seed) = args.seed {
         std::env::set_var("LYRA_SEED", seed.to_string());
     }
     process_file(&args.input, &args.output, &args.passes, args.strip_debug)
+}
+
+/// Resolve existing symlinks and missing components without creating directories.
+pub(crate) fn resolve_destination_path(path: &Path) -> Result<PathBuf> {
+    let mut destination = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                destination.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => {
+                destination.push(other.as_os_str());
+                match fs::canonicalize(&destination) {
+                    Ok(path) => destination = path,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("resolve destination path"),
+                }
+            }
+        }
+    }
+    Ok(destination)
 }
 
 /// Configure LLVM before creating the first module. Rust local names can exceed
@@ -267,6 +372,7 @@ pub(crate) fn process_file(
     strip_debug: bool,
 ) -> Result<()> {
     passes.validate()?;
+    passes.protect_profile(output)?;
     reject_alias(input, output)?;
     let mut bytes = fs::read_to_string(input)
         .context("read textual LLVM IR file")?
@@ -299,6 +405,15 @@ pub(crate) fn process_file(
     let mut obfuscator = obfuscator::Obfuscator {
         context: &context,
         module,
+    };
+    // SAFETY: the module outlives this guard; every pass preserves marked
+    // definitions/storage. Error returns drop the guard before the obfuscator.
+    let selection = unsafe {
+        crate::selection::SelectionGuard::apply(
+            &obfuscator.module,
+            &passes.include_function,
+            &passes.exclude_function,
+        )
     };
     if passes.import_obfuscate {
         obfuscator
@@ -379,6 +494,7 @@ pub(crate) fn process_file(
             .apply_constant_blinding()
             .context("Integer constant blinding failed")?;
     }
+    drop(selection);
     obfuscator
         .module
         .verify()
@@ -390,6 +506,7 @@ pub(crate) fn process_file(
     fs::create_dir_all(parent).context("creating IR output directory")?;
     // A newly created parent can make paths such as new/../input.ll resolve.
     reject_alias(input, output)?;
+    passes.protect_profile(output)?;
     let staging = WorkDir::create(parent, false)?;
     let staged = staging.path().join("output.ll");
     // LLVM's file-printing binding requires a UTF-8 path.
@@ -408,6 +525,228 @@ pub(crate) fn process_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_merge_effective_options_and_explicit_seed_wins() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let profile = work.path().join("profile with spaces.json");
+        fs::write(
+            &profile,
+            r#"{
+            "version":1,"seed":18446744073709551615,
+            "passes":["import-obfuscate","virtualize","constant-blind"],
+            "include-functions":[" profile 雪 "],
+            "exclude-functions":["source opt out"]
+        }"#,
+        )
+        .unwrap();
+        for seed in [None, Some(0), Some(42)] {
+            let mut args = IrArgs::try_parse_from([
+                "lyra ir",
+                "--input",
+                "missing.ll",
+                "--output",
+                "output.ll",
+                "--profile",
+                profile.to_str().unwrap(),
+                "--import-map=target=anchor",
+                "--vm-superinstructions",
+                "--constant-blind",
+                "--include-function",
+                "--leading-hyphen",
+                "--exclude-function=another",
+            ])
+            .unwrap();
+            assert_eq!(
+                args.passes.resolve_profile(seed).unwrap(),
+                seed.or(Some(u64::MAX))
+            );
+            assert!(
+                args.passes.import_obfuscate
+                    && args.passes.virtualize
+                    && args.passes.vm_superinstructions
+                    && args.passes.constant_blind
+            );
+            assert_eq!(args.passes.import_map[0].symbol, "target");
+            assert_eq!(
+                args.passes.include_function,
+                [" profile 雪 ", "--leading-hyphen"]
+            );
+            assert_eq!(args.passes.exclude_function, ["source opt out", "another"]);
+            let forwarded = args.passes.internal_args();
+            assert!(!forwarded.iter().any(|flag| flag.starts_with("--profile")));
+            let resolved = crate::parse_obfuscate_flags(
+                &crate::argument_codec::decode(&crate::argument_codec::encode(&forwarded).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resolved.include_function, args.passes.include_function);
+            assert_eq!(resolved.exclude_function, args.passes.exclude_function);
+            assert!(resolved.vm_superinstructions && resolved.import_obfuscate);
+        }
+        // A CLI-enabled pass may also satisfy a profile-side dependency.
+        fs::write(&profile, r#"{"version":1,"seed":1,"passes":["vm-superinstructions"],"import-map":["target=anchor"]}"#).unwrap();
+        let mut args = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            "missing.ll",
+            "--output",
+            "output.ll",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--virtualize",
+            "--import-obfuscate",
+        ])
+        .unwrap();
+        args.passes.resolve_profile(None).unwrap();
+        assert!(args.passes.vm_superinstructions && args.passes.virtualize);
+    }
+
+    #[test]
+    fn invalid_profiles_and_effective_unions_preserve_inputs_and_outputs() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let profile = work.path().join("profile.json");
+        let input = work.path().join("missing.ll");
+        let output = work.path().join("output.ll");
+        fs::write(&output, b"existing output").unwrap();
+        let valid = serde_json::json!({"version":1, "seed":7, "passes":[]});
+        let invalid = [
+            serde_json::json!({"version":1,"seed":7,"passes":["unknown"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["--mba"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["mba","mba"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["vm-superinstructions"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["import-obfuscate"],"import-map":["target=target"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":[""]}),
+            serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":["nul\u{0}name"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":["雪".repeat(1366)]}),
+            serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":vec!["x";257]}),
+        ];
+        for document in invalid {
+            let bytes = serde_json::to_vec(&document).unwrap();
+            fs::write(&profile, &bytes).unwrap();
+            let error = run(&[
+                "--input".into(),
+                input.clone().into_os_string(),
+                "--output".into(),
+                output.clone().into_os_string(),
+                "--profile".into(),
+                profile.clone().into_os_string(),
+            ])
+            .unwrap_err();
+            assert!(!format!("{error:#}").contains("read textual LLVM IR"));
+            assert!(!input.exists());
+            assert_eq!(fs::read(&output).unwrap(), b"existing output");
+            assert_eq!(fs::read(&profile).unwrap(), bytes);
+        }
+        for (base, cli) in [
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":["mba"]}),
+                "--mba-advanced".to_owned(),
+            ),
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":vec!["x";256]}),
+                "--include-function=last".into(),
+            ),
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":["import-obfuscate"],"import-map":["target=anchor"]}),
+                "--import-map=target=other".into(),
+            ),
+            (valid, format!("--exclude-function={}", "x".repeat(4097))),
+        ] {
+            fs::write(&profile, serde_json::to_vec(&base).unwrap()).unwrap();
+            assert!(run(&[
+                "--input".into(),
+                input.clone().into_os_string(),
+                "--output".into(),
+                output.clone().into_os_string(),
+                "--profile".into(),
+                profile.clone().into_os_string(),
+                cli.into(),
+            ])
+            .is_err());
+            assert_eq!(fs::read(&output).unwrap(), b"existing output");
+        }
+    }
+
+    #[test]
+    fn profile_output_aliases_fail_before_creating_directories_or_loading_ir() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let profile = work.path().join("profile.json");
+        let content = br#"{"version":1,"seed":7,"passes":[]}"#;
+        fs::write(&profile, content).unwrap();
+        let hardlink = work.path().join("hardlink.json");
+        fs::hard_link(&profile, &hardlink).unwrap();
+        let mut aliases = vec![
+            profile.clone(),
+            hardlink,
+            work.path().join("new/../profile.json"),
+        ];
+        #[cfg(unix)]
+        {
+            let symlink = work.path().join("symlink.json");
+            std::os::unix::fs::symlink(&profile, &symlink).unwrap();
+            aliases.push(symlink);
+        }
+        for output in aliases {
+            let error = run(&[
+                "--input".into(),
+                work.path().join("missing.ll").into_os_string(),
+                "--output".into(),
+                output.into_os_string(),
+                "--profile".into(),
+                profile.clone().into_os_string(),
+            ])
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("aliases"), "{error:#}");
+            assert_eq!(fs::read(&profile).unwrap(), content);
+            assert!(!work.path().join("new").exists());
+        }
+    }
+
+    #[test]
+    fn selected_storage_changes_but_shared_and_source_opt_out_storage_stays_plain() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("input.ll");
+        let output = work.path().join("output.ll");
+        fs::write(&input, concat!(
+            "@selected = private constant [20 x i8] c\"lyra-private-canary\\00\"\n",
+            "@shared = private constant [20 x i8] c\"lyra-shared--canary\\00\"\n",
+            "@source = private constant [20 x i8] c\"lyra-source--canary\\00\"\n",
+            "declare void @consume(ptr)\n",
+            "define void @chosen() { call void @consume(ptr @selected)\n",
+            "call void @consume(ptr @shared)\nret void }\n",
+            "define void @excluded() { call void @consume(ptr @shared)\nret void }\n",
+            "define void @source_opt_out() \"lyra.no_obfuscate\" { call void @consume(ptr @source)\nret void }\n",
+        )).unwrap();
+        let options = PassOptions {
+            string_enc: true,
+            // Exclusion wins even when the same name is explicitly included.
+            include_function: vec!["chosen".into(), "excluded".into(), "source_opt_out".into()],
+            exclude_function: vec!["excluded".into()],
+            ..Default::default()
+        };
+        process_file(&input, &output, &options, false).unwrap();
+        let ir = fs::read_to_string(&output).unwrap();
+        assert!(!ir.contains("c\"lyra-private-canary\\00\""));
+        assert!(ir.contains("c\"lyra-shared--canary\\00\""));
+        assert!(ir.contains("c\"lyra-source--canary\\00\""));
+        assert!(ir.contains("call void @consume(ptr @shared)"));
+        assert_eq!(ir.matches("\"lyra.no_obfuscate\"").count(), 1);
+        assert!(!ir.contains("!lyra.no_obfuscate"));
+        let excluded_body = |path: &Path| {
+            let context = LLVMContext::create();
+            let bytes = fs::read(path).unwrap();
+            let module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes,
+                    "body comparison",
+                ))
+                .unwrap();
+            inkwell::values::AnyValue::print_to_string(&module.get_function("excluded").unwrap())
+                .to_string()
+        };
+        assert_eq!(excluded_body(&input), excluded_body(&output));
+    }
 
     const DEBUG_IR: &str = r#"
 source_filename = "example.c"
@@ -591,8 +930,6 @@ entry:
         for flags in [
             vec!["--mba", "--mba-advanced"],
             vec!["--strip-rich-header"],
-            vec!["--import-obfuscate"],
-            vec!["--vm-superinstructions"],
             vec!["--seed", "-1"],
         ] {
             assert!(IrArgs::try_parse_from(
@@ -601,6 +938,18 @@ entry:
                     .chain(flags)
             )
             .is_err());
+        }
+        for flag in ["--import-obfuscate", "--vm-superinstructions"] {
+            let args = IrArgs::try_parse_from([
+                "lyra ir",
+                "--input",
+                "input.ll",
+                "--output",
+                "output.ll",
+                flag,
+            ])
+            .unwrap();
+            assert!(args.passes.validate().is_err());
         }
         let args = IrArgs::try_parse_from([
             "lyra ir",

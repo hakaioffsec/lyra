@@ -73,16 +73,24 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     // and don't want them re-entered into the iteration.
     let all_globals: Vec<GlobalValue<'ctx>> = module.get_globals().collect();
     let preinit = preinit_dependencies(module);
+    let protected_ctors = module
+        .get_global("llvm.global_ctors")
+        .is_some_and(super::util::is_protected_global);
 
     for global in all_globals {
         if let Some(counts) = counts.as_mut() {
             counts.considered += 1;
         }
-        let exclusion = global_exclusion(&global).or_else(|| {
-            preinit
-                .contains(&(global.as_value_ref() as usize))
-                .then_some("preinit_dependency")
-        });
+        let exclusion = if protected_ctors {
+            // Encryption cannot proceed without extending the constructor table.
+            Some("protected_constructor_table")
+        } else {
+            global_exclusion(&global).or_else(|| {
+                preinit
+                    .contains(&(global.as_value_ref() as usize))
+                    .then_some("preinit_dependency")
+            })
+        };
         if let Some(reason) = exclusion {
             if let Some(counts) = counts.as_mut() {
                 counts.skip(reason, 1);
@@ -319,6 +327,10 @@ fn preinit_dependencies(module: &Module<'_>) -> HashSet<usize> {
 }
 
 fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
+    if super::util::is_protected_global(*g) {
+        return Some("function_policy");
+    }
+
     // Array encoding is immutable and decoded at each closed-graph use. A
     // startup decryptor would corrupt those readers and make the source mutable.
     if super::array_encoding::is_encoded(*g) {
@@ -738,6 +750,7 @@ fn append_to_global_ctors<'ctx>(
 mod tests {
     use super::*;
     use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AnyValue;
     use inkwell::OptimizationLevel;
     use llvm_sys::core::LLVMGetOperand;
 
@@ -752,6 +765,105 @@ mod tests {
             .unwrap();
         module.verify().unwrap();
         module
+    }
+
+    #[test]
+    fn function_policy_keeps_protected_storage_readable_and_encrypts_neighbors() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @protected = private constant [4 x i8] c"one\00", !lyra.no_obfuscate !0
+            @wrapped = internal constant { [4 x i8] } { [4 x i8] c"two\00" }, !lyra.no_obfuscate !0
+            @selected = private constant [4 x i8] c"yes\00"
+            @selected_wrapped = internal constant { [4 x i8] } { [4 x i8] c"new\00" }
+            define ptr @protected_address() "lyra.no_obfuscate" { ret ptr @protected }
+            define ptr @wrapped_address() "lyra.no_obfuscate" { ret ptr @wrapped }
+            define ptr @selected_address() { ret ptr @selected }
+            define ptr @selected_wrapped_address() { ret ptr @selected_wrapped }
+            !0 = !{!"source opt-out"}
+            "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        let globals: Vec<_> = module
+            .get_globals()
+            .map(|global| (global, global.print_to_string(), global.get_initializer()))
+            .collect();
+        let bodies: Vec<_> = module
+            .get_functions()
+            .map(|function| (function, function.print_to_string()))
+            .collect();
+        apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        for (global, before, initializer) in globals {
+            if matches!(global.get_name().to_str(), Ok("protected" | "wrapped")) {
+                assert_eq!(global.print_to_string(), before);
+                assert!(global.is_constant());
+            } else {
+                assert_ne!(global.get_initializer(), initializer);
+                assert!(!global.is_constant());
+            }
+        }
+        for (function, before) in bodies {
+            assert_eq!(function.print_to_string(), before);
+        }
+        let constructor = module
+            .get_functions()
+            .find(|function| {
+                function
+                    .get_name()
+                    .to_bytes()
+                    .starts_with(b"lyra_decrypt_strings_stub_")
+            })
+            .unwrap()
+            .get_name()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        unsafe {
+            type Address = unsafe extern "C" fn() -> *const u8;
+            for (name, expected) in [
+                ("protected_address", b"one\0"),
+                ("wrapped_address", b"two\0"),
+            ] {
+                let pointer = engine.get_function::<Address>(name).unwrap().call();
+                assert_eq!(std::slice::from_raw_parts(pointer, 4), expected);
+            }
+            engine
+                .get_function::<unsafe extern "C" fn()>(&constructor)
+                .unwrap()
+                .call();
+            for (name, expected) in [
+                ("protected_address", b"one\0"),
+                ("wrapped_address", b"two\0"),
+                ("selected_address", b"yes\0"),
+                ("selected_wrapped_address", b"new\0"),
+            ] {
+                let pointer = engine.get_function::<Address>(name).unwrap().call();
+                assert_eq!(std::slice::from_raw_parts(pointer, 4), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn function_policy_protected_constructor_table_prevents_storage_mutation() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @text = private constant [4 x i8] c"yes\00"
+            @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+                [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }], !lyra.no_obfuscate !0
+            define void @ctor() { ret void }
+            !0 = !{}
+            "#,
+        );
+        let before = module.print_to_string();
+        apply(&context, &mut module).unwrap();
+        assert_eq!(module.print_to_string(), before);
     }
 
     #[test]
