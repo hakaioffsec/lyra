@@ -369,6 +369,8 @@ provider loaded. This is **explicit binding**, not transparent loader emulation.
 
 - Ordinary C calls only; interposition, explicit symbol versions, weak/ordinal/
   delay-load imports and cross-image forwarding/reexports are unsupported.
+- With Rust 1.100.0, Windows GNU/GNU LLVM imports remain unobfuscated, including
+  `raw-dylib` bindings; the pass skips those declarations.
 - A missing export or wrong provider **terminates the process with exit code 127**.
   Binding failures can therefore occur when the call first executes.
 - Do not use mapped calls in loader-locked, signal-handler or other sensitive
@@ -379,14 +381,14 @@ For C/C++, pass the same import options to both compiler and linker launchers.
 For example, invoke `lyra cc --import-obfuscate --import-map selected_export=provider_anchor -- clang++ ...`
 for each compilation and the final object-only link. CMake has corresponding
 `CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` settings.
-On Windows, CMake invokes `link.exe`/`lld-link.exe` directly: add `--linker`
+With MSVC-style tools on Windows, CMake invokes `link.exe`/`lld-link.exe` directly: add `--linker`
 to the **linker** launcher only (for example, `lyra;cc;--linker;--import-obfuscate;--import-map;selected_export=provider_anchor;--`).
 This mode expands MSVC response files, rejects delay-load options for mapped
 imports, and keeps the original linker selection. Compiler launchers still use
 ordinary `lyra cc`.
-If linking manually without Lyra, supply `-ldl` on Linux or `kernel32.lib` on
-Windows as needed, and do not use delay-loaded imports. The compiler launcher
-cannot inspect a later link performed outside it.
+If linking manually without Lyra, supply `-ldl` on Linux or `kernel32.lib`
+(`-lkernel32` for GNU toolchains) on Windows, and do not use delay-loaded imports.
+The compiler launcher cannot inspect a later link performed outside it.
 
 Read the [import safety rules](AGENTS.md#invariants) before enabling this option.
 
