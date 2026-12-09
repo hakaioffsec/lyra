@@ -193,6 +193,19 @@ measured costs for each addition.
 Review file-level licenses before porting code. Project labels, pass counts and
 published feature lists are not independent correctness or resilience evidence.
 
+- YANSOllvm revision `cc82b690911f` has a GPLv3 root license, but its
+  [indirect-branch source](https://github.com/emc2314/YANSOllvm/blob/cc82b690911f37d3f8eca10e05b0a2963a133da5/lib/Transforms/Obfuscate/IndirectBranch.cpp)
+  and several other files carry AGPLv3-or-later notices. Do not assume a uniform
+  source license from the repository label.
+- [Ensia's output exception](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/LICENSE-EXCEPTION)
+  does not relicense Ensia-derived compiler/pass components.
+- Hikari's deprecated snapshot delegates licensing to
+  [separate wiki terms](https://github.com/HikariObfuscator/Hikari/wiki/License).
+  Resolve those terms before considering source reuse.
+
+Source ports remain gated on file-level rights and attribution review.
+These notices are not implementation, compatibility or analysis-resistance evidence.
+
 ## Compatibility and correctness
 
 - Track the upstream CodeGenPrepare fix and remove the local patch only after
