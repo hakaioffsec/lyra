@@ -588,11 +588,13 @@ impl Backend {
                 "-mrelax-all" => args.push("-mc-relax-all".into()),
                 "-mstackrealign" => args.push("-stackrealign".into()),
                 "-femulated-tls" => args.push("-emulated-tls".into()),
+                "-fno-use-init-array" => args.push("-use-ctors=true".into()),
                 "-gstrict-dwarf" => args.push("-strict-dwarf".into()),
                 "-fno-zero-initialized-in-bss" => args.push("-nozero-initialized-in-bss".into()),
                 _ if arg.starts_with("-mframe-pointer=") => {
                     args.push(arg.replacen("-mframe-pointer=", "-frame-pointer=", 1))
                 }
+                "-exception-model=seh" => args.push("-exception-model=wineh".into()),
                 _ if arg.starts_with("-exception-model=") => args.push(arg.to_owned()),
                 _ if arg.starts_with("-mcmodel=") => {
                     args.push(arg.replacen("-mcmodel=", "-code-model=", 1))
@@ -713,7 +715,6 @@ fn reject_unsupported_codegen(arg: &str) -> Result<()> {
         "-fpartition-static-data",
         "-fseparate-named-sections",
         "-fpch",
-        "-fno-use-init-array",
         "-fno-emulated-tls",
         "-fsplit-stack",
         "-fenable-new-pm-codegen",
@@ -859,6 +860,8 @@ mod tests {
             "-ffunction-sections",
             "-fdata-sections",
             "-faddrsig",
+            "-fno-use-init-array",
+            "-exception-model=seh",
             "-mllvm",
             "-x86-asm-syntax=intel",
         ]))
@@ -873,6 +876,8 @@ mod tests {
             "-function-sections",
             "-data-sections",
             "-addrsig=true",
+            "-use-ctors=true",
+            "-exception-model=wineh",
             "-x86-asm-syntax=intel",
             "-relocation-model=pic",
         ] {
