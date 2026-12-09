@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Full-LTO native archives and shared-library oracles; no ThinLTO claims."""
+
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+from function_policy_smoke import require
+from pch_smoke import coverage, response_text, semantic_bodies, snapshot, unchanged
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "tests/lto_native"
+EXE = ".exe" if os.name == "nt" else ""
+EXPECTED = b"full LTO: values, identity, ABI, unwind, startup, TLS and reached effects passed\n"
+SENTINEL = b"existing full-LTO output must survive\x00\xff\n"
+
+
+def bitcode(path):
+    with path.open("rb") as stream:
+        return stream.read(4) in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
+
+
+class LtoSuite:
+    def __init__(self, runner):
+        self.runner = runner
+
+    def run(self, directory, label, argv, **kwargs):
+        return self.runner.run(directory, label, argv, cwd=directory, timeout=120, **kwargs)
+
+    def preflight(self, directory):
+        if not hasattr(self.runner, "target"):
+            self.runner.preflight(directory)
+        receipt_path = self.runner.llvm_bin.parent / ".lyra-llvm-sdk.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        require(receipt.get("complete") is True and receipt.get("lto", {}).get("schema") == 1,
+                "full-LTO qualification requires a prepared --with-lld SDK")
+        require(receipt["lto"].get("llvm_linkage") == "static" and
+                "full_lto_native" in receipt["lto"].get("regressions", []),
+                "SDK lacks its static-backend native LTO prerequisite")
+        shutil.copy2(receipt_path, directory / "sdk-receipt.json")
+        target = self.runner.target
+        self.msvc = target.endswith("windows-msvc")
+        self.flavor = "coff" if self.msvc else "macho" if "apple" in target else "elf"
+        self.linker = self.runner.llvm_bin.parent / receipt["lto"]["flavors"][self.flavor]
+        require(self.linker.is_file(), "prepared LLD flavor is missing")
+        self.driver = self.runner.llvm_bin / ("clang++" + EXE)
+        self.c_driver = self.runner.llvm_bin / ("clang" + EXE)
+        self.toolchain = self.runner.import_toolchain(directory)
+        self.common = [*self.toolchain, "-O2", "-g",
+                       *([] if os.name == "nt" else ["-fPIC", "-pthread"])]
+        self.link_flags = [*self.toolchain, "-O2", "-flto=full", "--ld-path=" + str(self.linker),
+                           *([] if os.name == "nt" else ["-pthread"])]
+        self.runner.report["full_lto"] = {
+            "target": target, "linker": str(self.linker), "flavor": self.flavor,
+            "coverage": "pre-link source changes; native disassembly is retained separately",
+            "cases": [],
+        }
+
+    def prefix(self, flags, seed, *, link=False):
+        if flags is None:
+            return []
+        return [self.runner.lyra, "cc", *flags, "--seed", str(seed), "--keep-temps",
+                *(["--full-lto-link"] if link else []), "--"]
+
+    def decode(self, directory, label, path):
+        output = directory / (label + ".ll")
+        self.run(directory, label, [self.runner.llvm_bin / ("opt" + EXE),
+                 "--non-global-value-max-name-size=-1", "-passes=verify", "-S", path, "-o", output])
+        return output.read_text(encoding="utf-8")
+
+    def compile(self, directory, source, flags, seed, *, definitions=(), pch=None):
+        directory.mkdir()
+        output = directory / "unit.o"
+        depfile = directory / "unit dependencies.d"
+        target = "requested full LTO object.o"
+        c_source = source.suffix == ".c"
+        command = [self.c_driver if c_source else self.driver, *self.common,
+                   "-std=c11" if c_source else "-std=c++17", "-flto=full", *definitions,
+                   *(["-include-pch", pch] if pch else []), "-c", source, "-o", output,
+                   "-MMD", "-MF", depfile, "-MQ", target]
+        self.run(directory, "compile", [*self.prefix(flags, seed), *command])
+        require(bitcode(output), "full-LTO compilation emitted an eager native object")
+        deps = depfile.read_text(encoding="utf-8")
+        require(deps.startswith(target.replace(" ", "\\ ") + ":") and
+                source.name.replace(" ", "\\ ") in deps and ".lyra-" not in deps,
+                "full-LTO compilation changed the requested dependency target/source")
+        text = self.decode(directory, "serialized-module", output)
+        require("!DICompileUnit(" in text and "!llvm.dbg.cu" in text,
+                "full-LTO bitcode lost requested debug metadata")
+        rows = coverage(directory, "compile") if flags is not None else []
+        if flags and "--include-function" in flags and source.name == "library.cpp":
+            originals = list(directory.rglob("original.ll"))
+            require(len(originals) == 1, "missing original selected-library IR")
+            before = semantic_bodies(originals[0].read_text(encoding="utf-8"))
+            after = semantic_bodies(text)
+            require(before["lto_selected"] != after["lto_selected"],
+                    "executed selected library function did not transform")
+            require(before["lto_control"] == after["lto_control"],
+                    "excluded library function was changed")
+            require(any(row["pass"] == "constant-blind" and row["transformed"] > 0 for row in rows),
+                    "selected library lacked positive constant-blinding coverage")
+        return output, rows
+
+    def link(self, directory, label, inputs, output, flags, seed, *, shared=False, provider=None):
+        options = list(self.link_flags)
+        if shared:
+            options.append("-dynamiclib" if sys.platform == "darwin" else "-shared")
+            if sys.platform == "darwin":
+                options.append("-Wl,-install_name,@rpath/" + output.name)
+            elif os.name == "nt":
+                options.append(("-Wl,/IMPLIB:" if self.msvc else "-Wl,--out-implib,") +
+                               str(output.with_suffix(".lib")))
+            else:
+                options.append("-Wl,-soname," + output.name)
+        if os.name != "nt":
+            options.append("-Wl,-rpath," + ("@loader_path" if sys.platform == "darwin" else "$ORIGIN"))
+        libraries = [provider.with_suffix(".lib") if os.name == "nt" else provider] if provider else []
+        command = [self.driver, *options, *inputs, *libraries, "-o", output]
+        self.run(directory, label + "-plan", [*command, "-###"])
+        plan = (directory / (label + "-plan.stderr.log")).read_text(encoding="utf-8")
+        jobs = [line for line in plan.splitlines() if line.lstrip().startswith('"')]
+        require(len(jobs) == 1 and '"-cc1"' not in jobs[0] and self.linker.name in jobs[0],
+                "full-LTO link did not go directly to the selected genuine LLD flavor")
+        self.run(directory, label, [*self.prefix(flags, seed, link=True), *command])
+        self.run(directory, label + "-native", [self.runner.llvm_bin / ("llvm-objdump" + EXE),
+                 "--disassemble", output])
+        if os.name == "nt":
+            self.run(directory, label + "-imports", [self.runner.llvm_bin / ("llvm-readobj" + EXE),
+                     "--coff-imports", output])
+        else:
+            self.run(directory, label + "-symbols", [self.runner.llvm_bin / ("llvm-nm" + EXE), output])
+
+    def positive(self, directory, kind, name, flags, seed, *, pch=False,
+                 consumer_name="consumer.cpp", import_excluded=False):
+        source = directory / "source with spaces 'and quote"
+        shutil.copytree(FIXTURE, source)
+        protected = snapshot(source.iterdir())
+        header = None
+        if pch:
+            header = directory / "ordinary compiler header.pch"
+            self.run(directory, "pch", [self.driver, *self.common, "-std=c++17", "-flto=full", "-x", "c++-header",
+                     "-c", source / "fixture.hpp", "-o", header])
+            protected |= snapshot([header])
+        library, library_rows = self.compile(directory / "library", source / "library.cpp", flags, seed,
+                                             definitions=["-DLTO_SHARED_BUILD"] if kind == "shared" else [])
+        consumer, consumer_rows = self.compile(directory / "consumer", source / consumer_name, flags, seed,
+                                               definitions=["-DLTO_SHARED_USE"] if kind == "shared" else [],
+                                               pch=header)
+        artifact = directory / ("full LTO oracle" + EXE)
+        if kind == "archive":
+            ordinary = directory / "ordinary native.o"
+            self.run(directory, "ordinary", [self.c_driver, *self.toolchain, "-O2", "-fno-lto",
+                     "-c", source / "ordinary.c", "-o", ordinary])
+            require(not bitcode(ordinary), "the unselected ordinary object unexpectedly became bitcode")
+            archive = directory / "selected library.a"
+            self.run(directory, "archive", [self.runner.llvm_bin / ("llvm-ar" + EXE), "rcs", archive, library])
+            self.link(directory, "link", [consumer, ordinary, archive], artifact, flags, seed)
+        else:
+            provider = directory / self.runner.import_shared_name("lto_provider")
+            self.link(directory, "provider", [library], provider, flags, seed, shared=True)
+            self.link(directory, "link", [consumer], artifact, flags, seed, provider=provider)
+        out, err = self.run(directory, "runtime", [artifact], capture=True)
+        expected = (b"full LTO imports: ordinary C calls passed\n"
+                    if consumer_name == "import_consumer.c" else EXPECTED)
+        require(out.replace(b"\r\n", b"\n") == expected and err == b"",
+                f"full-LTO {kind}/{name} changed the independent runtime oracle: {out!r} {err!r}")
+        rows = library_rows + consumer_rows
+        if flags:
+            require(any(row["transformed"] > 0 for row in rows), "requested full-LTO profile transformed no sites")
+        else:
+            require(all(row["transformed"] == 0 for row in rows), "plain/no-pass full LTO claimed transformations")
+        if flags and "--import-obfuscate" in flags:
+            imports = [row for row in consumer_rows if row["pass"] == "import-obfuscate"]
+            require(len(imports) == 1, "missing whole-import coverage record")
+            record = imports[0]
+            if import_excluded:
+                require(record["transformed"] == record["calls_rewritten"] == 0 and
+                        record["skipped"] == 1 and record["skip_reasons"].get("effect_contract") == 1,
+                        "an EH ancestor must keep the whole import unchanged")
+            else:
+                require(record["transformed"] == 1 and record["calls_rewritten"] == 1,
+                        "mapped ordinary C full LTO did not rewrite the executed import")
+        unchanged(protected, "full-LTO native fixture")
+        self.runner.report["full_lto"]["cases"].append({
+            "kind": kind, "profile": name, "seed": seed, "pch": pch, "coverage": rows,
+            "consumer": consumer_name, "import_effect_exclusion": import_excluded,
+            "artifact": str(artifact.relative_to(self.runner.output)),
+        })
+
+    def planning_and_failures(self, directory):
+        source = directory / "source with spaces.c"
+        source.write_text("int main(void) { volatile int x = 3; return x + 7 == 10 ? 0 : 1; }\n",
+                          encoding="utf-8")
+        original = snapshot([source])
+        for name, options, expect_bitcode, response in (
+                ("last-full", ["-flto=thin", "-flto=full"], True, False),
+                ("last-disabled", ["-flto=full", "-fno-lto"], False, False),
+                ("response-full", ["-flto=full"], True, True)):
+            case = directory / name
+            case.mkdir()
+            output = case / "output with spaces.o"
+            args = [*self.toolchain, "-O2", *options, "-c", source, "-o", output]
+            if response:
+                rsp = case / "compiler flags.rsp"
+                rsp.write_text(response_text(args), encoding="utf-8")
+                args = ["@" + str(rsp)]
+            self.run(case, "compile", [*self.prefix([], 0), self.c_driver, *args])
+            require(bitcode(output) == expect_bitcode, "effective LTO option precedence changed output kind")
+            artifact = case / ("oracle" + EXE)
+            self.link(case, "link", [output], artifact, [], 0)
+            out, err = self.run(case, "runtime", [artifact], capture=True)
+            require(out == err == b"", "LTO option-precedence oracle emitted unexpected output")
+        for name, options in (("thin", ["-flto=full", "-flto=thin"]),
+                              ("compile-link-guard", ["-flto=full"])):
+            case = directory / name
+            case.mkdir()
+            output = case / "protected.o"
+            output.write_bytes(SENTINEL)
+            protected = snapshot([output])
+            prefix = [self.runner.lyra, "cc", *( ["--full-lto-link"] if name == "compile-link-guard" else []), "--"]
+            self.run(case, "reject", [*prefix, self.c_driver, *self.toolchain, *options,
+                     "-c", source, "-o", output], expected_codes=(1,))
+            unchanged(original | protected, name)
+        for name in ("same-path", "hardlink"):
+            output = source if name == "same-path" else directory / "source alias.o"
+            if name == "hardlink":
+                os.link(source, output)
+            self.run(directory, "reject-" + name, [*self.prefix([], 0), self.c_driver,
+                     *self.toolchain, "-flto=full", "-c", source, "-o", output], expected_codes=(1,))
+            unchanged(original, "full-LTO source alias")
+        case = directory / "unqualified-linker"
+        case.mkdir()
+        system_linker = shutil.which("link.exe") if os.name == "nt" else "/usr/bin/ld"
+        require(system_linker and Path(system_linker).is_file(), "missing real unqualified linker for rejection oracle")
+        output = case / ("preserved" + EXE)
+        output.write_bytes(SENTINEL)
+        self.run(case, "reject", [*self.prefix([], 0, link=True), self.c_driver, *self.toolchain,
+                 "--ld-path=" + str(system_linker), directory / "last-full/output with spaces.o",
+                 "-o", output], expected_codes=(1,))
+        require(output.read_bytes() == SENTINEL, "unqualified LTO linker rejection changed existing output")
+        unchanged(original, "full-LTO planning and rejection cases")
+        if self.msvc:
+            case = directory / "last-full"
+            plan = (case / "link-plan.stderr.log").read_text(encoding="utf-8")
+            jobs = [shlex.split(line.strip()) for line in plan.splitlines()
+                    if line.lstrip().startswith('"')]
+            require(len(jobs) == 1, "missing authoritative MSVC LTO link job")
+            program, *arguments = jobs[0]
+            artifact = case / ("direct response oracle" + EXE)
+            arguments = [arg for arg in arguments
+                         if not arg.lower().startswith(("/out:", "-out:"))]
+            arguments.append("/OUT:" + str(artifact))
+            inner = case / "inner linker options.rsp"
+            outer = case / "outer linker options.rsp"
+            inner.write_text(subprocess.list2cmdline(arguments), encoding="utf-16")
+            outer.write_text(subprocess.list2cmdline(["@" + str(inner)]), encoding="utf-8")
+            self.run(case, "direct-link", [self.runner.lyra, "cc", "--linker", "--full-lto-link",
+                     "--", program, "@" + str(outer)])
+            out, err = self.run(case, "direct-runtime", [artifact], capture=True)
+            require(out == err == b"", "direct MSVC full-LTO response oracle changed output")
+            clang_cl = self.runner.llvm_bin / "clang-cl.exe"
+            cl_object = case / "clang-cl full LTO.obj"
+            self.run(case, "clang-cl-compile", [*self.prefix([], 0), clang_cl, "/nologo", "/O2",
+                     "/clang:-flto=full", "/c", source, "/Fo" + str(cl_object)])
+            require(bitcode(cl_object), "clang-cl full LTO did not emit bitcode")
+            cl_artifact = case / "clang-cl full LTO.exe"
+            self.link(case, "clang-cl-link", [cl_object], cl_artifact, [], 0)
+            out, err = self.run(case, "clang-cl-runtime", [cl_artifact], capture=True)
+            require(out == err == b"", "clang-cl full-LTO oracle changed output")
+
+
+def run_suite(runner, *, full=False):
+    from ci_smoke import ARRAY_FLAGS, ARRAY_ADVANCED_FLAGS
+    suite = LtoSuite(runner)
+    previous = runner.env.get("LYRA_COVERAGE")
+    runner.env["LYRA_COVERAGE"] = "1"
+    try:
+        if not runner.case("lto/native/preflight", suite.preflight):
+            return
+        selected = ["--constant-blind", "--include-function", "lto_selected"]
+        profiles = {"plain": None, "no-passes": [], "selected-constant": selected,
+                    "all-fourteen": ARRAY_FLAGS,
+                    "all-fourteen-advanced-super": [*ARRAY_ADVANCED_FLAGS, "--vm-superinstructions"]}
+        for kind in ("archive", "shared"):
+            cases = dict(profiles)
+            if kind == "shared":
+                cases["c-import-reference"] = None
+                cases["c-import-no-passes"] = []
+                mappings = ["--import-obfuscate", "--import-map", "lto_selected=lto_anchor"]
+                cases["mapped-constant"] = [*mappings, "--constant-blind"]
+                cases["mapped-all-fifteen-advanced-super"] = [*mappings, *ARRAY_ADVANCED_FLAGS,
+                                                             "--vm-superinstructions"]
+            for name, flags in cases.items():
+                consumer_name = ("import_consumer.c" if name.startswith(("mapped-", "c-import-"))
+                                 else "consumer.cpp")
+                for seed in ((0,) if flags is None or not full else (0, 1, 42)):
+                    runner.case(f"lto/native/{kind}/{name}/seed-{seed}",
+                                lambda directory, kind=kind, name=name, flags=flags, seed=seed,
+                                consumer_name=consumer_name:
+                                suite.positive(directory, kind, name, flags, seed, consumer_name=consumer_name))
+        # The C++ main contains EH pads. Keep that exclusion explicit rather than
+        # stripping attributes or hiding its ancestry to force a positive import.
+        runner.case("lto/native/mapped-cxx-effect-contract", lambda directory:
+                    suite.positive(directory, "shared", "mapped-cxx-effect-contract",
+                                   [*mappings, "--constant-blind"], 42, import_excluded=True))
+        runner.case("lto/native/pch", lambda directory:
+                    suite.positive(directory, "archive", "selected-constant", selected, 42, pch=True))
+        runner.case("lto/native/planning-and-preservation", suite.planning_and_failures)
+    finally:
+        if previous is None:
+            runner.env.pop("LYRA_COVERAGE", None)
+        else:
+            runner.env["LYRA_COVERAGE"] = previous

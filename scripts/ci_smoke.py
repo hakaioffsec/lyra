@@ -2512,7 +2512,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "switches", "flatten-switches",
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
                         default="smoke")
@@ -2568,6 +2568,10 @@ def main():
         if args.suite == "dylib":
             from dylib_smoke import run_suite
             run_suite(runner)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
+        if args.suite == "lto":
+            from lto_smoke import run_suite
+            run_suite(runner, full=True)
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
             def pe_preflight(directory):

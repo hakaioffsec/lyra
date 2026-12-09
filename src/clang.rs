@@ -19,6 +19,9 @@ mod import_link_options;
 #[path = "linker_response.rs"]
 mod linker_response;
 
+#[path = "full_lto.rs"]
+mod full_lto;
+
 const LLVM_VERSION: &str = "23.1.6";
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
 
@@ -42,6 +45,10 @@ struct CcArgs {
     /// Run a direct MSVC-style link.exe/lld-link launcher (no IR compilation).
     #[arg(long)]
     linker: bool,
+    /// Validate the selected prepared LLD for a link-only job; does not enable LTO.
+    /// Required for qualified full-LTO archive/manual links whose inputs are hidden.
+    #[arg(long)]
+    full_lto_link: bool,
     /// Compiler (or MSVC linker with --linker), followed by its arguments.
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM ARG...")]
     compiler: Vec<OsString>,
@@ -121,7 +128,13 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         }
         ensure!(plan.jobs.len() == 1 && is_linker(&plan.jobs[0][0]),
             "unsupported Clang action: expected one C/C++ frontend or a link-only job (assembly/offloading is unsupported)");
-        return link(&sdk, driver_args, &plan, args.passes.import_obfuscate);
+        return link(
+            &sdk,
+            driver_args,
+            &plan,
+            args.passes.import_obfuscate,
+            args.full_lto_link,
+        );
     }
     if frontends.len() == plan.jobs.len()
         && frontends.iter().all(|job| {
@@ -134,10 +147,18 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             "Clang preprocessing/dependency/syntax check",
         );
     }
+    ensure!(
+        !args.full_lto_link,
+        "--full-lto-link is a link-only guard, not a compilation option"
+    );
     ensure!(plan.jobs.len() == 1 && frontends.len() == 1,
         "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver");
     let job = frontends[0];
-    let pch_output = matches!(compile_output(job)?, CompileOutput::Pch);
+    let output_kind = compile_output(job)?;
+    let pch_output = output_kind == CompileOutput::Pch;
+    if output_kind == CompileOutput::FullLto {
+        full_lto::Receipt::validate(&sdk.prefix, &sdk.receipt)?;
+    }
     ensure!(
         fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
             == fs::canonicalize(&sdk.driver)?,
@@ -233,7 +254,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let mut frontend = Command::new(&job[0]);
     for (arg, value) in frontend_options(job) {
         match arg {
-            "-emit-obj" => {
+            "-emit-obj" | "-emit-llvm-bc" => {
                 frontend.arg("-emit-llvm");
             }
             "-o" => {
@@ -263,6 +284,15 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         eprintln!("lyra cc: created a compiler PCH; LLVM passes apply to consuming object jobs");
         return Ok(());
     };
+    if output_kind == CompileOutput::FullLto {
+        let bitcode = work.path().join("output.o");
+        ir::process_file_bitcode(&original, &bitcode, &args.passes, args.strip_debug)
+            .context("transform Clang full-LTO IR")?;
+        fs::rename(&bitcode, &output_path)
+            .with_context(|| format!("atomically publish bitcode {}", output_path.display()))?;
+        eprintln!("lyra cc: emitted full-LTO bitcode; link with --full-lto-link and the qualified prepared LLD (manual/external consumers have the same requirement)");
+        return Ok(());
+    }
     let transformed = work.path().join("transformed.ll");
     let object = work.path().join("output.o");
     ir::process_file(&original, &transformed, &args.passes, args.strip_debug)
@@ -287,6 +317,8 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
 struct Sdk {
     driver: PathBuf,
     llc: PathBuf,
+    prefix: PathBuf,
+    receipt: serde_json::Value,
 }
 
 impl Sdk {
@@ -329,7 +361,16 @@ impl Sdk {
         let llc = bin.join(format!("llc{}", std::env::consts::EXE_SUFFIX));
         require_version(&driver, "clang version ")?;
         require_version(&llc, "LLVM version ")?;
-        Ok(Self { driver, llc })
+        let prefix = bin
+            .parent()
+            .context("LLVM bin has no SDK prefix")?
+            .to_owned();
+        Ok(Self {
+            driver,
+            llc,
+            prefix,
+            receipt,
+        })
     }
 }
 
@@ -428,6 +469,19 @@ fn direct_msvc_link(args: &CcArgs) -> Result<()> {
         validate_msvc_link_environment()?;
     }
     let expanded = msvc_link_arguments(&args.compiler[1..], args.passes.import_obfuscate)?;
+    let probe = expanded.iter().any(|arg| {
+        matches!(
+            arg.to_ascii_lowercase().as_str(),
+            "/?" | "/help" | "-help" | "--help" | "--version"
+        )
+    });
+    let observed_lto = !probe && full_lto::link_requested(&expanded)?;
+    let selected = if !probe && (args.full_lto_link || observed_lto) {
+        validate_msvc_link_environment()?;
+        Some(full_lto::validate_direct_link(Path::new(program))?)
+    } else {
+        None
+    };
     protect_job_outputs(&args.passes, &expanded)?;
     let output = expanded.iter().rev().find_map(|arg| {
         let (key, value) = arg.split_once(':')?;
@@ -444,7 +498,8 @@ fn direct_msvc_link(args: &CcArgs) -> Result<()> {
     // A private response also avoids Windows' process command-line length limit.
     linker_response::write_response_file(&response, &expanded, true)?;
     execute(
-        Command::new(program).arg(format!("@{}", response.display())),
+        Command::new(selected.as_deref().unwrap_or_else(|| Path::new(program)))
+            .arg(format!("@{}", response.display())),
         "MSVC link",
     )
 }
@@ -545,11 +600,30 @@ fn expand_msvc_responses(args: Vec<String>, active: &mut Vec<PathBuf>) -> Result
 
 fn validate_msvc_link_environment() -> Result<()> {
     ensure!(["LINK", "_LINK_"].iter().all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty())),
-        "--import-obfuscate cannot validate hidden LINK/_LINK_ environment options; pass linker flags visibly");
+        "link validation cannot inspect hidden LINK/_LINK_ environment options; pass linker flags visibly");
     Ok(())
 }
 
-fn link(sdk: &Sdk, raw: &[OsString], plan: &Plan, imports: bool) -> Result<()> {
+fn link(
+    sdk: &Sdk,
+    raw: &[OsString],
+    plan: &Plan,
+    imports: bool,
+    full_lto_link: bool,
+) -> Result<()> {
+    let observed_lto = full_lto::link_requested(&plan.jobs[0][1..])?;
+    if full_lto_link || observed_lto {
+        validate_visible_link_options(&plan.jobs[0][1..])?;
+        let receipt = full_lto::Receipt::validate(&sdk.prefix, &sdk.receipt)?;
+        let selected = receipt.validate_linker(Path::new(&plan.jobs[0][0]))?;
+        if selected
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("lld-link"))
+        {
+            validate_msvc_link_environment()?;
+        }
+    }
     let mut command = Command::new(&sdk.driver);
     if !imports {
         return execute(command.args(raw), "Clang link");
@@ -584,10 +658,39 @@ fn link(sdk: &Sdk, raw: &[OsString], plan: &Plan, imports: bool) -> Result<()> {
     execute(&mut command, "Clang link")
 }
 
+fn validate_visible_link_options(args: &[String]) -> Result<()> {
+    if !args.iter().any(|arg| arg.starts_with('@')) {
+        return Ok(());
+    }
+    validate_visible_link_options_at(args, &std::env::current_dir()?)
+}
+
+fn validate_visible_link_options_at(args: &[String], cwd: &Path) -> Result<()> {
+    for arg in args.iter().filter(|arg| arg.starts_with('@')) {
+        // Mach-O install names/rpaths use these dyld tokens. LLVM leaves a
+        // nonexistent @file literal, but an existing file would expand before
+        // option parsing. Reject that ambiguity instead of hiding its options.
+        let dyld_path = ["@rpath", "@loader_path", "@executable_path"]
+            .iter()
+            .any(|prefix| {
+                arg.as_str() == *prefix
+                    || arg
+                        .strip_prefix(*prefix)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+        ensure!(dyld_path && !cwd.join(&arg[1..]).try_exists()
+                .with_context(|| format!("inspect potential linker response {arg}"))?,
+            "link validation requires visible linker options; expand linker response files through the compiler driver (direct MSVC responses are supported)");
+    }
+    Ok(())
+}
+
 fn validate_import_link_options(target: &str, args: &[String]) -> Result<()> {
+    validate_visible_link_options(args)
+        .context("--import-obfuscate rejects hidden linker response indirection")?;
     for arg in args {
         ensure!(
-            !arg.starts_with('@') && !arg.starts_with("-Wl,@") && arg != "-filelist",
+            !arg.starts_with("-Wl,@") && arg != "-filelist",
             "--import-obfuscate rejects hidden linker response/file-list indirection"
         );
         if target.contains("windows") {
@@ -642,8 +745,10 @@ fn required_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str> {
     value(args, flag).with_context(|| format!("Clang plan lacks required {flag}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompileOutput {
     Object,
+    FullLto,
     Pch,
 }
 
@@ -667,21 +772,33 @@ fn frontend_options(job: &[String]) -> impl Iterator<Item = (&str, Option<&str>)
 }
 
 fn compile_output(job: &[String]) -> Result<CompileOutput> {
-    let (mut object, mut pch) = (false, false);
+    let mut action = None;
+    let mut lto = None;
     for (arg, _) in frontend_options(job) {
         match arg {
-            "-emit-obj" => object = true,
-            "-emit-pch" => pch = true,
+            "-emit-obj" | "-emit-pch" | "-emit-llvm-bc" | "-emit-llvm" | "-S" => {
+                ensure!(
+                    action.is_none_or(|previous| previous == arg),
+                    "conflicting Clang emission actions are unsupported"
+                );
+                action = Some(arg);
+            }
+            "-flto" | "-flto=full" => lto = Some("full"),
+            "-fno-lto" => lto = None,
+            _ if arg.starts_with("-flto=") => lto = arg.strip_prefix("-flto="),
             _ => {}
         }
     }
-    ensure!(object != pch,
-        "unsupported Clang emission mode: expected one C/C++ object or ordinary header PCH job; LLVM emission, assembly and modules are unsupported");
-    Ok(if pch {
-        CompileOutput::Pch
-    } else {
-        CompileOutput::Object
-    })
+    ensure!(
+        lto.is_none() || lto == Some("full"),
+        "only full LTO is supported; ThinLTO is unsupported"
+    );
+    match (action, lto) {
+        (Some("-emit-obj"), None) => Ok(CompileOutput::Object),
+        (Some("-emit-pch"), None) => Ok(CompileOutput::Pch),
+        (Some("-emit-llvm-bc"), Some("full")) => Ok(CompileOutput::FullLto),
+        _ => bail!("unsupported Clang emission mode: expected one native object, explicit full-LTO bitcode object, or ordinary header PCH job"),
+    }
 }
 
 fn validate_llvm_option(option: &str) -> Result<()> {
@@ -715,6 +832,10 @@ fn frontend_target(job: &[String], header: bool) -> Result<&str> {
 
 fn validate_pch_job(job: &[String]) -> Result<()> {
     frontend_target(job, true)?;
+    ensure!(
+        compile_output(job)? == CompileOutput::Pch,
+        "expected an ordinary non-LTO PCH job"
+    );
     for (arg, value) in frontend_options(job) {
         if arg == "-mllvm" {
             validate_llvm_option(value.context("missing -mllvm option")?)?;
@@ -796,6 +917,7 @@ struct Backend {
 
 impl Backend {
     fn from_job(job: &[String]) -> Result<Self> {
+        compile_output(job)?;
         let triple = frontend_target(job, false)?.to_owned();
         let relocation = value(job, "-mrelocation-model")
             .unwrap_or("static")
@@ -894,6 +1016,8 @@ fn reject_unsupported_mode(arg: &str) -> Result<()> {
     // coverage instrumentation. In particular clang-cl emits the first even
     // for ordinary non-LTO /c compilations.
     if arg == "-flto-visibility-public-std"
+        || matches!(arg, "-flto" | "-fno-lto" | "-flto-unit")
+        || arg.starts_with("-flto=")
         || arg == "-fpch-instantiate-templates"
         || arg.starts_with("-fcoverage-compilation-dir=")
     {
@@ -903,6 +1027,10 @@ fn reject_unsupported_mode(arg: &str) -> Result<()> {
     // represented by ordinary frontend IR. Do not pretend they survive llc.
     const PREFIXES: &[&str] = &[
         "-flto",
+        "-ffat-lto",
+        "-fsplit-lto",
+        "-fwhole-program",
+        "-fvirtual-function-elimination",
         "-fembed-bitcode",
         "-fmodule",
         "-fimplicit-module",
@@ -994,7 +1122,7 @@ fn reject_unsupported_mode(arg: &str) -> Result<()> {
     ];
     ensure!(
         !PREFIXES.iter().any(|prefix| arg.starts_with(prefix)),
-        "unsupported Clang mode {arg}; use ordinary non-LTO C/C++ object or header compilation"
+        "unsupported Clang mode {arg}; use ordinary C/C++ native or full-LTO object compilation"
     );
     Ok(())
 }
@@ -1101,6 +1229,99 @@ mod tests {
         .chain(["-o", "output.o", "-x", "c++", "source.cpp"])
         .map(str::to_owned)
         .collect()
+    }
+
+    #[test]
+    fn repeated_identical_emission_actions_preserve_cmake_pch_jobs() {
+        for (action, lto, expected) in [
+            ("-emit-obj", None, CompileOutput::Object),
+            ("-emit-pch", None, CompileOutput::Pch),
+            ("-emit-llvm-bc", Some("-flto=full"), CompileOutput::FullLto),
+        ] {
+            let mut planned = job(&[action]);
+            planned[4] = action.into();
+            if let Some(lto) = lto {
+                planned.insert(5, lto.into());
+            }
+            assert_eq!(compile_output(&planned).unwrap(), expected);
+            let conflict = if action == "-emit-obj" {
+                "-emit-pch"
+            } else {
+                "-emit-obj"
+            };
+            planned.insert(5, conflict.into());
+            assert!(compile_output(&planned).is_err());
+        }
+    }
+
+    #[test]
+    fn full_lto_requires_an_explicit_prelink_bitcode_action() {
+        let mut full = job(&[
+            "-flto=full",
+            "-flto-unit",
+            "-include-pch",
+            "cached header.pch",
+        ]);
+        full[4] = "-emit-llvm-bc".into();
+        assert_eq!(compile_output(&full).unwrap(), CompileOutput::FullLto);
+        assert!(Backend::from_job(&full).is_ok());
+        assert_eq!(
+            pch_input(&full).unwrap(),
+            Some(Path::new("cached header.pch"))
+        );
+        assert!(frontend_options(&full).any(|option| option == ("-flto=full", None)));
+        for mode in [
+            "-ffat-lto-objects",
+            "-fsplit-lto-unit",
+            "-fwhole-program-vtables",
+            "-fvirtual-function-elimination",
+            "-fsanitize=cfi",
+            "-split-dwarf-file",
+        ] {
+            let mut unsupported = full.clone();
+            unsupported.insert(5, mode.into());
+            assert!(Backend::from_job(&unsupported).is_err(), "{mode}");
+        }
+        full[4] = "-emit-llvm".into();
+        assert!(compile_output(&full).is_err());
+        full[4] = "-emit-obj".into();
+        assert!(compile_output(&full).is_err());
+        let mut bare = job(&[]);
+        bare[4] = "-emit-llvm-bc".into();
+        assert!(compile_output(&bare).is_err());
+    }
+
+    #[test]
+    fn full_lto_uses_effective_frontend_mode_and_keeps_option_values() {
+        for (options, expected) in [
+            (
+                vec!["-flto=thin", "-flto=full"],
+                Some(CompileOutput::FullLto),
+            ),
+            (vec!["-flto=full", "-flto=thin"], None),
+            (vec!["-flto=full", "-fno-lto"], Some(CompileOutput::Object)),
+        ] {
+            let mut planned = job(&options);
+            if expected != Some(CompileOutput::Object) {
+                planned[4] = "-emit-llvm-bc".into();
+            }
+            assert_eq!(compile_output(&planned).ok(), expected);
+            assert_eq!(Backend::from_job(&planned).is_ok(), expected.is_some());
+        }
+        let plan = Plan::parse(concat!(
+            "Target: x86_64-unknown-linux-gnu\n",
+            " \"/sdk/bin/clang\" \"-cc1\" \"-triple\" \"x86_64-unknown-linux-gnu\" ",
+            "\"-emit-llvm-bc\" \"-flto=full\" \"-I\" \"-flto=thin\" ",
+            "\"-include-pch\" \"cached header.pch\" \"-MT\" \"original object.o\" ",
+            "\"-dependency-file\" \"original deps.d\" \"-o\" \"original object.o\" \"-x\" \"c++\" \"source.cpp\"\n"
+        )).unwrap();
+        let job = &plan.jobs[0];
+        assert_eq!(compile_output(job).unwrap(), CompileOutput::FullLto);
+        assert!(Backend::from_job(job).is_ok());
+        let options: Vec<_> = frontend_options(job).collect();
+        assert!(options.contains(&("-MT", Some("original object.o"))));
+        assert!(options.contains(&("-dependency-file", Some("original deps.d"))));
+        assert!(options.contains(&("-I", Some("-flto=thin"))));
     }
 
     #[test]

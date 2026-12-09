@@ -131,6 +131,10 @@ jobs:
         timeout-minutes: 60
         run: python scripts/ci_smoke.py --suite "$CI_SUITE" --output "$RUNNER_TEMP/lyra-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/smoke.log"
 
+      - name: Exercise full-LTO archives and shared libraries
+        timeout-minutes: 15
+        run: python scripts/ci_smoke.py --suite lto --output "$RUNNER_TEMP/lyra-lto" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/lto.log"
+
       - name: Summarize results
         if: always()
         timeout-minutes: 2
@@ -141,16 +145,17 @@ jobs:
           import os
           from pathlib import Path
 
-          report = Path(os.environ['RUNNER_TEMP']) / 'lyra-smoke/report.json'
           with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
               summary.write(f"## {os.environ['LYRA_CI_EXPECTED_TARGET']} ({os.environ['CI_SUITE']})\n\n")
-              if report.is_file():
-                  data = json.loads(report.read_text(encoding='utf-8'))
-                  counts = collections.Counter(item['status'] for item in data['results'])
-                  summary.write(f"Passed: **{counts['passed']}**; failed: **{counts['failed']}**.\n\n")
-                  summary.write('Versions: `' + json.dumps(data['versions'], sort_keys=True) + '`\n')
-              else:
-                  summary.write('Smoke report unavailable: inspect setup/build/test logs and the failed step.\n')
+              for label, directory in (('Core', 'lyra-smoke'), ('Full LTO', 'lyra-lto')):
+                  report = Path(os.environ['RUNNER_TEMP']) / directory / 'report.json'
+                  if report.is_file():
+                      data = json.loads(report.read_text(encoding='utf-8'))
+                      counts = collections.Counter(item['status'] for item in data['results'])
+                      summary.write(f"{label}: **{counts['passed']}** passed; **{counts['failed']}** failed.\n\n")
+                      summary.write('Versions: `' + json.dumps(data['versions'], sort_keys=True) + '`\n')
+                  else:
+                      summary.write(f'{label} report unavailable: inspect setup/build/test logs and the failed step.\n')
           PY
 
       - name: Upload diagnostic evidence
@@ -162,6 +167,7 @@ jobs:
           path: |
             ${{ runner.temp }}/lyra-ci-logs/
             ${{ runner.temp }}/lyra-smoke/
+            ${{ runner.temp }}/lyra-lto/
             ${{ runner.temp }}/lyra-toolchain/private/logs/
             !${{ runner.temp }}/lyra-smoke/**/target/**
             !${{ runner.temp }}/lyra-smoke/**/.git/**

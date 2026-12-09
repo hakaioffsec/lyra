@@ -114,8 +114,12 @@ measured costs for each addition.
 - Ordinary Clang PCH creation/consumption supports native C/C++ and CMake
   incremental builds. Serialized headers are not obfuscated; consuming objects
   use the same verified pipeline. Special PCH modes remain outside that subset.
-- Extend other compiler-driver coverage only with real build-system regressions:
-  LTO, modules/header units and offloading need separate contracts, not ignored flags.
+- Explicit full-LTO C/C++ compilation uses the shared pre-link pipeline and a
+  prepared static-LLVM LLD. Link-time optimization can simplify transformations;
+  keep native archive/shared-library qualification separate from source coverage.
+  ThinLTO, fat objects and automatic build-system IPO need separate contracts.
+- Extend modules/header units and offloading only with real build-system and
+  native regressions; do not ignore unsupported flags.
 
 ### Highest-value transformation candidates
 

@@ -266,8 +266,36 @@ environment; it is not a general local installer.
   section options, dependency output targets and original linker/runtime selection.
   Never substitute stock Clang code generation for the patched backend.
   Queries/preprocessing/link-only actions do not claim transformed coverage.
-  Reject unsupported multi-source/compile-and-link, LTO, embedded-bitcode,
+  Reject unsupported multi-source/compile-and-link, ThinLTO, fat/embedded-bitcode,
   offload, modules and header units rather than ignore their semantics.
+- Explicit C/C++ full LTO serializes verified pre-link IR through the unchanged
+  pipeline, without eager native code generation or another optimization pass.
+  Preserve debug, target/ABI contracts and dependency targets. Native object and
+  public textual-IR behavior remain unchanged; Cargo keeps LTO off.
+- Full-LTO SDKs require `scripts/build_llvm.py --with-lld` in fresh owned paths.
+  Build genuine LLD from the same pinned source and patched static LLVMCodeGen,
+  preserve assertions/RTTI/native compiler ABI and static MSVC CRT, and verify no
+  shared LLVM dependency. Stock-symlinked CMake metadata can resolve the stock
+  prefix through REALPATH and override static-link flags: make owned metadata
+  private before changing it, never write through an SDK symlink.
+  Retain archive/link-map/dependency evidence, receipt output hashes, existing
+  compiler regressions and the independent two-TU native LTO prerequisite.
+- `--full-lto-link` is a link-only validation guard, not a request to enable LTO.
+  Require the selected real SDK-owned LLD flavor and matching receipt/digest;
+  never substitute the original linker. GNU-style MinGW uses `ld.lld.exe`, not
+  MSVC argument syntax. Require explicit Windows linker paths. Reject unresolved
+  linker response indirection; preserve compiler responses and expand direct
+  MSVC responses once. Bitcode magic does not identify ThinLTO, and hidden
+  archives/scripts or future external links cannot be certified by inspection.
+  Qualified archive/manual workflows use the explicit guard and full-LTO inputs.
+- Run `scripts/ci_smoke.py --suite lto` with the LLD-enabled SDK separately from
+  ordinary smoke/full qualification. Preserve plain/no-pass references, seeds
+  0/1/42, actual archive and shared-library calls, C++ ABI/RTTI/unwinding,
+  constructor/TLS behavior, cross-TU identity, reached effects, PCH consumption,
+  compiler response/option precedence and output-preservation failures.
+  Record positive source sites and native disassembly separately: later LTO can
+  recover or remove transformations, so neither a successful link nor pre-link
+  coverage establishes native retention or analysis resistance.
 - Ordinary single-job C/C++ header PCH creation uses the original pinned cc1
   `-emit-pch` action and a private staged primary output, not LLVM passes or stock
   object code generation. PCH contents remain unobfuscated compiler AST data.
