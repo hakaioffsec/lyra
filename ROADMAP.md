@@ -204,6 +204,10 @@ published feature lists are not independent correctness or resilience evidence.
   source license from the repository label.
 - [Ensia's output exception](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/LICENSE-EXCEPTION)
   does not relicense Ensia-derived compiler/pass components.
+  Its benchmark corpus also includes
+  [CycloneCRYPTO sources](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/benchmark/hash/sha256.c)
+  with GPL-2.0-or-later notices and Oryx Embedded attribution; review those
+  separately before reusing benchmark code.
 - Hikari's deprecated snapshot delegates licensing to
   [separate wiki terms](https://github.com/HikariObfuscator/Hikari/wiki/License).
   Resolve those terms before considering source reuse.
