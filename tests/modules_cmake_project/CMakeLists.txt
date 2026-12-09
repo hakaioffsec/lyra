@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Hakai Offensive Security.
 # SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.20)
+# The graph below declares its PCM/object dependencies. Linker-generated
+# depfiles can split spaced object paths; use CMake's declared link graph.
+set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
 project(lyra_modules_oracle LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
@@ -41,16 +44,15 @@ function(add_explicit_module stem source pcm)
   add_custom_command(OUTPUT "${pcm}"
     COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} "${CMAKE_CXX_COMPILER}" ${module_flags}
       ${MODULE_BINDINGS} --precompile -x c++-module "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
-      -MD -MF "${pcm}.d" -MT "${pcm}" -o "${pcm}"
+      -MD -MF "${pcm}.d" -MQ "${pcm}" -o "${pcm}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" ${MODULE_DEPENDENCIES}
     DEPFILE "${pcm}.d"
     VERBATIM COMMAND_EXPAND_LISTS)
   add_custom_command(OUTPUT "${object}"
     COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} "${CMAKE_CXX_COMPILER}" ${module_flags}
       ${MODULE_BINDINGS} -x pcm -c "${pcm}"
-      -MD -MF "${object}.d" -MT "${object}" -o "${object}"
+      -o "${object}"
     DEPENDS "${pcm}" ${MODULE_DEPENDENCIES}
-    DEPFILE "${object}.d"
     VERBATIM COMMAND_EXPAND_LISTS)
   set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   set(module_objects ${module_objects} "${object}" PARENT_SCOPE)
