@@ -1,5 +1,22 @@
 # Maintainer guide
 
+## Project goal
+
+Lyra aims to provide state-of-the-art obfuscation passes that significantly harden
+programs against LLM-led analysis while preserving practical performance.
+
+- Prioritize demonstrated resistance-to-cost improvements, not pass count,
+  novelty, changed hashes or larger disassembly.
+- Evaluate resistance on representative, held-out analysis tasks with recorded
+  models, tools and analysis budgets. Do not infer resistance from IR complexity,
+  native retention or a single model/tool failure.
+- Measure runtime, startup, build time, memory and code/data size against plain
+  and no-pass controls, for individual passes and compositions. Keep costs bounded
+  and justify them with demonstrated benefits on the intended workloads.
+- Correctness, ABI, lifetime and startup-safety contracts remain non-negotiable.
+  State unsupported cases and evidence limits; do not promise universal resistance,
+  secrecy or negligible overhead.
+
 ## Project map
 
 - `src/main.rs`: public mode dispatch and Cargo orchestration.
