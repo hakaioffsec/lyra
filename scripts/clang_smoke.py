@@ -281,6 +281,35 @@ class ClangSuite:
     def output_options(self, output):
         return ["/Fo" + str(output)] if os.name == "nt" else ["-o", output]
 
+    def constructor_modes(self, directory, *, toolchain=()):
+        driver = self.runner.llvm_bin / ("clang++" + EXE)
+        source = ROOT / "tests/clang_ctor_modes.cpp"
+        common = [*toolchain, "-O2", *(["-isysroot", self.sdk] if self.sdk else [])]
+        expected = b"constructors: 12\ndestructor: 122\ndestructor: 1221\n"
+        for mode in ("-fuse-init-array", "-fno-use-init-array"):
+            reference_sections = None
+            for wrapped in (False, True):
+                label = mode[1:] + ("-lyra" if wrapped else "-plain")
+                obj = directory / (label + ".o")
+                executable = directory / (label + EXE)
+                prefix = self.cc() if wrapped else []
+                self.run(directory, label + "-compile",
+                         [*prefix, driver, *common, mode, "-c", source, "-o", obj])
+                self.run(directory, label + "-link", [driver, *common, obj, "-o", executable])
+                stdout, stderr = self.run(directory, label + "-runtime", [executable], capture=True)
+                require(stdout.replace(b"\r\n", b"\n") == expected and not stderr,
+                        label + " changed constructor/destructor order or state")
+                section_output, _ = self.run(directory, label + "-sections",
+                    [self.runner.llvm_bin / ("llvm-readobj" + EXE), "--sections", obj], capture=True)
+                sections = {name for name in re.findall(rb"^\s+Name: (\S+)", section_output, re.M)
+                            if name.startswith((b".ctors", b".init_array", b".CRT$XC", b"__mod_init_func"))}
+                require(bool(sections), label + " lacks native constructor registration")
+                if wrapped:
+                    require(sections == reference_sections,
+                            label + " changed the resolved constructor section format")
+                else:
+                    reference_sections = sections
+
     def manual(self, directory):
         source = directory / "source with spaces"
         shutil.copytree(FIXTURE, source)
@@ -494,6 +523,7 @@ def run_suite(runner, *, full=True):
                 runner.case(f"clang/{profile}/seed-{seed}",
                             lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))
         runner.case("clang/driver-contract", suite.manual)
+        runner.case("clang/constructor-modes", suite.constructor_modes)
         runner.case("clang/mapped-import", suite.imports)
     finally:
         if old_error_mode is not None:
