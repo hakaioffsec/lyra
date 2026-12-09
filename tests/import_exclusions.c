@@ -11,8 +11,8 @@ static volatile int startup_value;
 IMPORT_API int lyra_excluded_variadic(int, ...);
 static void startup_callback(void) { startup_value = lyra_excluded_startup(7); }
 #ifdef _WIN32
-#pragma section(".CRT$XCU", read)
-__declspec(allocate(".CRT$XCU")) void (*startup_entry)(void) = startup_callback;
+__attribute__((section(".CRT$XCU"), used))
+void (*startup_entry)(void) = startup_callback;
 #else
 __attribute__((constructor)) static void startup_entry(void) { startup_callback(); }
 #endif
