@@ -354,7 +354,8 @@ environment; it is not a general local installer.
   Never substitute stock Clang code generation for the patched backend.
   Queries/preprocessing/link-only actions do not claim transformed coverage.
   Reject unsupported multi-source/compile-and-link, ThinLTO, fat/embedded-bitcode,
-  offload, modules and header units rather than ignore their semantics.
+  offload, implicit modules, header units and PCH/full-LTO module mixtures rather
+  than ignore their semantics.
 - Explicit C/C++ full LTO serializes verified pre-link IR through the unchanged
   pipeline, without eager native code generation or another optimization pass.
   Preserve debug, target/ABI contracts and dependency targets. Native object and
@@ -407,9 +408,9 @@ environment; it is not a general local installer.
   arguments and follows the verified IR/pass/patched-llc object pipeline.
   Keep compiler target/language/ABI/debug/include/macro settings authoritative;
   let Clang validate the PCH rather than bypassing stale or incompatible inputs.
-  Reject chained generation, multiple resolved PCH inputs, PTH, modules/header
-  units, PCH codegen/debug sidecars, through-header/hdrstop modes and disabled
-  PCH validation. Do not claim support by dropping their flags.
+  Reject chained generation, multiple resolved PCH inputs, PTH, mixed PCH/module
+  jobs, PCH codegen/debug sidecars, through-header/hdrstop modes and disabled
+  cache validation. Do not claim support by dropping their flags.
 - Protect primary source, explicit PCH input and profile against primary,
   dependency and diagnostic output aliases; reject colliding side outputs too.
   Retain original dependency targets and debug/source identities. Preserve inputs
@@ -419,6 +420,25 @@ environment; it is not a general local installer.
   exceptions/RAII, spaced paths, unchanged builds and header-triggered PCH/consumer
   rebuilds with `scripts/ci_smoke.py --suite pch`. The dedicated native and CMake
   fixtures in `tests/pch_native/` and `tests/pch_cmake_project/` also run in smoke/full.
+- Explicit two-phase C++20 named interfaces and interface partitions use the
+  original single-job `-emit-module-interface` action with a staged primary PCM.
+  These caches remain unobfuscated AST data. Validated PCM object inputs and
+  C++ consumers with named `-fmodule-file=NAME=PCM` bindings follow the same
+  verified IR/pass/patched-llc pipeline; do not add a module-specific pass order.
+  Validate cache kind/name through the prepared compiler, including explicit
+  dependency bindings and a successful query exit, not extensions or guessed
+  magic. Match the complete known filename header before interpreting metadata;
+  filenames must not inject a fake primary-module record. Primary indices vary.
+  Preserve effective binding precedence. Protect explicit PCM inputs and profiles
+  against primary/dependency/diagnostic output aliases. Keep Clang's cache
+  compatibility checks authoritative. Reject implicit/prebuilt-directory discovery,
+  header units, implementation-partition caches, non-raw containers, PCH mixtures
+  and combined object/BMI output rather than silently narrowing them.
+  Qualify actual initialization order, cross-TU identity, ABI/EH/RAII/RTTI, TLS,
+  native transformations and failure preservation with `--suite modules`.
+  Its native and explicit two-phase CMake/Ninja fixtures also run in smoke/full;
+  unchanged builds must do no work and changed interfaces must rebuild dependents.
+  This does not qualify CMake automatic scanning or `FILE_SET` workflows.
 - Clang's driver can open serialized diagnostics even during `-###`. Keep that
   planning output private, restore requested cc1 diagnostic destinations before
   alias checks, and preserve actual frontend diagnostic serialization. Use the

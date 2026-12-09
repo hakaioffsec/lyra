@@ -315,8 +315,9 @@ cmake --build build
 The launcher preserves the original frontend arguments and emits transformed
 objects with patched `llc`. It is not a GCC or MSVC `cl.exe` plugin. Ordinary
 link-only and compiler-query/preprocessing actions pass through without claiming
-obfuscation. ThinLTO, fat objects, offloading, modules/header units and combined
-source-compile-and-link actions are rejected rather than silently weakened.
+obfuscation. ThinLTO, fat objects, offloading, implicit modules, header units,
+PCH/full-LTO module mixtures and combined source-compile-and-link actions are
+rejected rather than silently weakened.
 Use separate `-c`/`/c` compilation and linking.
 
 Ordinary C/C++ PCH creation (`-x c-header` / `-x c++-header`) and consuming one
@@ -325,6 +326,26 @@ PCH files remain **unobfuscated Clang AST artifacts**; passes run on their consu
 object jobs. Match compiler settings between creation and consumption.
 Chained PCH generation, PCH codegen/debug sidecars and clang-cl through-header
 modes remain unsupported.
+
+C++20 named module interfaces and interface partitions support explicit two-phase
+compilation. PCM caches remain **unobfuscated AST artifacts**; their object jobs
+use the same pass pipeline. For a module declared `export module math;`:
+
+```sh
+lyra cc -- "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 --precompile math.cppm -o math.pcm
+lyra cc --constant-blind --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 -c math.pcm -o math.o
+lyra cc --constant-blind --seed 42 -- "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 \
+  -fmodule-file=math=math.pcm -c main.cpp -o main.o
+"$LYRA_LLVM_BIN/clang++" main.o math.o -o example
+```
+
+Supply dependencies with explicit named `-fmodule-file=NAME=PCM` bindings and
+matching compiler settings. Implicit modules, header units, implementation-partition
+caches, PCH/module mixtures and combined object/BMI output remain unsupported.
+For CMake, use an [explicit two-phase dependency graph](tests/modules_cmake_project/CMakeLists.txt);
+automatic scanning/`FILE_SET` workflows are not qualified.
+
 Serialized diagnostics must name files. Hidden argument rewriting through
 `CCC_OVERRIDE_OPTIONS` and response markers in `CL` / `_CL_` are unsupported.
 

@@ -25,6 +25,9 @@ mod full_lto;
 #[path = "sdk_receipt.rs"]
 mod sdk_receipt;
 
+#[path = "clang_modules.rs"]
+mod named_modules;
+
 const LLVM_VERSION: &str = "23.1.6";
 const SDK_SCHEMA: u64 = 4;
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
@@ -161,18 +164,25 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let job = frontends[0];
     let output_kind = compile_output(job)?;
     let pch_output = output_kind == CompileOutput::Pch;
+    let module_output = output_kind == CompileOutput::Module;
     if output_kind == CompileOutput::FullLto {
         full_lto::Receipt::validate(&sdk.prefix, &sdk.receipt)?;
     }
+    let modules = named_modules::Inputs::from_job(job)?;
     ensure!(
         fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
             == fs::canonicalize(&sdk.driver)?,
         "driver selected a frontend outside the prepared LLVM SDK"
     );
     let pch = pch_input(job)?;
+    modules.validate_context(job, &output_kind, pch)?;
     let backend = if pch_output {
         ensure!(pch.is_none(), "chained PCH generation is unsupported");
         validate_pch_job(job)?;
+        None
+    } else if module_output {
+        frontend_target(job, false)?;
+        validate_frontend_options(job)?;
         None
     } else {
         let backend = Backend::from_job(job)?;
@@ -211,6 +221,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         "compiler output must be a regular file path, not stdout, a device or a directory"
     );
     reject_compile_aliases(&source, pch, &output_path)?;
+    modules.reject_aliases(&output_path)?;
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -218,11 +229,13 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let work = WorkDir::create(parent, args.keep_temps)?;
     // Creating a parent can make new/../source resolve to the input.
     reject_compile_aliases(&source, pch, &output_path)?;
+    modules.reject_aliases(&output_path)?;
     args.passes.protect_profile(&output_path)?;
     for flag in ["-dependency-file", "-serialize-diagnostic-file"] {
         if let Some(side_output) = value(job, flag) {
             let side_output = Path::new(side_output);
             reject_compile_aliases(&source, pch, side_output)?;
+            modules.reject_aliases(side_output)?;
             args.passes.protect_profile(side_output)?;
             ensure!(destination_identity(&output_path)? != destination_identity(side_output)?,
                 "{flag} aliases the primary output; refusing to overwrite it before successful compilation");
@@ -246,8 +259,14 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
                 .context("dependency and diagnostic outputs alias one another")?;
         }
     }
+    modules.validate_files(
+        &sdk.driver,
+        (required_value(job, "-x")? == "pcm").then_some(source.as_path()),
+    )?;
     let original = work.path().join(if pch_output {
         "output.pch"
+    } else if module_output {
+        "output.pcm"
     } else {
         "original.ll"
     });
@@ -278,15 +297,29 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         &mut frontend,
         if pch_output {
             "Clang PCH frontend"
+        } else if module_output {
+            "Clang named-module frontend"
         } else {
             "Clang LLVM frontend"
         },
     )?;
     let Some(backend) = backend else {
-        ensure!(original.is_file(), "Clang did not produce a PCH file");
-        fs::rename(&original, &output_path)
-            .with_context(|| format!("atomically publish PCH {}", output_path.display()))?;
-        eprintln!("lyra cc: created a compiler PCH; LLVM passes apply to consuming object jobs");
+        if module_output {
+            ensure!(original.is_file(), "Clang did not produce a PCM file");
+            modules.inspect(&sdk.driver, &original, None)?;
+            fs::rename(&original, &output_path)
+                .with_context(|| format!("atomically publish PCM {}", output_path.display()))?;
+            eprintln!(
+                "lyra cc: created a compiler PCM; LLVM passes apply to consuming object jobs"
+            );
+        } else {
+            ensure!(original.is_file(), "Clang did not produce a PCH file");
+            fs::rename(&original, &output_path)
+                .with_context(|| format!("atomically publish PCH {}", output_path.display()))?;
+            eprintln!(
+                "lyra cc: created a compiler PCH; LLVM passes apply to consuming object jobs"
+            );
+        }
         return Ok(());
     };
     if output_kind == CompileOutput::FullLto {
@@ -770,6 +803,7 @@ enum CompileOutput {
     Object,
     FullLto,
     Pch,
+    Module,
 }
 
 fn frontend_options(job: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
@@ -796,7 +830,12 @@ fn compile_output(job: &[String]) -> Result<CompileOutput> {
     let mut lto = None;
     for (arg, _) in frontend_options(job) {
         match arg {
-            "-emit-obj" | "-emit-pch" | "-emit-llvm-bc" | "-emit-llvm" | "-S" => {
+            "-emit-obj"
+            | "-emit-pch"
+            | "-emit-module-interface"
+            | "-emit-llvm-bc"
+            | "-emit-llvm"
+            | "-S" => {
                 ensure!(
                     action.is_none_or(|previous| previous == arg),
                     "conflicting Clang emission actions are unsupported"
@@ -816,8 +855,9 @@ fn compile_output(job: &[String]) -> Result<CompileOutput> {
     match (action, lto) {
         (Some("-emit-obj"), None) => Ok(CompileOutput::Object),
         (Some("-emit-pch"), None) => Ok(CompileOutput::Pch),
+        (Some("-emit-module-interface"), None) => Ok(CompileOutput::Module),
         (Some("-emit-llvm-bc"), Some("full")) => Ok(CompileOutput::FullLto),
-        _ => bail!("unsupported Clang emission mode: expected one native object, explicit full-LTO bitcode object, or ordinary header PCH job"),
+        _ => bail!("unsupported Clang emission mode: expected one native object, explicit full-LTO bitcode object, ordinary header PCH, or explicit named-interface PCM job"),
     }
 }
 
@@ -834,7 +874,10 @@ fn frontend_target(job: &[String], header: bool) -> Result<&str> {
     let supported = if header {
         matches!(language, "c-header" | "c++-header")
     } else {
-        matches!(language, "c" | "c++" | "cpp-output" | "c++-cpp-output")
+        matches!(
+            language,
+            "c" | "c++" | "cpp-output" | "c++-cpp-output" | "pcm"
+        )
     };
     ensure!(
         supported,
@@ -856,6 +899,12 @@ fn validate_pch_job(job: &[String]) -> Result<()> {
         compile_output(job)? == CompileOutput::Pch,
         "expected an ordinary non-LTO PCH job"
     );
+    let modules = named_modules::Inputs::from_job(job)?;
+    modules.validate_context(job, &CompileOutput::Pch, None)?;
+    validate_frontend_options(job)
+}
+
+fn validate_frontend_options(job: &[String]) -> Result<()> {
     for (arg, value) in frontend_options(job) {
         if arg == "-mllvm" {
             validate_llvm_option(value.context("missing -mllvm option")?)?;
@@ -891,6 +940,7 @@ fn protect_frontend_diagnostics(job: &[String], requested: Option<&Path>) -> Res
         return Ok(());
     }
     let pch = pch_input(job)?;
+    let modules = named_modules::Inputs::from_job(job)?;
     for output in requested
         .into_iter()
         .chain(actual.filter(|path| Some(*path) != requested))
@@ -902,6 +952,7 @@ fn protect_frontend_diagnostics(job: &[String], requested: Option<&Path>) -> Res
             output != Path::new("-"),
             "serialized diagnostics require a file output, not stdout"
         );
+        modules.reject_aliases(output)?;
         let resolved = ir::resolve_destination_path(output)?;
         if let Some(source) = job.last().filter(|source| source.as_str() != "-") {
             ir::reject_alias(Path::new(source), output)?;
@@ -1035,11 +1086,17 @@ fn reject_unsupported_mode(arg: &str) -> Result<()> {
     // These driver defaults are frontend/IR metadata, not enabled LTO or
     // coverage instrumentation. In particular clang-cl emits the first even
     // for ordinary non-LTO /c compilations.
+    // Reduced-BMI policy alone does not request a second compiler output.
     if arg == "-flto-visibility-public-std"
         || matches!(arg, "-flto" | "-fno-lto" | "-flto-unit")
         || arg.starts_with("-flto=")
         || arg == "-fpch-instantiate-templates"
         || arg.starts_with("-fcoverage-compilation-dir=")
+        || arg == "-emit-module-interface"
+        || arg == "-fmodules-reduced-bmi"
+        || arg.starts_with("-fmodule-file=")
+        || arg.starts_with("-fmodule-name=")
+        || arg.starts_with("-fmodule-format=")
     {
         return Ok(());
     }
@@ -1057,6 +1114,7 @@ fn reject_unsupported_mode(arg: &str) -> Result<()> {
         "-fprebuilt-module",
         "-include-pth",
         "-emit-module",
+        "-emit-header-unit",
         "-fopenmp",
         "-fopenacc",
         "-fcuda",
@@ -1234,7 +1292,7 @@ fn destination_identity(path: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    fn job(extra: &[&str]) -> Vec<String> {
+    pub(super) fn job(extra: &[&str]) -> Vec<String> {
         [
             "/sdk/bin/clang",
             "-cc1",
@@ -1401,6 +1459,55 @@ mod tests {
         assert!(validate_pch_job(&job(&[])).is_err());
         assert!(Backend::from_job(&header(&[])).is_err());
         assert!(validate_pch_job(&header(&["-mllvm", "-enable-unsafe-fp-math"])).is_err());
+    }
+
+    #[test]
+    fn explicit_module_jobs_reject_unsupported_semantics_and_pch_mixtures() {
+        let mut producer = job(&["-fmodules-reduced-bmi"]);
+        producer[4] = "-emit-module-interface".into();
+        assert!(matches!(
+            compile_output(&producer).unwrap(),
+            CompileOutput::Module
+        ));
+        assert!(validate_frontend_options(&producer).is_ok());
+        let bindings = named_modules::Inputs::from_job(&producer).unwrap();
+        assert!(bindings
+            .validate_context(&producer, &CompileOutput::Module, None)
+            .is_ok());
+        let consumer = job(&["-fmodule-file=sample=sample.pcm", "-fmodules-reduced-bmi"]);
+        assert!(validate_frontend_options(&consumer).is_ok());
+        let bindings = named_modules::Inputs::from_job(&consumer).unwrap();
+        assert!(bindings
+            .validate_context(&consumer, &CompileOutput::Object, None)
+            .is_ok());
+        assert!(bindings
+            .validate_context(
+                &consumer,
+                &CompileOutput::Object,
+                Some(Path::new("header.pch"))
+            )
+            .is_err());
+        assert!(bindings
+            .validate_context(&consumer, &CompileOutput::Pch, None)
+            .is_err());
+        for mode in [
+            "-fmodule-output=combined.pcm",
+            "-fmodule-output",
+            "-fmodules",
+            "-fimplicit-modules",
+            "-fimplicit-module-maps",
+            "-fmodule-map-file=module.modulemap",
+            "-fprebuilt-module-path=cache",
+            "-fmodule-header",
+            "-emit-header-unit",
+            "-flto=full",
+            "-fembed-bitcode=all",
+            "-fopenmp",
+        ] {
+            assert!(validate_frontend_options(&job(&[mode])).is_err(), "{mode}");
+        }
+        producer[4] = "-emit-header-unit".into();
+        assert!(compile_output(&producer).is_err());
     }
 
     #[test]
