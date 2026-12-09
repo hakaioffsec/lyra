@@ -768,10 +768,8 @@ fn cargo_target_output_path(
     release_dir.join(filename)
 }
 
-/// Detect the default target in the project via `cargo metadata`.
-/// For `CrateKind::Bin` this picks the unique `[[bin]]` target
-/// (bailing if there are multiple). For lib-ish kinds it picks the
-/// `[lib]` target name, requiring the project to have one.
+/// Resolve the same package scope as `cargo build`: the current package, or a
+/// virtual workspace's default members. Dependencies never select the output.
 fn detect_default_target(project_dir: &Path, kind: CrateKind) -> Result<String> {
     let out = Command::new("cargo")
         .current_dir(project_dir)
@@ -781,69 +779,89 @@ fn detect_default_target(project_dir: &Path, kind: CrateKind) -> Result<String> 
     if !out.status.success() {
         anyhow::bail!("cargo metadata failed");
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-
-    // `cargo metadata` JSON has per-package `targets: [{kind:[...], crate_types:[...], name:"...", ...}, ...]`.
-    // For each `"kind":[...]` array we find, we parse its bracketed contents
-    // and check whether any wanted crate-type token is present, then walk
-    // *forward* to the next `"name":"..."` (which, in cargo metadata's output
-    // ordering, is that target's own name). Walking backward would land on
-    // the previous `"name":"..."` field — typically a dependency entry like
-    // `{"name":"toml", "kind":null, ...}` — and produce a bogus target name.
-    //
-    // For lib-ish kinds we accept any of the five lib crate-types so that a
-    // `crate-type = ["cdylib", "rlib"]` lib still resolves correctly; cargo
-    // itself enforces that the requested crate-type is actually present.
-    let wanted: &[&str] = match kind {
-        CrateKind::Bin => &["bin"],
-        CrateKind::Cdylib | CrateKind::Dylib | CrateKind::Staticlib => {
-            &["lib", "rlib", "cdylib", "dylib", "staticlib"]
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("parse cargo metadata")?;
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata has no packages")?;
+    let manifest = project_dir
+        .join("Cargo.toml")
+        .canonicalize()
+        .context("resolve project manifest")?;
+    let mut selected_package = None;
+    for package in packages {
+        let package_manifest = package["manifest_path"]
+            .as_str()
+            .context("cargo package has no manifest path")?;
+        if Path::new(package_manifest).canonicalize()? == manifest {
+            selected_package = Some(
+                package["id"]
+                    .as_str()
+                    .context("cargo package has no identity")?,
+            );
+            break;
         }
-    };
+    }
+    select_metadata_target(&metadata, selected_package, kind)
+}
 
-    let mut found: Option<String> = None;
-    let mut cursor = 0;
-    while let Some(rel) = stdout[cursor..].find("\"kind\":[") {
-        let arr_start = cursor + rel + "\"kind\":[".len();
-        let arr_end = match stdout[arr_start..].find(']') {
-            Some(e) => arr_start + e,
-            None => break,
+fn select_metadata_target(
+    metadata: &serde_json::Value,
+    selected_package: Option<&str>,
+    kind: CrateKind,
+) -> Result<String> {
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata has no packages")?;
+    let defaults = metadata["workspace_default_members"]
+        .as_array()
+        .context("cargo metadata has no workspace default members")?;
+    let mut found = None;
+    for package in packages {
+        let selected = match selected_package {
+            Some(id) => package["id"].as_str() == Some(id),
+            None => defaults.contains(&package["id"]),
         };
-        let arr = &stdout[arr_start..arr_end];
-        cursor = arr_end + 1;
-
-        let matches_wanted = wanted.iter().any(|w| {
-            let quoted = format!("\"{w}\"");
-            arr.split(',').any(|tok| tok.trim() == quoted)
-        });
-        if !matches_wanted {
+        if !selected {
             continue;
         }
-
-        let name_marker = "\"name\":\"";
-        if let Some(nrel) = stdout[cursor..].find(name_marker) {
-            let nstart = cursor + nrel + name_marker.len();
-            if let Some(end_rel) = stdout[nstart..].find('"') {
-                let name = &stdout[nstart..nstart + end_rel];
-                match (&found, kind) {
-                    (Some(existing), CrateKind::Bin) if existing != name => {
-                        anyhow::bail!("project has multiple bin targets; please pass --bin <NAME>");
-                    }
-                    _ => {
-                        found = Some(name.to_string());
-                    }
-                }
+        for target in package["targets"]
+            .as_array()
+            .context("cargo package has no targets")?
+        {
+            // Examples also have crate_types=["bin"], but are not --bin targets.
+            let types = if kind == CrateKind::Bin {
+                &target["kind"]
+            } else {
+                &target["crate_types"]
+            };
+            if !types
+                .as_array()
+                .context("cargo target has no crate kinds")?
+                .iter()
+                .any(|value| value.as_str() == Some(kind.label()))
+            {
+                continue;
             }
+            let name = target["name"]
+                .as_str()
+                .context("cargo target has no name")?;
+            if found.is_some() {
+                anyhow::bail!(
+                    "project has multiple {} targets; select a package directory{}",
+                    kind.label(),
+                    if kind == CrateKind::Bin {
+                        " or pass --bin <NAME>"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            found = Some(name.to_owned());
         }
     }
     found.ok_or_else(|| {
-        anyhow::anyhow!(
-            "no {} target found in project",
-            match kind {
-                CrateKind::Bin => "bin",
-                _ => "lib",
-            }
-        )
+        anyhow::anyhow!("no {} target found in selected package scope", kind.label())
     })
 }
 
@@ -1032,6 +1050,40 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_target_selection_excludes_host_members_and_other_artifact_types() {
+        let metadata = serde_json::json!({
+            "workspace_default_members": ["producer"],
+            "packages": [
+                {"id": "producer", "targets": [
+                    {"name": "producer_dylib", "kind": ["dylib"], "crate_types": ["dylib", "rlib"]},
+                    {"name": "example", "kind": ["example"], "crate_types": ["bin"]}
+                ]},
+                {"id": "host-helper", "targets": [
+                    {"name": "host_helper", "kind": ["lib"], "crate_types": ["lib"]}
+                ]},
+                {"id": "other-member", "targets": [
+                    {"name": "other", "kind": ["dylib"], "crate_types": ["dylib"]}
+                ]}
+            ]
+        });
+        for selected in [None, Some("producer")] {
+            assert_eq!(
+                select_metadata_target(&metadata, selected, CrateKind::Dylib).unwrap(),
+                "producer_dylib"
+            );
+            assert!(select_metadata_target(&metadata, selected, CrateKind::Cdylib).is_err());
+            assert!(select_metadata_target(&metadata, selected, CrateKind::Bin).is_err());
+        }
+        assert_eq!(
+            select_metadata_target(&metadata, Some("other-member"), CrateKind::Dylib).unwrap(),
+            "other"
+        );
+        let mut ambiguous = metadata;
+        ambiguous["workspace_default_members"] = serde_json::json!(["producer", "other-member"]);
+        assert!(select_metadata_target(&ambiguous, None, CrateKind::Dylib).is_err());
+    }
 
     #[test]
     fn pe_layout_options_require_windows_linked_outputs_alone_or_composed() {
