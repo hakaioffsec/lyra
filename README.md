@@ -205,6 +205,27 @@ Never patch a shared stock installation in place.
 
 ## Use
 
+### Pass profiles and function selection
+
+`--profile profile.json` works with Cargo, `ir` and `cc`. A profile records pass
+options and a seed; it does not promise identical binaries across toolchains.
+
+```json
+{
+  "version": 1,
+  "seed": 42,
+  "passes": ["mba-advanced", "constant-blind"],
+  "include-functions": ["work"]
+}
+```
+
+Repeat `--include-function NAME` or `--exclude-function NAME` for exact LLVM
+linkage names, not source-name patterns. Rust names may be mangled; missing names
+in a module are no-matches, not transformed coverage. Exclusions win.
+CLI-enabled passes and selectors add to the profile; an explicit `--seed` wins.
+Excluded bodies and directly referenced storage stay out of transformation.
+See [selection contracts](AGENTS.md#function-policy-qualification) for limits.
+
 ### Rust
 
 Create a small application outside Lyra's checkout and obfuscate it:

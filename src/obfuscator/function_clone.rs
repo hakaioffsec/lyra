@@ -242,6 +242,7 @@ fn clone_one<'ctx>(
 mod tests {
     use super::*;
     use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::values::AnyValue;
     use inkwell::OptimizationLevel;
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -415,6 +416,109 @@ mod tests {
                 transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
             assert_eq!(stats.functions, 0);
             assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn function_policy_rejects_whole_clone_candidates_with_excluded_callers() {
+        fn snapshot(module: &Module<'_>, function: FunctionValue<'_>) -> Vec<String> {
+            let module_ir = module.print_to_string().to_string();
+            let attributes: std::collections::HashMap<_, _> = module_ir
+                .lines()
+                .filter_map(|line| line.strip_prefix("attributes ")?.split_once(" = "))
+                .collect();
+            function
+                .print_to_string()
+                .to_string()
+                .split_whitespace()
+                .map(|token| attributes.get(token).copied().unwrap_or(token).to_owned())
+                .collect()
+        }
+
+        let mut ir = String::new();
+        for (candidate, attributes, callers) in [
+            (
+                "protected",
+                "\"lyra.no_obfuscate\"",
+                [("protected_left", ""), ("protected_right", "")],
+            ),
+            (
+                "shared",
+                "",
+                [("excluded", "\"lyra.no_obfuscate\""), ("ordinary", "")],
+            ),
+            ("selected", "", [("left", ""), ("right", "")]),
+        ] {
+            ir.push_str(&format!(
+                "define internal i32 @{candidate}(i32 noundef %a, i32 noundef %b) {attributes} {{\n\
+                 %r = add i32 %a, %b\nret i32 %r\n}}\n"
+            ));
+            for (caller, attributes) in callers {
+                ir.push_str(&format!(
+                    "define i32 @{caller}(i32 %a, i32 %b) {attributes} {{\n\
+                     %r = call i32 @{candidate}(i32 %a, i32 %b) alwaysinline\nret i32 %r\n}}\n"
+                ));
+            }
+        }
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, &ir);
+            util::set_native_test_target(&module);
+            let unchanged: Vec<_> = [
+                "protected",
+                "protected_left",
+                "protected_right",
+                "shared",
+                "excluded",
+                "ordinary",
+            ]
+            .into_iter()
+            .map(|name| {
+                let function = module.get_function(name).unwrap();
+                (function, snapshot(&module, function))
+            })
+            .collect();
+            let stats = transform(
+                &context,
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+            )
+            .unwrap();
+            assert_eq!((stats.functions, stats.calls), (1, 1));
+            for (function, before) in unchanged {
+                assert_eq!(snapshot(&module, function), before);
+            }
+            assert!(module.get_function("protected.lyra_clone").is_none());
+            assert!(module.get_function("shared.lyra_clone").is_none());
+            let clone = module.get_function("selected.lyra_clone").unwrap();
+            let targets = [
+                clone_target(module.get_function("left").unwrap()),
+                clone_target(module.get_function("right").unwrap()),
+            ];
+            assert_ne!(targets[0], targets[1]);
+            assert!(targets.contains(&clone.as_value_ref()));
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::None)
+                .unwrap();
+            unsafe {
+                type Call = unsafe extern "C" fn(u32, u32) -> u32;
+                for name in [
+                    "protected_left",
+                    "protected_right",
+                    "excluded",
+                    "ordinary",
+                    "left",
+                    "right",
+                ] {
+                    let function = engine.get_function::<Call>(name).unwrap();
+                    for a in [0u32, 17, u32::MAX] {
+                        for b in [0u32, 42, u32::MAX] {
+                            assert_eq!(function.call(a, b), a.wrapping_add(b), "{name}");
+                        }
+                    }
+                }
+            }
         }
     }
 

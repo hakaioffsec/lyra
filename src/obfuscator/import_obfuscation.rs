@@ -296,7 +296,7 @@ mod tests {
     use super::*;
     use inkwell::attributes::{Attribute, AttributeLoc};
     use inkwell::memory_buffer::MemoryBuffer;
-    use inkwell::values::{AsValueRef, FunctionValue, InstructionOpcode};
+    use inkwell::values::{AnyValue, AsValueRef, FunctionValue, InstructionOpcode};
     use llvm_sys::core::*;
     use llvm_sys::LLVMAttributeFunctionIndex;
 
@@ -532,6 +532,66 @@ mod tests {
         );
         unchanged(&format!("{BASIC}\ndefine i32 @tail(i32 %x) {{ %v = musttail call i32 @hidden(i32 %x)\nret i32 %v }}"), "unsupported_use");
         unchanged(&format!("{BASIC}\ndefine i32 @bundled(i32 %x) {{ %v = call i32 @hidden(i32 %x) [ \"deopt\"(i32 0) ]\nret i32 %v }}"), "unsupported_use");
+    }
+
+    #[test]
+    fn function_policy_rejects_whole_import_but_not_selected_callee_imports() {
+        let context = Context::create();
+        let mut module = linux(
+            &context,
+            &format!(
+                "{BASIC}\n\
+                 declare i32 @other_hidden(i32)\n\
+                 define i32 @excluded(i32 %x) \"lyra.no_obfuscate\" {{\n\
+                 %a = call i32 @hidden(i32 %x)\n\
+                 %b = call i32 @neighbor(i32 %a)\nret i32 %b\n}}\n\
+                 define i32 @neighbor(i32 %x) {{\n\
+                 %v = call i32 @other_hidden(i32 %x), !custom !0\nret i32 %v\n}}\n\
+                 !0 = !{{i32 91}}\n"
+            ),
+        );
+        let unchanged: Vec<_> = ["hidden", "consumer", "excluded"]
+            .into_iter()
+            .map(|name| {
+                let function = module.get_function(name).unwrap();
+                (function, function.print_to_string())
+            })
+            .collect();
+        let neighbor = module.get_function("neighbor").unwrap();
+        let before = neighbor.print_to_string();
+        let call = neighbor
+            .get_first_basic_block()
+            .unwrap()
+            .get_first_instruction()
+            .unwrap();
+        let argument = unsafe { LLVMGetOperand(call.as_value_ref(), 0) };
+        let metadata = call.get_metadata(context.get_kind_id("custom"));
+        let report = run(
+            &mut module,
+            &maps(&["hidden=anchor", "other_hidden=anchor"]),
+            42,
+        );
+        assert_eq!((report.counts.transformed, report.calls_rewritten), (1, 1));
+        assert_eq!(report.counts.skip_reasons.get("unsupported_use"), Some(&1));
+        for (function, original) in unchanged {
+            assert_eq!(function.print_to_string(), original);
+        }
+        assert_ne!(neighbor.print_to_string(), before);
+        assert!(module.get_function("other_hidden").is_none());
+        assert_eq!(call.get_metadata(context.get_kind_id("custom")), metadata);
+        unsafe {
+            assert_eq!(LLVMGetOperand(call.as_value_ref(), 0), argument);
+            assert!(!LLVMIsACallInst(LLVMGetCalledValue(call.as_value_ref())).is_null());
+            let returned = neighbor
+                .get_last_basic_block()
+                .unwrap()
+                .get_terminator()
+                .unwrap();
+            assert_eq!(
+                LLVMGetOperand(returned.as_value_ref(), 0),
+                call.as_value_ref()
+            );
+        }
     }
 
     #[test]

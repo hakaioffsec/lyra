@@ -350,7 +350,7 @@ Reason prepare(Module &M, const ImportSpec &Spec, Platform OS,
     const Function *Caller = C->getFunction();
     if (A.Startup.contains(Caller))
       return StartupDependency;
-    if (A.Unsafe.contains(Caller))
+    if (Caller->hasFnAttribute("lyra.no_obfuscate") || A.Unsafe.contains(Caller))
       return UnsupportedUse;
     if (A.Effects.contains(Caller))
       return EffectContract;

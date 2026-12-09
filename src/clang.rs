@@ -48,7 +48,7 @@ struct CcArgs {
 }
 
 pub(crate) fn run(raw: &[OsString]) -> Result<()> {
-    let args = match CcArgs::try_parse_from(
+    let mut args = match CcArgs::try_parse_from(
         std::iter::once(OsString::from("lyra cc")).chain(raw.iter().cloned()),
     ) {
         Ok(args) => args,
@@ -58,7 +58,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    args.passes.validate()?;
+    args.seed = args.passes.resolve_profile(args.seed)?;
     if args.linker {
         return direct_msvc_link(&args);
     }
@@ -86,6 +86,9 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         output.status
     );
     let plan = Plan::parse(text)?;
+    for job in &plan.jobs {
+        protect_job_outputs(&args.passes, job)?;
+    }
     let frontends: Vec<_> = plan
         .jobs
         .iter()
@@ -153,10 +156,12 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let work = WorkDir::create(parent, args.keep_temps)?;
     // Creating a parent can make new/../source resolve to the input.
     ir::reject_alias(&source, &output_path)?;
+    args.passes.protect_profile(&output_path)?;
     for flag in ["-dependency-file", "-serialize-diagnostic-file"] {
         if let Some(side_output) = value(job, flag) {
             let side_output = Path::new(side_output);
             ir::reject_alias(&source, side_output)?;
+            args.passes.protect_profile(side_output)?;
             ensure!(destination_identity(&output_path)? != destination_identity(side_output)?,
                 "{flag} aliases the object output; refusing to overwrite it before successful code generation");
             if output_path.exists() {
@@ -351,6 +356,7 @@ fn direct_msvc_link(args: &CcArgs) -> Result<()> {
         validate_msvc_link_environment()?;
     }
     let expanded = msvc_link_arguments(&args.compiler[1..], args.passes.import_obfuscate)?;
+    protect_job_outputs(&args.passes, &expanded)?;
     let output = expanded.iter().rev().find_map(|arg| {
         let (key, value) = arg.split_once(':')?;
         (key.eq_ignore_ascii_case("/out") || key.eq_ignore_ascii_case("-out"))
@@ -369,6 +375,51 @@ fn direct_msvc_link(args: &CcArgs) -> Result<()> {
         Command::new(program).arg(format!("@{}", response.display())),
         "MSVC link",
     )
+}
+
+/// Check every explicit destination in the resolved driver/linker plan before
+/// executing even pass-through jobs (preprocessing and linking can write files).
+fn protect_job_outputs(passes: &PassOptions, job: &[String]) -> Result<()> {
+    if passes.profile.is_none() {
+        return Ok(());
+    }
+    let mut args = job.iter();
+    while let Some(arg) = args.next() {
+        if matches!(
+            arg.as_str(),
+            "-o" | "-dependency-file"
+                | "-serialize-diagnostic-file"
+                | "-MF"
+                | "-Map"
+                | "--out-implib"
+                | "--dependency-file"
+                | "-coverage-notes-file"
+                | "-coverage-data-file"
+        ) {
+            if let Some(path) = args.next() {
+                if path != "-" {
+                    passes.protect_profile(Path::new(path))?;
+                }
+            }
+        } else {
+            if let Some((key, path)) = arg.split_once(':') {
+                if [
+                    "/out", "-out", "/implib", "-implib", "/pdb", "-pdb", "/map", "-map",
+                ]
+                .iter()
+                .any(|option| key.eq_ignore_ascii_case(option))
+                {
+                    passes.protect_profile(Path::new(path))?;
+                }
+            }
+            if let Some((key, path)) = arg.split_once('=') {
+                if matches!(key, "-Map" | "--out-implib" | "--dependency-file") {
+                    passes.protect_profile(Path::new(path))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn msvc_link_arguments(raw: &[OsString], imports: bool) -> Result<Vec<String>> {
@@ -825,6 +876,54 @@ mod tests {
         .chain(["-o", "output.o", "-x", "c++", "source.cpp"])
         .map(str::to_owned)
         .collect()
+    }
+
+    #[test]
+    fn profile_aliases_in_compile_and_link_side_outputs_are_rejected() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let profile = work.path().join("profile.json");
+        let original = br#"{"version":1,"seed":1,"passes":[]}"#;
+        fs::write(&profile, original).unwrap();
+        let hardlink = work.path().join("side output");
+        fs::hard_link(&profile, &hardlink).unwrap();
+        let mut args = CcArgs::try_parse_from([
+            "lyra cc",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--",
+            "clang",
+            "-c",
+            "source.c",
+        ])
+        .unwrap();
+        args.passes.resolve_profile(None).unwrap();
+        for option in [
+            "-o",
+            "-dependency-file",
+            "-serialize-diagnostic-file",
+            "--out-implib",
+        ] {
+            assert!(protect_job_outputs(
+                &args.passes,
+                &[option.into(), hardlink.to_str().unwrap().into()]
+            )
+            .is_err());
+        }
+        for option in [
+            "/OUT:",
+            "-out:",
+            "/IMPLIB:",
+            "/PDB:",
+            "/MAP:",
+            "--out-implib=",
+        ] {
+            assert!(protect_job_outputs(
+                &args.passes,
+                &[format!("{option}{}", hardlink.display())]
+            )
+            .is_err());
+        }
+        assert_eq!(fs::read(&profile).unwrap(), original);
     }
 
     #[test]

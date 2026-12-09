@@ -107,8 +107,10 @@ measured costs for each addition.
   interface, which share the existing pipeline without loading a plugin into
   rustc. Preserve exceptions/RAII, RTTI/virtual calls, constructors, TLS,
   COMDAT/inline identity and shared-library ABI boundaries across added targets.
-- Add per-function include/exclude controls and reproducible configuration for
-  Rust and C/C++. Do not confuse source annotations with a stable Rust attribute API.
+- Exact function include/exclude controls and versioned JSON pass profiles now
+  share the Rust, C/C++ and textual-IR pipeline. Selection only restricts existing
+  eligibility; it does not add a stage or a stable custom Rust attribute API.
+  Keep exclusion boundaries and profile/CLI equivalence when extending policy.
 - Extend compiler-driver coverage only with real build-system regressions:
   LTO, modules/PCH and offloading need separate contracts, not ignored flags.
 

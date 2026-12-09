@@ -668,6 +668,63 @@ mod tests {
     }
 
     #[test]
+    fn function_policy_keeps_protected_globals_direct_and_preserves_identity() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @protected = internal global i64 23, !lyra.no_obfuscate !0
+            @ordinary = internal global i64 17
+            define ptr @excluded() "lyra.no_obfuscate" { ret ptr @ordinary }
+            define ptr @marked_reader() { ret ptr @protected }
+            define ptr @selected() { ret ptr @ordinary }
+            !0 = !{!"source opt-out"}
+            "#,
+        );
+        util::set_native_test_target(&module);
+        let globals: Vec<_> = module
+            .get_globals()
+            .map(|global| (global, global.print_to_string()))
+            .collect();
+        let unchanged: Vec<_> = ["excluded", "marked_reader"]
+            .into_iter()
+            .map(|name| {
+                let function = module.get_function(name).unwrap();
+                (function, function.print_to_string())
+            })
+            .collect();
+        let selected = module.get_function("selected").unwrap();
+        let before = selected.print_to_string();
+        let (_, added) = run(&context, &mut module, 42);
+        assert_eq!(added.sites, 1);
+        assert_tables(&module, 1, 2);
+        for (global, original) in globals {
+            assert_eq!(global.print_to_string(), original);
+        }
+        for (function, original) in unchanged {
+            assert_eq!(function.print_to_string(), original);
+        }
+        assert_ne!(selected.print_to_string(), before);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Address = unsafe extern "C" fn() -> *mut u64;
+            let direct = engine.get_function::<Address>("excluded").unwrap().call();
+            let indirect = engine.get_function::<Address>("selected").unwrap().call();
+            let protected = engine
+                .get_function::<Address>("marked_reader")
+                .unwrap()
+                .call();
+            assert_eq!(direct, indirect);
+            assert_eq!((*direct, *protected), (17, 23));
+            *direct = 91;
+            assert_eq!(*indirect, 91);
+            assert_eq!(*protected, 23);
+        }
+    }
+
+    #[test]
     fn unsupported_globals_contexts_and_unsafe_functions_have_no_artifacts() {
         let context = Context::create();
         let mut module = targeted(
