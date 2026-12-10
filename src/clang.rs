@@ -22,6 +22,9 @@ mod linker_response;
 #[path = "full_lto.rs"]
 mod full_lto;
 
+#[path = "sdk_receipt.rs"]
+mod sdk_receipt;
+
 const LLVM_VERSION: &str = "23.1.6";
 const SDK_SCHEMA: u64 = 4;
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
@@ -333,7 +336,7 @@ impl Sdk {
             .context("LLVM bin has no SDK prefix")?
             .join(".lyra-llvm-sdk.json");
         let receipt: serde_json::Value =
-            serde_json::from_slice(&fs::read(&receipt_path).with_context(|| {
+            sdk_receipt::parse(&fs::read(&receipt_path).with_context(|| {
                 format!(
                     "read prepared SDK receipt {}; run scripts/build_llvm.py",
                     receipt_path.display()
@@ -1731,6 +1734,9 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_or_wrong_patch_receipts() {
+        let validate = |value: &serde_json::Value| -> Result<()> {
+            validate_receipt(&sdk_receipt::parse(&serde_json::to_vec(value)?)?)
+        };
         let receipt = serde_json::json!({
             "complete": true,
             "identity": {
@@ -1742,11 +1748,11 @@ mod tests {
             },
             "regressions": ["static_alloca", "nonstatic_control", "clang_driver_outputs"]
         });
-        assert!(validate_receipt(&receipt).is_ok());
+        assert!(validate(&receipt).is_ok());
         for schema in [1, 2, 3] {
             let mut invalid = receipt.clone();
             invalid["identity"]["schema"] = schema.into();
-            assert!(validate_receipt(&invalid).is_err());
+            assert!(validate(&invalid).is_err());
         }
         for (pointer, replacement) in [
             ("/complete", serde_json::json!(false)),
@@ -1756,7 +1762,7 @@ mod tests {
         ] {
             let mut invalid = receipt.clone();
             *invalid.pointer_mut(pointer).unwrap() = replacement;
-            assert!(validate_receipt(&invalid).is_err(), "{pointer}");
+            assert!(validate(&invalid).is_err(), "{pointer}");
         }
         for required in ["static_alloca", "nonstatic_control", "clang_driver_outputs"] {
             let mut invalid = receipt.clone();
@@ -1764,7 +1770,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .retain(|entry| entry != required);
-            assert!(validate_receipt(&invalid).is_err(), "{required}");
+            assert!(validate(&invalid).is_err(), "{required}");
         }
     }
 }

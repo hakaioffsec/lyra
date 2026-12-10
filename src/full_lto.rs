@@ -193,7 +193,7 @@ pub(super) fn validate_direct_link(program: &Path) -> Result<PathBuf> {
     )
     .canonicalize()?;
     let prefix = bin.parent().context("LLVM bin has no SDK prefix")?;
-    let receipt: Value = serde_json::from_slice(&fs::read(prefix.join(".lyra-llvm-sdk.json"))?)?;
+    let receipt = super::sdk_receipt::parse(&fs::read(prefix.join(".lyra-llvm-sdk.json"))?)?;
     Receipt::validate(prefix, &receipt)?.validate_linker(program)
 }
 
@@ -382,7 +382,7 @@ mod tests {
             receipt["outputs"][&path] = linker_hash.clone().into();
             receipt["lto"]["flavors"][flavor] = path.into();
         }
-        receipt
+        super::super::sdk_receipt::parse(&serde_json::to_vec(&receipt).unwrap()).unwrap()
     }
 
     #[test]
@@ -440,6 +440,8 @@ mod tests {
         ] {
             let mut invalid = receipt.clone();
             *invalid.pointer_mut(pointer).unwrap() = replacement;
+            let invalid =
+                super::super::sdk_receipt::parse(&serde_json::to_vec(&invalid).unwrap()).unwrap();
             assert!(Receipt::validate(&prefix, &invalid).is_err(), "{pointer}");
         }
     }
