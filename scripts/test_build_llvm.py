@@ -281,7 +281,7 @@ class LldQualificationTests(unittest.TestCase):
 
     def test_optional_component_is_part_of_claimed_identity(self):
         path = self.root / "claimed"
-        identity = {"schema": 3, "mode": "targeted"}
+        identity = {"schema": 4, "mode": "targeted"}
         claim(path, identity)
         with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
             claim(path, {**identity, "with_lld": True})
@@ -530,6 +530,11 @@ class SourceExtractionTests(unittest.TestCase):
             "lld/CMakeLists.txt", "lld/ELF/Driver.cpp", "lld/docs/CMakeLists.txt",
             "lld/docs/large.rst", "lld/test/large.test", "lld/unittests/Test.cpp",
             "cmake/Modules/CMakePolicy.cmake", "clang/lib/Unneeded.cpp",
+            "clang/lib/Driver/Driver.cpp", "clang/lib/Driver/ToolChains/Arch/AArch64.h",
+            "clang/tools/driver/driver.cpp", "clang/tools/driver/cc1_main.cpp",
+            "clang/tools/driver/cc1as_main.cpp", "clang/tools/driver/cc1gen_reproducer_main.cpp",
+            "clang/tools/driver/CMakeLists.txt", "clang/tools/driver/driver.h",
+            "clang/test/Driver/unneeded.c", "clang/LICENSE.TXT",
             "libunwind/include/mach-o/compact_unwind_encoding.h",
             "llvm/lib/Unneeded.cpp", "llvm/LICENSE.TXT")]
 
@@ -552,6 +557,48 @@ class SourceExtractionTests(unittest.TestCase):
         self.assertFalse((self.source / "lld").exists())
         self.assertTrue((self.source / "llvm/tools/llc/llc.cpp").is_file())
         self.assertEqual((self.source / "llvm/lib/Unneeded.cpp").exists(), os.name == "nt")
+
+    def test_targeted_sdk_extracts_private_driver_trees_and_license(self):
+        self.write_archive(self.targeted_members(), directory_headers=True)
+        _extract_source(self.archive, self.source, True, windows_repair=False)
+        for relative in (
+                "clang/lib/Driver/Driver.cpp", "clang/lib/Driver/ToolChains/Arch/AArch64.h",
+                "clang/tools/driver/driver.cpp", "clang/tools/driver/cc1_main.cpp",
+                "clang/tools/driver/cc1as_main.cpp", "clang/tools/driver/cc1gen_reproducer_main.cpp",
+                "clang/tools/driver/CMakeLists.txt", "clang/tools/driver/driver.h",
+                "clang/LICENSE.TXT"):
+            self.assertEqual((self.source / relative).read_bytes(), relative.encode())
+        for relative in ("clang/lib/Unneeded.cpp", "clang/test/Driver/unneeded.c",
+                         "llvm/lib/Unneeded.cpp"):
+            self.assertFalse((self.source / relative).exists())
+
+    def test_targeted_sdk_requires_every_driver_translation_unit(self):
+        for missing in ("clang/lib/Driver/Driver.cpp", "clang/tools/driver/driver.cpp",
+                        "clang/tools/driver/cc1_main.cpp", "clang/tools/driver/cc1as_main.cpp",
+                        "clang/tools/driver/cc1gen_reproducer_main.cpp"):
+            with self.subTest(missing=missing):
+                self.write_archive([(name, data) for name, data in self.targeted_members()
+                                    if name != f"{self.source.name}/{missing}"])
+                with self.assertRaisesRegex(RuntimeError, "lacks targeted compiler sources"):
+                    _extract_source(self.archive, self.source, True, windows_repair=False)
+
+    def test_targeted_driver_rejects_escaping_private_header_link(self):
+        outside = self.root / "outside.h"
+        outside.write_bytes(b"preserve outside header")
+        members = self.targeted_members()
+        with tarfile.open(self.archive, "w:xz") as archive:
+            for name, data in members:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            link = tarfile.TarInfo(f"{self.source.name}/clang/lib/Driver/escape.h")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../../../../outside.h"
+            archive.addfile(link)
+        with self.assertRaises(tarfile.LinkOutsideDestinationError):
+            _extract_source(self.archive, self.source, True, windows_repair=False)
+        self.assertEqual(outside.read_bytes(), b"preserve outside header")
+        self.assertFalse(os.path.lexists(self.source / "clang/lib/Driver/escape.h"))
 
     def test_targeted_lld_requires_common_configuration_sources(self):
         self.write_archive([(name, data) for name, data in self.targeted_members()

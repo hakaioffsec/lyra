@@ -9,7 +9,7 @@ Obfuscation changes representation; it does not guarantee secrecy or detection e
 
 Lyra requires **Rust 1.100.0**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6**
 SDK. The instructions below build LLVM from source, including Lyra's required
-compiler patch. You do **not** need an existing LLVM installation for this route.
+compiler patches. You do **not** need an existing LLVM installation for this route.
 
 ### What the LLVM directories mean
 
@@ -87,12 +87,14 @@ export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
 ```
 
 The script downloads and verifies the pinned source archive, applies the compiler
-patch, builds LLVM/Clang and runs the compiler regressions. `llvm-config` must print
+patches, builds LLVM/Clang and runs the compiler regressions. `llvm-config` must print
 `23.1.6`. This is a substantial compiler build; allow time and disk space, and
 reduce `--jobs` if memory is limited.
 
 Do not substitute an unpatched LLVM or a different patch release. Mixing LLVM
 libraries, headers and tools is unsupported.
+When upgrading, prepare a fresh private SDK with this revision: older SDKs lack
+the Clang preview-output fix and are rejected by `lyra cc`.
 
 ### 4. Build and install Lyra
 
@@ -195,8 +197,8 @@ python3 scripts/build_llvm.py --base-prefix "$STOCK" \
 export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
 ```
 
-The stock SDK must contain static libraries and generated headers, not just
-`clang`. Official development archives are available from the
+The stock SDK must contain static LLVM and Clang libraries and matching generated
+headers, not just `clang`. Official development archives are available from the
 [LLVM 23.1.6 release](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6).
 On Windows, use the `clang+llvm-23.1.6-x86_64-pc-windows-msvc` development archive,
 not the compiler-only installer; pass its extracted root as `--base-prefix` in

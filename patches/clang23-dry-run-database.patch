@@ -1,0 +1,10 @@
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -1658,3 +1658,5 @@
+-  // Remove existing compilation database so that each job can append to it.
+-  if (Arg *A = Args.getLastArg(options::OPT_MJ))
++  // Remove existing compilation database so that each job can append to it,
++  // unless we are only printing the jobs.
++  if (Arg *A = Args.getLastArg(options::OPT_MJ);
++      A && !Args.hasArg(options::OPT__HASH_HASH_HASH))
+     llvm::sys::fs::remove(A->getValue());

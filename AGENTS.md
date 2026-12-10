@@ -30,7 +30,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
-- `scripts/build_llvm.py`, `patches/`, `tests/llvm23_*`: pinned SDK and compiler regressions.
+- `scripts/build_llvm.py`, `scripts/clang_sdk.py`, `scripts/clang_driver_regress.py`, `patches/`, `tests/llvm23_*`: private SDK preparation and compiler regressions.
 - `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
 - `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
@@ -56,18 +56,42 @@ optimization, removing a pass, or substituting an unqualified stock toolchain.
 SDK changes require compiler regressions and native Linux, macOS, and Windows
 runtime checks; IR verification or a successful Rust build alone is insufficient.
 
-Prefer `--base-prefix` with an exact stock LLVM/Clang 23.1.6 SDK.
-Use an optimized build with matching generated headers, static LLVM archives,
-`llvm-config`, `llvm-ar`, and `llvm-readobj`. Install the system libraries reported
-by `llvm-config --link-static --system-libs` and use a native C++ compiler.
-Preparation preserves the SDK's assertion configuration and rebuilds affected code
-generation in `llc` and the static LLVMCodeGen library. Consumers must relink
-statically; Lyra does so. Stock shared libraries remain for `clang` and
-`opt`, whose code generation is not patched. The builder checks that patched
-`llc` has no shared LLVM dependency.
+Clang 23.1.6 also removes an existing `-MJ` database during `-###` planning.
+The driver patch makes previews preserve existing database bytes and leave absent
+outputs absent, while retaining normal replacement and multi-job append behavior.
+Keep real driver checks for direct arguments, response/configuration files and
+clang-cl forwarding, plus optimized native compilation controls. Version probes
+must ignore user compiler settings; actual compilation retains them.
 
-Omit `--base-prefix` for a full-source build, which also requires CMake and Ninja.
-Use `--source-archive` for a local source archive; the builder verifies it.
+Prefer `--base-prefix` with an exact stock LLVM/Clang 23.1.6 SDK.
+Use an optimized build with matching generated headers, static LLVM and Clang
+archives, Clang/LLVM CMake metadata, `llvm-config`, `llvm-ar`, and `llvm-readobj`.
+Install the native development dependencies required by `llvm-config` and the
+exported CMake targets, including static archives where those targets require
+them. User-local packages may use CMake's include/library search paths; never
+substitute a shared file for a required static target. Use an ABI-compatible
+native C++ compiler, CMake and Ninja.
+Preparation preserves assertions, RTTI/EH and CRT configuration. Targeted builds
+replace the affected static LLVMCodeGen and clangDriver objects, relink `llc` and
+the genuine Clang executable, and publish its genuine aliases privately.
+No compiler alias may continue pointing at the unpatched stock driver; similarly
+named wrappers or different compilers are not aliases and must remain untouched.
+
+Consumers of the CodeGenPrepare patch must link statically; Lyra does so.
+Reused shared LLVM libraries remain stock, so rebuilding the Clang driver does
+not establish patched Clang/opt code generation. Lower transformed IR through
+the prepared `llc` or qualified static-LLVM LLD. The builder checks that patched
+`llc` has no shared LLVM dependency and that Windows compiler outputs retain the
+static MSVC CRT.
+
+SDK receipt schema 4 requires both patch identities and successful
+`static_alloca`, `nonstatic_control` and `clang_driver_outputs` regressions.
+Hash the new preparation inputs and published compiler aliases/archive; cached
+preparation rechecks hashes and reruns the native driver controls. Older receipts
+must fail before compiler planning, including the full-LTO path.
+
+Omit `--base-prefix` for a full-source build. Use `--source-archive` for a local
+source archive; the builder verifies it.
 Never patch a shared stock installation in place.
 
 ## Build and checks
