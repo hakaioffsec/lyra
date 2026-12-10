@@ -1,0 +1,73 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; The join deliberately precedes its producers in textual order. Volatile
+; inputs keep the optimized native oracle dependent on real runtime calls.
+; Expected values are explicit wrapping-i64 results, not a second leaf.
+
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+@inputs = private global [8 x i64] [i64 0, i64 1, i64 2, i64 3, i64 9223372036854775807, i64 -9223372036854775808, i64 -2, i64 -1], align 8
+
+define private i64 @dataflow_leaf(i64 noundef %x) noinline {
+entry:
+  %parity = and i64 %x, 1
+  %even = icmp eq i64 %parity, 0
+  br i1 %even, label %left, label %right
+join:
+  %selected = phi i64 [ %lower, %left ], [ %upper, %right ]
+  %result = xor i64 %selected, 1515870810
+  ret i64 %result
+left:
+  %lower = sub i64 %x, 3
+  br label %join
+right:
+  %upper = add i64 %x, 7
+  br label %join
+}
+
+define i64 @dataflow_oracle(i64 noundef %x) noinline {
+entry:
+  %next = add i64 %x, 1
+  %first = call i64 @dataflow_leaf(i64 noundef %x)
+  %second = call i64 @dataflow_leaf(i64 noundef %next)
+  %result = xor i64 %first, %second
+  ret i64 %result
+}
+
+define i32 @main() "lyra.no_obfuscate" {
+entry:
+  %x0 = load volatile i64, ptr @inputs, align 8
+  %r0 = call i64 @dataflow_oracle(i64 noundef %x0)
+  %ok0 = icmp eq i64 %r0, -11
+  %x1 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 1), align 8
+  %r1 = call i64 @dataflow_oracle(i64 noundef %x1)
+  %ok1 = icmp eq i64 %r1, -9
+  %x2 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 2), align 8
+  %r2 = call i64 @dataflow_oracle(i64 noundef %x2)
+  %ok2 = icmp eq i64 %r2, -11
+  %x3 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 3), align 8
+  %r3 = call i64 @dataflow_oracle(i64 noundef %x3)
+  %ok3 = icmp eq i64 %r3, 11
+  %x4 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 4), align 8
+  %r4 = call i64 @dataflow_oracle(i64 noundef %x4)
+  %ok4 = icmp eq i64 %r4, -5
+  %x5 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 5), align 8
+  %r5 = call i64 @dataflow_oracle(i64 noundef %x5)
+  %ok5 = icmp eq i64 %r5, -11
+  %x6 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 6), align 8
+  %r6 = call i64 @dataflow_oracle(i64 noundef %x6)
+  %ok6 = icmp eq i64 %r6, -3
+  %x7 = load volatile i64, ptr getelementptr ([8 x i64], ptr @inputs, i64 0, i64 7), align 8
+  %r7 = call i64 @dataflow_oracle(i64 noundef %x7)
+  %ok7 = icmp eq i64 %r7, -5
+  %ok01 = and i1 %ok0, %ok1
+  %ok23 = and i1 %ok2, %ok3
+  %ok45 = and i1 %ok4, %ok5
+  %ok67 = and i1 %ok6, %ok7
+  %ok03 = and i1 %ok01, %ok23
+  %ok47 = and i1 %ok45, %ok67
+  %ok = and i1 %ok03, %ok47
+  %status = select i1 %ok, i32 0, i32 1
+  ret i32 %status
+}

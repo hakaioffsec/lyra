@@ -47,8 +47,8 @@ use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::values::{
-    AnyValueEnum, AsValueRef, BasicValueEnum, FunctionValue, InstructionOpcode, InstructionValue,
-    IntValue, Operand,
+    AsValueRef, BasicValueEnum, FunctionValue, InstructionOpcode, InstructionValue, IntValue,
+    Operand,
 };
 use rand::RngExt;
 
@@ -197,7 +197,7 @@ pub(super) fn collect_targets<'ctx>(
         }
     }
     let mut worklist = Vec::new();
-    for block in function.get_basic_blocks() {
+    for block in function.get_basic_block_iter() {
         for inst in block.get_instructions() {
             if result_is_defined(inst, &defined, noundef_metadata) {
                 let value = unsafe { IntValue::new(inst.as_value_ref()) };
@@ -210,13 +210,19 @@ pub(super) fn collect_targets<'ctx>(
         let mut next_use = inst.get_first_use();
         while let Some(usage) = next_use {
             next_use = usage.get_next_use();
-            let AnyValueEnum::InstructionValue(user) = usage.get_user() else {
-                continue;
+            // AnyValueEnum classifies integer instructions as IntValue and
+            // cannot represent token users. Check LLVM's type/class directly.
+            let raw_user = unsafe { llvm_sys::core::LLVMGetUser(usage.as_mut_ptr()) };
+            let integer_instruction = unsafe {
+                llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw_user))
+                    == llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind
+                    && !llvm_sys::core::LLVMIsAInstruction(raw_user).is_null()
             };
-            if !user.get_type().is_int_type() {
+            if !integer_instruction {
                 continue;
             }
-            let value = unsafe { IntValue::new(user.as_value_ref()) };
+            let user = unsafe { InstructionValue::new(raw_user) };
+            let value = unsafe { IntValue::new(raw_user) };
             if !defined.contains(&value) && result_is_defined(user, &defined, noundef_metadata) {
                 defined.insert(value);
                 worklist.push(user);
@@ -225,7 +231,7 @@ pub(super) fn collect_targets<'ctx>(
     }
 
     let mut out = Vec::new();
-    for block in function.get_basic_blocks() {
+    for block in function.get_basic_block_iter() {
         for inst in block.get_instructions() {
             if !is_candidate_opcode(inst.get_opcode()) {
                 continue;
@@ -286,10 +292,12 @@ fn result_is_defined<'ctx>(
     defined: &HashSet<IntValue<'ctx>>,
     noundef_metadata: u32,
 ) -> bool {
-    if !inst.get_type().is_int_type() {
+    let raw = inst.as_value_ref();
+    if unsafe { llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw)) }
+        != llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind
+    {
         return false;
     }
-    let raw = inst.as_value_ref();
     let cannot_introduce_poison = match inst.get_opcode() {
         InstructionOpcode::Load => return inst.get_metadata(noundef_metadata).is_some(),
         InstructionOpcode::Add
@@ -559,6 +567,158 @@ mod tests {
                 &bytes, "mba-test",
             ))
             .unwrap()
+    }
+
+    #[test]
+    fn definedness_worklist_is_independent_of_block_layout() {
+        let entry = "define i64 @flow(i64 noundef %x) {
+            entry:
+                %condition = icmp ult i64 %x, 10
+                br i1 %condition, label %left, label %right
+        ";
+        let left = "left:
+                %left_value = sub i64 %x, 3
+                br label %join
+        ";
+        let right = "right:
+                %right_value = add i64 %x, 7
+                br label %join
+        ";
+        let join = "join:
+                %value = phi i64 [ %left_value, %left ], [ %right_value, %right ]
+                %result = xor i64 %value, 1515870810
+                %chained = add i64 %result, %x
+                ret i64 %chained
+        ";
+        let layouts = [
+            (
+                [left, right, join],
+                ["left_value", "right_value", "result", "chained"],
+            ),
+            (
+                [join, right, left],
+                ["result", "chained", "right_value", "left_value"],
+            ),
+            (
+                [right, join, left],
+                ["right_value", "result", "chained", "left_value"],
+            ),
+        ];
+        for (blocks, expected) in layouts {
+            let context = Context::create();
+            let module = parse_module(&context, &format!("{entry}{} }}", blocks.concat()));
+            module.verify().unwrap();
+            let original = module.print_to_string();
+            let function = module.get_function("flow").unwrap();
+            let mut counts = Counts::default();
+            let targets = collect_targets(&context, &function, Some(&mut counts));
+            let names: Vec<_> = targets
+                .iter()
+                .map(|instruction| instruction.get_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(names, expected);
+            assert_eq!(counts.considered, 4);
+            assert_eq!(counts.eligible, 4);
+            assert_eq!(counts.skipped, 0);
+            assert_eq!(module.print_to_string(), original);
+        }
+    }
+
+    #[test]
+    fn definedness_worklist_keeps_unproven_producers_excluded() {
+        let ir = "
+            define i64 @unknown_load(ptr %p) {
+                %value = load i64, ptr %p
+                %frozen = freeze i64 %value
+                %result = add i64 %frozen, 1
+                ret i64 %result
+            }
+            define i64 @flags(i64 noundef %x) {
+                %flagged = add nsw i64 %x, 1
+                %result = xor i64 %flagged, 42
+                ret i64 %result
+            }
+            define i64 @cycle(i64 noundef %limit) {
+            entry:
+                br label %loop
+            loop:
+                %value = phi i64 [ 0, %entry ], [ %next, %loop ]
+                %next = add i64 %value, 1
+                %condition = icmp ult i64 %next, %limit
+                br i1 %condition, label %loop, label %exit
+            exit:
+                ret i64 %next
+            }
+            define i64 @unknown_constants(i64 noundef %x) {
+                %undefined = xor i64 undef, %x
+                %poisoned = or i64 poison, 42
+                ret i64 %x
+            }
+            define i64 @known_load(ptr %p) {
+            entry:
+                br label %producer
+            consumer:
+                %result = xor i64 %value, 13
+                ret i64 %result
+            producer:
+                %value = load i64, ptr %p, !noundef !0
+                br label %consumer
+            }
+            !0 = !{}
+        ";
+        let context = Context::create();
+        let module = parse_module(&context, ir);
+        module.verify().unwrap();
+        let cases: [(&str, &[&str]); 5] = [
+            ("unknown_load", &[]),
+            ("flags", &["flagged"]),
+            ("cycle", &[]),
+            ("unknown_constants", &[]),
+            ("known_load", &["result"]),
+        ];
+        for (name, expected) in cases {
+            let function = module.get_function(name).unwrap();
+            let targets = collect_targets(&context, &function, None);
+            let names: Vec<_> = targets
+                .iter()
+                .map(|instruction| instruction.get_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(names, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn definedness_worklist_ignores_non_integer_users() {
+        let ir = "
+            declare i64 @consume(i64)
+            declare token @llvm.experimental.gc.statepoint.p0(
+                i64 immarg, i32 immarg, ptr, i32 immarg, i32 immarg, ...)
+            define i64 @token_user(i64 noundef %x) gc \"statepoint-example\" {
+                %first = add i64 %x, 1
+                %second = xor i64 %first, 42
+                %state = call token (i64, i32, ptr, i32, i32, ...)
+                    @llvm.experimental.gc.statepoint.p0(
+                        i64 0, i32 0, ptr elementtype(i64 (i64)) @consume, i32 1, i32 0,
+                        i64 %second, i32 0, i32 0)
+                ret i64 %second
+            }
+        ";
+        let context = Context::create();
+        let module = parse_module(&context, ir);
+        module.verify().unwrap();
+        let original = module.print_to_string();
+        let function = module.get_function("token_user").unwrap();
+        let mut counts = Counts::default();
+        let targets = collect_targets(&context, &function, Some(&mut counts));
+        let names: Vec<_> = targets
+            .iter()
+            .map(|instruction| instruction.get_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+        assert_eq!(counts.considered, 2);
+        assert_eq!(counts.eligible, 2);
+        assert_eq!(counts.skipped, 0);
+        assert_eq!(module.print_to_string(), original);
     }
 
     #[test]

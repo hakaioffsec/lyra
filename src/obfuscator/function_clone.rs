@@ -329,6 +329,88 @@ mod tests {
     }
 
     #[test]
+    fn native_clones_diversify_reordered_ssa_and_phi_consumers() {
+        // Only the XOR is a diversification candidate. An unreached consumer
+        // therefore prevents cloning altogether, rather than choosing a producer.
+        for (body, negative_one) in [
+            (
+                "entry:\n br label %producer\n\
+                 consumer:\n %result = xor i64 %value, 90\n ret i64 %result\n\
+                 producer:\n %value = mul i64 %x, 3\n br label %consumer",
+                0xffffffffffffffa7u64,
+            ),
+            (
+                "entry:\n %negative = icmp slt i64 %x, 0\n\
+                 br i1 %negative, label %left, label %right\n\
+                 consumer:\n %value = phi i64 [ %a, %left ], [ %b, %right ]\n\
+                 %result = xor i64 %value, 90\n ret i64 %result\n\
+                 left:\n %a = mul i64 %x, 5\n br label %consumer\n\
+                 right:\n %b = mul i64 %x, 3\n br label %consumer",
+                0xffffffffffffffa1u64,
+            ),
+        ] {
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(
+                    &context,
+                    &format!(
+                        "define private i64 @reordered(i64 noundef %x) noinline {{\n{body}\n}}\n\
+                         define i64 @left(i64 %x) {{\n\
+                         %r = call i64 @reordered(i64 %x)\n ret i64 %r\n}}\n\
+                         define i64 @right(i64 %x) {{\n\
+                         %r = call i64 @reordered(i64 %x)\n ret i64 %r\n}}"
+                    ),
+                );
+                util::set_native_test_target(&module);
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &context,
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1, "seed {seed}");
+                assert_eq!(stats.calls, 1);
+                assert_eq!(counts.transformed, 1);
+                assert_eq!(counts.considered, counts.transformed + counts.skipped);
+                let original = module.get_function("reordered").unwrap();
+                let clone = module.get_function("reordered.lyra_clone").unwrap();
+                let left = clone_target(module.get_function("left").unwrap());
+                let right = clone_target(module.get_function("right").unwrap());
+                assert_ne!(left, right);
+                assert!(
+                    [left, right].contains(&original.as_value_ref())
+                        && [left, right].contains(&clone.as_value_ref()),
+                    "both the original and diversified consumer must have live callers"
+                );
+                module.verify().unwrap();
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                type Call = unsafe extern "C" fn(u64) -> u64;
+                for name in ["left", "right"] {
+                    let call = unsafe { engine.get_function::<Call>(name).unwrap() };
+                    for (input, expected) in [
+                        (0, 0x5a),
+                        (1, 0x59),
+                        (2, 0x5c),
+                        (0x7fffffffffffffff, 0x7fffffffffffffa7),
+                        (0x8000000000000000, 0x800000000000005a),
+                        (0xffffffffffffffff, negative_one),
+                    ] {
+                        assert_eq!(
+                            unsafe { call.call(input) },
+                            expected,
+                            "{name}, input {input:#x}, seed {seed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn leaves_address_taken_recursive_and_sensitive_calls_unchanged() {
         for (extra, attributes, body, first_call, reason) in [
             (

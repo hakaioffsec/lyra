@@ -1389,6 +1389,57 @@ class Runner:
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
 
+    def mba_dataflow(self):
+        source = (ROOT / "tests/mba_dataflow.ir").read_text()
+        profiles = {"no-passes": [], "mba": ["--mba"],
+                    "mba-advanced": ["--mba-advanced"],
+                    "function-clone": ["--function-clone"],
+                    "clone-mba": ["--function-clone", "--mba"],
+                    "clone-advanced": ["--function-clone", "--mba-advanced"],
+                    "shuffle-mba": ["--shuffle-blocks", "--mba"],
+                    "shuffle-advanced": ["--shuffle-blocks", "--mba-advanced"]}
+        measurements = {}
+        self.report["mba_dataflow"] = {"profiles": profiles, "seeds": [0, 1, 42],
+                                       "native_target": self.target,
+                                       "measurements": measurements}
+        for profile, flags in profiles.items():
+            totals = {name: 0 for name in coverage_passes(flags)}
+            for seed in ((0, 1, 42) if flags else (0,)):
+                def probe(directory):
+                    original = directory / "original.ll"
+                    original.write_text(source, encoding="utf-8")
+                    output, records = self.native_transform(directory, original, flags, seed)
+                    measurements[f"{profile}/seed-{seed}"] = {"coverage": records}
+                    for name in totals:
+                        rows = [row for row in records if row["pass"] == name]
+                        require(len(rows) == 1, f"expected one {name} coverage record: {rows}")
+                        # A seeded block permutation can legitimately be the identity.
+                        # Require actual movement across the fixed seed set below.
+                        require(rows[0]["transformed"] > 0 or name == "shuffle-blocks",
+                                f"dataflow regression did not transform {name}: {rows}")
+                        if name in ("mba", "mba-advanced") and "--function-clone" not in flags:
+                            eligible = (rows[0]["rounds"][0]["eligible"] if name == "mba"
+                                        else rows[0]["eligible"])
+                            require(eligible == 5,
+                                    f"dataflow proof missed a source candidate: {rows}")
+                    executable = self.native_build(directory, output, optimize=True)
+                    stdout, stderr = self.run(directory, "native-oracle", [executable],
+                                              timeout=30, capture=True)
+                    require(stdout == stderr == b"", "dataflow oracle wrote unexpected output")
+                    for name in totals:
+                        totals[name] += next(row["transformed"] for row in records
+                                             if row["pass"] == name)
+                    measurements[f"{profile}/seed-{seed}"]["oracle_exit_code"] = 0
+                    # Retain original/transformed/optimized IR, binary and command logs.
+                self.case(f"mba-dataflow/{profile}/seed-{seed}", probe)
+            if flags:
+                def coverage(directory):
+                    (directory / "coverage.json").write_text(
+                        json.dumps(totals, indent=2) + "\n", encoding="utf-8")
+                    require(all(count > 0 for count in totals.values()),
+                            f"dataflow profile lacks successful native transformation coverage: {totals}")
+                self.case(f"mba-dataflow/{profile}/coverage", coverage)
+
     def block_outlining(self):
         source = (ROOT / "tests/block_outlining.ir").read_text()
         profiles = [("no-passes", []), ("block-outline", ["--block-outline"]),
@@ -2514,7 +2565,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding",
-                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes"),
+                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -2591,7 +2642,11 @@ def main():
                     runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite == "mba-dataflow":
+                runner.mba_dataflow()
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("smoke", "full"):
+                runner.mba_dataflow()
                 from clang_smoke import run_suite
                 run_suite(runner, full=args.suite == "full")
                 from dylib_smoke import run_suite as run_dylib_suite
