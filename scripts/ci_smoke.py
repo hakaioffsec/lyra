@@ -2614,7 +2614,7 @@ def main():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
     if any(args.output.is_relative_to(ROOT / fixture) for fixture in
-           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project", "tests/clang_project")):
+           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project", "tests")):
         parser.error("--output must not be inside a sample source project")
     args.output.mkdir(parents=True)
     configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")
