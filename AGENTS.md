@@ -139,6 +139,24 @@ Linux, and macOS loader APIs; lowering alone is insufficient.
 Preserve `report.json`, `junit.xml`, logs, and failing intermediates for diagnosis;
 review retained artifacts before publishing them for paths or private inputs.
 
+### Windows GNU C/C++ qualification
+
+On native x86-64 Windows, run both `--suite clang` and `--suite pch` with
+`--clang-target x86_64-pc-windows-gnu --mingw-prefix "<absolute-msvcrt-prefix>"`.
+Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. Both providers
+must be genuine LLVM-MinGW 23.1.6 installations; the prepared Lyra SDK still
+supplies Clang and patched code generation. Use a new absolute output directory
+for each invocation. `scripts/clang_smoke.py` accepts the same paired options.
+
+The preflight executes a CRT parsing/sorting/formatting oracle and verifies its
+AMD64 PE header and actual MSVCRT/UCRT imports. Preserve the requested target
+label separately from LLVM's shared Windows GNU spelling. Run the unchanged
+native and CMake PCH cases, including dependency/incremental and machine-code
+assertions. GNU driver tests use GNU response quoting and delay-load syntax;
+MSVC direct-linker and nested UTF-16 response cases remain MSVC-specific checks.
+These options do not qualify Rust GNU selected-rlib imports, full LTO, or any
+other suite. Do not use host/platform spoofing or copied test-method adapters.
+
 ### Function policy qualification
 
 Cargo, public IR and Clang modes share exact, case-sensitive UTF-8 LLVM linkage
