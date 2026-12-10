@@ -23,7 +23,9 @@ mod linker_response;
 mod full_lto;
 
 const LLVM_VERSION: &str = "23.1.6";
+const SDK_SCHEMA: u64 = 4;
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
+const CLANG_PATCH_SHA256: &str = "4b78cb988aaa55ff6d085ef0faae3e427c4666392f835320092684db942d2aa8";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -377,13 +379,15 @@ impl Sdk {
 fn validate_receipt(receipt: &serde_json::Value) -> Result<()> {
     let identity = &receipt["identity"];
     ensure!(receipt["complete"] == true
-        && matches!(identity["schema"].as_u64(), Some(2 | 3))
+        && identity["schema"] == SDK_SCHEMA
         && identity["version"] == LLVM_VERSION
         && identity["patch_sha256"] == PATCH_SHA256
+        && identity["clang_patch_sha256"] == CLANG_PATCH_SHA256
         && matches!(identity["mode"].as_str(), Some("source" | "targeted"))
         && receipt["regressions"].as_array().is_some_and(|items| {
-            items.iter().any(|item| item == "static_alloca") && items.iter().any(|item| item == "nonstatic_control")
-        }), "LLVM SDK receipt is incomplete or does not identify Lyra's required LLVM 23.1.6 compiler patch; prepare it with scripts/build_llvm.py");
+            ["static_alloca", "nonstatic_control", "clang_driver_outputs"]
+                .iter().all(|required| items.iter().any(|item| item == *required))
+        }), "LLVM SDK receipt lacks Lyra's required LLVM 23.1.6 compiler patches or checks; prepare a fresh SDK with scripts/build_llvm.py");
     Ok(())
 }
 
@@ -1727,18 +1731,40 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_or_wrong_patch_receipts() {
-        let mut receipt = serde_json::json!({"complete": true, "identity": {"schema": 3, "version": LLVM_VERSION, "patch_sha256": PATCH_SHA256, "mode": "targeted"}, "regressions": ["static_alloca", "nonstatic_control"]});
-        for schema in [2, 3] {
-            receipt["identity"]["schema"] = schema.into();
-            assert!(validate_receipt(&receipt).is_ok());
+        let receipt = serde_json::json!({
+            "complete": true,
+            "identity": {
+                "schema": SDK_SCHEMA,
+                "version": LLVM_VERSION,
+                "patch_sha256": PATCH_SHA256,
+                "clang_patch_sha256": CLANG_PATCH_SHA256,
+                "mode": "targeted"
+            },
+            "regressions": ["static_alloca", "nonstatic_control", "clang_driver_outputs"]
+        });
+        assert!(validate_receipt(&receipt).is_ok());
+        for schema in [1, 2, 3] {
+            let mut invalid = receipt.clone();
+            invalid["identity"]["schema"] = schema.into();
+            assert!(validate_receipt(&invalid).is_err());
         }
-        receipt["identity"]["schema"] = 1.into();
-        assert!(validate_receipt(&receipt).is_err());
-        receipt["identity"]["schema"] = 3.into();
-        receipt["complete"] = false.into();
-        assert!(validate_receipt(&receipt).is_err());
-        receipt["complete"] = true.into();
-        receipt["identity"]["patch_sha256"] = "stock".into();
-        assert!(validate_receipt(&receipt).is_err());
+        for (pointer, replacement) in [
+            ("/complete", serde_json::json!(false)),
+            ("/identity/patch_sha256", serde_json::json!("stock")),
+            ("/identity/clang_patch_sha256", serde_json::Value::Null),
+            ("/identity/clang_patch_sha256", serde_json::json!("stock")),
+        ] {
+            let mut invalid = receipt.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            assert!(validate_receipt(&invalid).is_err(), "{pointer}");
+        }
+        for required in ["static_alloca", "nonstatic_control", "clang_driver_outputs"] {
+            let mut invalid = receipt.clone();
+            invalid["regressions"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry != required);
+            assert!(validate_receipt(&invalid).is_err(), "{required}");
+        }
     }
 }

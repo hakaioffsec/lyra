@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Prepare a private LLVM 23 SDK.
 
-With --base-prefix, rebuild CodeGenPrepare and statically relink upstream llc.
-Only llc and the static LLVM libraries are patched; copied clang/opt codegen
-internals and shared LLVM libraries are unchanged. Consumers must link statically.
+With --base-prefix, rebuild CodeGenPrepare and statically relink upstream llc,
+and rebuild the genuine Clang driver with the compilation-database safety fix.
+Clang retains its imported backend linkage; opt/shared LLVM remain stock.
+Lyra's backend consumers still link the patched CodeGen archive statically.
 Without --base-prefix, build the complete SDK from the pinned source archive.
 With --with-lld, also build and qualify LLD against that patched static archive.
 """
@@ -22,6 +23,9 @@ import sys
 import tarfile
 import urllib.request
 
+import clang_sdk
+import clang_driver_regress
+
 VERSION = "23.1.6"
 ARCHIVE = f"llvm-project-{VERSION}.src.tar.xz"
 URL = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{VERSION}/{ARCHIVE}"
@@ -29,6 +33,7 @@ SHA256 = "d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da"
 SIZE = 179172364
 ROOT = Path(__file__).resolve().parent.parent
 PATCH = ROOT / "patches/llvm23-static-alloca-unmerge.patch"
+CLANG_PATCH = ROOT / "patches/clang23-dry-run-database.patch"
 MARKER = ".lyra-llvm-sdk.json"
 OPTIONS = [
     "-DCMAKE_BUILD_TYPE=Release",
@@ -221,7 +226,8 @@ def base_sdk(base):
         raise RuntimeError("Base SDK lacks installed LLVM configuration headers")
     cmake_files = [path for path in (libdir / "cmake/llvm").rglob("*") if path.is_file()]
     # Hash all static link inputs and installed headers, not just version text.
-    files = sorted(set(libraries + headers + cmake_files + [sdk_tool(base, name) for name in tools]))
+    files = sorted(set(libraries + headers + cmake_files + clang_sdk.base_inputs(base)
+                       + [sdk_tool(base, name) for name in tools]))
     provider = [path for path in base.iterdir() if path.is_file()]
     if (base / ".brew").is_dir():
         provider += [path for path in (base / ".brew").rglob("*") if path.is_file()]
@@ -230,6 +236,13 @@ def base_sdk(base):
 
 
 def clone_sdk(base, prefix):
+    # Preflight writable containers on every platform, including Windows junctions.
+    for relative in ("bin", "lib", "share"):
+        clang_sdk.private_directory(prefix, relative)
+    if os.name == "nt" and prefix.exists():
+        for directory, children, _ in os.walk(prefix, followlinks=False):
+            for child in children:
+                clang_sdk.private_directory(prefix, (Path(directory) / child).relative_to(prefix))
     if os.name != "nt":
         # Keep writable containers private. Link unchanged SDK contents instead
         # of duplicating root-owned packages or following cyclic build symlinks.
@@ -393,6 +406,7 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, destination)
     shutil.copy2(PATCH, licenses / PATCH.name)
+    shutil.copy2(CLANG_PATCH, licenses / CLANG_PATCH.name)
     outputs = dict(preparation.get("outputs", {}))
     outputs.update({str(path.relative_to(prefix)): digest(path) for path in
                     (sdk_tool(prefix, "llc"), sdk_tool(prefix, "llvm-config"),
@@ -403,7 +417,7 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
         "configuration": private_configuration,
         "base_archive_member": source_member, "archive_member": replaced[member_index],
         "outputs": outputs,
-        "boundary": "Patched llc and static LLVMCodeGen; clang/opt/shared LLVM remain stock"}
+        "boundary": "Patched llc/static LLVMCodeGen and Clang driver; opt/shared LLVM backend unchanged"}
 
 
 def lto_paths(windows=None):
@@ -758,8 +772,13 @@ def _extract_source(archive, source, targeted, with_lld=False, *, windows_repair
             required = {f"{source.name}/llvm/{name}" for name in (
                 "lib/CodeGen/CodeGenPrepare.cpp", "tools/llc/llc.cpp",
                 "tools/llc/NewPMDriver.cpp", "tools/llc/NewPMDriver.h")}
+            required.update(f"{source.name}/clang/{name}" for name in (
+                "lib/Driver/Driver.cpp",
+                *(f"tools/driver/{name}" for name in clang_sdk.DRIVER_SOURCES)))
             configure_trees = {f"{source.name}/{name}" for name in
                                ("llvm", "cmake", "third-party")} if os.name == "nt" and windows_repair else set()
+            configure_trees.update(f"{source.name}/clang/{name}" for name in
+                                   ("lib/Driver", "tools/driver"))
             if with_lld:
                 configure_trees.update(f"{source.name}/{name}" for name in ("lld", "cmake"))
                 required.update(f"{source.name}/{name}" for name in
@@ -799,7 +818,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--base-prefix", type=Path,
-                        help="Exact 23.1.6 SDK; patch static CodeGen and relink llc")
+                        help="Exact 23.1.6 SDK; rebuild static CodeGen, llc and the genuine Clang driver")
     parser.add_argument("--source-archive", type=Path,
                         help="Reuse a local source archive (size and SHA-256 are verified)")
     parser.add_argument("--work-dir", type=Path)
@@ -837,12 +856,21 @@ def main():
     compiler_version = subprocess.run(
         [*compiler, *([] if os.name == "nt" else ["--version"])],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False).stdout
+    compiler_files = {}
+    for command in (compiler, arguments(os.environ.get("CC", "cl" if os.name == "nt" else "cc"))):
+        if not command or not (executable := shutil.which(command[0])):
+            raise RuntimeError("Missing native compiler; Windows requires a VS developer shell")
+        compiler_files[str(Path(executable).resolve())] = digest(Path(executable))
     options = list(OPTIONS)
     if args.with_lld:
         options[options.index("-DLLVM_ENABLE_PROJECTS=clang")] = "-DLLVM_ENABLE_PROJECTS=clang;lld"
         options += ["-DLLVM_TOOL_LLVM_DRIVER_BUILD=OFF", "-DLLVM_INCLUDE_DOCS=OFF"]
-    identity = {"schema": 3, "mode": "targeted" if base else "source",
+    identity = {"schema": 4, "mode": "targeted" if base else "source",
                 "builder_sha256": digest(Path(__file__)),
+                "clang_patch_sha256": digest(CLANG_PATCH),
+                "clang_helper_sha256": digest(Path(__file__).with_name("clang_sdk.py")),
+                "clang_regression_sha256": digest(Path(__file__).with_name("clang_driver_regress.py")),
+                "compiler_files": compiler_files,
                 "version": VERSION, "source_url": URL,
                 "source_sha256": SHA256, "source_size": SIZE,
                 "patch_sha256": digest(PATCH), "cmake_options": options if not base else None,
@@ -850,12 +878,16 @@ def main():
                 "platform": platform.system(), "architecture": platform.machine(),
                 "compiler_environment": {key: os.environ.get(key) for key in
                     ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
-                     "MACOSX_DEPLOYMENT_TARGET", "INCLUDE", "LIB", "CL", "_CL_")}}
+                     "MACOSX_DEPLOYMENT_TARGET", "INCLUDE", "LIB", "CL", "_CL_",
+                     "CMAKE_PREFIX_PATH", "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH",
+                     "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR")}}
     if args.with_lld:
         identity["with_lld"] = True
     if base and os.name == "nt":
         identity["windows_helper_sha256"] = digest(Path(__file__).with_name("windows_llvm_sdk.py"))
     state = claim(prefix, identity)
+    for relative in ("bin", "lib", "share"):
+        clang_sdk.private_directory(prefix, relative)
     logs = prefix / "logs"
     logs.mkdir(exist_ok=True)
     if state["complete"]:
@@ -866,10 +898,13 @@ def main():
             validate_cached_lto(prefix, state)
             lld_dependencies(prefix, logs)
             regress_full_lto(prefix, logs)
+        clang_sdk.validate_cached(prefix, state)
+        clang_sdk.dependencies(prefix, logs, capture)
         regress(prefix, logs)
+        clang_driver_regress.regress(prefix, logs)
         print(f"Verified cached LLVM SDK: {prefix}", flush=True)
         return
-    for executable in (("cmake", "ninja") if not base or os.name == "nt" or args.with_lld else ()):
+    for executable in ("cmake", "ninja"):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Missing prerequisite: {executable}")
     if not any(shutil.which(name) for name in ("clang++", "g++", "cl")):
@@ -893,20 +928,20 @@ def main():
     if not extracted.exists():
         _extract_source(archive, source, base is not None, args.with_lld,
                         windows_repair=bool(metadata and metadata.get("windows_dependency_repair")))
-        # This intentionally supports only this single exact-context patch.
-        lines = PATCH.read_text(encoding="utf-8").splitlines(keepends=True)[3:]
-        before = "".join(line[1:] for line in lines if line.startswith((" ", "-")))
-        after = "".join(line[1:] for line in lines if line.startswith((" ", "+")))
-        target = source / "llvm/lib/CodeGen/CodeGenPrepare.cpp"
-        original = target.read_text(encoding="utf-8")
-        if original.count(before) != 1:
-            raise RuntimeError("Pinned CodeGenPrepare patch context did not match exactly once")
-        target.write_text(original.replace(before, after), encoding="utf-8")
+        clang_sdk.apply_patch(source, PATCH, "llvm/lib/CodeGen/CodeGenPrepare.cpp")
+        clang_sdk.apply_patch(source, CLANG_PATCH, "clang/lib/Driver/Driver.cpp")
         save(extracted, identity)
     elif json.loads(extracted.read_text(encoding="utf-8")) != identity:
         raise RuntimeError("Extracted source identity mismatch")
     if base:
         state.update(targeted(base, prefix, work, source, logs, metadata, libraries, codegen))
+        clang_state = clang_sdk.prepare(
+            base, prefix, work, source, logs,
+            {**sdk_configuration(prefix),
+             "windows_dependency_repair": metadata.get("windows_dependency_repair", False)},
+            args.jobs)
+        state["outputs"].update(clang_state.pop("outputs"))
+        state.update(clang_state)
         if args.with_lld:
             build = build_targeted_lld(
                 prefix, work, source, logs, args.jobs,
@@ -920,11 +955,33 @@ def main():
              *(["--", "-d", "keeprsp"] if args.with_lld else [])], logs / "build.log")
         run(["cmake", "--install", build], logs / "install.log")
         shutil.copy2(build / "CMakeCache.txt", logs / "CMakeCache.txt")
+        # Upstream install may create links. Publish owned copies of all driver
+        # modes and the archive before recording the same receipt as targeted SDKs.
+        archive_name = "clangDriver.lib" if os.name == "nt" else "libclangDriver.a"
+        state["outputs"] = clang_sdk.publish(
+            prefix, sdk_tool(prefix, "clang"), prefix / "lib" / archive_name)
+        for path in (sdk_tool(prefix, "llc"), sdk_tool(prefix, "llvm-config"),
+                     prefix / lto_paths()[0]):
+            state["outputs"][path.relative_to(prefix).as_posix()] = digest(path)
+        licenses = prefix / "share/lyra-llvm-source-licenses"
+        clang_sdk.private_directory(prefix, "share/lyra-llvm-source-licenses")
+        licenses.mkdir(parents=True, exist_ok=True)
+        for path in source.rglob("*"):
+            if path.is_file() and path.name.upper().startswith(("LICENSE", "NOTICE", "COPYING")):
+                destination = licenses / path.relative_to(source)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+        for patch in (PATCH, CLANG_PATCH):
+            shutil.copy2(patch, licenses / patch.name)
+        state["outputs"].update({path.relative_to(prefix).as_posix(): digest(path)
+                                 for path in licenses.rglob("*") if path.is_file()})
+        clang_sdk.dependencies(prefix, logs, capture)
     regress(prefix, logs)
+    clang_driver_regress.regress(prefix, logs)
     if args.with_lld:
         finish_lld(prefix, build, logs, state)
     state["complete"] = True
-    state["regressions"] = ["static_alloca", "nonstatic_control"]
+    state["regressions"] = ["static_alloca", "nonstatic_control", "clang_driver_outputs"]
     save(prefix / MARKER, state)
     print(f"Installed and verified LLVM SDK: {prefix}", flush=True)
 

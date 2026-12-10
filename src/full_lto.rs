@@ -20,8 +20,7 @@ impl<'a> Receipt<'a> {
         super::validate_receipt(receipt)?;
         let lto = &receipt["lto"];
         ensure!(
-            receipt["identity"]["schema"] == 3
-                && lto["schema"] == 1
+            lto["schema"] == 1
                 && lto["llvm_linkage"] == "static"
                 && lto["regressions"]
                     .as_array()
@@ -362,9 +361,10 @@ mod tests {
         let linker_hash = sha256(&prefix.join(&linker)).unwrap();
         let mut receipt = serde_json::json!({
             "complete": true,
-            "identity": {"schema": 3, "version": super::super::LLVM_VERSION,
-                "patch_sha256": super::super::PATCH_SHA256, "mode": "targeted"},
-            "regressions": ["static_alloca", "nonstatic_control"],
+            "identity": {"schema": super::super::SDK_SCHEMA, "version": super::super::LLVM_VERSION,
+                "patch_sha256": super::super::PATCH_SHA256,
+                "clang_patch_sha256": super::super::CLANG_PATCH_SHA256, "mode": "targeted"},
+            "regressions": ["static_alloca", "nonstatic_control", "clang_driver_outputs"],
             "outputs": {},
             "lto": {"schema": 1, "llvm_linkage": "static", "codegen_archive": archive,
                 "codegen_sha256": archive_hash, "linker": linker, "linker_sha256": linker_hash,
@@ -431,7 +431,7 @@ mod tests {
         let receipt = prepared(&prefix);
         for (pointer, replacement) in [
             ("/lto", Value::Null),
-            ("/identity/schema", 2.into()),
+            ("/identity/schema", 3.into()),
             ("/lto/llvm_linkage", "shared".into()),
             ("/lto/regressions", serde_json::json!([])),
             ("/lto/linker_sha256", "0".repeat(64).into()),
