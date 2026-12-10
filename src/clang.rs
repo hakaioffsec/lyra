@@ -359,8 +359,8 @@ impl Sdk {
             );
         }
         let llc = bin.join(format!("llc{}", std::env::consts::EXE_SUFFIX));
-        require_version(&driver, "clang version ")?;
-        require_version(&llc, "LLVM version ")?;
+        require_clang_version(Command::new(&driver))?;
+        require_version(Command::new(&llc), "LLVM version ")?;
         let prefix = bin
             .parent()
             .context("LLVM bin has no SDK prefix")?
@@ -387,11 +387,24 @@ fn validate_receipt(receipt: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn require_version(tool: &Path, marker: &str) -> Result<()> {
-    let output = Command::new(tool)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("inspect {} version", tool.display()))?;
+fn require_clang_version(mut command: Command) -> Result<()> {
+    // Identity probes must not consume per-invocation compiler settings:
+    // Clang can create or remove outputs even with --version.
+    command
+        .arg("--no-default-config")
+        .env_remove("CL")
+        .env_remove("_CL_")
+        .env_remove("CCC_OVERRIDE_OPTIONS");
+    require_version(command, "clang version ")
+}
+
+fn require_version(mut command: Command, marker: &str) -> Result<()> {
+    let output = command.arg("--version").output().with_context(|| {
+        format!(
+            "inspect {} version",
+            Path::new(command.get_program()).display()
+        )
+    })?;
     let text = std::str::from_utf8(&output.stdout).context("tool version is not UTF-8")?;
     ensure!(
         output.status.success()
@@ -399,7 +412,7 @@ fn require_version(tool: &Path, marker: &str) -> Result<()> {
                 .split_once(marker)
                 .is_some_and(|(_, tail)| tail.split_whitespace().next() == Some(LLVM_VERSION))),
         "{} must report exact LLVM/Clang {LLVM_VERSION}, matching the prepared SDK",
-        tool.display()
+        Path::new(command.get_program()).display()
     );
     Ok(())
 }
@@ -1647,6 +1660,69 @@ mod tests {
         let alias = work.path().join("alias.o");
         fs::hard_link(&source, &alias).unwrap();
         assert!(ir::reject_alias(&source, &alias).is_err());
+    }
+
+    fn native_version_command() -> Command {
+        let compiler = Path::new(env!("LLVM_SYS_231_PREFIX"))
+            .join("bin")
+            .join(format!("clang{}", std::env::consts::EXE_SUFFIX));
+        let mut command = Command::new(compiler);
+        command
+            .env_remove("CL")
+            .env_remove("_CL_")
+            .env_remove("CCC_OVERRIDE_OPTIONS");
+        command
+    }
+
+    #[test]
+    fn version_probe_preserves_outputs_requested_by_environment() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let database = work.path().join("probe.json");
+        let original = b"previous compilation database\n";
+        for (name, value) in [
+            ("CL", "/clang:-MJ /clang:probe.json"),
+            ("_CL_", "/clang:-MJ /clang:probe.json"),
+            ("CCC_OVERRIDE_OPTIONS", "^probe.json ^-MJ"),
+        ] {
+            fs::write(&database, original).unwrap();
+            let mut command = native_version_command();
+            command.current_dir(work.path()).env(name, value);
+            if name != "CCC_OVERRIDE_OPTIONS" {
+                command.arg("--driver-mode=cl");
+            }
+            require_clang_version(command).unwrap();
+            assert_eq!(fs::read(&database).unwrap(), original, "{name}");
+        }
+    }
+
+    #[test]
+    fn version_probe_ignores_default_configuration_without_changing_files() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let config = work.path().join("x86_64-unknown-linux-gnu-clang.cfg");
+        let command = || {
+            let mut command = native_version_command();
+            command
+                .current_dir(work.path())
+                .arg("--target=x86_64-unknown-linux-gnu")
+                .arg(format!("--config-user-dir={}", work.path().display()))
+                .arg(format!("--config-system-dir={}", work.path().display()))
+                .env_remove("CLANG_NO_DEFAULT_CONFIG");
+            command
+        };
+        // Establish that this real compiler loads the selected default config.
+        fs::write(&config, "--lyra-version-probe-invalid\n").unwrap();
+        let control = command().arg("--version").output().unwrap();
+        assert!(!control.status.success());
+        assert!(String::from_utf8_lossy(&control.stderr).contains("--lyra-version-probe-invalid"));
+
+        let contents = "-MJ probe.json\n";
+        fs::write(&config, contents).unwrap();
+        let database = work.path().join("probe.json");
+        let original = b"previous compilation database\n";
+        fs::write(&database, original).unwrap();
+        require_clang_version(command()).unwrap();
+        assert_eq!(fs::read(&database).unwrap(), original);
+        assert_eq!(fs::read_to_string(&config).unwrap(), contents);
     }
 
     #[test]
