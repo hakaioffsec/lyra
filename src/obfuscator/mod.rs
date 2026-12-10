@@ -58,8 +58,8 @@ impl<'ctx> Obfuscator<'ctx> {
         array_encoding::apply(self.context, &mut self.module)
     }
 
-    pub fn apply_string_encryption(&mut self) -> Result<()> {
-        string_encryption::apply(self.context, &mut self.module)?;
+    pub fn apply_string_encryption(&mut self, wide_globals: &[String]) -> Result<()> {
+        string_encryption::apply(self.context, &mut self.module, wide_globals)?;
         Ok(())
     }
 

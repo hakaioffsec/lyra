@@ -26,22 +26,25 @@ class ClangToolchainTests(unittest.TestCase):
             if os.name != "nt":
                 cases.append((["--clang-target", TARGETS[0], "--mingw-prefix", str(root)],
                               "requires native x86-64 Windows execution"))
-            for script in ("ci_smoke.py", "clang_smoke.py"):
-                selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
-                                       "--mingw-prefix", str(root)], "supports only --suite clang or pch")]
-                                    if script == "ci_smoke.py" else [])
-                for index, (flags, diagnostic) in enumerate(selected):
-                    with self.subTest(script=script, flags=flags):
-                        output = root / f"{script}-{index}"
-                        command = [sys.executable, ROOT / "scripts" / script,
-                                   "--output", output]
-                        if script == "ci_smoke.py":
-                            command += ["--suite", "clang"]
-                        result = subprocess.run([*map(str, command), *flags], capture_output=True,
-                                                text=True, timeout=10)
-                        self.assertEqual(result.returncode, 2, result.stderr)
-                        self.assertIn(diagnostic, result.stderr)
-                        self.assertFalse(output.exists())
+            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings")),
+                                   ("clang_smoke.py", (None,))):
+                for suite in suites:
+                    selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
+                                           "--mingw-prefix", str(root)],
+                                          "supports only --suite clang, pch, or wide-strings")]
+                                        if script == "ci_smoke.py" else [])
+                    for index, (flags, diagnostic) in enumerate(selected):
+                        with self.subTest(script=script, suite=suite, flags=flags):
+                            output = root / f"{script}-{suite}-{index}"
+                            command = [sys.executable, ROOT / "scripts" / script,
+                                       "--output", output]
+                            if suite is not None:
+                                command += ["--suite", suite]
+                            result = subprocess.run([*map(str, command), *flags], capture_output=True,
+                                                    text=True, timeout=10)
+                            self.assertEqual(result.returncode, 2, result.stderr)
+                            self.assertIn(diagnostic, result.stderr)
+                            self.assertFalse(output.exists())
 
     def test_crt_identity_distinguishes_the_two_target_labels(self):
         self.assertEqual(crt_imports(["KERNEL32.dll", "MSVCRT.dll"], TARGETS[0]), ["MSVCRT.dll"])

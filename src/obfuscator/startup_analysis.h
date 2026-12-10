@@ -14,10 +14,14 @@
 
 namespace lyra {
 inline bool startupSection(llvm::StringRef S) {
-  return S.starts_with(".init_array") || S.starts_with(".preinit_array") ||
-         S.starts_with(".fini_array") || S.starts_with(".CRT") ||
-         S.contains("mod_init") || S.contains("mod_term") ||
-         S == ".text.lyra.preinit" || S == "__TEXT,__lyra_preinit";
+  if (S.starts_with(".init_array") || S.starts_with(".preinit_array") ||
+      S.starts_with(".fini_array") || S.starts_with(".CRT") ||
+      S.contains("mod_init") || S.contains("mod_term") ||
+      S == ".text.lyra.preinit")
+    return true;
+  const auto Parts = S.split(',');
+  return Parts.first.trim() == "__TEXT" &&
+         Parts.second.split(',').first.trim() == "__lyra_preinit";
 }
 
 // Follow bodies and constant/global initializer tables, not just call edges:

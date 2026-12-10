@@ -1320,6 +1320,17 @@ mod tests {
         for invalid in ["", "nul\0name", &"雪".repeat(1366)] {
             assert!(parse_obfuscate_flags(&[format!("--include-function={invalid}")]).is_err());
         }
+        for invalid in ["", "nul\0name", &"雪".repeat(1366)] {
+            assert!(parse_obfuscate_flags(&[
+                "--string-enc".into(),
+                format!("--wide-string-global={invalid}"),
+            ])
+            .is_err());
+        }
+        assert!(parse_obfuscate_flags(&["--wide-string-global=wide".into()]).is_err());
+        let mut too_many = vec!["--string-enc".to_owned()];
+        too_many.extend((0..257).map(|_| "--wide-string-global=wide".to_owned()));
+        assert!(parse_obfuscate_flags(&too_many).is_err());
     }
 
     #[test]

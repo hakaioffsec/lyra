@@ -14,14 +14,22 @@ const MAX_NAMES: usize = 256;
 const MAX_NAME_BYTES: usize = 4096;
 
 pub(crate) fn validate_names(names: &[String]) -> Result<()> {
+    validate_selector_names(names, "function")
+}
+
+pub(crate) fn validate_wide_names(names: &[String]) -> Result<()> {
+    validate_selector_names(names, "wide-string-global")
+}
+
+fn validate_selector_names(names: &[String], kind: &str) -> Result<()> {
     anyhow::ensure!(
         names.len() <= MAX_NAMES,
-        "at most 256 names per function selector list"
+        "at most 256 names per {kind} selector list"
     );
     for name in names {
         anyhow::ensure!(
             !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.contains('\0'),
-            "function selectors must contain 1..4096 UTF-8 bytes without NUL"
+            "{kind} selectors must contain 1..4096 UTF-8 bytes without NUL"
         );
     }
     Ok(())
