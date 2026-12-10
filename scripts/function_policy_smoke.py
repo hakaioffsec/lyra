@@ -331,10 +331,12 @@ def main():
     parser.add_argument("--llvm-bin", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not args.output.is_absolute() or args.output.exists():
-        parser.error("use a new absolute output directory")
-    args.output.mkdir(parents=True)
-    runner = Runner(args.output, args.llvm_bin, args.lyra)
+    output = args.output.resolve()
+    if (not args.output.is_absolute() or output.exists()
+            or output.is_relative_to(ROOT / "tests/function_policy_project")):
+        parser.error("--output must be a new absolute directory outside the source fixture")
+    output.mkdir(parents=True)
+    runner = Runner(output, args.llvm_bin, args.lyra)
     try:
         run_suite(runner)
     finally:
