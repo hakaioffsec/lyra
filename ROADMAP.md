@@ -118,8 +118,10 @@ measured costs for each addition.
   prepared static-LLVM LLD. Link-time optimization can simplify transformations;
   keep native archive/shared-library qualification separate from source coverage.
   ThinLTO, fat objects and automatic build-system IPO need separate contracts.
-- Extend modules/header units and offloading only with real build-system and
-  native regressions; do not ignore unsupported flags.
+- Extend modules/header units only with real build-system and native regressions;
+  do not ignore unsupported flags.
+- GPU offloading is parked. Revisit only for concrete workload demand, with
+  native device correctness and cost qualification.
 
 ### Highest-value transformation candidates
 
@@ -149,9 +151,10 @@ measured costs for each addition.
   memory secrecy after decoding.
 - Add eligible UTF-16/UTF-32 string coverage, particularly for Windows and C++;
   recognize literal storage without treating arbitrary integer arrays as strings.
-- Evaluate constant-argument specialization as a bounded alternative cloning mode,
-  not a new stage or a reason to change argument evaluation. Check that useful
-  variants survive optimization and justify their code-size cost.
+- Constant-argument specialization is parked. Revisit only when representative
+  workloads show repeatable runtime gains that justify retained code growth across
+  supported targets. It would remain a bounded alternative cloning mode, not a
+  new stage or a reason to change argument evaluation.
 - Investigate broader VM operations and outlining regions only with semantic
   proofs and optimized runtime tests. Preserve current conservative exclusions.
 - Explore richer integer representations/nonlinear MBA as an alternative mode,
