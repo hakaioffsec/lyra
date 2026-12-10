@@ -149,8 +149,11 @@ measured costs for each addition.
 - Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
   Rust `'static` references, thread safety and startup boundaries. Do not promise
   memory secrecy after decoding.
-- Add eligible UTF-16/UTF-32 string coverage, particularly for Windows and C++;
-  recognize literal storage without treating arbitrary integer arrays as strings.
+- Explicit wide-global selection extends string encryption to bounded local
+  i16/i32 arrays for UTF-16/UTF-32 code units, without guessing which integer
+  arrays are strings. Startup, TLS, shared-storage and function exclusions still
+  win. Automatic discovery and wide struct fields remain outside the
+  [supported subset](AGENTS.md#wide-string-qualification).
 - Constant-argument specialization is parked. Revisit only when representative
   workloads show repeatable runtime gains that justify retained code growth across
   supported targets. It would remain a bounded alternative cloning mode, not a

@@ -24,8 +24,8 @@ def configuration(parser, args, suite):
         return None
     if args.clang_target is None or args.mingw_prefix is None:
         parser.error("--clang-target and --mingw-prefix must be supplied together")
-    if suite not in ("clang", "pch"):
-        parser.error("--clang-target supports only --suite clang or pch")
+    if suite not in ("clang", "pch", "wide-strings"):
+        parser.error("--clang-target supports only --suite clang, pch, or wide-strings")
     if not args.mingw_prefix.is_absolute():
         parser.error("--mingw-prefix must be absolute")
     if not args.mingw_prefix.is_dir():

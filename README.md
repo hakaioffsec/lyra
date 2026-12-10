@@ -389,7 +389,7 @@ mean every function will be transformed.
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
 | `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies. |
-| `--string-enc` | Encrypt eligible strings and decrypt them at startup. |
+| `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt them at startup. |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
 | `--block-outline` | Move eligible blocks into separate helper functions. |
@@ -413,6 +413,12 @@ With `--virtualize`, add `--vm-superinstructions` to fuse bounded adjacent integ
 operations or compare/branch pairs into shared handlers. This removes interpreter
 dispatches and temporary registers, not source operations. It is a VM modifier,
 not a sixteenth pass; code-size and runtime effects depend on the workload.
+
+With `--string-enc`, repeat `--wide-string-global NAME` to add eligible UTF-16/
+UTF-32 storage by exact LLVM global name. In a profile, enable `string-enc` in
+`passes` and list names in `wide-string-globals`. This adds wide arrays to normal
+byte-string handling; it does not restrict that legacy handling or override
+exclusions. See [wide-string limits](AGENTS.md#wide-string-qualification).
 
 Array encoding supports closed local integer arrays on x86-64/AArch64, without
 a startup decryptor or shared plaintext cache. Escaping pointers, unknown readers,

@@ -141,8 +141,9 @@ review retained artifacts before publishing them for paths or private inputs.
 
 ### Windows GNU C/C++ qualification
 
-On native x86-64 Windows, run both `--suite clang` and `--suite pch` with
-`--clang-target x86_64-pc-windows-gnu --mingw-prefix "<absolute-msvcrt-prefix>"`.
+On native x86-64 Windows, run `--suite clang`, `--suite pch` and
+`--suite wide-strings` with `--clang-target x86_64-pc-windows-gnu`
+and `--mingw-prefix "<absolute-msvcrt-prefix>"`.
 Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. Both providers
 must be genuine LLVM-MinGW 23.1.6 installations; the prepared Lyra SDK still
 supplies Clang and patched code generation. Use a new absolute output directory
@@ -167,19 +168,20 @@ Bound each selector list to 256 entries and names to 1–4096 UTF-8 bytes withou
 NUL. Preserve whitespace, quotes, Unicode, leading hyphens and long common prefixes.
 
 Version-1 JSON profiles require `version`, `seed` and `passes`; optional arrays
-are `import-map`, `include-functions` and `exclude-functions`. Pass names omit
-the leading `--`. Limit profiles to 4 MiB and reject duplicate/unknown object
-keys, pass names and invalid types. CLI-enabled passes, selectors and mappings
-are additive; explicit CLI seeds win. Validate the effective configuration,
-including existing MBA/import/VM dependencies, before input mutation. Resolve
-profiles once and forward effective arguments with the shared quoting codec,
+are `import-map`, `include-functions`, `exclude-functions` and
+`wide-string-globals`. Pass names omit the leading `--`. Limit profiles to 4 MiB
+and reject duplicate/unknown object keys, pass names and invalid types.
+CLI-enabled passes, selectors and mappings are additive; explicit CLI seeds win.
+Validate the effective configuration, including MBA/import/VM and wide-string
+dependencies, before input mutation. Resolve profiles once and forward effective
+arguments with the shared quoting codec,
 never shell execution or whitespace splitting. Protect profile/output aliases
 and profiles in Cargo cleanup directories.
 Cargo cleanup-directory discovery uses authoritative Cargo metadata; that query
 retains Cargo's potential lockfile/cache effects. Reject unsafe profile locations
 before cleanup/build, rather than promising the query has no Cargo side effects.
 
-Selection only restricts eligibility; it never changes pass order, existing
+Function selection only restricts eligibility; it never changes pass order, existing
 budgets, ABI/effect contracts or source names. Source-authored function attributes
 `lyra.no_obfuscate` remain persistent opt-outs. Policy-added attributes and
 protected-global metadata of that name are temporary and must be restored on
@@ -197,6 +199,48 @@ these checks. Controls must demonstrate actual unfiltered changes before claimin
 that selection preserves a body or storage; selected neighbors must still change.
 Keep native results, quoted-name Cargo/Clang forwarding, profile/CLI equivalence,
 seed and exclusion precedence, invalid-profile sentinels, and source opt-outs.
+
+### Wide-string qualification
+
+`--wide-string-global NAME` and the version-1 profile's `wide-string-globals`
+list explicitly identify intended wide-string storage. They require effective
+`--string-enc` after profile/CLI merging. Reuse exact UTF-8 name limits: at most
+256 entries, 1–4096 bytes each without NUL, with lossless quoting/forwarding.
+Missing names are no-matches, not errors or transformations. Compiler-global
+names may be mangled or change between builds; these are not source-name patterns.
+LLVM can represent literals and ordinary integer arrays identically, so do not
+infer author intent from width, terminators, contents or `.str` names.
+
+Only explicitly selected, defined, constant, private/internal, non-COMDAT bare
+`i16`/`i32` ConstantDataArray globals qualify. Require an explicit x86_64,
+aarch64 or arm64 module target, little-endian DataLayout, AS0 64-bit pointers,
+contiguous two/four-byte element allocation and matching array allocation.
+Missing, big-endian, padded or unsupported layouts remain unchanged. Existing
+function/data opt-outs, TLS, pre-constructor dependencies, protected constructor
+tables and already-array-encoded globals remain excluded. Selection never
+overrides those contracts or converts unsupported storage into eligible storage.
+
+Preserve the array type, alignment, linkage, address identity and exact code-unit
+bits, including embedded zeros and surrogate units. Reuse the bytewise startup
+decoder with the correct byte length; never call i8-only string accessors on
+wide values. This is not Unicode validation or transcoding. Bound retained wide
+work cumulatively to eight globals/module, 1–256 code units/global and 4096
+bytes/module; repeated application must not re-encode or evade those budgets.
+Report actual successful `encrypted_wide16_arrays`, `encrypted_wide32_arrays`
+and `encrypted_wide_bytes`, not names matched or unsupported skips.
+
+The list only extends the existing string stage: legacy i8/byte-struct handling
+and its empty-list seed stream stay unchanged. Wide struct fields remain outside
+this subset. Rust may lower wide source data as byte aggregates already handled
+by the legacy path; do not count those as newly qualified typed-wide coverage.
+No additional pass or runtime secrecy guarantee is introduced.
+
+Run `python3 scripts/ci_smoke.py --suite wide-strings --lyra <lyra> --output <new-directory>`
+with the prepared SDK environment. Native checks must preserve expected code
+units, pointer identity, startup/TLS behavior, unselected controls and profile/
+CLI equivalence. Check optimized target-object bytes separately from reference
+data embedded in the test driver. Retain standalone and composed fixed-seed
+coverage without changing existing generic profiles or using dummy import maps.
 
 ### Rust dylib qualification
 
@@ -809,9 +853,14 @@ environment; it is not a general local installer.
   and dependencies of priority-zero global constructors that may precede decryption.
   Annotate each cross-module pre-constructor entry definition with
   `#[unsafe(link_section = ".text.lyra.preinit")]` and `#[inline(never)]` so its
-  boundary survives. Preserve transitive helpers/data; ordinary strings stay eligible.
+  boundary survives. On Mach-O use
+  `__TEXT,__lyra_preinit,regular,pure_instructions` for the executable section.
+  Match the segment/section pair independently of its attributes, not lookalike
+  names. Preserve transitive helpers/data; ordinary strings stay eligible.
   Coverage distinguishes `thread_local` and `preinit_dependency` exclusions and
   reports `initialization_policy: 1` for this policy.
+  Explicit wide-array selection additionally follows the
+  [wide-string contract](#wide-string-qualification); it does not weaken this policy.
 - `LYRA_AUDIT_SCRIPT`/`LYRA_AUDIT_PYTHON` is optional inspection of original inputs.
   Do not make normal standalone operation depend on an audit controller or Python.
 

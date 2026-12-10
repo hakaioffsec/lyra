@@ -898,7 +898,12 @@ mod tests {
         ] {
             unchanged(&format!("{BASIC}\n@callbacks = internal global [1 x ptr] [ptr @consumer]\n@entry = global ptr @callbacks, section \"{section}\""), "startup_dependency");
         }
-        for section in [".text.lyra.preinit", "__TEXT,__lyra_preinit"] {
+        for section in [
+            ".text.lyra.preinit",
+            "__TEXT,__lyra_preinit",
+            "__TEXT,__lyra_preinit,regular,pure_instructions",
+            " __TEXT , __lyra_preinit ,regular,pure_instructions",
+        ] {
             unchanged(
                 &BASIC.replace(
                     "@consumer(i32 %x) {",
@@ -906,6 +911,22 @@ mod tests {
                 ),
                 "startup_dependency",
             );
+        }
+        for section in [
+            "__TEXT,__lyra_preinitx,regular,pure_instructions",
+            "__DATA,__lyra_preinit",
+        ] {
+            let context = Context::create();
+            let mut module = linux(
+                &context,
+                &BASIC.replace(
+                    "@consumer(i32 %x) {",
+                    &format!("@consumer(i32 %x) section \"{section}\" {{"),
+                ),
+            );
+            let report = run(&mut module, &maps(&["hidden=anchor"]), 42);
+            assert_eq!(report.counts.transformed, 1, "{section}");
+            assert_eq!(report.calls_rewritten, 1);
         }
         unchanged(
             &BASIC.replace(

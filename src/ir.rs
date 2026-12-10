@@ -41,6 +41,9 @@ pub(crate) struct PassOptions {
     /// Encrypt eligible local strings with a global-constructor decrypt stub.
     #[arg(long)]
     pub(crate) string_enc: bool,
+    /// Select exact LLVM global names for typed wide storage; requires --string-enc.
+    #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+    pub(crate) wide_string_global: Vec<String>,
     /// Interpret eligible bounded functions as seeded instruction bytecode.
     #[arg(long)]
     pub(crate) virtualize: bool,
@@ -93,6 +96,11 @@ impl PassOptions {
         );
         crate::selection::validate_names(&self.include_function)?;
         crate::selection::validate_names(&self.exclude_function)?;
+        crate::selection::validate_wide_names(&self.wide_string_global)?;
+        anyhow::ensure!(
+            self.wide_string_global.is_empty() || self.string_enc,
+            "--wide-string-global requires --string-enc"
+        );
         anyhow::ensure!(
             !(self.mba && self.mba_advanced),
             "--mba and --mba-advanced are mutually exclusive"
@@ -123,6 +131,8 @@ impl PassOptions {
         crate::selection::validate_names(&profile.exclude_functions)?;
         crate::selection::validate_names(&self.include_function)?;
         crate::selection::validate_names(&self.exclude_function)?;
+        crate::selection::validate_wide_names(&profile.wide_string_globals)?;
+        crate::selection::validate_wide_names(&self.wide_string_global)?;
         let allowed = Self::default().switches();
         let mut seen = std::collections::HashSet::new();
         let mut flags = Vec::new();
@@ -138,6 +148,7 @@ impl PassOptions {
             ("--import-map", &profile.import_map),
             ("--include-function", &profile.include_functions),
             ("--exclude-function", &profile.exclude_functions),
+            ("--wide-string-global", &profile.wide_string_globals),
         ] {
             flags.extend(values.iter().map(|value| format!("{flag}={value}")));
         }
@@ -210,6 +221,11 @@ impl PassOptions {
             self.exclude_function
                 .iter()
                 .map(|name| format!("--exclude-function={name}")),
+        );
+        args.extend(
+            self.wide_string_global
+                .iter()
+                .map(|name| format!("--wide-string-global={name}")),
         );
         args
     }
@@ -455,7 +471,7 @@ fn process_file_as(
     }
     if passes.string_enc {
         obfuscator
-            .apply_string_encryption()
+            .apply_string_encryption(&passes.wide_string_global)
             .context("String encryption failed")?;
     }
     if passes.virtualize {
@@ -564,6 +580,148 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wide_profile_union_and_internal_transport_select_exact_storage() {
+        use inkwell::values::AnyValue;
+
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("input.ll");
+        let output = work.path().join("output.ll");
+        let profile = work.path().join("profile.json");
+        let names = [" profile 雪 ", "--quotes'\"\\雪", "unselected"];
+        let mut source = String::from(
+            "target triple = \"x86_64-unknown-linux-gnu\"\n\
+             target datalayout = \"e-p:64:64-i16:16-i32:32-i64:64-n8:16:32:64-S128\"\n",
+        );
+        for name in names {
+            let escaped: String = name.bytes().map(|byte| format!("\\{byte:02X}")).collect();
+            source.push_str(&format!(
+                "@\"{escaped}\" = private constant [4 x i16] [i16 65, i16 0, i16 55296, i16 65535], align 2\n"
+            ));
+        }
+        fs::write(&input, &source).unwrap();
+        let context = LLVMContext::create();
+        let original = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                source.as_bytes(),
+                "original",
+            ))
+            .unwrap();
+        for profile_enables_pass in [false, true] {
+            fs::write(
+                &profile,
+                serde_json::to_vec(&serde_json::json!({
+                    "version":1, "seed":7,
+                    "passes":if profile_enables_pass { vec!["string-enc"] } else { vec![] },
+                    "wide-string-globals":[names[0]],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            for separate_value in [false, true] {
+                let mut raw = vec![
+                    "lyra ir".to_owned(),
+                    "--input".into(),
+                    input.to_str().unwrap().into(),
+                    "--output".into(),
+                    output.to_str().unwrap().into(),
+                    "--profile".into(),
+                    profile.to_str().unwrap().into(),
+                ];
+                if !profile_enables_pass {
+                    raw.push("--string-enc".into());
+                }
+                if separate_value {
+                    raw.extend(["--wide-string-global".into(), names[1].into()]);
+                } else {
+                    raw.push(format!("--wide-string-global={}", names[1]));
+                }
+                let mut args = IrArgs::try_parse_from(raw).unwrap();
+                args.passes.resolve_profile(None).unwrap();
+                let transported = crate::argument_codec::decode(
+                    &crate::argument_codec::encode(&args.passes.internal_args()).unwrap(),
+                )
+                .unwrap();
+                let transported = if separate_value {
+                    transported
+                        .into_iter()
+                        .flat_map(|flag| {
+                            if let Some(name) = flag.strip_prefix("--wide-string-global=") {
+                                vec!["--wide-string-global".to_owned(), name.to_owned()]
+                            } else {
+                                vec![flag]
+                            }
+                        })
+                        .collect()
+                } else {
+                    transported
+                };
+                let internal = crate::parse_obfuscate_flags(&transported).unwrap();
+                for passes in [&args.passes, &internal] {
+                    process_file(&input, &output, passes, false).unwrap();
+                    let transformed = context
+                        .create_module_from_ir(MemoryBuffer::create_from_file(&output).unwrap())
+                        .unwrap();
+                    transformed.verify().unwrap();
+                    for (index, name) in names.iter().enumerate() {
+                        let before = original.get_global(name).unwrap();
+                        let after = transformed.get_global(name).unwrap();
+                        assert_eq!(
+                            before.get_initializer().unwrap().get_type(),
+                            after.get_initializer().unwrap().get_type(),
+                        );
+                        assert_eq!(before.get_alignment(), after.get_alignment());
+                        let unchanged = before
+                            .get_initializer()
+                            .unwrap()
+                            .print_to_string()
+                            .to_string()
+                            == after
+                                .get_initializer()
+                                .unwrap()
+                                .print_to_string()
+                                .to_string();
+                        assert_eq!(unchanged, index == 2, "{name}");
+                    }
+                    assert_eq!(fs::read_to_string(&input).unwrap(), source);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_wide_cli_options_fail_before_loading_or_creating_files() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("missing.ll");
+        let output = work.path().join("new/output.ll");
+        let mut cases = vec![vec!["--wide-string-global=wide".to_owned()]];
+        for invalid in ["".to_owned(), "nul\0name".into(), "雪".repeat(1366)] {
+            cases.push(vec![
+                "--string-enc".into(),
+                format!("--wide-string-global={invalid}"),
+            ]);
+        }
+        let mut too_many = vec!["--string-enc".to_owned()];
+        too_many.extend((0..257).map(|_| "--wide-string-global=wide".to_owned()));
+        cases.push(too_many);
+        for flags in cases {
+            let mut raw = vec![
+                OsString::from("--input"),
+                input.clone().into_os_string(),
+                OsString::from("--output"),
+                output.clone().into_os_string(),
+            ];
+            raw.extend(flags.into_iter().map(OsString::from));
+            let error = run(&raw).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("wide-string-global"),
+                "{error:#}"
+            );
+            assert!(!input.exists());
+            assert!(!output.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
     fn profiles_merge_effective_options_and_explicit_seed_wins() {
         let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
         let profile = work.path().join("profile with spaces.json");
@@ -657,6 +815,11 @@ mod tests {
             serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":["nul\u{0}name"]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":["雪".repeat(1366)]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":vec!["x";257]}),
+            serde_json::json!({"version":1,"seed":7,"passes":[],"wide-string-globals":["wide"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":[""]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":["nul\u{0}name"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":["雪".repeat(1366)]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":vec!["x";257]}),
         ];
         for document in invalid {
             let bytes = serde_json::to_vec(&document).unwrap();
@@ -688,6 +851,14 @@ mod tests {
                 serde_json::json!({"version":1,"seed":7,"passes":["import-obfuscate"],"import-map":["target=anchor"]}),
                 "--import-map=target=other".into(),
             ),
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":vec!["x";256]}),
+                "--wide-string-global=last".into(),
+            ),
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":[]}),
+                "--wide-string-global=wide".into(),
+            ),
             (valid, format!("--exclude-function={}", "x".repeat(4097))),
         ] {
             fs::write(&profile, serde_json::to_vec(&base).unwrap()).unwrap();
@@ -709,7 +880,8 @@ mod tests {
     fn profile_output_aliases_fail_before_creating_directories_or_loading_ir() {
         let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
         let profile = work.path().join("profile.json");
-        let content = br#"{"version":1,"seed":7,"passes":[]}"#;
+        let content =
+            br#"{"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":["wide"]}"#;
         fs::write(&profile, content).unwrap();
         let hardlink = work.path().join("hardlink.json");
         fs::hard_link(&profile, &hardlink).unwrap();

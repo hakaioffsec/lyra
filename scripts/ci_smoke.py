@@ -2573,7 +2573,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding",
+                                           "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2623,6 +2623,10 @@ def main():
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
     runner = Runner(args.output, llvm_bin, args.lyra.resolve(), clang_toolchain=toolchain)
     try:
+        if args.suite == "wide-strings":
+            from wide_string_smoke import run_suite
+            run_suite(runner)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite == "clang":
             from clang_smoke import run_suite
             run_suite(runner)
@@ -2664,6 +2668,8 @@ def main():
                 run_dylib_suite(runner, full=args.suite == "full")
                 from function_policy_smoke import run_suite as run_policy_suite
                 run_policy_suite(runner)
+                from wide_string_smoke import run_suite as run_wide_string_suite
+                run_wide_string_suite(runner)
             if args.suite in ("smoke", "full", "pch"):
                 from pch_smoke import run_suite as run_pch_suite
                 from pch_cmake_smoke import run_suite as run_pch_cmake_suite

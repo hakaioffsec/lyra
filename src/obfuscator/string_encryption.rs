@@ -32,6 +32,7 @@
 use anyhow::{Context as _, Result};
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
+use inkwell::types::AsTypeRef;
 use inkwell::values::{
     ArrayValue, AsValueRef, BasicValueEnum, FunctionValue, GlobalValue, UnnamedAddress,
 };
@@ -52,22 +53,24 @@ struct EncryptedString<'ctx> {
     /// Number of bytes in the string (ciphertext length).
     len: u32,
     /// If the string lives inside a struct, the field index. `None` means
-    /// the global *is* a bare `[N x i8]` array.
+    /// the global is a bare byte or explicitly selected wide array.
     field_idx: Option<u32>,
 }
 
-pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+pub fn apply<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    wide_globals: &[String],
+) -> Result<()> {
     println!("[*] Applying String Encryption...");
 
-    let mut rng = seed::for_pass(
-        "string_encryption",
-        module.get_name().to_str().unwrap_or("module"),
-        module.get_source_file_name().to_str().unwrap_or(""),
-    );
     let mut encrypted: Vec<EncryptedString<'ctx>> = Vec::new();
     let mut array_count = 0usize;
     let mut struct_count = 0usize;
     let mut counts = coverage::enabled().then(Counts::default);
+    let mut wide16_count = 0usize;
+    let mut wide32_count = 0usize;
+    let mut wide_bytes = 0u32;
 
     // Snapshot globals up front - we will be adding new ones (key arrays)
     // and don't want them re-entered into the iteration.
@@ -76,6 +79,19 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     let protected_ctors = module
         .get_global("llvm.global_ctors")
         .is_some_and(super::util::is_protected_global);
+    let wide_plan = plan_wide(
+        context,
+        module,
+        &all_globals,
+        &preinit,
+        protected_ctors,
+        wide_globals,
+    );
+    let mut rng = seed::for_pass(
+        "string_encryption",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
 
     for global in all_globals {
         if let Some(counts) = counts.as_mut() {
@@ -108,6 +124,21 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         match init {
             // C-style: the initializer IS a const byte array
             BasicValueEnum::ArrayValue(arr) => {
+                if let Some(candidate) = wide_plan.iter().find(|plan| plan.global == global) {
+                    let record = encrypt_wide_global(context, module, candidate, &mut rng);
+                    wide_bytes += record.len;
+                    if candidate.element_bytes == 2 {
+                        wide16_count += 1;
+                    } else {
+                        wide32_count += 1;
+                    }
+                    encrypted.push(record);
+                    if let Some(counts) = counts.as_mut() {
+                        counts.eligible += 1;
+                        counts.transformed += 1;
+                    }
+                    continue;
+                }
                 if let Some(bytes) = string_bytes(&arr) {
                     if bytes.len() > 1 {
                         if let Some(counts) = counts.as_mut() {
@@ -217,8 +248,8 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     if let Some(counts) = counts {
         let bytes: u64 = encrypted.iter().map(|record| u64::from(record.len)).sum();
         let extra = format!(
-            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},",
-            array_count, struct_count, bytes
+            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},",
+            array_count, struct_count, bytes, wide16_count, wide32_count, wide_bytes
         );
         counts.emit(
             "string-enc",
@@ -233,10 +264,11 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     }
 
     println!(
-        "        ✓ Encrypted {} string(s) ({} array, {} struct-wrapped)",
+        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array)",
         encrypted.len(),
         array_count,
-        struct_count
+        struct_count,
+        wide16_count + wide32_count
     );
 
     // Shared decryptor: void decrypt(i8* ptr, i32 len, i8* key)
@@ -257,6 +289,21 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 // Candidate filtering
 // -----------------------------------------------------------------------------
 
+fn marked_preinit_section(section: &[u8]) -> bool {
+    if section == b".text.lyra.preinit" {
+        return true;
+    }
+    // Mach-O attributes follow the segment/section pair. They do not change
+    // the marker identity, and executable attributes matter to MCJIT.
+    let mut parts = section.split(|byte| *byte == b',');
+    parts
+        .next()
+        .is_some_and(|part| part.trim_ascii() == b"__TEXT")
+        && parts
+            .next()
+            .is_some_and(|part| part.trim_ascii() == b"__lyra_preinit")
+}
+
 /// Annotated entry points and priority-zero constructors may run before the
 /// generated decryptor: ordering between equal-priority constructors is undefined.
 /// Keep transitive data dependencies readable through calls, aliases and tables.
@@ -274,7 +321,7 @@ fn preinit_dependencies(module: &Module<'_>) -> HashSet<usize> {
         let section = unsafe { LLVMGetSection(raw) };
         if !section.is_null() {
             let section = unsafe { std::ffi::CStr::from_ptr(section) }.to_bytes();
-            if matches!(section, b".text.lyra.preinit" | b"__TEXT,__lyra_preinit") {
+            if marked_preinit_section(section) {
                 pending.push(raw);
             }
         }
@@ -410,6 +457,234 @@ fn string_bytes<'a>(arr: &'a ArrayValue<'a>) -> Option<&'a [u8]> {
         return None;
     }
     arr.as_const_string()
+}
+
+const WIDE_MARKER: &str = "lyra.string_wide";
+const MAX_WIDE_GLOBALS: usize = 8;
+const MAX_WIDE_UNITS: u64 = 256;
+const MAX_WIDE_BYTES: u32 = 4096;
+
+struct WideCandidate<'ctx> {
+    global: GlobalValue<'ctx>,
+    array: ArrayValue<'ctx>,
+    element_bytes: u32,
+    len: u32,
+}
+
+/// The returned metadata belongs to the context, not the temporary entry list.
+fn global_metadata(
+    global: GlobalValue<'_>,
+    kind: u32,
+) -> Option<llvm_sys::prelude::LLVMMetadataRef> {
+    unsafe {
+        use llvm_sys::core::{
+            LLVMDisposeValueMetadataEntries, LLVMGlobalCopyAllMetadata,
+            LLVMValueMetadataEntriesGetKind, LLVMValueMetadataEntriesGetMetadata,
+        };
+        let mut count = 0;
+        let entries = LLVMGlobalCopyAllMetadata(global.as_value_ref(), &mut count);
+        let metadata = (0..count).find_map(|index| {
+            (LLVMValueMetadataEntriesGetKind(entries, index as u32) == kind)
+                .then(|| LLVMValueMetadataEntriesGetMetadata(entries, index as u32))
+        });
+        LLVMDisposeValueMetadataEntries(entries);
+        metadata
+    }
+}
+
+/// Borrow LLVM's module layout; never construct an owning TargetData wrapper
+/// around it or infer a layout from the machine running this compiler.
+fn wide_target_data(module: &Module<'_>) -> Option<llvm_sys::target::LLVMTargetDataRef> {
+    let triple = module.get_triple();
+    let architecture = triple
+        .as_str()
+        .to_bytes()
+        .split(|byte| *byte == b'-')
+        .next()?;
+    if !matches!(architecture, b"x86_64" | b"aarch64" | b"arm64")
+        || module.get_data_layout().as_str().to_bytes().is_empty()
+    {
+        return None;
+    }
+    unsafe {
+        use llvm_sys::target::{
+            LLVMByteOrder, LLVMByteOrdering, LLVMGetModuleDataLayout, LLVMPointerSizeForAS,
+        };
+        let data = LLVMGetModuleDataLayout(module.as_mut_ptr());
+        (LLVMByteOrder(data) == LLVMByteOrdering::LLVMLittleEndian
+            && LLVMPointerSizeForAS(data, 0) == 8)
+            .then_some(data)
+    }
+}
+
+fn wide_storage<'ctx>(
+    global: GlobalValue<'ctx>,
+    data: llvm_sys::target::LLVMTargetDataRef,
+) -> Option<WideCandidate<'ctx>> {
+    use llvm_sys::core::{LLVMGetArrayLength2, LLVMGetPointerAddressSpace, LLVMTypeOf};
+    use llvm_sys::target::{LLVMABISizeOfType, LLVMStoreSizeOfType};
+
+    if unsafe { LLVMGetPointerAddressSpace(LLVMTypeOf(global.as_value_ref())) } != 0 {
+        return None;
+    }
+    let BasicValueEnum::ArrayValue(array) = global.get_initializer()? else {
+        return None;
+    };
+    let array_type = array.get_type();
+    let element = array_type.get_element_type();
+    if !element.is_int_type() {
+        return None;
+    }
+    let bits = element.into_int_type().get_bit_width();
+    if !matches!(bits, 16 | 32) {
+        return None;
+    }
+    let units = unsafe { LLVMGetArrayLength2(array_type.as_type_ref()) };
+    if !(1..=MAX_WIDE_UNITS).contains(&units) {
+        return None;
+    }
+    let element_bytes = bits / 8;
+    let len = units as u32 * element_bytes;
+    unsafe {
+        if LLVMABISizeOfType(data, element.as_type_ref()) != u64::from(element_bytes)
+            || LLVMStoreSizeOfType(data, element.as_type_ref()) != u64::from(element_bytes)
+            || LLVMABISizeOfType(data, array_type.as_type_ref()) != u64::from(len)
+        {
+            return None;
+        }
+    }
+    Some(WideCandidate {
+        global,
+        array,
+        element_bytes,
+        len,
+    })
+}
+
+/// Reserve the complete bounded wide workload before changing any initializer
+/// or drawing any keys. Selection never overrides the existing global policy.
+fn plan_wide<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    globals: &[GlobalValue<'ctx>],
+    preinit: &HashSet<usize>,
+    protected_ctors: bool,
+    names: &[String],
+) -> Vec<WideCandidate<'ctx>> {
+    use llvm_sys::core::{LLVMIsAConstantAggregateZero, LLVMIsAConstantDataArray};
+
+    if names.is_empty() || protected_ctors {
+        return Vec::new();
+    }
+    let Some(data) = wide_target_data(module) else {
+        return Vec::new();
+    };
+    let marker = context.get_kind_id(WIDE_MARKER);
+    let mut retained = HashSet::new();
+    let mut used_globals = 0usize;
+    let mut used_bytes = 0u32;
+    for &global in globals {
+        if global_metadata(global, marker).is_none() {
+            continue;
+        }
+        // Charge actual storage, never untrusted metadata operands. A malformed
+        // retained marker closes the wide budget rather than bypassing it.
+        let Some(storage) = wide_storage(global, data) else {
+            return Vec::new();
+        };
+        let initializer = storage.array.as_value_ref();
+        if unsafe {
+            LLVMIsAConstantDataArray(initializer).is_null()
+                && LLVMIsAConstantAggregateZero(initializer).is_null()
+        } {
+            return Vec::new();
+        }
+        used_globals += 1;
+        used_bytes += storage.len;
+        if used_globals >= MAX_WIDE_GLOBALS || used_bytes >= MAX_WIDE_BYTES {
+            return Vec::new();
+        }
+        retained.insert(global);
+    }
+
+    let mut planned = Vec::new();
+    for &global in globals {
+        if retained.contains(&global)
+            || !names
+                .iter()
+                .any(|name| global.get_name().to_bytes() == name.as_bytes())
+            || !global.is_constant()
+            || global_exclusion(&global).is_some()
+            || preinit.contains(&(global.as_value_ref() as usize))
+        {
+            continue;
+        }
+        let Some(storage) = wide_storage(global, data) else {
+            continue;
+        };
+        if unsafe { LLVMIsAConstantDataArray(storage.array.as_value_ref()) }.is_null()
+            || used_bytes + storage.len > MAX_WIDE_BYTES
+        {
+            continue;
+        }
+        used_globals += 1;
+        used_bytes += storage.len;
+        planned.push(storage);
+        if used_globals == MAX_WIDE_GLOBALS || used_bytes == MAX_WIDE_BYTES {
+            break;
+        }
+    }
+    planned
+}
+
+fn encrypt_wide_global<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    candidate: &WideCandidate<'ctx>,
+    rng: &mut impl Rng,
+) -> EncryptedString<'ctx> {
+    use llvm_sys::core::{LLVMConstIntGetZExtValue, LLVMGetAggregateElement};
+
+    let int_type = candidate
+        .array
+        .get_type()
+        .get_element_type()
+        .into_int_type();
+    let units = candidate.len / candidate.element_bytes;
+    let mut key = Vec::with_capacity(candidate.len as usize);
+    let mut ciphertext = Vec::with_capacity(units as usize);
+    for index in 0..units {
+        let mut value = unsafe {
+            LLVMConstIntGetZExtValue(LLVMGetAggregateElement(
+                candidate.array.as_value_ref(),
+                index,
+            ))
+        };
+        // Eligibility established little-endian, contiguous storage. Extract
+        // and rebuild integer bits explicitly, independent of host byte order.
+        for byte in 0..candidate.element_bytes {
+            let mut random = [0u8; 1];
+            rng.fill_bytes(&mut random);
+            let byte_key = if random[0] == 0 { 0xA5 } else { random[0] };
+            key.push(byte_key);
+            value ^= u64::from(byte_key) << (byte * 8);
+        }
+        ciphertext.push(int_type.const_int(value, false));
+    }
+    candidate
+        .global
+        .set_initializer(&int_type.const_array(&ciphertext));
+    make_writable(&candidate.global);
+    candidate
+        .global
+        .set_metadata(context.metadata_node(&[]), context.get_kind_id(WIDE_MARKER));
+    let key_global = create_key_global(context, module, &candidate.global, 0, &key);
+    EncryptedString {
+        global: candidate.global,
+        key_global,
+        len: candidate.len,
+        field_idx: None,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -793,7 +1068,7 @@ mod tests {
             .get_functions()
             .map(|function| (function, function.print_to_string()))
             .collect();
-        apply(&context, &mut module).unwrap();
+        apply(&context, &mut module, &[]).unwrap();
         module.verify().unwrap();
         for (global, before, initializer) in globals {
             if matches!(global.get_name().to_str(), Ok("protected" | "wrapped")) {
@@ -862,7 +1137,7 @@ mod tests {
             "#,
         );
         let before = module.print_to_string();
-        apply(&context, &mut module).unwrap();
+        apply(&context, &mut module, &[]).unwrap();
         assert_eq!(module.print_to_string(), before);
     }
 
@@ -907,7 +1182,7 @@ mod tests {
             })
             .into_iter()
             .collect();
-        apply(&context, &mut module).unwrap();
+        apply(&context, &mut module, &[]).unwrap();
         module.verify().unwrap();
         for (global, initializer, linkage, visibility, comdat) in protected {
             assert_eq!(global.get_initializer(), initializer);
@@ -939,7 +1214,7 @@ mod tests {
                      define ptr @{name}() {{ ret ptr @inline_text }}\n"
                 ),
             );
-            apply(&context, &mut module).unwrap();
+            apply(&context, &mut module, &[]).unwrap();
             units.push(module);
         }
         let mut linked = units.remove(0);
@@ -1013,7 +1288,7 @@ mod tests {
         let normal = module.get_global("normal_text").unwrap();
         let early_initializer = early.get_initializer();
         let normal_initializer = normal.get_initializer();
-        apply(&context, &mut module).unwrap();
+        apply(&context, &mut module, &[]).unwrap();
         module.verify().unwrap();
         assert_eq!(early.get_initializer(), early_initializer);
         assert!(early.is_constant());
@@ -1054,6 +1329,549 @@ mod tests {
                     .call(),
                 1
             );
+        }
+    }
+
+    fn wide_names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn wide_array(name: &str, bits: u32, units: usize) -> String {
+        let values = (0..units)
+            .map(|index| format!("i{bits} {}", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("@{name} = internal constant [{units} x i{bits}] [{values}]\n")
+    }
+
+    fn constructor_names(module: &Module<'_>) -> Vec<String> {
+        let constructors = module
+            .get_global("llvm.global_ctors")
+            .unwrap()
+            .get_initializer()
+            .unwrap()
+            .into_array_value();
+        let mut names: Vec<_> = (0..constructors.get_type().len())
+            .map(|index| unsafe {
+                use llvm_sys::core::{LLVMConstIntGetZExtValue, LLVMGetAggregateElement};
+                let entry = LLVMGetAggregateElement(constructors.as_value_ref(), index);
+                let priority = LLVMConstIntGetZExtValue(LLVMGetAggregateElement(entry, 0));
+                let function = FunctionValue::new(LLVMGetAggregateElement(entry, 1)).unwrap();
+                (priority, function.get_name().to_str().unwrap().to_owned())
+            })
+            .collect();
+        names.sort_by_key(|(priority, _)| *priority);
+        names.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn selected_wide_storage_preserves_native_bits_type_alignment_and_identity() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @wide16 = private unnamed_addr constant [6 x i16]
+                [i16 65, i16 0, i16 55296, i16 56320, i16 65535, i16 0], align 16, !user.tag !0
+            @wide32 = internal constant [6 x i32]
+                [i32 65, i32 0, i32 128512, i32 55296, i32 4294967295, i32 0], align 32, !user.tag !0
+            @numeric16 = internal constant [6 x i16]
+                [i16 65, i16 0, i16 55296, i16 56320, i16 65535, i16 0]
+            @numeric32 = internal constant [6 x i32]
+                [i32 65, i32 0, i32 128512, i32 55296, i32 4294967295, i32 0]
+            @addresses = internal constant [2 x ptr] [ptr @wide16, ptr @wide32]
+            define ptr @address16() { ret ptr @wide16 }
+            define ptr @address32() { ret ptr @wide32 }
+            define ptr @indirect16() { %p = load ptr, ptr @addresses ret ptr %p }
+            !0 = !{i32 73}
+            "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        let tag = context.get_kind_id("user.tag");
+        let selected: Vec<_> = ["wide16", "wide32"]
+            .map(|name| {
+                let global = module.get_global(name).unwrap();
+                (
+                    name,
+                    global,
+                    global.get_initializer(),
+                    global.get_value_type(),
+                    global.get_alignment(),
+                    global.get_linkage(),
+                    global_metadata(global, tag),
+                )
+            })
+            .into_iter()
+            .collect();
+        let controls: Vec<_> = ["numeric16", "numeric32", "addresses"]
+            .map(|name| {
+                let global = module.get_global(name).unwrap();
+                (global, global.print_to_string())
+            })
+            .into_iter()
+            .collect();
+
+        // Merely having a supported layout never opts numeric storage in.
+        let untouched = module.print_to_string();
+        apply(&context, &mut module, &[]).unwrap();
+        assert_eq!(module.print_to_string(), untouched);
+        apply(
+            &context,
+            &mut module,
+            &wide_names(&["wide16", "wide32", "wide16", "missing"]),
+        )
+        .unwrap();
+        module.verify().unwrap();
+        for (name, global, initializer, ty, alignment, linkage, metadata) in selected {
+            assert_eq!(module.get_global(name), Some(global));
+            assert_eq!(global.get_value_type(), ty);
+            assert_ne!(global.get_initializer(), initializer);
+            assert_eq!(
+                global
+                    .get_initializer()
+                    .unwrap()
+                    .into_array_value()
+                    .get_type()
+                    .as_type_ref(),
+                ty.as_type_ref()
+            );
+            assert_eq!(global.get_alignment(), alignment);
+            assert_eq!(global.get_linkage(), linkage);
+            assert_eq!(global_metadata(global, tag), metadata);
+            assert!(global_metadata(global, context.get_kind_id(WIDE_MARKER)).is_some());
+            assert!(!global.is_constant());
+            assert_eq!(global.get_unnamed_address(), UnnamedAddress::None);
+            let ret = module
+                .get_function(if name == "wide16" {
+                    "address16"
+                } else {
+                    "address32"
+                })
+                .unwrap()
+                .get_first_basic_block()
+                .unwrap()
+                .get_terminator()
+                .unwrap();
+            assert_eq!(
+                unsafe { LLVMGetOperand(ret.as_value_ref(), 0) },
+                global.as_value_ref()
+            );
+        }
+        for (global, before) in controls {
+            assert_eq!(global.print_to_string(), before);
+        }
+        // A retained marker also survives serialization and prevents duplicate
+        // startup decoding, even if the same names are selected again.
+        let transformed = module.print_to_string();
+        let mut reloaded = parse(&context, transformed.to_str().unwrap());
+        apply(&context, &mut reloaded, &wide_names(&["wide16", "wide32"])).unwrap();
+        assert_eq!(reloaded.print_to_string(), transformed);
+
+        let constructors = constructor_names(&module);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        unsafe {
+            type Address16 = unsafe extern "C" fn() -> *const u16;
+            type Address32 = unsafe extern "C" fn() -> *const u32;
+            let address16 = engine.get_function::<Address16>("address16").unwrap();
+            let address32 = engine.get_function::<Address32>("address32").unwrap();
+            let before16 = address16.call();
+            let before32 = address32.call();
+            assert_eq!(
+                before16,
+                engine
+                    .get_function::<Address16>("indirect16")
+                    .unwrap()
+                    .call()
+            );
+            for name in constructors {
+                engine
+                    .get_function::<unsafe extern "C" fn()>(&name)
+                    .unwrap()
+                    .call();
+            }
+            assert_eq!(before16, address16.call());
+            assert_eq!(before32, address32.call());
+            assert_eq!(
+                std::slice::from_raw_parts(before16, 6),
+                &[65u16, 0, 0xd800, 0xdc00, 0xffff, 0]
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(before32, 6),
+                &[65u32, 0, 0x1f600, 0xd800, 0xffff_ffff, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn wide_selection_preserves_policy_and_unsupported_storage() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            $group = comdat any
+            @protected = private constant [2 x i16] [i16 65, i16 0], !lyra.no_obfuscate !0
+            @tls = internal thread_local constant [2 x i32] [i32 65, i32 0]
+            @preinit = internal constant [2 x i16] [i16 66, i16 0]
+            @early = internal constant [2 x i32] [i32 67, i32 0]
+            @weak = weak constant [2 x i16] [i16 65, i16 0]
+            @comdat = internal constant [2 x i32] [i32 65, i32 0], comdat($group)
+            @mutable = internal global [2 x i16] [i16 65, i16 0]
+            @undef = internal constant [2 x i16] undef
+            @poison = internal constant [2 x i32] [i32 65, i32 poison]
+            @poison_array = internal constant [2 x i16] poison
+            @pointers = internal constant [1 x ptr] [ptr @good]
+            @i64 = internal constant [2 x i64] [i64 65, i64 0]
+            @wrapped = internal constant { [2 x i16] } { [2 x i16] [i16 65, i16 0] }
+            @zero = internal constant [2 x i32] zeroinitializer
+            @as1 = internal addrspace(1) constant [2 x i16] [i16 65, i16 0]
+            @encoded = internal constant [2 x i16] [i16 65, i16 0], !lyra.array_encode !0
+            @declaration = external constant [2 x i16]
+            @good = internal constant [2 x i16] [i16 68, i16 0]
+            @later = internal constant [2 x i32] [i32 69, i32 0]
+            @early_seen = global i32 0
+            @late_seen = global i32 0
+            @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [
+                { i32, ptr, ptr } { i32 0, ptr @early_ctor, ptr null },
+                { i32, ptr, ptr } { i32 100, ptr @late_ctor, ptr null }]
+            define ptr @preinit_address() section ".text.lyra.preinit" { ret ptr @preinit }
+            define void @early_ctor() {
+                %v = load i32, ptr @early
+                store i32 %v, ptr @early_seen
+                ret void
+            }
+            define void @late_ctor() {
+                %v = load i32, ptr @later
+                store i32 %v, ptr @late_seen
+                ret void
+            }
+            define i32 @result() {
+                %a = load i32, ptr @early_seen
+                %b = load i32, ptr @late_seen
+                %c = add i32 %a, %b
+                ret i32 %c
+            }
+            !0 = !{}
+            "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        let names: Vec<_> = module
+            .get_globals()
+            .map(|g| g.get_name().to_str().unwrap().to_owned())
+            .collect();
+        let preserved: Vec<_> = module
+            .get_globals()
+            .filter(|g| {
+                !matches!(
+                    g.get_name().to_str(),
+                    Ok("good" | "later" | "llvm.global_ctors")
+                )
+            })
+            .map(|g| (g, g.print_to_string()))
+            .collect();
+        apply(&context, &mut module, &names).unwrap();
+        module.verify().unwrap();
+        for (global, before) in preserved {
+            assert_eq!(global.print_to_string(), before);
+        }
+        for name in ["good", "later"] {
+            let global = module.get_global(name).unwrap();
+            assert!(!global.is_constant());
+            assert!(global_metadata(global, context.get_kind_id(WIDE_MARKER)).is_some());
+        }
+    }
+
+    #[test]
+    fn native_wide_startup_preserves_preinit_and_priority_zero_reads() {
+        let context = Context::create();
+        // Keep target-specific unsupported objects (notably COMDAT on Mach-O)
+        // in the static policy fixture, separate from native code generation.
+        let mut module = parse(
+            &context,
+            r#"
+            @preinit = internal constant [2 x i16] [i16 66, i16 0]
+            @early = internal constant [2 x i32] [i32 67, i32 0]
+            @later16 = internal constant [2 x i16] [i16 68, i16 0]
+            @later32 = internal constant [2 x i32] [i32 69, i32 0]
+            @early_seen = global i32 0
+            @late_seen = global i32 0
+            @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [
+                { i32, ptr, ptr } { i32 0, ptr @early_ctor, ptr null },
+                { i32, ptr, ptr } { i32 100, ptr @late_ctor, ptr null }]
+            define ptr @preinit_address() section ".text.lyra.preinit" { ret ptr @preinit }
+            define void @early_ctor() {
+                %v = load i32, ptr @early
+                store i32 %v, ptr @early_seen
+                ret void
+            }
+            define void @late_ctor() {
+                %a = load i16, ptr @later16
+                %b = zext i16 %a to i32
+                %c = load i32, ptr @later32
+                %v = add i32 %b, %c
+                store i32 %v, ptr @late_seen
+                ret void
+            }
+            define i32 @result() {
+                %a = load i32, ptr @early_seen
+                %b = load i32, ptr @late_seen
+                %c = add i32 %a, %b
+                ret i32 %c
+            }
+        "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        module
+            .get_function("preinit_address")
+            .unwrap()
+            .as_global_value()
+            .set_section(Some(if cfg!(target_os = "macos") {
+                "__TEXT,__lyra_preinit,regular,pure_instructions"
+            } else {
+                ".text.lyra.preinit"
+            }));
+        apply(
+            &context,
+            &mut module,
+            &wide_names(&["preinit", "early", "later16", "later32"]),
+        )
+        .unwrap();
+        module.verify().unwrap();
+        assert!(module.get_global("preinit").unwrap().is_constant());
+        assert!(module.get_global("early").unwrap().is_constant());
+        assert!(!module.get_global("later16").unwrap().is_constant());
+        assert!(!module.get_global("later32").unwrap().is_constant());
+        let constructors = constructor_names(&module);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        unsafe {
+            let preinit = engine
+                .get_function::<unsafe extern "C" fn() -> *const u16>("preinit_address")
+                .unwrap()
+                .call();
+            assert_eq!(std::slice::from_raw_parts(preinit, 2), &[66u16, 0]);
+            for name in constructors {
+                engine
+                    .get_function::<unsafe extern "C" fn()>(&name)
+                    .unwrap()
+                    .call();
+            }
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> i32>("result")
+                    .unwrap()
+                    .call(),
+                204
+            );
+        }
+    }
+
+    #[test]
+    fn macho_preinit_attributes_preserve_marker_identity() {
+        for section in [
+            "__TEXT,__lyra_preinit",
+            "__TEXT,__lyra_preinit,regular,pure_instructions",
+            " __TEXT , __lyra_preinit ,regular,pure_instructions",
+        ] {
+            let context = Context::create();
+            let mut module = parse(
+                &context,
+                &format!(
+                    r#"
+                    @early = internal constant [2 x i16] [i16 65, i16 0]
+                    @ordinary = internal constant [2 x i16] [i16 66, i16 0]
+                    define ptr @early_address() section "{section}" {{ ret ptr @early }}
+                    define ptr @ordinary_address() section "__TEXT,__lyra_preinitx,regular,pure_instructions" {{ ret ptr @ordinary }}
+                    "#
+                ),
+            );
+            super::super::util::set_native_test_target(&module);
+            let early = module.get_global("early").unwrap();
+            let ordinary = module.get_global("ordinary").unwrap();
+            let early_before = early.print_to_string();
+            let ordinary_before = ordinary.get_initializer();
+            apply(&context, &mut module, &wide_names(&["early", "ordinary"])).unwrap();
+            module.verify().unwrap();
+            assert_eq!(early.print_to_string(), early_before);
+            assert_ne!(ordinary.get_initializer(), ordinary_before);
+            assert!(!ordinary.is_constant());
+        }
+    }
+
+    #[test]
+    fn selected_wide_storage_respects_protected_constructor_table() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @wide = internal constant [2 x i16] [i16 65, i16 0]
+            @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+                [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }], !lyra.no_obfuscate !0
+            define void @ctor() { ret void }
+            !0 = !{}
+        "#,
+        );
+        super::super::util::set_native_test_target(&module);
+        let before = module.print_to_string();
+        apply(&context, &mut module, &wide_names(&["wide"])).unwrap();
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn wide_storage_requires_an_explicit_supported_contiguous_layout() {
+        let context = Context::create();
+        let arrays = format!(
+            "{}{}",
+            wide_array("wide16", 16, 2),
+            wide_array("wide32", 32, 2)
+        );
+        for (triple, layout) in [
+            ("", ""),
+            ("x86_64-unknown-linux-gnu", ""),
+            ("", "e-p:64:64"),
+            ("x86_64-unknown-linux-gnu", "E-p:64:64"),
+            ("x86_64-unknown-linux-gnu", "e-p:32:32"),
+            ("x86_64-unknown-linux-gnu", "e-p:64:64-i16:32-i32:64"),
+            ("powerpc64le-unknown-linux-gnu", "e-p:64:64"),
+            ("aarch64_be-unknown-linux-gnu", "e-p:64:64"),
+            ("arm64_32-apple-watchos", "e-p:64:64"),
+        ] {
+            let mut module = parse(
+                &context,
+                &format!(
+                    "target triple = \"{triple}\"\ntarget datalayout = \"{layout}\"\n{arrays}"
+                ),
+            );
+            let before = module.print_to_string();
+            apply(&context, &mut module, &wide_names(&["wide16", "wide32"])).unwrap();
+            assert_eq!(module.print_to_string(), before, "{triple}: {layout}");
+        }
+        for architecture in ["x86_64", "aarch64", "arm64"] {
+            let mut module = parse(&context, &format!(
+                "target triple = \"{architecture}-unknown-linux-gnu\"\ntarget datalayout = \"e-p:64:64-i16:16-i32:32\"\n{arrays}"
+            ));
+            apply(&context, &mut module, &wide_names(&["wide16", "wide32"])).unwrap();
+            module.verify().unwrap();
+            for name in ["wide16", "wide32"] {
+                assert!(!module.get_global(name).unwrap().is_constant());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_selection_matches_exact_utf8_names_and_bounds_each_array() {
+        let context = Context::create();
+        let mut ir = String::from("@\"wide λ\" = internal constant [1 x i16] [i16 65]\n");
+        for bits in [16, 32] {
+            for units in [0, 1, 256, 257] {
+                ir.push_str(&wide_array(&format!("w{bits}_{units}"), bits, units));
+            }
+        }
+        let mut module = parse(&context, &ir);
+        super::super::util::set_native_test_target(&module);
+        let before = module.print_to_string();
+        apply(
+            &context,
+            &mut module,
+            &wide_names(&["wide", "λ", "w16_", "missing"]),
+        )
+        .unwrap();
+        assert_eq!(module.print_to_string(), before);
+        let originals: Vec<_> = module
+            .get_globals()
+            .map(|g| (g, g.print_to_string()))
+            .collect();
+        let names = originals
+            .iter()
+            .map(|(g, _)| g.get_name().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        apply(&context, &mut module, &names).unwrap();
+        module.verify().unwrap();
+        for (global, original) in originals {
+            let name = global.get_name().to_str().unwrap();
+            if name.ends_with("_0") || name.ends_with("_257") {
+                assert_eq!(global.print_to_string(), original);
+            } else {
+                assert!(!global.is_constant(), "{name}");
+                assert!(global_metadata(global, context.get_kind_id(WIDE_MARKER)).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_global_and_byte_budgets_are_cumulative_across_applications() {
+        let context = Context::create();
+        for (bits, units, total, first, expected) in [(16, 1, 9, 4, 8), (32, 256, 5, 2, 4)] {
+            let ir = (0..total)
+                .map(|index| wide_array(&format!("w{index}"), bits, units))
+                .collect::<String>();
+            let mut module = parse(&context, &ir);
+            super::super::util::set_native_test_target(&module);
+            let globals: Vec<_> = module
+                .get_globals()
+                .map(|g| (g, g.print_to_string()))
+                .collect();
+            let names = (0..total)
+                .map(|index| format!("w{index}"))
+                .collect::<Vec<_>>();
+            apply(&context, &mut module, &names[..first]).unwrap();
+            apply(&context, &mut module, &names).unwrap();
+            module.verify().unwrap();
+            for (index, (global, original)) in globals.into_iter().enumerate() {
+                if index < expected {
+                    assert!(!global.is_constant());
+                    assert!(global_metadata(global, context.get_kind_id(WIDE_MARKER)).is_some());
+                } else {
+                    assert_eq!(global.print_to_string(), original);
+                }
+            }
+            let before = module.print_to_string();
+            apply(&context, &mut module, &names).unwrap();
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn malformed_retained_wide_markers_cannot_bypass_budgets() {
+        let context = Context::create();
+        for retained in [
+            "@retained = internal global i64 7",
+            "@retained = internal global [2 x i16] undef",
+            "@retained = internal global [2 x i32] poison",
+            "@retained = internal global [257 x i16] zeroinitializer",
+            "@retained = internal addrspace(1) global [2 x i16] [i16 65, i16 0]",
+        ] {
+            let mut module = parse(
+                &context,
+                &format!(
+                    "{retained}, !lyra.string_wide !0\n{}\n!0 = !{{i64 0}}\n",
+                    wide_array("selected", 16, 2)
+                ),
+            );
+            super::super::util::set_native_test_target(&module);
+            let before = module.print_to_string();
+            apply(
+                &context,
+                &mut module,
+                &wide_names(&["retained", "selected"]),
+            )
+            .unwrap();
+            assert_eq!(module.print_to_string(), before);
+        }
+        // Even plausible storage with bogus zero-cost metadata is charged for
+        // its full type. All-zero ciphertext is a valid retained initializer.
+        for (count, units) in [(8, 1), (4, 256)] {
+            let mut ir = (0..count).map(|index| format!(
+                "@retained{index} = internal global [{units} x i32] zeroinitializer, !lyra.string_wide !0\n"
+            )).collect::<String>();
+            ir.push_str(&wide_array("selected", 16, 1));
+            ir.push_str("!0 = !{i64 0}\n");
+            let mut module = parse(&context, &ir);
+            super::super::util::set_native_test_target(&module);
+            let before = module.print_to_string();
+            apply(&context, &mut module, &wide_names(&["selected"])).unwrap();
+            assert_eq!(module.print_to_string(), before);
         }
     }
 }

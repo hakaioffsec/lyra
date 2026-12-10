@@ -21,6 +21,8 @@ pub(crate) struct Profile {
     pub(crate) include_functions: Vec<String>,
     #[serde(default)]
     pub(crate) exclude_functions: Vec<String>,
+    #[serde(default)]
+    pub(crate) wide_string_globals: Vec<String>,
 }
 
 pub(crate) fn load(path: &Path) -> Result<Profile> {
@@ -64,6 +66,10 @@ mod tests {
             r#"{"version":1,"seed":-1,"passes":[]}"#,
             r#"{"version":1,"seed":18446744073709551616,"passes":[]}"#,
             r#"{"version":1,"seed":0,"passes":[],"include-functions":null}"#,
+            r#"{"version":1,"seed":0,"passes":[],"wide-string-globals":null}"#,
+            r#"{"version":1,"seed":0,"passes":[],"wide-string-globals":[1]}"#,
+            r#"{"version":1,"seed":0,"passes":[],"wide-string-globals":[],"wide-string-globals":[]}"#,
+            r#"{"version":1,"seed":0,"passes":[],"wide_string_globals":[]}"#,
             r#"{"version":1,"seed":0}"#,
             r#"[]"#,
         ] {

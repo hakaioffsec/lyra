@@ -869,7 +869,7 @@ mod tests {
             .unwrap();
         run(&context, &mut module, 42);
         let cipher = module.get_global("data").unwrap().print_to_string();
-        super::super::string_encryption::apply(&context, &mut module).unwrap();
+        super::super::string_encryption::apply(&context, &mut module, &[]).unwrap();
         assert_eq!(module.get_global("data").unwrap().print_to_string(), cipher);
         assert!(module.get_global("llvm.global_ctors").is_none());
         super::super::indirect_global::apply(&context, &mut module).unwrap();
