@@ -224,9 +224,13 @@ published feature lists are not independent correctness or resilience evidence.
   [CycloneCRYPTO sources](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/benchmark/hash/sha256.c)
   with GPL-2.0-or-later notices and Oryx Embedded attribution; review those
   separately before reusing benchmark code.
-- Hikari's deprecated snapshot delegates licensing to
-  [separate wiki terms](https://github.com/HikariObfuscator/Hikari/wiki/License).
-  Resolve those terms before considering source reuse.
+- Hikari revision `8b04ca379c8e` delegates licensing to
+  [separate wiki terms at revision `3d8326120100`](https://github.com/HikariObfuscator/Hikari/wiki/License/3d8326120100bd17de01740512ebbb601198a03e).
+  That text describes role-dependent AGPLv3-based conditions, attribution and
+  link-back for compiler/security professionals, and written whitelist exceptions.
+  Its output exception does not cover files representing Hikari source.
+  Track the external license revision separately from the compiler snapshot;
+  neither a repository label nor this summary establishes source-reuse clearance.
 
 Source ports remain gated on file-level rights and attribution review.
 These notices are not implementation, compatibility or analysis-resistance evidence.
