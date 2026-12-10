@@ -162,9 +162,18 @@ measured costs for each addition.
 
 ### Deferred experiments
 
-- SIMD-based representation changes and integer-in-floating-point carriers need
-  target-feature, floating-environment, poison and cost analysis. They are not
-  blanket support for obfuscating arbitrary floating-point source operations.
+- SIMD representation work remains experimental. Compare against compiler
+  autovectorization, not a deliberately scalarized baseline. Include packing,
+  scalar tails, alignment/alias contracts and native code size in the cost.
+  Vector syntax alone is neither a demonstrated benefit nor a qualified pass.
+- Numeric integer-to-floating conversions cannot preserve every integer:
+  binary32 has gaps above `2^24`, and binary64 above `2^53`. Conversions can round
+  and change floating-point exception flags; preserve the
+  [floating-point environment](https://clang.llvm.org/docs/UsersManual.html#controlling-floating-point-behavior)
+  and respect [conversion bounds](https://eel.is/c++draft/conv.fpint).
+  Bit-pattern storage is a separate contract, not permission to use arbitrary
+  floating arithmetic. Target-feature and poison analysis remain required; these
+  experiments do not add floating-point source coverage or a carrier mode.
 - Function wrappers, parameter packing and calling-convention diversification
   need a demonstrated benefit beyond existing outlining/cloning/indirect calls,
   with preserved public ABI and controlled stack/call overhead.
