@@ -14,6 +14,9 @@ import shutil
 import subprocess
 import sys
 
+import clang_toolchain
+from pch_smoke import response_text
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/clang_project"
 EXE = ".exe" if os.name == "nt" else ""
@@ -29,8 +32,9 @@ def require(condition, message):
 class ClangSuite:
     def __init__(self, runner):
         self.runner = runner
-        self.driver = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang") + EXE)
-        self.cxx = runner.llvm_bin / (("clang-cl" if os.name == "nt" else "clang++") + EXE)
+        self.msvc = os.name == "nt" and runner.clang_toolchain is None
+        self.driver = runner.llvm_bin / (("clang-cl" if self.msvc else "clang") + EXE)
+        self.cxx = runner.llvm_bin / (("clang-cl" if self.msvc else "clang++") + EXE)
         self.reference = None
         # An ARM64 SDK driver can still emit x86-64 Mach-O for Rosetta.
         self.compiler_target = ("x86_64-apple-darwin"
@@ -38,15 +42,20 @@ class ClangSuite:
                                 else None)
 
     def run(self, directory, label, argv, **kwargs):
-        if self.compiler_target:
+        toolchain = self.runner.clang_toolchain
+        options = (toolchain.flags if toolchain is not None and "--version" not in argv else
+                   ["--target=" + self.compiler_target] if self.compiler_target else [])
+        if options:
             argv = list(argv)
             for index, argument in enumerate(argv):
                 if str(argument) in (str(self.driver), str(self.cxx)):
-                    argv.insert(index + 1, "--target=" + self.compiler_target)
+                    argv[index + 1:index + 1] = options
                     break
         return self.runner.run(directory, label, argv, timeout=120, **kwargs)
 
     def preflight(self, directory):
+        if self.runner.clang_toolchain is not None:
+            self.runner.preflight(directory)
         machine = platform.machine().lower()
         supported = ((sys.platform == "darwin" and machine in ("arm64", "aarch64", "x86_64"))
                      or (sys.platform.startswith("linux") and machine in ("x86_64", "amd64", "aarch64", "arm64"))
@@ -105,10 +114,16 @@ class ClangSuite:
                    "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                    "-DCMAKE_C_COMPILER=" + self.driver.as_posix(),
                    "-DCMAKE_CXX_COMPILER=" + self.cxx.as_posix()]
-        if os.name == "nt":
+        if self.msvc:
             # Debug symbols do not require the non-redistributable debug CRT.
             command += ["-DCMAKE_C_FLAGS_DEBUG=/O1 /Z7", "-DCMAKE_CXX_FLAGS_DEBUG=/O1 /Z7",
                         "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"]
+        elif self.runner.clang_toolchain is not None:
+            native = subprocess.list2cmdline(self.runner.clang_toolchain.flags)
+            command += ["-DCMAKE_C_FLAGS=" + native, "-DCMAKE_CXX_FLAGS=" + native,
+                        "-DCMAKE_C_FLAGS_DEBUG=-O1 -g", "-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g",
+                        "-DCMAKE_AR=" + (self.runner.llvm_bin / "llvm-ar.exe").as_posix(),
+                        "-DCMAKE_RANLIB=" + (self.runner.llvm_bin / "llvm-ranlib.exe").as_posix()]
         if self.sdk:
             command += ["-DCMAKE_OSX_SYSROOT=" + self.sdk]
         if self.compiler_target:
@@ -125,9 +140,9 @@ class ClangSuite:
                         "-DCMAKE_CXX_COMPILER_LAUNCHER=" + value]
             if imports:
                 link_value = (";".join([*launcher_args[:-1], "--linker", "--"])
-                              if os.name == "nt" else value)
+                              if self.msvc else value)
                 command += ["-DCMAKE_C_LINKER_LAUNCHER=" + link_value]
-                if os.name == "nt":
+                if self.msvc:
                     command += ["-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON"]
         self.run(directory, "configure", command)
 
@@ -272,14 +287,15 @@ class ClangSuite:
             require("revision.h" in deps, "Ninja did not retain the header dependency")
 
     def source_options(self, source):
-        if os.name == "nt":
+        if self.msvc:
             return ["/nologo", "/I" + str(source / "include with spaces"),
                     '/DLYRA_MESSAGE="definition with spaces"', "/O1", "/Z7"]
         return ["-I", source / "include with spaces", '-DLYRA_MESSAGE="definition with spaces"',
-                "-O1", "-g", "-fPIC", *(["-isysroot", self.sdk] if self.sdk else [])]
+                "-O1", "-g", *(["-fPIC"] if os.name != "nt" else []),
+                *(["-isysroot", self.sdk] if self.sdk else [])]
 
     def output_options(self, output):
-        return ["/Fo" + str(output)] if os.name == "nt" else ["-o", output]
+        return ["/Fo" + str(output)] if self.msvc else ["-o", output]
 
     def constructor_modes(self, directory, *, toolchain=()):
         driver = self.runner.llvm_bin / ("clang++" + EXE)
@@ -316,37 +332,41 @@ class ClangSuite:
         obj = directory / ("response object.obj" if os.name == "nt" else "response object.o")
         dep = directory / "dependencies with spaces.d"
         common = self.source_options(source)
-        if os.name == "nt":
+        if self.msvc:
             compile_args = [*common, "/TC", "/c", source / "algorithm.c", *self.output_options(obj)]
         else:
             compile_args = [*common, "-x", "c", "-c", source / "algorithm.c", "-MMD", "-MF", dep,
                             "-MT", "original-object-target", *self.output_options(obj)]
         response = directory / "compiler arguments.rsp"
         words = [str(word) for word in compile_args]
-        response.write_text(subprocess.list2cmdline(words) if os.name == "nt" else shlex.join(words), encoding="utf-8")
-        self.run(directory, "response-compile", [*self.cc(SELECTED, 42), self.driver, "@" + str(response)])
+        response.write_text(subprocess.list2cmdline(words) if self.msvc else
+                            response_text(words) if os.name == "nt" else shlex.join(words),
+                            encoding="utf-8")
+        quoting = ["--rsp-quoting=posix"] if os.name == "nt" and not self.msvc else []
+        self.run(directory, "response-compile",
+                 [*self.cc(SELECTED, 42), self.driver, *quoting, "@" + str(response)])
         require(obj.is_file() and obj.stat().st_size > 0, "response-file compilation produced no object")
         self.coverage(directory, "response-compile", ("string-enc", "function-clone"))
-        if os.name != "nt":
+        if not self.msvc:
             text = dep.read_text(encoding="utf-8")
             require(text.startswith("original-object-target:") and "revision.h" in text
                     and "original.ll" not in text and "transformed.ll" not in text,
                     "depfile lost its requested target/header or leaked staging IR")
         cpp = directory / ("explicit cpp.obj" if os.name == "nt" else "explicit cpp.o")
-        language = ["/TP", "/c"] if os.name == "nt" else ["-x", "c++", "-c"]
+        language = ["/TP", "/c"] if self.msvc else ["-x", "c++", "-c"]
         self.run(directory, "explicit-cxx", [*self.cc(SELECTED), self.cxx, *common, *language,
                  source / "main.cpp", *self.output_options(cpp)])
         require(cpp.is_file(), "explicit C++ language compilation produced no object")
         probes = [("version", ["--version"]),
-                  ("preprocess", [*common, "/E" if os.name == "nt" else "-E", source / "algorithm.c"]),
-                  ("syntax", [*common, "/Zs" if os.name == "nt" else "-fsyntax-only", source / "algorithm.c"])]
-        if os.name != "nt":
+                  ("preprocess", [*common, "/E" if self.msvc else "-E", source / "algorithm.c"]),
+                  ("syntax", [*common, "/Zs" if self.msvc else "-fsyntax-only", source / "algorithm.c"])]
+        if not self.msvc:
             probes.append(("dependencies", [*common, "-M", source / "algorithm.c"]))
         for name, args in probes:
             plain = self.run(directory, "plain-" + name, [self.driver, *args], capture=True)
             wrapped = self.run(directory, "wrapped-" + name, [*self.cc(SELECTED), self.driver, *args], capture=True)
             require(plain == wrapped, f"{name} passthrough differs from real Clang")
-        if os.name == "nt":
+        if self.msvc:
             unsupported = [("thinlto", ["/clang:-flto=thin"]),
                            ("pch", ["/Yc"]), ("emit-ir", ["/clang:-emit-llvm"])]
             compile_flag = "/c"
@@ -366,7 +386,7 @@ class ClangSuite:
         self.run(directory, "reject-multiple-sources", [*self.cc(SELECTED), self.driver, *common,
                  compile_flag, source / "algorithm.c", source / "main.cpp", *self.output_options(obj)], expected_codes=(1, 2))
         require(obj.read_bytes() == sentinel, "multi-source failure changed existing output")
-        link_output = ["/Fe" + str(obj)] if os.name == "nt" else ["-o", obj]
+        link_output = ["/Fe" + str(obj)] if self.msvc else ["-o", obj]
         self.run(directory, "reject-compile-and-link", [*self.cc(SELECTED), self.driver, *common,
                  source / "algorithm.c", *link_output], expected_codes=(1, 2))
         require(obj.read_bytes() == sentinel, "compile-and-link failure changed existing output")
@@ -375,7 +395,7 @@ class ClangSuite:
         self.run(directory, "frontend-failure", [*self.cc(SELECTED), self.driver, compile_flag,
                  broken, *self.output_options(obj)], expected_codes=(1, 2))
         require(obj.read_bytes() == sentinel, "frontend failure changed existing output")
-        if os.name != "nt":
+        if not self.msvc:
             backend_source = directory / "backend-failure.c"
             backend_source.write_text('void invalid_assembly(void) { __asm__ volatile("lyra_invalid_opcode_9f27"); }\n',
                                       encoding="utf-8")
@@ -449,7 +469,7 @@ class ClangSuite:
             links = [entry for entry in json.loads((build / "compile_commands.json").read_text())
                      if entry["file"].endswith("consumer.c")]
             require(links, "CMake did not record its mapped consumer compile command")
-        else:
+        elif self.msvc:
             cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
             linker_entry = re.search(r"^CMAKE_LINKER:FILEPATH=(.+)$", cache, re.MULTILINE)
             require(linker_entry is not None, "CMake did not record its real Windows linker")
@@ -480,6 +500,29 @@ class ClangSuite:
                                 expected_codes=(1, 2), capture=True)
             require(diagnostic in stderr, f"response file did not expose the delay-load policy: {stderr!r}")
             require(output.read_bytes() == b"untouched delay-load output", "response delay-load rejection changed output")
+        else:
+            providers = list((build / "bin").glob("*native_provider*.dll"))
+            require(len(providers) == 1, "mapped provider identity is ambiguous")
+            output = directory / "preserved.exe"
+            sentinel = b"untouched GNU delay-load output"
+            for label, options in (
+                    ("visible-wl-delay", ["-Wl,--delayload," + providers[0].name]),
+                    ("visible-xlinker-delay", ["-Xlinker", "--delayload", "-Xlinker", providers[0].name])):
+                output.write_bytes(sentinel)
+                _, stderr = self.run(directory, label, [*self.cc(flags), self.driver, objects[0],
+                                     "-o", output, *options], expected_codes=(1, 2), capture=True)
+                require(b"--import-obfuscate does not support Windows delay-load configuration" in stderr,
+                        "GNU delay-load rejection failed outside the import policy")
+                require(output.read_bytes() == sentinel, "GNU delay-load rejection changed output")
+            hidden = directory / "delayed-link.rsp"
+            hidden.write_text("--delayload=" + providers[0].name, encoding="utf-8")
+            output.write_bytes(sentinel)
+            _, stderr = self.run(directory, "hidden-linker-response",
+                [*self.cc(flags), self.driver, objects[0], "-o", output, "-Wl,@" + str(hidden)],
+                expected_codes=(1, 2), capture=True)
+            require(b"--import-obfuscate rejects hidden linker response indirection" in stderr,
+                    "hidden response rejection failed outside the import policy")
+            require(output.read_bytes() == sentinel, "hidden response rejection changed output")
 
 
 def run_suite(runner, *, full=True):
@@ -541,7 +584,9 @@ def main():
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true", help="use only seed 0 for the composed profile")
+    clang_toolchain.add_arguments(parser)
     args = parser.parse_args()
+    toolchain = clang_toolchain.configuration(parser, args, "clang")
     output = args.output.resolve()
     if not args.output.is_absolute() or output.exists() or output.is_relative_to(FIXTURE):
         parser.error("--output must be a new absolute directory outside the fixture")
@@ -551,7 +596,7 @@ def main():
     if not configured:
         parser.error("set LYRA_LLVM_BIN or pass --llvm-bin for the prepared LLVM 23.1.6 SDK")
     output.mkdir(parents=True)
-    runner = Runner(output, Path(configured).resolve(), args.lyra.resolve())
+    runner = Runner(output, Path(configured).resolve(), args.lyra.resolve(), clang_toolchain=toolchain)
     try:
         run_suite(runner, full=not args.smoke)
     finally:

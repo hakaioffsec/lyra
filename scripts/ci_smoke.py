@@ -19,6 +19,7 @@ import traceback
 import xml.etree.ElementTree as ET
 
 from build_llvm import _filesystem_path
+import clang_toolchain
 from pe_oracle import (check_section_report, check_section_size_report, compare_section_names,
                        compare_section_sizes, compare_stripped, pe_sections, section_size_budget)
 
@@ -208,9 +209,12 @@ def remove_tree(path, *, ignore_errors=False):
 
 
 class Runner:
-    def __init__(self, output, llvm_bin, lyra):
+    def __init__(self, output, llvm_bin, lyra, *, clang_toolchain=None):
         self.output, self.llvm_bin, self.lyra = output, llvm_bin, lyra
         self.env = clean_environment(llvm_bin)
+        self.clang_toolchain = clang_toolchain
+        if clang_toolchain is not None:
+            self.env["PATH"] = str(clang_toolchain.prefix / "bin") + os.pathsep + self.env["PATH"]
         self.report = {"schema_version": 1, "versions": {"rustc": None, "llvm": {}, "target": None},
                        "results": []}
 
@@ -310,6 +314,9 @@ class Runner:
             return stdout.read_bytes(), stderr.read_bytes()
 
     def preflight(self, directory):
+        if self.clang_toolchain is not None:
+            self.clang_toolchain.preflight(self, directory)
+            return
         rustc, _ = self.run(directory, "rustc-version", ["rustc", "-vV"], timeout=30, capture=True)
         rustc = rustc.decode("utf-8")
         versions = self.report["versions"]
@@ -2238,6 +2245,8 @@ class Runner:
                     {f"{profile}/seed-{seed}": self.array_probe(directory, state, flags, seed, cost_runs=cost_runs)}))
 
     def import_toolchain(self, directory):
+        if self.clang_toolchain is not None:
+            return list(self.clang_toolchain.flags)
         flags = [f"--target={self.target}"]
         if sys.platform == "darwin":
             sdk, _ = self.run(directory, "native-sdk", ["xcrun", "--show-sdk-path"], capture=True)
@@ -2572,6 +2581,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
     parser.add_argument("--lto-export-dynamic", action="store_true",
                         help="explicitly qualify Mach-O LTO executable links with -export_dynamic")
+    clang_toolchain.add_arguments(parser)
     parser.add_argument("--switch-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call switch_max samples per switch profile (default: 0)")
     parser.add_argument("--gep-cost-runs", type=int, default=0,
@@ -2581,6 +2591,7 @@ def main():
     parser.add_argument("--array-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call array_timed samples per array profile (default: 0)")
     args = parser.parse_args()
+    toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
         parser.error("--lto-export-dynamic requires --suite lto")
     if not 0 <= args.switch_cost_runs <= 9:
@@ -2610,7 +2621,7 @@ def main():
     if not configured and os.environ.get("LLVM_SYS_231_PREFIX"):
         configured = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin"
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
-    runner = Runner(args.output, llvm_bin, args.lyra.resolve())
+    runner = Runner(args.output, llvm_bin, args.lyra.resolve(), clang_toolchain=toolchain)
     try:
         if args.suite == "clang":
             from clang_smoke import run_suite

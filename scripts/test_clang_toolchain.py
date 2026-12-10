@@ -1,0 +1,64 @@
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reject misleading target/CRT claims before creating qualification output."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from clang_toolchain import TARGETS, crt_imports
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ClangToolchainTests(unittest.TestCase):
+    def test_cli_rejects_incomplete_or_inapplicable_configuration_without_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = [(["--clang-target", TARGETS[0]], "must be supplied together"),
+                     (["--mingw-prefix", str(root)], "must be supplied together"),
+                     (["--clang-target", TARGETS[0], "--mingw-prefix", "relative"], "must be absolute"),
+                     (["--clang-target", TARGETS[0], "--mingw-prefix", str(root / "missing")],
+                      "must be an existing directory")]
+            if os.name != "nt":
+                cases.append((["--clang-target", TARGETS[0], "--mingw-prefix", str(root)],
+                              "requires native x86-64 Windows execution"))
+            for script in ("ci_smoke.py", "clang_smoke.py"):
+                selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
+                                       "--mingw-prefix", str(root)], "supports only --suite clang or pch")]
+                                    if script == "ci_smoke.py" else [])
+                for index, (flags, diagnostic) in enumerate(selected):
+                    with self.subTest(script=script, flags=flags):
+                        output = root / f"{script}-{index}"
+                        command = [sys.executable, ROOT / "scripts" / script,
+                                   "--output", output]
+                        if script == "ci_smoke.py":
+                            command += ["--suite", "clang"]
+                        result = subprocess.run([*map(str, command), *flags], capture_output=True,
+                                                text=True, timeout=10)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(diagnostic, result.stderr)
+                        self.assertFalse(output.exists())
+
+    def test_crt_identity_distinguishes_the_two_target_labels(self):
+        self.assertEqual(crt_imports(["KERNEL32.dll", "MSVCRT.dll"], TARGETS[0]), ["MSVCRT.dll"])
+        for name in ("ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
+            self.assertEqual(crt_imports(["KERNEL32.dll", name], TARGETS[1]), [name])
+
+    def test_wrong_missing_and_mixed_crts_fail(self):
+        for target, imports in ((TARGETS[0], ["ucrtbase.dll"]),
+                                (TARGETS[1], ["msvcrt.dll"]),
+                                (TARGETS[0], ["KERNEL32.dll"]),
+                                (TARGETS[1], ["KERNEL32.dll"]),
+                                (TARGETS[0], ["msvcrt.dll", "ucrtbase.dll"]),
+                                (TARGETS[1], ["msvcrt.dll", "api-ms-win-crt-stdio-l1-1-0.dll"])):
+            with self.subTest(target=target, imports=imports):
+                with self.assertRaisesRegex(RuntimeError, "wrong or missing CRT imports"):
+                    crt_imports(imports, target)
+
+
+if __name__ == "__main__":
+    unittest.main()
