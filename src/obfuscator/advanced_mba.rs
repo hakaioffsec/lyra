@@ -369,6 +369,70 @@ mod tests {
     }
 
     #[test]
+    fn native_reordered_ssa_and_phi_consumers_are_rewritten() {
+        // Multiplication is proven defined but is not an MBA candidate. Thus
+        // the sole rewrite must be the consumer preceding its producer(s).
+        for (body, negative_one) in [
+            (
+                "entry:\n br label %producer\n\
+                 consumer:\n %result = xor i64 %value, 90\n ret i64 %result\n\
+                 producer:\n %value = mul i64 %x, 3\n br label %consumer",
+                0xffffffffffffffa7u64,
+            ),
+            (
+                "entry:\n %negative = icmp slt i64 %x, 0\n\
+                 br i1 %negative, label %left, label %right\n\
+                 consumer:\n %value = phi i64 [ %a, %left ], [ %b, %right ]\n\
+                 %result = xor i64 %value, 90\n ret i64 %result\n\
+                 left:\n %a = mul i64 %x, 5\n br label %consumer\n\
+                 right:\n %b = mul i64 %x, 3\n br label %consumer",
+                0xffffffffffffffa1u64,
+            ),
+        ] {
+            for seed in [0, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(
+                    &context,
+                    &format!("define i64 @reordered(i64 noundef %x) {{\n{body}\n}}"),
+                );
+                util::set_native_test_target(&module);
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &context,
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(stats.rewritten, 1, "seed {seed}");
+                assert_eq!(counts.considered, 1);
+                assert_eq!(counts.transformed, 1);
+                assert_eq!(counts.skipped, 0);
+                module.verify().unwrap();
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                type Call = unsafe extern "C" fn(u64) -> u64;
+                let call = unsafe { engine.get_function::<Call>("reordered").unwrap() };
+                for (input, expected) in [
+                    (0, 0x5a),
+                    (1, 0x59),
+                    (2, 0x5c),
+                    (0x7fffffffffffffff, 0x7fffffffffffffa7),
+                    (0x8000000000000000, 0x800000000000005a),
+                    (0xffffffffffffffff, negative_one),
+                ] {
+                    assert_eq!(
+                        unsafe { call.call(input) },
+                        expected,
+                        "input {input:#x}, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_generated_mba_matches_modular_arithmetic_across_widths() {
         let widths = [2, 3, 4, 8, 16, 32, 64, 128];
         let mut ir = String::new();
