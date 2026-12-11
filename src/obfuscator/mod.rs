@@ -129,8 +129,8 @@ impl<'ctx> Obfuscator<'ctx> {
         indirect_global::apply(self.context, &mut self.module)
     }
 
-    pub fn apply_gep_offset(&mut self) -> Result<()> {
-        gep_offset::apply(self.context, &mut self.module)
+    pub fn apply_gep_offset(&mut self, dynamic: bool) -> Result<()> {
+        gep_offset::apply_with_options(self.context, &mut self.module, dynamic)
     }
 
     pub fn apply_mba(&mut self) -> Result<()> {

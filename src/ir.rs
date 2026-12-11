@@ -86,6 +86,9 @@ pub(crate) struct PassOptions {
     /// Decode constant field/array GEP offsets without integer-encoding pointers.
     #[arg(long)]
     pub(crate) gep_offset: bool,
+    /// Also decode bounded dynamic-index GEP strides and mixed field offsets; requires --gep-offset.
+    #[arg(long)]
+    pub(crate) gep_dynamic: bool,
     /// Apply two rounds of scalar integer Mixed Boolean-Arithmetic substitution.
     #[arg(long)]
     pub(crate) mba: bool,
@@ -127,6 +130,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_handler_diversify || self.virtualize,
             "--vm-handler-diversify requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.gep_dynamic || self.gep_offset,
+            "--gep-dynamic requires --gep-offset"
         );
         anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
@@ -198,7 +205,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 21] {
+    fn switches(&self) -> [(bool, &'static str); 22] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -217,6 +224,7 @@ impl PassOptions {
             (self.indirect_global, "--indirect-global"),
             (self.indirect_call, "--indirect-call"),
             (self.gep_offset, "--gep-offset"),
+            (self.gep_dynamic, "--gep-dynamic"),
             (self.mba, "--mba"),
             (self.mba_advanced, "--mba-advanced"),
             (self.mba_nonlinear, "--mba-nonlinear"),
@@ -556,7 +564,7 @@ fn process_file_as(
     }
     if passes.gep_offset {
         obfuscator
-            .apply_gep_offset()
+            .apply_gep_offset(passes.gep_dynamic)
             .context("GEP offset obfuscation failed")?;
     }
     if passes.mba {
@@ -858,6 +866,7 @@ mod tests {
             serde_json::json!({"version":1,"seed":7,"passes":["mba","mba"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["vm-superinstructions"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["vm-handler-diversify"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["gep-dynamic"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["import-obfuscate"],"import-map":["target=target"]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":[""]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":["nul\u{0}name"]}),

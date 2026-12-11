@@ -167,8 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--vm-superinstructions", "--vm-handler-diversify")}
-
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--gep-dynamic")}
 
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
@@ -2594,7 +2593,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2625,6 +2624,8 @@ def main():
                         help="optional 0..9 bounded 50000-call native outline-regions samples per profile (default: 0)")
     parser.add_argument("--block-duplicate-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 50000-call native block-duplicate samples per profile (default: 0)")
+    parser.add_argument("--gep-dynamic-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 50000-call native gep-dynamic samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2673,6 +2674,10 @@ def main():
         parser.error("--block-duplicate-cost-runs must be between 0 and 9")
     if args.block_duplicate_cost_runs and args.suite not in ("block-duplicate", "smoke", "full"):
         parser.error("--block-duplicate-cost-runs requires --suite block-duplicate, smoke, or full")
+    if not 0 <= args.gep_dynamic_cost_runs <= 9:
+        parser.error("--gep-dynamic-cost-runs must be between 0 and 9")
+    if args.gep_dynamic_cost_runs and args.suite not in ("gep-dynamic", "smoke", "full"):
+        parser.error("--gep-dynamic-cost-runs requires --suite gep-dynamic, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2754,6 +2759,11 @@ def main():
                 from block_duplicate_smoke import run_suite as run_block_duplicate_suite
                 run_block_duplicate_suite(runner, cost_runs=args.block_duplicate_cost_runs)
                 if args.suite == "block-duplicate":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("gep-dynamic", "smoke", "full"):
+                from gep_dynamic_smoke import run_suite as run_gep_dynamic_suite
+                run_gep_dynamic_suite(runner, cost_runs=args.gep_dynamic_cost_runs)
+                if args.suite == "gep-dynamic":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

@@ -26,12 +26,12 @@ class ClangToolchainTests(unittest.TestCase):
             if os.name != "nt":
                 cases.append((["--clang-target", TARGETS[0], "--mingw-prefix", str(root)],
                               "requires native x86-64 Windows execution"))
-            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate")),
+            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-dynamic")),
                                    ("clang_smoke.py", (None,))):
                 for suite in suites:
                     selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
                                            "--mingw-prefix", str(root)],
-                                          "supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, nonlinear-mba, function-merge, outline-regions, or block-duplicate")]
+                                          "supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, nonlinear-mba, function-merge, outline-regions, block-duplicate, or gep-dynamic")]
                                         if script == "ci_smoke.py" else [])
                     for index, (flags, diagnostic) in enumerate(selected):
                         with self.subTest(script=script, suite=suite, flags=flags):
@@ -160,6 +160,23 @@ class ClangToolchainTests(unittest.TestCase):
                     result = subprocess.run(
                         [sys.executable, str(ROOT / "scripts/ci_smoke.py"), "--suite", suite,
                          "--block-duplicate-cost-runs", count, "--output", str(output)],
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_gep_dynamic_cost_bounds_reject_without_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (("gep-dynamic", "-1", "must be between 0 and 9"),
+                     ("gep-dynamic", "10", "must be between 0 and 9"),
+                     ("clang", "1", "requires --suite gep-dynamic, smoke, or full"))
+            for index, (suite, count, diagnostic) in enumerate(cases):
+                with self.subTest(suite=suite, count=count):
+                    output = root / str(index)
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts/ci_smoke.py"), "--suite", suite,
+                         "--gep-dynamic-cost-runs", count, "--output", str(output)],
                         capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(diagnostic, result.stderr)

@@ -153,9 +153,11 @@ measured costs for each addition.
 - Broaden flattening eligibility only with semantic and optimized native regressions.
   Bounded source switches now ship; native indirect branching and VM switches
   remain separate transformations, not substitutes for flattening coverage.
-- Extend GEP-offset coverage beyond constant-offset scalar instructions only with
-  pointer-provenance, layout/index-width, no-wrap and optimized native proofs.
-  Dynamic-index expressions and broader pointer representations need separate qualification.
+- Bounded dynamic-index scalar AS0 GEP coverage now ships via the `--gep-dynamic`
+  modifier requiring `--gep-offset` (1–2 dynamic scalar `i1`–`i64` index terms,
+  decoded strides and mixed constant offsets via LLVM `collectOffset`, preserved
+  pointer provenance and index-width semantics). Vector/scalable GEPs and broader
+  pointer representations still need separate qualification.
 - Broaden indirect-global operand/alias coverage only with preserved identity,
   effect contracts, startup boundaries and optimized native indirection evidence.
 - Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
