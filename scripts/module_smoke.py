@@ -256,8 +256,17 @@ class ModuleSuite:
         if os.name == "nt":
             shutil.copy2(provider.with_suffix(".lib"), resident.with_suffix(".lib"))
         executable = directory / ("module native oracle" + EXE)
-        # Consumer-first link order catches accidental reliance on object ordering for module init.
-        self.runner.import_link(directory, "link", list(reversed(objects)), executable,
+        # Itanium ABI targets emit explicit C++20 module initializer calls, so
+        # consumer-first link order catches accidental reliance on object ordering.
+        # Clang 23.1.6 on MSVC emits ordinary .CRT$XCU entries without cross-module
+        # initializer calls (observable on plain builds), so keep module interfaces
+        # in dependency order while still placing peer/consumer objects first.
+        link_order = (
+            [*objects[3:], *objects[:3]]
+            if self.runner.target.endswith("-msvc")
+            else list(reversed(objects))
+        )
+        self.runner.import_link(directory, "link", link_order, executable,
                                 context["toolchain"], provider=resident)
         out, err = self.run(directory, "runtime", [executable], capture=True)
         require(out.replace(b"\r\n", b"\n") == EXPECTED and not err,

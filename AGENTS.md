@@ -436,6 +436,9 @@ environment; it is not a general local installer.
   and combined object/BMI output rather than silently narrowing them.
   Qualify actual initialization order, cross-TU identity, ABI/EH/RAII/RTTI, TLS,
   native transformations and failure preservation with `--suite modules`.
+  On MSVC targets, Clang 23.1.6 emits ordinary `.CRT$XCU` entries without
+  cross-module initializer calls, so module interface objects remain linked in
+  dependency order there while Itanium ABI targets verify consumer-first order.
   Its native and explicit two-phase CMake/Ninja fixtures also run in smoke/full;
   unchanged builds must do no work and changed interfaces must rebuild dependents.
   This does not qualify CMake automatic scanning or `FILE_SET` workflows.
