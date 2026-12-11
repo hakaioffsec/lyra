@@ -262,7 +262,11 @@ fn main() -> Result<()> {
         passes.push("Read-only Array Encoding");
     }
     if args.passes.string_enc {
-        passes.push("String Encryption");
+        passes.push(if args.passes.string_lazy {
+            "String Encryption (lazy)"
+        } else {
+            "String Encryption"
+        });
     }
     if args.passes.virtualize {
         passes.push(
@@ -1137,13 +1141,14 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
         flags.import_map.len(),
         flags.array_encode,
         flags.string_enc,
+        flags.string_lazy,
         flags.virtualize,
         flags.vm_superinstructions,
         flags.vm_handler_diversify,
@@ -1523,6 +1528,7 @@ mod tests {
             "--import-map=second=provider_anchor",
             "--array-encode",
             "--string-enc",
+            "--string-lazy",
             "--virtualize",
             "--vm-superinstructions",
             "--vm-handler-diversify",
@@ -1541,6 +1547,7 @@ mod tests {
             parsed.import_obfuscate
                 && parsed.array_encode
                 && parsed.string_enc
+                && parsed.string_lazy
                 && parsed.virtualize
                 && parsed.vm_superinstructions
                 && parsed.vm_handler_diversify

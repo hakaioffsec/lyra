@@ -44,6 +44,9 @@ pub(crate) struct PassOptions {
     /// Select exact LLVM global names for typed wide storage; requires --string-enc.
     #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
     pub(crate) wide_string_global: Vec<String>,
+    /// Decode eligible encrypted strings lazily on first use with atomic sync; requires --string-enc.
+    #[arg(long)]
+    pub(crate) string_lazy: bool,
     /// Interpret eligible bounded functions as seeded instruction bytecode.
     #[arg(long)]
     pub(crate) virtualize: bool,
@@ -115,6 +118,10 @@ impl PassOptions {
         anyhow::ensure!(
             self.wide_string_global.is_empty() || self.string_enc,
             "--wide-string-global requires --string-enc"
+        );
+        anyhow::ensure!(
+            !self.string_lazy || self.string_enc,
+            "--string-lazy requires --string-enc"
         );
         anyhow::ensure!(
             usize::from(self.mba)
@@ -205,11 +212,12 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 22] {
+    fn switches(&self) -> [(bool, &'static str); 23] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
             (self.string_enc, "--string-enc"),
+            (self.string_lazy, "--string-lazy"),
             (self.virtualize, "--virtualize"),
             (self.vm_superinstructions, "--vm-superinstructions"),
             (self.vm_handler_diversify, "--vm-handler-diversify"),
@@ -502,7 +510,7 @@ fn process_file_as(
     }
     if passes.string_enc {
         obfuscator
-            .apply_string_encryption(&passes.wide_string_global)
+            .apply_string_encryption(&passes.wide_string_global, passes.string_lazy)
             .context("String encryption failed")?;
     }
     if passes.virtualize {
@@ -873,6 +881,7 @@ mod tests {
             serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":["雪".repeat(1366)]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":vec!["x";257]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"wide-string-globals":["wide"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["string-lazy"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":[""]}),
             serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":["nul\u{0}name"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["string-enc"],"wide-string-globals":["雪".repeat(1366)]}),

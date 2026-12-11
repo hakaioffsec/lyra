@@ -30,16 +30,17 @@
 // for the lyra "old asm-stub" architecture.
 
 use anyhow::{Context as _, Result};
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::AsTypeRef;
 use inkwell::values::{
-    ArrayValue, AsValueRef, BasicValueEnum, FunctionValue, GlobalValue, UnnamedAddress,
+    ArrayValue, AsValueRef, BasicValueEnum, FunctionValue, GlobalValue, InstructionValue,
+    UnnamedAddress,
 };
-use inkwell::AddressSpace;
+use inkwell::{AddressSpace, AtomicOrdering};
 use rand::{Rng, RngExt};
-use std::collections::HashSet;
-
+use std::collections::{HashMap, HashSet};
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::seed;
 
@@ -57,10 +58,23 @@ struct EncryptedString<'ctx> {
     field_idx: Option<u32>,
 }
 
+const MAX_LAZY_STRINGS: usize = 32;
+const MAX_LAZY_CALL_SITES: usize = 64;
+
+#[cfg(test)]
 pub fn apply<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     wide_globals: &[String],
+) -> Result<()> {
+    apply_with_options(context, module, wide_globals, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    wide_globals: &[String],
+    lazy: bool,
 ) -> Result<()> {
     println!("[*] Applying String Encryption...");
 
@@ -72,7 +86,7 @@ pub fn apply<'ctx>(
     let mut wide32_count = 0usize;
     let mut wide_bytes = 0u32;
 
-    // Snapshot globals up front - we will be adding new ones (key arrays)
+    // Snapshot globals up front - we will be adding new ones (key/state arrays)
     // and don't want them re-entered into the iteration.
     let all_globals: Vec<GlobalValue<'ctx>> = module.get_globals().collect();
     let preinit = preinit_dependencies(module);
@@ -97,7 +111,7 @@ pub fn apply<'ctx>(
         if let Some(counts) = counts.as_mut() {
             counts.considered += 1;
         }
-        let exclusion = if protected_ctors {
+        let exclusion = if protected_ctors && !lazy {
             // Encryption cannot proceed without extending the constructor table.
             Some("protected_constructor_table")
         } else {
@@ -110,6 +124,12 @@ pub fn apply<'ctx>(
         if let Some(reason) = exclusion {
             if let Some(counts) = counts.as_mut() {
                 counts.skip(reason, 1);
+            }
+            continue;
+        }
+        if protected_ctors && lazy && collect_lazy_sites(global).is_none() {
+            if let Some(counts) = counts.as_mut() {
+                counts.skip("protected_constructor_table", 1);
             }
             continue;
         }
@@ -245,11 +265,59 @@ pub fn apply<'ctx>(
         }
     }
 
+    let mut lazy_records: Vec<(EncryptedString<'ctx>, Vec<InstructionValue<'ctx>>)> = Vec::new();
+    let mut ctor_records: Vec<EncryptedString<'ctx>> = Vec::new();
+    let mut lazy_call_sites = 0usize;
+    if lazy && !encrypted.is_empty() {
+        // Plan lazy eligibility per distinct global before inserting calls so
+        // multi-field structs either all decode lazily or all fall back cleanly.
+        let mut global_sites: HashMap<usize, Option<Vec<InstructionValue<'ctx>>>> = HashMap::new();
+        for rec in &encrypted {
+            let key = rec.global.as_value_ref() as usize;
+            global_sites
+                .entry(key)
+                .or_insert_with(|| collect_lazy_sites(rec.global));
+        }
+        let mut lazy_globals_used: HashSet<usize> = HashSet::new();
+        for rec in encrypted {
+            let key = rec.global.as_value_ref() as usize;
+            let sites = global_sites.get(&key).and_then(|s| s.as_ref());
+            let already_lazy = lazy_globals_used.contains(&key);
+            let can_add = sites.is_some_and(|s| {
+                (already_lazy || lazy_globals_used.len() < MAX_LAZY_STRINGS)
+                    && lazy_call_sites + s.len() <= MAX_LAZY_CALL_SITES
+            });
+            if can_add {
+                let s = sites.unwrap().clone();
+                lazy_globals_used.insert(key);
+                lazy_call_sites += s.len();
+                lazy_records.push((rec, s));
+            } else if !protected_ctors {
+                ctor_records.push(rec);
+            }
+        }
+    } else {
+        ctor_records = encrypted;
+    }
+
+    let total_encrypted = lazy_records.len() + ctor_records.len();
     if let Some(counts) = counts {
-        let bytes: u64 = encrypted.iter().map(|record| u64::from(record.len)).sum();
+        let bytes: u64 = lazy_records
+            .iter()
+            .map(|(r, _)| u64::from(r.len))
+            .chain(ctor_records.iter().map(|r| u64::from(r.len)))
+            .sum();
         let extra = format!(
-            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},",
-            array_count, struct_count, bytes, wide16_count, wide32_count, wide_bytes
+            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},\"lazy_strings\":{},\"lazy_call_sites\":{},\"ctor_strings\":{},",
+            array_count,
+            struct_count,
+            bytes,
+            wide16_count,
+            wide32_count,
+            wide_bytes,
+            lazy_records.len(),
+            lazy_call_sites,
+            ctor_records.len()
         );
         counts.emit(
             "string-enc",
@@ -258,29 +326,40 @@ pub fn apply<'ctx>(
             &extra,
         );
     }
-    if encrypted.is_empty() {
+    if total_encrypted == 0 {
         println!("        (no eligible string globals found)");
         return Ok(());
     }
 
     println!(
-        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array)",
-        encrypted.len(),
+        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array, {} lazy / {} ctor)",
+        total_encrypted,
         array_count,
         struct_count,
-        wide16_count + wide32_count
+        wide16_count + wide32_count,
+        lazy_records.len(),
+        ctor_records.len()
     );
 
     // Shared decryptor: void decrypt(i8* ptr, i32 len, i8* key)
     let dec_name = format!("__lyra_dec_strings_{:08x}__", rng.random::<u32>());
     let decrypt_fn = build_decrypt_function(context, module, &dec_name)?;
 
-    // Stub: void lyra_decrypt_strings_stub() that calls decrypt(...) for each
-    let stub_name = format!("lyra_decrypt_strings_stub_{:08x}", rng.random::<u32>());
-    let stub_fn = build_ctor_stub(context, module, &stub_name, decrypt_fn, &encrypted)?;
+    if !lazy_records.is_empty() {
+        mark_runtime_helper(context, decrypt_fn);
+        let lazy_name = format!("__lyra_lazy_dec_{:08x}__", rng.random::<u32>());
+        let lazy_fn = build_lazy_decrypt_function(context, module, &lazy_name, decrypt_fn)?;
+        emit_lazy_calls(context, module, lazy_fn, &lazy_records)?;
+    }
 
-    // Append into @llvm.global_ctors (priority 0 => runs very early)
-    append_to_global_ctors(context, module, stub_fn, 0)?;
+    if !ctor_records.is_empty() {
+        // Stub: void lyra_decrypt_strings_stub() that calls decrypt(...) for each
+        let stub_name = format!("lyra_decrypt_strings_stub_{:08x}", rng.random::<u32>());
+        let stub_fn = build_ctor_stub(context, module, &stub_name, decrypt_fn, &ctor_records)?;
+
+        // Append into @llvm.global_ctors (priority 0 => runs very early)
+        append_to_global_ctors(context, module, stub_fn, 0)?;
+    }
 
     Ok(())
 }
@@ -419,6 +498,7 @@ fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
         }
         // Skip our own key globals from prior runs
         if name.starts_with("lyra_str_key")
+            || name.starts_with("lyra_str_state")
             || name.starts_with("__lyra_")
             || name.starts_with("lyra_decrypt_")
         {
@@ -1873,5 +1953,71 @@ mod tests {
             apply(&context, &mut module, &wide_names(&["selected"])).unwrap();
             assert_eq!(module.print_to_string(), before);
         }
+    }
+
+    #[test]
+    fn lazy_mode_decodes_on_first_use_without_ctor_and_falls_back_for_static_tables() {
+        let ir = r#"
+            @lazy_taken = private unnamed_addr constant [12 x i8] c"LAZY_TAKEN!\00", align 1
+            @lazy_untaken = private unnamed_addr constant [14 x i8] c"LAZY_UNTAKEN!\00", align 1
+            @table_str = private unnamed_addr constant [12 x i8] c"TABLE_FALL!\00", align 1
+            @static_table = internal constant [1 x ptr] [ptr @table_str], align 8
+
+            declare void @sink(ptr)
+
+            define i8 @read_taken(i32 %idx) {
+            entry:
+              call void @sink(ptr @lazy_taken)
+              %p = getelementptr [12 x i8], ptr @lazy_taken, i32 0, i32 %idx
+              %v = load i8, ptr %p, align 1
+              ret i8 %v
+            }
+
+            define i8 @read_untaken(i32 %idx) {
+            entry:
+              call void @sink(ptr @lazy_untaken)
+              %p = getelementptr [14 x i8], ptr @lazy_untaken, i32 0, i32 %idx
+              %v = load i8, ptr %p, align 1
+              ret i8 %v
+            }
+
+            define ptr @read_table() {
+            entry:
+              %p = load ptr, ptr @static_table, align 8
+              ret ptr %p
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        apply_with_options(&context, &mut module, &[], true).unwrap();
+        module.verify().unwrap();
+        let printed = module.print_to_string().to_string();
+        assert!(!printed.contains("LAZY_TAKEN!"));
+        assert!(!printed.contains("LAZY_UNTAKEN!"));
+        assert!(!printed.contains("TABLE_FALL!"));
+        assert!(printed.contains("__lyra_lazy_dec_"));
+        assert!(printed.contains("lyra_str_state.lazy_taken.0"));
+        assert!(printed.contains("lyra_str_state.lazy_untaken.0"));
+        // Static-table string fell back to global_ctors; lazy strings did not.
+        assert!(!printed.contains("lyra_str_state.table_str.0"));
+        assert!(printed.contains("llvm.global_ctors"));
+
+        // Pure lazy-only module must NOT create llvm.global_ctors at all.
+        let lazy_only_ir = r#"
+            @only_lazy = private unnamed_addr constant [11 x i8] c"ONLY_LAZY!\00", align 1
+            declare void @sink(ptr)
+            define void @caller() {
+            entry:
+              call void @sink(ptr @only_lazy)
+              ret void
+            }
+        "#;
+        let mut lazy_only = parse(&context, lazy_only_ir);
+        apply_with_options(&context, &mut lazy_only, &[], true).unwrap();
+        lazy_only.verify().unwrap();
+        let lo_text = lazy_only.print_to_string().to_string();
+        assert!(!lo_text.contains("ONLY_LAZY!"));
+        assert!(lo_text.contains("__lyra_lazy_dec_"));
+        assert!(!lo_text.contains("llvm.global_ctors"));
     }
 }
