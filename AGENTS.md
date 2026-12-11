@@ -687,6 +687,14 @@ environment; it is not a general local installer.
   per module, 128 instructions per original, and a conservative total of 512 added
   instructions including up to five instructions of rewrite growth per clone.
   Backend retention and analysis resistance are not guaranteed.
+- Block outlining (`--block-outline`) selects one single-block region first
+  (preserving historical single-block behavior and seed streams), and falls back
+  when no single block qualifies to a bounded single-entry acyclic multi-block
+  region (2–4 safe non-entry blocks, 8–64 non-PHI/non-terminator instructions,
+  1–2 external exits, <=6 inputs, <=2 outputs, call/alloca/EH/cycle free) via
+  LLVM CodeExtractor. Coverage retains unit `basic_blocks` (`considered ==
+  transformed + skipped`) and adds `regions_outlined`, `multi_block_regions`,
+  and `outlined_blocks`.
 - Opaque predicates mask only nonconstant conditional branches with `condition AND
   true_guard` or `condition OR false_guard`, using the original condition once.
   Use only dominating `noundef` scalar integer parameters of width 8/16/32/64;

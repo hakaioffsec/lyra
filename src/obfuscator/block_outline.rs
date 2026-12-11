@@ -38,7 +38,16 @@ const REASONS: [&str; 11] = [
 #[derive(Default)]
 struct OutlineStats {
     eligible: u64,
+    outlined_blocks: u64,
+    multi_block_regions: u64,
     skipped: [u64; REASONS.len()],
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct OutlineSummary {
+    regions_outlined: usize,
+    multi_block_regions: usize,
+    outlined_blocks: usize,
 }
 
 unsafe extern "C" {
@@ -53,7 +62,8 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(module, &mut rng, counts.as_mut());
+    let mut summary = OutlineSummary::default();
+    let result = transform_with_summary(module, &mut rng, counts.as_mut(), &mut summary);
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -61,15 +71,18 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
                 counts.considered - counts.transformed - counts.skipped,
             );
         }
+        let extra = format!(
+            "\"complete\":{},\"regions_outlined\":{},\"multi_block_regions\":{},\"outlined_blocks\":{},",
+            result.is_ok(),
+            summary.regions_outlined,
+            summary.multi_block_regions,
+            summary.outlined_blocks,
+        );
         counts.emit(
             "block-outline",
             "basic_blocks",
             module.get_name().to_str().unwrap_or("module"),
-            if result.is_ok() {
-                "\"complete\":true,"
-            } else {
-                "\"complete\":false,"
-            },
+            &extra,
         );
     }
     let transformed = result?;
@@ -77,10 +90,21 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
     Ok(())
 }
 
+#[cfg(test)]
 fn transform(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<usize> {
+    let mut summary = OutlineSummary::default();
+    transform_with_summary(module, rng, counts, &mut summary)
+}
+
+fn transform_with_summary(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
+    summary: &mut OutlineSummary,
 ) -> Result<usize> {
     // Extraction appends helpers but never erases originals. Capture the
     // original end once and each next pointer before extraction: no module-size
@@ -110,21 +134,27 @@ fn transform(
             // never reported as a successful unobfuscated fallback.
             let result =
                 unsafe { lyra_outline_function(function.as_value_ref(), rng.random(), stats_ptr) };
+            ensure!(
+                (0..=4).contains(&result),
+                "block-outline extraction failed in {}",
+                function.get_name().to_string_lossy()
+            );
+            let outlined_blocks = result as usize;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.eligible += stats.eligible as usize;
                 for (reason, skipped) in REASONS.iter().zip(stats.skipped) {
                     counts.skip(reason, skipped as usize);
                 }
-                if result == 1 {
-                    counts.transformed += 1;
+                counts.transformed += outlined_blocks;
+            }
+            if outlined_blocks > 0 {
+                summary.regions_outlined += 1;
+                summary.outlined_blocks += outlined_blocks;
+                if outlined_blocks > 1 {
+                    summary.multi_block_regions += 1;
                 }
             }
-            ensure!(
-                result == 0 || result == 1,
-                "block-outline extraction failed in {}",
-                function.get_name().to_string_lossy()
-            );
-            transformed += result as usize;
+            transformed += outlined_blocks;
         }
         if Some(function) == last_original {
             break;
@@ -529,5 +559,212 @@ mod tests {
         );
         assert_eq!(counts.skip_reasons.get("unreachable_block"), Some(&2));
         assert_eq!(counts.skip_reasons.get("function_exclusion"), Some(&3));
+    }
+
+    #[test]
+    fn outlines_bounded_multi_block_diamonds_and_two_exit_regions() {
+        let ir = r#"
+            define i64 @diamond_four_blocks(i64 %x, i64 %y, i1 %flag, ptr %slot) noinline {
+            entry:
+              %t = add i64 %x, 1
+              br label %hdr
+            hdr:
+              %h0 = xor i64 %t, 17
+              %h1 = add i64 %h0, %y
+              br i1 %flag, label %then, label %else
+            then:
+              %a0 = mul i64 %h1, 3
+              %a1 = xor i64 %a0, 91
+              %a2 = add i64 %a1, %x
+              store volatile i64 %a2, ptr %slot, align 8
+              br label %merge
+            else:
+              %b0 = mul i64 %h1, 5
+              %b1 = sub i64 %b0, 29
+              %b2 = xor i64 %b1, %y
+              br label %merge
+            merge:
+              %m0 = phi i64 [ %a2, %then ], [ %b2, %else ]
+              %m1 = add i64 %m0, 11
+              br label %done
+            done:
+              %res = xor i64 %m1, 7
+              ret i64 %res
+            }
+
+            define i64 @two_exit_region(i64 %x, i64 %y, i1 %fast) noinline {
+            entry:
+              br label %step1
+            step1:
+              %s0 = add i64 %x, 13
+              %s1 = mul i64 %s0, 7
+              %s2 = xor i64 %s1, %y
+              %s3 = add i64 %s2, 5
+              br i1 %fast, label %exit_fast, label %step2
+            step2:
+              %u0 = mul i64 %s3, 11
+              %u1 = xor i64 %u0, %x
+              %u2 = add i64 %u1, 19
+              %u3 = sub i64 %u2, %y
+              br label %exit_slow
+            exit_fast:
+              %ef = add i64 %s3, 100
+              ret i64 %ef
+            exit_slow:
+              %es = add i64 %u3, 200
+              ret i64 %es
+            }
+
+            define i64 @cyclic_diamond_rejected(i64 %n, i1 %flag) noinline {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+              %acc = phi i64 [ 1, %entry ], [ %m, %latch ]
+              br i1 %flag, label %t, label %e
+            t:
+              %ta = add i64 %acc, 3
+              %tb = xor i64 %ta, %i
+              %tc = mul i64 %tb, 5
+              br label %latch
+            e:
+              %ea = add i64 %acc, 7
+              %eb = xor i64 %ea, %i
+              %ec = mul i64 %eb, 9
+              br label %latch
+            latch:
+              %m = phi i64 [ %tc, %t ], [ %ec, %e ]
+              %next = add i64 %i, 1
+              %done = icmp uge i64 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret i64 %m
+            }
+        "#;
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            for seed in [0_u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                super::super::util::set_native_test_target(&module);
+                let original_blocks: usize = module
+                    .get_functions()
+                    .map(|f| f.count_basic_blocks() as usize)
+                    .sum();
+                let mut counts = Counts::default();
+                let mut summary = OutlineSummary::default();
+                let outlined = transform_with_summary(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                    &mut summary,
+                )
+                .unwrap();
+                assert_eq!(outlined, 6);
+                assert_eq!(summary.regions_outlined, 2);
+                assert_eq!(summary.multi_block_regions, 2);
+                assert_eq!(summary.outlined_blocks, 6);
+                assert_eq!(counts.considered, original_blocks);
+                assert_eq!(counts.transformed, 6);
+                assert_eq!(counts.considered, counts.transformed + counts.skipped);
+                assert_eq!(counts.skip_reasons.get("cyclic_block"), Some(&4));
+
+                let helpers: Vec<_> = module
+                    .get_functions()
+                    .filter(|f| f.get_name().to_string_lossy().contains("lyra_outline"))
+                    .collect();
+                assert_eq!(helpers.len(), 2);
+                assert!(helpers.iter().all(|h| h.count_basic_blocks() >= 2));
+
+                let engine = module.create_jit_execution_engine(level).unwrap();
+                unsafe {
+                    let diamond = engine
+                        .get_function::<unsafe extern "C" fn(i64, i64, bool, *mut i64) -> i64>(
+                            "diamond_four_blocks",
+                        )
+                        .unwrap();
+                    let mut slot = 0x1234_i64;
+                    let h1_t = ((10_i64 + 1) ^ 17) + 4;
+                    let a2 = ((h1_t * 3) ^ 91) + 10;
+                    assert_eq!(diamond.call(10, 4, true, &mut slot), (a2 + 11) ^ 7);
+                    assert_eq!(slot, a2);
+                    slot = 0x5678;
+                    let h1_f = ((10_i64 + 1) ^ 17) + 4;
+                    let b2 = ((h1_f * 5) - 29) ^ 4;
+                    assert_eq!(diamond.call(10, 4, false, &mut slot), (b2 + 11) ^ 7);
+                    assert_eq!(slot, 0x5678);
+
+                    let two_exit = engine
+                        .get_function::<unsafe extern "C" fn(i64, i64, bool) -> i64>(
+                            "two_exit_region",
+                        )
+                        .unwrap();
+                    let s3 = (((7_i64 + 13) * 7) ^ 3) + 5;
+                    assert_eq!(two_exit.call(7, 3, true), s3 + 100);
+                    let u3 = (((s3 * 11) ^ 7) + 19) - 3;
+                    assert_eq!(two_exit.call(7, 3, false), u3 + 200);
+
+                    let cyc = engine
+                        .get_function::<unsafe extern "C" fn(i64, bool) -> i64>(
+                            "cyclic_diamond_rejected",
+                        )
+                        .unwrap();
+                    let mut acc = 1_i64;
+                    for i in 0..5_i64 {
+                        acc = ((acc + 3) ^ i) * 5;
+                    }
+                    assert_eq!(cyc.call(5, true), acc);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_block_region_respects_size_cap_and_single_block_precedence() {
+        let ir = r#"
+            define i32 @single_wins(i32 %x) noinline {
+            entry:
+              br i1 true, label %small_a, label %big_single
+            small_a:
+              %s0 = add i32 %x, 1
+              %s1 = add i32 %s0, 2
+              %s2 = add i32 %s1, 3
+              %s3 = add i32 %s2, 4
+              br label %small_b
+            small_b:
+              %s4 = add i32 %s3, 5
+              %s5 = add i32 %s4, 6
+              %s6 = add i32 %s5, 7
+              %s7 = add i32 %s6, 8
+              br label %exit
+            big_single:
+              %b0 = add i32 %x, 1
+              %b1 = add i32 %b0, 2
+              %b2 = add i32 %b1, 3
+              %b3 = add i32 %b2, 4
+              %b4 = add i32 %b3, 5
+              %b5 = add i32 %b4, 6
+              %b6 = add i32 %b5, 7
+              %b7 = add i32 %b6, 8
+              br label %exit
+            exit:
+              %r = phi i32 [ %s7, %small_b ], [ %b7, %big_single ]
+              ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        let mut counts = Counts::default();
+        let mut summary = OutlineSummary::default();
+        let outlined = transform_with_summary(
+            &mut module,
+            &mut StdRng::seed_from_u64(0),
+            Some(&mut counts),
+            &mut summary,
+        )
+        .unwrap();
+        assert_eq!(outlined, 1);
+        assert_eq!(summary.regions_outlined, 1);
+        assert_eq!(summary.multi_block_regions, 0);
+        assert_eq!(counts.considered, counts.transformed + counts.skipped);
     }
 }

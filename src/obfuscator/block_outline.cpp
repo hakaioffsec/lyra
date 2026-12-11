@@ -4,6 +4,8 @@
 #include "llvm-c/Core.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -25,8 +27,18 @@ enum Reason : unsigned {
 };
 struct OutlineStats {
   uint64_t eligible;
+  uint64_t outlined_blocks;
+  uint64_t multi_block_regions;
   uint64_t skipped[ReasonCount];
 };
+
+constexpr unsigned kMinRegionInstructions = 8;
+constexpr unsigned kMaxRegionBlocks = 4;
+constexpr unsigned kMaxRegionInstructions = 64;
+constexpr unsigned kMaxRegionExits = 2;
+constexpr unsigned kMaxInputs = 6;
+constexpr unsigned kMaxOutputs = 2;
+constexpr uint64_t kMultiRegionSeedDomain = UINT64_C(0x6d756c7469626c6b);
 
 bool unsafeFunction(const Function &F) {
   if (F.getCallingConv() != CallingConv::C &&
@@ -118,8 +130,8 @@ uint64_t nextRandom(uint64_t &State) {
 }
 } // namespace
 
-// Returns 0 (no eligible region), 1 (one extraction), -1 (unexpected failure).
-// FRef is a live defined Function. Stats is optional and zero-initialized here.
+// Returns 0 (no eligible region), 1..=4 (outlined block count for one helper),
+// or -1 (unexpected failure). FRef is a live defined Function.
 extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
                                          OutlineStats *Stats) {
   if (Stats)
@@ -156,21 +168,29 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
   BasicBlock *Selected = nullptr;
   uint64_t Eligible = 0;
   const DataLayout &DL = F->getDataLayout();
+  // Track safe acyclic blocks and per-block skip reasons so bounded
+  // multi-block regions only run when no single-block region qualified.
+  DenseMap<BasicBlock *, unsigned> SafeInsns;
+  DenseMap<BasicBlock *, Reason> SkipReason;
+  auto RecordSkip = [&](BasicBlock *BB, Reason R) {
+    Skip(R);
+    SkipReason[BB] = R;
+  };
   for (BasicBlock &BB : *F) {
     if (&BB == &F->getEntryBlock()) {
-      Skip(Entry);
+      RecordSkip(&BB, Entry);
       continue;
     }
     if (!DT.isReachableFromEntry(&BB)) {
-      Skip(Unreachable);
+      RecordSkip(&BB, Unreachable);
       continue;
     }
     if (Cycles.contains(&BB)) {
-      Skip(Cyclic);
+      RecordSkip(&BB, Cyclic);
       continue;
     }
     if (!isa<BranchInst>(BB.getTerminator())) {
-      Skip(Terminator);
+      RecordSkip(&BB, Terminator);
       continue;
     }
     unsigned Instructions = 0;
@@ -185,17 +205,18 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
         ++Instructions;
     }
     if (Unsupported) {
-      Skip(RegionInstruction);
+      RecordSkip(&BB, RegionInstruction);
       continue;
     }
-    if (Instructions < 8) {
-      Skip(TooSmall);
+    SafeInsns[&BB] = Instructions;
+    if (Instructions < kMinRegionInstructions) {
+      RecordSkip(&BB, TooSmall);
       continue;
     }
     CodeExtractor CE({&BB}, &DT, false, nullptr, nullptr, nullptr, false,
                      false, nullptr, {}, "lyra_outline");
     if (!CE.isEligible()) {
-      Skip(ExtractorIneligible);
+      RecordSkip(&BB, ExtractorIneligible);
       continue;
     }
     SetVector<Value *> Inputs, Outputs, Allocas;
@@ -212,11 +233,11 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
     for (Value *V : Outputs)
       TypesOK &= boundaryType(V->getType(), DL);
     if (!TypesOK) {
-      Skip(BoundaryType);
+      RecordSkip(&BB, BoundaryType);
       continue;
     }
-    if (Inputs.size() > 6 || Outputs.size() > 2) {
-      Skip(BoundaryBudget);
+    if (Inputs.size() > kMaxInputs || Outputs.size() > kMaxOutputs) {
+      RecordSkip(&BB, BoundaryBudget);
       continue;
     }
     ++Eligible;
@@ -232,12 +253,127 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
         Selected = &BB;
     }
   }
-  if (Stats)
-    Stats->eligible = Eligible;
-  if (!Selected)
+  if (Selected) {
+    if (Stats) {
+      Stats->eligible = Eligible;
+      Stats->outlined_blocks = 1;
+    }
+    Skip(SelectionBudget, Eligible - 1);
+    CodeExtractor CE({Selected}, &DT, false, nullptr, nullptr, nullptr, false,
+                     false, nullptr, {}, "lyra_outline");
+    CodeExtractorAnalysisCache Cache(*F);
+    Function *Helper = CE.extractCodeRegion(Cache);
+    if (!Helper)
+      return -1;
+    Helper->setLinkage(GlobalValue::InternalLinkage);
+    Helper->removeFnAttr(Attribute::AlwaysInline);
+    Helper->removeFnAttr(Attribute::InlineHint);
+    Helper->addFnAttr(Attribute::NoInline);
+    // LLVM creates both helper and call with the default C convention. It does
+    // not copy caller parameter/return attributes, in particular noundef,
+    // noalias, signext, or zeroext. Do not infer such promises for live values:
+    // poison/undef can cross this boundary without becoming immediate UB.
+    return 1;
+  }
+
+  // Fallback: bounded single-entry acyclic multi-block regions (2..=4 blocks,
+  // 8..=64 non-PHI/non-terminator instructions, 1..=2 external exits).
+  SmallVector<BasicBlock *, kMaxRegionBlocks> SelectedRegion;
+  uint64_t MultiEligible = 0;
+  uint64_t MultiSeed = Seed ^ kMultiRegionSeedDomain;
+  if (SafeInsns.size() >= 2) {
+    for (BasicBlock &Header : *F) {
+      auto It = SafeInsns.find(&Header);
+      if (It == SafeInsns.end() || It->second > kMaxRegionInstructions)
+        continue;
+      SmallVector<BasicBlock *, kMaxRegionBlocks> Region;
+      SmallPtrSet<BasicBlock *, kMaxRegionBlocks> InRegion;
+      Region.push_back(&Header);
+      InRegion.insert(&Header);
+      unsigned TotalInsns = It->second;
+
+      // Deterministic fixed-point closure adding successors whose predecessors
+      // all lie inside the current region (single-entry acyclic subgraph).
+      bool Changed = true;
+      while (Changed && Region.size() < kMaxRegionBlocks) {
+        Changed = false;
+        for (size_t Idx = 0;
+             Idx < Region.size() && Region.size() < kMaxRegionBlocks; ++Idx) {
+          BasicBlock *Cur = Region[Idx];
+          for (BasicBlock *Succ : successors(Cur)) {
+            if (Region.size() >= kMaxRegionBlocks)
+              break;
+            if (InRegion.contains(Succ))
+              continue;
+            auto SIt = SafeInsns.find(Succ);
+            if (SIt == SafeInsns.end())
+              continue;
+            if (TotalInsns + SIt->second > kMaxRegionInstructions)
+              continue;
+            bool AllPredsInRegion = true;
+            for (BasicBlock *Pred : predecessors(Succ)) {
+              if (!InRegion.contains(Pred)) {
+                AllPredsInRegion = false;
+                break;
+              }
+            }
+            if (!AllPredsInRegion)
+              continue;
+            Region.push_back(Succ);
+            InRegion.insert(Succ);
+            TotalInsns += SIt->second;
+            Changed = true;
+          }
+        }
+      }
+
+      if (Region.size() < 2 || TotalInsns < kMinRegionInstructions)
+        continue;
+      SmallPtrSet<BasicBlock *, 4> Exits;
+      for (BasicBlock *BB : Region)
+        for (BasicBlock *Succ : successors(BB))
+          if (!InRegion.contains(Succ))
+            Exits.insert(Succ);
+      if (Exits.empty() || Exits.size() > kMaxRegionExits)
+        continue;
+
+      CodeExtractor CE(Region, &DT, false, nullptr, nullptr, nullptr, false,
+                       false, nullptr, {}, "lyra_outline");
+      if (!CE.isEligible())
+        continue;
+      SetVector<Value *> Inputs, Outputs, Allocas;
+      CE.findInputsOutputs(Inputs, Outputs, Allocas);
+      if (!Allocas.empty())
+        continue;
+      for (PHINode &PN : Header.phis())
+        if (PN.getNumIncomingValues() > 1)
+          Inputs.insert(&PN);
+      bool TypesOK = true;
+      for (Value *V : Inputs)
+        TypesOK &= boundaryType(V->getType(), DL) && !V->isSwiftError();
+      for (Value *V : Outputs)
+        TypesOK &= boundaryType(V->getType(), DL);
+      if (!TypesOK || Inputs.size() > kMaxInputs || Outputs.size() > kMaxOutputs)
+        continue;
+
+      ++MultiEligible;
+      if (MultiEligible == 1) {
+        SelectedRegion = Region;
+      } else {
+        uint64_t R;
+        do {
+          R = nextRandom(MultiSeed);
+        } while (R < -MultiEligible % MultiEligible);
+        if (R % MultiEligible == 0)
+          SelectedRegion = Region;
+      }
+    }
+  }
+
+  if (SelectedRegion.empty())
     return 0;
-  Skip(SelectionBudget, Eligible - 1);
-  CodeExtractor CE({Selected}, &DT, false, nullptr, nullptr, nullptr, false,
+
+  CodeExtractor CE(SelectedRegion, &DT, false, nullptr, nullptr, nullptr, false,
                    false, nullptr, {}, "lyra_outline");
   CodeExtractorAnalysisCache Cache(*F);
   Function *Helper = CE.extractCodeRegion(Cache);
@@ -247,9 +383,16 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
   Helper->removeFnAttr(Attribute::AlwaysInline);
   Helper->removeFnAttr(Attribute::InlineHint);
   Helper->addFnAttr(Attribute::NoInline);
-  // LLVM creates both helper and call with the default C convention. It does
-  // not copy caller parameter/return attributes, in particular noundef,
-  // noalias, signext, or zeroext. Do not infer such promises for live values:
-  // poison/undef can cross this boundary without becoming immediate UB.
-  return 1;
+
+  if (Stats) {
+    for (BasicBlock *BB : SelectedRegion) {
+      auto RIt = SkipReason.find(BB);
+      if (RIt != SkipReason.end() && Stats->skipped[RIt->second] > 0)
+        --Stats->skipped[RIt->second];
+    }
+    Stats->eligible = SelectedRegion.size();
+    Stats->outlined_blocks = SelectedRegion.size();
+    Stats->multi_block_regions = 1;
+  }
+  return static_cast<int32_t>(SelectedRegion.size());
 }
