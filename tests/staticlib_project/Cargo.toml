@@ -15,10 +15,10 @@ static-probe-dependency = { path = "dependency" }
 static-probe-dependency-extra = { path = "similar" }
 
 [build-dependencies]
-static-probe-dependency = { path = "dependency" }
+static-probe-host-bridge = { path = "host_bridge" }
 
 [workspace]
-members = ["dependency", "similar"]
+members = ["dependency", "host_bridge", "similar"]
 
 [profile.release]
 lto = false
