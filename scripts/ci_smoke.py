@@ -2591,7 +2591,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
@@ -2827,6 +2827,13 @@ def main():
                 run_pch_suite(runner)
                 run_pch_cmake_suite(runner)
                 if args.suite == "pch":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("smoke", "full", "modules"):
+                from module_smoke import run_suite as run_module_suite
+                from module_cmake_smoke import run_suite as run_module_cmake_suite
+                run_module_suite(runner)
+                run_module_cmake_suite(runner)
+                if args.suite == "modules":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "array-encoding":
                 runner.array_encoding(cost_runs=args.array_cost_runs)

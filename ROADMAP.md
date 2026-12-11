@@ -125,8 +125,10 @@ measured costs for each addition.
   prepared static-LLVM LLD. Link-time optimization can simplify transformations;
   keep native archive/shared-library qualification separate from source coverage.
   ThinLTO, fat objects and automatic build-system IPO need separate contracts.
-- Extend modules/header units only with real build-system and native regressions;
-  do not ignore unsupported flags.
+- Explicit two-phase named module interfaces and interface partitions use
+  unobfuscated PCM caches and the verified object pipeline, with native and
+  explicit CMake/Ninja dependency-graph qualification. Implicit modules, header
+  units, PCH/full-LTO mixtures and combined object/BMI output remain outside that subset.
 - GPU offloading is parked. Revisit only for concrete workload demand, with
   native device correctness and cost qualification.
 
