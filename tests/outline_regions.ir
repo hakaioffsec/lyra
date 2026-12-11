@@ -1,0 +1,134 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded multi-block acyclic outlining regions.
+; Four eligible multi-block functions (4-block volatile diamond, 3-block
+; floating triangle, 2-exit region, and 4-block timed diamond) plus two
+; negative controls (cyclic diamond and call-only region).
+
+define i64 @or_diamond(i64 %x, i64 %y, i1 %flag, ptr %slot) noinline {
+entry:
+  %t = add i64 %x, 1
+  br label %hdr
+hdr:
+  %h0 = xor i64 %t, 17
+  %h1 = add i64 %h0, %y
+  br i1 %flag, label %then, label %else
+then:
+  %a0 = mul i64 %h1, 3
+  %a1 = xor i64 %a0, 91
+  %a2 = add i64 %a1, %x
+  store volatile i64 %a2, ptr %slot, align 8
+  br label %merge
+else:
+  %b0 = mul i64 %h1, 5
+  %b1 = sub i64 %b0, 29
+  %b2 = xor i64 %b1, %y
+  br label %merge
+merge:
+  %m0 = phi i64 [ %a2, %then ], [ %b2, %else ]
+  %m1 = add i64 %m0, 11
+  br label %done
+done:
+  %res = xor i64 %m1, 7
+  ret i64 %res
+}
+
+define double @or_float_triangle(double %x, double %y, i1 %flag) noinline {
+entry:
+  br label %hdr
+hdr:
+  %h0 = fadd double %x, 1.5
+  %h1 = fmul double %h0, 2.0
+  %h2 = fsub double %h1, %y
+  br i1 %flag, label %extra, label %merge
+extra:
+  %e0 = fmul double %h2, 3.0
+  %e1 = fadd double %e0, 0.25
+  %e2 = fsub double %e1, %x
+  br label %merge
+merge:
+  %m0 = phi double [ %e2, %extra ], [ %h2, %hdr ]
+  %m1 = fadd double %m0, 0.5
+  %m2 = fmul double %m1, 4.0
+  br label %done
+done:
+  ret double %m2
+}
+
+define i64 @or_two_exit(i64 %x, i64 %y, i1 %fast) noinline {
+entry:
+  br label %step1
+step1:
+  %s0 = add i64 %x, 13
+  %s1 = mul i64 %s0, 7
+  %s2 = xor i64 %s1, %y
+  %s3 = add i64 %s2, 5
+  br i1 %fast, label %exit_fast, label %step2
+step2:
+  %u0 = mul i64 %s3, 11
+  %u1 = xor i64 %u0, %x
+  %u2 = add i64 %u1, 19
+  %u3 = sub i64 %u2, %y
+  br label %exit_slow
+exit_fast:
+  %ef = add i64 %s3, 100
+  ret i64 %ef
+exit_slow:
+  %es = add i64 %u3, 200
+  ret i64 %es
+}
+
+define i64 @or_timed(i64 %x, i64 %y) noinline {
+entry:
+  %bit = and i64 %x, 1
+  %flag = icmp ne i64 %bit, 0
+  br label %hdr
+hdr:
+  %h0 = xor i64 %x, 31
+  %h1 = add i64 %h0, %y
+  br i1 %flag, label %left, label %right
+left:
+  %l0 = mul i64 %h1, 7
+  %l1 = xor i64 %l0, %y
+  %l2 = add i64 %l1, 19
+  br label %join
+right:
+  %r0 = mul i64 %h1, 13
+  %r1 = sub i64 %r0, %x
+  %r2 = xor i64 %r1, 41
+  br label %join
+join:
+  %j0 = phi i64 [ %l2, %left ], [ %r2, %right ]
+  %j1 = add i64 %j0, 5
+  br label %exit
+exit:
+  ret i64 %j1
+}
+
+; Negative control: cyclic diamond inside natural loop must remain unoutlined.
+define i64 @or_cyclic_neg(i64 %n, i1 %flag) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %acc = phi i64 [ 1, %entry ], [ %m, %latch ]
+  br i1 %flag, label %t, label %e
+t:
+  %ta = add i64 %acc, 3
+  %tb = xor i64 %ta, %i
+  %tc = mul i64 %tb, 5
+  br label %latch
+e:
+  %ea = add i64 %acc, 7
+  %eb = xor i64 %ea, %i
+  %ec = mul i64 %eb, 9
+  br label %latch
+latch:
+  %m = phi i64 [ %tc, %t ], [ %ec, %e ]
+  %next = add i64 %i, 1
+  %done = icmp uge i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %m
+}

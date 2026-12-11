@@ -170,8 +170,10 @@ measured costs for each addition.
   new stage or a reason to change argument evaluation.
 - Direct scalar byte-swap, bit-reversal, population-count, funnel-shift (`fshl`/`fshr`),
   integer min/max (`smin`/`smax`/`umin`/`umax`), and `abs` VM coverage uses existing
-  operation handlers and budgets; those calls remain fusion boundaries. Broader
-  intrinsics, fusion patterns and outlining regions still need separate semantic
+  operation handlers and budgets; those calls remain fusion boundaries. Bounded
+  single-entry acyclic multi-block regions (2–4 blocks, 1–2 exits) now fall back
+  cleanly in `--block-outline` when no single block qualifies. Broader intrinsics,
+  fusion patterns and deeper/cyclic outlining regions still need separate semantic
   proofs and optimized native qualification.
 - Bounded nonlinear polynomial MBA now ships as `--mba-nonlinear` (a mutually
   exclusive alternative to `--mba` and `--mba-advanced` for proven-defined `i8`–`i64`
