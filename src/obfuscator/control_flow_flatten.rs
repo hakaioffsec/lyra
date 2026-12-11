@@ -17,7 +17,7 @@ use super::coverage::{self, Counts};
 use super::{seed, util};
 
 const MAX_FUNCTIONS: usize = 4;
-const REASONS: [&str; 12] = [
+const REASONS: [&str; 13] = [
     "unsafe_function",
     "block_budget",
     "instruction_budget",
@@ -30,6 +30,7 @@ const REASONS: [&str; 12] = [
     "switch_budget",
     "unsupported_switch",
     "already_flattened",
+    "unsupported_target",
 ];
 
 // Fixed-width layout shared with control_flow_flatten.cpp.
@@ -42,10 +43,16 @@ struct FlattenStats {
     instructions_added: u64,
     source_switches: u64,
     source_switch_cases: u64,
+    keyed_transitions: u64,
 }
 
 unsafe extern "C" {
-    fn lyra_flatten_function(function: LLVMValueRef, seed: u64, stats: *mut FlattenStats) -> i32;
+    fn lyra_flatten_function(
+        function: LLVMValueRef,
+        seed: u64,
+        keyed: bool,
+        stats: *mut FlattenStats,
+    ) -> i32;
 }
 
 #[derive(Default)]
@@ -56,9 +63,19 @@ struct Stats {
     instructions_added: u64,
     source_switches: u64,
     source_switch_cases: u64,
+    keyed_functions: usize,
+    keyed_transitions: u64,
 }
 
-pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    keyed: bool,
+) -> Result<()> {
     println!("[*] Applying Control-Flow Flattening...");
     let mut rng = seed::for_pass(
         "control_flow_flatten",
@@ -66,7 +83,7 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(module, &mut rng, counts.as_mut());
+    let result = transform_with_options(module, &mut rng, keyed, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -76,9 +93,14 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},",
-                stats.blocks, stats.spill_slots, stats.instructions_added,
-                stats.source_switches, stats.source_switch_cases
+                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},\"keyed_functions\":{},\"keyed_transitions\":{},",
+                stats.blocks,
+                stats.spill_slots,
+                stats.instructions_added,
+                stats.source_switches,
+                stats.source_switch_cases,
+                stats.keyed_functions,
+                stats.keyed_transitions
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -97,12 +119,23 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
     Ok(())
 }
 
+#[cfg(test)]
 fn transform(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    transform_with_options(module, rng, false, counts)
+}
+
+fn transform_with_options(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    keyed: bool,
     mut counts: Option<&mut Counts>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
+    let max_growth = if keyed { 1024 } else { 512 };
     // Flattening adds blocks, never functions. No module-sized snapshot needed.
     for function in module.get_functions() {
         if function.count_basic_blocks() == 0 {
@@ -118,8 +151,9 @@ fn transform(
         } else {
             let mut stats = FlattenStats::default();
             // No instruction/block wrappers survive native SSA/CFG mutation.
-            let status =
-                unsafe { lyra_flatten_function(function.as_value_ref(), rng.random(), &mut stats) };
+            let status = unsafe {
+                lyra_flatten_function(function.as_value_ref(), rng.random(), keyed, &mut stats)
+            };
             ensure!(
                 status == 0 || status == 1,
                 "control-flow-flatten failed in {}",
@@ -136,9 +170,11 @@ fn transform(
                     stats.reason == 0
                         && (3..=64).contains(&stats.blocks)
                         && stats.spill_slots <= 32
-                        && stats.instructions_added <= 512
+                        && stats.instructions_added <= max_growth
                         && stats.source_switches <= 8
-                        && stats.source_switch_cases <= 16 * stats.source_switches,
+                        && stats.source_switch_cases <= 16 * stats.source_switches
+                        && (!keyed || stats.keyed_transitions > 0)
+                        && (keyed || stats.keyed_transitions == 0),
                     "control-flow-flatten bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -147,6 +183,10 @@ fn transform(
                 total.instructions_added += stats.instructions_added;
                 total.source_switches += stats.source_switches;
                 total.source_switch_cases += stats.source_switch_cases;
+                if keyed {
+                    total.keyed_functions += 1;
+                    total.keyed_transitions += stats.keyed_transitions;
+                }
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -730,6 +770,81 @@ mod tests {
             );
             assert_eq!(counts.skip_reasons.get(reason), Some(&1));
             assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn keyed_flattening_preserves_loops_switches_and_rejects_unsupported_targets() {
+        // Verify keyed mode skips unsupported triples without mutating IR.
+        {
+            let context = Context::create();
+            let mut module = parse(
+                &context,
+                include_str!("../../tests/control_flow_flattening.ir"),
+            );
+            module.set_triple(&inkwell::targets::TargetTriple::create(
+                "riscv64-unknown-linux-gnu",
+            ));
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform_with_options(
+                &mut module,
+                &mut StdRng::seed_from_u64(0),
+                true,
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0);
+            assert_eq!(stats.keyed_functions, 0);
+            assert_eq!(stats.keyed_transitions, 0);
+            assert_eq!(counts.skip_reasons.get("unsupported_target"), Some(&5));
+            assert_eq!(module.print_to_string(), before);
+        }
+        // Verify keyed mode preserves native JIT results across loops/PHIs/switches.
+        for seed in [0, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(
+                &context,
+                include_str!("../../tests/control_flow_flattening.ir"),
+            );
+            util::set_native_test_target(&module);
+            let baseline = module.clone();
+            let reference = baseline
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let globals = module.get_globals().count();
+            let mut counts = Counts::default();
+            let stats = transform_with_options(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                true,
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 3);
+            assert_eq!(stats.keyed_functions, 3);
+            assert!(stats.keyed_transitions >= 9);
+            assert_eq!(module.get_globals().count(), globals);
+            let ir = module.print_to_string().to_string();
+            assert!(ir.contains("lyra.flatten.key"));
+            assert!(ir.contains("lyra.flatten.opaque"));
+            assert!(ir.contains("lyra.flatten.next.enc"));
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let ref_loop = reference
+                    .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("loop_phi")
+                    .unwrap();
+                let obf_loop = engine
+                    .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("loop_phi")
+                    .unwrap();
+                for a in [-5, 0, 1, 7, 15] {
+                    for b in [-3, 0, 4, 11] {
+                        assert_eq!(obf_loop.call(a, b), ref_loop.call(a, b));
+                    }
+                }
+            }
         }
     }
 }

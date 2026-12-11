@@ -10,11 +10,13 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <cstdint>
@@ -30,6 +32,7 @@ struct FlattenStats {
   uint64_t instructions_added;
   uint64_t source_switches;
   uint64_t source_switch_cases;
+  uint64_t keyed_transitions;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -45,7 +48,20 @@ enum Reason : uint64_t {
   SwitchBudget = 10,
   UnsupportedSwitch = 11,
   AlreadyFlattened = 12,
+  UnsupportedTarget = 13,
 };
+
+uint64_t splitMix64(uint64_t X) {
+  X += 0x9e3779b97f4a7c15ULL;
+  X = (X ^ (X >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  X = (X ^ (X >> 27)) * 0x94d049bb133111ebULL;
+  return X ^ (X >> 31);
+}
+
+bool supportedKeyedTarget(const Module &M) {
+  const StringRef Arch = M.getTargetTriple().getArchName();
+  return Arch == "x86_64" || Arch == "aarch64" || Arch == "arm64";
+}
 
 bool unsupportedCallingConvention(CallingConv::ID CC) {
   return CC != CallingConv::C && CC != CallingConv::Fast &&
@@ -162,7 +178,7 @@ bool unsupportedSwitch(const SwitchInst &SI) {
 // Invalid API inputs return -1; an invariant failure after mutation is fatal,
 // since the caller must never continue with a partially transformed module.
 extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
-                                        FlattenStats *Stats) {
+                                        bool Keyed, FlattenStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
@@ -177,7 +193,9 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   };
   if (F->hasFnAttribute("lyra.flatten"))
     return Skip(AlreadyFlattened);
-  if (unsafeFunction(*F))
+  if (Keyed && !supportedKeyedTarget(*F->getParent()))
+    return Skip(UnsupportedTarget);
+  if (unsafeFunction(*F) || (Keyed && F->hasFnAttribute(Attribute::OptimizeNone)))
     return Skip(UnsafeFunction);
   const uint64_t OriginalBlocks = F->size();
   if (OriginalBlocks < 4 || OriginalBlocks > 32)
@@ -287,7 +305,10 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   // The transfer allowance also covers the store for a default-only switch.
   GrowthBound += CriticalEdges + 2 * (Transfers + CriticalEdges) +
                  2 * SourceSwitchCases + 4;
-  if (GrowthBound > 512)
+  if (Keyed)
+    GrowthBound += 6 + 5 * (Transfers + CriticalEdges);
+  const uint64_t MaxGrowth = Keyed ? 1024 : 512;
+  if (GrowthBound > MaxGrowth)
     return Skip(GrowthBudget);
 
   // No IR mutation occurs above this boundary. With only br/switch/ret/
@@ -316,11 +337,43 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   IRBuilder<> EntryBuilder(&*AllocaPoint);
   AllocaInst *State =
       EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.state");
+  AllocaInst *Key = nullptr;
+  FunctionType *BarrierTy = nullptr;
+  InlineAsm *Barrier = nullptr;
+  uint32_t KeyMul = 0;
+  uint32_t KeyAdd = 0;
+  auto MakeBarrier = [&](IRBuilder<> &B, Value *V, const Twine &Name) -> CallInst * {
+    CallInst *Call = B.CreateCall(BarrierTy, Barrier, {V}, Name);
+    Call->setMemoryEffects(MemoryEffects::none());
+    Call->addFnAttr(Attribute::NoUnwind);
+    Call->addFnAttr(Attribute::WillReturn);
+    return Call;
+  };
+  if (Keyed) {
+    const uint64_t S1 = splitMix64(Seed ^ 0x9e3779b97f4a7c15ULL);
+    const uint64_t S2 = splitMix64(S1);
+    const uint32_t InitKey = static_cast<uint32_t>(S1) | uint32_t{1};
+    KeyMul = (static_cast<uint32_t>(S1 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
+    KeyAdd = static_cast<uint32_t>(S2) | uint32_t{1};
+    BarrierTy = FunctionType::get(StateType, {StateType}, false);
+    Barrier = InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
+    Key = EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.key");
+    Value *InitKeyVal =
+        MakeBarrier(EntryBuilder, ConstantInt::get(StateType, InitKey),
+                    "lyra.flatten.key.init");
+    EntryBuilder.CreateStore(InitKeyVal, Key);
+  }
   BasicBlock *Dispatch = BasicBlock::Create(Context, "lyra.flatten.dispatch", F);
   BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
   IRBuilder<> DispatchBuilder(Dispatch);
-  Value *Current =
-      DispatchBuilder.CreateLoad(StateType, State, "lyra.flatten.current");
+  Value *Current = DispatchBuilder.CreateLoad(
+      StateType, State, Keyed ? "lyra.flatten.encoded" : "lyra.flatten.current");
+  if (Keyed) {
+    Value *Opaque = MakeBarrier(DispatchBuilder, Current, "lyra.flatten.opaque");
+    Value *CurKey =
+        DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
+    Current = DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current");
+  }
   SwitchInst *Switch = DispatchBuilder.CreateSwitch(Current, Invalid, Cases);
   IRBuilder<>(Invalid).CreateUnreachable();
 
@@ -337,6 +390,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     IDs.insert({&BB, ID});
     Switch->addCase(ID, &BB);
   }
+  uint64_t KeyedTransitions = 0;
   for (BasicBlock &BB : *F) {
     if (&BB == Dispatch || &BB == Invalid)
       continue;
@@ -360,6 +414,17 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                                     Next, "lyra.flatten.next");
       }
     }
+    if (Keyed) {
+      Value *PrevKey =
+          Builder.CreateLoad(StateType, Key, "lyra.flatten.k.prev");
+      Value *MulKey = Builder.CreateMul(
+          PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul");
+      Value *NextKey = Builder.CreateXor(
+          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next");
+      Builder.CreateStore(NextKey, Key);
+      Next = Builder.CreateXor(Next, NextKey, "lyra.flatten.next.enc");
+      ++KeyedTransitions;
+    }
     Builder.CreateStore(Next, State);
     // IRBuilder retains the old terminator's debug location, but none of its
     // loop, profile or edge metadata is valid on the new dispatcher edge.
@@ -369,7 +434,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
 
   const uint64_t After = F->getInstructionCount();
   const uint64_t Added = After > Before ? After - Before : 0;
-  if (Added > GrowthBound || Added > 512)
+  if (Added > GrowthBound || Added > MaxGrowth)
     report_fatal_error("control-flow-flatten: instruction growth plan exceeded");
   F->addFnAttr("lyra.flatten");
   Stats->reason = Success;
@@ -378,5 +443,6 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   Stats->instructions_added = Added;
   Stats->source_switches = SourceSwitches;
   Stats->source_switch_cases = SourceSwitchCases;
+  Stats->keyed_transitions = KeyedTransitions;
   return 1;
 }

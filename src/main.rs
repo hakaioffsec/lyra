@@ -297,7 +297,11 @@ fn main() -> Result<()> {
         passes.push("Opaque Predicates");
     }
     if args.passes.control_flow_flatten {
-        passes.push("Control Flow Flattening");
+        passes.push(if args.passes.flatten_keyed {
+            "Control Flow Flattening (keyed)"
+        } else {
+            "Control Flow Flattening"
+        });
     }
     if args.passes.shuffle_blocks {
         passes.push("Shuffle Blocks");
@@ -1141,7 +1145,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1158,6 +1162,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.block_duplicate,
         flags.opaque_predicates,
         flags.control_flow_flatten,
+        flags.flatten_keyed,
         flags.shuffle_blocks,
         flags.indirect_branch,
         flags.indirect_global,
@@ -1532,6 +1537,8 @@ mod tests {
             "--virtualize",
             "--vm-superinstructions",
             "--vm-handler-diversify",
+            "--control-flow-flatten",
+            "--flatten-keyed",
             "--indirect-global",
             "--gep-offset",
             "--gep-dynamic",
@@ -1551,6 +1558,8 @@ mod tests {
                 && parsed.virtualize
                 && parsed.vm_superinstructions
                 && parsed.vm_handler_diversify
+                && parsed.control_flow_flatten
+                && parsed.flatten_keyed
                 && parsed.indirect_global
                 && parsed.gep_offset
                 && parsed.gep_dynamic

@@ -204,9 +204,10 @@ measured costs for each addition.
 - Function wrappers, parameter packing and calling-convention diversification
   need a demonstrated benefit beyond existing outlining/cloning/indirect calls,
   with preserved public ABI and controlled stack/call overhead.
-- Evaluate keyed/distributed dispatcher variants within existing CFG passes,
-  keeping state per invocation and respecting memory/concurrency attributes.
-  Added volatile loads or runtime keys are not secrecy guarantees.
+- Bounded per-invocation rolling-key dispatcher state encoding now ships via
+  `--flatten-keyed` (requiring `--control-flow-flatten`), using stack-local
+  key/state slots and pure tied-register barriers without globals or volatile
+  loads. Distributed multi-dispatcher layouts remain future work.
 - Explore function/instruction layout diversification before final linking.
   Preserve dependencies, COMDAT/ODR rules and constructor ordering; verify final
   native layout instead of assuming LLVM or the linker retains textual order.

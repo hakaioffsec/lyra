@@ -105,8 +105,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_control_flow_flatten(&mut self) -> Result<()> {
-        control_flow_flatten::apply(self.context, &mut self.module)?;
+    pub fn apply_control_flow_flatten(&mut self, keyed: bool) -> Result<()> {
+        control_flow_flatten::apply_with_options(self.context, &mut self.module, keyed)?;
         Ok(())
     }
 
