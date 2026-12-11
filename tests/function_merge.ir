@@ -1,0 +1,132 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Independent textual-IR fixture for bounded selective function merging.
+; Group 1: three compatible internal i64(i64, i64) helpers (alloca + mutual recursion).
+; Group 2: two compatible internal void(ptr, i32) state-mutating helpers.
+; Negative controls: startup helper, address-taken helper, lyra.no_merge helper,
+; singleton-signature helper, and external helper.
+
+@fm_table = internal constant [1 x ptr] [ptr @fm_addr_taken]
+@fm_ctor_flag = internal global i32 0
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @fm_ctor, ptr null }]
+
+define internal void @fm_ctor() {
+entry:
+  %v = call i64 @fm_startup_helper(i64 5, i64 7)
+  %t = trunc i64 %v to i32
+  store i32 %t, ptr @fm_ctor_flag, align 4
+  ret void
+}
+
+define internal i64 @fm_startup_helper(i64 noundef %x, i64 noundef %y) nounwind {
+entry:
+  %a = add i64 %x, %y
+  %b = xor i64 %a, 3
+  ret i64 %b
+}
+
+define internal i64 @fm_addr_taken(i64 noundef %x, i64 noundef %y) nounwind {
+entry:
+  %a = sub i64 %x, %y
+  %b = xor i64 %a, 9
+  ret i64 %b
+}
+
+define internal i64 @fm_no_merge(i64 noundef %x, i64 noundef %y) #0 {
+entry:
+  %a = xor i64 %x, %y
+  %b = add i64 %a, 13
+  ret i64 %b
+}
+
+define internal i64 @fm_singleton(i64 noundef %x) nounwind {
+entry:
+  %a = add i64 %x, 31
+  %b = xor i64 %a, 7
+  ret i64 %b
+}
+
+; Group 1 members: i64(i64, i64)
+define internal i64 @fm_g1_alloca(i64 noundef %x, i64 noundef %y) nounwind {
+entry:
+  %slot = alloca i64, align 8
+  %a = add i64 %x, %y
+  %b = xor i64 %a, 27
+  store i64 %b, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %r = sub i64 %v, %y
+  ret i64 %r
+}
+
+define internal i64 @fm_g1_rec_a(i64 noundef %x, i64 noundef %y) nounwind {
+entry:
+  %done = icmp eq i64 %y, 0
+  br i1 %done, label %base, label %step
+base:
+  ret i64 %x
+step:
+  %nx = add i64 %x, 3
+  %ny = sub i64 %y, 1
+  %rec = call i64 @fm_g1_rec_b(i64 %nx, i64 %ny)
+  ret i64 %rec
+}
+
+define internal i64 @fm_g1_rec_b(i64 noundef %x, i64 noundef %y) nounwind {
+entry:
+  %done = icmp eq i64 %y, 0
+  br i1 %done, label %base, label %step
+base:
+  %r = xor i64 %x, 11
+  ret i64 %r
+step:
+  %nx = add i64 %x, 5
+  %ny = sub i64 %y, 1
+  %rec = call i64 @fm_g1_rec_a(i64 %nx, i64 %ny)
+  ret i64 %rec
+}
+
+; Group 2 members: void(ptr, i32)
+define internal void @fm_g2_add(ptr %p, i32 noundef %d) nounwind {
+entry:
+  %old = load i32, ptr %p, align 4
+  %next = add i32 %old, %d
+  store i32 %next, ptr %p, align 4
+  ret void
+}
+
+define internal void @fm_g2_xor(ptr %p, i32 noundef %d) nounwind {
+entry:
+  %old = load i32, ptr %p, align 4
+  %next = xor i32 %old, %d
+  store i32 %next, ptr %p, align 4
+  ret void
+}
+
+define i64 @fm_ir_eval(i64 noundef %x, i64 noundef %y) {
+entry:
+  %st = alloca i32, align 4
+  %init = load i32, ptr @fm_ctor_flag, align 4
+  store i32 %init, ptr %st, align 4
+  %a = call i64 @fm_g1_alloca(i64 %x, i64 %y)
+  %b = call i64 @fm_g1_rec_a(i64 %a, i64 4)
+  %c = call i64 @fm_g1_rec_b(i64 %b, i64 3)
+  %d32 = trunc i64 %c to i32
+  call void @fm_g2_add(ptr %st, i32 %d32)
+  call void @fm_g2_xor(ptr %st, i32 99)
+  %st_v = load i32, ptr %st, align 4
+  %st_z = zext i32 %st_v to i64
+  %fn_ptr = load ptr, ptr @fm_table, align 8
+  %at = call i64 %fn_ptr(i64 %c, i64 %st_z)
+  %nm = call i64 @fm_no_merge(i64 %at, i64 %y)
+  %sg = call i64 @fm_singleton(i64 %nm)
+  ret i64 %sg
+}
+
+define i64 @fm_ir_timed(i64 noundef %x, i64 noundef %y) {
+entry:
+  %a = call i64 @fm_g1_alloca(i64 %x, i64 %y)
+  %b = call i64 @fm_g1_rec_a(i64 %a, i64 2)
+  ret i64 %b
+}
+
+attributes #0 = { nounwind "lyra.no_merge" }

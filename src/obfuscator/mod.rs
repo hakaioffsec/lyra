@@ -23,6 +23,7 @@ pub mod constant_blinding;
 pub mod control_flow_flatten;
 mod coverage;
 pub mod function_clone;
+pub mod function_merge;
 pub mod gep_offset;
 pub mod import_obfuscation;
 pub mod indirect_branch;
@@ -80,6 +81,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_function_clone(&mut self) -> Result<()> {
         function_clone::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_function_merge(&mut self) -> Result<()> {
+        function_merge::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

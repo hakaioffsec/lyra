@@ -140,9 +140,11 @@ measured costs for each addition.
   distinct from whole-function cloning. Repair PHIs/dominance and preserve effects;
   do not import external RNG calls or shared runtime state merely to choose a path.
   Basic-block splitting is a composition tool, not independent protection evidence.
-- **Selective function merging:** combine small compatible private functions
-  behind a shared dispatcher. Start with non-address-taken, compatible signatures;
-  recursion, callbacks, ABI attributes and unwinding require explicit qualification.
+- **Selective function merging (bounded local merging shipped):** `--function-merge`
+  now combines groups of 2–4 compatible private/internal non-address-taken functions
+  behind a seeded `switch i32` dispatcher (including self/mutual recursion and static
+  entry allocas, excluding startup/COMDAT/protected callers and ABI-special signatures).
+  Broader heterogeneous signature packing and EH/callback merging require separate qualification.
 
 ### Existing-pass upgrades
 
