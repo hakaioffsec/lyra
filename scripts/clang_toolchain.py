@@ -24,8 +24,8 @@ def configuration(parser, args, suite):
         return None
     if args.clang_target is None or args.mingw_prefix is None:
         parser.error("--clang-target and --mingw-prefix must be supplied together")
-    if suite not in ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify"):
-        parser.error("--clang-target supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, or vm-handler-diversify")
+    if suite not in ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba"):
+        parser.error("--clang-target supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, or nonlinear-mba")
     if not args.mingw_prefix.is_absolute():
         parser.error("--mingw-prefix must be absolute")
     if not args.mingw_prefix.is_dir():

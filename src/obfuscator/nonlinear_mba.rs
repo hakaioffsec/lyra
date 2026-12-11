@@ -1,0 +1,844 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Seeded nonlinear polynomial MBA synthesis as a third mutually exclusive mode
+//! of the penultimate MBA stage.
+//!
+//! For each eligible proven-defined scalar integer binary operation `op(x, y)` of
+//! width `w` in `8..=64`:
+//! 1. Synthesize a seeded 2-variable linear MBA expression `E(x, y) = sum c_i B_i(x, y)`
+//!    equivalent to `op(x, y)` modulo `2^w`, split into two non-empty partial sums
+//!    `u` and `v` (`u + v == op(x, y) mod 2^w`) so `op(x, y)` is never materialized.
+//! 2. Pick a seeded quadratic permutation polynomial `P(t) = a2*t^2 + a1*t + a0`
+//!    modulo `2^w` with `a1` odd and `a2 = c * 2^ceil(w/3)` (`c` odd), so
+//!    `a2 != 0` and `a2^3 == 0 (mod 2^w)`.
+//! 3. Evaluate `z = P(u + v) = ((a2*u + a1)*u + a0) + ((a2*v + 2*a2*u + a1)*v)`
+//!    directly from `u` and `v`.
+//! 4. Invert `z` with the exact cubic inverse polynomial
+//!    `Q(z) = ((q3*z + q2)*z + q1)*z + q0 (mod 2^w)` derived from Lagrange
+//!    inversion (`t = r - d*r^2 + 2*d^2*r^3` where `r = a1^-1 * (z - a0)` and
+//!    `d = a1^-1 * a2`, exact because `d^3 == 0 (mod 2^w)`). For all `w` in
+//!    `8..=64`, `1 + 2*ceil(w/3) < w`, guaranteeing `q3 != 0`.
+//!
+//! Reuses the conservative MBA defined-operand proof: no `freeze`, no poison
+//! flags, no globals, no volatile operations, no floating-point or vector ops.
+//! Original candidates are visited once; generated instructions are not
+//! recursively rewritten. Polynomial/algebraic simplifiers may still recover
+//! the expression; native retention and cost require measurement.
+
+use anyhow::{ensure, Result};
+use inkwell::builder::Builder;
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::values::{
+    AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue, Operand,
+};
+use rand::{seq::SliceRandom, RngExt};
+
+use super::coverage::{self, Counts};
+use super::{mba, seed, util};
+
+const MIN_WIDTH: u32 = 8;
+const MAX_WIDTH: u32 = 64;
+const MAX_REWRITES: usize = 8;
+const FUNCTION_GROWTH: usize = 256;
+const MODULE_GROWTH: usize = 2048;
+// Worst case per site:
+// - up to 12 cached Boolean instructions
+// - up to 6 nonzero linear terms -> up to 6 muls + 4 adds (for two non-empty sums u, v)
+// - 10 instructions for P(u + v)
+// - 6 instructions for cubic Horner Q(z)
+// Total <= 38 new instructions replacing 1 original (net +37).
+const MAX_NEW: usize = 38;
+const RESERVATION: usize = MAX_NEW - 1;
+const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
+const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
+
+#[derive(Default)]
+struct Stats {
+    functions: usize,
+    rewritten: usize,
+    instructions_added: usize,
+    degree2_encodes: usize,
+    degree3_inverses: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PolyPair {
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    two_a2: u64,
+    q0: u64,
+    q1: u64,
+    q2: u64,
+    q3: u64,
+}
+
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    println!("[*] Applying Nonlinear MBA...");
+    let mut rng = seed::for_pass(
+        "mba_nonlinear",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut counts = coverage::enabled().then(Counts::default);
+    let result = transform(context, module, &mut rng, counts.as_mut());
+    if let Some(counts) = counts.as_mut() {
+        if result.is_err() {
+            counts.skip(
+                "pass_aborted",
+                counts.considered - counts.transformed - counts.skipped,
+            );
+        }
+        let extra = match &result {
+            Ok(stats) => format!(
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},",
+                stats.functions,
+                stats.instructions_added,
+                stats.degree2_encodes,
+                stats.degree3_inverses,
+            ),
+            Err(_) => "\"complete\":false,\"mode\":\"generated_nonlinear_poly\",".to_owned(),
+        };
+        counts.emit(
+            "mba-nonlinear",
+            "candidate_instructions",
+            module.get_name().to_str().unwrap_or("module"),
+            &extra,
+        );
+    }
+    let stats = result?;
+    println!(
+        "        Generated {} nonlinear expression(s) in {} function(s), added {} IR instruction(s)",
+        stats.rewritten, stats.functions, stats.instructions_added
+    );
+    Ok(())
+}
+
+fn transform<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    let builder = context.create_builder();
+    let mut stats = Stats::default();
+    for function in module.get_functions() {
+        let exclusion = if util::should_skip_function(&function) {
+            Some("function_exclusion")
+        } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+            Some("module_budget")
+        } else {
+            None
+        };
+        if let Some(reason) = exclusion {
+            if let Some(counts) = counts.as_deref_mut() {
+                for block in function.get_basic_block_iter() {
+                    for inst in block.get_instructions() {
+                        if mba::is_candidate_opcode(inst.get_opcode()) {
+                            counts.considered += 1;
+                            counts.skip(reason, 1);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut targets = mba::collect_targets(context, &function, counts.as_deref_mut());
+        targets.shuffle(rng);
+        let mut function_growth = 0;
+        let mut rewritten = 0;
+        for inst in targets {
+            let reason =
+                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
+                    Some("function_budget")
+                } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+                    Some("module_budget")
+                } else if inst.get_first_use().is_none() {
+                    Some("dead_instruction")
+                } else {
+                    let (lhs, rhs) = integer_operands(inst)?;
+                    let width = lhs.get_type().get_bit_width();
+                    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+                        Some("unsupported_width")
+                    } else if lhs.is_constant_int() && rhs.is_constant_int() {
+                        Some("constant_operands")
+                    } else if let Some(growth) = substitute(&builder, inst, lhs, rhs, rng)? {
+                        function_growth += growth;
+                        stats.instructions_added += growth;
+                        stats.degree2_encodes += 1;
+                        stats.degree3_inverses += 1;
+                        rewritten += 1;
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.transformed += 1;
+                        }
+                        None
+                    } else {
+                        Some("substitution_declined")
+                    }
+                };
+            if let (Some(reason), Some(counts)) = (reason, counts.as_deref_mut()) {
+                counts.skip(reason, 1);
+            }
+        }
+        stats.rewritten += rewritten;
+        stats.functions += usize::from(rewritten != 0);
+    }
+    module
+        .verify()
+        .map_err(|error| anyhow::anyhow!("nonlinear MBA verification failed: {error}"))?;
+    Ok(stats)
+}
+
+fn integer_operands(inst: InstructionValue<'_>) -> Result<(IntValue<'_>, IntValue<'_>)> {
+    match (inst.get_operand(0), inst.get_operand(1)) {
+        (
+            Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+            Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+        ) => Ok((lhs, rhs)),
+        _ => anyhow::bail!("nonlinear MBA received unsupported operands"),
+    }
+}
+
+#[inline]
+fn width_mask(width: u32) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+fn mod_mul(a: u64, b: u64, mask: u64) -> u64 {
+    a.wrapping_mul(b) & mask
+}
+
+#[inline]
+fn mod_add(a: u64, b: u64, mask: u64) -> u64 {
+    a.wrapping_add(b) & mask
+}
+
+#[inline]
+fn mod_sub(a: u64, b: u64, mask: u64) -> u64 {
+    a.wrapping_sub(b) & mask
+}
+
+#[inline]
+fn mod_neg(a: u64, mask: u64) -> u64 {
+    0u64.wrapping_sub(a) & mask
+}
+
+/// Exact multiplicative inverse modulo 2^width for any odd `a` and `width <= 64`.
+fn inv_mod(a: u64, mask: u64) -> u64 {
+    debug_assert_eq!(a & 1, 1);
+    let mut x = 1u64;
+    for _ in 0..6 {
+        x = mod_mul(x, mod_sub(2, mod_mul(a, x, mask), mask), mask);
+    }
+    debug_assert_eq!(mod_mul(a, x, mask), 1);
+    x
+}
+
+fn make_poly_pair(width: u32, rng: &mut impl RngExt) -> PolyPair {
+    debug_assert!((MIN_WIDTH..=MAX_WIDTH).contains(&width));
+    let mask = width_mask(width);
+    let shift = width.div_ceil(3);
+    let a0 = rng.random::<u64>() & mask;
+    let a1 = (rng.random::<u64>() | 1) & mask;
+    let c = (rng.random::<u64>() | 1) & mask;
+    let a2 = (c.wrapping_shl(shift)) & mask;
+    let two_a2 = mod_add(a2, a2, mask);
+
+    debug_assert_ne!(a2, 0);
+    debug_assert_eq!(mod_mul(mod_mul(a2, a2, mask), a2, mask), 0);
+
+    let b1 = inv_mod(a1, mask);
+    let d = mod_mul(b1, a2, mask);
+    let d2 = mod_mul(d, d, mask);
+    let b1_2 = mod_mul(b1, b1, mask);
+    let b1_3 = mod_mul(b1_2, b1, mask);
+    let a0_2 = mod_mul(a0, a0, mask);
+    let a0_3 = mod_mul(a0_2, a0, mask);
+
+    let d_b1_2 = mod_mul(d, b1_2, mask);
+    let d2_b1_3 = mod_mul(d2, b1_3, mask);
+
+    // Q(z) = q3*z^3 + q2*z^2 + q1*z + q0, exact inverse of P(t) = a2*t^2 + a1*t + a0.
+    let q3 = mod_mul(2, d2_b1_3, mask);
+    let q2 = mod_sub(
+        mod_neg(d_b1_2, mask),
+        mod_mul(6, mod_mul(d2_b1_3, a0, mask), mask),
+        mask,
+    );
+    let q1 = mod_add(
+        mod_add(b1, mod_mul(2, mod_mul(d_b1_2, a0, mask), mask), mask),
+        mod_mul(6, mod_mul(d2_b1_3, a0_2, mask), mask),
+        mask,
+    );
+    let q0 = mod_sub(
+        mod_sub(
+            mod_neg(mod_mul(b1, a0, mask), mask),
+            mod_mul(d_b1_2, a0_2, mask),
+            mask,
+        ),
+        mod_mul(2, mod_mul(d2_b1_3, a0_3, mask), mask),
+        mask,
+    );
+
+    debug_assert_ne!(q3, 0);
+
+    PolyPair {
+        a0,
+        a1,
+        a2,
+        two_a2,
+        q0,
+        q1,
+        q2,
+        q3,
+    }
+}
+
+fn synthesize_linear(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
+    let mut residual = match opcode {
+        InstructionOpcode::Add => [0, 1, 1, 2],
+        InstructionOpcode::Sub => [0, -1, 1, 0],
+        InstructionOpcode::Xor => [0, 1, 1, 0],
+        InstructionOpcode::And => [0, 0, 0, 1],
+        InstructionOpcode::Or => [0, 1, 1, 1],
+        _ => unreachable!("MBA eligibility restricts the opcode"),
+    };
+    let mut masks = FREE_MASKS;
+    masks.shuffle(rng);
+    let mut coefficients = [0; 16];
+    // Two free masks + four minterm basis rows => at most 6 nonzero terms.
+    for &mask in &masks[..2] {
+        let coefficient = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
+        coefficients[mask as usize] = coefficient;
+        for (row, value) in residual.iter_mut().enumerate() {
+            *value -= coefficient * i64::from((mask >> row) & 1);
+        }
+    }
+    for (row, coefficient) in residual.into_iter().enumerate() {
+        coefficients[1 << row] = coefficient;
+    }
+    coefficients
+}
+
+fn boolean<'ctx>(
+    mask: u8,
+    builder: &Builder<'ctx>,
+    cache: &mut [Option<IntValue<'ctx>>; 16],
+) -> Result<IntValue<'ctx>> {
+    if let Some(value) = cache[mask as usize] {
+        return Ok(value);
+    }
+    let (left, right, opcode) = match mask {
+        1 => (14, None, InstructionOpcode::Xor),
+        2 => (3, Some(10), InstructionOpcode::And),
+        3 => (12, None, InstructionOpcode::Xor),
+        4 => (12, Some(5), InstructionOpcode::And),
+        5 => (10, None, InstructionOpcode::Xor),
+        6 => (12, Some(10), InstructionOpcode::Xor),
+        7 => (8, None, InstructionOpcode::Xor),
+        8 => (12, Some(10), InstructionOpcode::And),
+        9 => (6, None, InstructionOpcode::Xor),
+        11 => (3, Some(10), InstructionOpcode::Or),
+        13 => (12, Some(5), InstructionOpcode::Or),
+        14 => (12, Some(10), InstructionOpcode::Or),
+        _ => unreachable!("leaf Boolean values are cached"),
+    };
+    let lhs = boolean(left, builder, cache)?;
+    let value = if let Some(right) = right {
+        let rhs = boolean(right, builder, cache)?;
+        match opcode {
+            InstructionOpcode::And => builder.build_and(lhs, rhs, ""),
+            InstructionOpcode::Or => builder.build_or(lhs, rhs, ""),
+            InstructionOpcode::Xor => builder.build_xor(lhs, rhs, ""),
+            _ => unreachable!(),
+        }?
+    } else {
+        builder.build_not(lhs, "")?
+    };
+    cache[mask as usize] = Some(value);
+    Ok(value)
+}
+
+fn build_partial_sum<'ctx>(
+    builder: &Builder<'ctx>,
+    cache: &mut [Option<IntValue<'ctx>>; 16],
+    masks: &[u8],
+    coefficients: &[i64; 16],
+    width: u32,
+    ty: inkwell::types::IntType<'ctx>,
+) -> Result<IntValue<'ctx>> {
+    let mut sum = None;
+    let mask_bits = width_mask(width);
+    for &mask in masks {
+        let value = boolean(mask, builder, cache)?;
+        let coefficient = coefficients[mask as usize];
+        let unit = (coefficient as u64 & mask_bits) == 1;
+        let term = if unit {
+            value
+        } else {
+            builder.build_int_mul(value, ty.const_int(coefficient as u64, true), "")?
+        };
+        sum = Some(if let Some(sum) = sum {
+            builder.build_int_add(sum, term, "")?
+        } else {
+            term
+        });
+    }
+    sum.ok_or_else(|| anyhow::anyhow!("empty nonlinear MBA partial sum"))
+}
+
+fn substitute<'ctx>(
+    builder: &Builder<'ctx>,
+    inst: InstructionValue<'ctx>,
+    lhs: IntValue<'ctx>,
+    rhs: IntValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<Option<usize>> {
+    let ty = lhs.get_type();
+    let width = ty.get_bit_width();
+    let mask_bits = width_mask(width);
+    let coefficients = synthesize_linear(inst.get_opcode(), rng);
+    let mut masks = [0u8; 6];
+    let mut terms = 0;
+    for (mask, &coefficient) in coefficients.iter().enumerate() {
+        if coefficient != 0 && (coefficient as u64 & mask_bits) != 0 {
+            ensure!(terms < masks.len(), "nonlinear MBA term bound exceeded");
+            masks[terms] = mask as u8;
+            terms += 1;
+        }
+    }
+    if terms < 2 {
+        return Ok(None);
+    }
+    masks[..terms].shuffle(rng);
+    let split = rng.random_range(1..terms);
+    let poly = make_poly_pair(width, rng);
+
+    let previous = inst.get_previous_instruction();
+    builder.position_before(&inst);
+    let mut cache = [None; 16];
+    cache[10] = Some(rhs);
+    cache[12] = Some(lhs);
+
+    let u = build_partial_sum(
+        builder,
+        &mut cache,
+        &masks[..split],
+        &coefficients,
+        width,
+        ty,
+    )?;
+    let v = build_partial_sum(
+        builder,
+        &mut cache,
+        &masks[split..terms],
+        &coefficients,
+        width,
+        ty,
+    )?;
+
+    let c_a0 = ty.const_int(poly.a0, false);
+    let c_a1 = ty.const_int(poly.a1, false);
+    let c_a2 = ty.const_int(poly.a2, false);
+    let c_two_a2 = ty.const_int(poly.two_a2, false);
+    let c_q0 = ty.const_int(poly.q0, false);
+    let c_q1 = ty.const_int(poly.q1, false);
+    let c_q2 = ty.const_int(poly.q2, false);
+    let c_q3 = ty.const_int(poly.q3, false);
+
+    // z = P(u + v) = ((a2*u + a1)*u + a0) + ((a2*v + 2*a2*u + a1)*v)
+    let p1a = builder.build_int_mul(u, c_a2, "")?;
+    let p1b = builder.build_int_add(p1a, c_a1, "")?;
+    let p1c = builder.build_int_mul(p1b, u, "")?;
+    let p1 = builder.build_int_add(p1c, c_a0, "")?;
+
+    let p2a = builder.build_int_mul(v, c_a2, "")?;
+    let p2b = builder.build_int_mul(u, c_two_a2, "")?;
+    let p2c = builder.build_int_add(p2a, p2b, "")?;
+    let p2d = builder.build_int_add(p2c, c_a1, "")?;
+    let p2 = builder.build_int_mul(p2d, v, "")?;
+
+    let z = builder.build_int_add(p1, p2, "")?;
+
+    // Q(z) = ((q3*z + q2)*z + q1)*z + q0
+    let qa = builder.build_int_mul(z, c_q3, "")?;
+    let qb = builder.build_int_add(qa, c_q2, "")?;
+    let qc = builder.build_int_mul(qb, z, "")?;
+    let qd = builder.build_int_add(qc, c_q1, "")?;
+    let qe = builder.build_int_mul(qd, z, "")?;
+    let result = builder.build_int_add(qe, c_q0, "")?;
+
+    let mut inserted = [None; MAX_NEW];
+    let mut count = 0;
+    let mut current = inst.get_previous_instruction();
+    while current != previous {
+        let instruction =
+            current.ok_or_else(|| anyhow::anyhow!("lost nonlinear MBA insertion boundary"))?;
+        ensure!(
+            count < MAX_NEW,
+            "nonlinear MBA expansion exceeded its bound"
+        );
+        inserted[count] = Some(instruction);
+        count += 1;
+        current = instruction.get_previous_instruction();
+    }
+    if count <= 1 || !inserted[..count].contains(&result.as_instruction_value()) {
+        for instruction in inserted[..count].iter().flatten() {
+            unsafe { llvm_sys::core::LLVMInstructionEraseFromParent(instruction.as_value_ref()) };
+        }
+        return Ok(None);
+    }
+    unsafe {
+        llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), result.as_value_ref());
+        llvm_sys::core::LLVMInstructionEraseFromParent(inst.as_value_ref());
+    }
+    builder.clear_insertion_position();
+    Ok(Some(count - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obfuscator::constant_blinding;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::OptimizationLevel;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const OPERATIONS: [(&str, InstructionOpcode); 5] = [
+        ("add", InstructionOpcode::Add),
+        ("sub", InstructionOpcode::Sub),
+        ("xor", InstructionOpcode::Xor),
+        ("and", InstructionOpcode::And),
+        ("or", InstructionOpcode::Or),
+    ];
+
+    fn parse<'ctx>(context: &'ctx Context, ir: &str) -> Module<'ctx> {
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&bytes[..bytes.len() - 1], "test");
+        context.create_module_from_ir(buffer).unwrap()
+    }
+
+    fn eval_poly(poly: PolyPair, t: u64, mask: u64) -> (u64, u64) {
+        let z = mod_add(
+            mod_mul(mod_add(mod_mul(t, poly.a2, mask), poly.a1, mask), t, mask),
+            poly.a0,
+            mask,
+        );
+        let q = mod_add(
+            mod_mul(
+                mod_add(
+                    mod_mul(mod_add(mod_mul(z, poly.q3, mask), poly.q2, mask), z, mask),
+                    poly.q1,
+                    mask,
+                ),
+                z,
+                mask,
+            ),
+            poly.q0,
+            mask,
+        );
+        (z, q)
+    }
+
+    #[test]
+    fn polynomial_inverse_identity_holds_across_all_supported_widths() {
+        for seed in [0u64, 1, 42, 1337] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for width in [8u32, 9, 12, 16, 24, 32, 48, 63, 64] {
+                let mask = width_mask(width);
+                let poly = make_poly_pair(width, &mut rng);
+                assert_ne!(poly.a2, 0, "width={width}");
+                assert_ne!(poly.q3, 0, "width={width}");
+                if width == 8 {
+                    for t in 0..=255u64 {
+                        let (_, q) = eval_poly(poly, t, mask);
+                        assert_eq!(q, t, "seed={seed} w=8 t={t}");
+                    }
+                } else {
+                    for t in [
+                        0u64,
+                        1,
+                        2,
+                        mask,
+                        mask - 1,
+                        1u64 << (width - 1),
+                        (1u64 << (width - 1)) - 1,
+                        0x1234_5678_9abc_def1 & mask,
+                        0xfedc_ba98_7654_3210 & mask,
+                        0x5555_5555_5555_5555 & mask,
+                        0xaaaa_aaaa_aaaa_aaaa & mask,
+                    ] {
+                        let (_, q) = eval_poly(poly, t, mask);
+                        assert_eq!(q, t, "seed={seed} w={width} t={t:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonlinear_mba_executes_identically_across_ops_and_widths() {
+        for (name, _) in OPERATIONS {
+            let ir = format!(
+                "\
+                define i64 @op64(i64 noundef %x, i64 noundef %y) {{\n\
+                entry:\n\
+                  %r = {name} i64 %x, %y\n\
+                  ret i64 %r\n\
+                }}\n\
+                define i32 @op32(i32 noundef %x, i32 noundef %y) {{\n\
+                entry:\n\
+                  %r = {name} i32 %x, %y\n\
+                  ret i32 %r\n\
+                }}\n\
+                define i32 @op16(i32 noundef %x, i32 noundef %y) {{\n\
+                entry:\n\
+                  %tx = trunc i32 %x to i16\n\
+                  %ty = trunc i32 %y to i16\n\
+                  %r = {name} i16 %tx, %ty\n\
+                  %z = zext i16 %r to i32\n\
+                  ret i32 %z\n\
+                }}\n\
+                define i32 @op8(i32 noundef %x, i32 noundef %y) {{\n\
+                entry:\n\
+                  %tx = trunc i32 %x to i8\n\
+                  %ty = trunc i32 %y to i8\n\
+                  %r = {name} i8 %tx, %ty\n\
+                  %z = zext i8 %r to i32\n\
+                  ret i32 %z\n\
+                }}\n\
+                define i32 @op24(i32 noundef %x, i32 noundef %y) {{\n\
+                entry:\n\
+                  %tx = trunc i32 %x to i24\n\
+                  %ty = trunc i32 %y to i24\n\
+                  %r = {name} i24 %tx, %ty\n\
+                  %z = zext i24 %r to i32\n\
+                  ret i32 %z\n\
+                }}\n"
+            );
+            for seed in [0u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, &ir);
+                util::set_native_test_target(&module);
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &context,
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 5);
+                assert_eq!(stats.rewritten, 5);
+                assert_eq!(stats.degree2_encodes, 5);
+                assert_eq!(stats.degree3_inverses, 5);
+                assert_eq!(counts.transformed, 5);
+                assert_eq!(counts.skipped, 0);
+                let printed = module.print_to_string().to_string();
+                assert!(!printed.contains("freeze"));
+                assert!(!printed.contains("volatile"));
+                assert!(
+                    printed.contains("mul i64"),
+                    "missing polynomial mul:\n{printed}"
+                );
+
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let f64_fn = engine
+                        .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("op64")
+                        .unwrap();
+                    let f32_fn = engine
+                        .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("op32")
+                        .unwrap();
+                    let f16_fn = engine
+                        .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("op16")
+                        .unwrap();
+                    let f8_fn = engine
+                        .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("op8")
+                        .unwrap();
+                    let f24_fn = engine
+                        .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("op24")
+                        .unwrap();
+                    let eval64 = |a: u64, b: u64| match name {
+                        "add" => a.wrapping_add(b),
+                        "sub" => a.wrapping_sub(b),
+                        "xor" => a ^ b,
+                        "and" => a & b,
+                        "or" => a | b,
+                        _ => unreachable!(),
+                    };
+                    for (a, b) in [
+                        (0u64, 0u64),
+                        (1, 0),
+                        (0, 1),
+                        (u64::MAX, 1),
+                        (i64::MIN as u64, i64::MAX as u64),
+                        (0x1234_5678_9abc_def1, 0xfedc_ba98_7654_3210),
+                        (0x8000_0000_8000_0000, 0x7fff_ffff_7fff_ffff),
+                    ] {
+                        assert_eq!(f64_fn.call(a, b), eval64(a, b));
+                        assert_eq!(
+                            f32_fn.call(a as u32, b as u32),
+                            eval64(a as u32 as u64, b as u32 as u64) as u32
+                        );
+                        assert_eq!(
+                            f16_fn.call(a as u32, b as u32),
+                            (eval64(a & 0xffff, b & 0xffff) & 0xffff) as u32
+                        );
+                        assert_eq!(
+                            f8_fn.call(a as u32, b as u32),
+                            (eval64(a & 0xff, b & 0xff) & 0xff) as u32
+                        );
+                        let expected24 = eval64(a & 0x00ff_ffff, b & 0x00ff_ffff) & 0x00ff_ffff;
+                        assert_eq!(f24_fn.call(a as u32, b as u32), expected24 as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_widths_types_unproven_operands_and_excluded_functions_stay_intact() {
+        let ir = "\
+            define i1 @narrow_i1(i1 noundef %a, i1 noundef %b) {\n\
+              %r = xor i1 %a, %b\n\
+              ret i1 %r\n\
+            }\n\
+            define i7 @narrow_i7(i7 noundef %a, i7 noundef %b) {\n\
+              %r = add i7 %a, %b\n\
+              ret i7 %r\n\
+            }\n\
+            define i128 @wide_i128(i128 noundef %a, i128 noundef %b) {\n\
+              %r = add i128 %a, %b\n\
+              ret i128 %r\n\
+            }\n\
+            define i32 @unproven(i32 %a, i32 %b) {\n\
+              %r = add i32 %a, %b\n\
+              ret i32 %r\n\
+            }\n\
+            define i32 @const_only() {\n\
+              %r = add i32 7, 11\n\
+              ret i32 %r\n\
+            }\n\
+            define <2 x i32> @vec_ops(<2 x i32> noundef %a, <2 x i32> noundef %b) {\n\
+              %r = add <2 x i32> %a, %b\n\
+              ret <2 x i32> %r\n\
+            }\n\
+            define double @fp_ops(double noundef %a, double noundef %b) {\n\
+              %r = fadd double %a, %b\n\
+              ret double %r\n\
+            }\n\
+            define i32 @vm_excluded(i32 noundef %a, i32 noundef %b) #0 {\n\
+              %r = add i32 %a, %b\n\
+              ret i32 %r\n\
+            }\n\
+            attributes #0 = { \"lyra.vm\" }\n";
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        let before = module.print_to_string();
+        let mut counts = Counts::default();
+        let stats = transform(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 0);
+        assert_eq!(stats.rewritten, 0);
+        assert_eq!(stats.instructions_added, 0);
+        assert_eq!(counts.transformed, 0);
+        assert_eq!(counts.skip_reasons.get("i1"), Some(&1));
+        assert_eq!(counts.skip_reasons.get("unsupported_width"), Some(&2));
+        assert_eq!(counts.skip_reasons.get("unproven_operands"), Some(&1));
+        assert_eq!(counts.skip_reasons.get("constant_operands"), Some(&1));
+        assert_eq!(counts.skip_reasons.get("unsupported_type"), Some(&1));
+        assert_eq!(counts.skip_reasons.get("function_exclusion"), Some(&1));
+        assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn budgets_and_seed_determinism_are_enforced() {
+        let mut body = String::from("define i64 @many(i64 noundef %x, i64 noundef %y) {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        for i in 0..20 {
+            let next = format!("%v{i}");
+            body.push_str(&format!("  {next} = add i64 {prev}, %y\n"));
+            prev = next;
+        }
+        body.push_str(&format!("  ret i64 {prev}\n}}\n"));
+
+        let run = |seed| {
+            let context = Context::create();
+            let mut module = parse(&context, &body);
+            let mut counts = Counts::default();
+            let stats = transform(
+                &context,
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert!(stats.rewritten > 0 && stats.rewritten <= MAX_REWRITES);
+            assert!(stats.instructions_added <= FUNCTION_GROWTH);
+            assert!(
+                counts
+                    .skip_reasons
+                    .get("function_budget")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            );
+            module.print_to_string().to_string()
+        };
+        assert_eq!(run(7), run(7));
+        assert_ne!(run(7), run(8));
+    }
+
+    #[test]
+    fn nonlinear_mba_composes_with_constant_blinding_and_preserves_semantics() {
+        let ir = "\
+            define i64 @compose(i64 noundef %x, i64 noundef %y) {\n\
+            entry:\n\
+              %a = add i64 %x, %y\n\
+              %b = xor i64 %a, %y\n\
+              %c = sub i64 %b, %x\n\
+              ret i64 %c\n\
+            }\n";
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(stats.rewritten, 3);
+        constant_blinding::apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("compose")
+                .unwrap();
+            for (x, y) in [
+                (0u64, 0u64),
+                (17, 29),
+                (u64::MAX, 42),
+                (0x123456789abcdef1, 0xfedcba9876543210),
+            ] {
+                let expected = x.wrapping_add(y) ^ y;
+                let expected = expected.wrapping_sub(x);
+                assert_eq!(f.call(x, y), expected);
+            }
+        }
+    }
+}

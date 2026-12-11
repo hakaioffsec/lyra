@@ -400,10 +400,10 @@ mean every function will be transformed.
 | `--indirect-global` | Route eligible local data references through immutable pointer tables. |
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
 | `--gep-offset` | Encode constant structure-field and array/buffer offsets while retaining the base pointer. |
-| `--mba` **or** `--mba-advanced` | Replace integer expressions with equivalent mixed Boolean/arithmetic expressions. |
+| `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Replace integer expressions with equivalent mixed Boolean/arithmetic (fixed, linear, or nonlinear polynomial) expressions. |
 | `--constant-blind` | Encode and reconstruct selected integer literals. |
 
-The two MBA modes are alternatives, not additional stacked passes. Virtualization
+The three MBA modes are alternatives, not additional stacked passes. Virtualization
 supports bounded integer/pointer code, switches with up to 16 cases, and direct
 scalar byte-swap, bit-reversal, population-count, funnel-shift (`fshl`/`fshr`),
 integer min/max (`smin`/`smax`/`umin`/`umax`), and `abs` intrinsics. Floating-point,

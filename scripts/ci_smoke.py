@@ -2594,7 +2594,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2617,6 +2617,8 @@ def main():
                         help="optional 0..9 bounded 2000-call native handler-diversification samples per profile (default: 0)")
     parser.add_argument("--vm-scalar-intrinsics-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 2000-call native funnel/minmax/abs samples per profile (default: 0)")
+    parser.add_argument("--nonlinear-mba-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 100000-call native nonlinear-MBA samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2649,6 +2651,10 @@ def main():
         parser.error("--vm-scalar-intrinsics-cost-runs must be between 0 and 9")
     if args.vm_scalar_intrinsics_cost_runs and args.suite not in ("vm-scalar-intrinsics", "smoke", "full"):
         parser.error("--vm-scalar-intrinsics-cost-runs requires --suite vm-scalar-intrinsics, smoke, or full")
+    if not 0 <= args.nonlinear_mba_cost_runs <= 9:
+        parser.error("--nonlinear-mba-cost-runs must be between 0 and 9")
+    if args.nonlinear_mba_cost_runs and args.suite not in ("nonlinear-mba", "smoke", "full"):
+        parser.error("--nonlinear-mba-cost-runs requires --suite nonlinear-mba, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2710,6 +2716,11 @@ def main():
                 from vm_scalar_intrinsics_smoke import run_suite as run_scalar_intrinsics_suite
                 run_scalar_intrinsics_suite(runner, cost_runs=args.vm_scalar_intrinsics_cost_runs)
                 if args.suite == "vm-scalar-intrinsics":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("nonlinear-mba", "smoke", "full"):
+                from nonlinear_mba_smoke import run_suite as run_nonlinear_mba_suite
+                run_nonlinear_mba_suite(runner, cost_runs=args.nonlinear_mba_cost_runs)
+                if args.suite == "nonlinear-mba":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

@@ -83,9 +83,12 @@ pub(crate) struct PassOptions {
     /// Apply two rounds of scalar integer Mixed Boolean-Arithmetic substitution.
     #[arg(long)]
     pub(crate) mba: bool,
-    /// Generate seeded linear MBA; an alternative to --mba.
-    #[arg(long, conflicts_with = "mba")]
+    /// Generate seeded linear MBA; an alternative to --mba and --mba-nonlinear.
+    #[arg(long, conflicts_with_all = ["mba", "mba_nonlinear"])]
     pub(crate) mba_advanced: bool,
+    /// Generate seeded nonlinear polynomial MBA; an alternative to --mba and --mba-advanced.
+    #[arg(long, conflicts_with_all = ["mba", "mba_advanced"])]
+    pub(crate) mba_nonlinear: bool,
     /// Blind selected integer literals through tied-register barriers.
     #[arg(long)]
     pub(crate) constant_blind: bool,
@@ -105,8 +108,11 @@ impl PassOptions {
             "--wide-string-global requires --string-enc"
         );
         anyhow::ensure!(
-            !(self.mba && self.mba_advanced),
-            "--mba and --mba-advanced are mutually exclusive"
+            usize::from(self.mba)
+                + usize::from(self.mba_advanced)
+                + usize::from(self.mba_nonlinear)
+                <= 1,
+            "--mba, --mba-advanced, and --mba-nonlinear are mutually exclusive"
         );
         anyhow::ensure!(
             !self.vm_superinstructions || self.virtualize,
@@ -186,7 +192,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 18] {
+    fn switches(&self) -> [(bool, &'static str); 19] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -205,6 +211,7 @@ impl PassOptions {
             (self.gep_offset, "--gep-offset"),
             (self.mba, "--mba"),
             (self.mba_advanced, "--mba-advanced"),
+            (self.mba_nonlinear, "--mba-nonlinear"),
             (self.constant_blind, "--constant-blind"),
         ]
     }
@@ -540,6 +547,10 @@ fn process_file_as(
         obfuscator
             .apply_advanced_mba()
             .context("Advanced MBA failed")?;
+    } else if passes.mba_nonlinear {
+        obfuscator
+            .apply_nonlinear_mba()
+            .context("Nonlinear MBA failed")?;
     }
     if passes.constant_blind {
         obfuscator
@@ -863,6 +874,14 @@ mod tests {
                 "--mba-advanced".to_owned(),
             ),
             (
+                serde_json::json!({"version":1,"seed":7,"passes":["mba"]}),
+                "--mba-nonlinear".to_owned(),
+            ),
+            (
+                serde_json::json!({"version":1,"seed":7,"passes":["mba-advanced"]}),
+                "--mba-nonlinear".to_owned(),
+            ),
+            (
                 serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":vec!["x";256]}),
                 "--include-function=last".into(),
             ),
@@ -1130,6 +1149,16 @@ entry:
                 ..Default::default()
             },
             PassOptions {
+                mba: true,
+                mba_nonlinear: true,
+                ..Default::default()
+            },
+            PassOptions {
+                mba_advanced: true,
+                mba_nonlinear: true,
+                ..Default::default()
+            },
+            PassOptions {
                 import_obfuscate: true,
                 ..Default::default()
             },
@@ -1247,6 +1276,8 @@ entry:
     fn public_ir_parser_rejects_pe_options_and_conflicting_passes() {
         for flags in [
             vec!["--mba", "--mba-advanced"],
+            vec!["--mba", "--mba-nonlinear"],
+            vec!["--mba-advanced", "--mba-nonlinear"],
             vec!["--strip-rich-header"],
             vec!["--seed", "-1"],
         ] {
@@ -1283,5 +1314,17 @@ entry:
         .unwrap();
         assert_eq!(args.seed, Some(0));
         assert!(args.strip_debug && args.passes.mba_advanced);
+        let nl = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            "input.ll",
+            "--output",
+            "output.ll",
+            "--seed",
+            "0",
+            "--mba-nonlinear",
+        ])
+        .unwrap();
+        assert!(nl.passes.mba_nonlinear && !nl.passes.mba && !nl.passes.mba_advanced);
     }
 }

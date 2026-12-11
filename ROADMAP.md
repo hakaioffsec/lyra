@@ -6,9 +6,10 @@ including anchored import obfuscation, bounded instruction-bytecode virtualizati
 MBA-diversified function cloning, quadratic-residue opaque predicates, selective
 whole-function control-flow flattening, indirect global access, GEP-offset obfuscation,
 read-only array encoding, and integer constant blinding, are implemented.
-The penultimate MBA stage offers mutually exclusive legacy `--mba` and seeded
-truth-table-generated linear `--mba-advanced` modes; constant blinding runs after
-either mode. Function cloning's independent fixed-identity MBA is unchanged.
+The penultimate MBA stage offers mutually exclusive legacy `--mba`, seeded
+truth-table-generated linear `--mba-advanced`, and seeded quadratic/cubic
+permutation-polynomial `--mba-nonlinear` modes; constant blinding runs after
+any chosen mode. Function cloning's independent fixed-identity MBA is unchanged.
 See [README.md](README.md#passes) for their fixed order and user-facing options,
 and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budgets.
 Advanced MBA does not promise semantic secrecy:
@@ -170,8 +171,10 @@ measured costs for each addition.
   operation handlers and budgets; those calls remain fusion boundaries. Broader
   intrinsics, fusion patterns and outlining regions still need separate semantic
   proofs and optimized native qualification.
-- Explore richer integer representations/nonlinear MBA as an alternative mode,
-  not a reason to weaken definedness checks or stack equivalent MBA stages.
+- Bounded nonlinear polynomial MBA now ships as `--mba-nonlinear` (a mutually
+  exclusive alternative to `--mba` and `--mba-advanced` for proven-defined `i8`–`i64`
+  operations). Broader nonlinear/algebraic encodings remain subject to the same
+  definedness, native retention, and cost gates rather than stacking MBA stages.
 
 ### Deferred experiments
 
