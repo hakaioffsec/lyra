@@ -24,8 +24,8 @@ def configuration(parser, args, suite):
         return None
     if args.clang_target is None or args.mingw_prefix is None:
         parser.error("--clang-target and --mingw-prefix must be supplied together")
-    if suite not in ("clang", "pch", "wide-strings", "string-lazy", "flatten-keyed", "indirect-global-extended", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-dynamic"):
-        parser.error("--clang-target supports only --suite clang, pch, wide-strings, string-lazy, flatten-keyed, indirect-global-extended, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, nonlinear-mba, function-merge, outline-regions, block-duplicate, or gep-dynamic")
+    if suite not in ("clang", "pch", "wide-strings", "string-lazy", "flatten-keyed", "indirect-global-extended", "shuffle-layout", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-dynamic"):
+        parser.error("--clang-target supports only --suite clang, pch, wide-strings, string-lazy, flatten-keyed, indirect-global-extended, shuffle-layout, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, nonlinear-mba, function-merge, outline-regions, block-duplicate, or gep-dynamic")
     if not args.mingw_prefix.is_absolute():
         parser.error("--mingw-prefix must be absolute")
     if not args.mingw_prefix.is_dir():

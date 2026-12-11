@@ -762,6 +762,20 @@ environment; it is not a general local installer.
   report `keyed_functions`/`keyed_transitions` in `control-flow-flatten`
   coverage. Verify actual post-`opt -O2` machine-code retention, multi-thread
   and recursive stack isolation, and runtime/size costs separately.
+- `--shuffle-layout` is an optional modifier requiring `--shuffle-blocks`, not
+  another stage. Reject `--shuffle-layout` without `--shuffle-blocks` before
+  loading or mutating IR; when off, legacy block-shuffling behavior and seed
+  streams remain unchanged. When on, additionally permute up to 64 eligible
+  defined non-COMDAT, non-sectioned, non-weak/ODR, non-startup/runtime/VM
+  functions in module order (preserving constructor/COMDAT/policy ordering),
+  and apply seeded Kahn topological scheduling within contiguous runs (2–64
+  instructions) of strictly pure, non-trapping, non-memory, DbgRecord-free
+  scalar integer/pointer SSA instructions (`add`/`sub`/`mul`/`and`/`or`/`xor`/
+  `shl`/`lshr`/`ashr`/`icmp`/`select`/`zext`/`sext`/`trunc`), capped at 256
+  moved instructions/function and 2,048/module. Report `functions_reordered`,
+  `instructions_reordered`, and `runs_reordered` in `shuffle-blocks` coverage.
+  Verify actual native symbol order and machine code instead of assuming LLVM
+  or the linker retains textual IR order.
 - Indirect branching additionally handles switches with 1–64-bit integer selectors
   and at most 16 explicit cases. Preserve the original successor order and edge
   multiplicity, PHIs, debug locations and supported branch weights. Skip attached

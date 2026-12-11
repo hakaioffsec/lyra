@@ -26,13 +26,14 @@
 // permutation is not a guarantee of different bytes or failed function matching;
 // measure the linked artifacts rather than inferring protection from moved blocks.
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::values::FunctionValue;
+use llvm_sys::prelude::LLVMModuleRef;
 use rand::seq::SliceRandom;
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::seed;
@@ -43,7 +44,28 @@ use crate::obfuscator::util::should_skip_function;
 /// to permute.
 const MIN_BLOCKS: usize = 3;
 
-pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+#[repr(C)]
+#[derive(Default)]
+struct ShuffleLayoutStats {
+    functions_reordered: u64,
+    instructions_reordered: u64,
+    runs_reordered: u64,
+}
+
+unsafe extern "C" {
+    fn lyra_shuffle_layout(module: LLVMModuleRef, seed: u64, stats: *mut ShuffleLayoutStats)
+        -> i32;
+}
+
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    layout: bool,
+) -> Result<()> {
     println!("[*] Applying Shuffle Blocks...");
 
     let mut rng = seed::for_pass(
@@ -53,17 +75,32 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
     );
     let mut counts = coverage::enabled().then(Counts::default);
     let (total_functions, total_blocks_moved) = transform(module, &mut rng, counts.as_mut());
+    let mut layout_stats = ShuffleLayoutStats::default();
+    if layout {
+        let status =
+            unsafe { lyra_shuffle_layout(module.as_mut_ptr(), rng.random(), &mut layout_stats) };
+        ensure!(status == 0, "shuffle-layout bridge failed");
+        module
+            .verify()
+            .map_err(|error| anyhow::anyhow!("shuffle-layout verification failed: {error}"))?;
+    }
 
     println!(
         "        ✓ Shuffled {} block(s) across {} function(s)",
         total_blocks_moved, total_functions
     );
     if let Some(counts) = counts {
+        let extra = format!(
+            "\"functions_reordered\":{},\"instructions_reordered\":{},\"runs_reordered\":{},",
+            layout_stats.functions_reordered,
+            layout_stats.instructions_reordered,
+            layout_stats.runs_reordered
+        );
         counts.emit(
             "shuffle-blocks",
             "functions_with_bodies",
             module.get_name().to_str().unwrap_or("module"),
-            "",
+            &extra,
         );
     }
     Ok(())
@@ -222,5 +259,99 @@ mod tests {
             }
         }
         assert!(changed, "selected layouts must actually be permuted");
+    }
+
+    #[test]
+    fn layout_modifier_reorders_functions_and_pure_instruction_dags_safely() {
+        let ir = r#"
+            define i32 @protected_fn(i32 %x) "lyra.no_obfuscate" {
+              %r = add i32 %x, 1
+              ret i32 %r
+            }
+            define i32 @dag_a(i32 %x, i32 %y, i32 %z) {
+              %a1 = add i32 %x, 11
+              %b1 = xor i32 %y, 23
+              %c1 = mul i32 %z, 7
+              %d1 = sub i32 %x, %y
+              %a2 = xor i32 %a1, %c1
+              %b2 = add i32 %b1, %d1
+              %r = add i32 %a2, %b2
+              ret i32 %r
+            }
+            define i32 @dag_b(i32 %x, i32 %y) {
+              %p = add i32 %x, 5
+              %q = xor i32 %y, 9
+              %r = mul i32 %p, %q
+              ret i32 %r
+            }
+            define i32 @dag_c(i32 %x, i32 %y) {
+              %p = sub i32 %x, 3
+              %q = or i32 %y, 17
+              %r = xor i32 %p, %q
+              ret i32 %r
+            }
+            define i32 @dag_d(i32 %x, i32 %y) {
+              %p = shl i32 %x, 2
+              %q = and i32 %y, 255
+              %r = add i32 %p, %q
+              ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "shuffle-layout-test",
+            ))
+            .unwrap();
+        super::super::util::set_native_test_target(&module);
+        let baseline = module.clone();
+        let protected_before = module
+            .get_function("protected_fn")
+            .unwrap()
+            .print_to_string();
+        let mut stats = ShuffleLayoutStats::default();
+        let status = unsafe { lyra_shuffle_layout(module.as_mut_ptr(), 42, &mut stats) };
+        assert_eq!(status, 0);
+        module.verify().unwrap();
+        assert!(stats.functions_reordered >= 2);
+        assert!(stats.instructions_reordered >= 4);
+        assert!(stats.runs_reordered >= 1);
+        assert_eq!(
+            module
+                .get_function("protected_fn")
+                .unwrap()
+                .print_to_string(),
+            protected_before
+        );
+        // Protected function stays in slot 0.
+        assert_eq!(
+            module
+                .get_first_function()
+                .unwrap()
+                .get_name()
+                .to_str()
+                .unwrap(),
+            "protected_fn"
+        );
+        let reference = baseline
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let r_a = reference
+                .get_function::<unsafe extern "C" fn(i32, i32, i32) -> i32>("dag_a")
+                .unwrap();
+            let o_a = engine
+                .get_function::<unsafe extern "C" fn(i32, i32, i32) -> i32>("dag_a")
+                .unwrap();
+            for x in [-7, 0, 13, 999] {
+                for y in [-3, 1, 42] {
+                    assert_eq!(o_a.call(x, y, x ^ y), r_a.call(x, y, x ^ y));
+                }
+            }
+        }
     }
 }
