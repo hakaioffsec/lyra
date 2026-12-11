@@ -158,8 +158,11 @@ measured costs for each addition.
   decoded strides and mixed constant offsets via LLVM `collectOffset`, preserved
   pointer provenance and index-width semantics). Vector/scalable GEPs and broader
   pointer representations still need separate qualification.
-- Broaden indirect-global operand/alias coverage only with preserved identity,
-  effect contracts, startup boundaries and optimized native indirection evidence.
+- Bounded PHI-edge and local non-interposable alias coverage now ships via
+  `--indirect-global-extended` (requiring `--indirect-global`), preserving exact
+  pointer identity, `memory(none)` contracts, startup boundaries, and existing
+  module/table/entry budgets. Interposable/external aliases and EH-edge PHIs
+  remain excluded.
 - Lazy first-use string decoding now ships via `--string-lazy` (requiring
   `--string-enc`), using a lock-free atomic acquire/release state helper per string
   for closed-function strings (preserving escaping `'static` references, thread

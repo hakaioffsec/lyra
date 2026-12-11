@@ -310,7 +310,11 @@ fn main() -> Result<()> {
         passes.push("Indirect Branch");
     }
     if args.passes.indirect_global {
-        passes.push("Indirect Global Access");
+        passes.push(if args.passes.indirect_global_extended {
+            "Indirect Global Access (extended)"
+        } else {
+            "Indirect Global Access"
+        });
     }
     if args.passes.indirect_call {
         passes.push("Indirect Call");
@@ -1145,7 +1149,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1166,6 +1170,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.shuffle_blocks,
         flags.indirect_branch,
         flags.indirect_global,
+        flags.indirect_global_extended,
         flags.indirect_call,
         flags.gep_offset,
         flags.gep_dynamic,
@@ -1540,6 +1545,7 @@ mod tests {
             "--control-flow-flatten",
             "--flatten-keyed",
             "--indirect-global",
+            "--indirect-global-extended",
             "--gep-offset",
             "--gep-dynamic",
             "--constant-blind",
@@ -1561,6 +1567,7 @@ mod tests {
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
                 && parsed.indirect_global
+                && parsed.indirect_global_extended
                 && parsed.gep_offset
                 && parsed.gep_dynamic
                 && parsed.constant_blind

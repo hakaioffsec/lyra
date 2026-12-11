@@ -399,7 +399,7 @@ mean every function will be transformed.
 | `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher (plus per-invocation rolling-key state encoding with `--flatten-keyed`). |
 | `--shuffle-blocks` | Shuffle non-entry blocks before code generation. |
 | `--indirect-branch` | Route branches and bounded switches through block-address tables. |
-| `--indirect-global` | Route eligible local data references through immutable pointer tables. |
+| `--indirect-global` | Route eligible local data references (plus PHI-edge and local-alias operands with `--indirect-global-extended`) through immutable pointer tables. |
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
 | `--gep-offset` | Encode constant structure-field and array/buffer offsets (plus bounded dynamic strides with `--gep-dynamic`) while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Replace integer expressions with equivalent mixed Boolean/arithmetic (fixed, linear, or nonlinear polynomial) expressions. |

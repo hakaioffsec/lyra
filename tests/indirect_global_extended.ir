@@ -1,0 +1,64 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for --indirect-global --indirect-global-extended.
+; - Local non-interposable aliases (direct & constant-GEP offset)
+; - Genuine PHI incoming pointer operands (diamond + loop)
+; - memory(none) pointer-identity check
+; - Protected lyra.no_globals target via alias (must stay direct)
+
+@ige_a = private global i64 111, align 8
+@ige_b = private global [4 x i64] [i64 200, i64 210, i64 220, i64 230], align 8
+@ige_alias_a = private alias i64, ptr @ige_a
+@ige_alias_b2 = internal alias i64, ptr getelementptr inbounds ([4 x i64], ptr @ige_b, i64 0, i64 2)
+@ige_protected = private global i64 777, align 8, !lyra.no_globals !0
+@ige_protected_alias = private alias i64, ptr @ige_protected
+
+declare void @ige_touch(i32)
+
+define i64 @ige_phi_read(i32 %choice) noinline {
+entry:
+  %c = icmp eq i32 %choice, 0
+  br i1 %c, label %left, label %right
+
+left:
+  call void @ige_touch(i32 1)
+  br label %merge
+
+right:
+  call void @ige_touch(i32 2)
+  br label %merge
+
+merge:
+  %p = phi ptr [ @ige_alias_a, %left ], [ @ige_alias_b2, %right ]
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define i64 @ige_alias_identity() noinline memory(none) {
+entry:
+  %eq1 = icmp eq ptr @ige_alias_a, @ige_a
+  %b2 = getelementptr inbounds [4 x i64], ptr @ige_b, i64 0, i64 2
+  %eq2 = icmp eq ptr @ige_alias_b2, %b2
+  %ok = and i1 %eq1, %eq2
+  %r = zext i1 %ok to i64
+  ret i64 %r
+}
+
+define i64 @ige_alias_mutate(i64 %delta) noinline {
+entry:
+  %old = load i64, ptr @ige_alias_a, align 8
+  %next = add i64 %old, %delta
+  store i64 %next, ptr @ige_alias_a, align 8
+  %seen = load i64, ptr @ige_a, align 8
+  store i64 %old, ptr @ige_a, align 8
+  ret i64 %seen
+}
+
+define i64 @ige_protected_read() noinline {
+entry:
+  %v = load i64, ptr @ige_protected_alias, align 8
+  ret i64 %v
+}
+
+!0 = !{}
