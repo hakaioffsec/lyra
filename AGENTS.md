@@ -26,8 +26,8 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: fifteen passes (three alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
-- `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
+- `src/obfuscator/`: sixteen opt-in passes (three alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/block_outline.cpp`, `src/obfuscator/function_clone.cpp`, `src/obfuscator/function_merge.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `scripts/clang_sdk.py`, `scripts/clang_driver_regress.py`, `patches/`, `tests/llvm23_*`: private SDK preparation and compiler regressions.
@@ -444,9 +444,9 @@ environment; it is not a general local installer.
   TLS, inline-variable/template identity, shared-library ABI and CMake depfile/
   incremental rebuild behavior with real native code.
 - Pass order is import obfuscation, array encoding, string encryption, virtualization,
-  function cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
-  indirect branch, indirect global access, indirect call, GEP-offset obfuscation,
-  MBA, then constant blinding. All fifteen are opt-in.
+  function cloning, selective function merging, outlining, opaque predicates,
+  control-flow flattening, block shuffle, indirect branch, indirect global access,
+  indirect call, GEP-offset obfuscation, MBA, then constant blinding. All sixteen are opt-in.
   `--mba`, `--mba-advanced`, and `--mba-nonlinear` are mutually exclusive modes of one
   penultimate stage. Validate import mappings and flag dependencies, and reject
   MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
@@ -663,6 +663,21 @@ environment; it is not a general local installer.
   Dispatch, decoding, and register storage have runtime/stack/code/data costs.
   Bytecode is recoverable; native retention and analysis resistance are not
   guaranteed. Native memory and calls retain authority: this is not a sandbox.
+- Selective function merging (`--function-merge`) runs after function cloning and
+  before outlining. It combines groups of 2–4 private/internal, non-address-taken
+  functions sharing an exact calling convention and supported scalar/AS0-pointer
+  signature (`i32`, `i64`, `float`, `double`, AS0 `ptr`, `void` return, <=6 params,
+  no ABI-modifying parameter/return attributes) behind an internal `noinline`
+  dispatcher taking a seeded non-sequential `i32` selector (`switch i32`).
+  Exclude startup/shutdown reachability (`startup_analysis.h`), `lyra.no_merge`,
+  `.lyra_clone`, `lyra.merge`, VM/runtime bodies, COMDAT/weak/external callers,
+  policy-excluded callers, EH/varargs/inline-asm/musttail/frame-intrinsics/dynamic
+  allocas. Hoist static entry allocas into the merged entry block, strip conflicting
+  debug metadata on the synthetic dispatcher while preserving caller debug locs,
+  intersect `nounwind` conservatively, and rewrite all direct call sites (including
+  self/mutual recursion) before erasing dead originals. Cap at 4 groups/module,
+  2–128 instructions/member, and 1,024 cloned instructions/module. Seed domain
+  `function_merge`; coverage pass `function-merge`, unit `original_functions`.
 - Function cloning independently uses the unchanged small fixed-identity,
   proven-defined MBA diversification, regardless of the MBA mode: only
   private/internal, non-address-taken, call-free leaves with at least two safe

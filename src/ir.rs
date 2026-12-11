@@ -56,6 +56,9 @@ pub(crate) struct PassOptions {
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
+    /// Merge compatible local non-address-taken functions behind a seeded dispatcher.
+    #[arg(long)]
+    pub(crate) function_merge: bool,
     /// Outline at most one eligible acyclic block per function.
     #[arg(long)]
     pub(crate) block_outline: bool,
@@ -192,7 +195,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 19] {
+    fn switches(&self) -> [(bool, &'static str); 20] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -201,6 +204,7 @@ impl PassOptions {
             (self.vm_superinstructions, "--vm-superinstructions"),
             (self.vm_handler_diversify, "--vm-handler-diversify"),
             (self.function_clone, "--function-clone"),
+            (self.function_merge, "--function-merge"),
             (self.block_outline, "--block-outline"),
             (self.opaque_predicates, "--opaque-predicates"),
             (self.control_flow_flatten, "--control-flow-flatten"),
@@ -498,6 +502,11 @@ fn process_file_as(
         obfuscator
             .apply_function_clone()
             .context("Function cloning failed")?;
+    }
+    if passes.function_merge {
+        obfuscator
+            .apply_function_merge()
+            .context("Selective function merging failed")?;
     }
     if passes.block_outline {
         obfuscator

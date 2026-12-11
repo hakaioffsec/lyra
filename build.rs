@@ -60,6 +60,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/clang_args.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/function_merge.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/virtualization.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/import_obfuscation.cpp");
@@ -76,6 +77,7 @@ fn main() {
         .file("src/clang_args.cpp")
         .file("src/obfuscator/block_outline.cpp")
         .file("src/obfuscator/function_clone.cpp")
+        .file("src/obfuscator/function_merge.cpp")
         .file("src/obfuscator/control_flow_flatten.cpp")
         .file("src/obfuscator/virtualization.cpp")
         .file("src/obfuscator/import_obfuscation.cpp")

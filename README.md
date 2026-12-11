@@ -392,6 +392,7 @@ mean every function will be transformed.
 | `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt them at startup. |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
+| `--function-merge` | Combine compatible local non-address-taken functions behind a seeded dispatcher. |
 | `--block-outline` | Move eligible blocks into separate helper functions. |
 | `--opaque-predicates` | Add known-outcome arithmetic guards to existing conditions. |
 | `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher. |

@@ -280,6 +280,9 @@ fn main() -> Result<()> {
     if args.passes.function_clone {
         passes.push("Function Cloning");
     }
+    if args.passes.function_merge {
+        passes.push("Selective Function Merging");
+    }
     if args.passes.block_outline {
         passes.push("Block Outlining");
     }
@@ -318,7 +321,7 @@ fn main() -> Result<()> {
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced or --mba-nonlinear, --constant-blind)"
+            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --function-merge, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced or --mba-nonlinear, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -1127,7 +1130,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1138,6 +1141,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.vm_superinstructions,
         flags.vm_handler_diversify,
         flags.function_clone,
+        flags.function_merge,
         flags.block_outline,
         flags.opaque_predicates,
         flags.control_flow_flatten,

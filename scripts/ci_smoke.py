@@ -2594,7 +2594,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2619,6 +2619,8 @@ def main():
                         help="optional 0..9 bounded 2000-call native funnel/minmax/abs samples per profile (default: 0)")
     parser.add_argument("--nonlinear-mba-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 100000-call native nonlinear-MBA samples per profile (default: 0)")
+    parser.add_argument("--function-merge-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 50000-call native function-merge samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2655,6 +2657,10 @@ def main():
         parser.error("--nonlinear-mba-cost-runs must be between 0 and 9")
     if args.nonlinear_mba_cost_runs and args.suite not in ("nonlinear-mba", "smoke", "full"):
         parser.error("--nonlinear-mba-cost-runs requires --suite nonlinear-mba, smoke, or full")
+    if not 0 <= args.function_merge_cost_runs <= 9:
+        parser.error("--function-merge-cost-runs must be between 0 and 9")
+    if args.function_merge_cost_runs and args.suite not in ("function-merge", "smoke", "full"):
+        parser.error("--function-merge-cost-runs requires --suite function-merge, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2721,6 +2727,11 @@ def main():
                 from nonlinear_mba_smoke import run_suite as run_nonlinear_mba_suite
                 run_nonlinear_mba_suite(runner, cost_runs=args.nonlinear_mba_cost_runs)
                 if args.suite == "nonlinear-mba":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("function-merge", "smoke", "full"):
+                from function_merge_smoke import run_suite as run_function_merge_suite
+                run_function_merge_suite(runner, cost_runs=args.function_merge_cost_runs)
+                if args.suite == "function-merge":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

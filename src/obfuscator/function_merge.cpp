@@ -1,0 +1,535 @@
+// Copyright (c) 2026 Hakai Offensive Security.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "startup_analysis.h"
+#include "llvm-c/Core.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/CBindingWrapping.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace llvm;
+
+namespace {
+// Keep enum order and struct layout strictly in sync with function_merge.rs.
+enum Reason : unsigned {
+  PolicyExcluded = 0,
+  NonlocalLinkage,
+  StartupExcluded,
+  UnsafeFunction,
+  UnsupportedSignature,
+  InstructionCount,
+  UnsupportedUse,
+  NoCalls,
+  NoCompatiblePeer,
+  ModuleBudget,
+  ReasonCount
+};
+
+struct MergeStats {
+  uint64_t considered;
+  uint64_t eligible;
+  uint64_t groups_created;
+  uint64_t functions_merged;
+  uint64_t calls_rewritten;
+  uint64_t instructions_added;
+  uint64_t skipped[ReasonCount];
+};
+
+constexpr unsigned kMaxParams = 6;
+constexpr unsigned kMinInstructions = 2;
+constexpr unsigned kMaxInstructions = 128;
+constexpr unsigned kMinGroupMembers = 2;
+constexpr unsigned kMaxGroupMembers = 4;
+constexpr unsigned kMaxGroups = 4;
+constexpr unsigned kMaxClonedInstructions = 1024;
+
+uint64_t nextRandom(uint64_t &State) {
+  uint64_t Z = (State += UINT64_C(0x9e3779b97f4a7c15));
+  Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return Z ^ (Z >> 31);
+}
+
+bool supportedValueType(Type *T, bool AllowVoid, const DataLayout &DL) {
+  if (AllowVoid && T->isVoidTy())
+    return true;
+  if (T->isIntegerTy(32) || T->isIntegerTy(64) || T->isFloatTy() ||
+      T->isDoubleTy())
+    return true;
+  if (auto *PT = dyn_cast<PointerType>(T))
+    return PT->getAddressSpace() == 0 && !DL.isNonIntegralPointerType(PT);
+  return false;
+}
+
+bool hasAbiParamAttr(const AttributeSet &Attrs) {
+  return Attrs.hasAttribute(Attribute::ByVal) ||
+         Attrs.hasAttribute(Attribute::StructRet) ||
+         Attrs.hasAttribute(Attribute::InAlloca) ||
+         Attrs.hasAttribute(Attribute::Preallocated) ||
+         Attrs.hasAttribute(Attribute::SwiftError) ||
+         Attrs.hasAttribute(Attribute::SwiftAsync) ||
+         Attrs.hasAttribute(Attribute::Nest) ||
+         Attrs.hasAttribute(Attribute::SExt) ||
+         Attrs.hasAttribute(Attribute::ZExt) ||
+         Attrs.hasAttribute(Attribute::InReg) ||
+         Attrs.hasAttribute(Attribute::Returned);
+}
+
+bool supportedSignature(const Function &F, const DataLayout &DL) {
+  const FunctionType *FT = F.getFunctionType();
+  if (FT->isVarArg() || FT->getNumParams() > kMaxParams)
+    return false;
+  if (!supportedValueType(FT->getReturnType(), true, DL))
+    return false;
+  const AttributeList &AL = F.getAttributes();
+  if (hasAbiParamAttr(AL.getRetAttrs()))
+    return false;
+  for (unsigned I = 0; I != FT->getNumParams(); ++I) {
+    if (!supportedValueType(FT->getParamType(I), false, DL))
+      return false;
+    if (hasAbiParamAttr(AL.getParamAttrs(I)))
+      return false;
+  }
+  return true;
+}
+
+bool unsafeBody(const Function &F, unsigned &InstCount) {
+  InstCount = 0;
+  if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
+      F.hasSection() || F.hasGC() || F.hasPersonalityFn() || F.isVarArg() ||
+      F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
+      F.hasFnAttribute("lyra.no_obfuscate") ||
+      F.hasFnAttribute("lyra.no_merge") || F.hasFnAttribute("lyra.vm") ||
+      F.hasFnAttribute("lyra.runtime") || F.hasFnAttribute("lyra.merge") ||
+      F.getName().contains(".lyra_clone"))
+    return true;
+  if (F.getCallingConv() != CallingConv::C &&
+      F.getCallingConv() != CallingConv::Fast &&
+      F.getCallingConv() != CallingConv::Cold)
+    return true;
+  if (F.hasFnAttribute(Attribute::Naked) ||
+      F.hasFnAttribute(Attribute::ReturnsTwice) ||
+      F.hasFnAttribute(Attribute::Convergent) ||
+      F.hasFnAttribute(Attribute::PresplitCoroutine) ||
+      F.hasFnAttribute(Attribute::NoDuplicate) ||
+      F.hasFnAttribute(Attribute::AlwaysInline) ||
+      F.hasFnAttribute(Attribute::OptimizeNone) || F.hasFnAttribute("thunk"))
+    return true;
+  for (const BasicBlock &BB : F) {
+    if (BB.hasAddressTaken() || BB.isEHPad())
+      return true;
+    for (const Instruction &I : BB) {
+      ++InstCount;
+      if (isa<IndirectBrInst, InvokeInst, CallBrInst, ResumeInst,
+              CatchReturnInst, CleanupReturnInst, CatchSwitchInst, VAArgInst>(
+              I))
+        return true;
+      if (const auto *A = dyn_cast<AllocaInst>(&I)) {
+        if (!A->isStaticAlloca() || A->isUsedWithInAlloca() ||
+            A->isSwiftError() || A->getAddressSpace() != 0)
+          return true;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
+            CB->isConvergent() || CB->hasOperandBundles())
+          return true;
+        if (const auto *CI = dyn_cast<CallInst>(CB))
+          if (CI->isMustTailCall())
+            return true;
+        if (const Function *Callee = CB->getCalledFunction()) {
+          if (Callee->hasFnAttribute(Attribute::ReturnsTwice))
+            return true;
+          StringRef N = Callee->getName();
+          if (N.starts_with("llvm.coro.") || N.starts_with("llvm.eh.") ||
+              N.starts_with("llvm.gc") ||
+              N.starts_with("llvm.experimental.gc.") ||
+              N.starts_with("llvm.experimental.deoptimize") ||
+              N.starts_with("llvm.experimental.guard") ||
+              N.starts_with("llvm.experimental.stackmap") ||
+              N.starts_with("llvm.experimental.patchpoint.") ||
+              N.starts_with("llvm.experimental.convergence.") ||
+              N.starts_with("llvm.frameaddress") ||
+              N.starts_with("llvm.returnaddress") ||
+              N.starts_with("llvm.addressofreturnaddress") ||
+              N.starts_with("llvm.localaddress") ||
+              N.starts_with("llvm.get.dynamic.area.offset") ||
+              N.starts_with("llvm.stackaddress") ||
+              N.starts_with("llvm.stackguard") ||
+              N.starts_with("llvm.read_volatile_register") ||
+              N.starts_with("llvm.localescape") ||
+              N.starts_with("llvm.localrecover") ||
+              N.starts_with("llvm.stacksave") ||
+              N.starts_with("llvm.stackrestore") ||
+              N.starts_with("llvm.stackprotector") ||
+              N.starts_with("llvm.sponentry") ||
+              N.starts_with("llvm.read_register") ||
+              N.starts_with("llvm.write_register"))
+            return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+Reason checkCallUses(const Function &F,
+                     const SmallPtrSetImpl<const Function *> &ExcludedCallers,
+                     const SmallPtrSetImpl<const Value *> &StartupExcluded) {
+  unsigned CallCount = 0;
+  for (const Use &U : F.uses()) {
+    const auto *CI = dyn_cast<CallInst>(U.getUser());
+    if (!CI || !CI->isCallee(&U) || CI->getCalledFunction() != &F ||
+        CI->getFunctionType() != F.getFunctionType() ||
+        CI->getCallingConv() != F.getCallingConv() || CI->isMustTailCall() ||
+        CI->hasOperandBundles() || CI->isConvergent() ||
+        CI->hasFnAttr(Attribute::ReturnsTwice) ||
+        CI->hasFnAttr(Attribute::NoDuplicate) ||
+        CI->getMetadata(LLVMContext::MD_callees) ||
+        CI->getMetadata(LLVMContext::MD_prof) ||
+        CI->getMetadata(LLVMContext::MD_callee_type))
+      return UnsupportedUse;
+    const Function *Caller = CI->getFunction();
+    if (!Caller || ExcludedCallers.contains(Caller) ||
+        StartupExcluded.contains(Caller) ||
+        Caller->hasFnAttribute("lyra.no_obfuscate") ||
+        Caller->hasFnAttribute("lyra.no_merge") ||
+        Caller->hasFnAttribute("lyra.vm") ||
+        Caller->hasFnAttribute("lyra.runtime") || Caller->hasComdat() ||
+        (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
+      return UnsupportedUse;
+    const AttributeList &CAL = CI->getAttributes();
+    if (hasAbiParamAttr(CAL.getRetAttrs()))
+      return UnsupportedUse;
+    for (unsigned I = 0; I != CI->arg_size(); ++I)
+      if (hasAbiParamAttr(CAL.getParamAttrs(I)))
+        return UnsupportedUse;
+    ++CallCount;
+  }
+  return CallCount > 0 ? ReasonCount : NoCalls;
+}
+
+std::string signatureKey(const Function &F) {
+  std::string Key;
+  raw_string_ostream OS(Key);
+  OS << static_cast<unsigned>(F.getCallingConv()) << ':';
+  F.getFunctionType()->print(OS);
+  return Key;
+}
+
+uint32_t nextUniqueTag(uint64_t &Seed, SmallVectorImpl<uint32_t> &Used) {
+  for (;;) {
+    uint32_t Tag = static_cast<uint32_t>(nextRandom(Seed));
+    // Avoid small sequential integers 0..15 so selector tags are non-trivial.
+    if (Tag < 16)
+      continue;
+    if (std::find(Used.begin(), Used.end(), Tag) == Used.end()) {
+      Used.push_back(Tag);
+      return Tag;
+    }
+  }
+}
+
+void stripDebugMetadata(Function &F) {
+  F.setSubprogram(nullptr);
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      I.dropDbgRecords();
+      I.setDebugLoc(DebugLoc());
+    }
+  }
+}
+} // namespace
+
+// Returns >= 0 (number of merged groups) or -1 on unexpected invariant failure.
+extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
+                                        const LLVMValueRef *ExcludedPtr,
+                                        uint64_t ExcludedLen,
+                                        MergeStats *Stats) {
+  if (Stats)
+    *Stats = {};
+  if (!MRef)
+    return -1;
+  auto *M = unwrap(MRef);
+  if (!M)
+    return -1;
+  const DataLayout &DL = M->getDataLayout();
+  if (DL.getAllocaAddrSpace() != 0)
+    return 0;
+
+  SmallPtrSet<const Function *, 32> ExcludedCallers;
+  if (ExcludedPtr) {
+    for (uint64_t I = 0; I != ExcludedLen; ++I) {
+      if (auto *F = dyn_cast_or_null<Function>(unwrap(ExcludedPtr[I])))
+        ExcludedCallers.insert(F);
+    }
+  }
+
+  SmallVector<const Value *, 16> Roots;
+  SmallPtrSet<const Value *, 32> StartupExcluded;
+  lyra::startupRoots(*M, "lyra.no_merge", Roots);
+  lyra::reachable(Roots, StartupExcluded);
+
+  auto Skip = [&](Reason R, uint64_t N = 1) {
+    if (Stats)
+      Stats->skipped[R] += N;
+  };
+
+  struct Candidate {
+    Function *Fn;
+    unsigned Insts;
+  };
+
+  // Ordered deterministically by signature string, then original module order.
+  std::map<std::string, std::vector<Candidate>> Buckets;
+  for (Function &F : *M) {
+    if (F.isDeclaration())
+      continue;
+    if (Stats)
+      ++Stats->considered;
+    if (ExcludedCallers.contains(&F)) {
+      Skip(PolicyExcluded);
+      continue;
+    }
+    if (!F.hasLocalLinkage()) {
+      Skip(NonlocalLinkage);
+      continue;
+    }
+    if (StartupExcluded.contains(&F)) {
+      Skip(Reason::StartupExcluded);
+      continue;
+    }
+    unsigned Insts = 0;
+    if (unsafeBody(F, Insts)) {
+      Skip(UnsafeFunction);
+      continue;
+    }
+    if (!supportedSignature(F, DL)) {
+      Skip(UnsupportedSignature);
+      continue;
+    }
+    if (Insts < kMinInstructions || Insts > kMaxInstructions) {
+      Skip(InstructionCount);
+      continue;
+    }
+    Reason UseCheck = checkCallUses(F, ExcludedCallers, StartupExcluded);
+    if (UseCheck != ReasonCount) {
+      Skip(UseCheck);
+      continue;
+    }
+    if (Stats)
+      ++Stats->eligible;
+    Buckets[signatureKey(F)].push_back(Candidate{&F, Insts});
+  }
+
+  // Build deterministic seeded merge groups from buckets with >= 2 peers.
+  struct Group {
+    std::vector<Candidate> Members;
+    unsigned TotalInsts = 0;
+  };
+  std::vector<Group> Groups;
+  uint64_t TotalClonedInsts = 0;
+
+  for (auto &[Key, List] : Buckets) {
+    if (List.size() < kMinGroupMembers) {
+      Skip(NoCompatiblePeer, List.size());
+      continue;
+    }
+    // Fisher-Yates shuffle using SplitMix64 seeded per module.
+    for (size_t I = List.size() - 1; I > 0; --I) {
+      size_t J = static_cast<size_t>(nextRandom(Seed) % (I + 1));
+      std::swap(List[I], List[J]);
+    }
+    size_t Pos = 0;
+    while (Pos + kMinGroupMembers <= List.size()) {
+      if (Groups.size() >= kMaxGroups) {
+        Skip(ModuleBudget, List.size() - Pos);
+        Pos = List.size();
+        break;
+      }
+      size_t Remaining = List.size() - Pos;
+      size_t Take = std::min<size_t>(Remaining, kMaxGroupMembers);
+      // Avoid stranding a single orphan if Remaining == 5 (split 3 + 2).
+      if (Remaining == kMaxGroupMembers + 1)
+        Take = kMaxGroupMembers - 1;
+      Group G;
+      unsigned Cost = 0;
+      for (size_t K = 0; K < Take; ++K) {
+        if (TotalClonedInsts + Cost + List[Pos + K].Insts >
+            kMaxClonedInstructions)
+          break;
+        Cost += List[Pos + K].Insts;
+        G.Members.push_back(List[Pos + K]);
+      }
+      if (G.Members.size() < kMinGroupMembers) {
+        Skip(ModuleBudget, List.size() - Pos);
+        Pos = List.size();
+        break;
+      }
+      G.TotalInsts = Cost;
+      TotalClonedInsts += Cost;
+      Pos += G.Members.size();
+      Groups.push_back(std::move(G));
+    }
+    if (Pos < List.size())
+      Skip(NoCompatiblePeer, List.size() - Pos);
+  }
+
+  LLVMContext &Ctx = M->getContext();
+  IntegerType *I32Ty = Type::getInt32Ty(Ctx);
+  uint64_t GroupsCreated = 0;
+  uint64_t FunctionsMerged = 0;
+  uint64_t CallsRewritten = 0;
+  uint64_t InstructionsAdded = 0;
+
+  for (size_t GIdx = 0; GIdx < Groups.size(); ++GIdx) {
+    const Group &G = Groups[GIdx];
+    Function *Proto = G.Members[0].Fn;
+    FunctionType *OrigFT = Proto->getFunctionType();
+    SmallVector<Type *, 8> NewParams;
+    NewParams.push_back(I32Ty);
+    for (Type *PT : OrigFT->params())
+      NewParams.push_back(PT);
+    FunctionType *MergedFT =
+        FunctionType::get(OrigFT->getReturnType(), NewParams, false);
+    Function *Merged = Function::Create(
+        MergedFT, GlobalValue::InternalLinkage,
+        "lyra.merged." + std::to_string(GIdx), M);
+    Merged->setCallingConv(Proto->getCallingConv());
+    Merged->getArg(0)->setName("lyra.merge.sel");
+
+    BasicBlock *EntryBB = BasicBlock::Create(Ctx, "lyra.merge.entry", Merged);
+    BasicBlock *DefaultBB =
+        BasicBlock::Create(Ctx, "lyra.merge.default", Merged);
+    IRBuilder<> DefaultBuilder(DefaultBB);
+    DefaultBuilder.CreateUnreachable();
+
+    IRBuilder<> EntryBuilder(EntryBB);
+    SwitchInst *Switch =
+        EntryBuilder.CreateSwitch(Merged->getArg(0), DefaultBB,
+                                  static_cast<unsigned>(G.Members.size()));
+
+    SmallVector<uint32_t, 4> Tags;
+    bool AllNoUnwind = true;
+    bool CloneOk = true;
+    for (size_t MIdx = 0; MIdx < G.Members.size(); ++MIdx) {
+      Function *Member = G.Members[MIdx].Fn;
+      AllNoUnwind &= Member->doesNotThrow();
+      uint32_t Tag = nextUniqueTag(Seed, Tags);
+
+      ValueToValueMapTy VMap;
+      for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx)
+        VMap[Member->getArg(AIdx)] = Merged->getArg(AIdx + 1);
+
+      SmallVector<ReturnInst *, 8> Returns;
+      std::string Suffix = ".m" + std::to_string(MIdx);
+      CloneFunctionInto(Merged, Member, VMap,
+                        CloneFunctionChangeType::LocalChangesOnly, Returns,
+                        Suffix.c_str());
+
+      auto *ClonedEntry =
+          dyn_cast_or_null<BasicBlock>(VMap[&Member->getEntryBlock()]);
+      if (!ClonedEntry || ClonedEntry->getParent() != Merged) {
+        CloneOk = false;
+        break;
+      }
+      // Hoist static entry allocas from the cloned member entry into Merged's
+      // entry block so LLVM never treats them as dynamic allocas.
+      SmallVector<AllocaInst *, 8> EntryAllocas;
+      for (Instruction &I : *ClonedEntry) {
+        if (auto *AI = dyn_cast<AllocaInst>(&I))
+          if (AI->isStaticAlloca())
+            EntryAllocas.push_back(AI);
+      }
+      for (AllocaInst *AI : EntryAllocas)
+        AI->moveBefore(Switch->getIterator());
+
+      Switch->addCase(ConstantInt::get(I32Ty, Tag), ClonedEntry);
+    }
+
+    // Reset attributes and strip conflicting debug metadata from synthetic
+    // merged dispatcher before verifying.
+    Merged->setAttributes(AttributeList());
+    Merged->setCallingConv(Proto->getCallingConv());
+    Merged->addFnAttr(Attribute::NoInline);
+    Merged->addFnAttr("lyra.merge");
+    if (AllNoUnwind)
+      Merged->addFnAttr(Attribute::NoUnwind);
+    stripDebugMetadata(*Merged);
+
+    if (!CloneOk || verifyFunction(*Merged, &errs())) {
+      Merged->eraseFromParent();
+      return -1;
+    }
+
+    // Snapshot live direct call sites outside doomed originals (including
+    // self/mutual recursive calls cloned into Merged itself), then rewrite.
+    SmallPtrSet<Function *, 4> GroupSet;
+    for (const Candidate &C : G.Members)
+      GroupSet.insert(C.Fn);
+    for (size_t MIdx = 0; MIdx < G.Members.size(); ++MIdx) {
+      Function *Member = G.Members[MIdx].Fn;
+      uint32_t Tag = Tags[MIdx];
+      SmallVector<CallInst *, 16> Calls;
+      for (User *U : Member->users()) {
+        auto *CI = dyn_cast<CallInst>(U);
+        if (!CI || CI->getCalledFunction() != Member)
+          return -1;
+        if (!GroupSet.contains(CI->getFunction()))
+          Calls.push_back(CI);
+      }
+      for (CallInst *CI : Calls) {
+        IRBuilder<> CB(CI);
+        SmallVector<Value *, 8> Args;
+        Args.push_back(ConstantInt::get(I32Ty, Tag));
+        for (Value *Arg : CI->args())
+          Args.push_back(Arg);
+        CallInst *NewCI = CB.CreateCall(MergedFT, Merged, Args);
+        NewCI->setCallingConv(CI->getCallingConv());
+        NewCI->setDebugLoc(CI->getDebugLoc());
+        if (AllNoUnwind && CI->doesNotThrow())
+          NewCI->setDoesNotThrow();
+        if (!CI->getType()->isVoidTy())
+          NewCI->takeName(CI);
+        CI->replaceAllUsesWith(NewCI);
+        CI->eraseFromParent();
+        ++CallsRewritten;
+      }
+    }
+
+    for (const Candidate &C : G.Members)
+      C.Fn->dropAllReferences();
+    for (const Candidate &C : G.Members) {
+      if (!C.Fn->use_empty())
+        return -1;
+      C.Fn->eraseFromParent();
+      ++FunctionsMerged;
+    }
+    ++GroupsCreated;
+    // Net added instructions for this dispatcher: switch + unreachable = 2.
+    InstructionsAdded += 2;
+  }
+
+  if (Stats) {
+    Stats->groups_created = GroupsCreated;
+    Stats->functions_merged = FunctionsMerged;
+    Stats->calls_rewritten = CallsRewritten;
+    Stats->instructions_added = InstructionsAdded;
+  }
+  return static_cast<int32_t>(GroupsCreated);
+}
