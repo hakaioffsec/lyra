@@ -310,12 +310,15 @@ fn main() -> Result<()> {
     if args.passes.mba_advanced {
         passes.push("Advanced MBA");
     }
+    if args.passes.mba_nonlinear {
+        passes.push("Nonlinear MBA");
+    }
     if args.passes.constant_blind {
         passes.push("Integer Constant Blinding");
     }
     if passes.is_empty() {
         println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced, --constant-blind)"
+            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --block-outline, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced or --mba-nonlinear, --constant-blind)"
         );
     } else {
         println!("[*] Passes : {}", passes.join(", "));
@@ -1124,7 +1127,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, block_outline={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1145,6 +1148,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.gep_offset,
         flags.mba,
         flags.mba_advanced,
+        flags.mba_nonlinear,
         flags.constant_blind,
     );
     ir::process_file(&input, &output, &flags, true)
@@ -1590,13 +1594,21 @@ mod tests {
 
     #[test]
     fn public_mba_modes_are_alternatives() {
-        for mode in ["--mba", "--mba-advanced"] {
+        for mode in ["--mba", "--mba-advanced", "--mba-nonlinear"] {
             let args =
                 Args::try_parse_from(["lyra", "--project", ".", "--output", "out", mode]).unwrap();
             assert_eq!(args.passes.mba, mode == "--mba");
             assert_eq!(args.passes.mba_advanced, mode == "--mba-advanced");
+            assert_eq!(args.passes.mba_nonlinear, mode == "--mba-nonlinear");
         }
-        for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
+        for modes in [
+            ["--mba", "--mba-advanced"],
+            ["--mba-advanced", "--mba"],
+            ["--mba", "--mba-nonlinear"],
+            ["--mba-nonlinear", "--mba"],
+            ["--mba-advanced", "--mba-nonlinear"],
+            ["--mba-nonlinear", "--mba-advanced"],
+        ] {
             let error = Args::try_parse_from([
                 "lyra",
                 "--project",
@@ -1623,7 +1635,14 @@ mod tests {
         let output = directory.join("output.ll");
         fs::write(&input, "define i32 @main() { ret i32 0 }\n").unwrap();
         fs::write(&output, b"preserve existing output").unwrap();
-        for modes in [["--mba", "--mba-advanced"], ["--mba-advanced", "--mba"]] {
+        for modes in [
+            ["--mba", "--mba-advanced"],
+            ["--mba-advanced", "--mba"],
+            ["--mba", "--mba-nonlinear"],
+            ["--mba-nonlinear", "--mba"],
+            ["--mba-advanced", "--mba-nonlinear"],
+            ["--mba-nonlinear", "--mba-advanced"],
+        ] {
             let args = vec![
                 input.clone().into_os_string(),
                 output.clone().into_os_string(),

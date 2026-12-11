@@ -26,12 +26,12 @@ class ClangToolchainTests(unittest.TestCase):
             if os.name != "nt":
                 cases.append((["--clang-target", TARGETS[0], "--mingw-prefix", str(root)],
                               "requires native x86-64 Windows execution"))
-            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify")),
+            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba")),
                                    ("clang_smoke.py", (None,))):
                 for suite in suites:
                     selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
                                            "--mingw-prefix", str(root)],
-                                          "supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, or vm-handler-diversify")]
+                                          "supports only --suite clang, pch, wide-strings, vm-bit-intrinsics, vm-scalar-intrinsics, vm-handler-diversify, or nonlinear-mba")]
                                         if script == "ci_smoke.py" else [])
                     for index, (flags, diagnostic) in enumerate(selected):
                         with self.subTest(script=script, suite=suite, flags=flags):
@@ -92,6 +92,23 @@ class ClangToolchainTests(unittest.TestCase):
                     result = subprocess.run(
                         [sys.executable, str(ROOT / "scripts/ci_smoke.py"), "--suite", suite,
                          "--vm-scalar-intrinsics-cost-runs", count, "--output", str(output)],
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_nonlinear_mba_cost_bounds_reject_without_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (("nonlinear-mba", "-1", "must be between 0 and 9"),
+                     ("nonlinear-mba", "10", "must be between 0 and 9"),
+                     ("clang", "1", "requires --suite nonlinear-mba, smoke, or full"))
+            for index, (suite, count, diagnostic) in enumerate(cases):
+                with self.subTest(suite=suite, count=count):
+                    output = root / str(index)
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts/ci_smoke.py"), "--suite", suite,
+                         "--nonlinear-mba-cost-runs", count, "--output", str(output)],
                         capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(diagnostic, result.stderr)

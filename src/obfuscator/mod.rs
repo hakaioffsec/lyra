@@ -30,6 +30,7 @@ pub mod indirect_call;
 pub mod indirect_global;
 mod integer_decoder;
 pub mod mba;
+pub mod nonlinear_mba;
 pub mod opaque_predicates;
 pub mod seed;
 pub mod shuffle_blocks;
@@ -127,6 +128,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_advanced_mba(&mut self) -> Result<()> {
         advanced_mba::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_nonlinear_mba(&mut self) -> Result<()> {
+        nonlinear_mba::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

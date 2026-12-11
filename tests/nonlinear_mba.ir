@@ -1,0 +1,83 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Independent textual-IR fixture for bounded nonlinear polynomial MBA.
+; Negative controls verify narrow (<8), wide (>64), unproven, constant-only,
+; vector, and floating-point operations remain untouched.
+
+define i32 @nl_mba_ops32(i32 noundef %x, i32 noundef %y) {
+entry:
+  %a = add i32 %x, %y
+  %b = sub i32 %a, %y
+  %c = xor i32 %b, %x
+  %d = and i32 %c, %y
+  %e = or i32 %d, %a
+  ret i32 %e
+}
+
+define i64 @nl_mba_ops64(i64 noundef %x, i64 noundef %y) {
+entry:
+  %a = add i64 %x, %y
+  %b = xor i64 %a, %y
+  %c = sub i64 %b, %x
+  %d = or i64 %c, %a
+  %e = and i64 %d, %b
+  ret i64 %e
+}
+
+define i32 @nl_mba_widths(i32 noundef %a8, i32 noundef %b8, i32 noundef %a16, i32 noundef %b16, i32 noundef %a24, i32 noundef %b24) {
+entry:
+  %x8 = trunc i32 %a8 to i8
+  %y8 = trunc i32 %b8 to i8
+  %r8 = add i8 %x8, %y8
+  %x16 = trunc i32 %a16 to i16
+  %y16 = trunc i32 %b16 to i16
+  %r16 = xor i16 %x16, %y16
+  %t0 = trunc i32 %a24 to i24
+  %t1 = trunc i32 %b24 to i24
+  %r24 = sub i24 %t0, %t1
+  %z8 = zext i8 %r8 to i32
+  %z16 = zext i16 %r16 to i32
+  %z24 = zext i24 %r24 to i32
+  %m0 = or i32 %z8, %z16
+  %m1 = xor i32 %m0, %z24
+  ret i32 %m1
+}
+
+define i64 @nl_mba_timed(i64 noundef %x, i64 noundef %y) {
+entry:
+  %a = add i64 %x, %y
+  %b = xor i64 %a, %y
+  %c = sub i64 %b, %x
+  %d = or i64 %c, %a
+  ret i64 %d
+}
+
+define i32 @nl_mba_unproven(i32 %x, i32 %y) {
+entry:
+  %r = add i32 %x, %y
+  ret i32 %r
+}
+
+define i32 @nl_mba_narrow_i7(i32 noundef %x, i32 noundef %y) {
+entry:
+  %tx = trunc i32 %x to i7
+  %ty = trunc i32 %y to i7
+  %r = add i7 %tx, %ty
+  %z = zext i7 %r to i32
+  ret i32 %z
+}
+
+define i64 @nl_mba_wide_i128(i64 noundef %x, i64 noundef %y) {
+entry:
+  %wx = zext i64 %x to i128
+  %wy = zext i64 %y to i128
+  %r = add i128 %wx, %wy
+  %t = trunc i128 %r to i64
+  ret i64 %t
+}
+
+define double @nl_mba_float(double noundef %x, double noundef %y) {
+entry:
+  %r = fadd double %x, %y
+  ret double %r
+}

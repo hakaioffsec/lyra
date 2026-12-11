@@ -26,7 +26,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
 - `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
-- `src/obfuscator/`: fifteen passes (two alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
+- `src/obfuscator/`: fifteen passes (three alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
@@ -447,7 +447,7 @@ environment; it is not a general local installer.
   function cloning, outlining, opaque predicates, control-flow flattening, block shuffle,
   indirect branch, indirect global access, indirect call, GEP-offset obfuscation,
   MBA, then constant blinding. All fifteen are opt-in.
-  `--mba` and `--mba-advanced` are mutually exclusive modes of one
+  `--mba`, `--mba-advanced`, and `--mba-nonlinear` are mutually exclusive modes of one
   penultimate stage. Validate import mappings and flag dependencies, and reject
   MBA conflicts, before loading or mutating IR. Ordering changes need composition tests.
 - Array encoding runs before string encryption and VM selection. Accept only
@@ -747,6 +747,20 @@ environment; it is not a general local installer.
   with considered/eligible/transformed/skipped counts. Keep standalone,
   branch/call, clone, flattening, and all-pass advanced profiles alongside legacy
   profiles in native coverage and measurements; never stack both MBA modes.
+- Nonlinear MBA (`--mba-nonlinear`) is a third mutually exclusive mode of the
+  penultimate MBA stage using seed domain `mba_nonlinear`, coverage pass
+  `mba-nonlinear` (`mode: "generated_nonlinear_poly"`, `degree2_encodes`,
+  `degree3_inverses`), and unit `candidate_instructions`. It reuses the exact
+  proven-defined operand proof for scalar `i8`–`i64` `add`/`sub`/`xor`/`and`/`or`
+  (skipping narrower/wider widths with `unsupported_width`), splits seeded linear
+  MBA into two partial sums `u` and `v`, evaluates a seeded quadratic permutation
+  polynomial `P(u + v) = a2*(u+v)^2 + a1*(u+v) + a0` (`a1` odd, `a2 = c*2^ceil(w/3)`
+  so `a2^3 == 0 mod 2^w`) without materializing `u + v`, and inverts with the exact
+  nonzero cubic inverse `Q(z)`. Bound to eight replacements/function, at most 38 new
+  instructions/site (37 net reservation), 256 net instructions/function, and 2,048/module.
+  No `freeze`, poison-flag propagation, globals, or volatile operations; polynomial
+  simplifiers may still recover the expression, and runtime/code-size costs require
+  native measurement.
 - Indirect global access uses private immutable typed-pointer tables and seeded
   register-decoded slot indices on explicit x86_64/aarch64/arm64 targets with
   explicit DataLayout, AS0 globals, 32/64-bit pointer/index widths and natural

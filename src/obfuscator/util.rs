@@ -174,8 +174,8 @@ mod tests {
     use super::*;
     use crate::obfuscator::{
         advanced_mba, array_encoding, block_outline, constant_blinding, control_flow_flatten,
-        gep_offset, indirect_branch, indirect_call, indirect_global, mba, opaque_predicates,
-        shuffle_blocks, virtualization,
+        gep_offset, indirect_branch, indirect_call, indirect_global, mba, nonlinear_mba,
+        opaque_predicates, shuffle_blocks, virtualization,
     };
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
@@ -185,9 +185,10 @@ mod tests {
     #[test]
     fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [(&str, Pass); 13] = [
+        let passes: [(&str, Pass); 14] = [
             ("mba", mba::apply),
             ("advanced-mba", advanced_mba::apply),
+            ("nonlinear-mba", nonlinear_mba::apply),
             ("outline", block_outline::apply),
             ("constant", constant_blinding::apply),
             ("flatten", control_flow_flatten::apply),
@@ -290,8 +291,9 @@ mod tests {
     #[test]
     fn coalesced_definitions_retain_bodies_and_have_no_private_tables() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [Pass; 12] = [
+        let passes: [Pass; 13] = [
             advanced_mba::apply,
+            nonlinear_mba::apply,
             array_encoding::apply,
             block_outline::apply,
             constant_blinding::apply,
