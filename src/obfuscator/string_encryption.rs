@@ -29,6 +29,8 @@
 // Modelled after the `amice` project's global-timing XOR pass, simplified
 // for the lyra "old asm-stub" architecture.
 
+use crate::obfuscator::coverage::{self, Counts};
+use crate::obfuscator::seed;
 use anyhow::{Context as _, Result};
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::context::Context;
@@ -41,8 +43,6 @@ use inkwell::values::{
 use inkwell::{AddressSpace, AtomicOrdering};
 use rand::{Rng, RngExt};
 use std::collections::{HashMap, HashSet};
-use crate::obfuscator::coverage::{self, Counts};
-use crate::obfuscator::seed;
 
 /// Record of a string global that has been encrypted and needs a decrypt
 /// call emitted in the ctor stub.
@@ -1029,6 +1029,368 @@ fn build_ctor_stub<'ctx>(
         .map_err(|e| anyhow::anyhow!("ret failed: {e:?}"))?;
 
     Ok(stub)
+}
+
+// -----------------------------------------------------------------------------
+// Lazy per-use atomic decoding (--string-lazy)
+// -----------------------------------------------------------------------------
+
+fn mark_runtime_helper<'ctx>(context: &'ctx Context, f: FunctionValue<'ctx>) {
+    let noinline = context.create_enum_attribute(Attribute::get_named_enum_kind_id("noinline"), 0);
+    let nounwind = context.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
+    let runtime = context.create_string_attribute("lyra.runtime", "");
+    f.add_attribute(AttributeLoc::Function, noinline);
+    f.add_attribute(AttributeLoc::Function, nounwind);
+    f.add_attribute(AttributeLoc::Function, runtime);
+}
+
+fn function_lazy_safe(function: FunctionValue<'_>) -> bool {
+    use llvm_sys::core::{
+        LLVMGetEnumAttributeAtIndex, LLVMGetSection, LLVMGetStringAttributeAtIndex,
+    };
+    if super::util::should_skip_function(&function) {
+        return false;
+    }
+    let raw = function.as_value_ref();
+    unsafe {
+        let section = LLVMGetSection(raw);
+        if !section.is_null() {
+            let bytes = std::ffi::CStr::from_ptr(section).to_bytes();
+            if marked_preinit_section(bytes) {
+                return false;
+            }
+        }
+        for attr_name in [
+            "naked",
+            "returns_twice",
+            "convergent",
+            "presplitcoroutine",
+            "optnone",
+            "memory",
+            "readnone",
+            "readonly",
+            "argmemonly",
+            "inaccessiblememonly",
+            "inaccessiblemem_or_argmemonly",
+        ] {
+            let kind = Attribute::get_named_enum_kind_id(attr_name);
+            if kind != 0
+                && !LLVMGetEnumAttributeAtIndex(raw, llvm_sys::LLVMAttributeFunctionIndex, kind)
+                    .is_null()
+            {
+                return false;
+            }
+        }
+        let thunk = LLVMGetStringAttributeAtIndex(
+            raw,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            c"thunk".as_ptr(),
+            5,
+        );
+        if !thunk.is_null() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Collect deduplicated, dominating insertion points (one earliest point per
+/// basic block) for every transitive use of `global`. Returns `None` if `global`
+/// has no instruction uses, escapes to static storage/initializers, or is used
+/// by any ineligible/restrictive-memory function.
+fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<InstructionValue<'ctx>>> {
+    use llvm_sys::core::{
+        LLVMCountIncoming, LLVMGetBasicBlockParent, LLVMGetBasicBlockTerminator,
+        LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingBlock, LLVMGetIncomingValue,
+        LLVMGetInstructionParent, LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetUser,
+        LLVMIsAAllocaInst, LLVMIsACatchPadInst, LLVMIsACatchSwitchInst, LLVMIsACleanupPadInst,
+        LLVMIsAConstantExpr, LLVMIsAInstruction, LLVMIsALandingPadInst, LLVMIsAPHINode,
+    };
+    let mut worklist = vec![global.as_value_ref()];
+    let mut visited_exprs: HashSet<usize> = HashSet::new();
+    let mut per_block: HashMap<usize, (llvm_sys::prelude::LLVMBasicBlockRef, HashSet<usize>)> =
+        HashMap::new();
+    let mut block_order: Vec<usize> = Vec::new();
+
+    while let Some(cur) = worklist.pop() {
+        let mut use_ref = unsafe { LLVMGetFirstUse(cur) };
+        while !use_ref.is_null() {
+            let user = unsafe { LLVMGetUser(use_ref) };
+            use_ref = unsafe { LLVMGetNextUse(use_ref) };
+            if user.is_null() {
+                return None;
+            }
+            if unsafe { !LLVMIsAInstruction(user).is_null() } {
+                let bb = unsafe { LLVMGetInstructionParent(user) };
+                if bb.is_null() {
+                    return None;
+                }
+                let func_raw = unsafe { LLVMGetBasicBlockParent(bb) };
+                let func = unsafe { FunctionValue::new(func_raw) }?;
+                if !function_lazy_safe(func) {
+                    return None;
+                }
+                if unsafe { !LLVMIsAPHINode(user).is_null() } {
+                    let incoming = unsafe { LLVMCountIncoming(user) };
+                    for i in 0..incoming {
+                        if unsafe { LLVMGetIncomingValue(user, i) } == cur {
+                            let pred_bb = unsafe { LLVMGetIncomingBlock(user, i) };
+                            let pred_term = unsafe { LLVMGetBasicBlockTerminator(pred_bb) };
+                            if pred_term.is_null()
+                                || unsafe { !LLVMIsACatchSwitchInst(pred_term).is_null() }
+                            {
+                                return None;
+                            }
+                            let key = pred_bb as usize;
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                per_block.entry(key)
+                            {
+                                block_order.push(key);
+                                e.insert((pred_bb, HashSet::new()));
+                            }
+                            per_block
+                                .get_mut(&key)
+                                .unwrap()
+                                .1
+                                .insert(pred_term as usize);
+                        }
+                    }
+                } else if unsafe {
+                    !LLVMIsAAllocaInst(user).is_null()
+                        || !LLVMIsALandingPadInst(user).is_null()
+                        || !LLVMIsACatchPadInst(user).is_null()
+                        || !LLVMIsACleanupPadInst(user).is_null()
+                } {
+                    return None;
+                } else {
+                    let key = bb as usize;
+                    if let std::collections::hash_map::Entry::Vacant(e) = per_block.entry(key) {
+                        block_order.push(key);
+                        e.insert((bb, HashSet::new()));
+                    }
+                    per_block.get_mut(&key).unwrap().1.insert(user as usize);
+                }
+            } else if unsafe { !LLVMIsAConstantExpr(user).is_null() } {
+                if visited_exprs.insert(user as usize) {
+                    worklist.push(user);
+                }
+            } else {
+                // Escapes to a global initializer, alias, or static table.
+                return None;
+            }
+        }
+    }
+
+    if block_order.is_empty() {
+        return None;
+    }
+
+    let mut result = Vec::with_capacity(block_order.len());
+    for key in block_order {
+        let (bb, targets) = &per_block[&key];
+        let mut inst = unsafe { LLVMGetFirstInstruction(*bb) };
+        let mut earliest = None;
+        while !inst.is_null() {
+            if targets.contains(&(inst as usize)) {
+                earliest = unsafe { Some(InstructionValue::new(inst)) };
+                break;
+            }
+            inst = unsafe { LLVMGetNextInstruction(inst) };
+        }
+        result.push(earliest?);
+    }
+    Some(result)
+}
+
+fn create_state_global<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    for_global: &GlobalValue<'ctx>,
+    field_idx: u32,
+) -> GlobalValue<'ctx> {
+    let base = for_global
+        .get_name()
+        .to_str()
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("anon_{:x}", for_global.as_value_ref() as usize));
+    let state_name = format!("lyra_str_state.{base}.{field_idx}");
+    let i8_ty = context.i8_type();
+    let state = module.add_global(i8_ty, None, &state_name);
+    state.set_initializer(&i8_ty.const_zero());
+    state.set_linkage(Linkage::Private);
+    state.set_constant(false);
+    state.set_alignment(1);
+    state.set_unnamed_address(UnnamedAddress::None);
+    state
+}
+
+fn build_lazy_decrypt_function<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    name: &str,
+    decrypt_fn: FunctionValue<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+
+    let fn_ty = context.void_type().fn_type(
+        &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
+        false,
+    );
+    let f = module.add_function(name, fn_ty, None);
+    f.set_linkage(Linkage::Internal);
+    mark_runtime_helper(context, f);
+
+    let entry = context.append_basic_block(f, "entry");
+    let try_claim = context.append_basic_block(f, "try_claim");
+    let decrypt_bb = context.append_basic_block(f, "decrypt");
+    let wait_bb = context.append_basic_block(f, "wait");
+    let exit = context.append_basic_block(f, "exit");
+
+    let builder = context.create_builder();
+    let state_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
+    let buf_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(2).unwrap().into_int_value();
+    let key_ptr = f.get_nth_param(3).unwrap().into_pointer_value();
+    let zero = i8_ty.const_zero();
+    let one = i8_ty.const_int(1, false);
+    let two = i8_ty.const_int(2, false);
+
+    // Fast path: acquire load of state byte; return immediately when == 2.
+    builder.position_at_end(entry);
+    let cur_val = builder
+        .build_load(i8_ty, state_ptr, "cur")
+        .context("lazy acquire load failed")?
+        .into_int_value();
+    if let Some(inst) = cur_val.as_instruction() {
+        inst.set_atomic_ordering(AtomicOrdering::Acquire)
+            .map_err(|e| anyhow::anyhow!("set acquire ordering failed: {e}"))?;
+        inst.set_alignment(1)
+            .map_err(|e| anyhow::anyhow!("set align failed: {e}"))?;
+    }
+    let done = builder
+        .build_int_compare(inkwell::IntPredicate::EQ, cur_val, two, "done")
+        .context("lazy icmp failed")?;
+    builder
+        .build_conditional_branch(done, exit, try_claim)
+        .context("lazy fast br failed")?;
+
+    // Cold path: claim decryption via cmpxchg 0 -> 1 (acq_rel / acquire).
+    builder.position_at_end(try_claim);
+    let cx = builder
+        .build_cmpxchg(
+            state_ptr,
+            zero,
+            one,
+            AtomicOrdering::AcquireRelease,
+            AtomicOrdering::Acquire,
+        )
+        .map_err(|e| anyhow::anyhow!("lazy cmpxchg failed: {e}"))?;
+    let won = builder
+        .build_extract_value(cx, 1, "won")
+        .context("extract cmpxchg ok failed")?
+        .into_int_value();
+    builder
+        .build_conditional_branch(won, decrypt_bb, wait_bb)
+        .context("lazy claim br failed")?;
+
+    // Winner decrypts bytes in place, then publishes state = 2 with release ordering.
+    builder.position_at_end(decrypt_bb);
+    builder
+        .build_call(
+            decrypt_fn,
+            &[buf_ptr.into(), len_val.into(), key_ptr.into()],
+            "",
+        )
+        .context("lazy decrypt call failed")?;
+    let rel_store = builder
+        .build_store(state_ptr, two)
+        .context("lazy release store failed")?;
+    rel_store
+        .set_atomic_ordering(AtomicOrdering::Release)
+        .map_err(|e| anyhow::anyhow!("set release ordering failed: {e}"))?;
+    rel_store
+        .set_alignment(1)
+        .map_err(|e| anyhow::anyhow!("set store align failed: {e}"))?;
+    builder
+        .build_unconditional_branch(exit)
+        .context("lazy decrypt exit br failed")?;
+
+    // Concurrent loser waits until winner publishes state == 2.
+    builder.position_at_end(wait_bb);
+    let w_val = builder
+        .build_load(i8_ty, state_ptr, "w")
+        .context("lazy wait load failed")?
+        .into_int_value();
+    if let Some(inst) = w_val.as_instruction() {
+        inst.set_atomic_ordering(AtomicOrdering::Acquire)
+            .map_err(|e| anyhow::anyhow!("set wait acquire ordering failed: {e}"))?;
+        inst.set_alignment(1)
+            .map_err(|e| anyhow::anyhow!("set wait align failed: {e}"))?;
+    }
+    let ready = builder
+        .build_int_compare(inkwell::IntPredicate::EQ, w_val, two, "ready")
+        .context("lazy wait icmp failed")?;
+    builder
+        .build_conditional_branch(ready, exit, wait_bb)
+        .context("lazy wait br failed")?;
+
+    builder.position_at_end(exit);
+    builder.build_return(None).context("lazy ret failed")?;
+    Ok(f)
+}
+
+fn emit_lazy_calls<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    lazy_fn: FunctionValue<'ctx>,
+    records: &[(EncryptedString<'ctx>, Vec<InstructionValue<'ctx>>)],
+) -> Result<()> {
+    let i32_ty = context.i32_type();
+    let builder = context.create_builder();
+    for (rec, sites) in records {
+        let state_global =
+            create_state_global(context, module, &rec.global, rec.field_idx.unwrap_or(0));
+        let state_ptr = state_global.as_pointer_value();
+        let key_ptr = rec.key_global.as_pointer_value();
+        let len_val = i32_ty.const_int(rec.len as u64, false);
+        for site in sites {
+            builder.position_before(site);
+            let data_ptr = if let Some(field_idx) = rec.field_idx {
+                let gp = rec.global.as_pointer_value();
+                let struct_ty = match rec.global.get_value_type() {
+                    inkwell::types::AnyTypeEnum::StructType(st) => st,
+                    other => {
+                        anyhow::bail!(
+                            "expected struct global type for lazy field access but got {:?}",
+                            other
+                        )
+                    }
+                };
+                builder
+                    .build_struct_gep(struct_ty, gp, field_idx, "lazy_field_gep")
+                    .map_err(|e| anyhow::anyhow!("lazy struct_gep failed: {e:?}"))?
+            } else {
+                rec.global.as_pointer_value()
+            };
+            builder
+                .build_call(
+                    lazy_fn,
+                    &[
+                        state_ptr.into(),
+                        data_ptr.into(),
+                        len_val.into(),
+                        key_ptr.into(),
+                    ],
+                    "",
+                )
+                .context("emit lazy decrypt call failed")?;
+        }
+    }
+    Ok(())
 }
 
 /// Append a ctor entry into `llvm.global_ctors`. If the variable already
