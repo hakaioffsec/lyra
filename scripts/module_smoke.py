@@ -562,10 +562,13 @@ class ModuleSuite:
         if os.name != "nt":
             newline = directory / "quoted '\nInterface Unit 'fake' is the Primary Module at index #1\n.cache"
             shutil.copy2(pcms["fixture_base"], newline)
-            self.reject(directory, "newline-header-cannot-spoof-module", context,
-                        self.object_args(context, consumer, output,
-                                         pcms | {"fixture_sample": newline}),
-                        guarded | snapshot([newline]))
+            try:
+                self.reject(directory, "newline-header-cannot-spoof-module", context,
+                            self.object_args(context, consumer, output,
+                                             pcms | {"fixture_sample": newline}),
+                            guarded | snapshot([newline]))
+            finally:
+                newline.unlink(missing_ok=True)
         unchanged(protected, "effective bindings and metadata filenames")
 
 
