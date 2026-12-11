@@ -964,6 +964,18 @@ environment; it is not a general local installer.
   reports `initialization_policy: 1` for this policy.
   Explicit wide-array selection additionally follows the
   [wide-string contract](#wide-string-qualification); it does not weaken this policy.
+  `--string-lazy` is an opt-in modifier requiring `--string-enc` (rejected before
+  input access otherwise). Without it, `--string-enc` stays startup-decoded and
+  unchanged. With it, eligible encrypted strings whose entire transitive use graph
+  lies in non-excluded, unrestricted-memory functions decode in place on first use
+  through one shared `noinline`/`nounwind`/`lyra.runtime` atomic helper (`load
+  acquire == 2` fast path, `cmpxchg 0->1 acq_rel/acquire` claim, `store release 2`
+  publish, 1-byte private state per string; <=32 lazy strings, <=64 lazy call sites
+  per module), omitting `llvm.global_ctors` when no ctor fallback is needed. Strings
+  escaping to static tables or restrictive-memory callers fall back cleanly to the
+  startup constructor without stripping function attributes. Coverage adds
+  `lazy_strings`, `lazy_call_sites`, and `ctor_strings`. Plaintext remains in memory
+  after first decode; do not claim post-decode secrecy.
 - `LYRA_AUDIT_SCRIPT`/`LYRA_AUDIT_PYTHON` is optional inspection of original inputs.
   Do not make normal standalone operation depend on an audit controller or Python.
 

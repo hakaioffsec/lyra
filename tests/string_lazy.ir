@@ -1,0 +1,46 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded lazy per-use string decoding (--string-enc --string-lazy).
+; - @sl_taken, @sl_deferred, @sl_untaken: closed non-restrictive function uses -> lazy!
+; - @sl_table_str: referenced by static global table -> falls back cleanly to ctor!
+; - @sl_pure_str: referenced by memory(none) getter -> falls back cleanly to ctor without stripping attributes!
+
+@sl_taken = private unnamed_addr constant [25 x i8] c"LYRA_LAZY_TAKEN_CANARY42\00", align 1
+@sl_deferred = private unnamed_addr constant [25 x i8] c"LYRA_LAZY_DEFERRED_RACE9\00", align 1
+@sl_untaken = private unnamed_addr constant [25 x i8] c"LYRA_LAZY_UNTAKEN_NEVER7\00", align 1
+@sl_table_str = private unnamed_addr constant [25 x i8] c"LYRA_CTOR_TABLE_FALLBK11\00", align 1
+@sl_pure_str = private unnamed_addr constant [25 x i8] c"LYRA_CTOR_PURE_FALLBK222\00", align 1
+
+@sl_static_table = internal constant [1 x ptr] [ptr @sl_table_str], align 8
+
+declare void @sl_observe(ptr)
+
+define ptr @sl_get_taken() noinline {
+entry:
+  call void @sl_observe(ptr @sl_taken)
+  ret ptr @sl_taken
+}
+
+define ptr @sl_get_deferred() noinline {
+entry:
+  call void @sl_observe(ptr @sl_deferred)
+  ret ptr @sl_deferred
+}
+
+define ptr @sl_get_untaken() noinline {
+entry:
+  call void @sl_observe(ptr @sl_untaken)
+  ret ptr @sl_untaken
+}
+
+define ptr @sl_get_table() noinline {
+entry:
+  %p = load ptr, ptr @sl_static_table, align 8
+  ret ptr %p
+}
+
+define ptr @sl_get_pure() noinline memory(none) {
+entry:
+  ret ptr @sl_pure_str
+}

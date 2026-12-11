@@ -160,9 +160,12 @@ measured costs for each addition.
   pointer representations still need separate qualification.
 - Broaden indirect-global operand/alias coverage only with preserved identity,
   effect contracts, startup boundaries and optimized native indirection evidence.
-- Evaluate scoped/lazy string decoding while preserving escaping pointer lifetimes,
-  Rust `'static` references, thread safety and startup boundaries. Do not promise
-  memory secrecy after decoding.
+- Lazy first-use string decoding now ships via `--string-lazy` (requiring
+  `--string-enc`), using a lock-free atomic acquire/release state helper per string
+  for closed-function strings (preserving escaping `'static` references, thread
+  safety, and startup-ctor fallback for static tables and restrictive-memory
+  callers). Plaintext stays resident after first decode; scoped stack re-zeroing
+  remains separate future work.
 - Explicit wide-global selection extends string encryption to bounded local
   i16/i32 arrays for UTF-16/UTF-32 code units, without guessing which integer
   arrays are strings. Startup, TLS, shared-storage and function exclusions still
