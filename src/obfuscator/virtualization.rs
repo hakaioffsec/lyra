@@ -52,6 +52,9 @@ struct VirtualizationStats {
     diversified_handlers: u64,
     diversified_variants: u64,
     diversified_sites: u64,
+    funnel_shift_calls: u64,
+    minmax_calls: u64,
+    abs_calls: u64,
 }
 
 unsafe extern "C" {
@@ -82,6 +85,9 @@ struct Stats {
     diversified_handlers: u64,
     diversified_variants: u64,
     diversified_sites: u64,
+    funnel_shift_calls: u64,
+    minmax_calls: u64,
+    abs_calls: u64,
 }
 
 pub fn apply<'ctx>(
@@ -113,12 +119,13 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
                 stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls,
-                stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites
+                stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites,
+                stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -211,7 +218,15 @@ fn transform_with(
                         && stats.bswap_calls <= stats.bytecode_records
                         && stats.bitreverse_calls <= stats.bytecode_records
                         && stats.ctpop_calls <= stats.bytecode_records
-                        && stats.bswap_calls + stats.bitreverse_calls + stats.ctpop_calls
+                        && stats.funnel_shift_calls <= stats.bytecode_records
+                        && stats.minmax_calls <= stats.bytecode_records
+                        && stats.abs_calls <= stats.bytecode_records
+                        && stats.bswap_calls
+                            + stats.bitreverse_calls
+                            + stats.ctpop_calls
+                            + stats.funnel_shift_calls
+                            + stats.minmax_calls
+                            + stats.abs_calls
                             <= stats.bytecode_records
                         && stats.diversified_handlers <= if handler_diversify { 8 } else { 0 }
                         && stats.diversified_handlers <= stats.handlers
@@ -236,6 +251,9 @@ fn transform_with(
                 total.diversified_handlers += stats.diversified_handlers;
                 total.diversified_variants += stats.diversified_variants;
                 total.diversified_sites += stats.diversified_sites;
+                total.funnel_shift_calls += stats.funnel_shift_calls;
+                total.minmax_calls += stats.minmax_calls;
+                total.abs_calls += stats.abs_calls;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -2425,8 +2443,8 @@ mod tests {
                 "unsupported_instruction",
             ),
             (
-                "declare i32 @llvm.fshl.i32(i32, i32, i32)",
-                "%v = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 7)",
+                "declare i32 @llvm.sadd.sat.i32(i32, i32)",
+                "%v = call i32 @llvm.sadd.sat.i32(i32 %x, i32 7)",
                 "unsupported_instruction",
             ),
             (
@@ -3339,5 +3357,223 @@ mod tests {
         }
         assert_ne!(outputs[0], outputs[1]);
         assert_ne!(outputs[1], outputs[2]);
+    }
+
+    #[test]
+    fn funnel_shift_minmax_and_abs_execute_across_scalar_widths_and_modifiers() {
+        let ir = "\
+            declare i1 @llvm.fshl.i1(i1, i1, i1)\n\
+            declare i7 @llvm.fshr.i7(i7, i7, i7)\n\
+            declare i32 @llvm.fshl.i32(i32, i32, i32)\n\
+            declare i64 @llvm.fshr.i64(i64, i64, i64)\n\
+            declare i8 @llvm.smin.i8(i8, i8)\n\
+            declare i8 @llvm.smax.i8(i8, i8)\n\
+            declare i16 @llvm.umin.i16(i16, i16)\n\
+            declare i16 @llvm.umax.i16(i16, i16)\n\
+            declare i32 @llvm.abs.i32(i32, i1 immarg)\n\
+            declare i64 @llvm.abs.i64(i64, i1 immarg)\n\
+            define i64 @candidate(i64 noundef %a, i64 noundef %b, i64 noundef %s) {\n\
+            entry:\n\
+              %a1 = trunc i64 %a to i1\n\
+              %b1 = trunc i64 %b to i1\n\
+              %s1 = trunc i64 %s to i1\n\
+              %f1 = call i1 @llvm.fshl.i1(i1 %a1, i1 %b1, i1 %s1)\n\
+              %a7 = trunc i64 %a to i7\n\
+              %b7 = trunc i64 %b to i7\n\
+              %s7 = trunc i64 %s to i7\n\
+              %f7 = call i7 @llvm.fshr.i7(i7 %a7, i7 %b7, i7 %s7)\n\
+              %a32 = trunc i64 %a to i32\n\
+              %b32 = trunc i64 %b to i32\n\
+              %s32 = trunc i64 %s to i32\n\
+              %f32 = call i32 @llvm.fshl.i32(i32 %a32, i32 %b32, i32 %s32)\n\
+              %f64 = call i64 @llvm.fshr.i64(i64 %a, i64 %b, i64 %s)\n\
+              %a8 = trunc i64 %a to i8\n\
+              %b8 = trunc i64 %b to i8\n\
+              %lo8 = call i8 @llvm.smin.i8(i8 %a8, i8 %b8)\n\
+              %hi8 = call i8 @llvm.smax.i8(i8 %a8, i8 %b8)\n\
+              %a16 = trunc i64 %a to i16\n\
+              %b16 = trunc i64 %b to i16\n\
+              %lo16 = call i16 @llvm.umin.i16(i16 %a16, i16 %b16)\n\
+              %hi16 = call i16 @llvm.umax.i16(i16 %a16, i16 %b16)\n\
+              %abs_wrap = call i32 @llvm.abs.i32(i32 %a32, i1 false)\n\
+              %is_min = icmp eq i32 %a32, -2147483648\n\
+              br i1 %is_min, label %skip_poison, label %take_poison\n\
+            take_poison:\n\
+              %abs_strict = call i32 @llvm.abs.i32(i32 %a32, i1 true)\n\
+              br label %merge\n\
+            skip_poison:\n\
+              br label %merge\n\
+            merge:\n\
+              %abs_pick = phi i32 [ %abs_strict, %take_poison ], [ %abs_wrap, %skip_poison ]\n\
+              %abs64 = call i64 @llvm.abs.i64(i64 %b, i1 false)\n\
+              %z1 = zext i1 %f1 to i64\n\
+              %z7 = zext i7 %f7 to i64\n\
+              %z32 = zext i32 %f32 to i64\n\
+              %z8a = zext i8 %lo8 to i64\n\
+              %z8b = zext i8 %hi8 to i64\n\
+              %z16a = zext i16 %lo16 to i64\n\
+              %z16b = zext i16 %hi16 to i64\n\
+              %za = zext i32 %abs_wrap to i64\n\
+              %zp = zext i32 %abs_pick to i64\n\
+              %m1 = add i64 %f64, %z32\n\
+              %m2 = xor i64 %m1, %z7\n\
+              %m3 = add i64 %m2, %z1\n\
+              %m4 = xor i64 %m3, %z8a\n\
+              %m5 = add i64 %m4, %z8b\n\
+              %m6 = xor i64 %m5, %z16a\n\
+              %m7 = add i64 %m6, %z16b\n\
+              %m8 = xor i64 %m7, %za\n\
+              %m9 = add i64 %m8, %zp\n\
+              %out = xor i64 %m9, %abs64\n\
+              ret i64 %out\n\
+            }\n";
+        for superinstructions in [false, true] {
+            for handler_diversify in [false, true] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                util::set_native_test_target(&module);
+                let stats = transform_with(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(42),
+                    None,
+                    superinstructions,
+                    handler_diversify,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                assert_eq!(stats.funnel_shift_calls, 4);
+                assert_eq!(stats.minmax_calls, 4);
+                assert_eq!(stats.abs_calls, 3);
+                let printed = module.print_to_string().to_string();
+                // llvm.abs.i32(..., false) and llvm.abs.i32(..., true) must keep distinct handlers.
+                let abs_false = printed
+                    .lines()
+                    .any(|l| l.contains("@llvm.abs.i32(i32 %vm.value") && l.contains("false)"));
+                let abs_true = printed
+                    .lines()
+                    .any(|l| l.contains("@llvm.abs.i32(i32 %vm.value") && l.contains("true)"));
+                assert!(
+                    abs_false && abs_true,
+                    "missing distinct abs handlers:\n{printed}"
+                );
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let f = engine
+                        .get_function::<unsafe extern "C" fn(u64, u64, u64) -> u64>("candidate")
+                        .unwrap();
+                    for (a, b, s) in [
+                        (0u64, 0u64, 0u64),
+                        (0x8000_0000u64, i64::MIN as u64, 7u64),
+                        (u64::MAX, 1u64, 65u64),
+                        (0x1234_5678_9abc_def1u64, 0xfedc_ba98_7654_3210u64, 19u64),
+                        (0x7fff_ffffu64, 0x8000_0000_0000_0001u64, 32u64),
+                    ] {
+                        let f1 = a & 1;
+                        let k7 = (s & 127) % 7;
+                        let combined7 = ((a & 127) << 7) | (b & 127);
+                        let f7 = (combined7 >> k7) & 127;
+                        let k32 = (s as u32) % 32;
+                        let f32 = if k32 == 0 {
+                            a as u32
+                        } else {
+                            ((a as u32) << k32) | ((b as u32) >> (32 - k32))
+                        };
+                        let k64 = (s as u32) % 64;
+                        let f64_v = if k64 == 0 {
+                            b
+                        } else {
+                            (b >> k64) | (a << (64 - k64))
+                        };
+                        let lo8 = (a as i8).min(b as i8) as u8;
+                        let hi8 = (a as i8).max(b as i8) as u8;
+                        let lo16 = (a as u16).min(b as u16);
+                        let hi16 = (a as u16).max(b as u16);
+                        let abs_wrap = (a as i32).wrapping_abs() as u32;
+                        let abs64 = (b as i64).wrapping_abs() as u64;
+                        let m1 = f64_v.wrapping_add(u64::from(f32));
+                        let m2 = m1 ^ f7;
+                        let m3 = m2.wrapping_add(f1);
+                        let m4 = m3 ^ u64::from(lo8);
+                        let m5 = m4.wrapping_add(u64::from(hi8));
+                        let m6 = m5 ^ u64::from(lo16);
+                        let m7 = m6.wrapping_add(u64::from(hi16));
+                        let m8 = m7 ^ u64::from(abs_wrap);
+                        let m9 = m8.wrapping_add(u64::from(abs_wrap));
+                        let expected = m9 ^ abs64;
+                        assert_eq!(
+                            f.call(a, b, s),
+                            expected,
+                            "super={superinstructions} div={handler_diversify} ({a:#x},{b:#x},{s})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_scalar_intrinsics_reject_transactionally() {
+        let cases = [
+            (
+                "declare i32 @llvm.sadd.sat.i32(i32, i32)\n\
+                 define i32 @candidate(i32 %x) {\n\
+                 entry:\n\
+                   %a = add i32 %x, 1\n\
+                   %b = xor i32 %a, 3\n\
+                   %c = call i32 @llvm.sadd.sat.i32(i32 %b, i32 %x)\n\
+                   ret i32 %c\n\
+                 }\n",
+                "unsupported_instruction",
+            ),
+            (
+                "declare i128 @llvm.fshl.i128(i128, i128, i128)\n\
+                 define i64 @candidate(i64 %x) {\n\
+                 entry:\n\
+                   %w = zext i64 %x to i128\n\
+                   %r = call i128 @llvm.fshl.i128(i128 %w, i128 %w, i128 7)\n\
+                   %t = trunc i128 %r to i64\n\
+                   ret i64 %t\n\
+                 }\n",
+                "unsupported_type",
+            ),
+            (
+                "declare <2 x i32> @llvm.smin.v2i32(<2 x i32>, <2 x i32>)\n\
+                 define <2 x i32> @candidate(<2 x i32> %a, <2 x i32> %b) {\n\
+                 entry:\n\
+                   %r = call <2 x i32> @llvm.smin.v2i32(<2 x i32> %a, <2 x i32> %b)\n\
+                   %s = add <2 x i32> %r, %a\n\
+                   %t = xor <2 x i32> %s, %b\n\
+                   ret <2 x i32> %t\n\
+                 }\n",
+                "unsupported_type",
+            ),
+        ];
+        for (ir, reason) in cases {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform_with(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0);
+            assert_eq!(
+                (
+                    stats.funnel_shift_calls,
+                    stats.minmax_calls,
+                    stats.abs_calls
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(counts.skip_reasons.get(reason), Some(&1));
+            assert_eq!(module.print_to_string(), before);
+        }
     }
 }

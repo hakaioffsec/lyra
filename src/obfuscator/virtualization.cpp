@@ -46,6 +46,9 @@ struct VirtualizationStats {
   uint64_t diversified_handlers;
   uint64_t diversified_variants;
   uint64_t diversified_sites;
+  uint64_t funnel_shift_calls;
+  uint64_t minmax_calls;
+  uint64_t abs_calls;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -119,31 +122,59 @@ const Function *directCallee(const CallInst &C) {
 
 // Intrinsic addresses are not ordinary callable values. Only these exact,
 // directly named scalar signatures can remain fixed in an operation handler.
-Intrinsic::ID scalarBitIntrinsic(const CallInst &C) {
+Intrinsic::ID scalarIntegerIntrinsic(const CallInst &C) {
   const auto *F = dyn_cast<Function>(C.getCalledOperand());
   const auto *T = dyn_cast<IntegerType>(C.getType());
   if (!F || F->getAddressSpace() != 0 || !T || T->getBitWidth() > 64 ||
-      C.arg_size() != 1 || C.getArgOperand(0)->getType() != T ||
       F->getFunctionType() != C.getFunctionType())
     return Intrinsic::not_intrinsic;
-  switch (F->getIntrinsicID()) {
+  Intrinsic::ID ID = F->getIntrinsicID();
+  switch (ID) {
   case Intrinsic::bswap:
-    if (T->getBitWidth() % 16 != 0)
+    if (C.arg_size() != 1 || C.getArgOperand(0)->getType() != T ||
+        T->getBitWidth() % 16 != 0)
       return Intrinsic::not_intrinsic;
-    return Intrinsic::bswap;
+    return ID;
   case Intrinsic::bitreverse:
-    return Intrinsic::bitreverse;
   case Intrinsic::ctpop:
-    return Intrinsic::ctpop;
+    if (C.arg_size() != 1 || C.getArgOperand(0)->getType() != T)
+      return Intrinsic::not_intrinsic;
+    return ID;
+  case Intrinsic::smin:
+  case Intrinsic::smax:
+  case Intrinsic::umin:
+  case Intrinsic::umax:
+    if (C.arg_size() != 2 || C.getArgOperand(0)->getType() != T ||
+        C.getArgOperand(1)->getType() != T)
+      return Intrinsic::not_intrinsic;
+    return ID;
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+    if (C.arg_size() != 3 || C.getArgOperand(0)->getType() != T ||
+        C.getArgOperand(1)->getType() != T ||
+        C.getArgOperand(2)->getType() != T)
+      return Intrinsic::not_intrinsic;
+    return ID;
+  case Intrinsic::abs:
+    if (C.arg_size() != 2 || C.getArgOperand(0)->getType() != T ||
+        !C.getArgOperand(1)->getType()->isIntegerTy(1) ||
+        !isa<ConstantInt>(C.getArgOperand(1)))
+      return Intrinsic::not_intrinsic;
+    return ID;
   default:
     return Intrinsic::not_intrinsic;
   }
 }
 
-bool fixedIntrinsicCallee(const Instruction &I, unsigned Operand) {
+bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
   const auto *C = dyn_cast<CallInst>(&I);
-  return C && Operand == C->getCalledOperandUse().getOperandNo() &&
-         scalarBitIntrinsic(*C) != Intrinsic::not_intrinsic;
+  if (!C)
+    return false;
+  Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
+  if (ID == Intrinsic::not_intrinsic)
+    return false;
+  return Operand == C->getCalledOperandUse().getOperandNo() ||
+         (ID == Intrinsic::abs && Operand == 1);
 }
 
 bool unsafeCall(const CallInst &C) {
@@ -153,7 +184,7 @@ bool unsafeCall(const CallInst &C) {
     return true;
   const Function *F = directCallee(C);
   if (F && ((F->isIntrinsic() &&
-             scalarBitIntrinsic(C) == Intrinsic::not_intrinsic) ||
+             scalarIntegerIntrinsic(C) == Intrinsic::not_intrinsic) ||
             F->isVarArg() || F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
     return true;
@@ -409,7 +440,7 @@ bool superBranchMetadata(const Instruction &I) {
 // handler's contract, not dynamic operands. GEP register allocation remains
 // unchanged, including its fixed indices, to preserve legacy bytecode.
 bool fixedOperand(const Instruction &I, unsigned Operand) {
-  if (fixedIntrinsicCallee(I, Operand))
+  if (fixedIntrinsicOperand(I, Operand))
     return true;
   const auto *G = dyn_cast<GetElementPtrInst>(&I);
   if (!G || Operand == 0)
@@ -509,6 +540,9 @@ struct Plan {
   unsigned BswapCalls = 0;
   unsigned BitreverseCalls = 0;
   unsigned CtpopCalls = 0;
+  unsigned FunnelShiftCalls = 0;
+  unsigned MinMaxCalls = 0;
+  unsigned AbsCalls = 0;
   Reason Failure = Success;
 
   explicit Plan(Function &F, bool EnableHandlerDiversify = false)
@@ -774,7 +808,7 @@ struct Plan {
         } else if (auto *C = dyn_cast<CallInst>(&I)) {
           if (unsafeCall(*C))
             return UnsupportedInstruction;
-          switch (scalarBitIntrinsic(*C)) {
+          switch (scalarIntegerIntrinsic(*C)) {
           case Intrinsic::bswap:
             ++BswapCalls;
             break;
@@ -783,6 +817,19 @@ struct Plan {
             break;
           case Intrinsic::ctpop:
             ++CtpopCalls;
+            break;
+          case Intrinsic::fshl:
+          case Intrinsic::fshr:
+            ++FunnelShiftCalls;
+            break;
+          case Intrinsic::smin:
+          case Intrinsic::smax:
+          case Intrinsic::umin:
+          case Intrinsic::umax:
+            ++MinMaxCalls;
+            break;
+          case Intrinsic::abs:
+            ++AbsCalls;
             break;
           default:
             break;
@@ -802,7 +849,7 @@ struct Plan {
           return UnsupportedInstruction;
         for (const Use &U : I.operands()) {
           Value *V = U.get();
-          if (isa<BasicBlock>(V) || fixedIntrinsicCallee(I, U.getOperandNo()))
+          if (isa<BasicBlock>(V) || fixedIntrinsicOperand(I, U.getOperandNo()))
             continue;
           if (!safeType(V->getType()))
             return UnsupportedType;
@@ -888,7 +935,7 @@ struct Plan {
           if (!I.getType()->isVoidTy())
             Records[R].Words[1] = reg(&I).Index;
           for (unsigned O = 0; O != I.getNumOperands(); ++O)
-            if (!fixedIntrinsicCallee(I, O))
+            if (!fixedIntrinsicOperand(I, O))
               Records[R].Words[2 + O] = reg(I.getOperand(O)).Index;
         }
         if (Failure != Success)
@@ -959,7 +1006,7 @@ struct Plan {
             !ValidReg(H.Source->getType(), R.Words[1]))
           return false;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedIntrinsicCallee(*H.Source, O) &&
+          if (!fixedIntrinsicOperand(*H.Source, O) &&
               !ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
             return false;
         if (N + 1 == Records.size())
@@ -1517,5 +1564,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->diversified_handlers = P.DiversifiedHandlers;
   Stats->diversified_variants = P.DiversifiedVariants;
   Stats->diversified_sites = P.DiversifiedSites;
+  Stats->funnel_shift_calls = P.FunnelShiftCalls;
+  Stats->minmax_calls = P.MinMaxCalls;
+  Stats->abs_calls = P.AbsCalls;
   return 1;
 }
