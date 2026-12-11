@@ -173,9 +173,9 @@ pub fn verify_module(module: &Module) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::obfuscator::{
-        advanced_mba, array_encoding, block_outline, constant_blinding, control_flow_flatten,
-        function_merge, gep_offset, indirect_branch, indirect_call, indirect_global, mba,
-        nonlinear_mba, opaque_predicates, shuffle_blocks, virtualization,
+        advanced_mba, array_encoding, block_duplicate, block_outline, constant_blinding,
+        control_flow_flatten, function_merge, gep_offset, indirect_branch, indirect_call,
+        indirect_global, mba, nonlinear_mba, opaque_predicates, shuffle_blocks, virtualization,
     };
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
