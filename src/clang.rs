@@ -1490,6 +1490,9 @@ mod tests {
         assert!(bindings
             .validate_context(&consumer, &CompileOutput::Pch, None)
             .is_err());
+        assert!(bindings
+            .validate_context(&consumer, &CompileOutput::FullLto, None)
+            .is_err());
         for mode in [
             "-fmodule-output=combined.pcm",
             "-fmodule-output",
@@ -1500,11 +1503,15 @@ mod tests {
             "-fprebuilt-module-path=cache",
             "-fmodule-header",
             "-emit-header-unit",
-            "-flto=full",
             "-fembed-bitcode=all",
             "-fopenmp",
         ] {
             assert!(validate_frontend_options(&job(&[mode])).is_err(), "{mode}");
+        }
+        for lto in ["-flto=full", "-flto=thin"] {
+            let mut lto_producer = producer.clone();
+            lto_producer.insert(5, lto.into());
+            assert!(compile_output(&lto_producer).is_err(), "{lto}");
         }
         producer[4] = "-emit-header-unit".into();
         assert!(compile_output(&producer).is_err());
