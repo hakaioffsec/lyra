@@ -19,12 +19,17 @@ with up to 16 explicit cases. It is not a sandbox and retains the original funct
 and uses private bytecode and per-invocation typed register storage, with bounded
 function selection and IR growth. Unsupported functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
-Optional `--vm-superinstructions` requires `--virtualize` and fuses adjacent
-integer-operation or integer compare/branch pairs within a block. It removes
-one bytecode record and intermediate register per selected pair, sharing exact
-handler shapes. Existing unfused VM behavior remains available; memory/call
-boundaries, source semantics and VM budgets remain intact. Native runtime and
-code-size tradeoffs need measurement; fusion does not hide recovered semantics.
+Optional `--vm-superinstructions` and `--vm-handler-diversify` require `--virtualize`.
+Super-instructions fuse adjacent integer-operation or integer compare/branch pairs
+within a block, removing one bytecode record and intermediate register per selected
+pair while sharing exact handler shapes. Handler diversification synthesizes seeded
+linear-MBA implementations (up to two variants per repeated operation shape, capped at
+eight diversified binary operations per function) for conservatively proven-defined
+`i2`–`i64` `add`/`sub`/`xor`/`and`/`or` operations while keeping unproven sites on
+ordinary handlers. Existing unfused/undiversified VM behavior remains available;
+memory/call boundaries, source semantics and VM budgets remain intact. Native runtime,
+retention and code-size tradeoffs need measurement; neither fusion nor linear MBA
+prevents semantic recovery.
 Constant blinding uses a pure tied-register barrier and XOR decoding for literal
 8/16/32/64-bit integers on x86-64 and AArch64/ARM64 module triples, with no host
 fallback for missing or unsupported targets. Its eight-site/function and
@@ -125,9 +130,10 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **VM handler diversification:** diversify implementations of shared VM handlers.
-  Bounded super-instructions now ship as an optional VM modifier; broader fusion
-  patterns need separate semantic and cost qualification.
+- **VM handler diversification (bounded linear MBA shipped):** seeded linear-MBA
+  handler synthesis and 2-variant splitting now ship as `--vm-handler-diversify`,
+  composable with `--vm-superinstructions`. Broader nonlinear handler forms and
+  additional fusion patterns need separate semantic, retention and cost qualification.
 - **Bounded block duplication:** diversify equivalent regions within a function,
   distinct from whole-function cloning. Repair PHIs/dominance and preserve effects;
   do not import external RNG calls or shared runtime state merely to choose a path.

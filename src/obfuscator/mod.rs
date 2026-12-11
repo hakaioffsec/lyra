@@ -63,8 +63,17 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_virtualization(&mut self, superinstructions: bool) -> Result<()> {
-        virtualization::apply(self.context, &mut self.module, superinstructions)?;
+    pub fn apply_virtualization(
+        &mut self,
+        superinstructions: bool,
+        handler_diversify: bool,
+    ) -> Result<()> {
+        virtualization::apply(
+            self.context,
+            &mut self.module,
+            superinstructions,
+            handler_diversify,
+        )?;
         Ok(())
     }
 

@@ -625,6 +625,29 @@ environment; it is not a general local installer.
   Preserve ABI, recursion/reentry, ordinary unwinding, volatile/atomic effects,
   untaken-path safety and integer/pointer PHI cycles. Record reduction alone
   does not establish speedup, low overhead or improved analysis resistance.
+- `--vm-handler-diversify` is an optional modifier requiring `--virtualize`, not
+  another stage. Reject the dependency violation before input access/mutation.
+  Keep ordinary VM output and seed consumption unchanged with the modifier off.
+  Synthesize seeded two-variable linear MBA expressions (matching advanced MBA's
+  truth-table residual method, modular modulo `2^width`) for eligible `add`/`sub`/
+  `xor`/`and`/`or` handlers of width i2–i64 whose source operands are conservatively
+  proven defined via the same `noundef` SSA worklist as MBA. Exclude `i1`,
+  non-debug metadata and unproven operands; never allow unproven sites to share a
+  diversified handler, and add no `freeze`, volatile operations, globals, or wrap
+  flags on synthesized intermediates.
+- Split repeated eligible `Kind::Operation` shapes across at most two distinct
+  diversified handler variants (distinct opcodes and distinct normalized coefficient
+  vectors), balancing sites across them. Compose with `--vm-superinstructions` on
+  proven-defined `SuperBinary` steps while preserving forwarding order and budget
+  caps. Cap diversification at eight diversified binary operations per function
+  (at most 32 per module under the four-function cap), falling back to ordinary
+  undiversified handlers beyond the cap and keeping all existing VM register,
+  bytecode, and 4,096/16,384 instruction-growth budgets and transactional rejection.
+  Coverage remains `virtualize`/`functions`, adding `diversified_handlers`,
+  `diversified_variants`, and `diversified_sites`. Qualify `--suite vm-handler-diversify`
+  with independent optimized native IR and C producer oracles at seeds 0/1/42 and
+  measure runtime/code-size tradeoffs and actual optimized retention separately;
+  linear MBA handlers remain recoverable by algebraic simplifiers.
 - Virtualize at most four functions/module, each with 4–128 original instructions
   and at most 32 reachable blocks, 256 typed register slots including constants
   and scratch, 512 records of 16 i32 words (32 KiB/function, 128 KiB/module), and

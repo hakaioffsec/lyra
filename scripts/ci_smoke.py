@@ -166,14 +166,16 @@ def require(condition, message):
         raise RuntimeError(message)
 
 def coverage_passes(flags):
-    return {flag[2:] for flag in flags if flag != "--vm-superinstructions"}
+    return {flag[2:] for flag in flags
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify")}
 
 
-def validate_vm_stats(row, enabled):
+def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
                        ("handlers", 512), ("instructions_added", 4096),
-                       ("superinstructions", 16), ("superinstruction_handlers", 8)):
+                       ("superinstructions", 16), ("superinstruction_handlers", 8),
+                       ("diversified_handlers", 8)):
         require(type(row[key]) is int and 0 <= row[key] <= bound * count,
                 f"VM exceeded {key} successful-function budget: {row}")
     require(row["superinstruction_handlers"] <= row["superinstructions"]
@@ -184,11 +186,20 @@ def validate_vm_stats(row, enabled):
     if not enabled:
         require(row["superinstructions"] == row["superinstruction_handlers"] == 0,
                 f"legacy VM unexpectedly fused source operations: {row}")
+    require(type(row["diversified_variants"]) is int
+            and type(row["diversified_sites"]) is int
+            and 0 <= row["diversified_variants"] * 2 <= row["diversified_handlers"]
+            and row["diversified_handlers"] <= row["handlers"]
+            and 0 <= row["diversified_sites"] <= row["bytecode_records"]
+            and (row["diversified_handlers"] == 0) == (row["diversified_sites"] == 0),
+            f"invalid VM handler-diversification accounting: {row}")
+    if not diversify_enabled:
+        require(row["diversified_handlers"] == row["diversified_variants"] == row["diversified_sites"] == 0,
+                f"legacy VM unexpectedly diversified handlers: {row}")
     intrinsic_fields = ("bswap_calls", "bitreverse_calls", "ctpop_calls")
     require(all(type(row[key]) is int and row[key] >= 0 for key in intrinsic_fields)
             and sum(row[key] for key in intrinsic_fields) <= row["bytecode_records"],
             f"invalid successful-source intrinsic accounting: {row}")
-
 
 
 def clean_environment(llvm_bin):
@@ -911,7 +922,8 @@ class Runner:
                             virtualized = [row for row in records if row["pass"] == "virtualize"]
                             require(len(virtualized) == 1 and virtualized[0]["transformed"] == 1,
                                     "VM must transform the selected target library, not its host build dependency")
-                            validate_vm_stats(virtualized[0], "--vm-superinstructions" in flags)
+                            validate_vm_stats(virtualized[0], "--vm-superinstructions" in flags,
+                                              "--vm-handler-diversify" in flags)
                             require(virtualized[0]["superinstructions"]
                                     == virtualized[0]["superinstruction_handlers"]
                                     == (1 if "--vm-superinstructions" in flags else 0),
@@ -971,7 +983,8 @@ class Runner:
                    for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
         for row in records:
             if row["pass"] == "virtualize":
-                validate_vm_stats(row, "--vm-superinstructions" in flags)
+                validate_vm_stats(row, "--vm-superinstructions" in flags,
+                                  "--vm-handler-diversify" in flags)
         (directory / "coverage.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
         return output, records
 
@@ -2580,7 +2593,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-handler-diversify", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2599,6 +2612,8 @@ def main():
                         help="optional 0..9 million-call array_timed samples per array profile (default: 0)")
     parser.add_argument("--vm-bit-intrinsics-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 2000-call native bit-intrinsic samples per profile (default: 0)")
+    parser.add_argument("--vm-handler-diversify-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 2000-call native handler-diversification samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2623,6 +2638,10 @@ def main():
         parser.error("--vm-bit-intrinsics-cost-runs must be between 0 and 9")
     if args.vm_bit_intrinsics_cost_runs and args.suite not in ("vm-bit-intrinsics", "smoke", "full"):
         parser.error("--vm-bit-intrinsics-cost-runs requires --suite vm-bit-intrinsics, smoke, or full")
+    if not 0 <= args.vm_handler_diversify_cost_runs <= 9:
+        parser.error("--vm-handler-diversify-cost-runs must be between 0 and 9")
+    if args.vm_handler_diversify_cost_runs and args.suite not in ("vm-handler-diversify", "smoke", "full"):
+        parser.error("--vm-handler-diversify-cost-runs requires --suite vm-handler-diversify, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2674,6 +2693,11 @@ def main():
                 from vm_bit_intrinsics_smoke import run_suite as run_bit_intrinsics_suite
                 run_bit_intrinsics_suite(runner, cost_runs=args.vm_bit_intrinsics_cost_runs)
                 if args.suite == "vm-bit-intrinsics":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("vm-handler-diversify", "smoke", "full"):
+                from vm_handler_diversify_smoke import run_suite as run_handler_diversify_suite
+                run_handler_diversify_suite(runner, cost_runs=args.vm_handler_diversify_cost_runs)
+                if args.suite == "vm-handler-diversify":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

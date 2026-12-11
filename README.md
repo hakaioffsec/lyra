@@ -411,10 +411,11 @@ VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
 
 With `--virtualize`, add `--vm-superinstructions` to fuse bounded adjacent integer
-operations or compare/branch pairs into shared handlers. This removes interpreter
-dispatches and temporary registers, not source operations. It is a VM modifier,
-not a sixteenth pass; code-size and runtime effects depend on the workload.
-
+operations or compare/branch pairs into shared handlers, and/or `--vm-handler-diversify`
+to synthesize seeded linear-MBA handler bodies (with up to two variants per repeated
+operation shape) for conservatively proven-defined `i2`–`i64` `add`/`sub`/`xor`/`and`/`or`
+operations. Both are VM modifiers, not extra passes; unproven operands stay on ordinary
+handlers, and code-size, retention, and runtime effects depend on the workload.
 With `--string-enc`, repeat `--wide-string-global NAME` to add eligible UTF-16/
 UTF-32 storage by exact LLVM global name. In a profile, enable `string-enc` in
 `passes` and list names in `wide-string-globals`. This adds wide arrays to normal
