@@ -12,7 +12,12 @@ class StaticlibHarnessTests(unittest.TestCase):
         self.assertEqual(native_libraries("note: native-static-libs: kernel32.lib ws2_32.lib /defaultlib:msvcrt\n"),
                          ["kernel32.lib", "ws2_32.lib", "/defaultlib:msvcrt"])
         self.assertEqual(clang_link_libraries(["kernel32.lib", "/defaultlib:msvcrt"]),
-                         ["kernel32.lib", "-Wl,/defaultlib:msvcrt"])
+                         ["-fms-runtime-lib=dll", "-Wl,/nodefaultlib:libcmt",
+                          "-Wl,kernel32.lib", "-Wl,/defaultlib:msvcrt"])
+        self.assertEqual(clang_link_libraries(["kernel32.lib", "static_provider.lib"]),
+                         ["-Wl,kernel32.lib", "-Wl,static_provider.lib"])
+        self.assertEqual(clang_link_libraries(["-lSystem", "-lc"]),
+                         ["-lSystem", "-lc"])
         self.assertEqual(native_libraries('note: native-static-libs: -ldl -lpthread\\n"}\n'),
                          ["-ldl", "-lpthread"])
         with self.assertRaises(RuntimeError):

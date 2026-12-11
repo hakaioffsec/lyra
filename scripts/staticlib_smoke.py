@@ -95,10 +95,15 @@ def native_libraries(log):
 
 
 def clang_link_libraries(libraries):
-    return [
-        ("-Wl," + flag if flag.lower().startswith("/defaultlib:") else flag)
-        for flag in libraries
-    ]
+    forwarded = []
+    if any(flag.lower() == "/defaultlib:msvcrt" for flag in libraries):
+        forwarded += ["-fms-runtime-lib=dll", "-Wl,/nodefaultlib:libcmt"]
+    for flag in libraries:
+        if flag.lower().startswith("/defaultlib:") or flag.lower().endswith(".lib"):
+            forwarded.append("-Wl," + flag)
+        else:
+            forwarded.append(flag)
+    return forwarded
 
 
 def hashes(paths):
@@ -175,7 +180,9 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
             provider = baseline_state["provider"]
             runtime = [] if os.name == "nt" else ["-Wl,-rpath," + str(provider.parent)]
             if os.name == "nt":
-                shutil.copy2(provider, directory / provider.name)
+                destination = directory / provider.name
+                if provider.resolve() != destination.resolve():
+                    shutil.copy2(provider, destination)
             runner.run(directory, label + "-link", [clang, project / "consumer.c", archive,
                        "-L" + str(provider.parent), *clang_link_libraries(libraries), *runtime,
                        "-o", executable])
