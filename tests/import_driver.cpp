@@ -16,28 +16,57 @@ using Scalar = int (*)(int);
 using Aggregate = ImportAggregate (*)(ImportAggregate, uint64_t);
 using Error = int (*)(unsigned, unsigned);
 using Anchor = void (*)(int *);
+#if defined(LYRA_GEP_OFFSET_PROBE) || defined(LYRA_INDIRECT_GLOBAL_PROBE)
+static bool same_numeric_bits(double actual, double expected) {
+    static_assert(sizeof(double) == sizeof(uint64_t));
+    uint64_t actual_bits, expected_bits;
+    std::memcpy(&actual_bits, &actual, sizeof(actual_bits));
+    std::memcpy(&expected_bits, &expected, sizeof(expected_bits));
+    return actual_bits == expected_bits;
+}
+#endif
 #ifdef LYRA_GEP_OFFSET_PROBE
-using Gep = unsigned *(*)(unsigned *, unsigned *);
+using Gep = unsigned *(*)(unsigned *, unsigned *, double *);
 static int exercise_gep(Gep probe) {
-    unsigned values[2] = {0x11223344u, 19}, swapped = 0;
-    if (probe(values, &swapped) != &values[1] || swapped != 0x44332211u)
-        return 27;
-    *probe(values, &swapped) = 41;
-    return values[0] == 0x11223344u && values[1] == 41 ? 0 : 28;
+    const struct { unsigned input, swapped; double numeric; } cases[] = {
+        {0x11223344u, 0x44332211u, 143727010.0},
+        {0, 0, 0.0},
+        {0xffffffffu, 0xffffffffu, 2147483647.5},
+    };
+    for (const auto &test : cases) {
+        unsigned values[2] = {test.input, 19}, swapped = 0;
+        double numeric = -1.0;
+        if (probe(values, &swapped, &numeric) != &values[1] ||
+            swapped != test.swapped || !same_numeric_bits(numeric, test.numeric))
+            return 27;
+        *probe(values, &swapped, &numeric) = 41;
+        if (values[0] != test.input || values[1] != 41 ||
+            swapped != test.swapped || !same_numeric_bits(numeric, test.numeric))
+            return 28;
+    }
+    return 0;
 }
 #endif
 #ifdef LYRA_INDIRECT_GLOBAL_PROBE
-using Global = unsigned *(*)(unsigned *);
+using Global = unsigned *(*)(unsigned *, double *);
 using GlobalIdentity = unsigned *(*)();
 static int exercise_global(Global probe, GlobalIdentity identity) {
-    unsigned swapped = 0;
     unsigned *original = identity();
-    if (!original || *original != 0x11223344u ||
-        probe(&swapped) != original || swapped != 0x44332211u)
-        return 30;
-    *probe(&swapped) = 0x12345678u;
-    if (identity() != original || probe(&swapped) != original || swapped != 0x78563412u)
-        return 31;
+    if (!original || *original != 0x11223344u) return 30;
+    const struct { unsigned input, swapped; double numeric; } cases[] = {
+        {0x11223344u, 0x44332211u, 143727010.0},
+        {0x12345678u, 0x78563412u, 152709948.0},
+        {0, 0, 0.0},
+        {0xffffffffu, 0xffffffffu, 2147483647.5},
+    };
+    for (const auto &test : cases) {
+        *original = test.input;
+        unsigned swapped = 0;
+        double numeric = -1.0;
+        if (identity() != original || probe(&swapped, &numeric) != original ||
+            swapped != test.swapped || !same_numeric_bits(numeric, test.numeric))
+            return 31;
+    }
     *original = 0x11223344u;
     return 0;
 }
@@ -61,10 +90,10 @@ extern "C" int import_error_probe(unsigned, unsigned);
 extern "C" int import_throw_probe(int);
 extern "C" void import_anchor_probe(int *);
 #ifdef LYRA_GEP_OFFSET_PROBE
-extern "C" unsigned *import_gep_probe(unsigned *, unsigned *);
+extern "C" unsigned *import_gep_probe(unsigned *, unsigned *, double *);
 #endif
 #ifdef LYRA_INDIRECT_GLOBAL_PROBE
-extern "C" unsigned *import_global_probe(unsigned *);
+extern "C" unsigned *import_global_probe(unsigned *, double *);
 extern "C" unsigned *import_global_identity();
 #endif
 #ifdef LYRA_ARRAY_ENCODING_PROBE
