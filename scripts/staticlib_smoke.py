@@ -85,9 +85,20 @@ def native_libraries(log):
     # Cargo JSON diagnostics quote rendered messages; plain stderr is preferred.
     value = found[-1].split("\\n", 1)[0]
     flags = shlex.split(value, posix=os.name != "nt")
-    require(flags and all(flag.startswith("-l") or flag.lower().endswith(".lib")
-                          for flag in flags), f"unexpected native-static-libs syntax: {flags}")
+    require(flags and all(
+        flag.startswith("-l")
+        or flag.lower().endswith(".lib")
+        or bool(re.fullmatch(r"/defaultlib:[A-Za-z0-9_.\-]+", flag, re.IGNORECASE))
+        for flag in flags
+    ), f"unexpected native-static-libs syntax: {flags}")
     return flags
+
+
+def clang_link_libraries(libraries):
+    return [
+        ("-Wl," + flag if flag.lower().startswith("/defaultlib:") else flag)
+        for flag in libraries
+    ]
 
 
 def hashes(paths):
@@ -166,7 +177,8 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
             if os.name == "nt":
                 shutil.copy2(provider, directory / provider.name)
             runner.run(directory, label + "-link", [clang, project / "consumer.c", archive,
-                       "-L" + str(provider.parent), *libraries, *runtime, "-o", executable])
+                       "-L" + str(provider.parent), *clang_link_libraries(libraries), *runtime,
+                       "-o", executable])
             stdout, stderr = runner.run(directory, label + "-run", [executable], cwd=directory,
                                         timeout=30, capture=True)
             require(stdout.replace(b"\r\n", b"\n") ==
