@@ -746,6 +746,22 @@ environment; it is not a general local installer.
   Coverage reports only successful whole-function source_switches/source_switch_cases.
   Keep flatten-only, branch, both MBA modes, constants, opaque and all-native
   switch compositions at seeds 0/1/42 alongside existing branch-only coverage.
+- `--flatten-keyed` is an optional modifier requiring `--control-flow-flatten`,
+  not another stage. Reject `--flatten-keyed` without `--control-flow-flatten`
+  before loading or mutating IR; when off, unkeyed flattening output, budgets
+  and seed streams remain unchanged. Require explicit `x86_64`/`aarch64`/`arm64`
+  targets (skip unsupported triples with `unsupported_target`) and reject
+  `optnone`. Allocate one extra per-invocation `i32` stack key slot initialized
+  through a pure empty tied-register inline-asm barrier (`=r,0`, `memory(none)`,
+  `nounwind`, `willreturn`); on each flattened transfer, roll the key via
+  unflagged `mul` (odd seeded multiplier) + `xor` (nonzero seeded constant),
+  store `next_state XOR next_key` into the state slot, and decode in the
+  dispatcher via a second pure `=r,0` barrier on the loaded encoded state
+  XORed with the current key. No shared globals, volatile loads, or `freeze`.
+  Bound keyed growth to 1,024 added instructions/function (4,096/module) and
+  report `keyed_functions`/`keyed_transitions` in `control-flow-flatten`
+  coverage. Verify actual post-`opt -O2` machine-code retention, multi-thread
+  and recursive stack isolation, and runtime/size costs separately.
 - Indirect branching additionally handles switches with 1–64-bit integer selectors
   and at most 16 explicit cases. Preserve the original successor order and edge
   multiplicity, PHIs, debug locations and supported branch weights. Skip attached

@@ -74,6 +74,9 @@ pub(crate) struct PassOptions {
     /// Flatten eligible bounded whole-function CFGs through a dispatcher.
     #[arg(long)]
     pub(crate) control_flow_flatten: bool,
+    /// Encode flattened dispatcher state with a per-invocation rolling key; requires --control-flow-flatten.
+    #[arg(long)]
+    pub(crate) flatten_keyed: bool,
     /// Shuffle non-entry basic blocks; final layout depends on the backend.
     #[arg(long)]
     pub(crate) shuffle_blocks: bool,
@@ -141,6 +144,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.gep_dynamic || self.gep_offset,
             "--gep-dynamic requires --gep-offset"
+        );
+        anyhow::ensure!(
+            !self.flatten_keyed || self.control_flow_flatten,
+            "--flatten-keyed requires --control-flow-flatten"
         );
         anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
@@ -212,7 +219,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 23] {
+    fn switches(&self) -> [(bool, &'static str); 24] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -227,6 +234,7 @@ impl PassOptions {
             (self.block_duplicate, "--block-duplicate"),
             (self.opaque_predicates, "--opaque-predicates"),
             (self.control_flow_flatten, "--control-flow-flatten"),
+            (self.flatten_keyed, "--flatten-keyed"),
             (self.shuffle_blocks, "--shuffle-blocks"),
             (self.indirect_branch, "--indirect-branch"),
             (self.indirect_global, "--indirect-global"),
@@ -545,7 +553,7 @@ fn process_file_as(
     }
     if passes.control_flow_flatten {
         obfuscator
-            .apply_control_flow_flatten()
+            .apply_control_flow_flatten(passes.flatten_keyed)
             .context("Control flow flattening failed")?;
     }
     if passes.shuffle_blocks {

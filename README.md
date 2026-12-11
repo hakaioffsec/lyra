@@ -396,7 +396,7 @@ mean every function will be transformed.
 | `--block-outline` | Move eligible single-block or bounded acyclic multi-block regions into separate helper functions. |
 | `--block-duplicate` | Duplicate eligible multi-predecessor merge blocks across split incoming edges with bounded copy diversification. |
 | `--opaque-predicates` | Add known-outcome arithmetic guards to existing conditions. |
-| `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher. |
+| `--control-flow-flatten` | Route selected functions, including bounded source switches, through a state-based dispatcher (plus per-invocation rolling-key state encoding with `--flatten-keyed`). |
 | `--shuffle-blocks` | Shuffle non-entry blocks before code generation. |
 | `--indirect-branch` | Route branches and bounded switches through block-address tables. |
 | `--indirect-global` | Route eligible local data references through immutable pointer tables. |

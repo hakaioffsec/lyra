@@ -2860,7 +2860,7 @@ mod tests {
                     obfuscator.apply_function_clone().unwrap();
                     obfuscator.apply_block_outline().unwrap();
                     obfuscator.apply_opaque_predicates().unwrap();
-                    obfuscator.apply_control_flow_flatten().unwrap();
+                    obfuscator.apply_control_flow_flatten(false).unwrap();
                     obfuscator.apply_shuffle_blocks().unwrap();
                 }
                 if all || profile == "branch-call" {

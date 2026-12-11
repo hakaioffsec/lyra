@@ -167,7 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--gep-dynamic", "--string-lazy")}
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--gep-dynamic", "--string-lazy", "--flatten-keyed")}
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
@@ -2592,7 +2592,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "array-encoding", "wide-strings", "string-lazy",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2627,6 +2627,8 @@ def main():
                         help="optional 0..9 bounded 50000-call native gep-dynamic samples per profile (default: 0)")
     parser.add_argument("--string-lazy-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 50000-call native string-lazy samples per profile (default: 0)")
+    parser.add_argument("--flatten-keyed-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 50000-call native flatten-keyed samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2683,6 +2685,10 @@ def main():
         parser.error("--string-lazy-cost-runs must be between 0 and 9")
     if args.string_lazy_cost_runs and args.suite not in ("string-lazy", "smoke", "full"):
         parser.error("--string-lazy-cost-runs requires --suite string-lazy, smoke, or full")
+    if not 0 <= args.flatten_keyed_cost_runs <= 9:
+        parser.error("--flatten-keyed-cost-runs must be between 0 and 9")
+    if args.flatten_keyed_cost_runs and args.suite not in ("flatten-keyed", "smoke", "full"):
+        parser.error("--flatten-keyed-cost-runs requires --suite flatten-keyed, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2774,6 +2780,11 @@ def main():
                 from string_lazy_smoke import run_suite as run_string_lazy_suite
                 run_string_lazy_suite(runner, cost_runs=args.string_lazy_cost_runs)
                 if args.suite == "string-lazy":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("flatten-keyed", "smoke", "full"):
+                from flatten_keyed_smoke import run_suite as run_flatten_keyed_suite
+                run_flatten_keyed_suite(runner, cost_runs=args.flatten_keyed_cost_runs)
+                if args.suite == "flatten-keyed":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

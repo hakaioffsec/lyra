@@ -1,0 +1,109 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded keyed dispatcher flattening (--control-flow-flatten --flatten-keyed).
+; - @fk_loop_phi: loop + conditional branch + induction PHI (rolling key across loop iterations)
+; - @fk_switch_dup: bounded switch with duplicate case edges, default, and PHI merge
+; - @fk_recurse: recursive function verifying per-invocation key/state stack isolation
+; - @fk_negative_small: 2 blocks (must be skipped by block_budget without mutation)
+
+define i32 @fk_loop_phi(i32 %n, i32 %seed) noinline {
+entry:
+  %init = xor i32 %seed, 19
+  %cmp0 = icmp sgt i32 %n, 0
+  br i1 %cmp0, label %loop, label %done
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ %init, %entry ], [ %acc.next, %latch ]
+  %odd = and i32 %i, 1
+  %is_odd = icmp ne i32 %odd, 0
+  br i1 %is_odd, label %odd_bb, label %even_bb
+
+odd_bb:
+  %m1 = mul i32 %acc, 3
+  %a1 = add i32 %m1, %i
+  br label %latch
+
+even_bb:
+  %x1 = xor i32 %acc, %i
+  %a2 = add i32 %x1, 7
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %a1, %odd_bb ], [ %a2, %even_bb ]
+  %i.next = add i32 %i, 1
+  %more = icmp slt i32 %i.next, %n
+  br i1 %more, label %loop, label %done
+
+done:
+  %res = phi i32 [ %init, %entry ], [ %acc.next, %latch ]
+  ret i32 %res
+}
+
+define i32 @fk_switch_dup(i32 %op, i32 %x, i32 %y) noinline {
+entry:
+  switch i32 %op, label %def [
+    i32 0, label %add_bb
+    i32 2, label %add_bb
+    i32 1, label %sub_bb
+    i32 3, label %xor_bb
+  ]
+
+add_bb:
+  %s = add i32 %x, %y
+  br label %merge
+
+sub_bb:
+  %d = sub i32 %x, %y
+  br label %merge
+
+xor_bb:
+  %q = xor i32 %x, %y
+  br label %merge
+
+def:
+  %z = or i32 %x, %y
+  br label %merge
+
+merge:
+  %out = phi i32 [ %s, %add_bb ], [ %d, %sub_bb ], [ %q, %xor_bb ], [ %z, %def ]
+  ret i32 %out
+}
+
+define i32 @fk_recurse(i32 %depth, i32 %acc) noinline {
+entry:
+  %base = icmp sle i32 %depth, 0
+  br i1 %base, label %ret_bb, label %step
+
+step:
+  %even = and i32 %depth, 1
+  %is_even = icmp eq i32 %even, 0
+  br i1 %is_even, label %even_step, label %odd_step
+
+even_step:
+  %e1 = add i32 %acc, %depth
+  %d1 = sub i32 %depth, 1
+  %r1 = call i32 @fk_recurse(i32 %d1, i32 %e1)
+  br label %ret_bb
+
+odd_step:
+  %o1 = xor i32 %acc, %depth
+  %o2 = add i32 %o1, 5
+  %d2 = sub i32 %depth, 1
+  %r2 = call i32 @fk_recurse(i32 %d2, i32 %o2)
+  br label %ret_bb
+
+ret_bb:
+  %final = phi i32 [ %acc, %entry ], [ %r1, %even_step ], [ %r2, %odd_step ]
+  ret i32 %final
+}
+
+define i32 @fk_negative_small(i32 %x) noinline {
+entry:
+  %y = add i32 %x, 11
+  br label %exit
+
+exit:
+  ret i32 %y
+}
