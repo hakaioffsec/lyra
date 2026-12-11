@@ -13,9 +13,9 @@ See [README.md](README.md#passes) for their fixed order and user-facing options,
 and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budgets.
 Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
-Virtualization includes native pointer memory access, ordinary native calls and
-bounded switches with up to 16 explicit cases, not a sandbox or integer-only
-evaluator. It retains the original function ABI
+Virtualization includes native pointer memory access, ordinary native calls,
+scalar byte-swap/bit-reversal/population-count intrinsics, and bounded switches
+with up to 16 explicit cases. It is not a sandbox and retains the original function ABI
 and uses private bytecode and per-invocation typed register storage, with bounded
 function selection and IR growth. Unsupported functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
@@ -158,8 +158,10 @@ measured costs for each addition.
   workloads show repeatable runtime gains that justify retained code growth across
   supported targets. It would remain a bounded alternative cloning mode, not a
   new stage or a reason to change argument evaluation.
-- Investigate broader VM operations and outlining regions only with semantic
-  proofs and optimized runtime tests. Preserve current conservative exclusions.
+- Direct scalar byte-swap, bit-reversal and population-count VM coverage uses
+  existing operation handlers and budgets; those calls remain fusion boundaries.
+  Broader intrinsics, fusion patterns and outlining regions still need separate
+  semantic proofs and optimized native qualification.
 - Explore richer integer representations/nonlinear MBA as an alternative mode,
   not a reason to weaken definedness checks or stack equivalent MBA stages.
 

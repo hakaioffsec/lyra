@@ -26,12 +26,12 @@ class ClangToolchainTests(unittest.TestCase):
             if os.name != "nt":
                 cases.append((["--clang-target", TARGETS[0], "--mingw-prefix", str(root)],
                               "requires native x86-64 Windows execution"))
-            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings")),
+            for script, suites in (("ci_smoke.py", ("clang", "pch", "wide-strings", "vm-bit-intrinsics")),
                                    ("clang_smoke.py", (None,))):
                 for suite in suites:
                     selected = cases + ([(["--suite", "full", "--clang-target", TARGETS[0],
                                            "--mingw-prefix", str(root)],
-                                          "supports only --suite clang, pch, or wide-strings")]
+                                          "supports only --suite clang, pch, wide-strings, or vm-bit-intrinsics")]
                                         if script == "ci_smoke.py" else [])
                     for index, (flags, diagnostic) in enumerate(selected):
                         with self.subTest(script=script, suite=suite, flags=flags):
@@ -45,6 +45,23 @@ class ClangToolchainTests(unittest.TestCase):
                             self.assertEqual(result.returncode, 2, result.stderr)
                             self.assertIn(diagnostic, result.stderr)
                             self.assertFalse(output.exists())
+
+    def test_bit_intrinsic_cost_bounds_reject_without_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (("vm-bit-intrinsics", "-1", "must be between 0 and 9"),
+                     ("vm-bit-intrinsics", "10", "must be between 0 and 9"),
+                     ("clang", "1", "requires --suite vm-bit-intrinsics, smoke, or full"))
+            for index, (suite, count, diagnostic) in enumerate(cases):
+                with self.subTest(suite=suite, count=count):
+                    output = root / str(index)
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts/ci_smoke.py"), "--suite", suite,
+                         "--vm-bit-intrinsics-cost-runs", count, "--output", str(output)],
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
 
     def test_crt_identity_distinguishes_the_two_target_labels(self):
         self.assertEqual(crt_imports(["KERNEL32.dll", "MSVCRT.dll"], TARGETS[0]), ["MSVCRT.dll"])

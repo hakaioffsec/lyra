@@ -46,6 +46,9 @@ struct VirtualizationStats {
     superinstructions: u64,
     superinstruction_handlers: u64,
     unfused_bytecode_records: u64,
+    bswap_calls: u64,
+    bitreverse_calls: u64,
+    ctpop_calls: u64,
 }
 
 unsafe extern "C" {
@@ -69,6 +72,9 @@ struct Stats {
     superinstructions: u64,
     superinstruction_handlers: u64,
     unfused_bytecode_records: u64,
+    bswap_calls: u64,
+    bitreverse_calls: u64,
+    ctpop_calls: u64,
 }
 
 pub fn apply<'ctx>(
@@ -93,10 +99,11 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
-                stats.superinstruction_handlers, stats.unfused_bytecode_records
+                stats.superinstruction_handlers, stats.unfused_bytecode_records,
+                stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -177,7 +184,12 @@ fn transform(
                         && stats.superinstruction_handlers <= stats.superinstructions
                         && (stats.superinstructions == 0) == (stats.superinstruction_handlers == 0)
                         && stats.unfused_bytecode_records
-                            == stats.bytecode_records + stats.superinstructions,
+                            == stats.bytecode_records + stats.superinstructions
+                        && stats.bswap_calls <= stats.bytecode_records
+                        && stats.bitreverse_calls <= stats.bytecode_records
+                        && stats.ctpop_calls <= stats.bytecode_records
+                        && stats.bswap_calls + stats.bitreverse_calls + stats.ctpop_calls
+                            <= stats.bytecode_records,
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -190,6 +202,9 @@ fn transform(
                 total.superinstructions += stats.superinstructions;
                 total.superinstruction_handlers += stats.superinstruction_handlers;
                 total.unfused_bytecode_records += stats.unfused_bytecode_records;
+                total.bswap_calls += stats.bswap_calls;
+                total.bitreverse_calls += stats.bitreverse_calls;
+                total.ctpop_calls += stats.ctpop_calls;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -1386,9 +1401,13 @@ mod tests {
                 Some("unreachable_block"),
             ),
             (
-                "declare i32 @llvm.ctpop.i32(i32)\n".to_owned()
-                    + &candidate("candidate", "", "%pop = call i32 @llvm.ctpop.i32(i32 %x)"),
-                None,
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n".to_owned()
+                    + &candidate(
+                        "candidate",
+                        "",
+                        "%leading = call i32 @llvm.ctlz.i32(i32 %x, i1 false)",
+                    ),
+                Some("unsupported_instruction"),
             ),
             (
                 "@tls = thread_local global i32 0\n".to_owned()
@@ -1968,6 +1987,899 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Independent bit-level expectations, including odd integer widths; do not
+    // use the host's corresponding bit intrinsics as the semantic oracle.
+    fn bit_expected(operation: &str, width: u32, value: u64) -> u64 {
+        match operation {
+            "bswap" => (0..width / 8).fold(0, |result, byte| {
+                result | (((value >> (8 * byte)) & 255) << (width - 8 * (byte + 1)))
+            }),
+            "bitreverse" => (0..width).fold(0, |result, bit| {
+                result | (((value >> bit) & 1) << (width - bit - 1))
+            }),
+            "ctpop" => (0..width).map(|bit| (value >> bit) & 1).sum(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_scalar_widths_execute_through_c_abi() {
+        for width in [1, 7, 8, 13, 16, 32, 48, 64] {
+            let operations: Vec<_> = ["bswap", "bitreverse", "ctpop"]
+                .into_iter()
+                .filter(|operation| *operation != "bswap" || width % 16 == 0)
+                .collect();
+            let source: String = operations
+                .iter()
+                .map(|operation| {
+                    let narrow = if width == 64 {
+                        String::new()
+                    } else {
+                        format!("%narrow = trunc i64 %b to i{width}\n")
+                    };
+                    let input = if width == 64 { "%b" } else { "%narrow" };
+                    let result = if width == 64 {
+                        "ret i64 %r".to_owned()
+                    } else {
+                        format!("%wide = zext i{width} %r to i64\nret i64 %wide")
+                    };
+                    format!(
+                        "declare i{width} @llvm.{operation}.i{width}(i{width})\n\
+                         define i64 @{operation}(i64 %x) {{\n\
+                         %a = add i64 %x, 0\n%b = xor i64 %a, 0\n{narrow}\
+                         %r = call i{width} @llvm.{operation}.i{width}(i{width} {input})\n\
+                         {result}\n}}\n"
+                    )
+                })
+                .collect();
+            for (seed, superinstructions) in modes() {
+                let context = Context::create();
+                let mut module = parse(&context, &source);
+                util::set_native_test_target(&module);
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, operations.len());
+                assert_eq!(
+                    (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                    (u64::from(width % 16 == 0), 1, 1)
+                );
+                assert_eq!(
+                    stats.superinstructions,
+                    if superinstructions {
+                        operations.len() as u64
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(opcode_count(&module, InstructionOpcode::Freeze), 0);
+                let mask = u64::MAX >> (64 - width);
+                let high = 1u64 << (width - 1);
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    for operation in &operations {
+                        let call = engine
+                            .get_function::<unsafe extern "C" fn(u64) -> u64>(operation)
+                            .unwrap();
+                        for value in [
+                            0,
+                            1,
+                            mask,
+                            high,
+                            high - 1,
+                            0xaaaa_aaaa_aaaa_aaaa,
+                            0x5555_5555_5555_5555,
+                            0x0123_4567_89ab_cdef,
+                            u64::MAX,
+                        ]
+                        .into_iter()
+                        .chain(
+                            (0..16).map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high),
+                        ) {
+                            assert_eq!(
+                                call.call(value),
+                                bit_expected(operation, width, value),
+                                "{operation} i{width}, seed {seed}, input {value}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_share_only_exact_direct_typed_handlers() {
+        let mut declarations = String::new();
+        let mut instructions =
+            "%x16 = trunc i64 %x to i16\n%x32 = trunc i64 %x to i32\n".to_owned();
+        let mut expected_callees = Vec::new();
+        let mut values = Vec::new();
+        for operation in ["bswap", "bitreverse", "ctpop"] {
+            for width in [16, 32] {
+                let callee = format!("llvm.{operation}.i{width}");
+                declarations.push_str(&format!("declare i{width} @{callee}(i{width})\n"));
+                expected_callees.push(callee.clone());
+                for (site, input) in [format!("%x{width}"), "7".to_owned()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let name = format!("{operation}{width}_{site}");
+                    instructions.push_str(&format!(
+                        "%{name} = call i{width} @{callee}(i{width} {input})\n\
+                         %{name}_wide = zext i{width} %{name} to i64\n"
+                    ));
+                    values.push(format!("%{name}_wide"));
+                }
+            }
+        }
+        // Metadata is part of the operation shape, even for the same intrinsic.
+        instructions.push_str(
+            "%marked = call i16 @llvm.ctpop.i16(i16 %x16), !annotation !0\n\
+             %marked_wide = zext i16 %marked to i64\n",
+        );
+        expected_callees.push("llvm.ctpop.i16".to_owned());
+        let mut sum = "%marked_wide".to_owned();
+        for (i, value) in values.iter().enumerate() {
+            instructions.push_str(&format!("%sum{i} = add i64 {sum}, {value}\n"));
+            sum = format!("%sum{i}");
+        }
+        let source = format!(
+            "{declarations}define i64 @candidate(i64 %x) {{\n{instructions}ret i64 {sum}\n}}\n\
+             !0 = !{{!\"bit-call\"}}\n"
+        );
+        for (seed, superinstructions) in modes() {
+            let context = Context::create();
+            let mut module = parse(&context, &source);
+            util::set_native_test_target(&module);
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(
+                (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                (4, 4, 5)
+            );
+            let function = module.get_function("candidate").unwrap();
+            let mut callees = Vec::new();
+            for instruction in function
+                .get_basic_block_iter()
+                .flat_map(|block| block.get_instructions())
+            {
+                unsafe {
+                    use llvm_sys::core::{
+                        LLVMGetAllocatedType, LLVMGetCalledValue, LLVMGetElementType,
+                        LLVMGetTypeKind,
+                    };
+                    use llvm_sys::LLVMTypeKind;
+                    if instruction.get_opcode() == InstructionOpcode::Call {
+                        let called = LLVMGetCalledValue(instruction.as_value_ref());
+                        let name = expected_callees
+                            .iter()
+                            .find(|name| {
+                                module.get_function(name).unwrap().as_value_ref() == called
+                            })
+                            .expect("intrinsic handler must retain its direct declaration");
+                        callees.push(name.clone());
+                    } else if instruction.get_opcode() == InstructionOpcode::Alloca {
+                        let ty = LLVMGetAllocatedType(instruction.as_value_ref());
+                        assert_eq!(LLVMGetTypeKind(ty), LLVMTypeKind::LLVMArrayTypeKind);
+                        assert_ne!(
+                            LLVMGetTypeKind(LLVMGetElementType(ty)),
+                            LLVMTypeKind::LLVMPointerTypeKind,
+                            "an intrinsic address must never consume a VM pointer register"
+                        );
+                    }
+                }
+            }
+            callees.sort();
+            let mut expected = expected_callees.clone();
+            expected.sort();
+            assert_eq!(callees, expected);
+            assert!(body(&module, "candidate").contains("!annotation"));
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let call = engine
+                    .get_function::<unsafe extern "C" fn(u64) -> u64>("candidate")
+                    .unwrap();
+                for value in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+                    let mut expected = bit_expected("ctpop", 16, value);
+                    for operation in ["bswap", "bitreverse", "ctpop"] {
+                        for width in [16, 32] {
+                            expected += bit_expected(operation, width, value)
+                                + bit_expected(operation, width, 7);
+                        }
+                    }
+                    assert_eq!(call.call(value), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_loops_phis_and_reached_only_effects_execute() {
+        unsafe extern "C" fn observe(value: u64, counter: *mut u32) -> u64 {
+            unsafe { *counter += 1 };
+            value * 3 + 1
+        }
+        let source = r#"
+            declare i64 @llvm.bswap.i64(i64)
+            declare i64 @llvm.bitreverse.i64(i64)
+            declare i64 @llvm.ctpop.i64(i64)
+            declare i64 @observe(i64, ptr)
+            define i64 @candidate(i64 %x, i32 %n, ptr %counter, ptr %hazard) {
+            entry:
+                %run = icmp sgt i32 %n, 0
+                br i1 %run, label %loop, label %exit
+            loop:
+                %remaining = phi i32 [ %n, %entry ], [ %next, %loop ]
+                %acc = phi i64 [ %x, %entry ], [ %value, %loop ]
+                %a = add i64 %acc, 1
+                %b = xor i64 %a, 7
+                %swapped = call i64 @llvm.bswap.i64(i64 %b)
+                %reversed = call i64 @llvm.bitreverse.i64(i64 %swapped)
+                %pop = call i64 @llvm.ctpop.i64(i64 %reversed)
+                %observed = call i64 @observe(i64 %pop, ptr %counter)
+                %value = xor i64 %reversed, %observed
+                %next = sub i32 %remaining, 1
+                %again = icmp sgt i32 %next, 0
+                br i1 %again, label %loop, label %exit
+            exit:
+                %result = phi i64 [ %x, %entry ], [ %value, %loop ]
+                %danger = icmp eq i32 %n, -1
+                br i1 %danger, label %hazardous, label %safe
+            hazardous:
+                %loaded = load i64, ptr %hazard
+                %divided = udiv i64 %loaded, %x
+                ret i64 %divided
+            safe:
+                ret i64 %result
+            }
+        "#;
+        for (seed, superinstructions) in modes() {
+            let context = Context::create();
+            let mut module = parse(&context, source);
+            util::set_native_test_target(&module);
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(
+                (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                stats.superinstructions,
+                if superinstructions { 4 } else { 0 }
+            );
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            engine.add_global_mapping(
+                &module.get_function("observe").unwrap(),
+                observe as *const () as usize,
+            );
+            unsafe {
+                type Call = unsafe extern "C" fn(u64, i32, *mut u32, *const u64) -> u64;
+                let call = engine.get_function::<Call>("candidate").unwrap();
+                for x in [0u64, 1, 0xaaaa_aaaa_aaaa_aaaa, u64::MAX] {
+                    for n in [0, 1, 2, 7] {
+                        let mut expected = x;
+                        for _ in 0..n {
+                            let swapped = bit_expected("bswap", 64, expected.wrapping_add(1) ^ 7);
+                            let reversed = bit_expected("bitreverse", 64, swapped);
+                            expected = reversed ^ (bit_expected("ctpop", 64, reversed) * 3 + 1);
+                        }
+                        let mut counter = 0;
+                        assert_eq!(call.call(x, n, &mut counter, std::ptr::null()), expected);
+                        assert_eq!(counter, n as u32);
+                    }
+                }
+                let mut counter = 0;
+                assert_eq!(call.call(3, -1, &mut counter, &99), 33);
+                assert_eq!(counter, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_reject_unsafe_data_calls_and_other_operations_transactionally() {
+        let mut sources = Vec::new();
+        for operation in ["bswap", "bitreverse", "ctpop"] {
+            let declaration = format!("declare i32 @llvm.{operation}.i32(i32)\n");
+            for value in ["undef", "poison"] {
+                sources.push((
+                    declaration.clone()
+                        + &candidate(
+                            "candidate",
+                            "",
+                            &format!("%bit = call i32 @llvm.{operation}.i32(i32 {value})"),
+                        ),
+                    "unsupported_instruction",
+                ));
+                sources.push((
+                    declaration.clone()
+                        + &candidate(
+                            "candidate",
+                            "",
+                            &format!("%bit = call i32 @llvm.{operation}.i32(i32 %x), !custom !0"),
+                        )
+                        + &format!("!0 = !{{i32 {value}}}\n"),
+                    "unsupported_instruction",
+                ));
+            }
+            for suffix in [
+                "convergent",
+                "noduplicate",
+                "returns_twice",
+                "[ \"deopt\"(i32 %x) ]",
+            ] {
+                sources.push((
+                    declaration.clone()
+                        + &candidate(
+                            "candidate",
+                            "",
+                            &format!("%bit = call i32 @llvm.{operation}.i32(i32 %x) {suffix}"),
+                        ),
+                    "unsupported_instruction",
+                ));
+            }
+            for (ty, overload, value) in [
+                ("i128", "i128", "1"),
+                ("<2 x i32>", "v2i32", "<i32 1, i32 2>"),
+            ] {
+                sources.push((
+                    format!("declare {ty} @llvm.{operation}.{overload}({ty})\n")
+                        + &candidate(
+                            "candidate",
+                            "",
+                            &format!("%bit = call {ty} @llvm.{operation}.{overload}({ty} {value})"),
+                        ),
+                    "unsupported_type",
+                ));
+            }
+        }
+        for (declaration, call, reason) in [
+            (
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+                "%v = call i32 @llvm.ctlz.i32(i32 %x, i1 false)",
+                "unsupported_instruction",
+            ),
+            (
+                "declare i32 @llvm.cttz.i32(i32, i1 immarg)",
+                "%v = call i32 @llvm.cttz.i32(i32 %x, i1 false)",
+                "unsupported_instruction",
+            ),
+            (
+                "declare i32 @llvm.fshl.i32(i32, i32, i32)",
+                "%v = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 7)",
+                "unsupported_instruction",
+            ),
+            (
+                "declare {i32, i1} @llvm.uadd.with.overflow.i32(i32, i32)",
+                "%v = call {i32, i1} @llvm.uadd.with.overflow.i32(i32 %x, i32 1)",
+                "unsupported_type",
+            ),
+            (
+                "declare double @llvm.sqrt.f64(double)",
+                "%v = call double @llvm.sqrt.f64(double 1.0)",
+                "unsupported_type",
+            ),
+            (
+                "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)",
+                "call void @llvm.memcpy.p0.p0.i64(ptr null, ptr null, i64 0, i1 false)",
+                "unsupported_instruction",
+            ),
+        ] {
+            sources.push((
+                format!("{declaration}\n") + &candidate("candidate", "", call),
+                reason,
+            ));
+        }
+        for (source, reason) in sources {
+            for (seed, superinstructions) in modes() {
+                let context = Context::create();
+                let mut module = parse(&context, &source);
+                let before = module.print_to_string();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 0, "{source}");
+                assert_eq!(
+                    (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                    (0, 0, 0)
+                );
+                assert_eq!(counts.skip_reasons.get(reason), Some(&1), "{source}");
+                assert_eq!(module.print_to_string(), before, "{source}");
+            }
+        }
+    }
+
+    fn bit_chain(name: &str, parameters: &str) -> String {
+        format!(
+            "define i32 @{name}({parameters}) {{\n\
+             %a = call i32 @llvm.bswap.i32(i32 %x)\n\
+             %b = call i32 @llvm.bitreverse.i32(i32 %a)\n\
+             %c = call i32 @llvm.ctpop.i32(i32 %b)\nret i32 %c\n}}\n"
+        )
+    }
+
+    const BIT_DECLARATIONS: &str = "declare i32 @llvm.bswap.i32(i32)\n\
+        declare i32 @llvm.bitreverse.i32(i32)\n\
+        declare i32 @llvm.ctpop.i32(i32)\n";
+
+    #[test]
+    fn bit_intrinsics_source_counts_repeatability_and_module_cap() {
+        let source = BIT_DECLARATIONS.to_owned()
+            + &(0..6)
+                .map(|i| bit_chain(&format!("f{i}"), "i32 %x"))
+                .collect::<String>();
+        for (seed, superinstructions) in modes() {
+            let context = Context::create();
+            let mut module = parse(&context, &source);
+            let mut repeat = module.clone();
+            let mut different = module.clone();
+            let tail = [body(&module, "f4"), body(&module, "f5")];
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+                superinstructions,
+            )
+            .unwrap();
+            transform(
+                &mut repeat,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            transform(
+                &mut different,
+                &mut StdRng::seed_from_u64(seed + 1),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 4);
+            assert_eq!(
+                (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                (4, 4, 4)
+            );
+            assert_eq!(stats.bytecode_records, 16);
+            assert_eq!(stats.register_slots, 16);
+            assert_eq!(stats.superinstructions, 0);
+            assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
+            assert_eq!([body(&module, "f4"), body(&module, "f5")], tail);
+            assert_eq!(module.print_to_string(), repeat.print_to_string());
+            assert_ne!(globals(&module), globals(&different));
+            let before = module.print_to_string();
+            let repeated = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            assert_eq!(repeated.functions, 0);
+            assert_eq!(
+                (
+                    repeated.bswap_calls,
+                    repeated.bitreverse_calls,
+                    repeated.ctpop_calls
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_register_record_limits_and_late_cleanup() {
+        let parameters = |count| {
+            std::iter::once("i32 %x".to_owned())
+                .chain((1..count).map(|i| format!("i32 %x{i}")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let records = |operations| {
+            let mut source = switch_chain(operations);
+            for i in 0..operations {
+                let previous = if i == 0 {
+                    "%x".to_owned()
+                } else {
+                    format!("%v{}", i - 1)
+                };
+                source = source.replace(
+                    &format!("%v{i} = add i32 {previous}, 1"),
+                    &format!("%v{i} = call i32 @llvm.ctpop.i32(i32 {previous})"),
+                );
+            }
+            source
+        };
+        let mut growth = String::new();
+        let mut calls = String::new();
+        let types = std::iter::repeat_n("i32", 11)
+            .collect::<Vec<_>>()
+            .join(", ");
+        for i in 0..100 {
+            growth.push_str(&format!("declare i32 @native{i}({types})\n"));
+            let previous = if i == 0 {
+                "%c".to_owned()
+            } else {
+                format!("%v{}", i - 1)
+            };
+            let args = std::iter::repeat_n(format!("i32 {previous}"), 11)
+                .collect::<Vec<_>>()
+                .join(", ");
+            calls.push_str(&format!("%v{i} = call i32 @native{i}({args})\n"));
+        }
+        growth.push_str(
+            &bit_chain("candidate", "i32 %x").replace("ret i32 %c", &(calls + "ret i32 %v99")),
+        );
+        let scenarios = [
+            (bit_chain("candidate", &parameters(253)), None, (1, 1, 1)),
+            (
+                bit_chain("candidate", &parameters(254)),
+                Some("register_budget"),
+                (0, 0, 0),
+            ),
+            (records(15), None, (0, 0, 15)),
+            (records(16), Some("bytecode_budget"), (0, 0, 0)),
+            (growth, Some("growth_budget"), (0, 0, 0)),
+        ];
+        for (source, reason, expected) in scenarios {
+            for (seed, superinstructions) in modes() {
+                let context = Context::create();
+                let source = BIT_DECLARATIONS.to_owned() + &source;
+                let module = parse(&context, &source);
+                let before = module.print_to_string();
+                let mut bridge = VirtualizationStats::default();
+                let status = unsafe {
+                    lyra_virtualize_function(
+                        module.get_function("candidate").unwrap().as_value_ref(),
+                        seed,
+                        u32::from(superinstructions),
+                        &mut bridge,
+                    )
+                };
+                assert_eq!(
+                    (
+                        bridge.bswap_calls,
+                        bridge.bitreverse_calls,
+                        bridge.ctpop_calls
+                    ),
+                    expected
+                );
+                if let Some(reason) = reason {
+                    assert_eq!(status, 0);
+                    assert_eq!(REASONS[bridge.reason as usize - 1], reason);
+                    assert_eq!(module.print_to_string(), before);
+                    assert_eq!(module.get_globals().count(), 0);
+                } else {
+                    assert_eq!(status, 1);
+                    if expected.0 == 1 {
+                        assert_eq!(bridge.register_slots, MAX_REGISTERS);
+                    } else {
+                        assert_eq!(bridge.bytecode_records, MAX_RECORDS);
+                    }
+                    module.verify().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_preserve_legacy_gep_fixed_index_registers() {
+        let source = r#"
+            define i64 @candidate(ptr %base, i64 %index) {
+                %field = getelementptr {i8, i64}, ptr %base, i64 %index, i32 1
+                %loaded = load i64, ptr %field
+                %result = add i64 %loaded, 7
+                ret i64 %result
+            }
+        "#;
+        #[repr(C)]
+        struct Pair {
+            tag: u8,
+            value: u64,
+        }
+        for (seed, superinstructions) in modes() {
+            let context = Context::create();
+            let mut module = parse(&context, source);
+            util::set_native_test_target(&module);
+            let mut declared = parse(&context, &(BIT_DECLARATIONS.to_owned() + source));
+            util::set_native_test_target(&declared);
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            transform(
+                &mut declared,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                superinstructions,
+            )
+            .unwrap();
+            // Two arguments, three results, dynamic constant 7, and the legacy
+            // fixed i32 struct index 1: it still consumes its original slot.
+            assert_eq!(stats.register_slots, 7);
+            assert_eq!(stats.bytecode_records, 4);
+            assert_eq!(
+                (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                (0, 0, 0)
+            );
+            // Attribute-group numbers are module-local printer identifiers.
+            // Compare the instructions and retained bytecode, not those IDs.
+            let plain_body = body(&module, "candidate");
+            let declared_body = body(&declared, "candidate");
+            assert_eq!(
+                plain_body.split_once('{').unwrap().1,
+                declared_body.split_once('{').unwrap().1
+            );
+            assert_eq!(globals(&module), globals(&declared));
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let call = engine
+                    .get_function::<unsafe extern "C" fn(*const Pair, u64) -> u64>("candidate")
+                    .unwrap();
+                let pairs = [
+                    Pair { tag: 3, value: 19 },
+                    Pair {
+                        tag: 5,
+                        value: u64::MAX,
+                    },
+                ];
+                for (index, pair) in pairs.iter().enumerate() {
+                    assert_eq!(
+                        call.call(pairs.as_ptr(), index as u64),
+                        pair.value.wrapping_add(7)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_survive_composed_pass_profiles() {
+        use super::super::Obfuscator;
+        // Public pass entry points read LYRA_SEED. Isolate each seed rather
+        // than mutating the process environment while other tests run.
+        let Ok(raw_seed) = std::env::var("LYRA_TEST_VM_BITS_SEED") else {
+            for seed in [0, 1, 42] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "obfuscator::virtualization::tests::bit_intrinsics_survive_composed_pass_profiles",
+                        "--nocapture",
+                    ])
+                    .env("LYRA_TEST_VM_BITS_SEED", seed.to_string())
+                    .env("LYRA_SEED", seed.to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout)
+                            .contains("test result: ok. 1 passed; 0 failed;"),
+                    "composition seed {seed}: {}\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+        let seed = raw_seed.parse::<u64>().unwrap();
+
+        let native = r#"
+            define internal i32 @native_leaf(i32 noundef %x) {
+                %result = add i32 %x, 3
+                ret i32 %result
+            }
+            define i32 @native(i32 noundef %x) {
+            entry:
+                %called = call i32 @native_leaf(i32 %x)
+                %condition = icmp ult i32 %x, 100
+                br i1 %condition, label %yes, label %no
+            yes:
+                %a = add i32 %called, 7
+                %b = xor i32 %a, 13
+                %c = mul i32 %b, 3
+                %d = sub i32 %c, 9
+                br label %join
+            no:
+                %other = sub i32 %called, 5
+                br label %join
+            join:
+                %result = phi i32 [ %d, %yes ], [ %other, %no ]
+                ret i32 %result
+            }
+        "#;
+        let source = BIT_DECLARATIONS.to_owned()
+            + &(0..4)
+                .map(|i| bit_chain(&format!("f{i}"), "i32 %x"))
+                .collect::<String>()
+            + native;
+        for profile in [
+            "branch-call",
+            "mba",
+            "advanced",
+            "constants",
+            "all",
+            "all-advanced",
+        ] {
+            let all = profile.starts_with("all");
+            // The leaf's noundef parameter proves its arithmetic inputs. The
+            // caller's result from that leaf has no such return contract.
+            let native_witness = if matches!(profile, "mba" | "advanced") {
+                "native_leaf"
+            } else {
+                "native"
+            };
+            for superinstructions in [false, true] {
+                let context = Context::create();
+                let module = parse(&context, &source);
+                util::set_native_test_target(&module);
+                let mut obfuscator = Obfuscator {
+                    context: &context,
+                    module,
+                };
+                if all {
+                    obfuscator.apply_array_encoding().unwrap();
+                    obfuscator.apply_string_encryption(&[]).unwrap();
+                }
+                let stats = transform(
+                    &mut obfuscator.module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 4);
+                assert_eq!(
+                    (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                    (4, 4, 4)
+                );
+                let protected: Vec<_> = (0..4)
+                    .map(|i| body(&obfuscator.module, &format!("f{i}")))
+                    .collect();
+                let code = globals(&obfuscator.module);
+                let original_native = body(&obfuscator.module, native_witness);
+                if matches!(profile, "mba" | "advanced") {
+                    let leaf = obfuscator.module.get_function(native_witness).unwrap();
+                    assert_eq!(
+                        super::super::mba::collect_targets(&context, &leaf, None).len(),
+                        1,
+                        "the native leaf must remain a genuinely eligible MBA witness"
+                    );
+                }
+                if all {
+                    obfuscator.apply_function_clone().unwrap();
+                    obfuscator.apply_block_outline().unwrap();
+                    obfuscator.apply_opaque_predicates().unwrap();
+                    obfuscator.apply_control_flow_flatten().unwrap();
+                    obfuscator.apply_shuffle_blocks().unwrap();
+                }
+                if all || profile == "branch-call" {
+                    obfuscator.apply_indirect_branch().unwrap();
+                    if all {
+                        obfuscator.apply_indirect_global().unwrap();
+                    }
+                    obfuscator.apply_indirect_call().unwrap();
+                }
+                if all {
+                    obfuscator.apply_gep_offset().unwrap();
+                }
+                if profile == "advanced" || profile == "all-advanced" {
+                    obfuscator.apply_advanced_mba().unwrap();
+                } else if all || profile == "mba" {
+                    obfuscator.apply_mba().unwrap();
+                }
+                if all || profile == "constants" {
+                    obfuscator.apply_constant_blinding().unwrap();
+                }
+                let module = obfuscator.module;
+                module.verify().unwrap();
+                for (i, original) in protected.iter().enumerate() {
+                    assert_eq!(&body(&module, &format!("f{i}")), original, "{profile}");
+                }
+                let after = globals(&module);
+                for original in code {
+                    assert!(after.contains(&original), "{profile}: changed bytecode");
+                }
+                // Legacy MBA's per-round random gate may skip this candidate.
+                // A no-op is valid, not transformed coverage; semantics and VM
+                // body/bytecode preservation are still checked for every seed.
+                if profile != "mba" {
+                    assert_ne!(body(&module, native_witness), original_native, "{profile}");
+                }
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type Call = unsafe extern "C" fn(u32) -> u32;
+                    for value in [0u32, 1, 99, 100, 0xaaaa_aaaa, u32::MAX] {
+                        let swapped = bit_expected("bswap", 32, u64::from(value));
+                        let reversed = bit_expected("bitreverse", 32, swapped);
+                        let expected = bit_expected("ctpop", 32, reversed) as u32;
+                        for i in 0..4 {
+                            let call = engine.get_function::<Call>(&format!("f{i}")).unwrap();
+                            assert_eq!(call.call(value), expected, "{profile}");
+                        }
+                        let call = engine.get_function::<Call>("native").unwrap();
+                        let called = value.wrapping_add(3);
+                        let expected = if value < 100 {
+                            (called.wrapping_add(7) ^ 13)
+                                .wrapping_mul(3)
+                                .wrapping_sub(9)
+                        } else {
+                            called.wrapping_sub(5)
+                        };
+                        assert_eq!(call.call(value), expected, "{profile}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_intrinsics_do_not_relax_callee_address_spaces() {
+        for operation in ["bswap", "bitreverse", "ctpop"] {
+            let source = format!("declare i32 @llvm.{operation}.i32(i32) addrspace(1)\n")
+                + &candidate(
+                    "candidate",
+                    "",
+                    &format!("%bit = call addrspace(1) i32 @llvm.{operation}.i32(i32 %x)"),
+                );
+            for (seed, superinstructions) in modes() {
+                let context = Context::create();
+                let mut module = parse(&context, &source);
+                let before = module.print_to_string();
+                let mut counts = Counts::default();
+                let stats = transform(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    Some(&mut counts),
+                    superinstructions,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 0);
+                assert_eq!(
+                    (stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls),
+                    (0, 0, 0)
+                );
+                assert_eq!(counts.skip_reasons.get("unsupported_instruction"), Some(&1));
+                assert_eq!(module.print_to_string(), before);
             }
         }
     }

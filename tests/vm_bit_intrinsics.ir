@@ -1,0 +1,228 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Ordinary ABI entry points contain the odd-width operations. Rejection controls
+; precede every eligible function so the four-function cap cannot hide rejection.
+
+declare i16 @llvm.bswap.i16(i16)
+declare i32 @llvm.bswap.i32(i32)
+declare i48 @llvm.bswap.i48(i48)
+declare i64 @llvm.bswap.i64(i64)
+declare i1 @llvm.bitreverse.i1(i1)
+declare i7 @llvm.bitreverse.i7(i7)
+declare i8 @llvm.bitreverse.i8(i8)
+declare i13 @llvm.bitreverse.i13(i13)
+declare i16 @llvm.bitreverse.i16(i16)
+declare i32 @llvm.bitreverse.i32(i32)
+declare i48 @llvm.bitreverse.i48(i48)
+declare i64 @llvm.bitreverse.i64(i64)
+declare i1 @llvm.ctpop.i1(i1)
+declare i7 @llvm.ctpop.i7(i7)
+declare i8 @llvm.ctpop.i8(i8)
+declare i13 @llvm.ctpop.i13(i13)
+declare i16 @llvm.ctpop.i16(i16)
+declare i32 @llvm.ctpop.i32(i32)
+declare i48 @llvm.ctpop.i48(i48)
+declare i64 @llvm.ctpop.i64(i64)
+declare i64 @llvm.ctlz.i64(i64, i1 immarg)
+declare i64 @llvm.cttz.i64(i64, i1 immarg)
+declare <2 x i32> @llvm.ctpop.v2i32(<2 x i32>)
+declare i128 @llvm.ctpop.i128(i128)
+declare double @llvm.fabs.f64(double)
+declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+declare i64 @vm_bits_tick(i64, ptr)
+
+define i64 @vm_bits_ctlz(i64 %x) {
+entry:
+  %r = call i64 @llvm.ctlz.i64(i64 %x, i1 false)
+  ret i64 %r
+}
+
+define i64 @vm_bits_cttz(i64 %x) {
+entry:
+  %r = call i64 @llvm.cttz.i64(i64 %x, i1 false)
+  ret i64 %r
+}
+
+define i64 @vm_bits_vector(i64 %x) {
+entry:
+  %v = bitcast i64 %x to <2 x i32>
+  %p = call <2 x i32> @llvm.ctpop.v2i32(<2 x i32> %v)
+  %r = bitcast <2 x i32> %p to i64
+  ret i64 %r
+}
+
+define i64 @vm_bits_wide(i64 %x) {
+entry:
+  %v = zext i64 %x to i128
+  %p = call i128 @llvm.ctpop.i128(i128 %v)
+  %r = trunc i128 %p to i64
+  ret i64 %r
+}
+
+define i64 @vm_bits_poison(i64 %x) {
+entry:
+  %r = call i64 @llvm.ctpop.i64(i64 poison)
+  ret i64 %r
+}
+
+define i64 @vm_bits_undef(i64 %x) {
+entry:
+  %r = call i64 @llvm.bitreverse.i64(i64 undef)
+  ret i64 %r
+}
+
+define i64 @vm_bits_unsafe(i64 %x) {
+entry:
+  %r = call i64 @llvm.bswap.i64(i64 %x) convergent
+  ret i64 %r
+}
+
+define void @vm_bits_memory(ptr %out, ptr %in, i64 %n) {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %in, i64 %n, i1 false)
+  ret void
+}
+
+define double @vm_bits_fp(double %x) {
+entry:
+  %r = call double @llvm.fabs.f64(double %x)
+  ret double %r
+}
+
+define i64 @vm_bits_overflow(i64 %x) {
+entry:
+  %pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %x, i64 1)
+  %r = extractvalue { i64, i1 } %pair, 0
+  ret i64 %r
+}
+
+define i64 @vm_bits_bswap(i64 %x, i32 %width) {
+entry:
+  %x16 = trunc i64 %x to i16
+  %r16 = call i16 @llvm.bswap.i16(i16 %x16)
+  %z16 = zext i16 %r16 to i64
+  %x32 = trunc i64 %x to i32
+  %r32 = call i32 @llvm.bswap.i32(i32 %x32)
+  %z32 = zext i32 %r32 to i64
+  %x48 = trunc i64 %x to i48
+  %r48 = call i48 @llvm.bswap.i48(i48 %x48)
+  %z48 = zext i48 %r48 to i64
+  %r64 = call i64 @llvm.bswap.i64(i64 %x)
+  %c48 = icmp eq i32 %width, 48
+  %s48 = select i1 %c48, i64 %z48, i64 %r64
+  %c32 = icmp eq i32 %width, 32
+  %s32 = select i1 %c32, i64 %z32, i64 %s48
+  %c16 = icmp eq i32 %width, 16
+  %s16 = select i1 %c16, i64 %z16, i64 %s32
+  ret i64 %s16
+}
+
+define i64 @vm_bits_reverse(i64 %x, i32 %width) {
+entry:
+  %x1 = trunc i64 %x to i1
+  %r1 = call i1 @llvm.bitreverse.i1(i1 %x1)
+  %z1 = zext i1 %r1 to i64
+  %x7 = trunc i64 %x to i7
+  %r7 = call i7 @llvm.bitreverse.i7(i7 %x7)
+  %z7 = zext i7 %r7 to i64
+  %x8 = trunc i64 %x to i8
+  %r8 = call i8 @llvm.bitreverse.i8(i8 %x8)
+  %z8 = zext i8 %r8 to i64
+  %x13 = trunc i64 %x to i13
+  %r13 = call i13 @llvm.bitreverse.i13(i13 %x13)
+  %z13 = zext i13 %r13 to i64
+  %x16 = trunc i64 %x to i16
+  %r16 = call i16 @llvm.bitreverse.i16(i16 %x16)
+  %z16 = zext i16 %r16 to i64
+  %x32 = trunc i64 %x to i32
+  %r32 = call i32 @llvm.bitreverse.i32(i32 %x32)
+  %z32 = zext i32 %r32 to i64
+  %x48 = trunc i64 %x to i48
+  %r48 = call i48 @llvm.bitreverse.i48(i48 %x48)
+  %z48 = zext i48 %r48 to i64
+  %r64 = call i64 @llvm.bitreverse.i64(i64 %x)
+  %c48 = icmp eq i32 %width, 48
+  %s48 = select i1 %c48, i64 %z48, i64 %r64
+  %c32 = icmp eq i32 %width, 32
+  %s32 = select i1 %c32, i64 %z32, i64 %s48
+  %c16 = icmp eq i32 %width, 16
+  %s16 = select i1 %c16, i64 %z16, i64 %s32
+  %c13 = icmp eq i32 %width, 13
+  %s13 = select i1 %c13, i64 %z13, i64 %s16
+  %c8 = icmp eq i32 %width, 8
+  %s8 = select i1 %c8, i64 %z8, i64 %s13
+  %c7 = icmp eq i32 %width, 7
+  %s7 = select i1 %c7, i64 %z7, i64 %s8
+  %c1 = icmp eq i32 %width, 1
+  %s1 = select i1 %c1, i64 %z1, i64 %s7
+  ret i64 %s1
+}
+
+define i64 @vm_bits_popcount(i64 %x, i32 %width) {
+entry:
+  %x1 = trunc i64 %x to i1
+  %r1 = call i1 @llvm.ctpop.i1(i1 %x1)
+  %z1 = zext i1 %r1 to i64
+  %x7 = trunc i64 %x to i7
+  %r7 = call i7 @llvm.ctpop.i7(i7 %x7)
+  %z7 = zext i7 %r7 to i64
+  %x8 = trunc i64 %x to i8
+  %r8 = call i8 @llvm.ctpop.i8(i8 %x8)
+  %z8 = zext i8 %r8 to i64
+  %x13 = trunc i64 %x to i13
+  %r13 = call i13 @llvm.ctpop.i13(i13 %x13)
+  %z13 = zext i13 %r13 to i64
+  %x16 = trunc i64 %x to i16
+  %r16 = call i16 @llvm.ctpop.i16(i16 %x16)
+  %z16 = zext i16 %r16 to i64
+  %x32 = trunc i64 %x to i32
+  %r32 = call i32 @llvm.ctpop.i32(i32 %x32)
+  %z32 = zext i32 %r32 to i64
+  %x48 = trunc i64 %x to i48
+  %r48 = call i48 @llvm.ctpop.i48(i48 %x48)
+  %z48 = zext i48 %r48 to i64
+  %r64 = call i64 @llvm.ctpop.i64(i64 %x)
+  %c48 = icmp eq i32 %width, 48
+  %s48 = select i1 %c48, i64 %z48, i64 %r64
+  %c32 = icmp eq i32 %width, 32
+  %s32 = select i1 %c32, i64 %z32, i64 %s48
+  %c16 = icmp eq i32 %width, 16
+  %s16 = select i1 %c16, i64 %z16, i64 %s32
+  %c13 = icmp eq i32 %width, 13
+  %s13 = select i1 %c13, i64 %z13, i64 %s16
+  %c8 = icmp eq i32 %width, 8
+  %s8 = select i1 %c8, i64 %z8, i64 %s13
+  %c7 = icmp eq i32 %width, 7
+  %s7 = select i1 %c7, i64 %z7, i64 %s8
+  %c1 = icmp eq i32 %width, 1
+  %s1 = select i1 %c1, i64 %z1, i64 %s7
+  ret i64 %s1
+}
+
+define i64 @vm_bits_effects(i64 %x, i32 %rounds, ptr %state) {
+entry:
+  %bound = and i32 %rounds, 3
+  %empty = icmp eq i32 %bound, 0
+  br i1 %empty, label %exit, label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %mixed, %loop ]
+  %swapped = call i64 @llvm.bswap.i64(i64 %acc)
+  %reversed = call i64 @llvm.bitreverse.i64(i64 %swapped)
+  %population = call i64 @llvm.ctpop.i64(i64 %reversed)
+  %index = zext i32 %i to i64
+  %salt = add i64 %index, 1
+  %other = xor i64 %acc, %salt
+  %second = call i64 @llvm.ctpop.i64(i64 %other)
+  %sum = add i64 %population, %second
+  %effect = call i64 @vm_bits_tick(i64 %sum, ptr %state)
+  %added = add i64 %reversed, %effect
+  %mixed = xor i64 %added, %swapped
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %bound
+  br i1 %more, label %loop, label %exit
+exit:
+  %result = phi i64 [ %x, %entry ], [ %mixed, %loop ]
+  ret i64 %result
+}

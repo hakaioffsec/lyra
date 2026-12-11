@@ -20,11 +20,13 @@ extern "C" CONSUMER_API __attribute__((noinline)) int import_throw_probe(int val
 }
 
 #ifdef LYRA_GEP_OFFSET_PROBE
-// Only the new mapped-all13 profiles compile this witness; all12 inputs remain
-// unchanged. bswap prevents VM selection while leaving one native field GEP.
+// Mapped all13+ exposes both endian and numeric views of a field. The observable
+// floating result is outside integer-only VM coverage, leaving a native GEP.
 extern "C" CONSUMER_API __attribute__((noinline))
-unsigned *import_gep_probe(unsigned *values, unsigned *swapped) {
-    *swapped = __builtin_bswap32(values[0]);
+unsigned *import_gep_probe(unsigned *values, unsigned *swapped, double *numeric) {
+    unsigned value = values[0];
+    *swapped = __builtin_bswap32(value);
+    *numeric = static_cast<double>(value) * 0.5;
     return values + 1;
 }
 #endif
@@ -33,8 +35,10 @@ unsigned *import_gep_probe(unsigned *values, unsigned *swapped) {
 // Only mapped all14 adds this source; historical all12/all13 inputs are intact.
 static unsigned import_global_value = 0x11223344u;
 extern "C" CONSUMER_API __attribute__((noinline))
-unsigned *import_global_probe(unsigned *swapped) {
-    *swapped = __builtin_bswap32(import_global_value);
+unsigned *import_global_probe(unsigned *swapped, double *numeric) {
+    unsigned value = import_global_value;
+    *swapped = __builtin_bswap32(value);
+    *numeric = static_cast<double>(value) * 0.5;
     return &import_global_value;
 }
 // Clang infers nonnull + memory(none) before Lyra sees this pointer getter.

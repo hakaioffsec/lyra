@@ -404,8 +404,9 @@ mean every function will be transformed.
 | `--constant-blind` | Encode and reconstruct selected integer literals. |
 
 The two MBA modes are alternatives, not additional stacked passes. Virtualization
-supports bounded integer/pointer code, including switches with up to 16 cases;
-floating-point, vector and exception-handling instructions remain outside its subset.
+supports bounded integer/pointer code, switches with up to 16 cases, and scalar
+byte-swap, bit-reversal and population-count operations. Floating-point, vector
+and exception-handling instructions remain outside its subset.
 VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
 
