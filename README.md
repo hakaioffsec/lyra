@@ -401,7 +401,7 @@ mean every function will be transformed.
 | `--indirect-branch` | Route branches and bounded switches through block-address tables. |
 | `--indirect-global` | Route eligible local data references through immutable pointer tables. |
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
-| `--gep-offset` | Encode constant structure-field and array/buffer offsets while retaining the base pointer. |
+| `--gep-offset` | Encode constant structure-field and array/buffer offsets (plus bounded dynamic strides with `--gep-dynamic`) while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Replace integer expressions with equivalent mixed Boolean/arithmetic (fixed, linear, or nonlinear polynomial) expressions. |
 | `--constant-blind` | Encode and reconstruct selected integer literals. |
 

@@ -2871,7 +2871,7 @@ mod tests {
                     obfuscator.apply_indirect_call().unwrap();
                 }
                 if all {
-                    obfuscator.apply_gep_offset().unwrap();
+                    obfuscator.apply_gep_offset(false).unwrap();
                 }
                 if profile == "advanced" || profile == "all-advanced" {
                     obfuscator.apply_advanced_mba().unwrap();

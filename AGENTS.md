@@ -858,6 +858,15 @@ environment; it is not a general local installer.
   measure runtime/code-size costs separately. Keys and offsets remain recoverable.
   Retain existing nine/ten/eleven and mapped twelve-pass baselines; add explicit
   GEP compositions and mapped thirteen-pass profiles with real fixture mappings.
+- `--gep-dynamic` is an opt-in modifier requiring `--gep-offset` (rejected before
+  IR access otherwise). Without it, `--gep-offset` output, seed stream, budgets,
+  and `dynamic_sites: 0` remain unchanged. With it, scalar AS0 GEPs with 1–2
+  distinct dynamic scalar `i1`–`i64` index terms and a non-trivial layout constant
+  (nonzero constant offset or stride != 1) are decomposed via LLVM `collectOffset`,
+  coerced with exact `SExtOrTrunc`, multiplied by tied-register-decoded strides,
+  and added to any decoded constant offset on an `i8` GEP (dropping `nuw` if the
+  constant offset is signed-negative). All generated ops carry `lyra.gep_offset`
+  and share the existing 8/fn, 128/module site caps; coverage adds `dynamic_sites`.
 - Constant blinding uses seeded XOR encoding, a pure empty tied-register inline
   assembly barrier (`=r,0`), and XOR decoding for literal i8/i16/i32/i64 values.
   Support x86_64 and aarch64/arm64 module triples only; never guess a host target

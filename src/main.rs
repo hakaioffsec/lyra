@@ -308,7 +308,11 @@ fn main() -> Result<()> {
         passes.push("Indirect Call");
     }
     if args.passes.gep_offset {
-        passes.push("GEP Offset Obfuscation");
+        passes.push(if args.passes.gep_dynamic {
+            "GEP Offset Obfuscation (dynamic)"
+        } else {
+            "GEP Offset Obfuscation"
+        });
     }
     if args.passes.mba {
         passes.push("MBA");
@@ -1133,7 +1137,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1154,6 +1158,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.indirect_global,
         flags.indirect_call,
         flags.gep_offset,
+        flags.gep_dynamic,
         flags.mba,
         flags.mba_advanced,
         flags.mba_nonlinear,
@@ -1523,6 +1528,7 @@ mod tests {
             "--vm-handler-diversify",
             "--indirect-global",
             "--gep-offset",
+            "--gep-dynamic",
             "--constant-blind",
         ])
         .unwrap();
@@ -1540,6 +1546,7 @@ mod tests {
                 && parsed.vm_handler_diversify
                 && parsed.indirect_global
                 && parsed.gep_offset
+                && parsed.gep_dynamic
                 && parsed.constant_blind
         );
         assert_eq!(parsed.import_map[0].symbol, "first");

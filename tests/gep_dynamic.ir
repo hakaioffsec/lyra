@@ -1,0 +1,61 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded dynamic-index GEP obfuscation (--gep-offset --gep-dynamic).
+; Five eligible sites (4 dynamic + 1 constant) plus two dynamic negative controls
+; (unit-stride i8 zero-offset GEP and 3-dynamic-term GEP).
+
+%DynRec = type { i8, i32, [3 x i16] }
+
+declare void @llvm.assume(i1 noundef)
+
+define ptr @gd_i32_idx(ptr %base, i64 %idx) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr inbounds i32, ptr %base, i64 %idx
+  ret ptr %p
+}
+
+define ptr @gd_struct_field(ptr %base, i32 %idx) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr inbounds %DynRec, ptr %base, i32 %idx, i32 2, i64 2
+  ret ptr %p
+}
+
+define ptr @gd_2d_narrow(ptr %base, i16 %row, i8 %col) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr [4 x i32], ptr %base, i16 %row, i8 %col
+  ret ptr %p
+}
+
+define i32 @gd_timed(ptr %arr, i64 %idx) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr inbounds %DynRec, ptr %arr, i64 %idx, i32 1
+  %v = load volatile i32, ptr %p, align 4
+  ret i32 %v
+}
+
+define ptr @gd_const_field(ptr %base) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr inbounds %DynRec, ptr %base, i64 0, i32 1
+  ret ptr %p
+}
+
+; Negative controls: unit-stride zero-offset i8 GEP and >2 dynamic index terms.
+define ptr @gd_unit_i8_neg(ptr %base, i64 %idx) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr i8, ptr %base, i64 %idx
+  ret ptr %p
+}
+
+define ptr @gd_three_terms_neg(ptr %base, i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  call void @llvm.assume(i1 true)
+  %p = getelementptr [4 x [3 x i32]], ptr %base, i64 %a, i64 %b, i64 %c
+  ret ptr %p
+}
