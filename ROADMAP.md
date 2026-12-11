@@ -211,9 +211,11 @@ measured costs for each addition.
   `--flatten-keyed` (requiring `--control-flow-flatten`), using stack-local
   key/state slots and pure tied-register barriers without globals or volatile
   loads. Distributed multi-dispatcher layouts remain future work.
-- Explore function/instruction layout diversification before final linking.
-  Preserve dependencies, COMDAT/ODR rules and constructor ordering; verify final
-  native layout instead of assuming LLVM or the linker retains textual order.
+- Bounded module function-order permutation and dependency-preserving pure SSA
+  instruction scheduling now ship via `--shuffle-layout` (requiring
+  `--shuffle-blocks`), preserving COMDAT/ODR, constructor ordering, and policy
+  exclusions with native symbol-order verification across macOS/Linux/Windows.
+  Linker-level binary reordering remains separate future work.
 - Module-wide continuation-based flattening is high risk: logical frames,
   allocation failure, recursion, reentry, thread safety and unwind cleanup need
   their own runtime contract.

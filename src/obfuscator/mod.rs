@@ -110,8 +110,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_shuffle_blocks(&mut self) -> Result<()> {
-        shuffle_blocks::apply(self.context, &mut self.module)?;
+    pub fn apply_shuffle_blocks(&mut self, layout: bool) -> Result<()> {
+        shuffle_blocks::apply_with_options(self.context, &mut self.module, layout)?;
         Ok(())
     }
 

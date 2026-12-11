@@ -304,7 +304,11 @@ fn main() -> Result<()> {
         });
     }
     if args.passes.shuffle_blocks {
-        passes.push("Shuffle Blocks");
+        passes.push(if args.passes.shuffle_layout {
+            "Shuffle Blocks (layout)"
+        } else {
+            "Shuffle Blocks"
+        });
     }
     if args.passes.indirect_branch {
         passes.push("Indirect Branch");
@@ -1149,7 +1153,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1168,6 +1172,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.control_flow_flatten,
         flags.flatten_keyed,
         flags.shuffle_blocks,
+        flags.shuffle_layout,
         flags.indirect_branch,
         flags.indirect_global,
         flags.indirect_global_extended,
@@ -1544,6 +1549,8 @@ mod tests {
             "--vm-handler-diversify",
             "--control-flow-flatten",
             "--flatten-keyed",
+            "--shuffle-blocks",
+            "--shuffle-layout",
             "--indirect-global",
             "--indirect-global-extended",
             "--gep-offset",
@@ -1566,6 +1573,8 @@ mod tests {
                 && parsed.vm_handler_diversify
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
+                && parsed.shuffle_blocks
+                && parsed.shuffle_layout
                 && parsed.indirect_global
                 && parsed.indirect_global_extended
                 && parsed.gep_offset

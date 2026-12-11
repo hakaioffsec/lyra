@@ -80,6 +80,9 @@ pub(crate) struct PassOptions {
     /// Shuffle non-entry basic blocks; final layout depends on the backend.
     #[arg(long)]
     pub(crate) shuffle_blocks: bool,
+    /// Also permute eligible module function order and intra-block pure SSA DAGs; requires --shuffle-blocks.
+    #[arg(long)]
+    pub(crate) shuffle_layout: bool,
     /// Rewrite eligible branches and switches through block-address tables.
     #[arg(long)]
     pub(crate) indirect_branch: bool,
@@ -157,6 +160,10 @@ impl PassOptions {
             "--indirect-global-extended requires --indirect-global"
         );
         anyhow::ensure!(
+            !self.shuffle_layout || self.shuffle_blocks,
+            "--shuffle-layout requires --shuffle-blocks"
+        );
+        anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
             "--import-obfuscate requires --import-map SYMBOL=ANCHOR and vice versa"
         );
@@ -226,7 +233,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 25] {
+    fn switches(&self) -> [(bool, &'static str); 26] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -243,6 +250,7 @@ impl PassOptions {
             (self.control_flow_flatten, "--control-flow-flatten"),
             (self.flatten_keyed, "--flatten-keyed"),
             (self.shuffle_blocks, "--shuffle-blocks"),
+            (self.shuffle_layout, "--shuffle-layout"),
             (self.indirect_branch, "--indirect-branch"),
             (self.indirect_global, "--indirect-global"),
             (self.indirect_global_extended, "--indirect-global-extended"),
@@ -566,7 +574,7 @@ fn process_file_as(
     }
     if passes.shuffle_blocks {
         obfuscator
-            .apply_shuffle_blocks()
+            .apply_shuffle_blocks(passes.shuffle_layout)
             .context("Shuffle blocks failed")?;
     }
     if passes.indirect_branch {
