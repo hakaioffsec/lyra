@@ -1,0 +1,120 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded VM handler diversification.
+; Two negative controls precede four selected functions so rejections cannot
+; hide behind the four-function module budget.
+
+define double @vm_div_fp(double %a, double %b) {
+entry:
+  %sum = fadd double %a, %b
+  %prod = fmul double %sum, %a
+  %diff = fsub double %prod, %b
+  ret double %diff
+}
+
+define <2 x i32> @vm_div_vector(<2 x i32> %a, <2 x i32> %b) {
+entry:
+  %s1 = add <2 x i32> %a, %b
+  %s2 = xor <2 x i32> %s1, %a
+  %s3 = sub <2 x i32> %s2, %b
+  ret <2 x i32> %s3
+}
+
+; Exercises all five diversified ops (add/sub/xor/and/or) across i2/i8/i16/i32/i64
+; plus overflow beyond the 8-op/function diversification cap (fallback stays native-VM).
+define i64 @vm_div_widths(i64 noundef %x, i64 noundef %y) {
+entry:
+  %x2 = trunc i64 %x to i2
+  %y2 = trunc i64 %y to i2
+  %a2 = add i2 %x2, %y2
+  %s2 = sub i2 %a2, %y2
+  %r2 = zext i2 %s2 to i64
+  %x8 = trunc i64 %x to i8
+  %y8 = trunc i64 %y to i8
+  %x8r = xor i8 %x8, %y8
+  %a8r = and i8 %x8r, %y8
+  %r8 = zext i8 %a8r to i64
+  %x16 = trunc i64 %x to i16
+  %y16 = trunc i64 %y to i16
+  %o16 = or i16 %x16, %y16
+  %s16 = sub i16 %o16, %x16
+  %r16 = zext i16 %s16 to i64
+  %x32 = trunc i64 %x to i32
+  %y32 = trunc i64 %y to i32
+  %a32 = add i32 %x32, %y32
+  %x32r = xor i32 %a32, %x32
+  %r32 = zext i32 %x32r to i64
+  %m1 = add i64 %r2, %r8
+  %m2 = xor i64 %m1, %r16
+  %m3 = sub i64 %m2, %r32
+  %m4 = and i64 %m3, %x
+  %m5 = or i64 %m4, %y
+  ret i64 %m5
+}
+
+; Exercises polymorphic 2-variant splitting on repeated add/xor/sub shapes and
+; non-commutative Forward=1 superinstruction composition when fusion is enabled.
+define i32 @vm_div_variants(i32 noundef %x, i32 noundef %y) {
+entry:
+  %a1 = add i32 %x, %y
+  %a2 = add i32 %a1, 13
+  %a3 = add i32 %a2, %x
+  %a4 = add i32 %a3, %y
+  %x1 = xor i32 %a4, %x
+  %x2 = xor i32 %x1, 29
+  %x3 = xor i32 %x2, %y
+  %s1 = sub i32 %y, %x3
+  %s2 = sub i32 101, %s1
+  ret i32 %s2
+}
+
+; Mixes conservatively proven-defined operations (noundef param + !noundef load)
+; with unproven operations (raw load, unproven param) and i1 xor.
+define i32 @vm_div_isolation(i32 noundef %x, i32 %unproven, ptr %p) {
+entry:
+  %def_add = add i32 %x, 7
+  %raw = load i32, ptr %p, align 4
+  %unp_add1 = add i32 %raw, %x
+  %unp_add2 = add i32 %unproven, %def_add
+  %nd = load i32, ptr %p, align 4, !noundef !0
+  %def_xor = xor i32 %nd, %x
+  %cmp = icmp eq i32 %x, 0
+  %bit = xor i1 %cmp, true
+  %bit32 = zext i1 %bit to i32
+  %u3 = add i32 %unp_add1, %unp_add2
+  %u4 = xor i32 %u3, %def_xor
+  %out = add i32 %u4, %bit32
+  ret i32 %out
+}
+
+; Timed loop + branch witness comparing plain, VM, VM+diversify, VM+super, and both.
+define i64 @vm_div_timed(i64 noundef %x, i64 noundef %y, i32 noundef %rounds) {
+entry:
+  %k1 = add i64 %x, %y
+  %k2 = xor i64 %k1, 165
+  %k3 = sub i64 %k2, %x
+  %k4 = and i64 %k3, %y
+  %k5 = or i64 %k4, %x
+  %k6 = add i64 %k5, %k1
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %step ]
+  %acc = phi i64 [ %k6, %entry ], [ %next_acc, %step ]
+  %done = icmp uge i32 %i, %rounds
+  br i1 %done, label %exit, label %step
+
+step:
+  %t1 = add i64 %acc, %k1
+  %t2 = xor i64 %t1, %k2
+  %t3 = sub i64 %t2, %k3
+  %next_acc = add i64 %t3, 3
+  %next_i = add i32 %i, 1
+  br label %loop
+
+exit:
+  ret i64 %acc
+}
+
+!0 = !{}

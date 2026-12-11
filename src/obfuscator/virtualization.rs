@@ -49,6 +49,9 @@ struct VirtualizationStats {
     bswap_calls: u64,
     bitreverse_calls: u64,
     ctpop_calls: u64,
+    diversified_handlers: u64,
+    diversified_variants: u64,
+    diversified_sites: u64,
 }
 
 unsafe extern "C" {
@@ -56,6 +59,7 @@ unsafe extern "C" {
         function: LLVMValueRef,
         seed: u64,
         enable_superinstructions: u32,
+        enable_handler_diversify: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 }
@@ -75,12 +79,16 @@ struct Stats {
     bswap_calls: u64,
     bitreverse_calls: u64,
     ctpop_calls: u64,
+    diversified_handlers: u64,
+    diversified_variants: u64,
+    diversified_sites: u64,
 }
 
 pub fn apply<'ctx>(
     _context: &'ctx Context,
     module: &mut Module<'ctx>,
     superinstructions: bool,
+    handler_diversify: bool,
 ) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
@@ -89,7 +97,13 @@ pub fn apply<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(module, &mut rng, counts.as_mut(), superinstructions);
+    let result = transform_with(
+        module,
+        &mut rng,
+        counts.as_mut(),
+        superinstructions,
+        handler_diversify,
+    );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -99,11 +113,12 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
-                stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls
+                stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls,
+                stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -126,14 +141,21 @@ pub fn apply<'ctx>(
             stats.superinstructions, stats.superinstruction_handlers, stats.unfused_bytecode_records
         );
     }
+    if handler_diversify {
+        println!(
+            "        Diversified {} handler(s) ({} split variant(s)) across {} bytecode site(s)",
+            stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites
+        );
+    }
     Ok(())
 }
 
-fn transform(
+fn transform_with(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
     superinstructions: bool,
+    handler_diversify: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     // The bridge deletes its temporary candidate before returning, so no
@@ -156,6 +178,7 @@ fn transform(
                     function.as_value_ref(),
                     rng.random(),
                     u32::from(superinstructions),
+                    u32::from(handler_diversify),
                     &mut stats,
                 )
             };
@@ -189,7 +212,12 @@ fn transform(
                         && stats.bitreverse_calls <= stats.bytecode_records
                         && stats.ctpop_calls <= stats.bytecode_records
                         && stats.bswap_calls + stats.bitreverse_calls + stats.ctpop_calls
-                            <= stats.bytecode_records,
+                            <= stats.bytecode_records
+                        && stats.diversified_handlers <= if handler_diversify { 8 } else { 0 }
+                        && stats.diversified_handlers <= stats.handlers
+                        && stats.diversified_variants * 2 <= stats.diversified_handlers
+                        && stats.diversified_sites <= stats.bytecode_records
+                        && (stats.diversified_handlers == 0) == (stats.diversified_sites == 0),
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -205,6 +233,9 @@ fn transform(
                 total.bswap_calls += stats.bswap_calls;
                 total.bitreverse_calls += stats.bitreverse_calls;
                 total.ctpop_calls += stats.ctpop_calls;
+                total.diversified_handlers += stats.diversified_handlers;
+                total.diversified_variants += stats.diversified_variants;
+                total.diversified_sites += stats.diversified_sites;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -233,6 +264,15 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../../tests/vm_virtualization.ir");
     const VM_FUNCTIONS: [&str; 4] = ["vm_cycle", "vm_memory", "vm_width", "vm_calls"];
+
+    fn transform(
+        module: &mut Module<'_>,
+        rng: &mut impl RngExt,
+        counts: Option<&mut Counts>,
+        superinstructions: bool,
+    ) -> Result<Stats> {
+        transform_with(module, rng, counts, superinstructions, false)
+    }
 
     #[test]
     fn native_switch_source_widths_and_sparse_high_bits() {
@@ -588,6 +628,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         &mut bridge,
                     )
@@ -1506,7 +1547,7 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, &mut stats) },
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, &mut stats) },
             -1
         );
         let context = Context::create();
@@ -1516,6 +1557,19 @@ mod tests {
             unsafe {
                 lyra_virtualize_function(
                     module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
+                    2,
+                    0,
+                    &mut stats,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                lyra_virtualize_function(
+                    module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
                     0,
                     2,
                     &mut stats,
@@ -2566,6 +2620,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         &mut bridge,
                     )
                 };
@@ -2882,5 +2937,407 @@ mod tests {
                 assert_eq!(module.print_to_string(), before);
             }
         }
+    }
+
+    #[test]
+    fn handler_diversify_all_ops_and_widths_execute_identically() {
+        let ops: [(&str, fn(u64, u64, u64) -> u64); 5] = [
+            ("add", |a, b, m| a.wrapping_add(b) & m),
+            ("sub", |a, b, m| a.wrapping_sub(b) & m),
+            ("xor", |a, b, m| (a ^ b) & m),
+            ("and", |a, b, m| (a & b) & m),
+            ("or", |a, b, m| (a | b) & m),
+        ];
+        for width in [2u32, 3, 7, 8, 16, 31, 32, 33, 63, 64] {
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let high = 1u64 << (width - 1);
+            let samples: Vec<(u64, u64)> = if width <= 3 {
+                (0..=mask)
+                    .flat_map(|a| (0..=mask).map(move |b| (a, b)))
+                    .collect()
+            } else {
+                vec![
+                    (0, 0),
+                    (0, 1),
+                    (1, 0),
+                    (1, 1),
+                    (0, mask),
+                    (mask, 0),
+                    (mask, mask),
+                    (high, high),
+                    (high, high - 1),
+                    (high - 1, 1),
+                    (0x5555_5555_5555_5555 & mask, 0xaaaa_aaaa_aaaa_aaaa & mask),
+                    (0x1234_5678_9abc_def0 & mask, 0xfedc_ba98_7654_3210 & mask),
+                ]
+            };
+            for (op_name, oracle) in ops {
+                let trunc_a = if width == 64 {
+                    "%a = add i64 %x, 0".to_owned()
+                } else {
+                    format!("%a = trunc i64 %x to i{width}")
+                };
+                let trunc_b = if width == 64 {
+                    "%b = add i64 %y, 0".to_owned()
+                } else {
+                    format!("%b = trunc i64 %y to i{width}")
+                };
+                let zext_r = if width == 64 {
+                    "%out = add i64 %res, 0".to_owned()
+                } else {
+                    format!("%out = zext i{width} %res to i64")
+                };
+                let ir = format!(
+                    "define i64 @candidate(i64 noundef %x, i64 noundef %y) {{\nentry:\n\
+                     {trunc_a}\n{trunc_b}\n%res = {op_name} i{width} %a, %b\n\
+                     {zext_r}\nret i64 %out\n}}\n"
+                );
+                for seed in [0u64, 1, 42] {
+                    let context = Context::create();
+                    let mut module = parse(&context, &ir);
+                    util::set_native_test_target(&module);
+                    let stats = transform_with(
+                        &mut module,
+                        &mut StdRng::seed_from_u64(seed),
+                        None,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(stats.functions, 1);
+                    assert!(stats.diversified_handlers >= 1, "{op_name} i{width}");
+                    assert!(stats.diversified_sites >= 1, "{op_name} i{width}");
+                    let printed = module.print_to_string().to_string();
+                    assert!(printed.contains("vm.handler.div"), "{op_name} i{width}");
+                    assert!(!printed.contains("freeze"), "{op_name} i{width}");
+                    let engine = module
+                        .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                        .unwrap();
+                    unsafe {
+                        let f = engine
+                            .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("candidate")
+                            .unwrap();
+                        for &(a, b) in &samples {
+                            assert_eq!(
+                                f.call(a, b),
+                                oracle(a, b, mask),
+                                "{op_name} i{width} seed={seed} ({a:#x}, {b:#x})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handler_diversify_splits_repeated_shapes_into_distinct_variants() {
+        let ir = "\
+            define i32 @candidate(i32 noundef %x, i32 noundef %y) {\n\
+            entry:\n\
+              %s1 = add i32 %x, %y\n\
+              %s2 = add i32 %s1, 11\n\
+              %s3 = add i32 %s2, %x\n\
+              %s4 = add i32 %s3, %y\n\
+              ret i32 %s4\n\
+            }\n";
+        for seed in [0u64, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let stats = transform_with(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(stats.diversified_handlers, 2);
+            assert_eq!(stats.diversified_variants, 1);
+            assert_eq!(stats.diversified_sites, 4);
+            let func = module.get_function("candidate").unwrap();
+            let div_blocks: Vec<String> = func
+                .get_basic_blocks()
+                .into_iter()
+                .filter(|b| {
+                    b.get_name()
+                        .to_str()
+                        .unwrap_or("")
+                        .starts_with("vm.handler.div")
+                })
+                .map(|b| {
+                    b.get_instructions()
+                        .map(|i| format!("{:?}", i.get_opcode()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect();
+            assert_eq!(div_blocks.len(), 2);
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let f = engine
+                    .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("candidate")
+                    .unwrap();
+                for (x, y) in [
+                    (0u32, 0u32),
+                    (1, 2),
+                    (u32::MAX, 1),
+                    (0x8000_0000, 0x7fff_ffff),
+                ] {
+                    let expected = x
+                        .wrapping_add(y)
+                        .wrapping_add(11)
+                        .wrapping_add(x)
+                        .wrapping_add(y);
+                    assert_eq!(f.call(x, y), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handler_diversify_isolates_unproven_operands_and_i1() {
+        let ir = "\
+            define i32 @candidate(i32 noundef %x, i32 %unproven, ptr %p) {\n\
+            entry:\n\
+              %def_add = add i32 %x, 5\n\
+              %raw_load = load i32, ptr %p, align 4\n\
+              %unproven_add1 = add i32 %raw_load, %x\n\
+              %unproven_add2 = add i32 %unproven, %def_add\n\
+              %nd_load = load i32, ptr %p, align 4, !noundef !0\n\
+              %def_xor = xor i32 %nd_load, %x\n\
+              %cmp = icmp eq i32 %x, 0\n\
+              %bit = xor i1 %cmp, true\n\
+              %bit32 = zext i1 %bit to i32\n\
+              %mix1 = add i32 %unproven_add1, %unproven_add2\n\
+              %mix2 = xor i32 %mix1, %def_xor\n\
+              %out = add i32 %mix2, %bit32\n\
+              ret i32 %out\n\
+            }\n\
+            !0 = !{}\n";
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform_with(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        // Only %def_add and %def_xor have conservatively proven-defined operands (and width > 1).
+        assert_eq!(stats.diversified_handlers, 2);
+        assert_eq!(stats.diversified_variants, 0);
+        assert_eq!(stats.diversified_sites, 2);
+        let func = module.get_function("candidate").unwrap();
+        let ordinary_add_handlers = func
+            .get_basic_blocks()
+            .into_iter()
+            .filter(|b| {
+                let name = b.get_name().to_str().unwrap_or("");
+                name.starts_with("vm.handler")
+                    && !name.starts_with("vm.handler.div")
+                    && b.get_instructions()
+                        .filter(|i| i.get_opcode() == InstructionOpcode::Add)
+                        .count()
+                        == 2 // source add + vm.next add
+            })
+            .count();
+        assert_eq!(
+            ordinary_add_handlers, 1,
+            "unproven add sites must remain on an undiversified handler"
+        );
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(u32, u32, *const u32) -> u32>("candidate")
+                .unwrap();
+            for (x, u, mem) in [(0u32, 7u32, 13u32), (9, u32::MAX, 0x1234_5678)] {
+                let def_add = x.wrapping_add(5);
+                let u1 = mem.wrapping_add(x);
+                let u2 = u.wrapping_add(def_add);
+                let def_xor = mem ^ x;
+                let bit32 = u32::from(x != 0);
+                let expected = (u1.wrapping_add(u2) ^ def_xor).wrapping_add(bit32);
+                assert_eq!(f.call(x, u, &mem), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn handler_diversify_respects_budget_and_composes_with_superinstructions() {
+        // 10 distinct proven-defined shapes: 5 ops on i32 + 5 ops on i64 => cap at 8 diversified ops.
+        let capped_ir = "\
+            define i64 @candidate(i64 noundef %x, i64 noundef %y) {\n\
+            entry:\n\
+              %a1 = add i64 %x, %y\n\
+              %a2 = sub i64 %a1, %y\n\
+              %a3 = xor i64 %a2, %x\n\
+              %a4 = and i64 %a3, %y\n\
+              %a5 = or i64 %a4, %x\n\
+              %t1 = trunc i64 %a5 to i32\n\
+              %t2 = trunc i64 %y to i32\n\
+              %b1 = add i32 %t1, %t2\n\
+              %b2 = sub i32 %b1, %t2\n\
+              %b3 = xor i32 %b2, %t1\n\
+              %b4 = and i32 %b3, %t2\n\
+              %b5 = or i32 %b4, %t1\n\
+              %z = zext i32 %b5 to i64\n\
+              %out = add i64 %a5, %z\n\
+              ret i64 %out\n\
+            }\n";
+        for superinstructions in [false, true] {
+            for seed in [0u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, capped_ir);
+                util::set_native_test_target(&module);
+                let stats = transform_with(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    superinstructions,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                assert!(stats.diversified_handlers <= 8);
+                assert!(stats.diversified_handlers > 0);
+                assert!(stats.diversified_sites > 0);
+                if superinstructions {
+                    assert!(stats.superinstructions > 0);
+                }
+                let engine = module
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    let f = engine
+                        .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("candidate")
+                        .unwrap();
+                    for (x, y) in [
+                        (0u64, 0u64),
+                        (17, 42),
+                        (u64::MAX, 1),
+                        (0x8000_0000_0000_0001, 0x1234_5678_9abc_def0),
+                    ] {
+                        let a1 = x.wrapping_add(y);
+                        let a2 = a1.wrapping_sub(y);
+                        let a3 = a2 ^ x;
+                        let a4 = a3 & y;
+                        let a5 = a4 | x;
+                        let t1 = a5 as u32;
+                        let t2 = y as u32;
+                        let b1 = t1.wrapping_add(t2);
+                        let b2 = b1.wrapping_sub(t2);
+                        let b3 = b2 ^ t1;
+                        let b4 = b3 & t2;
+                        let b5 = b4 | t1;
+                        let expected = a5.wrapping_add(u64::from(b5));
+                        assert_eq!(
+                            f.call(x, y),
+                            expected,
+                            "super={superinstructions} seed={seed}"
+                        );
+                    }
+                }
+            }
+        }
+        // Non-commutative Forward=1 superinstruction: Second = sub(y, First)
+        let fwd1_ir = "\
+            define i32 @candidate(i32 noundef %x, i32 noundef %y) {\n\
+            entry:\n\
+              %p1 = add i32 %x, 9\n\
+              %p2 = sub i32 %y, %p1\n\
+              %p3 = xor i32 %p2, %x\n\
+              %p4 = sub i32 100, %p3\n\
+              ret i32 %p4\n\
+            }\n";
+        let context = Context::create();
+        let mut module = parse(&context, fwd1_ir);
+        util::set_native_test_target(&module);
+        let stats = transform_with(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.superinstructions, 2);
+        assert_eq!(stats.diversified_handlers, 2);
+        assert_eq!(stats.diversified_sites, 2);
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("candidate")
+                .unwrap();
+            for (x, y) in [
+                (0u32, 0u32),
+                (5, 20),
+                (u32::MAX, 3),
+                (0x7fff_ffff, 0x8000_0000),
+            ] {
+                let p1 = x.wrapping_add(9);
+                let p2 = y.wrapping_sub(p1);
+                let p3 = p2 ^ x;
+                let expected = 100u32.wrapping_sub(p3);
+                assert_eq!(f.call(x, y), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn handler_diversify_is_deterministic_and_preserves_legacy_output_when_off() {
+        let ir = "\
+            define i32 @candidate(i32 noundef %x, i32 noundef %y) {\n\
+            entry:\n\
+              %a = add i32 %x, %y\n\
+              %b = xor i32 %a, %x\n\
+              %c = sub i32 %b, %y\n\
+              %d = add i32 %c, 7\n\
+              ret i32 %d\n\
+            }\n";
+        let mut outputs = Vec::new();
+        for seed in [0u64, 1, 42] {
+            let context = Context::create();
+            let mut first = parse(&context, ir);
+            let mut second = parse(&context, ir);
+            let s1 = transform_with(
+                &mut first,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            let s2 = transform_with(
+                &mut second,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(first.print_to_string(), second.print_to_string());
+            assert_eq!(s1.diversified_handlers, s2.diversified_handlers);
+            assert_eq!(s1.diversified_variants, s2.diversified_variants);
+            assert_eq!(s1.diversified_sites, s2.diversified_sites);
+            outputs.push(first.print_to_string().to_string());
+        }
+        assert_ne!(outputs[0], outputs[1]);
+        assert_ne!(outputs[1], outputs[2]);
     }
 }

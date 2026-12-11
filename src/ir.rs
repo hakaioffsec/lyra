@@ -50,6 +50,9 @@ pub(crate) struct PassOptions {
     /// Fuse bounded adjacent VM operations; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_superinstructions: bool,
+    /// Diversify eligible proven-defined VM integer handlers; requires --virtualize.
+    #[arg(long)]
+    pub(crate) vm_handler_diversify: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -108,6 +111,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_superinstructions || self.virtualize,
             "--vm-superinstructions requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.vm_handler_diversify || self.virtualize,
+            "--vm-handler-diversify requires --virtualize"
         );
         anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
@@ -179,13 +186,14 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 17] {
+    fn switches(&self) -> [(bool, &'static str); 18] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
             (self.string_enc, "--string-enc"),
             (self.virtualize, "--virtualize"),
             (self.vm_superinstructions, "--vm-superinstructions"),
+            (self.vm_handler_diversify, "--vm-handler-diversify"),
             (self.function_clone, "--function-clone"),
             (self.block_outline, "--block-outline"),
             (self.opaque_predicates, "--opaque-predicates"),
@@ -476,7 +484,7 @@ fn process_file_as(
     }
     if passes.virtualize {
         obfuscator
-            .apply_virtualization(passes.vm_superinstructions)
+            .apply_virtualization(passes.vm_superinstructions, passes.vm_handler_diversify)
             .context("VM virtualization failed")?;
     }
     if passes.function_clone {
@@ -746,6 +754,7 @@ mod tests {
                 profile.to_str().unwrap(),
                 "--import-map=target=anchor",
                 "--vm-superinstructions",
+                "--vm-handler-diversify",
                 "--constant-blind",
                 "--include-function",
                 "--leading-hyphen",
@@ -760,6 +769,7 @@ mod tests {
                 args.passes.import_obfuscate
                     && args.passes.virtualize
                     && args.passes.vm_superinstructions
+                    && args.passes.vm_handler_diversify
                     && args.passes.constant_blind
             );
             assert_eq!(args.passes.import_map[0].symbol, "target");
@@ -777,10 +787,14 @@ mod tests {
             .unwrap();
             assert_eq!(resolved.include_function, args.passes.include_function);
             assert_eq!(resolved.exclude_function, args.passes.exclude_function);
-            assert!(resolved.vm_superinstructions && resolved.import_obfuscate);
+            assert!(
+                resolved.vm_superinstructions
+                    && resolved.vm_handler_diversify
+                    && resolved.import_obfuscate
+            );
         }
         // A CLI-enabled pass may also satisfy a profile-side dependency.
-        fs::write(&profile, r#"{"version":1,"seed":1,"passes":["vm-superinstructions"],"import-map":["target=anchor"]}"#).unwrap();
+        fs::write(&profile, r#"{"version":1,"seed":1,"passes":["vm-superinstructions","vm-handler-diversify"],"import-map":["target=anchor"]}"#).unwrap();
         let mut args = IrArgs::try_parse_from([
             "lyra ir",
             "--input",
@@ -794,7 +808,11 @@ mod tests {
         ])
         .unwrap();
         args.passes.resolve_profile(None).unwrap();
-        assert!(args.passes.vm_superinstructions && args.passes.virtualize);
+        assert!(
+            args.passes.vm_superinstructions
+                && args.passes.vm_handler_diversify
+                && args.passes.virtualize
+        );
     }
 
     #[test]
@@ -810,6 +828,7 @@ mod tests {
             serde_json::json!({"version":1,"seed":7,"passes":["--mba"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["mba","mba"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["vm-superinstructions"]}),
+            serde_json::json!({"version":1,"seed":7,"passes":["vm-handler-diversify"]}),
             serde_json::json!({"version":1,"seed":7,"passes":["import-obfuscate"],"import-map":["target=target"]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"include-functions":[""]}),
             serde_json::json!({"version":1,"seed":7,"passes":[],"exclude-functions":["nul\u{0}name"]}),

@@ -43,6 +43,9 @@ struct VirtualizationStats {
   uint64_t bswap_calls;
   uint64_t bitreverse_calls;
   uint64_t ctpop_calls;
+  uint64_t diversified_handlers;
+  uint64_t diversified_variants;
+  uint64_t diversified_sites;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -64,6 +67,8 @@ constexpr unsigned MaxOperands = 12;
 constexpr unsigned MaxSwitchCases = 16;
 constexpr unsigned MaxSuperinstructions = 16;
 constexpr unsigned MaxSuperinstructionHandlers = 8;
+constexpr unsigned MaxDiversifiedOps = 8;
+constexpr unsigned MaxDiversifiedVariants = 2;
 
 bool safeType(Type *T) {
   if (auto *I = dyn_cast<IntegerType>(T))
@@ -220,6 +225,87 @@ bool superBinary(const Instruction &I) {
   default:
     return false;
   }
+}
+
+bool isDefinedValue(const Value *V,
+                    const SmallPtrSetImpl<const Value *> &Defined) {
+  return isa<ConstantInt>(V) || Defined.contains(V);
+}
+
+bool resultIsDefined(const Instruction &I,
+                     const SmallPtrSetImpl<const Value *> &Defined) {
+  if (!I.getType()->isIntegerTy())
+    return false;
+  LLVMValueRef Raw = wrap(&I);
+  switch (I.getOpcode()) {
+  case Instruction::Load:
+    return I.hasMetadata(LLVMContext::MD_noundef);
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Mul:
+  case Instruction::Trunc:
+    if (LLVMGetNSW(Raw) != 0 || LLVMGetNUW(Raw) != 0)
+      return false;
+    break;
+  case Instruction::Or:
+    if (LLVMGetIsDisjoint(Raw) != 0)
+      return false;
+    break;
+  case Instruction::ZExt:
+    if (LLVMGetNNeg(Raw) != 0)
+      return false;
+    break;
+  case Instruction::ICmp:
+    if (LLVMGetICmpSameSign(Raw) != 0)
+      return false;
+    break;
+  case Instruction::Shl: {
+    if (LLVMGetNSW(Raw) != 0 || LLVMGetNUW(Raw) != 0)
+      return false;
+    if (I.getType()->getIntegerBitWidth() <= 1)
+      return false;
+    const auto *Amount = dyn_cast<ConstantInt>(I.getOperand(1));
+    if (!Amount || !Amount->isOne())
+      return false;
+    break;
+  }
+  case Instruction::And:
+  case Instruction::Xor:
+  case Instruction::SExt:
+  case Instruction::Select:
+  case Instruction::PHI:
+  case Instruction::Freeze:
+    break;
+  default:
+    return false;
+  }
+  for (const Use &U : I.operands()) {
+    const Value *V = U.get();
+    if (!V->getType()->isIntegerTy() || !isDefinedValue(V, Defined))
+      return false;
+  }
+  return true;
+}
+
+bool isDiversifiableBinary(const Instruction &I,
+                           const SmallPtrSetImpl<const Value *> &Defined) {
+  switch (I.getOpcode()) {
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Xor:
+  case Instruction::And:
+  case Instruction::Or:
+    break;
+  default:
+    return false;
+  }
+  const auto *Ty = dyn_cast<IntegerType>(I.getType());
+  if (!Ty || Ty->getBitWidth() < 2 || Ty->getBitWidth() > 64)
+    return false;
+  if (I.hasMetadataOtherThanDebugLoc())
+    return false;
+  return isDefinedValue(I.getOperand(0), Defined) &&
+         isDefinedValue(I.getOperand(1), Defined);
 }
 
 bool scalarCast(unsigned Op) {
@@ -379,6 +465,10 @@ struct Handler {
   uint32_t Opcode = 0;
   Instruction *Second = nullptr;
   unsigned Forward = 0;
+  bool DiversifyFirst = false;
+  bool DiversifySecond = false;
+  unsigned Variant = 0;
+  unsigned PrimaryHandler = 0;
 };
 struct Record {
   unsigned HandlerIndex;
@@ -393,6 +483,9 @@ struct Edge {
 
 struct Plan {
   Function &F;
+  bool EnableHandlerDiversify = false;
+  SmallPtrSet<const Value *, 32> Defined;
+  DenseMap<unsigned, unsigned> VariantCursor;
   std::vector<Pool> Pools;
   DenseMap<Value *, Register> Registers;
   DenseMap<PHINode *, Register> Scratch;
@@ -406,6 +499,10 @@ struct Plan {
   SmallPtrSet<Instruction *, 16> FusionSeconds;
   unsigned Superinstructions = 0;
   unsigned SuperinstructionHandlers = 0;
+  unsigned DiversifiedOps = 0;
+  unsigned DiversifiedHandlers = 0;
+  unsigned DiversifiedVariants = 0;
+  unsigned DiversifiedSites = 0;
   unsigned Slots = 0;
   unsigned Switches = 0;
   unsigned SwitchCases = 0;
@@ -414,8 +511,35 @@ struct Plan {
   unsigned CtpopCalls = 0;
   Reason Failure = Success;
 
-  explicit Plan(Function &F) : F(F) {}
+  explicit Plan(Function &F, bool EnableHandlerDiversify = false)
+      : F(F), EnableHandlerDiversify(EnableHandlerDiversify) {}
 
+  void computeDefined() {
+    for (const Argument &A : F.args()) {
+      if (A.getType()->isIntegerTy() && A.hasAttribute(Attribute::NoUndef))
+        Defined.insert(&A);
+    }
+    SmallVector<const Instruction *, 64> Worklist;
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        if (resultIsDefined(I, Defined)) {
+          Defined.insert(&I);
+          Worklist.push_back(&I);
+        }
+      }
+    }
+    while (!Worklist.empty()) {
+      const Instruction *Cur = Worklist.pop_back_val();
+      for (const User *U : Cur->users()) {
+        const auto *UI = dyn_cast<Instruction>(U);
+        if (UI && UI->getType()->isIntegerTy() && !Defined.contains(UI) &&
+            resultIsDefined(*UI, Defined)) {
+          Defined.insert(UI);
+          Worklist.push_back(UI);
+        }
+      }
+    }
+  }
   Register allocate(Type *T) {
     if (Slots == MaxRegisters) {
       Failure = RegisterBudget;
@@ -445,11 +569,49 @@ struct Plan {
     for (unsigned H = 0; H != Handlers.size(); ++H) {
       const Handler &Old = Handlers[H];
       if (Old.K == K && Old.Ty == T &&
-          (K != Kind::Operation || sameOperation(*Old.Source, *I)))
+          (K != Kind::Operation ||
+           (!Old.DiversifyFirst && sameOperation(*Old.Source, *I))))
         return H;
     }
     Handlers.push_back({K, I, T, 0});
     return Handlers.size() - 1;
+  }
+
+  unsigned diversifiedOperationHandler(Instruction &I) {
+    SmallVector<unsigned, MaxDiversifiedVariants> Existing;
+    for (unsigned H = 0; H != Handlers.size(); ++H) {
+      const Handler &Old = Handlers[H];
+      if (Old.K == Kind::Operation && Old.DiversifyFirst &&
+          sameOperation(*Old.Source, I))
+        Existing.push_back(H);
+    }
+    if (Existing.empty()) {
+      if (DiversifiedOps + 1 > MaxDiversifiedOps)
+        return handler(Kind::Operation, &I);
+      Handler NewH{Kind::Operation, &I, nullptr, 0};
+      NewH.DiversifyFirst = true;
+      NewH.Variant = 0;
+      Handlers.push_back(NewH);
+      ++DiversifiedOps;
+      ++DiversifiedHandlers;
+      return Handlers.size() - 1;
+    }
+    if (Existing.size() < MaxDiversifiedVariants &&
+        DiversifiedOps + 1 <= MaxDiversifiedOps) {
+      Handler NewH{Kind::Operation, &I, nullptr, 0};
+      NewH.DiversifyFirst = true;
+      NewH.Variant = Existing.size();
+      NewH.PrimaryHandler = Existing[0];
+      Handlers.push_back(NewH);
+      ++DiversifiedOps;
+      ++DiversifiedHandlers;
+      ++DiversifiedVariants;
+      return Handlers.size() - 1;
+    }
+    unsigned &Cursor = VariantCursor[Existing[0]];
+    unsigned Pick = Existing[Cursor % Existing.size()];
+    ++Cursor;
+    return Pick;
   }
 
   unsigned append(unsigned H) {
@@ -494,10 +656,18 @@ struct Plan {
         } else {
           continue;
         }
+        bool DivFirst = false;
+        bool DivSecond = false;
+        if (EnableHandlerDiversify && K == Kind::SuperBinary) {
+          DivFirst = isDiversifiableBinary(I, Defined);
+          DivSecond = isDiversifiableBinary(*Second, Defined);
+        }
         unsigned H = 0;
         for (; H != Handlers.size(); ++H) {
           const Handler &Old = Handlers[H];
           if (Old.K == K && Old.Forward == Forward &&
+              Old.DiversifyFirst == DivFirst &&
+              Old.DiversifySecond == DivSecond &&
               sameOperation(*Old.Source, I) &&
               sameOperation(*Old.Second, *Second))
             break;
@@ -505,8 +675,40 @@ struct Plan {
         if (H == Handlers.size()) {
           if (SuperinstructionHandlers == MaxSuperinstructionHandlers)
             continue;
-          Handlers.push_back({K, &I, nullptr, 0, Second, Forward});
-          ++SuperinstructionHandlers;
+          unsigned OpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
+          if (OpsNeeded > 0 && DiversifiedOps + OpsNeeded > MaxDiversifiedOps) {
+            if (DivFirst && DivSecond &&
+                DiversifiedOps + 1 <= MaxDiversifiedOps) {
+              DivSecond = false;
+              OpsNeeded = 1;
+            } else {
+              DivFirst = false;
+              DivSecond = false;
+              OpsNeeded = 0;
+            }
+            for (unsigned E = 0; E != Handlers.size(); ++E) {
+              const Handler &Old = Handlers[E];
+              if (Old.K == K && Old.Forward == Forward &&
+                  Old.DiversifyFirst == DivFirst &&
+                  Old.DiversifySecond == DivSecond &&
+                  sameOperation(*Old.Source, I) &&
+                  sameOperation(*Old.Second, *Second)) {
+                H = E;
+                break;
+              }
+            }
+          }
+          if (H == Handlers.size()) {
+            Handler NewH{K, &I, nullptr, 0, Second, Forward};
+            NewH.DiversifyFirst = DivFirst;
+            NewH.DiversifySecond = DivSecond;
+            Handlers.push_back(NewH);
+            ++SuperinstructionHandlers;
+            if (OpsNeeded > 0) {
+              DiversifiedOps += OpsNeeded;
+              ++DiversifiedHandlers;
+            }
+          }
         }
         FusionStarts.insert({&I, H});
         FusionSeconds.insert(Second);
@@ -628,6 +830,8 @@ struct Plan {
         if (Fusion != FusionStarts.end()) {
           unsigned R = append(Fusion->second);
           const Handler &H = Handlers[Fusion->second];
+          if (H.DiversifyFirst || H.DiversifySecond)
+            ++DiversifiedSites;
           Instruction *Second = I.getNextNode();
           Records[R].Words[2] = reg(I.getOperand(0)).Index;
           Records[R].Words[3] = reg(I.getOperand(1)).Index;
@@ -674,7 +878,13 @@ struct Plan {
         } else if (isa<UnreachableInst>(I)) {
           append(handler(Kind::Unreachable));
         } else {
-          unsigned R = append(handler(Kind::Operation, &I));
+          unsigned HIdx =
+              (EnableHandlerDiversify && isDiversifiableBinary(I, Defined))
+                  ? diversifiedOperationHandler(I)
+                  : handler(Kind::Operation, &I);
+          unsigned R = append(HIdx);
+          if (Handlers[HIdx].DiversifyFirst)
+            ++DiversifiedSites;
           if (!I.getType()->isVoidTy())
             Records[R].Words[1] = reg(&I).Index;
           for (unsigned O = 0; O != I.getNumOperands(); ++O)
@@ -788,7 +998,7 @@ struct Plan {
       }
     }
     return !Records.empty() && Records.size() <= MaxRecords &&
-           Slots <= MaxRegisters;
+           Slots <= MaxRegisters && DiversifiedOps <= MaxDiversifiedOps;
   }
 };
 
@@ -798,6 +1008,154 @@ uint64_t nextRandom(uint64_t &State) {
   Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
   Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
   return Z ^ (Z >> 31);
+}
+
+// Seeded 2-variable linear MBA synthesis matching advanced_mba.rs: choose
+// three free Boolean basis masks with nonzero small coefficients and solve the
+// four minterm residuals so every bit row matches the source operation mod 2^W.
+uint64_t coeffModWidth(int64_t C, unsigned Width) {
+  uint64_t Raw = static_cast<uint64_t>(C);
+  return Width < 64 ? (Raw & ((UINT64_C(1) << Width) - 1)) : Raw;
+}
+
+void synthesizeLinearMba(unsigned Opcode, unsigned Width, uint64_t &DivSeed,
+                         const std::array<int64_t, 16> *Avoid,
+                         std::array<int64_t, 16> &OutCoeffs) {
+  static constexpr std::array<uint8_t, 10> BaseFree = {3,  5,  6,  7,  9,
+                                                       10, 11, 12, 13, 14};
+  static constexpr std::array<int64_t, 14> Palette = {
+      -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7};
+  std::array<int64_t, 4> BaseResidual{};
+  switch (Opcode) {
+  case Instruction::Add:
+    BaseResidual = {0, 1, 1, 2};
+    break;
+  case Instruction::Sub:
+    BaseResidual = {0, -1, 1, 0};
+    break;
+  case Instruction::Xor:
+    BaseResidual = {0, 1, 1, 0};
+    break;
+  case Instruction::And:
+    BaseResidual = {0, 0, 0, 1};
+    break;
+  case Instruction::Or:
+    BaseResidual = {0, 1, 1, 1};
+    break;
+  default:
+    llvm_unreachable("diversified binary handler restricted to add/sub/xor/and/or");
+  }
+
+  std::array<int64_t, 16> Best{};
+  for (unsigned Attempt = 0; Attempt != 16; ++Attempt) {
+    std::array<uint8_t, 10> Masks = BaseFree;
+    for (unsigned I = Masks.size() - 1; I > 0; --I) {
+      unsigned J = static_cast<unsigned>(nextRandom(DivSeed) % (I + 1));
+      std::swap(Masks[I], Masks[J]);
+    }
+    std::array<int64_t, 4> Residual = BaseResidual;
+    std::array<int64_t, 16> Coeffs{};
+    for (unsigned K = 0; K != 3; ++K) {
+      uint8_t Mask = Masks[K];
+      int64_t C = Palette[nextRandom(DivSeed) % Palette.size()];
+      Coeffs[Mask] = C;
+      for (unsigned Row = 0; Row != 4; ++Row)
+        Residual[Row] -= C * static_cast<int64_t>((Mask >> Row) & 1);
+    }
+    for (unsigned Row = 0; Row != 4; ++Row)
+      Coeffs[1u << Row] = Residual[Row];
+
+    unsigned Active = 0;
+    bool Differs = (Avoid == nullptr);
+    for (unsigned M = 0; M != 16; ++M) {
+      uint64_t Norm = coeffModWidth(Coeffs[M], Width);
+      if (Norm != 0)
+        ++Active;
+      if (Avoid && Norm != coeffModWidth((*Avoid)[M], Width))
+        Differs = true;
+    }
+    Best = Coeffs;
+    if (Active >= 2 && Differs)
+      break;
+  }
+  OutCoeffs = Best;
+}
+
+Value *emitBooleanMask(unsigned Mask, IRBuilder<> &B,
+                       std::array<Value *, 16> &Cache) {
+  if (Cache[Mask])
+    return Cache[Mask];
+  unsigned Left = 0;
+  unsigned Right = 0;
+  unsigned Op = 0;
+  switch (Mask) {
+  case 1:  Left = 14; Op = Instruction::Xor; break;
+  case 2:  Left = 3;  Right = 10; Op = Instruction::And; break;
+  case 3:  Left = 12; Op = Instruction::Xor; break;
+  case 4:  Left = 12; Right = 5;  Op = Instruction::And; break;
+  case 5:  Left = 10; Op = Instruction::Xor; break;
+  case 6:  Left = 12; Right = 10; Op = Instruction::Xor; break;
+  case 7:  Left = 8;  Op = Instruction::Xor; break;
+  case 8:  Left = 12; Right = 10; Op = Instruction::And; break;
+  case 9:  Left = 6;  Op = Instruction::Xor; break;
+  case 11: Left = 3;  Right = 10; Op = Instruction::Or;  break;
+  case 13: Left = 12; Right = 5;  Op = Instruction::Or;  break;
+  case 14: Left = 12; Right = 10; Op = Instruction::Or;  break;
+  default:
+    llvm_unreachable("leaf Boolean values must be pre-cached");
+  }
+  Value *LHS = emitBooleanMask(Left, B, Cache);
+  Value *Res = nullptr;
+  if (Right != 0) {
+    Value *RHS = emitBooleanMask(Right, B, Cache);
+    if (Op == Instruction::And)
+      Res = B.CreateAnd(LHS, RHS);
+    else if (Op == Instruction::Or)
+      Res = B.CreateOr(LHS, RHS);
+    else
+      Res = B.CreateXor(LHS, RHS);
+  } else {
+    Res = B.CreateNot(LHS);
+  }
+  Cache[Mask] = Res;
+  return Res;
+}
+
+Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
+                             Value *RHS, uint64_t &DivSeed,
+                             const std::array<int64_t, 16> *Avoid,
+                             std::array<int64_t, 16> *OutCoeffs) {
+  auto *Ty = cast<IntegerType>(LHS->getType());
+  unsigned Width = Ty->getBitWidth();
+  std::array<int64_t, 16> Coeffs{};
+  synthesizeLinearMba(Opcode, Width, DivSeed, Avoid, Coeffs);
+  if (OutCoeffs)
+    *OutCoeffs = Coeffs;
+  std::array<uint8_t, 7> ActiveMasks{};
+  unsigned Terms = 0;
+  for (unsigned M = 0; M != 16; ++M) {
+    if (coeffModWidth(Coeffs[M], Width) != 0)
+      ActiveMasks[Terms++] = static_cast<uint8_t>(M);
+  }
+  for (unsigned I = Terms; I > 1; --I) {
+    unsigned J = static_cast<unsigned>(nextRandom(DivSeed) % I);
+    std::swap(ActiveMasks[I - 1], ActiveMasks[J]);
+  }
+  std::array<Value *, 16> Cache{};
+  Cache[12] = LHS;
+  Cache[10] = RHS;
+  Value *Sum = nullptr;
+  for (unsigned I = 0; I != Terms; ++I) {
+    uint8_t Mask = ActiveMasks[I];
+    Value *BoolVal = emitBooleanMask(Mask, B, Cache);
+    uint64_t Norm = coeffModWidth(Coeffs[Mask], Width);
+    Value *Term =
+        (Norm == 1)
+            ? BoolVal
+            : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+    Sum = Sum ? B.CreateAdd(Sum, Term) : Term;
+  }
+  return Sum;
 }
 
 struct Candidate {
@@ -897,10 +1255,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // No source value can create an arbitrary PC or modify immutable bytecode.
   B.CreateUnreachable();
 
-  for (const Handler &H : P.Handlers) {
+  uint64_t DivSeed = Seed ^ UINT64_C(0x564d484449563130);
+  if (P.EnableHandlerDiversify)
+    nextRandom(DivSeed);
+  std::vector<std::array<int64_t, 16>> HandlerCoeffs(P.Handlers.size());
+  std::vector<bool> HasCoeffs(P.Handlers.size(), false);
+
+  for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
+    const Handler &H = P.Handlers[HIdx];
     const char *Name = H.K == Kind::SuperBinary ? "vm.super.binary" :
                        H.K == Kind::SuperBranch ? "vm.super.branch" :
-                                                 "vm.handler";
+                       (H.K == Kind::Operation && H.DiversifyFirst)
+                           ? "vm.handler.div"
+                           : "vm.handler";
     BasicBlock *Block = BasicBlock::Create(C, Name, &T);
     Switch->addCase(B.getInt32(H.Opcode), Block);
     B.SetInsertPoint(Block);
@@ -908,28 +1275,49 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     switch (H.K) {
     case Kind::SuperBinary:
     case Kind::SuperBranch: {
-      Instruction *First = H.Source->clone();
-      First->setDebugLoc(DebugLoc());
-      First->dropDbgRecords();
-      for (unsigned O = 0; O != 2; ++O)
-        First->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(),
-                                    Field(2 + O)));
-      B.Insert(First);
-      Instruction *Second = H.Second->clone();
-      Second->setDebugLoc(DebugLoc());
-      Second->dropDbgRecords();
+      Value *FirstVal = nullptr;
+      if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
+        Value *Op0 = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
+        Value *Op1 = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
+        FirstVal = emitDiversifiedBinary(B, H.Source->getOpcode(), Op0, Op1,
+                                         DivSeed, nullptr, nullptr);
+      } else {
+        Instruction *First = H.Source->clone();
+        First->setDebugLoc(DebugLoc());
+        First->dropDbgRecords();
+        for (unsigned O = 0; O != 2; ++O)
+          First->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(),
+                                       Field(2 + O)));
+        B.Insert(First);
+        FirstVal = First;
+      }
       if (H.K == Kind::SuperBinary) {
-        Second->setOperand(H.Forward, First);
-        Second->setOperand(1 - H.Forward,
-                          ReadReg(Second->getType(), Field(4)));
-        B.Insert(Second);
-        B.CreateStore(Second, Address(Second->getType(), Field(1)));
+        Value *Other = ReadReg(H.Second->getType(), Field(4));
+        Value *ResVal = nullptr;
+        if (H.DiversifySecond) {
+          Value *LHS = (H.Forward == 0) ? FirstVal : Other;
+          Value *RHS = (H.Forward == 0) ? Other : FirstVal;
+          ResVal = emitDiversifiedBinary(B, H.Second->getOpcode(), LHS, RHS,
+                                         DivSeed, nullptr, nullptr);
+        } else {
+          Instruction *Second = H.Second->clone();
+          Second->setDebugLoc(DebugLoc());
+          Second->dropDbgRecords();
+          Second->setOperand(H.Forward, FirstVal);
+          Second->setOperand(1 - H.Forward, Other);
+          B.Insert(Second);
+          ResVal = Second;
+        }
+        B.CreateStore(ResVal, Address(H.Second->getType(), Field(1)));
         Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
       } else {
+        Instruction *Second = H.Second->clone();
+        Second->setDebugLoc(DebugLoc());
+        Second->dropDbgRecords();
         Value *TruePC = Field(4);
         Value *FalsePC = Field(5);
         auto *Branch = cast<CondBrInst>(Second);
-        Branch->setCondition(First);
+        Branch->setCondition(FirstVal);
         BasicBlock *Taken = BasicBlock::Create(C, "vm.taken", &T);
         BasicBlock *NotTaken = BasicBlock::Create(C, "vm.not_taken", &T);
         Branch->setSuccessor(0, Taken);
@@ -946,6 +1334,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::Operation: {
+      if (H.DiversifyFirst) {
+        Value *LHS = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
+        Value *RHS = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
+        const std::array<int64_t, 16> *Avoid =
+            (H.Variant > 0 && HasCoeffs[H.PrimaryHandler])
+                ? &HandlerCoeffs[H.PrimaryHandler]
+                : nullptr;
+        Value *Res = emitDiversifiedBinary(B, H.Source->getOpcode(), LHS, RHS,
+                                           DivSeed, Avoid,
+                                           &HandlerCoeffs[HIdx]);
+        HasCoeffs[HIdx] = true;
+        B.CreateStore(Res, Address(H.Source->getType(), Field(1)));
+        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+        break;
+      }
       Instruction *Clone = H.Source->clone();
       Clone->setDebugLoc(DebugLoc());
       Clone->dropDbgRecords();
@@ -1010,11 +1413,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint64_t Seed,
                                            uint32_t EnableSuperinstructions,
+                                           uint32_t EnableHandlerDiversify,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
-  if (!FunctionRef || EnableSuperinstructions > 1)
+  if (!FunctionRef || EnableSuperinstructions > 1 || EnableHandlerDiversify > 1)
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -1059,7 +1463,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (Reachable.size() != F->size())
     return Skip(UnreachableBlock);
 
-  Plan P(*F);
+  Plan P(*F, EnableHandlerDiversify != 0);
+  if (EnableHandlerDiversify)
+    P.computeDefined();
   if (EnableSuperinstructions)
     P.selectSuperinstructions();
   Reason R = P.prepare();
@@ -1093,6 +1499,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   F->addFnAttr("lyra.vm");
   if (P.Superinstructions)
     F->addFnAttr("lyra.vm.superinstructions", std::to_string(P.Superinstructions));
+  if (P.DiversifiedHandlers)
+    F->addFnAttr("lyra.vm.diversified_handlers",
+                 std::to_string(P.DiversifiedHandlers));
   Stats->bytecode_records = P.Records.size();
   Stats->register_slots = P.Slots;
   Stats->handlers = P.Handlers.size();
@@ -1105,5 +1514,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->bswap_calls = P.BswapCalls;
   Stats->bitreverse_calls = P.BitreverseCalls;
   Stats->ctpop_calls = P.CtpopCalls;
+  Stats->diversified_handlers = P.DiversifiedHandlers;
+  Stats->diversified_variants = P.DiversifiedVariants;
+  Stats->diversified_sites = P.DiversifiedSites;
   return 1;
 }
