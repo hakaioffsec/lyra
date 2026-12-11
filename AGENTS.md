@@ -39,6 +39,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `scripts/check_startup_policy.py`, `tests/string_tls.c`, `tests/string_preinit.c`: startup safety.
 - `test_project/`, `test_dll_project/`, `test_workspace_project/`: portable Cargo fixtures.
 - `scripts/measure_passes.py`: optional cost/coverage measurements, not a correctness substitute.
+- `scripts/eval_analysis_impact.py`, `tests/heldout_analysis/`: reproducible held-out behavioral oracle, raw-artifact/disassembly/`opt -O3` retention probes, blinded task export, and provenance-checked response grading.
 
 ## Toolchain and compiler patch
 

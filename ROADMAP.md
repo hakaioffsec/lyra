@@ -317,8 +317,11 @@ These notices are not implementation, compatibility or analysis-resistance evide
   Broader versioning/interposition/reexport or startup-context support requires a
   new explicit contract, not silent fallback, lifetime extension, or attribute weakening.
 - Evaluate analysis impact with reproducible tools and held-out behavioral
-  checks. Changed hashes, larger disassembly, and tool failures are not proof
-  of increased resistance.
+  checks (`scripts/eval_analysis_impact.py`, `tests/heldout_analysis/`). Static
+  metrics, raw-artifact scans, `opt -O3` probes, changed hashes, larger
+  disassembly, and tool failures measure persistence and disruption, not proof
+  of LLM or human analysis resistance; pair exported blinded task packets with
+  recorded models, tools, budgets, and `--grade-responses` scoring.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

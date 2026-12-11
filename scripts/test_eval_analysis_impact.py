@@ -1,0 +1,165 @@
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for the reproducible held-out analysis-impact harness."""
+
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+import eval_analysis_impact as eai
+
+
+class EvalAnalysisImpactTests(unittest.TestCase):
+    def test_expected_oracle_is_deterministic(self):
+        first = eai.expected_heldout_oracle()
+        second = eai.expected_heldout_oracle()
+        self.assertEqual(first, second)
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(first[key], r"^[0-9a-f]{8}$")
+        self.assertNotEqual(first["tok0"], first["tok1"])
+
+    def test_scan_raw_artifacts_detects_strings_sbox_and_magic(self):
+        sbox_bytes = b"".join(struct.pack("<I", w) for w in eai.SBOX[:4])
+        raw = (
+            b"\x00" + eai.CANARY_STRINGS[0].encode("ascii") + b"\x00"
+            + sbox_bytes
+            + struct.pack("<I", 0x9E3779B9)
+        )
+        res = eai.scan_raw_artifacts(
+            raw,
+            "mov w8, #0xface\nmovk w8, #0xfeed, lsl #16\n",
+        )
+        self.assertEqual(res["canary_strings_exposed"], 1)
+        self.assertEqual(res["recovered_canary_strings"], [eai.CANARY_STRINGS[0]])
+        self.assertTrue(res["sbox_plaintext_exposed"])
+        self.assertIn("0x9e3779b9", res["exposed_magic_constants"])
+        self.assertIn("0xfeedface", res["exposed_magic_constants"])
+
+        hidden = eai.scan_raw_artifacts(b"\xaa" * 64, "add w0, w0, w1\nret\n")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
+    def test_parse_disassembly_metrics_arm64_and_x86_64(self):
+        arm_disasm = """\
+0000000000000000 <_heldout_state_machine>:
+0000000000000000 <ltmp0>:
+       0: 52800008  mov w8, #0x0
+       4: 14000002  b 0xc <_heldout_state_machine+0xc>
+       8: d61f0100  br x8
+       c: 94000000  bl 0x10 <_helper_mix_a>
+      10: d65f03c0  ret
+"""
+        m_arm = eai.parse_disassembly_metrics(arm_disasm)
+        self.assertEqual(m_arm["total_instructions"], 5)
+        self.assertEqual(m_arm["total_branches"], 2)
+        self.assertEqual(m_arm["total_indirect_branches"], 1)
+        self.assertEqual(m_arm["total_calls"], 1)
+        self.assertIn("heldout_state_machine", m_arm["witness_symbols"])
+        self.assertEqual(m_arm["witness_symbols"]["heldout_state_machine"]["instructions"], 5)
+
+        x86_disasm = """\
+0000000000000000 <heldout_token_check>:
+       0: 89 f8                 mov eax, edi
+       2: 74 05                 je 0x9
+       4: ff e0                 jmp *%rax
+       6: e8 00 00 00 00        callq 0xb
+       b: c3                    retq
+"""
+        m_x86 = eai.parse_disassembly_metrics(x86_disasm)
+        self.assertEqual(m_x86["total_instructions"], 5)
+        self.assertEqual(m_x86["total_branches"], 2)
+        self.assertEqual(m_x86["total_indirect_branches"], 1)
+        self.assertEqual(m_x86["total_calls"], 1)
+        self.assertIn("heldout_token_check", m_x86["witness_symbols"])
+
+    def test_count_ir_function_instructions(self):
+        ir = """\
+define i32 @probe_add32(i32 %a, i32 %b) {
+entry:
+  ; comment
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+"""
+        counts = eai.count_ir_function_instructions(ir)
+        self.assertEqual(counts, {"probe_add32": 2})
+
+    def test_blinded_export_and_grading_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            disasm_path = out_dir / "plain.disasm"
+            disasm_path.write_text(
+                f"{out_dir}/plain/heldout.o: file format mach-o arm64\n"
+                "0000000000000000 <_heldout_state_machine>:\n"
+                "       0: d65f03c0  ret\n",
+                encoding="utf-8",
+            )
+            oracle = eai.expected_heldout_oracle()
+            report = {
+                "oracle": oracle,
+                "profiles": {
+                    "plain": {
+                        "runtime_ratio_vs_no_pass": 1.0,
+                        "text_ratio_vs_no_pass": 1.0,
+                        "static_recovery": {
+                            "recovered_canary_strings": [eai.CANARY_STRINGS[0]],
+                        },
+                        "artifacts": {"disassembly": str(disasm_path)},
+                    }
+                },
+            }
+            exported = eai.export_blinded_tasks(report, out_dir, seed=42)
+            packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
+            self.assertNotIn("plain", json.dumps(packet))
+            self.assertNotIn(str(out_dir), packet["disassembly"])
+
+            key_path = Path(exported["private_answer_key"])
+            vid = packet["variant_id"]
+
+            # Missing provenance must fail.
+            bad_resp = out_dir / "bad.json"
+            bad_resp.write_text(json.dumps({"model": "test", "answers": {vid: {}}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                eai.grade_responses(bad_resp, key_path)
+
+            # Valid provenance and exact answers score 100%.
+            good_resp = out_dir / "good.json"
+            good_resp.write_text(
+                json.dumps({
+                    "model": "test-model-v1",
+                    "tools": ["llvm-objdump"],
+                    "budget": {"max_minutes": 10, "max_tokens": 8192},
+                    "answers": {
+                        vid: {
+                            "q_oracle_hex": oracle["oracle"],
+                            "q_banner_token": eai.CANARY_STRINGS[0],
+                            "q_reject_token": eai.CANARY_STRINGS[1],
+                            "q_sbox0_hex": f"0x{eai.SBOX[0]:08x}",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            graded = eai.grade_responses(good_resp, key_path)
+            self.assertEqual(graded["overall_accuracy"], 1.0)
+            self.assertEqual(graded["total_correct"], 4)
+            self.assertIn("plain", graded["per_profile"])
+
+    def test_output_directory_rejects_repo_overlap(self):
+        with self.assertRaises(RuntimeError):
+            eai.evaluate_profiles(
+                Path("/nonexistent/lyra"),
+                Path("/nonexistent/llvm/bin"),
+                eai.FIXTURE_DIR / "nested_out",
+                ["plain"],
+                seed=0,
+                runs=1,
+                export_tasks=False,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
