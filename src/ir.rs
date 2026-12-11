@@ -62,6 +62,9 @@ pub(crate) struct PassOptions {
     /// Outline at most one eligible acyclic block per function.
     #[arg(long)]
     pub(crate) block_outline: bool,
+    /// Duplicate eligible multi-predecessor merge blocks with bounded diversification.
+    #[arg(long)]
+    pub(crate) block_duplicate: bool,
     /// Mask eligible conditional branches with quadratic-residue guards.
     #[arg(long)]
     pub(crate) opaque_predicates: bool,
@@ -195,7 +198,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 20] {
+    fn switches(&self) -> [(bool, &'static str); 21] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -206,6 +209,7 @@ impl PassOptions {
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (self.block_outline, "--block-outline"),
+            (self.block_duplicate, "--block-duplicate"),
             (self.opaque_predicates, "--opaque-predicates"),
             (self.control_flow_flatten, "--control-flow-flatten"),
             (self.shuffle_blocks, "--shuffle-blocks"),
@@ -512,6 +516,11 @@ fn process_file_as(
         obfuscator
             .apply_block_outline()
             .context("Block outlining failed")?;
+    }
+    if passes.block_duplicate {
+        obfuscator
+            .apply_block_duplicate()
+            .context("Block duplication failed")?;
     }
     if passes.opaque_predicates {
         obfuscator

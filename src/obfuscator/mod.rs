@@ -18,6 +18,7 @@
 
 pub mod advanced_mba;
 pub mod array_encoding;
+pub mod block_duplicate;
 pub mod block_outline;
 pub mod constant_blinding;
 pub mod control_flow_flatten;
@@ -91,6 +92,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_block_outline(&mut self) -> Result<()> {
         block_outline::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_block_duplicate(&mut self) -> Result<()> {
+        block_duplicate::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

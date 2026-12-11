@@ -136,10 +136,12 @@ measured costs for each addition.
   handler synthesis and 2-variant splitting now ship as `--vm-handler-diversify`,
   composable with `--vm-superinstructions`. Broader nonlinear handler forms and
   additional fusion patterns need separate semantic, retention and cost qualification.
-- **Bounded block duplication:** diversify equivalent regions within a function,
-  distinct from whole-function cloning. Repair PHIs/dominance and preserve effects;
-  do not import external RNG calls or shared runtime state merely to choose a path.
-  Basic-block splitting is a composition tool, not independent protection evidence.
+- **Bounded block duplication (merge-block duplication shipped):** `--block-duplicate`
+  now clones eligible multi-predecessor merge blocks (3–48 instructions, strict SSA
+  dominance), partitions incoming edges deterministically, repairs PHIs, and applies
+  bounded proven-defined MBA diversification per copy without external RNG calls or
+  shared state. Broader multi-block region duplication and CFG splitting remain
+  composition tools needing separate native evidence.
 - **Selective function merging (bounded local merging shipped):** `--function-merge`
   now combines groups of 2–4 compatible private/internal non-address-taken functions
   behind a seeded `switch i32` dispatcher (including self/mutual recursion and static

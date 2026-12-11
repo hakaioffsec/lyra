@@ -59,6 +59,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", config.display());
     println!("cargo:rerun-if-changed=src/clang_args.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/block_duplicate.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_merge.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
@@ -76,6 +77,7 @@ fn main() {
         .include(&include)
         .file("src/clang_args.cpp")
         .file("src/obfuscator/block_outline.cpp")
+        .file("src/obfuscator/block_duplicate.cpp")
         .file("src/obfuscator/function_clone.cpp")
         .file("src/obfuscator/function_merge.cpp")
         .file("src/obfuscator/control_flow_flatten.cpp")
