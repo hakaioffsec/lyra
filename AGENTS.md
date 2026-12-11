@@ -966,7 +966,15 @@ environment; it is not a general local installer.
 - Emit objects directly, preserving separate function/data sections. Keep Cargo's
   `gnullvm` target selection while using LLVM's Windows GNU ABI spelling for lowering.
 - Keep LTO off and one codegen unit for the main-object substitution contract.
-  Mixed `cdylib`/`rlib` outputs need both replacements. `staticlib` is pass-through.
+  Mixed `cdylib`/`rlib`/`staticlib` outputs replace every emitted archive and
+  linked artifact using the same generated object. Archive patching uses
+  `src/archive.rs` to match the exact single-CGU member from emitted IR
+  (`source_filename`), stage in a private sibling directory, regenerate the
+  native symbol index (`llvm-ar rs`), verify member order/names, and publish
+  atomically. `--crate-type staticlib` also requests `rustc`'s
+  `--print=native-static-libs` for target-scoped staticlib builds (selected and
+  unselected) so downstream native consumers receive required loader libraries.
+  Qualify with `ci_smoke.py --suite staticlib` (included in `smoke` and `full`).
 - `--strip-rich-header`, `--randomize-section-names` and `--jitter-section-sizes`
   are post-link PE options, not LLVM passes. Validate Windows linked-output scope before Cargo
   work; reject `staticlib` and non-Windows targets. Never forward these flags

@@ -45,6 +45,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+#[path = "../archive.rs"]
+mod archive;
+
 #[path = "../argument_codec.rs"]
 mod argument_codec;
 
@@ -53,6 +56,9 @@ mod audit;
 
 #[path = "../import_link_options.rs"]
 mod import_link_options;
+
+#[path = "../workdir.rs"]
+mod workdir;
 
 fn main() {
     let all: Vec<String> = env::args().skip(1).collect();
@@ -89,6 +95,20 @@ fn main() {
     let targets = env::var("LYRA_OBFUSCATE_CRATES").unwrap_or_default();
 
     let target = env::var("LYRA_TARGET").unwrap_or_default();
+    let crate_types = find_crate_types(rustc_args);
+    let is_linked_output = crate_types
+        .iter()
+        .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
+    let is_rlib_output = crate_types.iter().any(|t| t == "lib" || t == "rlib");
+    let is_staticlib_output = crate_types.iter().any(|t| t == "staticlib");
+    let rustc_args = maybe_print_native_static_libs(
+        rustc_args,
+        is_staticlib_output,
+        &target,
+        env::var_os("LYRA_PRINT_NATIVE_STATIC_LIBS").is_some(),
+    );
+    let rustc_args = rustc_args.as_ref();
+
     let should_obfuscate = is_selected_target(rustc_args, &crate_name, &targets, &target);
     // Cargo compiles build dependencies for the host without --target. Never
     // lower those with the deployment target, even when the package is selected.
@@ -108,22 +128,11 @@ fn main() {
     //
     // Routing:
     //   * `bin`, `cdylib`, `dylib` → handle_bin_crate (one rustc invocation,
-    //     transformation at the linker boundary). They produce a linked artefact
-    //     (.exe/.dll/.so/.dylib), which the shim can intercept
-    //     regardless of whether the artefact is an executable or a
-    //     shared library.
-    //   * `lib`, `rlib` → handle_lib_crate (emit IR, obfuscate, patch
-    //     the main .o inside the resulting rlib archive).
-    //   * `staticlib` → currently falls through to pass-through. A
-    //     staticlib produces a `.lib`/`.a` archive without invoking
-    //     the linker; a proper staticlib handler that patches the
-    //     archive in place is a follow-up.
-    let crate_types = find_crate_types(&rustc_args);
-    let is_linked_output = crate_types
-        .iter()
-        .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
-    let is_rlib_output = crate_types.iter().any(|t| t == "lib" || t == "rlib");
-
+    //     transformation at the linker boundary; also replaces emitted rlib
+    //     and/or staticlib archives in mixed crate-type builds).
+    //   * `lib`, `rlib`, `staticlib` → handle_lib_crate (emit IR, obfuscate,
+    //     atomically replace the exact main CGU member inside each emitted
+    //     rlib/staticlib archive).
     let import_mode = match import_link_options::import_mode_enabled(
         &env::var("LYRA_OBFUSCATE_FLAGS").unwrap_or_default(),
     ) {
@@ -135,7 +144,7 @@ fn main() {
     };
     let configured = match import_rustc_args(
         rustc_args,
-        is_linked_output || is_rlib_output,
+        is_linked_output || is_rlib_output || is_staticlib_output,
         &target,
         import_mode,
     ) {
@@ -150,7 +159,8 @@ fn main() {
     if debug {
         eprintln!(
             "[lyra_wrapper] crate='{crate_name}' types={crate_types:?} \
-             is_linked_output={is_linked_output} is_rlib_output={is_rlib_output}"
+             is_linked_output={is_linked_output} is_rlib_output={is_rlib_output} \
+             is_staticlib_output={is_staticlib_output}"
         );
     }
 
@@ -163,16 +173,24 @@ fn main() {
             rustc,
             rustc_args,
             &crate_name,
+            &target,
             &obf_dir,
             is_rlib_output,
+            is_staticlib_output,
             debug,
         )
-    } else if is_rlib_output {
-        handle_lib_crate(rustc, rustc_args, &crate_name, &obf_dir, debug)
+    } else if is_rlib_output || is_staticlib_output {
+        handle_lib_crate(
+            rustc,
+            rustc_args,
+            &crate_name,
+            &target,
+            &obf_dir,
+            is_rlib_output,
+            is_staticlib_output,
+            debug,
+        )
     } else {
-        // staticlib or unknown crate type — pass through untouched for
-        // now. A staticlib-specific handler that patches the .lib/.a
-        // archive is planned but not implemented.
         Command::new(rustc)
             .args(rustc_args)
             .status()
@@ -183,14 +201,18 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// LIB crate handling
+// LIB / STATICLIB crate handling
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn handle_lib_crate(
     rustc: &str,
     rustc_args: &[String],
     crate_name: &str,
+    target: &str,
     obf_dir: &Path,
+    has_rlib: bool,
+    has_staticlib: bool,
     debug: bool,
 ) -> i32 {
     let out_dir = find_opt_value(rustc_args, "--out-dir").unwrap_or_default();
@@ -236,26 +258,18 @@ fn handle_lib_crate(
         return 1;
     };
 
-    // Patch the rlib
-    let rlib_path = find_rlib(&PathBuf::from(&out_dir), crate_name, rustc_args);
-    let rlib_path = match rlib_path {
-        Some(p) => p,
-        None => {
-            eprintln!("[lyra_wrapper] could not locate rlib for '{crate_name}' in '{out_dir}'");
-            return 1;
-        }
-    };
-
-    if debug {
-        eprintln!(
-            "[lyra_wrapper] LIB patching rlib '{}' replacing main .o with '{}'",
-            rlib_path.display(),
-            obf_o.display()
-        );
-    }
-
-    if let Err(e) = patch_rlib_replace_main_o(&rlib_path, crate_name, &obf_o) {
-        eprintln!("[lyra_wrapper] rlib patch failed: {e}");
+    if let Err(e) = patch_emitted_archives(
+        Path::new(&out_dir),
+        crate_name,
+        &extra,
+        target,
+        &ll_path,
+        &obf_o,
+        has_rlib,
+        has_staticlib,
+        debug,
+    ) {
+        eprintln!("[lyra_wrapper] archive patch failed: {e}");
         return 1;
     }
 
@@ -266,12 +280,15 @@ fn handle_lib_crate(
 // BIN crate handling
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn handle_bin_crate(
     rustc: &str,
     rustc_args: &[String],
     crate_name: &str,
+    target: &str,
     obf_dir: &Path,
     also_rlib: bool,
+    also_staticlib: bool,
     debug: bool,
 ) -> i32 {
     let out_dir = find_opt_value(rustc_args, "--out-dir").unwrap_or_default();
@@ -305,7 +322,7 @@ fn handle_bin_crate(
         )
         .env("LYRA_LINK_CRATE", crate_name)
         .env("LYRA_LINK_OUT_DIR", &out_dir)
-        .env("LYRA_LINK_EXTRA", extra)
+        .env("LYRA_LINK_EXTRA", &extra)
         .env("LYRA_LINK_RELOC", reloc_model_for(rustc_args))
         .env("LYRA_LINK_STDOUT", &output);
     if let Some(linker) = find_c_value(rustc_args, "linker") {
@@ -333,17 +350,25 @@ fn handle_bin_crate(
         }
         Err(_) => {}
     }
-    if status.success() && also_rlib {
-        // Mixed cdylib+rlib crates also contribute their archive to dependants.
-        // Updating only their shared library would leave those consumers plain.
-        let Some(archive) = find_rlib(Path::new(&out_dir), crate_name, rustc_args) else {
-            eprintln!("lyra_wrapper: missing archive for mixed-output crate {crate_name}");
+    if status.success() && (also_rlib || also_staticlib) {
+        // Mixed cdylib+rlib/staticlib crates emit archives alongside the linked
+        // output. Reuse the exact generated object so every delivered artifact
+        // shares the same transformed codegen unit.
+        let Some(ll_path) = find_emitted_ll(Path::new(&out_dir), crate_name, &extra) else {
+            eprintln!("lyra_wrapper: missing emitted IR for mixed-output crate {crate_name}");
             return 1;
         };
-        if let Err(error) = patch_rlib_replace_main_o(
-            &archive,
+        let obf_o = obf_dir.join(format!("{crate_name}.obf.o"));
+        if let Err(error) = patch_emitted_archives(
+            Path::new(&out_dir),
             crate_name,
-            &obf_dir.join(format!("{crate_name}.obf.o")),
+            &extra,
+            target,
+            &ll_path,
+            &obf_o,
+            also_rlib,
+            also_staticlib,
+            debug,
         ) {
             eprintln!("lyra_wrapper: mixed-output archive patch failed: {error}");
             return 1;
@@ -420,146 +445,105 @@ fn find_emitted_ll(out_dir: &Path, crate_name: &str, extra: &str) -> Option<Path
 }
 
 // ---------------------------------------------------------------------------
-// rlib patching
+// rlib / staticlib patching
 // ---------------------------------------------------------------------------
 
-/// Rewrite `rlib_path` in place, replacing the main codegen-unit object
-/// with the bytes of `new_obj`.
-///
-/// Rust rlibs are produced by rustc's own `ar`-like code path and have
-/// specific expectations (GNU variant, symbol index, in-order members
-/// starting with `lib.rmeta`, ...). The Rust `ar` crate's output is
-/// rejected by MSVC link.exe with `LNK4003: invalid library format`.
-/// Instead we use `llvm-ar` (bundled in LLVM_BIN) via `d` (delete) +
-/// `q` (quick append) so the archive keeps rustc's original structure.
-///
-/// Specifically:
-///   1. list members with `llvm-ar t`
-///   2. identify the main .o whose name starts with `<crate>`
-///   3. `llvm-ar dv <rlib> <main_o_name>` to delete that member
-///   4. copy our new obj to a temp file named exactly `<main_o_name>`
-///   5. `llvm-ar rv <rlib> <tmp_file>` to append/replace with new contents
-fn patch_rlib_replace_main_o(
-    rlib_path: &Path,
+#[allow(clippy::too_many_arguments)]
+fn patch_emitted_archives(
+    out_dir: &Path,
     crate_name: &str,
-    new_obj: &Path,
-) -> std::io::Result<()> {
-    let llvm_ar = env::var("LYRA_LLVM_AR").unwrap_or_else(|_| "llvm-ar".to_string());
-
-    // 1) list members
-    let out = Command::new(&llvm_ar).arg("t").arg(rlib_path).output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!(
-                "llvm-ar t failed: status={:?}, stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ));
-    }
-    let listing = String::from_utf8_lossy(&out.stdout).to_string();
-    let normalized = crate_name.replace('-', "_");
-
-    let mut main_names: Vec<String> = Vec::new();
-    for line in listing.lines() {
-        let ln = line.trim();
-        if (ln.ends_with(".o") || ln.ends_with(".obj"))
-            && (ln.starts_with(&format!("{normalized}-"))
-                || ln.starts_with(&format!("{normalized}.")))
-        {
-            main_names.push(ln.to_string());
+    extra: &str,
+    target: &str,
+    ll_path: &Path,
+    obf_o: &Path,
+    has_rlib: bool,
+    has_staticlib: bool,
+    debug: bool,
+) -> anyhow::Result<()> {
+    if has_rlib {
+        let rlib = find_rlib(out_dir, crate_name, extra).ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not locate rlib for '{crate_name}' in '{}'",
+                out_dir.display()
+            )
+        })?;
+        if debug {
+            eprintln!(
+                "[lyra_wrapper] patching rlib '{}' replacing main .o with '{}'",
+                rlib.display(),
+                obf_o.display()
+            );
         }
+        archive::replace_main(&rlib, crate_name, extra, ll_path, obf_o)?;
     }
-
-    if main_names.is_empty() {
-        eprintln!(
-            "[lyra_wrapper] WARNING: no main .o in rlib '{}' matched crate '{crate_name}'; skipping",
-            rlib_path.display()
-        );
-        return Ok(());
-    }
-
-    let archive_name = rlib_path.to_string_lossy();
-    audit::run("archive-save", [crate_name, archive_name.as_ref()])?;
-
-    // 2) delete all main .o members
-    for n in &main_names {
-        let status = Command::new(&llvm_ar)
-            .arg("d")
-            .arg(rlib_path)
-            .arg(n)
-            .status()?;
-        if !status.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("llvm-ar d {n} failed"),
-            ));
+    if has_staticlib {
+        let staticlib = find_staticlib(out_dir, crate_name, extra, target).ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not locate staticlib for '{crate_name}' in '{}'",
+                out_dir.display()
+            )
+        })?;
+        if debug {
+            eprintln!(
+                "[lyra_wrapper] patching staticlib '{}' replacing main .o with '{}'",
+                staticlib.display(),
+                obf_o.display()
+            );
         }
+        archive::replace_main(&staticlib, crate_name, extra, ll_path, obf_o)?;
     }
-
-    // 3) copy the obf .o to a temp file with the FIRST main_name so the
-    // new archive member keeps the same identifier rustc expects.
-    let staging = rlib_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".lyra_stage_{}", &main_names[0]));
-    fs::copy(new_obj, &staging)?;
-
-    // 4) append (rv = insert-or-replace verbose). Because we just deleted
-    // the original, this ends up appending.
-    let status = Command::new(&llvm_ar)
-        .arg("r")
-        .arg(rlib_path)
-        .arg(&staging)
-        .status()?;
-    let _ = fs::remove_file(&staging);
-    if !status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("llvm-ar r failed"),
-        ));
-    }
-    audit::run("archive-finish", [crate_name, archive_name.as_ref()])?;
-
     Ok(())
 }
 
-/// Locate the rlib that cargo will emit for `crate_name` in `out_dir`.
-/// The filename is `lib<crate>-<metadata>.rlib` or `<crate>-<metadata>.rlib`.
-fn find_rlib(out_dir: &Path, crate_name: &str, rustc_args: &[String]) -> Option<PathBuf> {
-    // Prefer the explicit extra-filename if present:
-    if let Some(ef) = find_c_value(rustc_args, "extra-filename") {
-        let normalized = crate_name.replace('-', "_");
-        for prefix in [
-            format!("lib{normalized}{ef}.rlib"),
-            format!("{normalized}{ef}.rlib"),
-        ] {
-            let p = out_dir.join(&prefix);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
-    // Otherwise scan out_dir for *<crate>*.rlib
+/// Locate the exact rlib emitted by this rustc invocation for `crate_name`.
+fn find_rlib(out_dir: &Path, crate_name: &str, extra: &str) -> Option<PathBuf> {
     let normalized = crate_name.replace('-', "_");
-    if let Ok(entries) = fs::read_dir(out_dir) {
-        let mut candidates: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rlib"))
-            .filter(|p| {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                name.starts_with(&format!("lib{normalized}-"))
-                    || name.starts_with(&format!("{normalized}-"))
-                    || name.starts_with(&format!("lib{normalized}."))
-                    || name.starts_with(&format!("{normalized}."))
-            })
-            .collect();
-        candidates.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-        return candidates.pop();
+    [
+        format!("lib{normalized}{extra}.rlib"),
+        format!("{normalized}{extra}.rlib"),
+    ]
+    .into_iter()
+    .map(|name| out_dir.join(name))
+    .find(|path| path.is_file())
+}
+
+/// Locate the exact staticlib emitted by this rustc invocation for `crate_name`.
+fn find_staticlib(out_dir: &Path, crate_name: &str, extra: &str, target: &str) -> Option<PathBuf> {
+    let normalized = crate_name.replace('-', "_");
+    let filename = if target.contains("windows-msvc") {
+        format!("{normalized}{extra}.lib")
+    } else {
+        format!("lib{normalized}{extra}.a")
+    };
+    let path = out_dir.join(filename);
+    path.is_file().then_some(path)
+}
+
+/// Emit rustc's downstream native-static-libs diagnostic for target staticlibs
+/// (including unselected roots whose selected dependencies add loader libraries).
+fn maybe_print_native_static_libs<'a>(
+    args: &'a [String],
+    is_staticlib: bool,
+    target: &str,
+    enabled: bool,
+) -> Cow<'a, [String]> {
+    if !enabled
+        || !is_staticlib
+        || find_opt_value(args, "--target").as_deref() != Some(target)
+        || has_print_native_static_libs(args)
+    {
+        return Cow::Borrowed(args);
     }
-    None
+    let mut configured = args.to_vec();
+    configured.push("--print=native-static-libs".to_owned());
+    Cow::Owned(configured)
+}
+
+fn has_print_native_static_libs(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        arg == "--print=native-static-libs"
+            || (arg == "--print" && args.get(i + 1).is_some_and(|v| v == "native-static-libs"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,5 +1142,75 @@ mod tests {
             "long-prefix block names changed the two branch results"
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn staticlib_native_libs_flag_is_target_only_and_deduplicated() {
+        let target = "aarch64-apple-darwin";
+        let host = ["--crate-name=probe", "--crate-type=staticlib"].map(str::to_owned);
+        assert_eq!(
+            maybe_print_native_static_libs(&host, true, target, true).as_ref(),
+            host.as_slice()
+        );
+        let mut targeted = host.to_vec();
+        targeted.push(format!("--target={target}"));
+        assert_eq!(
+            maybe_print_native_static_libs(&targeted, true, target, false).as_ref(),
+            targeted.as_slice()
+        );
+        assert_eq!(
+            maybe_print_native_static_libs(&targeted, false, target, true).as_ref(),
+            targeted.as_slice()
+        );
+        let configured = maybe_print_native_static_libs(&targeted, true, target, true);
+        assert_eq!(
+            configured.last().map(String::as_str),
+            Some("--print=native-static-libs")
+        );
+        assert_eq!(
+            maybe_print_native_static_libs(&configured, true, target, true).as_ref(),
+            configured.as_ref()
+        );
+    }
+
+    #[test]
+    fn staticlib_lookup_matches_exact_invocation_and_target_format() {
+        let dir = workdir::WorkDir::create(&env::temp_dir(), false).unwrap();
+        let unix = dir.path().join("libstatic_probe-1234.a");
+        let msvc = dir.path().join("static_probe-1234.lib");
+        fs::write(&unix, b"a").unwrap();
+        fs::write(&msvc, b"lib").unwrap();
+        fs::write(dir.path().join("libstatic_probe-stale.a"), b"stale").unwrap();
+        assert_eq!(
+            find_staticlib(
+                dir.path(),
+                "static-probe",
+                "-1234",
+                "x86_64-unknown-linux-gnu"
+            ),
+            Some(unix.clone())
+        );
+        assert_eq!(
+            find_staticlib(dir.path(), "static-probe", "-1234", "x86_64-pc-windows-gnu"),
+            Some(unix)
+        );
+        assert_eq!(
+            find_staticlib(
+                dir.path(),
+                "static-probe",
+                "-1234",
+                "x86_64-pc-windows-msvc"
+            ),
+            Some(msvc)
+        );
+        assert_eq!(
+            find_staticlib(
+                dir.path(),
+                "static-probe",
+                "-missing",
+                "x86_64-unknown-linux-gnu"
+            ),
+            None
+        );
     }
 }

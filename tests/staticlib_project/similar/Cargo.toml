@@ -1,0 +1,4 @@
+[package]
+name = "static-probe-dependency-extra"
+version = "0.1.0"
+edition = "2024"

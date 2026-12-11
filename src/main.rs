@@ -522,6 +522,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     // `[profile.release]` lto setting in the user's project.
     cmd.env("CARGO_PROFILE_RELEASE_LTO", "off");
     cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
+    if kind == CrateKind::Staticlib {
+        cmd.env("LYRA_PRINT_NATIVE_STATIC_LIBS", "1");
+    }
     if args.verbose_link {
         cmd.env("LYRA_DEBUG", "1");
     }
@@ -827,7 +830,7 @@ fn cargo_target_output_path(
             }
         }
         CrateKind::Staticlib => {
-            if is_windows {
+            if target.contains("windows-msvc") {
                 format!("{name}.lib")
             } else {
                 format!("lib{name}.a")

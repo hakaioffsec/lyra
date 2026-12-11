@@ -284,8 +284,10 @@ establishes source-reuse clearance for external files.
   executable and C-ABI shared-library fixtures.
 - Qualify cross-target combinations and Rust `dylib` behavior separately from
   native executable tests.
-- Add real `staticlib` archive interception with end-to-end runtime tests;
-  it currently passes through without archive obfuscation.
+- Real `staticlib` archive interception now ships (including standalone and mixed
+  `staticlib`/`rlib`/`cdylib` builds, exact CGU member replacement, atomic staging,
+  native symbol index regeneration, `native-static-libs` propagation, and end-to-end
+  C/Rust consumer qualification via `--suite staticlib`).
 - Expand pass eligibility only with LLVM-semantic and optimized native
   regressions for the newly supported constructs.
 - **Post-link PE metadata scope (narrow and qualified):** the three bounded
