@@ -1,0 +1,290 @@
+; Copyright (c) 2026 Hakai Offensive Security.
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Independent IR fixture for bounded scalar funnel-shift, min/max, and abs VM
+; intrinsics. Eight negative controls precede four selected functions so
+; rejections cannot hide behind the four-function module budget.
+
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.cttz.i32(i32, i1 immarg)
+declare <2 x i32> @llvm.fshl.v2i32(<2 x i32>, <2 x i32>, <2 x i32>)
+declare i128 @llvm.fshl.i128(i128, i128, i128)
+declare i32 @llvm.abs.i32(i32, i1 immarg)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)
+declare double @llvm.fabs.f64(double)
+
+declare i1 @llvm.fshl.i1(i1, i1, i1)
+declare i1 @llvm.fshr.i1(i1, i1, i1)
+declare i7 @llvm.fshl.i7(i7, i7, i7)
+declare i7 @llvm.fshr.i7(i7, i7, i7)
+declare i8 @llvm.fshl.i8(i8, i8, i8)
+declare i13 @llvm.fshr.i13(i13, i13, i13)
+declare i16 @llvm.fshl.i16(i16, i16, i16)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i48 @llvm.fshl.i48(i48, i48, i48)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+
+declare i1 @llvm.smin.i1(i1, i1)
+declare i1 @llvm.umax.i1(i1, i1)
+declare i7 @llvm.smax.i7(i7, i7)
+declare i7 @llvm.umin.i7(i7, i7)
+declare i8 @llvm.smin.i8(i8, i8)
+declare i8 @llvm.smax.i8(i8, i8)
+declare i16 @llvm.umin.i16(i16, i16)
+declare i16 @llvm.umax.i16(i16, i16)
+declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.smax.i32(i32, i32)
+declare i64 @llvm.umin.i64(i64, i64)
+declare i64 @llvm.umax.i64(i64, i64)
+
+declare i1 @llvm.abs.i1(i1, i1 immarg)
+declare i7 @llvm.abs.i7(i7, i1 immarg)
+declare i8 @llvm.abs.i8(i8, i1 immarg)
+declare i16 @llvm.abs.i16(i16, i1 immarg)
+declare i64 @llvm.abs.i64(i64, i1 immarg)
+
+; --- Negative controls (all 8 must remain untransformed) ---
+define i32 @vm_si_ctlz(i32 %x) {
+entry:
+  %a = add i32 %x, 1
+  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)
+  %c = xor i32 %b, 5
+  ret i32 %c
+}
+
+define i32 @vm_si_cttz(i32 %x) {
+entry:
+  %a = add i32 %x, 1
+  %b = call i32 @llvm.cttz.i32(i32 %a, i1 false)
+  %c = xor i32 %b, 5
+  ret i32 %c
+}
+
+define <2 x i32> @vm_si_vector(<2 x i32> %a, <2 x i32> %b, <2 x i32> %s) {
+entry:
+  %r = call <2 x i32> @llvm.fshl.v2i32(<2 x i32> %a, <2 x i32> %b, <2 x i32> %s)
+  %t = add <2 x i32> %r, %a
+  %u = xor <2 x i32> %t, %b
+  ret <2 x i32> %u
+}
+
+define i64 @vm_si_wide(i64 %x) {
+entry:
+  %w = zext i64 %x to i128
+  %r = call i128 @llvm.fshl.i128(i128 %w, i128 %w, i128 19)
+  %t = trunc i128 %r to i64
+  ret i64 %t
+}
+
+define i32 @vm_si_abs_poison(i32 %x) {
+entry:
+  %a = add i32 %x, 1
+  %b = call i32 @llvm.abs.i32(i32 poison, i1 false)
+  %c = xor i32 %a, %b
+  ret i32 %c
+}
+
+define i32 @vm_si_sadd_sat(i32 %x) {
+entry:
+  %a = add i32 %x, 1
+  %b = call i32 @llvm.sadd.sat.i32(i32 %a, i32 %x)
+  %c = xor i32 %b, 3
+  ret i32 %c
+}
+
+define i32 @vm_si_overflow(i32 %x, i32 %y) {
+entry:
+  %p = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %x, i32 %y)
+  %v = extractvalue { i32, i1 } %p, 0
+  %r = xor i32 %v, 11
+  ret i32 %r
+}
+
+define double @vm_si_fabs(double %x) {
+entry:
+  %a = fadd double %x, 1.0
+  %b = call double @llvm.fabs.f64(double %a)
+  %c = fsub double %b, %x
+  ret double %c
+}
+
+; --- Four selected VM functions ---
+; 12 funnel shift sites across i1, i7, i8, i13, i16, i32, i48, i64.
+define i64 @vm_si_funnel(i64 noundef %a, i64 noundef %b, i64 noundef %s) {
+entry:
+  %a1 = trunc i64 %a to i1
+  %b1 = trunc i64 %b to i1
+  %s1 = trunc i64 %s to i1
+  %fl1 = call i1 @llvm.fshl.i1(i1 %a1, i1 %b1, i1 %s1)
+  %fr1 = call i1 @llvm.fshr.i1(i1 %a1, i1 %b1, i1 %s1)
+  %a7 = trunc i64 %a to i7
+  %b7 = trunc i64 %b to i7
+  %s7 = trunc i64 %s to i7
+  %fl7 = call i7 @llvm.fshl.i7(i7 %a7, i7 %b7, i7 %s7)
+  %fr7 = call i7 @llvm.fshr.i7(i7 %a7, i7 %b7, i7 %s7)
+  %a8 = trunc i64 %a to i8
+  %b8 = trunc i64 %b to i8
+  %s8 = trunc i64 %s to i8
+  %fl8 = call i8 @llvm.fshl.i8(i8 %a8, i8 %b8, i8 %s8)
+  %a13 = trunc i64 %a to i13
+  %b13 = trunc i64 %b to i13
+  %s13 = trunc i64 %s to i13
+  %fr13 = call i13 @llvm.fshr.i13(i13 %a13, i13 %b13, i13 %s13)
+  %a16 = trunc i64 %a to i16
+  %b16 = trunc i64 %b to i16
+  %s16 = trunc i64 %s to i16
+  %fl16 = call i16 @llvm.fshl.i16(i16 %a16, i16 %b16, i16 %s16)
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %s32 = trunc i64 %s to i32
+  %fl32 = call i32 @llvm.fshl.i32(i32 %a32, i32 %b32, i32 %s32)
+  %fr32 = call i32 @llvm.fshr.i32(i32 %a32, i32 %b32, i32 %s32)
+  %a48 = trunc i64 %a to i48
+  %b48 = trunc i64 %b to i48
+  %s48 = trunc i64 %s to i48
+  %fl48 = call i48 @llvm.fshl.i48(i48 %a48, i48 %b48, i48 %s48)
+  %fl64 = call i64 @llvm.fshl.i64(i64 %a, i64 %b, i64 %s)
+  %fr64 = call i64 @llvm.fshr.i64(i64 %a, i64 %b, i64 %s)
+  %z1 = zext i1 %fl1 to i64
+  %z1b = zext i1 %fr1 to i64
+  %z7 = zext i7 %fl7 to i64
+  %z7b = zext i7 %fr7 to i64
+  %z8 = zext i8 %fl8 to i64
+  %z13 = zext i13 %fr13 to i64
+  %z16 = zext i16 %fl16 to i64
+  %z32 = zext i32 %fl32 to i64
+  %z32b = zext i32 %fr32 to i64
+  %z48 = zext i48 %fl48 to i64
+  %m1 = add i64 %fl64, %fr64
+  %m2 = xor i64 %m1, %z48
+  %m3 = add i64 %m2, %z32
+  %m4 = xor i64 %m3, %z32b
+  %m5 = add i64 %m4, %z16
+  %m6 = xor i64 %m5, %z13
+  %m7 = add i64 %m6, %z8
+  %m8 = xor i64 %m7, %z7
+  %m9 = add i64 %m8, %z7b
+  %m10 = xor i64 %m9, %z1
+  %out = add i64 %m10, %z1b
+  ret i64 %out
+}
+
+; 12 min/max sites across i1, i7, i8, i16, i32, i64.
+define i64 @vm_si_minmax(i64 noundef %a, i64 noundef %b) {
+entry:
+  %a1 = trunc i64 %a to i1
+  %b1 = trunc i64 %b to i1
+  %s1 = call i1 @llvm.smin.i1(i1 %a1, i1 %b1)
+  %u1 = call i1 @llvm.umax.i1(i1 %a1, i1 %b1)
+  %a7 = trunc i64 %a to i7
+  %b7 = trunc i64 %b to i7
+  %s7 = call i7 @llvm.smax.i7(i7 %a7, i7 %b7)
+  %u7 = call i7 @llvm.umin.i7(i7 %a7, i7 %b7)
+  %a8 = trunc i64 %a to i8
+  %b8 = trunc i64 %b to i8
+  %s8a = call i8 @llvm.smin.i8(i8 %a8, i8 %b8)
+  %s8b = call i8 @llvm.smax.i8(i8 %a8, i8 %b8)
+  %a16 = trunc i64 %a to i16
+  %b16 = trunc i64 %b to i16
+  %u16a = call i16 @llvm.umin.i16(i16 %a16, i16 %b16)
+  %u16b = call i16 @llvm.umax.i16(i16 %a16, i16 %b16)
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %s32a = call i32 @llvm.smin.i32(i32 %a32, i32 %b32)
+  %s32b = call i32 @llvm.smax.i32(i32 %a32, i32 %b32)
+  %u64a = call i64 @llvm.umin.i64(i64 %a, i64 %b)
+  %u64b = call i64 @llvm.umax.i64(i64 %a, i64 %b)
+  %z1 = zext i1 %s1 to i64
+  %z1b = zext i1 %u1 to i64
+  %z7 = zext i7 %s7 to i64
+  %z7b = zext i7 %u7 to i64
+  %z8 = zext i8 %s8a to i64
+  %z8b = zext i8 %s8b to i64
+  %z16 = zext i16 %u16a to i64
+  %z16b = zext i16 %u16b to i64
+  %z32 = zext i32 %s32a to i64
+  %z32b = zext i32 %s32b to i64
+  %m1 = xor i64 %u64a, %u64b
+  %m2 = add i64 %m1, %z32
+  %m3 = xor i64 %m2, %z32b
+  %m4 = add i64 %m3, %z16
+  %m5 = xor i64 %m4, %z16b
+  %m6 = add i64 %m5, %z8
+  %m7 = xor i64 %m6, %z8b
+  %m8 = add i64 %m7, %z7
+  %m9 = xor i64 %m8, %z7b
+  %m10 = add i64 %m9, %z1
+  %out = xor i64 %m10, %z1b
+  ret i64 %out
+}
+
+; 7 abs sites: 6 wrapping (i1 false) across i1/i7/i8/i16/i32/i64 + 1 guarded strict (i1 true) on i32.
+define i64 @vm_si_abs(i64 noundef %x) {
+entry:
+  %x1 = trunc i64 %x to i1
+  %r1 = call i1 @llvm.abs.i1(i1 %x1, i1 false)
+  %x7 = trunc i64 %x to i7
+  %r7 = call i7 @llvm.abs.i7(i7 %x7, i1 false)
+  %x8 = trunc i64 %x to i8
+  %r8 = call i8 @llvm.abs.i8(i8 %x8, i1 false)
+  %x16 = trunc i64 %x to i16
+  %r16 = call i16 @llvm.abs.i16(i16 %x16, i1 false)
+  %x32 = trunc i64 %x to i32
+  %r32w = call i32 @llvm.abs.i32(i32 %x32, i1 false)
+  %r64 = call i64 @llvm.abs.i64(i64 %x, i1 false)
+  %is_min = icmp eq i32 %x32, -2147483648
+  br i1 %is_min, label %min_path, label %strict_path
+
+strict_path:
+  %r32s = call i32 @llvm.abs.i32(i32 %x32, i1 true)
+  br label %done
+
+min_path:
+  br label %done
+
+done:
+  %pick = phi i32 [ %r32s, %strict_path ], [ %r32w, %min_path ]
+  %z1 = zext i1 %r1 to i64
+  %z7 = zext i7 %r7 to i64
+  %z8 = zext i8 %r8 to i64
+  %z16 = zext i16 %r16 to i64
+  %z32w = zext i32 %r32w to i64
+  %z32p = zext i32 %pick to i64
+  %m1 = add i64 %r64, %z32w
+  %m2 = xor i64 %m1, %z32p
+  %m3 = add i64 %m2, %z16
+  %m4 = xor i64 %m3, %z8
+  %m5 = add i64 %m4, %z7
+  %out = xor i64 %m5, %z1
+  ret i64 %out
+}
+
+; Timed loop combining 2 funnel shifts, 2 min/max, 1 abs, and proven-defined ALU.
+define i64 @vm_si_timed(i64 noundef %x, i64 noundef %y, i32 noundef %rounds) {
+entry:
+  %k0 = add i64 %x, %y
+  %k1 = call i64 @llvm.fshl.i64(i64 %k0, i64 %x, i64 13)
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %step ]
+  %acc = phi i64 [ %k1, %entry ], [ %next_acc, %step ]
+  %done = icmp uge i32 %i, %rounds
+  br i1 %done, label %exit, label %step
+
+step:
+  %rot = call i64 @llvm.fshr.i64(i64 %acc, i64 %y, i64 7)
+  %lo = call i64 @llvm.umin.i64(i64 %rot, i64 %acc)
+  %hi = call i64 @llvm.umax.i64(i64 %rot, i64 %x)
+  %mag = call i64 @llvm.abs.i64(i64 %lo, i1 false)
+  %mix = xor i64 %hi, %mag
+  %next_acc = add i64 %mix, 19
+  %next_i = add i32 %i, 1
+  br label %loop
+
+exit:
+  ret i64 %acc
+}

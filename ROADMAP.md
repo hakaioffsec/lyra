@@ -14,10 +14,11 @@ and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budget
 Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
 Virtualization includes native pointer memory access, ordinary native calls,
-scalar byte-swap/bit-reversal/population-count intrinsics, and bounded switches
-with up to 16 explicit cases. It is not a sandbox and retains the original function ABI
-and uses private bytecode and per-invocation typed register storage, with bounded
-function selection and IR growth. Unsupported functions remain native and intact;
+direct scalar byte-swap/bit-reversal/population-count/funnel-shift/min-max/abs
+intrinsics, and bounded switches with up to 16 explicit cases. It is not a sandbox
+and retains the original function ABI and uses private bytecode and per-invocation
+typed register storage, with bounded function selection and IR growth. Unsupported
+functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
 Optional `--vm-superinstructions` and `--vm-handler-diversify` require `--virtualize`.
 Super-instructions fuse adjacent integer-operation or integer compare/branch pairs
@@ -164,10 +165,11 @@ measured costs for each addition.
   workloads show repeatable runtime gains that justify retained code growth across
   supported targets. It would remain a bounded alternative cloning mode, not a
   new stage or a reason to change argument evaluation.
-- Direct scalar byte-swap, bit-reversal and population-count VM coverage uses
-  existing operation handlers and budgets; those calls remain fusion boundaries.
-  Broader intrinsics, fusion patterns and outlining regions still need separate
-  semantic proofs and optimized native qualification.
+- Direct scalar byte-swap, bit-reversal, population-count, funnel-shift (`fshl`/`fshr`),
+  integer min/max (`smin`/`smax`/`umin`/`umax`), and `abs` VM coverage uses existing
+  operation handlers and budgets; those calls remain fusion boundaries. Broader
+  intrinsics, fusion patterns and outlining regions still need separate semantic
+  proofs and optimized native qualification.
 - Explore richer integer representations/nonlinear MBA as an alternative mode,
   not a reason to weaken definedness checks or stack equivalent MBA stages.
 

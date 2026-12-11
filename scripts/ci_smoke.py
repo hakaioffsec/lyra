@@ -196,7 +196,8 @@ def validate_vm_stats(row, enabled, diversify_enabled=False):
     if not diversify_enabled:
         require(row["diversified_handlers"] == row["diversified_variants"] == row["diversified_sites"] == 0,
                 f"legacy VM unexpectedly diversified handlers: {row}")
-    intrinsic_fields = ("bswap_calls", "bitreverse_calls", "ctpop_calls")
+    intrinsic_fields = ("bswap_calls", "bitreverse_calls", "ctpop_calls",
+                        "funnel_shift_calls", "minmax_calls", "abs_calls")
     require(all(type(row[key]) is int and row[key] >= 0 for key in intrinsic_fields)
             and sum(row[key] for key in intrinsic_fields) <= row["bytecode_records"],
             f"invalid successful-source intrinsic accounting: {row}")
@@ -2593,7 +2594,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-handler-diversify", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2614,6 +2615,8 @@ def main():
                         help="optional 0..9 bounded 2000-call native bit-intrinsic samples per profile (default: 0)")
     parser.add_argument("--vm-handler-diversify-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 2000-call native handler-diversification samples per profile (default: 0)")
+    parser.add_argument("--vm-scalar-intrinsics-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 2000-call native funnel/minmax/abs samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2642,6 +2645,10 @@ def main():
         parser.error("--vm-handler-diversify-cost-runs must be between 0 and 9")
     if args.vm_handler_diversify_cost_runs and args.suite not in ("vm-handler-diversify", "smoke", "full"):
         parser.error("--vm-handler-diversify-cost-runs requires --suite vm-handler-diversify, smoke, or full")
+    if not 0 <= args.vm_scalar_intrinsics_cost_runs <= 9:
+        parser.error("--vm-scalar-intrinsics-cost-runs must be between 0 and 9")
+    if args.vm_scalar_intrinsics_cost_runs and args.suite not in ("vm-scalar-intrinsics", "smoke", "full"):
+        parser.error("--vm-scalar-intrinsics-cost-runs requires --suite vm-scalar-intrinsics, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2698,6 +2705,11 @@ def main():
                 from vm_handler_diversify_smoke import run_suite as run_handler_diversify_suite
                 run_handler_diversify_suite(runner, cost_runs=args.vm_handler_diversify_cost_runs)
                 if args.suite == "vm-handler-diversify":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("vm-scalar-intrinsics", "smoke", "full"):
+                from vm_scalar_intrinsics_smoke import run_suite as run_scalar_intrinsics_suite
+                run_scalar_intrinsics_suite(runner, cost_runs=args.vm_scalar_intrinsics_cost_runs)
+                if args.suite == "vm-scalar-intrinsics":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

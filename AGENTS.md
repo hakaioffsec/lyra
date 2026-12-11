@@ -560,9 +560,12 @@ environment; it is not a general local installer.
   constants, dynamic/non-entry allocas, unsafe calling conventions and special
   stack ABI attributes. Keep unsafe function attributes excluded. Do not add
   freeze, shared mutable state, volatile VM storage, or an external runtime.
-- VM bit intrinsics are direct scalar `llvm.bswap`, `llvm.bitreverse` and
-  `llvm.ctpop` calls only. Bit reversal and population count accept i1–i64;
-  byte swap accepts i16/i32/i48/i64, the positive multiples of 16 within that range.
+- VM scalar integer intrinsics are direct scalar `llvm.bswap` (i16/i32/i48/i64),
+  `llvm.bitreverse`, `llvm.ctpop`, `llvm.fshl`, `llvm.fshr`, `llvm.smin`,
+  `llvm.smax`, `llvm.umin`, `llvm.umax` and `llvm.abs` (i1–i64) calls only.
+  `llvm.abs` additionally requires an immediate `i1` `is_int_min_poison` constant
+  as operand 1, kept fixed in the handler contract alongside the direct callee so
+  `i1 false` and `i1 true` never share a handler or waste VM register slots.
   Preserve exact input/result widths and ordinary source poison/defined behavior.
   Keep all value-operand, metadata, calling-convention and unsafe-call checks;
   vectors, other intrinsics and unsupported calls reject the whole function.
@@ -572,13 +575,13 @@ environment; it is not a general local installer.
   These calls remain fusion boundaries; existing arithmetic/compare pairs may
   still fuse around them. Keep record/register/growth budgets and legacy seed
   streams unchanged when the new intrinsics are absent.
-  Coverage adds `bswap_calls`, `bitreverse_calls` and `ctpop_calls` for successful
-  original call sites only, not generated handlers or rejected plans. Qualify
-  `--suite vm-bit-intrinsics` with independent optimized native oracles, odd-width
-  ordinary-ABI wrappers, reached-only effects, seeds 0/1/42 and both fusion modes.
-  Preserve the original VM/switch/super-instruction fixtures and compositions.
-  Measure native cost separately; broader source coverage is not evidence of
-  greater analysis resistance.
+  Coverage reports `bswap_calls`, `bitreverse_calls`, `ctpop_calls`,
+  `funnel_shift_calls`, `minmax_calls` and `abs_calls` for successful original
+  call sites only, not generated handlers or rejected plans. Qualify both
+  `--suite vm-bit-intrinsics` and `--suite vm-scalar-intrinsics` with independent
+  optimized native oracles, odd-width wrappers, reached-only effects, seeds 0/1/42,
+  super-instructions and handler diversification. Measure native cost separately;
+  broader source coverage is not evidence of greater analysis resistance.
 - VM switches accept 1–64-bit integer selectors and at most 16 explicit cases.
   Emit comparison/transition bytecode records with one shared handler per exact
   selector type, never a native handler per case or source block. Store case bits
