@@ -53,23 +53,61 @@ bool sourceGlobal(const GlobalVariable &G) {
   return true;
 }
 
+bool localAlias(const GlobalAlias &GA) {
+  return GA.hasLocalLinkage() && !GA.isThreadLocal() && !GA.hasComdat() &&
+         !GA.hasSection() && GA.getAddressSpace() == 0 &&
+         !GA.getName().starts_with("llvm.") &&
+         !GA.getName().starts_with("lyra.") &&
+         !GA.getName().starts_with("lyra_") &&
+         !GA.getName().starts_with("__lyra");
+}
+
 // Only walk the selected scalar operand. Constants may be shared by unrelated
 // instructions/initializers: they are never edited or RAUW'd.
-GlobalVariable *root(Value *V, unsigned &Depth, bool &Shape) {
+GlobalVariable *root(Value *V, bool Extended, unsigned &Depth, bool &Shape,
+                     bool &ViaAlias,
+                     SmallVectorImpl<ConstantExpr *> *Chain = nullptr,
+                     SmallVectorImpl<const GlobalAlias *> *Aliases = nullptr) {
   Depth = 0;
   Shape = ordinaryPointer(V->getType());
-  while (auto *C = dyn_cast<ConstantExpr>(V)) {
-    if (++Depth > 5)
-      return nullptr;
-    Shape &= Depth <= 4 && ordinaryPointer(C->getType());
-    if (auto *G = dyn_cast<GEPOperator>(C)) {
-      Shape &= ordinaryPointer(G->getPointerOperandType()) &&
-               G->hasAllConstantIndices() && !G->getInRange();
-    } else {
-      Shape &= C->getOpcode() == Instruction::BitCast &&
-               ordinaryPointer(C->getOperand(0)->getType());
+  ViaAlias = false;
+  unsigned AliasHops = 0;
+  while (true) {
+    if (auto *C = dyn_cast<ConstantExpr>(V)) {
+      if (++Depth > 5)
+        return nullptr;
+      Shape &= Depth <= 4 && ordinaryPointer(C->getType());
+      if (auto *G = dyn_cast<GEPOperator>(C)) {
+        Shape &= ordinaryPointer(G->getPointerOperandType()) &&
+                 G->hasAllConstantIndices() && !G->getInRange();
+      } else {
+        Shape &= C->getOpcode() == Instruction::BitCast &&
+                 ordinaryPointer(C->getOperand(0)->getType());
+      }
+      if (Chain)
+        Chain->push_back(C);
+      V = C->getOperand(0);
+      continue;
     }
-    V = C->getOperand(0);
+    if (Extended) {
+      if (auto *GA = dyn_cast<GlobalAlias>(V)) {
+        if (++AliasHops > 4 || !localAlias(*GA)) {
+          Shape = false;
+          return nullptr;
+        }
+        ViaAlias = true;
+        if (Aliases)
+          Aliases->push_back(GA);
+        Constant *Aliasee = GA->getAliasee();
+        if (!Aliasee || !ordinaryPointer(Aliasee->getType())) {
+          Shape = false;
+          return nullptr;
+        }
+        V = Aliasee;
+        continue;
+      }
+    }
+    break;
   }
   return dyn_cast<GlobalVariable>(V);
 }
@@ -82,33 +120,57 @@ bool specialABI(AttributeSet A) {
          A.hasAttribute(Attribute::SwiftSelf) || A.hasAttribute(Attribute::Nest);
 }
 
-bool allowed(Instruction &I, unsigned Operand) {
+Instruction *allowedInsertPoint(Instruction &I, unsigned Operand,
+                                bool Extended) {
   switch (I.getOpcode()) {
   case Instruction::Load:
   case Instruction::GetElementPtr:
   case Instruction::Ret:
-    return Operand == 0;
+    return Operand == 0 ? &I : nullptr;
   case Instruction::Store:
   case Instruction::ICmp:
   case Instruction::AtomicRMW:
   case Instruction::AtomicCmpXchg:
-    return true; // The planner separately requires a scalar pointer operand.
+    return &I; // The planner separately requires a scalar pointer operand.
   case Instruction::Select:
-    return Operand == 1 || Operand == 2;
+    return (Operand == 1 || Operand == 2) ? &I : nullptr;
   case Instruction::Call: {
     auto &C = cast<CallInst>(I);
     auto *F = dyn_cast<Function>(C.getCalledOperand()->stripPointerCasts());
     if (C.isInlineAsm() || (F && F->isIntrinsic()) || C.isMustTailCall() ||
         C.hasFnAttr(Attribute::ReturnsTwice) ||
-        C.hasFnAttr(Attribute::Convergent) || C.hasFnAttr(Attribute::NoDuplicate) ||
+        C.hasFnAttr(Attribute::Convergent) ||
+        C.hasFnAttr(Attribute::NoDuplicate) ||
         !C.isArgOperand(&C.getOperandUse(Operand)))
-      return false;
+      return nullptr;
     unsigned Arg = C.getArgOperandNo(&C.getOperandUse(Operand));
-    return !specialABI(C.getAttributes().getParamAttrs(Arg)) &&
-           (!F || !specialABI(F->getAttributes().getParamAttrs(Arg)));
+    if (specialABI(C.getAttributes().getParamAttrs(Arg)) ||
+        (F && specialABI(F->getAttributes().getParamAttrs(Arg))))
+      return nullptr;
+    return &I;
+  }
+  case Instruction::PHI: {
+    if (!Extended)
+      return nullptr;
+    auto &PN = cast<PHINode>(I);
+    if (Operand >= PN.getNumIncomingValues())
+      return nullptr;
+    BasicBlock *Pred = PN.getIncomingBlock(Operand);
+    if (!Pred)
+      return nullptr;
+    Instruction *Term = Pred->getTerminator();
+    if (!Term || !isa<UncondBrInst, CondBrInst, SwitchInst>(Term))
+      return nullptr;
+    // Require a unique incoming block entry so replacing one operand never
+    // mismatches duplicate switch edges from the same predecessor.
+    unsigned Matches = 0;
+    for (unsigned Idx = 0, E = PN.getNumIncomingValues(); Idx != E; ++Idx)
+      if (PN.getIncomingBlock(Idx) == Pred)
+        ++Matches;
+    return Matches == 1 ? Term : nullptr;
   }
   default:
-    return false;
+    return nullptr;
   }
 }
 
@@ -197,27 +259,37 @@ extern "C" unsigned lyra_indirect_global_width(void *Handle) {
 // 0 eligible, 1 not a global-root candidate; remaining values are skip reasons
 // shared with Rust. Planning never changes IR or consumes table capacity.
 extern "C" unsigned lyra_indirect_global_plan(
-    void *Handle, LLVMValueRef Inst, unsigned Operand, LLVMValueRef *Source,
-    unsigned *Depth) {
+    void *Handle, LLVMValueRef Inst, unsigned Operand, bool Extended,
+    LLVMValueRef *Source, unsigned *Depth, LLVMValueRef *InsertBefore,
+    unsigned *Flags) {
   auto &P = *static_cast<Policy *>(Handle);
   auto &I = *cast<Instruction>(unwrap(Inst));
-  bool Shape;
-  auto *G = root(I.getOperand(Operand), *Depth, Shape);
+  bool Shape = false;
+  bool ViaAlias = false;
+  SmallVector<const GlobalAlias *, 4> Aliases;
+  auto *G = root(I.getOperand(Operand), Extended, *Depth, Shape, ViaAlias,
+                 nullptr, &Aliases);
   if (!G)
     return 1;
   if (P.Reason)
     return P.Reason;
   if (!Shape)
     return 3;
-  if (!allowed(I, Operand))
+  Instruction *Point = allowedInsertPoint(I, Operand, Extended);
+  if (!Point)
     return 4;
   if (P.Startup.contains(I.getFunction()) || P.Startup.contains(G))
     return 5;
+  for (const GlobalAlias *GA : Aliases)
+    if (P.Startup.contains(GA))
+      return 5;
   if (!sourceGlobal(*G))
     return 6;
   if (I.getFunction()->hasGC() || I.getFunction()->getAddressSpace() != 0)
     return 4;
   *Source = wrap(G);
+  *InsertBefore = wrap(Point);
+  *Flags = (isa<PHINode>(I) ? 1u : 0u) | (ViaAlias ? 2u : 0u);
   return 0;
 }
 
@@ -269,40 +341,41 @@ extern "C" uint64_t lyra_indirect_global_slot(void *Handle, LLVMValueRef Source)
 
 extern "C" void lyra_indirect_global_replace(void *Handle, LLVMValueRef Inst,
                                                unsigned Operand,
-                                               LLVMValueRef Decoded) {
+                                               LLVMValueRef InsertBefore,
+                                               LLVMValueRef Decoded,
+                                               bool Extended) {
   auto &P = *static_cast<Policy *>(Handle);
   auto &I = *cast<Instruction>(unwrap(Inst));
-  unsigned Depth;
-  bool Shape;
-  auto *G = root(I.getOperand(Operand), Depth, Shape);
+  auto &Point = *cast<Instruction>(unwrap(InsertBefore));
+  unsigned Depth = 0;
+  bool Shape = false;
+  bool ViaAlias = false;
+  SmallVector<ConstantExpr *, 4> Chain;
+  auto *G = root(I.getOperand(Operand), Extended, Depth, Shape, ViaAlias,
+                 &Chain, nullptr);
   Entry E = P.Entries.lookup(G);
   auto *Index = cast<Instruction>(unwrap(Decoded));
   MDNode *Annotation = MDNode::get(P.M.getContext(), {});
   auto Mark = [&](Instruction *Added) {
     Added->setMetadata(Marker, Annotation);
-    Added->setDebugLoc(I.getDebugLoc());
+    Added->setDebugLoc(Point.getDebugLoc());
   };
-  Index->setDebugLoc(I.getDebugLoc());
-  cast<Instruction>(Index->getOperand(0))->setDebugLoc(I.getDebugLoc());
+  Index->setDebugLoc(Point.getDebugLoc());
+  cast<Instruction>(Index->getOperand(0))->setDebugLoc(Point.getDebugLoc());
   auto *Address = GetElementPtrInst::Create(
       E.Table->getValueType(), E.Table,
-      {ConstantInt::get(Index->getType(), 0), Index}, "global.slot", I.getIterator());
+      {ConstantInt::get(Index->getType(), 0), Index}, "global.slot",
+      Point.getIterator());
   Mark(Address);
   auto *Load = new LoadInst(G->getType(), Address, "global.pointer", false,
                             P.M.getDataLayout().getPointerABIAlignment(0),
-                            I.getIterator());
+                            Point.getIterator());
   Mark(Load);
-  SmallVector<ConstantExpr *, 4> Chain;
-  Value *Original = I.getOperand(Operand);
-  while (auto *C = dyn_cast<ConstantExpr>(Original)) {
-    Chain.push_back(C);
-    Original = C->getOperand(0);
-  }
   Value *Replacement = Load;
   for (auto *C : llvm::reverse(Chain)) {
     Instruction *Materialized = C->getAsInstruction();
     Materialized->setOperand(0, Replacement);
-    Materialized->insertBefore(I.getIterator());
+    Materialized->insertBefore(Point.getIterator());
     Materialized->setName("global.expr");
     Mark(Materialized);
     Replacement = Materialized;

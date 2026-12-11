@@ -125,8 +125,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_indirect_global(&mut self) -> Result<()> {
-        indirect_global::apply(self.context, &mut self.module)
+    pub fn apply_indirect_global(&mut self, extended: bool) -> Result<()> {
+        indirect_global::apply_with_options(self.context, &mut self.module, extended)
     }
 
     pub fn apply_gep_offset(&mut self, dynamic: bool) -> Result<()> {

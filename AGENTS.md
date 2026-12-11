@@ -848,6 +848,22 @@ environment; it is not a general local installer.
   Verify optimized native pointer-table retention, identity/aliasing, effects,
   startup/TLS exclusions and mapped all-fourteen compositions; measure lookup
   cost and code/data growth separately. References and targets remain recoverable.
+- `--indirect-global-extended` is an optional modifier requiring
+  `--indirect-global`, not another stage. Reject `--indirect-global-extended`
+  without `--indirect-global` before loading or mutating IR; when off, legacy
+  indirect-global selection, budgets and seed streams stay unchanged. When on,
+  additionally accept: (1) defined local (`private`/`internal`) non-TLS,
+  non-COMDAT, non-sectioned AS0 `GlobalAlias` chains (<=4 hops) whose aliasee
+  resolves through <=4 combined constant GEP/bitcast expressions to an eligible
+  `sourceGlobal` outside startup reachability (putting the underlying
+  `GlobalVariable` in the pointer table and materializing the combined chain to
+  preserve exact pointer identity and slot sharing across ELF/Mach-O/COFF); and
+  (2) `PHINode` incoming pointer operands whose incoming block appears once in
+  the PHI and terminates in `br` or `switch`, inserting the pure constant-table
+  decoder/load/chain immediately before that predecessor's terminator. Keep all
+  existing function/module/table/entry budgets, `memory(none)` compatibility,
+  startup boundaries, and `lyra.indirect_global` markers; report `phi_sites`
+  and `alias_sites` in `indirect-global` coverage JSON.
 - GEP-offset obfuscation supports scalar AS0 GEP instructions with all-constant
   indices and nonzero offsets on explicit x86_64/aarch64/arm64 module triples.
   Require an explicit DataLayout and 32/64-bit pointer storage/index widths;

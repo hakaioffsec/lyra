@@ -30,8 +30,11 @@ unsafe extern "C" {
         handle: *mut c_void,
         instruction: LLVMValueRef,
         operand: u32,
+        extended: bool,
         source: *mut LLVMValueRef,
         depth: *mut u32,
+        insert_before: *mut LLVMValueRef,
+        flags: *mut u32,
     ) -> u32;
     fn lyra_indirect_global_reserve(handle: *mut c_void, source: LLVMValueRef) -> u32;
     fn lyra_indirect_global_pending(handle: *mut c_void) -> u32;
@@ -41,7 +44,9 @@ unsafe extern "C" {
         handle: *mut c_void,
         instruction: LLVMValueRef,
         operand: u32,
+        insert_before: LLVMValueRef,
         decoded: LLVMValueRef,
+        extended: bool,
     );
 }
 
@@ -54,9 +59,11 @@ impl Drop for Policy {
 
 struct Site<'ctx> {
     instruction: InstructionValue<'ctx>,
+    insert_before: InstructionValue<'ctx>,
     operand: u32,
     source: LLVMValueRef,
     depth: u32,
+    flags: u32,
 }
 
 #[derive(Default)]
@@ -65,8 +72,9 @@ struct Added {
     instructions: usize,
     tables: usize,
     entries: usize,
+    phi_sites: usize,
+    alias_sites: usize,
 }
-
 fn reason(code: u32) -> &'static str {
     match code {
         2 => "unsupported_target",
@@ -94,6 +102,14 @@ fn retained(function: FunctionValue<'_>, marker: u32) -> usize {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    extended: bool,
+) -> Result<()> {
     println!("[*] Applying Indirect Global Obfuscation...");
     let mut rng = seed::for_pass(
         "indirect_global",
@@ -101,7 +117,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(context, module, &mut rng, counts.as_mut());
+    let result = transform_with_options(context, module, &mut rng, extended, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -116,8 +132,8 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             "global_operand_sites",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},\"tables_added\":{},\"pointer_entries_added\":{},",
-                result.is_ok(), added.instructions, added.tables, added.entries
+                "\"complete\":{},\"instructions_added\":{},\"tables_added\":{},\"pointer_entries_added\":{},\"phi_sites\":{},\"alias_sites\":{},",
+                result.is_ok(), added.instructions, added.tables, added.entries, added.phi_sites, added.alias_sites
             ),
         );
     }
@@ -125,10 +141,21 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 fn transform<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<Added> {
+    transform_with_options(context, module, rng, false, counts)
+}
+
+fn transform_with_options<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    extended: bool,
     mut counts: Option<&mut Counts>,
 ) -> Result<Added> {
     let policy = Policy(unsafe { lyra_indirect_global_create(module.as_mut_ptr()) });
@@ -148,13 +175,18 @@ fn transform<'ctx>(
                 for operand in 0..instruction.get_num_operands() {
                     let mut source = std::ptr::null_mut();
                     let mut depth = 0;
+                    let mut insert_before_raw = std::ptr::null_mut();
+                    let mut flags = 0;
                     let code = unsafe {
                         lyra_indirect_global_plan(
                             policy.0,
                             instruction.as_value_ref(),
                             operand,
+                            extended,
                             &mut source,
                             &mut depth,
+                            &mut insert_before_raw,
+                            &mut flags,
                         )
                     };
                     if code == 1 {
@@ -190,11 +222,14 @@ fn transform<'ctx>(
                     if sites.capacity() == 0 {
                         sites.reserve_exact(MODULE_LIMIT);
                     }
+                    let insert_before = unsafe { InstructionValue::new(insert_before_raw) };
                     sites.push(Site {
                         instruction,
+                        insert_before,
                         operand,
                         source,
                         depth,
+                        flags,
                     });
                 }
             }
@@ -221,17 +256,25 @@ fn transform<'ctx>(
     let mut decoder = Decoder::new(context, marker, c"global.opaque", "global.decode");
     for site in sites {
         let slot = unsafe { lyra_indirect_global_slot(policy.0, site.source) };
-        let decoded = decoder.emit(site.instruction, ty, slot, rng)?;
+        let decoded = decoder.emit(site.insert_before, ty, slot, rng)?;
         unsafe {
             lyra_indirect_global_replace(
                 policy.0,
                 site.instruction.as_value_ref(),
                 site.operand,
+                site.insert_before.as_value_ref(),
                 decoded.as_value_ref(),
+                extended,
             )
         };
         added.sites += 1;
         added.instructions += 4 + site.depth as usize;
+        if (site.flags & 1) != 0 {
+            added.phi_sites += 1;
+        }
+        if (site.flags & 2) != 0 {
+            added.alias_sites += 1;
+        }
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
         }
@@ -1090,5 +1133,78 @@ mod tests {
         let before = module.print_to_string();
         assert_eq!(run(&context, &mut module, 99).0.transformed, 0);
         assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn extended_mode_handles_phi_edges_and_local_aliases_with_identity() {
+        let context = Context::create();
+        let mut module = parse(
+            &context,
+            r#"
+            @target = private global i64 41, align 8
+            @arr = private global [4 x i64] [i64 10, i64 20, i64 30, i64 40], align 8
+            @local_alias = private alias i64, ptr @target
+            @offset_alias = internal alias i64, ptr getelementptr inbounds ([4 x i64], ptr @arr, i64 0, i64 2)
+            @ext_alias = external alias i64, ptr @target
+            @protected = private global i64 99, align 8, !lyra.no_globals !0
+            @protected_alias = private alias i64, ptr @protected
+
+            define i64 @phi_and_alias(i1 %cond) {
+            entry:
+              br i1 %cond, label %left, label %right
+            left:
+              br label %merge
+            right:
+              br label %merge
+            merge:
+              %p = phi ptr [ @local_alias, %left ], [ @offset_alias, %right ]
+              %v = load i64, ptr %p, align 8
+              ret i64 %v
+            }
+
+            define i64 @identity_check() memory(none) {
+              %same_a = icmp eq ptr @local_alias, @target
+              %gep_b = getelementptr inbounds [4 x i64], ptr @arr, i64 0, i64 2
+              %same_b = icmp eq ptr @offset_alias, %gep_b
+              %both = and i1 %same_a, %same_b
+              %res = zext i1 %both to i64
+              ret i64 %res
+            }
+
+            define ptr @protected_user() {
+              ret ptr @protected_alias
+            }
+
+            !0 = !{}
+            "#,
+        );
+        util::set_native_test_target(&module);
+        let mut counts = Counts::default();
+        let added = transform_with_options(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(7),
+            true,
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(added.phi_sites, 2);
+        assert_eq!(added.alias_sites, 4);
+        assert_eq!(added.sites, 6);
+        assert_eq!(counts.skip_reasons.get("startup_dependency"), Some(&1));
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let phi_fn = engine
+                .get_function::<unsafe extern "C" fn(bool) -> i64>("phi_and_alias")
+                .unwrap();
+            let id_fn = engine
+                .get_function::<unsafe extern "C" fn() -> i64>("identity_check")
+                .unwrap();
+            assert_eq!(phi_fn.call(true), 41);
+            assert_eq!(phi_fn.call(false), 30);
+            assert_eq!(id_fn.call(), 1);
+        }
     }
 }

@@ -86,6 +86,9 @@ pub(crate) struct PassOptions {
     /// Route eligible local data references through immutable pointer tables.
     #[arg(long)]
     pub(crate) indirect_global: bool,
+    /// Also route eligible PHI-edge and local-alias operands; requires --indirect-global.
+    #[arg(long)]
+    pub(crate) indirect_global_extended: bool,
     /// Route eligible calls to local functions through encoded pointers.
     #[arg(long)]
     pub(crate) indirect_call: bool,
@@ -148,6 +151,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.flatten_keyed || self.control_flow_flatten,
             "--flatten-keyed requires --control-flow-flatten"
+        );
+        anyhow::ensure!(
+            !self.indirect_global_extended || self.indirect_global,
+            "--indirect-global-extended requires --indirect-global"
         );
         anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
@@ -219,7 +226,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 24] {
+    fn switches(&self) -> [(bool, &'static str); 25] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -238,6 +245,7 @@ impl PassOptions {
             (self.shuffle_blocks, "--shuffle-blocks"),
             (self.indirect_branch, "--indirect-branch"),
             (self.indirect_global, "--indirect-global"),
+            (self.indirect_global_extended, "--indirect-global-extended"),
             (self.indirect_call, "--indirect-call"),
             (self.gep_offset, "--gep-offset"),
             (self.gep_dynamic, "--gep-dynamic"),
@@ -570,7 +578,7 @@ fn process_file_as(
     // across unrelated functions and obscures the original call graph.
     if passes.indirect_global {
         obfuscator
-            .apply_indirect_global()
+            .apply_indirect_global(passes.indirect_global_extended)
             .context("Indirect global access failed")?;
     }
     if passes.indirect_call {

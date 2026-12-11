@@ -2866,7 +2866,7 @@ mod tests {
                 if all || profile == "branch-call" {
                     obfuscator.apply_indirect_branch().unwrap();
                     if all {
-                        obfuscator.apply_indirect_global().unwrap();
+                        obfuscator.apply_indirect_global(false).unwrap();
                     }
                     obfuscator.apply_indirect_call().unwrap();
                 }
