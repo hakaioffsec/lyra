@@ -13,6 +13,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -39,6 +40,9 @@ struct VirtualizationStats {
   uint64_t superinstructions;
   uint64_t superinstruction_handlers;
   uint64_t unfused_bytecode_records;
+  uint64_t bswap_calls;
+  uint64_t bitreverse_calls;
+  uint64_t ctpop_calls;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -108,14 +112,44 @@ const Function *directCallee(const CallInst &C) {
       C.getCalledOperand()->stripPointerCastsAndAliases());
 }
 
+// Intrinsic addresses are not ordinary callable values. Only these exact,
+// directly named scalar signatures can remain fixed in an operation handler.
+Intrinsic::ID scalarBitIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  const auto *T = dyn_cast<IntegerType>(C.getType());
+  if (!F || F->getAddressSpace() != 0 || !T || T->getBitWidth() > 64 ||
+      C.arg_size() != 1 || C.getArgOperand(0)->getType() != T ||
+      F->getFunctionType() != C.getFunctionType())
+    return Intrinsic::not_intrinsic;
+  switch (F->getIntrinsicID()) {
+  case Intrinsic::bswap:
+    if (T->getBitWidth() % 16 != 0)
+      return Intrinsic::not_intrinsic;
+    return Intrinsic::bswap;
+  case Intrinsic::bitreverse:
+    return Intrinsic::bitreverse;
+  case Intrinsic::ctpop:
+    return Intrinsic::ctpop;
+  default:
+    return Intrinsic::not_intrinsic;
+  }
+}
+
+bool fixedIntrinsicCallee(const Instruction &I, unsigned Operand) {
+  const auto *C = dyn_cast<CallInst>(&I);
+  return C && Operand == C->getCalledOperandUse().getOperandNo() &&
+         scalarBitIntrinsic(*C) != Intrinsic::not_intrinsic;
+}
+
 bool unsafeCall(const CallInst &C) {
   if (unsafeCC(C.getCallingConv()) || C.getFunctionType()->isVarArg() ||
       C.isInlineAsm() || C.hasOperandBundles() || C.isMustTailCall() ||
       unsafeAttributes(C.getAttributes()))
     return true;
   const Function *F = directCallee(C);
-  if (F && (F->isIntrinsic() || F->isVarArg() ||
-            F->getFunctionType() != C.getFunctionType() ||
+  if (F && ((F->isIntrinsic() &&
+             scalarBitIntrinsic(C) == Intrinsic::not_intrinsic) ||
+            F->isVarArg() || F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
     return true;
   for (unsigned I = 0; I != C.arg_size(); ++I)
@@ -285,9 +319,12 @@ bool superBranchMetadata(const Instruction &I) {
   return true;
 }
 
-// Struct member indices are part of the handler's type contract, not dynamic
-// register operands. All other GEP indices keep their exact integer widths.
+// Struct member indices and validated intrinsic callees are part of the
+// handler's contract, not dynamic operands. GEP register allocation remains
+// unchanged, including its fixed indices, to preserve legacy bytecode.
 bool fixedOperand(const Instruction &I, unsigned Operand) {
+  if (fixedIntrinsicCallee(I, Operand))
+    return true;
   const auto *G = dyn_cast<GetElementPtrInst>(&I);
   if (!G || Operand == 0)
     return false;
@@ -372,6 +409,9 @@ struct Plan {
   unsigned Slots = 0;
   unsigned Switches = 0;
   unsigned SwitchCases = 0;
+  unsigned BswapCalls = 0;
+  unsigned BitreverseCalls = 0;
+  unsigned CtpopCalls = 0;
   Reason Failure = Success;
 
   explicit Plan(Function &F) : F(F) {}
@@ -532,6 +572,19 @@ struct Plan {
         } else if (auto *C = dyn_cast<CallInst>(&I)) {
           if (unsafeCall(*C))
             return UnsupportedInstruction;
+          switch (scalarBitIntrinsic(*C)) {
+          case Intrinsic::bswap:
+            ++BswapCalls;
+            break;
+          case Intrinsic::bitreverse:
+            ++BitreverseCalls;
+            break;
+          case Intrinsic::ctpop:
+            ++CtpopCalls;
+            break;
+          default:
+            break;
+          }
         } else if (!(integerOpcode(I.getOpcode()) || scalarCast(I.getOpcode()) ||
                      isa<ICmpInst, SelectInst, GetElementPtrInst, LoadInst,
                          StoreInst, AtomicRMWInst, FenceInst, UncondBrInst,
@@ -547,7 +600,7 @@ struct Plan {
           return UnsupportedInstruction;
         for (const Use &U : I.operands()) {
           Value *V = U.get();
-          if (isa<BasicBlock>(V))
+          if (isa<BasicBlock>(V) || fixedIntrinsicCallee(I, U.getOperandNo()))
             continue;
           if (!safeType(V->getType()))
             return UnsupportedType;
@@ -625,7 +678,8 @@ struct Plan {
           if (!I.getType()->isVoidTy())
             Records[R].Words[1] = reg(&I).Index;
           for (unsigned O = 0; O != I.getNumOperands(); ++O)
-            Records[R].Words[2 + O] = reg(I.getOperand(O)).Index;
+            if (!fixedIntrinsicCallee(I, O))
+              Records[R].Words[2 + O] = reg(I.getOperand(O)).Index;
         }
         if (Failure != Success)
           return Failure;
@@ -695,7 +749,8 @@ struct Plan {
             !ValidReg(H.Source->getType(), R.Words[1]))
           return false;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
+          if (!fixedIntrinsicCallee(*H.Source, O) &&
+              !ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
             return false;
         if (N + 1 == Records.size())
           return false;
@@ -1047,5 +1102,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->superinstructions = P.Superinstructions;
   Stats->superinstruction_handlers = P.SuperinstructionHandlers;
   Stats->unfused_bytecode_records = P.Records.size() + P.Superinstructions;
+  Stats->bswap_calls = P.BswapCalls;
+  Stats->bitreverse_calls = P.BitreverseCalls;
+  Stats->ctpop_calls = P.CtpopCalls;
   return 1;
 }

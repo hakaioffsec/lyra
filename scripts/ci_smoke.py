@@ -184,6 +184,10 @@ def validate_vm_stats(row, enabled):
     if not enabled:
         require(row["superinstructions"] == row["superinstruction_handlers"] == 0,
                 f"legacy VM unexpectedly fused source operations: {row}")
+    intrinsic_fields = ("bswap_calls", "bitreverse_calls", "ctpop_calls")
+    require(all(type(row[key]) is int and row[key] >= 0 for key in intrinsic_fields)
+            and sum(row[key] for key in intrinsic_fields) <= row["bytecode_records"],
+            f"invalid successful-source intrinsic accounting: {row}")
 
 
 
@@ -1587,16 +1591,19 @@ class Runner:
                     ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
-                expected = {}
+                expected, extra = {}, {}
                 if "--constant-blind" in flags:
-                    # Both native witnesses saturate their eight-site budgets.
-                    # VM selection removes the third function's three literal sites.
-                    expected["constant-blind"] = 16 if "--virtualize" in flags else 19
+                    # Byte-swap consumers now qualify for VM selection. The
+                    # still-native ctlz witness retains three literal sites.
+                    expected["constant-blind"] = 3 if "--virtualize" in flags else 22
                 if "--virtualize" in flags:
-                    expected["virtualize"] = 1
+                    expected["virtualize"] = 3
+                    extra["virtualize"] = {
+                        "bswap_calls": 2, "bitreverse_calls": 0, "ctpop_calls": 0,
+                    }
                 self.case(f"constant-blinding/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
-                                                           expected))
+                                                           expected, expected_extra=extra, optimize=True))
 
     @staticmethod
     def gep_marked_sites(text):
@@ -2573,7 +2580,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2590,6 +2597,8 @@ def main():
                         help="optional 0..9 million-call global_timed samples per global profile (default: 0)")
     parser.add_argument("--array-cost-runs", type=int, default=0,
                         help="optional 0..9 million-call array_timed samples per array profile (default: 0)")
+    parser.add_argument("--vm-bit-intrinsics-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 2000-call native bit-intrinsic samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2610,6 +2619,10 @@ def main():
         parser.error("--array-cost-runs must be between 0 and 9")
     if args.array_cost_runs and args.suite not in ("array-encoding", "smoke", "full"):
         parser.error("--array-cost-runs requires --suite array-encoding, smoke, or full")
+    if not 0 <= args.vm_bit_intrinsics_cost_runs <= 9:
+        parser.error("--vm-bit-intrinsics-cost-runs must be between 0 and 9")
+    if args.vm_bit_intrinsics_cost_runs and args.suite not in ("vm-bit-intrinsics", "smoke", "full"):
+        parser.error("--vm-bit-intrinsics-cost-runs requires --suite vm-bit-intrinsics, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2657,6 +2670,11 @@ def main():
                     runner.pe_section_sizes()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite in ("vm-bit-intrinsics", "smoke", "full"):
+                from vm_bit_intrinsics_smoke import run_suite as run_bit_intrinsics_suite
+                run_bit_intrinsics_suite(runner, cost_runs=args.vm_bit_intrinsics_cost_runs)
+                if args.suite == "vm-bit-intrinsics":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()
                 return int(any(result["status"] == "failed" for result in runner.report["results"]))

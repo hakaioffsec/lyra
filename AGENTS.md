@@ -553,12 +553,32 @@ environment; it is not a general local installer.
   Execute source operations only on reached paths; use parallel PHI edge copies.
 - VM eligibility is bounded scalar integers of 1–64 bits, ordinary AS0 pointers,
   void returns, integer operations/casts/selects, GEP/load/store, ordinary calls,
-  branches/bounded switches/PHIs/returns, and entry static allocas. Reject floating/vector/aggregate
-  operations, varargs, EH/invoke, all LLVM intrinsics, frame/coroutine/GC contracts,
+  the scalar bit intrinsics below, branches/bounded switches/PHIs/returns, and
+  entry static allocas. Reject floating/vector/aggregate operations, varargs,
+  EH/invoke, all other LLVM intrinsics, frame/coroutine/GC contracts,
   blockaddress, inline asm, operand bundles, musttail, TLS-dependent or undef/poison
   constants, dynamic/non-entry allocas, unsafe calling conventions and special
   stack ABI attributes. Keep unsafe function attributes excluded. Do not add
   freeze, shared mutable state, volatile VM storage, or an external runtime.
+- VM bit intrinsics are direct scalar `llvm.bswap`, `llvm.bitreverse` and
+  `llvm.ctpop` calls only. Bit reversal and population count accept i1–i64;
+  byte swap accepts i16/i32/i48/i64, the positive multiples of 16 within that range.
+  Preserve exact input/result widths and ordinary source poison/defined behavior.
+  Keep all value-operand, metadata, calling-convention and unsafe-call checks;
+  vectors, other intrinsics and unsupported calls reject the whole function.
+  Retain the intrinsic callee as a fixed direct operand in a shared exact
+  operation/type handler, never a VM pointer register or indirect intrinsic call.
+  Do not relax constant safety generally or alter legacy GEP register allocation.
+  These calls remain fusion boundaries; existing arithmetic/compare pairs may
+  still fuse around them. Keep record/register/growth budgets and legacy seed
+  streams unchanged when the new intrinsics are absent.
+  Coverage adds `bswap_calls`, `bitreverse_calls` and `ctpop_calls` for successful
+  original call sites only, not generated handlers or rejected plans. Qualify
+  `--suite vm-bit-intrinsics` with independent optimized native oracles, odd-width
+  ordinary-ABI wrappers, reached-only effects, seeds 0/1/42 and both fusion modes.
+  Preserve the original VM/switch/super-instruction fixtures and compositions.
+  Measure native cost separately; broader source coverage is not evidence of
+  greater analysis resistance.
 - VM switches accept 1–64-bit integer selectors and at most 16 explicit cases.
   Emit comparison/transition bytecode records with one shared handler per exact
   selector type, never a native handler per case or source block. Store case bits
