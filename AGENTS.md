@@ -695,6 +695,17 @@ environment; it is not a general local installer.
   LLVM CodeExtractor. Coverage retains unit `basic_blocks` (`considered ==
   transformed + skipped`) and adds `regions_outlined`, `multi_block_regions`,
   and `outlined_blocks`.
+- Bounded block duplication (`--block-duplicate`) runs after outlining and before
+  opaque predicates. It clones eligible reachable non-entry multi-predecessor
+  merge blocks (3–48 non-PHI/non-terminator instructions, strict SSA dominance so
+  values defined in the block only feed internal uses or direct successor PHIs,
+  no self-loops, no alloca/EH/indirectbr/inline-asm/musttail/convergent/returns_twice),
+  deterministically splits incoming predecessors across original and clone, repairs
+  PHIs, marks terminators `!lyra.block_dup` for idempotency, and optionally applies
+  up to two proven-defined fixed-identity MBA rewrites per copy (no `freeze`, no
+  external RNG or shared state). Budgets: <=4 blocks/function, <=32 blocks/module,
+  <=1,024 added IR instructions/module. Seed domain `block_duplicate`; coverage
+  pass `block-duplicate`, unit `basic_blocks`.
 - Opaque predicates mask only nonconstant conditional branches with `condition AND
   true_guard` or `condition OR false_guard`, using the original condition once.
   Use only dominating `noundef` scalar integer parameters of width 8/16/32/64;

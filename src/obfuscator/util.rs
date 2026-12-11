@@ -173,9 +173,9 @@ pub fn verify_module(module: &Module) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::obfuscator::{
-        advanced_mba, array_encoding, block_outline, constant_blinding, control_flow_flatten,
-        function_merge, gep_offset, indirect_branch, indirect_call, indirect_global, mba,
-        nonlinear_mba, opaque_predicates, shuffle_blocks, virtualization,
+        advanced_mba, array_encoding, block_duplicate, block_outline, constant_blinding,
+        control_flow_flatten, function_merge, gep_offset, indirect_branch, indirect_call,
+        indirect_global, mba, nonlinear_mba, opaque_predicates, shuffle_blocks, virtualization,
     };
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
@@ -185,11 +185,12 @@ mod tests {
     #[test]
     fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [(&str, Pass); 14] = [
+        let passes: [(&str, Pass); 15] = [
             ("mba", mba::apply),
             ("advanced-mba", advanced_mba::apply),
             ("nonlinear-mba", nonlinear_mba::apply),
             ("outline", block_outline::apply),
+            ("duplicate", block_duplicate::apply),
             ("constant", constant_blinding::apply),
             ("flatten", control_flow_flatten::apply),
             ("gep", gep_offset::apply),
@@ -291,12 +292,13 @@ mod tests {
     #[test]
     fn coalesced_definitions_retain_bodies_and_have_no_private_tables() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [Pass; 14] = [
+        let passes: [Pass; 15] = [
             advanced_mba::apply,
             nonlinear_mba::apply,
             array_encoding::apply,
             function_merge::apply,
             block_outline::apply,
+            block_duplicate::apply,
             constant_blinding::apply,
             control_flow_flatten::apply,
             gep_offset::apply,

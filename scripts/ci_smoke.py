@@ -2594,7 +2594,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "indirect-global", "array-encoding", "wide-strings",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2623,6 +2623,8 @@ def main():
                         help="optional 0..9 bounded 50000-call native function-merge samples per profile (default: 0)")
     parser.add_argument("--outline-regions-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 50000-call native outline-regions samples per profile (default: 0)")
+    parser.add_argument("--block-duplicate-cost-runs", type=int, default=0,
+                        help="optional 0..9 bounded 50000-call native block-duplicate samples per profile (default: 0)")
     args = parser.parse_args()
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
@@ -2667,6 +2669,10 @@ def main():
         parser.error("--outline-regions-cost-runs must be between 0 and 9")
     if args.outline_regions_cost_runs and args.suite not in ("outline-regions", "smoke", "full"):
         parser.error("--outline-regions-cost-runs requires --suite outline-regions, smoke, or full")
+    if not 0 <= args.block_duplicate_cost_runs <= 9:
+        parser.error("--block-duplicate-cost-runs must be between 0 and 9")
+    if args.block_duplicate_cost_runs and args.suite not in ("block-duplicate", "smoke", "full"):
+        parser.error("--block-duplicate-cost-runs requires --suite block-duplicate, smoke, or full")
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
@@ -2743,6 +2749,11 @@ def main():
                 from outline_regions_smoke import run_suite as run_outline_regions_suite
                 run_outline_regions_suite(runner, cost_runs=args.outline_regions_cost_runs)
                 if args.suite == "outline-regions":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("block-duplicate", "smoke", "full"):
+                from block_duplicate_smoke import run_suite as run_block_duplicate_suite
+                run_block_duplicate_suite(runner, cost_runs=args.block_duplicate_cost_runs)
+                if args.suite == "block-duplicate":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()
