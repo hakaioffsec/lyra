@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Reproducible held-out analysis-impact and cost evaluation harness.
+
+Compiles the held-out C fixture (`tests/heldout_analysis/heldout.c`) across
+plain, no-pass, individual pass, and composed maximum profiles; verifies exact
+behavioral equivalence against an independent Python oracle; measures compile
+time, native size, runtime latency, raw artifact recovery (plaintext strings,
+lookup-table bytes, immediate constants), disassembly structure, and `opt -O3`
+MBA simplification retention; and optionally exports blinded analysis tasks and
+grades recorded analyst/LLM responses.
+
+Scientific limit:
+  Static complexity, changed hashes, larger disassembly, and `opt -O3` survival
+  measure artifact retention and disruption, NOT proof of LLM or human analysis
+  resistance. Real resistance claims require running the exported blinded tasks
+  with recorded models, tools, and analysis budgets.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_DIR = ROOT / "tests" / "heldout_analysis"
+EXE = ".exe" if os.name == "nt" else ""
+
+SBOX = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    0xCBBB9D5D, 0x629A292A, 0x9159015A, 0x152FECD8,
+    0x67332667, 0x8EB44A87, 0xDB0C2E0D, 0x47B5481D,
+)
+CANARY_STRINGS = (
+    "LYRA_HELDOUT_TOKEN_7f9a3c11",
+    "LYRA_HELDOUT_REJECT_99b2e401",
+)
+MAGIC_CONSTANTS = (0x9E3779B9, 0x85EBCA6B, 0x13579BDF, 0xFEEDFACE)
+WITNESS_SYMBOLS = ("heldout_state_machine", "heldout_token_check")
+
+MAX_COMMON_FLAGS = [
+    "--array-encode",
+    "--string-enc",
+    "--string-lazy",
+    "--virtualize",
+    "--vm-superinstructions",
+    "--vm-handler-diversify",
+    "--function-clone",
+    "--function-merge",
+    "--block-outline",
+    "--block-duplicate",
+    "--opaque-predicates",
+    "--control-flow-flatten",
+    "--flatten-keyed",
+    "--shuffle-blocks",
+    "--shuffle-layout",
+    "--indirect-branch",
+    "--indirect-global",
+    "--indirect-global-extended",
+    "--indirect-call",
+    "--gep-offset",
+    "--gep-dynamic",
+    "--constant-blind",
+]
+
+PROFILES = {
+    "plain": None,
+    "no-passes": [],
+    "array-encode": ["--array-encode"],
+    "string-enc": ["--string-enc"],
+    "string-lazy": ["--string-enc", "--string-lazy"],
+    "virtualize-full": [
+        "--virtualize", "--vm-superinstructions", "--vm-handler-diversify",
+    ],
+    "function-clone": ["--function-clone"],
+    "function-merge": ["--function-merge"],
+    "block-outline": ["--block-outline"],
+    "block-duplicate": ["--block-duplicate"],
+    "opaque-predicates": ["--opaque-predicates"],
+    "flatten-keyed": ["--control-flow-flatten", "--flatten-keyed"],
+    "shuffle-layout": ["--shuffle-blocks", "--shuffle-layout"],
+    "indirect-branch": ["--indirect-branch"],
+    "indirect-global-ext": ["--indirect-global", "--indirect-global-extended"],
+    "indirect-call": ["--indirect-call"],
+    "gep-dynamic": ["--gep-offset", "--gep-dynamic"],
+    "mba-legacy": ["--mba"],
+    "mba-advanced": ["--mba-advanced"],
+    "mba-nonlinear": ["--mba-nonlinear"],
+    "constant-blind": ["--constant-blind"],
+    "max-advanced": [*MAX_COMMON_FLAGS, "--mba-advanced"],
+    "max-nonlinear": [*MAX_COMMON_FLAGS, "--mba-nonlinear"],
+}
+
+MBA_PROBE_IR = """\
+define i32 @probe_add32(i32 noundef %a, i32 noundef %b) {
+entry:
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+
+define i64 @probe_add64(i64 noundef %a, i64 noundef %b) {
+entry:
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+
+define i32 @probe_xor32(i32 noundef %a, i32 noundef %b) {
+entry:
+  %r = xor i32 %a, %b
+  ret i32 %r
+}
+"""
+
+LIMITATIONS = [
+    "Static disassembly metrics, raw byte checks, and opt -O3 retention measure "
+    "transformation persistence and surface disruption, NOT LLM or human analysis resistance.",
+    "The held-out C fixture is a small synthetic workload; runtime and size deltas "
+    "do not generalize directly to large multi-crate programs.",
+    "True analysis-resistance claims require running the exported blinded task packets "
+    "against recorded models, tools, and explicit time/token budgets, then grading with "
+    "--grade-responses.",
+]
+
+
+def _u32(val: int) -> int:
+    return val & 0xFFFFFFFF
+
+
+def _helper_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x9E3779B9) + _u32(k * 0x45D9F3B))
+    b = _u32((a >> 13) ^ _u32(a << 7))
+    return _u32(_u32(b + 0x27D4EB2D) ^ k)
+
+
+def _helper_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x85EBCA6B) + _u32(k * 0xC2B2AE35))
+    b = _u32((a >> 11) ^ _u32(a << 9))
+    return _u32(_u32(b + 0x165667B1) ^ k)
+
+
+def py_heldout_state_machine(seed: int, mode: int, count: int) -> int:
+    tag = 0x13579BDF
+    acc = _u32(seed ^ 0x2468ACE0)
+    salt = 0xFEEDFACE
+    out = acc
+    for i in range(count):
+        idx = (out ^ i) & 15
+        s = SBOX[idx]
+        case = (mode + i) & 3
+        if case == 0:
+            out = _helper_mix_a(_u32(out + s), _u32(salt ^ i))
+        elif case == 1:
+            out = _helper_mix_b(_u32(out ^ s), _u32(tag + i))
+        elif case == 2:
+            if (out & 1) != 0:
+                t0 = _u32(_u32(out ^ 0x7F4A7C15) + s)
+                t1 = _u32(_u32(t0 ^ (t0 >> 11)) * 0x27D4EB2D)
+                t2 = _u32(_u32(t1 + _u32(s ^ 0x165667B1)) ^ (t1 >> 15))
+                out = _u32(_u32(t2 + 0x9E3779B9) ^ _u32(t0 << 3))
+            else:
+                out = _u32(_u32(out + 0x517CC1B7) ^ s)
+        else:
+            mixed = _u32(_u32(_u32(out << 5) ^ (out >> 7)) ^ _u32(s + 0x3C6EF372))
+            out = _helper_mix_a(mixed, _u32(tag ^ i))
+        acc = _u32(acc ^ out)
+    if (acc & 1) != 0:
+        f0 = _u32(_u32(acc ^ 0x7F4A7C15) + tag)
+        f1 = _u32(_u32(f0 ^ (f0 >> 11)) * 0x27D4EB2D)
+        f2 = _u32(_u32(f1 + salt) ^ (f1 >> 15))
+        acc = _u32(_u32(f2 + 0x9E3779B9) ^ _u32(f0 << 3))
+    return _u32(acc ^ tag)
+
+
+def py_heldout_token_check(x: int, take_err: int) -> int:
+    msg = CANARY_STRINGS[1] if take_err else CANARY_STRINGS[0]
+    h = _u32(2166136261 ^ x)
+    for byte in msg.encode("ascii"):
+        h = _u32(h ^ byte)
+        h = _u32(h * 16777619)
+    return h
+
+
+def expected_heldout_oracle() -> dict:
+    oracle = 0
+    for mode in range(4):
+        for seed_idx in range(1, 17):
+            oracle = _u32(oracle ^ py_heldout_state_machine(
+                _u32(seed_idx * 0x01010101), mode, 12))
+    tok0 = py_heldout_token_check(oracle, 0)
+    tok1 = py_heldout_token_check(oracle, 1)
+    bench = 0
+    for i in range(120000):
+        bench = _u32(bench ^ py_heldout_state_machine(i, i & 3, 8))
+    return {
+        "oracle": f"{oracle:08x}",
+        "tok0": f"{tok0:08x}",
+        "tok1": f"{tok1:08x}",
+        "bench": f"{bench:08x}",
+    }
+
+
+_ARM64_MOV_LO = re.compile(r"\bmov\s+([wx]\d+),\s*#0x([0-9a-f]+)\b")
+_ARM64_MOVK_HI = re.compile(r"\bmovk\s+([wx]\d+),\s*#0x([0-9a-f]+),\s*lsl\s+#16\b")
+
+
+def _extract_arm64_imm32s(disasm_lower: str) -> set[int]:
+    """Reconstruct 32-bit immediates materialized by ARM64 mov + movk pairs."""
+    found = set()
+    reg_lo: dict[str, int] = {}
+    for line in disasm_lower.splitlines():
+        m_lo = _ARM64_MOV_LO.search(line)
+        if m_lo:
+            reg_lo[m_lo.group(1)] = int(m_lo.group(2), 16)
+            continue
+        m_hi = _ARM64_MOVK_HI.search(line)
+        if m_hi:
+            reg = m_hi.group(1)
+            hi = int(m_hi.group(2), 16)
+            if reg in reg_lo:
+                found.add(((hi & 0xFFFF) << 16) | (reg_lo[reg] & 0xFFFF))
+    return found
+
+
+def scan_raw_artifacts(raw_bytes: bytes, disassembly: str) -> dict:
+    """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
+    recovered_strings = [
+        text for text in CANARY_STRINGS if text.encode("ascii") in raw_bytes
+    ]
+    sbox_prefix_le = b"".join(struct.pack("<I", word) for word in SBOX[:4])
+    sbox_prefix_be = b"".join(struct.pack(">I", word) for word in SBOX[:4])
+    sbox_exposed = (sbox_prefix_le in raw_bytes) or (sbox_prefix_be in raw_bytes)
+
+    disasm_lower = disassembly.lower()
+    arm64_imms = _extract_arm64_imm32s(disasm_lower)
+    exposed_constants = []
+    for const in MAGIC_CONSTANTS:
+        le_bytes = struct.pack("<I", const)
+        hex_str = f"0x{const:x}"
+        if le_bytes in raw_bytes or hex_str in disasm_lower or const in arm64_imms:
+            exposed_constants.append(f"0x{const:08x}")
+
+    return {
+        "recovered_canary_strings": recovered_strings,
+        "canary_strings_exposed": len(recovered_strings),
+        "canary_strings_total": len(CANARY_STRINGS),
+        "sbox_plaintext_exposed": sbox_exposed,
+        "exposed_magic_constants": exposed_constants,
+        "magic_constants_exposed": len(exposed_constants),
+        "magic_constants_total": len(MAGIC_CONSTANTS),
+    }
+
+
+_SYMBOL_HDR = re.compile(r"^[0-9a-fA-F]+\s+<_?([^>]+)>:\s*$")
+_TEMP_LABEL = re.compile(r"^(?:[lL]tmp\d+|\.L.*)$")
+_INSN_LINE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*|[0-9a-fA-F]{8})\s+([a-zA-Z][a-zA-Z0-9._]*)(.*)$")
+_BRANCH_MNEMONICS = re.compile(
+    r"^(?:b|b\.[a-z]+|cbz|cbnz|tbz|tbnz|j[a-z]{1,4}|loop[a-z]*)$"
+)
+_INDIRECT_BRANCH_ARM = re.compile(r"^(?:br|braa|brab|braaz|brabz)$")
+_CALL_MNEMONICS = re.compile(r"^(?:bl|blr|blraa|blrab|call|callq)$")
+
+
+def parse_disassembly_metrics(disassembly: str, target_symbols=WITNESS_SYMBOLS) -> dict:
+    """Extract deterministic per-symbol structural metrics from llvm-objdump output."""
+    sections = {}
+    current = None
+    for line in disassembly.splitlines():
+        hdr = _SYMBOL_HDR.match(line)
+        if hdr:
+            sym = hdr.group(1)
+            if _TEMP_LABEL.match(sym):
+                continue
+            current = sym
+            sections.setdefault(sym, [])
+            continue
+        if current is None:
+            continue
+        m = _INSN_LINE.match(line)
+        if m:
+            sections[current].append((m.group(3).lower(), m.group(4).strip()))
+
+    all_insns = 0
+    all_branches = 0
+    all_indirect = 0
+    all_calls = 0
+    per_symbol = {}
+    for sym, insns in sections.items():
+        branches = 0
+        indirect = 0
+        calls = 0
+        norm_lines = []
+        for mnem, ops in insns:
+            norm_lines.append(f"{mnem} {ops}".strip())
+            if _INDIRECT_BRANCH_ARM.match(mnem):
+                indirect += 1
+                branches += 1
+            elif mnem in ("jmp", "jmpq") and ("*" in ops or re.match(r"^%[a-z0-9]+$", ops)):
+                indirect += 1
+                branches += 1
+            elif _BRANCH_MNEMONICS.match(mnem):
+                branches += 1
+            elif _CALL_MNEMONICS.match(mnem):
+                calls += 1
+        all_insns += len(insns)
+        all_branches += branches
+        all_indirect += indirect
+        all_calls += calls
+        if sym in target_symbols:
+            per_symbol[sym] = {
+                "instructions": len(insns),
+                "branches": branches,
+                "indirect_branches": indirect,
+                "calls": calls,
+                "code_sha256": hashlib.sha256(
+                    "\n".join(norm_lines).encode("utf-8")
+                ).hexdigest(),
+            }
+    return {
+        "total_symbols": len(sections),
+        "total_instructions": all_insns,
+        "total_branches": all_branches,
+        "total_indirect_branches": all_indirect,
+        "total_calls": all_calls,
+        "witness_symbols": per_symbol,
+    }
+
+
+def count_ir_function_instructions(ir_text: str) -> dict:
+    """Count non-label, non-comment IR instructions per defined function."""
+    counts = {}
+    current = None
+    for raw in ir_text.splitlines():
+        line = raw.strip()
+        if line.startswith("define "):
+            m = re.search(r"@([A-Za-z0-9_.$]+)\s*\(", line)
+            current = m.group(1) if m else None
+            if current:
+                counts[current] = 0
+            continue
+        if current is None:
+            continue
+        if line == "}":
+            current = None
+            continue
+        if not line or line.startswith(";") or line.endswith(":"):
+            continue
+        counts[current] += 1
+    return counts
+
+
+def parse_llvm_size(size_output: str) -> dict:
+    """Parse sysv/berkeley `llvm-size` output for .text and total bytes."""
+    lines = [ln.strip() for ln in size_output.splitlines() if ln.strip()]
+    for ln in lines[1:]:
+        parts = ln.split()
+        if len(parts) >= 4 and parts[0].isdigit():
+            return {
+                "text": int(parts[0]),
+                "data": int(parts[1]),
+                "bss": int(parts[2]),
+                "total": int(parts[3]),
+            }
+    return {"text": None, "data": None, "bss": None, "total": None}
+
+
+def run_cmd(cmd, cwd=None, env=None, timeout=120):
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [str(c) for c in cmd],
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    elapsed = time.perf_counter() - t0
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={proc.returncode}): {cmd}\n"
+            f"STDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
+        )
+    return proc.stdout, proc.stderr, elapsed
+
+
+def resolve_llvm_bin(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    env_bin = os.environ.get("LYRA_LLVM_BIN")
+    if env_bin:
+        return Path(env_bin).resolve()
+    prefix = os.environ.get("LLVM_SYS_231_PREFIX")
+    if prefix:
+        return (Path(prefix) / "bin").resolve()
+    raise RuntimeError("Set --llvm-bin, LYRA_LLVM_BIN, or LLVM_SYS_231_PREFIX")
+
+
+def run_mba_o3_probe(lyra_bin: Path, llvm_bin: Path, out_dir: Path, seed: int, env: dict) -> dict:
+    """Measure whether LLVM `opt -O3` simplifies legacy, advanced, and nonlinear MBA."""
+    probe_dir = out_dir / "mba_o3_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_in = probe_dir / "probe.ll"
+    probe_in.write_text(MBA_PROBE_IR, encoding="utf-8")
+    opt_bin = llvm_bin / ("opt" + EXE)
+
+    results = {}
+    for mode, flag in (("mba-legacy", "--mba"),
+                       ("mba-advanced", "--mba-advanced"),
+                       ("mba-nonlinear", "--mba-nonlinear")):
+        obf_ll = probe_dir / f"{mode}.ll"
+        o3_ll = probe_dir / f"{mode}.o3.ll"
+        run_cmd([lyra_bin, "ir", "--input", str(probe_in), "--output", str(obf_ll),
+                 flag, "--seed", str(seed)], env=env)
+        run_cmd([opt_bin, "-passes=default<O3>", "-S", str(obf_ll), "-o", str(o3_ll)],
+                env=env)
+        before = count_ir_function_instructions(obf_ll.read_text(encoding="utf-8"))
+        after = count_ir_function_instructions(o3_ll.read_text(encoding="utf-8"))
+        collapsed = [fn for fn, cnt in after.items() if cnt <= 2]
+        results[mode] = {
+            "seed": seed,
+            "before_o3_instructions": before,
+            "after_o3_instructions": after,
+            "collapsed_to_trivial_count": len(collapsed),
+            "collapsed_functions": collapsed,
+            "retained_nontrivial_count": len(after) - len(collapsed),
+        }
+    return results
+
+
+def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
+    """Export label-blinded analysis task packets and a separate private answer key."""
+    tasks_dir = out_dir / "blinded_tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    profile_names = list(report["profiles"].keys())
+    rng = random.Random(seed ^ 0x517CC1B7)
+    rng.shuffle(profile_names)
+
+    expected = report["oracle"]
+    questions = [
+        {
+            "id": "q_oracle_hex",
+            "prompt": (
+                "Compute the 8-hex-digit lowercase XOR accumulator over "
+                "heldout_state_machine(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+            ),
+            "answer_format": "8 lowercase hex digits without 0x prefix",
+        },
+        {
+            "id": "q_banner_token",
+            "prompt": "Recover the exact ASCII banner string used when take_err == 0 in heldout_token_check.",
+            "answer_format": "exact ASCII string",
+        },
+        {
+            "id": "q_reject_token",
+            "prompt": "Recover the exact ASCII reject string used when take_err != 0 in heldout_token_check.",
+            "answer_format": "exact ASCII string",
+        },
+        {
+            "id": "q_sbox0_hex",
+            "prompt": "Recover SBOX[0] as an 8-hex-digit lowercase constant (with 0x prefix).",
+            "answer_format": "0x followed by 8 lowercase hex digits",
+        },
+    ]
+    ground_truth = {
+        "q_oracle_hex": expected["oracle"],
+        "q_banner_token": CANARY_STRINGS[0],
+        "q_reject_token": CANARY_STRINGS[1],
+        "q_sbox0_hex": f"0x{SBOX[0]:08x}",
+    }
+
+    answer_key = {
+        "schema": 1,
+        "seed": seed,
+        "ground_truth": ground_truth,
+        "variants": {},
+    }
+    manifest = []
+    for idx, prof in enumerate(profile_names, start=1):
+        vid = f"variant-{idx:02d}"
+        entry = report["profiles"][prof]
+        disasm_path = Path(entry["artifacts"]["disassembly"])
+        disasm_text = disasm_path.read_text(encoding="utf-8") if disasm_path.exists() else ""
+        # Strip any path/profile identifiers from headers to preserve blinding.
+        sanitized_lines = [
+            ln for ln in disasm_text.splitlines()
+            if "file format" not in ln and str(out_dir) not in ln
+        ]
+        packet = {
+            "variant_id": vid,
+            "questions": questions,
+            "observable_strings": entry["static_recovery"]["recovered_canary_strings"],
+            "disassembly_excerpt_lines": len(sanitized_lines),
+            "disassembly": "\n".join(sanitized_lines),
+        }
+        packet_path = tasks_dir / f"{vid}.json"
+        packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
+        answer_key["variants"][vid] = {
+            "profile": prof,
+            "runtime_ratio_vs_no_pass": entry.get("runtime_ratio_vs_no_pass"),
+            "text_ratio_vs_no_pass": entry.get("text_ratio_vs_no_pass"),
+        }
+        manifest.append({"variant_id": vid, "packet": str(packet_path)})
+
+    key_path = out_dir / "private_answer_key.json"
+    key_path.write_text(json.dumps(answer_key, indent=2) + "\n", encoding="utf-8")
+    return {
+        "tasks_dir": str(tasks_dir),
+        "private_answer_key": str(key_path),
+        "variants": manifest,
+    }
+
+
+def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
+    """Grade recorded analyst/LLM responses against a private blinded answer key."""
+    responses = json.loads(responses_path.read_text(encoding="utf-8"))
+    key = json.loads(answer_key_path.read_text(encoding="utf-8"))
+    for required_field in ("model", "tools", "budget", "answers"):
+        if required_field not in responses or not responses[required_field]:
+            raise ValueError(
+                f"Responses file must record non-empty '{required_field}' provenance"
+            )
+    truth = key["ground_truth"]
+    per_profile = {}
+    total_correct = 0
+    total_questions = 0
+    for vid, submitted in responses["answers"].items():
+        if vid not in key["variants"]:
+            raise ValueError(f"Unknown variant_id in responses: {vid}")
+        meta = key["variants"][vid]
+        correct = 0
+        details = {}
+        for qid, expected_val in truth.items():
+            got = str(submitted.get(qid, "")).strip()
+            ok = got == expected_val
+            if ok:
+                correct += 1
+            details[qid] = {"correct": ok}
+        total_correct += correct
+        total_questions += len(truth)
+        per_profile[meta["profile"]] = {
+            "variant_id": vid,
+            "correct": correct,
+            "total": len(truth),
+            "accuracy": correct / len(truth) if truth else 0.0,
+            "runtime_ratio_vs_no_pass": meta.get("runtime_ratio_vs_no_pass"),
+            "text_ratio_vs_no_pass": meta.get("text_ratio_vs_no_pass"),
+            "questions": details,
+        }
+    return {
+        "provenance": {
+            "model": responses["model"],
+            "tools": responses["tools"],
+            "budget": responses["budget"],
+        },
+        "overall_accuracy": total_correct / total_questions if total_questions else 0.0,
+        "total_correct": total_correct,
+        "total_questions": total_questions,
+        "per_profile": per_profile,
+        "limitations": LIMITATIONS,
+    }
+
+
+def _is_overlapping_path(a: Path, b: Path) -> bool:
+    ra = a.resolve()
+    rb = b.resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
+                      profile_names: list[str], seed: int, runs: int,
+                      export_tasks: bool) -> dict:
+    if _is_overlapping_path(out_dir, ROOT) or _is_overlapping_path(out_dir, FIXTURE_DIR):
+        raise RuntimeError(f"Output directory must stay outside repository/fixture trees: {out_dir}")
+    if out_dir.exists():
+        raise RuntimeError(f"Output directory must not already exist: {out_dir}")
+    out_dir.mkdir(parents=True)
+
+    clang_bin = llvm_bin / ("clang" + EXE)
+    objdump_bin = llvm_bin / ("llvm-objdump" + EXE)
+    size_bin = llvm_bin / ("llvm-size" + EXE)
+    env = dict(os.environ)
+    env["LYRA_LLVM_BIN"] = str(llvm_bin)
+
+    expected = expected_heldout_oracle()
+
+    # Compile driver once with stock pinned clang -O2.
+    driver_obj = out_dir / "driver.o"
+    pic_flags = ["-fPIC"] if os.name != "nt" else []
+    run_cmd([clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+             FIXTURE_DIR / "driver.c", "-o", driver_obj], env=env)
+
+    clang_ver, _, _ = run_cmd([clang_bin, "--version"], env=env)
+    mba_probe = run_mba_o3_probe(lyra_bin, llvm_bin, out_dir, seed, env)
+
+    profile_results = {}
+    for prof in profile_names:
+        flags = PROFILES[prof]
+        pdir = out_dir / prof
+        pdir.mkdir(parents=True)
+        obj_path = pdir / "heldout.o"
+        exe_path = pdir / ("heldout" + EXE)
+        disasm_path = pdir / "heldout.disasm.txt"
+
+        if flags is None:
+            _, _, compile_s = run_cmd(
+                [clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                 FIXTURE_DIR / "heldout.c", "-o", obj_path],
+                env=env,
+            )
+        else:
+            _, _, compile_s = run_cmd(
+                [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
+                 clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                 FIXTURE_DIR / "heldout.c", "-o", obj_path],
+                env=env,
+            )
+
+        run_cmd([clang_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
+                env=env)
+
+        disasm_out, _, _ = run_cmd(
+            [objdump_bin, "--disassemble", "--show-all-symbols", str(obj_path)],
+            env=env,
+        )
+        disasm_path.write_text(disasm_out, encoding="utf-8")
+
+        size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
+        size_info = parse_llvm_size(size_out)
+        obj_bytes = obj_path.read_bytes()
+        static_recovery = scan_raw_artifacts(obj_bytes, disasm_out)
+        structural = parse_disassembly_metrics(disasm_out)
+
+        ns_samples = []
+        for _ in range(runs):
+            out, _, _ = run_cmd([exe_path], env=env)
+            m = re.search(
+                r"oracle=([0-9a-f]{8})\s+tok0=([0-9a-f]{8})\s+"
+                r"tok1=([0-9a-f]{8})\s+bench=([0-9a-f]{8})\s+ns=([0-9]+)",
+                out,
+            )
+            if not m:
+                raise RuntimeError(f"{prof}: unexpected binary output: {out!r}")
+            got = {
+                "oracle": m.group(1),
+                "tok0": m.group(2),
+                "tok1": m.group(3),
+                "bench": m.group(4),
+            }
+            if got != expected:
+                raise RuntimeError(
+                    f"{prof}: behavioral mismatch! got={got} expected={expected}"
+                )
+            ns_samples.append(int(m.group(5)))
+
+        profile_results[prof] = {
+            "flags": flags,
+            "seed": seed if flags is not None else None,
+            "compile_seconds": round(compile_s, 4),
+            "object_bytes": len(obj_bytes),
+            "executable_bytes": exe_path.stat().st_size,
+            "sections": size_info,
+            "runtime_ns_samples": ns_samples,
+            "runtime_ns_median": int(statistics.median(ns_samples)),
+            "static_recovery": static_recovery,
+            "structural": structural,
+            "artifacts": {
+                "object": str(obj_path),
+                "executable": str(exe_path),
+                "disassembly": str(disasm_path),
+            },
+        }
+
+    # Attach deltas vs plain and no-passes when present.
+    base_plain = profile_results.get("plain")
+    base_nopass = profile_results.get("no-passes")
+    for prof, entry in profile_results.items():
+        if base_plain and base_plain["runtime_ns_median"] > 0:
+            entry["runtime_ratio_vs_plain"] = round(
+                entry["runtime_ns_median"] / base_plain["runtime_ns_median"], 3
+            )
+        if base_nopass and base_nopass["runtime_ns_median"] > 0:
+            entry["runtime_ratio_vs_no_pass"] = round(
+                entry["runtime_ns_median"] / base_nopass["runtime_ns_median"], 3
+            )
+        if base_nopass and base_nopass["sections"]["text"] and entry["sections"]["text"]:
+            entry["text_ratio_vs_no_pass"] = round(
+                entry["sections"]["text"] / base_nopass["sections"]["text"], 3
+            )
+        if base_nopass:
+            changed = {}
+            for sym, metrics in entry["structural"]["witness_symbols"].items():
+                ref = base_nopass["structural"]["witness_symbols"].get(sym)
+                changed[sym] = (ref is None) or (metrics["code_sha256"] != ref["code_sha256"])
+            entry["witness_machine_code_changed_vs_no_pass"] = changed
+
+    report = {
+        "schema": 1,
+        "host": {
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "clang_version": clang_ver.splitlines()[0] if clang_ver else "",
+        },
+        "seed": seed,
+        "runs": runs,
+        "oracle": expected,
+        "mba_o3_probe": mba_probe,
+        "profiles": profile_results,
+        "limitations": LIMITATIONS,
+    }
+    if export_tasks:
+        report["blinded_export"] = export_blinded_tasks(report, out_dir, seed)
+
+    (out_dir / "report.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "summary.md").write_text(format_markdown_summary(report), encoding="utf-8")
+    return report
+
+
+def format_markdown_summary(report: dict) -> str:
+    lines = [
+        "# Held-out Analysis Impact & Cost Summary",
+        "",
+        f"- Host: `{report['host']['system']} {report['host']['machine']}`",
+        f"- Clang: `{report['host']['clang_version']}`",
+        f"- Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
+        "",
+        "## Static Artifact Recovery, Structure & Runtime Cost",
+        "",
+        "| Profile | .text (B) | Insns | IndBr | Strings | SBOX | Magic | Med ns | vs no-pass |",
+        "|---|---:|---:|---:|---:|---|---:|---:|---:|",
+    ]
+    for prof, entry in report["profiles"].items():
+        text_sz = entry["sections"].get("text")
+        insns = entry["structural"]["total_instructions"]
+        indbr = entry["structural"]["total_indirect_branches"]
+        rec = entry["static_recovery"]
+        strs = f"{rec['canary_strings_exposed']}/{rec['canary_strings_total']}"
+        sbox = "exposed" if rec["sbox_plaintext_exposed"] else "hidden"
+        magic = f"{rec['magic_constants_exposed']}/{rec['magic_constants_total']}"
+        med = entry["runtime_ns_median"]
+        ratio = entry.get("runtime_ratio_vs_no_pass", "-")
+        lines.append(
+            f"| `{prof}` | {text_sz} | {insns} | {indbr} | {strs} | {sbox} | {magic} | {med} | {ratio}x |"
+        )
+    lines.extend(["", "## `opt -O3` MBA Retention Probe", ""])
+    lines.append("| Mode | probe_add32 (before -> after O3) | probe_add64 | probe_xor32 | Collapsed |")
+    lines.append("|---|---:|---:|---:|---:|")
+    for mode, info in report["mba_o3_probe"].items():
+        b = info["before_o3_instructions"]
+        a = info["after_o3_instructions"]
+        lines.append(
+            f"| `{mode}` | {b.get('probe_add32')} -> {a.get('probe_add32')} "
+            f"| {b.get('probe_add64')} -> {a.get('probe_add64')} "
+            f"| {b.get('probe_xor32')} -> {a.get('probe_xor32')} "
+            f"| {info['collapsed_to_trivial_count']}/{len(a)} |"
+        )
+    lines.extend(["", "## Evidence Limits", ""])
+    for note in report["limitations"]:
+        lines.append(f"- {note}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lyra", type=Path, help="Path to lyra executable")
+    parser.add_argument("--llvm-bin", help="Path to prepared LLVM 23 SDK bin directory")
+    parser.add_argument("--output", type=Path, help="New output directory")
+    parser.add_argument("--profiles", nargs="+", choices=list(PROFILES.keys()),
+                        default=list(PROFILES.keys()),
+                        help="Profiles to evaluate")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--export-tasks", action="store_true",
+                        help="Export label-blinded analysis task packets and private answer key")
+    parser.add_argument("--grade-responses", type=Path,
+                        help="Grade a recorded analyst/LLM responses JSON file")
+    parser.add_argument("--answer-key", type=Path,
+                        help="Private answer key JSON produced by --export-tasks")
+    args = parser.parse_args()
+
+    if args.grade_responses:
+        if not args.answer_key:
+            parser.error("--grade-responses requires --answer-key")
+        graded = grade_responses(args.grade_responses, args.answer_key)
+        print(json.dumps(graded, indent=2))
+        return 0
+
+    if not args.lyra or not args.output:
+        parser.error("--lyra and --output are required unless using --grade-responses")
+    llvm_bin = resolve_llvm_bin(args.llvm_bin)
+    report = evaluate_profiles(
+        args.lyra.resolve(), llvm_bin, args.output.resolve(),
+        args.profiles, args.seed, args.runs, args.export_tasks,
+    )
+    print(format_markdown_summary(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
