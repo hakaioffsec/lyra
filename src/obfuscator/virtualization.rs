@@ -59,6 +59,7 @@ struct VirtualizationStats {
     sat_arith_calls: u64,
     keyed_bytecode_words: u64,
     blinded_vm_constants: u64,
+    nonlinear_diversified_handlers: u64,
 }
 
 unsafe extern "C" {
@@ -68,6 +69,7 @@ unsafe extern "C" {
         enable_superinstructions: u32,
         enable_handler_diversify: u32,
         enable_keyed_bytecode: u32,
+        enable_handler_nonlinear: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 }
@@ -97,6 +99,7 @@ struct Stats {
     sat_arith_calls: u64,
     keyed_bytecode_words: u64,
     blinded_vm_constants: u64,
+    nonlinear_diversified_handlers: u64,
 }
 
 pub fn apply<'ctx>(
@@ -105,6 +108,7 @@ pub fn apply<'ctx>(
     superinstructions: bool,
     handler_diversify: bool,
     keyed_bytecode: bool,
+    handler_nonlinear: bool,
 ) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
@@ -120,6 +124,7 @@ pub fn apply<'ctx>(
         superinstructions,
         handler_diversify,
         keyed_bytecode,
+        handler_nonlinear,
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -130,7 +135,7 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -138,7 +143,8 @@ pub fn apply<'ctx>(
                 stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites,
                 stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls,
                 stats.bit_scan_calls, stats.sat_arith_calls,
-                stats.keyed_bytecode_words, stats.blinded_vm_constants
+                stats.keyed_bytecode_words, stats.blinded_vm_constants,
+                stats.nonlinear_diversified_handlers
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -163,8 +169,11 @@ pub fn apply<'ctx>(
     }
     if handler_diversify {
         println!(
-            "        Diversified {} handler(s) ({} split variant(s)) across {} bytecode site(s)",
-            stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites
+            "        Diversified {} handler(s) ({} split variant(s), {} nonlinear) across {} bytecode site(s)",
+            stats.diversified_handlers,
+            stats.diversified_variants,
+            stats.nonlinear_diversified_handlers,
+            stats.diversified_sites
         );
     }
     if keyed_bytecode {
@@ -191,6 +200,7 @@ fn transform_with(
         superinstructions,
         handler_diversify,
         false,
+        false,
     )
 }
 
@@ -201,6 +211,7 @@ fn transform_with_options(
     superinstructions: bool,
     handler_diversify: bool,
     keyed_bytecode: bool,
+    handler_nonlinear: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     // The bridge deletes its temporary candidate before returning, so no
@@ -225,6 +236,7 @@ fn transform_with_options(
                     u32::from(superinstructions),
                     u32::from(handler_diversify),
                     u32::from(keyed_bytecode),
+                    u32::from(handler_nonlinear),
                     &mut stats,
                 )
             };
@@ -287,6 +299,12 @@ fn transform_with_options(
                                 stats.register_slots
                             } else {
                                 0
+                            }
+                        && stats.nonlinear_diversified_handlers
+                            <= if handler_nonlinear {
+                                stats.diversified_handlers * 2
+                            } else {
+                                0
                             },
                     "virtualize bridge exceeded its bounds"
                 );
@@ -313,6 +331,7 @@ fn transform_with_options(
                 total.sat_arith_calls += stats.sat_arith_calls;
                 total.keyed_bytecode_words += stats.keyed_bytecode_words;
                 total.blinded_vm_constants += stats.blinded_vm_constants;
+                total.nonlinear_diversified_handlers += stats.nonlinear_diversified_handlers;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -705,6 +724,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -1625,7 +1645,7 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, &mut stats) },
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, &mut stats) },
             -1
         );
         let context = Context::create();
@@ -1639,6 +1659,7 @@ mod tests {
                     2,
                     0,
                     0,
+                    0,
                     &mut stats,
                 )
             },
@@ -1648,6 +1669,21 @@ mod tests {
             unsafe {
                 lyra_virtualize_function(
                     module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    &mut stats,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                lyra_virtualize_function(
+                    module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
                     0,
                     0,
                     2,
@@ -1664,7 +1700,8 @@ mod tests {
                     0,
                     0,
                     0,
-                    2,
+                    0,
+                    1,
                     &mut stats,
                 )
             },
@@ -2713,6 +2750,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         &mut bridge,
@@ -3814,6 +3852,7 @@ mod tests {
             true,
             true,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(base_stats.keyed_bytecode_words, 0);
@@ -3832,6 +3871,7 @@ mod tests {
                     sup,
                     div,
                     true,
+                    false,
                 )
                 .unwrap();
                 assert_eq!(stats.functions, 1);
@@ -3864,6 +3904,107 @@ mod tests {
                         (0xDEAD_BEEF, 0xCAFE_BABE),
                     ] {
                         assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonlinear_vm_handlers_preserve_all_widths_and_compose_with_fusion_and_keyed() {
+        let ir = r#"
+define i64 @nl_mix(i64 noundef %a, i64 noundef %b) {
+entry:
+  %a8 = trunc i64 %a to i8
+  %b8 = trunc i64 %b to i8
+  %s8 = add i8 %a8, %b8
+  %x8 = xor i8 %s8, %b8
+  %a16 = trunc i64 %a to i16
+  %b16 = trunc i64 %b to i16
+  %d16 = sub i16 %a16, %b16
+  %o16 = or i16 %d16, %b16
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %n32 = and i32 %a32, %b32
+  %p32 = add i32 %n32, %b32
+  %e8 = zext i8 %x8 to i64
+  %e16 = zext i16 %o16 to i64
+  %e32 = zext i32 %p32 to i64
+  %m0 = xor i64 %a, %e32
+  %m1 = add i64 %m0, %e16
+  %m2 = sub i64 %m1, %e8
+  ret i64 %m2
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut linear_mod = parse(&context, ir);
+        util::set_native_test_target(&linear_mod);
+        let lin_stats = transform_with_options(
+            &mut linear_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lin_stats.nonlinear_diversified_handlers, 0);
+
+        for seed in [0u64, 1, 42] {
+            for (sup, keyed) in [(false, false), (true, true)] {
+                let mut nl_mod = parse(&context, ir);
+                util::set_native_test_target(&nl_mod);
+                let stats = transform_with_options(
+                    &mut nl_mod,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    sup,
+                    true,
+                    keyed,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                assert!(stats.diversified_handlers > 0);
+                assert!(stats.nonlinear_diversified_handlers > 0);
+                let f = nl_mod.get_function("nl_mix").unwrap();
+                assert!(f
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm.nonlinear_handlers")
+                    .is_some());
+                if !sup && !keyed && seed == 42 {
+                    assert!(
+                        stats.instructions_added > lin_stats.instructions_added,
+                        "nonlinear VM handlers must add polynomial encode/decode instructions"
+                    );
+                }
+                let engine = nl_mod
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type FnTy = unsafe extern "C" fn(u64, u64) -> u64;
+                    let ref_fn = plain_engine.get_function::<FnTy>("nl_mix").unwrap();
+                    let obf_fn = engine.get_function::<FnTy>("nl_mix").unwrap();
+                    for (x, y) in [
+                        (0, 0),
+                        (1, 2),
+                        (0xFF, 0x01),
+                        (0xFFFF, 0x8000),
+                        (u64::MAX, 1),
+                        (0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321),
+                        (0xDEAD_BEEF_CAFE_BABE, 0x5555_AAAA_3333_CCCC),
+                    ] {
+                        assert_eq!(
+                            obf_fn.call(x, y),
+                            ref_fn.call(x, y),
+                            "mismatch seed={seed} sup={sup} keyed={keyed} x={x:#x} y={y:#x}"
+                        );
                     }
                 }
             }

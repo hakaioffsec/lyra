@@ -490,7 +490,9 @@ arithmetic/shift operations, integer compare/branch pairs, or integer
 compare/select pairs into shared handlers, `--vm-handler-diversify`
 to synthesize seeded linear-MBA handler bodies (with up to two variants per repeated
 operation shape) for conservatively proven-defined `i2`–`i64` `add`/`sub`/`xor`/`and`/`or`
-operations, and/or `--vm-keyed-bytecode` to encode every bytecode record word with a
+operations, `--vm-handler-nonlinear` (requiring `--vm-handler-diversify`) to upgrade
+`i8`–`i64` diversified handlers to quadratic-encode/cubic-inverse nonlinear polynomial MBA,
+and/or `--vm-keyed-bytecode` to encode every bytecode record word with a
 per-PC/per-word key and blind scalar VM integer constants via pure register barriers.
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.

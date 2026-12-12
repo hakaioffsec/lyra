@@ -54,6 +54,7 @@ struct VirtualizationStats {
   uint64_t sat_arith_calls;
   uint64_t keyed_bytecode_words;
   uint64_t blinded_vm_constants;
+  uint64_t nonlinear_diversified_handlers;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -562,14 +563,18 @@ struct Plan {
   unsigned BitScanCalls = 0;
   unsigned SatArithCalls = 0;
   bool EnableKeyedBytecode = false;
+  bool EnableHandlerNonlinear = false;
   uint64_t KeyedBytecodeWords = 0;
   uint64_t BlindedVmConstants = 0;
+  uint64_t NonlinearDiversifiedHandlers = 0;
   Reason Failure = Success;
 
   explicit Plan(Function &F, bool EnableHandlerDiversify = false,
-                bool EnableKeyedBytecode = false)
+                bool EnableKeyedBytecode = false,
+                bool EnableHandlerNonlinear = false)
       : F(F), EnableHandlerDiversify(EnableHandlerDiversify),
-        EnableKeyedBytecode(EnableKeyedBytecode) {}
+        EnableKeyedBytecode(EnableKeyedBytecode),
+        EnableHandlerNonlinear(EnableHandlerNonlinear) {}
 
   void computeDefined() {
     for (const Argument &A : F.args()) {
@@ -1223,10 +1228,60 @@ Value *emitBooleanMask(unsigned Mask, IRBuilder<> &B,
   return Res;
 }
 
+struct NonlinearPolyPair {
+  uint64_t A0, A1, A2, TwoA2;
+  uint64_t Q0, Q1, Q2, Q3;
+};
+
+static uint64_t widthMask64(unsigned Width) {
+  return Width >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Width) - 1);
+}
+
+static uint64_t invMod2W(uint64_t A, uint64_t Mask) {
+  uint64_t X = 1;
+  for (unsigned I = 0; I != 6; ++I)
+    X = (X * ((2 - ((A * X) & Mask)) & Mask)) & Mask;
+  return X;
+}
+
+static NonlinearPolyPair makeNonlinearPolyPair(unsigned Width,
+                                               uint64_t &DivSeed) {
+  const uint64_t Mask = widthMask64(Width);
+  const unsigned Shift = (Width + 2) / 3;
+  const uint64_t A0 = nextRandom(DivSeed) & Mask;
+  const uint64_t A1 = (nextRandom(DivSeed) | 1) & Mask;
+  const uint64_t C = (nextRandom(DivSeed) | 1) & Mask;
+  const uint64_t A2 = (C << Shift) & Mask;
+  const uint64_t TwoA2 = (A2 + A2) & Mask;
+
+  const uint64_t B1 = invMod2W(A1, Mask);
+  const uint64_t D = (B1 * A2) & Mask;
+  const uint64_t D2 = (D * D) & Mask;
+  const uint64_t B1_2 = (B1 * B1) & Mask;
+  const uint64_t B1_3 = (B1_2 * B1) & Mask;
+  const uint64_t A0_2 = (A0 * A0) & Mask;
+  const uint64_t A0_3 = (A0_2 * A0) & Mask;
+
+  const uint64_t DB1_2 = (D * B1_2) & Mask;
+  const uint64_t D2B1_3 = (D2 * B1_3) & Mask;
+
+  const uint64_t Q3 = (2 * D2B1_3) & Mask;
+  const uint64_t Q2 = ((0 - DB1_2) - (6 * ((D2B1_3 * A0) & Mask))) & Mask;
+  const uint64_t Q1 =
+      ((B1 + (2 * ((DB1_2 * A0) & Mask))) + (6 * ((D2B1_3 * A0_2) & Mask))) &
+      Mask;
+  const uint64_t Q0 =
+      (((0 - ((B1 * A0) & Mask)) - ((DB1_2 * A0_2) & Mask)) -
+       (2 * ((D2B1_3 * A0_3) & Mask))) &
+      Mask;
+  return {A0, A1, A2, TwoA2, Q0, Q1, Q2, Q3};
+}
+
 Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
                              Value *RHS, uint64_t &DivSeed,
                              const std::array<int64_t, 16> *Avoid,
-                             std::array<int64_t, 16> *OutCoeffs) {
+                             std::array<int64_t, 16> *OutCoeffs,
+                             bool Nonlinear, uint64_t *NonlinearCount) {
   auto *Ty = cast<IntegerType>(LHS->getType());
   unsigned Width = Ty->getBitWidth();
   std::array<int64_t, 16> Coeffs{};
@@ -1246,6 +1301,50 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
   std::array<Value *, 16> Cache{};
   Cache[12] = LHS;
   Cache[10] = RHS;
+  if (Nonlinear && Width >= 8 && Width <= 64 && Terms >= 2) {
+    unsigned Split = Terms / 2;
+    Value *U = nullptr;
+    Value *V = nullptr;
+    for (unsigned I = 0; I != Terms; ++I) {
+      uint8_t Mask = ActiveMasks[I];
+      Value *BoolVal = emitBooleanMask(Mask, B, Cache);
+      uint64_t Norm = coeffModWidth(Coeffs[Mask], Width);
+      Value *Term =
+          (Norm == 1)
+              ? BoolVal
+              : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+      if (I < Split)
+        U = U ? B.CreateAdd(U, Term) : Term;
+      else
+        V = V ? B.CreateAdd(V, Term) : Term;
+    }
+    NonlinearPolyPair Poly = makeNonlinearPolyPair(Width, DivSeed);
+    Value *CA0 = ConstantInt::get(Ty, Poly.A0);
+    Value *CA1 = ConstantInt::get(Ty, Poly.A1);
+    Value *CA2 = ConstantInt::get(Ty, Poly.A2);
+    Value *CTwoA2 = ConstantInt::get(Ty, Poly.TwoA2);
+    Value *PU = B.CreateAdd(
+        B.CreateMul(B.CreateAdd(B.CreateMul(CA2, U), CA1), U), CA0);
+    Value *Cross =
+        B.CreateMul(B.CreateAdd(B.CreateAdd(B.CreateMul(CA2, V),
+                                            B.CreateMul(CTwoA2, U)),
+                                CA1),
+                    V);
+    Value *Z = B.CreateAdd(PU, Cross);
+    Value *Res = B.CreateAdd(
+        B.CreateMul(
+            B.CreateAdd(
+                B.CreateMul(
+                    B.CreateAdd(B.CreateMul(ConstantInt::get(Ty, Poly.Q3), Z),
+                                ConstantInt::get(Ty, Poly.Q2)),
+                    Z),
+                ConstantInt::get(Ty, Poly.Q1)),
+            Z),
+        ConstantInt::get(Ty, Poly.Q0));
+    if (NonlinearCount)
+      ++(*NonlinearCount);
+    return Res;
+  }
   Value *Sum = nullptr;
   for (unsigned I = 0; I != Terms; ++I) {
     uint8_t Mask = ActiveMasks[I];
@@ -1466,7 +1565,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *Op0 = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
         Value *Op1 = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
         FirstVal = emitDiversifiedBinary(B, H.Source->getOpcode(), Op0, Op1,
-                                         DivSeed, nullptr, nullptr);
+                                         DivSeed, nullptr, nullptr,
+                                         P.EnableHandlerNonlinear,
+                                         &P.NonlinearDiversifiedHandlers);
       } else {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
@@ -1484,7 +1585,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *LHS = (H.Forward == 0) ? FirstVal : Other;
           Value *RHS = (H.Forward == 0) ? Other : FirstVal;
           ResVal = emitDiversifiedBinary(B, H.Second->getOpcode(), LHS, RHS,
-                                         DivSeed, nullptr, nullptr);
+                                         DivSeed, nullptr, nullptr,
+                                         P.EnableHandlerNonlinear,
+                                         &P.NonlinearDiversifiedHandlers);
         } else {
           Instruction *Second = H.Second->clone();
           Second->setDebugLoc(DebugLoc());
@@ -1539,7 +1642,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 : nullptr;
         Value *Res = emitDiversifiedBinary(B, H.Source->getOpcode(), LHS, RHS,
                                            DivSeed, Avoid,
-                                           &HandlerCoeffs[HIdx]);
+                                           &HandlerCoeffs[HIdx],
+                                           P.EnableHandlerNonlinear,
+                                           &P.NonlinearDiversifiedHandlers);
         HasCoeffs[HIdx] = true;
         B.CreateStore(Res, Address(H.Source->getType(), Field(1)));
         Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
@@ -1611,12 +1716,15 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableSuperinstructions,
                                            uint32_t EnableHandlerDiversify,
                                            uint32_t EnableKeyedBytecode,
+                                           uint32_t EnableHandlerNonlinear,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
   if (!FunctionRef || EnableSuperinstructions > 1 ||
-      EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1)
+      EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
+      EnableHandlerNonlinear > 1 ||
+      (EnableHandlerNonlinear && !EnableHandlerDiversify))
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -1661,7 +1769,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (Reachable.size() != F->size())
     return Skip(UnreachableBlock);
 
-  Plan P(*F, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0);
+  Plan P(*F, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0,
+         EnableHandlerNonlinear != 0);
   if (EnableHandlerDiversify)
     P.computeDefined();
   if (EnableSuperinstructions)
@@ -1702,6 +1811,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                  std::to_string(P.DiversifiedHandlers));
   if (P.EnableKeyedBytecode)
     F->addFnAttr("lyra.vm.keyed_bytecode");
+  if (P.NonlinearDiversifiedHandlers)
+    F->addFnAttr("lyra.vm.nonlinear_handlers",
+                 std::to_string(P.NonlinearDiversifiedHandlers));
   Stats->bytecode_records = P.Records.size();
   Stats->register_slots = P.Slots;
   Stats->handlers = P.Handlers.size();
@@ -1724,5 +1836,6 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->sat_arith_calls = P.SatArithCalls;
   Stats->keyed_bytecode_words = P.KeyedBytecodeWords;
   Stats->blinded_vm_constants = P.BlindedVmConstants;
+  Stats->nonlinear_diversified_handlers = P.NonlinearDiversifiedHandlers;
   return 1;
 }

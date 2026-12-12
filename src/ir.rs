@@ -59,6 +59,9 @@ pub(crate) struct PassOptions {
     /// Diversify eligible proven-defined VM integer handlers; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_handler_diversify: bool,
+    /// Upgrade diversified VM handlers (i8-i64) to nonlinear quadratic/cubic polynomial MBA; requires --vm-handler-diversify.
+    #[arg(long)]
+    pub(crate) vm_handler_nonlinear: bool,
     /// Encode VM bytecode words with per-PC keys and blind VM integer constants; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_keyed_bytecode: bool,
@@ -174,6 +177,10 @@ impl PassOptions {
             "--vm-handler-diversify requires --virtualize"
         );
         anyhow::ensure!(
+            !self.vm_handler_nonlinear || self.vm_handler_diversify,
+            "--vm-handler-nonlinear requires --vm-handler-diversify"
+        );
+        anyhow::ensure!(
             !self.vm_keyed_bytecode || self.virtualize,
             "--vm-keyed-bytecode requires --virtualize"
         );
@@ -275,7 +282,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 32] {
+    fn switches(&self) -> [(bool, &'static str); 33] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -285,6 +292,7 @@ impl PassOptions {
             (self.virtualize, "--virtualize"),
             (self.vm_superinstructions, "--vm-superinstructions"),
             (self.vm_handler_diversify, "--vm-handler-diversify"),
+            (self.vm_handler_nonlinear, "--vm-handler-nonlinear"),
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
@@ -598,6 +606,7 @@ fn process_file_as(
                 passes.vm_superinstructions,
                 passes.vm_handler_diversify,
                 passes.vm_keyed_bytecode,
+                passes.vm_handler_nonlinear,
             )
             .context("VM virtualization failed")?;
     }
