@@ -209,3 +209,91 @@ def run_suite(runner, *, cost_runs=0):
                     measurements[f"{kind}/{profile}/seed-{seed}"] = result
 
                 runner.case(f"function-merge/{kind}/{profile}/seed-{seed}", action)
+
+    def run_heterogeneous(directory):
+        import json
+        import subprocess
+        src = ROOT / "tests/function_merge_hetero.c"
+        driver_src = ROOT / "tests/function_merge_hetero_driver.c"
+        # Reject --function-merge-heterogeneous without --function-merge.
+        bad_out = directory / "bad.ll"
+        proc = subprocess.run(
+            [str(runner.lyra), "ir", "--input", str(src), "--output", str(bad_out),
+             "--function-merge-heterogeneous"],
+            cwd=directory, env=runner.env, capture_output=True, text=True, timeout=30,
+        )
+        require(proc.returncode != 0 and "--function-merge-heterogeneous requires --function-merge" in proc.stderr,
+                f"unexpected rejection: {proc.stderr!r}")
+        require(not bad_out.exists(), "rejected --function-merge-heterogeneous created output")
+
+        if os.name == "nt":
+            compiler = runner.llvm_bin / "clang-cl.exe"
+            c_flags = ["/nologo", "/O2", "/c"]
+        else:
+            compiler = runner.llvm_bin / "clang"
+            c_flags = ["-O2", "-std=c11", "-c"]
+
+        def compile_c(label, lyra_flags, in_src, out_obj, *, use_lyra=True, cov=False):
+            out_flag = [f"/Fo{out_obj}"] if os.name == "nt" else ["-o", out_obj]
+            cmd = [compiler, *c_flags, in_src, *out_flag]
+            if use_lyra:
+                cmd = [runner.lyra, "cc", *lyra_flags, "--", *cmd]
+            prev = runner.env.get("LYRA_COVERAGE")
+            if cov:
+                runner.env["LYRA_COVERAGE"] = "1"
+            try:
+                stdout, stderr = runner.run(directory, label, cmd, cwd=directory, timeout=120, capture=True)
+            finally:
+                if cov:
+                    if prev is None:
+                        runner.env.pop("LYRA_COVERAGE", None)
+                    else:
+                        runner.env["LYRA_COVERAGE"] = prev
+            if not cov:
+                return []
+            text = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
+            return [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                    for line in text.splitlines() if line.startswith("LYRA_COVERAGE ")]
+
+        def link_run(label, unit_obj, driver_obj):
+            exe = directory / (label + EXE)
+            if os.name == "nt":
+                runner.run(directory, label + "-link",
+                           [compiler, "/nologo", unit_obj, driver_obj, f"/Fe{exe}"],
+                           cwd=directory, timeout=120)
+            else:
+                runner.run(directory, label + "-link",
+                           [compiler, unit_obj, driver_obj, "-o", exe],
+                           cwd=directory, timeout=120)
+            out, err = runner.run(directory, label + "-run", [exe], cwd=directory, timeout=30, capture=True)
+            require(err == b"", f"{label}: unexpected stderr {err!r}")
+            return out.replace(b"\r\n", b"\n")
+
+        driver_obj = directory / "driver.o"
+        compile_c("het-driver", [], driver_src, driver_obj, use_lyra=False)
+        plain_obj = directory / "plain.o"
+        compile_c("het-plain", [], src, plain_obj, use_lyra=False)
+        baseline = link_run("het-plain", plain_obj, driver_obj)
+        require(baseline.startswith(b"merge_hetero_ok "), f"unexpected baseline {baseline!r}")
+
+        # Homogeneous-only control must merge 0 of these 4 distinct signatures.
+        homo_obj = directory / "homo.o"
+        homo_rows = compile_c("het-homo", ["--function-merge", "--seed", "42"], src, homo_obj, cov=True)
+        homo_row = [r for r in homo_rows if r["pass"] == "function-merge"][0]
+        require(homo_row["groups_created"] == 0, f"expected 0 homogeneous groups, got {homo_row}")
+
+        for seed in SEEDS:
+            obf_obj = directory / f"het_seed_{seed}.o"
+            rows = compile_c(
+                f"het-seed-{seed}",
+                ["--function-merge", "--function-merge-heterogeneous", "--seed", str(seed)],
+                src, obf_obj, cov=True,
+            )
+            row = [r for r in rows if r["pass"] == "function-merge"][0]
+            require(row["heterogeneous"] is True and row["heterogeneous_groups_created"] >= 2
+                    and row["heterogeneous_functions_merged"] == 4,
+                    f"unexpected heterogeneous merge coverage seed {seed}: {row}")
+            actual = link_run(f"het-seed-{seed}", obf_obj, driver_obj)
+            require(actual == baseline, f"heterogeneous seed {seed} mismatch: {actual!r} != {baseline!r}")
+
+    runner.case("function-merge/heterogeneous", run_heterogeneous)

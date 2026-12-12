@@ -71,6 +71,9 @@ pub(crate) struct PassOptions {
     /// Merge compatible local non-address-taken functions behind a seeded dispatcher.
     #[arg(long)]
     pub(crate) function_merge: bool,
+    /// Also merge orphaned local functions with distinct parameter lists or void/non-void returns via typed union slots; requires --function-merge.
+    #[arg(long)]
+    pub(crate) function_merge_heterogeneous: bool,
     /// Bijectively encode scalar i32/i64 arguments and return values across direct local calls.
     #[arg(long)]
     pub(crate) arg_encode: bool,
@@ -188,6 +191,10 @@ impl PassOptions {
             "--vm-keyed-bytecode requires --virtualize"
         );
         anyhow::ensure!(
+            !self.function_merge_heterogeneous || self.function_merge,
+            "--function-merge-heterogeneous requires --function-merge"
+        );
+        anyhow::ensure!(
             !self.arg_pack || self.arg_encode,
             "--arg-pack requires --arg-encode"
         );
@@ -289,7 +296,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 34] {
+    fn switches(&self) -> [(bool, &'static str); 35] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -303,6 +310,10 @@ impl PassOptions {
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
+            (
+                self.function_merge_heterogeneous,
+                "--function-merge-heterogeneous",
+            ),
             (self.arg_encode, "--arg-encode"),
             (self.arg_pack, "--arg-pack"),
             (self.block_outline, "--block-outline"),
@@ -625,7 +636,7 @@ fn process_file_as(
     }
     if passes.function_merge {
         obfuscator
-            .apply_function_merge()
+            .apply_function_merge(passes.function_merge_heterogeneous)
             .context("Selective function merging failed")?;
     }
     if passes.arg_encode {
