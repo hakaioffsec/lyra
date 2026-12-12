@@ -1292,10 +1292,18 @@ fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<Instruction
     Some(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackSiteKind {
+    Call,
+    InvokeLandingPad,
+    InvokeCleanupPad,
+}
+
 struct StackSite<'ctx> {
     func: FunctionValue<'ctx>,
     call: InstructionValue<'ctx>,
     arg_indices: Vec<u32>,
+    kind: StackSiteKind,
 }
 
 fn is_known_readonly_nocapture_sink(callee_name: &str, arg_index: u32) -> bool {
@@ -1308,12 +1316,147 @@ fn is_known_readonly_nocapture_sink(callee_name: &str, arg_index: u32) -> bool {
     }
 }
 
+fn param_has_readonly_nocapture(
+    call_or_invoke: llvm_sys::prelude::LLVMValueRef,
+    callee: llvm_sys::prelude::LLVMValueRef,
+    arg_index: u32,
+) -> bool {
+    use llvm_sys::core::{
+        LLVMGetCallSiteEnumAttribute, LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeValue,
+    };
+    let readonly_id = Attribute::get_named_enum_kind_id("readonly");
+    let captures_id = Attribute::get_named_enum_kind_id("captures");
+    let attr_idx = arg_index + 1;
+    let is_readonly = unsafe {
+        !LLVMGetCallSiteEnumAttribute(call_or_invoke, attr_idx, readonly_id).is_null()
+            || !LLVMGetEnumAttributeAtIndex(callee, attr_idx, readonly_id).is_null()
+    };
+    if !is_readonly {
+        return false;
+    }
+    let cs_cap = unsafe { LLVMGetCallSiteEnumAttribute(call_or_invoke, attr_idx, captures_id) };
+    if !cs_cap.is_null() && unsafe { LLVMGetEnumAttributeValue(cs_cap) } == 0 {
+        return true;
+    }
+    let fn_cap = unsafe { LLVMGetEnumAttributeAtIndex(callee, attr_idx, captures_id) };
+    !fn_cap.is_null() && unsafe { LLVMGetEnumAttributeValue(fn_cap) } == 0
+}
+
+fn first_non_phi_instruction(
+    bb: llvm_sys::prelude::LLVMBasicBlockRef,
+) -> Option<llvm_sys::prelude::LLVMValueRef> {
+    use llvm_sys::core::{LLVMGetFirstInstruction, LLVMGetNextInstruction, LLVMIsAPHINode};
+    let mut inst = unsafe { LLVMGetFirstInstruction(bb) };
+    while !inst.is_null() {
+        if unsafe { LLVMIsAPHINode(inst).is_null() } {
+            return Some(inst);
+        }
+        inst = unsafe { LLVMGetNextInstruction(inst) };
+    }
+    None
+}
+
+fn function_stack_safe(function: FunctionValue<'_>) -> bool {
+    use llvm_sys::core::{
+        LLVMGetCalledValue, LLVMGetEnumAttributeAtIndex, LLVMGetFirstBasicBlock,
+        LLVMGetFirstInstruction, LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetSection,
+        LLVMGetStringAttributeAtIndex, LLVMGetValueName2, LLVMIsACallInst, LLVMIsAFunction,
+        LLVMIsAInvokeInst,
+    };
+    if function.get_first_basic_block().is_none()
+        || !matches!(
+            function.get_linkage(),
+            Linkage::External | Linkage::Internal | Linkage::Private
+        )
+        || !unsafe { llvm_sys::comdat::LLVMGetComdat(function.as_value_ref()) }.is_null()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+            .is_some()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.runtime")
+            .is_some()
+    {
+        return false;
+    }
+    if let Ok(name) = function.get_name().to_str() {
+        if name.starts_with("llvm.") || name == "rust_eh_personality" {
+            return false;
+        }
+    }
+    let raw = function.as_value_ref();
+    unsafe {
+        let mut bb = LLVMGetFirstBasicBlock(raw);
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                if !LLVMIsACallInst(inst).is_null() || !LLVMIsAInvokeInst(inst).is_null() {
+                    let callee = LLVMGetCalledValue(inst);
+                    if !callee.is_null() && !LLVMIsAFunction(callee).is_null() {
+                        let mut len = 0usize;
+                        let ptr = LLVMGetValueName2(callee, &mut len);
+                        if !ptr.is_null() && len >= 10 {
+                            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                            if bytes.starts_with(b"llvm.coro.") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+        let section = LLVMGetSection(raw);
+        if !section.is_null() {
+            let bytes = std::ffi::CStr::from_ptr(section).to_bytes();
+            if marked_preinit_section(bytes) {
+                return false;
+            }
+        }
+        for attr_name in [
+            "naked",
+            "returns_twice",
+            "convergent",
+            "presplitcoroutine",
+            "optnone",
+            "memory",
+            "readnone",
+            "readonly",
+            "argmemonly",
+            "inaccessiblememonly",
+            "inaccessiblemem_or_argmemonly",
+        ] {
+            let kind = Attribute::get_named_enum_kind_id(attr_name);
+            if kind != 0
+                && !LLVMGetEnumAttributeAtIndex(raw, llvm_sys::LLVMAttributeFunctionIndex, kind)
+                    .is_null()
+            {
+                return false;
+            }
+        }
+        let thunk = LLVMGetStringAttributeAtIndex(
+            raw,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            c"thunk".as_ptr(),
+            5,
+        );
+        if !thunk.is_null() {
+            return false;
+        }
+    }
+    true
+}
+
 fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<'ctx>>> {
     use llvm_sys::core::{
         LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
         LLVMGetEnumAttributeAtIndex, LLVMGetFirstUse, LLVMGetInstructionParent, LLVMGetNextUse,
-        LLVMGetNumArgOperands, LLVMGetOperand, LLVMGetTailCallKind, LLVMGetUser, LLVMGetValueName2,
-        LLVMIsACallInst, LLVMIsAFunction,
+        LLVMGetNormalDest, LLVMGetNumArgOperands, LLVMGetNumOperandBundles, LLVMGetOperand,
+        LLVMGetTailCallKind, LLVMGetUnwindDest, LLVMGetUser, LLVMGetValueName2, LLVMIsACallInst,
+        LLVMIsACleanupPadInst, LLVMIsAFunction, LLVMIsAInvokeInst, LLVMIsALandingPadInst,
     };
     use llvm_sys::{LLVMAttributeFunctionIndex, LLVMTailCallKind};
 
@@ -1331,12 +1474,23 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
     while !use_ref.is_null() {
         let user = unsafe { LLVMGetUser(use_ref) };
         use_ref = unsafe { LLVMGetNextUse(use_ref) };
-        if user.is_null() || unsafe { LLVMIsACallInst(user).is_null() } {
-            // Any non-call use (global initializer, GEP, PHI, store, return, invoke, etc.)
+        if user.is_null() {
+            return None;
+        }
+        let is_call = unsafe { !LLVMIsACallInst(user).is_null() };
+        let is_invoke = unsafe { !LLVMIsAInvokeInst(user).is_null() };
+        if !is_call && !is_invoke {
+            // Any non-call/invoke use (global initializer, GEP, PHI, store, return, etc.)
             // may escape or observe pointer identity: fall back safely.
             return None;
         }
-        if unsafe { LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail } {
+        if is_call
+            && unsafe { LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail }
+        {
+            return None;
+        }
+        if unsafe { LLVMGetNumOperandBundles(user) != 0 } {
+            // Avoid rewriting calls/invokes inside nested funclet operand bundles.
             return None;
         }
         let bb = unsafe { LLVMGetInstructionParent(user) };
@@ -1345,22 +1499,41 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
         }
         let func_raw = unsafe { LLVMGetBasicBlockParent(bb) };
         let func = unsafe { FunctionValue::new(func_raw) }?;
-        if !function_lazy_safe(func) {
+        if !function_stack_safe(func) {
             return None;
         }
         let callee = unsafe { LLVMGetCalledValue(user) };
         if callee.is_null() || unsafe { LLVMIsAFunction(callee).is_null() } {
             return None;
         }
-        // Require nounwind so normal control flow always reaches the immediately-following wipe.
-        let is_nounwind = unsafe {
-            !LLVMGetCallSiteEnumAttribute(user, LLVMAttributeFunctionIndex, nounwind_id).is_null()
-                || !LLVMGetEnumAttributeAtIndex(callee, LLVMAttributeFunctionIndex, nounwind_id)
+        let site_kind = if is_call {
+            // Require nounwind on CallInst so normal control flow always reaches the wipe.
+            let is_nounwind = unsafe {
+                !LLVMGetCallSiteEnumAttribute(user, LLVMAttributeFunctionIndex, nounwind_id)
                     .is_null()
+                    || !LLVMGetEnumAttributeAtIndex(callee, LLVMAttributeFunctionIndex, nounwind_id)
+                        .is_null()
+            };
+            if !is_nounwind {
+                return None;
+            }
+            StackSiteKind::Call
+        } else {
+            let normal_bb = unsafe { LLVMGetNormalDest(user) };
+            let unwind_bb = unsafe { LLVMGetUnwindDest(user) };
+            if normal_bb.is_null() || unwind_bb.is_null() || normal_bb == unwind_bb {
+                return None;
+            }
+            let pad = first_non_phi_instruction(unwind_bb)?;
+            if unsafe { !LLVMIsALandingPadInst(pad).is_null() } {
+                StackSiteKind::InvokeLandingPad
+            } else if unsafe { !LLVMIsACleanupPadInst(pad).is_null() } {
+                StackSiteKind::InvokeCleanupPad
+            } else {
+                // E.g. catchswitch cannot host instructions before its terminator.
+                return None;
+            }
         };
-        if !is_nounwind {
-            return None;
-        }
         let mut name_len = 0usize;
         let name_ptr = unsafe { LLVMGetValueName2(callee, &mut name_len) };
         if name_ptr.is_null() || name_len == 0 {
@@ -1373,7 +1546,9 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
         let mut matched_indices = Vec::new();
         for idx in 0..num_args {
             if unsafe { LLVMGetOperand(user, idx) } == global_ref {
-                if !is_known_readonly_nocapture_sink(callee_name, idx) {
+                if !is_known_readonly_nocapture_sink(callee_name, idx)
+                    && !param_has_readonly_nocapture(user, callee, idx)
+                {
                     return None;
                 }
                 let param_align_attr =
@@ -1400,6 +1575,7 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
                     func,
                     call: unsafe { InstructionValue::new(user) },
                     arg_indices: matched_indices,
+                    kind: site_kind,
                 },
             );
         }
@@ -1591,13 +1767,67 @@ fn build_stack_zero_function<'ctx>(
     Ok(f)
 }
 
+fn rewrite_phi_predecessor(
+    builder: &inkwell::builder::Builder<'_>,
+    target_bb: llvm_sys::prelude::LLVMBasicBlockRef,
+    old_pred: llvm_sys::prelude::LLVMBasicBlockRef,
+    new_pred: llvm_sys::prelude::LLVMBasicBlockRef,
+) {
+    use llvm_sys::core::{
+        LLVMAddIncoming, LLVMBuildPhi, LLVMCountIncoming, LLVMGetFirstInstruction,
+        LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetNextInstruction,
+        LLVMInstructionEraseFromParent, LLVMIsAPHINode, LLVMPositionBuilderBefore,
+        LLVMReplaceAllUsesWith, LLVMTypeOf,
+    };
+    let mut phis = Vec::new();
+    let mut inst = unsafe { LLVMGetFirstInstruction(target_bb) };
+    while !inst.is_null() {
+        if unsafe { LLVMIsAPHINode(inst).is_null() } {
+            break;
+        }
+        phis.push(inst);
+        inst = unsafe { LLVMGetNextInstruction(inst) };
+    }
+    for phi in phis {
+        let count = unsafe { LLVMCountIncoming(phi) };
+        let mut vals = Vec::with_capacity(count as usize);
+        let mut bbs = Vec::with_capacity(count as usize);
+        let mut changed = false;
+        for i in 0..count {
+            let v = unsafe { LLVMGetIncomingValue(phi, i) };
+            let mut b = unsafe { LLVMGetIncomingBlock(phi, i) };
+            if b == old_pred {
+                b = new_pred;
+                changed = true;
+            }
+            vals.push(v);
+            bbs.push(b);
+        }
+        if !changed {
+            continue;
+        }
+        unsafe {
+            LLVMPositionBuilderBefore(builder.as_mut_ptr(), phi);
+            let new_phi = LLVMBuildPhi(builder.as_mut_ptr(), LLVMTypeOf(phi), c"".as_ptr());
+            LLVMAddIncoming(new_phi, vals.as_mut_ptr(), bbs.as_mut_ptr(), count);
+            LLVMReplaceAllUsesWith(phi, new_phi);
+            LLVMInstructionEraseFromParent(phi);
+        }
+    }
+}
+
 fn emit_stack_sites<'ctx>(
     context: &'ctx Context,
     stack_dec_fn: FunctionValue<'ctx>,
     stack_zero_fn: FunctionValue<'ctx>,
     records: &[(EncryptedString<'ctx>, Vec<StackSite<'ctx>>)],
 ) -> Result<()> {
-    use llvm_sys::core::{LLVMGetNextInstruction, LLVMSetTailCall};
+    use inkwell::types::AsTypeRef;
+    use llvm_sys::core::{
+        LLVMBuildCallWithOperandBundles, LLVMCreateOperandBundle, LLVMDisposeOperandBundle,
+        LLVMGetInstructionParent, LLVMGetNextInstruction, LLVMGetNormalDest, LLVMGetUnwindDest,
+        LLVMSetNormalDest, LLVMSetTailCall,
+    };
 
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -1659,21 +1889,87 @@ fn emit_stack_sites<'ctx>(
                 )
                 .context("stack string decode call failed")?;
 
-            unsafe { LLVMSetTailCall(site.call.as_value_ref(), 0) };
             for &idx in &site.arg_indices {
                 assert!(site.call.set_operand(idx, buf));
             }
 
-            let next_raw = unsafe { LLVMGetNextInstruction(site.call.as_value_ref()) };
-            anyhow::ensure!(
-                !next_raw.is_null(),
-                "stack string call must have a following instruction"
-            );
-            let next_inst = unsafe { InstructionValue::new(next_raw) };
-            builder.position_before(&next_inst);
-            builder
-                .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
-                .context("stack string zero call failed")?;
+            match site.kind {
+                StackSiteKind::Call => {
+                    unsafe { LLVMSetTailCall(site.call.as_value_ref(), 0) };
+                    let next_raw = unsafe { LLVMGetNextInstruction(site.call.as_value_ref()) };
+                    anyhow::ensure!(
+                        !next_raw.is_null(),
+                        "stack string call must have a following instruction"
+                    );
+                    let next_inst = unsafe { InstructionValue::new(next_raw) };
+                    builder.position_before(&next_inst);
+                    builder
+                        .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                        .context("stack string zero call failed")?;
+                }
+                StackSiteKind::InvokeLandingPad | StackSiteKind::InvokeCleanupPad => {
+                    let invoke_ref = site.call.as_value_ref();
+                    let invoke_bb = unsafe { LLVMGetInstructionParent(invoke_ref) };
+                    let normal_bb_raw = unsafe { LLVMGetNormalDest(invoke_ref) };
+                    let unwind_bb_raw = unsafe { LLVMGetUnwindDest(invoke_ref) };
+                    let normal_bb = unsafe { inkwell::basic_block::BasicBlock::new(normal_bb_raw) }
+                        .ok_or_else(|| anyhow::anyhow!("invoke missing normal destination"))?;
+
+                    // 1. Normal exit trampoline: zero buffer, then branch to original normal dest.
+                    let norm_tramp = context.append_basic_block(site.func, "lyra.str.stack.norm");
+                    builder.position_at_end(norm_tramp);
+                    builder
+                        .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                        .context("stack string normal-edge zero call failed")?;
+                    builder
+                        .build_unconditional_branch(normal_bb)
+                        .context("stack string normal-edge branch failed")?;
+                    unsafe { LLVMSetNormalDest(invoke_ref, norm_tramp.as_mut_ptr()) };
+                    rewrite_phi_predecessor(
+                        &builder,
+                        normal_bb_raw,
+                        invoke_bb,
+                        norm_tramp.as_mut_ptr(),
+                    );
+
+                    // 2. Unwind exit cleanup: zero buffer immediately after landingpad / cleanuppad.
+                    let pad_raw = first_non_phi_instruction(unwind_bb_raw)
+                        .ok_or_else(|| anyhow::anyhow!("invoke unwind dest missing EH pad"))?;
+                    let after_pad_raw = unsafe { LLVMGetNextInstruction(pad_raw) };
+                    anyhow::ensure!(
+                        !after_pad_raw.is_null(),
+                        "EH pad must have a following instruction"
+                    );
+                    let after_pad = unsafe { InstructionValue::new(after_pad_raw) };
+                    builder.position_before(&after_pad);
+                    if site.kind == StackSiteKind::InvokeLandingPad {
+                        builder
+                            .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                            .context("stack string landingpad zero call failed")?;
+                    } else {
+                        // Windows MSVC cleanuppad requires a matching "funclet" operand bundle.
+                        let mut pad_arg = pad_raw;
+                        let bundle = unsafe {
+                            LLVMCreateOperandBundle(c"funclet".as_ptr(), 7, &mut pad_arg, 1)
+                        };
+                        let mut call_args = [buf.as_value_ref(), len_val.as_value_ref()];
+                        let mut bundles = [bundle];
+                        unsafe {
+                            LLVMBuildCallWithOperandBundles(
+                                builder.as_mut_ptr(),
+                                stack_zero_fn.get_type().as_type_ref(),
+                                stack_zero_fn.as_value_ref(),
+                                call_args.as_mut_ptr(),
+                                2,
+                                bundles.as_mut_ptr(),
+                                1,
+                                c"".as_ptr(),
+                            );
+                            LLVMDisposeOperandBundle(bundle);
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -2936,5 +3232,69 @@ mod tests {
             aligned_text.contains("alloca [21 x i8], align 16"),
             "expected align 16 stack alloca, got:\n{aligned_text}"
         );
+    }
+
+    #[test]
+    fn stack_mode_wipes_on_both_normal_and_unwind_edges_for_itanium_and_msvc_eh() {
+        let context = Context::create();
+        // 1. Itanium EH: invoke readonly captures(none) callee with PHI on normal dest.
+        let itanium_ir = r#"
+            @eh_secret = private constant [18 x i8] c"ITANIUM_EH_SECRET\00", align 1
+            declare i32 @__gxx_personality_v0(...)
+            declare i32 @may_throw_read(ptr readonly captures(none))
+            define i32 @try_call(i1 %flag) personality ptr @__gxx_personality_v0 {
+            entry:
+              br i1 %flag, label %do_invoke, label %join
+            do_invoke:
+              %r = invoke i32 @may_throw_read(ptr @eh_secret)
+                      to label %join unwind label %lpad
+            join:
+              %val = phi i32 [ 0, %entry ], [ %r, %do_invoke ]
+              ret i32 %val
+            lpad:
+              %lp = landingpad { ptr, i32 }
+                      cleanup
+              resume { ptr, i32 } %lp
+            }
+        "#;
+        let mut itanium = parse(&context, itanium_ir);
+        apply_with_mode(&context, &mut itanium, &[], false, true).unwrap();
+        itanium.verify().unwrap();
+        let it_text = itanium.print_to_string().to_string();
+        assert!(!it_text.contains("ITANIUM_EH_SECRET"));
+        assert!(!it_text.contains("llvm.global_ctors"));
+        assert!(it_text.contains("lyra.str.stack.norm"));
+        assert!(it_text.contains("__lyra_stack_dec_"));
+        assert_eq!(it_text.matches("call void @__lyra_stack_zero_").count(), 2);
+        assert!(itanium.get_global("eh_secret").unwrap().is_constant());
+
+        // 2. Windows MSVC EH: invoke unwinding to cleanuppad receives funclet operand bundle.
+        let msvc_ir = r#"
+            @msvc_secret = private constant [15 x i8] c"MSVC_EH_SECRET\00", align 1
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw_win(ptr readonly captures(none))
+            define i32 @try_win() personality ptr @__CxxFrameHandler3 {
+            entry:
+              %r = invoke i32 @may_throw_win(ptr @msvc_secret)
+                      to label %done unwind label %ehcleanup
+            done:
+              ret i32 %r
+            ehcleanup:
+              %cp = cleanuppad within none []
+              cleanupret from %cp unwind to caller
+            }
+        "#;
+        let mut msvc = parse(&context, msvc_ir);
+        apply_with_mode(&context, &mut msvc, &[], false, true).unwrap();
+        msvc.verify().unwrap();
+        let msvc_text = msvc.print_to_string().to_string();
+        assert!(!msvc_text.contains("MSVC_EH_SECRET"));
+        assert!(!msvc_text.contains("llvm.global_ctors"));
+        assert!(msvc_text.contains("[ \"funclet\"(token %cp) ]"));
+        assert_eq!(
+            msvc_text.matches("call void @__lyra_stack_zero_").count(),
+            2
+        );
+        assert!(msvc.get_global("msvc_secret").unwrap().is_constant());
     }
 }
