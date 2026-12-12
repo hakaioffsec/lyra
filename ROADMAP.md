@@ -152,8 +152,13 @@ measured costs for each addition.
 
 ### Existing-pass upgrades
 
-- Broaden flattening eligibility only with semantic and optimized native regressions.
-  Bounded source switches now ship; native indirect branching and VM switches
+- Broadened flattening eligibility now ships for bounded source switches,
+  frame-independent pure scalar integer (`bswap`/`bitreverse`/`ctpop`/`ctlz`/
+  `cttz`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/`abs`/saturating add/sub)
+  and fixed memory-transfer (`memcpy`/`memmove`/`memset`) intrinsics, plus
+  small fixed non-empty aggregate spills (up to 16 bytes, recursive scalar/AS0
+  pointer fields) while keeping stack/lifetime/EH/coroutine/GC intrinsics and
+  larger/scalable aggregates excluded. Native indirect branching and VM switches
   remain separate transformations, not substitutes for flattening coverage.
 - Bounded dynamic-index scalar AS0 GEP coverage now ships via the `--gep-dynamic`
   modifier requiring `--gep-offset` (1–2 dynamic scalar `i1`–`i64` index terms,

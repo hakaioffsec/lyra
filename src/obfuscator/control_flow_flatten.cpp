@@ -12,6 +12,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CBindingWrapping.h"
@@ -97,6 +98,85 @@ bool unsafeFunction(const Function &F) {
   return false;
 }
 
+// Only frame-independent, non-convergent, non-EH intrinsics with fixed ABI
+// semantics are permitted; stack, lifetime, coroutine, GC, debug and
+// deoptimization intrinsics remain strictly excluded.
+bool safeFlattenIntrinsic(const CallBase &CB, const Function &Callee) {
+  const auto *CI = dyn_cast<CallInst>(&CB);
+  if (!CI || Callee.getAddressSpace() != 0 ||
+      Callee.getFunctionType() != CI->getFunctionType())
+    return false;
+  switch (Callee.getIntrinsicID()) {
+  case Intrinsic::bswap: {
+    const auto *T = dyn_cast<IntegerType>(CI->getType());
+    return T && T->getBitWidth() <= 128 && T->getBitWidth() % 16 == 0 &&
+           CI->arg_size() == 1 && CI->getArgOperand(0)->getType() == T;
+  }
+  case Intrinsic::bitreverse:
+  case Intrinsic::ctpop: {
+    const auto *T = dyn_cast<IntegerType>(CI->getType());
+    return T && T->getBitWidth() <= 128 && CI->arg_size() == 1 &&
+           CI->getArgOperand(0)->getType() == T;
+  }
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
+  case Intrinsic::abs: {
+    const auto *T = dyn_cast<IntegerType>(CI->getType());
+    return T && T->getBitWidth() <= 128 && CI->arg_size() == 2 &&
+           CI->getArgOperand(0)->getType() == T &&
+           CI->getArgOperand(1)->getType()->isIntegerTy(1) &&
+           isa<ConstantInt>(CI->getArgOperand(1));
+  }
+  case Intrinsic::smin:
+  case Intrinsic::smax:
+  case Intrinsic::umin:
+  case Intrinsic::umax:
+  case Intrinsic::sadd_sat:
+  case Intrinsic::ssub_sat:
+  case Intrinsic::uadd_sat:
+  case Intrinsic::usub_sat: {
+    const auto *T = dyn_cast<IntegerType>(CI->getType());
+    return T && T->getBitWidth() <= 128 && CI->arg_size() == 2 &&
+           CI->getArgOperand(0)->getType() == T &&
+           CI->getArgOperand(1)->getType() == T;
+  }
+  case Intrinsic::fshl:
+  case Intrinsic::fshr: {
+    const auto *T = dyn_cast<IntegerType>(CI->getType());
+    return T && T->getBitWidth() <= 128 && CI->arg_size() == 3 &&
+           CI->getArgOperand(0)->getType() == T &&
+           CI->getArgOperand(1)->getType() == T &&
+           CI->getArgOperand(2)->getType() == T;
+  }
+  case Intrinsic::memcpy:
+  case Intrinsic::memmove: {
+    if (!CI->getType()->isVoidTy() || CI->arg_size() != 4)
+      return false;
+    auto *Dst = dyn_cast<PointerType>(CI->getArgOperand(0)->getType());
+    auto *Src = dyn_cast<PointerType>(CI->getArgOperand(1)->getType());
+    auto *Len = dyn_cast<IntegerType>(CI->getArgOperand(2)->getType());
+    return Dst && Dst->getAddressSpace() == 0 && Src &&
+           Src->getAddressSpace() == 0 && Len &&
+           (Len->getBitWidth() == 32 || Len->getBitWidth() == 64) &&
+           CI->getArgOperand(3)->getType()->isIntegerTy(1) &&
+           isa<ConstantInt>(CI->getArgOperand(3));
+  }
+  case Intrinsic::memset: {
+    if (!CI->getType()->isVoidTy() || CI->arg_size() != 4)
+      return false;
+    auto *Dst = dyn_cast<PointerType>(CI->getArgOperand(0)->getType());
+    auto *Len = dyn_cast<IntegerType>(CI->getArgOperand(2)->getType());
+    return Dst && Dst->getAddressSpace() == 0 &&
+           CI->getArgOperand(1)->getType()->isIntegerTy(8) && Len &&
+           (Len->getBitWidth() == 32 || Len->getBitWidth() == 64) &&
+           CI->getArgOperand(3)->getType()->isIntegerTy(1) &&
+           isa<ConstantInt>(CI->getArgOperand(3));
+  }
+  default:
+    return false;
+  }
+}
+
 bool unsafeCall(const CallBase &CB) {
   if (unsupportedCallingConvention(CB.getCallingConv()) ||
       CB.getFunctionType()->isVarArg() || CB.isInlineAsm() ||
@@ -109,13 +189,11 @@ bool unsafeCall(const CallBase &CB) {
   const auto *Callee =
       dyn_cast<Function>(CB.getCalledOperand()->stripPointerCastsAndAliases());
   if (Callee &&
-      (Callee->isIntrinsic() || Callee->isVarArg() ||
+      ((Callee->isIntrinsic() && !safeFlattenIntrinsic(CB, *Callee)) ||
+       Callee->isVarArg() ||
        unsupportedCallingConvention(Callee->getCallingConv()) ||
        unsupportedAttributes(Callee->getAttributes())))
     return true;
-  // Conservatively reject every intrinsic, including lifetime/debug calls.
-  // This avoids frame, stack, coroutine, GC, deoptimization, register and
-  // convergence contracts without maintaining a fragile intrinsic name list.
   for (unsigned I = 0, E = CB.arg_size(); I != E; ++I)
     if (unsupportedParameter(CB.getAttributes().getParamAttrs(I)) ||
         (Callee && I < Callee->arg_size() &&
@@ -124,7 +202,7 @@ bool unsafeCall(const CallBase &CB) {
   return false;
 }
 
-bool spillType(Type *T, const DataLayout &DL) {
+bool spillType(Type *T, const DataLayout &DL, unsigned Depth = 0) {
   if (!T->isSized())
     return false;
   if (const auto *IT = dyn_cast<IntegerType>(T))
@@ -133,6 +211,24 @@ bool spillType(Type *T, const DataLayout &DL) {
     return true;
   if (auto *PT = dyn_cast<PointerType>(T))
     return PT->getAddressSpace() == 0 && !DL.isNonIntegralPointerType(PT);
+  if (Depth >= 4)
+    return false;
+  const TypeSize AllocSize = DL.getTypeAllocSize(T);
+  if (AllocSize.isScalable() || AllocSize.getFixedValue() == 0 ||
+      AllocSize.getFixedValue() > 16)
+    return false;
+  if (const auto *ST = dyn_cast<StructType>(T)) {
+    if (ST->isOpaque() || ST->getNumElements() == 0)
+      return false;
+    for (Type *Elem : ST->elements())
+      if (!spillType(Elem, DL, Depth + 1))
+        return false;
+    return true;
+  }
+  if (const auto *AT = dyn_cast<ArrayType>(T)) {
+    return AT->getNumElements() > 0 &&
+           spillType(AT->getElementType(), DL, Depth + 1);
+  }
   return false;
 }
 
