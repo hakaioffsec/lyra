@@ -167,7 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--string-stack", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--string-stack", "--opaque-predicates-coupled", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
@@ -2724,7 +2724,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "opaque-coupled", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2931,6 +2931,11 @@ def main():
                 from block_duplicate_smoke import run_suite as run_block_duplicate_suite
                 run_block_duplicate_suite(runner, cost_runs=args.block_duplicate_cost_runs)
                 if args.suite == "block-duplicate":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("opaque-coupled", "smoke", "full"):
+                from opaque_coupled_smoke import run_suite as run_opaque_coupled_suite
+                run_opaque_coupled_suite(runner)
+                if args.suite == "opaque-coupled":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("gep-dynamic", "smoke", "full"):
                 from gep_dynamic_smoke import run_suite as run_gep_dynamic_suite
