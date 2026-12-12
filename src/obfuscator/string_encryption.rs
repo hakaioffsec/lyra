@@ -56,10 +56,16 @@ struct EncryptedString<'ctx> {
     /// If the string lives inside a struct, the field index. `None` means
     /// the global is a bare byte or explicitly selected wide array.
     field_idx: Option<u32>,
+    /// True when the global is an explicitly selected wide i16/i32 array.
+    is_wide: bool,
 }
 
 const MAX_LAZY_STRINGS: usize = 32;
 const MAX_LAZY_CALL_SITES: usize = 64;
+const MAX_STACK_STRINGS: usize = 16;
+const MAX_STACK_SITES: usize = 32;
+const MAX_STACK_STRING_LEN: u32 = 256;
+const MAX_STACK_BYTES_PER_FN: u32 = 1024;
 
 #[cfg(test)]
 pub fn apply<'ctx>(
@@ -67,15 +73,30 @@ pub fn apply<'ctx>(
     module: &mut Module<'ctx>,
     wide_globals: &[String],
 ) -> Result<()> {
-    apply_with_options(context, module, wide_globals, false)
+    apply_with_mode(context, module, wide_globals, false, false)
 }
 
+#[cfg(test)]
 pub fn apply_with_options<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     wide_globals: &[String],
     lazy: bool,
 ) -> Result<()> {
+    apply_with_mode(context, module, wide_globals, lazy, false)
+}
+
+pub fn apply_with_mode<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    wide_globals: &[String],
+    lazy: bool,
+    stack: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        !(lazy && stack),
+        "--string-lazy and --string-stack are mutually exclusive"
+    );
     println!("[*] Applying String Encryption...");
 
     let mut encrypted: Vec<EncryptedString<'ctx>> = Vec::new();
@@ -111,7 +132,7 @@ pub fn apply_with_options<'ctx>(
         if let Some(counts) = counts.as_mut() {
             counts.considered += 1;
         }
-        let exclusion = if protected_ctors && !lazy {
+        let exclusion = if protected_ctors && !lazy && !stack {
             // Encryption cannot proceed without extending the constructor table.
             Some("protected_constructor_table")
         } else {
@@ -128,6 +149,12 @@ pub fn apply_with_options<'ctx>(
             continue;
         }
         if protected_ctors && lazy && collect_lazy_sites(global).is_none() {
+            if let Some(counts) = counts.as_mut() {
+                counts.skip("protected_constructor_table", 1);
+            }
+            continue;
+        }
+        if protected_ctors && stack && collect_stack_sites(global).is_none() {
             if let Some(counts) = counts.as_mut() {
                 counts.skip("protected_constructor_table", 1);
             }
@@ -253,6 +280,7 @@ pub fn apply_with_options<'ctx>(
                         key_global,
                         len,
                         field_idx: Some(idx),
+                        is_wide: false,
                     });
                     struct_count += 1;
                 }
@@ -266,8 +294,10 @@ pub fn apply_with_options<'ctx>(
     }
 
     let mut lazy_records: Vec<(EncryptedString<'ctx>, Vec<InstructionValue<'ctx>>)> = Vec::new();
+    let mut stack_records: Vec<(EncryptedString<'ctx>, Vec<StackSite<'ctx>>)> = Vec::new();
     let mut ctor_records: Vec<EncryptedString<'ctx>> = Vec::new();
     let mut lazy_call_sites = 0usize;
+    let mut stack_call_sites = 0usize;
     if lazy && !encrypted.is_empty() {
         // Plan lazy eligibility per distinct global before inserting calls so
         // multi-field structs either all decode lazily or all fall back cleanly.
@@ -296,19 +326,64 @@ pub fn apply_with_options<'ctx>(
                 ctor_records.push(rec);
             }
         }
+    } else if stack && !encrypted.is_empty() {
+        let mut stack_bytes_per_fn: HashMap<usize, u32> = HashMap::new();
+        for rec in encrypted {
+            let eligible_shape = rec.field_idx.is_none()
+                && !rec.is_wide
+                && rec.len >= 1
+                && rec.len <= MAX_STACK_STRING_LEN;
+            let sites = if eligible_shape {
+                collect_stack_sites(rec.global)
+            } else {
+                None
+            };
+            let fits_budget = sites.as_ref().is_some_and(|s| {
+                if stack_records.len() >= MAX_STACK_STRINGS
+                    || stack_call_sites + s.len() > MAX_STACK_SITES
+                {
+                    return false;
+                }
+                let mut fn_add: HashMap<usize, u32> = HashMap::new();
+                for site in s {
+                    *fn_add.entry(site.func.as_value_ref() as usize).or_insert(0) += rec.len;
+                }
+                fn_add.into_iter().all(|(fn_key, add)| {
+                    stack_bytes_per_fn
+                        .get(&fn_key)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(add)
+                        <= MAX_STACK_BYTES_PER_FN
+                })
+            });
+            if fits_budget {
+                let s = sites.unwrap();
+                for site in &s {
+                    *stack_bytes_per_fn
+                        .entry(site.func.as_value_ref() as usize)
+                        .or_insert(0) += rec.len;
+                }
+                stack_call_sites += s.len();
+                stack_records.push((rec, s));
+            } else if !protected_ctors {
+                ctor_records.push(rec);
+            }
+        }
     } else {
         ctor_records = encrypted;
     }
 
-    let total_encrypted = lazy_records.len() + ctor_records.len();
+    let total_encrypted = lazy_records.len() + stack_records.len() + ctor_records.len();
     if let Some(counts) = counts {
         let bytes: u64 = lazy_records
             .iter()
             .map(|(r, _)| u64::from(r.len))
+            .chain(stack_records.iter().map(|(r, _)| u64::from(r.len)))
             .chain(ctor_records.iter().map(|r| u64::from(r.len)))
             .sum();
         let extra = format!(
-            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},\"lazy_strings\":{},\"lazy_call_sites\":{},\"ctor_strings\":{},",
+            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},\"lazy_strings\":{},\"lazy_call_sites\":{},\"stack_strings\":{},\"stack_call_sites\":{},\"ctor_strings\":{},",
             array_count,
             struct_count,
             bytes,
@@ -317,6 +392,8 @@ pub fn apply_with_options<'ctx>(
             wide_bytes,
             lazy_records.len(),
             lazy_call_sites,
+            stack_records.len(),
+            stack_call_sites,
             ctor_records.len()
         );
         counts.emit(
@@ -332,33 +409,44 @@ pub fn apply_with_options<'ctx>(
     }
 
     println!(
-        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array, {} lazy / {} ctor)",
+        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array, {} lazy / {} stack / {} ctor)",
         total_encrypted,
         array_count,
         struct_count,
         wide16_count + wide32_count,
         lazy_records.len(),
+        stack_records.len(),
         ctor_records.len()
     );
 
-    // Shared decryptor: void decrypt(i8* ptr, i32 len, i8* key)
-    let dec_name = format!("__lyra_dec_strings_{:08x}__", rng.random::<u32>());
-    let decrypt_fn = build_decrypt_function(context, module, &dec_name)?;
-
-    if !lazy_records.is_empty() {
-        mark_runtime_helper(context, decrypt_fn);
-        let lazy_name = format!("__lyra_lazy_dec_{:08x}__", rng.random::<u32>());
-        let lazy_fn = build_lazy_decrypt_function(context, module, &lazy_name, decrypt_fn)?;
-        emit_lazy_calls(context, module, lazy_fn, &lazy_records)?;
+    if !stack_records.is_empty() {
+        let dec_name = format!("__lyra_stack_dec_{:08x}__", rng.random::<u32>());
+        let zero_name = format!("__lyra_stack_zero_{:08x}__", rng.random::<u32>());
+        let stack_dec_fn = build_stack_decrypt_function(context, module, &dec_name)?;
+        let stack_zero_fn = build_stack_zero_function(context, module, &zero_name)?;
+        emit_stack_sites(context, stack_dec_fn, stack_zero_fn, &stack_records)?;
     }
 
-    if !ctor_records.is_empty() {
-        // Stub: void lyra_decrypt_strings_stub() that calls decrypt(...) for each
-        let stub_name = format!("lyra_decrypt_strings_stub_{:08x}", rng.random::<u32>());
-        let stub_fn = build_ctor_stub(context, module, &stub_name, decrypt_fn, &ctor_records)?;
+    if !lazy_records.is_empty() || !ctor_records.is_empty() {
+        // Shared decryptor: void decrypt(i8* ptr, i32 len, i8* key)
+        let dec_name = format!("__lyra_dec_strings_{:08x}__", rng.random::<u32>());
+        let decrypt_fn = build_decrypt_function(context, module, &dec_name)?;
 
-        // Append into @llvm.global_ctors (priority 0 => runs very early)
-        append_to_global_ctors(context, module, stub_fn, 0)?;
+        if !lazy_records.is_empty() {
+            mark_runtime_helper(context, decrypt_fn);
+            let lazy_name = format!("__lyra_lazy_dec_{:08x}__", rng.random::<u32>());
+            let lazy_fn = build_lazy_decrypt_function(context, module, &lazy_name, decrypt_fn)?;
+            emit_lazy_calls(context, module, lazy_fn, &lazy_records)?;
+        }
+
+        if !ctor_records.is_empty() {
+            // Stub: void lyra_decrypt_strings_stub() that calls decrypt(...) for each
+            let stub_name = format!("lyra_decrypt_strings_stub_{:08x}", rng.random::<u32>());
+            let stub_fn = build_ctor_stub(context, module, &stub_name, decrypt_fn, &ctor_records)?;
+
+            // Append into @llvm.global_ctors (priority 0 => runs very early)
+            append_to_global_ctors(context, module, stub_fn, 0)?;
+        }
     }
 
     Ok(())
@@ -764,6 +852,7 @@ fn encrypt_wide_global<'ctx>(
         key_global,
         len: candidate.len,
         field_idx: None,
+        is_wide: true,
     }
 }
 
@@ -858,6 +947,7 @@ fn encrypt_array_global<'ctx>(
         key_global,
         len,
         field_idx,
+        is_wide: false,
     }))
 }
 
@@ -1200,6 +1290,393 @@ fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<Instruction
         result.push(earliest?);
     }
     Some(result)
+}
+
+struct StackSite<'ctx> {
+    func: FunctionValue<'ctx>,
+    call: InstructionValue<'ctx>,
+    arg_indices: Vec<u32>,
+}
+
+fn is_known_readonly_nocapture_sink(callee_name: &str, arg_index: u32) -> bool {
+    match callee_name {
+        "puts" | "strlen" | "strnlen" | "fputs" | "fwrite" => arg_index == 0,
+        "strcmp" | "strncmp" | "memcmp" => arg_index == 0 || arg_index == 1,
+        "printf" | "fprintf" | "snprintf" => true,
+        other if other.starts_with("llvm.memcpy.") => arg_index == 1,
+        _ => false,
+    }
+}
+
+fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<'ctx>>> {
+    use llvm_sys::core::{
+        LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
+        LLVMGetEnumAttributeAtIndex, LLVMGetFirstUse, LLVMGetInstructionParent, LLVMGetNextUse,
+        LLVMGetNumArgOperands, LLVMGetOperand, LLVMGetTailCallKind, LLVMGetUser, LLVMGetValueName2,
+        LLVMIsACallInst, LLVMIsAFunction,
+    };
+    use llvm_sys::{LLVMAttributeFunctionIndex, LLVMTailCallKind};
+
+    let align_id = Attribute::get_named_enum_kind_id("align");
+    let global_align = global.get_alignment();
+    if global_align > 64 {
+        return None;
+    }
+    let nounwind_id = Attribute::get_named_enum_kind_id("nounwind");
+    let global_ref = global.as_value_ref();
+    let mut sites_by_call: HashMap<usize, StackSite<'ctx>> = HashMap::new();
+    let mut call_order: Vec<usize> = Vec::new();
+
+    let mut use_ref = unsafe { LLVMGetFirstUse(global_ref) };
+    while !use_ref.is_null() {
+        let user = unsafe { LLVMGetUser(use_ref) };
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+        if user.is_null() || unsafe { LLVMIsACallInst(user).is_null() } {
+            // Any non-call use (global initializer, GEP, PHI, store, return, invoke, etc.)
+            // may escape or observe pointer identity: fall back safely.
+            return None;
+        }
+        if unsafe { LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail } {
+            return None;
+        }
+        let bb = unsafe { LLVMGetInstructionParent(user) };
+        if bb.is_null() {
+            return None;
+        }
+        let func_raw = unsafe { LLVMGetBasicBlockParent(bb) };
+        let func = unsafe { FunctionValue::new(func_raw) }?;
+        if !function_lazy_safe(func) {
+            return None;
+        }
+        let callee = unsafe { LLVMGetCalledValue(user) };
+        if callee.is_null() || unsafe { LLVMIsAFunction(callee).is_null() } {
+            return None;
+        }
+        // Require nounwind so normal control flow always reaches the immediately-following wipe.
+        let is_nounwind = unsafe {
+            !LLVMGetCallSiteEnumAttribute(user, LLVMAttributeFunctionIndex, nounwind_id).is_null()
+                || !LLVMGetEnumAttributeAtIndex(callee, LLVMAttributeFunctionIndex, nounwind_id)
+                    .is_null()
+        };
+        if !is_nounwind {
+            return None;
+        }
+        let mut name_len = 0usize;
+        let name_ptr = unsafe { LLVMGetValueName2(callee, &mut name_len) };
+        if name_ptr.is_null() || name_len == 0 {
+            return None;
+        }
+        let callee_name =
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(name_ptr.cast(), name_len) })
+                .ok()?;
+        let num_args = unsafe { LLVMGetNumArgOperands(user) };
+        let mut matched_indices = Vec::new();
+        for idx in 0..num_args {
+            if unsafe { LLVMGetOperand(user, idx) } == global_ref {
+                if !is_known_readonly_nocapture_sink(callee_name, idx) {
+                    return None;
+                }
+                let param_align_attr =
+                    unsafe { LLVMGetCallSiteEnumAttribute(user, idx + 1, align_id) };
+                if !param_align_attr.is_null() {
+                    let param_align =
+                        unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(param_align_attr) };
+                    if param_align > 64 {
+                        return None;
+                    }
+                }
+                matched_indices.push(idx);
+            }
+        }
+        if matched_indices.is_empty() {
+            return None;
+        }
+        let key = user as usize;
+        if !sites_by_call.contains_key(&key) {
+            call_order.push(key);
+            sites_by_call.insert(
+                key,
+                StackSite {
+                    func,
+                    call: unsafe { InstructionValue::new(user) },
+                    arg_indices: matched_indices,
+                },
+            );
+        }
+    }
+
+    if call_order.is_empty() {
+        return None;
+    }
+    Some(
+        call_order
+            .into_iter()
+            .map(|k| sites_by_call.remove(&k).unwrap())
+            .collect(),
+    )
+}
+
+fn build_stack_decrypt_function<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    name: &str,
+) -> Result<FunctionValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let fn_ty = context.void_type().fn_type(
+        &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
+        false,
+    );
+    let f = module.add_function(name, fn_ty, None);
+    f.set_linkage(Linkage::Internal);
+    mark_runtime_helper(context, f);
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("noinline"), 0),
+    );
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0),
+    );
+
+    let entry = context.append_basic_block(f, "entry");
+    let cond_bb = context.append_basic_block(f, "cond");
+    let body_bb = context.append_basic_block(f, "body");
+    let exit_bb = context.append_basic_block(f, "exit");
+
+    let builder = context.create_builder();
+    let dst_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
+    let src_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(2).unwrap().into_int_value();
+    let key_ptr = f.get_nth_param(3).unwrap().into_pointer_value();
+
+    builder.position_at_end(entry);
+    let idx_slot = builder
+        .build_alloca(i32_ty, "i")
+        .context("stack dec alloca failed")?;
+    builder
+        .build_store(idx_slot, i32_ty.const_zero())
+        .context("stack dec init store failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("stack dec br cond failed")?;
+
+    builder.position_at_end(cond_bb);
+    let idx = builder
+        .build_load(i32_ty, idx_slot, "idx")
+        .context("stack dec load idx failed")?
+        .into_int_value();
+    let cmp = builder
+        .build_int_compare(inkwell::IntPredicate::ULT, idx, len_val, "cmp")
+        .context("stack dec cmp failed")?;
+    builder
+        .build_conditional_branch(cmp, body_bb, exit_bb)
+        .context("stack dec cbr failed")?;
+
+    builder.position_at_end(body_bb);
+    let s_gep = unsafe { builder.build_in_bounds_gep(i8_ty, src_ptr, &[idx], "s") }
+        .context("stack dec src gep failed")?;
+    let k_gep = unsafe { builder.build_in_bounds_gep(i8_ty, key_ptr, &[idx], "k") }
+        .context("stack dec key gep failed")?;
+    let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[idx], "d") }
+        .context("stack dec dst gep failed")?;
+    let c_byte = builder
+        .build_load(i8_ty, s_gep, "cb")
+        .context("stack dec load c failed")?
+        .into_int_value();
+    let k_byte = builder
+        .build_load(i8_ty, k_gep, "kb")
+        .context("stack dec load k failed")?
+        .into_int_value();
+    let p_byte = builder
+        .build_xor(c_byte, k_byte, "pb")
+        .context("stack dec xor failed")?;
+    builder
+        .build_store(d_gep, p_byte)
+        .context("stack dec store failed")?;
+    let next = builder
+        .build_int_add(idx, i32_ty.const_int(1, false), "next")
+        .context("stack dec add failed")?;
+    builder
+        .build_store(idx_slot, next)
+        .context("stack dec store next failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("stack dec backedge failed")?;
+
+    builder.position_at_end(exit_bb);
+    builder.build_return(None).context("stack dec ret failed")?;
+    Ok(f)
+}
+
+fn build_stack_zero_function<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    name: &str,
+) -> Result<FunctionValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let fn_ty = context
+        .void_type()
+        .fn_type(&[ptr_ty.into(), i32_ty.into()], false);
+    let f = module.add_function(name, fn_ty, None);
+    f.set_linkage(Linkage::Internal);
+    mark_runtime_helper(context, f);
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("noinline"), 0),
+    );
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0),
+    );
+
+    let entry = context.append_basic_block(f, "entry");
+    let cond_bb = context.append_basic_block(f, "cond");
+    let body_bb = context.append_basic_block(f, "body");
+    let exit_bb = context.append_basic_block(f, "exit");
+
+    let builder = context.create_builder();
+    let dst_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(1).unwrap().into_int_value();
+
+    builder.position_at_end(entry);
+    let idx_slot = builder
+        .build_alloca(i32_ty, "i")
+        .context("stack zero alloca failed")?;
+    builder
+        .build_store(idx_slot, i32_ty.const_zero())
+        .context("stack zero init store failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("stack zero br cond failed")?;
+
+    builder.position_at_end(cond_bb);
+    let idx = builder
+        .build_load(i32_ty, idx_slot, "idx")
+        .context("stack zero load idx failed")?
+        .into_int_value();
+    let cmp = builder
+        .build_int_compare(inkwell::IntPredicate::ULT, idx, len_val, "cmp")
+        .context("stack zero cmp failed")?;
+    builder
+        .build_conditional_branch(cmp, body_bb, exit_bb)
+        .context("stack zero cbr failed")?;
+
+    builder.position_at_end(body_bb);
+    let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[idx], "d") }
+        .context("stack zero gep failed")?;
+    let store = builder
+        .build_store(d_gep, i8_ty.const_zero())
+        .context("stack zero volatile store failed")?;
+    store
+        .set_volatile(true)
+        .map_err(|e| anyhow::anyhow!("set volatile zero store failed: {e}"))?;
+    let next = builder
+        .build_int_add(idx, i32_ty.const_int(1, false), "next")
+        .context("stack zero add failed")?;
+    builder
+        .build_store(idx_slot, next)
+        .context("stack zero store next failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("stack zero backedge failed")?;
+
+    builder.position_at_end(exit_bb);
+    builder
+        .build_return(None)
+        .context("stack zero ret failed")?;
+    Ok(f)
+}
+
+fn emit_stack_sites<'ctx>(
+    context: &'ctx Context,
+    stack_dec_fn: FunctionValue<'ctx>,
+    stack_zero_fn: FunctionValue<'ctx>,
+    records: &[(EncryptedString<'ctx>, Vec<StackSite<'ctx>>)],
+) -> Result<()> {
+    use llvm_sys::core::{LLVMGetNextInstruction, LLVMSetTailCall};
+
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let align_id = Attribute::get_named_enum_kind_id("align");
+    let builder = context.create_builder();
+
+    for (rec, sites) in records {
+        // Keep ciphertext immutable in read-only storage; plaintext only lives
+        // ephemerally in per-call stack buffers.
+        rec.global.set_constant(true);
+        let global_align = rec.global.get_alignment().max(1);
+        let arr_ty = i8_ty.array_type(rec.len);
+        let len_val = i32_ty.const_int(rec.len as u64, false);
+        let cipher_ptr = rec.global.as_pointer_value();
+        let key_ptr = rec.key_global.as_pointer_value();
+
+        for site in sites {
+            let mut req_align = global_align;
+            for &idx in &site.arg_indices {
+                let attr = unsafe {
+                    llvm_sys::core::LLVMGetCallSiteEnumAttribute(
+                        site.call.as_value_ref(),
+                        idx + 1,
+                        align_id,
+                    )
+                };
+                if !attr.is_null() {
+                    let v = unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(attr) } as u32;
+                    req_align = req_align.max(v);
+                }
+            }
+            let entry = site
+                .func
+                .get_first_basic_block()
+                .ok_or_else(|| anyhow::anyhow!("stack string caller missing entry block"))?;
+            if let Some(first) = entry.get_first_instruction() {
+                builder.position_before(&first);
+            } else {
+                builder.position_at_end(entry);
+            }
+            let buf = builder
+                .build_alloca(arr_ty, "lyra.str.stack")
+                .context("stack string alloca failed")?;
+            if let Some(inst) = buf.as_instruction() {
+                let _ = inst.set_alignment(req_align);
+            }
+
+            builder.position_before(&site.call);
+            builder
+                .build_call(
+                    stack_dec_fn,
+                    &[
+                        buf.into(),
+                        cipher_ptr.into(),
+                        len_val.into(),
+                        key_ptr.into(),
+                    ],
+                    "",
+                )
+                .context("stack string decode call failed")?;
+
+            unsafe { LLVMSetTailCall(site.call.as_value_ref(), 0) };
+            for &idx in &site.arg_indices {
+                assert!(site.call.set_operand(idx, buf));
+            }
+
+            let next_raw = unsafe { LLVMGetNextInstruction(site.call.as_value_ref()) };
+            anyhow::ensure!(
+                !next_raw.is_null(),
+                "stack string call must have a following instruction"
+            );
+            let next_inst = unsafe { InstructionValue::new(next_raw) };
+            builder.position_before(&next_inst);
+            builder
+                .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                .context("stack string zero call failed")?;
+        }
+    }
+    Ok(())
 }
 
 fn create_state_global<'ctx>(
@@ -2381,5 +2858,83 @@ mod tests {
         assert!(!lo_text.contains("ONLY_LAZY!"));
         assert!(lo_text.contains("__lyra_lazy_dec_"));
         assert!(!lo_text.contains("llvm.global_ctors"));
+    }
+
+    #[test]
+    fn stack_string_decodes_to_alloca_zeroes_on_exit_and_keeps_ciphertext_readonly() {
+        let ir = r#"
+            @stack_ok = private unnamed_addr constant [13 x i8] c"STACK_CANARY\00", align 1
+            @escaping = private unnamed_addr constant [13 x i8] c"ESCAPE_TABLE\00", align 1
+            @table = internal global ptr @escaping, align 8
+
+            declare i32 @puts(ptr) nounwind
+            declare i64 @strlen(ptr) nounwind
+
+            define i64 @use_stack() {
+            entry:
+              %n = call i64 @strlen(ptr @stack_ok)
+              %r = call i32 @puts(ptr @stack_ok)
+              ret i64 %n
+            }
+
+            define ptr @use_escape() {
+            entry:
+              %p = load ptr, ptr @table, align 8
+              ret ptr %p
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        apply_with_mode(&context, &mut module, &[], false, true).unwrap();
+        module.verify().unwrap();
+        let text = module.print_to_string().to_string();
+        assert!(!text.contains("STACK_CANARY"));
+        assert!(!text.contains("ESCAPE_TABLE"));
+        assert!(text.contains("__lyra_stack_dec_"));
+        assert!(text.contains("__lyra_stack_zero_"));
+        assert!(text.contains("store volatile i8 0"));
+        assert!(text.contains("lyra.str.stack"));
+        assert!(module.get_global("stack_ok").unwrap().is_constant());
+        assert!(text.contains("llvm.global_ctors"));
+
+        // Closed stack-only module must emit zero llvm.global_ctors.
+        let closed_ir = r#"
+            @only_stack = private unnamed_addr constant [12 x i8] c"ONLY_STACK!\00", align 1
+            declare i64 @strlen(ptr) nounwind
+            define i64 @measure() {
+            entry:
+              %n = call i64 @strlen(ptr @only_stack)
+              ret i64 %n
+            }
+        "#;
+        let mut closed = parse(&context, closed_ir);
+        apply_with_mode(&context, &mut closed, &[], false, true).unwrap();
+        closed.verify().unwrap();
+        let closed_text = closed.print_to_string().to_string();
+        assert!(!closed_text.contains("ONLY_STACK!"));
+        assert!(closed_text.contains("__lyra_stack_dec_"));
+        assert!(closed_text.contains("__lyra_stack_zero_"));
+        assert!(!closed_text.contains("llvm.global_ctors"));
+        assert!(closed.get_global("only_stack").unwrap().is_constant());
+
+        // Over-aligned globals / call-site align(16) attributes (e.g. x86-64 SSE memcpy)
+        // must be preserved on the ephemeral stack alloca.
+        let aligned_ir = r#"
+            @aligned_str = internal constant [21 x i8] c"LYRA_ALIGN16_STRING!\00", align 16
+            declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg) nounwind
+            define void @copy_out(ptr %dst) {
+            entry:
+              call void @llvm.memcpy.p0.p0.i64(ptr align 16 %dst, ptr align 16 @aligned_str, i64 21, i1 false)
+              ret void
+            }
+        "#;
+        let mut aligned = parse(&context, aligned_ir);
+        apply_with_mode(&context, &mut aligned, &[], false, true).unwrap();
+        aligned.verify().unwrap();
+        let aligned_text = aligned.print_to_string().to_string();
+        assert!(
+            aligned_text.contains("alloca [21 x i8], align 16"),
+            "expected align 16 stack alloca, got:\n{aligned_text}"
+        );
     }
 }

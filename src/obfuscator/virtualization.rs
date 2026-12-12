@@ -2905,7 +2905,9 @@ mod tests {
                 };
                 if all {
                     obfuscator.apply_array_encoding().unwrap();
-                    obfuscator.apply_string_encryption(&[], false).unwrap();
+                    obfuscator
+                        .apply_string_encryption(&[], false, false)
+                        .unwrap();
                 }
                 let stats = transform(
                     &mut obfuscator.module,

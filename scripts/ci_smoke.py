@@ -167,7 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--string-stack", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
@@ -2724,7 +2724,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2941,6 +2941,11 @@ def main():
                 from string_lazy_smoke import run_suite as run_string_lazy_suite
                 run_string_lazy_suite(runner, cost_runs=args.string_lazy_cost_runs)
                 if args.suite == "string-lazy":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("string-stack", "smoke", "full"):
+                from string_stack_smoke import run_suite as run_string_stack_suite
+                run_string_stack_suite(runner)
+                if args.suite == "string-stack":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("flatten-keyed", "smoke", "full"):
                 from flatten_keyed_smoke import run_suite as run_flatten_keyed_suite
