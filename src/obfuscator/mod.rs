@@ -101,8 +101,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_function_merge(&mut self) -> Result<()> {
-        function_merge::apply(self.context, &mut self.module)?;
+    pub fn apply_function_merge(&mut self, heterogeneous: bool) -> Result<()> {
+        function_merge::apply_with_options(self.context, &mut self.module, heterogeneous)?;
         Ok(())
     }
 

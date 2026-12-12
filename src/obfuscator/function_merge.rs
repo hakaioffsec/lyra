@@ -46,6 +46,8 @@ struct MergeStats {
     functions_merged: u64,
     calls_rewritten: u64,
     instructions_added: u64,
+    heterogeneous_groups_created: u64,
+    heterogeneous_functions_merged: u64,
     skipped: [u64; REASONS.len()],
 }
 
@@ -55,25 +57,49 @@ unsafe extern "C" {
         seed: u64,
         excluded_ptr: *const LLVMValueRef,
         excluded_len: u64,
+        enable_heterogeneous: u32,
         stats: *mut MergeStats,
     ) -> i32;
 }
 
-pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Selective Function Merge...");
+#[allow(dead_code)]
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    heterogeneous: bool,
+) -> Result<()> {
+    println!(
+        "[*] Applying Selective Function Merge{}...",
+        if heterogeneous {
+            " (heterogeneous)"
+        } else {
+            ""
+        }
+    );
     let mut rng = seed::for_pass(
-        "function_merge",
+        if heterogeneous {
+            "function_merge_heterogeneous"
+        } else {
+            "function_merge"
+        },
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(module, &mut rng, counts.as_mut());
+    let result = transform_with_options(module, &mut rng, counts.as_mut(), heterogeneous);
     if let Some(counts) = counts.as_mut() {
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"groups_created\":{},\"functions_merged\":{},\"calls_rewritten\":{},\"instructions_added\":{},",
+                "\"complete\":true,\"heterogeneous\":{},\"groups_created\":{},\"functions_merged\":{},\"heterogeneous_groups_created\":{},\"heterogeneous_functions_merged\":{},\"calls_rewritten\":{},\"instructions_added\":{},",
+                heterogeneous,
                 stats.groups_created,
                 stats.functions_merged,
+                stats.heterogeneous_groups_created,
+                stats.heterogeneous_functions_merged,
                 stats.calls_rewritten,
                 stats.instructions_added,
             ),
@@ -88,16 +114,29 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
     }
     let stats = result?;
     println!(
-        "        Merged {} function(s) into {} dispatcher(s), rewrote {} call(s)",
-        stats.functions_merged, stats.groups_created, stats.calls_rewritten
+        "        Merged {} function(s) ({} heterogeneous) into {} dispatcher(s), rewrote {} call(s)",
+        stats.functions_merged,
+        stats.heterogeneous_functions_merged,
+        stats.groups_created,
+        stats.calls_rewritten
     );
     Ok(())
 }
 
+#[cfg(test)]
 fn transform(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<MergeStats> {
+    transform_with_options(module, rng, counts, false)
+}
+
+fn transform_with_options(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
+    heterogeneous: bool,
 ) -> Result<MergeStats> {
     let excluded: Vec<LLVMValueRef> = module
         .get_functions()
@@ -118,6 +157,7 @@ fn transform(
                 excluded.as_ptr()
             },
             excluded.len() as u64,
+            u32::from(heterogeneous),
             &mut stats as *mut MergeStats,
         )
     };
@@ -450,6 +490,90 @@ mod tests {
                 let a = x.wrapping_add(y) ^ 13;
                 let b = a.wrapping_sub(y) | 5;
                 assert_eq!(f.call(x, y), b);
+            }
+        }
+    }
+
+    #[test]
+    fn heterogeneous_merge_combines_distinct_param_lists_and_void_return_peers() {
+        let ir = r#"
+            define internal i32 @het_a(i32 %x, ptr %p) {
+            entry:
+                %old = load i32, ptr %p
+                %sum = add i32 %old, %x
+                store i32 %sum, ptr %p
+                ret i32 %sum
+            }
+            define internal i32 @het_b(i64 %k, i32 %a, i32 %b) {
+            entry:
+                %lo = trunc i64 %k to i32
+                %mix = xor i32 %lo, %a
+                %out = add i32 %mix, %b
+                ret i32 %out
+            }
+            define internal void @het_void(ptr %dst, double %scale) {
+            entry:
+                %v = fptosi double %scale to i32
+                %cur = load i32, ptr %dst
+                %next = add i32 %cur, %v
+                store i32 %next, ptr %dst
+                ret void
+            }
+            define internal i64 @het_pair_u64(i64 %x) {
+            entry:
+                %r = xor i64 %x, 305419896
+                %o = add i64 %r, 7
+                ret i64 %o
+            }
+            define i64 @driver(i32 %a, i32 %b, i64 %k, double %d) {
+            entry:
+                %slot = alloca i32, align 4
+                store i32 10, ptr %slot
+                %r1 = call i32 @het_a(i32 %a, ptr %slot)
+                %r2 = call i32 @het_b(i64 %k, i32 %r1, i32 %b)
+                call void @het_void(ptr %slot, double %d)
+                %final = load i32, ptr %slot
+                %mix = add i32 %r2, %final
+                %z = zext i32 %mix to i64
+                %r3 = call i64 @het_pair_u64(i64 %z)
+                ret i64 %r3
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        // Homogeneous mode cannot merge any of these 4 distinct signatures.
+        let mut homo = parse(&context, ir);
+        let homo_stats =
+            transform_with_options(&mut homo, &mut StdRng::seed_from_u64(42), None, false).unwrap();
+        assert_eq!(homo_stats.groups_created, 0);
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            let stats =
+                transform_with_options(&mut obf, &mut StdRng::seed_from_u64(seed), None, true)
+                    .unwrap();
+            assert_eq!(stats.heterogeneous_groups_created, 2);
+            assert_eq!(stats.heterogeneous_functions_merged, 4);
+            assert_eq!(stats.functions_merged, 4);
+            assert!(obf.get_function("het_a").is_none());
+            assert!(obf.get_function("het_b").is_none());
+            assert!(obf.get_function("het_void").is_none());
+            assert!(obf.get_function("het_pair_u64").is_none());
+            obf.verify().unwrap();
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(i32, i32, i64, f64) -> i64;
+                let p = plain_eng.get_function::<FnTy>("driver").unwrap();
+                let o = obf_eng.get_function::<FnTy>("driver").unwrap();
+                for (a, b, k, d) in [(0, 0, 0, 0.0), (5, 9, 0x12345, 3.0), (-7, 42, -99, 11.5)] {
+                    assert_eq!(o.call(a, b, k, d), p.call(a, b, k, d));
+                }
             }
         }
     }

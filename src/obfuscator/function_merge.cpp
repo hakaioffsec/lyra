@@ -48,16 +48,61 @@ struct MergeStats {
   uint64_t functions_merged;
   uint64_t calls_rewritten;
   uint64_t instructions_added;
+  uint64_t heterogeneous_groups_created;
+  uint64_t heterogeneous_functions_merged;
   uint64_t skipped[ReasonCount];
 };
 
 constexpr unsigned kMaxParams = 6;
+constexpr unsigned kMaxMergedParams = 8;
 constexpr unsigned kMinInstructions = 2;
 constexpr unsigned kMaxInstructions = 128;
 constexpr unsigned kMinGroupMembers = 2;
 constexpr unsigned kMaxGroupMembers = 4;
 constexpr unsigned kMaxGroups = 4;
 constexpr unsigned kMaxClonedInstructions = 1024;
+
+// Type-slot classification for heterogeneous signature unioning (zero bitcasts,
+// zero ptrtoint/inttoptr).
+constexpr unsigned kTypeSlotCount = 5;
+int typeSlotClass(Type *T) {
+  if (T->isIntegerTy(32))
+    return 0;
+  if (T->isIntegerTy(64))
+    return 1;
+  if (T->isFloatTy())
+    return 2;
+  if (T->isDoubleTy())
+    return 3;
+  if (T->isPointerTy())
+    return 4;
+  return -1;
+}
+
+Type *slotClassType(LLVMContext &Ctx, unsigned Cls) {
+  switch (Cls) {
+  case 0:
+    return Type::getInt32Ty(Ctx);
+  case 1:
+    return Type::getInt64Ty(Ctx);
+  case 2:
+    return Type::getFloatTy(Ctx);
+  case 3:
+    return Type::getDoubleTy(Ctx);
+  case 4:
+    return PointerType::get(Ctx, 0);
+  default:
+    llvm_unreachable("invalid slot class");
+  }
+}
+
+std::string returnTypeKey(const Function &F) {
+  std::string Key;
+  raw_string_ostream OS(Key);
+  OS << static_cast<unsigned>(F.getCallingConv()) << ':';
+  F.getReturnType()->print(OS);
+  return Key;
+}
 
 uint64_t nextRandom(uint64_t &State) {
   uint64_t Z = (State += UINT64_C(0x9e3779b97f4a7c15));
@@ -260,10 +305,11 @@ void stripDebugMetadata(Function &F) {
 extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
                                         const LLVMValueRef *ExcludedPtr,
                                         uint64_t ExcludedLen,
+                                        uint32_t EnableHeterogeneous,
                                         MergeStats *Stats) {
   if (Stats)
     *Stats = {};
-  if (!MRef)
+  if (!MRef || EnableHeterogeneous > 1)
     return -1;
   auto *M = unwrap(MRef);
   if (!M)
@@ -341,13 +387,20 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
   struct Group {
     std::vector<Candidate> Members;
     unsigned TotalInsts = 0;
+    bool Heterogeneous = false;
   };
   std::vector<Group> Groups;
+  std::vector<Candidate> Orphans;
   uint64_t TotalClonedInsts = 0;
 
   for (auto &[Key, List] : Buckets) {
     if (List.size() < kMinGroupMembers) {
-      Skip(NoCompatiblePeer, List.size());
+      if (EnableHeterogeneous != 0) {
+        for (const Candidate &C : List)
+          Orphans.push_back(C);
+      } else {
+        Skip(NoCompatiblePeer, List.size());
+      }
       continue;
     }
     // Fisher-Yates shuffle using SplitMix64 seeded per module.
@@ -386,27 +439,164 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       Pos += G.Members.size();
       Groups.push_back(std::move(G));
     }
-    if (Pos < List.size())
-      Skip(NoCompatiblePeer, List.size() - Pos);
+    if (Pos < List.size()) {
+      if (EnableHeterogeneous != 0) {
+        for (size_t K = Pos; K < List.size(); ++K)
+          Orphans.push_back(List[K]);
+      } else {
+        Skip(NoCompatiblePeer, List.size() - Pos);
+      }
+    }
+  }
+
+  // Second-stage heterogeneous grouping for remaining eligible orphans with
+  // matching calling convention and compatible return types (same return type,
+  // or void paired with one non-void return type) within kMaxMergedParams.
+  if (EnableHeterogeneous != 0 && !Orphans.empty()) {
+    std::map<unsigned, std::map<std::string, std::vector<Candidate>>> ByCCRet;
+    for (const Candidate &C : Orphans) {
+      unsigned CC = static_cast<unsigned>(C.Fn->getCallingConv());
+      ByCCRet[CC][returnTypeKey(*C.Fn)].push_back(C);
+    }
+
+    auto unionSlotTotal = [](const std::vector<Candidate> &Members,
+                             const Candidate &Extra) -> unsigned {
+      unsigned MaxSlots[kTypeSlotCount] = {};
+      auto account = [&](const Function *F) {
+        unsigned Local[kTypeSlotCount] = {};
+        for (Type *PT : F->getFunctionType()->params()) {
+          int Cls = typeSlotClass(PT);
+          if (Cls >= 0)
+            ++Local[Cls];
+        }
+        for (unsigned I = 0; I != kTypeSlotCount; ++I)
+          MaxSlots[I] = std::max(MaxSlots[I], Local[I]);
+      };
+      for (const Candidate &M : Members)
+        account(M.Fn);
+      account(Extra.Fn);
+      unsigned Sum = 0;
+      for (unsigned I = 0; I != kTypeSlotCount; ++I)
+        Sum += MaxSlots[I];
+      return Sum;
+    };
+
+    for (auto &[CC, RetBuckets] : ByCCRet) {
+      std::string VoidKey = std::to_string(CC) + ":void";
+      auto VoidIt = RetBuckets.find(VoidKey);
+      // Pair single non-void orphans with available void orphans of the same CC.
+      if (VoidIt != RetBuckets.end() && !VoidIt->second.empty()) {
+        for (auto &[RKey, List] : RetBuckets) {
+          if (RKey == VoidKey || List.size() != 1)
+            continue;
+          while (!VoidIt->second.empty() && List.size() < kMaxGroupMembers) {
+            Candidate VoidCand = VoidIt->second.back();
+            if (unionSlotTotal(List, VoidCand) > kMaxMergedParams)
+              break;
+            VoidIt->second.pop_back();
+            List.push_back(VoidCand);
+          }
+        }
+      }
+
+      for (auto &[RKey, List] : RetBuckets) {
+        if (List.size() < kMinGroupMembers) {
+          Skip(NoCompatiblePeer, List.size());
+          continue;
+        }
+        for (size_t I = List.size() - 1; I > 0; --I) {
+          size_t J = static_cast<size_t>(nextRandom(Seed) % (I + 1));
+          std::swap(List[I], List[J]);
+        }
+        std::vector<bool> Used(List.size(), false);
+        for (size_t Start = 0; Start < List.size(); ++Start) {
+          if (Used[Start])
+            continue;
+          if (Groups.size() >= kMaxGroups) {
+            unsigned Left = 0;
+            for (size_t K = Start; K < List.size(); ++K)
+              Left += !Used[K];
+            Skip(ModuleBudget, Left);
+            break;
+          }
+          Group G;
+          G.Heterogeneous = true;
+          G.Members.push_back(List[Start]);
+          unsigned Cost = List[Start].Insts;
+          SmallVector<size_t, kMaxGroupMembers> Picked;
+          Picked.push_back(Start);
+          for (size_t Next = Start + 1;
+               Next < List.size() && G.Members.size() < kMaxGroupMembers;
+               ++Next) {
+            if (Used[Next])
+              continue;
+            if (TotalClonedInsts + Cost + List[Next].Insts >
+                kMaxClonedInstructions)
+              continue;
+            if (unionSlotTotal(G.Members, List[Next]) > kMaxMergedParams)
+              continue;
+            Cost += List[Next].Insts;
+            G.Members.push_back(List[Next]);
+            Picked.push_back(Next);
+          }
+          if (G.Members.size() >= kMinGroupMembers) {
+            for (size_t Idx : Picked)
+              Used[Idx] = true;
+            G.TotalInsts = Cost;
+            TotalClonedInsts += Cost;
+            Groups.push_back(std::move(G));
+          } else {
+            Used[Start] = true;
+            Skip(NoCompatiblePeer, 1);
+          }
+        }
+      }
+    }
   }
 
   LLVMContext &Ctx = M->getContext();
   IntegerType *I32Ty = Type::getInt32Ty(Ctx);
   uint64_t GroupsCreated = 0;
   uint64_t FunctionsMerged = 0;
+  uint64_t HeteroGroupsCreated = 0;
+  uint64_t HeteroFunctionsMerged = 0;
   uint64_t CallsRewritten = 0;
   uint64_t InstructionsAdded = 0;
 
   for (size_t GIdx = 0; GIdx < Groups.size(); ++GIdx) {
     const Group &G = Groups[GIdx];
     Function *Proto = G.Members[0].Fn;
-    FunctionType *OrigFT = Proto->getFunctionType();
-    SmallVector<Type *, 8> NewParams;
+    SmallVector<Type *, 10> NewParams;
     NewParams.push_back(I32Ty);
-    for (Type *PT : OrigFT->params())
-      NewParams.push_back(PT);
+    Type *MergedRetTy = Proto->getReturnType();
+    unsigned SlotBase[kTypeSlotCount] = {};
+    if (!G.Heterogeneous) {
+      for (Type *PT : Proto->getFunctionType()->params())
+        NewParams.push_back(PT);
+    } else {
+      unsigned MaxSlots[kTypeSlotCount] = {};
+      for (const Candidate &C : G.Members) {
+        if (!C.Fn->getReturnType()->isVoidTy())
+          MergedRetTy = C.Fn->getReturnType();
+        unsigned Local[kTypeSlotCount] = {};
+        for (Type *PT : C.Fn->getFunctionType()->params()) {
+          int Cls = typeSlotClass(PT);
+          if (Cls < 0)
+            return -1;
+          ++Local[Cls];
+        }
+        for (unsigned I = 0; I != kTypeSlotCount; ++I)
+          MaxSlots[I] = std::max(MaxSlots[I], Local[I]);
+      }
+      for (unsigned Cls = 0; Cls != kTypeSlotCount; ++Cls) {
+        SlotBase[Cls] = static_cast<unsigned>(NewParams.size());
+        Type *SlotTy = slotClassType(Ctx, Cls);
+        for (unsigned K = 0; K != MaxSlots[Cls]; ++K)
+          NewParams.push_back(SlotTy);
+      }
+    }
     FunctionType *MergedFT =
-        FunctionType::get(OrigFT->getReturnType(), NewParams, false);
+        FunctionType::get(MergedRetTy, NewParams, false);
     Function *Merged = Function::Create(
         MergedFT, GlobalValue::InternalLinkage,
         "lyra.merged." + std::to_string(GIdx), M);
@@ -425,6 +615,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
                                   static_cast<unsigned>(G.Members.size()));
 
     SmallVector<uint32_t, 4> Tags;
+    std::vector<SmallVector<unsigned, kMaxParams>> MemberArgSlots(
+        G.Members.size());
     bool AllNoUnwind = true;
     bool CloneOk = true;
     for (size_t MIdx = 0; MIdx < G.Members.size(); ++MIdx) {
@@ -433,14 +625,41 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       uint32_t Tag = nextUniqueTag(Seed, Tags);
 
       ValueToValueMapTy VMap;
-      for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx)
-        VMap[Member->getArg(AIdx)] = Merged->getArg(AIdx + 1);
+      if (!G.Heterogeneous) {
+        for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx) {
+          MemberArgSlots[MIdx].push_back(AIdx + 1);
+          VMap[Member->getArg(AIdx)] = Merged->getArg(AIdx + 1);
+        }
+      } else {
+        unsigned LocalUsed[kTypeSlotCount] = {};
+        for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx) {
+          int Cls = typeSlotClass(Member->getArg(AIdx)->getType());
+          if (Cls < 0) {
+            CloneOk = false;
+            break;
+          }
+          unsigned Slot = SlotBase[Cls] + LocalUsed[Cls]++;
+          MemberArgSlots[MIdx].push_back(Slot);
+          VMap[Member->getArg(AIdx)] = Merged->getArg(Slot);
+        }
+        if (!CloneOk)
+          break;
+      }
 
       SmallVector<ReturnInst *, 8> Returns;
       std::string Suffix = ".m" + std::to_string(MIdx);
       CloneFunctionInto(Merged, Member, VMap,
                         CloneFunctionChangeType::LocalChangesOnly, Returns,
                         Suffix.c_str());
+
+      // Upgrade `ret void` inside void members merged with a non-void peer.
+      if (Member->getReturnType()->isVoidTy() && !MergedRetTy->isVoidTy()) {
+        Value *NullRet = Constant::getNullValue(MergedRetTy);
+        for (ReturnInst *RI : Returns) {
+          ReturnInst::Create(Ctx, NullRet, RI->getIterator());
+          RI->eraseFromParent();
+        }
+      }
 
       auto *ClonedEntry =
           dyn_cast_or_null<BasicBlock>(VMap[&Member->getEntryBlock()]);
@@ -468,6 +687,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     Merged->setCallingConv(Proto->getCallingConv());
     Merged->addFnAttr(Attribute::NoInline);
     Merged->addFnAttr("lyra.merge");
+    if (G.Heterogeneous)
+      Merged->addFnAttr("lyra.merge.heterogeneous");
     if (AllNoUnwind)
       Merged->addFnAttr(Attribute::NoUnwind);
     stripDebugMetadata(*Merged);
@@ -495,18 +716,21 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       }
       for (CallInst *CI : Calls) {
         IRBuilder<> CB(CI);
-        SmallVector<Value *, 8> Args;
-        Args.push_back(ConstantInt::get(I32Ty, Tag));
-        for (Value *Arg : CI->args())
-          Args.push_back(Arg);
+        SmallVector<Value *, 10> Args(MergedFT->getNumParams(), nullptr);
+        Args[0] = ConstantInt::get(I32Ty, Tag);
+        for (unsigned S = 1; S != MergedFT->getNumParams(); ++S)
+          Args[S] = Constant::getNullValue(MergedFT->getParamType(S));
+        for (unsigned AIdx = 0; AIdx != CI->arg_size(); ++AIdx)
+          Args[MemberArgSlots[MIdx][AIdx]] = CI->getArgOperand(AIdx);
         CallInst *NewCI = CB.CreateCall(MergedFT, Merged, Args);
         NewCI->setCallingConv(CI->getCallingConv());
         NewCI->setDebugLoc(CI->getDebugLoc());
         if (AllNoUnwind && CI->doesNotThrow())
           NewCI->setDoesNotThrow();
-        if (!CI->getType()->isVoidTy())
+        if (!CI->getType()->isVoidTy()) {
           NewCI->takeName(CI);
-        CI->replaceAllUsesWith(NewCI);
+          CI->replaceAllUsesWith(NewCI);
+        }
         CI->eraseFromParent();
         ++CallsRewritten;
       }
@@ -519,8 +743,12 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
         return -1;
       C.Fn->eraseFromParent();
       ++FunctionsMerged;
+      if (G.Heterogeneous)
+        ++HeteroFunctionsMerged;
     }
     ++GroupsCreated;
+    if (G.Heterogeneous)
+      ++HeteroGroupsCreated;
     // Net added instructions for this dispatcher: switch + unreachable = 2.
     InstructionsAdded += 2;
   }
@@ -530,6 +758,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     Stats->functions_merged = FunctionsMerged;
     Stats->calls_rewritten = CallsRewritten;
     Stats->instructions_added = InstructionsAdded;
+    Stats->heterogeneous_groups_created = HeteroGroupsCreated;
+    Stats->heterogeneous_functions_merged = HeteroFunctionsMerged;
   }
   return static_cast<int32_t>(GroupsCreated);
 }
