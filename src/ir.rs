@@ -80,6 +80,9 @@ pub(crate) struct PassOptions {
     /// Mask eligible conditional branches with quadratic-residue guards.
     #[arg(long)]
     pub(crate) opaque_predicates: bool,
+    /// Couple opaque predicate guards to live parameter state through tied-register barriers; requires --opaque-predicates.
+    #[arg(long)]
+    pub(crate) opaque_predicates_coupled: bool,
     /// Flatten eligible bounded whole-function CFGs through a dispatcher.
     #[arg(long)]
     pub(crate) control_flow_flatten: bool,
@@ -179,6 +182,10 @@ impl PassOptions {
             "--gep-dynamic requires --gep-offset"
         );
         anyhow::ensure!(
+            !self.opaque_predicates_coupled || self.opaque_predicates,
+            "--opaque-predicates-coupled requires --opaque-predicates"
+        );
+        anyhow::ensure!(
             !self.flatten_keyed || self.control_flow_flatten,
             "--flatten-keyed requires --control-flow-flatten"
         );
@@ -268,7 +275,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 31] {
+    fn switches(&self) -> [(bool, &'static str); 32] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -285,6 +292,10 @@ impl PassOptions {
             (self.block_outline, "--block-outline"),
             (self.block_duplicate, "--block-duplicate"),
             (self.opaque_predicates, "--opaque-predicates"),
+            (
+                self.opaque_predicates_coupled,
+                "--opaque-predicates-coupled",
+            ),
             (self.control_flow_flatten, "--control-flow-flatten"),
             (self.flatten_keyed, "--flatten-keyed"),
             (self.flatten_distributed, "--flatten-distributed"),
@@ -617,7 +628,7 @@ fn process_file_as(
     }
     if passes.opaque_predicates {
         obfuscator
-            .apply_opaque_predicates()
+            .apply_opaque_predicates(passes.opaque_predicates_coupled)
             .context("Opaque predicates failed")?;
     }
     if passes.control_flow_flatten {

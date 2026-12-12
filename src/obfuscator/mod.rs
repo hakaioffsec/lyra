@@ -119,8 +119,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_opaque_predicates(&mut self) -> Result<()> {
-        opaque_predicates::apply(self.context, &mut self.module)?;
+    pub fn apply_opaque_predicates(&mut self, coupled: bool) -> Result<()> {
+        opaque_predicates::apply_with_options(self.context, &mut self.module, coupled)?;
         Ok(())
     }
 
