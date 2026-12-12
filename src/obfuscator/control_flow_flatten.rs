@@ -44,6 +44,7 @@ struct FlattenStats {
     source_switches: u64,
     source_switch_cases: u64,
     keyed_transitions: u64,
+    dispatchers: u64,
 }
 
 unsafe extern "C" {
@@ -51,6 +52,7 @@ unsafe extern "C" {
         function: LLVMValueRef,
         seed: u64,
         keyed: bool,
+        distributed: bool,
         stats: *mut FlattenStats,
     ) -> i32;
 }
@@ -65,16 +67,18 @@ struct Stats {
     source_switch_cases: u64,
     keyed_functions: usize,
     keyed_transitions: u64,
+    dispatchers: u64,
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    apply_with_options(context, module, false)
+    apply_with_options(context, module, false, false)
 }
 
 pub fn apply_with_options<'ctx>(
     _context: &'ctx Context,
     module: &mut Module<'ctx>,
     keyed: bool,
+    distributed: bool,
 ) -> Result<()> {
     println!("[*] Applying Control-Flow Flattening...");
     let mut rng = seed::for_pass(
@@ -83,7 +87,7 @@ pub fn apply_with_options<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with_options(module, &mut rng, keyed, counts.as_mut());
+    let result = transform_with_all_options(module, &mut rng, keyed, distributed, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -93,14 +97,15 @@ pub fn apply_with_options<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},\"keyed_functions\":{},\"keyed_transitions\":{},",
+                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},\"keyed_functions\":{},\"keyed_transitions\":{},\"dispatchers\":{},",
                 stats.blocks,
                 stats.spill_slots,
                 stats.instructions_added,
                 stats.source_switches,
                 stats.source_switch_cases,
                 stats.keyed_functions,
-                stats.keyed_transitions
+                stats.keyed_transitions,
+                stats.dispatchers
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -113,8 +118,8 @@ pub fn apply_with_options<'ctx>(
     }
     let stats = result?;
     println!(
-        "        Flattened {} function(s), dispatched {} blocks, added {} spill slots and {} IR instructions",
-        stats.functions, stats.blocks, stats.spill_slots, stats.instructions_added
+        "        Flattened {} function(s), dispatched {} blocks across {} dispatcher(s), added {} spill slots and {} IR instructions",
+        stats.functions, stats.blocks, stats.dispatchers, stats.spill_slots, stats.instructions_added
     );
     Ok(())
 }
@@ -125,13 +130,24 @@ fn transform(
     rng: &mut impl RngExt,
     counts: Option<&mut Counts>,
 ) -> Result<Stats> {
-    transform_with_options(module, rng, false, counts)
+    transform_with_all_options(module, rng, false, false, counts)
 }
 
+#[cfg(test)]
 fn transform_with_options(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     keyed: bool,
+    counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    transform_with_all_options(module, rng, keyed, false, counts)
+}
+
+fn transform_with_all_options(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    keyed: bool,
+    distributed: bool,
     mut counts: Option<&mut Counts>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
@@ -152,7 +168,13 @@ fn transform_with_options(
             let mut stats = FlattenStats::default();
             // No instruction/block wrappers survive native SSA/CFG mutation.
             let status = unsafe {
-                lyra_flatten_function(function.as_value_ref(), rng.random(), keyed, &mut stats)
+                lyra_flatten_function(
+                    function.as_value_ref(),
+                    rng.random(),
+                    keyed,
+                    distributed,
+                    &mut stats,
+                )
             };
             ensure!(
                 status == 0 || status == 1,
@@ -174,7 +196,12 @@ fn transform_with_options(
                         && stats.source_switches <= 8
                         && stats.source_switch_cases <= 16 * stats.source_switches
                         && (!keyed || stats.keyed_transitions > 0)
-                        && (keyed || stats.keyed_transitions == 0),
+                        && (keyed || stats.keyed_transitions == 0)
+                        && if distributed {
+                            (2..=3).contains(&stats.dispatchers)
+                        } else {
+                            stats.dispatchers == 1
+                        },
                     "control-flow-flatten bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -183,6 +210,7 @@ fn transform_with_options(
                 total.instructions_added += stats.instructions_added;
                 total.source_switches += stats.source_switches;
                 total.source_switch_cases += stats.source_switch_cases;
+                total.dispatchers += stats.dispatchers;
                 if keyed {
                     total.keyed_functions += 1;
                     total.keyed_transitions += stats.keyed_transitions;
@@ -1072,6 +1100,84 @@ mod tests {
                 counts.skip_reasons
             );
             assert_eq!(module.print_to_string(), before, "{expected_reason}");
+        }
+    }
+
+    #[test]
+    fn distributed_keyed_flattening_creates_chained_dispatchers_and_preserves_semantics() {
+        let context = Context::create();
+        let ir = r#"
+            define i32 @dist_loop(i32 %n, i32 %seed) {
+            entry:
+                %ok = icmp sgt i32 %n, 0
+                br i1 %ok, label %loop, label %early
+            early:
+                %e = xor i32 %seed, 19
+                br label %exit
+            loop:
+                %i = phi i32 [ 0, %entry ], [ %next_i, %latch ]
+                %acc = phi i32 [ %seed, %entry ], [ %next_acc, %latch ]
+                %m = and i32 %i, 3
+                switch i32 %m, label %case_d [
+                    i32 0, label %case_0
+                    i32 1, label %case_1
+                    i32 2, label %case_2
+                ]
+            case_0:
+                %v0 = add i32 %acc, 7
+                br label %latch
+            case_1:
+                %v1 = xor i32 %acc, 13
+                br label %latch
+            case_2:
+                %v2 = mul i32 %acc, 3
+                br label %latch
+            case_d:
+                %vd = sub i32 %acc, 5
+                br label %latch
+            latch:
+                %next_acc = phi i32 [ %v0, %case_0 ], [ %v1, %case_1 ], [ %v2, %case_2 ], [ %vd, %case_d ]
+                %next_i = add i32 %i, 1
+                %done = icmp eq i32 %next_i, %n
+                br i1 %done, label %exit, label %loop
+            exit:
+                %res = phi i32 [ %e, %early ], [ %next_acc, %latch ]
+                ret i32 %res
+            }
+        "#;
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_all_options(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(stats.dispatchers, 3);
+            let text = obf.print_to_string().to_string();
+            assert!(text.contains("lyra.flatten.dispatch.0"));
+            assert!(text.contains("lyra.flatten.dispatch.1"));
+            assert!(text.contains("lyra.flatten.dispatch.2"));
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(i32, i32) -> i32;
+                let p = plain_eng.get_function::<FnTy>("dist_loop").unwrap();
+                let o = obf_eng.get_function::<FnTy>("dist_loop").unwrap();
+                for (n, s) in [(-1, 5), (0, 11), (1, 3), (5, 17), (16, -9)] {
+                    assert_eq!(o.call(n, s), p.call(n, s));
+                }
+            }
         }
     }
 }

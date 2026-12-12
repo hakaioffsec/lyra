@@ -83,6 +83,9 @@ pub(crate) struct PassOptions {
     /// Encode flattened dispatcher state with a per-invocation rolling key; requires --control-flow-flatten.
     #[arg(long)]
     pub(crate) flatten_keyed: bool,
+    /// Split the keyed flattening dispatcher into 2-3 chained dispatchers; requires --flatten-keyed.
+    #[arg(long)]
+    pub(crate) flatten_distributed: bool,
     /// Shuffle non-entry basic blocks; final layout depends on the backend.
     #[arg(long)]
     pub(crate) shuffle_blocks: bool,
@@ -169,6 +172,10 @@ impl PassOptions {
             "--flatten-keyed requires --control-flow-flatten"
         );
         anyhow::ensure!(
+            !self.flatten_distributed || self.flatten_keyed,
+            "--flatten-distributed requires --flatten-keyed"
+        );
+        anyhow::ensure!(
             !self.indirect_global_extended || self.indirect_global,
             "--indirect-global-extended requires --indirect-global"
         );
@@ -250,7 +257,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 29] {
+    fn switches(&self) -> [(bool, &'static str); 30] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -268,6 +275,7 @@ impl PassOptions {
             (self.opaque_predicates, "--opaque-predicates"),
             (self.control_flow_flatten, "--control-flow-flatten"),
             (self.flatten_keyed, "--flatten-keyed"),
+            (self.flatten_distributed, "--flatten-distributed"),
             (self.shuffle_blocks, "--shuffle-blocks"),
             (self.shuffle_layout, "--shuffle-layout"),
             (self.indirect_branch, "--indirect-branch"),
@@ -598,7 +606,7 @@ fn process_file_as(
     }
     if passes.control_flow_flatten {
         obfuscator
-            .apply_control_flow_flatten(passes.flatten_keyed)
+            .apply_control_flow_flatten(passes.flatten_keyed, passes.flatten_distributed)
             .context("Control flow flattening failed")?;
     }
     if passes.shuffle_blocks {

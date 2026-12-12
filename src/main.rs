@@ -310,7 +310,9 @@ fn main() -> Result<()> {
         passes.push("Opaque Predicates");
     }
     if args.passes.control_flow_flatten {
-        passes.push(if args.passes.flatten_keyed {
+        passes.push(if args.passes.flatten_distributed {
+            "Control Flow Flattening (keyed, distributed)"
+        } else if args.passes.flatten_keyed {
             "Control Flow Flattening (keyed)"
         } else {
             "Control Flow Flattening"
@@ -1140,7 +1142,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1160,6 +1162,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.opaque_predicates,
         flags.control_flow_flatten,
         flags.flatten_keyed,
+        flags.flatten_distributed,
         flags.shuffle_blocks,
         flags.shuffle_layout,
         flags.indirect_branch,
@@ -1541,6 +1544,7 @@ mod tests {
             "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
+            "--flatten-distributed",
             "--shuffle-blocks",
             "--shuffle-layout",
             "--indirect-global",
@@ -1568,6 +1572,7 @@ mod tests {
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
+                && parsed.flatten_distributed
                 && parsed.shuffle_blocks
                 && parsed.shuffle_layout
                 && parsed.indirect_global
