@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [(&str, Pass); 15] = [
+        let passes: [(&str, Pass); 16] = [
             ("mba", mba::apply),
             ("advanced-mba", advanced_mba::apply),
             ("nonlinear-mba", nonlinear_mba::apply),
@@ -199,13 +199,16 @@ mod tests {
             ("global", indirect_global::apply),
             ("opaque", opaque_predicates::apply),
             ("vm", |context, module| {
-                virtualization::apply(context, module, false, false)
+                virtualization::apply(context, module, false, false, false)
             }),
             ("vm-superinstructions", |context, module| {
-                virtualization::apply(context, module, true, false)
+                virtualization::apply(context, module, true, false, false)
             }),
             ("vm-handler-diversify", |context, module| {
-                virtualization::apply(context, module, false, true)
+                virtualization::apply(context, module, false, true, false)
+            }),
+            ("vm-keyed-bytecode", |context, module| {
+                virtualization::apply(context, module, false, false, true)
             }),
         ];
         let mut ir = String::from(

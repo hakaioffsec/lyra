@@ -56,6 +56,9 @@ pub(crate) struct PassOptions {
     /// Diversify eligible proven-defined VM integer handlers; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_handler_diversify: bool,
+    /// Encode VM bytecode words with per-PC keys and blind VM integer constants; requires --virtualize.
+    #[arg(long)]
+    pub(crate) vm_keyed_bytecode: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -149,6 +152,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_handler_diversify || self.virtualize,
             "--vm-handler-diversify requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.vm_keyed_bytecode || self.virtualize,
+            "--vm-keyed-bytecode requires --virtualize"
         );
         anyhow::ensure!(
             !self.gep_dynamic || self.gep_offset,
@@ -249,6 +256,7 @@ impl PassOptions {
             (self.virtualize, "--virtualize"),
             (self.vm_superinstructions, "--vm-superinstructions"),
             (self.vm_handler_diversify, "--vm-handler-diversify"),
+            (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (self.block_outline, "--block-outline"),
@@ -547,7 +555,11 @@ fn process_file_as(
     }
     if passes.virtualize {
         obfuscator
-            .apply_virtualization(passes.vm_superinstructions, passes.vm_handler_diversify)
+            .apply_virtualization(
+                passes.vm_superinstructions,
+                passes.vm_handler_diversify,
+                passes.vm_keyed_bytecode,
+            )
             .context("VM virtualization failed")?;
     }
     if passes.function_clone {
