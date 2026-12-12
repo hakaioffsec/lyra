@@ -4,7 +4,9 @@
 
 use crate::obfuscator::seed;
 use anyhow::{bail, ensure, Context, Result};
+use clap::Parser;
 use rand::RngExt;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -803,6 +805,105 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
         jitter: header.jitter.map(|plan| plan.outcome),
         checksum_updated: update_checksum,
     })
+}
+
+pub(crate) fn print_report(report: &Report) {
+    if let Some(rich) = &report.rich {
+        match rich {
+            RichOutcome::Absent => println!("[lyra] Rich header: absent; no Rich bytes changed"),
+            RichOutcome::Stripped { offset, bytes } => println!(
+                "[lyra] Rich header: stripped {bytes} bytes at file offset 0x{offset:x} (PE checksum updated: {})",
+                report.checksum_updated,
+            ),
+        }
+    }
+    if let Some(sections) = &report.sections {
+        println!(
+            "[lyra] PE section names: renamed {}/{} sections; preserved {} names (PE checksum updated: {})",
+            sections.renamed,
+            sections.considered,
+            sections.considered - sections.renamed,
+            report.checksum_updated,
+        );
+    }
+    if let Some(jitter) = &report.jitter {
+        match jitter {
+            JitterOutcome::Unchanged { reason } => {
+                println!("[lyra] PE section-size jitter: unchanged ({reason})");
+            }
+            JitterOutcome::Padded {
+                section,
+                old_raw_size,
+                new_raw_size,
+                bytes_added,
+            } => {
+                println!(
+                    "[lyra] PE section-size jitter: added {bytes_added} bytes to section {section} (raw size {old_raw_size} -> {new_raw_size}; PE checksum updated: {})",
+                    report.checksum_updated,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "lyra pe",
+    version,
+    about = "Apply validated post-link Windows PE metadata operations transactionally"
+)]
+struct PeArgs {
+    /// Input unsigned Windows PE executable or DLL
+    #[arg(long, value_name = "FILE")]
+    input: PathBuf,
+    /// Output PE file path (must not alias --input)
+    #[arg(long, value_name = "FILE")]
+    output: PathBuf,
+    /// Strip validated MSVC Rich header metadata before signing
+    #[arg(long)]
+    strip_rich_header: bool,
+    /// Randomize canonical Windows PE section names before signing
+    #[arg(long)]
+    randomize_section_names: bool,
+    /// Add bounded aligned zero padding to an eligible terminal PE data section
+    #[arg(long)]
+    jitter_section_sizes: bool,
+    /// Deterministic seed for PE section-name randomization and size jitter
+    #[arg(long, value_name = "U64")]
+    seed: Option<u64>,
+}
+
+pub(crate) fn run(raw: &[OsString]) -> Result<()> {
+    let args = match PeArgs::try_parse_from(
+        std::iter::once(OsString::from("lyra pe")).chain(raw.iter().cloned()),
+    ) {
+        Ok(args) => args,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        args.strip_rich_header || args.randomize_section_names || args.jitter_section_sizes,
+        "select at least one PE operation: --strip-rich-header, --randomize-section-names, or --jitter-section-sizes"
+    );
+    let report = copy_processed(
+        &args.input,
+        &args.output,
+        Options {
+            strip_rich_header: args.strip_rich_header,
+            randomize_section_names: args.randomize_section_names,
+            jitter_section_sizes: args.jitter_section_sizes,
+            seed: args.seed,
+        },
+    )?;
+    print_report(&report);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2474,5 +2575,96 @@ mod tests {
         assert_eq!(fs::read(source).unwrap(), bytes);
         assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"keep");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cli_requires_operation_and_preserves_existing_output() {
+        let (bytes, _) = jitter_fixture(true, 1);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let output = dir.path("output.exe");
+        fs::write(&source, &bytes).unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let raw = vec![
+            OsString::from("--input"),
+            source.as_os_str().to_os_string(),
+            OsString::from("--output"),
+            output.as_os_str().to_os_string(),
+        ];
+        let err = run(&raw).unwrap_err().to_string();
+        assert!(err.contains("at least one PE operation"), "{err}");
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn cli_processes_composed_operations_deterministically_and_rejects_alias() {
+        let (bytes, _) = jitter_fixture(true, 1);
+        let dir = FixtureDir::new();
+        let source = dir.path("source.exe");
+        let out_a = dir.path("out_a.exe");
+        let out_b = dir.path("out_b.exe");
+        fs::write(&source, &bytes).unwrap();
+
+        let alias_raw = vec![
+            OsString::from("--input"),
+            source.as_os_str().to_os_string(),
+            OsString::from("--output"),
+            source.as_os_str().to_os_string(),
+            OsString::from("--strip-rich-header"),
+        ];
+        let err = run(&alias_raw).unwrap_err().to_string();
+        assert!(err.contains("aliases"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+
+        for out in [&out_a, &out_b] {
+            let raw = vec![
+                OsString::from("--input"),
+                source.as_os_str().to_os_string(),
+                OsString::from("--output"),
+                out.as_os_str().to_os_string(),
+                OsString::from("--strip-rich-header"),
+                OsString::from("--randomize-section-names"),
+                OsString::from("--jitter-section-sizes"),
+                OsString::from("--seed"),
+                OsString::from("42"),
+            ];
+            run(&raw).unwrap();
+        }
+        let processed_a = fs::read(&out_a).unwrap();
+        let processed_b = fs::read(&out_b).unwrap();
+        assert_eq!(processed_a, processed_b);
+        assert_ne!(processed_a, bytes);
+        assert!(processed_a.len() > bytes.len());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn cli_rejects_ir_flags_and_non_pe_without_clobbering_output() {
+        let dir = FixtureDir::new();
+        let source = dir.path("not_a_pe.bin");
+        let output = dir.path("output.exe");
+        fs::write(&source, b"\x7fELFnot-a-pe").unwrap();
+        fs::write(&output, b"keep-me").unwrap();
+
+        let bad_flag = vec![
+            OsString::from("--input"),
+            source.as_os_str().to_os_string(),
+            OsString::from("--output"),
+            output.as_os_str().to_os_string(),
+            OsString::from("--strip-rich-header"),
+            OsString::from("--string-enc"),
+        ];
+        assert!(run(&bad_flag).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"keep-me");
+
+        let non_pe = vec![
+            OsString::from("--input"),
+            source.as_os_str().to_os_string(),
+            OsString::from("--output"),
+            output.as_os_str().to_os_string(),
+            OsString::from("--strip-rich-header"),
+        ];
+        assert!(run(&non_pe).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"keep-me");
     }
 }

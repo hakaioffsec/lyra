@@ -441,8 +441,8 @@ lyra ir --input input.ll --output output.ll --virtualize --seed 42
 ```
 
 This processes textual LLVM 23 IR, not source code or arbitrary binary files.
-Use `lyra cc` for compiler-driver integration and object generation. PE post-link
-options belong to the Cargo delivery workflow, not `ir` or `cc`.
+Use `lyra cc` for compiler-driver integration and object generation, and `lyra pe`
+for post-link Windows PE metadata options on C/C++ or standalone binaries.
 
 For all frontends, `--seed <u64>` repeats transformation choices for fixed inputs,
 not necessarily final binary bytes. `--keep-temps` retains Cargo/compiler-launcher
@@ -568,6 +568,13 @@ These run **after linking**, separately from the IR passes:
 lyra --project ./app --output ./app-clean.exe \
   --target x86_64-pc-windows-msvc \
   --strip-rich-header --randomize-section-names --seed 42
+```
+
+For C/C++ or standalone unsigned Windows EXE/DLL binaries, run `lyra pe` after linking:
+
+```powershell
+lyra pe --input .\app.exe --output .\app-clean.exe `
+  --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
 ```
 
 Apply these options **before embedded or catalog signing**. Embedded signatures
