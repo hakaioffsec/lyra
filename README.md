@@ -301,8 +301,20 @@ lyra cc --string-enc --constant-blind --seed 42 -- `
 ```
 
 For a CMake project, your `CMakeLists.txt` does **not** need any Lyra-specific
-changes. Run from the directory containing `CMakeLists.txt` (Unix shell, Ninja
-generator):
+changes. The fastest way (on Linux, macOS, or Windows VS x64 PowerShell) is the
+built-in **`lyra cmake`** driver with a curated **`--preset`** (`balanced`,
+`max-advanced`, `max-nonlinear`, or `vm-hardened`):
+
+```sh
+lyra cmake --source . --build build --preset balanced --seed 42
+```
+
+Extra CMake configure arguments can be passed after `--` (for example
+`lyra cmake --source . --build build --preset max-nonlinear --seed 42 -- -DBUILD_TESTING=OFF`).
+Built-in `--preset` profiles also work in Cargo, `lyra ir`, and `lyra cc` modes
+and combine with `--exclude-function`, `--include-function`, and `--import-obfuscate`.
+
+If you prefer invoking `cmake` directly (Unix shell, Ninja generator):
 
 ```sh
 cmake -S . -B build -G Ninja \
