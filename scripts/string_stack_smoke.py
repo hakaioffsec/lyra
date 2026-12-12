@@ -168,3 +168,64 @@ def run_suite(runner):
                 "profile and CLI --string-stack outputs differed for seed 42")
 
     runner.case("string-stack/profile-equivalence", run_profile_equivalence)
+
+    def run_cpp_eh_unwind(directory):
+        eh_src = ROOT / "tests/string_stack_eh.cpp"
+        if os.name == "nt":
+            cxx = runner.llvm_bin / "clang-cl.exe"
+            base = ["/nologo", "/O2", "/EHsc", "/c"]
+        else:
+            cxx = runner.llvm_bin / "clang++"
+            base = ["-O2", "-std=c++17", "-fexceptions", "-c"]
+
+        def compile_cxx(label, lyra_flags, out_obj, *, use_lyra=True, cov=False):
+            out_flag = [f"/Fo{out_obj}"] if os.name == "nt" else ["-o", out_obj]
+            cmd = [cxx, *base, eh_src, *out_flag]
+            if use_lyra:
+                cmd = [runner.lyra, "cc", *lyra_flags, "--", *cmd]
+            prev = runner.env.get("LYRA_COVERAGE")
+            if cov:
+                runner.env["LYRA_COVERAGE"] = "1"
+            try:
+                stdout, stderr = runner.run(directory, label, cmd, cwd=directory, timeout=120, capture=True)
+            finally:
+                if cov:
+                    if prev is None:
+                        runner.env.pop("LYRA_COVERAGE", None)
+                    else:
+                        runner.env["LYRA_COVERAGE"] = prev
+            if not cov:
+                return []
+            text = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
+            return [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                    for line in text.splitlines() if line.startswith("LYRA_COVERAGE ")]
+
+        def link_run_cxx(label, obj):
+            exe = directory / (label + EXE)
+            if os.name == "nt":
+                runner.run(directory, label + "-link",
+                           [cxx, "/nologo", obj, f"/Fe{exe}"], cwd=directory, timeout=120)
+            else:
+                runner.run(directory, label + "-link",
+                           [cxx, obj, "-o", exe], cwd=directory, timeout=120)
+            out, err = runner.run(directory, label + "-run", [exe], cwd=directory, timeout=30, capture=True)
+            require(err == b"", f"{label}: unexpected stderr {err!r}")
+            return out.replace(b"\r\n", b"\n")
+
+        plain_obj = directory / "eh_plain.o"
+        compile_cxx("eh-plain", [], plain_obj, use_lyra=False)
+        baseline = link_run_cxx("eh-plain", plain_obj)
+        require(baseline.startswith(b"stack_eh_ok ") and b"dtors=2" in baseline,
+                f"unexpected EH baseline: {baseline!r}")
+
+        obf_obj = directory / "eh_stack.o"
+        rows = compile_cxx("eh-stack", ["--string-enc", "--string-stack", "--seed", "42"], obf_obj, cov=True)
+        row = [r for r in rows if r["pass"] == "string-enc"][0]
+        require(row["stack_strings"] >= 1 and row["stack_call_sites"] >= 1,
+                f"expected C++ invoke site to use stack string mode: {row}")
+        require(b"LYRA_CPP_EH_STACK_SECRET_4499" not in obf_obj.read_bytes(),
+                "plaintext C++ EH secret survived in object")
+        actual = link_run_cxx("eh-stack", obf_obj)
+        require(actual == baseline, f"C++ EH stack string mismatch: {actual!r} != {baseline!r}")
+
+    runner.case("string-stack/cpp-eh-unwind", run_cpp_eh_unwind)
