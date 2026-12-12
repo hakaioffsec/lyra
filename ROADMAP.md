@@ -223,62 +223,63 @@ measured costs for each addition.
   `--shuffle-blocks`), preserving COMDAT/ODR, constructor ordering, and policy
   exclusions with native symbol-order verification across macOS/Linux/Windows.
   Linker-level binary reordering remains separate future work.
-- Module-wide continuation-based flattening is high risk: logical frames,
-  allocation failure, recursion, reentry, thread safety and unwind cleanup need
-  their own runtime contract.
-- Anti-debug/anti-hook behavior remains lower priority than correctness and
-  coverage. Platform-specific probes, forced exits and stack-confusion tricks
-  must not be presented as transparent or portable transformations.
-- PE section reordering remains deferred pending a conforming design. Raw-only
-  permutation violates the documented RVA ordering requirement; loader tolerance
-  on a tested system is not general PE compliance. Entry-point relocation is separate.
+- **Module-wide continuation-based flattening (evaluated, parked):** primary-source
+  review of `YANSOllvm` (`MFLAPass.cpp` / `MFLAStorage.cpp` at `cc82b690911f`)
+  confirms its experimental CPS machine excludes EH/funclet/potentially-throwing
+  internal calls and can leak heap-allocated continuation frames if a native
+  boundary unwinds or a POSIX thread cancels. Adopting this in Lyra would require
+  an explicit runtime contract covering logical-frame allocation failure,
+  reentry/recursion, thread safety, and Rust/C++ unwind cleanup across all
+  supported targets; it remains parked in favor of per-function bounded
+  flattening (`--control-flow-flatten`, `--flatten-keyed`) and selective
+  function merging (`--function-merge`).
+- **Opt-in anti-debug and anti-hook behavior (evaluated, parked):** primary-source
+  review of `Ensia` (`AntiDebugging.cpp` / `AntiHooking.cpp` at `8ffaa87f47c5`)
+  and `O-MVLL` (`AntiHook.cpp` at `2a0887cd6b6f`, injecting ARM64 `x16`/`x17`
+  prologue pairs targeting Frida 16.0.2) shows these mechanisms rely on
+  OS/tool-version-specific probes, forced exits, or register/stack quirks that
+  violate transparent-transformation contracts and add maintenance/false-positive
+  risk without improving LLM-led static analysis resistance. They remain outside
+  Lyra's static-analysis hardening scope unless a separate opt-in runtime-policy
+  contract is explicitly requested and qualified per OS.
+- **PE section reordering and entry-point relocation (evaluated, parked):**
+  raw-only section permutation violates PE's documented RVA ordering requirement;
+  loader tolerance on a tested system is not general PE compliance. Relocating
+  `OptionalHeader.AddressOfEntryPoint` independently introduces fragile
+  interactions with TLS callbacks, Control Flow Guard (`LoadConfig` valid-call
+  bitmaps), ASLR relocations, Authenticode signing, and CRT initialization order,
+  while static tools and LLMs read `AddressOfEntryPoint` directly from the PE
+  header. Both remain parked pending a PE-spec-compliant design with demonstrated
+  resistance value.
 
-### Reference implementations
+### Reference implementations (audited snapshots)
 
-- [Amice](https://github.com/fuqiuluo/amice): alias/field-offset access, string
-  modes, VM profiles and function-level selection. Check its language support
-  matrix: custom calling conventions are a placeholder, and several C++ features
-  are not Rust-qualified.
-- [Ensia](https://github.com/Apich-Organization/ensia): SIMD representations,
-  wrappers and constant/MBA variations. Treat strength claims as hypotheses.
-- [eShard OLLVM](https://github.com/eshard/obfuscator-llvm): Rust/Clang plugin
-  integration and classic splitting/BCF/substitution baselines.
-- [YANSOllvm](https://github.com/emc2314/YANSOllvm): array encoding, super-operations,
-  function merging and experimental module-wide flattening; its documented
-  concurrency/EH gaps are part of the comparison.
-- [O-MVLL](https://github.com/open-obfuscator/o-mvll): field access, block
-  duplication and fine-grained policy; primarily a mobile Clang reference.
-- [Hikari](https://github.com/HikariObfuscator/Hikari): deprecated historical
-  reference, not a current toolchain compatibility baseline.
+| Project | Pinned revision | Root license | File-level audit notes | Implemented scope & evidence limits |
+|---|---|---|---|---|
+| [Amice](https://github.com/fuqiuluo/amice) | `62a83481dc2e` | Apache-2.0 | Uniform Apache-2.0 root; no conflicting copyleft headers found across 239 scanned files. | Rust/LLVM plugin with alias/field-offset access, string modes, VM flatten/virtualize, and per-function config; `custom_calling_conv` is a limited placeholder and several C++ fixtures are not Rust-qualified. |
+| [Ensia](https://github.com/Apich-Organization/ensia) | `8ffaa87f47c5` | AGPL-3.0-or-later (+ runtime exception) | 41 pass files carry AGPLv3-or-later headers; `obfuscation/include/{json,toml}.hpp` are MIT; 228 CycloneCRYPTO benchmark files carry GPL-2.0-or-later notices (Oryx Embedded). | Adds SIMD/vector, chaos state machine, MBA, anti-debug/anti-hook/anti-class-dump passes; output exception does not relicense compiler passes; strength claims lack independent held-out evaluation. |
+| [eShard OLLVM](https://github.com/eshard/obfuscator-llvm) | `ad26aa21b90c` | UIUC / NCSA | Legacy OLLVM release license (`LICENSE-OBFUSCATOR.TXT`) across 24 scanned files. | Classic block splitting, BCF, substitution, string obfuscation, and flattening baseline; small plugin reference without modern VM, import, or Rust-workspace qualification. |
+| [YANSOllvm](https://github.com/emc2314/YANSOllvm) | `cc82b690911f` | GPL-3.0 | 4 pass files (`IndirectBranch.cpp`, `IndirectGlobalVariable.cpp`, `SplitBasicBlock.cpp`, `BogusControlFlow.cpp`) carry AGPLv3-or-later headers despite the GPLv3 root license. | Strong array/constant encoding, super-op VM, function merging, and experimental CPS `mfla`; documents `mfla` EH/frame-leak caveats, disabled `func2mod`, and missing dedicated tests for several classic passes. |
+| [O-MVLL](https://github.com/open-obfuscator/o-mvll) | `2a0887cd6b6f` | Apache-2.0 | 148 scanned files carry Apache-2.0 notices; no conflicting copyleft headers found. | Python-configured Clang plugin (field access, block duplication, outlining, string encoding, shuffle, ARM64 Frida anti-hook); primarily a mobile Clang/JNI/ObjC reference, not Rust-qualified. |
+| [Hikari](https://github.com/HikariObfuscator/Hikari) | `8b04ca379c8e` | External wiki (`3d8326120100`) | Repository snapshot holds docs/images only; licensing delegates to role-dependent AGPLv3-based wiki terms with attribution/link-back and whitelist rules. | Deprecated historical reference, not an active LLVM 23 toolchain baseline or cleared source-reuse base. |
 
 Review file-level licenses before porting code. Project labels, pass counts and
 published feature lists are not independent correctness or resilience evidence.
-
-- YANSOllvm revision `cc82b690911f` has a GPLv3 root license, but its
-  [indirect-branch source](https://github.com/emc2314/YANSOllvm/blob/cc82b690911f37d3f8eca10e05b0a2963a133da5/lib/Transforms/Obfuscate/IndirectBranch.cpp)
-  and several other files carry AGPLv3-or-later notices. Do not assume a uniform
-  source license from the repository label.
-- [Ensia's output exception](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/LICENSE-EXCEPTION)
-  does not relicense Ensia-derived compiler/pass components.
-  Its benchmark corpus also includes
-  [CycloneCRYPTO sources](https://github.com/Apich-Organization/ensia/blob/8ffaa87f47c53c4c8501acf73b552f03e5577dbb/benchmark/hash/sha256.c)
-  with GPL-2.0-or-later notices and Oryx Embedded attribution; review those
-  separately before reusing benchmark code.
-- Hikari revision `8b04ca379c8e` delegates licensing to
-  [separate wiki terms at revision `3d8326120100`](https://github.com/HikariObfuscator/Hikari/wiki/License/3d8326120100bd17de01740512ebbb601198a03e).
-  That text describes role-dependent AGPLv3-based conditions, attribution and
-  link-back for compiler/security professionals, and written whitelist exceptions.
-  Its output exception does not cover files representing Hikari source.
-  Track the external license revision separately from the compiler snapshot;
-  neither a repository label nor this summary establishes source-reuse clearance.
-
-Source ports remain gated on file-level rights and attribution review.
-These notices are not implementation, compatibility or analysis-resistance evidence.
+Lyra's implementations are written independently under Lyra's own GPL-3.0-or-later
++ `LICENSE-EXCEPTION.md` terms; neither a repository label nor this audit
+establishes source-reuse clearance for external files.
 
 ## Compatibility and correctness
 
-- Track the upstream CodeGenPrepare fix and remove the local patch only after
-  a pinned replacement SDK passes the same compiler and runtime regressions.
+- **Upstream LLVM patch tracking:** upstream PRs
+  [`llvm/llvm-project#246408`](https://github.com/llvm/llvm-project/pull/246408)
+  (CodeGenPrepare static-alloca GEP unmerging cycle) and
+  [`llvm/llvm-project#250885`](https://github.com/llvm/llvm-project/pull/250885)
+  (Clang `-MJ` compilation-database preservation during `-###` dry runs) remain
+  open as of `llvmorg-23.1.7` (2026-12-02), and Rust 1.100.0 remains pinned to
+  LLVM 23.1.6. Retain both local patches and schema-4 prepared SDK verification
+  until both fixes land in a matching Rust/LLVM release and pass the same
+  compiler regressions and native Linux, macOS, and Windows runtime suites.
 - Broaden native ABI, loader, TLS, and pre-constructor coverage beyond the
   executable and C-ABI shared-library fixtures.
 - Qualify cross-target combinations and Rust `dylib` behavior separately from
@@ -287,8 +288,14 @@ These notices are not implementation, compatibility or analysis-resistance evide
   it currently passes through without archive obfuscation.
 - Expand pass eligibility only with LLVM-semantic and optimized native
   regressions for the newly supported constructs.
-- Keep post-link PE cleanup narrow: qualify native EXE/DLL loading, checksum
-  handling and exact byte preservation before broadening supported metadata.
+- **Post-link PE metadata scope (narrow and qualified):** the three bounded
+  post-link Windows PE operations (`--strip-rich-header`,
+  `--randomize-section-names`, `--jitter-section-sizes`) are qualified alone and
+  composed in one atomic transaction, preserving checksums, layout invariants,
+  and unrelated bytes while rejecting signed, managed, malformed, and system
+  images. Further PE metadata rewrites (such as debug-directory, export/import,
+  or section-table restructuring) remain out of scope until individually
+  specified and qualified against native Windows loaders.
 
 ## Cost and analysis
 
