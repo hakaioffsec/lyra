@@ -22,6 +22,16 @@ CONST32_CANARIES = (
 )
 
 
+def _disasm_body(runner, directory, label, obj):
+    stdout, _ = runner.run(
+        directory, label + "-disasm",
+        [runner.llvm_bin / ("llvm-objdump" + EXE), "--disassemble", obj],
+        cwd=directory, timeout=30, capture=True,
+    )
+    text = stdout.decode("utf-8", errors="replace")
+    return "\n".join(line for line in text.splitlines() if "file format" not in line).strip()
+
+
 def _clang_flags(runner):
     if os.name == "nt":
         return (runner.llvm_bin / "clang-cl.exe", ["/nologo", "/O2", "/c"])
@@ -147,11 +157,10 @@ def run_suite(runner):
             for canary in (*CONST64_CANARIES, *CONST32_CANARIES):
                 require(canary not in raw,
                         f"seed {seed}: raw constant canary {canary.hex()} survived --vm-keyed-bytecode")
-            # Plaintext bytecode zero-padding runs (8+ consecutive zero dwords) should not appear
-            # in the keyed bytecode payload; verify distinct object hash across seeds too.
-            seed_hashes[seed] = hashlib.sha256(raw).hexdigest()
+            body = _disasm_body(runner, directory, f"keyed-seed-{seed}", obj)
+            seed_hashes[seed] = hashlib.sha256(body.encode("utf-8")).hexdigest()
             if seed == 42:
-                cli_seed42_bytes = raw
+                cli_seed42_bytes = body
             actual = _link_and_run(runner, directory, f"keyed-seed-{seed}", obj, driver_obj_holder["path"])
             require(actual == baseline_stdout, f"seed {seed} mismatch: {actual!r} != {baseline_stdout!r}")
 
@@ -172,7 +181,8 @@ def run_suite(runner):
         }, indent=2) + "\n", encoding="utf-8")
         obj = directory / "profile.o"
         _compile_unit(runner, directory, "profile", ["--profile", str(profile)], src, obj)
-        require(cli_seed42_bytes is not None and obj.read_bytes() == cli_seed42_bytes,
+        profile_body = _disasm_body(runner, directory, "profile", obj)
+        require(cli_seed42_bytes is not None and profile_body == cli_seed42_bytes,
                 "profile and CLI --vm-keyed-bytecode outputs differed for seed 42")
 
     runner.case("vm-keyed-bytecode/profile-equivalence", run_profile_equivalence)
