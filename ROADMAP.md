@@ -1,9 +1,10 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The fifteen opt-in passes,
+The items below are backlog, not support guarantees. The seventeen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
-MBA-diversified function cloning, quadratic-residue opaque predicates, selective
+MBA-diversified function cloning, selective function merging, multi-block outlining,
+intra-function block duplication, quadratic-residue opaque predicates, selective
 whole-function control-flow flattening, indirect global access, GEP-offset obfuscation,
 read-only array encoding, and integer constant blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba`, seeded
@@ -176,8 +177,10 @@ measured costs for each addition.
   `--string-enc`), using a lock-free atomic acquire/release state helper per string
   for closed-function strings (preserving escaping `'static` references, thread
   safety, and startup-ctor fallback for static tables and restrictive-memory
-  callers). Plaintext stays resident after first decode; scoped stack re-zeroing
-  remains separate future work.
+  callers). Plaintext stays resident after first decode; **ephemeral stack-decoded
+  strings with zero-on-exit** (for short, strictly non-escaping local strings using
+  volatile/explicit zeroing on all normal and unwind exits) remain separate future
+  work requiring escape-analysis proofs and stack-usage bounds.
 - Explicit wide-global selection extends string encryption to bounded local
   i16/i32 arrays for UTF-16/UTF-32 code units, without guessing which integer
   arrays are strings. Startup, TLS, shared-storage and function exclusions still
@@ -198,6 +201,32 @@ measured costs for each addition.
   cleanly in `--block-outline` when no single block qualifies. Broader intrinsics,
   multi-block fusion patterns and deeper/cyclic outlining regions still need
   separate semantic proofs and optimized native qualification.
+- **VM bytecode & handler hardening (planned):** encode private VM bytecode words
+  and constant immediates with a per-PC / rolling-key fetch decoder (eliminating
+  plaintext immutable bytecode tables on disk) and evaluate bounded nonlinear MBA
+  handler variants alongside existing linear `--vm-handler-diversify`. Keep the
+  existing ABI, memory/call boundaries, and budgets intact; measure dispatch
+  overhead and verify against held-out LLM/decompiler recovery without claiming
+  cryptographic secrecy.
+- **Bit-exact floating-point constant blinding (planned):** extend `--constant-blind`
+  to scalar IEEE-754 `float`/`double` literals via bit-exact `bitcast` to
+  `i32`/`i64` -> existing pure tied-register integer blinding -> `bitcast` back.
+  This preserves NaN payloads, `-0.0`, and subnormals without touching FP
+  arithmetic or exception flags (distinct from lossy int-to-float carriers);
+  qualify native register/move cost and retention across x86-64 and AArch64.
+- **Inter-procedural internal argument/return encoding & parameter packing (planned):**
+  for strictly private/internal, non-address-taken functions with known call sites
+  and ordinary calling conventions, evaluate seeded scalar argument/return
+  encoding (e.g., affine/XOR masking or packing adjacent narrow scalars into wider
+  registers) so callers and callees cannot be summarized independently by
+  decompilers/LLMs. Public ABI, variadics, EH/unwind, and indirect/callback
+  targets remain untouched; gate on low call overhead and held-out LLM impact.
+- **Data/state-coupled opaque predicates & distributed flattening (planned):**
+  upgrade `--opaque-predicates` beyond textbook quadratic-residue formulas by
+  coupling selected guards to live program/rolling-key invariants, and extend
+  `--flatten-keyed` to split single-hub dispatchers into 2–3 mutually chained
+  keyed dispatchers to resist single-switch unflatteners within bounded stack and
+  runtime budgets.
 - Bounded nonlinear polynomial MBA now ships as `--mba-nonlinear` (a mutually
   exclusive alternative to `--mba` and `--mba-advanced` for proven-defined `i8`–`i64`
   operations). Broader nonlinear/algebraic encodings remain subject to the same
@@ -301,9 +330,12 @@ establishes source-reuse clearance for external files.
   `--randomize-section-names`, `--jitter-section-sizes`) are qualified alone and
   composed in one atomic transaction, preserving checksums, layout invariants,
   and unrelated bytes while rejecting signed, managed, malformed, and system
-  images. Further PE metadata rewrites (such as debug-directory, export/import,
-  or section-table restructuring) remain out of scope until individually
-  specified and qualified against native Windows loaders.
+  images. **Exposing these three already-qualified PE operations to C/C++ and
+  standalone Windows binaries** (for example via a dedicated `lyra pe` subcommand
+  reusing `src/pe.rs` without bypassing signing/safety refusals) is planned so
+  non-Cargo Windows workflows have parity. Further PE metadata rewrites (such as
+  debug-directory, export/import, or section-table restructuring) remain out of
+  scope until individually specified and qualified against native Windows loaders.
 
 ## Cost and analysis
 

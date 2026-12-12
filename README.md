@@ -300,8 +300,9 @@ lyra cc --string-enc --constant-blind --seed 42 -- `
 .\example.exe
 ```
 
-For a CMake project, run the following from the directory containing its
-`CMakeLists.txt` (Unix shell, Ninja generator):
+For a CMake project, your `CMakeLists.txt` does **not** need any Lyra-specific
+changes. Run from the directory containing `CMakeLists.txt` (Unix shell, Ninja
+generator):
 
 ```sh
 cmake -S . -B build -G Ninja \
@@ -311,6 +312,53 @@ cmake -S . -B build -G Ninja \
   "-DCMAKE_CXX_COMPILER_LAUNCHER=lyra;cc;--string-enc;--constant-blind;--seed;42;--"
 cmake --build build
 ```
+
+On Windows (inside **x64 Native Tools Command Prompt for VS 2022** PowerShell,
+with `lyra.exe` on `PATH` or given by full path):
+
+```powershell
+cmake -S . -B build -G Ninja `
+  -DCMAKE_C_COMPILER="$env:LYRA_LLVM_BIN\clang-cl.exe" `
+  -DCMAKE_CXX_COMPILER="$env:LYRA_LLVM_BIN\clang-cl.exe" `
+  "-DCMAKE_C_COMPILER_LAUNCHER=lyra.exe;cc;--string-enc;--constant-blind;--seed;42;--" `
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=lyra.exe;cc;--string-enc;--constant-blind;--seed;42;--"
+cmake --build build
+```
+
+For Visual Studio **Open Folder** CMake projects (or one-command CLI builds),
+keep your pass flags in a `lyra.json` [profile](#pass-profiles-and-function-selection)
+and add a `CMakePresets.json` next to `CMakeLists.txt`:
+
+```json
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-lyra",
+      "displayName": "Windows x64 (Lyra)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/lyra",
+      "architecture": { "value": "x64", "strategy": "external" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "$env{LYRA_LLVM_BIN}/clang-cl.exe",
+        "CMAKE_CXX_COMPILER": "$env{LYRA_LLVM_BIN}/clang-cl.exe",
+        "CMAKE_C_COMPILER_LAUNCHER": "lyra.exe;cc;--profile;${sourceDir}/lyra.json;--",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "lyra.exe;cc;--profile;${sourceDir}/lyra.json;--"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-lyra", "configurePreset": "windows-lyra" }
+  ]
+}
+```
+
+Then select **Windows x64 (Lyra)** in Visual Studio, or run
+`cmake --preset windows-lyra && cmake --build --preset windows-lyra`. Classic
+MSBuild `.vcxproj` projects are not a drop-in fit because MSBuild batches
+multiple `.cpp` files per compiler call and uses `/Yc`/`/Yu` through-header PCH
+by default; use CMake + Ninja or per-file `lyra.exe cc` commands instead.
 
 The launcher preserves the original frontend arguments and emits transformed
 objects with patched `llc`. It is not a GCC or MSVC `cl.exe` plugin. Ordinary
@@ -428,14 +476,17 @@ mean every function will be transformed.
 
 The three MBA modes are alternatives, not additional stacked passes. Virtualization
 supports bounded integer/pointer code, switches with up to 16 cases, and direct
-scalar byte-swap, bit-reversal, population-count, funnel-shift (`fshl`/`fshr`),
-integer min/max (`smin`/`smax`/`umin`/`umax`), and `abs` intrinsics. Floating-point,
+scalar byte-swap, bit-reversal, population-count, leading/trailing zero count
+(`ctlz`/`cttz`), funnel-shift (`fshl`/`fshr`), integer min/max
+(`smin`/`smax`/`umin`/`umax`), saturating add/sub
+(`sadd.sat`/`ssub.sat`/`uadd.sat`/`usub.sat`), and `abs` intrinsics. Floating-point,
 vector and exception-handling instructions remain outside its subset.
 VM-transformed functions skip later passes. Strings needed by TLS or marked
 pre-initialization code remain plaintext.
 
 With `--virtualize`, add `--vm-superinstructions` to fuse bounded adjacent integer
-operations or compare/branch pairs into shared handlers, and/or `--vm-handler-diversify`
+arithmetic/shift operations, integer compare/branch pairs, or integer
+compare/select pairs into shared handlers, and/or `--vm-handler-diversify`
 to synthesize seeded linear-MBA handler bodies (with up to two variants per repeated
 operation shape) for conservatively proven-defined `i2`–`i64` `add`/`sub`/`xor`/`and`/`or`
 operations. Both are VM modifiers, not extra passes; unproven operands stay on ordinary
@@ -456,7 +507,8 @@ per function, within its existing whole-function limits. Unsupported or over-bud
 functions stay intact; this extends the existing pass, not the pipeline length.
 
 GEP-offset obfuscation supports fixed, nonzero offsets on x86-64/AArch64, bounded
-to eight sites/function and 128/module. Dynamic-index and unsupported GEPs stay
+to eight sites/function and 128/module. Adding `--gep-dynamic` extends it to 1–2
+dynamic scalar indices with decoded strides; other unsupported GEPs stay
 unchanged. It adds register decoding, not pointer encryption; offsets remain recoverable.
 
 Indirect global access supports local, non-TLS data on x86-64/AArch64. It adds
@@ -504,7 +556,7 @@ Read the [import safety rules](AGENTS.md#invariants) before enabling this option
 
 ## Windows PE options
 
-These run **after linking**, separately from the fifteen IR passes:
+These run **after linking**, separately from the IR passes:
 
 | Flag | What changes |
 |---|---|
