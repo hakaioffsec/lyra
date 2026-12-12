@@ -106,8 +106,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_arg_encode(&mut self) -> Result<()> {
-        arg_encode::apply(self.context, &mut self.module)?;
+    pub fn apply_arg_encode(&mut self, pack: bool) -> Result<()> {
+        arg_encode::apply_with_options(self.context, &mut self.module, pack)?;
         Ok(())
     }
 

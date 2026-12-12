@@ -39,22 +39,55 @@ struct ArgEncodeStats {
     returns_encoded: u64,
     calls_rewritten: u64,
     instructions_added: u64,
+    param_pairs_packed: u64,
     skipped: [u64; 8],
 }
 
 unsafe extern "C" {
-    fn lyra_arg_encode_module(module: LLVMModuleRef, seed: u64, stats: *mut ArgEncodeStats) -> i32;
+    fn lyra_arg_encode_module(
+        module: LLVMModuleRef,
+        seed: u64,
+        enable_pack: u32,
+        stats: *mut ArgEncodeStats,
+    ) -> i32;
 }
 
-pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Argument/Return Encoding...");
+#[allow(dead_code)]
+pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    pack: bool,
+) -> Result<()> {
+    println!(
+        "[*] Applying Argument/Return Encoding{}...",
+        if pack {
+            " (with parameter packing)"
+        } else {
+            ""
+        }
+    );
     let mut rng = seed::for_pass(
-        "arg_encode",
+        if pack {
+            "arg_encode_pack"
+        } else {
+            "arg_encode"
+        },
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut stats = ArgEncodeStats::default();
-    let status = unsafe { lyra_arg_encode_module(module.as_mut_ptr(), rng.random(), &mut stats) };
+    let status = unsafe {
+        lyra_arg_encode_module(
+            module.as_mut_ptr(),
+            rng.random(),
+            u32::from(pack),
+            &mut stats,
+        )
+    };
     let ok = status == 0;
     if coverage::enabled() {
         let mut counts = Counts::default();
@@ -71,9 +104,11 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
             "functions",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"params_encoded\":{},\"returns_encoded\":{},\"calls_rewritten\":{},\"instructions_added\":{},",
+                "\"complete\":{},\"pack\":{},\"params_encoded\":{},\"param_pairs_packed\":{},\"returns_encoded\":{},\"calls_rewritten\":{},\"instructions_added\":{},",
                 ok,
+                pack,
                 stats.params_encoded,
+                stats.param_pairs_packed,
                 stats.returns_encoded,
                 stats.calls_rewritten,
                 stats.instructions_added,
@@ -85,9 +120,10 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         .verify()
         .map_err(|error| anyhow::anyhow!("arg-encode verification failed: {error}"))?;
     println!(
-        "        Encoded {} function(s) ({} param(s), {} return(s), {} call site(s), {} added IR instructions)",
+        "        Encoded {} function(s) ({} param(s), {} pair(s) packed, {} return(s), {} call site(s), {} added IR instructions)",
         stats.functions_encoded,
         stats.params_encoded,
+        stats.param_pairs_packed,
         stats.returns_encoded,
         stats.calls_rewritten,
         stats.instructions_added,
@@ -150,7 +186,7 @@ mod tests {
         let plain = parse(&context, ir);
         let obf = parse(&context, ir);
         let mut stats = ArgEncodeStats::default();
-        let status = unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 42, &mut stats) };
+        let status = unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 42, 0, &mut stats) };
         assert_eq!(status, 0);
         assert_eq!(stats.functions_encoded, 3);
         assert_eq!(stats.params_encoded, 4);
@@ -162,7 +198,7 @@ mod tests {
         let before_repeat = obf.print_to_string();
         let mut stats2 = ArgEncodeStats::default();
         assert_eq!(
-            unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 99, &mut stats2) },
+            unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 99, 0, &mut stats2) },
             0
         );
         assert_eq!(stats2.functions_encoded, 0);
@@ -210,11 +246,76 @@ mod tests {
         let before = module.print_to_string();
         let mut stats = ArgEncodeStats::default();
         assert_eq!(
-            unsafe { lyra_arg_encode_module(module.as_mut_ptr(), 7, &mut stats) },
+            unsafe { lyra_arg_encode_module(module.as_mut_ptr(), 7, 1, &mut stats) },
             0
         );
         assert_eq!(stats.functions_encoded, 0);
         assert_eq!(stats.skipped[4], 2);
         assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn packs_narrow_scalar_pairs_including_self_recursion_and_preserves_semantics() {
+        let context = Context::create();
+        let ir = r#"
+            define internal i64 @mix_narrow(i8 noundef %a, i16 noundef %b, i32 noundef %c) {
+            entry:
+                %a64 = zext i8 %a to i64
+                %b64 = zext i16 %b to i64
+                %c64 = zext i32 %c to i64
+                %m0 = mul i64 %a64, 257
+                %m1 = xor i64 %m0, %b64
+                %m2 = add i64 %m1, %c64
+                ret i64 %m2
+            }
+            define internal i32 @rec_pair(i32 noundef %n, i32 noundef %acc) {
+            entry:
+                %done = icmp eq i32 %n, 0
+                br i1 %done, label %base, label %step
+            base:
+                ret i32 %acc
+            step:
+                %nm1 = sub i32 %n, 1
+                %nacc = add i32 %acc, %n
+                %r = call i32 @rec_pair(i32 noundef %nm1, i32 noundef %nacc)
+                ret i32 %r
+            }
+            define i64 @driver(i8 noundef %a, i16 noundef %b, i32 noundef %n) {
+            entry:
+                %r0 = call i64 @mix_narrow(i8 noundef %a, i16 noundef %b, i32 noundef %n)
+                %r1 = call i32 @rec_pair(i32 noundef %n, i32 noundef 17)
+                %r1_64 = zext i32 %r1 to i64
+                %out = xor i64 %r0, %r1_64
+                ret i64 %out
+            }
+        "#;
+        let plain = parse(&context, ir);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for seed in [0u64, 1, 42] {
+            let obf = parse(&context, ir);
+            let mut stats = ArgEncodeStats::default();
+            let status = unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), seed, 1, &mut stats) };
+            assert_eq!(status, 0);
+            assert_eq!(stats.functions_encoded, 2);
+            assert_eq!(stats.param_pairs_packed, 2);
+            // mix_narrow reduced from 3 params (i8, i16, i32) -> 2 params (i64, i32)
+            assert_eq!(obf.get_function("mix_narrow").unwrap().count_params(), 2);
+            // rec_pair reduced from 2 params (i32, i32) -> 1 param (i64)
+            assert_eq!(obf.get_function("rec_pair").unwrap().count_params(), 1);
+            obf.verify().unwrap();
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type DriverFn = unsafe extern "C" fn(u8, u16, u32) -> i64;
+                let p = plain_eng.get_function::<DriverFn>("driver").unwrap();
+                let o = obf_eng.get_function::<DriverFn>("driver").unwrap();
+                for (a, b, n) in [(0, 0, 0), (0xFF, 0xFFFF, 5), (0xA5, 0x1234, 12)] {
+                    assert_eq!(o.call(a, b, n), p.call(a, b, n));
+                }
+            }
+        }
     }
 }
