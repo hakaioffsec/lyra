@@ -2591,7 +2591,7 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
+    parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
                         default="smoke")
@@ -2730,6 +2730,11 @@ def main():
             from dylib_smoke import run_suite
             run_suite(runner)
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
+        if args.suite == "staticlib":
+            if runner.case("preflight", runner.preflight):
+                from staticlib_smoke import run_suite
+                run_suite(runner, full=True)
+            return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if args.suite == "lto":
             from lto_smoke import run_suite
             run_suite(runner, full=True, export_dynamic=args.lto_export_dynamic)
@@ -2817,6 +2822,8 @@ def main():
                 run_suite(runner, full=args.suite == "full")
                 from dylib_smoke import run_suite as run_dylib_suite
                 run_dylib_suite(runner, full=args.suite == "full")
+                from staticlib_smoke import run_suite as run_staticlib_suite
+                run_staticlib_suite(runner, full=args.suite == "full")
                 from function_policy_smoke import run_suite as run_policy_suite
                 run_policy_suite(runner)
                 from wide_string_smoke import run_suite as run_wide_string_suite

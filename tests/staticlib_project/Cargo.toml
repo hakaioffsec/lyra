@@ -1,0 +1,26 @@
+[package]
+name = "static-probe"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "static_probe"
+crate-type = ["staticlib", "rlib", "cdylib"]
+
+[features]
+imports = ["static-probe-dependency/imports"]
+
+[dependencies]
+static-probe-dependency = { path = "dependency" }
+static-probe-dependency-extra = { path = "similar" }
+
+[build-dependencies]
+static-probe-host-bridge = { path = "host_bridge" }
+
+[workspace]
+members = ["dependency", "host_bridge", "similar"]
+
+[profile.release]
+lto = false
+codegen-units = 1
+panic = "unwind"

@@ -352,8 +352,8 @@ Serialized diagnostics must name files. Hidden argument rewriting through
 Debug metadata is retained unless `--strip-debug` is requested; transformed code
 may have less precise source mappings. C++ exceptions/RTTI stay enabled. Unsafe
 EH/frame constructs and coalesced definitions remain outside relevant pass subsets.
-Static C/C++ libraries can contain transformed objects; this is distinct from
-Rust's currently untransformed `staticlib` crate path.
+Static C/C++ libraries can contain transformed objects; Rust `--crate-type staticlib`
+archives are also transformed in place via exact single-CGU member replacement.
 
 #### Full LTO
 
@@ -528,7 +528,9 @@ Cargo's original output and DLL import libraries are preserved.
 
 Native CI covers **Linux x86-64, macOS ARM64 and Windows x86-64 MSVC**.
 Other target/artifact combinations need their own runtime validation.
-Rust `--crate-type staticlib` archives currently pass through **without obfuscation**.
+Rust `--crate-type staticlib` archives (and mixed `staticlib`/`rlib`/`cdylib`
+targets) replace their exact selected main-CGU object atomically and emit
+`rustc`'s `native-static-libs` diagnostic for downstream C/C++ linkers.
 
 Passes can increase runtime, stack use, build time and binary size. Measure on
 your workload and test the final artifact on its intended platform before shipping.
