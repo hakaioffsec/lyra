@@ -50,6 +50,7 @@ class EvalAnalysisImpactTests(unittest.TestCase):
        4: 14000002  b 0xc <_heldout_state_machine+0xc>
        8: d61f0100  br x8
        c: 94000000  bl 0x10 <_helper_mix_a>
+                000000000000000c:  ARM64_RELOC_BRANCH26 _helper_mix_a
       10: d65f03c0  ret
 """
         m_arm = eai.parse_disassembly_metrics(arm_disasm)
@@ -97,6 +98,13 @@ entry:
                 "       0: d65f03c0  ret\n",
                 encoding="utf-8",
             )
+            data_path = out_dir / "plain.data"
+            data_path.write_text(
+                f"{out_dir}/plain/heldout.o: file format mach-o arm64\n"
+                "Contents of section __TEXT,__const:\n"
+                " 0000 67e6096a\n",
+                encoding="utf-8",
+            )
             oracle = eai.expected_heldout_oracle()
             report = {
                 "oracle": oracle,
@@ -107,7 +115,10 @@ entry:
                         "static_recovery": {
                             "recovered_canary_strings": [eai.CANARY_STRINGS[0]],
                         },
-                        "artifacts": {"disassembly": str(disasm_path)},
+                        "artifacts": {
+                            "disassembly": str(disasm_path),
+                            "data_sections": str(data_path),
+                        },
                     }
                 },
             }
@@ -115,6 +126,8 @@ entry:
             packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
             self.assertNotIn("plain", json.dumps(packet))
             self.assertNotIn(str(out_dir), packet["disassembly"])
+            self.assertNotIn(str(out_dir), packet["data_sections"])
+            self.assertIn("67e6096a", packet["data_sections"])
 
             key_path = Path(exported["private_answer_key"])
             vid = packet["variant_id"]

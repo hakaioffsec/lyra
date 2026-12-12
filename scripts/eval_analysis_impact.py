@@ -57,13 +57,20 @@ MAX_COMMON_FLAGS = [
     "--virtualize",
     "--vm-superinstructions",
     "--vm-handler-diversify",
+    "--vm-handler-nonlinear",
+    "--vm-keyed-bytecode",
     "--function-clone",
     "--function-merge",
+    "--function-merge-heterogeneous",
+    "--arg-encode",
+    "--arg-pack",
     "--block-outline",
     "--block-duplicate",
     "--opaque-predicates",
+    "--opaque-predicates-coupled",
     "--control-flow-flatten",
     "--flatten-keyed",
+    "--flatten-distributed",
     "--shuffle-blocks",
     "--shuffle-layout",
     "--indirect-branch",
@@ -73,6 +80,7 @@ MAX_COMMON_FLAGS = [
     "--gep-offset",
     "--gep-dynamic",
     "--constant-blind",
+    "--constant-blind-fp",
 ]
 
 PROFILES = {
@@ -81,15 +89,30 @@ PROFILES = {
     "array-encode": ["--array-encode"],
     "string-enc": ["--string-enc"],
     "string-lazy": ["--string-enc", "--string-lazy"],
+    "string-stack": ["--string-enc", "--string-stack"],
     "virtualize-full": [
         "--virtualize", "--vm-superinstructions", "--vm-handler-diversify",
     ],
+    "vm-hardened": [
+        "--virtualize",
+        "--vm-superinstructions",
+        "--vm-handler-diversify",
+        "--vm-handler-nonlinear",
+        "--vm-keyed-bytecode",
+    ],
     "function-clone": ["--function-clone"],
     "function-merge": ["--function-merge"],
+    "function-merge-hetero": ["--function-merge", "--function-merge-heterogeneous"],
+    "arg-encode": ["--arg-encode"],
+    "arg-encode-pack": ["--arg-encode", "--arg-pack"],
     "block-outline": ["--block-outline"],
     "block-duplicate": ["--block-duplicate"],
     "opaque-predicates": ["--opaque-predicates"],
+    "opaque-coupled": ["--opaque-predicates", "--opaque-predicates-coupled"],
     "flatten-keyed": ["--control-flow-flatten", "--flatten-keyed"],
+    "flatten-distributed": [
+        "--control-flow-flatten", "--flatten-keyed", "--flatten-distributed",
+    ],
     "shuffle-layout": ["--shuffle-blocks", "--shuffle-layout"],
     "indirect-branch": ["--indirect-branch"],
     "indirect-global-ext": ["--indirect-global", "--indirect-global-extended"],
@@ -99,6 +122,9 @@ PROFILES = {
     "mba-advanced": ["--mba-advanced"],
     "mba-nonlinear": ["--mba-nonlinear"],
     "constant-blind": ["--constant-blind"],
+    "constant-blind-fp": ["--constant-blind", "--constant-blind-fp"],
+    "preset-balanced": ["--preset", "balanced"],
+    "preset-vm-hardened": ["--preset", "vm-hardened"],
     "max-advanced": [*MAX_COMMON_FLAGS, "--mba-advanced"],
     "max-nonlinear": [*MAX_COMMON_FLAGS, "--mba-nonlinear"],
 }
@@ -498,12 +524,22 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
             ln for ln in disasm_text.splitlines()
             if "file format" not in ln and str(out_dir) not in ln
         ]
+        data_dump_raw = entry["artifacts"].get("data_sections")
+        data_lines = []
+        if data_dump_raw:
+            dp = Path(data_dump_raw)
+            if dp.exists():
+                data_lines = [
+                    ln for ln in dp.read_text(encoding="utf-8").splitlines()
+                    if "file format" not in ln and str(out_dir) not in ln
+                ]
         packet = {
             "variant_id": vid,
             "questions": questions,
             "observable_strings": entry["static_recovery"]["recovered_canary_strings"],
             "disassembly_excerpt_lines": len(sanitized_lines),
             "disassembly": "\n".join(sanitized_lines),
+            "data_sections": "\n".join(data_lines)[:65536],
         }
         packet_path = tasks_dir / f"{vid}.json"
         packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
@@ -613,6 +649,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         obj_path = pdir / "heldout.o"
         exe_path = pdir / ("heldout" + EXE)
         disasm_path = pdir / "heldout.disasm.txt"
+        data_dump_path = pdir / "heldout.data.txt"
 
         if flags is None:
             _, _, compile_s = run_cmd(
@@ -632,10 +669,16 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 env=env)
 
         disasm_out, _, _ = run_cmd(
-            [objdump_bin, "--disassemble", "--show-all-symbols", str(obj_path)],
+            [objdump_bin, "--disassemble", "--reloc", "--show-all-symbols", str(obj_path)],
             env=env,
         )
         disasm_path.write_text(disasm_out, encoding="utf-8")
+
+        data_out, _, _ = run_cmd(
+            [objdump_bin, "-s", str(obj_path)],
+            env=env,
+        )
+        data_dump_path.write_text(data_out, encoding="utf-8")
 
         size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
         size_info = parse_llvm_size(size_out)
@@ -680,6 +723,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 "object": str(obj_path),
                 "executable": str(exe_path),
                 "disassembly": str(disasm_path),
+                "data_sections": str(data_dump_path),
             },
         }
 

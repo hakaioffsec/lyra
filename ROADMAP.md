@@ -125,10 +125,12 @@ measured costs for each addition.
   interface, which share the existing pipeline without loading a plugin into
   rustc. Preserve exceptions/RAII, RTTI/virtual calls, constructors, TLS,
   COMDAT/inline identity and shared-library ABI boundaries across added targets.
-- Exact function include/exclude controls and versioned JSON pass profiles now
-  share the Rust, C/C++ and textual-IR pipeline. Selection only restricts existing
-  eligibility; it does not add a stage or a stable custom Rust attribute API.
-  Keep exclusion boundaries and profile/CLI equivalence when extending policy.
+- Exact function include/exclude controls, versioned JSON pass profiles, and
+  built-in curated `--preset` bundles (`balanced`, `max-advanced`, `max-nonlinear`,
+  `vm-hardened`) now share the Rust, C/C++, CMake (`lyra cmake`), and textual-IR
+  pipeline. Selection only restricts existing eligibility; it does not add a
+  stage or a stable custom Rust attribute API. Keep exclusion boundaries and
+  profile/CLI equivalence when extending policy.
 - Ordinary Clang PCH creation/consumption supports native C/C++ and CMake
   incremental builds. Serialized headers are not obfuscated; consuming objects
   use the same verified pipeline. Special PCH modes remain outside that subset.
@@ -158,11 +160,15 @@ measured costs for each addition.
   bounded proven-defined MBA diversification per copy without external RNG calls or
   shared state. Broader multi-block region duplication and CFG splitting remain
   composition tools needing separate native evidence.
-- **Selective function merging (bounded local merging shipped):** `--function-merge`
-  now combines groups of 2–4 compatible private/internal non-address-taken functions
-  behind a seeded `switch i32` dispatcher (including self/mutual recursion and static
-  entry allocas, excluding startup/COMDAT/protected callers and ABI-special signatures).
-  Broader heterogeneous signature packing and EH/callback merging require separate qualification.
+- **Selective function merging (homogeneous + heterogeneous shipped):**
+  `--function-merge` combines groups of 2–4 compatible private/internal
+  non-address-taken functions behind a seeded `switch i32` dispatcher (including
+  self/mutual recursion and static entry allocas, excluding startup/COMDAT/protected
+  callers and ABI-special signatures). `--function-merge-heterogeneous` (requiring
+  `--function-merge`) extends merging to heterogeneous parameter lists and mixed
+  `void`/non-`void` return peers via per-type union parameter slots and an
+  undefined return value on `void` paths. EH/callback merging remains outside
+  this subset.
 
 ### Existing-pass upgrades
 
@@ -188,14 +194,16 @@ measured costs for each addition.
   `--string-enc`), using a lock-free atomic acquire/release state helper per string
   for closed-function strings (preserving escaping `'static` references, thread
   safety, and startup-ctor fallback for static tables and restrictive-memory
-  callers). **Ephemeral stack-decoded strings with volatile zero-on-exit** now ship
+  callers). **Ephemeral stack-decoded strings with volatile zero-on-exit** ship
   via mutually exclusive `--string-stack` (requiring `--string-enc`): for closed
-  internal/private byte strings used strictly as read-only non-capturing `nounwind`
-  call arguments, ciphertext stays immutable in `.rodata`, each call site decodes
-  into an alignment-preserving local stack buffer, and a volatile zeroing helper
-  wipes the buffer immediately after the call (falling back to startup ctor for
-  escaping or unwinding sites). Broadening stack decoding to unwinding calls via
-  EH cleanup pads remains separate future work.
+  internal/private byte strings used strictly as read-only non-capturing
+  arguments (known C/intrinsic sinks or LLVM 23 `readonly captures(none)`
+  parameters), ciphertext stays immutable in `.rodata`, each call or `invoke`
+  site decodes into an alignment-preserving local stack buffer, and a volatile
+  zeroing helper wipes the buffer on normal return and on C++ exception unwind
+  edges (Itanium `landingpad` and Windows MSVC `cleanuppad` with `funclet`
+  operand bundles), falling back to startup ctor for escaping sites or
+  `catchswitch`-only edges.
 - Explicit wide-global selection extends string encryption to bounded local
   i16/i32 arrays for UTF-16/UTF-32 code units, without guessing which integer
   arrays are strings. Startup, TLS, shared-storage and function exclusions still
@@ -230,12 +238,14 @@ measured costs for each addition.
   literals via bit-exact `bitcast` to `i32`/`i64` -> tied-register integer blinding
   -> `bitcast` back, preserving NaN payloads, `-0.0`, and subnormals without
   touching FP arithmetic or exception flags across x86-64 and AArch64.
-- **Inter-procedural internal argument/return encoding (shipped; parameter packing deferred):**
+- **Inter-procedural internal argument/return encoding & bit-packing (shipped):**
   `--arg-encode` bijectively encodes scalar `i32`/`i64` arguments and return values
   across direct calls to strictly private/internal non-address-taken functions
   (preserving public ABI, variadics, EH/unwind, `range`/ABI attributes, and
-  indirect/callback targets). Multi-parameter bit-packing into wider registers
-  remains future work gated on call overhead and held-out LLM impact.
+  indirect/callback targets). `--arg-pack` (requiring `--arg-encode`) additionally
+  packs adjacent narrow `i8`/`i16`/`i32` parameter pairs into a single bijectively
+  encoded `i64` parameter and unpacks them in the callee entry block, including
+  self-recursive direct calls.
 - **Data/state-coupled opaque predicates & distributed flattening (shipped):**
   `--opaque-predicates-coupled` (requiring `--opaque-predicates`) replaces textbook
   quadratic-residue guards with live-parameter affine, MBA-difference, and quadratic
@@ -391,6 +401,33 @@ establishes source-reuse clearance for external files.
   disassembly, and tool failures measure persistence and disruption, not proof
   of LLM or human analysis resistance; pair exported blinded task packets with
   recorded models, tools, budgets, and `--grade-responses` scoring.
+- **Empirical blinded LLM baseline findings & evidence-driven next priorities:**
+  A 7-variant blinded single-pass static LLM evaluation (macOS ARM64, seed 42,
+  read-only sanitized `llvm-objdump` disassembly + data sections, no execution
+  tools) graded via `--grade-responses` demonstrated why raw-artifact scanning
+  is not proof of LLM resistance:
+  - Raw byte scans reported `0/2` plaintext strings and `hidden` S-box on
+    `preset-balanced` (`2.8x` runtime, `5.0x` `.text`) and `max-nonlinear`
+    (`5.7x` runtime, `15.9x` `.text`), and `0/4` magic constants on `vm-hardened`
+    (`15.1x` runtime), while `opt -O3` collapsed `1/3` `mba-legacy` probes vs
+    `0/3` for `mba-advanced` and `mba-nonlinear`.
+  - Yet the blinded frontier LLM still recovered both encrypted strings and
+    `SBOX[0]` (`3/4` accuracy) on `array-encode`, `preset-balanced`, and
+    `max-nonlinear` in one static pass by spotting descriptive internal helper
+    names (`__lyra_dec_strings_*`, `lyra_decrypt_strings_stub_*`), pairing
+    same-length ciphertext/key buffers in `.data`/`.rodata`, and inverting the
+    single-byte repeated XOR mask (`0x4e4e4e4e`) in `--array-encode`.
+  - Meanwhile `q_oracle_hex` scored `0/1` even on `plain` because the static-only
+    packet lacked relocations and a code-execution budget (`--reloc` is now
+    included in exported packets; next evaluations should pair relocations with
+    an explicit Python/decompiler tool budget so `plain` establishes a 4/4
+    baseline for behavioral degradation).
+  - Concrete highest-leverage hardening priorities backed directly by these
+    measurements: (1) neutralize self-documenting internal helper/global names
+    with opaque seeded identifiers; (2) replace static 1:1 plaintext string key
+    blobs and repeated-byte `--array-encode` XOR masks with MBA/affine per-index
+    key schedules; (3) run tool-assisted blinded multi-model evaluations with
+    recorded budgets before claiming behavioral LLM resistance.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
