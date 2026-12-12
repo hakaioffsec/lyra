@@ -486,10 +486,12 @@ pre-initialization code remain plaintext.
 
 With `--virtualize`, add `--vm-superinstructions` to fuse bounded adjacent integer
 arithmetic/shift operations, integer compare/branch pairs, or integer
-compare/select pairs into shared handlers, and/or `--vm-handler-diversify`
+compare/select pairs into shared handlers, `--vm-handler-diversify`
 to synthesize seeded linear-MBA handler bodies (with up to two variants per repeated
 operation shape) for conservatively proven-defined `i2`–`i64` `add`/`sub`/`xor`/`and`/`or`
-operations. Both are VM modifiers, not extra passes; unproven operands stay on ordinary
+operations, and/or `--vm-keyed-bytecode` to encode every bytecode record word with a
+per-PC/per-word key and blind scalar VM integer constants via pure register barriers.
+These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
 With `--string-enc`, repeat `--wide-string-global NAME` to add eligible UTF-16/
 UTF-32 storage by exact LLVM global name. In a profile, enable `string-enc` in

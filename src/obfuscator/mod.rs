@@ -70,12 +70,14 @@ impl<'ctx> Obfuscator<'ctx> {
         &mut self,
         superinstructions: bool,
         handler_diversify: bool,
+        keyed_bytecode: bool,
     ) -> Result<()> {
         virtualization::apply(
             self.context,
             &mut self.module,
             superinstructions,
             handler_diversify,
+            keyed_bytecode,
         )?;
         Ok(())
     }

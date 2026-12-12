@@ -12,6 +12,7 @@
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
@@ -51,6 +52,8 @@ struct VirtualizationStats {
   uint64_t abs_calls;
   uint64_t bit_scan_calls;
   uint64_t sat_arith_calls;
+  uint64_t keyed_bytecode_words;
+  uint64_t blinded_vm_constants;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -558,10 +561,15 @@ struct Plan {
   unsigned AbsCalls = 0;
   unsigned BitScanCalls = 0;
   unsigned SatArithCalls = 0;
+  bool EnableKeyedBytecode = false;
+  uint64_t KeyedBytecodeWords = 0;
+  uint64_t BlindedVmConstants = 0;
   Reason Failure = Success;
 
-  explicit Plan(Function &F, bool EnableHandlerDiversify = false)
-      : F(F), EnableHandlerDiversify(EnableHandlerDiversify) {}
+  explicit Plan(Function &F, bool EnableHandlerDiversify = false,
+                bool EnableKeyedBytecode = false)
+      : F(F), EnableHandlerDiversify(EnableHandlerDiversify),
+        EnableKeyedBytecode(EnableKeyedBytecode) {}
 
   void computeDefined() {
     for (const Argument &A : F.args()) {
@@ -1263,6 +1271,32 @@ struct Candidate {
   }
 };
 
+static bool supportedBarrierTarget(const Module &M) {
+  const StringRef Arch = M.getTargetTriple().getArchName();
+  return Arch == "x86_64" || Arch == "aarch64" || Arch == "arm64";
+}
+
+static Value *emitBlindedInt(IRBuilder<> &B, IntegerType *ITy, uint64_t Bits,
+                             uint64_t &KeySeed, const char *OpaqueName,
+                             const char *DecodeName) {
+  unsigned Width = ITy->getBitWidth();
+  uint64_t Mask = Width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Width) - 1);
+  Bits &= Mask;
+  uint64_t Key = nextRandom(KeySeed) & Mask;
+  while (Key == 0 || Key == Bits)
+    Key = (Key + 1) & Mask;
+  FunctionType *BarrierTy = FunctionType::get(ITy, {ITy}, false);
+  InlineAsm *Barrier =
+      InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
+  CallInst *Opaque = B.CreateCall(
+      BarrierTy, Barrier, {ConstantInt::get(ITy, (Bits ^ Key) & Mask)},
+      OpaqueName);
+  Opaque->setDoesNotAccessMemory();
+  Opaque->setDoesNotThrow();
+  Opaque->addFnAttr(Attribute::WillReturn);
+  return B.CreateXor(Opaque, ConstantInt::get(ITy, Key), DecodeName);
+}
+
 void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Function &F = P.F;
   Module &M = *F.getParent();
@@ -1281,14 +1315,37 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     } while (!Unique);
     P.Handlers[N].Opcode = Op;
   }
+
+  uint64_t KeySeed = Seed ^ UINT64_C(0x564d4b4559424331);
+  uint32_t BaseKey = 0;
+  uint32_t PcStride = 0;
+  uint32_t FieldStride = 0;
+  if (P.EnableKeyedBytecode) {
+    BaseKey = static_cast<uint32_t>(nextRandom(KeySeed)) | 1u;
+    PcStride = static_cast<uint32_t>(nextRandom(KeySeed)) | 1u;
+    FieldStride = static_cast<uint32_t>(nextRandom(KeySeed)) | 1u;
+  }
+
   SmallVector<Constant *, MaxRecords> Code;
-  for (Record &R : P.Records) {
+  for (uint32_t PcIdx = 0; PcIdx != P.Records.size(); ++PcIdx) {
+    Record &R = P.Records[PcIdx];
     R.Words[0] = P.Handlers[R.HandlerIndex].Opcode;
     SmallVector<Constant *, RecordWords> Words;
-    for (uint32_t W : R.Words)
+    for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
+      uint32_t W = R.Words[FieldIdx];
+      if (P.EnableKeyedBytecode) {
+        uint32_t SlotMask =
+            static_cast<uint32_t>(PcIdx * PcStride + FieldIdx * FieldStride) ^
+            BaseKey;
+        W ^= SlotMask;
+      }
       Words.push_back(ConstantInt::get(I32, W));
+    }
     Code.push_back(ConstantArray::get(RecordTy, Words));
   }
+  if (P.EnableKeyedBytecode)
+    P.KeyedBytecodeWords =
+        static_cast<uint64_t>(P.Records.size()) * RecordWords;
   Out.Code = new GlobalVariable(M, CodeTy, true, GlobalValue::PrivateLinkage,
                                 ConstantArray::get(CodeTy, Code),
                                 F.getName() + ".lyra.vm.bytecode");
@@ -1322,10 +1379,32 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.CreateStore(ValueToStore,
                   Address(Source->getType(), B.getInt32(P.Registers.lookup(Source).Index)));
   };
+  const bool CanBarrier = supportedBarrierTarget(M);
+  Value *BaseKeyVal = nullptr;
+  if (P.EnableKeyedBytecode) {
+    BaseKeyVal =
+        CanBarrier
+            ? emitBlindedInt(B, cast<IntegerType>(I32), BaseKey, KeySeed,
+                             "vm.key.opaque", "vm.key.base")
+            : B.getInt32(BaseKey);
+  }
   for (Argument &A : F.args())
     Initialize(&A, T.getArg(A.getArgNo()));
-  for (Constant *K : P.Constants)
-    Initialize(K, K);
+  for (Constant *K : P.Constants) {
+    Value *InitVal = K;
+    if (P.EnableKeyedBytecode && CanBarrier) {
+      if (auto *CI = dyn_cast<ConstantInt>(K)) {
+        unsigned Width = CI->getBitWidth();
+        if (Width == 8 || Width == 16 || Width == 32 || Width == 64) {
+          InitVal = emitBlindedInt(B, cast<IntegerType>(CI->getType()),
+                                   CI->getZExtValue(), KeySeed,
+                                   "vm.const.opaque", "vm.const.dec");
+          ++P.BlindedVmConstants;
+        }
+      }
+    }
+    Initialize(K, InitVal);
+  }
   for (AllocaInst *A : P.Allocas) {
     Instruction *Clone = A->clone();
     Clone->setDebugLoc(DebugLoc());
@@ -1338,10 +1417,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   B.SetInsertPoint(Dispatch);
   PHINode *PC = B.CreatePHI(I32, P.Handlers.size() + 1, "vm.pc");
   PC->addIncoming(B.getInt32(0), Entry);
+  Value *PcKey = P.EnableKeyedBytecode
+                     ? B.CreateMul(PC, B.getInt32(PcStride), "vm.key.pc")
+                     : nullptr;
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
                                     {B.getInt32(0), PC, B.getInt32(N)}, "vm.field");
-    return B.CreateLoad(I32, Ptr, "vm.word");
+    Value *Word = B.CreateLoad(I32, Ptr, "vm.word");
+    if (P.EnableKeyedBytecode) {
+      Value *Slot =
+          N == 0 ? PcKey
+                 : B.CreateAdd(PcKey, B.getInt32(N * FieldStride), "vm.key.slot");
+      Value *MaskVal = B.CreateXor(Slot, BaseKeyVal, "vm.key.mask");
+      Word = B.CreateXor(Word, MaskVal, "vm.word.dec");
+    }
+    return Word;
   };
   SwitchInst *Switch = B.CreateSwitch(Field(0), Invalid, P.Handlers.size());
   B.SetInsertPoint(Invalid);
@@ -1520,11 +1610,13 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint64_t Seed,
                                            uint32_t EnableSuperinstructions,
                                            uint32_t EnableHandlerDiversify,
+                                           uint32_t EnableKeyedBytecode,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
-  if (!FunctionRef || EnableSuperinstructions > 1 || EnableHandlerDiversify > 1)
+  if (!FunctionRef || EnableSuperinstructions > 1 ||
+      EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1)
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -1569,7 +1661,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (Reachable.size() != F->size())
     return Skip(UnreachableBlock);
 
-  Plan P(*F, EnableHandlerDiversify != 0);
+  Plan P(*F, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0);
   if (EnableHandlerDiversify)
     P.computeDefined();
   if (EnableSuperinstructions)
@@ -1608,6 +1700,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (P.DiversifiedHandlers)
     F->addFnAttr("lyra.vm.diversified_handlers",
                  std::to_string(P.DiversifiedHandlers));
+  if (P.EnableKeyedBytecode)
+    F->addFnAttr("lyra.vm.keyed_bytecode");
   Stats->bytecode_records = P.Records.size();
   Stats->register_slots = P.Slots;
   Stats->handlers = P.Handlers.size();
@@ -1628,5 +1722,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->abs_calls = P.AbsCalls;
   Stats->bit_scan_calls = P.BitScanCalls;
   Stats->sat_arith_calls = P.SatArithCalls;
+  Stats->keyed_bytecode_words = P.KeyedBytecodeWords;
+  Stats->blinded_vm_constants = P.BlindedVmConstants;
   return 1;
 }

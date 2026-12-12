@@ -57,6 +57,8 @@ struct VirtualizationStats {
     abs_calls: u64,
     bit_scan_calls: u64,
     sat_arith_calls: u64,
+    keyed_bytecode_words: u64,
+    blinded_vm_constants: u64,
 }
 
 unsafe extern "C" {
@@ -65,6 +67,7 @@ unsafe extern "C" {
         seed: u64,
         enable_superinstructions: u32,
         enable_handler_diversify: u32,
+        enable_keyed_bytecode: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 }
@@ -92,6 +95,8 @@ struct Stats {
     abs_calls: u64,
     bit_scan_calls: u64,
     sat_arith_calls: u64,
+    keyed_bytecode_words: u64,
+    blinded_vm_constants: u64,
 }
 
 pub fn apply<'ctx>(
@@ -99,6 +104,7 @@ pub fn apply<'ctx>(
     module: &mut Module<'ctx>,
     superinstructions: bool,
     handler_diversify: bool,
+    keyed_bytecode: bool,
 ) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
@@ -107,12 +113,13 @@ pub fn apply<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with(
+    let result = transform_with_options(
         module,
         &mut rng,
         counts.as_mut(),
         superinstructions,
         handler_diversify,
+        keyed_bytecode,
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -123,14 +130,15 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
                 stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls,
                 stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites,
                 stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls,
-                stats.bit_scan_calls, stats.sat_arith_calls
+                stats.bit_scan_calls, stats.sat_arith_calls,
+                stats.keyed_bytecode_words, stats.blinded_vm_constants
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -159,15 +167,40 @@ pub fn apply<'ctx>(
             stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites
         );
     }
+    if keyed_bytecode {
+        println!(
+            "        Encoded {} VM bytecode word(s) with per-PC keys and blinded {} VM constant(s)",
+            stats.keyed_bytecode_words, stats.blinded_vm_constants
+        );
+    }
     Ok(())
 }
 
+#[cfg(test)]
 fn transform_with(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+    superinstructions: bool,
+    handler_diversify: bool,
+) -> Result<Stats> {
+    transform_with_options(
+        module,
+        rng,
+        counts,
+        superinstructions,
+        handler_diversify,
+        false,
+    )
+}
+
+fn transform_with_options(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
     superinstructions: bool,
     handler_diversify: bool,
+    keyed_bytecode: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     // The bridge deletes its temporary candidate before returning, so no
@@ -191,6 +224,7 @@ fn transform_with(
                     rng.random(),
                     u32::from(superinstructions),
                     u32::from(handler_diversify),
+                    u32::from(keyed_bytecode),
                     &mut stats,
                 )
             };
@@ -241,7 +275,19 @@ fn transform_with(
                         && stats.diversified_handlers <= stats.handlers
                         && stats.diversified_variants * 2 <= stats.diversified_handlers
                         && stats.diversified_sites <= stats.bytecode_records
-                        && (stats.diversified_handlers == 0) == (stats.diversified_sites == 0),
+                        && (stats.diversified_handlers == 0) == (stats.diversified_sites == 0)
+                        && stats.keyed_bytecode_words
+                            == if keyed_bytecode {
+                                stats.bytecode_records * 16
+                            } else {
+                                0
+                            }
+                        && stats.blinded_vm_constants
+                            <= if keyed_bytecode {
+                                stats.register_slots
+                            } else {
+                                0
+                            },
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -265,6 +311,8 @@ fn transform_with(
                 total.abs_calls += stats.abs_calls;
                 total.bit_scan_calls += stats.bit_scan_calls;
                 total.sat_arith_calls += stats.sat_arith_calls;
+                total.keyed_bytecode_words += stats.keyed_bytecode_words;
+                total.blinded_vm_constants += stats.blinded_vm_constants;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -657,6 +705,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         &mut bridge,
@@ -1576,7 +1625,7 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, &mut stats) },
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, &mut stats) },
             -1
         );
         let context = Context::create();
@@ -1589,6 +1638,7 @@ mod tests {
                     0,
                     2,
                     0,
+                    0,
                     &mut stats,
                 )
             },
@@ -1598,6 +1648,20 @@ mod tests {
             unsafe {
                 lyra_virtualize_function(
                     module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
+                    0,
+                    2,
+                    0,
+                    &mut stats,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                lyra_virtualize_function(
+                    module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
                     0,
                     0,
                     2,
@@ -2649,6 +2713,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         &mut bridge,
                     )
@@ -3704,6 +3769,99 @@ mod tests {
                         (i32::MAX, i32::MIN),
                     ] {
                         assert_eq!(obf_sup.call(a, b, &v1, &v2), ref_sup.call(a, b, &v1, &v2));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_bytecode_encodes_records_blinds_constants_and_preserves_semantics() {
+        let context = Context::create();
+        let ir = r#"
+            define i64 @keyed_mix(i64 noundef %x, i64 noundef %y) memory(none) {
+            entry:
+                %a = xor i64 %x, 11400714819323198485
+                %b = add i64 %a, %y
+                %c = mul i64 %b, 2654435761
+                %cmp = icmp ugt i64 %c, 3735928559
+                br i1 %cmp, label %hi, label %lo
+            hi:
+                %r1 = xor i64 %c, 305419896
+                br label %done
+            lo:
+                %r2 = add i64 %c, 2271560481
+                br label %done
+            done:
+                %res = phi i64 [ %r1, %hi ], [ %r2, %lo ]
+                ret i64 %res
+            }
+        "#;
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut base_mod = parse(&context, ir);
+        util::set_native_test_target(&base_mod);
+        let base_stats = transform_with_options(
+            &mut base_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(base_stats.keyed_bytecode_words, 0);
+        assert_eq!(base_stats.blinded_vm_constants, 0);
+        let base_ir = base_mod.print_to_string().to_string();
+        assert!(base_ir.contains("2654435761"));
+
+        for seed in [0u64, 1, 42] {
+            for (sup, div) in [(false, false), (true, true)] {
+                let mut keyed_mod = parse(&context, ir);
+                util::set_native_test_target(&keyed_mod);
+                let stats = transform_with_options(
+                    &mut keyed_mod,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    sup,
+                    div,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                assert_eq!(stats.keyed_bytecode_words, stats.bytecode_records * 16);
+                assert!(stats.blinded_vm_constants >= 4);
+                let f = keyed_mod.get_function("keyed_mix").unwrap();
+                assert!(f
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm.keyed_bytecode")
+                    .is_some());
+                let keyed_ir = keyed_mod.print_to_string().to_string();
+                assert!(!keyed_ir.contains("2654435761"));
+                assert!(!keyed_ir.contains("3735928559"));
+                assert!(!keyed_ir.contains("305419896"));
+                assert!(!keyed_ir.contains("2271560481"));
+                assert!(keyed_ir.contains("vm.key.pc"));
+                assert!(keyed_ir.contains("vm.word.dec"));
+
+                let engine = keyed_mod
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type FnTy = unsafe extern "C" fn(u64, u64) -> u64;
+                    let ref_fn = plain_engine.get_function::<FnTy>("keyed_mix").unwrap();
+                    let obf_fn = engine.get_function::<FnTy>("keyed_mix").unwrap();
+                    for (x, y) in [
+                        (0, 0),
+                        (1, 2),
+                        (u64::MAX, 1),
+                        (0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321),
+                        (0xDEAD_BEEF, 0xCAFE_BABE),
+                    ] {
+                        assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
                     }
                 }
             }
