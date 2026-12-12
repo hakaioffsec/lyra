@@ -148,8 +148,8 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    pub fn apply_constant_blinding(&mut self) -> Result<()> {
-        constant_blinding::apply(self.context, &mut self.module)?;
+    pub fn apply_constant_blinding(&mut self, fp: bool) -> Result<()> {
+        constant_blinding::apply_with_options(self.context, &mut self.module, fp)?;
         Ok(())
     }
 }

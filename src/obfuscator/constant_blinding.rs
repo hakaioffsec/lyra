@@ -11,8 +11,10 @@
 use anyhow::Result;
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::values::{AsValueRef, InstructionOpcode, InstructionValue, IntValue};
+use inkwell::types::{AsTypeRef, FloatType, IntType};
+use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode, InstructionValue, IntValue};
 use llvm_sys::core::*;
+use llvm_sys::LLVMTypeKind;
 use rand::RngExt;
 
 use super::coverage::{self, Counts};
@@ -22,12 +24,22 @@ use super::{seed, util};
 const FUNCTION_LIMIT: usize = 8;
 const MODULE_LIMIT: usize = 128;
 const MARKER: &str = "lyra.constant_blind";
+const FP_MARKER: &str = "lyra.constant_blind_fp";
 
 #[derive(Clone, Copy)]
 struct Site<'ctx> {
     instruction: InstructionValue<'ctx>,
     index: u32,
     literal: IntValue<'ctx>,
+    bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FpSite<'ctx> {
+    instruction: InstructionValue<'ctx>,
+    index: u32,
+    int_ty: IntType<'ctx>,
+    fp_ty: FloatType<'ctx>,
     bits: u64,
 }
 
@@ -43,6 +55,16 @@ fn allowed(opcode: InstructionOpcode, index: u32) -> bool {
     }
 }
 
+fn allowed_fp(opcode: InstructionOpcode, index: u32) -> bool {
+    use InstructionOpcode::*;
+    match opcode {
+        FAdd | FSub | FMul | FDiv | FRem | FCmp => index < 2,
+        Select => index == 1 || index == 2,
+        FNeg | FPTrunc | FPExt | FPToUI | FPToSI | BitCast | Store | Return => index == 0,
+        _ => false,
+    }
+}
+
 fn retained(function: inkwell::values::FunctionValue<'_>, marker: u32) -> usize {
     function
         .get_basic_block_iter()
@@ -51,7 +73,26 @@ fn retained(function: inkwell::values::FunctionValue<'_>, marker: u32) -> usize 
         .count()
 }
 
+fn retained_fp(function: inkwell::values::FunctionValue<'_>, fp_marker: u32) -> usize {
+    function
+        .get_basic_block_iter()
+        .flat_map(|b| b.get_instructions())
+        .filter(|i| {
+            i.get_opcode() == InstructionOpcode::BitCast && i.get_metadata(fp_marker).is_some()
+        })
+        .count()
+}
+
+#[allow(dead_code)]
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    fp: bool,
+) -> Result<()> {
     println!("[*] Applying Constant Blinding...");
     let mut rng = seed::for_pass(
         "constant_blinding",
@@ -60,8 +101,24 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     );
     let mut counts = coverage::enabled().then(Counts::default);
     let result = transform(context, module, &mut rng, counts.as_mut());
+    let mut fp_transformed = 0usize;
+    let fp_result = if fp && result.is_ok() {
+        let mut fp_rng = seed::for_pass(
+            "constant_blinding_fp",
+            module.get_name().to_str().unwrap_or("module"),
+            module.get_source_file_name().to_str().unwrap_or(""),
+        );
+        let r = transform_fp(context, module, &mut fp_rng, None);
+        if let Ok(n) = r {
+            fp_transformed = n;
+        }
+        r
+    } else {
+        Ok(0)
+    };
+    let ok = result.is_ok() && fp_result.is_ok();
     if let Some(counts) = counts.as_mut() {
-        if result.is_err() {
+        if !ok {
             counts.skip(
                 "pass_aborted",
                 counts.considered - counts.transformed - counts.skipped,
@@ -72,14 +129,20 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},",
-                result.is_ok(),
-                counts.transformed * 2
+                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},",
+                ok,
+                counts.transformed * 2 + fp_transformed * 3,
+                fp_transformed,
+                fp_transformed * 3
             ),
         );
     }
     let transformed = result?;
+    let _ = fp_result?;
     println!("        Blinded {transformed} constant operand(s)");
+    if fp {
+        println!("        Blinded {fp_transformed} floating-point constant operand(s)");
+    }
     Ok(())
 }
 
@@ -95,6 +158,7 @@ fn transform<'ctx>(
     }
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
+    let fp_marker = context.get_kind_id(FP_MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
@@ -110,6 +174,7 @@ fn transform<'ctx>(
         for block in function.get_basic_block_iter() {
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
+                    || instruction.get_metadata(fp_marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
                     || instruction.get_metadata(global_marker).is_some()
                     || instruction.get_metadata(array_marker).is_some()
@@ -176,6 +241,135 @@ fn transform<'ctx>(
             let decoded =
                 decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
             assert!(site.instruction.set_operand(site.index, decoded));
+            transformed += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.transformed += 1;
+            }
+            module_used += 1;
+        }
+    }
+    util::verify_module(module)?;
+    Ok(transformed)
+}
+
+fn transform_fp<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    mut counts: Option<&mut Counts>,
+) -> Result<usize> {
+    let supported = integer_decoder::supported_target(module);
+    if !supported && counts.is_none() {
+        return Ok(0);
+    }
+    let mut transformed = 0;
+    let marker = context.get_kind_id(MARKER);
+    let fp_marker = context.get_kind_id(FP_MARKER);
+    let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
+    let global_marker = context.get_kind_id(super::indirect_global::MARKER);
+    let array_marker = context.get_kind_id(super::array_encoding::MARKER);
+    let mut decoder = Decoder::new(context, fp_marker, c"blind.fp.opaque", "blind.fp.decode");
+    let builder = context.create_builder();
+    let annotation = context.metadata_node(&[]);
+    let exclusions = Exclusions::new();
+    let mut module_used: usize = module
+        .get_functions()
+        .map(|f| retained_fp(f, fp_marker))
+        .sum();
+    for function in module.get_functions() {
+        let function_used = retained_fp(function, fp_marker);
+        let exclusion = exclusions.reason(function);
+        let mut sites = Vec::new();
+        for block in function.get_basic_block_iter() {
+            for instruction in block.get_instructions() {
+                if instruction.get_metadata(marker).is_some()
+                    || instruction.get_metadata(fp_marker).is_some()
+                    || instruction.get_metadata(gep_marker).is_some()
+                    || instruction.get_metadata(global_marker).is_some()
+                    || instruction.get_metadata(array_marker).is_some()
+                {
+                    continue;
+                }
+                for index in 0..instruction.get_num_operands() {
+                    let operand = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
+                    if unsafe { LLVMIsAConstantFP(operand).is_null() } {
+                        continue;
+                    }
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.considered += 1;
+                    }
+                    let ty_kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(operand)) };
+                    let types = match ty_kind {
+                        LLVMTypeKind::LLVMFloatTypeKind => {
+                            Some((context.i32_type(), context.f32_type()))
+                        }
+                        LLVMTypeKind::LLVMDoubleTypeKind => {
+                            Some((context.i64_type(), context.f64_type()))
+                        }
+                        _ => None,
+                    };
+                    let reason = if !supported {
+                        Some("unsupported_target")
+                    } else if let Some(reason) = exclusion {
+                        Some(reason)
+                    } else if !allowed_fp(instruction.get_opcode(), index) {
+                        Some("unsupported_context")
+                    } else if types.is_none() {
+                        Some("unsupported_type")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip(reason, 1);
+                        }
+                        continue;
+                    }
+                    let (int_ty, fp_ty) = types.unwrap();
+                    let bitcast = unsafe { LLVMConstBitCast(operand, int_ty.as_type_ref()) };
+                    if unsafe { LLVMIsAConstantInt(bitcast).is_null() } {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("unsupported_constant", 1);
+                        }
+                        continue;
+                    }
+                    let bits = unsafe { LLVMConstIntGetZExtValue(bitcast) };
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.eligible += 1;
+                    }
+                    if module_used + sites.len() >= MODULE_LIMIT {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("module_budget", 1);
+                        }
+                    } else if function_used + sites.len() >= FUNCTION_LIMIT {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("function_budget", 1);
+                        }
+                    } else {
+                        if sites.capacity() == 0 {
+                            sites.reserve_exact(FUNCTION_LIMIT);
+                        }
+                        sites.push(FpSite {
+                            instruction,
+                            index,
+                            int_ty,
+                            fp_ty,
+                            bits,
+                        });
+                    }
+                }
+            }
+        }
+        for site in sites {
+            let decoded_int = decoder.emit(site.instruction, site.int_ty, site.bits, rng)?;
+            builder.position_before(&site.instruction);
+            let decoded_fp = builder.build_bit_cast(decoded_int, site.fp_ty, "blind.fp.cast")?;
+            decoded_fp
+                .as_instruction_value()
+                .expect("non-constant bitcast")
+                .set_metadata(annotation, fp_marker)
+                .map_err(|e| anyhow::anyhow!("set constant-blind-fp metadata: {e}"))?;
+            assert!(site.instruction.set_operand(site.index, decoded_fp));
             transformed += 1;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.transformed += 1;
@@ -652,5 +846,186 @@ mod tests {
                 assert_eq!(call.call(x), x.wrapping_add(37));
             }
         }
+    }
+
+    #[test]
+    fn fp_blinding_preserves_exact_ieee754_bits_including_nans_neg_zero_and_subnormals() {
+        let context = Context::create();
+        let ir = r#"
+            define i32 @f32_neg_zero() memory(none) {
+                %v = bitcast float -0.0 to i32
+                ret i32 %v
+            }
+            define i32 @f32_qnan() memory(none) {
+                %v = bitcast float 0x7FF82468A0000000 to i32
+                ret i32 %v
+            }
+            define i32 @f32_subnormal() memory(none) {
+                %v = bitcast float 0x36A0000000000000 to i32
+                ret i32 %v
+            }
+            define i64 @f64_neg_zero() memory(none) {
+                %v = bitcast double -0.0 to i64
+                ret i64 %v
+            }
+            define i64 @f64_qnan() memory(none) {
+                %v = bitcast double 0x7FF8123456789ABC to i64
+                ret i64 %v
+            }
+            define i64 @f64_subnormal() memory(none) {
+                %v = bitcast double 0x0000000000000001 to i64
+                ret i64 %v
+            }
+            define double @f64_arith(double %x) memory(none) {
+                %a = fmul double %x, 3.141592653589793
+                %b = fadd double %a, -2.718281828459045
+                %cmp = fcmp ogt double %b, 1.5
+                %res = select i1 %cmp, double %b, double -0.25
+                ret double %res
+            }
+            define float @f32_arith(float %x) memory(none) {
+                %a = fadd float %x, 1.25
+                %b = fmul float %a, -4.5
+                ret float %b
+            }
+            define half @unsupported_half(half %x) memory(none) {
+                %r = fadd half %x, 0xH3C00
+                ret half %r
+            }
+        "#;
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+
+        // Integer-only pass must leave all FP constants untouched.
+        let before = module.print_to_string();
+        assert_eq!(run(&context, &mut module, 42).transformed, 0);
+        assert_eq!(module.print_to_string(), before);
+
+        // FP blinding must blind scalar f32/f64 constants and skip half.
+        let mut fp_counts = Counts::default();
+        let transformed = transform_fp(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut fp_counts),
+        )
+        .unwrap();
+        assert_eq!(transformed, 12);
+        assert_eq!(fp_counts.eligible, 12);
+        assert_eq!(fp_counts.skip_reasons.get("unsupported_type"), Some(&1));
+
+        // Repeated application is idempotent (0 new sites blinded).
+        let after = module.print_to_string();
+        assert_eq!(
+            transform_fp(&context, &mut module, &mut StdRng::seed_from_u64(99), None).unwrap(),
+            0
+        );
+        assert_eq!(module.print_to_string(), after);
+
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u32>("f32_neg_zero")
+                    .unwrap()
+                    .call(),
+                (-0.0f32).to_bits()
+            );
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u32>("f32_qnan")
+                    .unwrap()
+                    .call(),
+                0x7FC1_2345u32
+            );
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u32>("f32_subnormal")
+                    .unwrap()
+                    .call(),
+                1u32
+            );
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u64>("f64_neg_zero")
+                    .unwrap()
+                    .call(),
+                (-0.0f64).to_bits()
+            );
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u64>("f64_qnan")
+                    .unwrap()
+                    .call(),
+                0x7FF8_1234_5678_9ABCu64
+            );
+            assert_eq!(
+                engine
+                    .get_function::<unsafe extern "C" fn() -> u64>("f64_subnormal")
+                    .unwrap()
+                    .call(),
+                1u64
+            );
+            let f64_arith = engine
+                .get_function::<unsafe extern "C" fn(f64) -> f64>("f64_arith")
+                .unwrap();
+            for x in [-10.0, -0.0, 0.0, 1.0, 2.5, f64::INFINITY, f64::NEG_INFINITY] {
+                let b = x * 3.141592653589793f64 + (-2.718281828459045f64);
+                let expected = if b > 1.5 { b } else { -0.25 };
+                assert_eq!(f64_arith.call(x).to_bits(), expected.to_bits());
+            }
+            let f32_arith = engine
+                .get_function::<unsafe extern "C" fn(f32) -> f32>("f32_arith")
+                .unwrap();
+            for x in [-3.0f32, -0.0, 0.0, 0.5, 7.25] {
+                let expected = (x + 1.25f32) * (-4.5f32);
+                assert_eq!(f32_arith.call(x).to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn fp_blinding_respects_function_and_module_budgets_independently_of_int() {
+        let context = Context::create();
+        let mut ir = String::new();
+        for f in 0..17 {
+            ir.push_str(&format!("define double @fn_{f}(double %x, i64 %n) {{\n"));
+            for i in 0..9 {
+                let prev = if i == 0 {
+                    "%x".to_owned()
+                } else {
+                    format!("%d{}", i - 1)
+                };
+                ir.push_str(&format!("%d{i} = fadd double {prev}, {}.5\n", i + 1));
+            }
+            for i in 0..9 {
+                let prev = if i == 0 {
+                    "%n".to_owned()
+                } else {
+                    format!("%k{}", i - 1)
+                };
+                ir.push_str(&format!("%k{i} = add i64 {prev}, {}\n", i + 1));
+            }
+            ir.push_str(
+                "%c = sitofp i64 %k8 to double\n%r = fadd double %d8, %c\nret double %r\n}\n",
+            );
+        }
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let int_t = transform(&context, &mut module, &mut StdRng::seed_from_u64(1), None).unwrap();
+        let mut fp_counts = Counts::default();
+        let fp_t = transform_fp(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(2),
+            Some(&mut fp_counts),
+        )
+        .unwrap();
+        assert_eq!(int_t, 128);
+        assert_eq!(fp_t, 128);
+        assert_eq!(fp_counts.skip_reasons.get("function_budget"), Some(&15));
+        assert_eq!(fp_counts.skip_reasons.get("module_budget"), Some(&10));
     }
 }

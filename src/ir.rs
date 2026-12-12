@@ -113,6 +113,9 @@ pub(crate) struct PassOptions {
     /// Blind selected integer literals through tied-register barriers.
     #[arg(long)]
     pub(crate) constant_blind: bool,
+    /// Also blind selected scalar IEEE-754 float/double literals via bit-exact integer bitcasts; requires --constant-blind.
+    #[arg(long)]
+    pub(crate) constant_blind_fp: bool,
 }
 
 impl PassOptions {
@@ -162,6 +165,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.shuffle_layout || self.shuffle_blocks,
             "--shuffle-layout requires --shuffle-blocks"
+        );
+        anyhow::ensure!(
+            !self.constant_blind_fp || self.constant_blind,
+            "--constant-blind-fp requires --constant-blind"
         );
         anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
@@ -233,7 +240,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 26] {
+    fn switches(&self) -> [(bool, &'static str); 27] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -261,6 +268,7 @@ impl PassOptions {
             (self.mba_advanced, "--mba-advanced"),
             (self.mba_nonlinear, "--mba-nonlinear"),
             (self.constant_blind, "--constant-blind"),
+            (self.constant_blind_fp, "--constant-blind-fp"),
         ]
     }
 
@@ -612,8 +620,8 @@ fn process_file_as(
     }
     if passes.constant_blind {
         obfuscator
-            .apply_constant_blinding()
-            .context("Integer constant blinding failed")?;
+            .apply_constant_blinding(passes.constant_blind_fp)
+            .context("Constant blinding failed")?;
     }
     drop(selection);
     obfuscator

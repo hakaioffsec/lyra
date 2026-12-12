@@ -341,7 +341,11 @@ fn main() -> Result<()> {
         passes.push("Nonlinear MBA");
     }
     if args.passes.constant_blind {
-        passes.push("Integer Constant Blinding");
+        passes.push(if args.passes.constant_blind_fp {
+            "Constant Blinding (int+fp)"
+        } else {
+            "Integer Constant Blinding"
+        });
     }
     if passes.is_empty() {
         println!(
@@ -1124,7 +1128,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1154,6 +1158,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.mba_advanced,
         flags.mba_nonlinear,
         flags.constant_blind,
+        flags.constant_blind_fp,
     );
     ir::process_file(&input, &output, &flags, true)
 }
@@ -1527,6 +1532,7 @@ mod tests {
             "--gep-offset",
             "--gep-dynamic",
             "--constant-blind",
+            "--constant-blind-fp",
         ])
         .unwrap();
         args.passes.validate().unwrap();
@@ -1551,6 +1557,7 @@ mod tests {
                 && parsed.gep_offset
                 && parsed.gep_dynamic
                 && parsed.constant_blind
+                && parsed.constant_blind_fp
         );
         assert_eq!(parsed.import_map[0].symbol, "first");
         assert_eq!(parsed.import_map[1].symbol, "second");
