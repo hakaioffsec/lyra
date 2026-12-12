@@ -34,6 +34,7 @@ struct FlattenStats {
   uint64_t source_switches;
   uint64_t source_switch_cases;
   uint64_t keyed_transitions;
+  uint64_t dispatchers;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -274,11 +275,12 @@ bool unsupportedSwitch(const SwitchInst &SI) {
 // Invalid API inputs return -1; an invariant failure after mutation is fatal,
 // since the caller must never continue with a partially transformed module.
 extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
-                                        bool Keyed, FlattenStats *Stats) {
+                                        bool Keyed, bool Distributed,
+                                        FlattenStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
-  if (!FRef)
+  if (!FRef || (Distributed && !Keyed))
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FRef));
   if (!F || F->isDeclaration() || !F->getParent())
@@ -401,8 +403,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   // The transfer allowance also covers the store for a default-only switch.
   GrowthBound += CriticalEdges + 2 * (Transfers + CriticalEdges) +
                  2 * SourceSwitchCases + 4;
+  const unsigned PlannedDispatchers =
+      Distributed ? ((OriginalBlocks - 1 + CriticalEdges) < 6 ? 2u : 3u) : 1u;
   if (Keyed)
     GrowthBound += 6 + 5 * (Transfers + CriticalEdges);
+  if (Distributed)
+    GrowthBound += 5 * (PlannedDispatchers - 1);
   const uint64_t MaxGrowth = Keyed ? 1024 : 512;
   if (GrowthBound > MaxGrowth)
     return Skip(GrowthBudget);
@@ -459,40 +465,70 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                     "lyra.flatten.key.init");
     EntryBuilder.CreateStore(InitKeyVal, Key);
   }
-  BasicBlock *Dispatch = BasicBlock::Create(Context, "lyra.flatten.dispatch", F);
-  BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
-  IRBuilder<> DispatchBuilder(Dispatch);
-  Value *Current = DispatchBuilder.CreateLoad(
-      StateType, State, Keyed ? "lyra.flatten.encoded" : "lyra.flatten.current");
-  if (Keyed) {
-    Value *Opaque = MakeBarrier(DispatchBuilder, Current, "lyra.flatten.opaque");
-    Value *CurKey =
-        DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
-    Current = DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current");
+  const unsigned DispatchCount = Distributed ? (Cases < 6 ? 2u : 3u) : 1u;
+  SmallVector<BasicBlock *, 3> Dispatches;
+  SmallVector<SwitchInst *, 3> Switches;
+  for (unsigned D = 0; D != DispatchCount; ++D) {
+    std::string Name = Distributed ? ("lyra.flatten.dispatch." + std::to_string(D))
+                                   : std::string("lyra.flatten.dispatch");
+    Dispatches.push_back(BasicBlock::Create(Context, Name, F));
   }
-  SwitchInst *Switch = DispatchBuilder.CreateSwitch(Current, Invalid, Cases);
+  BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
   IRBuilder<>(Invalid).CreateUnreachable();
+  for (unsigned D = 0; D != DispatchCount; ++D) {
+    IRBuilder<> DispatchBuilder(Dispatches[D]);
+    Value *Current = DispatchBuilder.CreateLoad(
+        StateType, State, Keyed ? "lyra.flatten.encoded" : "lyra.flatten.current");
+    if (Keyed) {
+      Value *Opaque = MakeBarrier(DispatchBuilder, Current, "lyra.flatten.opaque");
+      Value *CurKey =
+          DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
+      Current = DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current");
+    }
+    BasicBlock *DefaultDest =
+        (D + 1 < DispatchCount) ? Dispatches[D + 1] : Invalid;
+    unsigned Hint = static_cast<unsigned>((Cases + DispatchCount - 1) / DispatchCount);
+    Switches.push_back(DispatchBuilder.CreateSwitch(Current, DefaultDest, Hint));
+  }
+  SmallPtrSet<BasicBlock *, 4> Synthetic;
+  for (BasicBlock *DB : Dispatches)
+    Synthetic.insert(DB);
+  Synthetic.insert(Invalid);
 
   // Wrapping affine arithmetic with an odd stride is a bijection on i32.
   // All case IDs are unique, deterministic and independent of object addresses.
   const uint32_t Base = static_cast<uint32_t>(Seed);
   const uint32_t Stride = static_cast<uint32_t>(Seed >> 32) | uint32_t{1};
+  const uint32_t BucketOffset =
+      Distributed
+          ? static_cast<uint32_t>(
+                splitMix64(Seed ^ 0x44495354464c4154ULL) % DispatchCount)
+          : 0u;
   uint32_t Index = 0;
   SmallDenseMap<BasicBlock *, ConstantInt *, 128> IDs;
+  SmallDenseMap<BasicBlock *, unsigned, 128> Buckets;
   for (BasicBlock &BB : *F) {
-    if (&BB == &Entry || &BB == Dispatch || &BB == Invalid)
+    if (&BB == &Entry || Synthetic.contains(&BB))
       continue;
+    unsigned Bucket = Distributed ? ((Index + BucketOffset) % DispatchCount) : 0u;
     ConstantInt *ID = ConstantInt::get(StateType, Base + Index++ * Stride);
     IDs.insert({&BB, ID});
-    Switch->addCase(ID, &BB);
+    Buckets.insert({&BB, Bucket});
+    Switches[Bucket]->addCase(ID, &BB);
   }
   uint64_t KeyedTransitions = 0;
   for (BasicBlock &BB : *F) {
-    if (&BB == Dispatch || &BB == Invalid)
+    if (Synthetic.contains(&BB))
       continue;
     Instruction *Term = BB.getTerminator();
     if (!isa<UncondBrInst, CondBrInst, SwitchInst>(Term))
       continue;
+    unsigned TargetDispatch = DispatchCount - 1;
+    for (unsigned S = 0, E = Term->getNumSuccessors(); S != E; ++S) {
+      unsigned B = Buckets.lookup(Term->getSuccessor(S));
+      if (B < TargetDispatch)
+        TargetDispatch = B;
+    }
     IRBuilder<> Builder(Term);
     Value *Next = IDs.lookup(Term->getSuccessor(0));
     if (const auto *Conditional = dyn_cast<CondBrInst>(Term))
@@ -524,7 +560,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Builder.CreateStore(Next, State);
     // IRBuilder retains the old terminator's debug location, but none of its
     // loop, profile or edge metadata is valid on the new dispatcher edge.
-    Builder.CreateBr(Dispatch);
+    Builder.CreateBr(Dispatches[TargetDispatch]);
     Term->eraseFromParent();
   }
 
@@ -533,6 +569,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   if (Added > GrowthBound || Added > MaxGrowth)
     report_fatal_error("control-flow-flatten: instruction growth plan exceeded");
   F->addFnAttr("lyra.flatten");
+  if (Distributed)
+    F->addFnAttr("lyra.flatten.distributed");
   Stats->reason = Success;
   Stats->blocks = Cases;
   Stats->spill_slots = Spills;
@@ -540,5 +578,6 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   Stats->source_switches = SourceSwitches;
   Stats->source_switch_cases = SourceSwitchCases;
   Stats->keyed_transitions = KeyedTransitions;
+  Stats->dispatchers = DispatchCount;
   return 1;
 }

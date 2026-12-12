@@ -15,7 +15,11 @@ PROFILES = {
     "no-passes": [],
     "flatten-unkeyed": ["--control-flow-flatten"],
     "flatten-keyed": ["--control-flow-flatten", "--flatten-keyed"],
+    "flatten-distributed": ["--control-flow-flatten", "--flatten-keyed", "--flatten-distributed"],
     "flatten-keyed-branch": ["--control-flow-flatten", "--flatten-keyed", "--indirect-branch"],
+    "flatten-distributed-branch": [
+        "--control-flow-flatten", "--flatten-keyed", "--flatten-distributed", "--indirect-branch",
+    ],
     "flatten-keyed-nonlinear-constant": [
         "--control-flow-flatten", "--flatten-keyed", "--mba-nonlinear", "--constant-blind",
     ],
@@ -87,6 +91,14 @@ def check_coverage(kind, profile, flags, transformed, records):
                 f"{kind}/{profile}: expected keyed_transitions >= {expected_fns * 3}, got {row}")
         require("lyra.flatten.key" in out_text and "lyra.flatten.opaque" in out_text,
                 f"{kind}/{profile}: missing keyed state IR in transformed.ll")
+        if "--flatten-distributed" in flags:
+            require(row["dispatchers"] >= expected_fns * 2,
+                    f"{kind}/{profile}: expected >= {expected_fns * 2} distributed dispatchers, got {row}")
+            require("lyra.flatten.dispatch.0" in out_text and "lyra.flatten.dispatch.1" in out_text,
+                    f"{kind}/{profile}: missing distributed dispatcher blocks in transformed.ll")
+        else:
+            require(row["dispatchers"] == expected_fns,
+                    f"{kind}/{profile}: single-hub mode expected {expected_fns} dispatcher(s), got {row}")
     elif profile == "all-fourteen-array-keyed":
         # VM may absorb eligible functions before flattening; verify no malformed accounting.
         require(row["keyed_functions"] == row["transformed"],
@@ -204,8 +216,11 @@ def cc_e2e_probe(runner, directory, prepared, profile, flags, seed=0):
     require(len(outputs) == 1, f"cc/{profile}: expected one retained transformed.ll, got {len(outputs)}")
     out_text = outputs[0].read_text(encoding="utf-8")
     want_keyed = "--flatten-keyed" in flags
+    want_distributed = "--flatten-distributed" in flags
     require(("lyra.flatten.key" in out_text) == want_keyed,
             f"cc/{profile}: unexpected keyed IR presence")
+    require(("lyra.flatten.dispatch.1" in out_text) == want_distributed,
+            f"cc/{profile}: unexpected distributed dispatcher IR presence")
     artifact = directory / ("native" + EXE)
     runner.run(directory, "link", [compiler, *prepared["toolchain"], obj, prepared["driver"], "-o", artifact],
                cwd=directory, timeout=30)
@@ -245,7 +260,7 @@ def run_suite(runner, *, cost_runs=0):
                     measurements[f"{kind}/{profile}/seed-{seed}"] = result
 
                 runner.case(f"flatten-keyed/{kind}/{profile}/seed-{seed}", action)
-    for profile in ("flatten-unkeyed", "flatten-keyed"):
+    for profile in ("flatten-unkeyed", "flatten-keyed", "flatten-distributed"):
         flags = PROFILES[profile]
         runner.case(
             f"flatten-keyed/cc/{profile}/seed-0",
@@ -253,3 +268,20 @@ def run_suite(runner, *, cost_runs=0):
                 f"cc/{profile}/seed-0", cc_e2e_probe(runner, directory, state["producer"], profile, flags, 0)
             ),
         )
+
+    def reject_distributed_without_keyed(directory):
+        out = directory / "out.ll"
+        sentinel = b"untouched-dist-reject"
+        out.write_bytes(sentinel)
+        stdout, stderr = runner.run(
+            directory, "reject-dist",
+            [runner.lyra, "ir", "--input", state["ir"]["original"], "--output", out,
+             "--control-flow-flatten", "--flatten-distributed"],
+            cwd=directory, timeout=30, capture=True, expected_codes=(1, 2),
+        )
+        diag = (stdout + stderr).decode("utf-8", errors="replace")
+        require("--flatten-distributed requires --flatten-keyed" in diag,
+                f"unexpected diagnostic: {diag!r}")
+        require(out.read_bytes() == sentinel, "rejected --flatten-distributed mutated output")
+
+    runner.case("flatten-keyed/reject-distributed-without-keyed", reject_distributed_without_keyed)

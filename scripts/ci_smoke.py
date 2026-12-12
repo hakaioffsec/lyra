@@ -167,7 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--flatten-keyed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
+            if flag not in ("--vm-superinstructions", "--vm-handler-diversify", "--vm-keyed-bytecode", "--gep-dynamic", "--string-lazy", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
