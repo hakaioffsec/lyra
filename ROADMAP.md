@@ -1,12 +1,13 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The seventeen opt-in passes,
+The items below are backlog, not support guarantees. The eighteen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
-MBA-diversified function cloning, selective function merging, multi-block outlining,
-intra-function block duplication, quadratic-residue opaque predicates, selective
-whole-function control-flow flattening, indirect global access, GEP-offset obfuscation,
-read-only array encoding, and integer constant blinding, are implemented.
+MBA-diversified function cloning, selective function merging, inter-procedural
+argument/return encoding, multi-block outlining, intra-function block duplication,
+opaque predicates, selective whole-function control-flow flattening, indirect global
+access, GEP-offset obfuscation, read-only array encoding, and integer/FP constant
+blinding, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba`, seeded
 truth-table-generated linear `--mba-advanced`, and seeded quadratic/cubic
 permutation-polynomial `--mba-nonlinear` modes; constant blinding runs after
@@ -23,7 +24,9 @@ and retains the original function ABI and uses private bytecode and per-invocati
 typed register storage, with bounded function selection and IR growth. Unsupported
 functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
-Optional `--vm-superinstructions` and `--vm-handler-diversify` require `--virtualize`.
+Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
+and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
+requires `--vm-handler-diversify`).
 Super-instructions fuse adjacent integer-operation (including shifts),
 integer compare/select, or integer compare/branch pairs
 within a block, removing one bytecode record and intermediate register per selected
@@ -31,13 +34,18 @@ pair while sharing exact handler shapes. Handler diversification synthesizes see
 linear-MBA implementations (up to two variants per repeated operation shape, capped at
 eight diversified binary operations per function) for conservatively proven-defined
 `i2`–`i64` `add`/`sub`/`xor`/`and`/`or` operations while keeping unproven sites on
-ordinary handlers. Existing unfused/undiversified VM behavior remains available;
+ordinary handlers; `--vm-handler-nonlinear` upgrades `i8`–`i64` diversified handlers
+to split-sum quadratic encoding and exact cubic Lagrange inversion mod `2^w`.
+`--vm-keyed-bytecode` encodes all sixteen `i32` words of every bytecode record with
+per-PC/per-word keys and blinds scalar VM integer constants through pure tied-register
+barriers. Existing unfused/undiversified/unkeyed VM behavior remains available;
 memory/call boundaries, source semantics and VM budgets remain intact. Native runtime,
-retention and code-size tradeoffs need measurement; neither fusion nor linear MBA
-prevents semantic recovery.
+retention and code-size tradeoffs need measurement; neither fusion, MBA nor keyed
+bytecode prevents semantic recovery.
 Constant blinding uses a pure tied-register barrier and XOR decoding for literal
-8/16/32/64-bit integers on x86-64 and AArch64/ARM64 module triples, with no host
-fallback for missing or unsupported targets. Its eight-site/function and
+8/16/32/64-bit integers on x86-64 and AArch64/ARM64 module triples (plus scalar
+IEEE-754 `float`/`double` literals via bit-exact `bitcast` with `--constant-blind-fp`),
+with no host fallback for missing or unsupported targets. Its eight-site/function and
 128-site/module limits add at most 16 and 256 IR instructions respectively.
 It leaves required immediates, unsupported values, and unsafe or VM bodies intact;
 keys and decoded values remain recoverable.
@@ -137,10 +145,13 @@ measured costs for each addition.
 
 ### Highest-value transformation candidates
 
-- **VM handler diversification (bounded linear MBA shipped):** seeded linear-MBA
-  handler synthesis and 2-variant splitting now ship as `--vm-handler-diversify`,
-  composable with `--vm-superinstructions`. Broader nonlinear handler forms and
-  additional fusion patterns need separate semantic, retention and cost qualification.
+- **VM handler diversification (linear + nonlinear MBA shipped):** seeded linear-MBA
+  handler synthesis and 2-variant splitting ship as `--vm-handler-diversify`,
+  composable with `--vm-superinstructions` and `--vm-keyed-bytecode`; bounded
+  quadratic/cubic polynomial handler variants now ship as `--vm-handler-nonlinear`
+  (requiring `--vm-handler-diversify`) for `i8`–`i64` proven-defined binary handlers.
+  Additional multi-block fusion patterns and broader handler coverage need separate
+  semantic, retention and cost qualification.
 - **Bounded block duplication (merge-block duplication shipped):** `--block-duplicate`
   now clones eligible multi-predecessor merge blocks (3–48 instructions, strict SSA
   dominance), partitions incoming edges deterministically, repairs PHIs, and applies
@@ -173,14 +184,18 @@ measured costs for each addition.
   pointer identity, `memory(none)` contracts, startup boundaries, and existing
   module/table/entry budgets. Interposable/external aliases and EH-edge PHIs
   remain excluded.
-- Lazy first-use string decoding now ships via `--string-lazy` (requiring
+- Lazy first-use string decoding ships via `--string-lazy` (requiring
   `--string-enc`), using a lock-free atomic acquire/release state helper per string
   for closed-function strings (preserving escaping `'static` references, thread
   safety, and startup-ctor fallback for static tables and restrictive-memory
-  callers). Plaintext stays resident after first decode; **ephemeral stack-decoded
-  strings with zero-on-exit** (for short, strictly non-escaping local strings using
-  volatile/explicit zeroing on all normal and unwind exits) remain separate future
-  work requiring escape-analysis proofs and stack-usage bounds.
+  callers). **Ephemeral stack-decoded strings with volatile zero-on-exit** now ship
+  via mutually exclusive `--string-stack` (requiring `--string-enc`): for closed
+  internal/private byte strings used strictly as read-only non-capturing `nounwind`
+  call arguments, ciphertext stays immutable in `.rodata`, each call site decodes
+  into an alignment-preserving local stack buffer, and a volatile zeroing helper
+  wipes the buffer immediately after the call (falling back to startup ctor for
+  escaping or unwinding sites). Broadening stack decoding to unwinding calls via
+  EH cleanup pads remains separate future work.
 - Explicit wide-global selection extends string encryption to bounded local
   i16/i32 arrays for UTF-16/UTF-32 code units, without guessing which integer
   arrays are strings. Startup, TLS, shared-storage and function exclusions still
@@ -201,32 +216,32 @@ measured costs for each addition.
   cleanly in `--block-outline` when no single block qualifies. Broader intrinsics,
   multi-block fusion patterns and deeper/cyclic outlining regions still need
   separate semantic proofs and optimized native qualification.
-- **VM bytecode & handler hardening (planned):** encode private VM bytecode words
-  and constant immediates with a per-PC / rolling-key fetch decoder (eliminating
-  plaintext immutable bytecode tables on disk) and evaluate bounded nonlinear MBA
-  handler variants alongside existing linear `--vm-handler-diversify`. Keep the
-  existing ABI, memory/call boundaries, and budgets intact; measure dispatch
-  overhead and verify against held-out LLM/decompiler recovery without claiming
-  cryptographic secrecy.
-- **Bit-exact floating-point constant blinding (planned):** extend `--constant-blind`
-  to scalar IEEE-754 `float`/`double` literals via bit-exact `bitcast` to
-  `i32`/`i64` -> existing pure tied-register integer blinding -> `bitcast` back.
-  This preserves NaN payloads, `-0.0`, and subnormals without touching FP
-  arithmetic or exception flags (distinct from lossy int-to-float carriers);
-  qualify native register/move cost and retention across x86-64 and AArch64.
-- **Inter-procedural internal argument/return encoding & parameter packing (planned):**
-  for strictly private/internal, non-address-taken functions with known call sites
-  and ordinary calling conventions, evaluate seeded scalar argument/return
-  encoding (e.g., affine/XOR masking or packing adjacent narrow scalars into wider
-  registers) so callers and callees cannot be summarized independently by
-  decompilers/LLMs. Public ABI, variadics, EH/unwind, and indirect/callback
-  targets remain untouched; gate on low call overhead and held-out LLM impact.
-- **Data/state-coupled opaque predicates & distributed flattening (planned):**
-  upgrade `--opaque-predicates` beyond textbook quadratic-residue formulas by
-  coupling selected guards to live program/rolling-key invariants, and extend
-  `--flatten-keyed` to split single-hub dispatchers into 2–3 mutually chained
-  keyed dispatchers to resist single-switch unflatteners within bounded stack and
-  runtime budgets.
+- **VM bytecode & handler hardening (shipped):** `--vm-keyed-bytecode` (requiring
+  `--virtualize`) encodes all sixteen `i32` words of every private VM bytecode
+  record with per-PC/per-word keys and blinds scalar VM integer constants through
+  pure register barriers (removing plaintext bytecode tables and scalar literals
+  on disk), while `--vm-handler-nonlinear` (requiring `--vm-handler-diversify`)
+  upgrades `i8`–`i64` diversified binary handlers to quadratic-encode/cubic-inverse
+  polynomial MBA. Both preserve existing ABI, memory/call boundaries, and VM
+  budgets without claiming cryptographic secrecy; runtime cost and held-out LLM
+  impact remain measurable tradeoffs.
+- **Bit-exact floating-point constant blinding (shipped):** `--constant-blind-fp`
+  (requiring `--constant-blind`) extends blinding to scalar IEEE-754 `float`/`double`
+  literals via bit-exact `bitcast` to `i32`/`i64` -> tied-register integer blinding
+  -> `bitcast` back, preserving NaN payloads, `-0.0`, and subnormals without
+  touching FP arithmetic or exception flags across x86-64 and AArch64.
+- **Inter-procedural internal argument/return encoding (shipped; parameter packing deferred):**
+  `--arg-encode` bijectively encodes scalar `i32`/`i64` arguments and return values
+  across direct calls to strictly private/internal non-address-taken functions
+  (preserving public ABI, variadics, EH/unwind, `range`/ABI attributes, and
+  indirect/callback targets). Multi-parameter bit-packing into wider registers
+  remains future work gated on call overhead and held-out LLM impact.
+- **Data/state-coupled opaque predicates & distributed flattening (shipped):**
+  `--opaque-predicates-coupled` (requiring `--opaque-predicates`) replaces textbook
+  quadratic-residue guards with live-parameter affine, MBA-difference, and quadratic
+  identities mod `2^w` backed by a pure `memory(none)` tied-register entry barrier,
+  and `--flatten-distributed` (requiring `--flatten-keyed`) splits single-hub
+  flattening into 2–3 chained keyed dispatchers within bounded stack and IR budgets.
 - Bounded nonlinear polynomial MBA now ships as `--mba-nonlinear` (a mutually
   exclusive alternative to `--mba` and `--mba-advanced` for proven-defined `i8`–`i64`
   operations). Broader nonlinear/algebraic encodings remain subject to the same
@@ -249,10 +264,11 @@ measured costs for each addition.
 - Function wrappers, parameter packing and calling-convention diversification
   need a demonstrated benefit beyond existing outlining/cloning/indirect calls,
   with preserved public ABI and controlled stack/call overhead.
-- Bounded per-invocation rolling-key dispatcher state encoding now ships via
+- Bounded per-invocation rolling-key dispatcher state encoding ships via
   `--flatten-keyed` (requiring `--control-flow-flatten`), using stack-local
   key/state slots and pure tied-register barriers without globals or volatile
-  loads. Distributed multi-dispatcher layouts remain future work.
+  loads; distributed 2–3-dispatcher chaining now ships via `--flatten-distributed`
+  (requiring `--flatten-keyed`).
 - Bounded module function-order permutation and dependency-preserving pure SSA
   instruction scheduling now ship via `--shuffle-layout` (requiring
   `--shuffle-blocks`), preserving COMDAT/ODR, constructor ordering, and policy
@@ -330,10 +346,9 @@ establishes source-reuse clearance for external files.
   `--randomize-section-names`, `--jitter-section-sizes`) are qualified alone and
   composed in one atomic transaction, preserving checksums, layout invariants,
   and unrelated bytes while rejecting signed, managed, malformed, and system
-  images. **Exposing these three already-qualified PE operations to C/C++ and
-  standalone Windows binaries** (for example via a dedicated `lyra pe` subcommand
-  reusing `src/pe.rs` without bypassing signing/safety refusals) is planned so
-  non-Cargo Windows workflows have parity. Further PE metadata rewrites (such as
+  images. Standalone and C/C++ Windows binaries now have parity through the
+  dedicated `lyra pe` subcommand reusing `src/pe.rs` with the same signing/safety
+  refusals and transactional output guarantees. Further PE metadata rewrites (such as
   debug-directory, export/import, or section-table restructuring) remain out of
   scope until individually specified and qualified against native Windows loaders.
 

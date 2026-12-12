@@ -276,20 +276,21 @@ fn main() -> Result<()> {
             match (
                 args.passes.vm_superinstructions,
                 args.passes.vm_handler_diversify,
+                args.passes.vm_handler_nonlinear,
                 args.passes.vm_keyed_bytecode,
             ) {
-                (true, true, true) => {
-                    "VM Virtualization (super-instructions, handler diversification, keyed bytecode)"
-                }
-                (true, true, false) => {
-                    "VM Virtualization (super-instructions, handler diversification)"
-                }
-                (true, false, true) => "VM Virtualization (super-instructions, keyed bytecode)",
-                (true, false, false) => "VM Virtualization (super-instructions)",
-                (false, true, true) => "VM Virtualization (handler diversification, keyed bytecode)",
-                (false, true, false) => "VM Virtualization (handler diversification)",
-                (false, false, true) => "VM Virtualization (keyed bytecode)",
-                (false, false, false) => "VM Virtualization",
+                (true, true, true, true) => "VM Virtualization (super-instructions, nonlinear handlers, keyed bytecode)",
+                (true, true, true, false) => "VM Virtualization (super-instructions, nonlinear handlers)",
+                (true, true, false, true) => "VM Virtualization (super-instructions, handler diversification, keyed bytecode)",
+                (true, true, false, false) => "VM Virtualization (super-instructions, handler diversification)",
+                (true, false, _, true) => "VM Virtualization (super-instructions, keyed bytecode)",
+                (true, false, _, false) => "VM Virtualization (super-instructions)",
+                (false, true, true, true) => "VM Virtualization (nonlinear handlers, keyed bytecode)",
+                (false, true, true, false) => "VM Virtualization (nonlinear handlers)",
+                (false, true, false, true) => "VM Virtualization (handler diversification, keyed bytecode)",
+                (false, true, false, false) => "VM Virtualization (handler diversification)",
+                (false, false, _, true) => "VM Virtualization (keyed bytecode)",
+                (false, false, _, false) => "VM Virtualization",
             },
         );
     }
@@ -1148,7 +1149,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1160,6 +1161,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.virtualize,
         flags.vm_superinstructions,
         flags.vm_handler_diversify,
+        flags.vm_handler_nonlinear,
         flags.vm_keyed_bytecode,
         flags.function_clone,
         flags.function_merge,
