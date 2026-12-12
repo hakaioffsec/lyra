@@ -1,0 +1,230 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Dry-run release tag (defaults to v<Cargo.toml version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  CARGO_BUILD_JOBS: '4'
+
+jobs:
+  build:
+    name: Release (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: windows-x86_64-msvc
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    env:
+      LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release tag
+        id: release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          sys.path.insert(0, 'scripts')
+          import package_release as pr
+
+          meta = pr.read_cargo_metadata()
+          ref = os.environ.get('GITHUB_REF', '')
+          if ref.startswith('refs/tags/'):
+              tag = ref.removeprefix('refs/tags/')
+              pr.validate_tag(tag, meta['version'], allow_mismatch=False)
+          else:
+              tag = os.environ.get('INPUT_TAG', '').strip() or f"v{meta['version']}"
+              pr.validate_tag(tag, meta['version'], allow_mismatch=True)
+          print(f'tag={tag}')
+          PY
+
+      - name: Identify pinned source download
+        id: llvm_source
+        run: python -c "import sys; sys.path.insert(0, 'scripts'); from build_llvm import SHA256; print('sha256=' + SHA256)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned LLVM source download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lyra-toolchain/downloads/llvm-project-*.src.tar.xz
+          key: llvm-source-${{ runner.os }}-${{ steps.llvm_source.outputs.sha256 }}
+
+      - name: Install and verify native toolchains
+        timeout-minutes: 45
+        run: |
+          mkdir -p "$RUNNER_TEMP/lyra-release-logs"
+          python scripts/setup_ci.py 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/setup.log"
+
+      - name: Cache Cargo downloads only
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ matrix.platform }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ matrix.platform }}-
+
+      - name: Fetch locked dependencies
+        timeout-minutes: 15
+        run: |
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET"
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_project/Cargo.toml
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_dll_project/Cargo.toml
+
+      - name: Build release binaries
+        timeout-minutes: 25
+        run: cargo build --release --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/build.log"
+
+      - name: Test release binaries
+        timeout-minutes: 20
+        run: cargo test --release --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/test.log"
+
+      - name: Qualify release binaries with smoke suite
+        timeout-minutes: 60
+        run: |
+          LYRA_BIN="$PWD/target/release/lyra"
+          if [[ "$LYRA_CI_EXPECTED_TARGET" == *windows* ]]; then
+            LYRA_BIN="${LYRA_BIN}.exe"
+          fi
+          python scripts/ci_smoke.py --suite smoke --lyra "$LYRA_BIN" --output "$RUNNER_TEMP/lyra-release-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/smoke.log"
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          ALLOW_MISMATCH: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          EXTRA=()
+          if [ "$ALLOW_MISMATCH" = "true" ]; then
+            EXTRA=(--allow-version-mismatch)
+          fi
+          python scripts/package_release.py package \
+            --tag "$RELEASE_TAG" \
+            --target "$LYRA_CI_EXPECTED_TARGET" \
+            --bin-dir "$PWD/target/release" \
+            --output-dir "$RUNNER_TEMP/lyra-dist" \
+            --git-sha "$GITHUB_SHA" \
+            "${EXTRA[@]}"
+
+      - name: Upload platform release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ runner.temp }}/lyra-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Download platform release archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/lyra-release-assets
+          merge-multiple: true
+
+      - name: Generate combined checksums and release notes
+        id: release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          RELEASE_TAG=$(python - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          import package_release as pr
+          ref = os.environ.get('GITHUB_REF', '')
+          if ref.startswith('refs/tags/'):
+              print(ref.removeprefix('refs/tags/'))
+          else:
+              meta = pr.read_cargo_metadata()
+              print(os.environ.get('INPUT_TAG', '').strip() or f"v{meta['version']}")
+          PY
+          )
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          python scripts/package_release.py checksums \
+            --input-dir "$RUNNER_TEMP/lyra-release-assets" \
+            --output "$RUNNER_TEMP/lyra-release-assets/SHA256SUMS.txt"
+          python scripts/package_release.py notes \
+            --tag "$RELEASE_TAG" \
+            --changelog CHANGELOG.md \
+            --output "$RUNNER_TEMP/release-notes.md"
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle-${{ steps.release.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/lyra-release-assets/
+            ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          PRERELEASE=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            "$RUNNER_TEMP/lyra-release-assets/"*.tar.gz \
+            "$RUNNER_TEMP/lyra-release-assets/"*.zip \
+            "$RUNNER_TEMP/lyra-release-assets/SHA256SUMS.txt" \
+            --title "Lyra $RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${PRERELEASE[@]}"

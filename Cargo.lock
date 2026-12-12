@@ -293,7 +293,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lyra"
+name = "lyra-ir"
 version = "0.1.0"
 dependencies = [
  "anyhow",

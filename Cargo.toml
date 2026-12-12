@@ -1,11 +1,15 @@
 [package]
-name = "lyra"
+name = "lyra-ir"
 version = "0.1.0"
 authors = ["Lyra Contributors"]
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "LLVM-based code obfuscator for Rust, C and C++"
 readme = "README.md"
+repository = "https://github.com/hakaioffsec/lyra"
+homepage = "https://github.com/hakaioffsec/lyra"
+documentation = "https://github.com/hakaioffsec/lyra#readme"
+default-run = "lyra"
 keywords = [
     "obfuscation",
     "llvm",
@@ -14,6 +18,30 @@ keywords = [
     "protection",
 ]
 categories = ["development-tools", "command-line-utilities"]
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/build.rs",
+    "/src/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/LICENSE-EXCEPTION.md",
+    "/patches/**",
+    "/scripts/build_llvm.py",
+    "/scripts/clang_sdk.py",
+    "/scripts/clang_driver_regress.py",
+    "/tests/llvm23_static_alloca.ir",
+    "/tests/llvm23_nonstatic_control.ir",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/lyra-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "lyra-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [[bin]]
 name = "lyra"
