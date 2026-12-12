@@ -15,14 +15,140 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
+/// Built-in curated pass presets shared across Cargo, `lyra ir`, `lyra cc`, and `lyra cmake`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preset {
+    /// Practical low-overhead hardening: data, structural, arithmetic, and constant blinding without VM or flattening.
+    Balanced,
+    /// All 17 non-import passes with advanced linear MBA and all compatible hardening modifiers.
+    MaxAdvanced,
+    /// All 17 non-import passes with nonlinear polynomial MBA and all compatible hardening modifiers.
+    MaxNonlinear,
+    /// Focused VM virtualization (super-instructions, nonlinear handlers, keyed bytecode) plus data and constant blinding.
+    VmHardened,
+}
+
+impl Preset {
+    pub(crate) fn passes(self) -> &'static [&'static str] {
+        match self {
+            Preset::Balanced => &[
+                "array-encode",
+                "string-enc",
+                "string-lazy",
+                "function-clone",
+                "function-merge",
+                "function-merge-heterogeneous",
+                "arg-encode",
+                "arg-pack",
+                "block-outline",
+                "opaque-predicates",
+                "opaque-predicates-coupled",
+                "shuffle-blocks",
+                "shuffle-layout",
+                "indirect-global",
+                "indirect-global-extended",
+                "indirect-call",
+                "gep-offset",
+                "gep-dynamic",
+                "mba-advanced",
+                "constant-blind",
+                "constant-blind-fp",
+            ],
+            Preset::MaxAdvanced => &[
+                "array-encode",
+                "string-enc",
+                "string-lazy",
+                "virtualize",
+                "vm-superinstructions",
+                "vm-handler-diversify",
+                "vm-handler-nonlinear",
+                "vm-keyed-bytecode",
+                "function-clone",
+                "function-merge",
+                "function-merge-heterogeneous",
+                "arg-encode",
+                "arg-pack",
+                "block-outline",
+                "block-duplicate",
+                "opaque-predicates",
+                "opaque-predicates-coupled",
+                "control-flow-flatten",
+                "flatten-keyed",
+                "flatten-distributed",
+                "shuffle-blocks",
+                "shuffle-layout",
+                "indirect-branch",
+                "indirect-global",
+                "indirect-global-extended",
+                "indirect-call",
+                "gep-offset",
+                "gep-dynamic",
+                "mba-advanced",
+                "constant-blind",
+                "constant-blind-fp",
+            ],
+            Preset::MaxNonlinear => &[
+                "array-encode",
+                "string-enc",
+                "string-lazy",
+                "virtualize",
+                "vm-superinstructions",
+                "vm-handler-diversify",
+                "vm-handler-nonlinear",
+                "vm-keyed-bytecode",
+                "function-clone",
+                "function-merge",
+                "function-merge-heterogeneous",
+                "arg-encode",
+                "arg-pack",
+                "block-outline",
+                "block-duplicate",
+                "opaque-predicates",
+                "opaque-predicates-coupled",
+                "control-flow-flatten",
+                "flatten-keyed",
+                "flatten-distributed",
+                "shuffle-blocks",
+                "shuffle-layout",
+                "indirect-branch",
+                "indirect-global",
+                "indirect-global-extended",
+                "indirect-call",
+                "gep-offset",
+                "gep-dynamic",
+                "mba-nonlinear",
+                "constant-blind",
+                "constant-blind-fp",
+            ],
+            Preset::VmHardened => &[
+                "array-encode",
+                "string-enc",
+                "string-lazy",
+                "virtualize",
+                "vm-superinstructions",
+                "vm-handler-diversify",
+                "vm-handler-nonlinear",
+                "vm-keyed-bytecode",
+                "constant-blind",
+                "constant-blind-fp",
+            ],
+        }
+    }
+}
+
 /// The shared opt-in IR pass configuration for every frontend.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct PassOptions {
     /// Load a bounded version-1 JSON pass profile; CLI options add to its policy.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "preset")]
     pub(crate) profile: Option<PathBuf>,
     #[arg(skip)]
     profile_resolved: bool,
+    /// Enable a built-in curated pass preset; additive CLI options combine with it.
+    #[arg(long, value_enum, conflicts_with = "profile")]
+    pub(crate) preset: Option<Preset>,
+    #[arg(skip)]
+    preset_resolved: bool,
     /// Select exact UTF-8 LLVM linkage names (repeatable; empty means all).
     #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
     pub(crate) include_function: Vec<String>,
@@ -148,6 +274,14 @@ impl PassOptions {
             self.profile.is_none() || self.profile_resolved,
             "resolve the public profile before processing IR"
         );
+        anyhow::ensure!(
+            self.preset.is_none() || self.preset_resolved,
+            "resolve the built-in preset before processing IR"
+        );
+        anyhow::ensure!(
+            !(self.profile.is_some() && self.preset.is_some()),
+            "--preset and --profile are mutually exclusive"
+        );
         crate::selection::validate_names(&self.include_function)?;
         crate::selection::validate_names(&self.exclude_function)?;
         crate::selection::validate_wide_names(&self.wide_string_global)?;
@@ -238,6 +372,35 @@ impl PassOptions {
 
     /// Resolve once, then validate the additive union rather than either half.
     pub(crate) fn resolve_profile(&mut self, cli_seed: Option<u64>) -> Result<Option<u64>> {
+        anyhow::ensure!(
+            !(self.profile.is_some() && self.preset.is_some()),
+            "--preset and --profile are mutually exclusive"
+        );
+        if let Some(preset) = self.preset {
+            anyhow::ensure!(!self.preset_resolved, "preset already resolved");
+            crate::selection::validate_names(&self.include_function)?;
+            crate::selection::validate_names(&self.exclude_function)?;
+            crate::selection::validate_wide_names(&self.wide_string_global)?;
+            let mut flags: Vec<String> = preset
+                .passes()
+                .iter()
+                .map(|pass| format!("--{pass}"))
+                .collect();
+            flags.extend(self.internal_args());
+            #[derive(Parser)]
+            #[command(args_override_self = true)]
+            struct Resolved {
+                #[command(flatten)]
+                passes: PassOptions,
+            }
+            let mut resolved =
+                Resolved::try_parse_from(std::iter::once("preset".to_owned()).chain(flags))?.passes;
+            resolved.preset = Some(preset);
+            resolved.preset_resolved = true;
+            resolved.validate()?;
+            *self = resolved;
+            return Ok(cli_seed);
+        }
         let Some(path) = &self.profile else {
             self.validate()?;
             return Ok(cli_seed);
@@ -340,6 +503,13 @@ impl PassOptions {
             (self.constant_blind, "--constant-blind"),
             (self.constant_blind_fp, "--constant-blind-fp"),
         ]
+    }
+
+    pub(crate) fn enabled_pass_names(&self) -> Vec<&'static str> {
+        self.switches()
+            .into_iter()
+            .filter_map(|(enabled, flag)| enabled.then_some(&flag[2..]))
+            .collect()
     }
 
     pub(crate) fn internal_args(&self) -> Vec<String> {
@@ -1478,5 +1648,66 @@ entry:
         ])
         .unwrap();
         assert!(nl.passes.mba_nonlinear && !nl.passes.mba && !nl.passes.mba_advanced);
+
+        // Built-in presets resolve cleanly across all four variants and never leak --preset into internal_args.
+        for (name, expect_vm, expect_flatten, expect_nl) in [
+            ("balanced", false, false, false),
+            ("max-advanced", true, true, false),
+            ("max-nonlinear", true, true, true),
+            ("vm-hardened", true, false, false),
+        ] {
+            let mut parsed = IrArgs::try_parse_from([
+                "lyra ir",
+                "--input",
+                "input.ll",
+                "--output",
+                "output.ll",
+                "--preset",
+                name,
+                "--exclude-function=keep_me",
+                "--seed",
+                "42",
+            ])
+            .unwrap();
+            assert_eq!(
+                parsed.passes.resolve_profile(parsed.seed).unwrap(),
+                Some(42)
+            );
+            assert_eq!(parsed.passes.virtualize, expect_vm);
+            assert_eq!(parsed.passes.control_flow_flatten, expect_flatten);
+            assert_eq!(parsed.passes.mba_nonlinear, expect_nl);
+            assert_eq!(parsed.passes.exclude_function, vec!["keep_me"]);
+            let internal = parsed.passes.internal_args();
+            assert!(!internal.iter().any(|arg| arg.starts_with("--preset")));
+            assert!(internal.iter().any(|arg| arg == "--constant-blind-fp"));
+        }
+
+        // Conflicting CLI pass against a preset is rejected during resolution.
+        let mut conflict = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            "input.ll",
+            "--output",
+            "output.ll",
+            "--preset",
+            "max-advanced",
+            "--mba-nonlinear",
+        ])
+        .unwrap();
+        assert!(conflict.passes.resolve_profile(None).is_err());
+
+        // --preset and --profile are mutually exclusive at CLI parse time.
+        assert!(IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            "input.ll",
+            "--output",
+            "output.ll",
+            "--preset",
+            "balanced",
+            "--profile",
+            "profile.json",
+        ])
+        .is_err());
     }
 }
