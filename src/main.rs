@@ -297,6 +297,9 @@ fn main() -> Result<()> {
     if args.passes.function_merge {
         passes.push("Selective Function Merging");
     }
+    if args.passes.arg_encode {
+        passes.push("Argument/Return Encoding");
+    }
     if args.passes.block_outline {
         passes.push("Block Outlining");
     }
@@ -1137,7 +1140,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1151,6 +1154,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.vm_keyed_bytecode,
         flags.function_clone,
         flags.function_merge,
+        flags.arg_encode,
         flags.block_outline,
         flags.block_duplicate,
         flags.opaque_predicates,
@@ -1534,6 +1538,7 @@ mod tests {
             "--vm-superinstructions",
             "--vm-handler-diversify",
             "--vm-keyed-bytecode",
+            "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
             "--shuffle-blocks",
@@ -1560,6 +1565,7 @@ mod tests {
                 && parsed.vm_superinstructions
                 && parsed.vm_handler_diversify
                 && parsed.vm_keyed_bytecode
+                && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
                 && parsed.shuffle_blocks

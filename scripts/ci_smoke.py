@@ -2724,7 +2724,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2916,6 +2916,11 @@ def main():
                 from function_merge_smoke import run_suite as run_function_merge_suite
                 run_function_merge_suite(runner, cost_runs=args.function_merge_cost_runs)
                 if args.suite == "function-merge":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("arg-encode", "smoke", "full"):
+                from arg_encode_smoke import run_suite as run_arg_encode_suite
+                run_arg_encode_suite(runner)
+                if args.suite == "arg-encode":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("outline-regions", "smoke", "full"):
                 from outline_regions_smoke import run_suite as run_outline_regions_suite
