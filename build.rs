@@ -62,6 +62,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/block_duplicate.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_clone.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/function_merge.cpp");
+    println!("cargo:rerun-if-changed=src/obfuscator/arg_encode.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/control_flow_flatten.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/virtualization.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/import_obfuscation.cpp");
@@ -81,6 +82,7 @@ fn main() {
         .file("src/obfuscator/block_duplicate.cpp")
         .file("src/obfuscator/function_clone.cpp")
         .file("src/obfuscator/function_merge.cpp")
+        .file("src/obfuscator/arg_encode.cpp")
         .file("src/obfuscator/control_flow_flatten.cpp")
         .file("src/obfuscator/virtualization.cpp")
         .file("src/obfuscator/import_obfuscation.cpp")

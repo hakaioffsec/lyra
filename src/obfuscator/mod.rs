@@ -17,6 +17,7 @@
 // opaque predicates mask existing conditions without shared-global BCF or fake edges.
 
 pub mod advanced_mba;
+pub mod arg_encode;
 pub mod array_encoding;
 pub mod block_duplicate;
 pub mod block_outline;
@@ -89,6 +90,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_function_merge(&mut self) -> Result<()> {
         function_merge::apply(self.context, &mut self.module)?;
+        Ok(())
+    }
+
+    pub fn apply_arg_encode(&mut self) -> Result<()> {
+        arg_encode::apply(self.context, &mut self.module)?;
         Ok(())
     }
 

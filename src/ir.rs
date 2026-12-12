@@ -65,6 +65,9 @@ pub(crate) struct PassOptions {
     /// Merge compatible local non-address-taken functions behind a seeded dispatcher.
     #[arg(long)]
     pub(crate) function_merge: bool,
+    /// Bijectively encode scalar i32/i64 arguments and return values across direct local calls.
+    #[arg(long)]
+    pub(crate) arg_encode: bool,
     /// Outline at most one eligible acyclic block per function.
     #[arg(long)]
     pub(crate) block_outline: bool,
@@ -247,7 +250,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 28] {
+    fn switches(&self) -> [(bool, &'static str); 29] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -259,6 +262,7 @@ impl PassOptions {
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
+            (self.arg_encode, "--arg-encode"),
             (self.block_outline, "--block-outline"),
             (self.block_duplicate, "--block-duplicate"),
             (self.opaque_predicates, "--opaque-predicates"),
@@ -571,6 +575,11 @@ fn process_file_as(
         obfuscator
             .apply_function_merge()
             .context("Selective function merging failed")?;
+    }
+    if passes.arg_encode {
+        obfuscator
+            .apply_arg_encode()
+            .context("Argument/return encoding failed")?;
     }
     if passes.block_outline {
         obfuscator

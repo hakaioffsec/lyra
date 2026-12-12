@@ -462,6 +462,7 @@ mean every function will be transformed.
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
 | `--function-merge` | Combine compatible local non-address-taken functions behind a seeded dispatcher. |
+| `--arg-encode` | Bijectively encode scalar `i32`/`i64` arguments and return values across direct local calls. |
 | `--block-outline` | Move eligible single-block or bounded acyclic multi-block regions into separate helper functions. |
 | `--block-duplicate` | Duplicate eligible multi-predecessor merge blocks across split incoming edges with bounded copy diversification. |
 | `--opaque-predicates` | Add known-outcome arithmetic guards to existing conditions. |
