@@ -210,7 +210,7 @@ fn validate_directories(source: &Path, build: &Path) -> Result<(PathBuf, PathBuf
     );
     let canonical_source = dunce::canonicalize(source)
         .with_context(|| format!("resolve CMake source directory {}", source.display()))?;
-    let resolved_build = ir::resolve_destination_path(build)?;
+    let resolved_build = dunce::simplified(&ir::resolve_destination_path(build)?).to_path_buf();
     ensure!(
         canonical_source != resolved_build,
         "lyra cmake requires an out-of-source --build directory distinct from --source ({})",
