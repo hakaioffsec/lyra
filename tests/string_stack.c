@@ -4,17 +4,27 @@
 #include <stdio.h>
 #include <string.h>
 
-static int check_token(const char *input) {
-    return strcmp(input, "LYRA_STACK_SECRET_7741") == 0 ? 1 : 0;
-}
+/* File-scope static const arrays emit internal non-COMDAT storage on MSVC as
+ * well as ELF/Mach-O (bare literals on MSVC use linkonce_odr COMDATs that
+ * string encryption intentionally preserves untouched). */
+static const char ss_secret[] = "LYRA_STACK_SECRET_7741";
+static const char ss_copy[] = "LYRA_STACK_COPY_8822";
+static const char ss_banner[] = "LYRA_STACK_BANNER_9933";
 
-int main(void) {
+int main(int argc, char **argv) {
     char copy[32];
+    char probe[32];
     memset(copy, 0, sizeof(copy));
-    memcpy(copy, "LYRA_STACK_COPY_8822", 21);
-    int matched = check_token("LYRA_STACK_SECRET_7741");
-    int missed = check_token("WRONG");
-    size_t len = strlen("LYRA_STACK_LEN_9933");
-    printf("stack_ok matched=%d missed=%d len=%zu copy=%s\n", matched, missed, len, copy);
+    memset(probe, 0, sizeof(probe));
+    memcpy(copy, ss_copy, sizeof(ss_copy));
+    memcpy(probe, ss_secret, sizeof(ss_secret));
+    if (argc > 99 && argv != NULL && argv[0] != NULL) {
+        probe[0] = argv[0][0];
+    }
+    int matched = strcmp(probe, ss_secret) == 0 ? 1 : 0;
+    probe[0] ^= 1;
+    int missed = strcmp(probe, ss_secret) == 0 ? 1 : 0;
+    puts(ss_banner);
+    printf("stack_ok matched=%d missed=%d copy=%s\n", matched, missed, copy);
     return 0;
 }

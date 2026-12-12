@@ -11,7 +11,7 @@ from ci_smoke import EXE, ROOT, coverage_passes, require
 CANARIES = (
     b"LYRA_STACK_SECRET_7741",
     b"LYRA_STACK_COPY_8822",
-    b"LYRA_STACK_LEN_9933",
+    b"LYRA_STACK_BANNER_9933",
 )
 
 
@@ -117,7 +117,7 @@ def run_suite(runner):
         obj = directory / "plain.o"
         _compile_unit(runner, directory, "plain", [], src, obj, use_lyra=False)
         baseline_stdout = _link_and_run(runner, directory, "plain", obj)
-        require(baseline_stdout == b"stack_ok matched=1 missed=0 len=19 copy=LYRA_STACK_COPY_8822\n",
+        require(baseline_stdout == b"LYRA_STACK_BANNER_9933\nstack_ok matched=1 missed=0 copy=LYRA_STACK_COPY_8822\n",
                 f"unexpected baseline: {baseline_stdout!r}")
 
     if not runner.case("string-stack/plain", run_plain):
