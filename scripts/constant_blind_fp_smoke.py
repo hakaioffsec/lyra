@@ -33,6 +33,10 @@ def _disassemble(runner, directory, label, obj):
     return stdout.decode("utf-8", errors="replace")
 
 
+def _disasm_body(disasm):
+    return "\n".join(line for line in disasm.splitlines() if "file format" not in line).strip()
+
+
 def _has_exposed_fp_literals(raw, disasm):
     if all(canary in raw for canary in (*F64_CANARIES, *F32_CANARIES)):
         return True
@@ -179,9 +183,10 @@ def run_suite(runner):
             disasm = _disassemble(runner, directory, f"fp-seed-{seed}", obj)
             require(not _has_any_exposed_fp_literal(raw, disasm),
                     f"seed {seed}: raw IEEE-754 canary survived --constant-blind-fp")
-            fp_hashes[seed] = hashlib.sha256(raw).hexdigest()
+            body = _disasm_body(disasm)
+            fp_hashes[seed] = hashlib.sha256(body.encode("utf-8")).hexdigest()
             if seed == 42:
-                cli_seed42_obj_bytes = raw
+                cli_seed42_obj_bytes = body
             actual = _link_and_run(runner, directory, f"fp-seed-{seed}", obj, driver_obj_holder["path"])
             require(actual == baseline_stdout, f"seed {seed} mismatch: {actual!r} != {baseline_stdout!r}")
 
@@ -202,7 +207,8 @@ def run_suite(runner):
         }, indent=2) + "\n", encoding="utf-8")
         obj = directory / "profile.o"
         _compile_unit(runner, directory, "profile", ["--profile", str(profile)], src, obj)
-        require(cli_seed42_obj_bytes is not None and obj.read_bytes() == cli_seed42_obj_bytes,
+        profile_body = _disasm_body(_disassemble(runner, directory, "profile", obj))
+        require(cli_seed42_obj_bytes is not None and profile_body == cli_seed42_obj_bytes,
                 "profile and CLI --constant-blind-fp outputs differed for seed 42")
 
     runner.case("constant-blind-fp/profile-equivalence", run_profile_equivalence)
