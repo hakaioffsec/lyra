@@ -15,6 +15,16 @@ CANARIES = (
 )
 
 
+def _disasm_body(runner, directory, label, obj):
+    stdout, _ = runner.run(
+        directory, label + "-disasm",
+        [runner.llvm_bin / ("llvm-objdump" + EXE), "--disassemble", obj],
+        cwd=directory, timeout=30, capture=True,
+    )
+    text = stdout.decode("utf-8", errors="replace")
+    return "\n".join(line for line in text.splitlines() if "file format" not in line).strip()
+
+
 def _clang_flags(runner):
     if os.name == "nt":
         return (runner.llvm_bin / "clang-cl.exe", ["/nologo", "/O2", "/c"])
@@ -129,9 +139,10 @@ def run_suite(runner):
             raw = obj.read_bytes()
             for canary in CANARIES:
                 require(canary not in raw, f"seed {seed}: plaintext canary {canary!r} survived")
-            seed_hashes[seed] = hashlib.sha256(raw).hexdigest()
+            body = _disasm_body(runner, directory, f"stack-seed-{seed}", obj)
+            seed_hashes[seed] = hashlib.sha256(body.encode("utf-8")).hexdigest()
             if seed == 42:
-                cli_seed42_bytes = raw
+                cli_seed42_bytes = body
             actual = _link_and_run(runner, directory, f"stack-seed-{seed}", obj)
             require(actual == baseline_stdout, f"seed {seed} mismatch: {actual!r} != {baseline_stdout!r}")
 
@@ -152,7 +163,8 @@ def run_suite(runner):
         }, indent=2) + "\n", encoding="utf-8")
         obj = directory / "profile.o"
         _compile_unit(runner, directory, "profile", ["--profile", str(profile)], src, obj)
-        require(cli_seed42_bytes is not None and obj.read_bytes() == cli_seed42_bytes,
+        profile_body = _disasm_body(runner, directory, "profile", obj)
+        require(cli_seed42_bytes is not None and profile_body == cli_seed42_bytes,
                 "profile and CLI --string-stack outputs differed for seed 42")
 
     runner.case("string-stack/profile-equivalence", run_profile_equivalence)
