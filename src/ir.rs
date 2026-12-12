@@ -45,8 +45,11 @@ pub(crate) struct PassOptions {
     #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
     pub(crate) wide_string_global: Vec<String>,
     /// Decode eligible encrypted strings lazily on first use with atomic sync; requires --string-enc.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "string_stack")]
     pub(crate) string_lazy: bool,
+    /// Decode eligible non-escaping short byte strings onto the stack and volatile-zero after use; requires --string-enc.
+    #[arg(long, conflicts_with = "string_lazy")]
+    pub(crate) string_stack: bool,
     /// Interpret eligible bounded functions as seeded instruction bytecode.
     #[arg(long)]
     pub(crate) virtualize: bool,
@@ -143,6 +146,14 @@ impl PassOptions {
         anyhow::ensure!(
             !self.string_lazy || self.string_enc,
             "--string-lazy requires --string-enc"
+        );
+        anyhow::ensure!(
+            !self.string_stack || self.string_enc,
+            "--string-stack requires --string-enc"
+        );
+        anyhow::ensure!(
+            !(self.string_lazy && self.string_stack),
+            "--string-lazy and --string-stack are mutually exclusive"
         );
         anyhow::ensure!(
             usize::from(self.mba)
@@ -257,12 +268,13 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 30] {
+    fn switches(&self) -> [(bool, &'static str); 31] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
             (self.string_enc, "--string-enc"),
             (self.string_lazy, "--string-lazy"),
+            (self.string_stack, "--string-stack"),
             (self.virtualize, "--virtualize"),
             (self.vm_superinstructions, "--vm-superinstructions"),
             (self.vm_handler_diversify, "--vm-handler-diversify"),
@@ -562,7 +574,11 @@ fn process_file_as(
     }
     if passes.string_enc {
         obfuscator
-            .apply_string_encryption(&passes.wide_string_global, passes.string_lazy)
+            .apply_string_encryption(
+                &passes.wide_string_global,
+                passes.string_lazy,
+                passes.string_stack,
+            )
             .context("String encryption failed")?;
     }
     if passes.virtualize {

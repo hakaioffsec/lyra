@@ -263,7 +263,9 @@ fn main() -> Result<()> {
         passes.push("Read-only Array Encoding");
     }
     if args.passes.string_enc {
-        passes.push(if args.passes.string_lazy {
+        passes.push(if args.passes.string_stack {
+            "String Encryption (stack)"
+        } else if args.passes.string_lazy {
             "String Encryption (lazy)"
         } else {
             "String Encryption"
@@ -1142,7 +1144,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, arg_encode={}, block_outline={}, block_duplicate={}, opaque_predicates={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1150,6 +1152,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.array_encode,
         flags.string_enc,
         flags.string_lazy,
+        flags.string_stack,
         flags.virtualize,
         flags.vm_superinstructions,
         flags.vm_handler_diversify,

@@ -458,7 +458,7 @@ mean every function will be transformed.
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
 | `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies. |
-| `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`). |
+| `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`, or ephemerally onto the stack with volatile zero-on-exit via `--string-stack`). |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
 | `--function-merge` | Combine compatible local non-address-taken functions behind a seeded dispatcher. |
