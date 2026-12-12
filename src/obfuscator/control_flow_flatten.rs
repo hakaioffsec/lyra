@@ -847,4 +847,231 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn safe_intrinsics_and_small_aggregates_flatten_with_native_equivalence() {
+        let ir = r#"
+            declare i32 @llvm.bswap.i32(i32)
+            declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+            declare i32 @llvm.cttz.i32(i32, i1 immarg)
+            declare i32 @llvm.fshl.i32(i32, i32, i32)
+            declare i32 @llvm.sadd.sat.i32(i32, i32)
+            declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+            declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg)
+
+            define i32 @bit_and_sat(i32 %x, i32 %y) {
+            entry:
+                %c = icmp sgt i32 %x, %y
+                br i1 %c, label %hi, label %lo
+            hi:
+                %sw = call i32 @llvm.bswap.i32(i32 %x)
+                %rot = call i32 @llvm.fshl.i32(i32 %sw, i32 %y, i32 7)
+                %lz = call i32 @llvm.ctlz.i32(i32 %rot, i1 false)
+                %h = call i32 @llvm.sadd.sat.i32(i32 %rot, i32 %lz)
+                br label %join
+            lo:
+                %tz = call i32 @llvm.cttz.i32(i32 %y, i1 false)
+                %l = call i32 @llvm.sadd.sat.i32(i32 %x, i32 %tz)
+                br label %join
+            join:
+                %r = phi i32 [ %h, %hi ], [ %l, %lo ]
+                ret i32 %r
+            }
+
+            define i32 @mem_transfer(i1 %copy, ptr %dst, ptr %src) {
+            entry:
+                br i1 %copy, label %do_copy, label %do_fill
+            do_copy:
+                call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+                br label %done
+            do_fill:
+                call void @llvm.memset.p0.i64(ptr %dst, i8 90, i64 8, i1 false)
+                br label %done
+            done:
+                %v = load i8, ptr %dst, align 1
+                %z = zext i8 %v to i32
+                ret i32 %z
+            }
+
+            define i64 @slice_pair_spill(i1 %choose, ptr %a, ptr %b, i64 %n) {
+            entry:
+                br i1 %choose, label %left, label %right
+            left:
+                %s0 = insertvalue { ptr, i64 } poison, ptr %a, 0
+                %s1 = insertvalue { ptr, i64 } %s0, i64 %n, 1
+                br label %join
+            right:
+                %n2 = add i64 %n, 1
+                %t0 = insertvalue { ptr, i64 } poison, ptr %b, 0
+                %t1 = insertvalue { ptr, i64 } %t0, i64 %n2, 1
+                br label %join
+            join:
+                %agg = phi { ptr, i64 } [ %s1, %left ], [ %t1, %right ]
+                %p = extractvalue { ptr, i64 } %agg, 0
+                %len = extractvalue { ptr, i64 } %agg, 1
+                %first = load i64, ptr %p, align 8
+                %sum = add i64 %first, %len
+                ret i64 %sum
+            }
+        "#;
+        for keyed in [false, true] {
+            for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+                for seed in [0, 1, 42] {
+                    let context = Context::create();
+                    let mut module = parse(&context, ir);
+                    util::set_native_test_target(&module);
+                    let baseline = module.clone();
+                    let reference = baseline.create_jit_execution_engine(level).unwrap();
+                    let stats = transform_with_options(
+                        &mut module,
+                        &mut StdRng::seed_from_u64(seed),
+                        keyed,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(stats.functions, 3);
+                    assert_eq!(opcode_count(&module, InstructionOpcode::Switch), 3);
+                    assert_eq!(opcode_count(&module, InstructionOpcode::Phi), 0);
+                    let engine = module.create_jit_execution_engine(level).unwrap();
+                    unsafe {
+                        type BitFn = unsafe extern "C" fn(i32, i32) -> i32;
+                        let ref_bit = reference.get_function::<BitFn>("bit_and_sat").unwrap();
+                        let obf_bit = engine.get_function::<BitFn>("bit_and_sat").unwrap();
+                        for (x, y) in [
+                            (0, 0),
+                            (1, 0),
+                            (i32::MAX, 100),
+                            (i32::MIN, -100),
+                            (0x12345678, 0x00ff00ff),
+                        ] {
+                            assert_eq!(obf_bit.call(x, y), ref_bit.call(x, y));
+                        }
+                        type MemFn = unsafe extern "C" fn(bool, *mut u8, *const u8) -> i32;
+                        let ref_mem = reference.get_function::<MemFn>("mem_transfer").unwrap();
+                        let obf_mem = engine.get_function::<MemFn>("mem_transfer").unwrap();
+                        let src = [11u8, 22, 33, 44, 55, 66, 77, 88];
+                        for copy in [false, true] {
+                            let mut dst_ref = [0u8; 8];
+                            let mut dst_obf = [0u8; 8];
+                            assert_eq!(
+                                obf_mem.call(copy, dst_obf.as_mut_ptr(), src.as_ptr()),
+                                ref_mem.call(copy, dst_ref.as_mut_ptr(), src.as_ptr())
+                            );
+                            assert_eq!(dst_obf, dst_ref);
+                        }
+                        type SliceFn =
+                            unsafe extern "C" fn(bool, *const i64, *const i64, i64) -> i64;
+                        let ref_slice = reference
+                            .get_function::<SliceFn>("slice_pair_spill")
+                            .unwrap();
+                        let obf_slice = engine.get_function::<SliceFn>("slice_pair_spill").unwrap();
+                        let a = 1000i64;
+                        let b = 2000i64;
+                        for choose in [false, true] {
+                            for n in [0i64, 7, -13] {
+                                assert_eq!(
+                                    obf_slice.call(choose, &a, &b, n),
+                                    ref_slice.call(choose, &a, &b, n)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_intrinsics_and_oversized_or_empty_aggregates_stay_intact() {
+        let context = Context::create();
+        let lifetime = r#"
+            declare void @llvm.lifetime.start.p0(ptr nocapture)
+            define i32 @candidate(i32 %x) {
+            entry:
+                %slot = alloca i32, align 4
+                call void @llvm.lifetime.start.p0(ptr %slot)
+                %c = icmp sgt i32 %x, 0
+                br i1 %c, label %yes, label %no
+            yes:
+                store i32 %x, ptr %slot
+                br label %join
+            no:
+                store i32 7, ptr %slot
+                br label %join
+            join:
+                %r = load i32, ptr %slot
+                ret i32 %r
+            }
+        "#;
+        let stacksave = r#"
+            declare ptr @llvm.stacksave.p0()
+            define i32 @candidate(i32 %x) {
+            entry:
+                %sp = call ptr @llvm.stacksave.p0()
+                %c = icmp sgt i32 %x, 0
+                br i1 %c, label %yes, label %no
+            yes:
+                br label %join
+            no:
+                br label %join
+            join:
+                %r = phi i32 [ %x, %yes ], [ 1, %no ]
+                ret i32 %r
+            }
+        "#;
+        let oversized_agg = r#"
+            define i64 @candidate(i1 %c, i64 %x) {
+            entry:
+                br i1 %c, label %yes, label %no
+            yes:
+                %a0 = insertvalue { i64, i64, i64 } zeroinitializer, i64 %x, 0
+                br label %join
+            no:
+                %b0 = insertvalue { i64, i64, i64 } zeroinitializer, i64 7, 1
+                br label %join
+            join:
+                %agg = phi { i64, i64, i64 } [ %a0, %yes ], [ %b0, %no ]
+                %r = extractvalue { i64, i64, i64 } %agg, 0
+                ret i64 %r
+            }
+        "#;
+        let empty_agg = r#"
+            define i32 @candidate(i1 %c) {
+            entry:
+                br i1 %c, label %yes, label %no
+            yes:
+                br label %join
+            no:
+                br label %join
+            join:
+                %agg = phi {} [ zeroinitializer, %yes ], [ zeroinitializer, %no ]
+                ret i32 1
+            }
+        "#;
+        for (source, expected_reason) in [
+            (lifetime, "unsafe_function"),
+            (stacksave, "unsafe_function"),
+            (oversized_agg, "unsupported_value"),
+            (empty_agg, "unsupported_value"),
+        ] {
+            let mut module = parse(&context, source);
+            util::set_native_test_target(&module);
+            let before = module.print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(0),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 0, "{expected_reason}");
+            assert_eq!(
+                counts.skip_reasons.get(expected_reason),
+                Some(&1),
+                "{expected_reason}: {:?}",
+                counts.skip_reasons
+            );
+            assert_eq!(module.print_to_string(), before, "{expected_reason}");
+        }
+    }
 }
