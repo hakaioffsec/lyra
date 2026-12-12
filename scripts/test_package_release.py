@@ -1,0 +1,94 @@
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for native release archive packaging and checksums."""
+
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+import package_release as pr
+
+
+class PackageReleaseTests(unittest.TestCase):
+    def test_validate_tag_matches_cargo_version(self):
+        meta = pr.read_cargo_metadata()
+        self.assertEqual(meta["package_name"], "lyra-ir")
+        pr.validate_tag(f"v{meta['version']}", meta["version"])
+        with self.assertRaises(ValueError):
+            pr.validate_tag("0.1.0", meta["version"])
+        with self.assertRaises(ValueError):
+            pr.validate_tag("v9.9.9", meta["version"])
+        pr.validate_tag("v9.9.9-rc.1", meta["version"], allow_mismatch=True)
+
+    def test_package_unix_tarball_and_windows_zip_layout(self):
+        meta = pr.read_cargo_metadata()
+        tag = f"v{meta['version']}"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            unix_bins = tmp_path / "unix-bins"
+            win_bins = tmp_path / "win-bins"
+            unix_bins.mkdir()
+            win_bins.mkdir()
+            for name in pr.BINARIES:
+                (unix_bins / name).write_bytes(f"elf-{name}".encode("utf-8"))
+                (win_bins / f"{name}.exe").write_bytes(f"pe-{name}".encode("utf-8"))
+
+            out_dir = tmp_path / "dist"
+            linux_tar = pr.package_release(
+                tag=tag,
+                target="x86_64-unknown-linux-gnu",
+                bin_dir=unix_bins,
+                output_dir=out_dir,
+                git_sha="deadbeef",
+            )
+            win_zip = pr.package_release(
+                tag=tag,
+                target="x86_64-pc-windows-msvc",
+                bin_dir=win_bins,
+                output_dir=out_dir,
+                git_sha="deadbeef",
+            )
+
+            self.assertEqual(linux_tar.name, f"lyra-{tag}-x86_64-unknown-linux-gnu.tar.gz")
+            self.assertEqual(win_zip.name, f"lyra-{tag}-x86_64-pc-windows-msvc.zip")
+
+            with tarfile.open(linux_tar, "r:gz") as tf:
+                names = set(tf.getnames())
+                prefix = f"lyra-{tag}-x86_64-unknown-linux-gnu"
+                for name in pr.BINARIES:
+                    self.assertIn(f"{prefix}/bin/{name}", names)
+                    self.assertEqual(tf.getmember(f"{prefix}/bin/{name}").mode, 0o755)
+                self.assertIn(f"{prefix}/LICENSE", names)
+                self.assertIn(f"{prefix}/LICENSE-EXCEPTION.md", names)
+                self.assertIn(f"{prefix}/scripts/build_llvm.py", names)
+                self.assertIn(f"{prefix}/patches/llvm23-static-alloca-unmerge.patch", names)
+                manifest = json.loads(tf.extractfile(f"{prefix}/MANIFEST.json").read().decode("utf-8"))
+                self.assertEqual(manifest["package_name"], "lyra-ir")
+                self.assertEqual(manifest["target"], "x86_64-unknown-linux-gnu")
+                self.assertEqual(len(manifest["binaries"]), 3)
+
+            with zipfile.ZipFile(win_zip, "r") as zf:
+                names = set(zf.namelist())
+                prefix = f"lyra-{tag}-x86_64-pc-windows-msvc"
+                for name in pr.BINARIES:
+                    self.assertIn(f"{prefix}/bin/{name}.exe", names)
+                self.assertIn(f"{prefix}/MANIFEST.json", names)
+
+            sums = out_dir / "SHA256SUMS.txt"
+            lines = pr.write_checksums(out_dir, sums)
+            self.assertEqual(len(lines), 2)
+            self.assertIn(linux_tar.name, sums.read_text(encoding="utf-8"))
+            self.assertIn(win_zip.name, sums.read_text(encoding="utf-8"))
+
+    def test_extract_release_notes_falls_back_to_unreleased(self):
+        notes = pr.extract_release_notes("v0.1.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("Frontends & Developer Experience", notes)
+        self.assertIn("LYRA_LLVM_BIN", notes)
+        self.assertIn("SHA256SUMS.txt", notes)
+
+
+if __name__ == "__main__":
+    unittest.main()

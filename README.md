@@ -8,7 +8,29 @@ Obfuscation changes representation; it does not guarantee secrecy or detection e
 ## Build and install
 
 Lyra requires **Rust 1.100.0**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6**
-SDK. The instructions below build LLVM from source, including Lyra's required
+SDK. You can install prebuilt Lyra binaries from GitHub Releases or build from
+source below; either way, runtime execution requires `LYRA_LLVM_BIN` pointing to
+a prepared LLVM 23.1.6 SDK (`scripts/build_llvm.py` and the required patches are
+bundled inside each release archive).
+
+### Prebuilt releases
+
+Tagged releases (`v*`) publish prebuilt archives for `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` on GitHub Releases along
+with `SHA256SUMS.txt`. Each archive keeps `lyra`, `lyra_linker`, and
+`lyra_wrapper` together in `bin/` alongside `scripts/build_llvm.py`, `patches/`,
+and `tests/llvm23_*` so you can prepare your local LLVM 23.1.6 SDK without
+cloning the repository.
+
+If published to crates.io as `lyra-ir`:
+
+- Prefer [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (`cargo binstall lyra-ir`)
+  to fetch the prebuilt GitHub Release binaries directly.
+- Raw `cargo install lyra-ir` compiles the native C++/LLVM bridges from source
+  and requires `LLVM_SYS_231_PREFIX` pointing to an already-prepared LLVM 23.1.6
+  SDK (plus static MSVC CRT flags on Windows).
+
+The instructions below build LLVM from source, including Lyra's required
 compiler patches. You do **not** need an existing LLVM installation for this route.
 
 ### What the LLVM directories mean
