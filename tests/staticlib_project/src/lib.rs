@@ -87,6 +87,7 @@ pub extern "C" fn static_caught_unwind() -> u32 {
 }
 
 #[cfg(feature = "imports")]
+#[link(name = "static_provider", kind = "dylib")]
 unsafe extern "C" {
     fn static_provider_anchor(value: u32) -> u32;
     fn static_provider_value(value: u32) -> u32;
