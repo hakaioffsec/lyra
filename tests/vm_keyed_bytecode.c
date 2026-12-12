@@ -20,6 +20,7 @@ uint64_t vm_keyed_dispatch(uint64_t x, uint64_t y, uint32_t mode) {
 
 uint32_t vm_keyed_loop(const uint32_t *buf, uint32_t len, uint32_t seed) {
     uint32_t acc = seed ^ 0x85EBCA6BU;
+#pragma clang loop vectorize(disable) unroll(disable)
     for (uint32_t i = 0; i < len; ++i) {
         uint32_t v = buf[i] + 0xC2B2AE35U;
         acc = ((acc << 5) | (acc >> 27)) ^ v;
