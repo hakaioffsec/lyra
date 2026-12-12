@@ -201,6 +201,7 @@ fn main() -> Result<()> {
     match raw.get(1).and_then(|arg| arg.to_str()) {
         Some("cc") => return clang::run(&raw[2..]),
         Some("ir") => return ir::run(&raw[2..]),
+        Some("pe") => return pe::run(&raw[2..]),
         Some("__obfuscate-ir") => return run_internal_obfuscate(&raw[2..]),
         _ => {}
     }
@@ -566,40 +567,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
                 seed: args.seed,
             },
         )?;
-        if let Some(rich) = report.rich {
-            match rich {
-                pe::RichOutcome::Absent => println!("[lyra] Rich header: absent; no Rich bytes changed"),
-                pe::RichOutcome::Stripped { offset, bytes } => println!(
-                    "[lyra] Rich header: stripped {bytes} bytes at file offset 0x{offset:x} (PE checksum updated: {})",
-                    report.checksum_updated,
-                ),
-            }
-        }
-        if let Some(sections) = report.sections {
-            println!(
-                "[lyra] PE section names: renamed {}/{} sections; preserved {} names (PE checksum updated: {})",
-                sections.renamed, sections.considered, sections.considered - sections.renamed,
-                report.checksum_updated,
-            );
-        }
-        if let Some(jitter) = report.jitter {
-            match jitter {
-                pe::JitterOutcome::Unchanged { reason } => {
-                    println!("[lyra] PE section-size jitter: unchanged ({reason})");
-                }
-                pe::JitterOutcome::Padded {
-                    section,
-                    old_raw_size,
-                    new_raw_size,
-                    bytes_added,
-                } => {
-                    println!(
-                        "[lyra] PE section-size jitter: added {bytes_added} bytes to section {section} (raw size {old_raw_size} -> {new_raw_size}; PE checksum updated: {})",
-                        report.checksum_updated,
-                    );
-                }
-            }
-        }
+        pe::print_report(&report);
     } else {
         if let Some(parent) = args.output.parent() {
             if !parent.as_os_str().is_empty() {

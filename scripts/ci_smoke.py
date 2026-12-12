@@ -843,6 +843,137 @@ class Runner:
             for kind in ("bin", "cdylib"):
                 self.pe_section_fixture(kind, sizes=True)
 
+    def pe_cli(self):
+        def reject_case(name, extra_args, *, expect_text, source_bytes=b"\x7fELFnot-a-pe"):
+            def check(directory):
+                source = directory / "input.bin"
+                output = directory / "output.exe"
+                sentinel = b"untouched pe cli output\n"
+                source.write_bytes(source_bytes)
+                output.write_bytes(sentinel)
+                stdout, stderr = self.run(
+                    directory, name,
+                    [self.lyra, "pe", "--input", source, "--output", output, *extra_args],
+                    timeout=30, capture=True, expected_codes=(1, 2),
+                )
+                diagnostic = (stdout + stderr).decode("utf-8", errors="replace").lower()
+                require(expect_text in diagnostic,
+                        f"unexpected lyra pe diagnostic for {name}: {diagnostic!r}")
+                require(source.read_bytes() == source_bytes and output.read_bytes() == sentinel,
+                        f"rejected lyra pe ({name}) mutated its input or output")
+            self.case(f"pe-cli/{name}", check)
+
+        reject_case("reject-no-operations", [], expect_text="at least one pe operation")
+        reject_case("reject-ir-flag", ["--strip-rich-header", "--string-enc"],
+                    expect_text="--string-enc")
+        reject_case("reject-non-pe", ["--strip-rich-header"], expect_text="invalid pe")
+
+        if os.name != "nt":
+            return
+
+        for kind in ("bin", "cdylib"):
+            artifact_name = "pe-section-probe.exe" if kind == "bin" else "pe_section_probe.dll"
+            def native_probe(directory, kind=kind, artifact_name=artifact_name):
+                project = directory / "project with spaces"
+                shutil.copytree(ROOT / "test_pe_project", project,
+                                ignore=shutil.ignore_patterns("target", ".git"))
+                previous = self.env.get("CARGO_ENCODED_RUSTFLAGS")
+                self.env["CARGO_ENCODED_RUSTFLAGS"] = "-Clink-arg=/RELEASE"
+                try:
+                    self.run(directory, "cargo-build", [
+                        "cargo", "build", "--locked", "--release", "--target", self.target,
+                        *(["--bin", "pe-section-probe"] if kind == "bin" else ["--lib"]),
+                    ], cwd=project)
+                finally:
+                    if previous is None:
+                        self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                    else:
+                        self.env["CARGO_ENCODED_RUSTFLAGS"] = previous
+                source_path = directory / ("source-" + artifact_name)
+                shutil.copy2(project / "target" / self.target / "release" / artifact_name, source_path)
+                remove_tree(project / "target")
+                source_bytes = source_path.read_bytes()
+                baseline_stdout = self.execute_pe(directory, source_path, kind, label="baseline-runtime")
+
+                out_a = directory / ("out-a-" + artifact_name)
+                out_b = directory / ("out-b-" + artifact_name)
+                flags = ["--strip-rich-header", "--randomize-section-names",
+                         "--jitter-section-sizes", "--seed", "0"]
+                self.run(directory, "lyra-pe-a", [self.lyra, "pe", "--input", source_path,
+                         "--output", out_a, *flags], cwd=directory, timeout=30)
+                self.run(directory, "lyra-pe-b", [self.lyra, "pe", "--input", source_path,
+                         "--output", out_b, *flags], cwd=directory, timeout=30)
+                delivered = out_a.read_bytes()
+                require(delivered == out_b.read_bytes(),
+                        "repeat lyra pe with same seed produced differing bytes")
+                require(source_path.read_bytes() == source_bytes,
+                        "lyra pe mutated its source PE")
+                evidence = compare_section_sizes(source_bytes, delivered, randomize_names=True,
+                                                 strip_rich=True, checksum_required=True)
+                require(evidence["bytes_added"] > 0 and evidence["renamed"] > 0 and evidence["rich_bytes"] > 0,
+                        f"lyra pe did not exercise all three PE edits: {evidence}")
+                summary = (directory / "lyra-pe-a.stdout.log").read_text(encoding="utf-8")
+                check_section_size_report(summary, evidence, randomize_names=True, strip_rich=True)
+                # Verify alias rejection preserves source.
+                self.run(directory, "lyra-pe-alias", [self.lyra, "pe", "--input", source_path,
+                         "--output", source_path, "--strip-rich-header"],
+                         cwd=directory, timeout=30, expected_codes=(1, 2))
+                require(source_path.read_bytes() == source_bytes,
+                        "alias rejection mutated source PE")
+                processed_stdout = self.execute_pe(directory, out_a, kind, label="processed-runtime")
+                require(processed_stdout == baseline_stdout,
+                        "lyra pe changed PE probe runtime output")
+            self.case(f"pe-cli/native-{kind}", native_probe)
+
+        def native_cpp_exe(directory):
+            src = directory / "app.cpp"
+            obj = directory / "app.obj"
+            raw_exe = directory / "app-raw.exe"
+            pe_exe = directory / "app-pe.exe"
+            src.write_text(
+                '#include <cstdio>\n'
+                'static const char kCanary[] = "LYRA_PE_CPP_CANARY_42";\n'
+                'static int compute(int x) { return (x ^ 0x5A) + 17; }\n'
+                'int main() {\n'
+                '  volatile int v = 19;\n'
+                '  std::printf("%s:%d\\n", kCanary, compute(v));\n'
+                '  return 0;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            clang_cl = self.llvm_bin / "clang-cl.exe"
+            self.run(directory, "lyra-cc", [
+                self.lyra, "cc", "--string-enc", "--constant-blind", "--seed", "42", "--",
+                clang_cl, "/nologo", "/O2", "/EHsc", "/c", src, f"/Fo{obj}",
+            ], cwd=directory, timeout=120)
+            self.run(directory, "clang-cl-link", [
+                clang_cl, "/nologo", obj, f"/Fe{raw_exe}", "/link", "/RELEASE",
+            ], cwd=directory, timeout=120)
+            raw_bytes = raw_exe.read_bytes()
+            require(b"LYRA_PE_CPP_CANARY_42" not in raw_bytes,
+                    "lyra cc did not encrypt C++ string canary")
+            self.run(directory, "lyra-pe-cpp", [
+                self.lyra, "pe", "--input", raw_exe, "--output", pe_exe,
+                "--strip-rich-header", "--randomize-section-names", "--jitter-section-sizes",
+                "--seed", "42",
+            ], cwd=directory, timeout=30)
+            pe_bytes = pe_exe.read_bytes()
+            require(raw_exe.read_bytes() == raw_bytes, "lyra pe mutated raw C++ EXE")
+            require(pe_bytes != raw_bytes, "lyra pe produced unchanged C++ EXE")
+            if len(pe_bytes) > len(raw_bytes):
+                evidence = compare_section_sizes(raw_bytes, pe_bytes, randomize_names=True,
+                                                 strip_rich=True, checksum_required=True)
+            else:
+                evidence = compare_section_names(raw_bytes, pe_bytes, strip_rich=True,
+                                                 checksum_required=True)
+            require(evidence["renamed"] > 0, f"lyra pe renamed 0 sections on C++ EXE: {evidence}")
+            actual, stderr = self.run(directory, "cpp-runtime", [pe_exe], cwd=directory,
+                                      timeout=30, capture=True)
+            require(stderr == b"", f"C++ PE runtime wrote stderr: {stderr!r}")
+            require(actual.replace(b"\r\n", b"\n") == b"LYRA_PE_CPP_CANARY_42:90\n",
+                    f"C++ PE runtime mismatch: {actual!r}")
+        self.case("pe-cli/native-cpp-exe", native_cpp_exe)
+
     def hyphenated_workspace(self):
         project = self.output / "hyphenated-workspace" / "project with spaces"
         artifact_name = "hyphen-app" + EXE
@@ -2594,7 +2725,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "nonlinear-mba", "function-merge", "outline-regions", "block-duplicate", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "flatten-keyed", "shuffle-layout",
-                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes", "mba-dataflow"),
+                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -2740,7 +2871,7 @@ def main():
             from lto_smoke import run_suite
             run_suite(runner, full=True, export_dynamic=args.lto_export_dynamic)
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
-        if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes"):
+        if args.suite in ("rich-header", "pe-section-names", "pe-section-sizes", "pe-cli"):
             def pe_preflight(directory):
                 require(runner.lyra.is_file(), f"missing native binary: {runner.lyra}; build cargo --bins first")
                 if os.name == "nt":
@@ -2750,8 +2881,10 @@ def main():
                     runner.rich_header()
                 elif args.suite == "pe-section-names":
                     runner.pe_section_names()
-                else:
+                elif args.suite == "pe-section-sizes":
                     runner.pe_section_sizes()
+                else:
+                    runner.pe_cli()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
             if args.suite in ("vm-bit-intrinsics", "smoke", "full"):
@@ -2880,6 +3013,7 @@ def main():
             runner.rich_header()
             runner.pe_section_names()
             runner.pe_section_sizes()
+            runner.pe_cli()
             runner.ir_name_boundary()
             runner.indirect_call_abi()
             runner.advanced_mba()
