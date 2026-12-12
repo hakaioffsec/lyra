@@ -1317,6 +1317,11 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
     };
     use llvm_sys::{LLVMAttributeFunctionIndex, LLVMTailCallKind};
 
+    let align_id = Attribute::get_named_enum_kind_id("align");
+    let global_align = global.get_alignment();
+    if global_align > 64 {
+        return None;
+    }
     let nounwind_id = Attribute::get_named_enum_kind_id("nounwind");
     let global_ref = global.as_value_ref();
     let mut sites_by_call: HashMap<usize, StackSite<'ctx>> = HashMap::new();
@@ -1370,6 +1375,15 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
             if unsafe { LLVMGetOperand(user, idx) } == global_ref {
                 if !is_known_readonly_nocapture_sink(callee_name, idx) {
                     return None;
+                }
+                let param_align_attr =
+                    unsafe { LLVMGetCallSiteEnumAttribute(user, idx + 1, align_id) };
+                if !param_align_attr.is_null() {
+                    let param_align =
+                        unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(param_align_attr) };
+                    if param_align > 64 {
+                        return None;
+                    }
                 }
                 matched_indices.push(idx);
             }
@@ -1587,18 +1601,34 @@ fn emit_stack_sites<'ctx>(
 
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
+    let align_id = Attribute::get_named_enum_kind_id("align");
     let builder = context.create_builder();
 
     for (rec, sites) in records {
         // Keep ciphertext immutable in read-only storage; plaintext only lives
         // ephemerally in per-call stack buffers.
         rec.global.set_constant(true);
+        let global_align = rec.global.get_alignment().max(1);
         let arr_ty = i8_ty.array_type(rec.len);
         let len_val = i32_ty.const_int(rec.len as u64, false);
         let cipher_ptr = rec.global.as_pointer_value();
         let key_ptr = rec.key_global.as_pointer_value();
 
         for site in sites {
+            let mut req_align = global_align;
+            for &idx in &site.arg_indices {
+                let attr = unsafe {
+                    llvm_sys::core::LLVMGetCallSiteEnumAttribute(
+                        site.call.as_value_ref(),
+                        idx + 1,
+                        align_id,
+                    )
+                };
+                if !attr.is_null() {
+                    let v = unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(attr) } as u32;
+                    req_align = req_align.max(v);
+                }
+            }
             let entry = site
                 .func
                 .get_first_basic_block()
@@ -1612,7 +1642,7 @@ fn emit_stack_sites<'ctx>(
                 .build_alloca(arr_ty, "lyra.str.stack")
                 .context("stack string alloca failed")?;
             if let Some(inst) = buf.as_instruction() {
-                let _ = inst.set_alignment(1);
+                let _ = inst.set_alignment(req_align);
             }
 
             builder.position_before(&site.call);
@@ -2886,5 +2916,25 @@ mod tests {
         assert!(closed_text.contains("__lyra_stack_zero_"));
         assert!(!closed_text.contains("llvm.global_ctors"));
         assert!(closed.get_global("only_stack").unwrap().is_constant());
+
+        // Over-aligned globals / call-site align(16) attributes (e.g. x86-64 SSE memcpy)
+        // must be preserved on the ephemeral stack alloca.
+        let aligned_ir = r#"
+            @aligned_str = internal constant [21 x i8] c"LYRA_ALIGN16_STRING!\00", align 16
+            declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg) nounwind
+            define void @copy_out(ptr %dst) {
+            entry:
+              call void @llvm.memcpy.p0.p0.i64(ptr align 16 %dst, ptr align 16 @aligned_str, i64 21, i1 false)
+              ret void
+            }
+        "#;
+        let mut aligned = parse(&context, aligned_ir);
+        apply_with_mode(&context, &mut aligned, &[], false, true).unwrap();
+        aligned.verify().unwrap();
+        let aligned_text = aligned.print_to_string().to_string();
+        assert!(
+            aligned_text.contains("alloca [21 x i8], align 16"),
+            "expected align 16 stack alloca, got:\n{aligned_text}"
+        );
     }
 }
