@@ -85,15 +85,17 @@ struct GeneratedProfile {
 }
 
 fn to_cmake_path(path: &Path) -> Result<String> {
-    let text = path
+    let clean = dunce::simplified(path);
+    let text = clean
         .to_str()
-        .with_context(|| format!("path must be valid UTF-8 for CMake: {}", path.display()))?;
+        .with_context(|| format!("path must be valid UTF-8 for CMake: {}", clean.display()))?;
     ensure!(
         !text.contains(';'),
         "CMake launcher and compiler paths cannot contain ';': {text}"
     );
     Ok(if cfg!(windows) {
-        text.replace('\\', "/")
+        let trimmed = text.strip_prefix(r"\\?\").unwrap_or(text);
+        trimmed.replace('\\', "/")
     } else {
         text.to_owned()
     })
@@ -106,8 +108,7 @@ fn resolve_sdk_bin() -> Result<PathBuf> {
         .context(
             "lyra cmake requires LYRA_LLVM_BIN or LLVM_SYS_231_PREFIX pointing to the prepared LLVM 23.1.6 SDK",
         )?;
-    let bin = raw
-        .canonicalize()
+    let bin = dunce::canonicalize(&raw)
         .with_context(|| format!("resolve LLVM SDK bin directory {}", raw.display()))?;
     let receipt = bin
         .parent()
@@ -207,8 +208,7 @@ fn validate_directories(source: &Path, build: &Path) -> Result<(PathBuf, PathBuf
         "not a CMake project (missing CMakeLists.txt): {}",
         source.display()
     );
-    let canonical_source = source
-        .canonicalize()
+    let canonical_source = dunce::canonicalize(source)
         .with_context(|| format!("resolve CMake source directory {}", source.display()))?;
     let resolved_build = ir::resolve_destination_path(build)?;
     ensure!(
@@ -255,10 +255,9 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let c_compiler = resolve_sdk_compiler(&sdk_bin, args.c_compiler.as_deref(), default_c)?;
     let cxx_compiler = resolve_sdk_compiler(&sdk_bin, args.cxx_compiler.as_deref(), default_cxx)?;
 
-    let lyra_exe = std::env::current_exe()
-        .context("resolve current lyra executable")?
-        .canonicalize()
-        .context("canonicalize current lyra executable")?;
+    let lyra_exe =
+        dunce::canonicalize(std::env::current_exe().context("resolve current lyra executable")?)
+            .context("canonicalize current lyra executable")?;
 
     let profile_json = serialize_profile(&args.passes, seed)?;
 
