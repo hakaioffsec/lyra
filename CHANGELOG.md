@@ -8,6 +8,8 @@ evidence limits.
 
 ## Unreleased
 
+## v0.1.0 (2026-12-12)
+
 ### Frontends & Developer Experience
 - **Cargo Rust frontend (`lyra`):** Transparent target-crate LLVM IR interception
   for executables, `cdylib`, `rlib`, pinned `dylib`, and real `staticlib`
@@ -82,3 +84,8 @@ evidence limits.
   Linux startup/TLS policy checks, and held-out `eval_analysis_impact.py` +
   `bhack_demo.py` harnesses with blinded task export and provenance-checked
   `--grade-responses` scoring.
+- **Automated 3-OS Release Packaging & `lyra-ir` metadata:** Tag-triggered
+  GitHub Releases (`.github/workflows/release.yml`, `scripts/package_release.py`)
+  shipping qualified release archives for `x86_64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` with `SHA256SUMS.txt` and
+  `cargo-binstall` metadata for the `lyra-ir` crate.
