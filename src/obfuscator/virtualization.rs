@@ -55,6 +55,8 @@ struct VirtualizationStats {
     funnel_shift_calls: u64,
     minmax_calls: u64,
     abs_calls: u64,
+    bit_scan_calls: u64,
+    sat_arith_calls: u64,
 }
 
 unsafe extern "C" {
@@ -88,6 +90,8 @@ struct Stats {
     funnel_shift_calls: u64,
     minmax_calls: u64,
     abs_calls: u64,
+    bit_scan_calls: u64,
+    sat_arith_calls: u64,
 }
 
 pub fn apply<'ctx>(
@@ -119,13 +123,14 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
                 stats.bswap_calls, stats.bitreverse_calls, stats.ctpop_calls,
                 stats.diversified_handlers, stats.diversified_variants, stats.diversified_sites,
-                stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls
+                stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls,
+                stats.bit_scan_calls, stats.sat_arith_calls
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -221,12 +226,16 @@ fn transform_with(
                         && stats.funnel_shift_calls <= stats.bytecode_records
                         && stats.minmax_calls <= stats.bytecode_records
                         && stats.abs_calls <= stats.bytecode_records
+                        && stats.bit_scan_calls <= stats.bytecode_records
+                        && stats.sat_arith_calls <= stats.bytecode_records
                         && stats.bswap_calls
                             + stats.bitreverse_calls
                             + stats.ctpop_calls
                             + stats.funnel_shift_calls
                             + stats.minmax_calls
                             + stats.abs_calls
+                            + stats.bit_scan_calls
+                            + stats.sat_arith_calls
                             <= stats.bytecode_records
                         && stats.diversified_handlers <= if handler_diversify { 8 } else { 0 }
                         && stats.diversified_handlers <= stats.handlers
@@ -254,6 +263,8 @@ fn transform_with(
                 total.funnel_shift_calls += stats.funnel_shift_calls;
                 total.minmax_calls += stats.minmax_calls;
                 total.abs_calls += stats.abs_calls;
+                total.bit_scan_calls += stats.bit_scan_calls;
+                total.sat_arith_calls += stats.sat_arith_calls;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -982,7 +993,7 @@ mod tests {
             "%a = add i32 %x, 1\n%gap = call i32 @external(i32 %x)\n%b = xor i32 %a, 2\nret i32 %b",
             "%a = add i32 %x, 1\nbr label %next\nnext:\n%b = xor i32 %a, 2\nret i32 %b",
             "%a = add i32 %x, 1\n%b = udiv i32 %a, 2\n%c = xor i32 %b, 3\nret i32 %c",
-            "%a = add i32 %x, 1\n%b = shl i32 %a, 2\n%c = xor i32 %b, 3\nret i32 %c",
+            "%a = add i32 %x, 1\n%b = srem i32 %a, 2\n%c = xor i32 %b, 3\nret i32 %c",
             "%a = icmp eq ptr %p, null\nbr i1 %a, label %yes, label %no\nyes:\nret i32 1\nno:\nret i32 0",
             "%a = icmp eq i32 %x, 0\n%b = select i1 %a, i32 1, i32 2\nbr i1 %a, label %yes, label %no\nyes:\nret i32 %b\nno:\nret i32 0",
         ] {
@@ -1460,11 +1471,11 @@ mod tests {
                 Some("unreachable_block"),
             ),
             (
-                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n".to_owned()
+                "declare i32 @llvm.smul.fix.i32(i32, i32, i32 immarg)\n".to_owned()
                     + &candidate(
                         "candidate",
                         "",
-                        "%leading = call i32 @llvm.ctlz.i32(i32 %x, i1 false)",
+                        "%fixed = call i32 @llvm.smul.fix.i32(i32 %x, i32 %x, i32 4)",
                     ),
                 Some("unsupported_instruction"),
             ),
@@ -2433,18 +2444,18 @@ mod tests {
         }
         for (declaration, call, reason) in [
             (
-                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
-                "%v = call i32 @llvm.ctlz.i32(i32 %x, i1 false)",
+                "declare i32 @llvm.smul.fix.i32(i32, i32, i32 immarg)",
+                "%v = call i32 @llvm.smul.fix.i32(i32 %x, i32 %x, i32 4)",
                 "unsupported_instruction",
             ),
             (
-                "declare i32 @llvm.cttz.i32(i32, i1 immarg)",
-                "%v = call i32 @llvm.cttz.i32(i32 %x, i1 false)",
+                "declare i32 @llvm.umul.fix.i32(i32, i32, i32 immarg)",
+                "%v = call i32 @llvm.umul.fix.i32(i32 %x, i32 %x, i32 4)",
                 "unsupported_instruction",
             ),
             (
-                "declare i32 @llvm.sadd.sat.i32(i32, i32)",
-                "%v = call i32 @llvm.sadd.sat.i32(i32 %x, i32 7)",
+                "declare i32 @llvm.sdiv.fix.i32(i32, i32, i32 immarg)",
+                "%v = call i32 @llvm.sdiv.fix.i32(i32 %x, i32 7, i32 2)",
                 "unsupported_instruction",
             ),
             (
@@ -3517,12 +3528,12 @@ mod tests {
     fn invalid_scalar_intrinsics_reject_transactionally() {
         let cases = [
             (
-                "declare i32 @llvm.sadd.sat.i32(i32, i32)\n\
+                "declare i32 @llvm.smul.fix.i32(i32, i32, i32 immarg)\n\
                  define i32 @candidate(i32 %x) {\n\
                  entry:\n\
                    %a = add i32 %x, 1\n\
                    %b = xor i32 %a, 3\n\
-                   %c = call i32 @llvm.sadd.sat.i32(i32 %b, i32 %x)\n\
+                   %c = call i32 @llvm.smul.fix.i32(i32 %b, i32 %x, i32 4)\n\
                    ret i32 %c\n\
                  }\n",
                 "unsupported_instruction",
@@ -3568,12 +3579,134 @@ mod tests {
                 (
                     stats.funnel_shift_calls,
                     stats.minmax_calls,
-                    stats.abs_calls
+                    stats.abs_calls,
+                    stats.bit_scan_calls,
+                    stats.sat_arith_calls
                 ),
-                (0, 0, 0)
+                (0, 0, 0, 0, 0)
             );
             assert_eq!(counts.skip_reasons.get(reason), Some(&1));
             assert_eq!(module.print_to_string(), before);
+        }
+    }
+
+    #[test]
+    fn native_bit_scan_saturating_and_broader_superinstructions_execute() {
+        let ir = r#"
+            declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+            declare i32 @llvm.cttz.i32(i32, i1 immarg)
+            declare i64 @llvm.ctlz.i64(i64, i1 immarg)
+            declare i32 @llvm.sadd.sat.i32(i32, i32)
+            declare i32 @llvm.ssub.sat.i32(i32, i32)
+            declare i32 @llvm.uadd.sat.i32(i32, i32)
+            declare i32 @llvm.usub.sat.i32(i32, i32)
+
+            define i32 @bit_and_sat_vm(i32 noundef %a, i32 noundef %b) {
+            entry:
+                %lz = call i32 @llvm.ctlz.i32(i32 %a, i1 false)
+                %tz = call i32 @llvm.cttz.i32(i32 %b, i1 false)
+                %sa = call i32 @llvm.sadd.sat.i32(i32 %a, i32 %b)
+                %ss = call i32 @llvm.ssub.sat.i32(i32 %a, i32 %b)
+                %ua = call i32 @llvm.uadd.sat.i32(i32 %a, i32 %b)
+                %us = call i32 @llvm.usub.sat.i32(i32 %a, i32 %b)
+                %a64 = zext i32 %a to i64
+                %lz64 = call i64 @llvm.ctlz.i64(i64 %a64, i1 false)
+                %lz64_32 = trunc i64 %lz64 to i32
+                %m1 = add i32 %lz, %tz
+                %m2 = xor i32 %m1, %sa
+                %m3 = add i32 %m2, %ss
+                %m4 = xor i32 %m3, %ua
+                %m5 = add i32 %m4, %us
+                %res = xor i32 %m5, %lz64_32
+                ret i32 %res
+            }
+
+            define i32 @shift_and_select_super(i32 noundef %a, i32 noundef %b, ptr %p1, ptr %p2) {
+            entry:
+                %s1 = shl i32 %a, 3
+                %x1 = xor i32 %s1, %b
+                %s2 = lshr i32 %x1, 2
+                %a1 = add i32 %s2, %a
+                %s3 = ashr i32 %a1, 1
+                %o1 = or i32 %s3, 5
+                %cmp_int = icmp slt i32 %a, %b
+                %sel_int = select i1 %cmp_int, i32 %o1, i32 %x1
+                %cmp_ptr = icmp eq i32 %a, %b
+                %sel_ptr = select i1 %cmp_ptr, ptr %p1, ptr %p2
+                %loaded = load i32, ptr %sel_ptr, align 4
+                %out = add i32 %sel_int, %loaded
+                ret i32 %out
+            }
+        "#;
+        for (superinstructions, handler_diversify) in [(false, false), (true, false), (true, true)]
+        {
+            for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                util::set_native_test_target(&module);
+                let baseline = module.clone();
+                let reference = baseline.create_jit_execution_engine(level).unwrap();
+                let stats = transform_with(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(42),
+                    None,
+                    superinstructions,
+                    handler_diversify,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 2);
+                assert_eq!(stats.bit_scan_calls, 3);
+                assert_eq!(stats.sat_arith_calls, 4);
+                if superinstructions {
+                    assert!(
+                        stats.superinstructions >= 5,
+                        "expected shift + icmp/select superinstructions, got {}",
+                        stats.superinstructions
+                    );
+                    let printed = module.print_to_string().to_string();
+                    assert!(printed.contains("vm.super.select"));
+                    assert!(printed.contains("vm.super.binary"));
+                } else {
+                    assert_eq!(stats.superinstructions, 0);
+                }
+                let engine = module.create_jit_execution_engine(level).unwrap();
+                unsafe {
+                    type BitFn = unsafe extern "C" fn(i32, i32) -> i32;
+                    let ref_bit = reference.get_function::<BitFn>("bit_and_sat_vm").unwrap();
+                    let obf_bit = engine.get_function::<BitFn>("bit_and_sat_vm").unwrap();
+                    for (a, b) in [
+                        (0, 0),
+                        (0, 1),
+                        (1, 0),
+                        (i32::MAX, i32::MAX),
+                        (i32::MIN, i32::MIN),
+                        (i32::MIN, 1),
+                        (-1, 1),
+                        (0x12345678, -0x01020304),
+                    ] {
+                        assert_eq!(obf_bit.call(a, b), ref_bit.call(a, b));
+                    }
+                    type SupFn = unsafe extern "C" fn(i32, i32, *const i32, *const i32) -> i32;
+                    let ref_sup = reference
+                        .get_function::<SupFn>("shift_and_select_super")
+                        .unwrap();
+                    let obf_sup = engine
+                        .get_function::<SupFn>("shift_and_select_super")
+                        .unwrap();
+                    let v1 = 111i32;
+                    let v2 = 222i32;
+                    for (a, b) in [
+                        (0, 0),
+                        (-5, 10),
+                        (10, -5),
+                        (42, 42),
+                        (i32::MIN, i32::MAX),
+                        (i32::MAX, i32::MIN),
+                    ] {
+                        assert_eq!(obf_sup.call(a, b, &v1, &v2), ref_sup.call(a, b, &v1, &v2));
+                    }
+                }
+            }
         }
     }
 }
