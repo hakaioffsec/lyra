@@ -49,6 +49,8 @@ struct VirtualizationStats {
   uint64_t funnel_shift_calls;
   uint64_t minmax_calls;
   uint64_t abs_calls;
+  uint64_t bit_scan_calls;
+  uint64_t sat_arith_calls;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -144,6 +146,10 @@ Intrinsic::ID scalarIntegerIntrinsic(const CallInst &C) {
   case Intrinsic::smax:
   case Intrinsic::umin:
   case Intrinsic::umax:
+  case Intrinsic::sadd_sat:
+  case Intrinsic::ssub_sat:
+  case Intrinsic::uadd_sat:
+  case Intrinsic::usub_sat:
     if (C.arg_size() != 2 || C.getArgOperand(0)->getType() != T ||
         C.getArgOperand(1)->getType() != T)
       return Intrinsic::not_intrinsic;
@@ -156,6 +162,8 @@ Intrinsic::ID scalarIntegerIntrinsic(const CallInst &C) {
       return Intrinsic::not_intrinsic;
     return ID;
   case Intrinsic::abs:
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
     if (C.arg_size() != 2 || C.getArgOperand(0)->getType() != T ||
         !C.getArgOperand(1)->getType()->isIntegerTy(1) ||
         !isa<ConstantInt>(C.getArgOperand(1)))
@@ -174,7 +182,9 @@ bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
   if (ID == Intrinsic::not_intrinsic)
     return false;
   return Operand == C->getCalledOperandUse().getOperandNo() ||
-         (ID == Intrinsic::abs && Operand == 1);
+         ((ID == Intrinsic::abs || ID == Intrinsic::ctlz ||
+           ID == Intrinsic::cttz) &&
+          Operand == 1);
 }
 
 bool unsafeCall(const CallInst &C) {
@@ -249,6 +259,9 @@ bool superBinary(const Instruction &I) {
   case Instruction::Add:
   case Instruction::Sub:
   case Instruction::Mul:
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
   case Instruction::And:
   case Instruction::Or:
   case Instruction::Xor:
@@ -487,7 +500,7 @@ struct Pool {
 };
 enum class Kind {
   Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable,
-  SuperBinary, SuperBranch
+  SuperBinary, SuperBranch, SuperSelect
 };
 struct Handler {
   Kind K;
@@ -543,6 +556,8 @@ struct Plan {
   unsigned FunnelShiftCalls = 0;
   unsigned MinMaxCalls = 0;
   unsigned AbsCalls = 0;
+  unsigned BitScanCalls = 0;
+  unsigned SatArithCalls = 0;
   Reason Failure = Success;
 
   explicit Plan(Function &F, bool EnableHandlerDiversify = false)
@@ -681,12 +696,22 @@ struct Plan {
             continue;
           K = Kind::SuperBinary;
         } else if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
-          auto *Branch = dyn_cast<CondBrInst>(Second);
           if (!Cmp->getOperand(0)->getType()->isIntegerTy() ||
-              !safeType(Cmp->getOperand(0)->getType()) || !Branch ||
-              Branch->getCondition() != Cmp || !superBranchMetadata(*Branch))
+              !safeType(Cmp->getOperand(0)->getType()))
             continue;
-          K = Kind::SuperBranch;
+          if (auto *Branch = dyn_cast<CondBrInst>(Second)) {
+            if (Branch->getCondition() != Cmp || !superBranchMetadata(*Branch))
+              continue;
+            K = Kind::SuperBranch;
+          } else if (auto *Sel = dyn_cast<SelectInst>(Second)) {
+            if (Sel->getCondition() != Cmp || !safeType(Sel->getType()) ||
+                Sel->getTrueValue()->getType() != Sel->getType() ||
+                Sel->getFalseValue()->getType() != Sel->getType())
+              continue;
+            K = Kind::SuperSelect;
+          } else {
+            continue;
+          }
         } else {
           continue;
         }
@@ -831,6 +856,16 @@ struct Plan {
           case Intrinsic::abs:
             ++AbsCalls;
             break;
+          case Intrinsic::ctlz:
+          case Intrinsic::cttz:
+            ++BitScanCalls;
+            break;
+          case Intrinsic::sadd_sat:
+          case Intrinsic::ssub_sat:
+          case Intrinsic::uadd_sat:
+          case Intrinsic::usub_sat:
+            ++SatArithCalls;
+            break;
           default:
             break;
           }
@@ -885,6 +920,11 @@ struct Plan {
           if (H.K == Kind::SuperBinary) {
             Records[R].Words[1] = reg(Second).Index;
             Records[R].Words[4] = reg(Second->getOperand(1 - H.Forward)).Index;
+          } else if (H.K == Kind::SuperSelect) {
+            auto *Sel = cast<SelectInst>(Second);
+            Records[R].Words[1] = reg(Sel).Index;
+            Records[R].Words[4] = reg(Sel->getTrueValue()).Index;
+            Records[R].Words[5] = reg(Sel->getFalseValue()).Index;
           } else {
             auto *Branch = cast<CondBrInst>(Second);
             Edges.push_back({&BB, Branch->getSuccessor(0), R, 4});
@@ -987,6 +1027,7 @@ struct Plan {
       switch (H.K) {
       case Kind::SuperBinary:
       case Kind::SuperBranch:
+      case Kind::SuperSelect:
         if (!ValidReg(H.Source->getOperand(0)->getType(), R.Words[2]) ||
             !ValidReg(H.Source->getOperand(1)->getType(), R.Words[3]))
           return false;
@@ -994,6 +1035,12 @@ struct Plan {
           if (!ValidReg(H.Second->getType(), R.Words[1]) ||
               !ValidReg(H.Second->getOperand(1 - H.Forward)->getType(),
                         R.Words[4]) ||
+              N + 1 == Records.size())
+            return false;
+        } else if (H.K == Kind::SuperSelect) {
+          if (!ValidReg(H.Second->getType(), R.Words[1]) ||
+              !ValidReg(H.Second->getType(), R.Words[4]) ||
+              !ValidReg(H.Second->getType(), R.Words[5]) ||
               N + 1 == Records.size())
             return false;
         } else if (R.Words[4] >= Records.size() ||
@@ -1312,6 +1359,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     const Handler &H = P.Handlers[HIdx];
     const char *Name = H.K == Kind::SuperBinary ? "vm.super.binary" :
                        H.K == Kind::SuperBranch ? "vm.super.branch" :
+                       H.K == Kind::SuperSelect ? "vm.super.select" :
                        (H.K == Kind::Operation && H.DiversifyFirst)
                            ? "vm.handler.div"
                            : "vm.handler";
@@ -1321,7 +1369,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Next = nullptr;
     switch (H.K) {
     case Kind::SuperBinary:
-    case Kind::SuperBranch: {
+    case Kind::SuperBranch:
+    case Kind::SuperSelect: {
       Value *FirstVal = nullptr;
       if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
         Value *Op0 = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
@@ -1356,6 +1405,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           ResVal = Second;
         }
         B.CreateStore(ResVal, Address(H.Second->getType(), Field(1)));
+        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+      } else if (H.K == Kind::SuperSelect) {
+        Instruction *Second = H.Second->clone();
+        Second->setDebugLoc(DebugLoc());
+        Second->dropDbgRecords();
+        Second->setOperand(0, FirstVal);
+        Second->setOperand(1, ReadReg(H.Second->getType(), Field(4)));
+        Second->setOperand(2, ReadReg(H.Second->getType(), Field(5)));
+        B.Insert(Second);
+        B.CreateStore(Second, Address(H.Second->getType(), Field(1)));
         Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
       } else {
         Instruction *Second = H.Second->clone();
@@ -1567,5 +1626,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->funnel_shift_calls = P.FunnelShiftCalls;
   Stats->minmax_calls = P.MinMaxCalls;
   Stats->abs_calls = P.AbsCalls;
+  Stats->bit_scan_calls = P.BitScanCalls;
+  Stats->sat_arith_calls = P.SatArithCalls;
   return 1;
 }

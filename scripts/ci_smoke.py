@@ -1605,13 +1605,14 @@ class Runner:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected, extra = {}, {}
                 if "--constant-blind" in flags:
-                    # Byte-swap consumers now qualify for VM selection. The
-                    # still-native ctlz witness retains three literal sites.
-                    expected["constant-blind"] = 3 if "--virtualize" in flags else 22
+                    # Byte-swap and ctlz consumers now qualify for VM selection.
+                    # The still-native floating-point witness retains three literal sites.
+                    expected["constant-blind"] = 3 if "--virtualize" in flags else 25
                 if "--virtualize" in flags:
-                    expected["virtualize"] = 3
+                    expected["virtualize"] = 4
                     extra["virtualize"] = {
                         "bswap_calls": 2, "bitreverse_calls": 0, "ctpop_calls": 0,
+                        "bit_scan_calls": 1, "sat_arith_calls": 0,
                     }
                 self.case(f"constant-blinding/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,

@@ -5,12 +5,12 @@
 ; intrinsics. Eight negative controls precede four selected functions so
 ; rejections cannot hide behind the four-function module budget.
 
-declare i32 @llvm.ctlz.i32(i32, i1 immarg)
-declare i32 @llvm.cttz.i32(i32, i1 immarg)
+declare i32 @llvm.smul.fix.i32(i32, i32, i32 immarg)
+declare i32 @llvm.umul.fix.i32(i32, i32, i32 immarg)
 declare <2 x i32> @llvm.fshl.v2i32(<2 x i32>, <2 x i32>, <2 x i32>)
 declare i128 @llvm.fshl.i128(i128, i128, i128)
 declare i32 @llvm.abs.i32(i32, i1 immarg)
-declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.sdiv.fix.i32(i32, i32, i32 immarg)
 declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)
 declare double @llvm.fabs.f64(double)
 
@@ -47,18 +47,18 @@ declare i16 @llvm.abs.i16(i16, i1 immarg)
 declare i64 @llvm.abs.i64(i64, i1 immarg)
 
 ; --- Negative controls (all 8 must remain untransformed) ---
-define i32 @vm_si_ctlz(i32 %x) {
+define i32 @vm_si_smul_fix(i32 %x) {
 entry:
   %a = add i32 %x, 1
-  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)
+  %b = call i32 @llvm.smul.fix.i32(i32 %a, i32 %x, i32 4)
   %c = xor i32 %b, 5
   ret i32 %c
 }
 
-define i32 @vm_si_cttz(i32 %x) {
+define i32 @vm_si_umul_fix(i32 %x) {
 entry:
   %a = add i32 %x, 1
-  %b = call i32 @llvm.cttz.i32(i32 %a, i1 false)
+  %b = call i32 @llvm.umul.fix.i32(i32 %a, i32 %x, i32 4)
   %c = xor i32 %b, 5
   ret i32 %c
 }
@@ -87,10 +87,10 @@ entry:
   ret i32 %c
 }
 
-define i32 @vm_si_sadd_sat(i32 %x) {
+define i32 @vm_si_sdiv_fix(i32 %x) {
 entry:
   %a = add i32 %x, 1
-  %b = call i32 @llvm.sadd.sat.i32(i32 %a, i32 %x)
+  %b = call i32 @llvm.sdiv.fix.i32(i32 %a, i32 %x, i32 2)
   %c = xor i32 %b, 3
   ret i32 %c
 }

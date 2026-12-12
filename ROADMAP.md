@@ -15,14 +15,16 @@ and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budget
 Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
 Virtualization includes native pointer memory access, ordinary native calls,
-direct scalar byte-swap/bit-reversal/population-count/funnel-shift/min-max/abs
-intrinsics, and bounded switches with up to 16 explicit cases. It is not a sandbox
+direct scalar byte-swap/bit-reversal/population-count/bit-scan/funnel-shift/
+min-max/abs/saturating-arithmetic intrinsics, and bounded switches with up to
+16 explicit cases. It is not a sandbox
 and retains the original function ABI and uses private bytecode and per-invocation
 typed register storage, with bounded function selection and IR growth. Unsupported
 functions remain native and intact;
 floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
 Optional `--vm-superinstructions` and `--vm-handler-diversify` require `--virtualize`.
-Super-instructions fuse adjacent integer-operation or integer compare/branch pairs
+Super-instructions fuse adjacent integer-operation (including shifts),
+integer compare/select, or integer compare/branch pairs
 within a block, removing one bytecode record and intermediate register per selected
 pair while sharing exact handler shapes. Handler diversification synthesizes seeded
 linear-MBA implementations (up to two variants per repeated operation shape, capped at
@@ -185,13 +187,17 @@ measured costs for each addition.
   workloads show repeatable runtime gains that justify retained code growth across
   supported targets. It would remain a bounded alternative cloning mode, not a
   new stage or a reason to change argument evaluation.
-- Direct scalar byte-swap, bit-reversal, population-count, funnel-shift (`fshl`/`fshr`),
-  integer min/max (`smin`/`smax`/`umin`/`umax`), and `abs` VM coverage uses existing
-  operation handlers and budgets; those calls remain fusion boundaries. Bounded
+- Direct scalar byte-swap, bit-reversal, population-count, bit-scan (`ctlz`/`cttz`),
+  funnel-shift (`fshl`/`fshr`), integer min/max (`smin`/`smax`/`umin`/`umax`),
+  `abs`, and saturating arithmetic (`sadd.sat`/`ssub.sat`/`uadd.sat`/`usub.sat`)
+  VM coverage uses existing operation handlers and budgets; those calls remain
+  fusion boundaries. `--vm-superinstructions` additionally fuses bit-shift binary
+  pairs (`shl`/`lshr`/`ashr`) and integer compare/select pairs (`icmp` + `select`
+  for scalar integer or AS0 pointer results). Bounded
   single-entry acyclic multi-block regions (2–4 blocks, 1–2 exits) now fall back
   cleanly in `--block-outline` when no single block qualifies. Broader intrinsics,
-  fusion patterns and deeper/cyclic outlining regions still need separate semantic
-  proofs and optimized native qualification.
+  multi-block fusion patterns and deeper/cyclic outlining regions still need
+  separate semantic proofs and optimized native qualification.
 - Bounded nonlinear polynomial MBA now ships as `--mba-nonlinear` (a mutually
   exclusive alternative to `--mba` and `--mba-advanced` for proven-defined `i8`–`i64`
   operations). Broader nonlinear/algebraic encodings remain subject to the same

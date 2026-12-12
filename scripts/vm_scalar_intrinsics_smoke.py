@@ -15,7 +15,7 @@ from ci_smoke import (ARRAY_ADVANCED_FLAGS, ARRAY_FLAGS, EXE, ROOT,
 FIELDS = ("funnel_shift_calls", "minmax_calls", "abs_calls")
 FUNCTIONS = ("vm_si_funnel", "vm_si_minmax", "vm_si_abs", "vm_si_timed")
 CONTROLS = tuple("vm_si_" + name for name in
-                 ("ctlz", "cttz", "vector", "wide", "abs_poison", "sadd_sat", "overflow", "fabs"))
+                 ("smul_fix", "umul_fix", "vector", "wide", "abs_poison", "sdiv_fix", "overflow", "fabs"))
 PRODUCER_FUNCTIONS = ("vm_si_c_rotate", "vm_si_c_minmax", "vm_si_c_abs", "vm_si_c_timed")
 
 BASE_PROFILES = {
