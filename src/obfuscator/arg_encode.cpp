@@ -40,6 +40,7 @@ struct ArgEncodeStats {
   uint64_t returns_encoded;
   uint64_t calls_rewritten;
   uint64_t instructions_added;
+  uint64_t param_pairs_packed;
   uint64_t skipped[ReasonCount];
 };
 
@@ -85,6 +86,24 @@ AffineKey pickKey(unsigned Width, uint64_t &Seed) {
 
 bool supportedScalarInt(Type *T) {
   return T && (T->isIntegerTy(32) || T->isIntegerTy(64));
+}
+
+bool supportedPackScalarInt(Type *T) {
+  return T && (T->isIntegerTy(8) || T->isIntegerTy(16) || T->isIntegerTy(32));
+}
+
+bool hasBlockedPackParamAttr(const AttributeSet &Attrs) {
+  return Attrs.hasAttribute(Attribute::ByVal) ||
+         Attrs.hasAttribute(Attribute::StructRet) ||
+         Attrs.hasAttribute(Attribute::InAlloca) ||
+         Attrs.hasAttribute(Attribute::Preallocated) ||
+         Attrs.hasAttribute(Attribute::SwiftError) ||
+         Attrs.hasAttribute(Attribute::SwiftAsync) ||
+         Attrs.hasAttribute(Attribute::SwiftSelf) ||
+         Attrs.hasAttribute(Attribute::Nest) ||
+         Attrs.hasAttribute(Attribute::InReg) ||
+         Attrs.hasAttribute(Attribute::Returned) ||
+         Attrs.hasAttribute(Attribute::ImmArg);
 }
 
 bool hasBlockedParamAttr(const AttributeSet &Attrs) {
@@ -151,13 +170,17 @@ struct Plan {
   SmallVector<unsigned, kMaxParamsPerFunction> Params;
   SmallVector<ReturnInst *, 8> Returns;
   bool EncodeReturn = false;
+  bool HasPack = false;
+  unsigned PackIdxA = 0;
+  unsigned PackIdxB = 0;
 };
 } // namespace
 
 extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
                                           uint64_t Seed,
+                                          uint32_t EnablePack,
                                           ArgEncodeStats *Stats) {
-  if (!ModuleRef || !Stats)
+  if (!ModuleRef || !Stats || EnablePack > 1)
     return -1;
   *Stats = {};
   Module *M = unwrap(ModuleRef);
@@ -217,11 +240,48 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     }
 
     const AttributeList &FnAttrs = F.getAttributes();
+    bool HasPack = false;
+    unsigned PackIdxA = 0;
+    unsigned PackIdxB = 0;
+    if (EnablePack != 0) {
+      SmallVector<unsigned, 4> PackCandidates;
+      for (Argument &Arg : F.args()) {
+        unsigned Idx = Arg.getArgNo();
+        if (!supportedPackScalarInt(Arg.getType()) || Arg.use_empty())
+          continue;
+        AttributeSet PAttrs = FnAttrs.getParamAttrs(Idx);
+        // Packing mixes bits across both lanes via odd multiplication mod 2^64,
+        // so require noundef on both parameters to keep poison/undef semantics exact.
+        if (!PAttrs.hasAttribute(Attribute::NoUndef) ||
+            hasBlockedPackParamAttr(PAttrs))
+          continue;
+        bool CallBlocked = false;
+        for (CallInst *CI : Calls) {
+          if (hasBlockedPackParamAttr(CI->getAttributes().getParamAttrs(Idx))) {
+            CallBlocked = true;
+            break;
+          }
+        }
+        if (!CallBlocked) {
+          PackCandidates.push_back(Idx);
+          if (PackCandidates.size() == 2)
+            break;
+        }
+      }
+      if (PackCandidates.size() == 2) {
+        HasPack = true;
+        PackIdxA = PackCandidates[0];
+        PackIdxB = PackCandidates[1];
+      }
+    }
+
     SmallVector<unsigned, kMaxParamsPerFunction> EligibleParams;
     for (Argument &Arg : F.args()) {
       if (EligibleParams.size() == kMaxParamsPerFunction)
         break;
       unsigned Idx = Arg.getArgNo();
+      if (HasPack && (Idx == PackIdxA || Idx == PackIdxB))
+        continue;
       if (!supportedScalarInt(Arg.getType()) || Arg.use_empty())
         continue;
       if (hasBlockedParamAttr(FnAttrs.getParamAttrs(Idx)))
@@ -258,7 +318,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       }
     }
 
-    if (EligibleParams.empty() && !EncodeRet) {
+    if (EligibleParams.empty() && !EncodeRet && !HasPack) {
       ++Stats->skipped[NoEligibleValue];
       continue;
     }
@@ -276,12 +336,146 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     P.Params = std::move(EligibleParams);
     P.Returns = std::move(Returns);
     P.EncodeReturn = EncodeRet;
+    P.HasPack = HasPack;
+    P.PackIdxA = PackIdxA;
+    P.PackIdxB = PackIdxB;
     PlannedCalls += P.Calls.size();
     Plans.push_back(std::move(P));
   }
 
   for (Plan &P : Plans) {
-    Function &F = *P.Fn;
+    Function *FPtr = P.Fn;
+    // 0. If packing two narrow scalar parameters into one bijectively encoded
+    // i64 register, create a private replacement function with the reduced
+    // signature, splice F's body into it, and rewrite every direct call site.
+    if (P.HasPack) {
+      Function &OldF = *FPtr;
+      LLVMContext &C = M->getContext();
+      auto *I64Ty = Type::getInt64Ty(C);
+      unsigned IdxA = P.PackIdxA;
+      unsigned IdxB = P.PackIdxB;
+      SmallVector<Type *, 8> NewParamTys;
+      SmallVector<int, 8> OldToNew(OldF.arg_size(), -1);
+      for (unsigned I = 0; I != OldF.arg_size(); ++I) {
+        if (I == IdxB)
+          continue;
+        OldToNew[I] = static_cast<int>(NewParamTys.size());
+        NewParamTys.push_back(I == IdxA ? static_cast<Type *>(I64Ty)
+                                        : OldF.getArg(I)->getType());
+      }
+      unsigned NewIdxA = static_cast<unsigned>(OldToNew[IdxA]);
+      FunctionType *NewFT =
+          FunctionType::get(OldF.getReturnType(), NewParamTys, false);
+      Function *NewF = Function::Create(NewFT, OldF.getLinkage(),
+                                        OldF.getAddressSpace(), "", M);
+      NewF->takeName(&OldF);
+      NewF->setCallingConv(OldF.getCallingConv());
+      NewF->setVisibility(OldF.getVisibility());
+      NewF->setDLLStorageClass(OldF.getDLLStorageClass());
+      NewF->setDSOLocal(OldF.isDSOLocal());
+      NewF->setUnnamedAddr(OldF.getUnnamedAddr());
+      NewF->setSubprogram(OldF.getSubprogram());
+      OldF.setSubprogram(nullptr);
+
+      const AttributeList &OldAL = OldF.getAttributes();
+      SmallVector<AttributeSet, 8> NewParamAttrs(NewParamTys.size());
+      for (unsigned I = 0; I != OldF.arg_size(); ++I) {
+        if (I == IdxA || I == IdxB)
+          continue;
+        NewParamAttrs[OldToNew[I]] = OldAL.getParamAttrs(I);
+      }
+      NewF->setAttributes(AttributeList::get(C, OldAL.getFnAttrs(),
+                                             OldAL.getRetAttrs(),
+                                             NewParamAttrs));
+
+      NewF->splice(NewF->begin(), &OldF);
+
+      for (unsigned I = 0; I != OldF.arg_size(); ++I) {
+        if (I == IdxA || I == IdxB)
+          continue;
+        Argument *NewArg = NewF->getArg(OldToNew[I]);
+        NewArg->setName(OldF.getArg(I)->getName());
+        OldF.getArg(I)->replaceAllUsesWith(NewArg);
+      }
+
+      bool Swap = (nextRandom(Seed) & 1u) != 0;
+      unsigned LoIdx = Swap ? IdxB : IdxA;
+      unsigned HiIdx = Swap ? IdxA : IdxB;
+      auto *LoTy = cast<IntegerType>(OldF.getArg(LoIdx)->getType());
+      auto *HiTy = cast<IntegerType>(OldF.getArg(HiIdx)->getType());
+      unsigned Shift = LoTy->getBitWidth();
+      AffineKey PackKey = pickKey(64, Seed);
+
+      IRBuilder<> EntryB(&NewF->getEntryBlock(),
+                         NewF->getEntryBlock().getFirstInsertionPt());
+      Argument *PackedArg = NewF->getArg(NewIdxA);
+      PackedArg->setName("lyra.arg.packed");
+      Value *Unx = EntryB.CreateXor(
+          PackedArg, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.dec.xor");
+      Value *Dec = EntryB.CreateMul(
+          Unx, ConstantInt::get(I64Ty, PackKey.MulInv), "lyra.pack.dec");
+      Value *LoVal = EntryB.CreateTrunc(Dec, LoTy, "lyra.pack.lo");
+      Value *HiShift = EntryB.CreateLShr(
+          Dec, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shr");
+      Value *HiVal = EntryB.CreateTrunc(HiShift, HiTy, "lyra.pack.hi");
+      OldF.getArg(LoIdx)->replaceAllUsesWith(LoVal);
+      OldF.getArg(HiIdx)->replaceAllUsesWith(HiVal);
+      Stats->instructions_added += 5;
+      Stats->params_encoded += 2;
+      ++Stats->param_pairs_packed;
+
+      for (CallInst *&CI : P.Calls) {
+        IRBuilder<> CallB(CI);
+        Value *Lo64 = CallB.CreateZExt(CI->getArgOperand(LoIdx), I64Ty,
+                                       "lyra.pack.lo64");
+        Value *Hi64 = CallB.CreateZExt(CI->getArgOperand(HiIdx), I64Ty,
+                                       "lyra.pack.hi64");
+        Value *HiShl = CallB.CreateShl(
+            Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl");
+        Value *Combined = CallB.CreateOr(Lo64, HiShl, "lyra.pack.or");
+        Value *Mul = CallB.CreateMul(
+            Combined, ConstantInt::get(I64Ty, PackKey.Mul), "lyra.pack.enc.mul");
+        Value *Enc = CallB.CreateXor(
+            Mul, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.enc");
+
+        SmallVector<Value *, 8> NewArgs;
+        const AttributeList &OldCallAL = CI->getAttributes();
+        SmallVector<AttributeSet, 8> NewCallParamAttrs;
+        for (unsigned I = 0; I != OldF.arg_size(); ++I) {
+          if (I == IdxB)
+            continue;
+          if (I == IdxA) {
+            NewArgs.push_back(Enc);
+            NewCallParamAttrs.push_back(AttributeSet());
+          } else {
+            NewArgs.push_back(CI->getArgOperand(I));
+            NewCallParamAttrs.push_back(OldCallAL.getParamAttrs(I));
+          }
+        }
+        CallInst *NewCI = CallB.CreateCall(NewFT, NewF, NewArgs);
+        NewCI->setCallingConv(CI->getCallingConv());
+        NewCI->setTailCallKind(P.EncodeReturn ? CallInst::TCK_None
+                                              : CI->getTailCallKind());
+        NewCI->setAttributes(AttributeList::get(C, OldCallAL.getFnAttrs(),
+                                                OldCallAL.getRetAttrs(),
+                                                NewCallParamAttrs));
+        NewCI->copyMetadata(*CI);
+        CI->replaceAllUsesWith(NewCI);
+        CI->eraseFromParent();
+        CI = NewCI;
+        Stats->instructions_added += 6;
+      }
+
+      // Remap remaining non-packed parameter indices to NewF's parameter numbering.
+      for (unsigned &ParamIdx : P.Params)
+        ParamIdx = static_cast<unsigned>(OldToNew[ParamIdx]);
+
+      OldF.eraseFromParent();
+      P.Fn = NewF;
+      FPtr = NewF;
+    }
+
+    Function &F = *FPtr;
     // 1. Decode parameters at function entry and replace all existing uses.
     SmallVector<std::pair<unsigned, AffineKey>, kMaxParamsPerFunction>
         ParamKeys;

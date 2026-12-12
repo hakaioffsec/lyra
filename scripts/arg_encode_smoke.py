@@ -151,3 +151,29 @@ def run_suite(runner):
         require(actual == baseline_stdout, f"composed mismatch: {actual!r} != {baseline_stdout!r}")
 
     runner.case("arg-encode/composed-merge-indirect-call", run_composed)
+
+    def run_packed(directory):
+        # Reject --arg-pack without --arg-encode before touching output.
+        out_bad = directory / "bad.o"
+        import subprocess
+        proc = subprocess.run(
+            [str(runner.lyra), "ir", "--input", str(src), "--output", str(out_bad), "--arg-pack"],
+            cwd=directory, env=runner.env, capture_output=True, text=True, timeout=30,
+        )
+        require(proc.returncode != 0 and "--arg-pack requires --arg-encode" in proc.stderr,
+                f"unexpected --arg-pack rejection: {proc.stderr!r}")
+        require(not out_bad.exists(), "rejected --arg-pack created output")
+
+        for seed in (0, 1, 42):
+            obj = directory / f"packed_seed_{seed}.o"
+            flags = ["--arg-encode", "--arg-pack", "--seed", str(seed)]
+            records = _compile_unit(runner, directory, f"packed-seed-{seed}", flags, src, obj, coverage=True)
+            row = [r for r in records if r["pass"] == "arg-encode"][0]
+            # ae_rec(uint32_t, uint32_t) packs into a single encoded i64 parameter.
+            require(row["pack"] is True and row["param_pairs_packed"] >= 1
+                    and row["transformed"] == 2 and row["calls_rewritten"] >= 3,
+                    f"unexpected --arg-pack coverage for seed {seed}: {row}")
+            actual = _link_and_run(runner, directory, f"packed-seed-{seed}", obj, driver_obj_holder["path"])
+            require(actual == baseline_stdout, f"packed seed {seed} mismatch: {actual!r} != {baseline_stdout!r}")
+
+    runner.case("arg-encode/packed", run_packed)

@@ -74,6 +74,9 @@ pub(crate) struct PassOptions {
     /// Bijectively encode scalar i32/i64 arguments and return values across direct local calls.
     #[arg(long)]
     pub(crate) arg_encode: bool,
+    /// Pack pairs of narrow noundef scalar parameters (i8/i16/i32) into a single encoded i64 parameter; requires --arg-encode.
+    #[arg(long)]
+    pub(crate) arg_pack: bool,
     /// Outline at most one eligible acyclic block per function.
     #[arg(long)]
     pub(crate) block_outline: bool,
@@ -185,6 +188,10 @@ impl PassOptions {
             "--vm-keyed-bytecode requires --virtualize"
         );
         anyhow::ensure!(
+            !self.arg_pack || self.arg_encode,
+            "--arg-pack requires --arg-encode"
+        );
+        anyhow::ensure!(
             !self.gep_dynamic || self.gep_offset,
             "--gep-dynamic requires --gep-offset"
         );
@@ -282,7 +289,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 33] {
+    fn switches(&self) -> [(bool, &'static str); 34] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -297,6 +304,7 @@ impl PassOptions {
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (self.arg_encode, "--arg-encode"),
+            (self.arg_pack, "--arg-pack"),
             (self.block_outline, "--block-outline"),
             (self.block_duplicate, "--block-duplicate"),
             (self.opaque_predicates, "--opaque-predicates"),
@@ -622,7 +630,7 @@ fn process_file_as(
     }
     if passes.arg_encode {
         obfuscator
-            .apply_arg_encode()
+            .apply_arg_encode(passes.arg_pack)
             .context("Argument/return encoding failed")?;
     }
     if passes.block_outline {
