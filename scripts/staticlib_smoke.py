@@ -56,7 +56,7 @@ def record(action, arguments):
         # Retain the original link inputs as well as the transformed archive
         # evidence; the real native consumer, not this callback, validates links.
         serial = len(list(evidence.glob("link-*.json")))
-        (evidence / f"link-{serial}.json").write_text(json.dumps(arguments, indent=2) + "\n")
+        (evidence / f"link-{serial}.json").write_text(json.dumps(arguments, indent=2) + "\n", encoding="utf-8")
         return
     require(action in ("archive-save", "archive-finish") and len(arguments) == 2,
             f"unexpected archive recorder action: {action}")
@@ -70,13 +70,17 @@ def record(action, arguments):
         return
     original, changed = before.read_bytes(), archive.read_bytes()
     obf = Path(os.environ["LYRA_OBF_DIR"])
-    ir = (obf / (crate + ".obf.ll")).read_text()
+    ir = (obf / (crate + ".obf.ll")).read_text(encoding="utf-8")
     member = cgu_member(original, ir)
     replacement = (obf / (crate + ".obf.o")).read_bytes()
     report = compare(original, changed, {member: replacement})
-    require(original != changed, "selected archive was not replaced")
+    original_member = next(m.payload for m in members(original) if m.name == member)
+    require(original != changed or original_member == replacement, "selected archive was not replaced")
     shutil.copy2(archive, evidence / (key + ".after"))
-    (evidence / (key + ".json")).write_text(json.dumps(report | {"crate": crate}, indent=2) + "\n")
+    (evidence / (key + ".json")).write_text(
+        json.dumps(report | {"crate": crate, "changed": original != changed}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def native_libraries(log):
@@ -114,8 +118,8 @@ def coverage(directory, selected, flags):
     files = list((directory / "tmp").rglob("*.obf.ll"))
     require(sorted(p.name for p in files) == sorted(crate + ".obf.ll" for crate in selected),
             "host/unselected crate transformed, or selected crate missing/duplicated")
-    texts = {p.name.removesuffix(".obf.ll"): p.read_text() for p in files}
-    output = (directory / "lyra.stdout.log").read_text()
+    texts = {p.name.removesuffix(".obf.ll"): p.read_text(encoding="utf-8") for p in files}
+    output = (directory / "lyra.stdout.log").read_text(encoding="utf-8")
     rows = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in output.splitlines()
             if line.startswith("LYRA_COVERAGE ")]
     enabled = {flag[2:] for flag in flags if flag.startswith("--") and flag != "--import-map"}
@@ -197,8 +201,12 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                             ignore=shutil.ignore_patterns("target"))
             if layout == "static-only":
                 manifest = project / "Cargo.toml"
-                manifest.write_text(manifest.read_text().replace(
-                    '["staticlib", "rlib", "cdylib"]', '["staticlib"]'))
+                manifest.write_text(
+                    manifest.read_text(encoding="utf-8").replace(
+                        '["staticlib", "rlib", "cdylib"]', '["staticlib"]'
+                    ),
+                    encoding="utf-8",
+                )
             provider_name = ("static_provider.dll" if os.name == "nt" else
                              "libstatic_provider.dylib" if sys.platform == "darwin" else "libstatic_provider.so")
             provider = directory / provider_name
@@ -213,7 +221,7 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
             runner.env["STATIC_PROVIDER_DIR"] = str(directory)
             runner.run(directory, "cargo", ["cargo", "rustc", "--release", "--target", runner.target,
                        "--features", "imports", "--lib", "--", "--print=native-static-libs"], cwd=project)
-            libraries = native_libraries((directory / "cargo.stderr.log").read_text())
+            libraries = native_libraries((directory / "cargo.stderr.log").read_text(encoding="utf-8"))
             release = project / "target" / runner.target / "release"
             name = "static_probe.lib" if "windows-msvc" in runner.target else "libstatic_probe.a"
             baseline_state["archive_name"] = name
@@ -256,7 +264,7 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                                 == baseline_state["host"], "host build dependency archive bytes changed")
                         require(hashes(release.rglob("libstatic_probe_dependency_extra-*.rlib"))
                                 == baseline_state["similar"], "unselected similarly named dependency archive changed")
-                        reports = [json.loads(p.read_text()) for p in evidence.glob("*.json")
+                        reports = [json.loads(p.read_text(encoding="utf-8")) for p in evidence.glob("*.json")
                                    if not p.name.startswith("link-")]
                         expected = {DEPENDENCY: 1}
                         if CRATE in selected:
@@ -264,6 +272,9 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                         require({crate: sum(row["crate"] == crate for row in reports) for crate in selected}
                                 == expected and len(reports) == sum(expected.values()),
                                 "missing/duplicate archive replacements or host interception")
+                        if flags:
+                            require(all(row["changed"] for row in reports),
+                                    "transformed archive bytes did not change")
                         final_members = members(archive.read_bytes())
                         for crate in selected:
                             generated = next((directory / "tmp").rglob(crate + ".obf.o")).read_bytes()
@@ -287,7 +298,7 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                                 if crate in selected:
                                     generated = next((directory / "tmp").rglob(crate + ".obf.o")).read_bytes()
                                     require(canary not in generated, f"{crate}: executed string remained plaintext")
-                        libraries = native_libraries((directory / "lyra.stderr.log").read_text())
+                        libraries = native_libraries((directory / "lyra.stderr.log").read_text(encoding="utf-8"))
                         if "--import-obfuscate" in flags:
                             loader = "kernel32.lib" if os.name == "nt" else "-lSystem" if sys.platform == "darwin" else "-ldl"
                             require(loader.lower() in {flag.lower() for flag in libraries},
@@ -299,7 +310,8 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                             rust_source = directory / "rlib_consumer.rs"
                             rust_source.write_text('fn main() { assert_eq!(static_probe::static_value(42), '
                                                    '(42u32 ^ 0x12345678).wrapping_mul(3).wrapping_add(11)); '
-                                                   'assert_eq!(static_probe::static_caught_unwind(), 7); }\n')
+                                                   'assert_eq!(static_probe::static_caught_unwind(), 7); }\n',
+                                                   encoding="utf-8")
                             executable = directory / ("rlib-consumer" + EXE)
                             runner.run(directory, "rlib-link", ["rustc", rust_source, "--edition=2024", "--target", runner.target,
                                        "--extern", "static_probe=" + str(release / "libstatic_probe.rlib"),
@@ -323,7 +335,7 @@ def run_suite(runner, full=False, profile_names=None, seeds=None):
                             {"layout": layout, "seed": seed, "selected": selected,
                              "native_libraries": libraries, "archives": reports,
                              "host_archives": baseline_state["host"], "unselected_archives": baseline_state["similar"]},
-                            indent=2) + "\n")
+                            indent=2) + "\n", encoding="utf-8")
                     runner.case(f"staticlib/{layout}/{profile}/seed-{seed}", transformed)
         finally:
             runner.env.clear()
