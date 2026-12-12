@@ -2890,7 +2890,7 @@ mod tests {
                     obfuscator.apply_mba().unwrap();
                 }
                 if all || profile == "constants" {
-                    obfuscator.apply_constant_blinding().unwrap();
+                    obfuscator.apply_constant_blinding(false).unwrap();
                 }
                 let module = obfuscator.module;
                 module.verify().unwrap();
