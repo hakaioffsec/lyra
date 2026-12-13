@@ -185,6 +185,58 @@ entry:
             self.assertEqual(graded["total_correct"], 5)
             self.assertIn("plain", graded["per_profile"])
 
+    def test_coupled_suite_oracle_and_blinded_grading(self):
+        oracle = eai.expected_heldout_oracle("coupled")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(eai.py_heldout_coupled_check(eai.COUPLED_TRIGGER_KEY), 1)
+        self.assertEqual(eai.py_heldout_coupled_check(eai.COUPLED_TRIGGER_KEY ^ 1), 0)
+        self.assertEqual(eai.py_heldout_coupled_check(eai.COUPLED_TRIGGER_KEY ^ (1 << 32)), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            dummy = out_dir / "plain.txt"
+            dummy.write_text("0000000000000000 <_heldout_coupled_check>:\n 0: d65f03c0 ret\n", encoding="utf-8")
+            report = {
+                "suite": "coupled",
+                "oracle": oracle,
+                "profiles": {
+                    "plain": {
+                        "runtime_ratio_vs_no_pass": 1.0,
+                        "text_ratio_vs_no_pass": 1.0,
+                        "static_recovery": {"recovered_canary_strings": []},
+                        "artifacts": {
+                            "disassembly": str(dummy),
+                            "data_sections": str(dummy),
+                            "symbol_table": str(dummy),
+                            "relocations": str(dummy),
+                        },
+                    }
+                },
+            }
+            exported = eai.export_blinded_tasks(report, out_dir, seed=42)
+            packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
+            qids = [q["id"] for q in packet["questions"]]
+            self.assertIn("q_coupled_hex", qids)
+            self.assertNotIn("q_trigger_hex", qids)
+            vid = packet["variant_id"]
+            resp = out_dir / "resp.json"
+            resp.write_text(json.dumps({
+                "model": "test-model",
+                "tools": ["python3"],
+                "budget": "8 calls",
+                "answers": {
+                    vid: {
+                        "q_oracle_hex": oracle["oracle"],
+                        "q_banner_token": eai.CANARY_STRINGS[0],
+                        "q_reject_token": eai.CANARY_STRINGS[1],
+                        "q_sbox0_hex": f"0x{eai.SBOX[0]:08x}",
+                        "q_coupled_hex": f"0x{eai.COUPLED_TRIGGER_KEY:016x}",
+                    }
+                },
+            }), encoding="utf-8")
+            graded = eai.grade_responses(resp, Path(exported["private_answer_key"]))
+            self.assertEqual(graded["total_correct"], 5)
+            self.assertEqual(graded["overall_accuracy"], 1.0)
+
     def test_output_directory_rejects_repo_overlap(self):
         with self.assertRaises(RuntimeError):
             eai.evaluate_profiles(

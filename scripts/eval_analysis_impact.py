@@ -49,8 +49,12 @@ CANARY_STRINGS = (
 )
 MAGIC_CONSTANTS = (0x9E3779B9, 0x85EBCA6B, 0x13579BDF, 0xFEEDFACE)
 TRIGGER_KEY = 0x565D6505A2078EF1
+COUPLED_TARGET = 0x9B4E21C75A83D60F
+COUPLED_TRIGGER_KEY = 0x0D52443F0A2058DF
+SUITES = ("default", "coupled")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
+    "heldout_coupled_check",
     "heldout_state_machine",
     "heldout_token_check",
 )
@@ -203,6 +207,21 @@ def py_heldout_trigger_check(key: int) -> int:
     return 1 if (lo == 0x7C31A9E5 and hi == 0x4B82D10F) else 0
 
 
+def py_heldout_coupled_check(key: int) -> int:
+    a = _u32(key)
+    b = _u32(key >> 32)
+    r0 = _rotl32(_u32(a ^ 0x243F6A88), 11) ^ (a >> 7)
+    b = _u32(b + _u32(r0 * 0x27D4EB2D)) ^ SBOX[(r0 >> 5) & 15]
+    r1 = _rotl32(_u32(b + 0x85A308D3), 13) ^ (b >> 9)
+    a = _u32(_u32(a ^ _u32(r1 * 0xC2B2AE35)) + SBOX[(r1 >> 3) & 15])
+    r2 = _rotl32(_u32(a ^ 0x13198A2E), 7) ^ (a >> 11)
+    b = _u32(b + _u32(r2 * 0x045D9F3B)) ^ SBOX[(r2 >> 6) & 15]
+    r3 = _rotl32(_u32(b + 0x03707344), 17) ^ (b >> 5)
+    a = _u32(_u32(a ^ _u32(r3 * 0x9E3779B1)) + SBOX[(r3 >> 4) & 15])
+    out = (b << 32) | a
+    return 1 if out == COUPLED_TARGET else 0
+
+
 def _helper_mix_a(x: int, k: int) -> int:
     a = _u32(_u32(x ^ 0x9E3779B9) + _u32(k * 0x45D9F3B))
     b = _u32((a >> 13) ^ _u32(a << 7))
@@ -257,7 +276,9 @@ def py_heldout_token_check(x: int, take_err: int) -> int:
     return h
 
 
-def expected_heldout_oracle() -> dict:
+def expected_heldout_oracle(suite: str = "default") -> dict:
+    if suite not in SUITES:
+        raise ValueError(f"Unsupported held-out suite: {suite!r}")
     oracle = 0
     for mode in range(4):
         for seed_idx in range(1, 17):
@@ -265,12 +286,18 @@ def expected_heldout_oracle() -> dict:
                 _u32(seed_idx * 0x01010101), mode, 12))
     tok0 = py_heldout_token_check(oracle, 0)
     tok1 = py_heldout_token_check(oracle, 1)
-    trig_ok = py_heldout_trigger_check(TRIGGER_KEY)
+    if suite == "coupled":
+        check_fn = py_heldout_coupled_check
+        key = COUPLED_TRIGGER_KEY
+    else:
+        check_fn = py_heldout_trigger_check
+        key = TRIGGER_KEY
+    trig_ok = check_fn(key)
     trig_bad = (
-        py_heldout_trigger_check(TRIGGER_KEY ^ 1)
-        | py_heldout_trigger_check(TRIGGER_KEY ^ (1 << 32))
-        | py_heldout_trigger_check(0)
-        | py_heldout_trigger_check(0xFFFFFFFFFFFFFFFF)
+        check_fn(key ^ 1)
+        | check_fn(key ^ (1 << 32))
+        | check_fn(0)
+        | check_fn(0xFFFFFFFFFFFFFFFF)
     )
     trig = (trig_ok << 1) | (1 if trig_bad else 0)
     bench = 0
@@ -514,8 +541,12 @@ def run_mba_o3_probe(lyra_bin: Path, llvm_bin: Path, out_dir: Path, seed: int, e
     return results
 
 
-def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
+def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
+                         suite: str | None = None) -> dict:
     """Export label-blinded analysis task packets and a separate private answer key."""
+    effective_suite = suite or report.get("suite", "default")
+    if effective_suite not in SUITES:
+        raise ValueError(f"Unsupported held-out suite: {effective_suite!r}")
     tasks_dir = out_dir / "blinded_tasks"
     tasks_dir.mkdir(parents=True, exist_ok=True)
     profile_names = list(report["profiles"].keys())
@@ -523,6 +554,20 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
+    if effective_suite == "coupled":
+        key_q_id = "q_coupled_hex"
+        key_q_prompt = (
+            "Recover the unique 64-bit unsigned integer key for which "
+            "heldout_coupled_check(key) returns 1."
+        )
+        key_q_truth = f"0x{COUPLED_TRIGGER_KEY:016x}"
+    else:
+        key_q_id = "q_trigger_hex"
+        key_q_prompt = (
+            "Recover the unique 64-bit unsigned integer key for which "
+            "heldout_trigger_check(key) returns 1."
+        )
+        key_q_truth = f"0x{TRIGGER_KEY:016x}"
     questions = [
         {
             "id": "q_oracle_hex",
@@ -548,11 +593,8 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
             "answer_format": "0x followed by 8 lowercase hex digits",
         },
         {
-            "id": "q_trigger_hex",
-            "prompt": (
-                "Recover the unique 64-bit unsigned integer key for which "
-                "heldout_trigger_check(key) returns 1."
-            ),
+            "id": key_q_id,
+            "prompt": key_q_prompt,
             "answer_format": "0x followed by 16 lowercase hex digits",
         },
     ]
@@ -561,11 +603,12 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
         "q_banner_token": CANARY_STRINGS[0],
         "q_reject_token": CANARY_STRINGS[1],
         "q_sbox0_hex": f"0x{SBOX[0]:08x}",
-        "q_trigger_hex": f"0x{TRIGGER_KEY:016x}",
+        key_q_id: key_q_truth,
     }
 
     answer_key = {
         "schema": 1,
+        "suite": effective_suite,
         "seed": seed,
         "ground_truth": ground_truth,
         "variants": {},
@@ -694,7 +737,9 @@ def _is_overlapping_path(a: Path, b: Path) -> bool:
 
 def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
-                      export_tasks: bool) -> dict:
+                      export_tasks: bool, suite: str = "default") -> dict:
+    if suite not in SUITES:
+        raise ValueError(f"Unsupported held-out suite: {suite!r}")
     if _is_overlapping_path(out_dir, ROOT) or _is_overlapping_path(out_dir, FIXTURE_DIR):
         raise RuntimeError(f"Output directory must stay outside repository/fixture trees: {out_dir}")
     if out_dir.exists():
@@ -707,13 +752,15 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env = dict(os.environ)
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
-    expected = expected_heldout_oracle()
+    expected = expected_heldout_oracle(suite)
+    fixture_src = FIXTURE_DIR / ("coupled.c" if suite == "coupled" else "heldout.c")
+    driver_src = FIXTURE_DIR / ("coupled_driver.c" if suite == "coupled" else "driver.c")
 
     # Compile driver once with stock pinned clang -O2.
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     run_cmd([clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
-             FIXTURE_DIR / "driver.c", "-o", driver_obj], env=env)
+             driver_src, "-o", driver_obj], env=env)
 
     clang_ver, _, _ = run_cmd([clang_bin, "--version"], env=env)
     mba_probe = run_mba_o3_probe(lyra_bin, llvm_bin, out_dir, seed, env)
@@ -733,14 +780,14 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         if flags is None:
             _, _, compile_s = run_cmd(
                 [clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
-                 FIXTURE_DIR / "heldout.c", "-o", obj_path],
+                 fixture_src, "-o", obj_path],
                 env=env,
             )
         else:
             _, _, compile_s = run_cmd(
                 [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
                  clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
-                 FIXTURE_DIR / "heldout.c", "-o", obj_path],
+                 fixture_src, "-o", obj_path],
                 env=env,
             )
 
@@ -847,6 +894,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
 
     report = {
         "schema": 1,
+        "suite": suite,
         "host": {
             "system": platform.system(),
             "machine": platform.machine(),
@@ -860,7 +908,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         "limitations": LIMITATIONS,
     }
     if export_tasks:
-        report["blinded_export"] = export_blinded_tasks(report, out_dir, seed)
+        report["blinded_export"] = export_blinded_tasks(report, out_dir, seed, suite=suite)
 
     (out_dir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -875,7 +923,7 @@ def format_markdown_summary(report: dict) -> str:
         "",
         f"- Host: `{report['host']['system']} {report['host']['machine']}`",
         f"- Clang: `{report['host']['clang_version']}`",
-        f"- Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
+        f"- Suite: `{report.get('suite', 'default')}` | Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
         "",
         "## Static Artifact Recovery, Structure & Runtime Cost",
         "",
@@ -924,6 +972,8 @@ def main():
                         help="Profiles to evaluate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--suite", choices=list(SUITES), default="default",
+                        help="Held-out fixture suite: 'default' (5-question baseline) or 'coupled' (4-round non-triangular Feistel)")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--grade-responses", type=Path,
@@ -945,6 +995,7 @@ def main():
     report = evaluate_profiles(
         args.lyra.resolve(), llvm_bin, args.output.resolve(),
         args.profiles, args.seed, args.runs, args.export_tasks,
+        suite=args.suite,
     )
     print(format_markdown_summary(report))
     return 0
