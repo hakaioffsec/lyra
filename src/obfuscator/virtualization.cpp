@@ -1828,7 +1828,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto SelectPC = [&](Value *Cond, Value *TruePC, Value *FalsePC) -> Value * {
     if (!P.EnableOpaqueDispatch)
       return B.CreateSelect(Cond, TruePC, FalsePC, "vm.next");
-    Value *Mask = B.CreateSExt(Cond, I32, "vm.br.mask");
+    // Use `0 - zext(i1)` rather than `sext i1`: LLVM 23.1.6 AArch64 FastISel
+    // under `-O0 -code-model=large` miscompiles `sext i1 (load i1) to i32` to
+    // `+1` instead of `-1`.
+    Value *CondExt = B.CreateZExt(Cond, I32, "vm.br.zext");
+    Value *Mask = B.CreateSub(B.getInt32(0), CondExt, "vm.br.mask");
     Value *Diff = B.CreateXor(TruePC, FalsePC, "vm.br.diff");
     Value *Masked = B.CreateAnd(Mask, Diff, "vm.br.masked");
     return B.CreateXor(FalsePC, Masked, "vm.next");
