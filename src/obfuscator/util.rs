@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [(&str, Pass); 17] = [
+        let passes: [(&str, Pass); 18] = [
             ("mba", mba::apply),
             ("advanced-mba", advanced_mba::apply),
             ("nonlinear-mba", nonlinear_mba::apply),
@@ -199,19 +199,22 @@ mod tests {
             ("global", indirect_global::apply),
             ("opaque", opaque_predicates::apply),
             ("vm", |context, module| {
-                virtualization::apply(context, module, false, false, false, false)
+                virtualization::apply(context, module, false, false, false, false, false)
             }),
             ("vm-superinstructions", |context, module| {
-                virtualization::apply(context, module, true, false, false, false)
+                virtualization::apply(context, module, true, false, false, false, false)
             }),
             ("vm-handler-diversify", |context, module| {
-                virtualization::apply(context, module, false, true, false, false)
+                virtualization::apply(context, module, false, true, false, false, false)
             }),
             ("vm-handler-nonlinear", |context, module| {
-                virtualization::apply(context, module, false, true, false, true)
+                virtualization::apply(context, module, false, true, false, true, false)
             }),
             ("vm-keyed-bytecode", |context, module| {
-                virtualization::apply(context, module, false, false, true, false)
+                virtualization::apply(context, module, false, false, true, false, false)
+            }),
+            ("vm-opaque-dispatch", |context, module| {
+                virtualization::apply(context, module, false, false, true, false, true)
             }),
         ];
         let mut ir = String::from(

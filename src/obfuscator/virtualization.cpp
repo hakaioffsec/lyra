@@ -55,6 +55,7 @@ struct VirtualizationStats {
   uint64_t keyed_bytecode_words;
   uint64_t blinded_vm_constants;
   uint64_t nonlinear_diversified_handlers;
+  uint64_t opaque_dispatch_functions;
 };
 enum Reason : uint64_t {
   Success = 0,
@@ -564,6 +565,7 @@ struct Plan {
   unsigned SatArithCalls = 0;
   bool EnableKeyedBytecode = false;
   bool EnableHandlerNonlinear = false;
+  bool EnableOpaqueDispatch = false;
   uint64_t KeyedBytecodeWords = 0;
   uint64_t BlindedVmConstants = 0;
   uint64_t NonlinearDiversifiedHandlers = 0;
@@ -571,10 +573,12 @@ struct Plan {
 
   explicit Plan(Function &F, bool EnableHandlerDiversify = false,
                 bool EnableKeyedBytecode = false,
-                bool EnableHandlerNonlinear = false)
+                bool EnableHandlerNonlinear = false,
+                bool EnableOpaqueDispatch = false)
       : F(F), EnableHandlerDiversify(EnableHandlerDiversify),
         EnableKeyedBytecode(EnableKeyedBytecode),
-        EnableHandlerNonlinear(EnableHandlerNonlinear) {}
+        EnableHandlerNonlinear(EnableHandlerNonlinear),
+        EnableOpaqueDispatch(EnableOpaqueDispatch) {}
 
   void computeDefined() {
     for (const Argument &A : F.args()) {
@@ -1362,11 +1366,14 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
 struct Candidate {
   Function *Body = nullptr;
   GlobalVariable *Code = nullptr;
+  GlobalVariable *NextTable = nullptr;
   ~Candidate() {
     if (Body)
       Body->eraseFromParent();
     if (Code)
       Code->eraseFromParent();
+    if (NextTable)
+      NextTable->eraseFromParent();
   }
 };
 
@@ -1425,22 +1432,113 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     FieldStride = static_cast<uint32_t>(nextRandom(KeySeed)) | 1u;
   }
 
+  const uint32_t NumRecords = static_cast<uint32_t>(P.Records.size());
+  SmallVector<uint32_t, MaxRecords> LogToPhys(NumRecords);
+  SmallVector<uint32_t, MaxRecords> PhysToLog(NumRecords);
+  for (uint32_t I = 0; I != NumRecords; ++I) {
+    LogToPhys[I] = I;
+    PhysToLog[I] = I;
+  }
+
+  uint32_t PcMul = 1;
+  uint32_t PcMulInv = 1;
+  uint32_t PcAdd = 0;
+  uint32_t InvocKey = 0;
+  uint32_t NextSalt = 0;
+  uint32_t OpMul = 1;
+  uint32_t OpAdd = 0;
+  uint32_t OpXor = 0;
+  uint64_t OpaqueSeed = Seed ^ UINT64_C(0x564d4f5041514431);
+  auto EncodePhysPc = [&](uint32_t Phys) -> uint32_t {
+    return static_cast<uint32_t>(Phys * PcMul + PcAdd) ^ InvocKey;
+  };
+  auto EncodeOpcode = [&](uint32_t RawOp) -> uint32_t {
+    return static_cast<uint32_t>(RawOp * OpMul + OpAdd) ^ OpXor;
+  };
+
+  if (P.EnableOpaqueDispatch) {
+    for (uint32_t I = NumRecords; I > 1; --I) {
+      uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
+      std::swap(LogToPhys[I - 1], LogToPhys[J]);
+    }
+    if (NumRecords > 1 && LogToPhys[0] == 0)
+      std::swap(LogToPhys[0], LogToPhys[1]);
+    for (uint32_t Log = 0; Log != NumRecords; ++Log)
+      PhysToLog[LogToPhys[Log]] = Log;
+
+    PcMul = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    if (PcMul == 1u)
+      PcMul = 3u;
+    PcMulInv = static_cast<uint32_t>(invMod2W(PcMul, UINT64_C(0xFFFFFFFF)));
+    PcAdd = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    InvocKey = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    NextSalt = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    OpMul = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    if (OpMul == 1u)
+      OpMul = 3u;
+    OpAdd = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    OpXor = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+
+    for (uint32_t Log = 0; Log != NumRecords; ++Log) {
+      Record &R = P.Records[Log];
+      const Handler &H = P.Handlers[R.HandlerIndex];
+      switch (H.K) {
+      case Kind::SuperBranch:
+        R.Words[4] = EncodePhysPc(LogToPhys[R.Words[4]]);
+        R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
+        break;
+      case Kind::Jump:
+        R.Words[2] = EncodePhysPc(LogToPhys[R.Words[2]]);
+        break;
+      case Kind::Branch:
+        R.Words[3] = EncodePhysPc(LogToPhys[R.Words[3]]);
+        R.Words[4] = EncodePhysPc(LogToPhys[R.Words[4]]);
+        break;
+      case Kind::SwitchCase:
+        R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
+        R.Words[6] = EncodePhysPc(LogToPhys[R.Words[6]]);
+        break;
+      case Kind::SuperBinary:
+      case Kind::SuperSelect:
+      case Kind::Operation:
+      case Kind::Copy:
+      case Kind::Return:
+      case Kind::Unreachable:
+        break;
+      }
+    }
+  }
+
   SmallVector<Constant *, MaxRecords> Code;
-  for (uint32_t PcIdx = 0; PcIdx != P.Records.size(); ++PcIdx) {
-    Record &R = P.Records[PcIdx];
+  SmallVector<Constant *, MaxRecords> NextWords;
+  for (uint32_t PhysIdx = 0; PhysIdx != NumRecords; ++PhysIdx) {
+    uint32_t LogIdx = PhysToLog[PhysIdx];
+    Record &R = P.Records[LogIdx];
     R.Words[0] = P.Handlers[R.HandlerIndex].Opcode;
     SmallVector<Constant *, RecordWords> Words;
     for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
       uint32_t W = R.Words[FieldIdx];
       if (P.EnableKeyedBytecode) {
         uint32_t SlotMask =
-            static_cast<uint32_t>(PcIdx * PcStride + FieldIdx * FieldStride) ^
+            static_cast<uint32_t>(PhysIdx * PcStride + FieldIdx * FieldStride) ^
             BaseKey;
         W ^= SlotMask;
       }
       Words.push_back(ConstantInt::get(I32, W));
     }
     Code.push_back(ConstantArray::get(RecordTy, Words));
+    if (P.EnableOpaqueDispatch) {
+      const Handler &H = P.Handlers[R.HandlerIndex];
+      bool HasFallthrough =
+          (H.K == Kind::SuperBinary || H.K == Kind::SuperSelect ||
+           H.K == Kind::Operation || H.K == Kind::Copy);
+      uint32_t NextEnc = HasFallthrough
+                             ? EncodePhysPc(LogToPhys[LogIdx + 1])
+                             : static_cast<uint32_t>(nextRandom(OpaqueSeed));
+      uint32_t NextMask =
+          static_cast<uint32_t>(PhysIdx * PcStride + NextSalt) ^ BaseKey;
+      NextWords.push_back(ConstantInt::get(I32, NextEnc ^ NextMask));
+    }
   }
   if (P.EnableKeyedBytecode)
     P.KeyedBytecodeWords =
@@ -1450,6 +1548,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                 F.getName() + ".lyra.vm.bytecode");
   Out.Code->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
   Out.Code->setAlignment(Align(4));
+  ArrayType *NextTy = nullptr;
+  if (P.EnableOpaqueDispatch) {
+    NextTy = ArrayType::get(I32, NumRecords);
+    Out.NextTable = new GlobalVariable(
+        M, NextTy, true, GlobalValue::PrivateLinkage,
+        ConstantArray::get(NextTy, NextWords), F.getName() + ".lyra.vm.next");
+    Out.NextTable->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    Out.NextTable->setAlignment(Align(4));
+  }
   Out.Body = Function::Create(F.getFunctionType(), GlobalValue::InternalLinkage,
                               F.getAddressSpace(),
                               F.getName() + ".lyra.vm.candidate", &M);
@@ -1479,13 +1586,36 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                   Address(Source->getType(), B.getInt32(P.Registers.lookup(Source).Index)));
   };
   const bool CanBarrier = supportedBarrierTarget(M);
+  auto EmitI32Param = [&](uint32_t V, const char *OpName,
+                          const char *DecName) -> Value * {
+    return CanBarrier ? emitBlindedInt(B, cast<IntegerType>(I32), V, KeySeed,
+                                       OpName, DecName)
+                      : B.getInt32(V);
+  };
   Value *BaseKeyVal = nullptr;
+  Value *InvocKeyVal = nullptr;
+  Value *PcAddVal = nullptr;
+  Value *PcMulInvVal = nullptr;
+  Value *PcStrideVal = nullptr;
+  Value *NextSaltVal = nullptr;
+  Value *OpMulVal = nullptr;
+  Value *OpAddVal = nullptr;
+  Value *OpXorVal = nullptr;
+  Value *InitPcVal = B.getInt32(0);
   if (P.EnableKeyedBytecode) {
-    BaseKeyVal =
-        CanBarrier
-            ? emitBlindedInt(B, cast<IntegerType>(I32), BaseKey, KeySeed,
-                             "vm.key.opaque", "vm.key.base")
-            : B.getInt32(BaseKey);
+    BaseKeyVal = EmitI32Param(BaseKey, "vm.key.opaque", "vm.key.base");
+  }
+  if (P.EnableOpaqueDispatch) {
+    InvocKeyVal = EmitI32Param(InvocKey, "vm.pc.invoc.opaque", "vm.pc.invoc");
+    PcAddVal = EmitI32Param(PcAdd, "vm.pc.add.opaque", "vm.pc.add");
+    PcMulInvVal = EmitI32Param(PcMulInv, "vm.pc.mulinv.opaque", "vm.pc.mulinv");
+    PcStrideVal = EmitI32Param(PcStride, "vm.pc.stride.opaque", "vm.pc.stride");
+    NextSaltVal = EmitI32Param(NextSalt, "vm.next.salt.opaque", "vm.next.salt");
+    OpMulVal = EmitI32Param(OpMul, "vm.op.mul.opaque", "vm.op.mul");
+    OpAddVal = EmitI32Param(OpAdd, "vm.op.add.opaque", "vm.op.add");
+    OpXorVal = EmitI32Param(OpXor, "vm.op.xor.opaque", "vm.op.xor");
+    InitPcVal =
+        EmitI32Param(EncodePhysPc(LogToPhys[0]), "vm.pc.init.opaque", "vm.pc.init");
   }
   for (Argument &A : F.args())
     Initialize(&A, T.getArg(A.getArgNo()));
@@ -1515,13 +1645,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
   B.SetInsertPoint(Dispatch);
   PHINode *PC = B.CreatePHI(I32, P.Handlers.size() + 1, "vm.pc");
-  PC->addIncoming(B.getInt32(0), Entry);
+  PC->addIncoming(InitPcVal, Entry);
+  Value *PhysSlot = PC;
+  if (P.EnableOpaqueDispatch) {
+    Value *PcUnx = B.CreateXor(PC, InvocKeyVal, "vm.pc.unx");
+    Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
+    PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
+  }
   Value *PcKey = P.EnableKeyedBytecode
-                     ? B.CreateMul(PC, B.getInt32(PcStride), "vm.key.pc")
+                     ? B.CreateMul(PhysSlot,
+                                   P.EnableOpaqueDispatch ? PcStrideVal
+                                                          : B.getInt32(PcStride),
+                                   "vm.key.pc")
                      : nullptr;
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
-                                    {B.getInt32(0), PC, B.getInt32(N)}, "vm.field");
+                                    {B.getInt32(0), PhysSlot, B.getInt32(N)},
+                                    "vm.field");
     Value *Word = B.CreateLoad(I32, Ptr, "vm.word");
     if (P.EnableKeyedBytecode) {
       Value *Slot =
@@ -1532,7 +1672,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     return Word;
   };
-  SwitchInst *Switch = B.CreateSwitch(Field(0), Invalid, P.Handlers.size());
+  auto FallthroughNext = [&]() -> Value * {
+    if (!P.EnableOpaqueDispatch)
+      return B.CreateAdd(PC, B.getInt32(1), "vm.next");
+    Value *NextPtr = B.CreateInBoundsGEP(NextTy, Out.NextTable,
+                                         {B.getInt32(0), PhysSlot},
+                                         "vm.next.ptr");
+    Value *NextRaw = B.CreateLoad(I32, NextPtr, "vm.next.raw");
+    Value *NextSlot = B.CreateAdd(PcKey, NextSaltVal, "vm.next.slot");
+    Value *NextMask = B.CreateXor(NextSlot, BaseKeyVal, "vm.next.mask");
+    return B.CreateXor(NextRaw, NextMask, "vm.next");
+  };
+  Value *DispatchKey = Field(0);
+  if (P.EnableOpaqueDispatch) {
+    Value *OpScaled = B.CreateMul(DispatchKey, OpMulVal, "vm.op.scaled");
+    Value *OpBiased = B.CreateAdd(OpScaled, OpAddVal, "vm.op.biased");
+    DispatchKey = B.CreateXor(OpBiased, OpXorVal, "vm.op.disp");
+  }
+  SwitchInst *Switch = B.CreateSwitch(DispatchKey, Invalid, P.Handlers.size());
   B.SetInsertPoint(Invalid);
   // All PC transitions and operands are validated compiler-generated state.
   // No source value can create an arbitrary PC or modify immutable bytecode.
@@ -1553,7 +1710,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                            ? "vm.handler.div"
                            : "vm.handler";
     BasicBlock *Block = BasicBlock::Create(C, Name, &T);
-    Switch->addCase(B.getInt32(H.Opcode), Block);
+    uint32_t SwitchCaseVal =
+        P.EnableOpaqueDispatch ? EncodeOpcode(H.Opcode) : H.Opcode;
+    Switch->addCase(B.getInt32(SwitchCaseVal), Block);
     B.SetInsertPoint(Block);
     Value *Next = nullptr;
     switch (H.K) {
@@ -1598,7 +1757,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           ResVal = Second;
         }
         B.CreateStore(ResVal, Address(H.Second->getType(), Field(1)));
-        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+        Next = FallthroughNext();
       } else if (H.K == Kind::SuperSelect) {
         Instruction *Second = H.Second->clone();
         Second->setDebugLoc(DebugLoc());
@@ -1608,7 +1767,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Second->setOperand(2, ReadReg(H.Second->getType(), Field(5)));
         B.Insert(Second);
         B.CreateStore(Second, Address(H.Second->getType(), Field(1)));
-        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+        Next = FallthroughNext();
       } else {
         Instruction *Second = H.Second->clone();
         Second->setDebugLoc(DebugLoc());
@@ -1647,7 +1806,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                            &P.NonlinearDiversifiedHandlers);
         HasCoeffs[HIdx] = true;
         B.CreateStore(Res, Address(H.Source->getType(), Field(1)));
-        Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+        Next = FallthroughNext();
         break;
       }
       Instruction *Clone = H.Source->clone();
@@ -1664,13 +1823,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.Insert(Clone);
       if (!Clone->getType()->isVoidTy())
         B.CreateStore(Clone, Address(Clone->getType(), Field(1)));
-      Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+      Next = FallthroughNext();
       break;
     }
     case Kind::Copy: {
       Value *V = ReadReg(H.Ty, Field(2));
       B.CreateStore(V, Address(H.Ty, Field(1)));
-      Next = B.CreateAdd(PC, B.getInt32(1), "vm.next");
+      Next = FallthroughNext();
       break;
     }
     case Kind::Jump:
@@ -1717,14 +1876,16 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableHandlerDiversify,
                                            uint32_t EnableKeyedBytecode,
                                            uint32_t EnableHandlerNonlinear,
+                                           uint32_t EnableOpaqueDispatch,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
   if (!FunctionRef || EnableSuperinstructions > 1 ||
       EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
-      EnableHandlerNonlinear > 1 ||
-      (EnableHandlerNonlinear && !EnableHandlerDiversify))
+      EnableHandlerNonlinear > 1 || EnableOpaqueDispatch > 1 ||
+      (EnableHandlerNonlinear && !EnableHandlerDiversify) ||
+      (EnableOpaqueDispatch && !EnableKeyedBytecode))
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -1770,7 +1931,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     return Skip(UnreachableBlock);
 
   Plan P(*F, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0,
-         EnableHandlerNonlinear != 0);
+         EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0);
   if (EnableHandlerDiversify)
     P.computeDefined();
   if (EnableSuperinstructions)
@@ -1801,6 +1962,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Body->eraseFromParent();
   C.Body = nullptr;
   C.Code = nullptr;
+  C.NextTable = nullptr;
   F->removeFnAttr(Attribute::AlwaysInline);
   F->addFnAttr(Attribute::NoInline);
   F->addFnAttr("lyra.vm");
@@ -1811,6 +1973,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                  std::to_string(P.DiversifiedHandlers));
   if (P.EnableKeyedBytecode)
     F->addFnAttr("lyra.vm.keyed_bytecode");
+  if (P.EnableOpaqueDispatch)
+    F->addFnAttr("lyra.vm.opaque_dispatch");
   if (P.NonlinearDiversifiedHandlers)
     F->addFnAttr("lyra.vm.nonlinear_handlers",
                  std::to_string(P.NonlinearDiversifiedHandlers));
@@ -1837,5 +2001,6 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->keyed_bytecode_words = P.KeyedBytecodeWords;
   Stats->blinded_vm_constants = P.BlindedVmConstants;
   Stats->nonlinear_diversified_handlers = P.NonlinearDiversifiedHandlers;
+  Stats->opaque_dispatch_functions = P.EnableOpaqueDispatch ? 1 : 0;
   return 1;
 }

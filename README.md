@@ -528,7 +528,11 @@ operation shape) for conservatively proven-defined `i2`–`i64` `add`/`sub`/`xor
 operations, `--vm-handler-nonlinear` (requiring `--vm-handler-diversify`) to upgrade
 `i8`–`i64` diversified handlers to quadratic-encode/cubic-inverse nonlinear polynomial MBA,
 and/or `--vm-keyed-bytecode` to encode every bytecode record word with a
-per-PC/per-word key and blind scalar VM integer constants via pure register barriers.
+per-PC/per-word key and blind scalar VM integer constants via pure register barriers,
+plus `--vm-opaque-dispatch` (requiring `--vm-keyed-bytecode`) to shuffle physical
+bytecode slots, replace sequential `PC + 1` increments with a keyed transition table
+and affine-encoded PCs, and remap dispatched opcodes through barriered affine
+transforms.
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
 With `--string-enc`, repeat `--wide-string-global NAME` to add eligible UTF-16/

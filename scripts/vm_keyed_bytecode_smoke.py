@@ -191,12 +191,14 @@ def run_suite(runner):
         obj = directory / "composed.o"
         flags = [
             "--virtualize", "--vm-superinstructions", "--vm-handler-diversify",
-            "--vm-keyed-bytecode", "--mba-nonlinear", "--constant-blind", "--seed", "42",
+            "--vm-handler-nonlinear", "--vm-keyed-bytecode", "--vm-opaque-dispatch",
+            "--mba-nonlinear", "--constant-blind", "--seed", "42",
         ]
         records = _compile_unit(runner, directory, "composed", flags, src, obj, coverage=True)
         row = [r for r in records if r["pass"] == "virtualize"][0]
         require(row["transformed"] == 2 and row["keyed_bytecode_words"] > 0
-                and row["blinded_vm_constants"] >= 6,
+                and row["blinded_vm_constants"] >= 6
+                and row["opaque_dispatch_functions"] == 2,
                 f"composed keyed VM coverage failed: {row}")
         raw = obj.read_bytes()
         for canary in (*CONST64_CANARIES, *CONST32_CANARIES):
@@ -205,3 +207,21 @@ def run_suite(runner):
         require(actual == baseline_stdout, f"composed mismatch: {actual!r} != {baseline_stdout!r}")
 
     runner.case("vm-keyed-bytecode/composed-all-vm-modifiers", run_composed)
+
+    def reject_opaque_without_keyed(directory):
+        out = directory / "out.o"
+        sentinel = b"untouched-vm-opaque-reject"
+        out.write_bytes(sentinel)
+        compiler, base_flags = _clang_flags(runner)
+        out_flag = [f"/Fo{out}"] if os.name == "nt" else ["-o", out]
+        stdout, stderr = runner.run(
+            directory, "reject-opaque",
+            [runner.lyra, "cc", "--virtualize", "--vm-opaque-dispatch", "--", compiler, *base_flags, src, *out_flag],
+            cwd=directory, timeout=30, capture=True, expected_codes=(1, 2),
+        )
+        diag = (stdout + stderr).decode("utf-8", errors="replace")
+        require("--vm-opaque-dispatch requires --vm-keyed-bytecode" in diag,
+                f"unexpected diagnostic: {diag!r}")
+        require(out.read_bytes() == sentinel, "rejected --vm-opaque-dispatch mutated output")
+
+    runner.case("vm-keyed-bytecode/reject-opaque-without-keyed", reject_opaque_without_keyed)

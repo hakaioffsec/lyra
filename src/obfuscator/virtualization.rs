@@ -60,6 +60,7 @@ struct VirtualizationStats {
     keyed_bytecode_words: u64,
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
+    opaque_dispatch_functions: u64,
 }
 
 unsafe extern "C" {
@@ -70,6 +71,7 @@ unsafe extern "C" {
         enable_handler_diversify: u32,
         enable_keyed_bytecode: u32,
         enable_handler_nonlinear: u32,
+        enable_opaque_dispatch: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 }
@@ -100,6 +102,7 @@ struct Stats {
     keyed_bytecode_words: u64,
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
+    opaque_dispatch_functions: u64,
 }
 
 pub fn apply<'ctx>(
@@ -109,6 +112,7 @@ pub fn apply<'ctx>(
     handler_diversify: bool,
     keyed_bytecode: bool,
     handler_nonlinear: bool,
+    opaque_dispatch: bool,
 ) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
@@ -125,6 +129,7 @@ pub fn apply<'ctx>(
         handler_diversify,
         keyed_bytecode,
         handler_nonlinear,
+        opaque_dispatch,
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -135,7 +140,7 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -144,7 +149,7 @@ pub fn apply<'ctx>(
                 stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls,
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
-                stats.nonlinear_diversified_handlers
+                stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -182,6 +187,12 @@ pub fn apply<'ctx>(
             stats.keyed_bytecode_words, stats.blinded_vm_constants
         );
     }
+    if opaque_dispatch {
+        println!(
+            "        Shuffled VM bytecode layout and applied affine PC/opcode dispatch to {} function(s)",
+            stats.opaque_dispatch_functions
+        );
+    }
     Ok(())
 }
 
@@ -201,9 +212,11 @@ fn transform_with(
         handler_diversify,
         false,
         false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_with_options(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
@@ -212,6 +225,7 @@ fn transform_with_options(
     handler_diversify: bool,
     keyed_bytecode: bool,
     handler_nonlinear: bool,
+    opaque_dispatch: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     // The bridge deletes its temporary candidate before returning, so no
@@ -237,6 +251,7 @@ fn transform_with_options(
                     u32::from(handler_diversify),
                     u32::from(keyed_bytecode),
                     u32::from(handler_nonlinear),
+                    u32::from(opaque_dispatch),
                     &mut stats,
                 )
             };
@@ -305,7 +320,8 @@ fn transform_with_options(
                                 stats.diversified_handlers * 2
                             } else {
                                 0
-                            },
+                            }
+                        && stats.opaque_dispatch_functions == u64::from(opaque_dispatch),
                     "virtualize bridge exceeded its bounds"
                 );
                 total.functions += 1;
@@ -332,6 +348,7 @@ fn transform_with_options(
                 total.keyed_bytecode_words += stats.keyed_bytecode_words;
                 total.blinded_vm_constants += stats.blinded_vm_constants;
                 total.nonlinear_diversified_handlers += stats.nonlinear_diversified_handlers;
+                total.opaque_dispatch_functions += stats.opaque_dispatch_functions;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -724,6 +741,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -1645,7 +1663,7 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, &mut stats) },
+            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, &mut stats) },
             -1
         );
         let context = Context::create();
@@ -1660,6 +1678,7 @@ mod tests {
                     0,
                     0,
                     0,
+                    0,
                     &mut stats,
                 )
             },
@@ -1669,6 +1688,22 @@ mod tests {
             unsafe {
                 lyra_virtualize_function(
                     module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    &mut stats,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                lyra_virtualize_function(
+                    module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
                     0,
                     0,
                     2,
@@ -1686,7 +1721,8 @@ mod tests {
                     0,
                     0,
                     0,
-                    2,
+                    0,
+                    1,
                     0,
                     &mut stats,
                 )
@@ -1697,6 +1733,7 @@ mod tests {
             unsafe {
                 lyra_virtualize_function(
                     module.get_function("candidate").unwrap().as_value_ref(),
+                    0,
                     0,
                     0,
                     0,
@@ -2750,6 +2787,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         0,
@@ -3853,6 +3891,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(base_stats.keyed_bytecode_words, 0);
@@ -3871,6 +3910,7 @@ mod tests {
                     sup,
                     div,
                     true,
+                    false,
                     false,
                 )
                 .unwrap();
@@ -3953,6 +3993,7 @@ entry:
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(lin_stats.nonlinear_diversified_handlers, 0);
@@ -3969,6 +4010,7 @@ entry:
                     true,
                     keyed,
                     true,
+                    keyed,
                 )
                 .unwrap();
                 assert_eq!(stats.functions, 1);
@@ -4005,6 +4047,102 @@ entry:
                             ref_fn.call(x, y),
                             "mismatch seed={seed} sup={sup} keyed={keyed} x={x:#x} y={y:#x}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_dispatch_shuffles_bytecode_encodes_pcs_and_opcodes_across_loops_and_switches() {
+        let ir = r#"
+define i32 @opaque_vm_cfg(i32 noundef %n, i32 noundef %mode) {
+entry:
+  br label %header
+header:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %latch ]
+  %acc = phi i32 [ 17, %entry ], [ %next_acc, %latch ]
+  %done = icmp uge i32 %i, %n
+  br i1 %done, label %exit, label %dispatch
+dispatch:
+  %sel = and i32 %mode, 3
+  switch i32 %sel, label %c_def [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+  ]
+c0:
+  %v0 = add i32 %acc, %i
+  br label %latch
+c1:
+  %v1 = xor i32 %acc, %i
+  %v1b = add i32 %v1, 5
+  br label %latch
+c2:
+  %v2 = sub i32 %acc, %i
+  br label %latch
+c_def:
+  %vd = mul i32 %acc, 3
+  %vdb = xor i32 %vd, %i
+  br label %latch
+latch:
+  %next_acc = phi i32 [ %v0, %c0 ], [ %v1b, %c1 ], [ %v2, %c2 ], [ %vdb, %c_def ]
+  %next_i = add i32 %i, 1
+  br label %header
+exit:
+  ret i32 %acc
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for seed in [0u64, 1, 42] {
+            for (sup, div, nl) in [(false, false, false), (true, true, true)] {
+                let mut obf = parse(&context, ir);
+                util::set_native_test_target(&obf);
+                let stats = transform_with_options(
+                    &mut obf,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    sup,
+                    div,
+                    true,
+                    nl,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                assert_eq!(stats.opaque_dispatch_functions, 1);
+                let f = obf.get_function("opaque_vm_cfg").unwrap();
+                assert!(f
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm.opaque_dispatch")
+                    .is_some());
+                let text = obf.print_to_string().to_string();
+                assert!(text.contains(".lyra.vm.next"), "missing next table: {text}");
+                assert!(text.contains("vm.pc.phys"), "missing PC decode: {text}");
+                assert!(text.contains("vm.op.disp"), "missing opcode decode: {text}");
+                assert!(
+                    !text.contains("add i32 %vm.pc, 1"),
+                    "opaque dispatch must not emit sequential PC+1: {text}"
+                );
+                let engine = obf
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type FnTy = unsafe extern "C" fn(u32, u32) -> u32;
+                    let ref_fn = plain_engine.get_function::<FnTy>("opaque_vm_cfg").unwrap();
+                    let obf_fn = engine.get_function::<FnTy>("opaque_vm_cfg").unwrap();
+                    for n in [0u32, 1, 2, 5, 19] {
+                        for mode in [0u32, 1, 2, 3, 7] {
+                            assert_eq!(
+                                obf_fn.call(n, mode),
+                                ref_fn.call(n, mode),
+                                "mismatch seed={seed} sup={sup} n={n} mode={mode}"
+                            );
+                        }
                     }
                 }
             }

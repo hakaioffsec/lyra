@@ -66,6 +66,7 @@ impl Preset {
                 "vm-handler-diversify",
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
+                "vm-opaque-dispatch",
                 "function-clone",
                 "function-merge",
                 "function-merge-heterogeneous",
@@ -101,6 +102,7 @@ impl Preset {
                 "vm-handler-diversify",
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
+                "vm-opaque-dispatch",
                 "function-clone",
                 "function-merge",
                 "function-merge-heterogeneous",
@@ -136,6 +138,7 @@ impl Preset {
                 "vm-handler-diversify",
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
+                "vm-opaque-dispatch",
                 "constant-blind",
                 "constant-blind-fp",
                 "opaque-symbols",
@@ -202,6 +205,9 @@ pub(crate) struct PassOptions {
     /// Encode VM bytecode words with per-PC keys and blind VM integer constants; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_keyed_bytecode: bool,
+    /// Shuffle VM bytecode layout and encode PCs/opcodes through barriered affine transforms; requires --vm-keyed-bytecode.
+    #[arg(long)]
+    pub(crate) vm_opaque_dispatch: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -343,6 +349,10 @@ impl PassOptions {
             "--vm-keyed-bytecode requires --virtualize"
         );
         anyhow::ensure!(
+            !self.vm_opaque_dispatch || self.vm_keyed_bytecode,
+            "--vm-opaque-dispatch requires --vm-keyed-bytecode"
+        );
+        anyhow::ensure!(
             !self.function_merge_heterogeneous || self.function_merge,
             "--function-merge-heterogeneous requires --function-merge"
         );
@@ -477,7 +487,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 37] {
+    fn switches(&self) -> [(bool, &'static str); 38] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -490,6 +500,7 @@ impl PassOptions {
             (self.vm_handler_diversify, "--vm-handler-diversify"),
             (self.vm_handler_nonlinear, "--vm-handler-nonlinear"),
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
+            (self.vm_opaque_dispatch, "--vm-opaque-dispatch"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (
@@ -816,6 +827,7 @@ fn process_file_as(
                 passes.vm_handler_diversify,
                 passes.vm_keyed_bytecode,
                 passes.vm_handler_nonlinear,
+                passes.vm_opaque_dispatch,
             )
             .context("VM virtualization failed")?;
     }
