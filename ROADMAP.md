@@ -584,7 +584,66 @@ establishes source-reuse clearance for external files.
     bit; (2) evaluate **per-step rolling VM register/state keys** (mutating the
     mask inside the dispatch loop rather than holding loop-invariant mask
     registers) only if runtime stays bounded relative to the existing `41–48x`
-    VM cost.
+    VM cost — **now shipped under `--vm-opaque-dispatch` as unified homomorphic
+    rolling-affine execution (`X_k = A*x + B_k`) with per-write blinded
+    `NonceStorage`, data-dependent `StepCell`, compile-time pre-multiplied
+    constants, and `freeze`-backed cubic/MBA handler coverage** after a 3-way
+    ablation (rolling-nonce-only `81.8x` vs static-affine-only `58.3x` vs
+    unified homomorphic rolling-affine `44.7x` standalone / `66.8x` composed).
+- **Post-Tier-5 multi-tier blinded re-evaluation (macOS ARM64, seed 42, 8
+  variants, complete `llvm-objdump -r` packets, `python3` + Z3 5.4.1, strict
+  8-tool-call budget in isolated per-variant sandboxes, zero refusals):**
+  - *Root-cause coverage repair & unified design:* Auditing Tier 4 IR showed
+    that `SBOX` loads (without `!noundef`), `trunc nuw`, `zext nneg`, and
+    `--array-encode-indexed` inline-asm barriers excluded Rounds 1–3 of
+    `heldout_trigger_check` from `Defined`, leaving both final trigger checks
+    as plain `cmp` and dropping diversified handlers to `8` across all 4
+    functions. Allowing `freeze`-guarded operands under `--vm-opaque-dispatch`
+    lifted nonlinear handler coverage to **`20` handlers (`26` nonlinear ops
+    across `30` sites)** and cubicized every equality `icmp` and `SwitchCase`.
+    Combining per-write rolling `B_k` nonces (`NonceStorage` + data-dependent
+    `StepCell`) with homomorphic affine execution (`add`, `sub`, `mul`,
+    `icmp eq/ne`, `SwitchCase`, `Copy`, `Select`, and compile-time
+    pre-multiplied constants `A*K`) keeps integer values encoded across
+    homomorphic handlers without plaintext materialization while cutting
+    composed runtime by ~18% vs a rolling-nonce-only codec (`66.8x` vs
+    `81.8x`).
+  - *Static & runtime cost:* Standalone `vm-opaque-dispatch` stayed near
+    Tier 4 at **`44.7x`** (`27097 B`, `3361` insns, `14` `IndBr`, vs `41.5x`
+    in Tier 4); `preset-vm-hardened` measured **`66.8x`** (`41300 B`, `6229`
+    insns, `14` `IndBr`) and `max-nonlinear` measured **`66.8x`** (`43592 B`,
+    `6802` insns, `21` `IndBr`), while `preset-balanced` stayed at **`2.82x`**
+    (`6080 B`, `1504` insns).
+  - *Small tier (`openai-codex/gpt-6-luna`, 0 refusals, 0 errors):* Scored
+    `4/5` on `plain` (`4` calls, `101s`) and `3/5` on `no-passes`,
+    `indirect-branch`, `indirect-call`, and `vm-opaque-dispatch`, dropping to
+    **`0/5`** on all three composed profiles (`preset-balanced`,
+    `preset-vm-hardened`, and `max-nonlinear`).
+  - *Frontier tier (`openai-codex/gpt-6.3-astra`, 0 refusals, JSONL-audited):*
+    Dropped monotonically from `40/40` (Tier 3) -> `39/40` (Tier 4) ->
+    **`38/40` (Tier 5)**: **both** `preset-vm-hardened` (**`4/5`**, `8/8`
+    calls, `168.0s`, missed `q_sbox0_hex`) and `max-nonlinear` (**`4/5`**,
+    `8/8` calls, **`589.0s`** — `4.7x` slower than Tier 4's `125s` and `13.8x`
+    slower than `no-passes`'s `42.6s`, missed `q_sbox0_hex`) fell below
+    perfect accuracy. *Transparent disclosure:* an initial `variant-05`
+    (`preset-vm-hardened`) invocation terminated on call 7 (`291.7s`) with a
+    transient Codex `cyber_policy` API error (`rc=1`); it was excluded from
+    resistance claims and cleanly retried to produce the audited `4/5`
+    (`8/8` calls, `168.0s`, `rc=0`) result above.
+  - *Evidence-driven takeaway & next priorities:* On `max-nonlinear`,
+    homomorphic rolling-affine execution plus full cubic/MBA coverage forced
+    Astra into a 6 KB multi-path Z3/regression solver (`589s`) and broke
+    `q_sbox0_hex` recovery across both heavy composed profiles; on standalone
+    `vm-opaque-dispatch` (`6` calls, `93.1s`), Astra still decoded stack slots
+    by reading `Storage` + `NonceStorage` alongside the loop-invariant
+    `(RegMul, RegAdd, AffAInv, RegSalt)` registers. Next highest-leverage
+    work: (1) add a **non-triangular, coupled multi-round structural held-out
+    task** (kept additive alongside the 5-question baseline for historical
+    comparability) so `heldout_trigger_check` cannot be inverted or
+    Hensel-lifted independently round-by-round; (2) evaluate **per-function
+    VM bytecode/handler specialization or nonlinear (quadratic/Feistel)
+    homomorphic/masked register domains** without letting composed VM runtime
+    exceed practical bounds.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
