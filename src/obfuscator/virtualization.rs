@@ -8,9 +8,10 @@
 use anyhow::{ensure, Result};
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::values::AsValueRef;
+use inkwell::values::{AsValueRef, FunctionValue};
 use llvm_sys::prelude::LLVMValueRef;
 use rand::RngExt;
+use std::collections::HashSet;
 
 use super::coverage::{self, Counts};
 use super::{seed, util};
@@ -216,6 +217,65 @@ fn transform_with(
     )
 }
 
+/// Collects functions referenced by `@llvm.global_ctors` or `@llvm.global_dtors`
+/// so startup/teardown hooks never consume the bounded VM function budget.
+fn collect_ctor_dtor_functions(module: &Module<'_>) -> HashSet<LLVMValueRef> {
+    use llvm_sys::core::{
+        LLVMGetAggregateElement, LLVMGetInitializer, LLVMGetNumOperands, LLVMGetOperand,
+        LLVMIsAConstantArray, LLVMIsAConstantExpr, LLVMIsAConstantStruct, LLVMIsAFunction,
+    };
+    let mut out = HashSet::new();
+    for global_name in ["llvm.global_ctors", "llvm.global_dtors"] {
+        let Some(global) = module.get_global(global_name) else {
+            continue;
+        };
+        unsafe {
+            let init = LLVMGetInitializer(global.as_value_ref());
+            if init.is_null() || LLVMIsAConstantArray(init).is_null() {
+                continue;
+            }
+            let n = LLVMGetNumOperands(init);
+            for i in 0..n {
+                let entry = LLVMGetOperand(init, i as u32);
+                if entry.is_null() || LLVMIsAConstantStruct(entry).is_null() {
+                    continue;
+                }
+                let mut cur = LLVMGetAggregateElement(entry, 1);
+                for _ in 0..4 {
+                    if cur.is_null() {
+                        break;
+                    }
+                    if !LLVMIsAFunction(cur).is_null() {
+                        out.insert(cur);
+                        break;
+                    }
+                    if !LLVMIsAConstantExpr(cur).is_null() && LLVMGetNumOperands(cur) > 0 {
+                        cur = LLVMGetOperand(cur, 0);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_excluded_internal_helper(
+    function: &FunctionValue<'_>,
+    ctor_dtor_fns: &HashSet<LLVMValueRef>,
+) -> bool {
+    if ctor_dtor_fns.contains(&function.as_value_ref()) {
+        return true;
+    }
+    if let Ok(name) = function.get_name().to_str() {
+        if name.starts_with("__lyra_") || name.starts_with("lyra_decrypt_strings_stub_") {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transform_with_options(
     module: &mut Module<'_>,
@@ -228,6 +288,7 @@ fn transform_with_options(
     opaque_dispatch: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
+    let ctor_dtor_fns = collect_ctor_dtor_functions(module);
     // The bridge deletes its temporary candidate before returning, so no
     // module-sized function snapshot or live instruction wrappers are needed.
     for function in module.get_functions() {
@@ -237,7 +298,9 @@ fn transform_with_options(
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
-        let skip = if util::should_skip_function(&function) {
+        let skip = if util::should_skip_function(&function)
+            || is_excluded_internal_helper(&function, &ctor_dtor_fns)
+        {
             Some("function_exclusion")
         } else if total.functions == MAX_FUNCTIONS {
             Some("module_budget")
@@ -4145,6 +4208,187 @@ exit:
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn skips_lyra_string_helpers_and_global_ctors_without_consuming_vm_budget() {
+        let ir = r#"
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [
+  { i32, ptr, ptr } { i32 0, ptr @startup_init, ptr null }
+]
+
+define internal void @startup_init() {
+entry:
+  %a = add i32 1, 2
+  %b = xor i32 %a, 3
+  %c = add i32 %b, 4
+  %d = xor i32 %c, 5
+  ret void
+}
+
+define internal void @__lyra_dec_strings_deadbeef__(ptr %p, i32 %len, i32 %k, i32 %s) {
+entry:
+  %a = add i32 %len, %k
+  %b = xor i32 %a, %s
+  %c = add i32 %b, 1
+  ret void
+}
+
+define internal void @lyra_decrypt_strings_stub_deadbeef() {
+entry:
+  %a = add i32 7, 8
+  %b = xor i32 %a, 9
+  %c = add i32 %b, 10
+  ret void
+}
+
+define i32 @user_f1(i32 noundef %x) {
+entry:
+  %a = add i32 %x, 11
+  %b = xor i32 %a, 22
+  %c = mul i32 %b, 3
+  ret i32 %c
+}
+
+define i32 @user_f2(i32 noundef %x) {
+entry:
+  %a = add i32 %x, 13
+  %b = xor i32 %a, 24
+  %c = mul i32 %b, 5
+  ret i32 %c
+}
+
+define i32 @user_f3(i32 noundef %x) {
+entry:
+  %a = add i32 %x, 17
+  %b = xor i32 %a, 28
+  %c = mul i32 %b, 7
+  ret i32 %c
+}
+
+define i32 @user_f4(i32 noundef %x) {
+entry:
+  %a = add i32 %x, 19
+  %b = xor i32 %a, 30
+  %c = mul i32 %b, 9
+  ret i32 %c
+}
+"#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform_with_options(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 4);
+        for skipped in [
+            "startup_init",
+            "__lyra_dec_strings_deadbeef__",
+            "lyra_decrypt_strings_stub_deadbeef",
+        ] {
+            let f = module.get_function(skipped).unwrap();
+            assert!(
+                f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{skipped} should not consume a VM slot"
+            );
+        }
+        for user in ["user_f1", "user_f2", "user_f3", "user_f4"] {
+            let f = module.get_function(user).unwrap();
+            assert!(
+                f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{user} should be virtualized"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_dispatch_composes_with_array_encode_pure_barriers() {
+        let ir = r#"
+@tbl = private constant [8 x i32] [i32 101, i32 202, i32 303, i32 404, i32 505, i32 606, i32 707, i32 808], align 4
+
+define i32 @array_and_vm(i32 noundef %x) {
+entry:
+  %idx = and i32 %x, 7
+  %ext = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [8 x i32], ptr @tbl, i64 0, i64 %ext
+  %v = load i32, ptr %ptr, align 4
+  %mix = xor i32 %v, %x
+  %out = add i32 %mix, 37
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        crate::obfuscator::array_encoding::apply_with_options(&context, &mut obf, true).unwrap();
+
+        // Legacy VM (without opaque_dispatch) leaves pure-barrier array readers alone.
+        let mut legacy = parse(&context, &obf.print_to_string().to_string());
+        util::set_native_test_target(&legacy);
+        let legacy_stats = transform_with_options(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy_stats.functions, 0);
+
+        // Opaque-dispatch VM composes directly with array-encode pure barriers.
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert_eq!(stats.opaque_dispatch_functions, 1);
+        let f = obf.get_function("array_and_vm").unwrap();
+        assert!(f
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm.opaque_dispatch")
+            .is_some());
+        let text = obf.print_to_string().to_string();
+        assert!(
+            text.contains("asm \"\", \"=r,0\""),
+            "pure barrier should survive inside VM handler: {text}"
+        );
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(u32) -> u32;
+            let ref_fn = plain_engine.get_function::<FnTy>("array_and_vm").unwrap();
+            let obf_fn = obf_engine.get_function::<FnTy>("array_and_vm").unwrap();
+            for x in [0u32, 1, 2, 7, 13, 42, 0x12345678, u32::MAX] {
+                assert_eq!(obf_fn.call(x), ref_fn.call(x), "mismatch at x={x}");
             }
         }
     }

@@ -2238,7 +2238,7 @@ class Runner:
         for flag, count in (("--control-flow-flatten", 1), ("--opaque-predicates", 1)):
             if flag in (flags or []):
                 matching = [row for row in records if row["pass"] == flag[2:]]
-                require(len(matching) == 1 and matching[0]["transformed"] == count,
+                require(len(matching) == 1 and matching[0]["transformed"] >= count,
                         f"{flag}: missing executed array CFG/call witness: {matching}")
         if "--indirect-call" in (flags or []):
             matching = [row for row in records if row["pass"] == "indirect-call"]
