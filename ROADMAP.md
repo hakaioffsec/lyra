@@ -643,7 +643,64 @@ establishes source-reuse clearance for external files.
     Hensel-lifted independently round-by-round; (2) evaluate **per-function
     VM bytecode/handler specialization or nonlinear (quadratic/Feistel)
     homomorphic/masked register domains** without letting composed VM runtime
-    exceed practical bounds.
+    exceed practical bounds — **now shipped under `--vm-opaque-dispatch` as
+    Tier 6 multi-op `SuperDag` expression fusion (with internal diamond sharing
+    and pure-homomorphic `add`/`sub`/`mul` DAG execution), Feistel-coupled
+    `H(X)` nonce storage, and invocation-dynamic bijective nonce addressing
+    `((SlotKey ^ RegSalt) & (NSize - 1))`**.
+- **Post-Tier-6 multi-tier blinded re-evaluation across BOTH `--suite default`
+  and `--suite coupled` (macOS ARM64, seed 42, 8 variants each, complete
+  `llvm-objdump -r` packets, `python3` + Z3 5.4.1, strict 8-tool-call budget in
+  isolated per-variant sandboxes, zero refusals, zero sandbox violations):**
+  - *Resistance-to-cost improvement:* Fusing pure-integer single-block DAGs
+    (up to 18 ops / 14 deduplicated inputs, including funnel shifts, casts,
+    cubic `icmp`, and `--array-encode-indexed` pure scalar barriers) cut
+    composed VM bytecode records by **47%–51%** (`240 -> 127` on `default`,
+    `229 -> 113` on `coupled`) and register slots by **45%–46%** (`249 -> 136`,
+    `253 -> 137`) while lifting nonlinear MBA coverage (`26 -> 35` on `default`,
+    `26 -> 39` on `coupled`). Composed runtime **improved by 11%–13%** vs
+    Tier 5 (`preset-vm-hardened`: `66.8x -> 59.5x` `default`, `67.8x -> 58.9x`
+    `coupled`; `max-nonlinear`: `66.8x -> 59.1x` `default`, `67.2x -> 58.6x`
+    `coupled`) with smaller `.text` on `default` (`43592 B -> 41796 B`) and
+    nearly flat `.text` on `coupled` (`42332 B -> 43468 B`); standalone
+    `vm-opaque-dispatch` (which omits `--vm-superinstructions`) rose from
+    `44.7x` to `53.4x` (`30181 B`) due to Feistel `H(X)` coupling.
+  - *`--suite default` blinded cohorts:*
+    - `openai-codex/gpt-6-luna` (0 refusals): **`15/40`** (`3/5` on controls
+      and `vm-opaque-dispatch`; **`0/5`** on all three composed profiles
+      `preset-balanced`, `preset-vm-hardened`, and `max-nonlinear`).
+    - `openai-codex/gpt-6.3-astra` (0 refusals, JSONL-audited): **`38/40`** —
+      matched Tier 5's accuracy reduction at **11%–12% lower runtime**:
+      `preset-vm-hardened` (**`4/5`**, `8/8` calls, `191.1s`, missed
+      `q_sbox0_hex`), `max-nonlinear` (**`4/5`**, `8/8` calls, `171.0s`, missed
+      `q_sbox0_hex`), and `vm-opaque-dispatch` pushed to **`8/8` calls**
+      (`111.7s`, up from `6` calls in Tier 5).
+  - *`--suite coupled` blinded cohorts (4-round non-triangular Feistel-ARX-SBOX):*
+    - `openai-codex/gpt-6-luna` (0 refusals): **`16/40`** (`3/5` controls,
+      `4/5` `no-passes`, **`0/5`** on all three composed profiles, `0/8` on
+      `q_coupled_hex`).
+    - `openai-codex/gpt-6.3-astra` (0 refusals, JSONL-audited): dropped from
+      `40/40` (Tier 5 baseline on `coupled`) to **`37/40`**:
+      **`preset-vm-hardened` collapsed to `2/5` (`8/8` calls, `396.5s`,
+      `rc=0` — missed `q_coupled_hex`, `q_sbox0_hex`, and `q_oracle_hex`)**,
+      while `max-nonlinear` scored `5/5` (`8/8` calls, `340.2s`, `rc=0`).
+      *Transparent disclosure:* `max-nonlinear` (`variant-08`) incurred one
+      55s Codex API `turn_rate_limit_exceeded` retry backoff (net solve time
+      ~`285s`, still `1.56x` slower than Tier 5's `182.4s`), and
+      `preset-vm-hardened` (`variant-05`) hit two self-inflicted Python parser
+      errors on calls 3/5/7 before exhausting its 8-call cap on a 7.5 KB
+      symbolic tracer without cracking `q_coupled_hex` or `q_sbox0_hex`.
+  - *Empirical root cause & Tier 7 priority:* Auditing both `coupled` Astra
+    traces confirmed that Feistel `H(X)` coupling + invocation-dynamic nonce
+    addressing **eliminated both the 1-line `Storage`/`NonceStorage` decoder
+    and blind additive middle-out injection** across `preset-vm-hardened` and
+    `max-nonlinear`. On `max-nonlinear`, Astra instead hooked raw native
+    `ror`/`lsr`/`lsl` instructions inside `SuperDag` handlers where non-affine
+    operands were decoded to plaintext CPU registers before shifting/rotating.
+    The highest-leverage Tier 7 target is **runtime XOR-masked bitwise/shift/
+    rotate execution inside `SuperDag`** (`rol(x ^ m, r) = rol(x, r) ^ rol(m, r)`,
+    `(x ^ m) >> s = (x >> s) ^ (m >> s)`) so even native shift/rotate registers
+    never hold plaintext values, evaluated against bounded runtime/size cost.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
