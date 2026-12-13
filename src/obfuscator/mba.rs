@@ -175,11 +175,10 @@ fn transform_function<'ctx>(
     Ok(total)
 }
 
-pub(super) fn collect_targets<'ctx>(
+pub(super) fn compute_defined_ints<'ctx>(
     context: &'ctx Context,
     function: &FunctionValue<'ctx>,
-    mut counts: Option<&mut Counts>,
-) -> Vec<InstructionValue<'ctx>> {
+) -> HashSet<IntValue<'ctx>> {
     // Compute eligibility before mutating IR. The worklist follows SSA users,
     // avoiding recursion and remaining independent of shuffled block order.
     // Cyclic PHIs and unsupported producers stay unproven, not assumed safe.
@@ -229,6 +228,15 @@ pub(super) fn collect_targets<'ctx>(
             }
         }
     }
+    defined
+}
+
+pub(super) fn collect_targets<'ctx>(
+    context: &'ctx Context,
+    function: &FunctionValue<'ctx>,
+    mut counts: Option<&mut Counts>,
+) -> Vec<InstructionValue<'ctx>> {
+    let defined = compute_defined_ints(context, function);
 
     let mut out = Vec::new();
     for block in function.get_basic_block_iter() {
@@ -283,7 +291,10 @@ pub(super) fn is_candidate_opcode(opcode: InstructionOpcode) -> bool {
     )
 }
 
-fn value_is_defined<'ctx>(value: IntValue<'ctx>, defined: &HashSet<IntValue<'ctx>>) -> bool {
+pub(super) fn value_is_defined<'ctx>(
+    value: IntValue<'ctx>,
+    defined: &HashSet<IntValue<'ctx>>,
+) -> bool {
     value.is_constant_int() || defined.contains(&value)
 }
 
