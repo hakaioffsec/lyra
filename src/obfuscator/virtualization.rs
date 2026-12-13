@@ -4609,4 +4609,168 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn homomorphic_affine_domain_and_load_derived_cubic_mba_execute() {
+        let ir = r#"
+define i32 @homomorphic_loop(ptr %p, i32 %n) {
+entry:
+  %v0 = load i32, ptr %p, align 4
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ %v0, %entry ], [ %acc.next, %latch ]
+  %t3 = trunc i32 %acc to i3
+  %t3m = add i3 %t3, 3
+  %t3e = zext i3 %t3m to i32
+  %t7 = trunc i32 %acc to i7
+  %t7m = mul i7 %t7, 19
+  %t7e = zext i7 %t7m to i32
+  %mix = xor i32 %t3e, %t7e
+  %sel = and i32 %acc, 3
+  switch i32 %sel, label %def [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+
+c0:
+  %a0 = add i32 %acc, %mix
+  %m0 = mul i32 %a0, 668265261
+  br label %latch
+
+c1:
+  %a1 = sub i32 %acc, %mix
+  br label %latch
+
+def:
+  %a2 = xor i32 %acc, %mix
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %m0, %c0 ], [ %a1, %c1 ], [ %a2, %def ]
+  %i.next = add i32 %i, 1
+  %done = icmp eq i32 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %hit = icmp eq i32 %acc.next, 2083629541
+  %out = select i1 %hit, i32 777, i32 %acc.next
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(
+            stats.nonlinear_diversified_handlers > 0,
+            "opaque-dispatch freeze should diversify load-derived ops"
+        );
+        assert!(obf.verify().is_ok());
+
+        let func_ir = obf
+            .get_function("homomorphic_loop")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            func_ir.contains("vm.aff.a"),
+            "missing affine multiplier: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.b"),
+            "missing per-write affine offset: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.nonces"),
+            "missing rolling nonce storage: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.rm.step"),
+            "missing rolling step cell: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.const"),
+            "missing pre-multiplied affine constants: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.add.fix"),
+            "missing homomorphic add: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.sub.fix"),
+            "missing homomorphic sub: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.mul.fix"),
+            "missing homomorphic mul: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.sw.imm"),
+            "missing homomorphic switch immediate: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.aff.sel"),
+            "missing homomorphic select: {func_ir}"
+        );
+        assert!(
+            func_ir.matches("llvm.memset.inline").count() >= 3,
+            "expected inline scrubbing of data, nonce, and step allocas: {func_ir}"
+        );
+        assert!(
+            !func_ir.contains("2083629541") && !func_ir.contains("668265261"),
+            "affine-domain constants must not appear in plaintext IR: {func_ir}"
+        );
+        assert!(
+            func_ir.matches("vm.icmp.cubic").count() >= 2,
+            "expected cubic icmp for both load-derived icmp and switch cases: {func_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type LoopFn = unsafe extern "C" fn(*const u32, u32) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<LoopFn>("homomorphic_loop")
+                    .unwrap();
+                let obf_fn = engine.get_function::<LoopFn>("homomorphic_loop").unwrap();
+                for init in [0u32, 1, 7, 0x12345678, 0x7c31a9e5, u32::MAX] {
+                    for n in [1u32, 2, 5, 11] {
+                        assert_eq!(obf_fn.call(&init, n), ref_fn.call(&init, n));
+                    }
+                }
+            }
+        }
+    }
 }
