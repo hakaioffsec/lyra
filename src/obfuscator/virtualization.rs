@@ -4479,4 +4479,134 @@ miss:
             }
         }
     }
+
+    #[test]
+    fn opaque_dispatch_masks_register_file_and_respects_memory_effects() {
+        let ir = r#"
+define i64 @pure_mix(i64 noundef %a, i32 noundef %b, i16 noundef %c, i8 noundef %d) memory(none) {
+entry:
+  %c32 = zext i16 %c to i32
+  %d32 = zext i8 %d to i32
+  %m1 = xor i32 %b, 1658059217
+  %m2 = add i32 %m1, %c32
+  %m3 = mul i32 %m2, 2654435761
+  %m4 = xor i32 %m3, %d32
+  %ext = zext i32 %m4 to i64
+  %acc = xor i64 %a, %ext
+  %cmp = icmp eq i32 %m4, 0
+  %out = select i1 %cmp, i64 42, i64 %acc
+  ret i64 %out
+}
+
+define i32 @mutating_mix(ptr %slot, i32 noundef %x) {
+entry:
+  %old = load i32, ptr %slot, align 4
+  %sum = add i32 %old, %x
+  %mix = xor i32 %sum, 305419896
+  store i32 %mix, ptr %slot, align 4
+  ret i32 %mix
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(obf.verify().is_ok());
+
+        let pure_ir = obf
+            .get_function("pure_mix")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            pure_ir.contains("vm.rm.salt"),
+            "missing dynamic reg salt: {pure_ir}"
+        );
+        assert!(
+            pure_ir.contains("vm.rm.arg.frz"),
+            "missing frozen arg salt mix: {pure_ir}"
+        );
+        assert!(
+            pure_ir.contains("vm.reg.enc"),
+            "missing register encode: {pure_ir}"
+        );
+        assert!(
+            pure_ir.contains("vm.reg.dec"),
+            "missing register decode: {pure_ir}"
+        );
+        assert!(
+            !pure_ir.contains("llvm.memset"),
+            "memory(none) function must not emit volatile memset scrubbing: {pure_ir}"
+        );
+
+        let mut_ir = obf
+            .get_function("mutating_mix")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            mut_ir.contains("vm.reg.enc"),
+            "missing register encode: {mut_ir}"
+        );
+        assert!(
+            mut_ir.contains("llvm.memset.inline"),
+            "unrestricted-memory function should inline-scrub integer VM register banks on return without a libcall: {mut_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type PureFn = unsafe extern "C" fn(u64, u32, u16, u8) -> u64;
+                type MutFn = unsafe extern "C" fn(*mut u32, u32) -> u32;
+                let ref_pure = plain_engine.get_function::<PureFn>("pure_mix").unwrap();
+                let obf_pure = engine.get_function::<PureFn>("pure_mix").unwrap();
+                for (a, b, c, d) in [
+                    (0u64, 0u32, 0u16, 0u8),
+                    (0x1122334455667788, 0xdeadbeef, 0x1234, 0xab),
+                    (u64::MAX, u32::MAX, u16::MAX, u8::MAX),
+                ] {
+                    assert_eq!(obf_pure.call(a, b, c, d), ref_pure.call(a, b, c, d));
+                }
+
+                let ref_mut = plain_engine.get_function::<MutFn>("mutating_mix").unwrap();
+                let obf_mut = engine.get_function::<MutFn>("mutating_mix").unwrap();
+                for (init, x) in [(0u32, 1u32), (0x55aa1234, 0x99887766), (u32::MAX, 42)] {
+                    let mut r_slot = init;
+                    let mut o_slot = init;
+                    assert_eq!(obf_mut.call(&mut o_slot, x), ref_mut.call(&mut r_slot, x));
+                    assert_eq!(o_slot, r_slot);
+                }
+            }
+        }
+    }
 }

@@ -543,13 +543,48 @@ establishes source-reuse clearance for external files.
     inverted the 2-round trigger formula. Concrete Tier 4 priorities:
     (1) **encode/mask VM register-file slots and eliminate contiguous plaintext
     constant arrays on the VM stack** (per-slot/rolling affine/XOR masking plus
-    stack scrubbing on exit) so single concrete traces do not leak constants or
-    SSA intermediates; (2) add a **non-invertible / multi-round structural
-    held-out task** alongside the bijective trigger to separate single-trace
-    algebraic inversion from general semantic recovery; (3) keep
-    `preset-balanced` (`2.62x`) vs VM (`33–39x`) resistance-to-cost honest and
-    avoid increasing VM overhead without closing the plaintext register-file
-    leak first.
+    stack scrubbing on exit — **now shipped under `--vm-opaque-dispatch`** with
+    permuted physical register slots, shuffled constant initialization, dynamic
+    frozen-argument-coupled XOR+ADD masking across integer pools, and
+    effect-safe volatile `llvm.memset.inline` return scrubbing); (2) add a
+    **non-invertible / multi-round structural held-out task** alongside the
+    bijective trigger to separate single-trace algebraic inversion from general
+    semantic recovery; (3) keep `preset-balanced` (`2.62x`) vs VM (`33–39x`)
+    resistance-to-cost honest and avoid increasing VM overhead without closing
+    the plaintext register-file leak first.
+- **Post-Tier-4 multi-tier blinded re-evaluation (macOS ARM64, seed 42, 8
+  variants, complete `llvm-objdump -r` packets, `python3` + Z3 5.4.1, strict
+  8-tool-call budget in isolated per-variant sandboxes, zero refusals):**
+  - *Static & runtime cost:* Adding dynamic register-file masking, slot
+    permutation, and effect-safe return scrubbing raised `vm-opaque-dispatch`
+    from `33.4x` to `41.5x` (`24085 B`, `2608` insns, `14` `IndBr`),
+    `preset-vm-hardened` from `39.4x` to `47.9x` (`33040 B`, `4164` insns), and
+    `max-nonlinear` from `39.3x` to `47.9x` (`35276 B`, `4723` insns, `21`
+    `IndBr`), while `preset-balanced` stayed at `2.83x` (`5948 B`, `1471`
+    insns).
+  - *Small tier (`openai-codex/gpt-6-luna`, 0 refusals):* Scored `3/5` on
+    `plain`, `no-passes`, `indirect-branch`, and `vm-opaque-dispatch` (`4/5` on
+    `indirect-call`), dropping to **`0/5`** on `preset-balanced` and
+    `max-nonlinear` and **`1/5`** on `preset-vm-hardened`.
+  - *Frontier tier (`openai-codex/gpt-6.3-astra`, 0 refusals, JSONL-audited):*
+    Dropped to **39/40** overall: `preset-vm-hardened` fell from `5/5` (`7`
+    calls, `112s`) to **`4/5` (`8/8` calls, `129s`, missed `q_sbox0_hex`)**, and
+    `vm-opaque-dispatch` rose from `7` to **`8/8` calls (`98.5s`)**, while
+    `max-nonlinear` still scored `5/5` (`7` calls, `125s`).
+  - *Evidence-driven takeaway & next priorities:* Auditing Astra's Tier 4 traces
+    showed that dynamic input-coupled masking forced per-invocation codec
+    recomputation (causing `preset-vm-hardened` to miss `q_sbox0_hex` at the
+    8-call cap), yet Astra still bypassed the register mask on `q_trigger_hex`
+    by reading the loop-invariant mask registers (`RegMul`/`RegAdd`/`RegSalt`)
+    from the emulated dispatch-loop head and running 32-step bit-by-bit Hensel
+    lifting against the triangular first-round arithmetic of
+    `heldout_trigger_check`. Next highest-leverage work: (1) add a
+    **non-triangular / multi-round structural held-out task** (e.g., mixed
+    right-shift/S-box rounds) so the benchmark cannot be Hensel-lifted bit by
+    bit; (2) evaluate **per-step rolling VM register/state keys** (mutating the
+    mask inside the dispatch loop rather than holding loop-invariant mask
+    registers) only if runtime stays bounded relative to the existing `41–48x`
+    VM cost.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

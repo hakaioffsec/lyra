@@ -1555,10 +1555,30 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   const bool CanBarrier = supportedBarrierTarget(M);
   const bool UseIndirectDispatch =
       P.EnableOpaqueDispatch && CanBarrier && !P.Handlers.empty();
+  const bool UseRegMask = P.EnableOpaqueDispatch && CanBarrier;
   const uint32_t NumHandlers = static_cast<uint32_t>(P.Handlers.size());
   const uint32_t HandlerTableLen = UseIndirectDispatch ? (NumHandlers + 1) : 0;
   SmallVector<uint32_t, 64> HandlerSlot(NumHandlers, 0);
   uint32_t InvalidSlot = 0;
+  SmallVector<SmallVector<uint32_t, 64>, 16> RegLogToPhys(P.Pools.size());
+  for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+    const uint32_t Count = P.Pools[PoolIdx].Count;
+    RegLogToPhys[PoolIdx].resize(Count);
+    for (uint32_t I = 0; I != Count; ++I)
+      RegLogToPhys[PoolIdx][I] = I;
+  }
+  uint64_t RegKey64 = 0;
+  uint64_t RegMul64 = 1;
+  uint64_t RegAdd64 = 0;
+  uint64_t RegMixMul64 = 1;
+  auto PermuteSlot = [&](Type *Ty, uint32_t LogSlot) -> uint32_t {
+    if (!UseRegMask)
+      return LogSlot;
+    unsigned N = 0;
+    while (P.Pools[N].Ty != Ty)
+      ++N;
+    return RegLogToPhys[N][LogSlot];
+  };
   auto EncodePhysPc = [&](uint32_t Phys) -> uint32_t {
     return static_cast<uint32_t>(Phys * PcMul + PcAdd) ^ InvocKey;
   };
@@ -1605,30 +1625,83 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       InvalidSlot = SlotPerm[NumHandlers];
     }
 
+    if (UseRegMask) {
+      for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+        auto &Perm = RegLogToPhys[PoolIdx];
+        const uint32_t Count = static_cast<uint32_t>(Perm.size());
+        if (Count > 1) {
+          for (uint32_t I = Count; I > 1; --I) {
+            uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
+            std::swap(Perm[I - 1], Perm[J]);
+          }
+          if (Perm[0] == 0)
+            std::swap(Perm[0], Perm[1]);
+        }
+      }
+      RegKey64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      RegMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      if (RegMul64 == 1)
+        RegMul64 = 3;
+      RegAdd64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      RegMixMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      if (RegMixMul64 == 1)
+        RegMixMul64 = 5;
+    }
+
+    Type *I1Ty = Type::getInt1Ty(C);
     for (uint32_t Log = 0; Log != NumRecords; ++Log) {
       Record &R = P.Records[Log];
       const Handler &H = P.Handlers[R.HandlerIndex];
       switch (H.K) {
+      case Kind::SuperBinary:
+        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        R.Words[4] =
+            PermuteSlot(H.Second->getOperand(1 - H.Forward)->getType(), R.Words[4]);
+        break;
+      case Kind::SuperSelect:
+        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        R.Words[4] = PermuteSlot(H.Second->getType(), R.Words[4]);
+        R.Words[5] = PermuteSlot(H.Second->getType(), R.Words[5]);
+        break;
       case Kind::SuperBranch:
+        R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
         R.Words[4] = EncodePhysPc(LogToPhys[R.Words[4]]);
         R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
+        break;
+      case Kind::Operation:
+        if (!H.Source->getType()->isVoidTy())
+          R.Words[1] = PermuteSlot(H.Source->getType(), R.Words[1]);
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+          if (!fixedIntrinsicOperand(*H.Source, O))
+            R.Words[2 + O] =
+                PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        break;
+      case Kind::Copy:
+        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
         break;
       case Kind::Jump:
         R.Words[2] = EncodePhysPc(LogToPhys[R.Words[2]]);
         break;
       case Kind::Branch:
+        R.Words[2] = PermuteSlot(I1Ty, R.Words[2]);
         R.Words[3] = EncodePhysPc(LogToPhys[R.Words[3]]);
         R.Words[4] = EncodePhysPc(LogToPhys[R.Words[4]]);
         break;
       case Kind::SwitchCase:
+        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
         R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
         R.Words[6] = EncodePhysPc(LogToPhys[R.Words[6]]);
         break;
-      case Kind::SuperBinary:
-      case Kind::SuperSelect:
-      case Kind::Operation:
-      case Kind::Copy:
       case Kind::Return:
+        if (!H.Ty->isVoidTy())
+          R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        break;
       case Kind::Unreachable:
         break;
       }
@@ -1715,12 +1788,74 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return B.CreateInBoundsGEP(Storage[N]->getAllocatedType(), Storage[N],
                               {B.getInt32(0), Index}, "vm.slot");
   };
+  IntegerType *I64 = B.getInt64Ty();
+  Value *RegSaltVal = nullptr;
+  Value *RegSaltShrVal = nullptr;
+  Value *RegMulVal = nullptr;
+  Value *RegAddVal = nullptr;
+  if (UseRegMask) {
+    Value *RegKeyVal = emitBlindedInt(B, I64, RegKey64, KeySeed,
+                                      "vm.rm.key.opaque", "vm.rm.key");
+    RegMulVal = emitBlindedInt(B, I64, RegMul64, KeySeed,
+                               "vm.rm.mul.opaque", "vm.rm.mul");
+    RegAddVal = emitBlindedInt(B, I64, RegAdd64, KeySeed,
+                               "vm.rm.add.opaque", "vm.rm.add");
+    Value *Salt = RegKeyVal;
+    for (Argument &A : F.args()) {
+      if (A.getType()->isIntegerTy()) {
+        Value *Frz = B.CreateFreeze(T.getArg(A.getArgNo()), "vm.rm.arg.frz");
+        Value *Ext = B.CreateZExtOrTrunc(Frz, I64, "vm.rm.arg.ext");
+        Value *Mixed = B.CreateXor(Salt, Ext, "vm.rm.salt.xor");
+        Value *Prod = B.CreateMul(Mixed, ConstantInt::get(I64, RegMixMul64),
+                                  "vm.rm.salt.mul");
+        Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
+                                  "vm.rm.salt.shr");
+        Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
+      }
+    }
+    RegSaltVal = Salt;
+    RegSaltShrVal =
+        B.CreateLShr(RegSaltVal, ConstantInt::get(I64, 13), "vm.rm.salt13");
+  }
+  auto ComputeSlotMasks = [&](Type *Ty,
+                              Value *PhysIndex) -> std::pair<Value *, Value *> {
+    Value *Idx64 = B.CreateZExt(PhysIndex, I64, "vm.rm.idx");
+    Value *Term = B.CreateMul(Idx64, RegMulVal, "vm.rm.term");
+    Value *Biased = B.CreateAdd(Term, RegAddVal, "vm.rm.bias");
+    Value *M1_64 = B.CreateXor(Biased, RegSaltVal, "vm.rm.m1.64");
+    Value *M2_64 = B.CreateAdd(Biased, RegSaltShrVal, "vm.rm.m2.64");
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    Value *M1 = W == 64 ? M1_64 : B.CreateTrunc(M1_64, Ty, "vm.rm.m1");
+    Value *M2 = W == 64 ? M2_64 : B.CreateTrunc(M2_64, Ty, "vm.rm.m2");
+    return {M1, M2};
+  };
   auto ReadReg = [&](Type *Ty, Value *Index) -> Value * {
-    return B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
+    Value *Raw = B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
+    if (!UseRegMask || !Ty->isIntegerTy())
+      return Raw;
+    auto [M1, M2] = ComputeSlotMasks(Ty, Index);
+    if (cast<IntegerType>(Ty)->getBitWidth() == 1)
+      return B.CreateXor(Raw, M1, "vm.reg.dec");
+    Value *Sub = B.CreateSub(Raw, M2, "vm.reg.unadd");
+    return B.CreateXor(Sub, M1, "vm.reg.dec");
+  };
+  auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) {
+    Value *Stored = Val;
+    if (UseRegMask && Ty->isIntegerTy()) {
+      auto [M1, M2] = ComputeSlotMasks(Ty, Index);
+      if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
+        Stored = B.CreateXor(Val, M1, "vm.reg.enc");
+      } else {
+        Value *X = B.CreateXor(Val, M1, "vm.reg.xor");
+        Stored = B.CreateAdd(X, M2, "vm.reg.enc");
+      }
+    }
+    B.CreateStore(Stored, Address(Ty, Index));
   };
   auto Initialize = [&](Value *Source, Value *ValueToStore) {
-    B.CreateStore(ValueToStore,
-                  Address(Source->getType(), B.getInt32(P.Registers.lookup(Source).Index)));
+    Register R = P.Registers.lookup(Source);
+    uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
+    WriteReg(Source->getType(), B.getInt32(PhysIdx), ValueToStore);
   };
   auto EmitI32Param = [&](uint32_t V, const char *OpName,
                           const char *DecName) -> Value * {
@@ -1761,7 +1896,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   }
   for (Argument &A : F.args())
     Initialize(&A, T.getArg(A.getArgNo()));
-  for (Constant *K : P.Constants) {
+  SmallVector<Constant *, 32> OrderedConstants(P.Constants.begin(),
+                                               P.Constants.end());
+  if (UseRegMask && OrderedConstants.size() > 1) {
+    for (size_t I = OrderedConstants.size(); I > 1; --I) {
+      size_t J = static_cast<size_t>(nextRandom(OpaqueSeed) % I);
+      std::swap(OrderedConstants[I - 1], OrderedConstants[J]);
+    }
+  }
+  for (Constant *K : OrderedConstants) {
     Value *InitVal = K;
     if (P.EnableKeyedBytecode && CanBarrier) {
       if (auto *CI = dyn_cast<ConstantInt>(K)) {
@@ -1940,7 +2083,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           B.Insert(Second);
           ResVal = Second;
         }
-        B.CreateStore(ResVal, Address(H.Second->getType(), Field(1)));
+        WriteReg(H.Second->getType(), Field(1), ResVal);
         Next = FallthroughNext();
       } else if (H.K == Kind::SuperSelect) {
         Instruction *Second = H.Second->clone();
@@ -1950,7 +2093,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Second->setOperand(1, ReadReg(H.Second->getType(), Field(4)));
         Second->setOperand(2, ReadReg(H.Second->getType(), Field(5)));
         B.Insert(Second);
-        B.CreateStore(Second, Address(H.Second->getType(), Field(1)));
+        WriteReg(H.Second->getType(), Field(1), Second);
         Next = FallthroughNext();
       } else if (P.EnableOpaqueDispatch) {
         Value *TruePC = Field(4);
@@ -1993,7 +2136,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                            P.EnableHandlerNonlinear,
                                            &P.NonlinearDiversifiedHandlers);
         HasCoeffs[HIdx] = true;
-        B.CreateStore(Res, Address(H.Source->getType(), Field(1)));
+        WriteReg(H.Source->getType(), Field(1), Res);
         Next = FallthroughNext();
         break;
       }
@@ -2002,7 +2145,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *LHS = ReadReg(Cmp->getOperand(0)->getType(), Field(2));
         Value *RHS = ReadReg(Cmp->getOperand(1)->getType(), Field(3));
         Value *Res = emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS, DivSeed);
-        B.CreateStore(Res, Address(Cmp->getType(), Field(1)));
+        WriteReg(Cmp->getType(), Field(1), Res);
         Next = FallthroughNext();
         break;
       }
@@ -2019,13 +2162,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       B.Insert(Clone);
       if (!Clone->getType()->isVoidTy())
-        B.CreateStore(Clone, Address(Clone->getType(), Field(1)));
+        WriteReg(Clone->getType(), Field(1), Clone);
       Next = FallthroughNext();
       break;
     }
     case Kind::Copy: {
       Value *V = ReadReg(H.Ty, Field(2));
-      B.CreateStore(V, Address(H.Ty, Field(1)));
+      WriteReg(H.Ty, Field(1), V);
       Next = FallthroughNext();
       break;
     }
@@ -2051,12 +2194,29 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Next = SelectPC(Matches, MatchPC, MissPC);
       break;
     }
-    case Kind::Return:
-      if (H.Ty->isVoidTy())
-        B.CreateRetVoid();
+    case Kind::Return: {
+      Value *RetVal = H.Ty->isVoidTy() ? nullptr : ReadReg(H.Ty, Field(2));
+      if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
+          !F.hasFnAttribute(Attribute::Speculatable)) {
+        const DataLayout &DL = M.getDataLayout();
+        for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+          if (!P.Pools[PoolIdx].Ty->isIntegerTy())
+            continue;
+          uint64_t Bytes =
+              DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
+          if (Bytes == 0)
+            continue;
+          B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
+                               B.getInt8(0), ConstantInt::get(I64, Bytes),
+                               /*IsVolatile=*/true);
+        }
+      }
+      if (RetVal)
+        B.CreateRet(RetVal);
       else
-        B.CreateRet(ReadReg(H.Ty, Field(2)));
+        B.CreateRetVoid();
       continue;
+    }
     case Kind::Unreachable:
       B.CreateUnreachable();
       continue;
