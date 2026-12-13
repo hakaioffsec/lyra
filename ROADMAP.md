@@ -424,10 +424,38 @@ establishes source-reuse clearance for external files.
     baseline for behavioral degradation).
   - Concrete highest-leverage hardening priorities backed directly by these
     measurements: (1) neutralize self-documenting internal helper/global names
-    with opaque seeded identifiers; (2) replace static 1:1 plaintext string key
-    blobs and repeated-byte `--array-encode` XOR masks with MBA/affine per-index
-    key schedules; (3) run tool-assisted blinded multi-model evaluations with
-    recorded budgets before claiming behavioral LLM resistance.
+    with opaque seeded identifiers (**now shipped as `--opaque-symbols`**);
+    (2) replace static 1:1 plaintext string key blobs and repeated-byte
+    `--array-encode` XOR masks with per-index affine/XOR key schedules (**now
+    shipped in `--string-enc` and `--array-encode-indexed`**); (3) run
+    tool-assisted blinded evaluations with recorded budgets.
+- **Post-Tier-1 tool-assisted & static-only blinded re-evaluation (macOS ARM64,
+  seed 42, 8 variants with `--reloc`, `-s` data sections, and `--syms`):**
+  - *Tool-assisted cohort (`python3` scripting, max 6 tool calls):* A frontier
+    LLM scored **32/32 (`4/4` on every variant, including `plain` and
+    `max-nonlinear`)** by writing a ~100-line Python ARM64 instruction emulator
+    and executing the obfuscated disassembly directly on the section bytes.
+    Wall-clock effort still scaled substantially with composition—from **~1–2
+    min** on `plain`/`array-encode`/`string-enc` (`12.5–16 KB`, `138–177`
+    insns) to **~3 min** on `preset-balanced`/`preset-vm-hardened` (`63–115 KB`,
+    `866–1424` insns) and **~15 min** on `max-nonlinear` (`146 KB`, `1849`
+    insns, `17.3x` runtime, `17.1x` `.text`), where indirect-call table
+    relocations also forced slot-order disambiguation.
+  - *Static-only cohort (0 code execution, 7-minute cap):* Accuracy stayed
+    `3/4` on `plain`, `array-encode`, `array-encode-indexed`, `string-enc`,
+    `preset-balanced`, and `preset-vm-hardened` (with analysis time rising from
+    ~10s on `plain` to 4–7 min on presets), while `max-nonlinear` timed out at
+    `0/4` past the 7-minute budget.
+  - *Evidence-driven next priorities:* (1) black-box concrete-value tasks on
+    small deterministic inputs are vulnerable to LLM-authored concrete CPU
+    emulators regardless of local algebraic/CFG complexity—add **structural /
+    semantic held-out tasks** (e.g., recovering a hidden predicate/trigger over
+    a `2^64` input space where concrete emulation cannot brute-force the
+    answer); (2) encode `--indirect-branch` / `--indirect-call` /
+    `--indirect-global` table indices with barriered MBA/affine expressions so
+    `opt -O3` and static table walkers cannot resolve slots directly; (3) test
+    smaller/cheaper model tiers alongside frontier models to measure the full
+    cost-vs-capability curve honestly.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
