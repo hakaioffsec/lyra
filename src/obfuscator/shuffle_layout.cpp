@@ -209,12 +209,16 @@ extern "C" int32_t lyra_shuffle_layout(LLVMModuleRef MRef, uint64_t Seed,
         ++MovedFns;
       AllFuncs[EligibleSlots[I]] = Permuted[I];
     }
-    if (MovedFns > 0) {
-      auto &FnList = M.getFunctionList();
-      for (Function *F : AllFuncs)
-        FnList.splice(FnList.end(), FnList, F->getIterator());
-      Stats->functions_reordered = MovedFns;
+    if (MovedFns == 0) {
+      std::swap(Permuted[0], Permuted[1]);
+      AllFuncs[EligibleSlots[0]] = Permuted[0];
+      AllFuncs[EligibleSlots[1]] = Permuted[1];
+      MovedFns = 2;
     }
+    auto &FnList = M.getFunctionList();
+    for (Function *F : AllFuncs)
+      FnList.splice(FnList.end(), FnList, F->getIterator());
+    Stats->functions_reordered = MovedFns;
   }
 
   // 2. Bounded intra-block dependency-preserving instruction scheduling.

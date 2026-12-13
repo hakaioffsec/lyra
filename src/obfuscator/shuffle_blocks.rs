@@ -354,4 +354,45 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn shuffle_layout_avoids_identity_function_permutation_for_every_seed() {
+        let ir = r#"
+define i32 @fn_a(i32 %x) {
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+define i32 @fn_b(i32 %x) {
+  %r = add i32 %x, 2
+  ret i32 %r
+}
+"#;
+        let context = Context::create();
+        for seed in 0u64..64 {
+            let module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    ir.as_bytes(),
+                    "shuffle-layout-non-identity",
+                ))
+                .unwrap();
+            let mut stats = ShuffleLayoutStats::default();
+            let status = unsafe { lyra_shuffle_layout(module.as_mut_ptr(), seed, &mut stats) };
+            assert_eq!(status, 0);
+            module.verify().unwrap();
+            assert_eq!(
+                stats.functions_reordered, 2,
+                "seed {seed} produced identity function order"
+            );
+            assert_eq!(
+                module
+                    .get_first_function()
+                    .unwrap()
+                    .get_name()
+                    .to_str()
+                    .unwrap(),
+                "fn_b",
+                "seed {seed} kept fn_a first"
+            );
+        }
+    }
 }
