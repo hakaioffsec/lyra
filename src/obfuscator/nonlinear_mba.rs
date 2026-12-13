@@ -33,6 +33,7 @@ use inkwell::module::Module;
 use inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue, Operand,
 };
+use inkwell::IntPredicate;
 use rand::{seq::SliceRandom, RngExt};
 
 use super::coverage::{self, Counts};
@@ -41,6 +42,7 @@ use super::{mba, seed, util};
 const MIN_WIDTH: u32 = 8;
 const MAX_WIDTH: u32 = 64;
 const MAX_REWRITES: usize = 8;
+const MAX_ICMP_REWRITES: usize = 4;
 const FUNCTION_GROWTH: usize = 256;
 const MODULE_GROWTH: usize = 2048;
 // Worst case per site:
@@ -51,6 +53,9 @@ const MODULE_GROWTH: usize = 2048;
 // Total <= 38 new instructions replacing 1 original (net +37).
 const MAX_NEW: usize = 38;
 const RESERVATION: usize = MAX_NEW - 1;
+// Worst case per cubic permutation icmp eq/ne site: 6 Horner ops per dynamic
+// operand (up to 12) + 1 replacement icmp replacing 1 original => net +12.
+const ICMP_RESERVATION: usize = 12;
 const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
 const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
 
@@ -61,6 +66,16 @@ struct Stats {
     instructions_added: usize,
     degree2_encodes: usize,
     degree3_inverses: usize,
+    icmp_cubic_encoded: usize,
+    icmp_instructions_added: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CubicPerm {
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +108,12 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},",
                 stats.functions,
                 stats.instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
+                stats.icmp_cubic_encoded,
             ),
             Err(_) => "\"complete\":false,\"mode\":\"generated_nonlinear_poly\",".to_owned(),
         };
@@ -110,8 +126,11 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     }
     let stats = result?;
     println!(
-        "        Generated {} nonlinear expression(s) in {} function(s), added {} IR instruction(s)",
-        stats.rewritten, stats.functions, stats.instructions_added
+        "        Generated {} nonlinear expression(s) and {} cubic equality comparison(s) in {} function(s), added {} IR instruction(s)",
+        stats.rewritten,
+        stats.icmp_cubic_encoded,
+        stats.functions,
+        stats.instructions_added + stats.icmp_instructions_added
     );
     Ok(())
 }
@@ -145,6 +164,9 @@ fn transform<'ctx>(
             }
             continue;
         }
+        // Collect eligible scalar equality comparisons before rewriting binary
+        // ops so newly synthesized MBA instructions are never re-processed.
+        let icmp_targets = collect_icmp_targets(context, &function);
         let mut targets = mba::collect_targets(context, &function, counts.as_deref_mut());
         targets.shuffle(rng);
         let mut function_growth = 0;
@@ -153,7 +175,9 @@ fn transform<'ctx>(
             let reason =
                 if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
                     Some("function_budget")
-                } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+                } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
+                    > MODULE_GROWTH
+                {
                     Some("module_budget")
                 } else if inst.get_first_use().is_none() {
                     Some("dead_instruction")
@@ -182,8 +206,31 @@ fn transform<'ctx>(
                 counts.skip(reason, 1);
             }
         }
+        let mut icmp_rewritten = 0;
+        if !icmp_targets.is_empty() {
+            let mut icmp_list = icmp_targets;
+            icmp_list.shuffle(rng);
+            for inst in icmp_list {
+                if icmp_rewritten == MAX_ICMP_REWRITES
+                    || function_growth + ICMP_RESERVATION > FUNCTION_GROWTH
+                    || stats.instructions_added + stats.icmp_instructions_added + ICMP_RESERVATION
+                        > MODULE_GROWTH
+                {
+                    break;
+                }
+                if inst.get_first_use().is_none() {
+                    continue;
+                }
+                if let Some(growth) = substitute_icmp(&builder, inst, rng)? {
+                    function_growth += growth;
+                    stats.icmp_instructions_added += growth;
+                    stats.icmp_cubic_encoded += 1;
+                    icmp_rewritten += 1;
+                }
+            }
+        }
         stats.rewritten += rewritten;
-        stats.functions += usize::from(rewritten != 0);
+        stats.functions += usize::from(rewritten != 0 || icmp_rewritten != 0);
     }
     module
         .verify()
@@ -299,6 +346,123 @@ fn make_poly_pair(width: u32, rng: &mut impl RngExt) -> PolyPair {
         q2,
         q3,
     }
+}
+
+/// Rivest degree-3 permutation polynomial modulo 2^w:
+/// `P(x) = a3*x^3 + a2*x^2 + a1*x + a0` with `a1` odd and `a2, a3` even
+/// (both nonzero). For all `x, y`, `P(x) - P(y) = (x - y) * odd`, so
+/// `P(x) == P(y) (mod 2^w)` if and only if `x == y (mod 2^w)`.
+fn make_cubic_perm(width: u32, rng: &mut impl RngExt) -> CubicPerm {
+    debug_assert!((MIN_WIDTH..=MAX_WIDTH).contains(&width));
+    let mask = width_mask(width);
+    let a0 = rng.random::<u64>() & mask;
+    let a1 = (rng.random::<u64>() | 1) & mask;
+    let mut a2 = (rng.random::<u64>() << 1) & mask;
+    if a2 == 0 {
+        a2 = 2 & mask;
+    }
+    let mut a3 = (rng.random::<u64>() << 1) & mask;
+    if a3 == 0 {
+        a3 = 2 & mask;
+    }
+    CubicPerm { a0, a1, a2, a3 }
+}
+
+fn eval_cubic_perm(x: u64, perm: CubicPerm, mask: u64) -> u64 {
+    let t1 = mod_add(mod_mul(perm.a3, x, mask), perm.a2, mask);
+    let t2 = mod_add(mod_mul(t1, x, mask), perm.a1, mask);
+    mod_add(mod_mul(t2, x, mask), perm.a0, mask)
+}
+
+fn collect_icmp_targets<'ctx>(
+    context: &'ctx Context,
+    function: &inkwell::values::FunctionValue<'ctx>,
+) -> Vec<InstructionValue<'ctx>> {
+    let defined = mba::compute_defined_ints(context, function);
+    let mut out = Vec::new();
+    for block in function.get_basic_block_iter() {
+        for inst in block.get_instructions() {
+            if inst.get_opcode() != InstructionOpcode::ICmp {
+                continue;
+            }
+            if !matches!(
+                inst.get_icmp_predicate(),
+                Some(IntPredicate::EQ | IntPredicate::NE)
+            ) {
+                continue;
+            }
+            let (
+                Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+                Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+            ) = (inst.get_operand(0), inst.get_operand(1))
+            else {
+                continue;
+            };
+            let width = lhs.get_type().get_bit_width();
+            if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+                continue;
+            }
+            if lhs.is_constant_int() && rhs.is_constant_int() {
+                continue;
+            }
+            if mba::value_is_defined(lhs, &defined) && mba::value_is_defined(rhs, &defined) {
+                out.push(inst);
+            }
+        }
+    }
+    out
+}
+
+fn build_cubic_horner<'ctx>(
+    builder: &Builder<'ctx>,
+    x: IntValue<'ctx>,
+    perm: CubicPerm,
+) -> Result<(IntValue<'ctx>, usize)> {
+    let ty = x.get_type();
+    if let Some(c) = x.get_zero_extended_constant() {
+        let mask = width_mask(ty.get_bit_width());
+        return Ok((ty.const_int(eval_cubic_perm(c, perm, mask), false), 0));
+    }
+    let a3 = ty.const_int(perm.a3, false);
+    let a2 = ty.const_int(perm.a2, false);
+    let a1 = ty.const_int(perm.a1, false);
+    let a0 = ty.const_int(perm.a0, false);
+    let t0 = builder.build_int_mul(x, a3, "")?;
+    let t1 = builder.build_int_add(t0, a2, "")?;
+    let t2 = builder.build_int_mul(t1, x, "")?;
+    let t3 = builder.build_int_add(t2, a1, "")?;
+    let t4 = builder.build_int_mul(t3, x, "")?;
+    let t5 = builder.build_int_add(t4, a0, "")?;
+    Ok((t5, 6))
+}
+
+fn substitute_icmp<'ctx>(
+    builder: &Builder<'ctx>,
+    inst: InstructionValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<Option<usize>> {
+    let Some(pred) = inst.get_icmp_predicate() else {
+        return Ok(None);
+    };
+    if !matches!(pred, IntPredicate::EQ | IntPredicate::NE) {
+        return Ok(None);
+    }
+    let (lhs, rhs) = integer_operands(inst)?;
+    let width = lhs.get_type().get_bit_width();
+    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+        return Ok(None);
+    }
+    let perm = make_cubic_perm(width, rng);
+    builder.position_before(&inst);
+    let (p_lhs, added_lhs) = build_cubic_horner(builder, lhs, perm)?;
+    let (p_rhs, added_rhs) = build_cubic_horner(builder, rhs, perm)?;
+    let cmp = builder.build_int_compare(pred, p_lhs, p_rhs, "")?;
+    let added = added_lhs + added_rhs;
+    unsafe {
+        llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), cmp.as_value_ref());
+    }
+    inst.erase_from_basic_block();
+    Ok(Some(added))
 }
 
 fn synthesize_linear(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
@@ -838,6 +1002,79 @@ mod tests {
                 let expected = x.wrapping_add(y) ^ y;
                 let expected = expected.wrapping_sub(x);
                 assert_eq!(f.call(x, y), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_perm_is_bijection_and_rewrites_icmp_eq_ne_hiding_literal_targets() {
+        // Exhaustively verify bijectivity over all 256 values of i8 for multiple seeds.
+        for seed in [0u64, 1, 42, 999] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let perm = make_cubic_perm(8, &mut rng);
+            let mut seen = [false; 256];
+            for x in 0u64..256 {
+                let y = eval_cubic_perm(x, perm, 0xff);
+                assert!(!seen[y as usize], "collision at seed={seed} x={x} y={y}");
+                seen[y as usize] = true;
+            }
+        }
+
+        let ir = "\
+            define i32 @check_eq_const(i32 noundef %x) {\n\
+            entry:\n\
+              %c = icmp eq i32 %x, 2083629541\n\
+              %r = zext i1 %c to i32\n\
+              ret i32 %r\n\
+            }\n\
+            define i32 @check_ne_dyn(i64 noundef %a, i64 noundef %b) {\n\
+            entry:\n\
+              %c = icmp ne i64 %a, %b\n\
+              %r = zext i1 %c to i32\n\
+              ret i32 %r\n\
+            }\n\
+            define i32 @skip_ult_and_unproven(i32 noundef %x, i32 %u) {\n\
+            entry:\n\
+              %c1 = icmp ult i32 %x, 999\n\
+              %c2 = icmp eq i32 %u, 12345\n\
+              %both = and i1 %c1, %c2\n\
+              %r = zext i1 %both to i32\n\
+              ret i32 %r\n\
+            }\n";
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(stats.icmp_cubic_encoded, 2);
+        let text = module.print_to_string().to_string();
+        assert!(
+            !text.contains("2083629541"),
+            "literal comparison target 0x7c31a9e5 should be folded into P(target): {text}"
+        );
+        assert!(text.contains("icmp ult i32 %x, 999"));
+        assert!(text.contains("icmp eq i32 %u, 12345"));
+
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let eq_fn = engine
+                .get_function::<unsafe extern "C" fn(u32) -> u32>("check_eq_const")
+                .unwrap();
+            let ne_fn = engine
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u32>("check_ne_dyn")
+                .unwrap();
+            for x in [0u32, 1, 2083629540, 2083629541, 2083629542, u32::MAX] {
+                assert_eq!(eq_fn.call(x), u32::from(x == 2083629541));
+            }
+            for (a, b) in [
+                (0u64, 0u64),
+                (0, 1),
+                (0x565d6505a2078ef1, 0x565d6505a2078ef1),
+                (0x565d6505a2078ef1, 0x565d6505a2078ef0),
+                (u64::MAX, u64::MAX),
+            ] {
+                assert_eq!(ne_fn.call(a, b), u32::from(a != b));
             }
         }
     }
