@@ -392,6 +392,23 @@ bool isDiversifiableBinary(const Instruction &I,
          isDefinedValue(I.getOperand(1), Defined);
 }
 
+bool isCubicEqICmp(const Instruction &I,
+                   const SmallPtrSetImpl<const Value *> &Defined) {
+  const auto *Cmp = dyn_cast<ICmpInst>(&I);
+  if (!Cmp)
+    return false;
+  ICmpInst::Predicate Pred = Cmp->getPredicate();
+  if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+    return false;
+  const auto *Ty = dyn_cast<IntegerType>(Cmp->getOperand(0)->getType());
+  if (!Ty || Ty->getBitWidth() < 8 || Ty->getBitWidth() > 64)
+    return false;
+  if (Cmp->hasMetadataOtherThanDebugLoc())
+    return false;
+  return isDefinedValue(Cmp->getOperand(0), Defined) &&
+         isDefinedValue(Cmp->getOperand(1), Defined);
+}
+
 bool scalarCast(unsigned Op) {
   return Op == Instruction::Trunc || Op == Instruction::ZExt ||
          Op == Instruction::SExt || Op == Instruction::BitCast ||
@@ -552,6 +569,7 @@ struct Handler {
   unsigned Forward = 0;
   bool DiversifyFirst = false;
   bool DiversifySecond = false;
+  bool CubicICmp = false;
   unsigned Variant = 0;
   unsigned PrimaryHandler = 0;
 };
@@ -667,15 +685,18 @@ struct Plan {
     return R;
   }
 
-  unsigned handler(Kind K, Instruction *I = nullptr, Type *T = nullptr) {
+  unsigned handler(Kind K, Instruction *I = nullptr, Type *T = nullptr,
+                   bool CubicICmp = false) {
     for (unsigned H = 0; H != Handlers.size(); ++H) {
       const Handler &Old = Handlers[H];
-      if (Old.K == K && Old.Ty == T &&
+      if (Old.K == K && Old.Ty == T && Old.CubicICmp == CubicICmp &&
           (K != Kind::Operation ||
            (!Old.DiversifyFirst && sameOperation(*Old.Source, *I))))
         return H;
     }
-    Handlers.push_back({K, I, T, 0});
+    Handler NewH{K, I, T, 0};
+    NewH.CubicICmp = CubicICmp;
+    Handlers.push_back(NewH);
     return Handlers.size() - 1;
   }
 
@@ -770,9 +791,13 @@ struct Plan {
         }
         bool DivFirst = false;
         bool DivSecond = false;
+        bool CubicCmp = false;
         if (EnableHandlerDiversify && K == Kind::SuperBinary) {
           DivFirst = isDiversifiableBinary(I, Defined);
           DivSecond = isDiversifiableBinary(*Second, Defined);
+        } else if (EnableHandlerNonlinear &&
+                   (K == Kind::SuperBranch || K == Kind::SuperSelect)) {
+          CubicCmp = isCubicEqICmp(I, Defined);
         }
         unsigned H = 0;
         for (; H != Handlers.size(); ++H) {
@@ -780,6 +805,7 @@ struct Plan {
           if (Old.K == K && Old.Forward == Forward &&
               Old.DiversifyFirst == DivFirst &&
               Old.DiversifySecond == DivSecond &&
+              Old.CubicICmp == CubicCmp &&
               sameOperation(*Old.Source, I) &&
               sameOperation(*Old.Second, *Second))
             break;
@@ -803,6 +829,7 @@ struct Plan {
               if (Old.K == K && Old.Forward == Forward &&
                   Old.DiversifyFirst == DivFirst &&
                   Old.DiversifySecond == DivSecond &&
+                  Old.CubicICmp == CubicCmp &&
                   sameOperation(*Old.Source, I) &&
                   sameOperation(*Old.Second, *Second)) {
                 H = E;
@@ -814,6 +841,7 @@ struct Plan {
             Handler NewH{K, &I, nullptr, 0, Second, Forward};
             NewH.DiversifyFirst = DivFirst;
             NewH.DiversifySecond = DivSecond;
+            NewH.CubicICmp = CubicCmp;
             Handlers.push_back(NewH);
             ++SuperinstructionHandlers;
             if (OpsNeeded > 0) {
@@ -1021,7 +1049,8 @@ struct Plan {
           unsigned HIdx =
               (EnableHandlerDiversify && isDiversifiableBinary(I, Defined))
                   ? diversifiedOperationHandler(I)
-                  : handler(Kind::Operation, &I);
+                  : handler(Kind::Operation, &I, nullptr,
+                            EnableHandlerNonlinear && isCubicEqICmp(I, Defined));
           unsigned R = append(HIdx);
           if (Handlers[HIdx].DiversifyFirst)
             ++DiversifiedSites;
@@ -1403,15 +1432,52 @@ struct Candidate {
   Function *Body = nullptr;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
+  GlobalVariable *HandlerTable = nullptr;
+  SmallVector<BasicBlock *, 64> HandlerSlots;
   ~Candidate() {
-    if (Body)
+    if (HandlerTable)
+      HandlerTable->eraseFromParent();
+    if (Body) {
+      Body->removeDeadConstantUsers();
       Body->eraseFromParent();
+    }
     if (Code)
       Code->eraseFromParent();
     if (NextTable)
       NextTable->eraseFromParent();
   }
 };
+
+static Value *emitCubicPerm(IRBuilder<> &B, Value *X, uint64_t A0, uint64_t A1,
+                            uint64_t A2, uint64_t A3) {
+  auto *ITy = cast<IntegerType>(X->getType());
+  Value *T0 = B.CreateMul(X, ConstantInt::get(ITy, A3), "vm.c3");
+  Value *T1 = B.CreateAdd(T0, ConstantInt::get(ITy, A2), "vm.c2");
+  Value *T2 = B.CreateMul(T1, X, "vm.c2x");
+  Value *T3 = B.CreateAdd(T2, ConstantInt::get(ITy, A1), "vm.c1");
+  Value *T4 = B.CreateMul(T3, X, "vm.c1x");
+  return B.CreateAdd(T4, ConstantInt::get(ITy, A0), "vm.c0");
+}
+
+// Rivest degree-3 permutation polynomial modulo 2^w (`a1` odd, `a2, a3` even
+// nonzero): `P(x) == P(y)` iff `x == y` for all `w` in `8..=64`.
+static Value *emitCubicEqICmp(IRBuilder<> &B, ICmpInst::Predicate Pred,
+                              Value *LHS, Value *RHS, uint64_t &Seed) {
+  auto *ITy = cast<IntegerType>(LHS->getType());
+  unsigned W = ITy->getBitWidth();
+  uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+  uint64_t A0 = nextRandom(Seed) & Mask;
+  uint64_t A1 = (nextRandom(Seed) | 1u) & Mask;
+  uint64_t A2 = (nextRandom(Seed) << 1) & Mask;
+  if (A2 == 0)
+    A2 = 2u & Mask;
+  uint64_t A3 = (nextRandom(Seed) << 1) & Mask;
+  if (A3 == 0)
+    A3 = 2u & Mask;
+  Value *PL = emitCubicPerm(B, LHS, A0, A1, A2, A3);
+  Value *PR = emitCubicPerm(B, RHS, A0, A1, A2, A3);
+  return B.CreateICmp(Pred, PL, PR, "vm.icmp.cubic");
+}
 
 static bool supportedBarrierTarget(const Module &M) {
   const StringRef Arch = M.getTargetTriple().getArchName();
@@ -1482,9 +1548,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint32_t InvocKey = 0;
   uint32_t NextSalt = 0;
   uint32_t OpMul = 1;
+  uint32_t OpMulInv = 1;
   uint32_t OpAdd = 0;
   uint32_t OpXor = 0;
   uint64_t OpaqueSeed = Seed ^ UINT64_C(0x564d4f5041514431);
+  const bool CanBarrier = supportedBarrierTarget(M);
+  const bool UseIndirectDispatch =
+      P.EnableOpaqueDispatch && CanBarrier && !P.Handlers.empty();
+  const uint32_t NumHandlers = static_cast<uint32_t>(P.Handlers.size());
+  const uint32_t HandlerTableLen = UseIndirectDispatch ? (NumHandlers + 1) : 0;
+  SmallVector<uint32_t, 64> HandlerSlot(NumHandlers, 0);
+  uint32_t InvalidSlot = 0;
   auto EncodePhysPc = [&](uint32_t Phys) -> uint32_t {
     return static_cast<uint32_t>(Phys * PcMul + PcAdd) ^ InvocKey;
   };
@@ -1512,8 +1586,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     OpMul = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
     if (OpMul == 1u)
       OpMul = 3u;
+    OpMulInv = static_cast<uint32_t>(invMod2W(OpMul, UINT64_C(0xFFFFFFFF)));
     OpAdd = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
     OpXor = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+
+    if (UseIndirectDispatch) {
+      SmallVector<uint32_t, 64> SlotPerm(HandlerTableLen);
+      for (uint32_t I = 0; I != HandlerTableLen; ++I)
+        SlotPerm[I] = I;
+      for (uint32_t I = HandlerTableLen; I > 1; --I) {
+        uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
+        std::swap(SlotPerm[I - 1], SlotPerm[J]);
+      }
+      for (uint32_t HIdx = 0; HIdx != NumHandlers; ++HIdx) {
+        HandlerSlot[HIdx] = SlotPerm[HIdx];
+        P.Handlers[HIdx].Opcode = EncodeOpcode(HandlerSlot[HIdx]);
+      }
+      InvalidSlot = SlotPerm[NumHandlers];
+    }
 
     for (uint32_t Log = 0; Log != NumRecords; ++Log) {
       Record &R = P.Records[Log];
@@ -1593,6 +1683,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Out.NextTable->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
     Out.NextTable->setAlignment(Align(4));
   }
+  ArrayType *HandlerTblTy = nullptr;
+  if (UseIndirectDispatch) {
+    Type *PtrTy = PointerType::get(C, 0);
+    HandlerTblTy = ArrayType::get(PtrTy, HandlerTableLen);
+    Out.HandlerTable = new GlobalVariable(
+        M, HandlerTblTy, true, GlobalValue::PrivateLinkage, nullptr,
+        F.getName() + ".lyra.vm.handlers");
+    Out.HandlerTable->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    Out.HandlerTable->setAlignment(M.getDataLayout().getPointerABIAlignment(0));
+    Out.HandlerSlots.assign(HandlerTableLen, nullptr);
+  }
   Out.Body = Function::Create(F.getFunctionType(), GlobalValue::InternalLinkage,
                               F.getAddressSpace(),
                               F.getName() + ".lyra.vm.candidate", &M);
@@ -1621,7 +1722,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.CreateStore(ValueToStore,
                   Address(Source->getType(), B.getInt32(P.Registers.lookup(Source).Index)));
   };
-  const bool CanBarrier = supportedBarrierTarget(M);
   auto EmitI32Param = [&](uint32_t V, const char *OpName,
                           const char *DecName) -> Value * {
     return CanBarrier ? emitBlindedInt(B, cast<IntegerType>(I32), V, KeySeed,
@@ -1635,6 +1735,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *PcStrideVal = nullptr;
   Value *NextSaltVal = nullptr;
   Value *OpMulVal = nullptr;
+  Value *OpMulInvVal = nullptr;
   Value *OpAddVal = nullptr;
   Value *OpXorVal = nullptr;
   Value *InitPcVal = B.getInt32(0);
@@ -1647,7 +1748,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PcMulInvVal = EmitI32Param(PcMulInv, "vm.pc.mulinv.opaque", "vm.pc.mulinv");
     PcStrideVal = EmitI32Param(PcStride, "vm.pc.stride.opaque", "vm.pc.stride");
     NextSaltVal = EmitI32Param(NextSalt, "vm.next.salt.opaque", "vm.next.salt");
-    OpMulVal = EmitI32Param(OpMul, "vm.op.mul.opaque", "vm.op.mul");
+    if (UseIndirectDispatch) {
+      OpMulInvVal =
+          EmitI32Param(OpMulInv, "vm.op.mulinv.opaque", "vm.op.mulinv");
+    } else {
+      OpMulVal = EmitI32Param(OpMul, "vm.op.mul.opaque", "vm.op.mul");
+    }
     OpAddVal = EmitI32Param(OpAdd, "vm.op.add.opaque", "vm.op.add");
     OpXorVal = EmitI32Param(OpXor, "vm.op.xor.opaque", "vm.op.xor");
     InitPcVal =
@@ -1719,16 +1825,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *NextMask = B.CreateXor(NextSlot, BaseKeyVal, "vm.next.mask");
     return B.CreateXor(NextRaw, NextMask, "vm.next");
   };
+  auto SelectPC = [&](Value *Cond, Value *TruePC, Value *FalsePC) -> Value * {
+    if (!P.EnableOpaqueDispatch)
+      return B.CreateSelect(Cond, TruePC, FalsePC, "vm.next");
+    // Use `0 - zext(i1)` rather than `sext i1`: LLVM 23.1.6 AArch64 FastISel
+    // under `-O0 -code-model=large` miscompiles `sext i1 (load i1) to i32` to
+    // `+1` instead of `-1`.
+    Value *CondExt = B.CreateZExt(Cond, I32, "vm.br.zext");
+    Value *Mask = B.CreateSub(B.getInt32(0), CondExt, "vm.br.mask");
+    Value *Diff = B.CreateXor(TruePC, FalsePC, "vm.br.diff");
+    Value *Masked = B.CreateAnd(Mask, Diff, "vm.br.masked");
+    return B.CreateXor(FalsePC, Masked, "vm.next");
+  };
   Value *DispatchKey = Field(0);
-  if (P.EnableOpaqueDispatch) {
-    Value *OpScaled = B.CreateMul(DispatchKey, OpMulVal, "vm.op.scaled");
-    Value *OpBiased = B.CreateAdd(OpScaled, OpAddVal, "vm.op.biased");
-    DispatchKey = B.CreateXor(OpBiased, OpXorVal, "vm.op.disp");
+  SwitchInst *Switch = nullptr;
+  IndirectBrInst *IBr = nullptr;
+  if (UseIndirectDispatch) {
+    Value *OpUnx = B.CreateXor(DispatchKey, OpXorVal, "vm.op.unx");
+    Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.op.sub");
+    Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.op.disp");
+    Type *PtrTy = PointerType::get(C, 0);
+    Type *IdxTy = M.getDataLayout().getIndexType(PtrTy);
+    Value *SlotExt = IdxTy == I32 ? SlotIdx : B.CreateZExt(SlotIdx, IdxTy, "vm.hdl.ext");
+    Value *HdlPtr = B.CreateInBoundsGEP(HandlerTblTy, Out.HandlerTable,
+                                        {ConstantInt::get(IdxTy, 0), SlotExt},
+                                        "vm.hdl.ptr");
+    Value *TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.hdl.addr");
+    IBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
+    IBr->addDestination(Invalid);
+    Out.HandlerSlots[InvalidSlot] = Invalid;
+  } else {
+    if (P.EnableOpaqueDispatch) {
+      Value *OpScaled = B.CreateMul(DispatchKey, OpMulVal, "vm.op.scaled");
+      Value *OpBiased = B.CreateAdd(OpScaled, OpAddVal, "vm.op.biased");
+      DispatchKey = B.CreateXor(OpBiased, OpXorVal, "vm.op.disp");
+    }
+    Switch = B.CreateSwitch(DispatchKey, Invalid, P.Handlers.size());
   }
-  SwitchInst *Switch = B.CreateSwitch(DispatchKey, Invalid, P.Handlers.size());
   B.SetInsertPoint(Invalid);
   // All PC transitions and operands are validated compiler-generated state.
   // No source value can create an arbitrary PC or modify immutable bytecode.
+  if (UseIndirectDispatch)
+    B.CreateCall(Intrinsic::getOrInsertDeclaration(&M, Intrinsic::trap));
   B.CreateUnreachable();
 
   uint64_t DivSeed = Seed ^ UINT64_C(0x564d484449563130);
@@ -1746,9 +1884,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                            ? "vm.handler.div"
                            : "vm.handler";
     BasicBlock *Block = BasicBlock::Create(C, Name, &T);
-    uint32_t SwitchCaseVal =
-        P.EnableOpaqueDispatch ? EncodeOpcode(H.Opcode) : H.Opcode;
-    Switch->addCase(B.getInt32(SwitchCaseVal), Block);
+    if (UseIndirectDispatch) {
+      IBr->addDestination(Block);
+      Out.HandlerSlots[HandlerSlot[HIdx]] = Block;
+    } else {
+      uint32_t SwitchCaseVal =
+          P.EnableOpaqueDispatch ? EncodeOpcode(H.Opcode) : H.Opcode;
+      Switch->addCase(B.getInt32(SwitchCaseVal), Block);
+    }
     B.SetInsertPoint(Block);
     Value *Next = nullptr;
     switch (H.K) {
@@ -1763,6 +1906,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                          DivSeed, nullptr, nullptr,
                                          P.EnableHandlerNonlinear,
                                          &P.NonlinearDiversifiedHandlers);
+      } else if (H.CubicICmp) {
+        auto *Cmp = cast<ICmpInst>(H.Source);
+        Value *Op0 = ReadReg(Cmp->getOperand(0)->getType(), Field(2));
+        Value *Op1 = ReadReg(Cmp->getOperand(1)->getType(), Field(3));
+        FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed);
       } else {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
@@ -1804,6 +1952,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.Insert(Second);
         B.CreateStore(Second, Address(H.Second->getType(), Field(1)));
         Next = FallthroughNext();
+      } else if (P.EnableOpaqueDispatch) {
+        Value *TruePC = Field(4);
+        Value *FalsePC = Field(5);
+        Next = SelectPC(FirstVal, TruePC, FalsePC);
       } else {
         Instruction *Second = H.Second->clone();
         Second->setDebugLoc(DebugLoc());
@@ -1845,6 +1997,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Next = FallthroughNext();
         break;
       }
+      if (H.CubicICmp) {
+        auto *Cmp = cast<ICmpInst>(H.Source);
+        Value *LHS = ReadReg(Cmp->getOperand(0)->getType(), Field(2));
+        Value *RHS = ReadReg(Cmp->getOperand(1)->getType(), Field(3));
+        Value *Res = emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS, DivSeed);
+        B.CreateStore(Res, Address(Cmp->getType(), Field(1)));
+        Next = FallthroughNext();
+        break;
+      }
       Instruction *Clone = H.Source->clone();
       Clone->setDebugLoc(DebugLoc());
       Clone->dropDbgRecords();
@@ -1875,7 +2036,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Condition = ReadReg(B.getInt1Ty(), Field(2));
       Value *TruePC = Field(3);
       Value *FalsePC = Field(4);
-      Next = B.CreateSelect(Condition, TruePC, FalsePC, "vm.next");
+      Next = SelectPC(Condition, TruePC, FalsePC);
       break;
     }
     case Kind::SwitchCase: {
@@ -1887,7 +2048,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Matches = B.CreateICmpEQ(Selector, Immediate);
       Value *MatchPC = Field(5);
       Value *MissPC = Field(6);
-      Next = B.CreateSelect(Matches, MatchPC, MissPC, "vm.next");
+      Next = SelectPC(Matches, MatchPC, MissPC);
       break;
     }
     case Kind::Return:
@@ -1902,6 +2063,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     B.CreateBr(Dispatch);
     PC->addIncoming(Next, Block);
+  }
+  if (UseIndirectDispatch) {
+    SmallVector<Constant *, 64> CandidateAddrs;
+    CandidateAddrs.reserve(HandlerTableLen);
+    for (BasicBlock *BB : Out.HandlerSlots)
+      CandidateAddrs.push_back(BlockAddress::get(&T, BB));
+    Out.HandlerTable->setInitializer(
+        ConstantArray::get(HandlerTblTy, CandidateAddrs));
   }
 }
 } // namespace
@@ -1995,10 +2164,22 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   while (!F->empty())
     F->begin()->eraseFromParent();
   F->splice(F->end(), C.Body);
+  if (C.HandlerTable) {
+    SmallVector<Constant *, 64> FinalAddrs;
+    FinalAddrs.reserve(C.HandlerSlots.size());
+    for (BasicBlock *BB : C.HandlerSlots)
+      FinalAddrs.push_back(BlockAddress::get(F, BB));
+    auto *TblTy = cast<ArrayType>(C.HandlerTable->getValueType());
+    C.HandlerTable->setInitializer(ConstantArray::get(TblTy, FinalAddrs));
+  }
+  C.Body->removeDeadConstantUsers();
   C.Body->eraseFromParent();
   C.Body = nullptr;
   C.Code = nullptr;
   C.NextTable = nullptr;
+  C.HandlerTable = nullptr;
+  if (verifyFunction(*F, &errs()))
+    return -1;
   F->removeFnAttr(Attribute::AlwaysInline);
   F->addFnAttr(Attribute::NoInline);
   F->addFnAttr("lyra.vm");

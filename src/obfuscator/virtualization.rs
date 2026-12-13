@@ -4185,12 +4185,32 @@ exit:
                     .is_some());
                 let text = obf.print_to_string().to_string();
                 assert!(text.contains(".lyra.vm.next"), "missing next table: {text}");
+                assert!(
+                    text.contains(".lyra.vm.handlers"),
+                    "missing indirect handler table: {text}"
+                );
+                assert!(
+                    text.contains("indirectbr ptr"),
+                    "missing computed indirectbr dispatch: {text}"
+                );
+                assert!(
+                    !text.contains("switch i32"),
+                    "opaque dispatch on supported targets should replace switch with indirectbr: {text}"
+                );
                 assert!(text.contains("vm.pc.phys"), "missing PC decode: {text}");
                 assert!(text.contains("vm.op.disp"), "missing opcode decode: {text}");
+                assert!(
+                    text.contains("vm.br.mask"),
+                    "missing branchless VM PC blend: {text}"
+                );
                 assert!(
                     !text.contains("add i32 %vm.pc, 1"),
                     "opaque dispatch must not emit sequential PC+1: {text}"
                 );
+                if nl {
+                    // Verify cubic permutation icmp works cleanly when nonlinear handlers are enabled.
+                    assert!(text.contains("vm.hdl.addr"));
+                }
                 let engine = obf
                     .create_jit_execution_engine(OptimizationLevel::Aggressive)
                     .unwrap();
@@ -4389,6 +4409,73 @@ entry:
             let obf_fn = obf_engine.get_function::<FnTy>("array_and_vm").unwrap();
             for x in [0u32, 1, 2, 7, 13, 42, 0x12345678, u32::MAX] {
                 assert_eq!(obf_fn.call(x), ref_fn.call(x), "mismatch at x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn nonlinear_vm_handlers_encode_equality_icmp_with_cubic_permutation() {
+        let ir = r#"
+define i32 @vm_eq_check(i32 noundef %x, i64 noundef %y) {
+entry:
+  %a = xor i32 %x, 1234567
+  %eq32 = icmp eq i32 %a, 987654321
+  br i1 %eq32, label %hit, label %miss
+hit:
+  %ne64 = icmp ne i64 %y, 424242424242
+  %sel = select i1 %ne64, i32 7, i32 99
+  ret i32 %sel
+miss:
+  ret i32 0
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for sup in [false, true] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_options(
+                &mut obf,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                sup,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("vm.icmp.cubic"),
+                "expected Rivest cubic permutation icmp in VM handler (sup={sup}): {text}"
+            );
+            assert!(
+                text.contains("indirectbr ptr"),
+                "expected indirectbr handler dispatch: {text}"
+            );
+            let engine = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u32, u64) -> u32;
+                let ref_fn = plain_engine.get_function::<FnTy>("vm_eq_check").unwrap();
+                let obf_fn = engine.get_function::<FnTy>("vm_eq_check").unwrap();
+                let hit_x = 987654321u32 ^ 1234567u32;
+                for x in [0u32, 1, hit_x ^ 1, hit_x, u32::MAX] {
+                    for y in [0u64, 424242424241, 424242424242, 424242424243, u64::MAX] {
+                        assert_eq!(
+                            obf_fn.call(x, y),
+                            ref_fn.call(x, y),
+                            "mismatch sup={sup} x={x} y={y}"
+                        );
+                    }
+                }
             }
         }
     }
