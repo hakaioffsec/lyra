@@ -4,6 +4,7 @@
 #include "startup_analysis.h"
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IRBuilder.h"
@@ -28,6 +29,110 @@ constexpr uint64_t ArrayLoads = 32, ArrayCopies = 4, ModuleLoads = 128,
 // the original call. Zero-length copies add nothing (and remove one call).
 // Charges, unlike actual growth, do not depend on constant folding.
 using Decode = LLVMValueRef (*)(void *, LLVMValueRef, LLVMValueRef, uint64_t);
+using BarrierFn = LLVMValueRef (*)(void *, LLVMValueRef, LLVMValueRef);
+
+struct IndexedKey {
+  uint64_t Mul;
+  uint64_t MulInv;
+  uint64_t K0;
+  uint64_t K1;
+  uint64_t B0;
+  uint64_t B1;
+};
+
+struct IndexedLoad {
+  LoadInst *Load;
+  int64_t ConstElems;
+  SmallVector<std::pair<Value *, int64_t>, 4> VarTerms;
+};
+
+bool flatElementArray(Type *T, const DataLayout &D, unsigned &ElemBits,
+                      uint64_t &Count) {
+  if (auto *S = dyn_cast<StructType>(T)) {
+    if (S->isOpaque() || S->getNumElements() != 1)
+      return false;
+    T = S->getElementType(0);
+  }
+  auto *A = dyn_cast<ArrayType>(T);
+  if (!A || A->getNumElements() == 0)
+    return false;
+  Type *E = A->getElementType();
+  if (!(E->isIntegerTy(8) || E->isIntegerTy(16) || E->isIntegerTy(32) ||
+        E->isIntegerTy(64)))
+    return false;
+  ElemBits = E->getIntegerBitWidth();
+  if (D.getTypeAllocSize(E) != ElemBits / 8)
+    return false;
+  Count = A->getNumElements();
+  return true;
+}
+
+bool extractElementIndex(Value *Ptr, GlobalVariable &G, const DataLayout &D,
+                         unsigned ElemBytes, int64_t &ConstElems,
+                         SmallVectorImpl<std::pair<Value *, int64_t>> &Terms) {
+  ConstElems = 0;
+  Terms.clear();
+  unsigned BitWidth = D.getIndexSizeInBits(0);
+  Value *Cur = Ptr;
+  for (unsigned Depth = 0; Depth < 8 && Cur != &G; ++Depth) {
+    if (auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+      Cur = BC->getOperand(0);
+      continue;
+    }
+    auto *GEP = dyn_cast<GEPOperator>(Cur);
+    if (!GEP)
+      return false;
+    SmallMapVector<Value *, APInt, 4> VarOffsets;
+    APInt ConstOff(BitWidth, 0);
+    if (!GEP->collectOffset(D, BitWidth, VarOffsets, ConstOff))
+      return false;
+    if (ConstOff.getSignificantBits() > 64)
+      return false;
+    int64_t ByteOff = ConstOff.getSExtValue();
+    if (ByteOff % int64_t(ElemBytes) != 0)
+      return false;
+    int64_t StepElems = ByteOff / int64_t(ElemBytes);
+    if ((StepElems > 0 && ConstElems > INT64_MAX - StepElems) ||
+        (StepElems < 0 && ConstElems < INT64_MIN - StepElems))
+      return false;
+    ConstElems += StepElems;
+    for (const auto &Entry : VarOffsets) {
+      if (Entry.second.getSignificantBits() > 64)
+        return false;
+      int64_t Scale = Entry.second.getSExtValue();
+      if (Scale % int64_t(ElemBytes) != 0)
+        return false;
+      if (Terms.size() == 4)
+        return false;
+      Terms.push_back({Entry.first, Scale / int64_t(ElemBytes)});
+    }
+    Cur = GEP->getPointerOperand();
+  }
+  return Cur == &G;
+}
+
+Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
+                             const IndexedKey &Key) {
+  if (auto *S = dyn_cast<StructType>(C->getType())) {
+    Constant *Inner = encodeIndexedArray(C->getAggregateElement(0u), ElemBits, Key);
+    return ConstantStruct::get(S, {Inner});
+  }
+  auto *A = cast<ArrayType>(C->getType());
+  uint64_t MaskW =
+      (ElemBits == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ElemBits) - 1);
+  SmallVector<Constant *, 16> Elements;
+  Elements.reserve(A->getNumElements());
+  for (uint64_t I = 0; I != A->getNumElements(); ++I) {
+    auto *CI = cast<ConstantInt>(C->getAggregateElement(static_cast<unsigned>(I)));
+    uint64_t Plain = CI->getZExtValue() & MaskW;
+    uint64_t State = Key.K0 + I * Key.K1;
+    uint64_t XMask = (State ^ (State >> 7) ^ (State >> 15)) & MaskW;
+    uint64_t Bias = (Key.B0 + I * Key.B1) & MaskW;
+    uint64_t Enc = (((Plain * Key.Mul) + Bias) ^ XMask) & MaskW;
+    Elements.push_back(ConstantInt::get(CI->getType(), Enc));
+  }
+  return ConstantArray::get(A, Elements);
+}
 
 bool ordinaryPointer(Type *T) {
   return T->isPointerTy() && T->getPointerAddressSpace() == 0;
@@ -208,7 +313,10 @@ struct Policy {
   GlobalVariable *Global = nullptr;
   uint64_t Bytes = 0, Growth = 0;
   SmallVector<LoadInst *, 32> Loads;
+  SmallVector<IndexedLoad, 32> IndexedLoads;
   SmallVector<CopySite, 4> Copies;
+  bool UseIndexed = false;
+  unsigned IndexedElemBits = 0;
   unsigned Reason = 0;
 
   explicit Policy(Module &M) : M(M) {
@@ -327,12 +435,15 @@ struct Policy {
     return 0;
   }
 
-  unsigned plan(GlobalVariable &G) {
+  unsigned plan(GlobalVariable &G, bool WantIndexed = false) {
     Global = nullptr;
     Loads.clear();
+    IndexedLoads.clear();
     Copies.clear();
     PendingGrowth.clear();
     Bytes = Growth = 0;
+    UseIndexed = false;
+    IndexedElemBits = 0;
     if (Reason)
       return Reason;
     if (G.getMetadata(Marker))
@@ -387,6 +498,52 @@ struct Policy {
       HasRead |= Site.Length != 0;
     if (!HasRead)
       return 10;
+    unsigned ElemBits = 0;
+    uint64_t ElemCount = 0;
+    if (WantIndexed && Copies.empty() && !Loads.empty() &&
+        flatElementArray(G.getValueType(), M.getDataLayout(), ElemBits, ElemCount)) {
+      unsigned ElemBytes = ElemBits / 8;
+      bool AllOk = true;
+      SmallVector<IndexedLoad, 32> Planned;
+      Planned.reserve(Loads.size());
+      for (LoadInst *L : Loads) {
+        if (!L->getType()->isIntegerTy(ElemBits)) {
+          AllOk = false;
+          break;
+        }
+        IndexedLoad Entry{L, 0, {}};
+        if (!extractElementIndex(L->getPointerOperand(), G, M.getDataLayout(),
+                                 ElemBytes, Entry.ConstElems, Entry.VarTerms)) {
+          AllOk = false;
+          break;
+        }
+        Planned.push_back(std::move(Entry));
+      }
+      if (AllOk) {
+        // Check if indexed growth fits within existing function and module budgets.
+        uint64_t ExtraTotal = 0;
+        DenseMap<Function *, uint64_t> IndexedPending = PendingGrowth;
+        for (const IndexedLoad &Entry : Planned) {
+          // Conservative upper bound: up to 14 index/schedule/decode instructions beyond
+          // the base 2 already charged per scalar load.
+          uint64_t Extra = 14 + 3 * Entry.VarTerms.size();
+          IndexedPending[Entry.Load->getFunction()] += Extra;
+          ExtraTotal += Extra;
+        }
+        bool Fits = Used[5] + Growth + ExtraTotal <= ModuleGrowth;
+        for (const auto &E : IndexedPending) {
+          if (FunctionUsed.lookup(E.first) + E.second > FunctionGrowth)
+            Fits = false;
+        }
+        if (Fits) {
+          UseIndexed = true;
+          IndexedElemBits = ElemBits;
+          IndexedLoads = std::move(Planned);
+          PendingGrowth = std::move(IndexedPending);
+          Growth += ExtraTotal;
+        }
+      }
+    }
     if (Used[1] == ArrayLimit || Used[2] + Bytes > ModuleBytes ||
         Used[3] + Loads.size() > ModuleLoads || Used[4] + Copies.size() > ModuleCopies ||
         Used[5] + Growth > ModuleGrowth)
@@ -486,6 +643,122 @@ struct Policy {
     Global = nullptr;
     return true;
   }
+
+  bool materializeIndexed(const IndexedKey &Key, BarrierFn Barrier, void *Opaque,
+                          int64_t *Added) {
+    if (!Global || !UseIndexed || !Barrier)
+      return false;
+    LLVMContext &C = M.getContext();
+    MDNode *Scalar = kind(C, "scalar");
+    Type *I64 = Type::getInt64Ty(C);
+    Type *ElemTy = Type::getIntNTy(C, IndexedElemBits);
+    int64_t Instructions = 0;
+
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      LoadInst *L = Entry.Load;
+      IRBuilder<NoFolder> B(L);
+      B.SetCurrentDebugLocation(L->getDebugLoc());
+
+      auto *Cipher = cast<LoadInst>(L->clone());
+      B.Insert(Cipher, "array.cipher");
+      Cipher->setMetadata(Marker, Scalar);
+      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
+      if (!RawOpaque)
+        return false;
+      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
+      OpaqueCipher->setDebugLoc(L->getDebugLoc());
+      ++Instructions;
+
+      // Reconstruct the 64-bit element index from the GEP chain without ptrtoint.
+      Value *IdxVal = ConstantInt::get(I64, static_cast<uint64_t>(Entry.ConstElems));
+      bool HasDynamicIdx = false;
+      for (const auto &Term : Entry.VarTerms) {
+        Value *V = Term.first;
+        if (V->getType() != I64) {
+          V = B.CreateSExtOrTrunc(V, I64, "array.idx.ext");
+          ++Instructions;
+        }
+        if (Term.second != 1) {
+          V = B.CreateMul(V, ConstantInt::get(I64, static_cast<uint64_t>(Term.second)),
+                          "array.idx.scale");
+          ++Instructions;
+        }
+        if (!HasDynamicIdx && Entry.ConstElems == 0) {
+          IdxVal = V;
+        } else {
+          IdxVal = B.CreateAdd(IdxVal, V, "array.idx.sum");
+          ++Instructions;
+        }
+        HasDynamicIdx = true;
+      }
+
+      // Pass K0 through a pure register barrier so even constant-index reads
+      // cannot fold the key schedule statically.
+      LLVMValueRef RawK0 = Barrier(Opaque, wrap(L), wrap(ConstantInt::get(I64, Key.K0)));
+      if (!RawK0)
+        return false;
+      auto *OpaqueK0 = cast<Instruction>(unwrap(RawK0));
+      OpaqueK0->setDebugLoc(L->getDebugLoc());
+      ++Instructions;
+
+      Value *IdxK1 = B.CreateMul(IdxVal, ConstantInt::get(I64, Key.K1), "array.ks.mul");
+      Value *State = B.CreateAdd(OpaqueK0, IdxK1, "array.ks.st");
+      Value *Shr7 = B.CreateLShr(State, ConstantInt::get(I64, 7), "array.ks.s7");
+      Value *X1 = B.CreateXor(State, Shr7, "array.ks.x1");
+      Value *Shr15 = B.CreateLShr(State, ConstantInt::get(I64, 15), "array.ks.s15");
+      Value *X2 = B.CreateXor(X1, Shr15, "array.ks.x2");
+      Instructions += 6;
+
+      Value *XMask = X2;
+      if (IndexedElemBits < 64) {
+        XMask = B.CreateTrunc(X2, ElemTy, "array.ks.xm");
+        ++Instructions;
+      }
+
+      Value *IdxB1 = B.CreateMul(IdxVal, ConstantInt::get(I64, Key.B1), "array.ks.bmul");
+      Value *Bias64 = B.CreateAdd(ConstantInt::get(I64, Key.B0), IdxB1, "array.ks.b");
+      Instructions += 2;
+
+      Value *Bias = Bias64;
+      if (IndexedElemBits < 64) {
+        Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
+        ++Instructions;
+      }
+
+      Value *Unx = B.CreateXor(OpaqueCipher, XMask, "array.unx");
+      Value *Unb = B.CreateSub(Unx, Bias, "array.unb");
+      auto *Plain = cast<Instruction>(
+          B.CreateMul(Unb, ConstantInt::get(ElemTy, Key.MulInv), "array.decode"));
+      Plain->setDebugLoc(L->getDebugLoc());
+      Instructions += 3;
+
+      L->replaceAllUsesWith(Plain);
+      Plain->takeName(L);
+      L->eraseFromParent();
+    }
+
+    Global->setInitializer(encodeIndexedArray(Global->getInitializer(), IndexedElemBits, Key));
+    Global->setMetadata(Marker, numbers(C, {1, Bytes, Loads.size(), Copies.size(), Growth}));
+    ++Used[1];
+    Used[2] += Bytes;
+    Used[3] += Loads.size();
+    Used[4] += Copies.size();
+    Used[5] += Growth;
+    auto *N = M.getOrInsertNamedMetadata(Budget);
+    N->clearOperands();
+    N->addOperand(numbers(C, Used));
+    for (const auto &Entry : PendingGrowth) {
+      uint64_t Total = FunctionUsed[Entry.first] += Entry.second;
+      Entry.first->setMetadata(Budget, numbers(C, {1, Total}));
+    }
+    Added[0] = Bytes;
+    Added[1] = Loads.size();
+    Added[2] = Copies.size();
+    Added[3] = Instructions;
+    Global = nullptr;
+    UseIndexed = false;
+    return true;
+  }
 };
 } // namespace
 
@@ -503,13 +776,28 @@ extern "C" void lyra_array_encoding_destroy(void *Handle) {
 extern "C" void lyra_array_encoding_exclude(void *Handle, LLVMValueRef F) {
   static_cast<Policy *>(Handle)->Excluded.insert(cast<Function>(unwrap(F)));
 }
-extern "C" unsigned lyra_array_encoding_plan(void *Handle, LLVMValueRef G) {
-  return static_cast<Policy *>(Handle)->plan(*cast<GlobalVariable>(unwrap(G)));
+extern "C" unsigned lyra_array_encoding_plan(void *Handle, LLVMValueRef G,
+                                             bool WantIndexed,
+                                             bool *OutUseIndexed,
+                                             unsigned *OutElemBits) {
+  auto *P = static_cast<Policy *>(Handle);
+  unsigned R = P->plan(*cast<GlobalVariable>(unwrap(G)), WantIndexed);
+  if (OutUseIndexed)
+    *OutUseIndexed = P->UseIndexed;
+  if (OutElemBits)
+    *OutElemBits = P->IndexedElemBits;
+  return R;
 }
 extern "C" bool lyra_array_encoding_materialize(void *Handle, uint8_t Key,
                                                 Decode Decoder, void *Opaque,
                                                 int64_t *Added) {
   return static_cast<Policy *>(Handle)->materialize(Key, Decoder, Opaque, Added);
+}
+extern "C" bool lyra_array_encoding_materialize_indexed(
+    void *Handle, uint64_t Mul, uint64_t MulInv, uint64_t K0, uint64_t K1,
+    uint64_t B0, uint64_t B1, BarrierFn Barrier, void *Opaque, int64_t *Added) {
+  IndexedKey K{Mul, MulInv, K0, K1, B0, B1};
+  return static_cast<Policy *>(Handle)->materializeIndexed(K, Barrier, Opaque, Added);
 }
 extern "C" bool lyra_array_encoding_is_encoded(LLVMValueRef G) {
   return cast<GlobalVariable>(unwrap(G))->getMetadata(Marker) != nullptr;

@@ -49,8 +49,10 @@ use std::collections::{HashMap, HashSet};
 struct EncryptedString<'ctx> {
     /// The mutated global (initializer now holds ciphertext).
     global: GlobalValue<'ctx>,
-    /// Global holding the per-byte XOR key stream.
-    key_global: GlobalValue<'ctx>,
+    /// Seeded per-string affine/XOR key schedule base state (nonzero).
+    key_seed: u32,
+    /// Seeded per-string odd index multiplier for the key schedule.
+    key_step: u32,
     /// Number of bytes in the string (ciphertext length).
     len: u32,
     /// If the string lives inside a struct, the field index. `None` means
@@ -58,6 +60,84 @@ struct EncryptedString<'ctx> {
     field_idx: Option<u32>,
     /// True when the global is an explicitly selected wide i16/i32 array.
     is_wide: bool,
+}
+
+const KEY_SCHEDULE_MUL: u32 = 0x9E37_79B1;
+
+fn draw_key_schedule(rng: &mut impl Rng) -> (u32, u32) {
+    let mut buf = [0u8; 8];
+    rng.fill_bytes(&mut buf);
+    let mut seed = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if seed == 0 {
+        seed = 0xA5A5_5A5A;
+    }
+    let step = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) | 1;
+    (seed, step)
+}
+
+fn schedule_byte_masks(index: u32, seed: u32, step: u32) -> (u8, u8) {
+    let state = seed.wrapping_add(index.wrapping_mul(step));
+    let mixed = state ^ (state >> 7) ^ (state >> 15);
+    let xor_mask = (mixed & 0xFF) as u8;
+    let add_mask = ((state.wrapping_mul(KEY_SCHEDULE_MUL) >> 11) & 0xFF) as u8;
+    (xor_mask, add_mask)
+}
+
+fn encrypt_scheduled_byte(plain: u8, index: u32, seed: u32, step: u32) -> u8 {
+    let (xor_mask, add_mask) = schedule_byte_masks(index, seed, step);
+    plain.wrapping_add(add_mask) ^ xor_mask
+}
+
+fn emit_scheduled_decrypt_byte<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    cipher_byte: inkwell::values::IntValue<'ctx>,
+    idx: inkwell::values::IntValue<'ctx>,
+    seed: inkwell::values::IntValue<'ctx>,
+    step: inkwell::values::IntValue<'ctx>,
+) -> Result<inkwell::values::IntValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let mul = builder
+        .build_int_mul(idx, step, "ks_mul")
+        .context("key schedule mul failed")?;
+    let state = builder
+        .build_int_add(seed, mul, "ks_st")
+        .context("key schedule add failed")?;
+    let s7 = builder
+        .build_right_shift(state, i32_ty.const_int(7, false), false, "ks_s7")
+        .context("key schedule shr7 failed")?;
+    let x1 = builder
+        .build_xor(state, s7, "ks_x1")
+        .context("key schedule xor1 failed")?;
+    let s15 = builder
+        .build_right_shift(state, i32_ty.const_int(15, false), false, "ks_s15")
+        .context("key schedule shr15 failed")?;
+    let x2 = builder
+        .build_xor(x1, s15, "ks_x2")
+        .context("key schedule xor2 failed")?;
+    let xmask = builder
+        .build_int_truncate(x2, i8_ty, "ks_xm")
+        .context("key schedule trunc xmask failed")?;
+    let m2 = builder
+        .build_int_mul(
+            state,
+            i32_ty.const_int(u64::from(KEY_SCHEDULE_MUL), false),
+            "ks_m2",
+        )
+        .context("key schedule mul2 failed")?;
+    let m2s = builder
+        .build_right_shift(m2, i32_ty.const_int(11, false), false, "ks_m2s")
+        .context("key schedule shr11 failed")?;
+    let amask = builder
+        .build_int_truncate(m2s, i8_ty, "ks_am")
+        .context("key schedule trunc amask failed")?;
+    let unx = builder
+        .build_xor(cipher_byte, xmask, "ks_unx")
+        .context("key schedule unxor failed")?;
+    builder
+        .build_int_sub(unx, amask, "ks_plain")
+        .context("key schedule unadd failed")
 }
 
 const MAX_LAZY_STRINGS: usize = 32;
@@ -172,7 +252,7 @@ pub fn apply_with_mode<'ctx>(
             // C-style: the initializer IS a const byte array
             BasicValueEnum::ArrayValue(arr) => {
                 if let Some(candidate) = wide_plan.iter().find(|plan| plan.global == global) {
-                    let record = encrypt_wide_global(context, module, candidate, &mut rng);
+                    let record = encrypt_wide_global(context, candidate, &mut rng);
                     wide_bytes += record.len;
                     if candidate.element_bytes == 2 {
                         wide16_count += 1;
@@ -191,9 +271,9 @@ pub fn apply_with_mode<'ctx>(
                         if let Some(counts) = counts.as_mut() {
                             counts.eligible += 1;
                         }
-                        if let Some(rec) = encrypt_array_global(
-                            context, module, global, &arr, bytes, None, &mut rng,
-                        )? {
+                        if let Some(rec) =
+                            encrypt_array_global(context, global, &arr, bytes, None, &mut rng)?
+                        {
                             encrypted.push(rec);
                             array_count += 1;
                             if let Some(counts) = counts.as_mut() {
@@ -213,7 +293,7 @@ pub fn apply_with_mode<'ctx>(
             // const string arrays, encrypt each, then rebuild the struct
             // initializer in one pass.
             BasicValueEnum::StructValue(stru) => {
-                let mut field_records: Vec<(u32, Vec<u8>, Vec<u8>, ArrayValue<'ctx>)> = Vec::new();
+                let mut field_records: Vec<(u32, Vec<u8>, u32, u32, ArrayValue<'ctx>)> = Vec::new();
 
                 for i in 0..stru.count_fields() {
                     let Some(field) = stru.get_field_at_index(i) else {
@@ -229,23 +309,13 @@ pub fn apply_with_mode<'ctx>(
                         continue;
                     }
 
-                    // Generate per-byte key and ciphertext
-                    let key: Vec<u8> = (0..bytes.len())
-                        .map(|_| {
-                            let mut b = [0u8; 1];
-                            rng.fill_bytes(&mut b);
-                            if b[0] == 0 {
-                                0xA5
-                            } else {
-                                b[0]
-                            }
-                        })
+                    let (key_seed, key_step) = draw_key_schedule(&mut rng);
+                    let ciphertext: Vec<u8> = bytes
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &b)| encrypt_scheduled_byte(b, idx as u32, key_seed, key_step))
                         .collect();
-                    let mut ciphertext = bytes.to_vec();
-                    for (c, k) in ciphertext.iter_mut().zip(key.iter()) {
-                        *c ^= *k;
-                    }
-                    field_records.push((i, ciphertext, key, arr));
+                    field_records.push((i, ciphertext, key_seed, key_step, arr));
                 }
 
                 if field_records.is_empty() {
@@ -258,7 +328,7 @@ pub fn apply_with_mode<'ctx>(
                 // Rebuild the struct initializer with ciphertext arrays in
                 // place of the plaintext array fields.
                 let mut new_fields: Vec<BasicValueEnum<'ctx>> = stru.get_fields().collect();
-                for (idx, ciphertext, _key, _arr) in &field_records {
+                for (idx, ciphertext, _seed, _step, _arr) in &field_records {
                     let new_arr = context.const_string(ciphertext, false);
                     new_fields[*idx as usize] = BasicValueEnum::ArrayValue(new_arr);
                 }
@@ -271,13 +341,13 @@ pub fn apply_with_mode<'ctx>(
                     counts.transformed += 1;
                 }
 
-                // Emit key globals and encryption records
-                for (idx, _ciphertext, key, arr) in field_records {
+                // Emit encryption records (no static key globals)
+                for (idx, _ciphertext, key_seed, key_step, arr) in field_records {
                     let len = arr.get_type().len() as u32;
-                    let key_global = create_key_global(context, module, &global, idx, &key);
                     encrypted.push(EncryptedString {
                         global,
-                        key_global,
+                        key_seed,
+                        key_step,
                         len,
                         field_idx: Some(idx),
                         is_wide: false,
@@ -807,7 +877,6 @@ fn plan_wide<'ctx>(
 
 fn encrypt_wide_global<'ctx>(
     context: &'ctx Context,
-    module: &mut Module<'ctx>,
     candidate: &WideCandidate<'ctx>,
     rng: &mut impl Rng,
 ) -> EncryptedString<'ctx> {
@@ -819,10 +888,10 @@ fn encrypt_wide_global<'ctx>(
         .get_element_type()
         .into_int_type();
     let units = candidate.len / candidate.element_bytes;
-    let mut key = Vec::with_capacity(candidate.len as usize);
+    let (key_seed, key_step) = draw_key_schedule(rng);
     let mut ciphertext = Vec::with_capacity(units as usize);
     for index in 0..units {
-        let mut value = unsafe {
+        let raw_value = unsafe {
             LLVMConstIntGetZExtValue(LLVMGetAggregateElement(
                 candidate.array.as_value_ref(),
                 index,
@@ -830,14 +899,14 @@ fn encrypt_wide_global<'ctx>(
         };
         // Eligibility established little-endian, contiguous storage. Extract
         // and rebuild integer bits explicitly, independent of host byte order.
+        let mut enc_value = 0u64;
         for byte in 0..candidate.element_bytes {
-            let mut random = [0u8; 1];
-            rng.fill_bytes(&mut random);
-            let byte_key = if random[0] == 0 { 0xA5 } else { random[0] };
-            key.push(byte_key);
-            value ^= u64::from(byte_key) << (byte * 8);
+            let plain_byte = ((raw_value >> (byte * 8)) & 0xFF) as u8;
+            let byte_index = index * candidate.element_bytes + byte;
+            let enc_byte = encrypt_scheduled_byte(plain_byte, byte_index, key_seed, key_step);
+            enc_value |= u64::from(enc_byte) << (byte * 8);
         }
-        ciphertext.push(int_type.const_int(value, false));
+        ciphertext.push(int_type.const_int(enc_value, false));
     }
     candidate
         .global
@@ -846,10 +915,10 @@ fn encrypt_wide_global<'ctx>(
     candidate
         .global
         .set_metadata(context.metadata_node(&[]), context.get_kind_id(WIDE_MARKER));
-    let key_global = create_key_global(context, module, &candidate.global, 0, &key);
     EncryptedString {
         global: candidate.global,
-        key_global,
+        key_seed,
+        key_step,
         len: candidate.len,
         field_idx: None,
         is_wide: true,
@@ -867,45 +936,8 @@ fn make_writable<'ctx>(g: &GlobalValue<'ctx>) {
     g.set_unnamed_address(UnnamedAddress::None);
 }
 
-fn create_key_global<'ctx>(
-    context: &'ctx Context,
-    module: &mut Module<'ctx>,
-    for_global: &GlobalValue<'ctx>,
-    field_idx: u32,
-    key: &[u8],
-) -> GlobalValue<'ctx> {
-    let base = for_global
-        .get_name()
-        .to_str()
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("anon_{:x}", for_global.as_value_ref() as usize));
-
-    // Sanitize name: LLVM tolerates most chars but dots/dollar-signs are
-    // safer to keep and '.' is conventional in Rust mangled names.
-    let key_name = format!("lyra_str_key.{base}.{field_idx}");
-
-    let i8_ty = context.i8_type();
-    let arr_ty = i8_ty.array_type(key.len() as u32);
-    let key_global = module.add_global(arr_ty, None, &key_name);
-
-    let key_vals: Vec<_> = key
-        .iter()
-        .map(|b| i8_ty.const_int(*b as u64, false))
-        .collect();
-    let init = i8_ty.const_array(&key_vals);
-    key_global.set_initializer(&init);
-    key_global.set_linkage(Linkage::Private);
-    key_global.set_constant(true);
-    key_global.set_unnamed_address(UnnamedAddress::None);
-
-    key_global
-}
-
 fn encrypt_array_global<'ctx>(
     context: &'ctx Context,
-    module: &mut Module<'ctx>,
     global: GlobalValue<'ctx>,
     arr: &ArrayValue<'ctx>,
     bytes: &[u8],
@@ -918,33 +950,22 @@ fn encrypt_array_global<'ctx>(
         return Ok(None);
     }
 
-    // Per-byte random key (avoiding zero so no-op XOR doesn't leak plaintext)
-    let key: Vec<u8> = (0..bytes.len())
-        .map(|_| {
-            let mut b = [0u8; 1];
-            rng.fill_bytes(&mut b);
-            if b[0] == 0 {
-                0xA5
-            } else {
-                b[0]
-            }
-        })
+    let (key_seed, key_step) = draw_key_schedule(rng);
+    let ciphertext: Vec<u8> = bytes
+        .iter()
+        .enumerate()
+        .map(|(idx, &b)| encrypt_scheduled_byte(b, idx as u32, key_seed, key_step))
         .collect();
-    let mut ciphertext = bytes.to_vec();
-    for (c, k) in ciphertext.iter_mut().zip(key.iter()) {
-        *c ^= *k;
-    }
 
     // Overwrite the global's initializer with the ciphertext.
     let new_arr = context.const_string(&ciphertext, false);
     global.set_initializer(&new_arr);
     make_writable(&global);
 
-    let key_global = create_key_global(context, module, &global, 0, &key);
-
     Ok(Some(EncryptedString {
         global,
-        key_global,
+        key_seed,
+        key_step,
         len,
         field_idx,
         is_wide: false,
@@ -964,9 +985,10 @@ fn build_decrypt_function<'ctx>(
     let i32_ty = context.i32_type();
     let ptr_ty = context.ptr_type(AddressSpace::default());
 
-    let fn_ty = context
-        .void_type()
-        .fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false);
+    let fn_ty = context.void_type().fn_type(
+        &[ptr_ty.into(), i32_ty.into(), i32_ty.into(), i32_ty.into()],
+        false,
+    );
     let f = module.add_function(name, fn_ty, None);
     f.set_linkage(Linkage::Internal);
 
@@ -1021,7 +1043,8 @@ fn build_decrypt_function<'ctx>(
     //   br label %loop_head
     builder.position_at_end(loop_body);
     let ptr_param = f.get_nth_param(0).unwrap().into_pointer_value();
-    let key_param = f.get_nth_param(2).unwrap().into_pointer_value();
+    let seed_param = f.get_nth_param(2).unwrap().into_int_value();
+    let step_param = f.get_nth_param(3).unwrap().into_int_value();
 
     let src_gep = unsafe {
         builder
@@ -1033,17 +1056,7 @@ fn build_decrypt_function<'ctx>(
         .context("load ch failed")?
         .into_int_value();
 
-    let key_gep = unsafe {
-        builder
-            .build_gep(i8_ty, key_param, &[cur], "key_p")
-            .context("gep key failed")?
-    };
-    let k = builder
-        .build_load(i8_ty, key_gep, "k")
-        .context("load k failed")?
-        .into_int_value();
-
-    let x = builder.build_xor(ch, k, "x").context("xor failed")?;
+    let x = emit_scheduled_decrypt_byte(context, &builder, ch, cur, seed_param, step_param)?;
     builder.build_store(src_gep, x).context("store x failed")?;
 
     let one = i32_ty.const_int(1, false);
@@ -1102,13 +1115,19 @@ fn build_ctor_stub<'ctx>(
             s.global.as_pointer_value()
         };
 
-        let key_ptr = s.key_global.as_pointer_value();
+        let seed_val = i32_ty.const_int(u64::from(s.key_seed), false);
+        let step_val = i32_ty.const_int(u64::from(s.key_step), false);
         let len_val = i32_ty.const_int(s.len as u64, false);
 
         builder
             .build_call(
                 decrypt_fn,
-                &[data_ptr.into(), len_val.into(), key_ptr.into()],
+                &[
+                    data_ptr.into(),
+                    len_val.into(),
+                    seed_val.into(),
+                    step_val.into(),
+                ],
                 "",
             )
             .map_err(|e| anyhow::anyhow!("build_call failed: {e:?}"))?;
@@ -1601,7 +1620,13 @@ fn build_stack_decrypt_function<'ctx>(
     let i32_ty = context.i32_type();
     let ptr_ty = context.ptr_type(AddressSpace::default());
     let fn_ty = context.void_type().fn_type(
-        &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
+        &[
+            ptr_ty.into(),
+            ptr_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+        ],
         false,
     );
     let f = module.add_function(name, fn_ty, None);
@@ -1625,7 +1650,8 @@ fn build_stack_decrypt_function<'ctx>(
     let dst_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
     let src_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
     let len_val = f.get_nth_param(2).unwrap().into_int_value();
-    let key_ptr = f.get_nth_param(3).unwrap().into_pointer_value();
+    let seed_val = f.get_nth_param(3).unwrap().into_int_value();
+    let step_val = f.get_nth_param(4).unwrap().into_int_value();
 
     builder.position_at_end(entry);
     let idx_slot = builder
@@ -1653,21 +1679,13 @@ fn build_stack_decrypt_function<'ctx>(
     builder.position_at_end(body_bb);
     let s_gep = unsafe { builder.build_in_bounds_gep(i8_ty, src_ptr, &[idx], "s") }
         .context("stack dec src gep failed")?;
-    let k_gep = unsafe { builder.build_in_bounds_gep(i8_ty, key_ptr, &[idx], "k") }
-        .context("stack dec key gep failed")?;
     let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[idx], "d") }
         .context("stack dec dst gep failed")?;
     let c_byte = builder
         .build_load(i8_ty, s_gep, "cb")
         .context("stack dec load c failed")?
         .into_int_value();
-    let k_byte = builder
-        .build_load(i8_ty, k_gep, "kb")
-        .context("stack dec load k failed")?
-        .into_int_value();
-    let p_byte = builder
-        .build_xor(c_byte, k_byte, "pb")
-        .context("stack dec xor failed")?;
+    let p_byte = emit_scheduled_decrypt_byte(context, &builder, c_byte, idx, seed_val, step_val)?;
     builder
         .build_store(d_gep, p_byte)
         .context("stack dec store failed")?;
@@ -1842,7 +1860,8 @@ fn emit_stack_sites<'ctx>(
         let arr_ty = i8_ty.array_type(rec.len);
         let len_val = i32_ty.const_int(rec.len as u64, false);
         let cipher_ptr = rec.global.as_pointer_value();
-        let key_ptr = rec.key_global.as_pointer_value();
+        let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
+        let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
 
         for site in sites {
             let mut req_align = global_align;
@@ -1883,7 +1902,8 @@ fn emit_stack_sites<'ctx>(
                         buf.into(),
                         cipher_ptr.into(),
                         len_val.into(),
-                        key_ptr.into(),
+                        seed_val.into(),
+                        step_val.into(),
                     ],
                     "",
                 )
@@ -2010,7 +2030,13 @@ fn build_lazy_decrypt_function<'ctx>(
     let ptr_ty = context.ptr_type(AddressSpace::default());
 
     let fn_ty = context.void_type().fn_type(
-        &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
+        &[
+            ptr_ty.into(),
+            ptr_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+        ],
         false,
     );
     let f = module.add_function(name, fn_ty, None);
@@ -2027,7 +2053,8 @@ fn build_lazy_decrypt_function<'ctx>(
     let state_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
     let buf_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
     let len_val = f.get_nth_param(2).unwrap().into_int_value();
-    let key_ptr = f.get_nth_param(3).unwrap().into_pointer_value();
+    let seed_val = f.get_nth_param(3).unwrap().into_int_value();
+    let step_val = f.get_nth_param(4).unwrap().into_int_value();
     let zero = i8_ty.const_zero();
     let one = i8_ty.const_int(1, false);
     let two = i8_ty.const_int(2, false);
@@ -2075,7 +2102,12 @@ fn build_lazy_decrypt_function<'ctx>(
     builder
         .build_call(
             decrypt_fn,
-            &[buf_ptr.into(), len_val.into(), key_ptr.into()],
+            &[
+                buf_ptr.into(),
+                len_val.into(),
+                seed_val.into(),
+                step_val.into(),
+            ],
             "",
         )
         .context("lazy decrypt call failed")?;
@@ -2128,7 +2160,8 @@ fn emit_lazy_calls<'ctx>(
         let state_global =
             create_state_global(context, module, &rec.global, rec.field_idx.unwrap_or(0));
         let state_ptr = state_global.as_pointer_value();
-        let key_ptr = rec.key_global.as_pointer_value();
+        let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
+        let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
         let len_val = i32_ty.const_int(rec.len as u64, false);
         for site in sites {
             builder.position_before(site);
@@ -2156,7 +2189,8 @@ fn emit_lazy_calls<'ctx>(
                         state_ptr.into(),
                         data_ptr.into(),
                         len_val.into(),
-                        key_ptr.into(),
+                        seed_val.into(),
+                        step_val.into(),
                     ],
                     "",
                 )
@@ -3296,5 +3330,41 @@ mod tests {
             2
         );
         assert!(msvc.get_global("msvc_secret").unwrap().is_constant());
+    }
+
+    #[test]
+    fn key_schedule_emits_no_static_key_globals_and_is_bijective() {
+        for (seed, step) in [(0x1234_5678u32, 0x9E37_79B1u32), (0xA5A5_5A5A, 1)] {
+            for idx in 0..512u32 {
+                let (xm, am) = schedule_byte_masks(idx, seed, step);
+                for plain in 0..=255u8 {
+                    let enc = encrypt_scheduled_byte(plain, idx, seed, step);
+                    let dec = (enc ^ xm).wrapping_sub(am);
+                    assert_eq!(dec, plain);
+                }
+            }
+        }
+
+        let context = Context::create();
+        let ir = r#"
+            @banner = private constant [20 x i8] c"SCHEDULE_NO_KEY_123\00", align 1
+            declare i32 @puts(ptr) nounwind
+            define i32 @show() {
+            entry:
+              %r = call i32 @puts(ptr @banner)
+              ret i32 %r
+            }
+        "#;
+        for (lazy, stack) in [(false, false), (true, false), (false, true)] {
+            let mut module = parse(&context, ir);
+            apply_with_mode(&context, &mut module, &[], lazy, stack).unwrap();
+            module.verify().unwrap();
+            let text = module.print_to_string().to_string();
+            assert!(!text.contains("SCHEDULE_NO_KEY_123"));
+            assert!(
+                !text.contains("lyra_str_key"),
+                "static key global should not be emitted (lazy={lazy}, stack={stack})"
+            );
+        }
     }
 }

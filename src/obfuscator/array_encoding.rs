@@ -29,16 +29,36 @@ use super::{seed, util};
 pub(super) const MARKER: &str = "lyra.array_encode";
 type DecodeCallback =
     unsafe extern "C" fn(*mut c_void, LLVMValueRef, LLVMValueRef, u64) -> LLVMValueRef;
+type BarrierCallback =
+    unsafe extern "C" fn(*mut c_void, LLVMValueRef, LLVMValueRef) -> LLVMValueRef;
 
 unsafe extern "C" {
     fn lyra_array_encoding_create(module: LLVMModuleRef) -> *mut c_void;
     fn lyra_array_encoding_destroy(handle: *mut c_void);
     fn lyra_array_encoding_exclude(handle: *mut c_void, function: LLVMValueRef);
-    fn lyra_array_encoding_plan(handle: *mut c_void, global: LLVMValueRef) -> u32;
+    fn lyra_array_encoding_plan(
+        handle: *mut c_void,
+        global: LLVMValueRef,
+        want_indexed: bool,
+        out_use_indexed: *mut bool,
+        out_elem_bits: *mut u32,
+    ) -> u32;
     fn lyra_array_encoding_materialize(
         handle: *mut c_void,
         key: u8,
         decode: DecodeCallback,
+        state: *mut c_void,
+        added: *mut i64,
+    ) -> bool;
+    fn lyra_array_encoding_materialize_indexed(
+        handle: *mut c_void,
+        mul: u64,
+        mul_inv: u64,
+        k0: u64,
+        k1: u64,
+        b0: u64,
+        b1: u64,
+        barrier: BarrierCallback,
         state: *mut c_void,
         added: *mut i64,
     ) -> bool;
@@ -92,9 +112,49 @@ unsafe extern "C" fn decode(
     }
 }
 
+unsafe extern "C" fn barrier(
+    state: *mut c_void,
+    before: LLVMValueRef,
+    value: LLVMValueRef,
+) -> LLVMValueRef {
+    let state = unsafe { &mut *state.cast::<Callback<'_>>() };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        state
+            .decoder
+            .emit_barrier(unsafe { InstructionValue::new(before) }, unsafe {
+                IntValue::new(value)
+            })
+    }));
+    match result {
+        Ok(Ok(value)) => value.as_value_ref(),
+        Ok(Err(error)) => {
+            state.error = Some(error);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            state.error = Some(anyhow!("array barrier panicked"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn mod_inverse_pow2(odd: u64, bits: u32) -> u64 {
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+    }
+    inv & mask
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Added {
     arrays: usize,
+    indexed_arrays: usize,
     bytes: i64,
     loads: i64,
     copies: i64,
@@ -120,6 +180,14 @@ fn reason(code: u32) -> &'static str {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
+    apply_with_options(context, module, false)
+}
+
+pub fn apply_with_options<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    indexed: bool,
+) -> Result<()> {
     println!("[*] Applying Array Encoding...");
     let mut rng = seed::for_pass(
         "array_encoding",
@@ -127,7 +195,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(context, module, &mut rng, counts.as_mut());
+    let result = transform(context, module, &mut rng, counts.as_mut(), indexed);
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -142,15 +210,15 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             "globals",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"encoded_bytes\":{},\"scalar_loads\":{},\"copies\":{},\"instructions_added\":{},",
-                result.is_ok(), added.bytes, added.loads, added.copies, added.instructions
+                "\"complete\":{},\"indexed_arrays\":{},\"encoded_bytes\":{},\"scalar_loads\":{},\"copies\":{},\"instructions_added\":{},",
+                result.is_ok(), added.indexed_arrays, added.bytes, added.loads, added.copies, added.instructions
             ),
         );
     }
     let added = result?;
     println!(
-        "        Encoded {} array(s), {} byte(s)",
-        added.arrays, added.bytes
+        "        Encoded {} array(s) ({} indexed), {} byte(s)",
+        added.arrays, added.indexed_arrays, added.bytes
     );
     Ok(())
 }
@@ -160,6 +228,7 @@ fn transform<'ctx>(
     module: &mut Module<'ctx>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
+    indexed: bool,
 ) -> Result<Added> {
     let policy = Policy(unsafe { lyra_array_encoding_create(module.as_mut_ptr()) });
     let exclusions = Exclusions::new();
@@ -183,7 +252,17 @@ fn transform<'ctx>(
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
-        let code = unsafe { lyra_array_encoding_plan(policy.0, global.as_value_ref()) };
+        let mut use_indexed = false;
+        let mut elem_bits = 0u32;
+        let code = unsafe {
+            lyra_array_encoding_plan(
+                policy.0,
+                global.as_value_ref(),
+                indexed,
+                &mut use_indexed,
+                &mut elem_bits,
+            )
+        };
         if let Some(counts) = counts.as_deref_mut() {
             if matches!(code, 0 | 9 | 11 | 12) {
                 counts.eligible += 1;
@@ -195,17 +274,54 @@ fn transform<'ctx>(
             }
             continue;
         }
-        // Draw only for an accepted whole global. Avoid zero without retries.
-        let key = rng.random_range(1..=u8::MAX);
         let mut delta = [0i64; 4];
-        let success = unsafe {
-            lyra_array_encoding_materialize(
-                policy.0,
-                key,
-                decode,
-                (&mut callback as *mut Callback<'_>).cast(),
-                delta.as_mut_ptr(),
-            )
+        let success = if use_indexed {
+            let mask_w = if elem_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << elem_bits) - 1
+            };
+            let mut mul = (rng.random::<u64>() | 1) & mask_w;
+            if mul <= 1 {
+                mul = 3 & mask_w;
+            }
+            let mul_inv = mod_inverse_pow2(mul, elem_bits);
+            let mut k0 = rng.random::<u64>();
+            if k0 == 0 {
+                k0 = 0x9E37_79B9_7F4A_7C15;
+            }
+            let k1 = rng.random::<u64>() | 1;
+            let mut b0 = rng.random::<u64>();
+            if b0 == 0 {
+                b0 = 0xBF58_476D_1CE4_E5B9;
+            }
+            let b1 = rng.random::<u64>() | 1;
+            unsafe {
+                lyra_array_encoding_materialize_indexed(
+                    policy.0,
+                    mul,
+                    mul_inv,
+                    k0,
+                    k1,
+                    b0,
+                    b1,
+                    barrier,
+                    (&mut callback as *mut Callback<'_>).cast(),
+                    delta.as_mut_ptr(),
+                )
+            }
+        } else {
+            // Draw only for an accepted whole global. Avoid zero without retries.
+            let key = rng.random_range(1..=u8::MAX);
+            unsafe {
+                lyra_array_encoding_materialize(
+                    policy.0,
+                    key,
+                    decode,
+                    (&mut callback as *mut Callback<'_>).cast(),
+                    delta.as_mut_ptr(),
+                )
+            }
         };
         if !success {
             return Err(callback
@@ -214,6 +330,9 @@ fn transform<'ctx>(
                 .unwrap_or_else(|| anyhow!("array materialization failed")));
         }
         added.arrays += 1;
+        if use_indexed {
+            added.indexed_arrays += 1;
+        }
         added.bytes += delta[0];
         added.loads += delta[1];
         added.copies += delta[2];
@@ -256,6 +375,15 @@ mod tests {
     }
 
     fn run<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>, seed: u64) -> (Counts, Added) {
+        run_mode(context, module, seed, false)
+    }
+
+    fn run_mode<'ctx>(
+        context: &'ctx Context,
+        module: &mut Module<'ctx>,
+        seed: u64,
+        indexed: bool,
+    ) -> (Counts, Added) {
         let before = instruction_count(module);
         let mut counts = Counts::default();
         let added = transform(
@@ -263,6 +391,7 @@ mod tests {
             module,
             &mut StdRng::seed_from_u64(seed),
             Some(&mut counts),
+            indexed,
         )
         .unwrap();
         assert_eq!(counts.considered, counts.transformed + counts.skipped);
@@ -1136,6 +1265,111 @@ mod tests {
                 engine.get_function::<Read>("pure").unwrap().call(),
                 123456789
             );
+        }
+    }
+
+    #[test]
+    fn indexed_mode_encodes_per_element_with_distinct_masks_and_preserves_native_semantics() {
+        let ir = r#"
+            @t8 = private constant [6 x i8] [i8 11, i8 22, i8 33, i8 44, i8 55, i8 66], align 1
+            @t16 = private constant [4 x i16] [i16 1001, i16 2002, i16 3003, i16 65535], align 2
+            @t32 = private constant [4 x i32] [i32 1779033703, i32 -1150833019, i32 1013904242, i32 -1521486534], align 4
+            @t64 = private constant [3 x i64] [i64 1, i64 -1, i64 81985529216486895], align 8
+            @mixed = private constant [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+
+            define i64 @read8(i64 %i) memory(none) nounwind willreturn {
+                %p = getelementptr inbounds [6 x i8], ptr @t8, i64 0, i64 %i
+                %v = load i8, ptr %p, align 1
+                %z = zext i8 %v to i64
+                ret i64 %z
+            }
+            define i64 @read16(i64 %i) memory(none) nounwind willreturn {
+                %p = getelementptr inbounds [4 x i16], ptr @t16, i64 0, i64 %i
+                %v = load i16, ptr %p, align 2
+                %z = zext i16 %v to i64
+                ret i64 %z
+            }
+            define i64 @read32(i32 %i) memory(none) nounwind willreturn {
+                %e = zext i32 %i to i64
+                %p = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %e
+                %v = load i32, ptr %p, align 4
+                %z = zext i32 %v to i64
+                ret i64 %z
+            }
+            define i64 @read32_const() memory(none) nounwind willreturn {
+                %p = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 2
+                %v = load i32, ptr %p, align 4
+                %z = zext i32 %v to i64
+                ret i64 %z
+            }
+            define i64 @read64(i64 %i) memory(none) nounwind willreturn {
+                %p = getelementptr inbounds [3 x i64], ptr @t64, i64 0, i64 %i
+                %v = load i64, ptr %p, align 8
+                ret i64 %v
+            }
+            define i64 @read_mixed_byte(i64 %off) memory(read) nounwind willreturn {
+                %p = getelementptr i8, ptr @mixed, i64 %off
+                %v = load i8, ptr %p, align 1
+                %z = zext i8 %v to i64
+                ret i64 %z
+            }
+        "#;
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let plain_mod = module.clone();
+            let plain = plain_mod.create_jit_execution_engine(level).unwrap();
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 5);
+            assert_eq!(added.arrays, 5);
+            assert_eq!(added.indexed_arrays, 4);
+
+            // Verify @t32's encoded elements do NOT share a uniform XOR mask.
+            let t32 = module.get_global("t32").unwrap();
+            let init = t32.get_initializer().unwrap().into_array_value();
+            let plain_vals = [1779033703u32, 0xbb67ae85u32, 1013904242u32, 0xa54ff53au32];
+            let mut xor_diffs = std::collections::HashSet::new();
+            for (idx, &orig) in plain_vals.iter().enumerate() {
+                let enc = unsafe {
+                    llvm_sys::core::LLVMConstIntGetZExtValue(
+                        llvm_sys::core::LLVMGetAggregateElement(init.as_value_ref(), idx as u32),
+                    )
+                } as u32;
+                xor_diffs.insert(enc ^ orig);
+            }
+            assert!(
+                xor_diffs.len() >= 3,
+                "expected distinct per-element masks, got {xor_diffs:?}"
+            );
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            type Read64 = unsafe extern "C" fn(u64) -> u64;
+            type Read32 = unsafe extern "C" fn(u32) -> u64;
+            type ReadConst = unsafe extern "C" fn() -> u64;
+            unsafe {
+                for (name, len) in [
+                    ("read8", 6u64),
+                    ("read16", 4),
+                    ("read64", 3),
+                    ("read_mixed_byte", 16),
+                ] {
+                    let a = plain.get_function::<Read64>(name).unwrap();
+                    let b = encoded.get_function::<Read64>(name).unwrap();
+                    for i in 0..len {
+                        assert_eq!(b.call(i), a.call(i), "{name}:{i}");
+                    }
+                }
+                let a32 = plain.get_function::<Read32>("read32").unwrap();
+                let b32 = encoded.get_function::<Read32>("read32").unwrap();
+                for i in 0..4u32 {
+                    assert_eq!(b32.call(i), a32.call(i), "read32:{i}");
+                }
+                let ac = plain.get_function::<ReadConst>("read32_const").unwrap();
+                let bc = encoded.get_function::<ReadConst>("read32_const").unwrap();
+                assert_eq!(bc.call(), ac.call(), "read32_const");
+            }
         }
     }
 }

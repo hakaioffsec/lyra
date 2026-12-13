@@ -33,6 +33,7 @@ impl Preset {
         match self {
             Preset::Balanced => &[
                 "array-encode",
+                "array-encode-indexed",
                 "string-enc",
                 "string-lazy",
                 "function-clone",
@@ -56,6 +57,7 @@ impl Preset {
             ],
             Preset::MaxAdvanced => &[
                 "array-encode",
+                "array-encode-indexed",
                 "string-enc",
                 "string-lazy",
                 "virtualize",
@@ -89,6 +91,7 @@ impl Preset {
             ],
             Preset::MaxNonlinear => &[
                 "array-encode",
+                "array-encode-indexed",
                 "string-enc",
                 "string-lazy",
                 "virtualize",
@@ -122,6 +125,7 @@ impl Preset {
             ],
             Preset::VmHardened => &[
                 "array-encode",
+                "array-encode-indexed",
                 "string-enc",
                 "string-lazy",
                 "virtualize",
@@ -164,6 +168,9 @@ pub(crate) struct PassOptions {
     /// Encode closed local constant arrays and decode supported reads/copies.
     #[arg(long)]
     pub(crate) array_encode: bool,
+    /// Use per-element affine/XOR key schedules for element-indexed arrays; requires --array-encode.
+    #[arg(long)]
+    pub(crate) array_encode_indexed: bool,
     /// Encrypt eligible local strings with a global-constructor decrypt stub.
     #[arg(long)]
     pub(crate) string_enc: bool,
@@ -292,6 +299,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.string_lazy || self.string_enc,
             "--string-lazy requires --string-enc"
+        );
+        anyhow::ensure!(
+            !self.array_encode_indexed || self.array_encode,
+            "--array-encode-indexed requires --array-encode"
         );
         anyhow::ensure!(
             !self.string_stack || self.string_enc,
@@ -459,10 +470,11 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 35] {
+    fn switches(&self) -> [(bool, &'static str); 36] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
+            (self.array_encode_indexed, "--array-encode-indexed"),
             (self.string_enc, "--string-enc"),
             (self.string_lazy, "--string-lazy"),
             (self.string_stack, "--string-stack"),
@@ -777,7 +789,7 @@ fn process_file_as(
     }
     if passes.array_encode {
         obfuscator
-            .apply_array_encoding()
+            .apply_array_encoding(passes.array_encode_indexed)
             .context("Array encoding failed")?;
     }
     if passes.string_enc {

@@ -127,14 +127,10 @@ impl<'ctx> Decoder<'ctx> {
         self.emit_value(before, ty.const_int(bits ^ key, false), key)
     }
 
-    /// Decode a runtime integer without consuming randomness. The caller owns
-    /// the encoding and supplies the exact key; literal consumers retain their
-    /// historical draw/adjustment sequence in `emit`.
-    pub(super) fn emit_value(
+    pub(super) fn emit_barrier(
         &mut self,
         before: InstructionValue<'ctx>,
         encoded: IntValue<'ctx>,
-        key: u64,
     ) -> Result<IntValue<'ctx>> {
         let ty = encoded.get_type();
         let slot = match ty.get_bit_width() {
@@ -180,11 +176,24 @@ impl<'ctx> Decoder<'ctx> {
                 LLVMAddCallSiteAttribute(raw, LLVMAttributeFunctionIndex, attribute.as_mut_ptr())
             };
         }
-        let opaque = unsafe { IntValue::new(raw) };
+        unsafe { LLVMSetMetadata(raw, self.marker, self.annotation.as_value_ref()) };
+        Ok(unsafe { IntValue::new(raw) })
+    }
+
+    /// Decode a runtime integer without consuming randomness. The caller owns
+    /// the encoding and supplies the exact key; literal consumers retain their
+    /// historical draw/adjustment sequence in `emit`.
+    pub(super) fn emit_value(
+        &mut self,
+        before: InstructionValue<'ctx>,
+        encoded: IntValue<'ctx>,
+        key: u64,
+    ) -> Result<IntValue<'ctx>> {
+        let ty = encoded.get_type();
+        let opaque = self.emit_barrier(before, encoded)?;
         let decoded = self
             .builder
             .build_xor(opaque, ty.const_int(key, false), self.decode_name)?;
-        unsafe { LLVMSetMetadata(raw, self.marker, self.annotation.as_value_ref()) };
         decoded
             .as_instruction_value()
             .unwrap()
