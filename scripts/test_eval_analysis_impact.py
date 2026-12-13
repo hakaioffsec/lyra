@@ -18,6 +18,9 @@ class EvalAnalysisImpactTests(unittest.TestCase):
         self.assertEqual(first, second)
         for key in ("oracle", "tok0", "tok1", "bench"):
             self.assertRegex(first[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(first["trig"], "2")
+        self.assertEqual(eai.py_heldout_trigger_check(eai.TRIGGER_KEY), 1)
+        self.assertEqual(eai.py_heldout_trigger_check(eai.TRIGGER_KEY ^ 1), 0)
         self.assertNotEqual(first["tok0"], first["tok1"])
 
     def test_scan_raw_artifacts_detects_strings_sbox_and_magic(self):
@@ -112,6 +115,13 @@ entry:
                 "0000000000000000 g     F __TEXT,__text _heldout_state_machine\n",
                 encoding="utf-8",
             )
+            reloc_path = out_dir / "plain.relocs"
+            reloc_path.write_text(
+                f"{out_dir}/plain/heldout.o: file format mach-o arm64\n"
+                "RELOCATION RECORDS FOR [__DATA,__data]:\n"
+                "0000000000000000 ARM64_RELOC_UNSIGNED _helper_mix_a\n",
+                encoding="utf-8",
+            )
             oracle = eai.expected_heldout_oracle()
             report = {
                 "oracle": oracle,
@@ -126,6 +136,7 @@ entry:
                             "disassembly": str(disasm_path),
                             "data_sections": str(data_path),
                             "symbol_table": str(sym_path),
+                            "relocations": str(reloc_path),
                         },
                     }
                 },
@@ -136,8 +147,10 @@ entry:
             self.assertNotIn(str(out_dir), packet["disassembly"])
             self.assertNotIn(str(out_dir), packet["data_sections"])
             self.assertNotIn(str(out_dir), packet["symbol_table"])
+            self.assertNotIn(str(out_dir), packet["relocations"])
             self.assertIn("67e6096a", packet["data_sections"])
             self.assertIn("_heldout_state_machine", packet["symbol_table"])
+            self.assertIn("ARM64_RELOC_UNSIGNED _helper_mix_a", packet["relocations"])
 
             key_path = Path(exported["private_answer_key"])
             vid = packet["variant_id"]
@@ -161,6 +174,7 @@ entry:
                             "q_banner_token": eai.CANARY_STRINGS[0],
                             "q_reject_token": eai.CANARY_STRINGS[1],
                             "q_sbox0_hex": f"0x{eai.SBOX[0]:08x}",
+                            "q_trigger_hex": f"0x{eai.TRIGGER_KEY:016x}",
                         }
                     },
                 }),
@@ -168,7 +182,7 @@ entry:
             )
             graded = eai.grade_responses(good_resp, key_path)
             self.assertEqual(graded["overall_accuracy"], 1.0)
-            self.assertEqual(graded["total_correct"], 4)
+            self.assertEqual(graded["total_correct"], 5)
             self.assertIn("plain", graded["per_profile"])
 
     def test_output_directory_rejects_repo_overlap(self):

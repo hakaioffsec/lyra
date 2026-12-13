@@ -86,7 +86,11 @@ def _link_and_run(runner, directory, label, unit_obj, driver_obj):
     out, err = runner.run(directory, label + "-run", [exe], cwd=directory, timeout=30, capture=True)
     require(err == b"", f"{label}: unexpected stderr {err!r}")
     text = out.decode("utf-8", errors="replace")
-    m = re.search(r"oracle=([0-9a-f]{8})\s+tok0=([0-9a-f]{8})\s+tok1=([0-9a-f]{8})\s+bench=([0-9a-f]{8})", text)
+    m = re.search(
+        r"oracle=([0-9a-f]{8})\s+tok0=([0-9a-f]{8})\s+tok1=([0-9a-f]{8})\s+"
+        r"trig=([0-9]+)\s+bench=([0-9a-f]{8})",
+        text,
+    )
     require(m is not None, f"{label}: unexpected output {text!r}")
     return m.groups()
 
@@ -136,7 +140,7 @@ def run_suite(runner):
             for forbidden in FORBIDDEN_TOKENS:
                 require(forbidden not in combined,
                         f"seed {seed}: descriptive internal symbol {forbidden!r} survived in object")
-            require("heldout_state_machine" in syms and "heldout_token_check" in syms,
+            require("heldout_trigger_check" in syms and "heldout_state_machine" in syms and "heldout_token_check" in syms,
                     f"seed {seed}: exported symbols were not preserved")
             seed_hashes[seed] = hashlib.sha256(syms.encode("utf-8")).hexdigest()
             if seed == 42:

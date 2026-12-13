@@ -45,6 +45,44 @@ static uint32_t helper_mix_b(uint32_t x, uint32_t k) {
     return (b + 0x165667b1u) ^ k;
 }
 
+static inline uint32_t rotl32(uint32_t v, unsigned r) {
+    return (v << r) | (v >> (32u - r));
+}
+
+/* Provably bijective 3-round Feistel/ARX predicate over the full 2^64 input space:
+ * returns 1u iff key equals the unique preimage of (0x7c31a9e5u, 0x4b82d10fu).
+ */
+LYRA_NOINLINE
+uint32_t heldout_trigger_check(uint64_t key) {
+    uint32_t lo = (uint32_t)(key & 0xffffffffu);
+    uint32_t hi = (uint32_t)(key >> 32);
+
+    lo = (lo ^ 0x243f6a88u) * 0x27d4eb2du;
+    if ((lo & 1u) != 0u) {
+        hi = (hi + SBOX[lo & 15u]) ^ rotl32(lo, 7u);
+    } else {
+        hi = (hi ^ SBOX[(lo >> 4) & 15u]) + rotl32(lo, 13u);
+    }
+
+    hi = (hi + 0x85a308d3u) * 0xc2b2ae35u;
+    if ((hi & 1u) != 0u) {
+        lo = (lo ^ SBOX[hi & 15u]) + rotl32(hi, 11u);
+    } else {
+        lo = (lo + SBOX[(hi >> 4) & 15u]) ^ rotl32(hi, 5u);
+    }
+
+    lo = (lo + (hi ^ 0x13198a2eu)) * 0x045d9f3bu;
+    hi = (hi ^ (lo + 0x03707344u)) * 0x9e3779b1u;
+
+    if (lo != 0x7c31a9e5u) {
+        return 0u;
+    }
+    if (hi != 0x4b82d10fu) {
+        return 0u;
+    }
+    return 1u;
+}
+
 LYRA_NOINLINE
 uint32_t heldout_state_machine(uint32_t seed, uint32_t mode, uint32_t count) {
     State st = { 0x13579bdfu, seed ^ 0x2468ace0u, count, 0xfeedfaceu };
