@@ -22,6 +22,45 @@ use std::ffi::CStr;
 
 use super::util;
 
+pub(super) fn mod_inv_u32(a: u32) -> u32 {
+    debug_assert!(a & 1 == 1, "mod_inv_u32 requires an odd multiplier");
+    let mut x = 1u32;
+    for _ in 0..5 {
+        x = x.wrapping_mul(2u32.wrapping_sub(a.wrapping_mul(x)));
+    }
+    debug_assert_eq!(a.wrapping_mul(x), 1);
+    x
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AffineU32 {
+    pub mul: u32,
+    pub mul_inv: u32,
+    pub bias: u32,
+    pub mask: u32,
+}
+
+impl AffineU32 {
+    pub(super) fn random(rng: &mut impl RngExt) -> Self {
+        let mut mul = rng.random::<u32>() | 1;
+        if mul == 1 {
+            mul = 3;
+        }
+        let bias = rng.random::<u32>() | 1;
+        let mask = rng.random::<u32>() | 1;
+        Self {
+            mul,
+            mul_inv: mod_inv_u32(mul),
+            bias,
+            mask,
+        }
+    }
+
+    pub(super) fn encode(self, slot: u32) -> u32 {
+        slot.wrapping_mul(self.mul).wrapping_add(self.bias) ^ self.mask
+    }
+}
+
 pub(super) fn supported_target(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     matches!(
@@ -132,6 +171,24 @@ impl<'ctx> Decoder<'ctx> {
         before: InstructionValue<'ctx>,
         encoded: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
+        self.builder.position_before(&before);
+        let builder_ptr = self.builder.as_mut_ptr();
+        self.emit_barrier_with_raw_builder(builder_ptr, encoded)
+    }
+
+    pub(super) fn emit_barrier_at(
+        &mut self,
+        builder: &Builder<'ctx>,
+        encoded: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        self.emit_barrier_with_raw_builder(builder.as_mut_ptr(), encoded)
+    }
+
+    fn emit_barrier_with_raw_builder(
+        &mut self,
+        builder_ptr: llvm_sys::prelude::LLVMBuilderRef,
+        encoded: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
         let ty = encoded.get_type();
         let slot = match ty.get_bit_width() {
             8 => 0,
@@ -157,11 +214,10 @@ impl<'ctx> Decoder<'ctx> {
             };
             (fn_ty, asm)
         });
-        self.builder.position_before(&before);
         let mut encoded = encoded.as_value_ref();
         let raw = unsafe {
             LLVMBuildCall2(
-                self.builder.as_mut_ptr(),
+                builder_ptr,
                 fn_ty,
                 asm,
                 &mut encoded,
@@ -178,6 +234,39 @@ impl<'ctx> Decoder<'ctx> {
         }
         unsafe { LLVMSetMetadata(raw, self.marker, self.annotation.as_value_ref()) };
         Ok(unsafe { IntValue::new(raw) })
+    }
+
+    pub(super) fn emit_affine_u32_decode_at(
+        &mut self,
+        builder: &Builder<'ctx>,
+        encoded: IntValue<'ctx>,
+        affine: AffineU32,
+    ) -> Result<IntValue<'ctx>> {
+        let ty = encoded.get_type();
+        anyhow::ensure!(
+            ty.get_bit_width() == 32,
+            "emit_affine_u32_decode_at requires i32"
+        );
+        let opaque = self.emit_barrier_at(builder, encoded)?;
+        let unmasked = builder.build_xor(
+            opaque,
+            ty.const_int(u64::from(affine.mask), false),
+            "idx_unmask",
+        )?;
+        let unbiased = builder.build_int_sub(
+            unmasked,
+            ty.const_int(u64::from(affine.bias), false),
+            "idx_unbias",
+        )?;
+        let decoded = builder.build_int_mul(
+            unbiased,
+            ty.const_int(u64::from(affine.mul_inv), false),
+            self.decode_name,
+        )?;
+        if let Some(inst) = decoded.as_instruction_value() {
+            inst.set_metadata(self.annotation, self.marker)?;
+        }
+        Ok(decoded)
     }
 
     /// Decode a runtime integer without consuming randomness. The caller owns

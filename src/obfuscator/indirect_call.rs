@@ -40,10 +40,12 @@ use rand::{seq::SliceRandom, RngExt};
 use std::collections::HashMap;
 
 use super::coverage::{self, Counts};
+use super::integer_decoder::{self, AffineU32, Decoder, Exclusions};
 use super::seed;
 use super::util::should_skip_function;
 
 struct Site<'ctx> {
+    caller: FunctionValue<'ctx>,
     call: InstructionValue<'ctx>,
     target: usize,
 }
@@ -51,6 +53,7 @@ struct Site<'ctx> {
 struct Target<'ctx> {
     function: FunctionValue<'ctx>,
     key: u64,
+    slot_index: u32,
     slot: Option<PointerValue<'ctx>>,
 }
 
@@ -125,20 +128,25 @@ fn transform<'ctx>(
                             counts.skip(reason, 1);
                         }
                     }
-                    Ok(function) => {
+                    Ok(callee_fn) => {
                         let target =
                             *target_ids
-                                .entry(function.as_value_ref())
+                                .entry(callee_fn.as_value_ref())
                                 .or_insert_with(|| {
                                     let index = targets.len();
                                     targets.push(Target {
-                                        function,
+                                        function: callee_fn,
                                         key: 0,
+                                        slot_index: 0,
                                         slot: None,
                                     });
                                     index
                                 });
-                        sites.push(Site { call, target });
+                        sites.push(Site {
+                            caller: function,
+                            call,
+                            target,
+                        });
                         if let Some(counts) = counts.as_deref_mut() {
                             counts.eligible += 1;
                         }
@@ -182,7 +190,8 @@ fn transform<'ctx>(
         table.set_initializer(&int_type.const_array(&initializer));
         let zero = int_type.const_zero();
         for (index, &id) in order.iter().enumerate() {
-            // Constant GEP construction allocates only once per target, not per call.
+            targets[id].slot_index = index as u32;
+            // Constant GEP construction allocates only once per target for the fallback path.
             targets[id].slot = Some(unsafe {
                 table.as_pointer_value().const_in_bounds_gep(
                     table_type,
@@ -190,19 +199,54 @@ fn transform<'ctx>(
                 )
             });
         }
+        let target_barrier_ok = integer_decoder::supported_target(module);
+        let exclusions = Exclusions::new();
+        let mut decoder = target_barrier_ok.then(|| {
+            Decoder::new(
+                context,
+                context.get_kind_id("lyra.ic.index"),
+                c"ic_opaque",
+                "ic_dec",
+            )
+        });
+        let i32_type = context.i32_type();
         let builder = context.create_builder();
         for site in sites {
             let target = &targets[site.target];
+            let use_barrier = target_barrier_ok && exclusions.reason(site.caller).is_none();
             builder.position_before(&site.call);
+            let (slot_ptr, key_val) = if use_barrier {
+                let dec = decoder.as_mut().context("missing indirect-call decoder")?;
+                let affine = AffineU32::random(rng);
+                let enc_idx =
+                    i32_type.const_int(u64::from(affine.encode(target.slot_index)), false);
+                let idx_i32 = dec.emit_affine_u32_decode_at(&builder, enc_idx, affine)?;
+                let idx_val = if width == 64 {
+                    builder.build_int_z_extend(idx_i32, int_type, "")?
+                } else {
+                    idx_i32
+                };
+                let gep = unsafe {
+                    builder.build_in_bounds_gep(
+                        table_type,
+                        table.as_pointer_value(),
+                        &[zero, idx_val],
+                        "",
+                    )?
+                };
+                let key_val = dec.emit(site.call, int_type, target.key, rng)?;
+                builder.position_before(&site.call);
+                (gep, key_val)
+            } else {
+                (
+                    target.slot.context("unplanned call target")?,
+                    int_type.const_int(target.key, false),
+                )
+            };
             // Empty names avoid temporary CString allocations in inkwell's builders.
-            let encoded =
-                builder.build_load(int_type, target.slot.context("unplanned call target")?, "")?;
+            let encoded = builder.build_load(int_type, slot_ptr, "")?;
             unsafe { LLVMSetVolatile(encoded.as_value_ref(), 1) };
-            let address = builder.build_int_sub(
-                encoded.into_int_value(),
-                int_type.const_int(target.key, false),
-                "",
-            )?;
+            let address = builder.build_int_sub(encoded.into_int_value(), key_val, "")?;
             let callee = builder.build_int_to_ptr(address, pointer_type, "")?;
             // CallInst stores its callee last, after arguments and bundles (bundles
             // are excluded). Preserve the complete instruction and its SSA users.
@@ -731,6 +775,60 @@ mod tests {
                 (counts.considered, counts.transformed, counts.skipped),
                 (1, 1, 0)
             );
+        }
+    }
+
+    #[test]
+    fn barriered_slot_and_key_decode_avoids_constant_table_gep_on_native_target() {
+        let ir = r#"
+            target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+            define private i64 @leaf_a(i64 %x) noinline {
+                %r = mul i64 %x, 3
+                ret i64 %r
+            }
+            define internal i64 @leaf_b(i64 %x) noinline {
+                %r = xor i64 %x, 1234567
+                ret i64 %r
+            }
+            define i64 @dispatch(i64 %x) {
+                %a = call i64 @leaf_a(i64 %x)
+                %b = call i64 @leaf_b(i64 %a)
+                ret i64 %b
+            }
+        "#;
+        for seed in [0u64, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            super::super::util::set_native_test_target(&module);
+            let transformed = transform(
+                &context,
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+            )
+            .unwrap();
+            assert_eq!(transformed, 2);
+            let text = module.print_to_string().to_string();
+            assert!(text.contains("ic_opaque"), "missing barrier in IR: {text}");
+            assert!(
+                !text.contains("load volatile i64, ptr @lyra_ic_table"),
+                "barriered indirect-call should not load constant @lyra_ic_table slot: {text}"
+            );
+            assert!(
+                !text.contains("load volatile i64, ptr getelementptr"),
+                "barriered indirect-call should not load constant GEP slot: {text}"
+            );
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(u64) -> u64>("dispatch")
+                    .unwrap()
+            };
+            for x in [0u64, 1, 42, 0xdead_beef, u64::MAX] {
+                assert_eq!(unsafe { f.call(x) }, x.wrapping_mul(3) ^ 1_234_567);
+            }
         }
     }
 }
