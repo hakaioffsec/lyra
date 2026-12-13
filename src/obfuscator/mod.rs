@@ -85,6 +85,7 @@ impl<'ctx> Obfuscator<'ctx> {
         handler_diversify: bool,
         keyed_bytecode: bool,
         handler_nonlinear: bool,
+        opaque_dispatch: bool,
     ) -> Result<()> {
         virtualization::apply(
             self.context,
@@ -93,6 +94,7 @@ impl<'ctx> Obfuscator<'ctx> {
             handler_diversify,
             keyed_bytecode,
             handler_nonlinear,
+            opaque_dispatch,
         )?;
         Ok(())
     }
