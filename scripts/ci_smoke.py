@@ -2725,7 +2725,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
                                            "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-handler-nonlinear", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "opaque-coupled", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
-                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "presets-cmake", "mba-dataflow"),
+                                           "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "presets-cmake", "opaque-symbols", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
@@ -2981,6 +2981,11 @@ def main():
                 from presets_cmake_smoke import run_suite as run_presets_cmake_suite
                 run_presets_cmake_suite(runner)
                 if args.suite == "presets-cmake":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("opaque-symbols", "smoke", "full"):
+                from opaque_symbols_smoke import run_suite as run_opaque_symbols_suite
+                run_opaque_symbols_suite(runner)
+                if args.suite == "opaque-symbols":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite == "mba-dataflow":
                 runner.mba_dataflow()

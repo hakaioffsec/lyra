@@ -382,6 +382,9 @@ fn main() -> Result<()> {
             "Integer Constant Blinding"
         });
     }
+    if args.passes.opaque_symbols {
+        passes.push("Opaque Symbol Naming");
+    }
     if passes.is_empty() {
         println!(
             "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --function-merge, --block-outline, --block-duplicate, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced or --mba-nonlinear, --constant-blind)"
@@ -1163,7 +1166,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, opaque_symbols={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1203,6 +1206,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.mba_nonlinear,
         flags.constant_blind,
         flags.constant_blind_fp,
+        flags.opaque_symbols,
     );
     ir::process_file(&input, &output, &flags, true)
 }

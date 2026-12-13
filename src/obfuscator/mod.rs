@@ -35,6 +35,7 @@ mod integer_decoder;
 pub mod mba;
 pub mod nonlinear_mba;
 pub mod opaque_predicates;
+pub mod opaque_symbols;
 pub mod seed;
 pub mod shuffle_blocks;
 pub mod string_encryption;
@@ -176,6 +177,11 @@ impl<'ctx> Obfuscator<'ctx> {
 
     pub fn apply_constant_blinding(&mut self, fp: bool) -> Result<()> {
         constant_blinding::apply_with_options(self.context, &mut self.module, fp)?;
+        Ok(())
+    }
+
+    pub fn apply_opaque_symbols(&mut self) -> Result<()> {
+        opaque_symbols::apply(self.context, &mut self.module)?;
         Ok(())
     }
 }

@@ -54,6 +54,7 @@ impl Preset {
                 "mba-advanced",
                 "constant-blind",
                 "constant-blind-fp",
+                "opaque-symbols",
             ],
             Preset::MaxAdvanced => &[
                 "array-encode",
@@ -88,6 +89,7 @@ impl Preset {
                 "mba-advanced",
                 "constant-blind",
                 "constant-blind-fp",
+                "opaque-symbols",
             ],
             Preset::MaxNonlinear => &[
                 "array-encode",
@@ -122,6 +124,7 @@ impl Preset {
                 "mba-nonlinear",
                 "constant-blind",
                 "constant-blind-fp",
+                "opaque-symbols",
             ],
             Preset::VmHardened => &[
                 "array-encode",
@@ -135,6 +138,7 @@ impl Preset {
                 "vm-keyed-bytecode",
                 "constant-blind",
                 "constant-blind-fp",
+                "opaque-symbols",
             ],
         }
     }
@@ -273,6 +277,9 @@ pub(crate) struct PassOptions {
     /// Also blind selected scalar IEEE-754 float/double literals via bit-exact integer bitcasts; requires --constant-blind.
     #[arg(long)]
     pub(crate) constant_blind_fp: bool,
+    /// Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers.
+    #[arg(long)]
+    pub(crate) opaque_symbols: bool,
 }
 
 impl PassOptions {
@@ -470,7 +477,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 36] {
+    fn switches(&self) -> [(bool, &'static str); 37] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -514,6 +521,7 @@ impl PassOptions {
             (self.mba_nonlinear, "--mba-nonlinear"),
             (self.constant_blind, "--constant-blind"),
             (self.constant_blind_fp, "--constant-blind-fp"),
+            (self.opaque_symbols, "--opaque-symbols"),
         ]
     }
 
@@ -888,6 +896,11 @@ fn process_file_as(
         obfuscator
             .apply_constant_blinding(passes.constant_blind_fp)
             .context("Constant blinding failed")?;
+    }
+    if passes.opaque_symbols {
+        obfuscator
+            .apply_opaque_symbols()
+            .context("Opaque symbol naming failed")?;
     }
     drop(selection);
     obfuscator

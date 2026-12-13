@@ -508,6 +508,7 @@ mean every function will be transformed.
 | `--gep-offset` | Encode constant structure-field and array/buffer offsets (plus bounded dynamic strides with `--gep-dynamic`) while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Replace integer expressions with equivalent mixed Boolean/arithmetic (fixed, linear, or nonlinear polynomial) expressions. |
 | `--constant-blind` | Encode and reconstruct selected integer literals (plus scalar IEEE-754 `float`/`double` literals bit-exactly with `--constant-blind-fp`). |
+| `--opaque-symbols` | Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers while preserving external/ABI exports. |
 
 The three MBA modes are alternatives, not additional stacked passes. Virtualization
 supports bounded integer/pointer code, switches with up to 16 cases, and direct
