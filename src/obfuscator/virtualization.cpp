@@ -110,7 +110,11 @@ bool unsafeParameter(AttributeSet A) {
 }
 
 bool unsafeFunction(const Function &F) {
-  if (F.hasFnAttribute("lyra.vm") || unsafeCC(F.getCallingConv()) ||
+  StringRef Name = F.getName();
+  if (F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.runtime") ||
+      Name.starts_with("__lyra_") ||
+      Name.starts_with("lyra_decrypt_strings_stub_") ||
+      unsafeCC(F.getCallingConv()) ||
       F.isVarArg() || F.hasPersonalityFn() || F.hasGC() ||
       F.getAddressSpace() != 0 || F.hasSection() || F.hasPrefixData() ||
       F.hasPrologueData() || unsafeAttributes(F.getAttributes()) ||
@@ -179,10 +183,34 @@ Intrinsic::ID scalarIntegerIntrinsic(const CallInst &C) {
   }
 }
 
+// Recognizes Lyra's pure scalar tied-register barrier (`asm "", "=r,0"`)
+// emitted by earlier stages such as `--array-encode` so `--vm-opaque-dispatch`
+// can virtualize array-reading user functions without stripping the barrier.
+bool lyraPureScalarBarrier(const CallInst &C) {
+  if (!C.isInlineAsm() || C.arg_size() != 1 || C.hasOperandBundles() ||
+      C.isMustTailCall() || unsafeCC(C.getCallingConv()) ||
+      unsafeAttributes(C.getAttributes()))
+    return false;
+  const auto *IA = dyn_cast<InlineAsm>(C.getCalledOperand());
+  if (!IA || !IA->getAsmString().empty() ||
+      IA->getConstraintString() != "=r,0" || IA->hasSideEffects() ||
+      IA->isAlignStack() || IA->canThrow())
+    return false;
+  Type *T = C.getType();
+  if (!T->isIntegerTy() || !safeType(T) || C.getArgOperand(0)->getType() != T)
+    return false;
+  unsigned W = T->getIntegerBitWidth();
+  if (W < 8 || W > 64)
+    return false;
+  return C.doesNotAccessMemory() && C.doesNotThrow();
+}
+
 bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
   const auto *C = dyn_cast<CallInst>(&I);
   if (!C)
     return false;
+  if (lyraPureScalarBarrier(*C))
+    return Operand == C->getCalledOperandUse().getOperandNo();
   Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
   if (ID == Intrinsic::not_intrinsic)
     return false;
@@ -192,7 +220,9 @@ bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
           Operand == 1);
 }
 
-bool unsafeCall(const CallInst &C) {
+bool unsafeCall(const CallInst &C, bool AllowPureBarrier) {
+  if (AllowPureBarrier && lyraPureScalarBarrier(C))
+    return false;
   if (unsafeCC(C.getCallingConv()) || C.getFunctionType()->isVarArg() ||
       C.isInlineAsm() || C.hasOperandBundles() || C.isMustTailCall() ||
       unsafeAttributes(C.getAttributes()))
@@ -317,6 +347,11 @@ bool resultIsDefined(const Instruction &I,
     if (!Amount || !Amount->isOne())
       return false;
     break;
+  }
+  case Instruction::Call: {
+    const auto &C = cast<CallInst>(I);
+    return lyraPureScalarBarrier(C) &&
+           isDefinedValue(C.getArgOperand(0), Defined);
   }
   case Instruction::And:
   case Instruction::Xor:
@@ -483,6 +518,7 @@ bool sameOperation(const Instruction &A, const Instruction &B) {
     // The declaration's ABI and safety contract can differ even when the
     // syntactic call-site attributes match.
     if (directCallee(*AC) != directCallee(BC) ||
+        AC->getCalledOperand() != BC.getCalledOperand() ||
         AC->getFunctionType() != BC.getFunctionType() ||
         AC->getAttributes() != BC.getAttributes() ||
         AC->getCallingConv() != BC.getCallingConv() ||
@@ -848,7 +884,7 @@ struct Plan {
           ++Switches;
           SwitchCases += S->getNumCases();
         } else if (auto *C = dyn_cast<CallInst>(&I)) {
-          if (unsafeCall(*C))
+          if (unsafeCall(*C, EnableOpaqueDispatch))
             return UnsupportedInstruction;
           switch (scalarIntegerIntrinsic(*C)) {
           case Intrinsic::bswap:
