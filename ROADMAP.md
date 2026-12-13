@@ -449,13 +449,53 @@ establishes source-reuse clearance for external files.
   - *Evidence-driven next priorities:* (1) black-box concrete-value tasks on
     small deterministic inputs are vulnerable to LLM-authored concrete CPU
     emulators regardless of local algebraic/CFG complexity—add **structural /
-    semantic held-out tasks** (e.g., recovering a hidden predicate/trigger over
-    a `2^64` input space where concrete emulation cannot brute-force the
-    answer); (2) encode `--indirect-branch` / `--indirect-call` /
-    `--indirect-global` table indices with barriered MBA/affine expressions so
-    `opt -O3` and static table walkers cannot resolve slots directly; (3) test
-    smaller/cheaper model tiers alongside frontier models to measure the full
-    cost-vs-capability curve honestly.
+    semantic held-out tasks** (**now shipped as `heldout_trigger_check` /
+    `q_trigger_hex` over a `2^64` bijective input space**); (2) encode
+    `--indirect-branch` / `--indirect-call` / `--indirect-global` table indices
+    with barriered MBA/affine expressions so `opt -O3` and static table walkers
+    cannot resolve slots directly (**now shipped across all three passes**,
+    alongside **`--vm-opaque-dispatch`** for shuffled VM bytecode and affine
+    PC/opcode dispatch); (3) test smaller/cheaper model tiers alongside frontier
+    models to measure the full cost-vs-capability curve honestly.
+- **Post-Tier-2 multi-tier blinded re-evaluation with `2^64` structural trigger
+  task (macOS ARM64, seed 42, 8 variants, 5 questions including `q_trigger_hex`,
+  tool-assisted `python3` + Z3, strict 8-tool-call budget per variant):**
+  - *Baseline (`plain` `1.01x` & `no-passes` `1.0x`, `195` insns):* Both lighter
+    (`flash`) and frontier cohorts scored **5/5 (`100%`)**, solving the `2^64`
+    bijective `q_trigger_hex` in 4–6 calls via modular algebraic inversion.
+  - *Lighter tier (`flash`) vs Frontier tier across obfuscated profiles:*
+    - `vm-opaque-dispatch` (`33.9x` runtime, `1410` insns): `flash` dropped to
+      **4/5** (concrete emulation solved legacy tasks, but `q_trigger_hex`
+      exhausted the 8-call budget), while frontier wrote a forking ARM64+Z3
+      symbolic executor directly over the VM interpreter and scored **5/5**.
+    - `preset-vm-hardened` (`6.2x` runtime, `1850` insns): `flash` dropped to
+      **3/5** (misled on `q_sbox0_hex` by `--array-encode-indexed` raw table
+      bytes and failed `q_trigger_hex`), while frontier scored **5/5**.
+    - `preset-balanced` (`2.85x` runtime, `1504` insns — strongest
+      resistance-to-cost ratio): `flash` dropped to **0/5** (budget exhausted),
+      and frontier dropped to **3/5** (failed both `q_oracle_hex` and
+      `q_trigger_hex` within 8 calls).
+    - `max-nonlinear` (`8.71x` runtime, `3194` insns, `17` hardened indirect
+      branches): `flash` dropped to **0/5**, and frontier dropped to **3/5** —
+      failing `q_trigger_hex` specifically when its Z3 symbolic executor hit the
+      hardened symbolic indirect-branch jump-table dispatch combined with
+      nonlinear MBA, indexed S-box decoding, and opaque symbols.
+  - *Transparent measurement disclosures (never counted as resistance):*
+    (1) `indirect-branch` (`variant-01`) triggered a model refusal placeholder
+    in both cohorts and is excluded from resistance claims; (2) during this run,
+    `llvm-objdump --disassemble --reloc` omitted `__DATA,__data` relocations for
+    indirect-call tables (`indirect-call` `4/5` in both cohorts and `q_oracle_hex`
+    in `max-nonlinear`)—exported packets now include full `llvm-objdump -r`
+    section relocations (`relocations`) so future evaluations are 100%
+    self-contained.
+  - *Tier 3 evidence-driven priorities:* (1) exclude Lyra-synthesized internal
+    string/array startup helpers from consuming the 4-function `--virtualize`
+    budget so user witness functions are not displaced; (2) strengthen
+    symbolic-execution resistance inside VM handlers and control-flow predicates
+    (e.g., coupling symbolic indirect-branch dispatch with nonlinear MBA/lookup
+    indirection) so standalone VM profiles resist Z3 forking, not only full
+    compositions; (3) re-run blinded multi-tier evaluations using the newly
+    complete `llvm-objdump -r` packets.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

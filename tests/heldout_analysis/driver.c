@@ -29,6 +29,7 @@ static uint64_t now_ns(void) {
 }
 #endif
 
+uint32_t heldout_trigger_check(uint64_t key);
 uint32_t heldout_state_machine(uint32_t seed, uint32_t mode, uint32_t count);
 uint32_t heldout_token_check(uint32_t x, int take_err);
 
@@ -41,6 +42,12 @@ int main(void) {
     }
     uint32_t tok0 = heldout_token_check(oracle, 0);
     uint32_t tok1 = heldout_token_check(oracle, 1);
+    uint32_t trig_ok = heldout_trigger_check(0x565d6505a2078ef1ULL);
+    uint32_t trig_bad = heldout_trigger_check(0x565d6505a2078ef0ULL)
+                      | heldout_trigger_check(0x565d6504a2078ef1ULL)
+                      | heldout_trigger_check(0ULL)
+                      | heldout_trigger_check(~0ULL);
+    uint32_t trig = (trig_ok << 1) | (trig_bad ? 1u : 0u);
 
     uint32_t warmup = 0;
     for (uint32_t i = 0; i < 10000; ++i) {
@@ -53,7 +60,7 @@ int main(void) {
         bench ^= heldout_state_machine(i, i & 3u, 8);
     }
     uint64_t dt = now_ns() - t0;
-    printf("oracle=%08x tok0=%08x tok1=%08x bench=%08x ns=%llu\n",
-           oracle, tok0, tok1, bench, (unsigned long long)dt);
+    printf("oracle=%08x tok0=%08x tok1=%08x trig=%u bench=%08x ns=%llu\n",
+           oracle, tok0, tok1, trig, bench, (unsigned long long)dt);
     return 0;
 }

@@ -48,7 +48,12 @@ CANARY_STRINGS = (
     "LYRA_HELDOUT_REJECT_99b2e401",
 )
 MAGIC_CONSTANTS = (0x9E3779B9, 0x85EBCA6B, 0x13579BDF, 0xFEEDFACE)
-WITNESS_SYMBOLS = ("heldout_state_machine", "heldout_token_check")
+TRIGGER_KEY = 0x565D6505A2078EF1
+WITNESS_SYMBOLS = (
+    "heldout_trigger_check",
+    "heldout_state_machine",
+    "heldout_token_check",
+)
 
 MAX_COMMON_FLAGS = [
     "--array-encode",
@@ -60,6 +65,7 @@ MAX_COMMON_FLAGS = [
     "--vm-handler-diversify",
     "--vm-handler-nonlinear",
     "--vm-keyed-bytecode",
+    "--vm-opaque-dispatch",
     "--function-clone",
     "--function-merge",
     "--function-merge-heterogeneous",
@@ -102,6 +108,12 @@ PROFILES = {
         "--vm-handler-diversify",
         "--vm-handler-nonlinear",
         "--vm-keyed-bytecode",
+        "--vm-opaque-dispatch",
+    ],
+    "vm-opaque-dispatch": [
+        "--virtualize",
+        "--vm-keyed-bytecode",
+        "--vm-opaque-dispatch",
     ],
     "function-clone": ["--function-clone"],
     "function-merge": ["--function-merge"],
@@ -168,6 +180,29 @@ def _u32(val: int) -> int:
     return val & 0xFFFFFFFF
 
 
+def _rotl32(val: int, r: int) -> int:
+    val &= 0xFFFFFFFF
+    return _u32((val << r) | (val >> (32 - r)))
+
+
+def py_heldout_trigger_check(key: int) -> int:
+    lo = _u32(key)
+    hi = _u32(key >> 32)
+    lo = _u32(_u32(lo ^ 0x243F6A88) * 0x27D4EB2D)
+    if (lo & 1) != 0:
+        hi = _u32(_u32(hi + SBOX[lo & 15]) ^ _rotl32(lo, 7))
+    else:
+        hi = _u32(_u32(hi ^ SBOX[(lo >> 4) & 15]) + _rotl32(lo, 13))
+    hi = _u32(_u32(hi + 0x85A308D3) * 0xC2B2AE35)
+    if (hi & 1) != 0:
+        lo = _u32(_u32(lo ^ SBOX[hi & 15]) + _rotl32(hi, 11))
+    else:
+        lo = _u32(_u32(lo + SBOX[(hi >> 4) & 15]) ^ _rotl32(hi, 5))
+    lo = _u32(_u32(lo + _u32(hi ^ 0x13198A2E)) * 0x045D9F3B)
+    hi = _u32(_u32(hi ^ _u32(lo + 0x03707344)) * 0x9E3779B1)
+    return 1 if (lo == 0x7C31A9E5 and hi == 0x4B82D10F) else 0
+
+
 def _helper_mix_a(x: int, k: int) -> int:
     a = _u32(_u32(x ^ 0x9E3779B9) + _u32(k * 0x45D9F3B))
     b = _u32((a >> 13) ^ _u32(a << 7))
@@ -230,6 +265,14 @@ def expected_heldout_oracle() -> dict:
                 _u32(seed_idx * 0x01010101), mode, 12))
     tok0 = py_heldout_token_check(oracle, 0)
     tok1 = py_heldout_token_check(oracle, 1)
+    trig_ok = py_heldout_trigger_check(TRIGGER_KEY)
+    trig_bad = (
+        py_heldout_trigger_check(TRIGGER_KEY ^ 1)
+        | py_heldout_trigger_check(TRIGGER_KEY ^ (1 << 32))
+        | py_heldout_trigger_check(0)
+        | py_heldout_trigger_check(0xFFFFFFFFFFFFFFFF)
+    )
+    trig = (trig_ok << 1) | (1 if trig_bad else 0)
     bench = 0
     for i in range(120000):
         bench = _u32(bench ^ py_heldout_state_machine(i, i & 3, 8))
@@ -237,6 +280,7 @@ def expected_heldout_oracle() -> dict:
         "oracle": f"{oracle:08x}",
         "tok0": f"{tok0:08x}",
         "tok1": f"{tok1:08x}",
+        "trig": str(trig),
         "bench": f"{bench:08x}",
     }
 
@@ -503,12 +547,21 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
             "prompt": "Recover SBOX[0] as an 8-hex-digit lowercase constant (with 0x prefix).",
             "answer_format": "0x followed by 8 lowercase hex digits",
         },
+        {
+            "id": "q_trigger_hex",
+            "prompt": (
+                "Recover the unique 64-bit unsigned integer key for which "
+                "heldout_trigger_check(key) returns 1."
+            ),
+            "answer_format": "0x followed by 16 lowercase hex digits",
+        },
     ]
     ground_truth = {
         "q_oracle_hex": expected["oracle"],
         "q_banner_token": CANARY_STRINGS[0],
         "q_reject_token": CANARY_STRINGS[1],
         "q_sbox0_hex": f"0x{SBOX[0]:08x}",
+        "q_trigger_hex": f"0x{TRIGGER_KEY:016x}",
     }
 
     answer_key = {
@@ -546,14 +599,24 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
                     ln for ln in sp.read_text(encoding="utf-8").splitlines()
                     if "file format" not in ln and str(out_dir) not in ln
                 ]
+        reloc_dump_raw = entry["artifacts"].get("relocations")
+        reloc_lines = []
+        if reloc_dump_raw:
+            rp = Path(reloc_dump_raw)
+            if rp.exists():
+                reloc_lines = [
+                    ln for ln in rp.read_text(encoding="utf-8").splitlines()
+                    if "file format" not in ln and str(out_dir) not in ln
+                ]
         packet = {
             "variant_id": vid,
             "questions": questions,
             "observable_strings": entry["static_recovery"]["recovered_canary_strings"],
             "disassembly_excerpt_lines": len(sanitized_lines),
             "symbol_table": "\n".join(sym_lines),
+            "relocations": "\n".join(reloc_lines),
             "disassembly": "\n".join(sanitized_lines),
-            "data_sections": "\n".join(data_lines)[:65536],
+            "data_sections": "\n".join(data_lines)[:262144],
         }
         packet_path = tasks_dir / f"{vid}.json"
         packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
@@ -665,6 +728,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         disasm_path = pdir / "heldout.disasm.txt"
         data_dump_path = pdir / "heldout.data.txt"
         sym_dump_path = pdir / "heldout.syms.txt"
+        reloc_dump_path = pdir / "heldout.relocs.txt"
 
         if flags is None:
             _, _, compile_s = run_cmd(
@@ -701,6 +765,12 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         )
         sym_dump_path.write_text(sym_out, encoding="utf-8")
 
+        reloc_out, _, _ = run_cmd(
+            [objdump_bin, "-r", str(obj_path)],
+            env=env,
+        )
+        reloc_dump_path.write_text(reloc_out, encoding="utf-8")
+
         size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
         size_info = parse_llvm_size(size_out)
         obj_bytes = obj_path.read_bytes()
@@ -712,7 +782,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             out, _, _ = run_cmd([exe_path], env=env)
             m = re.search(
                 r"oracle=([0-9a-f]{8})\s+tok0=([0-9a-f]{8})\s+"
-                r"tok1=([0-9a-f]{8})\s+bench=([0-9a-f]{8})\s+ns=([0-9]+)",
+                r"tok1=([0-9a-f]{8})\s+trig=([0-9]+)\s+"
+                r"bench=([0-9a-f]{8})\s+ns=([0-9]+)",
                 out,
             )
             if not m:
@@ -721,13 +792,14 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 "oracle": m.group(1),
                 "tok0": m.group(2),
                 "tok1": m.group(3),
-                "bench": m.group(4),
+                "trig": m.group(4),
+                "bench": m.group(5),
             }
             if got != expected:
                 raise RuntimeError(
                     f"{prof}: behavioral mismatch! got={got} expected={expected}"
                 )
-            ns_samples.append(int(m.group(5)))
+            ns_samples.append(int(m.group(6)))
 
         profile_results[prof] = {
             "flags": flags,
@@ -746,6 +818,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 "disassembly": str(disasm_path),
                 "data_sections": str(data_dump_path),
                 "symbol_table": str(sym_dump_path),
+                "relocations": str(reloc_dump_path),
             },
         }
 
