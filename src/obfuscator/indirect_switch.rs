@@ -15,7 +15,12 @@ use inkwell::{AddressSpace, IntPredicate};
 use llvm_sys::core::*;
 use rand::{seq::SliceRandom, RngExt};
 
-use crate::obfuscator::{coverage::Counts, seed, util::should_skip_function};
+use crate::obfuscator::{
+    coverage::Counts,
+    integer_decoder::{self, AffineU32, Decoder, Exclusions},
+    seed,
+    util::should_skip_function,
+};
 
 const MAX_CASES: usize = 16;
 const MAX_FUNCTION_SWITCHES: usize = 8;
@@ -174,6 +179,7 @@ fn rewrite<'ctx>(
     plan: &Plan<'ctx>,
     rng: &mut impl RngExt,
     serial: usize,
+    mut decoder: Option<&mut Decoder<'ctx>>,
 ) -> Result<usize> {
     let mut order: Vec<_> = (0..plan.destinations.len()).collect();
     order.shuffle(rng);
@@ -202,21 +208,44 @@ fn rewrite<'ctx>(
     let builder = context.create_builder();
     builder.position_before(&old);
     let constructed = (|| -> Result<()> {
-        let offset = rng.random_range(1..=200u32);
-        let biased = |slot: u32| i32_type.const_int(u64::from(slot.wrapping_sub(offset)), false);
-        let mut selected = biased(slots[0]);
-        for (index, &value) in plan.cases.iter().enumerate() {
-            let matches =
-                builder.build_int_compare(IntPredicate::EQ, plan.selector, value, "ibs_match")?;
-            selected = builder
-                .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
-                .into_int_value();
-        }
-        let index = builder.build_int_add(
-            selected,
-            i32_type.const_int(u64::from(offset), false),
-            "ibs_index",
-        )?;
+        let index = if let Some(dec) = decoder.as_deref_mut() {
+            let affine = AffineU32::random(rng);
+            let encoded = |slot: u32| i32_type.const_int(u64::from(affine.encode(slot)), false);
+            let mut selected = encoded(slots[0]);
+            for (index, &value) in plan.cases.iter().enumerate() {
+                let matches = builder.build_int_compare(
+                    IntPredicate::EQ,
+                    plan.selector,
+                    value,
+                    "ibs_match",
+                )?;
+                selected = builder
+                    .build_select(matches, encoded(slots[index + 1]), selected, "ibs_select")?
+                    .into_int_value();
+            }
+            dec.emit_affine_u32_decode_at(&builder, selected, affine)?
+        } else {
+            let offset = rng.random_range(1..=200u32);
+            let biased =
+                |slot: u32| i32_type.const_int(u64::from(slot.wrapping_sub(offset)), false);
+            let mut selected = biased(slots[0]);
+            for (index, &value) in plan.cases.iter().enumerate() {
+                let matches = builder.build_int_compare(
+                    IntPredicate::EQ,
+                    plan.selector,
+                    value,
+                    "ibs_match",
+                )?;
+                selected = builder
+                    .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
+                    .into_int_value();
+            }
+            builder.build_int_add(
+                selected,
+                i32_type.const_int(u64::from(offset), false),
+                "ibs_index",
+            )?
+        };
         let address =
             super::build_table_gep(&builder, table_type, table.as_pointer_value(), index)?;
         let target = builder
@@ -285,6 +314,16 @@ pub(super) fn apply<'ctx>(
     .map(Attribute::get_named_enum_kind_id);
     let mut rng = None;
     let mut stats = Stats::default();
+    let target_barrier_ok = integer_decoder::supported_target(module);
+    let exclusions = Exclusions::new();
+    let mut decoder = target_barrier_ok.then(|| {
+        Decoder::new(
+            context,
+            context.get_kind_id("lyra.ib.switch.index"),
+            c"ibs_opaque",
+            "ibs_index",
+        )
+    });
     for &function in functions {
         let mut function_used = retained(&function);
         let excluded = should_skip_function(&function)
@@ -294,6 +333,7 @@ pub(super) fn apply<'ctx>(
                     .is_some()
             })
             || unsafe { LLVMGetPointerAddressSpace(LLVMTypeOf(function.as_value_ref())) != 0 };
+        let fn_can_barrier = target_barrier_ok && exclusions.reason(function).is_none();
         let mut changed = false;
         // No blocks are added or removed, so this traversal cannot revisit new
         // instructions or invalidate the block iterator.
@@ -345,8 +385,20 @@ pub(super) fn apply<'ctx>(
                     module.get_source_file_name().to_str().unwrap_or(""),
                 )
             });
-            stats.instructions_added +=
-                rewrite(context, module, function, term, &plan, rng, module_used)?;
+            stats.instructions_added += rewrite(
+                context,
+                module,
+                function,
+                term,
+                &plan,
+                rng,
+                module_used,
+                if fn_can_barrier {
+                    decoder.as_mut()
+                } else {
+                    None
+                },
+            )?;
             stats.cases += plan.cases.len();
             stats.table_entries += plan.destinations.len();
             stats.transformed += 1;
@@ -453,7 +505,7 @@ mod tests {
             ),
             (10, 8, 35, 43)
         );
-        assert!(stats.instructions_added <= 2 * 35 + 3 * 8);
+        assert!(stats.instructions_added <= 2 * 35 + 6 * 8);
         assert_eq!(
             (
                 counts.considered,

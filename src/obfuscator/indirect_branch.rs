@@ -59,6 +59,7 @@
 mod switches;
 
 use anyhow::{Context as _, Result};
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
@@ -67,10 +68,11 @@ use inkwell::values::{
     Operand, PointerValue,
 };
 use inkwell::{AddressSpace, IntPredicate};
-use rand::RngExt;
+use rand::{seq::SliceRandom, RngExt};
 use std::collections::HashMap;
 
 use crate::obfuscator::coverage::{self, Counts};
+use crate::obfuscator::integer_decoder::{self, AffineU32, Decoder, Exclusions};
 use crate::obfuscator::seed;
 use crate::obfuscator::util::should_skip_function;
 
@@ -235,7 +237,7 @@ fn transform_function<'ctx>(
     // These are the only blocks that can appear in the table or as a
     // destination of any `br` in well-formed IR.
     let entry = function.get_first_basic_block();
-    let indexable: Vec<BasicBlock<'ctx>> = function
+    let mut indexable: Vec<BasicBlock<'ctx>> = function
         .get_basic_blocks()
         .into_iter()
         .filter(|b| Some(*b) != entry)
@@ -246,6 +248,29 @@ fn transform_function<'ctx>(
         }
         return Ok(None);
     }
+
+    let exclusions = Exclusions::new();
+    let can_barrier =
+        integer_decoder::supported_target(module) && exclusions.reason(*function).is_none();
+
+    let decoy_bb = if can_barrier && !uncond_brs.is_empty() {
+        let bb = context.append_basic_block(*function, "ib_decoy");
+        let trap_builder = context.create_builder();
+        trap_builder.position_at_end(bb);
+        let trap_fn = get_or_declare_trap(context, module);
+        trap_builder
+            .build_call(trap_fn, &[], "")
+            .map_err(|e| anyhow::anyhow!("build_call trap: {e:?}"))?;
+        trap_builder
+            .build_unreachable()
+            .map_err(|e| anyhow::anyhow!("build_unreachable: {e:?}"))?;
+        indexable.push(bb);
+        Some(bb)
+    } else {
+        None
+    };
+
+    indexable.shuffle(rng);
 
     let mut idx_of: HashMap<usize, u32> = HashMap::new();
     for (i, b) in indexable.iter().enumerate() {
@@ -297,15 +322,27 @@ fn transform_function<'ctx>(
     table_gv.set_initializer(&table_init);
     table_gv.set_constant(true);
 
-    // Per-function key global for unconditional branch opaque predicate.
-    // Volatile-loaded + icmp manufactures a runtime condition LLVM can't
-    // resolve, giving unconditional branches the same select + offset
-    // shape as conditional ones.
-    let key: u32 = rng.random();
-    let key_name = sanitize_global_name(&format!("lyra_ib_key.{}", fn_name));
-    let key_gv = module.add_global(i32_ty, None, &key_name);
-    key_gv.set_linkage(Linkage::Private);
-    key_gv.set_initializer(&i32_ty.const_int(key as u64, false));
+    let mut decoder = can_barrier.then(|| {
+        Decoder::new(
+            context,
+            context.get_kind_id("lyra.ib.index"),
+            c"ib_opaque",
+            "ib_idx",
+        )
+    });
+
+    // Fallback per-function volatile key global when register barriers are
+    // unavailable (unsupported target triple or excluded function attributes).
+    let fallback_key = if !can_barrier && !uncond_brs.is_empty() {
+        let key: u32 = rng.random();
+        let key_name = sanitize_global_name(&format!("lyra_ib_key.{}", fn_name));
+        let key_gv = module.add_global(i32_ty, None, &key_name);
+        key_gv.set_linkage(Linkage::Private);
+        key_gv.set_initializer(&i32_ty.const_int(key as u64, false));
+        Some((key, key_gv))
+    } else {
+        None
+    };
 
     let builder = context.create_builder();
 
@@ -322,54 +359,64 @@ fn transform_function<'ctx>(
 
         builder.position_at_end(parent_bb);
 
-        let key_load = builder
-            .build_load(i32_ty, key_gv.as_pointer_value(), "ib_key")
-            .map_err(|e| anyhow::anyhow!("build_load key: {e:?}"))?;
-        unsafe {
-            llvm_sys::core::LLVMSetVolatile(key_load.as_value_ref(), 1);
-        }
-        let key_const = i32_ty.const_int(key as u64, false);
-        let cond = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                key_load.into_int_value(),
-                key_const,
-                "ib_cond",
-            )
-            .map_err(|e| anyhow::anyhow!("build_int_compare: {e:?}"))?;
-
-        let offset = (rng.random::<u32>() % 200).wrapping_add(1);
-        // Decoy index: random value different from real index.  Never
-        // added to the indirectbr destination list (that would create
-        // a new CFG edge and break SSA dominance / PHI nodes).  The
-        // select still has two distinct arms so LLVM can't fold it.
-        let decoy_idx = if n_blocks > 1 {
-            let mut d = rng.random::<u32>() % n_blocks;
-            if d == idx {
-                d = (d + 1) % n_blocks;
-            }
-            d
+        if let (Some(dec), Some(decoy)) = (decoder.as_mut(), decoy_bb) {
+            let affine = AffineU32::random(rng);
+            let encoded = i32_ty.const_int(u64::from(affine.encode(idx)), false);
+            let idx_val = dec.emit_affine_u32_decode_at(&builder, encoded, affine)?;
+            let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
+            let addr = builder
+                .build_load(ptr_ty, gep, "ib_addr")
+                .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
+            builder
+                .build_indirect_branch(addr, &[dest, decoy])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
         } else {
-            idx.wrapping_add(1)
-        };
+            let (key, key_gv) = fallback_key.context("missing fallback indirect-branch key")?;
+            let key_load = builder
+                .build_load(i32_ty, key_gv.as_pointer_value(), "ib_key")
+                .map_err(|e| anyhow::anyhow!("build_load key: {e:?}"))?;
+            unsafe {
+                llvm_sys::core::LLVMSetVolatile(key_load.as_value_ref(), 1);
+            }
+            let key_const = i32_ty.const_int(key as u64, false);
+            let cond = builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    key_load.into_int_value(),
+                    key_const,
+                    "ib_cond",
+                )
+                .map_err(|e| anyhow::anyhow!("build_int_compare: {e:?}"))?;
 
-        let real_biased = i32_ty.const_int(idx.wrapping_sub(offset) as u64, false);
-        let decoy_biased = i32_ty.const_int(decoy_idx.wrapping_sub(offset) as u64, false);
-        let offset_val = i32_ty.const_int(offset as u64, false);
-        let selected = builder
-            .build_select(cond, real_biased, decoy_biased, "ib_sel")
-            .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
-        let idx_val = builder
-            .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
-            .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+            let offset = (rng.random::<u32>() % 200).wrapping_add(1);
+            let decoy_idx = if n_blocks > 1 {
+                let mut d = rng.random::<u32>() % n_blocks;
+                if d == idx {
+                    d = (d + 1) % n_blocks;
+                }
+                d
+            } else {
+                idx.wrapping_add(1)
+            };
 
-        let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
-        let addr = builder
-            .build_load(ptr_ty, gep, "ib_addr")
-            .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
-        builder
-            .build_indirect_branch(addr, &[dest])
-            .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+            let real_biased = i32_ty.const_int(idx.wrapping_sub(offset) as u64, false);
+            let decoy_biased = i32_ty.const_int(decoy_idx.wrapping_sub(offset) as u64, false);
+            let offset_val = i32_ty.const_int(offset as u64, false);
+            let selected = builder
+                .build_select(cond, real_biased, decoy_biased, "ib_sel")
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
+            let idx_val = builder
+                .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
+                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+
+            let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
+            let addr = builder
+                .build_load(ptr_ty, gep, "ib_addr")
+                .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
+            builder
+                .build_indirect_branch(addr, &[dest])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+        }
         stats.uncond += 1;
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
@@ -388,16 +435,26 @@ fn transform_function<'ctx>(
         delete_instruction(old_term);
 
         builder.position_at_end(parent_bb);
-        let offset = (rng.random::<u32>() % 200).wrapping_add(1);
-        let t_biased = i32_ty.const_int(t_idx.wrapping_sub(offset) as u64, false);
-        let f_biased = i32_ty.const_int(f_idx.wrapping_sub(offset) as u64, false);
-        let offset_val = i32_ty.const_int(offset as u64, false);
-        let selected = builder
-            .build_select(cond_iv, t_biased, f_biased, "ib_sel")
-            .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
-        let idx_val = builder
-            .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
-            .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+        let idx_val = if let Some(dec) = decoder.as_mut() {
+            let affine = AffineU32::random(rng);
+            let t_enc = i32_ty.const_int(u64::from(affine.encode(t_idx)), false);
+            let f_enc = i32_ty.const_int(u64::from(affine.encode(f_idx)), false);
+            let selected = builder
+                .build_select(cond_iv, t_enc, f_enc, "ib_sel")
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
+            dec.emit_affine_u32_decode_at(&builder, selected.into_int_value(), affine)?
+        } else {
+            let offset = (rng.random::<u32>() % 200).wrapping_add(1);
+            let t_biased = i32_ty.const_int(t_idx.wrapping_sub(offset) as u64, false);
+            let f_biased = i32_ty.const_int(f_idx.wrapping_sub(offset) as u64, false);
+            let offset_val = i32_ty.const_int(offset as u64, false);
+            let selected = builder
+                .build_select(cond_iv, t_biased, f_biased, "ib_sel")
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
+            builder
+                .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
+                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?
+        };
 
         let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
         let addr = builder
@@ -416,6 +473,24 @@ fn transform_function<'ctx>(
         drop_gep_nuw_flags(function);
     }
     Ok(Some(stats))
+}
+
+/// Get or declare `@llvm.trap()` for the unreachable decoy target of barriered
+/// unconditional indirect branches.
+fn get_or_declare_trap<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> FunctionValue<'ctx> {
+    if let Some(existing) = module.get_function("llvm.trap") {
+        return existing;
+    }
+    let fn_ty = context.void_type().fn_type(&[], false);
+    let func = module.add_function("llvm.trap", fn_ty, None);
+    for attr in ["cold", "noreturn", "nounwind"] {
+        let kind = Attribute::get_named_enum_kind_id(attr);
+        func.add_attribute(
+            AttributeLoc::Function,
+            context.create_enum_attribute(kind, 0),
+        );
+    }
+    func
 }
 
 /// Build `getelementptr inbounds [N x ptr], ptr %table, i32 0, i32 %idx`.
@@ -784,6 +859,94 @@ mod tests {
             let mut slots = [0u8; 232];
             slots[231] = 0x5a;
             assert_eq!(unsafe { slot_byte.call(slots.as_mut_ptr()) }, 0x5a);
+        }
+    }
+
+    #[test]
+    fn barriered_affine_indices_and_decoy_survive_native_jit() {
+        let ir = "
+            define i64 @barrier_loop(i32 noundef %limit, i64 noundef %seed) memory(none) {
+            entry:
+                br label %header
+            header:
+                %i = phi i32 [ 0, %entry ], [ %next_i, %latch ]
+                %acc = phi i64 [ %seed, %entry ], [ %next_acc, %latch ]
+                %more = icmp ult i32 %i, %limit
+                br i1 %more, label %body, label %done
+            body:
+                %bit = and i32 %i, 1
+                %even = icmp eq i32 %bit, 0
+                br i1 %even, label %add, label %xor
+            add:
+                %z = zext i32 %i to i64
+                %a = add i64 %acc, %z
+                br label %latch
+            xor:
+                %z2 = zext i32 %i to i64
+                %x = xor i64 %acc, %z2
+                br label %latch
+            latch:
+                %next_acc = phi i64 [ %a, %add ], [ %x, %xor ]
+                %next_i = add i32 %i, 1
+                br label %header
+            done:
+                ret i64 %acc
+            }
+        ";
+        for seed in [0u64, 1, 42] {
+            let context = Context::create();
+            let mut bytes = ir.as_bytes().to_vec();
+            bytes.push(0);
+            let mut module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes,
+                    "ib-barrier-test",
+                ))
+                .unwrap();
+            crate::obfuscator::util::set_native_test_target(&module);
+            module.verify().unwrap();
+            let mut rng = StdRng::seed_from_u64(seed);
+            let func = module.get_function("barrier_loop").unwrap();
+            let stats = transform_function(&context, &mut module, &func, &mut rng, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!((stats.uncond, stats.cond), (4, 2));
+            module.verify().unwrap();
+            let text = module.print_to_string().to_string();
+            assert!(
+                text.contains("ib_opaque"),
+                "missing register barrier: {text}"
+            );
+            assert!(
+                text.contains("ib_decoy"),
+                "missing decoy trap block: {text}"
+            );
+            assert!(text.contains("@llvm.trap"), "missing llvm.trap: {text}");
+            assert!(
+                !text.contains("lyra_ib_key"),
+                "barrier path should not emit volatile key global: {text}"
+            );
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(u32, u64) -> u64>("barrier_loop")
+                    .unwrap()
+            };
+            for limit in [0u32, 1, 2, 7, 64] {
+                for init in [0u64, 0x1234_5678_9abc_def0, u64::MAX] {
+                    let mut expected = init;
+                    for i in 0..limit {
+                        if i & 1 == 0 {
+                            expected = expected.wrapping_add(u64::from(i));
+                        } else {
+                            expected ^= u64::from(i);
+                        }
+                    }
+                    assert_eq!(unsafe { f.call(limit, init) }, expected);
+                }
+            }
         }
     }
 

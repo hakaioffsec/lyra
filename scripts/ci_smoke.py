@@ -1182,7 +1182,7 @@ class Runner:
                 and row["considered"] == row["transformed"] + row["skipped"],
                 f"missing switch rewrites or invalid branch coverage totals: {row}")
         require(transformed <= 32 and row["switch_cases"] <= 16 * transformed
-                and row["switch_instructions_added"] <= 35 * transformed
+                and row["switch_instructions_added"] <= 38 * transformed
                 and row["switch_table_entries"] == row["switch_cases"] + transformed,
                 f"switch rewrite exceeded its bounded instruction/table budget: {row}")
         for key, value in (expected or {}).items():
