@@ -105,6 +105,13 @@ entry:
                 " 0000 67e6096a\n",
                 encoding="utf-8",
             )
+            sym_path = out_dir / "plain.syms"
+            sym_path.write_text(
+                f"{out_dir}/plain/heldout.o: file format mach-o arm64\n"
+                "SYMBOL TABLE:\n"
+                "0000000000000000 g     F __TEXT,__text _heldout_state_machine\n",
+                encoding="utf-8",
+            )
             oracle = eai.expected_heldout_oracle()
             report = {
                 "oracle": oracle,
@@ -118,6 +125,7 @@ entry:
                         "artifacts": {
                             "disassembly": str(disasm_path),
                             "data_sections": str(data_path),
+                            "symbol_table": str(sym_path),
                         },
                     }
                 },
@@ -127,7 +135,9 @@ entry:
             self.assertNotIn("plain", json.dumps(packet))
             self.assertNotIn(str(out_dir), packet["disassembly"])
             self.assertNotIn(str(out_dir), packet["data_sections"])
+            self.assertNotIn(str(out_dir), packet["symbol_table"])
             self.assertIn("67e6096a", packet["data_sections"])
+            self.assertIn("_heldout_state_machine", packet["symbol_table"])
 
             key_path = Path(exported["private_answer_key"])
             vid = packet["variant_id"]

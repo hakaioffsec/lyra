@@ -4,6 +4,10 @@
  * Portable native driver for the held-out analysis-impact fixture.
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 

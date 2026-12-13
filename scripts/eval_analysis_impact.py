@@ -52,6 +52,7 @@ WITNESS_SYMBOLS = ("heldout_state_machine", "heldout_token_check")
 
 MAX_COMMON_FLAGS = [
     "--array-encode",
+    "--array-encode-indexed",
     "--string-enc",
     "--string-lazy",
     "--virtualize",
@@ -81,12 +82,14 @@ MAX_COMMON_FLAGS = [
     "--gep-dynamic",
     "--constant-blind",
     "--constant-blind-fp",
+    "--opaque-symbols",
 ]
 
 PROFILES = {
     "plain": None,
     "no-passes": [],
     "array-encode": ["--array-encode"],
+    "array-encode-indexed": ["--array-encode", "--array-encode-indexed"],
     "string-enc": ["--string-enc"],
     "string-lazy": ["--string-enc", "--string-lazy"],
     "string-stack": ["--string-enc", "--string-stack"],
@@ -123,6 +126,7 @@ PROFILES = {
     "mba-nonlinear": ["--mba-nonlinear"],
     "constant-blind": ["--constant-blind"],
     "constant-blind-fp": ["--constant-blind", "--constant-blind-fp"],
+    "opaque-symbols": ["--opaque-symbols"],
     "preset-balanced": ["--preset", "balanced"],
     "preset-vm-hardened": ["--preset", "vm-hardened"],
     "max-advanced": [*MAX_COMMON_FLAGS, "--mba-advanced"],
@@ -533,11 +537,21 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int) -> dict:
                     ln for ln in dp.read_text(encoding="utf-8").splitlines()
                     if "file format" not in ln and str(out_dir) not in ln
                 ]
+        sym_dump_raw = entry["artifacts"].get("symbol_table")
+        sym_lines = []
+        if sym_dump_raw:
+            sp = Path(sym_dump_raw)
+            if sp.exists():
+                sym_lines = [
+                    ln for ln in sp.read_text(encoding="utf-8").splitlines()
+                    if "file format" not in ln and str(out_dir) not in ln
+                ]
         packet = {
             "variant_id": vid,
             "questions": questions,
             "observable_strings": entry["static_recovery"]["recovered_canary_strings"],
             "disassembly_excerpt_lines": len(sanitized_lines),
+            "symbol_table": "\n".join(sym_lines),
             "disassembly": "\n".join(sanitized_lines),
             "data_sections": "\n".join(data_lines)[:65536],
         }
@@ -650,6 +664,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         exe_path = pdir / ("heldout" + EXE)
         disasm_path = pdir / "heldout.disasm.txt"
         data_dump_path = pdir / "heldout.data.txt"
+        sym_dump_path = pdir / "heldout.syms.txt"
 
         if flags is None:
             _, _, compile_s = run_cmd(
@@ -679,6 +694,12 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             env=env,
         )
         data_dump_path.write_text(data_out, encoding="utf-8")
+
+        sym_out, _, _ = run_cmd(
+            [objdump_bin, "--syms", str(obj_path)],
+            env=env,
+        )
+        sym_dump_path.write_text(sym_out, encoding="utf-8")
 
         size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
         size_info = parse_llvm_size(size_out)
@@ -724,6 +745,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 "executable": str(exe_path),
                 "disassembly": str(disasm_path),
                 "data_sections": str(data_dump_path),
+                "symbol_table": str(sym_dump_path),
             },
         }
 
