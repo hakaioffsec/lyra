@@ -490,12 +490,66 @@ establishes source-reuse clearance for external files.
     self-contained.
   - *Tier 3 evidence-driven priorities:* (1) exclude Lyra-synthesized internal
     string/array startup helpers from consuming the 4-function `--virtualize`
-    budget so user witness functions are not displaced; (2) strengthen
-    symbolic-execution resistance inside VM handlers and control-flow predicates
-    (e.g., coupling symbolic indirect-branch dispatch with nonlinear MBA/lookup
-    indirection) so standalone VM profiles resist Z3 forking, not only full
-    compositions; (3) re-run blinded multi-tier evaluations using the newly
-    complete `llvm-objdump -r` packets.
+    budget so user witness functions are not displaced (**now shipped**); (2)
+    strengthen symbolic-execution resistance inside VM handlers and control-flow
+    predicates via `indirectbr` handler dispatch, branchless PC blending, and
+    Rivest cubic permutation-polynomial equality `icmp` (**now shipped** across
+    `--mba-nonlinear`, `--vm-opaque-dispatch`, and `--vm-handler-nonlinear`);
+    (3) re-run blinded multi-tier evaluations using the newly complete
+    `llvm-objdump -r` packets (**completed below**).
+- **Post-Tier-3 multi-tier blinded re-evaluation with complete `llvm-objdump -r`
+  relocation packets (macOS ARM64, seed 42, 8 variants, 5 questions including
+  `q_trigger_hex`, tool-assisted `python3` + Z3 5.4.1, strict 8-tool-call budget
+  per variant in isolated per-variant sandboxes):**
+  - *Static & runtime surface:* Virtualizing all four user witness functions
+    raised `vm-opaque-dispatch` to `33.4x` runtime (`20033 B`, `1595` insns,
+    `14` `IndBr`), `preset-vm-hardened` to `39.4x` (`27380 B`, `2749` insns,
+    `14` `IndBr`), and `max-nonlinear` to `39.3x` (`30024 B`, `3410` insns,
+    `21` `IndBr`), while `preset-balanced` stayed at `2.62x` (`5800 B`, `1434`
+    insns, `0/2` plaintext strings, `hidden` S-box).
+  - *Small tier (`openai-codex/gpt-6-luna`, 0 refusals):* Scored **3/5** on
+    `plain` (`8` calls), `no-passes` (`8` calls), `indirect-branch` (`3` calls),
+    `indirect-call` (`6` calls), and `vm-opaque-dispatch` (`8` calls), and
+    dropped to **0/5** on `preset-balanced` (`5` calls, misled on `q_sbox0_hex`
+    by `--array-encode-indexed`), `preset-vm-hardened` (`7` calls), and
+    `max-nonlinear` (`8` calls).
+  - *Mid tier (`flash`, 5 non-refusing variants):* With complete relocations,
+    `plain` (`4` calls), `indirect-branch` (`7` calls), and `indirect-call`
+    (`6` calls) all scored **5/5**, while Tier 3 VM `indirectbr` dispatch +
+    branchless PC blending blocked `q_trigger_hex` on both `vm-opaque-dispatch`
+    (**4/5**, `8/8` calls — Z3 hit multi-target symbolic `br` dispatch) and
+    `preset-vm-hardened` (**4/5**, `8/8` calls — Z3 hit symbolic VM-PC loads).
+  - *Frontier tier (`openai-codex/gpt-6.3-astra`, 0 refusals, JSONL-audited):*
+    Scored **40/40 (`5/5` on all 8 variants)** within the 8-call budget, with
+    analysis effort scaling from **3 calls / 43–44s** on `plain`/`no-passes` and
+    **4 calls / 71s** on `preset-balanced` to **7 calls / 92–112s** on
+    `vm-opaque-dispatch`/`preset-vm-hardened` and **8/8 calls / 140s** on
+    `max-nonlinear`.
+  - *Transparent measurement disclosures (never counted as resistance):*
+    `gemini-4-neon` (`inherit`/`pro`) returned `<conceptual_placeholder>` across
+    all 8 variants including the unobfuscated `plain` control, and `flash`
+    returned `<conceptual_placeholder>` on `preset-balanced`, `no-passes`, and
+    `max-nonlinear`; those refusal outputs are excluded from all resistance
+    claims and motivated adding the zero-refusal `gpt-6-luna` and `gpt-6.3-astra`
+    cohorts.
+  - *Empirical root cause & Tier 4 evidence-driven priorities:* Auditing
+    `gpt-6.3-astra`'s transcripts on `vm-opaque-dispatch`, `preset-vm-hardened`,
+    and `max-nonlinear` showed that it bypassed Z3 and nonlinear handler MBA
+    completely: it JIT-translated the ARM64 disassembly to Python, ran a single
+    concrete trace, and **dumped the VM's plaintext stack register file**
+    (`sp+0x38`, 76 × `i32` slots)—directly exposing all 19 decoded scalar VM
+    constants (`regs[57..75]`) and intermediate SSA values (`regs[0..56]`)—then
+    hooked the VM dispatch loop to inject one register value and algebraically
+    inverted the 2-round trigger formula. Concrete Tier 4 priorities:
+    (1) **encode/mask VM register-file slots and eliminate contiguous plaintext
+    constant arrays on the VM stack** (per-slot/rolling affine/XOR masking plus
+    stack scrubbing on exit) so single concrete traces do not leak constants or
+    SSA intermediates; (2) add a **non-invertible / multi-round structural
+    held-out task** alongside the bijective trigger to separate single-trace
+    algebraic inversion from general semantic recovery; (3) keep
+    `preset-balanced` (`2.62x`) vs VM (`33–39x`) resistance-to-cost honest and
+    avoid increasing VM overhead without closing the plaintext register-file
+    leak first.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
