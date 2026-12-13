@@ -2942,7 +2942,7 @@ mod tests {
                     module,
                 };
                 if all {
-                    obfuscator.apply_array_encoding().unwrap();
+                    obfuscator.apply_array_encoding(false).unwrap();
                     obfuscator
                         .apply_string_encryption(&[], false, false)
                         .unwrap();
