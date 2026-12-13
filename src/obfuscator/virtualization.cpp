@@ -372,7 +372,8 @@ bool resultIsDefined(const Instruction &I,
 }
 
 bool isDiversifiableBinary(const Instruction &I,
-                           const SmallPtrSetImpl<const Value *> &Defined) {
+                           const SmallPtrSetImpl<const Value *> &Defined,
+                           bool AllowFreeze = false) {
   switch (I.getOpcode()) {
   case Instruction::Add:
   case Instruction::Sub:
@@ -388,12 +389,15 @@ bool isDiversifiableBinary(const Instruction &I,
     return false;
   if (I.hasMetadataOtherThanDebugLoc())
     return false;
+  if (AllowFreeze)
+    return true;
   return isDefinedValue(I.getOperand(0), Defined) &&
          isDefinedValue(I.getOperand(1), Defined);
 }
 
 bool isCubicEqICmp(const Instruction &I,
-                   const SmallPtrSetImpl<const Value *> &Defined) {
+                   const SmallPtrSetImpl<const Value *> &Defined,
+                   bool AllowFreeze = false) {
   const auto *Cmp = dyn_cast<ICmpInst>(&I);
   if (!Cmp)
     return false;
@@ -405,6 +409,8 @@ bool isCubicEqICmp(const Instruction &I,
     return false;
   if (Cmp->hasMetadataOtherThanDebugLoc())
     return false;
+  if (AllowFreeze)
+    return true;
   return isDefinedValue(Cmp->getOperand(0), Defined) &&
          isDefinedValue(Cmp->getOperand(1), Defined);
 }
@@ -793,11 +799,12 @@ struct Plan {
         bool DivSecond = false;
         bool CubicCmp = false;
         if (EnableHandlerDiversify && K == Kind::SuperBinary) {
-          DivFirst = isDiversifiableBinary(I, Defined);
-          DivSecond = isDiversifiableBinary(*Second, Defined);
+          DivFirst = isDiversifiableBinary(I, Defined, EnableOpaqueDispatch);
+          DivSecond =
+              isDiversifiableBinary(*Second, Defined, EnableOpaqueDispatch);
         } else if (EnableHandlerNonlinear &&
                    (K == Kind::SuperBranch || K == Kind::SuperSelect)) {
-          CubicCmp = isCubicEqICmp(I, Defined);
+          CubicCmp = isCubicEqICmp(I, Defined, EnableOpaqueDispatch);
         }
         unsigned H = 0;
         for (; H != Handlers.size(); ++H) {
@@ -1047,10 +1054,13 @@ struct Plan {
           append(handler(Kind::Unreachable));
         } else {
           unsigned HIdx =
-              (EnableHandlerDiversify && isDiversifiableBinary(I, Defined))
+              (EnableHandlerDiversify &&
+               isDiversifiableBinary(I, Defined, EnableOpaqueDispatch))
                   ? diversifiedOperationHandler(I)
                   : handler(Kind::Operation, &I, nullptr,
-                            EnableHandlerNonlinear && isCubicEqICmp(I, Defined));
+                            EnableHandlerNonlinear &&
+                                isCubicEqICmp(I, Defined,
+                                              EnableOpaqueDispatch));
           unsigned R = append(HIdx);
           if (Handlers[HIdx].DiversifyFirst)
             ++DiversifiedSites;
@@ -1350,7 +1360,12 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
                              Value *RHS, uint64_t &DivSeed,
                              const std::array<int64_t, 16> *Avoid,
                              std::array<int64_t, 16> *OutCoeffs,
-                             bool Nonlinear, uint64_t *NonlinearCount) {
+                             bool Nonlinear, uint64_t *NonlinearCount,
+                             bool FreezeOperands = false) {
+  if (FreezeOperands) {
+    LHS = B.CreateFreeze(LHS, "vm.op.lhs.frz");
+    RHS = B.CreateFreeze(RHS, "vm.op.rhs.frz");
+  }
   auto *Ty = cast<IntegerType>(LHS->getType());
   unsigned Width = Ty->getBitWidth();
   std::array<int64_t, 16> Coeffs{};
@@ -1462,7 +1477,12 @@ static Value *emitCubicPerm(IRBuilder<> &B, Value *X, uint64_t A0, uint64_t A1,
 // Rivest degree-3 permutation polynomial modulo 2^w (`a1` odd, `a2, a3` even
 // nonzero): `P(x) == P(y)` iff `x == y` for all `w` in `8..=64`.
 static Value *emitCubicEqICmp(IRBuilder<> &B, ICmpInst::Predicate Pred,
-                              Value *LHS, Value *RHS, uint64_t &Seed) {
+                              Value *LHS, Value *RHS, uint64_t &Seed,
+                              bool FreezeOperands = false) {
+  if (FreezeOperands) {
+    LHS = B.CreateFreeze(LHS, "vm.icmp.lhs.frz");
+    RHS = B.CreateFreeze(RHS, "vm.icmp.rhs.frz");
+  }
   auto *ITy = cast<IntegerType>(LHS->getType());
   unsigned W = ITy->getBitWidth();
   uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
@@ -1477,6 +1497,13 @@ static Value *emitCubicEqICmp(IRBuilder<> &B, ICmpInst::Predicate Pred,
   Value *PL = emitCubicPerm(B, LHS, A0, A1, A2, A3);
   Value *PR = emitCubicPerm(B, RHS, A0, A1, A2, A3);
   return B.CreateICmp(Pred, PL, PR, "vm.icmp.cubic");
+}
+
+static uint64_t modInverse64(uint64_t A) {
+  uint64_t Inv = 1;
+  for (int I = 0; I != 6; ++I)
+    Inv *= UINT64_C(2) - A * Inv;
+  return Inv;
 }
 
 static bool supportedBarrierTarget(const Module &M) {
@@ -1571,6 +1598,29 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t RegMul64 = 1;
   uint64_t RegAdd64 = 0;
   uint64_t RegMixMul64 = 1;
+  uint64_t AffA64 = 1;
+  uint64_t AffAInv64 = 1;
+  uint64_t RegStepMul64 = 1;
+  uint64_t InitStepXor64 = 0;
+  auto IsAffType = [&](Type *Ty) -> bool {
+    return UseRegMask && Ty->isIntegerTy() &&
+           cast<IntegerType>(Ty)->getBitWidth() >= 2;
+  };
+  auto IsAffBinOp = [&](const Instruction *I) -> bool {
+    if (!I || !IsAffType(I->getType()))
+      return false;
+    unsigned Op = I->getOpcode();
+    return Op == Instruction::Add || Op == Instruction::Sub ||
+           Op == Instruction::Mul;
+  };
+  auto IsAffEqCmp = [&](const Instruction *I) -> bool {
+    const auto *Cmp = dyn_cast_or_null<ICmpInst>(I);
+    if (!Cmp)
+      return false;
+    ICmpInst::Predicate Pred = Cmp->getPredicate();
+    return (Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
+           IsAffType(Cmp->getOperand(0)->getType());
+  };
   auto PermuteSlot = [&](Type *Ty, uint32_t LogSlot) -> uint32_t {
     if (!UseRegMask)
       return LogSlot;
@@ -1646,6 +1696,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       RegMixMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (RegMixMul64 == 1)
         RegMixMul64 = 5;
+      AffA64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      if (AffA64 == 1 || AffA64 == RegMul64)
+        AffA64 = (RegMul64 + 2) | UINT64_C(1);
+      if (AffA64 == 1)
+        AffA64 = 7;
+      AffAInv64 = modInverse64(AffA64);
+      RegStepMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      if (RegStepMul64 == 1)
+        RegStepMul64 = 13;
+      InitStepXor64 = nextRandom(OpaqueSeed) | UINT64_C(1);
     }
 
     Type *I1Ty = Type::getInt1Ty(C);
@@ -1695,6 +1755,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         break;
       case Kind::SwitchCase:
         R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        if (IsAffType(H.Ty)) {
+          unsigned W = cast<IntegerType>(H.Ty)->getBitWidth();
+          uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+          uint64_t Imm = static_cast<uint64_t>(R.Words[3]) |
+                         (static_cast<uint64_t>(R.Words[4]) << 32);
+          uint64_t Scaled = (Imm * AffA64) & Mask;
+          R.Words[3] = static_cast<uint32_t>(Scaled);
+          R.Words[4] = static_cast<uint32_t>(Scaled >> 32);
+        }
         R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
         R.Words[6] = EncodePhysPc(LogToPhys[R.Words[6]]);
         break;
@@ -1777,22 +1846,57 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   BasicBlock *Dispatch = BasicBlock::Create(C, "vm.dispatch", &T);
   BasicBlock *Invalid = BasicBlock::Create(C, "vm.invalid", &T);
   IRBuilder<> B(Entry);
+  IntegerType *I64 = B.getInt64Ty();
   SmallVector<AllocaInst *, 16> Storage;
-  for (const Pool &Pool : P.Pools)
-    Storage.push_back(B.CreateAlloca(ArrayType::get(Pool.Ty, Pool.Count), nullptr,
-                                    "vm.registers"));
-  auto Address = [&](Type *Ty, Value *Index) -> Value * {
+  SmallVector<AllocaInst *, 16> NonceStorage;
+  for (const Pool &Pool : P.Pools) {
+    Storage.push_back(B.CreateAlloca(ArrayType::get(Pool.Ty, Pool.Count),
+                                     nullptr, "vm.registers"));
+    if (UseRegMask && Pool.Ty->isIntegerTy()) {
+      IntegerType *NTy =
+          cast<IntegerType>(Pool.Ty)->getBitWidth() > 32
+              ? I64
+              : cast<IntegerType>(I32);
+      NonceStorage.push_back(B.CreateAlloca(ArrayType::get(NTy, Pool.Count),
+                                            nullptr, "vm.nonces"));
+    } else {
+      NonceStorage.push_back(nullptr);
+    }
+  }
+  AllocaInst *StepCell =
+      UseRegMask ? B.CreateAlloca(I64, nullptr, "vm.rm.step") : nullptr;
+  auto PoolIndex = [&](Type *Ty) -> unsigned {
     unsigned N = 0;
     while (P.Pools[N].Ty != Ty)
       ++N;
+    return N;
+  };
+  auto Address = [&](Type *Ty, Value *Index) -> Value * {
+    unsigned N = PoolIndex(Ty);
     return B.CreateInBoundsGEP(Storage[N]->getAllocatedType(), Storage[N],
                               {B.getInt32(0), Index}, "vm.slot");
   };
-  IntegerType *I64 = B.getInt64Ty();
+  auto NonceAddress = [&](unsigned PoolIdx, Value *Index) -> Value * {
+    return B.CreateInBoundsGEP(NonceStorage[PoolIdx]->getAllocatedType(),
+                               NonceStorage[PoolIdx], {B.getInt32(0), Index},
+                               "vm.nslot");
+  };
+  auto TruncOrSame = [&](Value *V, Type *DstTy, const char *Name) -> Value * {
+    return V->getType() == DstTy ? V : B.CreateTrunc(V, DstTy, Name);
+  };
   Value *RegSaltVal = nullptr;
   Value *RegSaltShrVal = nullptr;
   Value *RegMulVal = nullptr;
   Value *RegAddVal = nullptr;
+  Value *AffAVal = nullptr;
+  Value *AffAInvVal = nullptr;
+  Value *RegStepMulVal = nullptr;
+  Value *RegSalt32 = nullptr;
+  Value *RegSaltShr32 = nullptr;
+  Value *RegMul32 = nullptr;
+  Value *RegAdd32 = nullptr;
+  Value *AffA32 = nullptr;
+  Value *AffAInv32 = nullptr;
   if (UseRegMask) {
     Value *RegKeyVal = emitBlindedInt(B, I64, RegKey64, KeySeed,
                                       "vm.rm.key.opaque", "vm.rm.key");
@@ -1800,6 +1904,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                "vm.rm.mul.opaque", "vm.rm.mul");
     RegAddVal = emitBlindedInt(B, I64, RegAdd64, KeySeed,
                                "vm.rm.add.opaque", "vm.rm.add");
+    AffAVal = emitBlindedInt(B, I64, AffA64, KeySeed,
+                             "vm.aff.a.opaque", "vm.aff.a");
+    AffAInvVal = emitBlindedInt(B, I64, AffAInv64, KeySeed,
+                                "vm.aff.ainv.opaque", "vm.aff.ainv");
+    RegStepMulVal = emitBlindedInt(B, I64, RegStepMul64, KeySeed,
+                                   "vm.rm.smul.opaque", "vm.rm.smul");
     Value *Salt = RegKeyVal;
     for (Argument &A : F.args()) {
       if (A.getType()->isIntegerTy()) {
@@ -1816,46 +1926,177 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     RegSaltVal = Salt;
     RegSaltShrVal =
         B.CreateLShr(RegSaltVal, ConstantInt::get(I64, 13), "vm.rm.salt13");
+    RegSalt32 = B.CreateTrunc(RegSaltVal, I32, "vm.rm.s32");
+    RegSaltShr32 = B.CreateTrunc(RegSaltShrVal, I32, "vm.rm.s13.32");
+    RegMul32 = B.CreateTrunc(RegMulVal, I32, "vm.rm.m32");
+    RegAdd32 = B.CreateTrunc(RegAddVal, I32, "vm.rm.a32");
+    AffA32 = B.CreateTrunc(AffAVal, I32, "vm.aff.a32");
+    AffAInv32 = B.CreateTrunc(AffAInvVal, I32, "vm.aff.ainv32");
+    B.CreateStore(
+        B.CreateXor(RegSaltVal, ConstantInt::get(I64, InitStepXor64),
+                    "vm.rm.step.init"),
+        StepCell);
   }
-  auto ComputeSlotMasks = [&](Type *Ty,
-                              Value *PhysIndex) -> std::pair<Value *, Value *> {
-    Value *Idx64 = B.CreateZExt(PhysIndex, I64, "vm.rm.idx");
-    Value *Term = B.CreateMul(Idx64, RegMulVal, "vm.rm.term");
-    Value *Biased = B.CreateAdd(Term, RegAddVal, "vm.rm.bias");
-    Value *M1_64 = B.CreateXor(Biased, RegSaltVal, "vm.rm.m1.64");
-    Value *M2_64 = B.CreateAdd(Biased, RegSaltShrVal, "vm.rm.m2.64");
+  auto ParamTy = [&](Value *V64, Value *V32, Type *Ty,
+                     const char *Name) -> Value * {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
-    Value *M1 = W == 64 ? M1_64 : B.CreateTrunc(M1_64, Ty, "vm.rm.m1");
-    Value *M2 = W == 64 ? M2_64 : B.CreateTrunc(M2_64, Ty, "vm.rm.m2");
-    return {M1, M2};
+    if (W == 64)
+      return V64;
+    if (W == 32)
+      return V32;
+    return B.CreateTrunc(W > 32 ? V64 : V32, Ty, Name);
+  };
+  auto AffA = [&](Type *Ty) -> Value * {
+    return ParamTy(AffAVal, AffA32, Ty, "vm.aff.a.ty");
+  };
+  auto AffAInv = [&](Type *Ty) -> Value * {
+    return ParamTy(AffAInvVal, AffAInv32, Ty, "vm.aff.ainv.ty");
+  };
+  auto ComputeSlotKey = [&](bool Wide, Value *PhysIndex) -> Value * {
+    Value *Idx = Wide ? B.CreateZExt(PhysIndex, I64, "vm.rm.idx") : PhysIndex;
+    Value *Term = B.CreateMul(Idx, Wide ? RegMulVal : RegMul32, "vm.rm.term");
+    return B.CreateAdd(Term, Wide ? RegAddVal : RegAdd32, "vm.rm.bias");
+  };
+  // Returns {X, B_W} where X = A*x + B_W (for W >= 2) or X = x ^ B_1 (for W == 1).
+  auto ReadAff = [&](Type *Ty,
+                     Value *Index) -> std::pair<Value *, Value *> {
+    unsigned N = PoolIndex(Ty);
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    bool Wide = W > 32;
+    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
+    Value *X = B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
+    Value *RawB = B.CreateLoad(NTy, NonceAddress(N, Index), "vm.rm.rb");
+    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *Unx =
+        B.CreateXor(RawB, Wide ? RegSaltVal : RegSalt32, "vm.rm.bunx");
+    Value *BNT = B.CreateSub(Unx, SlotKey, "vm.rm.bnt");
+    return {X, TruncOrSame(BNT, Ty, "vm.aff.b")};
+  };
+  // Allocates a fresh per-write rolling offset B_W, stores its blinded form in
+  // NonceStorage[Pool][Index], and returns {B_W, CurStep64}.
+  auto BeginWriteB = [&](Type *Ty, Value *Index,
+                         bool IsInit) -> std::pair<Value *, Value *> {
+    unsigned N = PoolIndex(Ty);
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    bool Wide = W > 32;
+    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
+    Value *CurStep = nullptr;
+    Value *BNT = nullptr;
+    if (IsInit) {
+      Value *InitMix = B.CreateXor(
+          RegSaltVal, ConstantInt::get(I64, nextRandom(OpaqueSeed)),
+          "vm.rm.init.b");
+      BNT = TruncOrSame(InitMix, NTy, "vm.rm.bnt");
+    } else {
+      CurStep = B.CreateLoad(I64, StepCell, "vm.rm.step.cur");
+      BNT = B.CreateXor(TruncOrSame(CurStep, NTy, "vm.rm.st"),
+                        Wide ? RegSaltShrVal : RegSaltShr32, "vm.rm.bnt");
+    }
+    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *Biased = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
+    Value *StoredB =
+        B.CreateXor(Biased, Wide ? RegSaltVal : RegSalt32, "vm.rm.sb");
+    B.CreateStore(StoredB, NonceAddress(N, Index));
+    return {TruncOrSame(BNT, Ty, "vm.aff.b"), CurStep};
+  };
+  auto FinishWriteX = [&](Type *Ty, Value *Index, Value *X, Value *CurStep,
+                          bool AdvanceStep) {
+    B.CreateStore(X, Address(Ty, Index));
+    if (AdvanceStep) {
+      Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
+      Value *X64 = B.CreateZExtOrTrunc(FrzX, I64, "vm.rm.x64");
+      Value *Idx64 = B.CreateZExt(Index, I64, "vm.rm.idx64");
+      Value *Mix = B.CreateXor(
+          B.CreateMul(CurStep, RegStepMulVal, "vm.rm.sm"),
+          B.CreateAdd(X64, Idx64, "vm.rm.sa"), "vm.rm.sx");
+      Value *NextStep = B.CreateXor(
+          Mix, B.CreateLShr(Mix, ConstantInt::get(I64, 19), "vm.rm.ss"),
+          "vm.rm.step.next");
+      B.CreateStore(NextStep, StepCell);
+    }
   };
   auto ReadReg = [&](Type *Ty, Value *Index) -> Value * {
-    Value *Raw = B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
     if (!UseRegMask || !Ty->isIntegerTy())
-      return Raw;
-    auto [M1, M2] = ComputeSlotMasks(Ty, Index);
+      return B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
+    auto [X, BW] = ReadAff(Ty, Index);
     if (cast<IntegerType>(Ty)->getBitWidth() == 1)
-      return B.CreateXor(Raw, M1, "vm.reg.dec");
-    Value *Sub = B.CreateSub(Raw, M2, "vm.reg.unadd");
-    return B.CreateXor(Sub, M1, "vm.reg.dec");
+      return B.CreateXor(X, BW, "vm.reg.dec");
+    Value *Diff = B.CreateSub(X, BW, "vm.aff.dec.s");
+    return B.CreateMul(Diff, AffAInv(Ty), "vm.reg.dec");
+  };
+  auto WriteRegCore = [&](Type *Ty, Value *Index, Value *Val, bool IsInit) {
+    if (!UseRegMask || !Ty->isIntegerTy()) {
+      B.CreateStore(Val, Address(Ty, Index));
+      return;
+    }
+    auto [BW, CurStep] = BeginWriteB(Ty, Index, IsInit);
+    Value *X = nullptr;
+    if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
+      X = B.CreateXor(Val, BW, "vm.reg.enc");
+    } else {
+      Value *Prod = B.CreateMul(Val, AffA(Ty), "vm.aff.enc.m");
+      X = B.CreateAdd(Prod, BW, "vm.reg.enc");
+    }
+    FinishWriteX(Ty, Index, X, CurStep, !IsInit);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) {
-    Value *Stored = Val;
-    if (UseRegMask && Ty->isIntegerTy()) {
-      auto [M1, M2] = ComputeSlotMasks(Ty, Index);
-      if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
-        Stored = B.CreateXor(Val, M1, "vm.reg.enc");
-      } else {
-        Value *X = B.CreateXor(Val, M1, "vm.reg.xor");
-        Stored = B.CreateAdd(X, M2, "vm.reg.enc");
-      }
-    }
-    B.CreateStore(Stored, Address(Ty, Index));
+    WriteRegCore(Ty, Index, Val, /*IsInit=*/false);
   };
+  auto EmitHomomorphicPair =
+      [&](unsigned Opcode, Type *Ty, Value *X0, Value *B0, Value *X1, Value *B1,
+          bool Diversify, uint64_t &DivSeedRef,
+          const std::array<int64_t, 16> *Avoid,
+          std::array<int64_t, 16> *OutCoeffs) -> std::pair<Value *, Value *> {
+    if (Opcode == Instruction::Add) {
+      Value *Sum = Diversify
+                       ? emitDiversifiedBinary(B, Instruction::Add, X0, X1,
+                                               DivSeedRef, Avoid, OutCoeffs,
+                                               P.EnableHandlerNonlinear,
+                                               &P.NonlinearDiversifiedHandlers,
+                                               /*FreezeOperands=*/true)
+                       : B.CreateAdd(X0, X1, "vm.aff.add");
+      Value *SumB = B.CreateAdd(B0, B1, "vm.aff.add.b");
+      return {Sum, SumB};
+    }
+    if (Opcode == Instruction::Sub) {
+      Value *Diff = Diversify
+                        ? emitDiversifiedBinary(B, Instruction::Sub, X0, X1,
+                                                DivSeedRef, Avoid, OutCoeffs,
+                                                P.EnableHandlerNonlinear,
+                                                &P.NonlinearDiversifiedHandlers,
+                                                /*FreezeOperands=*/true)
+                        : B.CreateSub(X0, X1, "vm.aff.sub");
+      Value *DiffB = B.CreateSub(B0, B1, "vm.aff.sub.b");
+      return {Diff, DiffB};
+    }
+    // Mul: A*x*y = A^{-1} * (X0 - B0) * (X1 - B1) (never decodes x, y, or xy).
+    Value *DX = B.CreateSub(X0, B0, "vm.aff.mul.dx");
+    Value *DY = B.CreateSub(X1, B1, "vm.aff.mul.dy");
+    Value *Prod = B.CreateMul(DX, DY, "vm.aff.mul.p");
+    Value *Scaled = B.CreateMul(Prod, AffAInv(Ty), "vm.aff.mul.s");
+    return {Scaled, ConstantInt::get(Ty, 0)};
+  };
+  auto EmitHomomorphicStore =
+      [&](unsigned Opcode, Type *Ty, Value *X0, Value *B0, Value *X1, Value *B1,
+          Value *DstIdx, bool Diversify, uint64_t &DivSeedRef,
+          const std::array<int64_t, 16> *Avoid,
+          std::array<int64_t, 16> *OutCoeffs) {
+        auto [Bd, CurStep] = BeginWriteB(Ty, DstIdx, /*IsInit=*/false);
+        auto [Res, ResB] = EmitHomomorphicPair(
+            Opcode, Ty, X0, B0, X1, B1, Diversify, DivSeedRef, Avoid, OutCoeffs);
+        Value *Xd =
+            (Opcode == Instruction::Mul)
+                ? B.CreateAdd(Res, Bd, "vm.aff.mul.fix")
+                : B.CreateAdd(Res, B.CreateSub(Bd, ResB, "vm.aff.fix.b"),
+                              Opcode == Instruction::Add ? "vm.aff.add.fix"
+                                                         : "vm.aff.sub.fix");
+        FinishWriteX(Ty, DstIdx, Xd, CurStep, /*AdvanceStep=*/true);
+      };
   auto Initialize = [&](Value *Source, Value *ValueToStore) {
     Register R = P.Registers.lookup(Source);
     uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
-    WriteReg(Source->getType(), B.getInt32(PhysIdx), ValueToStore);
+    WriteRegCore(Source->getType(), B.getInt32(PhysIdx), ValueToStore,
+                 /*IsInit=*/true);
   };
   auto EmitI32Param = [&](uint32_t V, const char *OpName,
                           const char *DecName) -> Value * {
@@ -1905,6 +2146,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
   }
   for (Constant *K : OrderedConstants) {
+    if (auto *CI = dyn_cast<ConstantInt>(K); CI && IsAffType(CI->getType())) {
+      auto *ITy = cast<IntegerType>(CI->getType());
+      unsigned Width = ITy->getBitWidth();
+      uint64_t Mask =
+          Width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Width) - 1);
+      uint64_t Scaled = (CI->getZExtValue() * AffA64) & Mask;
+      Value *ScaledVal = ConstantInt::get(ITy, Scaled);
+      if (P.EnableKeyedBytecode && CanBarrier &&
+          (Width == 8 || Width == 16 || Width == 32 || Width == 64)) {
+        ScaledVal = emitBlindedInt(B, ITy, Scaled, KeySeed, "vm.const.opaque",
+                                   "vm.const.dec");
+        ++P.BlindedVmConstants;
+      }
+      Register R = P.Registers.lookup(K);
+      uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
+      Value *IdxVal = B.getInt32(PhysIdx);
+      auto [BW, CurStep] = BeginWriteB(ITy, IdxVal, /*IsInit=*/true);
+      Value *EncConst = B.CreateAdd(ScaledVal, BW, "vm.aff.const");
+      FinishWriteX(ITy, IdxVal, EncConst, CurStep, /*AdvanceStep=*/false);
+      continue;
+    }
     Value *InitVal = K;
     if (P.EnableKeyedBytecode && CanBarrier) {
       if (auto *CI = dyn_cast<ConstantInt>(K)) {
@@ -2042,18 +2304,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     case Kind::SuperBranch:
     case Kind::SuperSelect: {
       Value *FirstVal = nullptr;
-      if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
+      Value *FirstB = nullptr;
+      bool FirstIsEnc = false;
+      if (H.K == Kind::SuperBinary && IsAffBinOp(H.Source)) {
+        Type *Ty = H.Source->getType();
+        auto [X0, B0] = ReadAff(Ty, Field(2));
+        auto [X1, B1] = ReadAff(Ty, Field(3));
+        std::tie(FirstVal, FirstB) = EmitHomomorphicPair(
+            H.Source->getOpcode(), Ty, X0, B0, X1, B1, H.DiversifyFirst,
+            DivSeed, nullptr, nullptr);
+        FirstIsEnc = true;
+      } else if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
         Value *Op0 = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
         Value *Op1 = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
         FirstVal = emitDiversifiedBinary(B, H.Source->getOpcode(), Op0, Op1,
                                          DivSeed, nullptr, nullptr,
                                          P.EnableHandlerNonlinear,
-                                         &P.NonlinearDiversifiedHandlers);
+                                         &P.NonlinearDiversifiedHandlers,
+                                         P.EnableOpaqueDispatch);
       } else if (H.CubicICmp) {
         auto *Cmp = cast<ICmpInst>(H.Source);
-        Value *Op0 = ReadReg(Cmp->getOperand(0)->getType(), Field(2));
-        Value *Op1 = ReadReg(Cmp->getOperand(1)->getType(), Field(3));
-        FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed);
+        Type *OpTy = Cmp->getOperand(0)->getType();
+        if (IsAffEqCmp(Cmp)) {
+          auto [X0, B0] = ReadAff(OpTy, Field(2));
+          auto [X1, B1] = ReadAff(OpTy, Field(3));
+          Value *L = B.CreateAdd(X0, B1, "vm.aff.cmpl");
+          Value *R = B.CreateAdd(X1, B0, "vm.aff.cmpr");
+          FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), L, R, DivSeed,
+                                     /*FreezeOperands=*/true);
+        } else {
+          Value *Op0 = ReadReg(OpTy, Field(2));
+          Value *Op1 = ReadReg(OpTy, Field(3));
+          FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed,
+                                     P.EnableOpaqueDispatch);
+        }
+      } else if (IsAffEqCmp(H.Source)) {
+        auto *Cmp = cast<ICmpInst>(H.Source);
+        Type *OpTy = Cmp->getOperand(0)->getType();
+        auto [X0, B0] = ReadAff(OpTy, Field(2));
+        auto [X1, B1] = ReadAff(OpTy, Field(3));
+        Value *L = B.CreateAdd(X0, B1, "vm.aff.cmpl");
+        Value *R = B.CreateAdd(X1, B0, "vm.aff.cmpr");
+        FirstVal = B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
       } else {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
@@ -2065,35 +2357,69 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         FirstVal = First;
       }
       if (H.K == Kind::SuperBinary) {
-        Value *Other = ReadReg(H.Second->getType(), Field(4));
-        Value *ResVal = nullptr;
-        if (H.DiversifySecond) {
-          Value *LHS = (H.Forward == 0) ? FirstVal : Other;
-          Value *RHS = (H.Forward == 0) ? Other : FirstVal;
-          ResVal = emitDiversifiedBinary(B, H.Second->getOpcode(), LHS, RHS,
-                                         DivSeed, nullptr, nullptr,
-                                         P.EnableHandlerNonlinear,
-                                         &P.NonlinearDiversifiedHandlers);
+        if (IsAffBinOp(H.Second)) {
+          Type *Ty = H.Second->getType();
+          Value *FX = FirstIsEnc ? FirstVal
+                                 : B.CreateMul(FirstVal, AffA(Ty), "vm.aff.enc.m");
+          Value *FB = FirstIsEnc ? FirstB : ConstantInt::get(Ty, 0);
+          auto [OX, OB] = ReadAff(Ty, Field(4));
+          Value *LX = (H.Forward == 0) ? FX : OX;
+          Value *LB = (H.Forward == 0) ? FB : OB;
+          Value *RX = (H.Forward == 0) ? OX : FX;
+          Value *RB = (H.Forward == 0) ? OB : FB;
+          EmitHomomorphicStore(H.Second->getOpcode(), Ty, LX, LB, RX, RB,
+                               Field(1), H.DiversifySecond, DivSeed, nullptr,
+                               nullptr);
+        } else {
+          Value *FPlain =
+              FirstIsEnc
+                  ? B.CreateMul(
+                        B.CreateSub(FirstVal, FirstB, "vm.aff.dec.s"),
+                        AffAInv(H.Source->getType()), "vm.aff.dec")
+                  : FirstVal;
+          Value *Other = ReadReg(H.Second->getType(), Field(4));
+          Value *ResVal = nullptr;
+          if (H.DiversifySecond) {
+            Value *LHS = (H.Forward == 0) ? FPlain : Other;
+            Value *RHS = (H.Forward == 0) ? Other : FPlain;
+            ResVal = emitDiversifiedBinary(B, H.Second->getOpcode(), LHS, RHS,
+                                           DivSeed, nullptr, nullptr,
+                                           P.EnableHandlerNonlinear,
+                                           &P.NonlinearDiversifiedHandlers,
+                                           P.EnableOpaqueDispatch);
+          } else {
+            Instruction *Second = H.Second->clone();
+            Second->setDebugLoc(DebugLoc());
+            Second->dropDbgRecords();
+            Second->setOperand(H.Forward, FPlain);
+            Second->setOperand(1 - H.Forward, Other);
+            B.Insert(Second);
+            ResVal = Second;
+          }
+          WriteReg(H.Second->getType(), Field(1), ResVal);
+        }
+        Next = FallthroughNext();
+      } else if (H.K == Kind::SuperSelect) {
+        Type *SelTy = H.Second->getType();
+        if (IsAffType(SelTy)) {
+          auto [TX, TB] = ReadAff(SelTy, Field(4));
+          auto [FX, FB] = ReadAff(SelTy, Field(5));
+          Value *DstIdx = Field(1);
+          auto [Bd, CurStep] = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
+          Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), Bd, "vm.aff.ta");
+          Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), Bd, "vm.aff.fa");
+          Value *Sel = B.CreateSelect(FirstVal, TA, FA, "vm.aff.sel");
+          FinishWriteX(SelTy, DstIdx, Sel, CurStep, /*AdvanceStep=*/true);
         } else {
           Instruction *Second = H.Second->clone();
           Second->setDebugLoc(DebugLoc());
           Second->dropDbgRecords();
-          Second->setOperand(H.Forward, FirstVal);
-          Second->setOperand(1 - H.Forward, Other);
+          Second->setOperand(0, FirstVal);
+          Second->setOperand(1, ReadReg(SelTy, Field(4)));
+          Second->setOperand(2, ReadReg(SelTy, Field(5)));
           B.Insert(Second);
-          ResVal = Second;
+          WriteReg(SelTy, Field(1), Second);
         }
-        WriteReg(H.Second->getType(), Field(1), ResVal);
-        Next = FallthroughNext();
-      } else if (H.K == Kind::SuperSelect) {
-        Instruction *Second = H.Second->clone();
-        Second->setDebugLoc(DebugLoc());
-        Second->dropDbgRecords();
-        Second->setOperand(0, FirstVal);
-        Second->setOperand(1, ReadReg(H.Second->getType(), Field(4)));
-        Second->setOperand(2, ReadReg(H.Second->getType(), Field(5)));
-        B.Insert(Second);
-        WriteReg(H.Second->getType(), Field(1), Second);
         Next = FallthroughNext();
       } else if (P.EnableOpaqueDispatch) {
         Value *TruePC = Field(4);
@@ -2123,6 +2449,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::Operation: {
+      if (IsAffBinOp(H.Source)) {
+        Type *Ty = H.Source->getType();
+        auto [X0, B0] = ReadAff(Ty, Field(2));
+        auto [X1, B1] = ReadAff(Ty, Field(3));
+        const std::array<int64_t, 16> *Avoid =
+            (H.DiversifyFirst && H.Variant > 0 && HasCoeffs[H.PrimaryHandler])
+                ? &HandlerCoeffs[H.PrimaryHandler]
+                : nullptr;
+        EmitHomomorphicStore(
+            H.Source->getOpcode(), Ty, X0, B0, X1, B1, Field(1),
+            H.DiversifyFirst, DivSeed, Avoid,
+            H.DiversifyFirst ? &HandlerCoeffs[HIdx] : nullptr);
+        if (H.DiversifyFirst)
+          HasCoeffs[HIdx] = true;
+        Next = FallthroughNext();
+        break;
+      }
       if (H.DiversifyFirst) {
         Value *LHS = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
         Value *RHS = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
@@ -2134,7 +2477,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                            DivSeed, Avoid,
                                            &HandlerCoeffs[HIdx],
                                            P.EnableHandlerNonlinear,
-                                           &P.NonlinearDiversifiedHandlers);
+                                           &P.NonlinearDiversifiedHandlers,
+                                           P.EnableOpaqueDispatch);
         HasCoeffs[HIdx] = true;
         WriteReg(H.Source->getType(), Field(1), Res);
         Next = FallthroughNext();
@@ -2142,10 +2486,50 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       if (H.CubicICmp) {
         auto *Cmp = cast<ICmpInst>(H.Source);
-        Value *LHS = ReadReg(Cmp->getOperand(0)->getType(), Field(2));
-        Value *RHS = ReadReg(Cmp->getOperand(1)->getType(), Field(3));
-        Value *Res = emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS, DivSeed);
+        Type *OpTy = Cmp->getOperand(0)->getType();
+        Value *Res = nullptr;
+        if (IsAffEqCmp(Cmp)) {
+          auto [X0, B0] = ReadAff(OpTy, Field(2));
+          auto [X1, B1] = ReadAff(OpTy, Field(3));
+          Value *L = B.CreateAdd(X0, B1, "vm.aff.cmpl");
+          Value *R = B.CreateAdd(X1, B0, "vm.aff.cmpr");
+          Res = emitCubicEqICmp(B, Cmp->getPredicate(), L, R, DivSeed,
+                                /*FreezeOperands=*/true);
+        } else {
+          Value *LHS = ReadReg(OpTy, Field(2));
+          Value *RHS = ReadReg(OpTy, Field(3));
+          Res = emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS, DivSeed,
+                                P.EnableOpaqueDispatch);
+        }
         WriteReg(Cmp->getType(), Field(1), Res);
+        Next = FallthroughNext();
+        break;
+      }
+      if (IsAffEqCmp(H.Source)) {
+        auto *Cmp = cast<ICmpInst>(H.Source);
+        Type *OpTy = Cmp->getOperand(0)->getType();
+        auto [X0, B0] = ReadAff(OpTy, Field(2));
+        auto [X1, B1] = ReadAff(OpTy, Field(3));
+        Value *L = B.CreateAdd(X0, B1, "vm.aff.cmpl");
+        Value *R = B.CreateAdd(X1, B0, "vm.aff.cmpr");
+        Value *Res = B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
+        WriteReg(Cmp->getType(), Field(1), Res);
+        Next = FallthroughNext();
+        break;
+      }
+      if (auto *Sel = dyn_cast<SelectInst>(H.Source);
+          Sel && IsAffType(Sel->getType()) &&
+          Sel->getCondition()->getType()->isIntegerTy(1)) {
+        Type *SelTy = Sel->getType();
+        Value *Cond = ReadReg(Sel->getCondition()->getType(), Field(2));
+        auto [TX, TB] = ReadAff(SelTy, Field(3));
+        auto [FX, FB] = ReadAff(SelTy, Field(4));
+        Value *DstIdx = Field(1);
+        auto [Bd, CurStep] = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
+        Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), Bd, "vm.aff.ta");
+        Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), Bd, "vm.aff.fa");
+        Value *Res = B.CreateSelect(Cond, TA, FA, "vm.aff.sel");
+        FinishWriteX(SelTy, DstIdx, Res, CurStep, /*AdvanceStep=*/true);
         Next = FallthroughNext();
         break;
       }
@@ -2167,8 +2551,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::Copy: {
-      Value *V = ReadReg(H.Ty, Field(2));
-      WriteReg(H.Ty, Field(1), V);
+      if (IsAffType(H.Ty)) {
+        auto [SX, SB] = ReadAff(H.Ty, Field(2));
+        Value *DstIdx = Field(1);
+        auto [Bd, CurStep] = BeginWriteB(H.Ty, DstIdx, /*IsInit=*/false);
+        Value *DX = B.CreateAdd(B.CreateSub(SX, SB, "vm.aff.cps"), Bd, "vm.aff.cp");
+        FinishWriteX(H.Ty, DstIdx, DX, CurStep, /*AdvanceStep=*/true);
+      } else {
+        Value *V = ReadReg(H.Ty, Field(2));
+        WriteReg(H.Ty, Field(1), V);
+      }
       Next = FallthroughNext();
       break;
     }
@@ -2183,12 +2575,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::SwitchCase: {
-      Value *Selector = ReadReg(H.Ty, Field(2));
+      Value *Selector = nullptr;
+      Value *SelB = nullptr;
+      if (IsAffType(H.Ty)) {
+        std::tie(Selector, SelB) = ReadAff(H.Ty, Field(2));
+      } else {
+        Selector = ReadReg(H.Ty, Field(2));
+      }
       Value *Low = B.CreateZExt(Field(3), B.getInt64Ty());
       Value *High = B.CreateZExt(Field(4), B.getInt64Ty());
       Value *Bits = B.CreateOr(Low, B.CreateShl(High, B.getInt64(32)));
       Value *Immediate = B.CreateZExtOrTrunc(Bits, H.Ty);
-      Value *Matches = B.CreateICmpEQ(Selector, Immediate);
+      if (SelB)
+        Immediate = B.CreateAdd(Immediate, SelB, "vm.aff.sw.imm");
+      Value *Matches =
+          (P.EnableHandlerNonlinear && P.EnableOpaqueDispatch &&
+           H.Ty->isIntegerTy() &&
+           cast<IntegerType>(H.Ty)->getBitWidth() >= 8 &&
+           cast<IntegerType>(H.Ty)->getBitWidth() <= 64)
+              ? emitCubicEqICmp(B, ICmpInst::ICMP_EQ, Selector, Immediate,
+                                DivSeed, /*FreezeOperands=*/true)
+              : B.CreateICmpEQ(Selector, Immediate);
       Value *MatchPC = Field(5);
       Value *MissPC = Field(6);
       Next = SelectPC(Matches, MatchPC, MissPC);
@@ -2204,11 +2611,29 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             continue;
           uint64_t Bytes =
               DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
-          if (Bytes == 0)
-            continue;
-          B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
-                               B.getInt8(0), ConstantInt::get(I64, Bytes),
-                               /*IsVolatile=*/true);
+          if (Bytes != 0) {
+            B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
+                                 B.getInt8(0), ConstantInt::get(I64, Bytes),
+                                 /*IsVolatile=*/true);
+          }
+          if (NonceStorage[PoolIdx]) {
+            uint64_t NBytes =
+                DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
+            if (NBytes != 0) {
+              B.CreateMemSetInline(NonceStorage[PoolIdx],
+                                   NonceStorage[PoolIdx]->getAlign(),
+                                   B.getInt8(0), ConstantInt::get(I64, NBytes),
+                                   /*IsVolatile=*/true);
+            }
+          }
+        }
+        if (StepCell) {
+          uint64_t SBytes = DL.getTypeAllocSize(StepCell->getAllocatedType());
+          if (SBytes != 0) {
+            B.CreateMemSetInline(StepCell, StepCell->getAlign(), B.getInt8(0),
+                                 ConstantInt::get(I64, SBytes),
+                                 /*IsVolatile=*/true);
+          }
         }
       }
       if (RetVal)
