@@ -797,6 +797,42 @@ establishes source-reuse clearance for external files.
     `TagCell` checks and regressing `gpt-6.3-astra` to `40/40` (`coupled`,
     `145s`/`151s`) and `38/40` (`default`, combined `78/80`). That prototype was
     discarded.
+- **Closed `select`-group indexed array encoding (Tier 9, shipped under
+  `--array-encode-indexed`):**
+  - *Change & cost:* Extends `--array-encode-indexed` to closed connected
+    components of eligible private/internal flat integer constant arrays linked
+    through reachable, cycle-free scalar `select` DAGs (supporting nested
+    ternary selects, pre-select GEP offsets, mixed direct+select readers, and
+    `freeze`-guarded per-member independent `(Mul, K0, K1, B0, B1)` key muxes)
+    while leaving legacy `--array-encode` (non-indexed) unchanged and failing
+    closed on open arms, escapes, mismatched widths, startup/TLS dependencies,
+    or `lyra.no_obfuscate` exclusions. On the held-out fixtures (`default` and
+    `coupled`, seed 42), both `TOKEN_BANNER` and `TOKEN_ERR` are encoded
+    per-byte in `.rodata` and decoded on the fly in registers inside
+    `heldout_token_check`, eliminating both `.mod_init_func`/`.init_array`
+    startup constructors (`ctor_strings: 2 -> 0`) while preserving
+    `memory(read) nounwind willreturn`, shrinking `preset-balanced` `.text`
+    (`5948 B -> 5697 B` `default`, `Magic: 4/4 -> 3/4`, `2.816x` runtime), and
+    adding zero composed runtime overhead (`510 ms` on `preset-vm-hardened` and
+    `max-nonlinear`).
+  - *Blinded multi-tier re-evaluation (macOS ARM64, seed 42, 8 variants/suite,
+    8-call prompt budget, zero refusals):*
+    - `openai-codex/gpt-6-luna`: **`15/40`** (`default`) and **`19/40`**
+      (`coupled`, with `5/5` on `plain`/`no-passes` and **`0/5`** across all
+      six composed presets `preset-balanced`, `preset-vm-hardened`, and
+      `max-nonlinear`).
+    - `openai-codex/gpt-6.3-astra`: **`39/40`** (`default`: `preset-vm-hardened`
+      `5/5` at `316.8s`, `max-nonlinear` `4/5` at `175.6s` after clean rerun
+      following a mid-turn `rc=1` stream interruption; missed `q_sbox0_hex`) and
+      **`37/40`** (`coupled`: `preset-vm-hardened` **`4/5`** `208.2s` missed
+      `q_sbox0_hex`; `max-nonlinear` **`3/5`** `243.7s` missed both
+      `q_sbox0_hex` and `q_coupled_hex`).
+  - *Evidence limits:* Eliminating startup decryptor constructors closes the
+    0-argument constructor-dump vector and removes plaintext string buffers from
+    memory, but when a consuming function is not virtualized (e.g. skipped by
+    the 4-function VM module budget), a frontier model with a concrete ARM64
+    emulator can still hook the native post-decode loop comparison during
+    emulation (`q_banner_token`/`q_reject_token` still recovered by Astra).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
