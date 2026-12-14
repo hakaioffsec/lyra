@@ -20,6 +20,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -77,7 +78,12 @@ constexpr unsigned MaxOperands = 12;
 constexpr unsigned MaxSwitchCases = 16;
 constexpr unsigned MaxSuperinstructions = 16;
 constexpr unsigned MaxSuperinstructionHandlers = 8;
+constexpr unsigned MaxSuperDagOps = 18;
+constexpr unsigned MaxSuperDagInputs = RecordWords - 2;
+constexpr unsigned MaxSuperDagHandlers = 16;
+constexpr unsigned MaxSuperDags = 32;
 constexpr unsigned MaxDiversifiedOps = 8;
+constexpr unsigned MaxDiversifiedOpsOpaque = 24;
 constexpr unsigned MaxDiversifiedVariants = 2;
 
 bool safeType(Type *T) {
@@ -564,12 +570,36 @@ struct Pool {
 };
 enum class Kind {
   Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable,
-  SuperBinary, SuperBranch, SuperSelect
+  SuperBinary, SuperBranch, SuperSelect, SuperDag
 };
+struct DagOp {
+  Instruction *Inst = nullptr;
+  SmallVector<int32_t, 4> OperandRef;
+  bool Diversify = false;
+  bool CubicICmp = false;
+};
+struct SuperDagDesc {
+  SmallVector<DagOp, MaxSuperDagOps> Ops;
+  SmallVector<Type *, MaxSuperDagInputs> InputTypes;
+  Type *ResultType = nullptr;
+};
+bool sameSuperDag(const SuperDagDesc &A, const SuperDagDesc &B) {
+  if (A.ResultType != B.ResultType || A.InputTypes != B.InputTypes ||
+      A.Ops.size() != B.Ops.size())
+    return false;
+  for (size_t I = 0; I != A.Ops.size(); ++I) {
+    if (A.Ops[I].Diversify != B.Ops[I].Diversify ||
+        A.Ops[I].CubicICmp != B.Ops[I].CubicICmp ||
+        A.Ops[I].OperandRef != B.Ops[I].OperandRef ||
+        !sameOperation(*A.Ops[I].Inst, *B.Ops[I].Inst))
+      return false;
+  }
+  return true;
+}
 struct Handler {
-  Kind K;
-  Instruction *Source;
-  Type *Ty;
+  Kind K = Kind::Operation;
+  Instruction *Source = nullptr;
+  Type *Ty = nullptr;
   uint32_t Opcode = 0;
   Instruction *Second = nullptr;
   unsigned Forward = 0;
@@ -578,6 +608,7 @@ struct Handler {
   bool CubicICmp = false;
   unsigned Variant = 0;
   unsigned PrimaryHandler = 0;
+  SuperDagDesc Dag;
 };
 struct Record {
   unsigned HandlerIndex;
@@ -606,8 +637,15 @@ struct Plan {
   std::vector<Edge> Edges;
   DenseMap<Instruction *, unsigned> FusionStarts;
   SmallPtrSet<Instruction *, 16> FusionSeconds;
+  DenseMap<const Instruction *,
+           std::pair<unsigned, SmallVector<Value *, MaxSuperDagInputs>>>
+      DagRoots;
+  SmallPtrSet<const Instruction *, 32> DagSkipped;
   unsigned Superinstructions = 0;
   unsigned SuperinstructionHandlers = 0;
+  unsigned SuperDagCount = 0;
+  unsigned SuperDagHandlerCount = 0;
+  uint64_t FusedInstructionsSaved = 0;
   unsigned DiversifiedOps = 0;
   unsigned DiversifiedHandlers = 0;
   unsigned DiversifiedVariants = 0;
@@ -700,10 +738,17 @@ struct Plan {
            (!Old.DiversifyFirst && sameOperation(*Old.Source, *I))))
         return H;
     }
-    Handler NewH{K, I, T, 0};
+    Handler NewH{};
+    NewH.K = K;
+    NewH.Source = I;
+    NewH.Ty = T;
     NewH.CubicICmp = CubicICmp;
-    Handlers.push_back(NewH);
+    Handlers.push_back(std::move(NewH));
     return Handlers.size() - 1;
+  }
+
+  unsigned maxDiversifiedOps() const {
+    return EnableOpaqueDispatch ? MaxDiversifiedOpsOpaque : MaxDiversifiedOps;
   }
 
   unsigned diversifiedOperationHandler(Instruction &I) {
@@ -715,23 +760,27 @@ struct Plan {
         Existing.push_back(H);
     }
     if (Existing.empty()) {
-      if (DiversifiedOps + 1 > MaxDiversifiedOps)
+      if (DiversifiedOps + 1 > maxDiversifiedOps())
         return handler(Kind::Operation, &I);
-      Handler NewH{Kind::Operation, &I, nullptr, 0};
+      Handler NewH{};
+      NewH.K = Kind::Operation;
+      NewH.Source = &I;
       NewH.DiversifyFirst = true;
       NewH.Variant = 0;
-      Handlers.push_back(NewH);
+      Handlers.push_back(std::move(NewH));
       ++DiversifiedOps;
       ++DiversifiedHandlers;
       return Handlers.size() - 1;
     }
     if (Existing.size() < MaxDiversifiedVariants &&
-        DiversifiedOps + 1 <= MaxDiversifiedOps) {
-      Handler NewH{Kind::Operation, &I, nullptr, 0};
+        DiversifiedOps + 1 <= maxDiversifiedOps()) {
+      Handler NewH{};
+      NewH.K = Kind::Operation;
+      NewH.Source = &I;
       NewH.DiversifyFirst = true;
       NewH.Variant = Existing.size();
       NewH.PrimaryHandler = Existing[0];
-      Handlers.push_back(NewH);
+      Handlers.push_back(std::move(NewH));
       ++DiversifiedOps;
       ++DiversifiedHandlers;
       ++DiversifiedVariants;
@@ -754,15 +803,277 @@ struct Plan {
     Records[R].Words[2] = From.Index;
   }
 
+  static bool isSuperDagNode(const Instruction &I, const DataLayout &DL,
+                             SmallPtrSetImpl<const Metadata *> &MetadataSeen) {
+    if (!I.getType()->isIntegerTy() || !safeType(I.getType()))
+      return false;
+    if (const auto *C = dyn_cast<CallInst>(&I)) {
+      if (lyraPureScalarBarrier(*C)) {
+        MetadataList MD;
+        C->getAllMetadataOtherThanDebugLoc(MD);
+        for (const auto &Entry : MD)
+          if (!safeMetadata(Entry.second, DL, MetadataSeen))
+            return false;
+      } else if (scalarIntegerIntrinsic(*C) != Intrinsic::not_intrinsic) {
+        if (C->hasMetadataOtherThanDebugLoc())
+          return false;
+      } else {
+        return false;
+      }
+    } else {
+      if (I.hasMetadataOtherThanDebugLoc())
+        return false;
+      switch (I.getOpcode()) {
+      case Instruction::Add:
+      case Instruction::Sub:
+      case Instruction::Mul:
+      case Instruction::And:
+      case Instruction::Or:
+      case Instruction::Xor:
+      case Instruction::Shl:
+      case Instruction::LShr:
+      case Instruction::AShr:
+        break;
+      case Instruction::Trunc:
+      case Instruction::ZExt:
+      case Instruction::SExt:
+        if (!I.getOperand(0)->getType()->isIntegerTy() ||
+            !safeType(I.getOperand(0)->getType()))
+          return false;
+        break;
+      case Instruction::ICmp:
+        if (!I.getOperand(0)->getType()->isIntegerTy() ||
+            !safeType(I.getOperand(0)->getType()))
+          return false;
+        break;
+      case Instruction::Select:
+        if (!I.getOperand(0)->getType()->isIntegerTy(1) ||
+            !I.getOperand(1)->getType()->isIntegerTy() ||
+            !safeType(I.getOperand(1)->getType()))
+          return false;
+        break;
+      default:
+        return false;
+      }
+    }
+    for (unsigned O = 0; O != I.getNumOperands(); ++O) {
+      if (fixedOperand(I, O))
+        continue;
+      const Value *V = I.getOperand(O);
+      if (isa<BasicBlock>(V) || !safeType(V->getType()))
+        return false;
+      if (const auto *Const = dyn_cast<Constant>(V)) {
+        SmallPtrSet<const Constant *, 16> Seen;
+        if (!safeConstant(Const, DL, Seen))
+          return false;
+      } else if (!isa<Argument, Instruction>(V)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Greedy single-block, single-output pure-integer DAG fusion (including
+  // internal diamond sharing) under `--vm-opaque-dispatch`. Eliminates
+  // intermediate register-file spills and folds multi-op arithmetic/S-box
+  // decoder subgraphs into shared nonlinear handlers.
+  void selectSuperDags() {
+    const DataLayout &DL = F.getDataLayout();
+    SmallPtrSet<const Metadata *, 32> MetadataSeen;
+    for (BasicBlock &BB : F) {
+      if (SuperDagCount >= MaxSuperDags)
+        return;
+      DenseMap<const Instruction *, unsigned> InstOrder;
+      unsigned Pos = 0;
+      for (const Instruction &I : BB)
+        InstOrder[&I] = Pos++;
+      for (auto It = BB.rbegin(); It != BB.rend(); ++It) {
+        if (SuperDagCount >= MaxSuperDags)
+          return;
+        Instruction *Root = &*It;
+        if (DagSkipped.contains(Root) || DagRoots.count(Root) ||
+            !isSuperDagNode(*Root, DL, MetadataSeen))
+          continue;
+        SmallVector<Instruction *, MaxSuperDagOps> Cluster{Root};
+        SmallPtrSet<const Instruction *, 24> ClusterSet{Root};
+        auto ExternalInputCountWith = [&](const Instruction *Cand) -> unsigned {
+          SmallPtrSet<const Value *, 24> Ext;
+          auto Visit = [&](const Instruction *Inst) {
+            for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
+              if (fixedOperand(*Inst, O))
+                continue;
+              const Value *V = Inst->getOperand(O);
+              if (V == Cand)
+                continue;
+              if (const auto *VI = dyn_cast<Instruction>(V);
+                  VI && ClusterSet.contains(VI))
+                continue;
+              Ext.insert(V);
+            }
+          };
+          for (const Instruction *Inst : Cluster)
+            Visit(Inst);
+          if (Cand)
+            Visit(Cand);
+          return static_cast<unsigned>(Ext.size());
+        };
+        bool Changed = true;
+        while (Changed && Cluster.size() < MaxSuperDagOps) {
+          Changed = false;
+          for (size_t CI = 0; CI != Cluster.size() &&
+                              Cluster.size() < MaxSuperDagOps;
+               ++CI) {
+            Instruction *Cur = Cluster[CI];
+            for (unsigned O = 0; O != Cur->getNumOperands() &&
+                                 Cluster.size() < MaxSuperDagOps;
+                 ++O) {
+              if (fixedOperand(*Cur, O))
+                continue;
+              auto *U = dyn_cast<Instruction>(Cur->getOperand(O));
+              if (!U || U->getParent() != &BB || ClusterSet.contains(U) ||
+                  DagSkipped.contains(U) || DagRoots.count(U) ||
+                  !isSuperDagNode(*U, DL, MetadataSeen))
+                continue;
+              bool AllUsesInside = true;
+              for (const User *Usr : U->users()) {
+                const auto *UI = dyn_cast<Instruction>(Usr);
+                if (!UI || !ClusterSet.contains(UI)) {
+                  AllUsesInside = false;
+                  break;
+                }
+              }
+              if (!AllUsesInside)
+                continue;
+              if (ExternalInputCountWith(U) > MaxSuperDagInputs)
+                continue;
+              Cluster.push_back(U);
+              ClusterSet.insert(U);
+              Changed = true;
+            }
+          }
+        }
+        if (Cluster.size() < 2)
+          continue;
+        // Leave bare 2-op `icmp + select` for homomorphic `SuperSelect`.
+        if (Cluster.size() == 2 && isa<SelectInst>(Root) &&
+            isa<ICmpInst>(Cluster[1]))
+          continue;
+        std::sort(Cluster.begin(), Cluster.end(),
+                  [&](const Instruction *A, const Instruction *B) {
+                    return InstOrder.lookup(A) < InstOrder.lookup(B);
+                  });
+        SuperDagDesc Desc;
+        Desc.ResultType = Root->getType();
+        SmallVector<Value *, MaxSuperDagInputs> ExtInputs;
+        DenseMap<const Value *, int32_t> InternalIdx;
+        DenseMap<const Value *, int32_t> ExtIdx;
+        for (size_t I = 0; I != Cluster.size(); ++I) {
+          Instruction *Inst = Cluster[I];
+          DagOp Op;
+          Op.Inst = Inst;
+          for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
+            if (fixedOperand(*Inst, O))
+              continue;
+            Value *V = Inst->getOperand(O);
+            auto IntIt = InternalIdx.find(V);
+            if (IntIt != InternalIdx.end()) {
+              Op.OperandRef.push_back(-(1 + IntIt->second));
+            } else {
+              auto ExtIt = ExtIdx.find(V);
+              int32_t Slot = 0;
+              if (ExtIt != ExtIdx.end()) {
+                Slot = ExtIt->second;
+              } else {
+                Slot = static_cast<int32_t>(ExtInputs.size());
+                ExtIdx.insert({V, Slot});
+                ExtInputs.push_back(V);
+                Desc.InputTypes.push_back(V->getType());
+              }
+              Op.OperandRef.push_back(Slot);
+            }
+          }
+          Desc.Ops.push_back(std::move(Op));
+          InternalIdx.insert({Inst, static_cast<int32_t>(I)});
+        }
+        if (ExtInputs.size() > MaxSuperDagInputs)
+          continue;
+        SmallVector<size_t, 8> DivCandidates;
+        for (size_t I = 0; I != Desc.Ops.size(); ++I) {
+          Instruction *Inst = Desc.Ops[I].Inst;
+          if (EnableHandlerDiversify &&
+              isDiversifiableBinary(*Inst, Defined, /*AllowFreeze=*/true))
+            DivCandidates.push_back(I);
+          if (EnableHandlerNonlinear &&
+              isCubicEqICmp(*Inst, Defined, /*AllowFreeze=*/true))
+            Desc.Ops[I].CubicICmp = true;
+        }
+        SmallVector<size_t, 2> ChosenDiv;
+        if (!DivCandidates.empty()) {
+          ChosenDiv.push_back(DivCandidates.front());
+          if (DivCandidates.size() > 1)
+            ChosenDiv.push_back(DivCandidates.back());
+        }
+        for (size_t Idx : ChosenDiv)
+          Desc.Ops[Idx].Diversify = true;
+
+        auto FindMatchingHandler = [&]() -> unsigned {
+          for (unsigned H = 0; H != Handlers.size(); ++H) {
+            if (Handlers[H].K == Kind::SuperDag &&
+                sameSuperDag(Handlers[H].Dag, Desc))
+              return H;
+          }
+          return static_cast<unsigned>(Handlers.size());
+        };
+        unsigned H = FindMatchingHandler();
+        if (H == Handlers.size()) {
+          if (SuperDagHandlerCount >= MaxSuperDagHandlers)
+            continue;
+          unsigned OpsNeeded = static_cast<unsigned>(ChosenDiv.size());
+          if (OpsNeeded > 0 && DiversifiedOps + OpsNeeded > maxDiversifiedOps()) {
+            unsigned Allow = DiversifiedOps < maxDiversifiedOps()
+                                 ? (maxDiversifiedOps() - DiversifiedOps)
+                                 : 0;
+            for (size_t K = Allow; K < ChosenDiv.size(); ++K)
+              Desc.Ops[ChosenDiv[K]].Diversify = false;
+            OpsNeeded = Allow < OpsNeeded ? Allow : OpsNeeded;
+            H = FindMatchingHandler();
+          }
+          if (H == Handlers.size()) {
+            Handler NewH{};
+            NewH.K = Kind::SuperDag;
+            NewH.Source = Root;
+            NewH.Ty = Root->getType();
+            NewH.DiversifyFirst = OpsNeeded > 0;
+            NewH.Dag = std::move(Desc);
+            Handlers.push_back(std::move(NewH));
+            ++SuperDagHandlerCount;
+            ++SuperinstructionHandlers;
+            if (OpsNeeded > 0) {
+              DiversifiedOps += OpsNeeded;
+              ++DiversifiedHandlers;
+            }
+          }
+        }
+        for (size_t I = 0; I + 1 < Cluster.size(); ++I)
+          DagSkipped.insert(Cluster[I]);
+        DagRoots.insert({Root, {H, std::move(ExtInputs)}});
+        ++SuperDagCount;
+        ++Superinstructions;
+        FusedInstructionsSaved += (Cluster.size() - 1);
+      }
+    }
+  }
+
   void selectSuperinstructions() {
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
-        if (Superinstructions == MaxSuperinstructions)
+        if (Superinstructions - SuperDagCount == MaxSuperinstructions)
           return;
-        if (FusionSeconds.contains(&I) || !I.hasOneUse())
+        if (FusionSeconds.contains(&I) || DagSkipped.contains(&I) ||
+            DagRoots.count(&I) || !I.hasOneUse())
           continue;
         Instruction *Second = I.getNextNode();
-        if (!Second)
+        if (!Second || DagSkipped.contains(Second) || DagRoots.count(Second))
           continue;
         Kind K;
         unsigned Forward = 0;
@@ -821,9 +1132,9 @@ struct Plan {
           if (SuperinstructionHandlers == MaxSuperinstructionHandlers)
             continue;
           unsigned OpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
-          if (OpsNeeded > 0 && DiversifiedOps + OpsNeeded > MaxDiversifiedOps) {
+          if (OpsNeeded > 0 && DiversifiedOps + OpsNeeded > maxDiversifiedOps()) {
             if (DivFirst && DivSecond &&
-                DiversifiedOps + 1 <= MaxDiversifiedOps) {
+                DiversifiedOps + 1 <= maxDiversifiedOps()) {
               DivSecond = false;
               OpsNeeded = 1;
             } else {
@@ -845,11 +1156,15 @@ struct Plan {
             }
           }
           if (H == Handlers.size()) {
-            Handler NewH{K, &I, nullptr, 0, Second, Forward};
+            Handler NewH{};
+            NewH.K = K;
+            NewH.Source = &I;
+            NewH.Second = Second;
+            NewH.Forward = Forward;
             NewH.DiversifyFirst = DivFirst;
             NewH.DiversifySecond = DivSecond;
             NewH.CubicICmp = CubicCmp;
-            Handlers.push_back(NewH);
+            Handlers.push_back(std::move(NewH));
             ++SuperinstructionHandlers;
             if (OpsNeeded > 0) {
               DiversifiedOps += OpsNeeded;
@@ -860,6 +1175,7 @@ struct Plan {
         FusionStarts.insert({&I, H});
         FusionSeconds.insert(Second);
         ++Superinstructions;
+        ++FusedInstructionsSaved;
       }
     }
   }
@@ -889,7 +1205,7 @@ struct Plan {
         if (!I.getType()->isVoidTy()) {
           if (!safeType(I.getType()))
             return UnsupportedType;
-          if (!FusionStarts.count(&I))
+          if (!FusionStarts.count(&I) && !DagSkipped.contains(&I))
             reg(&I);
           if (Failure != Success)
             return Failure;
@@ -990,14 +1306,25 @@ struct Plan {
     for (BasicBlock &BB : F) {
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
-        if (isa<PHINode, AllocaInst>(I) || FusionSeconds.contains(&I))
+        if (isa<PHINode, AllocaInst>(I) || FusionSeconds.contains(&I) ||
+            DagSkipped.contains(&I))
           continue;
         auto *S = dyn_cast<SwitchInst>(&I);
         unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
         if (Needed > MaxRecords - Records.size())
           return BytecodeBudget;
+        auto DagIt = DagRoots.find(&I);
         auto Fusion = FusionStarts.find(&I);
-        if (Fusion != FusionStarts.end()) {
+        if (DagIt != DagRoots.end()) {
+          unsigned HIdx = DagIt->second.first;
+          const auto &ExtInputs = DagIt->second.second;
+          unsigned R = append(HIdx);
+          if (Handlers[HIdx].DiversifyFirst)
+            ++DiversifiedSites;
+          Records[R].Words[1] = reg(&I).Index;
+          for (size_t K = 0; K != ExtInputs.size(); ++K)
+            Records[R].Words[2 + K] = reg(ExtInputs[K]).Index;
+        } else if (Fusion != FusionStarts.end()) {
           unsigned R = append(Fusion->second);
           const Handler &H = Handlers[Fusion->second];
           if (H.DiversifyFirst || H.DiversifySecond)
@@ -1117,6 +1444,13 @@ struct Plan {
         return false;
       const Handler &H = Handlers[R.HandlerIndex];
       switch (H.K) {
+      case Kind::SuperDag:
+        if (!ValidReg(H.Dag.ResultType, R.Words[1]) || N + 1 == Records.size())
+          return false;
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          if (!ValidReg(H.Dag.InputTypes[K], R.Words[2 + K]))
+            return false;
+        break;
       case Kind::SuperBinary:
       case Kind::SuperBranch:
       case Kind::SuperSelect:
@@ -1184,7 +1518,7 @@ struct Plan {
       }
     }
     return !Records.empty() && Records.size() <= MaxRecords &&
-           Slots <= MaxRegisters && DiversifiedOps <= MaxDiversifiedOps;
+           Slots <= MaxRegisters && DiversifiedOps <= maxDiversifiedOps();
   }
 };
 
@@ -1448,6 +1782,7 @@ struct Candidate {
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
+  SmallVector<GlobalVariable *, 24> ExtraGlobals;
   SmallVector<BasicBlock *, 64> HandlerSlots;
   ~Candidate() {
     if (HandlerTable)
@@ -1460,6 +1795,9 @@ struct Candidate {
       Code->eraseFromParent();
     if (NextTable)
       NextTable->eraseFromParent();
+    for (GlobalVariable *GV : ExtraGlobals)
+      if (GV)
+        GV->eraseFromParent();
   }
 };
 
@@ -1600,6 +1938,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t RegMixMul64 = 1;
   uint64_t AffA64 = 1;
   uint64_t AffAInv64 = 1;
+  uint64_t FeistelMul64 = 1;
   uint64_t RegStepMul64 = 1;
   uint64_t InitStepXor64 = 0;
   auto IsAffType = [&](Type *Ty) -> bool {
@@ -1702,6 +2041,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (AffA64 == 1)
         AffA64 = 7;
       AffAInv64 = modInverse64(AffA64);
+      FeistelMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
+      if (FeistelMul64 == 1)
+        FeistelMul64 = 0x9e3779b97f4a7c15ULL;
       RegStepMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (RegStepMul64 == 1)
         RegStepMul64 = 13;
@@ -1713,6 +2055,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Record &R = P.Records[Log];
       const Handler &H = P.Handlers[R.HandlerIndex];
       switch (H.K) {
+      case Kind::SuperDag:
+        R.Words[1] = PermuteSlot(H.Dag.ResultType, R.Words[1]);
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          R.Words[2 + K] = PermuteSlot(H.Dag.InputTypes[K], R.Words[2 + K]);
+        break;
       case Kind::SuperBinary:
         R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
         R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
@@ -1798,8 +2145,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (P.EnableOpaqueDispatch) {
       const Handler &H = P.Handlers[R.HandlerIndex];
       bool HasFallthrough =
-          (H.K == Kind::SuperBinary || H.K == Kind::SuperSelect ||
-           H.K == Kind::Operation || H.K == Kind::Copy);
+          (H.K == Kind::SuperDag || H.K == Kind::SuperBinary ||
+           H.K == Kind::SuperSelect || H.K == Kind::Operation ||
+           H.K == Kind::Copy);
       uint32_t NextEnc = HasFallthrough
                              ? EncodePhysPc(LogToPhys[LogIdx + 1])
                              : static_cast<uint32_t>(nextRandom(OpaqueSeed));
@@ -1849,6 +2197,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   IntegerType *I64 = B.getInt64Ty();
   SmallVector<AllocaInst *, 16> Storage;
   SmallVector<AllocaInst *, 16> NonceStorage;
+  SmallVector<uint32_t, 16> NoncePoolMask;
   for (const Pool &Pool : P.Pools) {
     Storage.push_back(B.CreateAlloca(ArrayType::get(Pool.Ty, Pool.Count),
                                      nullptr, "vm.registers"));
@@ -1857,10 +2206,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           cast<IntegerType>(Pool.Ty)->getBitWidth() > 32
               ? I64
               : cast<IntegerType>(I32);
-      NonceStorage.push_back(B.CreateAlloca(ArrayType::get(NTy, Pool.Count),
+      uint32_t NSize = 1;
+      while (NSize < Pool.Count)
+        NSize <<= 1;
+      NonceStorage.push_back(B.CreateAlloca(ArrayType::get(NTy, NSize),
                                             nullptr, "vm.nonces"));
+      NoncePoolMask.push_back(NSize - 1);
     } else {
       NonceStorage.push_back(nullptr);
+      NoncePoolMask.push_back(0);
     }
   }
   AllocaInst *StepCell =
@@ -1876,20 +2230,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return B.CreateInBoundsGEP(Storage[N]->getAllocatedType(), Storage[N],
                               {B.getInt32(0), Index}, "vm.slot");
   };
-  auto NonceAddress = [&](unsigned PoolIdx, Value *Index) -> Value * {
-    return B.CreateInBoundsGEP(NonceStorage[PoolIdx]->getAllocatedType(),
-                               NonceStorage[PoolIdx], {B.getInt32(0), Index},
-                               "vm.nslot");
-  };
-  auto TruncOrSame = [&](Value *V, Type *DstTy, const char *Name) -> Value * {
-    return V->getType() == DstTy ? V : B.CreateTrunc(V, DstTy, Name);
-  };
   Value *RegSaltVal = nullptr;
   Value *RegSaltShrVal = nullptr;
   Value *RegMulVal = nullptr;
   Value *RegAddVal = nullptr;
   Value *AffAVal = nullptr;
   Value *AffAInvVal = nullptr;
+  Value *FeistelMulVal = nullptr;
   Value *RegStepMulVal = nullptr;
   Value *RegSalt32 = nullptr;
   Value *RegSaltShr32 = nullptr;
@@ -1897,6 +2244,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *RegAdd32 = nullptr;
   Value *AffA32 = nullptr;
   Value *AffAInv32 = nullptr;
+  Value *FeistelMul32 = nullptr;
   if (UseRegMask) {
     Value *RegKeyVal = emitBlindedInt(B, I64, RegKey64, KeySeed,
                                       "vm.rm.key.opaque", "vm.rm.key");
@@ -1908,6 +2256,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                              "vm.aff.a.opaque", "vm.aff.a");
     AffAInvVal = emitBlindedInt(B, I64, AffAInv64, KeySeed,
                                 "vm.aff.ainv.opaque", "vm.aff.ainv");
+    FeistelMulVal = emitBlindedInt(B, I64, FeistelMul64, KeySeed,
+                                   "vm.rm.fmul.opaque", "vm.rm.fmul");
     RegStepMulVal = emitBlindedInt(B, I64, RegStepMul64, KeySeed,
                                    "vm.rm.smul.opaque", "vm.rm.smul");
     Value *Salt = RegKeyVal;
@@ -1932,11 +2282,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     RegAdd32 = B.CreateTrunc(RegAddVal, I32, "vm.rm.a32");
     AffA32 = B.CreateTrunc(AffAVal, I32, "vm.aff.a32");
     AffAInv32 = B.CreateTrunc(AffAInvVal, I32, "vm.aff.ainv32");
+    FeistelMul32 = B.CreateTrunc(FeistelMulVal, I32, "vm.rm.fm32");
     B.CreateStore(
         B.CreateXor(RegSaltVal, ConstantInt::get(I64, InitStepXor64),
                     "vm.rm.step.init"),
         StepCell);
   }
+  auto TruncOrSame = [&](Value *V, Type *DstTy, const char *Name) -> Value * {
+    return V->getType() == DstTy ? V : B.CreateTrunc(V, DstTy, Name);
+  };
   auto ParamTy = [&](Value *V64, Value *V32, Type *Ty,
                      const char *Name) -> Value * {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
@@ -1957,7 +2311,38 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Term = B.CreateMul(Idx, Wide ? RegMulVal : RegMul32, "vm.rm.term");
     return B.CreateAdd(Term, Wide ? RegAddVal : RegAdd32, "vm.rm.bias");
   };
-  // Returns {X, B_W} where X = A*x + B_W (for W >= 2) or X = x ^ B_1 (for W == 1).
+  // Invocation-dynamic bijective nonce slot index:
+  //   n_idx = ((PhysIndex * RegMul + RegAdd) ^ RegSalt) & (NSize - 1)
+  // Zero memory loads and collision-free across all slots because RegMul is odd
+  // and NSize is a power of 2 >= Count.
+  auto NonceAddress = [&](unsigned PoolIdx, Value *SlotKey) -> Value * {
+    uint32_t Mask = NoncePoolMask[PoolIdx];
+    Value *NIdx = B.getInt32(0);
+    if (Mask != 0) {
+      Value *Key32 = TruncOrSame(SlotKey, I32, "vm.nperm.k32");
+      Value *Mixed = B.CreateXor(Key32, RegSalt32, "vm.nperm.xor");
+      NIdx = B.CreateAnd(Mixed, B.getInt32(Mask), "vm.nperm");
+    }
+    return B.CreateInBoundsGEP(NonceStorage[PoolIdx]->getAllocatedType(),
+                               NonceStorage[PoolIdx], {B.getInt32(0), NIdx},
+                               "vm.nslot");
+  };
+  auto ComputeFeistelHash = [&](Value *X, bool Wide) -> Value * {
+    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
+    Value *XExt = X->getType() == NTy ? X : B.CreateZExt(X, NTy, "vm.rm.fx");
+    Value *Prod =
+        B.CreateMul(XExt, Wide ? FeistelMulVal : FeistelMul32, "vm.rm.fm");
+    Value *Shr =
+        B.CreateLShr(Prod, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.rm.fs");
+    return B.CreateXor(Prod, Shr, "vm.rm.fh");
+  };
+  struct AffWrite {
+    Value *BW;
+    Value *BNT;
+    Value *CurStep;
+  };
+  // Returns {X, B_W} where X = A*x + B_W (W >= 2) or x ^ B_1 (W == 1),
+  // and NonceStorage[(SlotKey ^ RegSalt) & Mask] holds ((BNT + SlotKey) ^ RegSalt) ^ H(X).
   auto ReadAff = [&](Type *Ty,
                      Value *Index) -> std::pair<Value *, Value *> {
     unsigned N = PoolIndex(Ty);
@@ -1965,18 +2350,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *X = B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
-    Value *RawB = B.CreateLoad(NTy, NonceAddress(N, Index), "vm.rm.rb");
     Value *SlotKey = ComputeSlotKey(Wide, Index);
-    Value *Unx =
-        B.CreateXor(RawB, Wide ? RegSaltVal : RegSalt32, "vm.rm.bunx");
+    Value *RawB = B.CreateLoad(NTy, NonceAddress(N, SlotKey), "vm.rm.rb");
+    Value *H = ComputeFeistelHash(X, Wide);
+    Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
+    Value *Unx = B.CreateXor(Unh, Wide ? RegSaltVal : RegSalt32, "vm.rm.bunx");
     Value *BNT = B.CreateSub(Unx, SlotKey, "vm.rm.bnt");
     return {X, TruncOrSame(BNT, Ty, "vm.aff.b")};
   };
-  // Allocates a fresh per-write rolling offset B_W, stores its blinded form in
-  // NonceStorage[Pool][Index], and returns {B_W, CurStep64}.
-  auto BeginWriteB = [&](Type *Ty, Value *Index,
-                         bool IsInit) -> std::pair<Value *, Value *> {
-    unsigned N = PoolIndex(Ty);
+  // Allocates a fresh rolling offset BNT; NonceStorage is committed in
+  // FinishWriteX after X is known so H(X) nonlinearly couples Storage and Nonce.
+  auto BeginWriteB = [&](Type *Ty, Value * /*Index*/, bool IsInit) -> AffWrite {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
@@ -1992,18 +2376,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       BNT = B.CreateXor(TruncOrSame(CurStep, NTy, "vm.rm.st"),
                         Wide ? RegSaltShrVal : RegSaltShr32, "vm.rm.bnt");
     }
+    return {TruncOrSame(BNT, Ty, "vm.aff.b"), BNT, CurStep};
+  };
+  auto FinishWriteX = [&](Type *Ty, Value *Index, Value *X, Value *BNT,
+                          Value *CurStep, bool AdvanceStep) {
+    unsigned N = PoolIndex(Ty);
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    bool Wide = W > 32;
+    Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
+    B.CreateStore(FrzX, Address(Ty, Index));
+    Value *H = ComputeFeistelHash(FrzX, Wide);
     Value *SlotKey = ComputeSlotKey(Wide, Index);
     Value *Biased = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
-    Value *StoredB =
-        B.CreateXor(Biased, Wide ? RegSaltVal : RegSalt32, "vm.rm.sb");
-    B.CreateStore(StoredB, NonceAddress(N, Index));
-    return {TruncOrSame(BNT, Ty, "vm.aff.b"), CurStep};
-  };
-  auto FinishWriteX = [&](Type *Ty, Value *Index, Value *X, Value *CurStep,
-                          bool AdvanceStep) {
-    B.CreateStore(X, Address(Ty, Index));
+    Value *Salted =
+        B.CreateXor(Biased, Wide ? RegSaltVal : RegSalt32, "vm.rm.sb1");
+    Value *StoredB = B.CreateXor(Salted, H, "vm.rm.sb");
+    B.CreateStore(StoredB, NonceAddress(N, SlotKey));
     if (AdvanceStep) {
-      Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
       Value *X64 = B.CreateZExtOrTrunc(FrzX, I64, "vm.rm.x64");
       Value *Idx64 = B.CreateZExt(Index, I64, "vm.rm.idx64");
       Value *Mix = B.CreateXor(
@@ -2029,15 +2418,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.CreateStore(Val, Address(Ty, Index));
       return;
     }
-    auto [BW, CurStep] = BeginWriteB(Ty, Index, IsInit);
+    AffWrite W = BeginWriteB(Ty, Index, IsInit);
     Value *X = nullptr;
     if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
-      X = B.CreateXor(Val, BW, "vm.reg.enc");
+      X = B.CreateXor(Val, W.BW, "vm.reg.enc");
     } else {
       Value *Prod = B.CreateMul(Val, AffA(Ty), "vm.aff.enc.m");
-      X = B.CreateAdd(Prod, BW, "vm.reg.enc");
+      X = B.CreateAdd(Prod, W.BW, "vm.reg.enc");
     }
-    FinishWriteX(Ty, Index, X, CurStep, !IsInit);
+    FinishWriteX(Ty, Index, X, W.BNT, W.CurStep, !IsInit);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) {
     WriteRegCore(Ty, Index, Val, /*IsInit=*/false);
@@ -2069,7 +2458,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *DiffB = B.CreateSub(B0, B1, "vm.aff.sub.b");
       return {Diff, DiffB};
     }
-    // Mul: A*x*y = A^{-1} * (X0 - B0) * (X1 - B1) (never decodes x, y, or xy).
     Value *DX = B.CreateSub(X0, B0, "vm.aff.mul.dx");
     Value *DY = B.CreateSub(X1, B1, "vm.aff.mul.dy");
     Value *Prod = B.CreateMul(DX, DY, "vm.aff.mul.p");
@@ -2081,16 +2469,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *DstIdx, bool Diversify, uint64_t &DivSeedRef,
           const std::array<int64_t, 16> *Avoid,
           std::array<int64_t, 16> *OutCoeffs) {
-        auto [Bd, CurStep] = BeginWriteB(Ty, DstIdx, /*IsInit=*/false);
+        AffWrite W = BeginWriteB(Ty, DstIdx, /*IsInit=*/false);
         auto [Res, ResB] = EmitHomomorphicPair(
             Opcode, Ty, X0, B0, X1, B1, Diversify, DivSeedRef, Avoid, OutCoeffs);
         Value *Xd =
             (Opcode == Instruction::Mul)
-                ? B.CreateAdd(Res, Bd, "vm.aff.mul.fix")
-                : B.CreateAdd(Res, B.CreateSub(Bd, ResB, "vm.aff.fix.b"),
+                ? B.CreateAdd(Res, W.BW, "vm.aff.mul.fix")
+                : B.CreateAdd(Res, B.CreateSub(W.BW, ResB, "vm.aff.fix.b"),
                               Opcode == Instruction::Add ? "vm.aff.add.fix"
                                                          : "vm.aff.sub.fix");
-        FinishWriteX(Ty, DstIdx, Xd, CurStep, /*AdvanceStep=*/true);
+        FinishWriteX(Ty, DstIdx, Xd, W.BNT, W.CurStep, /*AdvanceStep=*/true);
       };
   auto Initialize = [&](Value *Source, Value *ValueToStore) {
     Register R = P.Registers.lookup(Source);
@@ -2162,9 +2550,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Register R = P.Registers.lookup(K);
       uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
       Value *IdxVal = B.getInt32(PhysIdx);
-      auto [BW, CurStep] = BeginWriteB(ITy, IdxVal, /*IsInit=*/true);
-      Value *EncConst = B.CreateAdd(ScaledVal, BW, "vm.aff.const");
-      FinishWriteX(ITy, IdxVal, EncConst, CurStep, /*AdvanceStep=*/false);
+      AffWrite W = BeginWriteB(ITy, IdxVal, /*IsInit=*/true);
+      Value *EncConst = B.CreateAdd(ScaledVal, W.BW, "vm.aff.const");
+      FinishWriteX(ITy, IdxVal, EncConst, W.BNT, W.CurStep,
+                   /*AdvanceStep=*/false);
       continue;
     }
     Value *InitVal = K;
@@ -2282,7 +2671,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
     const Handler &H = P.Handlers[HIdx];
-    const char *Name = H.K == Kind::SuperBinary ? "vm.super.binary" :
+    const char *Name = H.K == Kind::SuperDag ? "vm.super.dag" :
+                       H.K == Kind::SuperBinary ? "vm.super.binary" :
                        H.K == Kind::SuperBranch ? "vm.super.branch" :
                        H.K == Kind::SuperSelect ? "vm.super.select" :
                        (H.K == Kind::Operation && H.DiversifyFirst)
@@ -2300,6 +2690,114 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.SetInsertPoint(Block);
     Value *Next = nullptr;
     switch (H.K) {
+    case Kind::SuperDag: {
+      bool PureAffDag = IsAffType(H.Dag.ResultType);
+      bool HasMul = false;
+      if (PureAffDag) {
+        for (Type *InTy : H.Dag.InputTypes)
+          if (InTy != H.Dag.ResultType)
+            PureAffDag = false;
+        for (const DagOp &Op : H.Dag.Ops) {
+          if (!IsAffBinOp(Op.Inst) || Op.Inst->getType() != H.Dag.ResultType)
+            PureAffDag = false;
+          if (Op.Inst->getOpcode() == Instruction::Mul)
+            HasMul = true;
+        }
+      }
+      if (PureAffDag) {
+        Type *Ty = H.Dag.ResultType;
+        Value *DstIdx = Field(1);
+        AffWrite W = BeginWriteB(Ty, DstIdx, /*IsInit=*/false);
+        SmallVector<Value *, MaxSuperDagInputs> ExtVals;
+        ExtVals.reserve(H.Dag.InputTypes.size());
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K) {
+          auto [Xk, Bk] = ReadAff(Ty, Field(2 + K));
+          ExtVals.push_back(B.CreateSub(Xk, Bk, "vm.aff.dag.in"));
+        }
+        Value *InvA = HasMul ? AffAInv(Ty) : nullptr;
+        SmallVector<Value *, MaxSuperDagOps> IntVals;
+        IntVals.reserve(H.Dag.Ops.size());
+        auto Resolve = [&](int32_t Ref) -> Value * {
+          return Ref >= 0 ? ExtVals[static_cast<size_t>(Ref)]
+                          : IntVals[static_cast<size_t>(-1 - Ref)];
+        };
+        for (const DagOp &Op : H.Dag.Ops) {
+          Value *LHS = Resolve(Op.OperandRef[0]);
+          Value *RHS = Resolve(Op.OperandRef[1]);
+          unsigned Opc = Op.Inst->getOpcode();
+          Value *Res = nullptr;
+          if (Opc == Instruction::Mul) {
+            Res = B.CreateMul(B.CreateMul(LHS, RHS, "vm.aff.mul.p"), InvA,
+                              "vm.aff.mul.s");
+          } else if (Op.Diversify) {
+            Res = emitDiversifiedBinary(B, Opc, LHS, RHS, DivSeed, nullptr,
+                                        nullptr, P.EnableHandlerNonlinear,
+                                        &P.NonlinearDiversifiedHandlers,
+                                        /*FreezeOperands=*/true);
+          } else if (Opc == Instruction::Add) {
+            Res = B.CreateAdd(LHS, RHS, "vm.aff.add");
+          } else {
+            Res = B.CreateSub(LHS, RHS, "vm.aff.sub");
+          }
+          IntVals.push_back(Res);
+        }
+        unsigned LastOpc = H.Dag.Ops.back().Inst->getOpcode();
+        const char *FixName = LastOpc == Instruction::Mul ? "vm.aff.mul.fix"
+                              : LastOpc == Instruction::Add ? "vm.aff.add.fix"
+                                                            : "vm.aff.sub.fix";
+        Value *Xd = B.CreateAdd(IntVals.back(), W.BW, FixName);
+        FinishWriteX(Ty, DstIdx, Xd, W.BNT, W.CurStep, /*AdvanceStep=*/true);
+      } else {
+        SmallVector<Value *, MaxSuperDagInputs> ExtVals;
+        ExtVals.reserve(H.Dag.InputTypes.size());
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          ExtVals.push_back(ReadReg(H.Dag.InputTypes[K], Field(2 + K)));
+        SmallVector<Value *, MaxSuperDagOps> IntVals;
+        IntVals.reserve(H.Dag.Ops.size());
+        auto Resolve = [&](int32_t Ref) -> Value * {
+          return Ref >= 0 ? ExtVals[static_cast<size_t>(Ref)]
+                          : IntVals[static_cast<size_t>(-1 - Ref)];
+        };
+        for (const DagOp &Op : H.Dag.Ops) {
+          Value *Res = nullptr;
+          if (Op.Diversify) {
+            Res = emitDiversifiedBinary(B, Op.Inst->getOpcode(),
+                                        Resolve(Op.OperandRef[0]),
+                                        Resolve(Op.OperandRef[1]), DivSeed,
+                                        nullptr, nullptr,
+                                        P.EnableHandlerNonlinear,
+                                        &P.NonlinearDiversifiedHandlers,
+                                        /*FreezeOperands=*/true);
+          } else if (Op.CubicICmp) {
+            auto *Cmp = cast<ICmpInst>(Op.Inst);
+            Res = emitCubicEqICmp(B, Cmp->getPredicate(),
+                                  Resolve(Op.OperandRef[0]),
+                                  Resolve(Op.OperandRef[1]), DivSeed,
+                                  /*FreezeOperands=*/true);
+          } else {
+            Instruction *Clone = Op.Inst->clone();
+            Clone->setDebugLoc(DebugLoc());
+            Clone->dropDbgRecords();
+            unsigned RefPos = 0;
+            for (unsigned O = 0; O != Clone->getNumOperands(); ++O) {
+              if (!fixedOperand(*Op.Inst, O))
+                Clone->setOperand(O, Resolve(Op.OperandRef[RefPos++]));
+            }
+            if (auto *Call = dyn_cast<CallInst>(Clone)) {
+              Call->setAttributes(callAttributes(cast<CallInst>(*Op.Inst)));
+              if (Call->getTailCallKind() == CallInst::TCK_Tail)
+                Call->setTailCallKind(CallInst::TCK_None);
+            }
+            B.Insert(Clone);
+            Res = Clone;
+          }
+          IntVals.push_back(Res);
+        }
+        WriteReg(H.Dag.ResultType, Field(1), IntVals.back());
+      }
+      Next = FallthroughNext();
+      break;
+    }
     case Kind::SuperBinary:
     case Kind::SuperBranch:
     case Kind::SuperSelect: {
@@ -2405,11 +2903,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           auto [TX, TB] = ReadAff(SelTy, Field(4));
           auto [FX, FB] = ReadAff(SelTy, Field(5));
           Value *DstIdx = Field(1);
-          auto [Bd, CurStep] = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
-          Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), Bd, "vm.aff.ta");
-          Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), Bd, "vm.aff.fa");
+          AffWrite W = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
+          Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), W.BW, "vm.aff.ta");
+          Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), W.BW, "vm.aff.fa");
           Value *Sel = B.CreateSelect(FirstVal, TA, FA, "vm.aff.sel");
-          FinishWriteX(SelTy, DstIdx, Sel, CurStep, /*AdvanceStep=*/true);
+          FinishWriteX(SelTy, DstIdx, Sel, W.BNT, W.CurStep,
+                       /*AdvanceStep=*/true);
         } else {
           Instruction *Second = H.Second->clone();
           Second->setDebugLoc(DebugLoc());
@@ -2525,11 +3024,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         auto [TX, TB] = ReadAff(SelTy, Field(3));
         auto [FX, FB] = ReadAff(SelTy, Field(4));
         Value *DstIdx = Field(1);
-        auto [Bd, CurStep] = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
-        Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), Bd, "vm.aff.ta");
-        Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), Bd, "vm.aff.fa");
+        AffWrite W = BeginWriteB(SelTy, DstIdx, /*IsInit=*/false);
+        Value *TA = B.CreateAdd(B.CreateSub(TX, TB, "vm.aff.st"), W.BW, "vm.aff.ta");
+        Value *FA = B.CreateAdd(B.CreateSub(FX, FB, "vm.aff.sf"), W.BW, "vm.aff.fa");
         Value *Res = B.CreateSelect(Cond, TA, FA, "vm.aff.sel");
-        FinishWriteX(SelTy, DstIdx, Res, CurStep, /*AdvanceStep=*/true);
+        FinishWriteX(SelTy, DstIdx, Res, W.BNT, W.CurStep,
+                     /*AdvanceStep=*/true);
         Next = FallthroughNext();
         break;
       }
@@ -2554,9 +3054,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (IsAffType(H.Ty)) {
         auto [SX, SB] = ReadAff(H.Ty, Field(2));
         Value *DstIdx = Field(1);
-        auto [Bd, CurStep] = BeginWriteB(H.Ty, DstIdx, /*IsInit=*/false);
-        Value *DX = B.CreateAdd(B.CreateSub(SX, SB, "vm.aff.cps"), Bd, "vm.aff.cp");
-        FinishWriteX(H.Ty, DstIdx, DX, CurStep, /*AdvanceStep=*/true);
+        AffWrite W = BeginWriteB(H.Ty, DstIdx, /*IsInit=*/false);
+        Value *DX = B.CreateAdd(B.CreateSub(SX, SB, "vm.aff.cps"), W.BW, "vm.aff.cp");
+        FinishWriteX(H.Ty, DstIdx, DX, W.BNT, W.CurStep, /*AdvanceStep=*/true);
       } else {
         Value *V = ReadReg(H.Ty, Field(2));
         WriteReg(H.Ty, Field(1), V);
@@ -2724,8 +3224,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
          EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0);
   if (EnableHandlerDiversify)
     P.computeDefined();
-  if (EnableSuperinstructions)
+  if (EnableSuperinstructions) {
+    if (EnableOpaqueDispatch)
+      P.selectSuperDags();
     P.selectSuperinstructions();
+  }
   Reason R = P.prepare();
   if (R != Success)
     return Skip(R);
@@ -2763,6 +3266,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Code = nullptr;
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
+  C.ExtraGlobals.clear();
   if (verifyFunction(*F, &errs()))
     return -1;
   F->removeFnAttr(Attribute::AlwaysInline);
@@ -2788,7 +3292,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->switch_cases = P.SwitchCases;
   Stats->superinstructions = P.Superinstructions;
   Stats->superinstruction_handlers = P.SuperinstructionHandlers;
-  Stats->unfused_bytecode_records = P.Records.size() + P.Superinstructions;
+  Stats->unfused_bytecode_records = P.Records.size() + P.FusedInstructionsSaved;
   Stats->bswap_calls = P.BswapCalls;
   Stats->bitreverse_calls = P.BitreverseCalls;
   Stats->ctpop_calls = P.CtpopCalls;

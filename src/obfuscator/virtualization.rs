@@ -330,6 +330,32 @@ fn transform_with_options(
                 );
                 Some(REASONS[stats.reason as usize - 1])
             } else {
+                let max_superinstructions = if !superinstructions {
+                    0
+                } else if opaque_dispatch {
+                    48
+                } else {
+                    16
+                };
+                let max_superinstruction_handlers = if !superinstructions {
+                    0
+                } else if opaque_dispatch {
+                    24
+                } else {
+                    8
+                };
+                let max_diversified_handlers = if !handler_diversify {
+                    0
+                } else if opaque_dispatch {
+                    24
+                } else {
+                    8
+                };
+                let intrinsic_record_bound = if opaque_dispatch {
+                    stats.unfused_bytecode_records
+                } else {
+                    stats.bytecode_records
+                };
                 ensure!(
                     stats.reason == 0
                         && (1..=MAX_RECORDS).contains(&stats.bytecode_records)
@@ -338,20 +364,27 @@ fn transform_with_options(
                         && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS
                         && stats.switches <= 32
                         && stats.switch_cases <= 16 * stats.switches
-                        && stats.superinstructions <= if superinstructions { 16 } else { 0 }
-                        && stats.superinstruction_handlers <= 8
+                        && stats.superinstructions <= max_superinstructions
+                        && stats.superinstruction_handlers <= max_superinstruction_handlers
                         && stats.superinstruction_handlers <= stats.superinstructions
                         && (stats.superinstructions == 0) == (stats.superinstruction_handlers == 0)
-                        && stats.unfused_bytecode_records
-                            == stats.bytecode_records + stats.superinstructions
-                        && stats.bswap_calls <= stats.bytecode_records
-                        && stats.bitreverse_calls <= stats.bytecode_records
-                        && stats.ctpop_calls <= stats.bytecode_records
-                        && stats.funnel_shift_calls <= stats.bytecode_records
-                        && stats.minmax_calls <= stats.bytecode_records
-                        && stats.abs_calls <= stats.bytecode_records
-                        && stats.bit_scan_calls <= stats.bytecode_records
-                        && stats.sat_arith_calls <= stats.bytecode_records
+                        && if opaque_dispatch {
+                            stats.unfused_bytecode_records
+                                >= stats.bytecode_records + stats.superinstructions
+                                && stats.unfused_bytecode_records
+                                    <= stats.bytecode_records + stats.superinstructions * 17
+                        } else {
+                            stats.unfused_bytecode_records
+                                == stats.bytecode_records + stats.superinstructions
+                        }
+                        && stats.bswap_calls <= intrinsic_record_bound
+                        && stats.bitreverse_calls <= intrinsic_record_bound
+                        && stats.ctpop_calls <= intrinsic_record_bound
+                        && stats.funnel_shift_calls <= intrinsic_record_bound
+                        && stats.minmax_calls <= intrinsic_record_bound
+                        && stats.abs_calls <= intrinsic_record_bound
+                        && stats.bit_scan_calls <= intrinsic_record_bound
+                        && stats.sat_arith_calls <= intrinsic_record_bound
                         && stats.bswap_calls
                             + stats.bitreverse_calls
                             + stats.ctpop_calls
@@ -360,8 +393,8 @@ fn transform_with_options(
                             + stats.abs_calls
                             + stats.bit_scan_calls
                             + stats.sat_arith_calls
-                            <= stats.bytecode_records
-                        && stats.diversified_handlers <= if handler_diversify { 8 } else { 0 }
+                            <= intrinsic_record_bound
+                        && stats.diversified_handlers <= max_diversified_handlers
                         && stats.diversified_handlers <= stats.handlers
                         && stats.diversified_variants * 2 <= stats.diversified_handlers
                         && stats.diversified_sites <= stats.bytecode_records
@@ -4768,6 +4801,132 @@ exit:
                 for init in [0u32, 1, 7, 0x12345678, 0x7c31a9e5, u32::MAX] {
                     for n in [1u32, 2, 5, 11] {
                         assert_eq!(obf_fn.call(&init, n), ref_fn.call(&init, n));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superdag_fusion_and_feistel_coupled_dynamic_nonces_execute() {
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i32 @superdag_diamond(i64 noundef %key, i32 noundef %salt) memory(none) {
+entry:
+  %lo = trunc i64 %key to i32
+  %hi64 = lshr i64 %key, 32
+  %hi = trunc i64 %hi64 to i32
+  %x0 = xor i32 %lo, 608135816
+  %r0 = call i32 @llvm.fshl.i32(i32 %x0, i32 %x0, i32 11)
+  %s0 = lshr i32 %lo, 7
+  %t0 = xor i32 %r0, %s0
+  %bar = call i32 asm "", "=r,0"(i32 %t0) #0
+  %d1 = mul i32 %bar, 668265261
+  %d2 = lshr i32 %d1, 5
+  %d3 = xor i32 %d1, %d2
+  %d4 = lshr i32 %d1, 13
+  %d5 = xor i32 %d3, %d4
+  %mix = add i32 %d5, %hi
+  %p0 = add i32 %salt, 17
+  %p1 = mul i32 %p0, 31
+  %p2 = sub i32 %p1, %salt
+  %comb = xor i32 %mix, %p2
+  %eq = icmp eq i32 %comb, 2083629541
+  %out = select i1 %eq, i32 1, i32 %comb
+  ret i32 %out
+}
+
+attributes #0 = { nounwind memory(none) willreturn }
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(
+            stats.superinstructions > 0,
+            "expected multi-op SuperDag fusion"
+        );
+        assert!(
+            stats.unfused_bytecode_records > stats.bytecode_records + stats.superinstructions,
+            "expected >2-op SuperDag compression (records={}, super={}, unfused={})",
+            stats.bytecode_records,
+            stats.superinstructions,
+            stats.unfused_bytecode_records
+        );
+        assert!(obf.verify().is_ok());
+
+        let func_ir = obf
+            .get_function("superdag_diamond")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            func_ir.contains("vm.super.dag"),
+            "missing SuperDag handler block: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.rm.fh"),
+            "missing Feistel nonce coupling hash: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.nperm"),
+            "missing invocation-dynamic nonce address permutation: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.icmp.cubic"),
+            "missing cubic equality comparison inside fused handler: {func_ir}"
+        );
+        assert!(
+            !func_ir.contains("llvm.memset"),
+            "memory(none) function must not emit volatile memset scrubbing: {func_ir}"
+        );
+        assert!(
+            !func_ir.contains("2083629541") && !func_ir.contains("668265261"),
+            "affine constants must not appear in plaintext IR: {func_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type DagFn = unsafe extern "C" fn(u64, u32) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<DagFn>("superdag_diamond")
+                    .unwrap();
+                let obf_fn = engine.get_function::<DagFn>("superdag_diamond").unwrap();
+                for key in [0u64, 1, 0x123456789abcdef0, 0xdeadbeefcafebabe, u64::MAX] {
+                    for salt in [0u32, 1, 42, 0x7fffffff, u32::MAX] {
+                        assert_eq!(obf_fn.call(key, salt), ref_fn.call(key, salt));
                     }
                 }
             }
