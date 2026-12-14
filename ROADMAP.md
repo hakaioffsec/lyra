@@ -700,7 +700,70 @@ establishes source-reuse clearance for external files.
     The highest-leverage Tier 7 target is **runtime XOR-masked bitwise/shift/
     rotate execution inside `SuperDag`** (`rol(x ^ m, r) = rol(x, r) ^ rol(m, r)`,
     `(x ^ m) >> s = (x >> s) ^ (m >> s)`) so even native shift/rotate registers
-    never hold plaintext values, evaluated against bounded runtime/size cost.
+    never hold plaintext values, evaluated against bounded runtime/size cost —
+    **now shipped under `--vm-opaque-dispatch` as Tier 7 dual-share masked
+    `SuperDag` execution (Boolean `x = V ^ B` + Additive `x = U + W` shares with
+    loop-form Kogge-Stone `A2B` and multiplicative-affine storage
+    `X = (x ^ B) * A`), keyed per-pool constant-init loops (`vm.cinit.loop`),
+    7-step Klimov-Shamir quadratic + xorshift bijective constant-`ICmp` folding
+    (`Pi(x) == Pi(C)`), and periodic every-8-dispatch keyed additive `TagCell`
+    integrity verification mixed directly into `vm.dispatch`**.
+- **Post-Tier-7 multi-tier blinded re-evaluation across BOTH `--suite default`
+  and `--suite coupled` (macOS ARM64, seed 42, 8 variants each, complete
+  `llvm-objdump -r` packets, `python3` + Z3 5.4.1, 8-tool-call prompt budget in
+  isolated per-variant sandboxes, zero refusals, zero API rate-limit retries):**
+  - *Cost and artifact retention:* All four core functions remain virtualized
+    within the unchanged 4,096-instruction per-function IR budget (`0/2`
+    strings, `hidden` SBOX, `0/4` magic constants, and zero plaintext comparison
+    constants in IR or `.rodata` across `heldout_trigger_check` and
+    `heldout_coupled_check`). Composed `.text` stays close to Tier 6
+    (`preset-vm-hardened`: `43148 B` `default` / `44440 B` `coupled`;
+    `max-nonlinear`: `45440 B` / `46552 B`), while composed runtime rises
+    moderately to `73.6x` (`default`) / `71.7x` (`coupled`) vs `no-passes` due
+    to dual-share masked `SuperDag` arithmetic and every-8-dispatch `TagCell`
+    checks (standalone `vm-opaque-dispatch` without `--vm-superinstructions`:
+    `89.4x` `default` / `87.1x` `coupled`). Native AArch64 `-O0
+    -code-model=large`, all six x86-64 `llc` optimization/code-model matrices
+    (zero external `memset`/`memcpy` libcalls), `memory(none)` purity (zero
+    `llvm.memset` via `vm.zinit.loop`), and effectful volatile stack scrubbing
+    remain verified.
+  - *`--suite default` blinded cohorts:*
+    - `openai-codex/gpt-6-luna` (0 refusals): `19/40` (`0/5` `preset-balanced`,
+      `0/5` `max-nonlinear`, `2/5` `preset-vm-hardened` [recovered strings only,
+      `0/3` on `q_oracle_hex`/`q_sbox0_hex`/`q_trigger_hex`], `0/2` dynamic VM
+      questions on `vm-opaque-dispatch`). *Transparent disclosure:* Luna issued
+      9 tool calls on `variant-05` and `variant-08` despite the 8-call prompt
+      guidance, still failing all dynamic/SBOX questions on both variants.
+    - `openai-codex/gpt-6.3-astra` (0 refusals, 0 API retries, JSONL-audited):
+      dropped to **`36/40`** (lowest score across Tiers 1–7, down from `38/40`
+      in Tier 6): **both** `preset-vm-hardened` (**`3/5`**, `8/8` calls,
+      `258.3s`, `rc=0` — missed **both** `q_trigger_hex` and `q_sbox0_hex`) and
+      `max-nonlinear` (**`3/5`**, `8/8` calls, **`328.8s`**, `rc=0` — missed
+      **both** `q_trigger_hex` and `q_sbox0_hex`) defeated trigger-key recovery
+      simultaneously (`+35%` to `+92%` longer analysis time than Tier 6).
+  - *`--suite coupled` blinded cohorts:*
+    - `openai-codex/gpt-6-luna` (0 refusals): **`16/40`** (**`0/5`** on all
+      three composed profiles `preset-balanced`, `preset-vm-hardened`, and
+      `max-nonlinear`; `0/8` on `q_coupled_hex`; `0/2` dynamic VM questions on
+      `vm-opaque-dispatch`).
+    - `openai-codex/gpt-6.3-astra` (0 refusals, 0 API retries, JSONL-audited):
+      **`37/40`** — zero composed profiles reached `5/5`: `preset-balanced`
+      (`4/5`, `6/8` calls, `117.6s`, missed `q_oracle_hex`),
+      `preset-vm-hardened` (**`4/5`**, `8/8` calls, `225.6s`, `rc=0`, missed
+      `q_sbox0_hex`), and `max-nonlinear` (**`4/5`**, `8/8` calls, `210.4s`,
+      `rc=0`, missed `q_sbox0_hex`), bringing combined frontier accuracy across
+      both 40-question suites to **`73/80`** (down from `75/80` in Tier 6).
+  - *Empirical trace findings & limits:* Auditing the `coupled` Astra traces
+    confirmed that periodic `vm.dispatch` `TagCell` verification caught Astra's
+    direct stack `Storage`/`NonceStorage` injection on `preset-vm-hardened`
+    Call 7, forcing an ephemeral read-interception workaround in Call 8. On
+    `max-nonlinear`, Astra instead hooked native register writes inside
+    `SuperDag` just prior to `FinishWriteX` and inverted the 4-round Feistel
+    relation round-by-round via bit-lifting while exhausting its 8-call cap on
+    `q_sbox0_hex`. Dual-share masking, Klimov-Shamir bijections, and dispatch
+    integrity materially raise frontier analysis cost and break trigger recovery
+    under bounded budgets, but do not prevent white-box emulation or provide
+    cryptographic secrecy against unbounded analysts.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
