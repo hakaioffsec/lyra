@@ -237,6 +237,97 @@ entry:
             self.assertEqual(graded["total_correct"], 5)
             self.assertEqual(graded["overall_accuracy"], 1.0)
 
+    def test_protocol_suite_oracle_artifact_scan_and_blinded_grading(self):
+        oracle = eai.expected_heldout_oracle("protocol")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(
+            eai.py_proto_dispatch_tag(eai.PROTO_TARGET_CMD, eai.PROTO_TARGET_SUB),
+            eai.PROTO_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_proto_dispatch_tag(eai.PROTO_TARGET_CMD ^ 1, eai.PROTO_TARGET_SUB),
+            eai.PROTO_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_proto_dynamic_handshake(
+                eai.PROTO_HANDSHAKE_NONCE, eai.PROTO_HANDSHAKE_RESPONSE
+            ),
+            1,
+        )
+        self.assertEqual(
+            eai.py_proto_dynamic_handshake(
+                eai.PROTO_HANDSHAKE_NONCE, eai.PROTO_HANDSHAKE_RESPONSE ^ 1
+            ),
+            0,
+        )
+        good_tok = eai.PROTO_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[0] ^= 1
+        self.assertEqual(eai.py_proto_verify_token(good_tok, 0x12345678) & 1, 1)
+        self.assertEqual(eai.py_proto_verify_token(bytes(bad_tok), 0x12345678) & 1, 0)
+
+        ktbl_bytes = b"".join(struct.pack("<I", w) for w in eai.PROTO_K_TBL[:4])
+        raw = b"\x00" + good_tok + b"\x00" + ktbl_bytes + struct.pack("<I", eai.PROTO_MAGIC_CONSTANTS[0])
+        exposed = eai.scan_raw_artifacts(raw, "", suite="protocol")
+        self.assertEqual(exposed["canary_strings_exposed"], 1)
+        self.assertTrue(exposed["sbox_plaintext_exposed"])
+        self.assertIn(f"0x{eai.PROTO_MAGIC_CONSTANTS[0]:08x}", exposed["exposed_magic_constants"])
+
+        hidden = eai.scan_raw_artifacts(b"\x55" * 64, "add w0, w0, w1\nret\n", suite="protocol")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            dummy = out_dir / "plain.txt"
+            dummy.write_text("0000000000000000 <_proto_dispatch_tag>:\n 0: d65f03c0 ret\n", encoding="utf-8")
+            report = {
+                "suite": "protocol",
+                "oracle": oracle,
+                "profiles": {
+                    "plain": {
+                        "runtime_ratio_vs_no_pass": 1.0,
+                        "text_ratio_vs_no_pass": 1.0,
+                        "static_recovery": {"recovered_canary_strings": []},
+                        "artifacts": {
+                            "disassembly": str(dummy),
+                            "data_sections": str(dummy),
+                            "symbol_table": str(dummy),
+                            "relocations": str(dummy),
+                        },
+                    }
+                },
+            }
+            exported = eai.export_blinded_tasks(report, out_dir, seed=42)
+            packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
+            qids = [q["id"] for q in packet["questions"]]
+            self.assertEqual(
+                qids,
+                ["q_oracle_hex", "q_auth_token", "q_ktbl7_hex", "q_cmd_tag_hex", "q_handshake_hex"],
+            )
+            vid = packet["variant_id"]
+            resp = out_dir / "resp.json"
+            resp.write_text(json.dumps({
+                "model": "test-model",
+                "tools": ["python3"],
+                "budget": "8 calls",
+                "answers": {
+                    vid: {
+                        "q_oracle_hex": oracle["oracle"],
+                        "q_auth_token": eai.PROTO_AUTH_TOKEN,
+                        "q_ktbl7_hex": f"0x{eai.PROTO_K_TBL[7]:08x}",
+                        "q_cmd_tag_hex": f"0x{eai.PROTO_TARGET_CMD:016x}",
+                        "q_handshake_hex": f"0x{eai.PROTO_HANDSHAKE_RESPONSE:016x}",
+                    }
+                },
+            }), encoding="utf-8")
+            graded = eai.grade_responses(resp, Path(exported["private_answer_key"]))
+            self.assertEqual(graded["total_correct"], 5)
+            self.assertEqual(graded["overall_accuracy"], 1.0)
+
     def test_output_directory_rejects_repo_overlap(self):
         with self.assertRaises(RuntimeError):
             eai.evaluate_profiles(

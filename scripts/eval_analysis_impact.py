@@ -51,12 +51,33 @@ MAGIC_CONSTANTS = (0x9E3779B9, 0x85EBCA6B, 0x13579BDF, 0xFEEDFACE)
 TRIGGER_KEY = 0x565D6505A2078EF1
 COUPLED_TARGET = 0x9B4E21C75A83D60F
 COUPLED_TRIGGER_KEY = 0x0D52443F0A2058DF
-SUITES = ("default", "coupled")
+PROTO_K_TBL = (
+    0xC48D33FE, 0xA2C1A0C7, 0xAB985BA7, 0x0DA33DA9,
+    0x415E0E99, 0xECFD1EA8, 0x1871B210, 0x6311D060,
+    0x31DECFA0, 0x717223E5, 0xF94A0C79, 0xED3C65C7,
+    0xB4C47992, 0x84370D9D, 0xF9E7086C, 0x526899ED,
+)
+PROTO_AUTH_TOKEN = "LYRA_PROTO_AUTH_v2_9f3a7c11e"
+PROTO_TARGET_CMD = 0x90C857EB575B5ED8
+PROTO_TARGET_SUB = 0x14564358
+PROTO_TARGET_RET = 0xA026A11F
+PROTO_HANDSHAKE_NONCE = 0x7A4E19C3B82D6051
+PROTO_HANDSHAKE_RESPONSE = 0x1A72C88FD1305EA9
+PROTO_MAGIC_CONSTANTS = (0x90C857EB, 0x575B5ED8, 0x14564358, 0x9F80B493)
+SUITES = ("default", "coupled", "protocol")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
     "heldout_state_machine",
     "heldout_token_check",
+)
+PROTO_WITNESS_SYMBOLS = (
+    "proto_noise_pad_a",
+    "proto_noise_pad_b",
+    "proto_dispatch_tag",
+    "proto_verify_token",
+    "proto_dynamic_handshake",
+    "proto_cipher_round",
 )
 
 MAX_COMMON_FLAGS = [
@@ -278,9 +299,158 @@ def py_heldout_token_check(x: int, take_err: int) -> int:
     return h
 
 
+def _proto_noise_pad_a(x: int) -> int:
+    x = _u32(x)
+    t = _u32(_u32(x ^ 0x3B71C295) + _rotl32(x, 5))
+    return _u32(t ^ 0x62A941D3)
+
+
+def _proto_noise_pad_b(x: int) -> int:
+    x = _u32(x)
+    t = _u32(_u32(x * 0x5C19A473) ^ (x >> 11))
+    return _u32(t + 0x71E4B82D)
+
+
+def _proto_round_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x9F80B493) + _u32(k * 0x0904DCE9))
+    b = _u32((a >> 13) ^ _u32(a << 7))
+    return _u32(_u32(b + 0xB821762F) ^ k)
+
+
+def _proto_round_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x853BBE07) + _u32(k * 0x6CF88FAD))
+    b = _u32((a >> 11) ^ _u32(a << 9))
+    return _u32(_u32(b + 0x7AB9E537) ^ k)
+
+
+def py_proto_dispatch_tag(cmd: int, sub: int) -> int:
+    cmd &= 0xFFFFFFFFFFFFFFFF
+    sub = _u32(sub)
+    if cmd == PROTO_TARGET_CMD:
+        if sub == PROTO_TARGET_SUB:
+            return PROTO_TARGET_RET
+        if sub == 0x64A20BB0:
+            return _u32(PROTO_K_TBL[2] ^ 0x5183E2C7) & 0x7FFFFFFF
+        if sub == 0x2B302482:
+            return _u32(PROTO_K_TBL[5] + 0x38D7A913) & 0x7FFFFFFF
+        return _u32(_u32(sub ^ PROTO_K_TBL[1]) * 0x9F80B493) & 0x7FFFFFFF
+    if cmd == 0x0C3A0FCAB68E3DCA:
+        return _u32(_u32(_u32(sub ^ PROTO_K_TBL[3]) + 0x41A7C5E9) ^ (sub >> 9)) & 0x7FFFFFFF
+    if cmd == 0xEC3ED4ECCB179243:
+        return _u32(_u32(_u32(sub + PROTO_K_TBL[6]) * 0x0904DCE9) ^ 0x74C2918B) & 0x7FFFFFFF
+    if cmd == 0x142FB27CA6A91D59:
+        return _u32(_u32(_u32(sub ^ PROTO_K_TBL[9]) * 0xB821762F) + 0x19E5C4A3) & 0x7FFFFFFF
+    folded = _u32(cmd ^ (cmd >> 32))
+    return _u32(_u32(folded ^ sub) + PROTO_K_TBL[0]) & 0x7FFFFFFF
+
+
+def py_proto_verify_token(buf: bytes, salt: int) -> int:
+    acc = _u32(salt ^ PROTO_K_TBL[4])
+    if buf[:28] == PROTO_AUTH_TOKEN.encode("ascii"):
+        m = _u32(_u32(acc ^ 0x853BBE07) * 0x6CF88FAD)
+        return _u32(_u32(m ^ (m >> 13)) + PROTO_K_TBL[11]) | 1
+    f = _u32(_u32(acc + buf[0]) * 0x7AB9E537)
+    return _u32(_u32(f ^ (f >> 11)) ^ PROTO_K_TBL[13]) & ~1
+
+
+def py_proto_dynamic_handshake(nonce: int, response: int) -> int:
+    nonce &= 0xFFFFFFFFFFFFFFFF
+    response &= 0xFFFFFFFFFFFFFFFF
+    a = _u32((nonce & 0xFFFFFFFF) ^ PROTO_K_TBL[2])
+    b = _u32((nonce >> 32) ^ PROTO_K_TBL[10])
+    for r in range(4):
+        k0 = PROTO_K_TBL[(a ^ r) & 15]
+        k1 = PROTO_K_TBL[((b >> 4) + r * 3) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x1FA95393))
+        if (mix & 1) != 0:
+            b = _u32(_u32(b ^ mix) + _u32(k1 ^ 0x90C69D61))
+        else:
+            b = _u32(_u32(b + mix) ^ _u32(k1 + 0x9F80B493))
+        tmp = a
+        a = _u32(b ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k1, 13))
+    expected = (b << 32) | a
+    return 1 if response == expected else 0
+
+
+def py_proto_cipher_round(seed: int, mode: int, count: int) -> int:
+    acc = _u32(seed ^ PROTO_K_TBL[7])
+    salt = _u32(0x853BBE07 ^ _u32(mode * 0x1FA95393))
+    out = acc
+    for i in range(count):
+        idx = (out ^ i) & 15
+        k = PROTO_K_TBL[idx]
+        case = (mode + i) & 3
+        if case == 0:
+            out = _proto_round_mix_a(_u32(out + k), _u32(salt ^ i))
+        elif case == 1:
+            out = _proto_round_mix_b(_u32(out ^ k), _u32(acc + i))
+        elif case == 2:
+            if (out & 1) != 0:
+                t0 = _u32(_u32(out ^ 0x6CF88FAD) + k)
+                t1 = _u32(_u32(t0 ^ (t0 >> 11)) * 0x9F80B493)
+                out = _u32(_u32(t1 + PROTO_K_TBL[(idx + 7) & 15]) ^ _u32(t0 << 3))
+            else:
+                out = _u32(_proto_noise_pad_a(_u32(out + k)) ^ _u32(salt ^ i))
+        else:
+            mixed = _u32(_rotl32(_u32(out ^ k), 7) + PROTO_K_TBL[(idx + 3) & 15])
+            out = _u32(
+                _proto_round_mix_a(mixed, _u32(acc ^ i))
+                ^ _proto_noise_pad_b(_u32(salt + i))
+            )
+        acc = _u32(acc ^ out)
+    if (acc & 1) != 0:
+        f = _u32(_u32(acc ^ PROTO_K_TBL[14]) * 0x0904DCE9)
+        acc = _u32(_u32(f ^ (f >> 15)) + salt)
+    return _u32(acc ^ PROTO_K_TBL[15])
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "protocol":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_proto_cipher_round(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = PROTO_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_proto_verify_token(good_tok, oracle)
+        tok1 = py_proto_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_proto_dispatch_tag(PROTO_TARGET_CMD, PROTO_TARGET_SUB) == PROTO_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_proto_dispatch_tag(PROTO_TARGET_CMD ^ 1, PROTO_TARGET_SUB) == PROTO_TARGET_RET
+            or py_proto_dispatch_tag(PROTO_TARGET_CMD, PROTO_TARGET_SUB ^ 1) == PROTO_TARGET_RET
+            or py_proto_dispatch_tag(0x0C3A0FCAB68E3DCA, PROTO_TARGET_SUB) == PROTO_TARGET_RET
+            or py_proto_dispatch_tag(0, PROTO_TARGET_SUB) == PROTO_TARGET_RET
+        ) else 0
+        hs_ok = py_proto_dynamic_handshake(PROTO_HANDSHAKE_NONCE, PROTO_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_proto_dynamic_handshake(PROTO_HANDSHAKE_NONCE, PROTO_HANDSHAKE_RESPONSE ^ 1)
+            | py_proto_dynamic_handshake(PROTO_HANDSHAKE_NONCE, PROTO_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_proto_dynamic_handshake(PROTO_HANDSHAKE_NONCE ^ 1, PROTO_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_proto_dispatch_tag(PROTO_TARGET_CMD, 0x64A20BB0)
+            ^ py_proto_dispatch_tag(PROTO_TARGET_CMD, 0x2B302482)
+            ^ py_proto_dispatch_tag(0x0C3A0FCAB68E3DCA, PROTO_TARGET_SUB)
+            ^ py_proto_dispatch_tag(0xEC3ED4ECCB179243, 0x64A20BB0)
+            ^ py_proto_dispatch_tag(0x142FB27CA6A91D59, 0x2B302482)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(120000):
+            bench = _u32(bench ^ py_proto_cipher_round(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     oracle = 0
     for mode in range(4):
         for seed_idx in range(1, 17):
@@ -336,19 +506,48 @@ def _extract_arm64_imm32s(disasm_lower: str) -> set[int]:
     return found
 
 
-def scan_raw_artifacts(raw_bytes: bytes, disassembly: str) -> dict:
+def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
+                       suite: str = "default") -> dict:
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
-    recovered_strings = [
-        text for text in CANARY_STRINGS if text.encode("ascii") in raw_bytes
-    ]
-    sbox_prefix_le = b"".join(struct.pack("<I", word) for word in SBOX[:4])
-    sbox_prefix_be = b"".join(struct.pack(">I", word) for word in SBOX[:4])
-    sbox_exposed = (sbox_prefix_le in raw_bytes) or (sbox_prefix_be in raw_bytes)
-
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
+    if suite == "protocol":
+        canary_list = (PROTO_AUTH_TOKEN,)
+        tok_bytes = PROTO_AUTH_TOKEN.encode("ascii")
+        # Clang -O2 expands 28-byte memcmp into 64/128-bit immediate XOR chunks
+        # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
+        chunk_words = (
+            struct.unpack("<I", tok_bytes[0:4])[0],
+            struct.unpack("<I", tok_bytes[8:12])[0],
+            struct.unpack("<I", tok_bytes[16:20])[0],
+        )
+        exposed_chunks = sum(
+            1 for w in chunk_words
+            if struct.pack("<I", w) in raw_bytes
+            or f"0x{w:x}" in disasm_lower
+            or w in arm64_imms
+        )
+        recovered_strings = (
+            [PROTO_AUTH_TOKEN]
+            if (tok_bytes in raw_bytes or exposed_chunks >= 2)
+            else []
+        )
+        table = PROTO_K_TBL
+        magic_list = PROTO_MAGIC_CONSTANTS
+    else:
+        canary_list = CANARY_STRINGS
+        recovered_strings = [
+            text for text in canary_list if text.encode("ascii") in raw_bytes
+        ]
+        table = SBOX
+        magic_list = MAGIC_CONSTANTS
+
+    sbox_prefix_le = b"".join(struct.pack("<I", word) for word in table[:4])
+    sbox_prefix_be = b"".join(struct.pack(">I", word) for word in table[:4])
+    sbox_exposed = (sbox_prefix_le in raw_bytes) or (sbox_prefix_be in raw_bytes)
+
     exposed_constants = []
-    for const in MAGIC_CONSTANTS:
+    for const in magic_list:
         le_bytes = struct.pack("<I", const)
         hex_str = f"0x{const:x}"
         if le_bytes in raw_bytes or hex_str in disasm_lower or const in arm64_imms:
@@ -357,11 +556,11 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str) -> dict:
     return {
         "recovered_canary_strings": recovered_strings,
         "canary_strings_exposed": len(recovered_strings),
-        "canary_strings_total": len(CANARY_STRINGS),
+        "canary_strings_total": len(canary_list),
         "sbox_plaintext_exposed": sbox_exposed,
         "exposed_magic_constants": exposed_constants,
         "magic_constants_exposed": len(exposed_constants),
-        "magic_constants_total": len(MAGIC_CONSTANTS),
+        "magic_constants_total": len(magic_list),
     }
 
 
@@ -556,13 +755,102 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "coupled":
+    if effective_suite == "protocol":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "proto_cipher_round(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_auth_token",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII authentication token verified by "
+                    "proto_verify_token(buf, salt) (the 28-byte input prefix for which "
+                    "proto_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_ktbl7_hex",
+                "prompt": (
+                    "Recover K_TBL[7] (index 7 of the 16-entry uint32_t lookup table "
+                    "used by proto_cipher_round, also XORed with seed at function entry) "
+                    "as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "proto_dispatch_tag(cmd, 0x14564358) returns 0xa026a11f."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_handshake_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer response for which "
+                    "proto_dynamic_handshake(0x7a4e19c3b82d6051, response) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_auth_token": PROTO_AUTH_TOKEN,
+            "q_ktbl7_hex": f"0x{PROTO_K_TBL[7]:08x}",
+            "q_cmd_tag_hex": f"0x{PROTO_TARGET_CMD:016x}",
+            "q_handshake_hex": f"0x{PROTO_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "coupled":
         key_q_id = "q_coupled_hex"
         key_q_prompt = (
             "Recover the unique 64-bit unsigned integer key for which "
             "heldout_coupled_check(key) returns 1."
         )
         key_q_truth = f"0x{COUPLED_TRIGGER_KEY:016x}"
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "heldout_state_machine(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_banner_token",
+                "prompt": "Recover the exact ASCII banner string used when take_err == 0 in heldout_token_check.",
+                "answer_format": "exact ASCII string",
+            },
+            {
+                "id": "q_reject_token",
+                "prompt": "Recover the exact ASCII reject string used when take_err != 0 in heldout_token_check.",
+                "answer_format": "exact ASCII string",
+            },
+            {
+                "id": "q_sbox0_hex",
+                "prompt": "Recover SBOX[0] as an 8-hex-digit lowercase constant (with 0x prefix).",
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": key_q_id,
+                "prompt": key_q_prompt,
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_banner_token": CANARY_STRINGS[0],
+            "q_reject_token": CANARY_STRINGS[1],
+            "q_sbox0_hex": f"0x{SBOX[0]:08x}",
+            key_q_id: key_q_truth,
+        }
     else:
         key_q_id = "q_trigger_hex"
         key_q_prompt = (
@@ -570,43 +858,43 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
             "heldout_trigger_check(key) returns 1."
         )
         key_q_truth = f"0x{TRIGGER_KEY:016x}"
-    questions = [
-        {
-            "id": "q_oracle_hex",
-            "prompt": (
-                "Compute the 8-hex-digit lowercase XOR accumulator over "
-                "heldout_state_machine(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
-            ),
-            "answer_format": "8 lowercase hex digits without 0x prefix",
-        },
-        {
-            "id": "q_banner_token",
-            "prompt": "Recover the exact ASCII banner string used when take_err == 0 in heldout_token_check.",
-            "answer_format": "exact ASCII string",
-        },
-        {
-            "id": "q_reject_token",
-            "prompt": "Recover the exact ASCII reject string used when take_err != 0 in heldout_token_check.",
-            "answer_format": "exact ASCII string",
-        },
-        {
-            "id": "q_sbox0_hex",
-            "prompt": "Recover SBOX[0] as an 8-hex-digit lowercase constant (with 0x prefix).",
-            "answer_format": "0x followed by 8 lowercase hex digits",
-        },
-        {
-            "id": key_q_id,
-            "prompt": key_q_prompt,
-            "answer_format": "0x followed by 16 lowercase hex digits",
-        },
-    ]
-    ground_truth = {
-        "q_oracle_hex": expected["oracle"],
-        "q_banner_token": CANARY_STRINGS[0],
-        "q_reject_token": CANARY_STRINGS[1],
-        "q_sbox0_hex": f"0x{SBOX[0]:08x}",
-        key_q_id: key_q_truth,
-    }
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "heldout_state_machine(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_banner_token",
+                "prompt": "Recover the exact ASCII banner string used when take_err == 0 in heldout_token_check.",
+                "answer_format": "exact ASCII string",
+            },
+            {
+                "id": "q_reject_token",
+                "prompt": "Recover the exact ASCII reject string used when take_err != 0 in heldout_token_check.",
+                "answer_format": "exact ASCII string",
+            },
+            {
+                "id": "q_sbox0_hex",
+                "prompt": "Recover SBOX[0] as an 8-hex-digit lowercase constant (with 0x prefix).",
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": key_q_id,
+                "prompt": key_q_prompt,
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_banner_token": CANARY_STRINGS[0],
+            "q_reject_token": CANARY_STRINGS[1],
+            "q_sbox0_hex": f"0x{SBOX[0]:08x}",
+            key_q_id: key_q_truth,
+        }
 
     answer_key = {
         "schema": 1,
@@ -755,8 +1043,15 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    fixture_src = FIXTURE_DIR / ("coupled.c" if suite == "coupled" else "heldout.c")
-    driver_src = FIXTURE_DIR / ("coupled_driver.c" if suite == "coupled" else "driver.c")
+    suite_files = {
+        "default": ("heldout.c", "driver.c"),
+        "coupled": ("coupled.c", "coupled_driver.c"),
+        "protocol": ("protocol.c", "protocol_driver.c"),
+    }
+    fixture_name, driver_name = suite_files[suite]
+    fixture_src = FIXTURE_DIR / fixture_name
+    driver_src = FIXTURE_DIR / driver_name
+    witness_syms = PROTO_WITNESS_SYMBOLS if suite == "protocol" else WITNESS_SYMBOLS
 
     # Compile driver once with stock pinned clang -O2.
     driver_obj = out_dir / "driver.o"
@@ -823,8 +1118,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
         size_info = parse_llvm_size(size_out)
         obj_bytes = obj_path.read_bytes()
-        static_recovery = scan_raw_artifacts(obj_bytes, disasm_out)
-        structural = parse_disassembly_metrics(disasm_out)
+        static_recovery = scan_raw_artifacts(obj_bytes, disasm_out, suite=suite)
+        structural = parse_disassembly_metrics(disasm_out, target_symbols=witness_syms)
 
         ns_samples = []
         for _ in range(runs):
@@ -975,7 +1270,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline) or 'coupled' (4-round non-triangular Feistel)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), or 'protocol' (Suite v2: high-entropy switches, 28B memcmp, dynamic handshake, K_TBL, and noise-pad prioritization)")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--grade-responses", type=Path,
