@@ -840,10 +840,14 @@ establishes source-reuse clearance for external files.
     `EmitFoldedConstICmp` under `--vm-opaque-dispatch` for non-trivial
     `i32`/`i64` constant equality comparisons (`C > 255` and `-C > 255`, up to
     8 sites/function on supported 64-bit targets). At compile time, two
-    independent seeded 256-bit primes `p, q` (`|p - q| >= 2^224`,
+    independent 256-bit primes `p, q` (`|p - q| >= 2^224`,
     `gcd(65537, (p - 1)(q - 1)) == 1`, `N = p * q >= 2^511`, verified via
-    small-prime sieve + 32-round Miller-Rabin) are generated and immediately
-    discarded; a single shared `internal nounwind willreturn memory(argmem: read)`
+    small-prime sieve + 32-round Miller-Rabin) are generated from a
+    domain-separated FIPS 180-4 SHA-256 CTR-DRBG keyed on `(Seed, TargetConst)`
+    and immediately discarded, while emitted `.rodata` pad parameters use an
+    independent SHA-256 domain key (`lyra.pf.pad.v1`) and caller state advances
+    one-way (`lyra.pf.adv.v1`) so emitted constants leak zero PRNG state about
+    `p` and `q`; a single shared `internal nounwind willreturn memory(argmem: read)`
     `"lyra.runtime"` helper (`__lyra_pf_check`, renamed neutrally by
     `--opaque-symbols`) evaluates `MontExp(Pad(x), 65537, N) == T` using
     branchless CIOS 8×64-bit limb Montgomery multiplication with strictly

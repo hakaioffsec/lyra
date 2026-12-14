@@ -38,13 +38,145 @@ constexpr unsigned kPfLimbs = 8;
 constexpr unsigned kPfTableWords = 33; // N[8], Ninv[1], R2[8], PadK[8], Target[8]
 constexpr const char *kPfHelperName = "__lyra_pf_check";
 
-inline uint64_t pfNextRandom(uint64_t &State) {
-  State += UINT64_C(0x9e3779b97f4a7c15);
-  uint64_t Z = State;
-  Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-  Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
-  return Z ^ (Z >> 31);
+// Portable FIPS 180-4 SHA-256 for cryptographically one-way, domain-separated
+// RSA prime and pad-parameter derivation (no invertible PRNG state shared
+// between emitted .rodata parameters and discarded compile-time primes p, q).
+inline std::array<uint8_t, 32> pfSha256(const uint8_t *Data, size_t Len) {
+  static constexpr uint32_t K[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+      0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+      0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+      0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+      0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+      0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+  };
+  uint32_t H[8] = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+  };
+  auto Rotr = [](uint32_t X, unsigned N) -> uint32_t {
+    return (X >> N) | (X << (32u - N));
+  };
+  auto Compress = [&](const uint8_t Block[64]) {
+    uint32_t W[64];
+    for (unsigned I = 0; I != 16; ++I) {
+      W[I] = (static_cast<uint32_t>(Block[4 * I]) << 24) |
+             (static_cast<uint32_t>(Block[4 * I + 1]) << 16) |
+             (static_cast<uint32_t>(Block[4 * I + 2]) << 8) |
+             static_cast<uint32_t>(Block[4 * I + 3]);
+    }
+    for (unsigned I = 16; I != 64; ++I) {
+      uint32_t S0 = Rotr(W[I - 15], 7) ^ Rotr(W[I - 15], 18) ^ (W[I - 15] >> 3);
+      uint32_t S1 = Rotr(W[I - 2], 17) ^ Rotr(W[I - 2], 19) ^ (W[I - 2] >> 10);
+      W[I] = W[I - 16] + S0 + W[I - 7] + S1;
+    }
+    uint32_t A = H[0], B = H[1], C = H[2], D = H[3];
+    uint32_t E = H[4], F = H[5], G = H[6], HH = H[7];
+    for (unsigned I = 0; I != 64; ++I) {
+      uint32_t S1 = Rotr(E, 6) ^ Rotr(E, 11) ^ Rotr(E, 25);
+      uint32_t Ch = (E & F) ^ ((~E) & G);
+      uint32_t T1 = HH + S1 + Ch + K[I] + W[I];
+      uint32_t S0 = Rotr(A, 2) ^ Rotr(A, 13) ^ Rotr(A, 22);
+      uint32_t Maj = (A & B) ^ (A & C) ^ (B & C);
+      uint32_t T2 = S0 + Maj;
+      HH = G;
+      G = F;
+      F = E;
+      E = D + T1;
+      D = C;
+      C = B;
+      B = A;
+      A = T1 + T2;
+    }
+    H[0] += A;
+    H[1] += B;
+    H[2] += C;
+    H[3] += D;
+    H[4] += E;
+    H[5] += F;
+    H[6] += G;
+    H[7] += HH;
+  };
+  size_t Off = 0;
+  while (Off + 64 <= Len) {
+    Compress(Data + Off);
+    Off += 64;
+  }
+  uint8_t Tail[128] = {};
+  size_t Rem = Len - Off;
+  for (size_t I = 0; I != Rem; ++I)
+    Tail[I] = Data[Off + I];
+  Tail[Rem] = 0x80u;
+  size_t TotalBytes = (Rem + 9 <= 64) ? 64 : 128;
+  uint64_t BitLen = static_cast<uint64_t>(Len) * 8;
+  for (unsigned I = 0; I != 8; ++I)
+    Tail[TotalBytes - 1 - I] = static_cast<uint8_t>(BitLen >> (8 * I));
+  Compress(Tail);
+  if (TotalBytes == 128)
+    Compress(Tail + 64);
+  std::array<uint8_t, 32> Out{};
+  for (unsigned I = 0; I != 8; ++I) {
+    Out[4 * I] = static_cast<uint8_t>(H[I] >> 24);
+    Out[4 * I + 1] = static_cast<uint8_t>(H[I] >> 16);
+    Out[4 * I + 2] = static_cast<uint8_t>(H[I] >> 8);
+    Out[4 * I + 3] = static_cast<uint8_t>(H[I]);
+  }
+  return Out;
 }
+
+struct PfCsprng {
+  std::array<uint8_t, 32> Key{};
+  uint64_t Counter = 0;
+  std::array<uint64_t, 4> Buf{};
+  unsigned Pos = 4;
+
+  static PfCsprng derive(const char *Domain, uint64_t Seed, uint64_t Extra1,
+                         uint64_t Extra2) {
+    uint8_t Msg[40] = {};
+    for (unsigned I = 0; I != 16 && Domain[I] != '\0'; ++I)
+      Msg[I] = static_cast<uint8_t>(Domain[I]);
+    auto Put64 = [&](unsigned Off, uint64_t V) {
+      for (unsigned B = 0; B != 8; ++B)
+        Msg[Off + B] = static_cast<uint8_t>(V >> (8 * B));
+    };
+    Put64(16, Seed);
+    Put64(24, Extra1);
+    Put64(32, Extra2);
+    PfCsprng R;
+    R.Key = pfSha256(Msg, sizeof(Msg));
+    return R;
+  }
+
+  uint64_t nextU64() {
+    if (Pos == 4) {
+      uint8_t Block[40];
+      for (unsigned I = 0; I != 32; ++I)
+        Block[I] = Key[I];
+      for (unsigned B = 0; B != 8; ++B)
+        Block[32 + B] = static_cast<uint8_t>(Counter >> (8 * B));
+      ++Counter;
+      auto Digest = pfSha256(Block, sizeof(Block));
+      for (unsigned W = 0; W != 4; ++W) {
+        uint64_t V = 0;
+        for (unsigned B = 0; B != 8; ++B)
+          V |= static_cast<uint64_t>(Digest[8 * W + B]) << (8 * B);
+        Buf[W] = V;
+      }
+      Pos = 0;
+    }
+    return Buf[Pos++];
+  }
+};
 
 inline bool pfEligibleConstant(unsigned Width, uint64_t Value) {
   if (Width != 32 && Width != 64)
@@ -187,7 +319,7 @@ inline uint32_t pfModSmall(const std::array<uint64_t, K> &A, uint32_t Mod) {
 }
 
 inline bool pfIsProbablePrime256(const std::array<uint64_t, 4> &P,
-                                 uint64_t &Seed) {
+                                 PfCsprng &Rng) {
   if ((P[0] & UINT64_C(1)) == 0 || P[3] < (UINT64_C(3) << 62))
     return false;
   static constexpr uint16_t kSmallPrimes[] = {
@@ -244,7 +376,7 @@ inline bool pfIsProbablePrime256(const std::array<uint64_t, 4> &P,
                                                17, 19, 23, 29, 31, 37};
   for (unsigned Round = 0; Round != 32; ++Round) {
     uint64_t Base = Round < 12 ? kFixedBases[Round]
-                               : (pfNextRandom(Seed) | UINT64_C(2));
+                               : (Rng.nextU64() | UINT64_C(2));
     std::array<uint64_t, 4> BaseArr{Base, 0, 0, 0};
     auto BaseM = pfMontMul<4>(BaseArr, R2, P, Ninv);
     auto X = OneM;
@@ -269,17 +401,17 @@ inline bool pfIsProbablePrime256(const std::array<uint64_t, 4> &P,
   return true;
 }
 
-inline std::array<uint64_t, 4> pfGeneratePrime256(uint64_t &Seed) {
+inline std::array<uint64_t, 4> pfGeneratePrime256(PfCsprng &Rng) {
   auto Draw = [&]() {
     std::array<uint64_t, 4> P{};
     for (unsigned I = 0; I != 4; ++I)
-      P[I] = pfNextRandom(Seed);
+      P[I] = Rng.nextU64();
     P[3] |= (UINT64_C(3) << 62);
     P[0] |= UINT64_C(1);
     return P;
   };
   auto P = Draw();
-  while (!pfIsProbablePrime256(P, Seed)) {
+  while (!pfIsProbablePrime256(P, Rng)) {
     uint64_t Carry = 2;
     for (unsigned I = 0; I != 4 && Carry != 0; ++I) {
       uint64_t Sum = P[I] + Carry;
@@ -338,19 +470,31 @@ pfMontExp65537(const std::array<uint64_t, kPfLimbs> &Pad,
 
 inline void pfBuildParams(uint64_t TargetConst, uint64_t &Seed, uint64_t &OutP0,
                           std::array<uint64_t, kPfTableWords> &OutTable) {
-  auto P = pfGeneratePrime256(Seed);
-  auto Q = pfGeneratePrime256(Seed);
+  // Derive cryptographically independent 256-bit SHA-256 CSPRNG streams:
+  // - PrimeRng binds TargetConst so even knowing caller Seed cannot reproduce
+  //   p, q without already knowing TargetConst.
+  // - PadRng is domain-separated from PrimeRng, so emitted .rodata PadK / P0
+  //   constants leak zero state about p, q or caller Seed.
+  // - Caller Seed is advanced one-way via SHA-256 to sever downstream state.
+  PfCsprng PrimeRng =
+      PfCsprng::derive("lyra.pf.prime.v1", Seed, TargetConst, 0);
+  PfCsprng PadRng = PfCsprng::derive("lyra.pf.pad.v1", Seed, 0, 0);
+  PfCsprng AdvRng = PfCsprng::derive("lyra.pf.adv.v1", Seed, 0, 0);
+  Seed = AdvRng.nextU64();
+
+  auto P = pfGeneratePrime256(PrimeRng);
+  auto Q = pfGeneratePrime256(PrimeRng);
   while (Q == P ||
          (P[3] > Q[3] ? (P[3] - Q[3]) : (Q[3] - P[3])) < (UINT64_C(1) << 32)) {
-    Q = pfGeneratePrime256(Seed);
+    Q = pfGeneratePrime256(PrimeRng);
   }
   auto N = pfMul4x4To8(P, Q);
   uint64_t Ninv = pfMontInv(N[0]);
   auto R2 = pfComputeR2<kPfLimbs>(N);
-  OutP0 = pfNextRandom(Seed) | UINT64_C(1);
+  OutP0 = PadRng.nextU64() | UINT64_C(1);
   std::array<uint64_t, kPfLimbs> PadK{};
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    PadK[I] = pfNextRandom(Seed) | (I == 0 ? UINT64_C(0) : UINT64_C(1));
+    PadK[I] = PadRng.nextU64() | (I == 0 ? UINT64_C(0) : UINT64_C(1));
   auto Pad = pfPad(TargetConst ^ OutP0, PadK);
   auto Target = pfMontExp65537(Pad, N, Ninv, R2);
   for (unsigned I = 0; I != kPfLimbs; ++I)
