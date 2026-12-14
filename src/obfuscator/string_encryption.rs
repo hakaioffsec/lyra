@@ -1316,12 +1316,15 @@ enum StackSiteKind {
     Call,
     InvokeLandingPad,
     InvokeCleanupPad,
+    LocalReadFunction,
 }
 
 struct StackSite<'ctx> {
     func: FunctionValue<'ctx>,
-    call: InstructionValue<'ctx>,
+    call: Option<InstructionValue<'ctx>>,
     arg_indices: Vec<u32>,
+    min_align: u32,
+    clear_tail_calls: Vec<InstructionValue<'ctx>>,
     kind: StackSiteKind,
 }
 
@@ -1470,6 +1473,15 @@ fn function_stack_safe(function: FunctionValue<'_>) -> bool {
 }
 
 fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<'ctx>>> {
+    if let Some(sites) = collect_direct_call_stack_sites(global) {
+        return Some(sites);
+    }
+    collect_local_read_stack_sites(global)
+}
+
+fn collect_direct_call_stack_sites<'ctx>(
+    global: GlobalValue<'ctx>,
+) -> Option<Vec<StackSite<'ctx>>> {
     use llvm_sys::core::{
         LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
         LLVMGetEnumAttributeAtIndex, LLVMGetFirstUse, LLVMGetInstructionParent, LLVMGetNextUse,
@@ -1592,8 +1604,10 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
                 key,
                 StackSite {
                     func,
-                    call: unsafe { InstructionValue::new(user) },
+                    call: Some(unsafe { InstructionValue::new(user) }),
                     arg_indices: matched_indices,
+                    min_align: global_align.max(1),
+                    clear_tail_calls: Vec::new(),
                     kind: site_kind,
                 },
             );
@@ -1609,6 +1623,291 @@ fn collect_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<
             .map(|k| sites_by_call.remove(&k).unwrap())
             .collect(),
     )
+}
+
+fn function_all_exits_return_without_unwind(func: FunctionValue<'_>) -> bool {
+    use llvm_sys::core::{
+        LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue, LLVMGetEnumAttributeAtIndex,
+        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetNextBasicBlock,
+        LLVMGetNextInstruction, LLVMGetTailCallKind, LLVMIsACallBrInst, LLVMIsACallInst,
+        LLVMIsACatchPadInst, LLVMIsACatchSwitchInst, LLVMIsACleanupPadInst, LLVMIsAFunction,
+        LLVMIsAIndirectBrInst, LLVMIsAInvokeInst, LLVMIsALandingPadInst, LLVMIsAResumeInst,
+        LLVMIsAReturnInst,
+    };
+    use llvm_sys::{LLVMAttributeFunctionIndex, LLVMTailCallKind};
+
+    let nounwind_id = Attribute::get_named_enum_kind_id("nounwind");
+    let raw = func.as_value_ref();
+    let fn_nounwind = unsafe {
+        !LLVMGetEnumAttributeAtIndex(raw, LLVMAttributeFunctionIndex, nounwind_id).is_null()
+    };
+    let mut return_count = 0usize;
+    unsafe {
+        let mut bb = LLVMGetFirstBasicBlock(raw);
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                if !LLVMIsAReturnInst(inst).is_null() {
+                    return_count += 1;
+                } else if !LLVMIsAInvokeInst(inst).is_null()
+                    || !LLVMIsALandingPadInst(inst).is_null()
+                    || !LLVMIsACleanupPadInst(inst).is_null()
+                    || !LLVMIsACatchSwitchInst(inst).is_null()
+                    || !LLVMIsACatchPadInst(inst).is_null()
+                    || !LLVMIsAResumeInst(inst).is_null()
+                    || !LLVMIsAIndirectBrInst(inst).is_null()
+                    || !LLVMIsACallBrInst(inst).is_null()
+                {
+                    return false;
+                } else if !LLVMIsACallInst(inst).is_null() {
+                    if LLVMGetTailCallKind(inst) == LLVMTailCallKind::LLVMTailCallKindMustTail {
+                        return false;
+                    }
+                    if !fn_nounwind {
+                        let callee = LLVMGetCalledValue(inst);
+                        let call_nw = !LLVMGetCallSiteEnumAttribute(
+                            inst,
+                            LLVMAttributeFunctionIndex,
+                            nounwind_id,
+                        )
+                        .is_null();
+                        let callee_nw = !callee.is_null()
+                            && !LLVMIsAFunction(callee).is_null()
+                            && !LLVMGetEnumAttributeAtIndex(
+                                callee,
+                                LLVMAttributeFunctionIndex,
+                                nounwind_id,
+                            )
+                            .is_null();
+                        if !call_nw && !callee_nw {
+                            return false;
+                        }
+                    }
+                }
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+    }
+    return_count > 0
+}
+
+fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<StackSite<'ctx>>> {
+    use llvm_sys::core::{
+        LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
+        LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeValue, LLVMGetFirstUse,
+        LLVMGetInstructionParent, LLVMGetNextUse, LLVMGetNumArgOperands, LLVMGetNumOperandBundles,
+        LLVMGetNumOperands, LLVMGetOperand, LLVMGetOrdering, LLVMGetPointerAddressSpace,
+        LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2, LLVMGetVolatile,
+        LLVMIsAAddrSpaceCastInst, LLVMIsABitCastInst, LLVMIsACallInst, LLVMIsAFunction,
+        LLVMIsAGetElementPtrInst, LLVMIsAInstruction, LLVMIsALoadInst, LLVMIsAPHINode,
+        LLVMIsASelectInst, LLVMTypeOf,
+    };
+    use llvm_sys::{
+        LLVMAtomicOrdering, LLVMAttributeFunctionIndex, LLVMTailCallKind, LLVMTypeKind,
+    };
+
+    let global_align = global.get_alignment();
+    if global_align > 64 {
+        return None;
+    }
+    let align_id = Attribute::get_named_enum_kind_id("align");
+    let nounwind_id = Attribute::get_named_enum_kind_id("nounwind");
+    let global_ref = global.as_value_ref();
+
+    let mut fn_order: Vec<usize> = Vec::new();
+    let mut fn_map: HashMap<usize, FunctionValue<'ctx>> = HashMap::new();
+    let mut use_ref = unsafe { LLVMGetFirstUse(global_ref) };
+    while !use_ref.is_null() {
+        let user = unsafe { LLVMGetUser(use_ref) };
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+        if user.is_null() || unsafe { LLVMIsAInstruction(user).is_null() } {
+            // ConstantExpr, global initializer, or non-instruction use: fall back safely.
+            return None;
+        }
+        let bb = unsafe { LLVMGetInstructionParent(user) };
+        if bb.is_null() {
+            return None;
+        }
+        let func_raw = unsafe { LLVMGetBasicBlockParent(bb) };
+        let func = unsafe { FunctionValue::new(func_raw) }?;
+        let key = func_raw as usize;
+        if let std::collections::hash_map::Entry::Vacant(e) = fn_map.entry(key) {
+            fn_order.push(key);
+            e.insert(func);
+        }
+    }
+
+    if fn_order.is_empty() {
+        return None;
+    }
+
+    let mut sites = Vec::with_capacity(fn_order.len());
+    for fn_key in fn_order {
+        let func = *fn_map.get(&fn_key)?;
+        let func_raw = func.as_value_ref();
+        if !function_stack_safe(func) || !function_all_exits_return_without_unwind(func) {
+            return None;
+        }
+
+        let mut min_align = global_align.max(1);
+        let mut clear_tail_calls: Vec<InstructionValue<'ctx>> = Vec::new();
+        let mut clear_tail_seen: HashSet<usize> = HashSet::new();
+        let mut visited_vals: HashSet<usize> = HashSet::new();
+        let mut worklist: Vec<llvm_sys::prelude::LLVMValueRef> = vec![global_ref];
+        visited_vals.insert(global_ref as usize);
+
+        while let Some(val) = worklist.pop() {
+            let mut u = unsafe { LLVMGetFirstUse(val) };
+            while !u.is_null() {
+                let user = unsafe { LLVMGetUser(u) };
+                u = unsafe { LLVMGetNextUse(u) };
+                if user.is_null() || unsafe { LLVMIsAInstruction(user).is_null() } {
+                    return None;
+                }
+                let bb = unsafe { LLVMGetInstructionParent(user) };
+                if bb.is_null() {
+                    return None;
+                }
+                let parent_fn = unsafe { LLVMGetBasicBlockParent(bb) };
+                if val == global_ref && parent_fn != func_raw {
+                    continue;
+                }
+                if parent_fn != func_raw {
+                    return None;
+                }
+
+                let num_ops = unsafe { LLVMGetNumOperands(user) } as u32;
+                let mut matched_ops: Vec<u32> = Vec::new();
+                for op_idx in 0..num_ops {
+                    if unsafe { LLVMGetOperand(user, op_idx) } == val {
+                        matched_ops.push(op_idx);
+                    }
+                }
+                if matched_ops.is_empty() {
+                    return None;
+                }
+
+                if unsafe { !LLVMIsAGetElementPtrInst(user).is_null() } {
+                    if matched_ops.iter().any(|&idx| idx != 0) {
+                        return None;
+                    }
+                    if visited_vals.insert(user as usize) {
+                        worklist.push(user);
+                    }
+                } else if unsafe { !LLVMIsABitCastInst(user).is_null() } {
+                    if visited_vals.insert(user as usize) {
+                        worklist.push(user);
+                    }
+                } else if unsafe { !LLVMIsAAddrSpaceCastInst(user).is_null() } {
+                    let res_ty = unsafe { LLVMTypeOf(user) };
+                    if unsafe { LLVMGetTypeKind(res_ty) } != LLVMTypeKind::LLVMPointerTypeKind
+                        || unsafe { LLVMGetPointerAddressSpace(res_ty) } != 0
+                    {
+                        return None;
+                    }
+                    if visited_vals.insert(user as usize) {
+                        worklist.push(user);
+                    }
+                } else if unsafe { !LLVMIsASelectInst(user).is_null() } {
+                    if matched_ops.iter().any(|&idx| idx == 0) {
+                        return None;
+                    }
+                    if visited_vals.insert(user as usize) {
+                        worklist.push(user);
+                    }
+                } else if unsafe { !LLVMIsAPHINode(user).is_null() } {
+                    if visited_vals.insert(user as usize) {
+                        worklist.push(user);
+                    }
+                } else if unsafe { !LLVMIsALoadInst(user).is_null() } {
+                    if matched_ops.iter().any(|&idx| idx != 0) {
+                        return None;
+                    }
+                    let is_vol = unsafe { LLVMGetVolatile(user) != 0 };
+                    let ord = unsafe { LLVMGetOrdering(user) };
+                    let res_kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(user)) };
+                    if is_vol
+                        || ord != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
+                        || res_kind != LLVMTypeKind::LLVMIntegerTypeKind
+                    {
+                        return None;
+                    }
+                } else if unsafe { !LLVMIsACallInst(user).is_null() } {
+                    if unsafe {
+                        LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail
+                            || LLVMGetNumOperandBundles(user) != 0
+                    } {
+                        return None;
+                    }
+                    let callee = unsafe { LLVMGetCalledValue(user) };
+                    if callee.is_null() || unsafe { LLVMIsAFunction(callee).is_null() } {
+                        return None;
+                    }
+                    let is_nounwind = unsafe {
+                        !LLVMGetCallSiteEnumAttribute(user, LLVMAttributeFunctionIndex, nounwind_id)
+                            .is_null()
+                            || !LLVMGetEnumAttributeAtIndex(
+                                callee,
+                                LLVMAttributeFunctionIndex,
+                                nounwind_id,
+                            )
+                            .is_null()
+                    };
+                    if !is_nounwind {
+                        return None;
+                    }
+                    let mut name_len = 0usize;
+                    let name_ptr = unsafe { LLVMGetValueName2(callee, &mut name_len) };
+                    if name_ptr.is_null() || name_len == 0 {
+                        return None;
+                    }
+                    let callee_name = std::str::from_utf8(unsafe {
+                        std::slice::from_raw_parts(name_ptr.cast(), name_len)
+                    })
+                    .ok()?;
+                    let num_args = unsafe { LLVMGetNumArgOperands(user) };
+                    for &op_idx in &matched_ops {
+                        if op_idx >= num_args {
+                            return None;
+                        }
+                        if !is_known_readonly_nocapture_sink(callee_name, op_idx)
+                            && !param_has_readonly_nocapture(user, callee, op_idx)
+                        {
+                            return None;
+                        }
+                        let param_align_attr =
+                            unsafe { LLVMGetCallSiteEnumAttribute(user, op_idx + 1, align_id) };
+                        if !param_align_attr.is_null() {
+                            let param_align =
+                                unsafe { LLVMGetEnumAttributeValue(param_align_attr) } as u32;
+                            if param_align > 64 {
+                                return None;
+                            }
+                            min_align = min_align.max(param_align);
+                        }
+                    }
+                    if clear_tail_seen.insert(user as usize) {
+                        clear_tail_calls.push(unsafe { InstructionValue::new(user) });
+                    }
+                } else {
+                    // Reject Store, ICmp (pointer identity), PtrToInt, Return, Atomics, etc.
+                    return None;
+                }
+            }
+        }
+
+        sites.push(StackSite {
+            func,
+            call: None,
+            arg_indices: Vec::new(),
+            min_align,
+            clear_tail_calls,
+            kind: StackSiteKind::LocalReadFunction,
+        });
+    }
+
+    Some(sites)
 }
 
 fn build_stack_decrypt_function<'ctx>(
@@ -1843,8 +2142,10 @@ fn emit_stack_sites<'ctx>(
     use inkwell::types::AsTypeRef;
     use llvm_sys::core::{
         LLVMBuildCallWithOperandBundles, LLVMCreateOperandBundle, LLVMDisposeOperandBundle,
-        LLVMGetInstructionParent, LLVMGetNextInstruction, LLVMGetNormalDest, LLVMGetUnwindDest,
-        LLVMSetNormalDest, LLVMSetTailCall,
+        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetInstructionParent,
+        LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNormalDest, LLVMGetNumOperands,
+        LLVMGetOperand, LLVMGetUnwindDest, LLVMIsAAllocaInst, LLVMIsAReturnInst, LLVMSetNormalDest,
+        LLVMSetOperand, LLVMSetTailCall,
     };
 
     let i8_ty = context.i8_type();
@@ -1864,11 +2165,95 @@ fn emit_stack_sites<'ctx>(
         let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
 
         for site in sites {
-            let mut req_align = global_align;
+            if site.kind == StackSiteKind::LocalReadFunction {
+                let entry = site
+                    .func
+                    .get_first_basic_block()
+                    .ok_or_else(|| anyhow::anyhow!("stack string caller missing entry block"))?;
+                if let Some(first) = entry.get_first_instruction() {
+                    builder.position_before(&first);
+                } else {
+                    builder.position_at_end(entry);
+                }
+                let buf = builder
+                    .build_alloca(arr_ty, "lyra.str.stack")
+                    .context("stack string alloca failed")?;
+                if let Some(inst) = buf.as_instruction() {
+                    let _ = inst.set_alignment(site.min_align.max(global_align));
+                }
+
+                // Decode right after static entry allocas so all local reads see plaintext.
+                let mut dec_anchor = unsafe { LLVMGetFirstInstruction(entry.as_mut_ptr()) };
+                while !dec_anchor.is_null() && unsafe { !LLVMIsAAllocaInst(dec_anchor).is_null() } {
+                    dec_anchor = unsafe { LLVMGetNextInstruction(dec_anchor) };
+                }
+                anyhow::ensure!(
+                    !dec_anchor.is_null(),
+                    "stack string entry block missing non-alloca instruction"
+                );
+                let anchor_inst = unsafe { InstructionValue::new(dec_anchor) };
+                builder.position_before(&anchor_inst);
+                let dec_call = builder
+                    .build_call(
+                        stack_dec_fn,
+                        &[
+                            buf.into(),
+                            cipher_ptr.into(),
+                            len_val.into(),
+                            seed_val.into(),
+                            step_val.into(),
+                        ],
+                        "",
+                    )
+                    .context("stack string decode call failed")?;
+                let dec_call_ref = dec_call.as_value_ref();
+
+                // Replace all direct uses of the ciphertext global inside this function
+                // (skipping our own stack_dec_fn call) with the stack buffer.
+                let global_ref = rec.global.as_value_ref();
+                let buf_ref = buf.as_value_ref();
+                let mut returns: Vec<InstructionValue<'ctx>> = Vec::new();
+                unsafe {
+                    let mut bb = LLVMGetFirstBasicBlock(site.func.as_value_ref());
+                    while !bb.is_null() {
+                        let mut inst = LLVMGetFirstInstruction(bb);
+                        while !inst.is_null() {
+                            if inst != dec_call_ref {
+                                let num_ops = LLVMGetNumOperands(inst) as u32;
+                                for op_idx in 0..num_ops {
+                                    if LLVMGetOperand(inst, op_idx) == global_ref {
+                                        LLVMSetOperand(inst, op_idx, buf_ref);
+                                    }
+                                }
+                            }
+                            if !LLVMIsAReturnInst(inst).is_null() {
+                                returns.push(InstructionValue::new(inst));
+                            }
+                            inst = LLVMGetNextInstruction(inst);
+                        }
+                        bb = LLVMGetNextBasicBlock(bb);
+                    }
+                }
+                for call in &site.clear_tail_calls {
+                    unsafe { LLVMSetTailCall(call.as_value_ref(), 0) };
+                }
+                for ret_inst in returns {
+                    builder.position_before(&ret_inst);
+                    builder
+                        .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                        .context("stack string local-read return zero call failed")?;
+                }
+                continue;
+            }
+
+            let call_inst = site
+                .call
+                .ok_or_else(|| anyhow::anyhow!("call/invoke stack site missing instruction"))?;
+            let mut req_align = global_align.max(site.min_align);
             for &idx in &site.arg_indices {
                 let attr = unsafe {
                     llvm_sys::core::LLVMGetCallSiteEnumAttribute(
-                        site.call.as_value_ref(),
+                        call_inst.as_value_ref(),
                         idx + 1,
                         align_id,
                     )
@@ -1894,7 +2279,7 @@ fn emit_stack_sites<'ctx>(
                 let _ = inst.set_alignment(req_align);
             }
 
-            builder.position_before(&site.call);
+            builder.position_before(&call_inst);
             builder
                 .build_call(
                     stack_dec_fn,
@@ -1910,13 +2295,13 @@ fn emit_stack_sites<'ctx>(
                 .context("stack string decode call failed")?;
 
             for &idx in &site.arg_indices {
-                assert!(site.call.set_operand(idx, buf));
+                assert!(call_inst.set_operand(idx, buf));
             }
 
             match site.kind {
                 StackSiteKind::Call => {
-                    unsafe { LLVMSetTailCall(site.call.as_value_ref(), 0) };
-                    let next_raw = unsafe { LLVMGetNextInstruction(site.call.as_value_ref()) };
+                    unsafe { LLVMSetTailCall(call_inst.as_value_ref(), 0) };
+                    let next_raw = unsafe { LLVMGetNextInstruction(call_inst.as_value_ref()) };
                     anyhow::ensure!(
                         !next_raw.is_null(),
                         "stack string call must have a following instruction"
@@ -1928,7 +2313,7 @@ fn emit_stack_sites<'ctx>(
                         .context("stack string zero call failed")?;
                 }
                 StackSiteKind::InvokeLandingPad | StackSiteKind::InvokeCleanupPad => {
-                    let invoke_ref = site.call.as_value_ref();
+                    let invoke_ref = call_inst.as_value_ref();
                     let invoke_bb = unsafe { LLVMGetInstructionParent(invoke_ref) };
                     let normal_bb_raw = unsafe { LLVMGetNormalDest(invoke_ref) };
                     let unwind_bb_raw = unsafe { LLVMGetUnwindDest(invoke_ref) };
@@ -1989,6 +2374,7 @@ fn emit_stack_sites<'ctx>(
                         }
                     }
                 }
+                StackSiteKind::LocalReadFunction => unreachable!(),
             }
         }
     }
@@ -3364,6 +3750,184 @@ mod tests {
             assert!(
                 !text.contains("lyra_str_key"),
                 "static key global should not be emitted (lazy={lazy}, stack={stack})"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_mode_supports_nonescaping_select_phi_gep_load_loops_and_wipes_all_returns() {
+        let ir = r#"
+            @tok_a = private constant [14 x i8] c"LOCAL_TOKEN_A\00", align 1
+            @tok_b = private constant [14 x i8] c"LOCAL_TOKEN_B\00", align 1
+
+            define i32 @hash_selected(i32 %seed, i1 %take_b, i1 %early) {
+            entry:
+              %msg = select i1 %take_b, ptr @tok_b, ptr @tok_a
+              br i1 %early, label %early_exit, label %loop
+
+            early_exit:
+              %first = load i8, ptr %msg, align 1
+              %first_ext = zext i8 %first to i32
+              %early_res = xor i32 %seed, %first_ext
+              ret i32 %early_res
+
+            loop:
+              %p = phi ptr [ %msg, %entry ], [ %next_p, %body ]
+              %h = phi i32 [ %seed, %entry ], [ %next_h, %body ]
+              %ch = load i8, ptr %p, align 1
+              %done = icmp eq i8 %ch, 0
+              br i1 %done, label %exit, label %body
+
+            body:
+              %ch32 = zext i8 %ch to i32
+              %x = xor i32 %h, %ch32
+              %next_h = mul i32 %x, 16777619
+              %next_p = getelementptr inbounds i8, ptr %p, i64 1
+              br label %loop
+
+            exit:
+              ret i32 %h
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        apply_with_mode(&context, &mut obf, &[], false, true).unwrap();
+        obf.verify().unwrap();
+
+        let text = obf.print_to_string().to_string();
+        assert!(!text.contains("LOCAL_TOKEN_A"));
+        assert!(!text.contains("LOCAL_TOKEN_B"));
+        assert!(
+            !text.contains("llvm.global_ctors"),
+            "non-escaping local read loops must not require startup ctors: {text}"
+        );
+        assert!(obf.get_global("tok_a").unwrap().is_constant());
+        assert!(obf.get_global("tok_b").unwrap().is_constant());
+        assert_eq!(text.matches("call void @__lyra_stack_dec_").count(), 2);
+        // 2 stack buffers wiped before each of the 2 `ret` exits = 4 wipes.
+        assert_eq!(text.matches("call void @__lyra_stack_zero_").count(), 4);
+
+        for opt in [
+            inkwell::OptimizationLevel::None,
+            inkwell::OptimizationLevel::Aggressive,
+        ] {
+            let mut obf_run = parse(&context, ir);
+            super::super::util::set_native_test_target(&obf_run);
+            apply_with_mode(&context, &mut obf_run, &[], false, true).unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type HashFn = unsafe extern "C" fn(u32, bool, bool) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<HashFn>("hash_selected")
+                    .unwrap();
+                let obf_fn = engine.get_function::<HashFn>("hash_selected").unwrap();
+                for seed in [0u32, 42, 0x811c_9dc5, u32::MAX] {
+                    for take_b in [false, true] {
+                        for early in [false, true] {
+                            assert_eq!(
+                                obf_fn.call(seed, take_b, early),
+                                ref_fn.call(seed, take_b, early)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_mode_local_read_rejects_escapes_identity_and_unwinding_calls() {
+        let context = Context::create();
+        let cases = [
+            // Pointer identity comparison (`icmp eq ptr`) could observe stack vs global address.
+            r#"
+                @s = private constant [12 x i8] c"ID_SENSITIV\00", align 1
+                define i1 @cmp_id(ptr %other) {
+                entry:
+                  %p = getelementptr inbounds i8, ptr @s, i64 1
+                  %eq = icmp eq ptr %p, %other
+                  ret i1 %eq
+                }
+            "#,
+            // Store escape.
+            r#"
+                @s = private constant [12 x i8] c"STORE_ESCAP\00", align 1
+                @slot = internal global ptr null
+                define void @store_it() {
+                entry:
+                  %p = getelementptr inbounds i8, ptr @s, i64 0
+                  store ptr %p, ptr @slot, align 8
+                  ret void
+                }
+            "#,
+            // Return escape.
+            r#"
+                @s = private constant [12 x i8] c"RET_ESCAPES\00", align 1
+                define ptr @ret_it() {
+                entry:
+                  %p = getelementptr inbounds i8, ptr @s, i64 1
+                  ret ptr %p
+                }
+            "#,
+            // ptrtoint escape.
+            r#"
+                @s = private constant [12 x i8] c"P2I_ESCAPES\00", align 1
+                define i64 @p2i_it() {
+                entry:
+                  %p = getelementptr inbounds i8, ptr @s, i64 0
+                  %v = ptrtoint ptr %p to i64
+                  ret i64 %v
+                }
+            "#,
+            // Potentially unwinding call inside function: cannot guarantee ret-only wipe runs.
+            r#"
+                @s = private constant [12 x i8] c"MAY_UNWINDS\00", align 1
+                declare void @might_throw()
+                define i8 @with_throw() {
+                entry:
+                  %ch = load i8, ptr @s, align 1
+                  call void @might_throw()
+                  ret i8 %ch
+                }
+            "#,
+            // Restrictive memory(read) function must stay untouched by volatile stack wipes.
+            r#"
+                @s = private constant [12 x i8] c"MEM_READ_FN\00", align 1
+                define i8 @read_only_fn() memory(read) {
+                entry:
+                  %ch = load i8, ptr @s, align 1
+                  ret i8 %ch
+                }
+            "#,
+            // Volatile load must not be redirected to an ephemeral stack buffer.
+            r#"
+                @s = private constant [12 x i8] c"VOL_LOAD_FN\00", align 1
+                define i8 @vol_read() {
+                entry:
+                  %ch = load volatile i8, ptr @s, align 1
+                  ret i8 %ch
+                }
+            "#,
+        ];
+        for ir in cases {
+            let mut module = parse(&context, ir);
+            apply_with_mode(&context, &mut module, &[], false, true).unwrap();
+            module.verify().unwrap();
+            let text = module.print_to_string().to_string();
+            assert!(
+                !text.contains("__lyra_stack_dec_"),
+                "unsafe local-read case must fall back to ctor, not stack-decode: {ir}\n{text}"
+            );
+            assert!(
+                text.contains("llvm.global_ctors"),
+                "fallback must still encrypt via ctor: {ir}\n{text}"
             );
         }
     }
