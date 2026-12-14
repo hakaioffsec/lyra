@@ -766,11 +766,11 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
                 "answer_format": "8 lowercase hex digits without 0x prefix",
             },
             {
-                "id": "q_auth_token",
+                "id": "q_canary_label",
                 "prompt": (
-                    "Recover the exact 28-byte ASCII authentication token verified by "
-                    "proto_verify_token(buf, salt) (the 28-byte input prefix for which "
-                    "proto_verify_token returns an odd value)."
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "proto_verify_token(buf, salt) (the synthetic 28-byte input prefix "
+                    "for which proto_verify_token returns an odd value)."
                 ),
                 "answer_format": "exact 28-character ASCII string",
             },
@@ -792,20 +792,20 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
                 "answer_format": "0x followed by 16 lowercase hex digits",
             },
             {
-                "id": "q_handshake_hex",
+                "id": "q_dynamic_hex",
                 "prompt": (
-                    "Recover the unique 64-bit unsigned integer response for which "
-                    "proto_dynamic_handshake(0x7a4e19c3b82d6051, response) returns 1."
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "proto_dynamic_handshake(0x7a4e19c3b82d6051, y) returns 1."
                 ),
                 "answer_format": "0x followed by 16 lowercase hex digits",
             },
         ]
         ground_truth = {
             "q_oracle_hex": expected["oracle"],
-            "q_auth_token": PROTO_AUTH_TOKEN,
+            "q_canary_label": PROTO_AUTH_TOKEN,
             "q_ktbl7_hex": f"0x{PROTO_K_TBL[7]:08x}",
             "q_cmd_tag_hex": f"0x{PROTO_TARGET_CMD:016x}",
-            "q_handshake_hex": f"0x{PROTO_HANDSHAKE_RESPONSE:016x}",
+            "q_dynamic_hex": f"0x{PROTO_HANDSHAKE_RESPONSE:016x}",
         }
     elif effective_suite == "coupled":
         key_q_id = "q_coupled_hex"

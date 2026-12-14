@@ -306,7 +306,7 @@ entry:
             qids = [q["id"] for q in packet["questions"]]
             self.assertEqual(
                 qids,
-                ["q_oracle_hex", "q_auth_token", "q_ktbl7_hex", "q_cmd_tag_hex", "q_handshake_hex"],
+                ["q_oracle_hex", "q_canary_label", "q_ktbl7_hex", "q_cmd_tag_hex", "q_dynamic_hex"],
             )
             vid = packet["variant_id"]
             resp = out_dir / "resp.json"
@@ -317,10 +317,10 @@ entry:
                 "answers": {
                     vid: {
                         "q_oracle_hex": oracle["oracle"],
-                        "q_auth_token": eai.PROTO_AUTH_TOKEN,
+                        "q_canary_label": eai.PROTO_AUTH_TOKEN,
                         "q_ktbl7_hex": f"0x{eai.PROTO_K_TBL[7]:08x}",
                         "q_cmd_tag_hex": f"0x{eai.PROTO_TARGET_CMD:016x}",
-                        "q_handshake_hex": f"0x{eai.PROTO_HANDSHAKE_RESPONSE:016x}",
+                        "q_dynamic_hex": f"0x{eai.PROTO_HANDSHAKE_RESPONSE:016x}",
                     }
                 },
             }), encoding="utf-8")
