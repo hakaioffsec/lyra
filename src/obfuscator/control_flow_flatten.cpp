@@ -542,6 +542,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       for (const auto &Case : SI->cases()) {
         Value *Matches = Builder.CreateICmpEQ(
             Selector, Case.getCaseValue(), "lyra.flatten.match");
+        if (auto *MI = dyn_cast<Instruction>(Matches))
+          MI->setMetadata("lyra.synthetic_icmp", MDNode::get(F->getContext(), {}));
         Next = Builder.CreateSelect(Matches, IDs.lookup(Case.getCaseSuccessor()),
                                     Next, "lyra.flatten.next");
       }

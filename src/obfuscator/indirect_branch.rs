@@ -387,6 +387,10 @@ fn transform_function<'ctx>(
                     "ib_cond",
                 )
                 .map_err(|e| anyhow::anyhow!("build_int_compare: {e:?}"))?;
+            if let Some(cond_inst) = cond.as_instruction() {
+                let kind = context.get_kind_id("lyra.synthetic_icmp");
+                let _ = cond_inst.set_metadata(context.metadata_node(&[]), kind);
+            }
 
             let offset = (rng.random::<u32>() % 200).wrapping_add(1);
             let decoy_idx = if n_blocks > 1 {

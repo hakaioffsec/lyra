@@ -54,6 +54,7 @@ impl Preset {
                 "mba-advanced",
                 "constant-blind",
                 "constant-blind-fp",
+                "constant-blind-icmp",
                 "opaque-symbols",
             ],
             Preset::MaxAdvanced => &[
@@ -90,6 +91,7 @@ impl Preset {
                 "mba-advanced",
                 "constant-blind",
                 "constant-blind-fp",
+                "constant-blind-icmp",
                 "opaque-symbols",
             ],
             Preset::MaxNonlinear => &[
@@ -126,6 +128,7 @@ impl Preset {
                 "mba-nonlinear",
                 "constant-blind",
                 "constant-blind-fp",
+                "constant-blind-icmp",
                 "opaque-symbols",
             ],
             Preset::VmHardened => &[
@@ -141,6 +144,7 @@ impl Preset {
                 "vm-opaque-dispatch",
                 "constant-blind",
                 "constant-blind-fp",
+                "constant-blind-icmp",
                 "opaque-symbols",
             ],
         }
@@ -283,6 +287,9 @@ pub(crate) struct PassOptions {
     /// Also blind selected scalar IEEE-754 float/double literals via bit-exact integer bitcasts; requires --constant-blind.
     #[arg(long)]
     pub(crate) constant_blind_fp: bool,
+    /// Also replace loop-free non-trivial 32/64-bit constant equality comparisons with RSA-512 trapdoor point functions; requires --constant-blind.
+    #[arg(long)]
+    pub(crate) constant_blind_icmp: bool,
     /// Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers.
     #[arg(long)]
     pub(crate) opaque_symbols: bool,
@@ -389,6 +396,10 @@ impl PassOptions {
             "--constant-blind-fp requires --constant-blind"
         );
         anyhow::ensure!(
+            !self.constant_blind_icmp || self.constant_blind,
+            "--constant-blind-icmp requires --constant-blind"
+        );
+        anyhow::ensure!(
             self.import_obfuscate != self.import_map.is_empty(),
             "--import-obfuscate requires --import-map SYMBOL=ANCHOR and vice versa"
         );
@@ -487,7 +498,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 38] {
+    fn switches(&self) -> [(bool, &'static str); 39] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -532,6 +543,7 @@ impl PassOptions {
             (self.mba_nonlinear, "--mba-nonlinear"),
             (self.constant_blind, "--constant-blind"),
             (self.constant_blind_fp, "--constant-blind-fp"),
+            (self.constant_blind_icmp, "--constant-blind-icmp"),
             (self.opaque_symbols, "--opaque-symbols"),
         ]
     }
@@ -906,7 +918,7 @@ fn process_file_as(
     }
     if passes.constant_blind {
         obfuscator
-            .apply_constant_blinding(passes.constant_blind_fp)
+            .apply_constant_blinding(passes.constant_blind_fp, passes.constant_blind_icmp)
             .context("Constant blinding failed")?;
     }
     if passes.opaque_symbols {
@@ -1717,6 +1729,7 @@ entry:
             let internal = parsed.passes.internal_args();
             assert!(!internal.iter().any(|arg| arg.starts_with("--preset")));
             assert!(internal.iter().any(|arg| arg == "--constant-blind-fp"));
+            assert!(internal.iter().any(|arg| arg == "--constant-blind-icmp"));
         }
 
         // Conflicting CLI pass against a preset is rejected during resolution.

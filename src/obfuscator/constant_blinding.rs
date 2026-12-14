@@ -25,6 +25,23 @@ const FUNCTION_LIMIT: usize = 8;
 const MODULE_LIMIT: usize = 128;
 const MARKER: &str = "lyra.constant_blind";
 const FP_MARKER: &str = "lyra.constant_blind_fp";
+const ICMP_MARKER: &str = "lyra.constant_blind_icmp";
+
+#[repr(C)]
+#[derive(Default)]
+struct PointFunctionStats {
+    functions_transformed: u64,
+    sites_transformed: u64,
+    instructions_added: u64,
+}
+
+unsafe extern "C" {
+    fn lyra_constant_blind_icmp_module(
+        module: llvm_sys::prelude::LLVMModuleRef,
+        seed: u64,
+        stats: *mut PointFunctionStats,
+    ) -> i32;
+}
 
 #[derive(Clone, Copy)]
 struct Site<'ctx> {
@@ -85,24 +102,42 @@ fn retained_fp(function: inkwell::values::FunctionValue<'_>, fp_marker: u32) -> 
 
 #[allow(dead_code)]
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    apply_with_options(context, module, false)
+    apply_with_options(context, module, false, false)
 }
 
 pub fn apply_with_options<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     fp: bool,
+    icmp: bool,
 ) -> Result<()> {
     println!("[*] Applying Constant Blinding...");
+    let mut icmp_stats = PointFunctionStats::default();
+    let icmp_result = if icmp {
+        let mut icmp_rng = seed::for_pass(
+            "constant_blinding_icmp",
+            module.get_name().to_str().unwrap_or("module"),
+            module.get_source_file_name().to_str().unwrap_or(""),
+        );
+        transform_icmp(module, &mut icmp_rng).map(|stats| {
+            icmp_stats = stats;
+        })
+    } else {
+        Ok(())
+    };
     let mut rng = seed::for_pass(
         "constant_blinding",
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform(context, module, &mut rng, counts.as_mut());
+    let result = if icmp_result.is_ok() {
+        transform(context, module, &mut rng, counts.as_mut())
+    } else {
+        Ok(0)
+    };
     let mut fp_transformed = 0usize;
-    let fp_result = if fp && result.is_ok() {
+    let fp_result = if fp && icmp_result.is_ok() && result.is_ok() {
         let mut fp_rng = seed::for_pass(
             "constant_blinding_fp",
             module.get_name().to_str().unwrap_or("module"),
@@ -116,7 +151,7 @@ pub fn apply_with_options<'ctx>(
     } else {
         Ok(0)
     };
-    let ok = result.is_ok() && fp_result.is_ok();
+    let ok = icmp_result.is_ok() && result.is_ok() && fp_result.is_ok();
     if let Some(counts) = counts.as_mut() {
         if !ok {
             counts.skip(
@@ -129,21 +164,45 @@ pub fn apply_with_options<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},",
+                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},",
                 ok,
-                counts.transformed * 2 + fp_transformed * 3,
+                counts.transformed * 2 + fp_transformed * 3 + icmp_stats.instructions_added as usize,
                 fp_transformed,
-                fp_transformed * 3
+                fp_transformed * 3,
+                icmp_stats.sites_transformed,
+                icmp_stats.functions_transformed,
+                icmp_stats.instructions_added,
             ),
         );
     }
+    icmp_result?;
     let transformed = result?;
     let _ = fp_result?;
     println!("        Blinded {transformed} constant operand(s)");
     if fp {
         println!("        Blinded {fp_transformed} floating-point constant operand(s)");
     }
+    if icmp {
+        println!(
+            "        Protected {} constant equality comparison(s) in {} function(s) via RSA-512 point functions",
+            icmp_stats.sites_transformed, icmp_stats.functions_transformed
+        );
+    }
     Ok(())
+}
+
+fn transform_icmp<'ctx>(
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<PointFunctionStats> {
+    let mut stats = PointFunctionStats::default();
+    let pass_seed = rng.random::<u64>();
+    let rc = unsafe { lyra_constant_blind_icmp_module(module.as_mut_ptr(), pass_seed, &mut stats) };
+    anyhow::ensure!(rc == 0, "point-function constant-blind-icmp bridge failed");
+    if stats.sites_transformed > 0 {
+        util::verify_module(module)?;
+    }
+    Ok(stats)
 }
 
 fn transform<'ctx>(
@@ -159,6 +218,7 @@ fn transform<'ctx>(
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
     let fp_marker = context.get_kind_id(FP_MARKER);
+    let icmp_marker = context.get_kind_id(ICMP_MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
@@ -176,6 +236,7 @@ fn transform<'ctx>(
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
+                    || instruction.get_metadata(icmp_marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
                     || instruction.get_metadata(global_marker).is_some()
                     || instruction.get_metadata(array_marker).is_some()
@@ -267,6 +328,7 @@ fn transform_fp<'ctx>(
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
     let fp_marker = context.get_kind_id(FP_MARKER);
+    let icmp_marker = context.get_kind_id(ICMP_MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
@@ -286,6 +348,7 @@ fn transform_fp<'ctx>(
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
+                    || instruction.get_metadata(icmp_marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
                     || instruction.get_metadata(global_marker).is_some()
                     || instruction.get_metadata(array_marker).is_some()
@@ -1029,5 +1092,170 @@ mod tests {
         assert_eq!(fp_t, 128);
         assert_eq!(fp_counts.skip_reasons.get("function_budget"), Some(&15));
         assert_eq!(fp_counts.skip_reasons.get("module_budget"), Some(&10));
+    }
+
+    #[test]
+    fn icmp_point_function_executes_exactly_skips_loops_and_exclusions() {
+        let context = Context::create();
+        let ir = r#"
+define i32 @pf_nonvm(i32 noundef %a, i64 noundef %b) memory(none) {
+entry:
+  %eq32 = icmp eq i32 %a, 2083629541
+  br i1 %eq32, label %hit32, label %miss32
+hit32:
+  %ne64 = icmp ne i64 %b, -7255824250732358129
+  %res = select i1 %ne64, i32 7, i32 99
+  ret i32 %res
+miss32:
+  %sm = icmp eq i32 %a, 42
+  %mres = select i1 %sm, i32 5, i32 0
+  ret i32 %mres
+}
+
+define i32 @pf_loop_skip(i32 noundef %n) memory(none) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %nacc, %loop ]
+  %hit = icmp eq i32 %i, 826366246
+  %inc = zext i1 %hit to i32
+  %nacc = add i32 %acc, %inc
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %nacc
+}
+
+define i32 @pf_excluded(i32 noundef %x) "lyra.no_obfuscate" {
+entry:
+  %eq = icmp eq i32 %x, 2083629541
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+"#;
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.functions_transformed, 1);
+        assert_eq!(stats.sites_transformed, 2);
+        let text = obf.print_to_string().to_string();
+        assert!(text.contains("define internal i1 @__lyra_pf_check("));
+        assert!(text.contains("pf_nonvm.lyra.pf.cb.0"));
+        assert!(text.contains("pf_nonvm.lyra.pf.cb.1"));
+        assert!(!text.contains("pf_nonvm.lyra.pf.cb.2"));
+        // Loop body and lyra.no_obfuscate function remain untouched.
+        assert!(text.contains("826366246"));
+        let excl_ir = obf
+            .get_function("pf_excluded")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(excl_ir.contains("2083629541"));
+        let nonvm_ir = obf
+            .get_function("pf_nonvm")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(!nonvm_ir.contains("2083629541"));
+        assert!(!nonvm_ir.contains("-7255824250732358129"));
+
+        // Verify emitted PadK[0..7] words have zero SplitMix64 state correlation.
+        let unsm = |mut x: u64| -> u64 {
+            for (shift, mult) in [
+                (31u32, 0x319642b2d24d8ec3u64),
+                (27u32, 0x96de1b173f119089u64),
+                (30u32, 1u64),
+            ] {
+                let mut s = shift;
+                while s < 64 {
+                    x ^= x >> s;
+                    s *= 2;
+                }
+                x = x.wrapping_mul(mult);
+            }
+            x
+        };
+        let mut checked_tables = 0usize;
+        for line in text.lines() {
+            if line.contains(".lyra.pf.cb.") && line.contains("[33 x i64]") {
+                let start = line.find('[').unwrap();
+                let body = &line[start..];
+                let nums: Vec<u64> = body
+                    .split("i64 ")
+                    .skip(1)
+                    .map(|tok| {
+                        let raw = tok
+                            .split(|c: char| !c.is_ascii_digit() && c != '-')
+                            .next()
+                            .unwrap();
+                        raw.parse::<i64>().unwrap() as u64
+                    })
+                    .collect();
+                assert_eq!(nums.len(), 33);
+                let padk = &nums[17..25];
+                for pair in padk.windows(2) {
+                    for b0 in 0..=1u64 {
+                        for b1 in 0..=1u64 {
+                            let diff = unsm(pair[1] ^ b1).wrapping_sub(unsm(pair[0] ^ b0));
+                            assert_ne!(
+                                diff, 0x9e3779b97f4a7c15u64,
+                                "PadK words must not come from an invertible SplitMix64 stream"
+                            );
+                        }
+                    }
+                }
+                checked_tables += 1;
+            }
+        }
+        assert_eq!(checked_tables, 2);
+
+        // Plain integer blinding after transform_icmp must not recursively touch marked sites.
+        transform(&context, &mut obf, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert!(obf.verify().is_ok());
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_m = parse(&context, ir);
+            util::set_native_test_target(&run_m);
+            transform_icmp(&mut run_m, &mut StdRng::seed_from_u64(42)).unwrap();
+            transform(&context, &mut run_m, &mut StdRng::seed_from_u64(42), None).unwrap();
+            let engine = run_m.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u32, u64) -> u32;
+                let ref_fn = plain_engine.get_function::<FnTy>("pf_nonvm").unwrap();
+                let obf_fn = engine.get_function::<FnTy>("pf_nonvm").unwrap();
+                let hit_a = 2083629541u32;
+                let hit_b = 0x9b4e21c75a83d60fu64;
+                for (a, b) in [
+                    (hit_a, hit_b),
+                    (hit_a, 0),
+                    (hit_a, u64::MAX),
+                    (42, hit_b),
+                    (0, 0),
+                    (u32::MAX, u64::MAX),
+                ] {
+                    assert_eq!(obf_fn.call(a, b), ref_fn.call(a, b));
+                }
+                for bit in 0..32u32 {
+                    assert_eq!(
+                        obf_fn.call(hit_a ^ (1u32 << bit), hit_b),
+                        ref_fn.call(hit_a ^ (1u32 << bit), hit_b)
+                    );
+                }
+                for bit in 0..64u32 {
+                    assert_eq!(
+                        obf_fn.call(hit_a, hit_b ^ (1u64 << bit)),
+                        ref_fn.call(hit_a, hit_b ^ (1u64 << bit))
+                    );
+                }
+            }
+        }
     }
 }

@@ -92,6 +92,7 @@ MAX_COMMON_FLAGS = [
     "--gep-dynamic",
     "--constant-blind",
     "--constant-blind-fp",
+    "--constant-blind-icmp",
     "--opaque-symbols",
 ]
 
@@ -142,6 +143,7 @@ PROFILES = {
     "mba-nonlinear": ["--mba-nonlinear"],
     "constant-blind": ["--constant-blind"],
     "constant-blind-fp": ["--constant-blind", "--constant-blind-fp"],
+    "constant-blind-icmp": ["--constant-blind", "--constant-blind-icmp"],
     "opaque-symbols": ["--opaque-symbols"],
     "preset-balanced": ["--preset", "balanced"],
     "preset-vm-hardened": ["--preset", "vm-hardened"],

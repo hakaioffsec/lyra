@@ -378,11 +378,17 @@ fn main() -> Result<()> {
         passes.push("Nonlinear MBA");
     }
     if args.passes.constant_blind {
-        passes.push(if args.passes.constant_blind_fp {
-            "Constant Blinding (int+fp)"
-        } else {
-            "Integer Constant Blinding"
-        });
+        passes.push(
+            match (
+                args.passes.constant_blind_fp,
+                args.passes.constant_blind_icmp,
+            ) {
+                (true, true) => "Constant Blinding (int+fp+icmp)",
+                (true, false) => "Constant Blinding (int+fp)",
+                (false, true) => "Constant Blinding (int+icmp)",
+                (false, false) => "Integer Constant Blinding",
+            },
+        );
     }
     if args.passes.opaque_symbols {
         passes.push("Opaque Symbol Naming");
@@ -1168,7 +1174,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, opaque_symbols={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1209,6 +1215,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.mba_nonlinear,
         flags.constant_blind,
         flags.constant_blind_fp,
+        flags.constant_blind_icmp,
         flags.opaque_symbols,
     );
     ir::process_file(&input, &output, &flags, true)
@@ -1588,6 +1595,7 @@ mod tests {
             "--gep-dynamic",
             "--constant-blind",
             "--constant-blind-fp",
+            "--constant-blind-icmp",
         ])
         .unwrap();
         args.passes.validate().unwrap();
@@ -1617,6 +1625,7 @@ mod tests {
                 && parsed.gep_dynamic
                 && parsed.constant_blind
                 && parsed.constant_blind_fp
+                && parsed.constant_blind_icmp
         );
         assert_eq!(parsed.import_map[0].symbol, "first");
         assert_eq!(parsed.import_map[1].symbol, "second");

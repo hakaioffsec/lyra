@@ -581,6 +581,11 @@ fn guard_branch_coupled<'ctx>(
             builder.build_int_compare(cmp_pred, lhs, rhs, "")?
         }
     };
+    if let Some(cmp_inst) = predicate.as_instruction() {
+        let ctx = ty.get_context();
+        let kind = ctx.get_kind_id("lyra.synthetic_icmp");
+        let _ = cmp_inst.set_metadata(ctx.metadata_node(&[]), kind);
+    }
     let guarded = if recipe.known_true {
         builder.build_and(site.condition, predicate, "")?
     } else {
@@ -649,6 +654,11 @@ fn guard_branch<'ctx>(
         ty.const_int(recipe.non_residue, false),
         "",
     )?;
+    if let Some(cmp_inst) = predicate.as_instruction() {
+        let ctx = ty.get_context();
+        let kind = ctx.get_kind_id("lyra.synthetic_icmp");
+        let _ = cmp_inst.set_metadata(ctx.metadata_node(&[]), kind);
+    }
     let guarded = if recipe.known_true {
         builder.build_and(site.condition, predicate, "")?
     } else {
