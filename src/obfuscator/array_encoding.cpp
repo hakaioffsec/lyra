@@ -5,8 +5,10 @@
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -15,6 +17,8 @@
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/TargetParser/Triple.h"
 #include <cstdint>
+#include <functional>
+#include <memory>
 
 using namespace llvm;
 
@@ -42,9 +46,31 @@ struct IndexedKey {
 
 struct IndexedLoad {
   LoadInst *Load;
+  Value *Base;
   int64_t ConstElems;
   SmallVector<std::pair<Value *, int64_t>, 4> VarTerms;
 };
+
+struct SelectAccess {
+  SelectInst *Sel;
+  Value *TrueBase;
+  int64_t TrueConstElems;
+  SmallVector<std::pair<Value *, int64_t>, 4> TrueVarTerms;
+  Value *FalseBase;
+  int64_t FalseConstElems;
+  SmallVector<std::pair<Value *, int64_t>, 4> FalseVarTerms;
+};
+
+struct SelectRuntimeKeys {
+  Value *BaseIdx; // nullptr if guaranteed constant 0
+  Value *K0;
+  Value *K1;
+  Value *B0;
+  Value *B1;
+  Value *MulInv;
+};
+
+constexpr unsigned MaxGroupSelects = 16;
 
 bool flatElementArray(Type *T, const DataLayout &D, unsigned &ElemBits,
                       uint64_t &Count) {
@@ -315,7 +341,12 @@ struct Policy {
   SmallVector<LoadInst *, 32> Loads;
   SmallVector<IndexedLoad, 32> IndexedLoads;
   SmallVector<CopySite, 4> Copies;
+  SmallSetVector<GlobalVariable *, 8> GroupGlobals;
+  SmallVector<uint64_t, 8> GroupBytes;
+  SmallSetVector<SelectInst *, 16> GroupSelects;
+  SmallVector<SelectAccess, 16> TopoSelects;
   bool UseIndexed = false;
+  bool UseSelectGroup = false;
   unsigned IndexedElemBits = 0;
   unsigned Reason = 0;
 
@@ -435,14 +466,337 @@ struct Policy {
     return 0;
   }
 
+  bool extractGroupAccess(
+      Value *Ptr, unsigned ElemBytes, Value *&BaseOut, int64_t &ConstElems,
+      SmallVectorImpl<std::pair<Value *, int64_t>> &Terms) const {
+    const DataLayout &D = M.getDataLayout();
+    ConstElems = 0;
+    Terms.clear();
+    unsigned BitWidth = D.getIndexSizeInBits(0);
+    Value *Cur = Ptr;
+    for (unsigned Depth = 0; Depth < 8; ++Depth) {
+      if (auto *GV = dyn_cast<GlobalVariable>(Cur)) {
+        if (GroupGlobals.contains(GV)) {
+          BaseOut = GV;
+          return true;
+        }
+        return false;
+      }
+      if (auto *Sel = dyn_cast<SelectInst>(Cur)) {
+        if (GroupSelects.contains(Sel)) {
+          BaseOut = Sel;
+          return true;
+        }
+        return false;
+      }
+      if (auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+        Cur = BC->getOperand(0);
+        continue;
+      }
+      auto *GEP = dyn_cast<GEPOperator>(Cur);
+      if (!GEP)
+        return false;
+      SmallMapVector<Value *, APInt, 4> VarOffsets;
+      APInt ConstOff(BitWidth, 0);
+      if (!GEP->collectOffset(D, BitWidth, VarOffsets, ConstOff))
+        return false;
+      if (ConstOff.getSignificantBits() > 64)
+        return false;
+      int64_t ByteOff = ConstOff.getSExtValue();
+      if (ByteOff % int64_t(ElemBytes) != 0)
+        return false;
+      int64_t StepElems = ByteOff / int64_t(ElemBytes);
+      if ((StepElems > 0 && ConstElems > INT64_MAX - StepElems) ||
+          (StepElems < 0 && ConstElems < INT64_MIN - StepElems))
+        return false;
+      ConstElems += StepElems;
+      for (const auto &Entry : VarOffsets) {
+        if (Entry.second.getSignificantBits() > 64)
+          return false;
+        int64_t Scale = Entry.second.getSExtValue();
+        if (Scale % int64_t(ElemBytes) != 0)
+          return false;
+        if (Terms.size() == 4)
+          return false;
+        Terms.push_back({Entry.first, Scale / int64_t(ElemBytes)});
+      }
+      Cur = GEP->getPointerOperand();
+    }
+    return false;
+  }
+
+  unsigned planSelectGroup(GlobalVariable &Seed) {
+    Global = nullptr;
+    Loads.clear();
+    IndexedLoads.clear();
+    Copies.clear();
+    PendingGrowth.clear();
+    GroupGlobals.clear();
+    GroupBytes.clear();
+    GroupSelects.clear();
+    TopoSelects.clear();
+    Bytes = Growth = 0;
+    UseIndexed = false;
+    UseSelectGroup = false;
+    IndexedElemBits = 0;
+
+    const DataLayout &D = M.getDataLayout();
+    unsigned ElemBits = 0;
+    uint64_t SeedCount = 0;
+    if (!flatElementArray(Seed.getValueType(), D, ElemBits, SeedCount))
+      return 7;
+    unsigned ElemBytes = ElemBits / 8;
+
+    SmallVector<Value *, 64> Work;
+    SmallPtrSet<Value *, 32> Seen;
+    SmallPtrSet<LoadInst *, 32> LoadSet;
+
+    auto addGlobal = [&](GlobalVariable *GV) -> unsigned {
+      if (GroupGlobals.contains(GV))
+        return 0;
+      if (GV->getMetadata(Marker))
+        return GV == &Seed ? 1 : 7;
+      if (Startup.contains(GV))
+        return 6;
+      uint64_t GBytes = 0;
+      if (!storage(*GV, D, GBytes))
+        return 5;
+      unsigned GElemBits = 0;
+      uint64_t GCount = 0;
+      if (!flatElementArray(GV->getValueType(), D, GElemBits, GCount) ||
+          GElemBits != ElemBits)
+        return 7;
+      if (GroupGlobals.size() == ArrayLimit)
+        return 11;
+      GroupGlobals.insert(GV);
+      GroupBytes.push_back(GBytes);
+      Bytes += GBytes;
+      Work.push_back(GV);
+      return 0;
+    };
+
+    std::function<unsigned(Value *, SmallPtrSetImpl<Value *> &, unsigned)>
+        traceBackward = [&](Value *V, SmallPtrSetImpl<Value *> &Visiting,
+                            unsigned Depth) -> unsigned {
+      if (Depth > 16 || !Visiting.insert(V).second)
+        return 7;
+      unsigned Ret = 7;
+      if (auto *GV = dyn_cast<GlobalVariable>(V)) {
+        Ret = addGlobal(GV);
+      } else if (auto *BC = dyn_cast<BitCastOperator>(V)) {
+        if (ordinaryPointer(BC->getType())) {
+          auto *I = dyn_cast<Instruction>(BC);
+          if (!I || allowed(*I))
+            Ret = traceBackward(BC->getOperand(0), Visiting, Depth + 1);
+        }
+      } else if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+        if (ordinaryPointer(GEP->getType()) &&
+            ordinaryPointer(GEP->getPointerOperandType()) && !GEP->getInRange()) {
+          auto *I = dyn_cast<Instruction>(GEP);
+          if (!I || allowed(*I))
+            Ret = traceBackward(GEP->getPointerOperand(), Visiting, Depth + 1);
+        }
+      } else if (auto *Sel = dyn_cast<SelectInst>(V)) {
+        if (allowed(*Sel) && ordinaryPointer(Sel->getType()) &&
+            Sel->getCondition()->getType()->isIntegerTy(1)) {
+          if (!GroupSelects.contains(Sel) &&
+              GroupSelects.size() == MaxGroupSelects) {
+            Ret = 9;
+          } else {
+            GroupSelects.insert(Sel);
+            Work.push_back(Sel);
+            Ret = traceBackward(Sel->getTrueValue(), Visiting, Depth + 1);
+            if (Ret == 0)
+              Ret = traceBackward(Sel->getFalseValue(), Visiting, Depth + 1);
+          }
+        }
+      }
+      Visiting.erase(V);
+      return Ret;
+    };
+
+    if (unsigned R = addGlobal(&Seed))
+      return R;
+
+    while (!Work.empty()) {
+      Value *V = Work.pop_back_val();
+      if (!Seen.insert(V).second)
+        continue;
+      for (Use &U : V->uses()) {
+        User *Usr = U.getUser();
+        if (auto *I = dyn_cast<Instruction>(Usr))
+          if (!allowed(*I))
+            return 7;
+        if (auto *GEP = dyn_cast<GEPOperator>(Usr)) {
+          if (U.getOperandNo() != 0 || !ordinaryPointer(GEP->getType()) ||
+              !ordinaryPointer(GEP->getPointerOperandType()) ||
+              GEP->getInRange())
+            return 7;
+          Work.push_back(Usr);
+        } else if (auto *Cast = dyn_cast<BitCastOperator>(Usr)) {
+          if (U.getOperandNo() != 0 || !ordinaryPointer(Cast->getType()))
+            return 7;
+          Work.push_back(Usr);
+        } else if (auto *Sel = dyn_cast<SelectInst>(Usr)) {
+          if ((U.getOperandNo() != 1 && U.getOperandNo() != 2) ||
+              !ordinaryPointer(Sel->getType()) ||
+              !Sel->getCondition()->getType()->isIntegerTy(1))
+            return 7;
+          if (!GroupSelects.contains(Sel) &&
+              GroupSelects.size() == MaxGroupSelects)
+            return 9;
+          GroupSelects.insert(Sel);
+          Work.push_back(Usr);
+          SmallPtrSet<Value *, 16> Visiting;
+          if (unsigned R = traceBackward(Sel->getTrueValue(), Visiting, 0))
+            return R;
+          if (unsigned R = traceBackward(Sel->getFalseValue(), Visiting, 0))
+            return R;
+        } else if (auto *L = dyn_cast<LoadInst>(Usr)) {
+          if (U.getOperandNo() != 0 || L->isVolatile() || L->isAtomic() ||
+              !L->getType()->isIntegerTy(ElemBits) || !memoryMetadata(*L, false))
+            return 7;
+          if (LoadSet.insert(L).second) {
+            if (Loads.size() == ArrayLoads)
+              return 9;
+            Loads.push_back(L);
+          }
+        } else {
+          return 7;
+        }
+      }
+    }
+
+    if (Loads.empty() || GroupSelects.empty())
+      return 10;
+
+    // Verify entry reachability and SSA dominance in every touched function so
+    // unreachable-block cycles or non-dominating operands are cleanly rejected.
+    DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
+    auto getDT = [&](Function *F) -> DominatorTree & {
+      auto &Slot = DTs[F];
+      if (!Slot)
+        Slot = std::make_unique<DominatorTree>(*F);
+      return *Slot;
+    };
+    auto dominatesUser = [&](Value *Val, Instruction *Usr) -> bool {
+      auto *Inst = dyn_cast<Instruction>(Val);
+      if (!Inst)
+        return true;
+      if (Inst->getFunction() != Usr->getFunction())
+        return false;
+      return getDT(Usr->getFunction()).dominates(Inst, Usr);
+    };
+
+    DenseMap<SelectInst *, SelectAccess> SelectMap;
+    for (SelectInst *Sel : GroupSelects) {
+      DominatorTree &DT = getDT(Sel->getFunction());
+      if (!DT.isReachableFromEntry(Sel->getParent()) ||
+          !dominatesUser(Sel->getCondition(), Sel))
+        return 7;
+      SelectAccess SA{Sel, nullptr, 0, {}, nullptr, 0, {}};
+      if (!extractGroupAccess(Sel->getTrueValue(), ElemBytes, SA.TrueBase,
+                              SA.TrueConstElems, SA.TrueVarTerms) ||
+          !extractGroupAccess(Sel->getFalseValue(), ElemBytes, SA.FalseBase,
+                              SA.FalseConstElems, SA.FalseVarTerms))
+        return 7;
+      if (!dominatesUser(SA.TrueBase, Sel) || !dominatesUser(SA.FalseBase, Sel))
+        return 7;
+      for (const auto &T : SA.TrueVarTerms)
+        if (!dominatesUser(T.first, Sel))
+          return 7;
+      for (const auto &T : SA.FalseVarTerms)
+        if (!dominatesUser(T.first, Sel))
+          return 7;
+      SelectMap[Sel] = std::move(SA);
+    }
+
+    // Topological sort of SelectInst DAG (rejects cycles).
+    DenseMap<SelectInst *, uint8_t> Color; // 0=unvisited, 1=visiting, 2=done
+    std::function<bool(SelectInst *)> dfsTopo = [&](SelectInst *S) -> bool {
+      uint8_t C = Color.lookup(S);
+      if (C == 2)
+        return true;
+      if (C == 1)
+        return false;
+      Color[S] = 1;
+      const SelectAccess &SA = SelectMap[S];
+      if (auto *TS = dyn_cast<SelectInst>(SA.TrueBase))
+        if (!dfsTopo(TS))
+          return false;
+      if (auto *FS = dyn_cast<SelectInst>(SA.FalseBase))
+        if (!dfsTopo(FS))
+          return false;
+      Color[S] = 2;
+      TopoSelects.push_back(SA);
+      return true;
+    };
+    for (SelectInst *Sel : GroupSelects)
+      if (!dfsTopo(Sel))
+        return 7;
+
+    SmallVector<IndexedLoad, 32> Planned;
+    Planned.reserve(Loads.size());
+    for (LoadInst *L : Loads) {
+      DominatorTree &DT = getDT(L->getFunction());
+      if (!DT.isReachableFromEntry(L->getParent()))
+        return 7;
+      IndexedLoad Entry{L, nullptr, 0, {}};
+      if (!extractGroupAccess(L->getPointerOperand(), ElemBytes, Entry.Base,
+                              Entry.ConstElems, Entry.VarTerms))
+        return 7;
+      if (!dominatesUser(Entry.Base, L))
+        return 7;
+      for (const auto &T : Entry.VarTerms)
+        if (!dominatesUser(T.first, L))
+          return 7;
+      Planned.push_back(std::move(Entry));
+    }
+
+    // Conservative budget accounting for select key muxes and indexed loads.
+    for (const SelectAccess &SA : TopoSelects) {
+      uint64_t Charge =
+          7 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
+      PendingGrowth[SA.Sel->getFunction()] += Charge;
+      Growth += Charge;
+    }
+    for (const IndexedLoad &Entry : Planned) {
+      uint64_t Charge =
+          16 + 3 * Entry.VarTerms.size() + (isa<SelectInst>(Entry.Base) ? 1 : 0);
+      PendingGrowth[Entry.Load->getFunction()] += Charge;
+      Growth += Charge;
+    }
+
+    if (Used[1] + GroupGlobals.size() > ArrayLimit ||
+        Used[2] + Bytes > ModuleBytes ||
+        Used[3] + Loads.size() > ModuleLoads ||
+        Used[5] + Growth > ModuleGrowth)
+      return 11;
+    for (const auto &Entry : PendingGrowth)
+      if (FunctionUsed.lookup(Entry.first) + Entry.second > FunctionGrowth)
+        return 12;
+
+    IndexedLoads = std::move(Planned);
+    Global = &Seed;
+    UseIndexed = true;
+    UseSelectGroup = true;
+    IndexedElemBits = ElemBits;
+    return 0;
+  }
+
   unsigned plan(GlobalVariable &G, bool WantIndexed = false) {
     Global = nullptr;
     Loads.clear();
     IndexedLoads.clear();
     Copies.clear();
     PendingGrowth.clear();
+    GroupGlobals.clear();
+    GroupBytes.clear();
+    GroupSelects.clear();
+    TopoSelects.clear();
     Bytes = Growth = 0;
     UseIndexed = false;
+    UseSelectGroup = false;
     IndexedElemBits = 0;
     if (Reason)
       return Reason;
@@ -452,6 +806,7 @@ struct Policy {
       return 6;
     if (!storage(G, M.getDataLayout(), Bytes))
       return 5;
+    bool SawSelect = false;
     SmallVector<Value *, 32> Work{&G};
     SmallPtrSet<Value *, 32> Seen;
     while (!Work.empty()) {
@@ -489,7 +844,9 @@ struct Policy {
           if (unsigned R = copy(*C, G))
             return R;
         } else {
-          return 7;
+          if (isa<SelectInst>(User))
+            SawSelect = true;
+          return WantIndexed && SawSelect ? planSelectGroup(G) : 7;
         }
       }
     }
@@ -511,7 +868,7 @@ struct Policy {
           AllOk = false;
           break;
         }
-        IndexedLoad Entry{L, 0, {}};
+        IndexedLoad Entry{L, &G, 0, {}};
         if (!extractElementIndex(L->getPointerOperand(), G, M.getDataLayout(),
                                  ElemBytes, Entry.ConstElems, Entry.VarTerms)) {
           AllOk = false;
@@ -552,6 +909,8 @@ struct Policy {
       if (FunctionUsed.lookup(Entry.first) + Entry.second > FunctionGrowth)
         return 12;
     Global = &G;
+    GroupGlobals.insert(&G);
+    GroupBytes.push_back(Bytes);
     return 0;
   }
 
@@ -757,6 +1116,207 @@ struct Policy {
     Added[3] = Instructions;
     Global = nullptr;
     UseIndexed = false;
+    UseSelectGroup = false;
+    return true;
+  }
+
+  bool materializeIndexedGroup(ArrayRef<IndexedKey> Keys, BarrierFn Barrier,
+                               void *Opaque, int64_t *Added) {
+    if (!Global || !UseIndexed || !UseSelectGroup || !Barrier ||
+        Keys.size() != GroupGlobals.size())
+      return false;
+    LLVMContext &C = M.getContext();
+    MDNode *Scalar = kind(C, "scalar");
+    Type *I64 = Type::getInt64Ty(C);
+    Type *ElemTy = Type::getIntNTy(C, IndexedElemBits);
+    int64_t Instructions = 0;
+
+    DenseMap<GlobalVariable *, SelectRuntimeKeys> GlobalKeys;
+    for (size_t I = 0; I != GroupGlobals.size(); ++I) {
+      const IndexedKey &K = Keys[I];
+      GlobalKeys[GroupGlobals[I]] = SelectRuntimeKeys{
+          nullptr,
+          ConstantInt::get(I64, K.K0),
+          ConstantInt::get(I64, K.K1),
+          ConstantInt::get(I64, K.B0),
+          ConstantInt::get(I64, K.B1),
+          ConstantInt::get(ElemTy, K.MulInv),
+      };
+    }
+
+    DenseMap<SelectInst *, SelectRuntimeKeys> SelectKeys;
+    auto keysFor = [&](Value *Base) -> const SelectRuntimeKeys & {
+      if (auto *Sel = dyn_cast<SelectInst>(Base))
+        return SelectKeys[Sel];
+      return GlobalKeys[cast<GlobalVariable>(Base)];
+    };
+
+    auto buildIdx = [&](IRBuilder<NoFolder> &B, Value *BaseIdx,
+                        int64_t ConstElems,
+                        ArrayRef<std::pair<Value *, int64_t>> Terms) -> Value * {
+      Value *IdxVal = BaseIdx;
+      if (ConstElems != 0) {
+        Value *CVal =
+            ConstantInt::get(I64, static_cast<uint64_t>(ConstElems));
+        if (!IdxVal) {
+          IdxVal = CVal;
+        } else {
+          IdxVal = B.CreateAdd(IdxVal, CVal, "array.idx.cadd");
+          ++Instructions;
+        }
+      }
+      for (const auto &Term : Terms) {
+        Value *V = Term.first;
+        if (V->getType() != I64) {
+          V = B.CreateSExtOrTrunc(V, I64, "array.idx.ext");
+          ++Instructions;
+        }
+        if (Term.second != 1) {
+          V = B.CreateMul(
+              V, ConstantInt::get(I64, static_cast<uint64_t>(Term.second)),
+              "array.idx.scale");
+          ++Instructions;
+        }
+        if (!IdxVal) {
+          IdxVal = V;
+        } else {
+          IdxVal = B.CreateAdd(IdxVal, V, "array.idx.sum");
+          ++Instructions;
+        }
+      }
+      return IdxVal; // nullptr means constant 0
+    };
+
+    for (const SelectAccess &SA : TopoSelects) {
+      SelectInst *Sel = SA.Sel;
+      IRBuilder<NoFolder> B(Sel);
+      B.SetCurrentDebugLocation(Sel->getDebugLoc());
+      // Freeze the condition once so the pointer select and all key/offset
+      // selects observe the exact same bit even when the condition is undef.
+      Value *FrozenCond =
+          B.CreateFreeze(Sel->getCondition(), "array.sel.cond");
+      Sel->setCondition(FrozenCond);
+      ++Instructions;
+
+      const SelectRuntimeKeys &TK = keysFor(SA.TrueBase);
+      const SelectRuntimeKeys &FK = keysFor(SA.FalseBase);
+
+      B.SetInsertPoint(Sel->getNextNode());
+      Value *TrueIdx =
+          buildIdx(B, TK.BaseIdx, SA.TrueConstElems, SA.TrueVarTerms);
+      Value *FalseIdx =
+          buildIdx(B, FK.BaseIdx, SA.FalseConstElems, SA.FalseVarTerms);
+      Value *BaseIdx = nullptr;
+      if (TrueIdx || FalseIdx) {
+        Value *TVal = TrueIdx ? TrueIdx : ConstantInt::get(I64, 0);
+        Value *FVal = FalseIdx ? FalseIdx : ConstantInt::get(I64, 0);
+        BaseIdx = B.CreateSelect(FrozenCond, TVal, FVal, "array.sel.idx");
+        ++Instructions;
+      }
+      Value *K0 = B.CreateSelect(FrozenCond, TK.K0, FK.K0, "array.sel.k0");
+      Value *K1 = B.CreateSelect(FrozenCond, TK.K1, FK.K1, "array.sel.k1");
+      Value *B0 = B.CreateSelect(FrozenCond, TK.B0, FK.B0, "array.sel.b0");
+      Value *B1 = B.CreateSelect(FrozenCond, TK.B1, FK.B1, "array.sel.b1");
+      Value *MulInv =
+          B.CreateSelect(FrozenCond, TK.MulInv, FK.MulInv, "array.sel.minv");
+      Instructions += 5;
+      SelectKeys[Sel] = SelectRuntimeKeys{BaseIdx, K0, K1, B0, B1, MulInv};
+    }
+
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      LoadInst *L = Entry.Load;
+      IRBuilder<NoFolder> B(L);
+      B.SetCurrentDebugLocation(L->getDebugLoc());
+
+      auto *Cipher = cast<LoadInst>(L->clone());
+      B.Insert(Cipher, "array.cipher");
+      Cipher->setMetadata(Marker, Scalar);
+      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
+      if (!RawOpaque)
+        return false;
+      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
+      OpaqueCipher->setDebugLoc(L->getDebugLoc());
+      ++Instructions;
+
+      const SelectRuntimeKeys &RK = keysFor(Entry.Base);
+      Value *IdxVal =
+          buildIdx(B, RK.BaseIdx, Entry.ConstElems, Entry.VarTerms);
+      if (!IdxVal)
+        IdxVal = ConstantInt::get(I64, 0);
+
+      LLVMValueRef RawK0 = Barrier(Opaque, wrap(L), wrap(RK.K0));
+      if (!RawK0)
+        return false;
+      auto *OpaqueK0 = cast<Instruction>(unwrap(RawK0));
+      OpaqueK0->setDebugLoc(L->getDebugLoc());
+      ++Instructions;
+
+      Value *IdxK1 = B.CreateMul(IdxVal, RK.K1, "array.ks.mul");
+      Value *State = B.CreateAdd(OpaqueK0, IdxK1, "array.ks.st");
+      Value *Shr7 = B.CreateLShr(State, ConstantInt::get(I64, 7), "array.ks.s7");
+      Value *X1 = B.CreateXor(State, Shr7, "array.ks.x1");
+      Value *Shr15 =
+          B.CreateLShr(State, ConstantInt::get(I64, 15), "array.ks.s15");
+      Value *X2 = B.CreateXor(X1, Shr15, "array.ks.x2");
+      Instructions += 6;
+
+      Value *XMask = X2;
+      if (IndexedElemBits < 64) {
+        XMask = B.CreateTrunc(X2, ElemTy, "array.ks.xm");
+        ++Instructions;
+      }
+
+      Value *IdxB1 = B.CreateMul(IdxVal, RK.B1, "array.ks.bmul");
+      Value *Bias64 = B.CreateAdd(RK.B0, IdxB1, "array.ks.b");
+      Instructions += 2;
+
+      Value *Bias = Bias64;
+      if (IndexedElemBits < 64) {
+        Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
+        ++Instructions;
+      }
+
+      Value *Unx = B.CreateXor(OpaqueCipher, XMask, "array.unx");
+      Value *Unb = B.CreateSub(Unx, Bias, "array.unb");
+      auto *Plain =
+          cast<Instruction>(B.CreateMul(Unb, RK.MulInv, "array.decode"));
+      Plain->setDebugLoc(L->getDebugLoc());
+      Instructions += 3;
+
+      L->replaceAllUsesWith(Plain);
+      Plain->takeName(L);
+      L->eraseFromParent();
+    }
+
+    for (size_t I = 0; I != GroupGlobals.size(); ++I) {
+      GlobalVariable *GV = GroupGlobals[I];
+      GV->setInitializer(
+          encodeIndexedArray(GV->getInitializer(), IndexedElemBits, Keys[I]));
+      if (I == 0) {
+        GV->setMetadata(
+            Marker, numbers(C, {1, GroupBytes[0], Loads.size(), 0, Growth}));
+      } else {
+        GV->setMetadata(Marker, numbers(C, {1, GroupBytes[I], 0, 0, 0}));
+      }
+    }
+    Used[1] += GroupGlobals.size();
+    Used[2] += Bytes;
+    Used[3] += Loads.size();
+    Used[5] += Growth;
+    auto *N = M.getOrInsertNamedMetadata(Budget);
+    N->clearOperands();
+    N->addOperand(numbers(C, Used));
+    for (const auto &Entry : PendingGrowth) {
+      uint64_t Total = FunctionUsed[Entry.first] += Entry.second;
+      Entry.first->setMetadata(Budget, numbers(C, {1, Total}));
+    }
+    Added[0] = Bytes;
+    Added[1] = Loads.size();
+    Added[2] = 0;
+    Added[3] = Instructions;
+    Global = nullptr;
+    UseIndexed = false;
+    UseSelectGroup = false;
     return true;
   }
 };
@@ -779,14 +1339,27 @@ extern "C" void lyra_array_encoding_exclude(void *Handle, LLVMValueRef F) {
 extern "C" unsigned lyra_array_encoding_plan(void *Handle, LLVMValueRef G,
                                              bool WantIndexed,
                                              bool *OutUseIndexed,
-                                             unsigned *OutElemBits) {
+                                             unsigned *OutElemBits,
+                                             unsigned *OutGroupSize,
+                                             bool *OutSelectGroup) {
   auto *P = static_cast<Policy *>(Handle);
   unsigned R = P->plan(*cast<GlobalVariable>(unwrap(G)), WantIndexed);
   if (OutUseIndexed)
     *OutUseIndexed = P->UseIndexed;
   if (OutElemBits)
     *OutElemBits = P->IndexedElemBits;
+  if (OutGroupSize)
+    *OutGroupSize = static_cast<unsigned>(P->GroupGlobals.size());
+  if (OutSelectGroup)
+    *OutSelectGroup = P->UseSelectGroup;
   return R;
+}
+extern "C" LLVMValueRef lyra_array_encoding_planned_global(void *Handle,
+                                                           unsigned Index) {
+  auto *P = static_cast<Policy *>(Handle);
+  if (Index >= P->GroupGlobals.size())
+    return nullptr;
+  return wrap(P->GroupGlobals[Index]);
 }
 extern "C" bool lyra_array_encoding_materialize(void *Handle, uint8_t Key,
                                                 Decode Decoder, void *Opaque,
@@ -798,6 +1371,20 @@ extern "C" bool lyra_array_encoding_materialize_indexed(
     uint64_t B0, uint64_t B1, BarrierFn Barrier, void *Opaque, int64_t *Added) {
   IndexedKey K{Mul, MulInv, K0, K1, B0, B1};
   return static_cast<Policy *>(Handle)->materializeIndexed(K, Barrier, Opaque, Added);
+}
+extern "C" bool lyra_array_encoding_materialize_indexed_group(
+    void *Handle, const uint64_t *KeysFlat, unsigned GroupSize,
+    BarrierFn Barrier, void *Opaque, int64_t *Added) {
+  if (!KeysFlat || GroupSize == 0 || GroupSize > ArrayLimit)
+    return false;
+  SmallVector<IndexedKey, 8> Keys;
+  Keys.reserve(GroupSize);
+  for (unsigned I = 0; I != GroupSize; ++I) {
+    const uint64_t *Base = KeysFlat + I * 6;
+    Keys.push_back(IndexedKey{Base[0], Base[1], Base[2], Base[3], Base[4], Base[5]});
+  }
+  return static_cast<Policy *>(Handle)->materializeIndexedGroup(
+      Keys, Barrier, Opaque, Added);
 }
 extern "C" bool lyra_array_encoding_is_encoded(LLVMValueRef G) {
   return cast<GlobalVariable>(unwrap(G))->getMetadata(Marker) != nullptr;

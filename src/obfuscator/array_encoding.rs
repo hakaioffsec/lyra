@@ -42,7 +42,10 @@ unsafe extern "C" {
         want_indexed: bool,
         out_use_indexed: *mut bool,
         out_elem_bits: *mut u32,
+        out_group_size: *mut u32,
+        out_select_group: *mut bool,
     ) -> u32;
+    fn lyra_array_encoding_planned_global(handle: *mut c_void, index: u32) -> LLVMValueRef;
     fn lyra_array_encoding_materialize(
         handle: *mut c_void,
         key: u8,
@@ -58,6 +61,14 @@ unsafe extern "C" {
         k1: u64,
         b0: u64,
         b1: u64,
+        barrier: BarrierCallback,
+        state: *mut c_void,
+        added: *mut i64,
+    ) -> bool;
+    fn lyra_array_encoding_materialize_indexed_group(
+        handle: *mut c_void,
+        keys_flat: *const u64,
+        group_size: u32,
         barrier: BarrierCallback,
         state: *mut c_void,
         added: *mut i64,
@@ -224,6 +235,30 @@ pub fn apply_with_options<'ctx>(
     Ok(())
 }
 
+fn draw_indexed_key(rng: &mut impl RngExt, elem_bits: u32) -> [u64; 6] {
+    let mask_w = if elem_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << elem_bits) - 1
+    };
+    let mut mul = (rng.random::<u64>() | 1) & mask_w;
+    if mul <= 1 {
+        mul = 3 & mask_w;
+    }
+    let mul_inv = mod_inverse_pow2(mul, elem_bits);
+    let mut k0 = rng.random::<u64>();
+    if k0 == 0 {
+        k0 = 0x9E37_79B9_7F4A_7C15;
+    }
+    let k1 = rng.random::<u64>() | 1;
+    let mut b0 = rng.random::<u64>();
+    if b0 == 0 {
+        b0 = 0xBF58_476D_1CE4_E5B9;
+    }
+    let b1 = rng.random::<u64>() | 1;
+    [mul, mul_inv, k0, k1, b0, b1]
+}
+
 fn transform<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
@@ -248,13 +283,23 @@ fn transform<'ctx>(
         error: None,
     };
     let mut added = Added::default();
+    let mut grouped_done = std::collections::HashSet::<LLVMValueRef>::new();
     // Materialization adds no globals/functions; the live iterator remains valid.
     for global in module.get_globals() {
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
+        if grouped_done.contains(&global.as_value_ref()) {
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.eligible += 1;
+                counts.transformed += 1;
+            }
+            continue;
+        }
         let mut use_indexed = false;
         let mut elem_bits = 0u32;
+        let mut group_size = 0u32;
+        let mut select_group = false;
         let code = unsafe {
             lyra_array_encoding_plan(
                 policy.0,
@@ -262,6 +307,8 @@ fn transform<'ctx>(
                 indexed,
                 &mut use_indexed,
                 &mut elem_bits,
+                &mut group_size,
+                &mut select_group,
             )
         };
         if let Some(counts) = counts.as_deref_mut() {
@@ -276,27 +323,36 @@ fn transform<'ctx>(
             continue;
         }
         let mut delta = [0i64; 4];
-        let success = if use_indexed {
-            let mask_w = if elem_bits == 64 {
-                u64::MAX
-            } else {
-                (1u64 << elem_bits) - 1
+        let success = if use_indexed && select_group {
+            let mut keys_flat = Vec::with_capacity((group_size as usize) * 6);
+            let mut members = Vec::with_capacity(group_size as usize);
+            for i in 0..group_size {
+                let member = unsafe { lyra_array_encoding_planned_global(policy.0, i) };
+                if !member.is_null() {
+                    members.push(member);
+                }
+                keys_flat.extend_from_slice(&draw_indexed_key(rng, elem_bits));
+            }
+            let ok = unsafe {
+                lyra_array_encoding_materialize_indexed_group(
+                    policy.0,
+                    keys_flat.as_ptr(),
+                    group_size,
+                    barrier,
+                    (&mut callback as *mut Callback<'_>).cast(),
+                    delta.as_mut_ptr(),
+                )
             };
-            let mut mul = (rng.random::<u64>() | 1) & mask_w;
-            if mul <= 1 {
-                mul = 3 & mask_w;
+            if ok {
+                for &m in &members {
+                    if m != global.as_value_ref() {
+                        grouped_done.insert(m);
+                    }
+                }
             }
-            let mul_inv = mod_inverse_pow2(mul, elem_bits);
-            let mut k0 = rng.random::<u64>();
-            if k0 == 0 {
-                k0 = 0x9E37_79B9_7F4A_7C15;
-            }
-            let k1 = rng.random::<u64>() | 1;
-            let mut b0 = rng.random::<u64>();
-            if b0 == 0 {
-                b0 = 0xBF58_476D_1CE4_E5B9;
-            }
-            let b1 = rng.random::<u64>() | 1;
+            ok
+        } else if use_indexed {
+            let [mul, mul_inv, k0, k1, b0, b1] = draw_indexed_key(rng, elem_bits);
             unsafe {
                 lyra_array_encoding_materialize_indexed(
                     policy.0,
@@ -330,9 +386,14 @@ fn transform<'ctx>(
                 .take()
                 .unwrap_or_else(|| anyhow!("array materialization failed")));
         }
-        added.arrays += 1;
+        let encoded_count = if use_indexed && select_group {
+            group_size as usize
+        } else {
+            1
+        };
+        added.arrays += encoded_count;
         if use_indexed {
-            added.indexed_arrays += 1;
+            added.indexed_arrays += encoded_count;
         }
         added.bytes += delta[0];
         added.loads += delta[1];
@@ -1371,6 +1432,269 @@ mod tests {
                 let bc = encoded.get_function::<ReadConst>("read32_const").unwrap();
                 assert_eq!(bc.call(), ac.call(), "read32_const");
             }
+        }
+    }
+
+    #[test]
+    fn indexed_select_groups_encode_nested_and_offset_selects_and_skip_string_enc() {
+        let ir = r#"
+            @msg_a = private constant [12 x i8] c"ALPHA_TOKEN\00", align 1
+            @msg_b = private constant [11 x i8] c"BETA_ERROR\00", align 1
+            @tbl_a = private constant [4 x i32] [i32 101, i32 202, i32 303, i32 404], align 4
+            @tbl_b = private constant [4 x i32] [i32 505, i32 606, i32 707, i32 808], align 4
+            @tbl_c = private constant [4 x i32] [i32 909, i32 1010, i32 1111, i32 1212], align 4
+            @single = private constant [5 x i32] [i32 11, i32 22, i32 33, i32 44, i32 55], align 4
+
+            define i32 @hash_msg(i32 %seed, i32 %pick) memory(read) nounwind willreturn {
+            entry:
+                %c = icmp eq i32 %pick, 0
+                %base = select i1 %c, ptr @msg_a, ptr @msg_b
+                %first = load i8, ptr %base, align 1
+                %done0 = icmp eq i8 %first, 0
+                br i1 %done0, label %exit, label %loop
+            loop:
+                %ch = phi i8 [ %first, %entry ], [ %next_ch, %loop ]
+                %idx = phi i64 [ 0, %entry ], [ %next_idx, %loop ]
+                %acc = phi i32 [ %seed, %entry ], [ %acc2, %loop ]
+                %z = zext i8 %ch to i32
+                %acc1 = xor i32 %acc, %z
+                %acc2 = mul i32 %acc1, 16777619
+                %next_idx = add i64 %idx, 1
+                %ptr = getelementptr inbounds i8, ptr %base, i64 %next_idx
+                %next_ch = load i8, ptr %ptr, align 1
+                %done = icmp eq i8 %next_ch, 0
+                br i1 %done, label %exit, label %loop
+            exit:
+                %out = phi i32 [ %seed, %entry ], [ %acc2, %loop ]
+                ret i32 %out
+            }
+
+            define i32 @read_ternary_offset(i32 %c1, i32 %c2, i64 %base_off, i64 %idx) memory(read) nounwind willreturn {
+                %b1 = icmp ne i32 %c1, 0
+                %b2 = icmp ne i32 %c2, 0
+                %a_off = getelementptr inbounds [4 x i32], ptr @tbl_a, i64 0, i64 1
+                %b_off = getelementptr inbounds [4 x i32], ptr @tbl_b, i64 0, i64 %base_off
+                %inner = select i1 %b2, ptr %b_off, ptr @tbl_c
+                %outer = select i1 %b1, ptr %a_off, ptr %inner
+                %elem_ptr = getelementptr inbounds i32, ptr %outer, i64 %idx
+                %v = load i32, ptr %elem_ptr, align 4
+                ret i32 %v
+            }
+
+            define i32 @read_tbl_a_direct(i64 %idx) memory(read) nounwind willreturn {
+                %p = getelementptr inbounds [4 x i32], ptr @tbl_a, i64 0, i64 %idx
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+
+            define i32 @read_same_global_select(i32 %flag, i64 %idx) memory(read) nounwind willreturn {
+                %b = icmp ne i32 %flag, 0
+                %p1 = getelementptr inbounds [5 x i32], ptr @single, i64 0, i64 1
+                %p2 = getelementptr inbounds [5 x i32], ptr @single, i64 0, i64 2
+                %s = select i1 %b, ptr %p1, ptr %p2
+                %p = getelementptr inbounds i32, ptr %s, i64 %idx
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+        "#;
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let plain_mod = module.clone();
+            let plain = plain_mod.create_jit_execution_engine(level).unwrap();
+
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.considered, 6);
+            assert_eq!(counts.eligible, 6);
+            assert_eq!(counts.transformed, 6);
+            assert_eq!(counts.skipped, 0);
+            assert_eq!(added.arrays, 6);
+            assert_eq!(added.indexed_arrays, 6);
+
+            for name in ["msg_a", "msg_b", "tbl_a", "tbl_b", "tbl_c", "single"] {
+                let g = module.get_global(name).unwrap();
+                assert!(is_encoded(g), "{name} should be marked encoded");
+                assert!(g.is_constant(), "{name} must remain constant");
+            }
+            let ir_text = module.print_to_string().to_string();
+            assert!(!ir_text.contains("ALPHA_TOKEN"));
+            assert!(!ir_text.contains("BETA_ERROR"));
+
+            // Repeated invocation is a verified idempotent no-op.
+            let before_repeat = module.print_to_string().to_string();
+            let (repeat_counts, repeat_added) = run_mode(&context, &mut module, 99, true);
+            assert_eq!(repeat_counts.transformed, 0);
+            assert_eq!(repeat_added.arrays, 0);
+            assert_eq!(module.print_to_string().to_string(), before_repeat);
+
+            // Running string encryption afterwards must skip both already-encoded strings.
+            crate::obfuscator::string_encryption::apply_with_mode(
+                &context,
+                &mut module,
+                &[],
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                module.get_global("llvm.global_ctors").is_none(),
+                "no startup constructors should be emitted for array-encoded strings"
+            );
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            type HashFn = unsafe extern "C" fn(u32, i32) -> u32;
+            type TernaryFn = unsafe extern "C" fn(i32, i32, u64, u64) -> u32;
+            type DirectFn = unsafe extern "C" fn(u64) -> u32;
+            type SameFn = unsafe extern "C" fn(i32, u64) -> u32;
+            unsafe {
+                let ha = plain.get_function::<HashFn>("hash_msg").unwrap();
+                let hb = encoded.get_function::<HashFn>("hash_msg").unwrap();
+                for pick in [0, 1] {
+                    for seed in [0u32, 0x811c_9dc5, 0xdead_beef] {
+                        assert_eq!(hb.call(seed, pick), ha.call(seed, pick));
+                    }
+                }
+                let ta = plain
+                    .get_function::<TernaryFn>("read_ternary_offset")
+                    .unwrap();
+                let tb = encoded
+                    .get_function::<TernaryFn>("read_ternary_offset")
+                    .unwrap();
+                for c1 in [0, 1] {
+                    for c2 in [0, 1] {
+                        for base_off in [0u64, 1] {
+                            for idx in [0u64, 1, 2] {
+                                assert_eq!(
+                                    tb.call(c1, c2, base_off, idx),
+                                    ta.call(c1, c2, base_off, idx),
+                                    "ternary({c1},{c2},{base_off},{idx})"
+                                );
+                            }
+                        }
+                    }
+                }
+                let da = plain.get_function::<DirectFn>("read_tbl_a_direct").unwrap();
+                let db = encoded
+                    .get_function::<DirectFn>("read_tbl_a_direct")
+                    .unwrap();
+                for idx in 0..4u64 {
+                    assert_eq!(db.call(idx), da.call(idx));
+                }
+                let sa = plain
+                    .get_function::<SameFn>("read_same_global_select")
+                    .unwrap();
+                let sb = encoded
+                    .get_function::<SameFn>("read_same_global_select")
+                    .unwrap();
+                for flag in [0, 1] {
+                    for idx in 0..3u64 {
+                        assert_eq!(sb.call(flag, idx), sa.call(flag, idx));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_groups_fail_closed_for_legacy_mode_open_arms_mismatched_widths_and_cycles() {
+        let closed_ir = r#"
+            @a = private constant [4 x i8] c"abcd", align 1
+            @b = private constant [4 x i8] c"efgh", align 1
+            define i8 @read(i1 %c, i64 %i) {
+                %s = select i1 %c, ptr @a, ptr @b
+                %p = getelementptr inbounds i8, ptr %s, i64 %i
+                %v = load i8, ptr %p, align 1
+                ret i8 %v
+            }
+        "#;
+        // Legacy (non-indexed) mode leaves select groups untouched.
+        {
+            let context = Context::create();
+            let mut module = targeted(&context, closed_ir);
+            let before = module.print_to_string().to_string();
+            let (counts, added) = run_mode(&context, &mut module, 42, false);
+            assert_eq!(counts.transformed, 0);
+            assert_eq!(added.arrays, 0);
+            assert_eq!(module.print_to_string().to_string(), before);
+        }
+
+        let cases = [
+            // Partner global escapes to an external call.
+            r#"
+                @a = private constant [4 x i8] c"abcd", align 1
+                @b = private constant [4 x i8] c"efgh", align 1
+                declare void @sink(ptr)
+                define i8 @read(i1 %c) {
+                    call void @sink(ptr @b)
+                    %s = select i1 %c, ptr @a, ptr @b
+                    %v = load i8, ptr %s, align 1
+                    ret i8 %v
+                }
+            "#,
+            // Mismatched element bit widths (i8 vs i32).
+            r#"
+                @a = private constant [4 x i8] c"abcd", align 1
+                @b = private constant [2 x i32] [i32 1, i32 2], align 4
+                define i8 @read(i1 %c) {
+                    %s = select i1 %c, ptr @a, ptr @b
+                    %v = load i8, ptr %s, align 1
+                    ret i8 %v
+                }
+            "#,
+            // Partner global protected with lyra.no_obfuscate.
+            r#"
+                @a = private constant [4 x i8] c"abcd", align 1
+                @b = private constant [4 x i8] c"efgh", align 1, !lyra.no_obfuscate !0
+                define i8 @read(i1 %c) {
+                    %s = select i1 %c, ptr @a, ptr @b
+                    %v = load i8, ptr %s, align 1
+                    ret i8 %v
+                }
+                !0 = !{}
+            "#,
+            // Partner global read by an excluded (optnone) function.
+            r#"
+                @a = private constant [4 x i8] c"abcd", align 1
+                @b = private constant [4 x i8] c"efgh", align 1
+                define i8 @read(i1 %c) {
+                    %s = select i1 %c, ptr @a, ptr @b
+                    %v = load i8, ptr %s, align 1
+                    ret i8 %v
+                }
+                define i8 @excluded() #0 {
+                    %v = load i8, ptr @b, align 1
+                    ret i8 %v
+                }
+                attributes #0 = { optnone noinline }
+            "#,
+            // Self-referential select cycle in an unreachable block.
+            r#"
+                @a = private constant [4 x i8] c"abcd", align 1
+                define i8 @read(i1 %c) {
+                entry:
+                    ret i8 0
+                dead:
+                    %s = select i1 %c, ptr %s, ptr @a
+                    %v = load i8, ptr %s, align 1
+                    ret i8 %v
+                }
+            "#,
+        ];
+
+        for (idx, ir) in cases.iter().enumerate() {
+            let context = Context::create();
+            let mut module = targeted(&context, ir);
+            let before = module.print_to_string().to_string();
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 0, "case {idx} must reject select group");
+            assert_eq!(added.arrays, 0, "case {idx} must not encode any array");
+            assert_eq!(
+                module.print_to_string().to_string(),
+                before,
+                "case {idx} must leave module unchanged"
+            );
         }
     }
 }
