@@ -5029,6 +5029,13 @@ attributes #0 = { nounwind memory(none) willreturn }
             func_ir.contains("vm.rm.unmul"),
             "missing multiplicative storage decode"
         );
+        assert!(
+            func_ir.contains("vm.disp.pm32")
+                && func_ir.contains("vm.disp.pm64")
+                && func_ir.contains("vm.rm.ss")
+                && func_ir.contains("vm.msk.pc"),
+            "missing per-PC and per-slot dynamic write-mask coupling"
+        );
         // Keyed per-pool constant-init loops.
         assert!(
             func_ir.contains("vm.cinit.loop"),

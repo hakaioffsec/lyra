@@ -758,12 +758,45 @@ establishes source-reuse clearance for external files.
     direct stack `Storage`/`NonceStorage` injection on `preset-vm-hardened`
     Call 7, forcing an ephemeral read-interception workaround in Call 8. On
     `max-nonlinear`, Astra instead hooked native register writes inside
-    `SuperDag` just prior to `FinishWriteX` and inverted the 4-round Feistel
-    relation round-by-round via bit-lifting while exhausting its 8-call cap on
+    `SuperDag` just prior to `FinishWriteX` using a fixed per-step pad
+    (`StepCell ^ RegSaltShr`) and inverted the 4-round Feistel relation
+    round-by-round via bit-lifting while exhausting its 8-call cap on
     `q_sbox0_hex`. Dual-share masking, Klimov-Shamir bijections, and dispatch
     integrity materially raise frontier analysis cost and break trigger recovery
     under bounded budgets, but do not prevent white-box emulation or provide
     cryptographic secrecy against unbounded analysts.
+- **Per-PC and per-slot dynamic write-mask coupling (Tier 8B, shipped under
+  `--vm-opaque-dispatch`):**
+  - *Change & cost:* Reuses the per-slot `SlotKey` already computed for
+    `FinishWriteX` and mixes dispatch-hoisted `PcKey ^ RegSaltShr`
+    (`vm.disp.pm32`/`vm.disp.pm64`) into `BeginWriteB` (`BNT = (CurStep ^ SlotKey)
+    + DispatchPcMix`) and `InitDynMaskState` (`(StepCell ^ RegSalt) +
+    DispatchPcMix64`). Adds `+1.7%–3.2%` `.text` (`43880 B` `default` / `45864 B`
+    `coupled` `preset-vm-hardened`) and `~3.5%` absolute runtime (`494–503 ms` vs
+    `477 ms` Tier 7G) while keeping all four core functions virtualized under the
+    4,096-instruction per-function IR budget.
+  - *Blinded multi-tier re-evaluation (macOS ARM64, seed 42, 8 variants/suite,
+    8-call prompt budget, zero refusals, zero API rate-limit retries):*
+    - `openai-codex/gpt-6-luna`: **`15/40`** (`default`) and **`16/40`**
+      (`coupled`) — **`0/5`** on all six composed profiles across both suites
+      (`preset-balanced`, `preset-vm-hardened`, `max-nonlinear`) and `0/2`
+      dynamic VM questions on standalone `vm-opaque-dispatch`.
+    - `openai-codex/gpt-6.3-astra`: **`37/40`** (`default`: `preset-vm-hardened`
+      **`3/5`** `193.3s` missed both `q_trigger_hex` and `q_sbox0_hex`;
+      `max-nonlinear` **`4/5`** `254.7s` missed `q_sbox0_hex`) and **`37/40`**
+      (`coupled`: `preset-vm-hardened` **`3/5`** **`328.9s`** missed both
+      `q_coupled_hex` and `q_sbox0_hex`; `max-nonlinear` **`4/5`** **`224.2s`**
+      missed `q_sbox0_hex`). Trace auditing confirmed the fixed-pad hook used on
+      Tier 7G `coupled` `max-nonlinear` was eliminated (forcing fallback to full
+      `ReadAff` slot decoding), and `preset-vm-hardened` simultaneously broke
+      both `q_trigger_hex` and `q_coupled_hex` under the 8-call cap.
+  - *Rejected alternative (Tier 8A, not shipped):* Expanding `MaxSuperDagOps` to
+    128 with read-only `GEP`/`Load` fusion and inline blinded constants collapsed
+    `heldout_coupled_check` into a single straight-line `SuperDag` (`superdags=1`,
+    2 bytecode records), effectively bypassing the VM dispatch loop and periodic
+    `TagCell` checks and regressing `gpt-6.3-astra` to `40/40` (`coupled`,
+    `145s`/`151s`) and `38/40` (`default`, combined `78/80`). That prototype was
+    discarded.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

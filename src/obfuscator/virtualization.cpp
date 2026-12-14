@@ -2409,7 +2409,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *BW;
     Value *BNT;
     Value *CurStep;
+    Value *SlotKey;
   };
+  Value *DispatchPcMix64 = nullptr;
+  Value *DispatchPcMix32 = nullptr;
   // Storage holds X = (x ^ B_W) * AffA (for W > 1; plain x ^ B_W for W == 1).
   // NonceStorage[SlotKey & Mask] holds (BNT + SlotKey) ^ H(X), where
   // SlotKey = (PhysIndex * RegMul + RegAdd) ^ RegSalt.
@@ -2429,12 +2432,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *V = W > 1 ? B.CreateMul(X, AffAInv(Ty), "vm.rm.unmul") : X;
     return {V, TruncOrSame(BNT, Ty, "vm.aff.b")};
   };
-  // Allocates a fresh rolling offset BNT; NonceStorage is committed in
-  // FinishWriteX after X is known so H(X) nonlinearly couples Storage and Nonce.
-  auto BeginWriteB = [&](Type *Ty, Value * /*Index*/, bool IsInit) -> AffWrite {
+  // Allocates a fresh rolling offset BNT coupled to StepCell, per-slot SlotKey,
+  // and current dispatch PcKey; NonceStorage is committed in FinishWriteX after
+  // X is known so H(X) nonlinearly couples Storage and Nonce.
+  auto BeginWriteB = [&](Type *Ty, Value *Index, bool IsInit) -> AffWrite {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
+    Value *SlotKey = ComputeSlotKey(Wide, Index);
     Value *CurStep = nullptr;
     Value *BNT = nullptr;
     if (IsInit) {
@@ -2444,10 +2449,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       BNT = TruncOrSame(InitMix, NTy, "vm.rm.bnt");
     } else {
       CurStep = B.CreateLoad(I64, StepCell, "vm.rm.step.cur");
-      BNT = B.CreateXor(TruncOrSame(CurStep, NTy, "vm.rm.st"),
-                        Wide ? RegSaltShrVal : RegSaltShr32, "vm.rm.bnt");
+      Value *StepSlot = B.CreateXor(TruncOrSame(CurStep, NTy, "vm.rm.st"),
+                                    SlotKey, "vm.rm.ss");
+      Value *PcMix = Wide
+                         ? (DispatchPcMix64 ? DispatchPcMix64 : RegSaltShrVal)
+                         : (DispatchPcMix32 ? DispatchPcMix32 : RegSaltShr32);
+      BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
-    return {TruncOrSame(BNT, Ty, "vm.aff.b"), BNT, CurStep};
+    return {TruncOrSame(BNT, Ty, "vm.aff.b"), BNT, CurStep, SlotKey};
   };
   // Keyed additive integrity check over NonceStorage, invoked periodically
   // inside vm.dispatch (every 8 dispatches) so any mid-execution register
@@ -2509,7 +2518,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return TruncOrSame(Fold32, Ty, "vm.tag.ft");
   };
   auto FinishWriteX = [&](Type *Ty, Value *Index, Value *V, Value *BNT,
-                          Value *CurStep, bool AdvanceStep) {
+                          Value *CurStep, bool AdvanceStep,
+                          Value *PreSlotKey = nullptr) {
     unsigned N = PoolIndex(Ty);
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
@@ -2518,7 +2528,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
     B.CreateStore(FrzX, Address(Ty, Index));
     Value *H = ComputeFeistelHash(FrzX, Wide);
-    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *SlotKey = PreSlotKey ? PreSlotKey : ComputeSlotKey(Wide, Index);
     Value *NIdx = NonceIndex(N, SlotKey);
     Value *NonceAddr = NonceAddressAt(N, NIdx);
     Value *OldB = AdvanceStep ? B.CreateLoad(NTy, NonceAddr, "vm.tag.ob")
@@ -2567,7 +2577,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     AffWrite W = BeginWriteB(Ty, Index, IsInit);
     Value *V = B.CreateXor(Val, W.BW, "vm.reg.enc");
-    FinishWriteX(Ty, Index, V, W.BNT, W.CurStep, !IsInit);
+    FinishWriteX(Ty, Index, V, W.BNT, W.CurStep, !IsInit, W.SlotKey);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) {
     WriteRegCore(Ty, Index, Val, /*IsInit=*/false);
@@ -2582,7 +2592,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto InitDynMaskState = [&]() -> Value * {
     Value *St = B.CreateLoad(I64, StepCell, "vm.msk.s0");
-    return B.CreateXor(St, RegSaltVal, "vm.msk.init");
+    Value *Base = B.CreateXor(St, RegSaltVal, "vm.msk.init");
+    return DispatchPcMix64 ? B.CreateAdd(Base, DispatchPcMix64, "vm.msk.pc")
+                           : Base;
   };
   auto NextDynMask = [&](Value *&MaskState, Type *Ty) -> Value * {
     MaskState = B.CreateAdd(
@@ -2663,7 +2675,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *StoredV = OutB.A;
     if (FixName)
       StoredV->setName(FixName);
-    FinishWriteX(Ty, DstIdx, StoredV, W.BNT, W.CurStep, /*AdvanceStep=*/true);
+    FinishWriteX(Ty, DstIdx, StoredV, W.BNT, W.CurStep, /*AdvanceStep=*/true,
+                 W.SlotKey);
   };
   auto HasFoldedConstICmp = [&](const Instruction *I, unsigned &VarOpIdx,
                                 const ConstantInt *&CI) -> bool {
@@ -3143,7 +3156,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *EncConst = B.CreateXor(B.CreateXor(ScaledVal, W.BW, "vm.msk.c1"),
                                     AffA(ITy), "vm.aff.const");
       FinishWriteX(ITy, IdxVal, EncConst, W.BNT, W.CurStep,
-                   /*AdvanceStep=*/false);
+                   /*AdvanceStep=*/false, W.SlotKey);
       continue;
     }
     Value *InitVal = K;
@@ -3279,6 +3292,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                                           : B.getInt32(PcStride),
                                    "vm.key.pc")
                      : nullptr;
+  if (UseRegMask && PcKey) {
+    DispatchPcMix32 = B.CreateXor(PcKey, RegSaltShr32, "vm.disp.pm32");
+    DispatchPcMix64 = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
+                                  RegSaltShrVal, "vm.disp.pm64");
+  }
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
                                     {B.getInt32(0), PhysSlot, B.getInt32(N)},
@@ -3642,7 +3660,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                   "vm.aff.fa");
           Value *Sel = B.CreateSelect(FirstVal, TA, FA, "vm.aff.sel");
           FinishWriteX(SelTy, DstIdx, Sel, W.BNT, W.CurStep,
-                       /*AdvanceStep=*/true);
+                       /*AdvanceStep=*/true, W.SlotKey);
         } else {
           Instruction *Second = H.Second->clone();
           Second->setDebugLoc(DebugLoc());
@@ -3799,7 +3817,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         AffWrite W = BeginWriteB(H.Ty, DstIdx, /*IsInit=*/false);
         Value *DX = B.CreateXor(B.CreateXor(SV, W.BW, "vm.aff.cps"), SB,
                                 "vm.aff.cp");
-        FinishWriteX(H.Ty, DstIdx, DX, W.BNT, W.CurStep, /*AdvanceStep=*/true);
+        FinishWriteX(H.Ty, DstIdx, DX, W.BNT, W.CurStep, /*AdvanceStep=*/true,
+                     W.SlotKey);
       } else {
         Value *V = ReadReg(H.Ty, Field(2));
         WriteReg(H.Ty, Field(1), V);
