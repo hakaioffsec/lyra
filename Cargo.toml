@@ -7,7 +7,6 @@ license = "GPL-3.0-or-later"
 description = "LLVM-based code obfuscator for Rust, C and C++"
 readme = "README.md"
 repository = "https://github.com/hakaioffsec/lyra"
-homepage = "https://github.com/hakaioffsec/lyra"
 documentation = "https://github.com/hakaioffsec/lyra#readme"
 default-run = "lyra"
 keywords = [
@@ -70,7 +69,6 @@ inkwell = { version = "0.11", default-features = false, features = [
     "target-nvptx",
     "target-webassembly",
 ] }
-either = "1.19"
 llvm-sys = { version = "231", features = ["force-static"] }
 cc = "1"
 shlex = "2"

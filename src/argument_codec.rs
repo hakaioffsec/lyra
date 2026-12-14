@@ -4,10 +4,12 @@
 use anyhow::{Context, Result};
 
 /// Shell-style quoting is only a transport codec; never execute this as a shell command.
+#[allow(dead_code)]
 pub(crate) fn encode(args: &[String]) -> Result<String> {
     shlex::try_join(args.iter().map(String::as_str)).context("encode internal pass arguments")
 }
 
+#[allow(dead_code)]
 pub(crate) fn decode(flags: &str) -> Result<Vec<String>> {
     anyhow::ensure!(!flags.contains('\0'), "NUL in internal pass arguments");
     shlex::split(flags).context("malformed quoting in internal pass arguments")

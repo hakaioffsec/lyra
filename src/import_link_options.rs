@@ -2,6 +2,7 @@
 // Licensed under GNU GPL version 3 or later (see LICENSE).
 // Generated-output permission: see LICENSE-EXCEPTION.md.
 
+#[allow(dead_code)]
 pub fn import_mode_enabled(flags: &str) -> anyhow::Result<bool> {
     let args = crate::argument_codec::decode(flags)?;
     // A separate selector value may itself be a flag spelling.

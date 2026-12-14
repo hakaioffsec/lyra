@@ -57,6 +57,7 @@ unsafe extern "C" {
         -> i32;
 }
 
+#[cfg(test)]
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
     apply_with_options(context, module, false)
 }
@@ -298,7 +299,7 @@ mod tests {
             }
         "#;
         let context = Context::create();
-        let mut module = context
+        let module = context
             .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
                 ir.as_bytes(),
                 "shuffle-layout-test",
