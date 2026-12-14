@@ -182,10 +182,10 @@ bool isFusibleArrayConsumer(const LoadInst *L, const User *U,
     return true;
   case Instruction::Add:
   case Instruction::Sub:
-    NetDelta = 10; // freeze + gamma + 7 Goubin B2A + 2 add/sub - 1 erased
+    NetDelta = 8; // freeze + 6 masked B2A + 2 add/sub - 1 erased
     return true;
   case Instruction::Mul:
-    NetDelta = 11; // freeze + gamma + 7 Goubin B2A + 2 mul + add - 1 erased
+    NetDelta = 9; // freeze + 6 masked B2A + 2 mul + add - 1 erased
     return true;
   default:
     return false;
@@ -213,7 +213,7 @@ bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain) {
 // Consumer-coupled split-share decoding: keeps the loaded table element in
 // Boolean shares (BoolU = Plain ^ BoolR, BoolR) and fuses decoding directly
 // into fusible BinaryOperator users (direct XOR, distributive AND/OR, and
-// Goubin CHES 2001 B2A for ADD/SUB/MUL) so plaintext Plain[i] never
+// state-re-masked zero-A2B B2A for ADD/SUB/MUL) so plaintext Plain[i] never
 // materializes in any intermediate register or VM slot.
 void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
                       int64_t &Instructions) {
@@ -230,6 +230,7 @@ void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
     return;
   }
 
+  Type *ElemTy = L->getType();
   SmallVector<BinaryOperator *, MaxFusedArrayUsers> Users;
   for (User *U : L->users())
     Users.push_back(cast<BinaryOperator>(U));
@@ -241,20 +242,22 @@ void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
     Value *Other = LoadIsLHS ? BO->getOperand(1) : BO->getOperand(0);
     Value *Fused = nullptr;
 
-    auto emitGoubinB2A = [&](Value *OtherF) -> Value * {
-      // Converts Boolean shares (BoolU = Plain ^ BoolR, BoolR) to arithmetic
-      // share ArithA with (ArithA + BoolR) == Plain (mod 2^W) without
+    auto emitMaskedB2A = [&](Value *OtherF) -> std::pair<Value *, Value *> {
+      // Re-masks Boolean shares (BoolU = Plain ^ BoolR, BoolR) with fresh
+      // state-dependent mask Gamma = OtherF ^ Bias into (U', R') where
+      // U' ^ R' == Plain, then applies the exact bit-addition identity
+      // ArithA = U' - 2*(U' & R') so (ArithA + R') == Plain (mod 2^W) with
+      // zero sub->xor transitions (avoiding in-VM A2B loops) and without
       // materializing Plain.
       Value *Gamma = UB.CreateXor(OtherF, Bias, "array.b2a.gam");
-      Value *GU = UB.CreateXor(BoolU, Gamma, "array.b2a.u");
-      Value *GSub = UB.CreateSub(GU, Gamma, "array.b2a.sub");
-      Value *GT = UB.CreateXor(GSub, BoolU, "array.b2a.t");
-      Value *G2 = UB.CreateXor(Gamma, BoolR, "array.b2a.g2");
-      Value *GA0 = UB.CreateXor(BoolU, G2, "array.b2a.a0");
-      Value *GA1 = UB.CreateSub(GA0, G2, "array.b2a.a1");
-      Value *ArithA = UB.CreateXor(GA1, GT, "array.b2a.a");
-      Instructions += 8;
-      return ArithA;
+      Value *U2 = UB.CreateXor(BoolU, Gamma, "array.b2a.u");
+      Value *R2 = UB.CreateXor(BoolR, Gamma, "array.b2a.r");
+      Value *And = UB.CreateAnd(U2, R2, "array.b2a.and");
+      Value *Carry =
+          UB.CreateShl(And, ConstantInt::get(ElemTy, 1), "array.b2a.shl");
+      Value *ArithA = UB.CreateSub(U2, Carry, "array.b2a.a");
+      Instructions += 6;
+      return {ArithA, R2};
     };
 
     switch (BO->getOpcode()) {
@@ -285,22 +288,22 @@ void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
     case Instruction::Add: {
       Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
       ++Instructions;
-      Value *ArithA = emitGoubinB2A(OtherF);
+      auto [ArithA, R2] = emitMaskedB2A(OtherF);
       Value *T1 = UB.CreateAdd(OtherF, ArithA, "array.fuse.add1");
-      Fused = UB.CreateAdd(T1, BoolR, "array.fuse.add2");
+      Fused = UB.CreateAdd(T1, R2, "array.fuse.add2");
       Instructions += 2;
       break;
     }
     case Instruction::Sub: {
       Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
       ++Instructions;
-      Value *ArithA = emitGoubinB2A(OtherF);
+      auto [ArithA, R2] = emitMaskedB2A(OtherF);
       if (LoadIsLHS) {
         Value *T1 = UB.CreateSub(ArithA, OtherF, "array.fuse.sub1");
-        Fused = UB.CreateAdd(T1, BoolR, "array.fuse.sub2");
+        Fused = UB.CreateAdd(T1, R2, "array.fuse.sub2");
       } else {
         Value *T1 = UB.CreateSub(OtherF, ArithA, "array.fuse.sub1");
-        Fused = UB.CreateSub(T1, BoolR, "array.fuse.sub2");
+        Fused = UB.CreateSub(T1, R2, "array.fuse.sub2");
       }
       Instructions += 2;
       break;
@@ -308,9 +311,9 @@ void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
     case Instruction::Mul: {
       Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
       ++Instructions;
-      Value *ArithA = emitGoubinB2A(OtherF);
+      auto [ArithA, R2] = emitMaskedB2A(OtherF);
       Value *T1 = UB.CreateMul(OtherF, ArithA, "array.fuse.mul1");
-      Value *T2 = UB.CreateMul(OtherF, BoolR, "array.fuse.mul2");
+      Value *T2 = UB.CreateMul(OtherF, R2, "array.fuse.mul2");
       Fused = UB.CreateAdd(T1, T2, "array.fuse.mul3");
       Instructions += 3;
       break;

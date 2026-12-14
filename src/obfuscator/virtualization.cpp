@@ -539,6 +539,22 @@ bool fixedOperand(const Instruction &I, unsigned Operand) {
   return It.isStruct();
 }
 
+// Small constant shift counts (< BitWidth) on Shl/LShr/AShr inside SuperDags
+// are always immediately unmasked by LLVM's shift instruction; folding them
+// avoids redundant 21-instruction ReadAff constant loads inside DAG handlers.
+bool fixedDagShiftOperand(const Instruction &I, unsigned Operand) {
+  if (Operand != 1)
+    return false;
+  unsigned Opc = I.getOpcode();
+  if (Opc != Instruction::Shl && Opc != Instruction::LShr &&
+      Opc != Instruction::AShr)
+    return false;
+  const auto *CI = dyn_cast<ConstantInt>(I.getOperand(1));
+  if (!CI)
+    return false;
+  return CI->getValue().ult(I.getType()->getIntegerBitWidth());
+}
+
 static bool supportedBarrierTarget(const Module &M);
 
 // Folding single-constant equality ICmps under `--vm-opaque-dispatch` hides
@@ -628,6 +644,11 @@ bool sameSuperDag(const SuperDagDesc &A, const SuperDagDesc &B,
         A.Ops[I].CubicICmp != B.Ops[I].CubicICmp ||
         A.Ops[I].OperandRef != B.Ops[I].OperandRef ||
         !sameOperation(*A.Ops[I].Inst, *B.Ops[I].Inst, FoldConstICmp))
+      return false;
+    bool FixedA = fixedDagShiftOperand(*A.Ops[I].Inst, 1);
+    bool FixedB = fixedDagShiftOperand(*B.Ops[I].Inst, 1);
+    if (FixedA != FixedB ||
+        (FixedA && A.Ops[I].Inst->getOperand(1) != B.Ops[I].Inst->getOperand(1)))
       return false;
   }
   return true;
@@ -1269,7 +1290,7 @@ struct Plan {
           SmallPtrSet<const Value *, 24> Ext;
           auto Visit = [&](const Instruction *Inst) {
             for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
-              if (fixedOperand(*Inst, O) ||
+              if (fixedOperand(*Inst, O) || fixedDagShiftOperand(*Inst, O) ||
                   foldedConstICmpOperand(*Inst, O, FoldConstICmp))
                 continue;
               const Value *V = Inst->getOperand(O);
@@ -1297,7 +1318,7 @@ struct Plan {
             for (unsigned O = 0; O != Cur->getNumOperands() &&
                                  Cluster.size() < MaxSuperDagOps;
                  ++O) {
-              if (fixedOperand(*Cur, O) ||
+              if (fixedOperand(*Cur, O) || fixedDagShiftOperand(*Cur, O) ||
                   foldedConstICmpOperand(*Cur, O, FoldConstICmp))
                 continue;
               auto *U = dyn_cast<Instruction>(Cur->getOperand(O));
@@ -1343,7 +1364,7 @@ struct Plan {
           DagOp Op;
           Op.Inst = Inst;
           for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
-            if (fixedOperand(*Inst, O) ||
+            if (fixedOperand(*Inst, O) || fixedDagShiftOperand(*Inst, O) ||
                 foldedConstICmpOperand(*Inst, O, FoldConstICmp))
               continue;
             Value *V = Inst->getOperand(O);
@@ -1381,9 +1402,10 @@ struct Plan {
         }
         SmallVector<size_t, 2> ChosenDiv;
         if (!DivCandidates.empty()) {
-          ChosenDiv.push_back(DivCandidates.front());
-          if (DivCandidates.size() > 1)
-            ChosenDiv.push_back(DivCandidates.back());
+          // Diversifying the output-facing binary op per SuperDag preserves
+          // nonlinear masked coverage on every DAG handler while avoiding
+          // redundant double quadratic/cubic MBA expansion inside multi-op DAGs.
+          ChosenDiv.push_back(DivCandidates.back());
         }
         for (size_t Idx : ChosenDiv)
           Desc.Ops[Idx].Diversify = true;
@@ -3605,7 +3627,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     case Instruction::LShr:
     case Instruction::AShr: {
       MaskedVal X = EnsureBool(Ops[0], MaskState);
-      Value *Amt = UnmaskShare(Ops[1]);
+      Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
       if (Opc == Instruction::Shl)
         return {B.CreateShl(X.A, Amt, "vm.mshl.v"),
                 B.CreateShl(X.B, Amt, "vm.mshl.m"), false};
@@ -4250,7 +4272,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             Clone->dropDbgRecords();
             unsigned RefPos = 0;
             for (unsigned O = 0; O != Clone->getNumOperands(); ++O) {
-              if (!fixedOperand(*Op.Inst, O))
+              if (!fixedOperand(*Op.Inst, O) &&
+                  !fixedDagShiftOperand(*Op.Inst, O))
                 Clone->setOperand(O, Resolve(Op.OperandRef[RefPos++]));
             }
             if (auto *Call = dyn_cast<CallInst>(Clone)) {

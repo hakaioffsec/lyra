@@ -534,7 +534,8 @@ bytecode slots, replace sequential `PC + 1` increments with a keyed transition t
 and affine-encoded PCs, dispatch handlers via `indirectbr` jump tables with
 branchless PC selection and cubic equality comparisons, couple per-slot register
 storage (`X = (x ^ B) * A`) to Feistel-hashed dynamic nonces under invocation-dynamic
-nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs in a
+nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs
+(folding small constant shift counts directly inside masked shift handlers) in a
 dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructions`),
 prioritize eligible functions by deterministic structural complexity under the
 4-function VM cap (expanding source-instruction eligibility to 320 with `freeze`
