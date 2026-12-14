@@ -75,6 +75,9 @@ enum Reason : uint64_t {
   SwitchCaseBudget = 10,
 };
 constexpr unsigned MaxRegisters = 256;
+constexpr unsigned MaxPreColorRegisters = 512;
+constexpr unsigned MaxInstructionsLegacy = 128;
+constexpr unsigned MaxInstructionsOpaque = 320;
 constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
@@ -748,7 +751,9 @@ struct Plan {
     }
   }
   Register allocate(Type *T) {
-    if (Slots == MaxRegisters) {
+    const unsigned Limit =
+        EnableOpaqueDispatch ? MaxPreColorRegisters : MaxRegisters;
+    if (Slots == Limit) {
       Failure = RegisterBudget;
       return {0, 0};
     }
@@ -863,16 +868,16 @@ struct Plan {
   void compactRegisters() {
     if (!EnableOpaqueDispatch || Records.empty() || Pools.empty())
       return;
-    struct BitSet256 {
-      std::array<uint64_t, 4> W{{0, 0, 0, 0}};
+    struct BitSet512 {
+      std::array<uint64_t, 8> W{{0, 0, 0, 0, 0, 0, 0, 0}};
       bool test(unsigned Bit) const {
         return ((W[Bit >> 6] >> (Bit & 63)) & 1u) != 0;
       }
       void set(unsigned Bit) { W[Bit >> 6] |= (UINT64_C(1) << (Bit & 63)); }
       void clear(unsigned Bit) { W[Bit >> 6] &= ~(UINT64_C(1) << (Bit & 63)); }
-      bool orWith(const BitSet256 &Other) {
+      bool orWith(const BitSet512 &Other) {
         bool Changed = false;
-        for (unsigned I = 0; I != 4; ++I) {
+        for (unsigned I = 0; I != 8; ++I) {
           uint64_t Next = W[I] | Other.W[I];
           if (Next != W[I]) {
             W[I] = Next;
@@ -881,7 +886,7 @@ struct Plan {
         }
         return Changed;
       }
-      bool operator!=(const BitSet256 &Other) const { return W != Other.W; }
+      bool operator!=(const BitSet512 &Other) const { return W != Other.W; }
     };
     auto PoolOf = [&](Type *Ty) -> unsigned {
       unsigned N = 0;
@@ -990,8 +995,8 @@ struct Plan {
       if (N <= 1)
         continue;
 
-      BitSet256 IsConst{};
-      BitSet256 IsPinned{};
+      BitSet512 IsConst{};
+      BitSet512 IsPinned{};
       for (Constant *K : Constants) {
         Register Reg = Registers.lookup(K);
         if (Reg.Pool == PoolIdx) {
@@ -1010,17 +1015,17 @@ struct Plan {
           IsPinned.set(Reg.Index);
       }
 
-      std::vector<BitSet256> LiveIn(NumRecs);
-      std::vector<BitSet256> LiveOut(NumRecs);
+      std::vector<BitSet512> LiveIn(NumRecs);
+      std::vector<BitSet512> LiveOut(NumRecs);
       bool Changed = true;
       while (Changed) {
         Changed = false;
         for (size_t RI = NumRecs; RI != 0; --RI) {
           size_t RIdx = RI - 1;
-          BitSet256 OutSet{};
+          BitSet512 OutSet{};
           for (unsigned S : Succs[RIdx])
             OutSet.orWith(LiveIn[S]);
-          BitSet256 InSet = OutSet;
+          BitSet512 InSet = OutSet;
           if (HasDef[RIdx] && DefPool[RIdx] == PoolIdx)
             InSet.clear(DefSlot[RIdx]);
           for (auto [UP, US] : Uses[RIdx])
@@ -1034,7 +1039,7 @@ struct Plan {
         }
       }
 
-      std::vector<BitSet256> Interfere(N);
+      std::vector<BitSet512> Interfere(N);
       auto AddEdge = [&](unsigned A, unsigned B) {
         if (A != B) {
           Interfere[A].set(B);
@@ -1073,7 +1078,7 @@ struct Plan {
       for (unsigned S = 0; S != N; ++S) {
         if (Color[S] >= 0)
           continue;
-        BitSet256 UsedColors{};
+        BitSet512 UsedColors{};
         for (unsigned V = 0; V != N; ++V) {
           if (Interfere[S].test(V) && Color[V] >= 0)
             UsedColors.set(static_cast<unsigned>(Color[V]));
@@ -1209,6 +1214,11 @@ struct Plan {
         if (!I.getOperand(0)->getType()->isIntegerTy(1) ||
             !I.getOperand(1)->getType()->isIntegerTy() ||
             !safeType(I.getOperand(1)->getType()))
+          return false;
+        break;
+      case Instruction::Freeze:
+        if (!I.getOperand(0)->getType()->isIntegerTy() ||
+            !safeType(I.getOperand(0)->getType()))
           return false;
         break;
       default:
@@ -1637,6 +1647,7 @@ struct Plan {
             break;
           }
         } else if (!(integerOpcode(I.getOpcode()) || scalarCast(I.getOpcode()) ||
+                     (EnableOpaqueDispatch && isa<FreezeInst>(I)) ||
                      isa<ICmpInst, SelectInst, GetElementPtrInst, LoadInst,
                          StoreInst, AtomicRMWInst, FenceInst, UncondBrInst,
                          CondBrInst, ReturnInst, UnreachableInst>(I))) {
@@ -1915,6 +1926,8 @@ struct Plan {
         return Failure;
     }
     compactRegisters();
+    if (Slots > MaxRegisters)
+      return RegisterBudget;
     return Success;
   }
 
@@ -3605,6 +3618,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     case Instruction::Trunc:
       return {B.CreateTrunc(Ops[0].A, DstTy, "vm.mtrunc.a"),
               B.CreateTrunc(Ops[0].B, DstTy, "vm.mtrunc.b"), Ops[0].IsAdd};
+    case Instruction::Freeze:
+      return {B.CreateFreeze(Ops[0].A, "vm.mfrz.a"),
+              B.CreateFreeze(Ops[0].B, "vm.mfrz.b"), Ops[0].IsAdd};
     case Instruction::ZExt: {
       MaskedVal X = EnsureBool(Ops[0], MaskState);
       return {B.CreateZExt(X.A, DstTy, "vm.mzext.v"),
@@ -4730,8 +4746,10 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     return Skip(UnsafeFunction);
   if (F->size() > 32)
     return Skip(BlockBudget);
+  const uint64_t MaxInsts =
+      EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
   const uint64_t Before = F->getInstructionCount();
-  if (Before < 4 || Before > 128)
+  if (Before < 4 || Before > MaxInsts)
     return Skip(InstructionBudget);
   unsigned Transformed = 0;
   for (const Function &Other : *F->getParent())

@@ -726,6 +726,61 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     SmallVector<SwitchSite, 4> SwitchSites;
     unsigned PlannedFuncSites = 0;
 
+    auto isSyntheticMergeDispatch = [&](const BasicBlock &BB,
+                                        const Value *V) -> bool {
+      if (!F.hasFnAttribute("lyra.merge"))
+        return false;
+      if (&BB == &F.getEntryBlock())
+        return true;
+      if (F.arg_empty())
+        return false;
+      const Value *SelArg = F.getArg(0);
+      auto tracesToSel = [&](const Value *Start) -> bool {
+        const Value *Cur = Start;
+        for (unsigned Depth = 0; Depth < 6 && Cur; ++Depth) {
+          if (Cur == SelArg)
+            return true;
+          if (const auto *Frz = dyn_cast<FreezeInst>(Cur)) {
+            Cur = Frz->getOperand(0);
+            continue;
+          }
+          if (const auto *BO = dyn_cast<BinaryOperator>(Cur)) {
+            if (BO->getName().starts_with("lyra.arg.dec")) {
+              Cur = BO->getOperand(0);
+              continue;
+            }
+          }
+          if (const auto *Ld = dyn_cast<LoadInst>(Cur)) {
+            if (const auto *AI = dyn_cast<AllocaInst>(Ld->getPointerOperand())) {
+              const Value *Stored = nullptr;
+              bool SingleStore = true;
+              for (const User *U : AI->users()) {
+                if (const auto *St = dyn_cast<StoreInst>(U)) {
+                  if (St->getPointerOperand() == AI) {
+                    if (Stored) {
+                      SingleStore = false;
+                      break;
+                    }
+                    Stored = St->getValueOperand();
+                  }
+                } else if (!isa<LoadInst>(U)) {
+                  SingleStore = false;
+                  break;
+                }
+              }
+              if (SingleStore && Stored) {
+                Cur = Stored;
+                continue;
+              }
+            }
+          }
+          break;
+        }
+        return false;
+      };
+      return tracesToSel(V);
+    };
+
     for (BasicBlock &BB : F) {
       // Keep RSA-512 checks out of loops to preserve bounded O(1) cost per call.
       if (LI.getLoopFor(&BB) != nullptr)
@@ -755,6 +810,8 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
         ConstantInt *CI = C0 ? C0 : C1;
         Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
         if (isa<Constant>(Var))
+          continue;
+        if (isSyntheticMergeDispatch(BB, Var))
           continue;
         if (const auto *LIInst = dyn_cast<LoadInst>(Var)) {
           if (LIInst->isVolatile())
@@ -789,14 +846,16 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
         ++PlannedFuncSites;
       }
 
-      // Skip synthetic function_merge dispatcher switches in the merged entry
-      // block so hot merged helper calls never incur RSA-512 overhead while
-      // keeping legitimate user switches inside merged bodies protected.
+      // Skip synthetic function_merge dispatcher switches (entry or
+      // flattened/duplicated selector) so hot merged helper calls never incur
+      // RSA-512 overhead while keeping user switches inside merged bodies
+      // protected.
       if (PlannedFuncSites < kMaxSitesPerFunc &&
-          ModuleSites + PlannedFuncSites < kMaxSitesPerModule &&
-          !(F.hasFnAttribute("lyra.merge") && &BB == &F.getEntryBlock())) {
+          ModuleSites + PlannedFuncSites < kMaxSitesPerModule) {
         if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
           Value *Cond = SI->getCondition();
+          if (isSyntheticMergeDispatch(BB, Cond))
+            continue;
           auto *ITy = dyn_cast<IntegerType>(Cond->getType());
           bool VolatileLoad = false;
           if (const auto *LIInst = dyn_cast<LoadInst>(Cond))

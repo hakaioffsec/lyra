@@ -1113,6 +1113,90 @@ establishes source-reuse clearance for external files.
     `--array-encode-indexed` in `preset-vm-hardened`) stay native and
     emulatable by frontier analysts. Concrete forward execution of black-box
     oracles (`q_oracle_hex`) remains unblocked by static obfuscation.
+- **Consumer-coupled split-share array decoding, post-array VM budget
+  expansion, and flattened `lyra.merge` / `--mba-nonlinear` trivial-`icmp`
+  fixes (Tier 14):**
+  - *Root causes addressed:* Tier 13 blinded traces showed three remaining
+    concrete gaps: (1) `--array-encode-indexed` materialized plaintext
+    `Plain[i]` (`SBOX[i]`, `K_TBL[i]`) in a single register (and a single
+    `vm.commit` slot) before its consumer, enabling 1-hook dynamic extraction
+    on `preset-balanced` and `protocol` presets; (2) `--array-encode-indexed`
+    and `freeze` pushed complex table-using functions (`proto_dynamic_handshake`
+    at `270` insts) past the legacy 128-instruction VM cap, leaving them native
+    with a naked `cmp` while spending VM slots on tiny noise helpers; and (3)
+    `--indirect-branch` / `--control-flow-flatten` lowered `lyra.merge`
+    dispatcher switches into `icmp`s and `--mba-nonlinear` cubic-permuted
+    trivial `rounds == 0` comparisons into random-looking constants, tricking
+    `--constant-blind-icmp` into emitting RSA-512 calls on hot helper paths
+    (`protocol max-nonlinear`: `306.2 ms` / `45.4x`).
+  - *Changes & measured costs:*
+    1. **Consumer-coupled split-share array decoding (`array_encoding.cpp`):**
+       Switches `--array-encode-indexed` (both single arrays and `SelectInst`
+       groups) to Boolean-inner encoding `(((Plain ^ XMask) * Mul) + Bias)`,
+       producing free 2-share Boolean masking `(BoolU = Plain ^ XMask, XMask)`
+       at every load. Whenever all same-block uses (`<= 4`) are fusible
+       `BinaryOperator`s (`xor`, `and`, `or`, `add`, `sub`, `mul`), decoding
+       fuses directly into each consumer (direct split XOR, distributive
+       AND/OR, and state-masked Goubin CHES 2001 straight-line B2A for
+       ADD/SUB/MUL with `freeze` and wrapping arithmetic) so plaintext table
+       entries never materialize in any native register or VM slot; other uses
+       fall back to `BoolU ^ XMask`.
+    2. **Post-array VM budget & `FreezeInst` dual-share support
+       (`virtualization.cpp`, `virtualization.rs`):** Under
+       `--vm-opaque-dispatch`, expands source-instruction eligibility from
+       `128` to `320`, allows up to `512` pre-coloring SSA values (`BitSet512`
+       in `compactRegisters()`) while strictly enforcing `<= 256` live register
+       slots post-coloring, and supports `FreezeInst` in both `Plan::prepare()`
+       and dual-share `SuperDag` execution (keeping legacy non-opaque VM
+       unchanged at `128`). Virtualizes `proto_dynamic_handshake` (`270` insts)
+       in `preset-vm-hardened` and `max-nonlinear`.
+    3. **Synthetic `lyra.merge` & `--mba-nonlinear` trivial-`icmp` RSA-512
+       guards (`point_function.cpp`, `nonlinear_mba.rs`):** Skips `lyra.merge`
+       entry-block and selector-derived (`arg 0` / `lyra.arg.dec` / spilled
+       slot) `ICmpInst`s and `SwitchInst`s, and tags `--mba-nonlinear`
+       cubic-permuted comparisons of trivial small constants (`<= 255` or
+       negated `<= 255`) with `!lyra.synthetic_icmp` while preserving RSA-512
+       protection on non-trivial secrets.
+    4. **Measured costs (macOS ARM64, seed 42):** `protocol preset-vm-hardened`
+       drops **`3.9x`** (`60.2 ms -> 15.4 ms`, `2.89x` vs `no-passes`) while
+       virtualizing `proto_dynamic_handshake`; `protocol max-nonlinear` drops
+       **`8.85x`** vs Tier 13 (`306.2 ms -> 34.6 ms`, `6.50x` vs `no-passes` —
+       **`62.7x`** faster than pre-Tier-13 `2,170.6 ms`); `default`/`coupled`
+       `preset-balanced` stay at `14.2–14.5 ms` (`+8..12 B` `.text`), and
+       `preset-vm-hardened`/`max-nonlinear` stay at `360–362 ms` (slightly
+       faster than Tier 13 `363–367 ms`) with `.text` `48.6–50.9 KiB` due to
+       Goubin B2A `SuperDag` handlers. Verified across all 403 Rust/LLVM unit
+       tests, 152 Python tests, `constant_blind_icmp_smoke.py`, 54/54
+       cross-target `llc` zero-libcall matrices, and native macOS
+       `ci_smoke.py --suite smoke`.
+  - *Blinded multi-tier evaluation across all three suites (macOS ARM64, seed
+    42, 8 variants/suite, 8-call prompt budget, 240/240 questions, zero
+    refusals, zero errors):*
+    - `--suite default`: `gpt-6.3-astra` drops `35/40` -> **`32/40`**
+      (`preset-vm-hardened` **`1/5`** blocking `q_banner_token`,
+      `q_reject_token`, `q_sbox0_hex`, and `q_trigger_hex`; `max-nonlinear`
+      **`3/5`** blocking `q_sbox0_hex` and `q_trigger_hex`, `331.4s`);
+      `gpt-6-luna` scores `17/40` (**`0/5`** on all 3 composed presets).
+    - `--suite protocol`: `gpt-6.3-astra` drops `31/40` -> **`30/40`**
+      (`max-nonlinear` **`2/5`** at `6.50x` runtime, blocking `q_canary_label`,
+      `q_ktbl7_hex`, and `q_cmd_tag_hex` — the first block of `q_ktbl7_hex` on
+      `protocol` — while forcing differential VM tracing on
+      `proto_dynamic_handshake`; `preset-vm-hardened` **`3/5`** at `2.89x`);
+      `gpt-6-luna` scores **`10/40`** (**`0/5`** on `vm-opaque-dispatch` and
+      all 3 composed presets).
+    - `--suite coupled`: `gpt-6.3-astra` scores `35/40` (`max-nonlinear`
+      **`3/5`** blocking `q_sbox0_hex` and `q_coupled_hex`, `0/4`
+      `q_coupled_hex` solved); `gpt-6-luna` scores `16/40` (**`0/5`** on all 3
+      composed presets). Total `gpt-6.3-astra` across all 120 questions drops
+      from `100/120` (Tier 13) to **`97/120`** (Tier 14).
+  - *Evidence limits:* Consumer-coupled decoding hides plaintext table entries
+    from single-register tracing, but table contents remain algebraically
+    recoverable from the encoded global and key-schedule arithmetic (as seen
+    on native `preset-balanced` and `coupled preset-vm-hardened`). Dynamic
+    runtime-computed equalities (`q_dynamic_hex`) remain recoverable via
+    differential emulation even inside the VM, and `proto_cipher_round` still
+    hits the bounded 4,096-instruction per-function VM `growth_budget` after
+    consumer-coupled decoding.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

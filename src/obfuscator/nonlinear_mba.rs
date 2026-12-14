@@ -221,7 +221,7 @@ fn transform<'ctx>(
                 if inst.get_first_use().is_none() {
                     continue;
                 }
-                if let Some(growth) = substitute_icmp(&builder, inst, rng)? {
+                if let Some(growth) = substitute_icmp(context, &builder, inst, rng)? {
                     function_growth += growth;
                     stats.icmp_instructions_added += growth;
                     stats.icmp_cubic_encoded += 1;
@@ -437,6 +437,7 @@ fn build_cubic_horner<'ctx>(
 }
 
 fn substitute_icmp<'ctx>(
+    context: &'ctx Context,
     builder: &Builder<'ctx>,
     inst: InstructionValue<'ctx>,
     rng: &mut impl RngExt,
@@ -452,11 +453,29 @@ fn substitute_icmp<'ctx>(
     if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
         return Ok(None);
     }
+    let mask = width_mask(width);
+    let is_trivial_const = |v: IntValue<'ctx>| -> bool {
+        v.get_zero_extended_constant().is_some_and(|raw| {
+            let x = raw & mask;
+            let neg = x.wrapping_neg() & mask;
+            x <= 255 || neg <= 255
+        })
+    };
+    let synthetic_kind = context.get_kind_id("lyra.synthetic_icmp");
+    let mark_synthetic = inst.get_metadata(synthetic_kind).is_some()
+        || is_trivial_const(lhs)
+        || is_trivial_const(rhs);
     let perm = make_cubic_perm(width, rng);
     builder.position_before(&inst);
     let (p_lhs, added_lhs) = build_cubic_horner(builder, lhs, perm)?;
     let (p_rhs, added_rhs) = build_cubic_horner(builder, rhs, perm)?;
     let cmp = builder.build_int_compare(pred, p_lhs, p_rhs, "")?;
+    if mark_synthetic {
+        if let Some(cmp_inst) = cmp.as_instruction_value() {
+            let md = context.metadata_node(&[]);
+            let _ = cmp_inst.set_metadata(md, synthetic_kind);
+        }
+    }
     let added = added_lhs + added_rhs;
     unsafe {
         llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), cmp.as_value_ref());

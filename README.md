@@ -491,7 +491,7 @@ mean every function will be transformed.
 | Flag | What it does |
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
-| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or per-element affine/XOR schedules, including closed `select`-chosen table groups, with `--array-encode-indexed`). |
+| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or per-element Boolean-inner affine/XOR schedules, closed `select`-chosen table groups, and consumer-coupled split-share fusion for `xor`/`and`/`or`/`add`/`sub`/`mul` with `--array-encode-indexed`). |
 | `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`, or ephemerally onto the stack with volatile normal/unwind zero-on-exit via `--string-stack`). |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
@@ -537,10 +537,12 @@ storage (`X = (x ^ B) * A`) to Feistel-hashed dynamic nonces under invocation-dy
 nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs in a
 dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructions`),
 prioritize eligible functions by deterministic structural complexity under the
-4-function VM cap, compact non-conflicting PHI edges (`CopyJump`) and temporary
-register lifetimes via exact backward-liveness slot coloring, initialize constant
-pools through keyed tables, fold loop-free non-trivial 32/64-bit constant equality
-comparisons and `switch` cases through a 512-bit RSA trapdoor point function on
+4-function VM cap (expanding source-instruction eligibility to 320 with `freeze`
+support so post-array-encoded functions still qualify while preserving the 256
+post-coloring register slot ceiling), compact non-conflicting PHI edges (`CopyJump`)
+and temporary register lifetimes via exact backward-liveness slot coloring, initialize
+constant pools through keyed tables, fold loop-free non-trivial 32/64-bit constant
+equality comparisons and `switch` cases through a 512-bit RSA trapdoor point function on
 supported 64-bit targets (discarding compile-time prime factors `p` and `q`; narrow or
 small constants retain the 7-step Klimov-Shamir bijection or standard `SwitchCase`),
 share per-pool Boolean and additive-to-Boolean register-commit blocks, and mix periodic
