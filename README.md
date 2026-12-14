@@ -537,9 +537,11 @@ storage (`X = (x ^ B) * A`) to Feistel-hashed dynamic nonces under invocation-dy
 nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs in a
 dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructions`),
 initialize constant pools through keyed tables, fold constant equality comparisons
-through a 7-step Klimov-Shamir bijection, and mix periodic keyed register-file tag
-checks into dispatch (with volatile stack scrubbing on effectful returns and pure
-loops on `memory(none)` functions).
+through a 512-bit RSA trapdoor point function (for non-trivial 32/64-bit constants on
+supported 64-bit targets, discarding compile-time prime factors `p` and `q`; narrow or
+small constants retain the 7-step Klimov-Shamir bijection), and mix periodic keyed
+register-file tag checks into dispatch (with volatile stack scrubbing on effectful
+returns and pure loops on `memory(none)` functions).
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
 None of these modifiers guarantee runtime secrecy or prevent white-box emulation.

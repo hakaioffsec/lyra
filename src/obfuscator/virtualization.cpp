@@ -20,6 +20,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
+#include "point_function.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -1821,6 +1822,8 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
 
 struct Candidate {
   Function *Body = nullptr;
+  Function *CreatedPfHelper = nullptr;
+  unsigned TrapdoorSites = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -1833,6 +1836,8 @@ struct Candidate {
       Body->removeDeadConstantUsers();
       Body->eraseFromParent();
     }
+    if (CreatedPfHelper && CreatedPfHelper->use_empty())
+      CreatedPfHelper->eraseFromParent();
     if (Code)
       Code->eraseFromParent();
     if (NextTable)
@@ -2691,21 +2696,72 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     return false;
   };
-  // 7-step Klimov-Shamir quadratic + xorshift bijection Pi(x) == Pi(C),
-  // accepting dual-share masked VarMV directly so plaintext x never materializes:
-  //   1. y = x * M1 + K1  (folded over additive shares U + W = x)
-  //   2. y = y + ((y * y) | C1)   (C1 | 5: Klimov-Shamir quadratic bijection)
-  //   3. y ^= y >> S1
-  //   4. y = y * M2 + K2
-  //   5. y = y + ((y * y) | C2)   (C2 | 5: second quadratic bijection)
-  //   6. y ^= y >> S2; y = y * M3 + K3
-  //   7. emitCubicEqICmp(y, blinded Pi(C))
+  // Constant equality ICmp folding under `--vm-opaque-dispatch`:
+  // - For non-trivial 32/64-bit constants (C > 255 and -C > 255) on supported
+  //   64-bit targets, emits a 512-bit RSA trapdoor point-function check
+  //   Mont(Pad(x)^65537 mod N) == T via shared helper `__lyra_pf_check`
+  //   (two 256-bit primes p, q generated and immediately discarded at compile
+  //   time; zero false positives by CRT; dual-share VarMV masked directly into
+  //   L0 = zext(x) ^ P0 so plaintext x never materializes).
+  // - For narrow/small constants or once the per-function trapdoor budget is
+  //   reached, retains the 7-step Klimov-Shamir quadratic + xorshift bijection
+  //   Pi(x) == Pi(C) directly over dual-share masked VarMV.
+  constexpr unsigned MaxTrapdoorSitesPerFunc = 8;
   auto EmitFoldedConstICmp =
       [&](const ICmpInst *Cmp, MaskedVal VarMV, const ConstantInt *CI,
           uint64_t &DivSeedRef) -> Value * {
     auto *ITy = cast<IntegerType>(CI->getType());
     unsigned W = ITy->getBitWidth();
     uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+    if (CanBarrier &&
+        lyra::pfEligibleConstant(W, CI->getZExtValue()) &&
+        Out.TrapdoorSites < MaxTrapdoorSitesPerFunc) {
+      bool CreatedPf = false;
+      if (Function *PfFn =
+              lyra::getOrCreatePointFunctionHelper(M, CreatedPf)) {
+        if (CreatedPf)
+          Out.CreatedPfHelper = PfFn;
+        uint64_t P0 = 0;
+        std::array<uint64_t, lyra::kPfTableWords> Table{};
+        lyra::pfBuildParams(CI->getZExtValue() & Mask, DivSeedRef, P0, Table);
+        GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
+            M, F.getName() + ".lyra.pf." + std::to_string(Out.TrapdoorSites),
+            Table);
+        Out.ExtraGlobals.push_back(ParamGV);
+        ++Out.TrapdoorSites;
+
+        uint64_t P0Lo = P0 & Mask;
+        uint64_t P0Hi = P0 & ~Mask;
+        Value *P0LoVal = emitBlindedInt(B, ITy, P0Lo, KeySeed, "vm.pf.p0l.op",
+                                        "vm.pf.p0l");
+        Value *MaskedX = nullptr;
+        if (VarMV.IsAdd) {
+          MaskedVal BoolMV = ToBoolWithMask(VarMV, P0LoVal);
+          MaskedX = BoolMV.A;
+        } else {
+          Value *AF = B.CreateFreeze(VarMV.A, "vm.pf.af");
+          Value *BF = B.CreateFreeze(VarMV.B, "vm.pf.bf");
+          MaskedX =
+              B.CreateXor(B.CreateXor(AF, P0LoVal, "vm.pf.m1"), BF, "vm.pf.m2");
+        }
+        Value *L0 = nullptr;
+        if (W == 64) {
+          L0 = MaskedX;
+        } else {
+          Value *P0HiVal = emitBlindedInt(B, I64, P0Hi, KeySeed, "vm.pf.p0h.op",
+                                          "vm.pf.p0h");
+          L0 = B.CreateXor(B.CreateZExt(MaskedX, I64, "vm.pf.z"), P0HiVal,
+                           "vm.pf.l0");
+        }
+        if (P.EnableKeyedBytecode && CanBarrier)
+          ++P.BlindedVmConstants;
+        CallInst *Eq = B.CreateCall(PfFn, {L0, ParamGV}, "vm.pf.eq");
+        Eq->setCallingConv(PfFn->getCallingConv());
+        return Cmp->getPredicate() == ICmpInst::ICMP_NE
+                   ? B.CreateXor(Eq, B.getInt1(true), "vm.pf.ne")
+                   : static_cast<Value *>(Eq);
+      }
+    }
     uint64_t M1 = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
     uint64_t M2 = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
     uint64_t M3 = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
@@ -4037,6 +4093,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Body->removeDeadConstantUsers();
   C.Body->eraseFromParent();
   C.Body = nullptr;
+  C.CreatedPfHelper = nullptr;
   C.Code = nullptr;
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
