@@ -1784,8 +1784,12 @@ mod tests {
             // without materializing standalone `array.decode` in fuse_all_ops_32,
             // fuse_widths, or fuse_select_group.
             assert!(
+                text.contains("array.b2a.shl"),
+                "expected zero-A2B masked B2A fusion:\n{text}"
+            );
+            assert!(
                 text.contains("array.b2a.a"),
-                "expected Goubin B2A fusion:\n{text}"
+                "expected masked B2A subtraction output:\n{text}"
             );
             assert!(
                 text.contains("array.fuse.x1"),

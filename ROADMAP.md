@@ -1197,6 +1197,90 @@ establishes source-reuse clearance for external files.
     differential emulation even inside the VM, and `proto_cipher_round` still
     hits the bounded 4,096-instruction per-function VM `growth_budget` after
     consumer-coupled decoding.
+- **Zero-A2B masked array B2A, compact `SuperDag` handlers, and cross-architecture
+  x86-64 Linux ELF blinded qualification (Tier 15):**
+  - *Root causes addressed:* Tier 14's 8-op Goubin B2A emitted a `sub -> xor`
+    transition that triggered extra in-VM Kogge-Stone A2B loops and inflated
+    composed VM `.text` by `~10 KiB`, while `--vm-opaque-dispatch` `SuperDag`
+    handlers loaded constant shift counts through 21-instruction `ReadAff`
+    constant-pool blocks and diversified two redundant quadratic/cubic MBA
+    operations per `SuperDag`. In addition, blinded LLM evaluations had only
+    covered macOS ARM64 Mach-O binaries, leaving cross-architecture x86-64 ELF
+    resistance unmeasured.
+  - *Changes & measured costs:*
+    1. **6-op Zero-A2B masked B2A (`array_encoding.cpp`):** Replaces 8-op
+       Goubin B2A with state-re-masked `Gamma = OtherF ^ Bias`,
+       `U' = BoolU ^ Gamma`, `R' = BoolR ^ Gamma`,
+       `ArithA = U' - ((U' & R') << 1)`, satisfying `ArithA + R' == Plain
+       (mod 2^w)` across `i8`–`i64` with zero `sub -> xor` transitions (no
+       extra in-VM Kogge-Stone A2B loops) and two fewer IR instructions per
+       fused `add`/`sub`/`mul` site.
+    2. **Compact `SuperDag` shift-count folding & output-op diversification
+       (`virtualization.cpp`):** Folds `< BitWidth` `ConstantInt` shift counts
+       on `shl`/`lshr`/`ashr` directly inside `SuperDag` handlers (keying
+       `sameSuperDag` on exact shift constants so distinct counts never alias,
+       removing redundant `ReadAff` constant loads) and diversifies the
+       output-facing binary op (`DivCandidates.back()`) per `SuperDag` instead
+       of two nonlinear MBA blocks per DAG.
+    3. **Measured ARM64 cost deltas vs Tier 14 (seed 42):**
+       - `default`: `preset-vm-hardened` `360.4 -> 331.8 ms` (**`-7.9%`**),
+         `.text` `48,568 -> 44,600 B` (**`-8.2%`**); `max-nonlinear`
+         `361.4 -> 333.5 ms` (**`-7.7%`**), `.text` `48,956 -> 44,996 B`
+         (**`-8.1%`**).
+       - `coupled`: `preset-vm-hardened` `361.2 -> 329.6 ms` (**`-8.7%`**),
+         `.text` `50,536 -> 46,824 B` (**`-7.3%`**); `max-nonlinear`
+         `361.8 -> 336.4 ms` (**`-7.0%`**), `.text` `50,904 -> 47,224 B`
+         (**`-7.2%`**).
+       - `protocol`: `preset-vm-hardened` `15.4 -> 15.2 ms` (`-1.3%`,
+         `2.80x` vs `no-passes`), `.text` `47,744 -> 44,372 B` (**`-7.1%`**);
+         `max-nonlinear` `34.6 -> 27.2 ms` (**`-21.5%`**, `5.02x` vs
+         `no-passes`), `.text` `51,400 -> 47,984 B` (**`-6.6%`**).
+       Verified across 404 Rust/LLVM unit/JIT tests, 152 Python tests,
+       `constant_blind_icmp_smoke.py`, 54/54 cross-target `llc` zero-libcall
+       matrices, and native macOS `ci_smoke.py --suite smoke`.
+    4. **Cross-architecture Linux x86-64 ELF `protocol` qualification (seed
+       42):** Built all 8 `protocol` profiles as static `x86_64-linux-musl`
+       ELF executables (`zig cc` -> `lyra ir` -> patched `llc`) and verified
+       exact runtime oracles in `docker run --platform linux/amd64`
+       (`preset-balanced` `1.88x` / `10,312 B`, `preset-vm-hardened` `1.75x` /
+       `43,200 B`, `max-nonlinear` `4.16x` / `45,988 B`, `vm-opaque-dispatch`
+       `33.18x` / `44,496 B` vs `no-passes` `1,706 B`).
+  - *Blinded multi-model, multi-architecture evaluation (320 questions across
+    macOS ARM64 Mach-O `default`/`coupled`/`protocol` and Linux x86-64 ELF
+    `protocol`, seed 42, 8-call prompt budget, zero refusals, zero timeouts,
+    zero errors):*
+    - **ARM64 `gpt-6.3-astra`:** drops from `97/120` (Tier 14) to
+      **`95/120` (`79.2%`)** — `default` `33/40` (`max-nonlinear` **`1/5`**
+      blocking `q_banner_token`, `q_reject_token`, `q_sbox0_hex`,
+      `q_trigger_hex`), `coupled` `33/40` (`max-nonlinear` **`1/5`** blocking
+      `q_banner_token`, `q_reject_token`, `q_sbox0_hex`, `q_coupled_hex`),
+      `protocol` **`29/40`** (`max-nonlinear` **`2/5`** blocking
+      `q_canary_label`, `q_ktbl7_hex`, `q_cmd_tag_hex`; `0/5` `q_cmd_tag_hex`
+      and `0/5` `q_canary_label` solved across all five obfuscated profiles).
+    - **Linux x86-64 ELF `protocol` `gpt-6.3-astra`:** **`28/40` (`70.0%`)**
+      (`vm-opaque-dispatch` **`2/5`** blocking `q_oracle_hex`, `q_cmd_tag_hex`,
+      `q_dynamic_hex`; `max-nonlinear` **`2/5`** blocking `q_canary_label`,
+      `q_cmd_tag_hex`, `q_dynamic_hex`; `constant-blind-icmp`,
+      `preset-balanced`, and `preset-vm-hardened` all **`3/5`**; `0/5`
+      `q_cmd_tag_hex` and `0/4` `q_canary_label` solved). Combined
+      `gpt-6.3-astra`: **`123/160` (`76.9%`)** overall, **`6/20` (`30.0%`)**
+      on `max-nonlinear` across all four suites.
+    - **`gpt-6-luna`:** **`43/120` (`35.8%`)** on ARM64 (`15/40` `default`,
+      `16/40` `coupled`, `12/40` `protocol`) and **`14/40` (`35.0%`)** on
+      Linux x86-64 ELF `protocol` (**`57/160` = `35.6%`** overall; **`0/60`**
+      — `0/5` across all twelve composed preset variants on both architectures).
+  - *Evidence limits:* Consumer-coupled decoding blocks single-register
+    plaintext materialization, but encoded table entries remain algebraically
+    recoverable from `.rodata` and key-schedule arithmetic when analyst call
+    budget permits (e.g., `preset-balanced`, `preset-vm-hardened`, and x86-64
+    `max-nonlinear` `q_ktbl7_hex`). Dynamic runtime-computed equalities
+    (`q_dynamic_hex`) remain recoverable on ARM64 via emulation/algebraic
+    reduction; `proto_cipher_round` stays native in composed `protocol`
+    presets due to the bounded 4,096-instruction per-function VM growth cap
+    (keeping composed `protocol` runtime within `1.75x–5.02x`). Linux x86-64
+    ELF timings were collected under Docker `linux/amd64` emulation on an
+    ARM64 host, so relative ratios are container-emulated rather than
+    bare-metal x86-64 measurements.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

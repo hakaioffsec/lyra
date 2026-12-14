@@ -6053,4 +6053,61 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn vm_opaque_dispatch_superdag_folds_distinct_constant_shift_counts_safely() {
+        let ir = r#"
+            define i64 @distinct_shifts(i64 %x, i64 %y) nounwind {
+            entry:
+                %s1 = shl i64 %x, 1
+                %t1 = xor i64 %s1, %y
+                %s7 = lshr i64 %t1, 7
+                %t2 = add i64 %t1, %s7
+                %s15 = lshr i64 %t2, 15
+                %t3 = xor i64 %t2, %s15
+                %sa = ashr i64 %t3, 3
+                %t4 = sub i64 %t3, %sa
+                %s2 = shl i64 %t4, 5
+                %out = xor i64 %t4, %s2
+                ret i64 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let plain_run = plain_mod.clone();
+            let plain_engine = plain_run.create_jit_execution_engine(opt).unwrap();
+            let mut obf_mod = plain_mod.clone();
+            let stats = transform_with_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(stats.superinstructions >= 1);
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type Fn64 = unsafe extern "C" fn(u64, u64) -> u64;
+                let ref_fn = plain_engine
+                    .get_function::<Fn64>("distinct_shifts")
+                    .unwrap();
+                let obf_fn = obf_engine.get_function::<Fn64>("distinct_shifts").unwrap();
+                for &(x, y) in &[
+                    (0u64, 0u64),
+                    (1, 2),
+                    (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+                    (u64::MAX, 0x8000_0000_0000_0001),
+                ] {
+                    assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
+                }
+            }
+        }
+    }
 }
