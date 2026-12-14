@@ -407,7 +407,11 @@ fn transform_with_options(
                             }
                         && stats.blinded_vm_constants
                             <= if keyed_bytecode {
-                                stats.register_slots
+                                if opaque_dispatch {
+                                    stats.register_slots + stats.handlers
+                                } else {
+                                    stats.register_slots
+                                }
                             } else {
                                 0
                             }
@@ -4927,6 +4931,282 @@ attributes #0 = { nounwind memory(none) willreturn }
                 for key in [0u64, 1, 0x123456789abcdef0, 0xdeadbeefcafebabe, u64::MAX] {
                     for salt in [0u32, 1, 42, 0x7fffffff, u32::MAX] {
                         assert_eq!(obf_fn.call(key, salt), ref_fn.call(key, salt));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dual_share_masked_superdag_klimov_shamir_icmp_and_dispatch_tag_execute() {
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+
+define i32 @tier7_masked_ks(i64 %key, i32 %salt) #0 {
+entry:
+  %lo = trunc i64 %key to i32
+  %hi64 = lshr i64 %key, 32
+  %hi = trunc i64 %hi64 to i32
+  %b8 = trunc i32 %lo to i8
+  %b16 = trunc i32 %hi to i16
+  %a0 = add i32 %lo, 305419896
+  %x0 = xor i32 %a0, 19088743
+  %r0 = call i32 @llvm.fshl.i32(i32 %x0, i32 %x0, i32 7)
+  %r1 = call i32 @llvm.fshr.i32(i32 %hi, i32 %hi, i32 5)
+  %m0 = mul i32 %r0, 1664525
+  %m1 = sub i32 %m0, %r1
+  %o0 = or i32 %m1, 13
+  %n0 = and i32 %o0, %salt
+  %s0 = shl i32 %n0, 3
+  %s1 = lshr i32 %m1, 9
+  %comb32 = xor i32 %s0, %s1
+  %eq8 = icmp eq i8 %b8, 90
+  %eq16 = icmp eq i16 %b16, 48879
+  %eq32 = icmp eq i32 %comb32, 2083629541
+  %k_mix = xor i64 %key, 11400714819323198485
+  %eq64 = icmp eq i64 %k_mix, -7255825062564145649
+  %z8 = zext i1 %eq8 to i32
+  %z16 = zext i1 %eq16 to i32
+  %z32 = zext i1 %eq32 to i32
+  %z64 = zext i1 %eq64 to i32
+  %t1 = shl i32 %z16, 1
+  %t2 = shl i32 %z32, 2
+  %t3 = shl i32 %z64, 3
+  %flags0 = or i32 %z8, %t1
+  %flags1 = or i32 %t2, %t3
+  %flags = or i32 %flags0, %flags1
+  %out = xor i32 %comb32, %flags
+  ret i32 %out
+}
+
+attributes #0 = { nounwind memory(none) willreturn }
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(77),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let mod_ir = obf.print_to_string().to_string();
+        let func_ir = obf
+            .get_function("tier7_masked_ks")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+
+        // Dual-share masked SuperDag + multiplicative-affine Boolean storage.
+        assert!(
+            func_ir.contains("vm.b2a.u"),
+            "missing Boolean->Additive conversion"
+        );
+        assert!(
+            func_ir.contains("vm.a2b.loop"),
+            "missing Additive->Boolean loop"
+        );
+        assert!(
+            func_ir.contains("vm.rm.mul"),
+            "missing multiplicative storage encode"
+        );
+        assert!(
+            func_ir.contains("vm.rm.unmul"),
+            "missing multiplicative storage decode"
+        );
+        // Keyed per-pool constant-init loops.
+        assert!(
+            func_ir.contains("vm.cinit.loop"),
+            "missing keyed constant-init loop"
+        );
+        assert!(
+            mod_ir.contains(".lyra.vm.cidx.") && mod_ir.contains(".lyra.vm.cval."),
+            "missing private keyed constant-init tables"
+        );
+        // 7-step Klimov-Shamir quadratic + xorshift bijection for constant ICmps.
+        assert!(
+            func_ir.contains("vm.bij.ks1"),
+            "missing Klimov-Shamir stage 1"
+        );
+        assert!(
+            func_ir.contains("vm.bij.ks2"),
+            "missing Klimov-Shamir stage 2"
+        );
+        assert!(
+            func_ir.contains("vm.bij.tgt"),
+            "missing blinded bijective target"
+        );
+        // Dispatch-entangled periodic keyed additive TagCell.
+        assert!(
+            func_ir.contains("vm.disp.cnt"),
+            "missing dispatch counter PHI"
+        );
+        assert!(
+            func_ir.contains("vm.tag.chk"),
+            "missing periodic dispatch tag check"
+        );
+        assert!(
+            func_ir.contains("vm.tag.loop"),
+            "missing tag verification loop"
+        );
+        assert!(
+            func_ir.contains("vm.disp.tag"),
+            "missing dispatch key tag mixing"
+        );
+        assert!(
+            func_ir.contains("vm.zinit.loop"),
+            "missing pure nonce zero-init loop"
+        );
+        assert!(
+            func_ir.contains("vm.tag.ps"),
+            "missing blinded per-pool tag salt"
+        );
+        // Memory-effect contract: zero llvm.memset in memory(none) functions.
+        assert!(
+            !func_ir.contains("llvm.memset"),
+            "memory(none) function must not emit llvm.memset"
+        );
+        // Plaintext compare constants must not leak in module IR.
+        for leaked in ["2083629541", "-7255825062564145649", "48879", "305419896"] {
+            assert!(
+                !mod_ir.contains(leaked),
+                "constant {leaked} leaked in plaintext IR"
+            );
+        }
+
+        // Exact matching key for %eq64 = icmp eq i64 (%key ^ 0x9e3779b97f4a7c15), 0x9b4e21c75a83d60f.
+        let match64 = 0x9b4e21c75a83d60fu64 ^ 0x9e3779b97f4a7c15u64;
+        let match8_16 = (0xbeefu64 << 32) | 0x5au64;
+        let keys = [
+            0u64,
+            1,
+            u64::MAX,
+            match64,
+            match64 ^ 1,
+            match64.wrapping_add(1),
+            match64.wrapping_sub(1),
+            match64 ^ (1u64 << 63),
+            match8_16,
+            match8_16 ^ 1,
+            match8_16 ^ (1u64 << 32),
+            0x123456789abcdef0,
+        ];
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(77),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type TestFn = unsafe extern "C" fn(u64, u32) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<TestFn>("tier7_masked_ks")
+                    .unwrap();
+                let obf_fn = engine.get_function::<TestFn>("tier7_masked_ks").unwrap();
+                for key in keys {
+                    for salt in [0u32, 1, 42, 0x7fffffff, 0x80000000, u32::MAX] {
+                        assert_eq!(obf_fn.call(key, salt), ref_fn.call(key, salt));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_tag_cell_and_nonce_storage_scrubbed_on_effectful_return() {
+        let ir = r#"
+define i32 @effectful_vm(i32 %x, i32 %y) {
+entry:
+  %a = add i32 %x, 101
+  %b = xor i32 %a, %y
+  %c = mul i32 %b, 2654435761
+  %eq = icmp eq i32 %c, 1266864399
+  %res = select i1 %eq, i32 1, i32 %c
+  ret i32 %res
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(19),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let func_ir = obf
+            .get_function("effectful_vm")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            func_ir.contains("llvm.memset.inline") && func_ir.contains("vm.tag.acc"),
+            "effectful VM return must volatile-scrub register/nonce/step/tag allocas"
+        );
+        assert!(
+            !func_ir.contains("1266864399"),
+            "folded compare constant must not appear in plaintext IR"
+        );
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(19),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type EffFn = unsafe extern "C" fn(u32, u32) -> u32;
+                let ref_fn = plain_engine.get_function::<EffFn>("effectful_vm").unwrap();
+                let obf_fn = engine.get_function::<EffFn>("effectful_vm").unwrap();
+                for x in [0u32, 1, 42, 0x7fffffff, u32::MAX] {
+                    for y in [0u32, 7, 0x12345678, u32::MAX] {
+                        assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
                     }
                 }
             }
