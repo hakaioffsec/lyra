@@ -6,6 +6,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 
 #if defined(_MSC_VER)
 #define LYRA_NOINLINE __declspec(noinline)
@@ -35,6 +36,48 @@ uint32_t check_magic64(uint64_t x) {
         return 11u;
     }
     return 404u;
+}
+
+LYRA_NOINLINE
+uint32_t check_secret_tokens(const uint8_t *tok25, const uint8_t *tok56) {
+    uint32_t mask = 0u;
+    if (memcmp(tok25, "LYRA_MEMEQ_TOKEN_9f3a7c11", 25) == 0) {
+        mask |= 1u;
+    }
+    if (memcmp(tok56,
+               "LYRA_ALT_TOKEN_56B_0123456789abcdef_0123456789abcdef____",
+               56) != 0) {
+        mask |= 2u;
+    }
+    return mask;
+}
+
+LYRA_NOINLINE
+uint32_t check_magic_switch(uint32_t tag, uint64_t sub) {
+    uint32_t base = 0u;
+    switch (tag) {
+    case 0u:
+        base = 5u;
+        break;
+    case 0x517cc1b7u:
+    case 0x85ebca6bu:
+        base = 505u;
+        break;
+    case 0xc2b2ae35u:
+        base = 606u;
+        break;
+    default:
+        base = 13u;
+        break;
+    }
+    switch (sub) {
+    case 0x9e3779b97f4a7c15ULL:
+        return base + 700u;
+    case 1ULL:
+        return base + 1u;
+    default:
+        return base;
+    }
 }
 
 LYRA_NOINLINE

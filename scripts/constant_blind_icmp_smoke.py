@@ -12,15 +12,28 @@ from ci_smoke import EXE, ROOT, coverage_passes, require
 U64_CANARIES = (
     struct.pack("<Q", 0x9b4e21c75a83d60f),
     struct.pack("<Q", 0xdeadbeefcafebabe),
+    struct.pack("<Q", 0x9e3779b97f4a7c15),
 )
 U32_CANARIES = (
     struct.pack("<I", 0x7c31a9e5),
     struct.pack("<I", 0x4b82d10f),
+    struct.pack("<I", 0x517cc1b7),
+    struct.pack("<I", 0x85ebca6b),
+    struct.pack("<I", 0xc2b2ae35),
+)
+MEMEQ_CANARIES = (
+    b"LYRA_MEMEQ_TOKEN_9f3a7c11",
+    b"LYRA_ALT_TOKEN_56B_0123456789abcdef_0123456789abcdef____",
+    b"LYRA_MEM",
+    b"EQ_TOKEN",
+    b"LYRA_ALT",
 )
 
 U64_A_CHUNKS = ("#0xd60f", "#0x5a83", "#0x21c7", "#0x9b4e")
 U64_B_CHUNKS = ("#0xbabe", "#0xcafe", "#0xbeef", "#0xdead")
+U64_SW_CHUNKS = ("#0x7c15", "#0x7f4a", "#0x79b9", "#0x9e37")
 U32_A_CHUNKS = ("#0xa9e5", "#0x7c31")
+U32_SW_CHUNKS = ("#0xc1b7", "#0x517c")
 
 
 def _disassemble(runner, directory, label, obj):
@@ -37,13 +50,17 @@ def _disasm_body(disasm):
 
 
 def _has_any_exposed_target(raw, disasm):
-    if any(c in raw for c in (*U64_CANARIES, *U32_CANARIES)):
+    if any(c in raw for c in (*U64_CANARIES, *U32_CANARIES, *MEMEQ_CANARIES)):
         return True
     if all(chunk in disasm for chunk in U64_A_CHUNKS):
         return True
     if all(chunk in disasm for chunk in U64_B_CHUNKS):
         return True
+    if all(chunk in disasm for chunk in U64_SW_CHUNKS):
+        return True
     if all(chunk in disasm for chunk in U32_A_CHUNKS):
+        return True
+    if all(chunk in disasm for chunk in U32_SW_CHUNKS):
         return True
     return False
 
@@ -139,7 +156,7 @@ def run_suite(runner):
         require(_has_any_exposed_target(raw, disasm),
                 "plain object did not expose expected target constants")
         baseline_stdout = _link_and_run(runner, directory, "plain", obj, driver_obj_holder["path"])
-        require(baseline_stdout.startswith(b"icmp_pf_ok 101 202 303 404 1 2 2 "),
+        require(baseline_stdout.startswith(b"icmp_pf_ok 101 202 303 404 1 1205 506 606 1 2 2 "),
                 f"unexpected baseline: {baseline_stdout!r}")
 
     if not runner.case("constant-blind-icmp/plain", run_plain):
@@ -169,8 +186,9 @@ def run_suite(runner):
             require(seen == coverage_passes(["--constant-blind", "--constant-blind-icmp"]),
                     f"unexpected coverage passes: {seen}")
             row = [r for r in records if r["pass"] == "constant-blind"][0]
-            require(row["icmp_transformed"] == 4 and row["icmp_functions"] == 2,
-                    f"expected 4 loop-free point-function ICmps in 2 functions (skipping loop body), got {row}")
+            total_pf = row["icmp_transformed"] + row.get("memeq_transformed", 0)
+            require(total_pf == 10,
+                    f"expected 10 loop-free point-function ICmp/memeq/switch sites (skipping loop body), got {row}")
             raw = obj.read_bytes()
             disasm = _disassemble(runner, directory, f"icmp-seed-{seed}", obj)
             require(not _has_any_exposed_target(raw, disasm),

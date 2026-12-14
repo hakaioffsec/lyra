@@ -823,6 +823,13 @@ fn process_file_as(
             .apply_array_encoding(passes.array_encode_indexed)
             .context("Array encoding failed")?;
     }
+    let pre_memeq_stats = if passes.constant_blind_icmp {
+        obfuscator
+            .apply_constant_blind_memeq()
+            .context("Constant-blind memeq failed")?
+    } else {
+        obfuscator::constant_blinding::PointFunctionStats::default()
+    };
     if passes.string_enc {
         obfuscator
             .apply_string_encryption(
@@ -918,7 +925,11 @@ fn process_file_as(
     }
     if passes.constant_blind {
         obfuscator
-            .apply_constant_blinding(passes.constant_blind_fp, passes.constant_blind_icmp)
+            .apply_constant_blinding_with_pre_memeq(
+                passes.constant_blind_fp,
+                passes.constant_blind_icmp,
+                pre_memeq_stats,
+            )
             .context("Constant blinding failed")?;
     }
     if passes.opaque_symbols {
