@@ -167,7 +167,7 @@ def require(condition, message):
 
 def coverage_passes(flags):
     return {flag[2:] for flag in flags
-            if flag not in ("--array-encode-indexed", "--vm-superinstructions", "--vm-handler-diversify", "--vm-handler-nonlinear", "--vm-keyed-bytecode", "--vm-opaque-dispatch", "--function-merge-heterogeneous", "--arg-pack", "--gep-dynamic", "--string-lazy", "--string-stack", "--opaque-predicates-coupled", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp")}
+            if flag not in ("--array-encode-indexed", "--vm-superinstructions", "--vm-handler-diversify", "--vm-handler-nonlinear", "--vm-keyed-bytecode", "--vm-opaque-dispatch", "--function-merge-heterogeneous", "--arg-pack", "--gep-dynamic", "--string-lazy", "--string-stack", "--opaque-predicates-coupled", "--flatten-keyed", "--flatten-distributed", "--indirect-global-extended", "--shuffle-layout", "--constant-blind-fp", "--constant-blind-icmp")}
 def validate_vm_stats(row, enabled, diversify_enabled=False):
     count = row["transformed"]
     for key, bound in (("bytecode_records", 512), ("register_slots", 256),
@@ -2724,7 +2724,7 @@ class Runner:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full", "clang", "dylib", "staticlib", "policy", "pch", "modules", "lto", "switches", "flatten-switches",
-                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-handler-nonlinear", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "opaque-coupled", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp",
+                                           "vm-switches", "vm-superinstructions", "vm-bit-intrinsics", "vm-scalar-intrinsics", "vm-handler-diversify", "vm-handler-nonlinear", "vm-keyed-bytecode", "nonlinear-mba", "function-merge", "arg-encode", "outline-regions", "block-duplicate", "opaque-coupled", "gep-offset", "gep-dynamic", "indirect-global", "indirect-global-extended", "array-encoding", "wide-strings", "string-lazy", "string-stack", "flatten-keyed", "shuffle-layout", "constant-blind-fp", "constant-blind-icmp",
                                            "imports", "rich-header", "pe-section-names", "pe-section-sizes", "pe-cli", "presets-cmake", "opaque-symbols", "mba-dataflow"),
                         default="smoke")
     parser.add_argument("--llvm-bin", type=Path)
@@ -2976,6 +2976,11 @@ def main():
                 from constant_blind_fp_smoke import run_suite as run_constant_blind_fp_suite
                 run_constant_blind_fp_suite(runner)
                 if args.suite == "constant-blind-fp":
+                    return int(any(result["status"] == "failed" for result in runner.report["results"]))
+            if args.suite in ("constant-blind-icmp", "smoke", "full"):
+                from constant_blind_icmp_smoke import run_suite as run_constant_blind_icmp_suite
+                run_constant_blind_icmp_suite(runner)
+                if args.suite == "constant-blind-icmp":
                     return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("presets-cmake", "smoke", "full"):
                 from presets_cmake_smoke import run_suite as run_presets_cmake_suite

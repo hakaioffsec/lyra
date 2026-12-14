@@ -72,6 +72,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/shuffle_layout.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/startup_analysis.h");
     println!("cargo:rerun-if-changed=src/obfuscator/point_function.h");
+    println!("cargo:rerun-if-changed=src/obfuscator/point_function.cpp");
 
     let mut build = cc::Build::new();
     build
@@ -90,6 +91,7 @@ fn main() {
         .file("src/obfuscator/array_encoding.cpp")
         .file("src/obfuscator/gep_offset.cpp")
         .file("src/obfuscator/indirect_global.cpp")
+        .file("src/obfuscator/point_function.cpp")
         .file("src/obfuscator/shuffle_layout.cpp");
     let compiler = build.get_compiler();
     let msvc = compiler.is_like_msvc();

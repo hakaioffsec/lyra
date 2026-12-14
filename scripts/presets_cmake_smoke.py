@@ -109,7 +109,8 @@ def run_suite(runner):
         profile_data = json.loads(profile_file.read_text(encoding="utf-8"))
         require(profile_data["version"] == 1 and profile_data["seed"] == 42
                 and "mba-advanced" in profile_data["passes"]
-                and "constant-blind-fp" in profile_data["passes"],
+                and "constant-blind-fp" in profile_data["passes"]
+                and "constant-blind-icmp" in profile_data["passes"],
                 f"unexpected generated CMake profile: {profile_data}")
 
         for kind in ("direct", "static", "shared"):

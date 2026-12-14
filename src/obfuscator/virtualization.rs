@@ -3133,7 +3133,7 @@ mod tests {
                     obfuscator.apply_mba().unwrap();
                 }
                 if all || profile == "constants" {
-                    obfuscator.apply_constant_blinding(false).unwrap();
+                    obfuscator.apply_constant_blinding(false, false).unwrap();
                 }
                 let module = obfuscator.module;
                 module.verify().unwrap();

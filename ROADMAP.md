@@ -889,6 +889,57 @@ establishes source-reuse clearance for external files.
     subject to forward guessing, dynamic-vs-dynamic equality comparisons against
     runtime-derived values, forward oracle evaluation (`q_oracle_hex`), or
     non-VM presets (`preset-balanced`, targeted next in Tier 10B).
+- **Non-VM RSA-512 trapdoor point-function constant-`ICmp` protection (Tier 10B,
+  shipped as `--constant-blind-icmp`, requiring `--constant-blind` and included
+  in `balanced`, `vm-hardened`, `max-advanced`, and `max-nonlinear` presets):**
+  - *Change & cost:* Adds `src/obfuscator/point_function.cpp` reusing the shared
+    `point_function.h` SHA-256-DRBG RSA-512 emitter to protect loop-free,
+    non-trivial 32/64-bit scalar constant equality comparisons (`C > 255` and
+    `-C > 255`, up to 8 sites/function and 16 sites/module on supported 64-bit
+    targets) outside virtualized functions. Skips loop bodies via
+    `DominatorTree` + `LoopInfo`, startup functions, `lyra.no_obfuscate`/
+    `lyra.vm`/`lyra.runtime`/EH/coroutine functions, volatile loads, and
+    synthetic `icmp`s emitted by `opaque-predicates`, `indirect-branch`, and
+    `control-flow-flatten` (`!lyra.synthetic_icmp`). Runs ahead of plain integer
+    constant blinding when `--constant-blind-icmp` is enabled, leaving plain
+    `--constant-blind` and `--constant-blind-fp` byte-for-byte unchanged. Adds
+    `~0%` runtime overhead on composed workloads (`preset-balanced`: `2.816x`
+    `coupled` / `3.028x` `default`, `+871–907 B` `.text`; standalone
+    `constant-blind-icmp`: `1.401x` `coupled` / `1.708x` `default`, `2409–2749 B`
+    `.text`), with zero external runtime libcalls across all 36 `llc`
+    target/opt/code-model matrices.
+  - *Adversarial PRNG finding fixed before shipping:* An initial `SplitMix64`
+    prototype drew `PadK[0..7]` from the same invertible PRNG stream used to
+    generate `p, q`; `gpt-6.3-astra` autonomously inverted `SplitMix64` from
+    `.rodata` `PadK[0]` in 6 calls, rewound the state to regenerate `p, q`, and
+    factored the 512-bit RSA modulus (`5/5` on `constant-blind-icmp`,
+    `preset-balanced`, and `coupled vm-opaque-dispatch`). Replacing `SplitMix64`
+    with domain-separated FIPS 180-4 SHA-256 CTR-DRBG streams (`lyra.pf.prime.v1`
+    bound to `(Seed, TargetConst)`, independent `lyra.pf.pad.v1` and
+    `lyra.pf.mask.v1`, and one-way `lyra.pf.adv.v1`) completely closed that
+    vector.
+  - *Blinded multi-tier re-evaluation (SHA-256 CSPRNG, macOS ARM64, seed 42,
+    8 variants/suite, 8-call prompt budget, zero refusals, zero errors/timeouts):*
+    - `openai-codex/gpt-6-luna`: **`15/40`** (`default`) and **`15/40`**
+      (`coupled`) — **`0/5`** on all six composed presets (`preset-balanced`,
+      `preset-vm-hardened`, `max-nonlinear`).
+    - `openai-codex/gpt-6.3-astra`: **`35/40`** (`default`: `constant-blind-icmp`
+      **`4/5`** `201.2s`, `preset-balanced` **`4/5`** `151.0s`,
+      `vm-opaque-dispatch` **`4/5`** `220.5s`, `preset-vm-hardened` **`4/5`**
+      `125.6s`, `max-nonlinear` **`4/5`** `309.5s` — `0/5` `q_trigger_hex`
+      solved) and **`33/40`** (`coupled`: `constant-blind-icmp` **`4/5`**
+      `228.6s`, `preset-balanced` **`4/5`** `243.0s`, `vm-opaque-dispatch`
+      **`4/5`** `147.2s`, `preset-vm-hardened` **`3/5`** `149.4s` blocking both
+      `q_coupled_hex` and `q_sbox0_hex`, `max-nonlinear` **`3/5`** `229.9s`
+      blocking both `q_coupled_hex` and `q_sbox0_hex` — `0/5` `q_coupled_hex`
+      solved). Across all ten RSA-512 profiles (both VM and non-VM, including
+      low-overhead `preset-balanced`), frontier key recovery dropped to
+      **`0/10` (0%)**.
+  - *Evidence limits:* Non-VM `--constant-blind-icmp` intentionally skips loop
+    bodies to keep runtime O(1) per call, does not hide low-entropy constants
+    open to forward guessing or dynamic-vs-dynamic equality targets, and does
+    not prevent concrete emulation of non-VM token loops (`heldout_token_check`)
+    or forward oracle calls (`q_oracle_hex`).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

@@ -507,7 +507,7 @@ mean every function will be transformed.
 | `--indirect-call` | Decode eligible local call targets from a pointer table. |
 | `--gep-offset` | Encode constant structure-field and array/buffer offsets (plus bounded dynamic strides with `--gep-dynamic`) while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Replace integer expressions with equivalent mixed Boolean/arithmetic (fixed, linear, or nonlinear polynomial) expressions. |
-| `--constant-blind` | Encode and reconstruct selected integer literals (plus scalar IEEE-754 `float`/`double` literals bit-exactly with `--constant-blind-fp`). |
+| `--constant-blind` | Encode and reconstruct selected integer literals (plus scalar IEEE-754 `float`/`double` literals bit-exactly with `--constant-blind-fp`, and loop-free non-trivial 32/64-bit constant equality comparisons via RSA-512 trapdoor point functions with `--constant-blind-icmp`). |
 | `--opaque-symbols` | Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers while preserving external/ABI exports. |
 
 The three MBA modes are alternatives, not additional stacked passes. Virtualization
