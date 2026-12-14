@@ -539,9 +539,11 @@ dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructi
 initialize constant pools through keyed tables, fold constant equality comparisons
 through a 512-bit RSA trapdoor point function (for non-trivial 32/64-bit constants on
 supported 64-bit targets, discarding compile-time prime factors `p` and `q`; narrow or
-small constants retain the 7-step Klimov-Shamir bijection), and mix periodic keyed
-register-file tag checks into dispatch (with volatile stack scrubbing on effectful
-returns and pure loops on `memory(none)` functions).
+small constants retain the 7-step Klimov-Shamir bijection), share per-pool Boolean
+and additive-to-Boolean register-commit blocks, and mix periodic invocation-keyed
+nonlinear integrity checks over both register and nonce storage into dispatch and
+rolling write-mask state (with volatile stack scrubbing on effectful returns and
+pure loops on `memory(none)` functions).
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
 None of these modifiers guarantee runtime secrecy or prevent white-box emulation.

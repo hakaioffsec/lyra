@@ -5426,4 +5426,126 @@ ret_neg:
             }
         }
     }
+
+    #[test]
+    fn opaque_dispatch_shared_commit_blocks_and_nonlinear_storage_nonce_tag_execute() {
+        let ir = r#"
+define i64 @shared_commit_tag_loop(i64 %x, i32 %n) memory(none) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %next_acc, %loop ]
+  %i64 = zext i32 %i to i64
+  %s1 = add i64 %acc, %i64
+  %s2 = xor i64 %s1, 305419896
+  %s3 = mul i64 %s2, 2654435761
+  %s4 = sub i64 %s3, %acc
+  %is_odd = and i32 %i, 1
+  %cmp = icmp ne i32 %is_odd, 0
+  %sel = select i1 %cmp, i64 %s4, i64 %s3
+  %hi = lshr i64 %sel, 17
+  %next_acc = xor i64 %sel, %hi
+  %next_i = add i32 %i, 1
+  %done = icmp uge i32 %next_i, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 %next_acc
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let func_ir = obf
+            .get_function("shared_commit_tag_loop")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            func_ir.contains("vm.commit."),
+            "missing shared boolean commit block: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.commit.add."),
+            "missing shared additive-to-boolean commit block: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.tag.nsalt") && func_ir.contains("vm.tag.ssalt"),
+            "missing invocation-dynamic storage/nonce tag salts: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.tag.term")
+                && func_ir.contains("vm.tag.np")
+                && func_ir.contains("vm.tag.sp"),
+            "missing nonlinear Storage+Nonce TagCell verification: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.zinit.np") && func_ir.contains("vm.zinit.sp"),
+            "missing unified Storage+Nonce zero-init loop: {func_ir}"
+        );
+        assert!(
+            func_ir.contains("vm.rm.it"),
+            "missing TagCell chaining into rolling StepCell: {func_ir}"
+        );
+        assert!(
+            !func_ir.contains("llvm.memset") && !func_ir.contains("llvm.memcpy"),
+            "memory(none) function must stay free of memset/memcpy intrinsics: {func_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_mod = parse(&context, ir);
+            util::set_native_test_target(&run_mod);
+            transform_with_options(
+                &mut run_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = run_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type LoopFn = unsafe extern "C" fn(u64, u32) -> u64;
+                let ref_fn = plain_engine
+                    .get_function::<LoopFn>("shared_commit_tag_loop")
+                    .unwrap();
+                let obf_fn = engine
+                    .get_function::<LoopFn>("shared_commit_tag_loop")
+                    .unwrap();
+                for &(x, n) in &[
+                    (0u64, 1u32),
+                    (1, 5),
+                    (0x1234_5678_9abc_def0, 16),
+                    (u64::MAX, 32),
+                    (0xdead_beef_cafe_babe, 64),
+                ] {
+                    assert_eq!(obf_fn.call(x, n), ref_fn.call(x, n));
+                }
+            }
+        }
+    }
 }

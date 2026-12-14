@@ -940,6 +940,41 @@ establishes source-reuse clearance for external files.
     open to forward guessing or dynamic-vs-dynamic equality targets, and does
     not prevent concrete emulation of non-VM token loops (`heldout_token_check`)
     or forward oracle calls (`q_oracle_hex`).
+- **Shared per-pool VM commit blocks and nonlinear `Storage + NonceStorage`
+  integrity (Tier 11, shipped under `--vm-opaque-dispatch`):**
+  - *Change & cost:* Factors runtime register writes (`BeginWriteB`, handler-exit
+    Kogge-Stone `A2B`, `FinishWriteX`, and `FallthroughNext`) out of every
+    writing VM handler into shared per-pool `vm.commit.<pool>` and
+    `vm.commit.add.<pool>` merge blocks, pads integer `Storage` pools to `NSize`
+    for unified single-loop zero-initialization (`vm.zinit.loop`) and periodic
+    verification (`vm.tag.loop`, every 16 dispatches), and upgrades `TagCell`
+    from a linear `NonceStorage`-only sum to an invocation-keyed,
+    position-dependent quadratic integrity hash
+    `v * ((v ^ (salt_invoc + idx)) | 1) (mod 2^64)` covering **both** `Storage`
+    and `NonceStorage` while chaining `NextTag` and `NB64` back into rolling
+    `StepCell` write masks. Reclaims `531` IR instructions of headroom on
+    `heldout_state_machine` (`4156 -> 3625` under `--preset vm-hardened`),
+    shrinks `.text` by **`-4.5%` to `-8.5%`** and native instructions by
+    **`-5.8%` to `-10.4%`** across all VM profiles (`coupled max-nonlinear`:
+    `49052 -> 44884 B`, `10047 -> 9005` insns; `default preset-vm-hardened`:
+    `44336 -> 42176 B`, `8636 -> 8096` insns), at `+3.5%–6.8%` composed runtime
+    (`511.7–516.7 ms`), with zero external runtime libcalls across all 36 `llc`
+    target/opt/code-model matrices.
+  - *Blinded multi-tier re-evaluation (macOS ARM64, seed 42, 8 variants/suite,
+    8-call prompt budget, zero refusals, zero errors/timeouts):*
+    - `openai-codex/gpt-6-luna`: **`18/40`** (`default`, `5/5` on `plain`) and
+      **`15/40`** (`coupled`) — **`0/5`** on all six composed presets
+      (`preset-balanced`, `preset-vm-hardened`, `max-nonlinear`).
+    - `openai-codex/gpt-6.3-astra`: **`33/40`** (`default`) and **`33/40`**
+      (`coupled`) — combined **`66/80`** (all-time low), achieving **`3/5`** on
+      all four VM-composed presets (`preset-vm-hardened` and `max-nonlinear` on
+      both `default` and `coupled`, blocking both `q_trigger_hex`/`q_coupled_hex`
+      and `q_sbox0_hex` on every one) and **`0/10` (0%)** key recovery across all
+      ten RSA-512 profiles.
+  - *Evidence limits:* Stronger VM register-file integrity and smaller `.text`
+    do not prevent concrete forward execution of black-box oracles
+    (`q_oracle_hex`) or bytewise emulation of non-VM token loops
+    (`heldout_token_check`).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
