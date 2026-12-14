@@ -238,6 +238,194 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
   return Eq;
 }
 
+struct OrTreeLeaf {
+  Value *Var;
+  unsigned Width;
+  uint64_t TargetLo;
+  uint64_t TargetHi;
+};
+
+struct OrTreeSite {
+  ICmpInst *Cmp;
+  unsigned TotalWords = 0;
+  SmallVector<OrTreeLeaf, 7> Leaves;
+  SmallVector<Instruction *, 16> TreeInsts;
+};
+
+static bool matchOrTree(ICmpInst *Cmp, Value *Root, OrTreeSite &OutSite) {
+  // Match `(d_0 | d_1 | ... | d_{k-1}) ==/!= 0` (total <= 7 i64 words =
+  // 448 bits) where each leaf `d_i` is `var ^ C`, `var - C`, `C - var`,
+  // `var + (-C)`, or plain `var` (target 0), optionally wrapped in `zext`,
+  // supporting i8..i64 AND i128 (x86-64 ExpandMemCmp / Rust u128), with
+  // at least one non-trivial 32/64/128-bit target constant.
+  SmallVector<Value *, 16> Work;
+  Work.push_back(Root);
+  SmallPtrSet<const Value *, 32> Seen;
+  bool HasNonTrivial = false;
+  bool HasDiffOp = false;
+  while (!Work.empty()) {
+    Value *Cur = Work.pop_back_val();
+    if (!Seen.insert(Cur).second)
+      return false;
+    if (auto *BO = dyn_cast<BinaryOperator>(Cur)) {
+      if (BO->getOpcode() == Instruction::Or) {
+        if (hasSkipMetadata(*BO))
+          return false;
+        OutSite.TreeInsts.push_back(BO);
+        Work.push_back(BO->getOperand(1));
+        Work.push_back(BO->getOperand(0));
+        continue;
+      }
+    }
+    Value *LeafVal = Cur;
+    if (auto *ZE = dyn_cast<ZExtInst>(LeafVal)) {
+      if (!hasSkipMetadata(*ZE) && isa<IntegerType>(ZE->getSrcTy())) {
+        OutSite.TreeInsts.push_back(ZE);
+        LeafVal = ZE->getOperand(0);
+      }
+    }
+    auto *LeafITy = dyn_cast<IntegerType>(LeafVal->getType());
+    if (!LeafITy)
+      return false;
+    unsigned VarW = LeafITy->getBitWidth();
+    if (VarW > 128 || (VarW > 64 && VarW != 128))
+      return false;
+    unsigned LeafWords = VarW == 128 ? 2u : 1u;
+    if (OutSite.TotalWords + LeafWords > 7)
+      return false;
+    Value *Var = LeafVal;
+    uint64_t TargetLo = 0;
+    uint64_t TargetHi = 0;
+    if (auto *BO = dyn_cast<BinaryOperator>(LeafVal)) {
+      unsigned Opc = BO->getOpcode();
+      if ((Opc == Instruction::Xor || Opc == Instruction::Sub ||
+           Opc == Instruction::Add) &&
+          !hasSkipMetadata(*BO)) {
+        auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+        if ((C0 != nullptr) != (C1 != nullptr)) {
+          ConstantInt *CI = C0 ? C0 : C1;
+          Value *Other = C0 ? BO->getOperand(1) : BO->getOperand(0);
+          if (!isa<Constant>(Other)) {
+            APInt Raw = CI->getValue();
+            APInt Eff = (Opc == Instruction::Add) ? (-Raw) : Raw;
+            if (VarW == 128) {
+              TargetLo = Eff.extractBitsAsZExtValue(64, 0);
+              TargetHi = Eff.extractBitsAsZExtValue(64, 64);
+            } else {
+              TargetLo = Eff.getZExtValue();
+            }
+            Var = Other;
+            HasDiffOp = true;
+            OutSite.TreeInsts.push_back(BO);
+          }
+        }
+      }
+    }
+    if (isa<Constant>(Var))
+      return false;
+    if (const auto *LIInst = dyn_cast<LoadInst>(Var)) {
+      if (LIInst->isVolatile())
+        return false;
+    }
+    if (VarW == 128) {
+      if (lyra::pfEligibleConstant(64, TargetLo) ||
+          lyra::pfEligibleConstant(64, TargetHi))
+        HasNonTrivial = true;
+    } else if ((VarW == 32 || VarW == 64) &&
+               lyra::pfEligibleConstant(VarW, TargetLo)) {
+      HasNonTrivial = true;
+    }
+    OutSite.Leaves.push_back({Var, VarW, TargetLo, TargetHi});
+    OutSite.TotalWords += LeafWords;
+  }
+  if (!HasDiffOp || !HasNonTrivial || OutSite.Leaves.empty())
+    return false;
+  OutSite.Cmp = Cmp;
+  return true;
+}
+
+static void rewriteMultiWordOrTree(Module &M, Function *MemEqFn,
+                                   AllocaInst *WordsAlloca,
+                                   const OrTreeSite &OS, uint64_t &Seed,
+                                   const std::string &ParamName,
+                                   MDNode *MarkerNode) {
+  LLVMContext &C = M.getContext();
+  IntegerType *I64 = Type::getInt64Ty(C);
+  IntegerType *I128 = Type::getInt128Ty(C);
+  IRBuilder<> B(OS.Cmp);
+  SmallVector<uint8_t, 56> TargetBytes(OS.TotalWords * 8, 0);
+  size_t WordPos = 0;
+  for (const OrTreeLeaf &L : OS.Leaves) {
+    for (unsigned Byte = 0; Byte != 8; ++Byte)
+      TargetBytes[WordPos * 8 + Byte] =
+          static_cast<uint8_t>(L.TargetLo >> (8 * Byte));
+    ++WordPos;
+    if (L.Width == 128) {
+      for (unsigned Byte = 0; Byte != 8; ++Byte)
+        TargetBytes[WordPos * 8 + Byte] =
+            static_cast<uint8_t>(L.TargetHi >> (8 * Byte));
+      ++WordPos;
+    }
+  }
+  std::array<uint64_t, lyra::kPfTableWords> Table{};
+  lyra::pfBuildMemEqParams(TargetBytes.data(), TargetBytes.size(), Seed, Table);
+  GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(M, ParamName, Table);
+
+  Instruction *Prev = OS.Cmp->getPrevNode();
+  uint32_t SlotIdx = 0;
+  for (const OrTreeLeaf &L : OS.Leaves) {
+    Value *Frz = B.CreateFreeze(L.Var, "pf.mw.frz");
+    if (L.Width == 128) {
+      Value *Lo = B.CreateTrunc(Frz, I64, "pf.mw.lo");
+      Value *Hi = B.CreateTrunc(
+          B.CreateLShr(Frz, ConstantInt::get(I128, 64), "pf.mw.shr"), I64,
+          "pf.mw.hi");
+      B.CreateStore(Lo, B.CreateInBoundsGEP(I64, WordsAlloca,
+                                            B.getInt32(SlotIdx++), "pf.mw.p"));
+      B.CreateStore(Hi, B.CreateInBoundsGEP(I64, WordsAlloca,
+                                            B.getInt32(SlotIdx++), "pf.mw.p"));
+    } else {
+      Value *W64 = L.Width == 64 ? Frz : B.CreateZExt(Frz, I64, "pf.mw.z");
+      B.CreateStore(W64, B.CreateInBoundsGEP(I64, WordsAlloca,
+                                             B.getInt32(SlotIdx++), "pf.mw.p"));
+    }
+  }
+  CallInst *CallEq = B.CreateCall(
+      MemEqFn, {WordsAlloca, ConstantInt::get(I64, OS.TotalWords * 8), ParamGV},
+      "pf.mw.eq");
+  CallEq->setCallingConv(MemEqFn->getCallingConv());
+  for (Instruction *Cur = OS.Cmp->getPrevNode(); Cur && Cur != Prev;
+       Cur = Cur->getPrevNode()) {
+    Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+  }
+  Value *Res = CallEq;
+  if (OS.Cmp->getPredicate() == ICmpInst::ICMP_NE) {
+    auto *Ne = cast<Instruction>(B.CreateXor(CallEq, B.getInt1(true), "pf.mw.ne"));
+    Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+    Res = Ne;
+  }
+  OS.Cmp->replaceAllUsesWith(Res);
+  OS.Cmp->eraseFromParent();
+
+  // Erase now-dead XOR/SUB/ADD/OR/ZEXT tree instructions so plaintext
+  // expanded-memcmp / multi-word constants vanish from IR and .text.
+  bool Progress = true;
+  SmallPtrSet<Instruction *, 16> Erased;
+  while (Progress) {
+    Progress = false;
+    for (Instruction *TI : OS.TreeInsts) {
+      if (Erased.contains(TI))
+        continue;
+      if (TI->use_empty()) {
+        TI->eraseFromParent();
+        Erased.insert(TI);
+        Progress = true;
+      }
+    }
+  }
+}
+
 } // namespace
 
 extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
@@ -287,14 +475,45 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       SmallVector<ICmpInst *, 4> Users;
     };
     SmallVector<MemEqSite, kMaxSitesPerFunc> Sites;
+    SmallVector<OrTreeSite, kMaxSitesPerFunc> MultiWordOrSites;
+    unsigned PlannedFuncSites = 0;
 
     for (BasicBlock &BB : F) {
       if (LI.getLoopFor(&BB) != nullptr)
         continue;
       for (Instruction &I : BB) {
-        if (Sites.size() >= kMaxSitesPerFunc ||
-            ModuleSites + Sites.size() >= kMaxSitesPerModule)
+        if (PlannedFuncSites >= kMaxSitesPerFunc ||
+            ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
           break;
+        if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+          ICmpInst::Predicate Pred = Cmp->getPredicate();
+          if ((Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
+              !hasSkipMetadata(*Cmp)) {
+            if (auto *ITy =
+                    dyn_cast<IntegerType>(Cmp->getOperand(0)->getType())) {
+              unsigned W = ITy->getBitWidth();
+              if (W == 32 || W == 64 || W == 128) {
+                auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+                auto *C1 = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+                if ((C0 != nullptr) != (C1 != nullptr)) {
+                  ConstantInt *CI = C0 ? C0 : C1;
+                  Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
+                  bool VolatileLoad = false;
+                  if (const auto *LIInst = dyn_cast<LoadInst>(Var))
+                    VolatileLoad = LIInst->isVolatile();
+                  if (!isa<Constant>(Var) && !VolatileLoad && CI->isZero()) {
+                    OrTreeSite OS;
+                    if (matchOrTree(Cmp, Var, OS) && OS.TotalWords >= 2) {
+                      MultiWordOrSites.push_back(std::move(OS));
+                      ++PlannedFuncSites;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
         auto *CI = dyn_cast<CallInst>(&I);
         if (!CI || CI->isMustTailCall() || hasSkipMetadata(*CI))
           continue;
@@ -362,19 +581,27 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
           continue;
         Site.Users = std::move(CmpUsers);
         Sites.push_back(std::move(Site));
+        ++PlannedFuncSites;
       }
-      if (Sites.size() >= kMaxSitesPerFunc ||
-          ModuleSites + Sites.size() >= kMaxSitesPerModule)
+      if (PlannedFuncSites >= kMaxSitesPerFunc ||
+          ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
         break;
     }
 
-    if (Sites.empty())
+    if (Sites.empty() && MultiWordOrSites.empty())
       continue;
 
     bool CreatedNew = false;
     Function *MemEqFn = lyra::getOrCreatePointFunctionMemEqHelper(M, CreatedNew);
     if (!MemEqFn)
       return -1;
+    AllocaInst *WordsAlloca = nullptr;
+    if (!MultiWordOrSites.empty()) {
+      IRBuilder<> EB(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
+      WordsAlloca = EB.CreateAlloca(ArrayType::get(I64, 7), nullptr, "pf.words");
+      WordsAlloca->setAlignment(Align(8));
+      WordsAlloca->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+    }
 
     uint64_t BeforeInsts = F.getInstructionCount();
     unsigned FuncSites = 0;
@@ -416,6 +643,14 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       }
       if (S.ConstGV)
         CandidateDeadGlobals.insert(S.ConstGV);
+      ++ModuleSites;
+      ++FuncSites;
+    }
+    for (const OrTreeSite &OS : MultiWordOrSites) {
+      rewriteMultiWordOrTree(
+          M, MemEqFn, WordsAlloca, OS, Seed,
+          (F.getName() + ".lyra.pf.memmw." + std::to_string(ModuleSites)).str(),
+          MarkerNode);
       ++ModuleSites;
       ++FuncSites;
     }
@@ -478,18 +713,6 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       Value *Var;
       ConstantInt *CI;
     };
-    struct OrTreeLeaf {
-      Value *Var;
-      unsigned Width;
-      uint64_t TargetLo;
-      uint64_t TargetHi;
-    };
-    struct OrTreeSite {
-      ICmpInst *Cmp;
-      unsigned TotalWords = 0;
-      SmallVector<OrTreeLeaf, 7> Leaves;
-      SmallVector<Instruction *, 16> TreeInsts;
-    };
     struct SwitchCaseSite {
       ConstantInt *CaseVal;
       BasicBlock *Dest;
@@ -502,101 +725,6 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     SmallVector<OrTreeSite, kMaxSitesPerFunc> OrTreeSites;
     SmallVector<SwitchSite, 4> SwitchSites;
     unsigned PlannedFuncSites = 0;
-
-    auto MatchOrTree = [&](ICmpInst *Cmp, Value *Root,
-                           OrTreeSite &OutSite) -> bool {
-      // Match `(d_0 | d_1 | ... | d_{k-1}) ==/!= 0` (total <= 7 i64 words =
-      // 448 bits) where each leaf `d_i` is `var ^ C`, `var - C`, `C - var`,
-      // `var + (-C)`, or plain `var` (target 0), optionally wrapped in `zext`,
-      // supporting i8..i64 AND i128 (x86-64 ExpandMemCmp / Rust u128), with
-      // at least one non-trivial 32/64/128-bit target constant.
-      SmallVector<Value *, 16> Work;
-      Work.push_back(Root);
-      SmallPtrSet<const Value *, 32> Seen;
-      bool HasNonTrivial = false;
-      bool HasDiffOp = false;
-      while (!Work.empty()) {
-        Value *Cur = Work.pop_back_val();
-        if (!Seen.insert(Cur).second)
-          return false;
-        if (auto *BO = dyn_cast<BinaryOperator>(Cur)) {
-          if (BO->getOpcode() == Instruction::Or) {
-            if (hasSkipMetadata(*BO))
-              return false;
-            OutSite.TreeInsts.push_back(BO);
-            Work.push_back(BO->getOperand(1));
-            Work.push_back(BO->getOperand(0));
-            continue;
-          }
-        }
-        Value *LeafVal = Cur;
-        if (auto *ZE = dyn_cast<ZExtInst>(LeafVal)) {
-          if (!hasSkipMetadata(*ZE) &&
-              isa<IntegerType>(ZE->getSrcTy())) {
-            OutSite.TreeInsts.push_back(ZE);
-            LeafVal = ZE->getOperand(0);
-          }
-        }
-        auto *LeafITy = dyn_cast<IntegerType>(LeafVal->getType());
-        if (!LeafITy)
-          return false;
-        unsigned VarW = LeafITy->getBitWidth();
-        if (VarW > 128 || (VarW > 64 && VarW != 128))
-          return false;
-        unsigned LeafWords = VarW == 128 ? 2u : 1u;
-        if (OutSite.TotalWords + LeafWords > 7)
-          return false;
-        Value *Var = LeafVal;
-        uint64_t TargetLo = 0;
-        uint64_t TargetHi = 0;
-        if (auto *BO = dyn_cast<BinaryOperator>(LeafVal)) {
-          unsigned Opc = BO->getOpcode();
-          if ((Opc == Instruction::Xor || Opc == Instruction::Sub ||
-               Opc == Instruction::Add) &&
-              !hasSkipMetadata(*BO)) {
-            auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
-            auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
-            if ((C0 != nullptr) != (C1 != nullptr)) {
-              ConstantInt *CI = C0 ? C0 : C1;
-              Value *Other = C0 ? BO->getOperand(1) : BO->getOperand(0);
-              if (!isa<Constant>(Other)) {
-                APInt Raw = CI->getValue();
-                APInt Eff = (Opc == Instruction::Add) ? (-Raw) : Raw;
-                if (VarW == 128) {
-                  TargetLo = Eff.extractBitsAsZExtValue(64, 0);
-                  TargetHi = Eff.extractBitsAsZExtValue(64, 64);
-                } else {
-                  TargetLo = Eff.getZExtValue();
-                }
-                Var = Other;
-                HasDiffOp = true;
-                OutSite.TreeInsts.push_back(BO);
-              }
-            }
-          }
-        }
-        if (isa<Constant>(Var))
-          return false;
-        if (const auto *LIInst = dyn_cast<LoadInst>(Var)) {
-          if (LIInst->isVolatile())
-            return false;
-        }
-        if (VarW == 128) {
-          if (lyra::pfEligibleConstant(64, TargetLo) ||
-              lyra::pfEligibleConstant(64, TargetHi))
-            HasNonTrivial = true;
-        } else if ((VarW == 32 || VarW == 64) &&
-                   lyra::pfEligibleConstant(VarW, TargetLo)) {
-          HasNonTrivial = true;
-        }
-        OutSite.Leaves.push_back({Var, VarW, TargetLo, TargetHi});
-        OutSite.TotalWords += LeafWords;
-      }
-      if (!HasDiffOp || !HasNonTrivial || OutSite.Leaves.empty())
-        return false;
-      OutSite.Cmp = Cmp;
-      return true;
-    };
 
     for (BasicBlock &BB : F) {
       // Keep RSA-512 checks out of loops to preserve bounded O(1) cost per call.
@@ -634,7 +762,7 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
         }
         if (CI->isZero()) {
           OrTreeSite OS;
-          if (MatchOrTree(Cmp, Var, OS)) {
+          if (matchOrTree(Cmp, Var, OS)) {
             OrTreeSites.push_back(std::move(OS));
             ++PlannedFuncSites;
           }
@@ -661,8 +789,12 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
         ++PlannedFuncSites;
       }
 
+      // Skip synthetic function_merge dispatcher switches in the merged entry
+      // block so hot merged helper calls never incur RSA-512 overhead while
+      // keeping legitimate user switches inside merged bodies protected.
       if (PlannedFuncSites < kMaxSitesPerFunc &&
-          ModuleSites + PlannedFuncSites < kMaxSitesPerModule) {
+          ModuleSites + PlannedFuncSites < kMaxSitesPerModule &&
+          !(F.hasFnAttribute("lyra.merge") && &BB == &F.getEntryBlock())) {
         if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
           Value *Cond = SI->getCondition();
           auto *ITy = dyn_cast<IntegerType>(Cond->getType());
@@ -750,95 +882,40 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       ++FuncSites;
     }
 
-    IntegerType *I64 = Type::getInt64Ty(C);
-    IntegerType *I128 = Type::getInt128Ty(C);
     for (const OrTreeSite &OS : OrTreeSites) {
-      IRBuilder<> B(OS.Cmp);
-      Value *Eq = nullptr;
       if (OS.TotalWords == 1) {
+        IRBuilder<> B(OS.Cmp);
         const OrTreeLeaf &L = OS.Leaves[0];
-        Eq = emitScalarPfCheck(B, M, F, PfFn, L.Var, L.Width, L.TargetLo, Seed,
-                               ModuleSites, MarkerNode);
+        Value *Eq = emitScalarPfCheck(B, M, F, PfFn, L.Var, L.Width, L.TargetLo,
+                                      Seed, ModuleSites, MarkerNode);
+        Value *Res = Eq;
+        if (OS.Cmp->getPredicate() == ICmpInst::ICMP_NE) {
+          auto *Ne =
+              cast<Instruction>(B.CreateXor(Eq, B.getInt1(true), "pf.mw.ne"));
+          Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+          Res = Ne;
+        }
+        OS.Cmp->replaceAllUsesWith(Res);
+        OS.Cmp->eraseFromParent();
+        bool Progress = true;
+        SmallPtrSet<Instruction *, 16> Erased;
+        while (Progress) {
+          Progress = false;
+          for (Instruction *TI : OS.TreeInsts) {
+            if (Erased.contains(TI))
+              continue;
+            if (TI->use_empty()) {
+              TI->eraseFromParent();
+              Erased.insert(TI);
+              Progress = true;
+            }
+          }
+        }
       } else {
-        SmallVector<uint8_t, 56> TargetBytes(OS.TotalWords * 8, 0);
-        size_t WordPos = 0;
-        for (const OrTreeLeaf &L : OS.Leaves) {
-          for (unsigned Byte = 0; Byte != 8; ++Byte)
-            TargetBytes[WordPos * 8 + Byte] =
-                static_cast<uint8_t>(L.TargetLo >> (8 * Byte));
-          ++WordPos;
-          if (L.Width == 128) {
-            for (unsigned Byte = 0; Byte != 8; ++Byte)
-              TargetBytes[WordPos * 8 + Byte] =
-                  static_cast<uint8_t>(L.TargetHi >> (8 * Byte));
-            ++WordPos;
-          }
-        }
-        std::array<uint64_t, lyra::kPfTableWords> Table{};
-        lyra::pfBuildMemEqParams(TargetBytes.data(), TargetBytes.size(), Seed,
-                                 Table);
-        GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
-            M, F.getName() + ".lyra.pf.mw." + std::to_string(ModuleSites),
-            Table);
-
-        Instruction *Prev = OS.Cmp->getPrevNode();
-        uint32_t SlotIdx = 0;
-        for (const OrTreeLeaf &L : OS.Leaves) {
-          Value *Frz = B.CreateFreeze(L.Var, "pf.mw.frz");
-          if (L.Width == 128) {
-            Value *Lo = B.CreateTrunc(Frz, I64, "pf.mw.lo");
-            Value *Hi = B.CreateTrunc(
-                B.CreateLShr(Frz, ConstantInt::get(I128, 64), "pf.mw.shr"), I64,
-                "pf.mw.hi");
-            B.CreateStore(Lo, B.CreateInBoundsGEP(I64, WordsAlloca,
-                                                  B.getInt32(SlotIdx++),
-                                                  "pf.mw.p"));
-            B.CreateStore(Hi, B.CreateInBoundsGEP(I64, WordsAlloca,
-                                                  B.getInt32(SlotIdx++),
-                                                  "pf.mw.p"));
-          } else {
-            Value *W64 = L.Width == 64 ? Frz : B.CreateZExt(Frz, I64, "pf.mw.z");
-            B.CreateStore(W64, B.CreateInBoundsGEP(I64, WordsAlloca,
-                                                   B.getInt32(SlotIdx++),
-                                                   "pf.mw.p"));
-          }
-        }
-        CallInst *CallEq = B.CreateCall(
-            MemEqFn,
-            {WordsAlloca, ConstantInt::get(I64, OS.TotalWords * 8), ParamGV},
-            "pf.mw.eq");
-        CallEq->setCallingConv(MemEqFn->getCallingConv());
-        for (Instruction *Cur = OS.Cmp->getPrevNode(); Cur && Cur != Prev;
-             Cur = Cur->getPrevNode()) {
-          Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-        }
-        Eq = CallEq;
-      }
-      Value *Res = Eq;
-      if (OS.Cmp->getPredicate() == ICmpInst::ICMP_NE) {
-        auto *Ne =
-            cast<Instruction>(B.CreateXor(Eq, B.getInt1(true), "pf.mw.ne"));
-        Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-        Res = Ne;
-      }
-      OS.Cmp->replaceAllUsesWith(Res);
-      OS.Cmp->eraseFromParent();
-
-      // Erase now-dead XOR/SUB/ADD/OR/ZEXT tree instructions so plaintext
-      // expanded-memcmp / multi-word constants vanish from IR and .text.
-      bool Progress = true;
-      SmallPtrSet<Instruction *, 16> Erased;
-      while (Progress) {
-        Progress = false;
-        for (Instruction *TI : OS.TreeInsts) {
-          if (Erased.contains(TI))
-            continue;
-          if (TI->use_empty()) {
-            TI->eraseFromParent();
-            Erased.insert(TI);
-            Progress = true;
-          }
-        }
+        rewriteMultiWordOrTree(
+            M, MemEqFn, WordsAlloca, OS, Seed,
+            (F.getName() + ".lyra.pf.mw." + std::to_string(ModuleSites)).str(),
+            MarkerNode);
       }
       ++ModuleSites;
       ++FuncSites;

@@ -1698,4 +1698,65 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn pre_vm_memeq_rewrites_multiword_or_tree_and_skips_merged_dispatcher_switch() {
+        let ir = r#"
+            define i32 @expanded_memcmp_check(ptr %p) {
+            entry:
+                %w0 = load i64, ptr %p, align 1
+                %d0 = xor i64 %w0, 5715719247134611788
+                %p1 = getelementptr i8, ptr %p, i64 8
+                %w1 = load i64, ptr %p1, align 1
+                %d1 = xor i64 %w1, 6865830357072039764
+                %o = or i64 %d0, %d1
+                %eq = icmp eq i64 %o, 0
+                %res = zext i1 %eq to i32
+                ret i32 %res
+            }
+
+            define internal fastcc i32 @lyra.merged.0(i32 %lyra.merge.sel, i32 %x) #0 {
+            lyra.merge.entry:
+                switch i32 %lyra.merge.sel, label %lyra.merge.default [
+                    i32 77777771, label %arm0
+                    i32 88888882, label %arm1
+                ]
+            arm0:
+                switch i32 %x, label %def_x [
+                    i32 99999993, label %hit_x
+                ]
+            hit_x:
+                ret i32 42
+            def_x:
+                ret i32 1
+            arm1:
+                %r = add i32 %x, 7
+                ret i32 %r
+            lyra.merge.default:
+                unreachable
+            }
+            attributes #0 = { noinline "lyra.merge" }
+        "#;
+        let context = Context::create();
+        let mut m = parse(&context, ir);
+        util::set_native_test_target(&m);
+        // Pre-VM apply_memeq must rewrite the 2-word ExpandMemCmp OR-tree before VM.
+        let mem_stats = transform_memeq(&mut m, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(mem_stats.sites_transformed, 1);
+        let after_mem = m.print_to_string().to_string();
+        assert!(after_mem.contains("@__lyra_pf_memeq"));
+        assert!(!after_mem.contains("5715719247134611788"));
+        assert!(!after_mem.contains("6865830357072039764"));
+
+        // Post-VM transform_icmp must skip the entry-block synthetic merge switch
+        // (77777771 / 88888882) while still protecting the user switch in arm0 (99999993).
+        let icmp_stats = transform_icmp(&mut m, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(icmp_stats.sites_transformed, 1);
+        let after_icmp = m.print_to_string().to_string();
+        assert!(after_icmp.contains("77777771"));
+        assert!(after_icmp.contains("88888882"));
+        assert!(!after_icmp.contains("99999993"));
+        assert!(after_icmp.contains("@__lyra_pf_check"));
+        m.verify().unwrap();
+    }
 }

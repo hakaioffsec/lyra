@@ -5,8 +5,10 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalAlias.h"
@@ -598,7 +600,8 @@ struct Pool {
   unsigned Count = 0;
 };
 enum class Kind {
-  Operation, Copy, Jump, Branch, SwitchCase, Return, Unreachable,
+  Operation, Copy, CopyJump, Jump, Branch, SwitchCase, SwitchCasePf, Return,
+  Unreachable,
   SuperBinary, SuperBranch, SuperSelect, SuperDag
 };
 struct DagOp {
@@ -649,6 +652,12 @@ struct Edge {
   BasicBlock *To;
   unsigned RecordIndex;
   unsigned Word;
+  bool EmitPhis = true;
+};
+
+struct SwitchPfEntry {
+  uint64_t TargetBits = 0;
+  unsigned Width = 0;
 };
 
 struct Plan {
@@ -665,6 +674,7 @@ struct Plan {
   std::vector<Record> Records;
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
+  SmallVector<SwitchPfEntry, 8> SwitchPfEntries;
   DenseMap<Instruction *, unsigned> FusionStarts;
   SmallPtrSet<Instruction *, 16> FusionSeconds;
   DenseMap<const Instruction *,
@@ -835,6 +845,321 @@ struct Plan {
     unsigned R = append(handler(Kind::Copy, nullptr, T));
     Records[R].Words[1] = To.Index;
     Records[R].Words[2] = From.Index;
+  }
+
+  unsigned copyJump(Type *T, Register From, Register To) {
+    unsigned R = append(handler(Kind::CopyJump, nullptr, T));
+    Records[R].Words[1] = To.Index;
+    Records[R].Words[2] = From.Index;
+    return R;
+  }
+
+  // Exact backward-liveness interference coloring per pool under
+  // `--vm-opaque-dispatch`: reuses dead temporary slots across non-overlapping
+  // lifetimes (halving power-of-2 Storage/NonceStorage pools for vm.zinit.loop
+  // and vm.tag.loop while breaking 1-to-1 SSA-to-slot mapping). Constants stay
+  // read-only; entry-initialized Arguments/Allocas/Constants remain pairwise
+  // distinct.
+  void compactRegisters() {
+    if (!EnableOpaqueDispatch || Records.empty() || Pools.empty())
+      return;
+    struct BitSet256 {
+      std::array<uint64_t, 4> W{{0, 0, 0, 0}};
+      bool test(unsigned Bit) const {
+        return ((W[Bit >> 6] >> (Bit & 63)) & 1u) != 0;
+      }
+      void set(unsigned Bit) { W[Bit >> 6] |= (UINT64_C(1) << (Bit & 63)); }
+      void clear(unsigned Bit) { W[Bit >> 6] &= ~(UINT64_C(1) << (Bit & 63)); }
+      bool orWith(const BitSet256 &Other) {
+        bool Changed = false;
+        for (unsigned I = 0; I != 4; ++I) {
+          uint64_t Next = W[I] | Other.W[I];
+          if (Next != W[I]) {
+            W[I] = Next;
+            Changed = true;
+          }
+        }
+        return Changed;
+      }
+      bool operator!=(const BitSet256 &Other) const { return W != Other.W; }
+    };
+    auto PoolOf = [&](Type *Ty) -> unsigned {
+      unsigned N = 0;
+      while (Pools[N].Ty != Ty)
+        ++N;
+      return N;
+    };
+    Type *I1Ty = Type::getInt1Ty(F.getContext());
+    const size_t NumRecs = Records.size();
+    std::vector<bool> HasDef(NumRecs, false);
+    std::vector<unsigned> DefPool(NumRecs, 0);
+    std::vector<unsigned> DefSlot(NumRecs, 0);
+    std::vector<SmallVector<std::pair<unsigned, unsigned>, 12>> Uses(NumRecs);
+    std::vector<SmallVector<unsigned, 2>> Succs(NumRecs);
+    for (size_t RIdx = 0; RIdx != NumRecs; ++RIdx) {
+      const Record &R = Records[RIdx];
+      const Handler &H = Handlers[R.HandlerIndex];
+      auto AddUse = [&](Type *Ty, uint32_t Slot) {
+        Uses[RIdx].push_back({PoolOf(Ty), Slot});
+      };
+      auto SetDef = [&](Type *Ty, uint32_t Slot) {
+        HasDef[RIdx] = true;
+        DefPool[RIdx] = PoolOf(Ty);
+        DefSlot[RIdx] = Slot;
+      };
+      switch (H.K) {
+      case Kind::SuperDag:
+        SetDef(H.Dag.ResultType, R.Words[1]);
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          AddUse(H.Dag.InputTypes[K], R.Words[2 + K]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::SuperBinary:
+        SetDef(H.Second->getType(), R.Words[1]);
+        AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
+        AddUse(H.Source->getOperand(1)->getType(), R.Words[3]);
+        AddUse(H.Second->getOperand(1 - H.Forward)->getType(), R.Words[4]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::SuperSelect:
+        SetDef(H.Second->getType(), R.Words[1]);
+        if (!foldedConstICmpOperand(*H.Source, 0, FoldConstICmp))
+          AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
+        if (!foldedConstICmpOperand(*H.Source, 1, FoldConstICmp))
+          AddUse(H.Source->getOperand(1)->getType(), R.Words[3]);
+        AddUse(H.Second->getType(), R.Words[4]);
+        AddUse(H.Second->getType(), R.Words[5]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::SuperBranch:
+        if (!foldedConstICmpOperand(*H.Source, 0, FoldConstICmp))
+          AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
+        if (!foldedConstICmpOperand(*H.Source, 1, FoldConstICmp))
+          AddUse(H.Source->getOperand(1)->getType(), R.Words[3]);
+        Succs[RIdx].push_back(R.Words[4]);
+        Succs[RIdx].push_back(R.Words[5]);
+        break;
+      case Kind::Operation:
+        if (!H.Source->getType()->isVoidTy())
+          SetDef(H.Source->getType(), R.Words[1]);
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+          if (!fixedIntrinsicOperand(*H.Source, O) &&
+              !foldedConstICmpOperand(*H.Source, O, FoldConstICmp))
+            AddUse(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::Copy:
+        SetDef(H.Ty, R.Words[1]);
+        AddUse(H.Ty, R.Words[2]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::CopyJump:
+        SetDef(H.Ty, R.Words[1]);
+        AddUse(H.Ty, R.Words[2]);
+        Succs[RIdx].push_back(R.Words[3]);
+        break;
+      case Kind::Jump:
+        Succs[RIdx].push_back(R.Words[2]);
+        break;
+      case Kind::Branch:
+        AddUse(I1Ty, R.Words[2]);
+        Succs[RIdx].push_back(R.Words[3]);
+        Succs[RIdx].push_back(R.Words[4]);
+        break;
+      case Kind::SwitchCase:
+      case Kind::SwitchCasePf:
+        AddUse(H.Ty, R.Words[2]);
+        Succs[RIdx].push_back(R.Words[5]);
+        Succs[RIdx].push_back(R.Words[6]);
+        break;
+      case Kind::Return:
+        if (!H.Ty->isVoidTy())
+          AddUse(H.Ty, R.Words[2]);
+        break;
+      case Kind::Unreachable:
+        break;
+      }
+    }
+
+    std::vector<std::vector<uint32_t>> SlotMap(Pools.size());
+    for (unsigned PoolIdx = 0; PoolIdx != Pools.size(); ++PoolIdx) {
+      const unsigned N = Pools[PoolIdx].Count;
+      SlotMap[PoolIdx].resize(N);
+      for (unsigned S = 0; S != N; ++S)
+        SlotMap[PoolIdx][S] = S;
+      if (N <= 1)
+        continue;
+
+      BitSet256 IsConst{};
+      BitSet256 IsPinned{};
+      for (Constant *K : Constants) {
+        Register Reg = Registers.lookup(K);
+        if (Reg.Pool == PoolIdx) {
+          IsConst.set(Reg.Index);
+          IsPinned.set(Reg.Index);
+        }
+      }
+      for (Argument &A : F.args()) {
+        Register Reg = Registers.lookup(&A);
+        if (Reg.Pool == PoolIdx)
+          IsPinned.set(Reg.Index);
+      }
+      for (AllocaInst *Al : Allocas) {
+        Register Reg = Registers.lookup(Al);
+        if (Reg.Pool == PoolIdx)
+          IsPinned.set(Reg.Index);
+      }
+
+      std::vector<BitSet256> LiveIn(NumRecs);
+      std::vector<BitSet256> LiveOut(NumRecs);
+      bool Changed = true;
+      while (Changed) {
+        Changed = false;
+        for (size_t RI = NumRecs; RI != 0; --RI) {
+          size_t RIdx = RI - 1;
+          BitSet256 OutSet{};
+          for (unsigned S : Succs[RIdx])
+            OutSet.orWith(LiveIn[S]);
+          BitSet256 InSet = OutSet;
+          if (HasDef[RIdx] && DefPool[RIdx] == PoolIdx)
+            InSet.clear(DefSlot[RIdx]);
+          for (auto [UP, US] : Uses[RIdx])
+            if (UP == PoolIdx)
+              InSet.set(US);
+          if (OutSet != LiveOut[RIdx] || InSet != LiveIn[RIdx]) {
+            LiveOut[RIdx] = OutSet;
+            LiveIn[RIdx] = InSet;
+            Changed = true;
+          }
+        }
+      }
+
+      std::vector<BitSet256> Interfere(N);
+      auto AddEdge = [&](unsigned A, unsigned B) {
+        if (A != B) {
+          Interfere[A].set(B);
+          Interfere[B].set(A);
+        }
+      };
+      for (unsigned A = 0; A != N; ++A) {
+        if (IsConst.test(A)) {
+          for (unsigned B = 0; B != N; ++B)
+            AddEdge(A, B);
+        } else if (IsPinned.test(A)) {
+          for (unsigned B = 0; B != N; ++B)
+            if (IsPinned.test(B) || LiveIn[0].test(B))
+              AddEdge(A, B);
+        }
+      }
+      for (size_t RIdx = 0; RIdx != NumRecs; ++RIdx) {
+        if (!HasDef[RIdx] || DefPool[RIdx] != PoolIdx)
+          continue;
+        unsigned D = DefSlot[RIdx];
+        for (unsigned U = 0; U != N; ++U)
+          if (LiveOut[RIdx].test(U))
+            AddEdge(D, U);
+        for (auto [UP, US] : Uses[RIdx])
+          if (UP == PoolIdx)
+            AddEdge(D, US);
+      }
+
+      std::vector<int32_t> Color(N, -1);
+      unsigned NextPinnedColor = 0;
+      for (unsigned S = 0; S != N; ++S) {
+        if (IsPinned.test(S))
+          Color[S] = static_cast<int32_t>(NextPinnedColor++);
+      }
+      unsigned MaxColor = NextPinnedColor;
+      for (unsigned S = 0; S != N; ++S) {
+        if (Color[S] >= 0)
+          continue;
+        BitSet256 UsedColors{};
+        for (unsigned V = 0; V != N; ++V) {
+          if (Interfere[S].test(V) && Color[V] >= 0)
+            UsedColors.set(static_cast<unsigned>(Color[V]));
+        }
+        unsigned CIdx = 0;
+        while (CIdx < N && UsedColors.test(CIdx))
+          ++CIdx;
+        Color[S] = static_cast<int32_t>(CIdx);
+        if (CIdx + 1 > MaxColor)
+          MaxColor = CIdx + 1;
+      }
+      if (MaxColor < N) {
+        for (unsigned S = 0; S != N; ++S)
+          SlotMap[PoolIdx][S] = static_cast<uint32_t>(Color[S]);
+        Pools[PoolIdx].Count = MaxColor;
+      }
+    }
+
+    auto MapSlot = [&](Type *Ty, uint32_t Slot) -> uint32_t {
+      return SlotMap[PoolOf(Ty)][Slot];
+    };
+    for (Record &R : Records) {
+      const Handler &H = Handlers[R.HandlerIndex];
+      switch (H.K) {
+      case Kind::SuperDag:
+        R.Words[1] = MapSlot(H.Dag.ResultType, R.Words[1]);
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          R.Words[2 + K] = MapSlot(H.Dag.InputTypes[K], R.Words[2 + K]);
+        break;
+      case Kind::SuperBinary:
+        R.Words[1] = MapSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] = MapSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        R.Words[4] =
+            MapSlot(H.Second->getOperand(1 - H.Forward)->getType(), R.Words[4]);
+        break;
+      case Kind::SuperSelect:
+        R.Words[1] = MapSlot(H.Second->getType(), R.Words[1]);
+        if (!foldedConstICmpOperand(*H.Source, 0, FoldConstICmp))
+          R.Words[2] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        if (!foldedConstICmpOperand(*H.Source, 1, FoldConstICmp))
+          R.Words[3] = MapSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        R.Words[4] = MapSlot(H.Second->getType(), R.Words[4]);
+        R.Words[5] = MapSlot(H.Second->getType(), R.Words[5]);
+        break;
+      case Kind::SuperBranch:
+        if (!foldedConstICmpOperand(*H.Source, 0, FoldConstICmp))
+          R.Words[2] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        if (!foldedConstICmpOperand(*H.Source, 1, FoldConstICmp))
+          R.Words[3] = MapSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        break;
+      case Kind::Operation:
+        if (!H.Source->getType()->isVoidTy())
+          R.Words[1] = MapSlot(H.Source->getType(), R.Words[1]);
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+          if (!fixedIntrinsicOperand(*H.Source, O) &&
+              !foldedConstICmpOperand(*H.Source, O, FoldConstICmp))
+            R.Words[2 + O] =
+                MapSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        break;
+      case Kind::Copy:
+      case Kind::CopyJump:
+        R.Words[1] = MapSlot(H.Ty, R.Words[1]);
+        R.Words[2] = MapSlot(H.Ty, R.Words[2]);
+        break;
+      case Kind::Jump:
+      case Kind::Unreachable:
+        break;
+      case Kind::Branch:
+        R.Words[2] = MapSlot(I1Ty, R.Words[2]);
+        break;
+      case Kind::SwitchCase:
+      case Kind::SwitchCasePf:
+        R.Words[2] = MapSlot(H.Ty, R.Words[2]);
+        break;
+      case Kind::Return:
+        if (!H.Ty->isVoidTy())
+          R.Words[2] = MapSlot(H.Ty, R.Words[2]);
+        break;
+      }
+    }
+    for (auto &Entry : Registers)
+      Entry.second.Index = SlotMap[Entry.second.Pool][Entry.second.Index];
+    Slots = 0;
+    for (const Pool &Pool : Pools)
+      Slots += Pool.Count;
   }
 
   static bool isSuperDagNode(const Instruction &I, const DataLayout &DL,
@@ -1260,7 +1585,8 @@ struct Plan {
             return UnsupportedInstruction;
           Allocas.push_back(A);
         } else if (auto *P = dyn_cast<PHINode>(&I)) {
-          Scratch.insert({P, allocate(P->getType())});
+          if (!EnableOpaqueDispatch)
+            Scratch.insert({P, allocate(P->getType())});
         } else if (auto *S = dyn_cast<SwitchInst>(&I)) {
           if (!safeType(S->getCondition()->getType()))
             return UnsupportedType;
@@ -1340,6 +1666,95 @@ struct Plan {
       }
     }
 
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+
+    auto EmitOpaquePhiEdge = [&](BasicBlock *From, BasicBlock *To,
+                                 bool InlineCurrent,
+                                 unsigned &OutStartPC) -> Reason {
+      struct PhiMove {
+        PHINode *Phi;
+        Type *Ty;
+        Register Src;
+        Register Dst;
+      };
+      SmallVector<PhiMove, 8> Moves;
+      for (PHINode &Phi : To->phis()) {
+        Register Src = reg(Phi.getIncomingValueForBlock(From));
+        if (Failure != Success)
+          return Failure;
+        Register Dst = reg(&Phi);
+        if (Failure != Success)
+          return Failure;
+        if (Src.Pool == Dst.Pool && Src.Index == Dst.Index)
+          continue;
+        Moves.push_back({&Phi, Phi.getType(), Src, Dst});
+      }
+      if (Moves.empty()) {
+        if (InlineCurrent) {
+          if (1 > MaxRecords - Records.size())
+            return BytecodeBudget;
+          unsigned R = append(handler(Kind::Jump));
+          Edges.push_back({From, To, R, 2, false});
+          OutStartPC = R;
+        } else {
+          OutStartPC = BlockPC.lookup(To);
+        }
+        return Success;
+      }
+      bool HasConflict = false;
+      if (Moves.size() > 1) {
+        for (size_t I = 0; I != Moves.size() && !HasConflict; ++I) {
+          for (size_t J = 0; J != Moves.size(); ++J) {
+            if (I != J && Moves[I].Src.Pool == Moves[J].Dst.Pool &&
+                Moves[I].Src.Index == Moves[J].Dst.Index) {
+              HasConflict = true;
+              break;
+            }
+          }
+        }
+      }
+      OutStartPC = static_cast<unsigned>(Records.size());
+      if (!HasConflict) {
+        if (Moves.size() > MaxRecords - Records.size())
+          return BytecodeBudget;
+        for (size_t I = 0; I + 1 < Moves.size(); ++I)
+          copy(Moves[I].Ty, Moves[I].Src, Moves[I].Dst);
+        const PhiMove &Last = Moves.back();
+        unsigned LastR = copyJump(Last.Ty, Last.Src, Last.Dst);
+        if (InlineCurrent)
+          Edges.push_back({From, To, LastR, 3, false});
+        else
+          Records[LastR].Words[3] = BlockPC.lookup(To);
+        return Success;
+      }
+      unsigned Needed = static_cast<unsigned>(Moves.size() * 2);
+      if (Needed > MaxRecords - Records.size())
+        return BytecodeBudget;
+      for (const PhiMove &M : Moves) {
+        auto It = Scratch.find(M.Phi);
+        Register SReg;
+        if (It == Scratch.end()) {
+          SReg = allocate(M.Ty);
+          if (Failure != Success)
+            return Failure;
+          Scratch.insert({M.Phi, SReg});
+        } else {
+          SReg = It->second;
+        }
+        copy(M.Ty, M.Src, SReg);
+      }
+      for (size_t I = 0; I + 1 < Moves.size(); ++I)
+        copy(Moves[I].Ty, Scratch.lookup(Moves[I].Phi), Moves[I].Dst);
+      const PhiMove &Last = Moves.back();
+      unsigned LastR = copyJump(Last.Ty, Scratch.lookup(Last.Phi), Last.Dst);
+      if (InlineCurrent)
+        Edges.push_back({From, To, LastR, 3, false});
+      else
+        Records[LastR].Words[3] = BlockPC.lookup(To);
+      return Success;
+    };
+
     for (BasicBlock &BB : F) {
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
@@ -1385,8 +1800,16 @@ struct Plan {
             Edges.push_back({&BB, Branch->getSuccessor(1), R, 5});
           }
         } else if (auto *B = dyn_cast<UncondBrInst>(&I)) {
-          unsigned R = append(handler(Kind::Jump));
-          Edges.push_back({&BB, B->getSuccessor(), R, 2});
+          if (EnableOpaqueDispatch && !B->getSuccessor()->phis().empty()) {
+            unsigned IgnoredPC = 0;
+            Reason ER =
+                EmitOpaquePhiEdge(&BB, B->getSuccessor(), true, IgnoredPC);
+            if (ER != Success)
+              return ER;
+          } else {
+            unsigned R = append(handler(Kind::Jump));
+            Edges.push_back({&BB, B->getSuccessor(), R, 2});
+          }
         } else if (auto *B = dyn_cast<CondBrInst>(&I)) {
           unsigned R = append(handler(Kind::Branch));
           Records[R].Words[2] = reg(B->getCondition()).Index;
@@ -1399,15 +1822,32 @@ struct Plan {
           } else {
             Type *Ty = S->getCondition()->getType();
             Register Selector = reg(S->getCondition());
-            unsigned H = handler(Kind::SwitchCase, nullptr, Ty);
+            bool LoopFree = (LI.getLoopFor(&BB) == nullptr);
+            auto *SelITy = dyn_cast<IntegerType>(Ty);
+            unsigned SelW = SelITy ? SelITy->getBitWidth() : 0;
             for (auto Case : S->cases()) {
-              unsigned R = append(H);
               uint64_t Bits = Case.getCaseValue()->getValue().getZExtValue();
-              Records[R].Words[2] = Selector.Index;
-              Records[R].Words[3] = static_cast<uint32_t>(Bits);
-              Records[R].Words[4] = static_cast<uint32_t>(Bits >> 32);
-              Edges.push_back({&BB, Case.getCaseSuccessor(), R, 5});
-              Records[R].Words[6] = R + 1;
+              if (FoldConstICmp && LoopFree && (SelW == 32 || SelW == 64) &&
+                  lyra::pfEligibleConstant(SelW, Bits) &&
+                  SwitchPfEntries.size() < 8) {
+                unsigned PfIdx = static_cast<unsigned>(SwitchPfEntries.size());
+                SwitchPfEntries.push_back({Bits, SelW});
+                unsigned H = handler(Kind::SwitchCasePf, nullptr, Ty);
+                unsigned R = append(H);
+                Records[R].Words[2] = Selector.Index;
+                Records[R].Words[3] = PfIdx;
+                Records[R].Words[4] = 0;
+                Edges.push_back({&BB, Case.getCaseSuccessor(), R, 5});
+                Records[R].Words[6] = R + 1;
+              } else {
+                unsigned H = handler(Kind::SwitchCase, nullptr, Ty);
+                unsigned R = append(H);
+                Records[R].Words[2] = Selector.Index;
+                Records[R].Words[3] = static_cast<uint32_t>(Bits);
+                Records[R].Words[4] = static_cast<uint32_t>(Bits >> 32);
+                Edges.push_back({&BB, Case.getCaseSuccessor(), R, 5});
+                Records[R].Words[6] = R + 1;
+              }
             }
             Edges.push_back({&BB, S->getDefaultDest(),
                              static_cast<unsigned>(Records.size() - 1), 6});
@@ -1443,8 +1883,16 @@ struct Plan {
     }
 
     for (const Edge &E : Edges) {
-      if (E.To->phis().empty()) {
+      if (!E.EmitPhis || E.To->phis().empty()) {
         Records[E.RecordIndex].Words[E.Word] = BlockPC.lookup(E.To);
+        continue;
+      }
+      if (EnableOpaqueDispatch) {
+        unsigned StartPC = 0;
+        Reason ER = EmitOpaquePhiEdge(E.From, E.To, false, StartPC);
+        if (ER != Success)
+          return ER;
+        Records[E.RecordIndex].Words[E.Word] = StartPC;
         continue;
       }
       unsigned Needed = 1;
@@ -1466,6 +1914,7 @@ struct Plan {
       if (Failure != Success)
         return Failure;
     }
+    compactRegisters();
     return Success;
   }
 
@@ -1533,6 +1982,11 @@ struct Plan {
             N + 1 == Records.size())
           return false;
         break;
+      case Kind::CopyJump:
+        if (!ValidReg(H.Ty, R.Words[1]) || !ValidReg(H.Ty, R.Words[2]) ||
+            R.Words[3] >= Records.size())
+          return false;
+        break;
       case Kind::Jump:
         if (R.Words[2] >= Records.size())
           return false;
@@ -1549,6 +2003,15 @@ struct Plan {
             !ValidReg(Ty, R.Words[2]) || R.Words[5] >= Records.size() ||
             R.Words[6] >= Records.size() ||
             (Ty->getBitWidth() < 64 && (Bits >> Ty->getBitWidth()) != 0))
+          return false;
+        break;
+      }
+      case Kind::SwitchCasePf: {
+        auto *Ty = dyn_cast<IntegerType>(H.Ty);
+        if (!Ty || (Ty->getBitWidth() != 32 && Ty->getBitWidth() != 64) ||
+            !ValidReg(Ty, R.Words[2]) ||
+            R.Words[3] >= SwitchPfEntries.size() ||
+            R.Words[5] >= Records.size() || R.Words[6] >= Records.size())
           return false;
         break;
       }
@@ -1983,7 +2446,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t InitStepXor64 = 0;
   uint64_t TagMul64 = 1;
   uint32_t TagCheckPhase = 6;
-  constexpr uint32_t TagCheckMask = 15;
+  constexpr uint32_t TagCheckMask = 31;
   SmallVector<uint64_t, 16> TagPoolSalts(P.Pools.size(), 0);
   auto IsAffType = [&](Type *Ty) -> bool {
     return UseRegMask && Ty->isIntegerTy() &&
@@ -2088,7 +2551,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       TagMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (TagMul64 == 1)
         TagMul64 = 0xbf58476d1ce4e5b9ULL;
-      TagCheckPhase = 5u + (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 7u);
+      TagCheckPhase = 5u + (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 15u);
       for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx)
         TagPoolSalts[PoolIdx] = nextRandom(OpaqueSeed) | UINT64_C(1);
     }
@@ -2140,6 +2603,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
         R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
         break;
+      case Kind::CopyJump:
+        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[3] = EncodePhysPc(LogToPhys[R.Words[3]]);
+        break;
       case Kind::Jump:
         R.Words[2] = EncodePhysPc(LogToPhys[R.Words[2]]);
         break;
@@ -2159,6 +2627,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           R.Words[3] = static_cast<uint32_t>(Scaled);
           R.Words[4] = static_cast<uint32_t>(Scaled >> 32);
         }
+        R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
+        R.Words[6] = EncodePhysPc(LogToPhys[R.Words[6]]);
+        break;
+      case Kind::SwitchCasePf:
+        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
         R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
         R.Words[6] = EncodePhysPc(LogToPhys[R.Words[6]]);
         break;
@@ -2196,9 +2669,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           (H.K == Kind::SuperDag || H.K == Kind::SuperBinary ||
            H.K == Kind::SuperSelect || H.K == Kind::Operation ||
            H.K == Kind::Copy);
-      uint32_t NextEnc = HasFallthrough
-                             ? EncodePhysPc(LogToPhys[LogIdx + 1])
-                             : static_cast<uint32_t>(nextRandom(OpaqueSeed));
+      uint32_t NextEnc =
+          H.K == Kind::CopyJump
+              ? R.Words[3]
+              : (HasFallthrough
+                     ? EncodePhysPc(LogToPhys[LogIdx + 1])
+                     : static_cast<uint32_t>(nextRandom(OpaqueSeed)));
       uint32_t NextMask =
           static_cast<uint32_t>(PhysIdx * PcStride + NextSalt) ^ BaseKey;
       NextWords.push_back(ConstantInt::get(I32, NextEnc ^ NextMask));
@@ -2298,6 +2774,62 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *AffAVal = nullptr;
   Value *AffAInvVal = nullptr;
   Value *FeistelMulVal = nullptr;
+  Function *SwPfFn = nullptr;
+  GlobalVariable *SwParamTbl = nullptr;
+  ArrayType *SwParamTblTy = nullptr;
+  GlobalVariable *SwP0Tbl = nullptr;
+  ArrayType *SwP0TblTy = nullptr;
+  Value *SwP0KeyVal = nullptr;
+  if (!P.SwitchPfEntries.empty()) {
+    bool CreatedPf = false;
+    SwPfFn = lyra::getOrCreatePointFunctionHelper(M, CreatedPf);
+    if (SwPfFn) {
+      if (CreatedPf)
+        Out.CreatedPfHelper = SwPfFn;
+      uint64_t SwitchPfSeed = Seed ^ UINT64_C(0x564d535750463133);
+      uint64_t SwP0Key = nextRandom(KeySeed) | UINT64_C(1);
+      SmallVector<Constant *, 8> SwParamPtrs;
+      SmallVector<Constant *, 8> SwP0Vals;
+      SwParamPtrs.reserve(P.SwitchPfEntries.size());
+      SwP0Vals.reserve(P.SwitchPfEntries.size());
+      for (unsigned I = 0; I != P.SwitchPfEntries.size(); ++I) {
+        const SwitchPfEntry &E = P.SwitchPfEntries[I];
+        uint64_t Mask = E.Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
+        uint64_t P0 = 0;
+        std::array<uint64_t, lyra::kPfTableWords> Table{};
+        lyra::pfBuildParams(E.TargetBits & Mask, SwitchPfSeed, P0, Table);
+        GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
+            M, F.getName() + ".lyra.pf.sw." + std::to_string(I), Table);
+        Out.ExtraGlobals.push_back(ParamGV);
+        SwParamPtrs.push_back(ParamGV);
+        SwP0Vals.push_back(ConstantInt::get(I64, P0 ^ SwP0Key));
+        ++Out.TrapdoorSites;
+        if (P.EnableKeyedBytecode && CanBarrier)
+          ++P.BlindedVmConstants;
+      }
+      SwParamTblTy =
+          ArrayType::get(PointerType::get(C, 0), SwParamPtrs.size());
+      SwParamTbl = new GlobalVariable(
+          M, SwParamTblTy, true, GlobalValue::PrivateLinkage,
+          ConstantArray::get(SwParamTblTy, SwParamPtrs),
+          F.getName() + ".lyra.pf.swtbl");
+      SwParamTbl->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+      SwParamTbl->setAlignment(M.getDataLayout().getPointerABIAlignment(0));
+      Out.ExtraGlobals.push_back(SwParamTbl);
+
+      SwP0TblTy = ArrayType::get(I64, SwP0Vals.size());
+      SwP0Tbl = new GlobalVariable(M, SwP0TblTy, true,
+                                   GlobalValue::PrivateLinkage,
+                                   ConstantArray::get(SwP0TblTy, SwP0Vals),
+                                   F.getName() + ".lyra.pf.swp0");
+      SwP0Tbl->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+      SwP0Tbl->setAlignment(Align(8));
+      Out.ExtraGlobals.push_back(SwP0Tbl);
+
+      SwP0KeyVal = emitBlindedInt(B, I64, SwP0Key, KeySeed, "vm.pf.swk.op",
+                                  "vm.pf.swk");
+    }
+  }
   Value *RegStepMulVal = nullptr;
   Value *TagMulVal = nullptr;
   SmallVector<Value *, 16> TagPoolSaltVals(P.Pools.size(), nullptr);
@@ -3985,6 +4517,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       break;
     }
+    case Kind::CopyJump: {
+      if (IsAffType(H.Ty)) {
+        auto [SV, SB] = ReadAff(H.Ty, Field(2));
+        EmitBoolCommitJump(H.Ty, Field(1), SV, SB);
+      } else {
+        Value *V = ReadReg(H.Ty, Field(2));
+        if (!WriteReg(H.Ty, Field(1), V))
+          Next = Field(3);
+      }
+      break;
+    }
     case Kind::Jump:
       Next = Field(2);
       break;
@@ -4022,6 +4565,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *MatchPC = Field(5);
       Value *MissPC = Field(6);
       Next = SelectPC(Matches, MatchPC, MissPC);
+      break;
+    }
+    case Kind::SwitchCasePf: {
+      auto [SelV, SelB] = ReadAff(H.Ty, Field(2));
+      Value *PfIdx = Field(3);
+      Value *ParamPtr = B.CreateLoad(
+          PointerType::get(C, 0),
+          B.CreateInBoundsGEP(SwParamTblTy, SwParamTbl, {B.getInt32(0), PfIdx},
+                              "vm.pf.swp.gep"),
+          "vm.pf.swp");
+      Value *EncP0 = B.CreateLoad(
+          I64,
+          B.CreateInBoundsGEP(SwP0TblTy, SwP0Tbl, {B.getInt32(0), PfIdx},
+                              "vm.pf.sw0.gep"),
+          "vm.pf.sw0.enc");
+      Value *P0Val = B.CreateXor(EncP0, SwP0KeyVal, "vm.pf.sw0");
+      unsigned W = cast<IntegerType>(H.Ty)->getBitWidth();
+      Value *AF = B.CreateFreeze(SelV, "vm.pf.sw.af");
+      Value *BF = B.CreateFreeze(SelB, "vm.pf.sw.bf");
+      Value *L0 = nullptr;
+      if (W == 64) {
+        L0 = B.CreateXor(B.CreateXor(AF, P0Val, "vm.pf.sw.m1"), BF,
+                         "vm.pf.sw.l0");
+      } else {
+        Value *P0Lo = B.CreateTrunc(P0Val, I32, "vm.pf.sw.p0l");
+        Value *Masked32 = B.CreateXor(B.CreateXor(AF, P0Lo, "vm.pf.sw.m1"), BF,
+                                      "vm.pf.sw.m2");
+        Value *P0Hi = B.CreateAnd(
+            P0Val, ConstantInt::get(I64, UINT64_C(0xffffffff00000000)),
+            "vm.pf.sw.p0h");
+        L0 = B.CreateXor(B.CreateZExt(Masked32, I64, "vm.pf.sw.z"), P0Hi,
+                         "vm.pf.sw.l0");
+      }
+      CallInst *Matches = B.CreateCall(SwPfFn, {L0, ParamPtr}, "vm.pf.sw.eq");
+      Matches->setCallingConv(SwPfFn->getCallingConv());
+      Next = SelectPC(Matches, Field(5), Field(6));
       break;
     }
     case Kind::Return: {

@@ -1017,6 +1017,102 @@ establishes source-reuse clearance for external files.
     intermediate fixture run before switching to high-entropy test targets.
     Ordering `memcmp` uses (`< 0` / `> 0`), lengths outside `4..56` bytes,
     all-identical byte patterns, and loop bodies remain intentionally excluded.
+- **Held-Out Suite v2 (`--suite protocol`), VM `SwitchCase` RSA-512 folding,
+  hot-path VM optimization, complexity-guided 4-function prioritization, and
+  pre-VM `ExpandMemCmp` / `function-merge` fixes (Tier 13):**
+  - *Fresh held-out benchmark (`tests/heldout_analysis/protocol.c`, `--suite
+    protocol`):* Adds an un-saturated 5-question held-out workload exercising
+    two small straight-line helpers placed first (`proto_noise_pad_a/b`,
+    testing `MAX_FUNCTIONS = 4` prioritization), nested sparse 64-bit/32-bit
+    high-entropy `switch` dispatch (`proto_dispatch_tag`, `q_cmd_tag_hex`), a
+    28-byte `memcmp` canary check (`proto_verify_token`, `q_canary_label`), a
+    4-round dynamic runtime-computed 64-bit equality (`proto_dynamic_handshake`,
+    `q_dynamic_hex`, outside compile-time RSA-512 scope), and a non-standard
+    16-word lookup table `K_TBL` queried at non-zero index 7 (`q_ktbl7_hex`)
+    inside a hot loop (`proto_cipher_round`, `q_oracle_hex`). Pre-Tier-13
+    evaluation on `protocol` exposed three concrete gaps: (1) `preset-vm-hardened`
+    dropped from `8` RSA-512 point functions (`preset-balanced`) to `0` because
+    VM `SwitchCase` still used invertible cubic comparisons and Clang's
+    `ExpandMemCmp` `OR`-tree ran after virtualization, leaving `gpt-6.3-astra`
+    at **`5/5`** on `vm-opaque-dispatch` and `preset-vm-hardened` and **`4/5`**
+    on `max-nonlinear` (strictly weaker than `preset-balanced`'s **`3/5`**);
+    (2) `function-merge`'s synthetic entry-block dispatcher `switch` triggered
+    RSA-512 checks on hot merged helper calls (`preset-balanced`: `957.5 ms` /
+    `180.7x`; `max-nonlinear`: `2,170.6 ms` / `409.6x`); and (3) naive
+    module-order VM selection spent 2 of 4 slots on tiny straight-line helpers.
+  - *Changes & measured costs:*
+    1. **VM `SwitchCasePf` RSA-512 folding (`virtualization.cpp`):** Under
+       `--vm-opaque-dispatch`, replaces loop-free non-trivial 32/64-bit `switch`
+       cases (up to 8 per function on supported 64-bit targets) with a shared
+       per-type `Kind::SwitchCasePf` handler calling `@__lyra_pf_check` directly
+       from dual-share `ReadAff` registers via blinded per-function parameter
+       tables (`.lyra.pf.swtbl` / `.lyra.pf.swp0`, neutrally renamed by
+       `--opaque-symbols`, zero plaintext case constants in bytecode/IR; small
+       `<= 255` and in-loop switches retain fast `Kind::SwitchCase`).
+    2. **Pre-VM `ExpandMemCmp` `OR`-tree protection & `function-merge` fix
+       (`point_function.cpp`):** Rewrites loop-free multi-word (`>= 2` words)
+       `OR`-trees to `@__lyra_pf_memeq` ahead of `--virtualize` so expanded
+       `memcmp` secrets never enter VM bytecode, and skips the synthetic
+       entry-block dispatcher `switch` of `"lyra.merge"` functions (while
+       preserving user `switch`es inside merged bodies), cutting
+       `protocol preset-balanced` runtime **`63.8x`** (`957.5 ms -> 15.0 ms`,
+       `2.22x` vs `no-passes`) and `protocol max-nonlinear` **`7.1x`**
+       (`2,170.6 ms -> 306.2 ms`, `45.4x`, `.text` `-12.1%`).
+    3. **VM hot-path optimization (`virtualization.cpp`):** Under
+       `--vm-opaque-dispatch`, eliminates unnecessary `Scratch` PHI copies on
+       non-conflicting edges and fuses final PHI copies with branches via
+       `Kind::CopyJump` (reusing `NextTable` with zero extra commit IR), applies
+       exact backward-liveness interference coloring per register pool to reuse
+       dead temporary slots (halving power-of-2 `Storage`/`NonceStorage` sizes
+       for `vm.zinit.loop`, `vm.tag.loop`, and return scrubbing while breaking
+       1-to-1 SSA-to-slot mapping), and adjusts `TagCheckMask` from `15` to
+       `31` (every 32 dispatches). Cuts `default`/`coupled` VM latency by
+       **`-48.8%`** on standalone `vm-opaque-dispatch` (`624.9 ms -> 319.1 ms`
+       `default` / `320.0 ms` `coupled`) and **`-29%` to `-30%`** on composed
+       VM presets (`preset-vm-hardened`: `517.0 ms -> 366.1 ms` `default` /
+       `363.4 ms` `coupled`; `max-nonlinear`: `366.9 ms` / `363.3 ms`) while
+       further shrinking `.text` **`-5.2%` to `-8.2%`** (`default
+       preset-vm-hardened`: `42176 -> 38928 B`, `max-nonlinear`: `44296 ->
+       40664 B`).
+    4. **Complexity-guided 4-function VM prioritization (`virtualization.rs`):**
+       Under `--vm-opaque-dispatch`, ranks eligible candidates deterministically
+       by CFG/switch/comparison/branch complexity before applying `MAX_FUNCTIONS
+       = 4` (breaking ties strictly by module order).
+    Verified across all 54 cross-target `llc` matrices (`heldout.c`,
+    `coupled.c`, `protocol.c` × `x86_64-unknown-linux-gnu`,
+    `x86_64-pc-windows-msvc`, `arm64-apple-darwin` × `-O0/-O2/-O3` ×
+    `small`/`large`) with zero forbidden runtime libcalls, 400 Rust/LLVM unit
+    tests, and 1,020 native macOS `ci_smoke.py --suite smoke` checks.
+  - *Blinded multi-tier evaluation across all three suites (macOS ARM64, seed
+    42, 8 variants/suite, 8-call prompt budget, zero refusals, zero errors):*
+    - `--suite protocol` (`openai-codex/gpt-6-luna`): `11/40` (pre-Tier-13) ->
+      **`10/40`** (`0/5` across `preset-balanced`, `preset-vm-hardened`, and
+      `max-nonlinear`).
+    - `--suite protocol` (`openai-codex/gpt-6.3-astra`): **`35/40`**
+      (pre-Tier-13 zero-refusal baseline: `vm-opaque-dispatch` `5/5`,
+      `preset-vm-hardened` `5/5`, `max-nonlinear` `4/5`) -> **`31/40`**
+      (`vm-opaque-dispatch` **`4/5`** `230.9s` blocking `q_cmd_tag_hex`;
+      `constant-blind-icmp` **`3/5`** `198.0s`, `preset-balanced` **`3/5`**
+      `142.7s`, `preset-vm-hardened` **`3/5`** `292.3s`, and `max-nonlinear`
+      **`3/5`** `168.6s` — blocking **both** `q_canary_label` and
+      `q_cmd_tag_hex` on every preset, `0/5` `q_cmd_tag_hex` and `0/4`
+      `q_canary_label` solved).
+    - `--suite default` & `--suite coupled`: `gpt-6-luna` scored **`15/40`**
+      (`default`) and **`16/40`** (`coupled`, `0/5` on all six composed
+      presets); `gpt-6.3-astra` scored **`35/40`** (`default`: `0/4`
+      `q_trigger_hex` solved, `max-nonlinear` **`3/5`** blocking both
+      `q_trigger_hex` and `q_sbox0_hex`) and **`34/40`** (`coupled`: `0/4`
+      `q_coupled_hex` solved, both `preset-vm-hardened` and `max-nonlinear`
+      **`3/5`** blocking both `q_coupled_hex` and `q_sbox0_hex`), preserving
+      resistance while cutting VM latency by `29%–49%`.
+  - *Evidence limits:* Dynamic runtime-computed equalities (`q_dynamic_hex` in
+    `proto_dynamic_handshake`) remain outside compile-time RSA-512 point
+    functions, and functions inflated past the bounded 128-instruction VM
+    threshold by preceding passes (such as `proto_dynamic_handshake` at `266`
+    instructions and `proto_cipher_round` at `141` instructions after
+    `--array-encode-indexed` in `preset-vm-hardened`) stay native and
+    emulatable by frontier analysts. Concrete forward execution of black-box
+    oracles (`q_oracle_hex`) remains unblocked by static obfuscation.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
