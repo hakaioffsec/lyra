@@ -1697,4 +1697,155 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn indexed_consumer_fusion_eliminates_plaintext_materialization_across_all_ops_and_widths() {
+        let ir = r#"
+            @t8  = private constant [4 x i8]  [i8 17, i8 -55, i8 127, i8 -128], align 1
+            @t16 = private constant [4 x i16] [i16 4660, i16 -21555, i16 32767, i16 -32768], align 2
+            @t32 = private constant [4 x i32] [i32 1779033703, i32 -1150833019, i32 1013904242, i32 -1521486534], align 4
+            @t64 = private constant [4 x i64] [i64 81985529216486895, i64 -81985529216486896, i64 1, i64 -1], align 8
+            @sel_a = private constant [4 x i32] [i32 10101, i32 20202, i32 30303, i32 40404], align 4
+            @sel_b = private constant [4 x i32] [i32 50505, i32 60606, i32 70707, i32 80808], align 4
+
+            define i32 @fuse_all_ops_32(i32 %x, i64 %i, i64 %j) memory(read) nounwind willreturn {
+                %p0 = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %i
+                %v0 = load i32, ptr %p0, align 4
+                %a0 = xor i32 %x, %v0
+                %p1 = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %j
+                %v1 = load i32, ptr %p1, align 4
+                %a1 = add nuw nsw i32 %a0, %v1
+                %a2 = sub i32 %a1, %v1
+                %a3 = sub i32 %v1, %a2
+                %p2 = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %i
+                %v2 = load i32, ptr %p2, align 4
+                %a4 = mul i32 %a3, %v2
+                %a5 = and i32 %a4, %v2
+                %a6 = or i32 %a5, %v2
+                ret i32 %a6
+            }
+
+            define i32 @fuse_two_loads_same_binop(i64 %i, i64 %j) memory(read) nounwind willreturn {
+                %pi = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %i
+                %pj = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %j
+                %vi = load i32, ptr %pi, align 4
+                %vj = load i32, ptr %pj, align 4
+                %s = add i32 %vi, %vj
+                %pi2 = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %i
+                %pj2 = getelementptr inbounds [4 x i32], ptr @t32, i64 0, i64 %j
+                %vi2 = load i32, ptr %pi2, align 4
+                %vj2 = load i32, ptr %pj2, align 4
+                %x = xor i32 %vi2, %vj2
+                %r = xor i32 %s, %x
+                ret i32 %r
+            }
+
+            define i64 @fuse_widths(i64 %x, i64 %i) memory(read) nounwind willreturn {
+                %p8 = getelementptr inbounds [4 x i8], ptr @t8, i64 0, i64 %i
+                %v8 = load i8, ptr %p8, align 1
+                %x8 = trunc i64 %x to i8
+                %r8 = add i8 %x8, %v8
+                %p16 = getelementptr inbounds [4 x i16], ptr @t16, i64 0, i64 %i
+                %v16 = load i16, ptr %p16, align 2
+                %x16 = trunc i64 %x to i16
+                %r16 = sub i16 %v16, %x16
+                %p64 = getelementptr inbounds [4 x i64], ptr @t64, i64 0, i64 %i
+                %v64 = load i64, ptr %p64, align 8
+                %r64 = mul i64 %x, %v64
+                %z8 = zext i8 %r8 to i64
+                %z16 = zext i16 %r16 to i64
+                %t = xor i64 %r64, %z8
+                %out = add i64 %t, %z16
+                ret i64 %out
+            }
+
+            define i32 @fuse_select_group(i32 %pick, i32 %x, i64 %i) memory(read) nounwind willreturn {
+                %c = icmp eq i32 %pick, 0
+                %base = select i1 %c, ptr @sel_a, ptr @sel_b
+                %p = getelementptr inbounds i32, ptr %base, i64 %i
+                %v = load i32, ptr %p, align 4
+                %r = add i32 %x, %v
+                ret i32 %r
+            }
+        "#;
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let plain_mod = module.clone();
+            let plain = plain_mod.create_jit_execution_engine(level).unwrap();
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 6);
+            assert_eq!(added.indexed_arrays, 6);
+
+            let text = module.print_to_string().to_string();
+            // Consumer-coupled functions should fuse directly via Goubin B2A / split XOR
+            // without materializing standalone `array.decode` in fuse_all_ops_32,
+            // fuse_widths, or fuse_select_group.
+            assert!(
+                text.contains("array.b2a.a"),
+                "expected Goubin B2A fusion:\n{text}"
+            );
+            assert!(
+                text.contains("array.fuse.x1"),
+                "expected split XOR fusion:\n{text}"
+            );
+            let fuse_all_section = text
+                .split("define i32 @fuse_all_ops_32")
+                .nth(1)
+                .unwrap()
+                .split("\n}\n")
+                .next()
+                .unwrap();
+            assert!(
+                !fuse_all_section.contains("array.decode"),
+                "plaintext array.decode must not materialize in fuse_all_ops_32:\n{fuse_all_section}"
+            );
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type F32 = unsafe extern "C" fn(u32, u64, u64) -> u32;
+                type F2 = unsafe extern "C" fn(u64, u64) -> u32;
+                type F64 = unsafe extern "C" fn(u64, u64) -> u64;
+                type FSel = unsafe extern "C" fn(u32, u32, u64) -> u32;
+                let a32 = plain.get_function::<F32>("fuse_all_ops_32").unwrap();
+                let b32 = encoded.get_function::<F32>("fuse_all_ops_32").unwrap();
+                for &x in &[0u32, 1, 0x1234_5678, u32::MAX] {
+                    for i in 0..4u64 {
+                        for j in 0..4u64 {
+                            assert_eq!(b32.call(x, i, j), a32.call(x, i, j));
+                        }
+                    }
+                }
+                let a2 = plain
+                    .get_function::<F2>("fuse_two_loads_same_binop")
+                    .unwrap();
+                let b2 = encoded
+                    .get_function::<F2>("fuse_two_loads_same_binop")
+                    .unwrap();
+                for i in 0..4u64 {
+                    for j in 0..4u64 {
+                        assert_eq!(b2.call(i, j), a2.call(i, j));
+                    }
+                }
+                let a64 = plain.get_function::<F64>("fuse_widths").unwrap();
+                let b64 = encoded.get_function::<F64>("fuse_widths").unwrap();
+                for &x in &[0u64, 1, 0xdead_beef_cafe_babe, u64::MAX] {
+                    for i in 0..4u64 {
+                        assert_eq!(b64.call(x, i), a64.call(x, i));
+                    }
+                }
+                let asel = plain.get_function::<FSel>("fuse_select_group").unwrap();
+                let bsel = encoded.get_function::<FSel>("fuse_select_group").unwrap();
+                for pick in [0u32, 1] {
+                    for &x in &[0u32, 0x55aa_ff00, u32::MAX] {
+                        for i in 0..4u64 {
+                            assert_eq!(bsel.call(pick, x, i), asel.call(pick, x, i));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

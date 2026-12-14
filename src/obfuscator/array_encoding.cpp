@@ -154,10 +154,179 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
     uint64_t State = Key.K0 + I * Key.K1;
     uint64_t XMask = (State ^ (State >> 7) ^ (State >> 15)) & MaskW;
     uint64_t Bias = (Key.B0 + I * Key.B1) & MaskW;
-    uint64_t Enc = (((Plain * Key.Mul) + Bias) ^ XMask) & MaskW;
+    uint64_t Enc = (((Plain ^ XMask) * Key.Mul) + Bias) & MaskW;
     Elements.push_back(ConstantInt::get(CI->getType(), Enc));
   }
   return ConstantArray::get(A, Elements);
+}
+
+constexpr unsigned MaxFusedArrayUsers = 4;
+
+bool isFusibleArrayConsumer(const LoadInst *L, const User *U,
+                            uint64_t &NetDelta) {
+  const auto *BO = dyn_cast<BinaryOperator>(U);
+  if (!BO || BO->getParent() != L->getParent() ||
+      BO->getType() != L->getType())
+    return false;
+  if (BO->getOperand(0) == L && BO->getOperand(1) == L)
+    return false;
+  switch (BO->getOpcode()) {
+  case Instruction::Xor:
+    NetDelta = 1; // 2 xor - 1 erased
+    return true;
+  case Instruction::And:
+    NetDelta = 3; // freeze + 2 and + xor - 1 erased
+    return true;
+  case Instruction::Or:
+    NetDelta = 5; // freeze + not + 2 and + 2 xor - 1 erased
+    return true;
+  case Instruction::Add:
+  case Instruction::Sub:
+    NetDelta = 10; // freeze + gamma + 7 Goubin B2A + 2 add/sub - 1 erased
+    return true;
+  case Instruction::Mul:
+    NetDelta = 11; // freeze + gamma + 7 Goubin B2A + 2 mul + add - 1 erased
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain) {
+  ExtraOverPlain = 0;
+  if (L->use_empty())
+    return false;
+  unsigned Count = 0;
+  uint64_t Sum = 0;
+  for (const User *U : L->users()) {
+    if (++Count > MaxFusedArrayUsers)
+      return false;
+    uint64_t Delta = 0;
+    if (!isFusibleArrayConsumer(L, U, Delta))
+      return false;
+    Sum += Delta;
+  }
+  ExtraOverPlain = Sum > 1 ? (Sum - 1) : 0;
+  return true;
+}
+
+// Consumer-coupled split-share decoding: keeps the loaded table element in
+// Boolean shares (BoolU = Plain ^ BoolR, BoolR) and fuses decoding directly
+// into fusible BinaryOperator users (direct XOR, distributive AND/OR, and
+// Goubin CHES 2001 B2A for ADD/SUB/MUL) so plaintext Plain[i] never
+// materializes in any intermediate register or VM slot.
+void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
+                      int64_t &Instructions) {
+  uint64_t UnusedExtra = 0;
+  if (!canFuseIndexedLoad(L, UnusedExtra)) {
+    IRBuilder<NoFolder> B(L);
+    B.SetCurrentDebugLocation(L->getDebugLoc());
+    auto *Plain = cast<Instruction>(B.CreateXor(BoolU, BoolR, "array.decode"));
+    Plain->setDebugLoc(L->getDebugLoc());
+    ++Instructions;
+    L->replaceAllUsesWith(Plain);
+    Plain->takeName(L);
+    L->eraseFromParent();
+    return;
+  }
+
+  SmallVector<BinaryOperator *, MaxFusedArrayUsers> Users;
+  for (User *U : L->users())
+    Users.push_back(cast<BinaryOperator>(U));
+
+  for (BinaryOperator *BO : Users) {
+    IRBuilder<NoFolder> UB(BO);
+    UB.SetCurrentDebugLocation(BO->getDebugLoc());
+    bool LoadIsLHS = (BO->getOperand(0) == L);
+    Value *Other = LoadIsLHS ? BO->getOperand(1) : BO->getOperand(0);
+    Value *Fused = nullptr;
+
+    auto emitGoubinB2A = [&](Value *OtherF) -> Value * {
+      // Converts Boolean shares (BoolU = Plain ^ BoolR, BoolR) to arithmetic
+      // share ArithA with (ArithA + BoolR) == Plain (mod 2^W) without
+      // materializing Plain.
+      Value *Gamma = UB.CreateXor(OtherF, Bias, "array.b2a.gam");
+      Value *GU = UB.CreateXor(BoolU, Gamma, "array.b2a.u");
+      Value *GSub = UB.CreateSub(GU, Gamma, "array.b2a.sub");
+      Value *GT = UB.CreateXor(GSub, BoolU, "array.b2a.t");
+      Value *G2 = UB.CreateXor(Gamma, BoolR, "array.b2a.g2");
+      Value *GA0 = UB.CreateXor(BoolU, G2, "array.b2a.a0");
+      Value *GA1 = UB.CreateSub(GA0, G2, "array.b2a.a1");
+      Value *ArithA = UB.CreateXor(GA1, GT, "array.b2a.a");
+      Instructions += 8;
+      return ArithA;
+    };
+
+    switch (BO->getOpcode()) {
+    case Instruction::Xor: {
+      Value *T1 = UB.CreateXor(Other, BoolU, "array.fuse.x1");
+      Fused = UB.CreateXor(T1, BoolR, "array.fuse.x2");
+      Instructions += 2;
+      break;
+    }
+    case Instruction::And: {
+      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+      Value *T1 = UB.CreateAnd(OtherF, BoolU, "array.fuse.a1");
+      Value *T2 = UB.CreateAnd(OtherF, BoolR, "array.fuse.a2");
+      Fused = UB.CreateXor(T1, T2, "array.fuse.a3");
+      Instructions += 4;
+      break;
+    }
+    case Instruction::Or: {
+      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+      Value *NotX = UB.CreateNot(OtherF, "array.fuse.on");
+      Value *T1 = UB.CreateAnd(NotX, BoolU, "array.fuse.o1");
+      Value *T2 = UB.CreateAnd(NotX, BoolR, "array.fuse.o2");
+      Value *T3 = UB.CreateXor(T1, T2, "array.fuse.o3");
+      Fused = UB.CreateXor(OtherF, T3, "array.fuse.o4");
+      Instructions += 6;
+      break;
+    }
+    case Instruction::Add: {
+      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+      ++Instructions;
+      Value *ArithA = emitGoubinB2A(OtherF);
+      Value *T1 = UB.CreateAdd(OtherF, ArithA, "array.fuse.add1");
+      Fused = UB.CreateAdd(T1, BoolR, "array.fuse.add2");
+      Instructions += 2;
+      break;
+    }
+    case Instruction::Sub: {
+      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+      ++Instructions;
+      Value *ArithA = emitGoubinB2A(OtherF);
+      if (LoadIsLHS) {
+        Value *T1 = UB.CreateSub(ArithA, OtherF, "array.fuse.sub1");
+        Fused = UB.CreateAdd(T1, BoolR, "array.fuse.sub2");
+      } else {
+        Value *T1 = UB.CreateSub(OtherF, ArithA, "array.fuse.sub1");
+        Fused = UB.CreateSub(T1, BoolR, "array.fuse.sub2");
+      }
+      Instructions += 2;
+      break;
+    }
+    case Instruction::Mul: {
+      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+      ++Instructions;
+      Value *ArithA = emitGoubinB2A(OtherF);
+      Value *T1 = UB.CreateMul(OtherF, ArithA, "array.fuse.mul1");
+      Value *T2 = UB.CreateMul(OtherF, BoolR, "array.fuse.mul2");
+      Fused = UB.CreateAdd(T1, T2, "array.fuse.mul3");
+      Instructions += 3;
+      break;
+    }
+    default:
+      llvm_unreachable("unexpected binary operator in emitFusedOrPlain");
+    }
+
+    auto *FusedInst = cast<Instruction>(Fused);
+    FusedInst->setDebugLoc(BO->getDebugLoc());
+    BO->replaceAllUsesWith(FusedInst);
+    FusedInst->takeName(BO);
+    BO->eraseFromParent();
+    --Instructions;
+  }
+  L->eraseFromParent();
 }
 
 bool ordinaryPointer(Type *T) {
@@ -761,8 +930,10 @@ struct Policy {
       Growth += Charge;
     }
     for (const IndexedLoad &Entry : Planned) {
-      uint64_t Charge =
-          16 + 3 * Entry.VarTerms.size() + (isa<SelectInst>(Entry.Base) ? 1 : 0);
+      uint64_t FuseExtra = 0;
+      canFuseIndexedLoad(Entry.Load, FuseExtra);
+      uint64_t Charge = 16 + 3 * Entry.VarTerms.size() +
+                        (isa<SelectInst>(Entry.Base) ? 1 : 0) + FuseExtra;
       PendingGrowth[Entry.Load->getFunction()] += Charge;
       Growth += Charge;
     }
@@ -882,8 +1053,10 @@ struct Policy {
         DenseMap<Function *, uint64_t> IndexedPending = PendingGrowth;
         for (const IndexedLoad &Entry : Planned) {
           // Conservative upper bound: up to 14 index/schedule/decode instructions beyond
-          // the base 2 already charged per scalar load.
-          uint64_t Extra = 14 + 3 * Entry.VarTerms.size();
+          // the base 2 already charged per scalar load, plus consumer-fusion delta.
+          uint64_t FuseExtra = 0;
+          canFuseIndexedLoad(Entry.Load, FuseExtra);
+          uint64_t Extra = 14 + 3 * Entry.VarTerms.size() + FuseExtra;
           IndexedPending[Entry.Load->getFunction()] += Extra;
           ExtraTotal += Extra;
         }
@@ -1084,16 +1257,11 @@ struct Policy {
         ++Instructions;
       }
 
-      Value *Unx = B.CreateXor(OpaqueCipher, XMask, "array.unx");
-      Value *Unb = B.CreateSub(Unx, Bias, "array.unb");
-      auto *Plain = cast<Instruction>(
-          B.CreateMul(Unb, ConstantInt::get(ElemTy, Key.MulInv), "array.decode"));
-      Plain->setDebugLoc(L->getDebugLoc());
-      Instructions += 3;
-
-      L->replaceAllUsesWith(Plain);
-      Plain->takeName(L);
-      L->eraseFromParent();
+      Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
+      Value *BoolU =
+          B.CreateMul(Unb, ConstantInt::get(ElemTy, Key.MulInv), "array.boolu");
+      Instructions += 2;
+      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions);
     }
 
     Global->setInitializer(encodeIndexedArray(Global->getInitializer(), IndexedElemBits, Key));
@@ -1276,16 +1444,10 @@ struct Policy {
         ++Instructions;
       }
 
-      Value *Unx = B.CreateXor(OpaqueCipher, XMask, "array.unx");
-      Value *Unb = B.CreateSub(Unx, Bias, "array.unb");
-      auto *Plain =
-          cast<Instruction>(B.CreateMul(Unb, RK.MulInv, "array.decode"));
-      Plain->setDebugLoc(L->getDebugLoc());
-      Instructions += 3;
-
-      L->replaceAllUsesWith(Plain);
-      Plain->takeName(L);
-      L->eraseFromParent();
+      Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
+      Value *BoolU = B.CreateMul(Unb, RK.MulInv, "array.boolu");
+      Instructions += 2;
+      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions);
     }
 
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {

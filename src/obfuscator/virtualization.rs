@@ -280,7 +280,7 @@ fn is_excluded_internal_helper(
 /// the bounded `MAX_FUNCTIONS = 4` VM budget so complex dispatch, validation,
 /// and stateful loops are not crowded out by tiny straight-line utility helpers.
 /// Ties break strictly by original module order.
-fn function_priority_score(function: &FunctionValue<'_>) -> u64 {
+fn function_priority_score(function: &FunctionValue<'_>, max_insts: u64) -> u64 {
     use inkwell::values::{BasicValueEnum, InstructionOpcode, Operand};
 
     let mut bb_count = 0u64;
@@ -355,7 +355,7 @@ fn function_priority_score(function: &FunctionValue<'_>) -> u64 {
         }
     }
 
-    if bb_count == 0 || bb_count > 32 || !(4..=128).contains(&inst_count) {
+    if bb_count == 0 || bb_count > 32 || !(4..=max_insts).contains(&inst_count) {
         return 0;
     }
     switches * 40
@@ -400,7 +400,8 @@ fn transform_with_options(
             }
             continue;
         }
-        let score = function_priority_score(&function);
+        let max_insts = if opaque_dispatch { 320 } else { 128 };
+        let score = function_priority_score(&function, max_insts);
         candidates.push((score, orig_idx, function));
     }
     if opaque_dispatch {
@@ -5960,6 +5961,94 @@ exit:
                     (u32::MAX, 0x5555_aaaa, 19),
                 ] {
                     assert_eq!(obf_fn.call(a, b, n), ref_fn.call(a, b, n));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_supports_freeze_and_expanded_post_array_budget() {
+        // Build a ~170-instruction function (>128 legacy cap, <=320 opaque cap)
+        // that includes freeze instructions (as emitted by Goubin B2A / select
+        // array decoding) and verify it virtualizes cleanly under
+        // --vm-opaque-dispatch while legacy --virtualize still rejects it.
+        let mut body = String::from("  %f0 = freeze i32 %x\n  %s0 = xor i32 %f0, %y\n");
+        let mut prev = "%s0".to_string();
+        for i in 1..=55u32 {
+            let a = format!("%a{i}");
+            let b = format!("%b{i}");
+            let c = format!("%c{i}");
+            let k1 = i.wrapping_mul(0x9e37_79b9) | 1;
+            let k2 = i.wrapping_mul(0x85eb_ca6b) ^ 0x1234_5678;
+            body.push_str(&format!(
+                "  {a} = add i32 {prev}, {k1}\n  {b} = xor i32 {a}, {k2}\n  {c} = mul i32 {b}, 2654435761\n"
+            ));
+            prev = c;
+        }
+        let ir = format!(
+            "define i32 @post_array_big(i32 %x, i32 %y) nounwind {{\nentry:\n{body}  ret i32 {prev}\n}}\n"
+        );
+
+        let context = Context::create();
+        let plain_mod = parse(&context, &ir);
+        util::set_native_test_target(&plain_mod);
+
+        // Legacy non-opaque VM must reject (>128 instructions).
+        let mut legacy_mod = plain_mod.clone();
+        let mut legacy_counts = Counts::default();
+        let legacy_stats = transform_with_options(
+            &mut legacy_mod,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut legacy_counts),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy_stats.functions, 0);
+        assert_eq!(
+            legacy_counts.skip_reasons.get("instruction_budget"),
+            Some(&1)
+        );
+
+        // Opaque-dispatch VM virtualizes it, compacts pre-color slots <= MAX_REGISTERS,
+        // and preserves exact semantics at -O0 and -O3.
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let plain_run = plain_mod.clone();
+            let plain_engine = plain_run.create_jit_execution_engine(opt).unwrap();
+            let mut obf_mod = plain_mod.clone();
+            let stats = transform_with_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(
+                stats.register_slots <= MAX_REGISTERS,
+                "compacted slots {} must stay <= {}",
+                stats.register_slots,
+                MAX_REGISTERS
+            );
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type Fn2 = unsafe extern "C" fn(u32, u32) -> u32;
+                let ref_fn = plain_engine.get_function::<Fn2>("post_array_big").unwrap();
+                let obf_fn = obf_engine.get_function::<Fn2>("post_array_big").unwrap();
+                for &(x, y) in &[
+                    (0u32, 0u32),
+                    (1, 2),
+                    (0x1357_9bdf, 0x2468_ace0),
+                    (u32::MAX, 0xdead_beef),
+                ] {
+                    assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
                 }
             }
         }

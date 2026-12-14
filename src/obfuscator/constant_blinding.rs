@@ -1759,4 +1759,61 @@ entry:
         assert!(after_icmp.contains("@__lyra_pf_check"));
         m.verify().unwrap();
     }
+
+    #[test]
+    fn merge_entry_and_flattened_selector_icmps_and_mba_trivial_icmps_skip_rsa512() {
+        let ir = r#"
+            define internal i32 @lyra.merged.test(i32 %lyra.merge.sel, i32 %x) #0 {
+            lyra.merge.entry:
+                %lyra.arg.dec.xor = xor i32 %lyra.merge.sel, 111111111
+                %lyra.arg.dec = mul i32 %lyra.arg.dec.xor, 222222223
+                %sel_slot = alloca i32, align 4
+                store i32 %lyra.arg.dec, ptr %sel_slot, align 4
+                %entry_cmp = icmp eq i32 %lyra.arg.dec, 77777771
+                br i1 %entry_cmp, label %arm0, label %dispatch
+            dispatch:
+                %reloaded = load i32, ptr %sel_slot, align 4
+                %flat_cmp = icmp eq i32 %reloaded, 88888882
+                br i1 %flat_cmp, label %arm1, label %done
+            arm0:
+                %user_cmp = icmp eq i32 %x, 99999993
+                %r0 = zext i1 %user_cmp to i32
+                ret i32 %r0
+            arm1:
+                ret i32 7
+            done:
+                ret i32 0
+            }
+
+            define i32 @mba_trivial_vs_secret(i32 noundef %rounds, i32 noundef %key) {
+            entry:
+                %zero = icmp eq i32 %rounds, 0
+                br i1 %zero, label %early, label %check
+            early:
+                ret i32 0
+            check:
+                %secret = icmp eq i32 %key, 2083629541
+                %r = zext i1 %secret to i32
+                ret i32 %r
+            }
+            attributes #0 = { noinline "lyra.merge" }
+        "#;
+        let context = Context::create();
+        let mut m = parse(&context, ir);
+        util::set_native_test_target(&m);
+
+        // Run --mba-nonlinear first so `rounds == 0` becomes `P(rounds) == P(0)`
+        // tagged with `!lyra.synthetic_icmp`, while `key == 2083629541` stays eligible.
+        crate::obfuscator::nonlinear_mba::apply(&context, &mut m).unwrap();
+        let icmp_stats = transform_icmp(&mut m, &mut StdRng::seed_from_u64(42)).unwrap();
+        // Exactly 2 RSA-512 sites: user_cmp (99999993) in arm0 and secret (2083629541)
+        // in mba_trivial_vs_secret. Neither lyra.merge dispatcher icmp nor rounds==0
+        // may trigger RSA-512.
+        assert_eq!(icmp_stats.sites_transformed, 2);
+        let after = m.print_to_string().to_string();
+        assert!(after.contains("77777771"));
+        assert!(after.contains("88888882"));
+        assert!(!after.contains("99999993"));
+        m.verify().unwrap();
+    }
 }
