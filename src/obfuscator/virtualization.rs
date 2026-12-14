@@ -4456,6 +4456,11 @@ entry:
 define i32 @vm_eq_check(i32 noundef %x, i64 noundef %y) {
 entry:
   %a = xor i32 %x, 1234567
+  %small = icmp eq i32 %x, 42
+  br i1 %small, label %small_hit, label %check_large
+small_hit:
+  ret i32 13
+check_large:
   %eq32 = icmp eq i32 %a, 987654321
   br i1 %eq32, label %hit, label %miss
 hit:
@@ -4490,7 +4495,11 @@ miss:
             let text = obf.print_to_string().to_string();
             assert!(
                 text.contains("vm.icmp.cubic"),
-                "expected Rivest cubic permutation icmp in VM handler (sup={sup}): {text}"
+                "expected Rivest cubic permutation icmp for small constant in VM handler (sup={sup}): {text}"
+            );
+            assert!(
+                text.contains("@__lyra_pf_check"),
+                "expected RSA-512 point-function helper for non-trivial constants (sup={sup}): {text}"
             );
             assert!(
                 text.contains("indirectbr ptr"),
@@ -4504,7 +4513,7 @@ miss:
                 let ref_fn = plain_engine.get_function::<FnTy>("vm_eq_check").unwrap();
                 let obf_fn = engine.get_function::<FnTy>("vm_eq_check").unwrap();
                 let hit_x = 987654321u32 ^ 1234567u32;
-                for x in [0u32, 1, hit_x ^ 1, hit_x, u32::MAX] {
+                for x in [0u32, 1, 42, hit_x ^ 1, hit_x, u32::MAX] {
                     for y in [0u64, 424242424241, 424242424242, 424242424243, u64::MAX] {
                         assert_eq!(
                             obf_fn.call(x, y),
@@ -4895,8 +4904,8 @@ attributes #0 = { nounwind memory(none) willreturn }
             "missing invocation-dynamic nonce address permutation: {func_ir}"
         );
         assert!(
-            func_ir.contains("vm.icmp.cubic"),
-            "missing cubic equality comparison inside fused handler: {func_ir}"
+            func_ir.contains("@__lyra_pf_check"),
+            "missing RSA-512 point-function check inside fused handler: {func_ir}"
         );
         assert!(
             !func_ir.contains("llvm.memset"),
@@ -5215,6 +5224,204 @@ entry:
                     for y in [0u32, 7, 0x12345678, u32::MAX] {
                         assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_dispatch_rsa_point_function_exactness_determinism_and_diversity() {
+        let ir = r#"
+define i32 @pf_multi_check(i32 noundef %a, i64 noundef %b, i32 noundef %c) memory(none) {
+entry:
+  %sm0 = icmp eq i32 %c, 0
+  br i1 %sm0, label %ret_sm, label %chk_neg
+chk_neg:
+  %sm1 = icmp eq i32 %c, -1
+  br i1 %sm1, label %ret_neg, label %chk_a
+chk_a:
+  %a1 = add i32 %a, 19
+  %eq32 = icmp eq i32 %a1, 2083629541
+  br i1 %eq32, label %chk_b, label %chk_alt
+chk_alt:
+  %ne32 = icmp ne i32 %a1, 1266864399
+  %alt_res = select i1 %ne32, i32 3, i32 77
+  ret i32 %alt_res
+chk_b:
+  %b1 = xor i64 %b, 11400714819323198485
+  %eq64 = icmp eq i64 %b1, -7255824250732358129
+  br i1 %eq64, label %hit64, label %chk_b_ne
+chk_b_ne:
+  %ne64 = icmp ne i64 %b, -2401053088876216594
+  %res = select i1 %ne64, i32 11, i32 55
+  ret i32 %res
+hit64:
+  ret i32 999
+ret_sm:
+  ret i32 1
+ret_neg:
+  ret i32 2
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        // Determinism and seed diversity.
+        let run_seed = |s: u64| -> String {
+            let mut m = parse(&context, ir);
+            util::set_native_test_target(&m);
+            let st = transform_with_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(s),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(m.verify().is_ok());
+            m.print_to_string().to_string()
+        };
+        let ir42a = run_seed(42);
+        let ir42b = run_seed(42);
+        let ir7 = run_seed(7);
+        assert_eq!(
+            ir42a, ir42b,
+            "RSA point-function generation must be deterministic"
+        );
+        assert_ne!(
+            ir42a, ir7,
+            "distinct seeds must generate distinct RSA moduli"
+        );
+
+        // Exactly 4 non-trivial constants -> 4 distinct [33 x i64] tables; small 0/-1 use Klimov-Shamir.
+        for idx in 0..4 {
+            assert!(
+                ir42a.contains(&format!("pf_multi_check.lyra.pf.{idx}")),
+                "missing table {idx}"
+            );
+        }
+        assert!(
+            !ir42a.contains("pf_multi_check.lyra.pf.4"),
+            "small constants 0 and -1 must not allocate RSA point-function tables"
+        );
+        assert!(
+            ir42a.contains("vm.bij.ks1"),
+            "small constants must retain fast Klimov-Shamir folding"
+        );
+        assert!(
+            ir42a.contains("define internal i1 @__lyra_pf_check("),
+            "missing shared internal RSA point-function helper"
+        );
+        for leaked in [
+            "2083629541",
+            "1266864399",
+            "-7255824250732358129",
+            "-2401053088876216594",
+        ] {
+            assert!(
+                !ir42a.contains(leaked),
+                "target constant {leaked} must not appear in plaintext IR"
+            );
+        }
+        // Check all 4 parameter tables in the same function are pairwise distinct.
+        let tables: Vec<&str> = ir42a
+            .lines()
+            .filter(|l| l.contains(".lyra.pf.") && l.contains("[33 x i64]"))
+            .collect();
+        assert_eq!(tables.len(), 4);
+        let uniq: std::collections::HashSet<&str> = tables
+            .iter()
+            .map(|l| l.split("[33 x i64]").nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            uniq.len(),
+            4,
+            "each site must have an independent RSA modulus"
+        );
+
+        // Verify opaque_symbols renames __lyra_pf_check and all .lyra.pf.* tables cleanly.
+        {
+            let mut m = parse(&context, ir);
+            util::set_native_test_target(&m);
+            transform_with_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            crate::obfuscator::opaque_symbols::apply(&context, &mut m).unwrap();
+            assert!(m.verify().is_ok());
+            let renamed = m.print_to_string().to_string();
+            assert!(!renamed.contains("__lyra_pf_check"));
+            assert!(!renamed.contains(".lyra.pf."));
+        }
+
+        // Execute JIT at -O0 and -O3 across exact hits, every single-bit flip, and extremes.
+        let hit_a = 2083629541u32.wrapping_sub(19);
+        let alt_a = 1266864399u32.wrapping_sub(19);
+        let hit_b = 0x9b4e21c75a83d60fu64 ^ 0x9e3779b97f4a7c15u64;
+        let ne_b = 0xdeadbeefcafebabeu64;
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            transform_with_options(
+                &mut obf,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = obf.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type CheckFn = unsafe extern "C" fn(u32, u64, u32) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<CheckFn>("pf_multi_check")
+                    .unwrap();
+                let obf_fn = engine.get_function::<CheckFn>("pf_multi_check").unwrap();
+                // Exact hits and small-constant branches
+                for (a, b, c) in [
+                    (0, 0, 0),
+                    (0, 0, u32::MAX),
+                    (hit_a, hit_b, 5),
+                    (hit_a, ne_b, 5),
+                    (hit_a, 0, 5),
+                    (alt_a, 0, 5),
+                    (u32::MAX, u64::MAX, 5),
+                ] {
+                    assert_eq!(obf_fn.call(a, b, c), ref_fn.call(a, b, c));
+                }
+                // Exhaustive single-bit flips around hit_a (32 bits) and hit_b (64 bits)
+                for bit in 0..32u32 {
+                    let a_flip = hit_a ^ (1u32 << bit);
+                    assert_eq!(obf_fn.call(a_flip, hit_b, 5), ref_fn.call(a_flip, hit_b, 5));
+                    let alt_flip = alt_a ^ (1u32 << bit);
+                    assert_eq!(obf_fn.call(alt_flip, 0, 5), ref_fn.call(alt_flip, 0, 5));
+                }
+                for bit in 0..64u32 {
+                    let b_flip = hit_b ^ (1u64 << bit);
+                    assert_eq!(obf_fn.call(hit_a, b_flip, 5), ref_fn.call(hit_a, b_flip, 5));
+                    let ne_flip = ne_b ^ (1u64 << bit);
+                    assert_eq!(
+                        obf_fn.call(hit_a, ne_flip, 5),
+                        ref_fn.call(hit_a, ne_flip, 5)
+                    );
                 }
             }
         }

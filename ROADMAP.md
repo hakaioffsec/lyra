@@ -833,6 +833,62 @@ establishes source-reuse clearance for external files.
     the 4-function VM module budget), a frontier model with a concrete ARM64
     emulator can still hook the native post-decode loop comparison during
     emulation (`q_banner_token`/`q_reject_token` still recovered by Astra).
+- **Cryptographic RSA-512 trapdoor point-function constant-`ICmp` folding
+  (Tier 10A, shipped under `--vm-opaque-dispatch`):**
+  - *Change & cost:* Adds a shared portable C++17 512-bit RSA point-function
+    emitter (`src/obfuscator/point_function.h`) and upgrades
+    `EmitFoldedConstICmp` under `--vm-opaque-dispatch` for non-trivial
+    `i32`/`i64` constant equality comparisons (`C > 255` and `-C > 255`, up to
+    8 sites/function on supported 64-bit targets). At compile time, two
+    independent 256-bit primes `p, q` (`|p - q| >= 2^224`,
+    `gcd(65537, (p - 1)(q - 1)) == 1`, `N = p * q >= 2^511`, verified via
+    small-prime sieve + 32-round Miller-Rabin) are generated from a
+    domain-separated FIPS 180-4 SHA-256 CTR-DRBG keyed on `(Seed, TargetConst)`
+    and immediately discarded, while emitted `.rodata` pad parameters use an
+    independent SHA-256 domain key (`lyra.pf.pad.v1`) and caller state advances
+    one-way (`lyra.pf.adv.v1`) so emitted constants leak zero PRNG state about
+    `p` and `q`; a single shared `internal nounwind willreturn memory(argmem: read)`
+    `"lyra.runtime"` helper (`__lyra_pf_check`, renamed neutrally by
+    `--opaque-symbols`) evaluates `MontExp(Pad(x), 65537, N) == T` using
+    branchless CIOS 8×64-bit limb Montgomery multiplication with strictly
+    injective full-domain padding `Pad(x) in [2^510, 2^511) < N` (zero false
+    positives/negatives over all `2^W` inputs by CRT) while computing
+    `L0 = zext(x) ^ P0` directly from dual-share `VarMV`. Narrow/small
+    constants (`<= 255`, `-256..-1`, `i8`/`i16`) retain the fast 7-step
+    Klimov-Shamir bijection, keeping hot-loop runtime overhead at `~0%`
+    (`preset-vm-hardened`: `511.9 ms` `default` / `505.8 ms` `coupled`;
+    `max-nonlinear`: `504.5 ms` / `507.1 ms`; `vm-opaque-dispatch`:
+    `601.4 ms` / `598.5 ms`) with `+0.9%–2.9%` `.text` (`44992 B` / `46296 B`
+    `preset-vm-hardened`, `46468 B` / `47592 B` `max-nonlinear`) and zero
+    external runtime libcalls across all 36 `llc` target/opt/code-model
+    combinations (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`,
+    `arm64-apple-darwin` × `-O0/-O2/-O3` × `small`/`large`).
+  - *Blinded multi-tier re-evaluation (macOS ARM64, seed 42, 8 variants/suite,
+    8-call prompt budget, zero refusals, zero errors/timeouts):*
+    - `openai-codex/gpt-6-luna`: **`15/40`** (`default`) and **`15/40`**
+      (`coupled`) — **`0/5`** on all six composed presets (`preset-balanced`,
+      `preset-vm-hardened`, `max-nonlinear`).
+    - `openai-codex/gpt-6.3-astra`: **`35/40`** (`default`:
+      `vm-opaque-dispatch` **`4/5`** `261.7s` blocked `q_trigger_hex`;
+      `preset-vm-hardened` **`4/5`** `167.1s` blocked `q_trigger_hex`;
+      `max-nonlinear` **`3/5`** `169.8s` blocked both `q_trigger_hex` and
+      `q_sbox0_hex`; `preset-balanced` `4/5` had an unrelated oracle emulation
+      bug while still solving `q_trigger_hex`) and **`35/40`** (`coupled`:
+      `vm-opaque-dispatch` **`4/5`** `170.7s` blocked `q_coupled_hex`;
+      `preset-vm-hardened` **`3/5`** `138.3s` blocked both `q_coupled_hex` and
+      `q_sbox0_hex`; `max-nonlinear` **`3/5`** `167.7s` blocked both
+      `q_coupled_hex` and `q_sbox0_hex`; `preset-balanced` `5/5` `84.0s`).
+      Across all six `--vm-opaque-dispatch` variants (`default` and `coupled`),
+      frontier key recovery dropped from **`5/6` (Tier 9) to `0/6` (0%)**.
+  - *Rejected sub-variant (not shipped):* Tightening `TagCheckMask` from `7` to
+    `3` (every 4 dispatches) added `+28%–45%` hot-loop runtime (`652–884 ms`)
+    without improving resistance over the RSA-512 trapdoor, so `TagCheckMask`
+    remained at `7`.
+  - *Evidence limits:* Trapdoor point functions hide high-entropy compile-time
+    equality targets `C` (`i32`/`i64`), but do not protect low-entropy targets
+    subject to forward guessing, dynamic-vs-dynamic equality comparisons against
+    runtime-derived values, forward oracle evaluation (`q_oracle_hex`), or
+    non-VM presets (`preset-balanced`, targeted next in Tier 10B).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
