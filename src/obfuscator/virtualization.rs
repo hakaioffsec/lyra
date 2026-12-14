@@ -276,6 +276,97 @@ fn is_excluded_internal_helper(
     false
 }
 
+/// Deterministic structural complexity score used to prioritize functions under
+/// the bounded `MAX_FUNCTIONS = 4` VM budget so complex dispatch, validation,
+/// and stateful loops are not crowded out by tiny straight-line utility helpers.
+/// Ties break strictly by original module order.
+fn function_priority_score(function: &FunctionValue<'_>) -> u64 {
+    use inkwell::values::{BasicValueEnum, InstructionOpcode, Operand};
+
+    let mut bb_count = 0u64;
+    let mut inst_count = 0u64;
+    let mut switches = 0u64;
+    let mut switch_cases = 0u64;
+    let mut rich_cmps = 0u64;
+    let mut cond_branches = 0u64;
+    let mut calls = 0u64;
+
+    for bb in function.get_basic_blocks() {
+        bb_count += 1;
+        for inst in bb.get_instructions() {
+            inst_count += 1;
+            match inst.get_opcode() {
+                InstructionOpcode::Switch => {
+                    switches += 1;
+                    let ops = u64::from(inst.get_num_operands());
+                    if ops >= 2 {
+                        switch_cases += (ops - 2) / 2;
+                    }
+                }
+                InstructionOpcode::CondBr => {
+                    cond_branches += 1;
+                }
+                InstructionOpcode::ICmp => {
+                    if let Some(pred) = inst.get_icmp_predicate() {
+                        if matches!(pred, inkwell::IntPredicate::EQ | inkwell::IntPredicate::NE) {
+                            let op0 = match inst.get_operand(0) {
+                                Some(Operand::Value(v)) => Some(v),
+                                _ => None,
+                            };
+                            let op1 = match inst.get_operand(1) {
+                                Some(Operand::Value(v)) => Some(v),
+                                _ => None,
+                            };
+                            let is_nontrivial_const = |v: Option<BasicValueEnum<'_>>| -> bool {
+                                if let Some(BasicValueEnum::IntValue(iv)) = v {
+                                    if let Some(raw) = iv.get_zero_extended_constant() {
+                                        let bw = iv.get_type().get_bit_width();
+                                        if bw == 32 || bw == 64 {
+                                            let mask = if bw == 64 {
+                                                u64::MAX
+                                            } else {
+                                                u64::from(u32::MAX)
+                                            };
+                                            let x = raw & mask;
+                                            let neg = (!x).wrapping_add(1) & mask;
+                                            return x > 255 && neg > 255;
+                                        }
+                                    }
+                                }
+                                false
+                            };
+                            let is_const = |v: Option<BasicValueEnum<'_>>| -> bool {
+                                matches!(v, Some(BasicValueEnum::IntValue(iv)) if iv.is_const())
+                            };
+                            if is_nontrivial_const(op0)
+                                || is_nontrivial_const(op1)
+                                || (!is_const(op0) && !is_const(op1))
+                            {
+                                rich_cmps += 1;
+                            }
+                        }
+                    }
+                }
+                InstructionOpcode::Call => {
+                    calls += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if bb_count == 0 || bb_count > 32 || !(4..=128).contains(&inst_count) {
+        return 0;
+    }
+    switches * 40
+        + switch_cases.min(16) * 10
+        + rich_cmps.min(16) * 25
+        + cond_branches.min(16) * 15
+        + bb_count.min(32) * 8
+        + calls.min(8) * 10
+        + inst_count
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transform_with_options(
     module: &mut Module<'_>,
@@ -289,20 +380,35 @@ fn transform_with_options(
 ) -> Result<Stats> {
     let mut total = Stats::default();
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
-    // The bridge deletes its temporary candidate before returning, so no
-    // module-sized function snapshot or live instruction wrappers are needed.
-    for function in module.get_functions() {
+    // Prioritize eligible defined functions by deterministic structural
+    // complexity (breaking ties by original module order) before applying the
+    // bounded MAX_FUNCTIONS = 4 cap. Excluded functions are recorded first so
+    // exclusion statistics stay independent of priority ordering.
+    let mut candidates: Vec<(u64, usize, FunctionValue<'_>)> = Vec::new();
+    for (orig_idx, function) in module.get_functions().enumerate() {
         if function.count_basic_blocks() == 0 {
             continue;
         }
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
-        let skip = if util::should_skip_function(&function)
+        if util::should_skip_function(&function)
             || is_excluded_internal_helper(&function, &ctor_dtor_fns)
         {
-            Some("function_exclusion")
-        } else if total.functions == MAX_FUNCTIONS {
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.skip("function_exclusion", 1);
+            }
+            continue;
+        }
+        let score = function_priority_score(&function);
+        candidates.push((score, orig_idx, function));
+    }
+    if opaque_dispatch {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    for (_, _, function) in candidates {
+        let skip = if total.functions == MAX_FUNCTIONS {
             Some("module_budget")
         } else {
             let mut stats = VirtualizationStats::default();
@@ -408,7 +514,7 @@ fn transform_with_options(
                         && stats.blinded_vm_constants
                             <= if keyed_bytecode {
                                 if opaque_dispatch {
-                                    stats.register_slots + stats.handlers
+                                    stats.register_slots + stats.handlers + stats.switch_cases
                                 } else {
                                     stats.register_slots
                                 }
@@ -5544,6 +5650,316 @@ exit:
                     (0xdead_beef_cafe_babe, 64),
                 ] {
                     assert_eq!(obf_fn.call(x, n), ref_fn.call(x, n));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_folds_nontrivial_switch_cases_into_rsa512_point_functions() {
+        let ir = r#"
+            define i32 @vm_switch_pf(i64 noundef %cmd, i32 noundef %sub) #0 {
+            entry:
+                switch i64 %cmd, label %def_outer [
+                    i64 -8014060559394316584, label %arm_target
+                    i64 881034410676174282, label %arm_alt
+                    i64 3, label %arm_small
+                ]
+            arm_target:
+                switch i32 %sub, label %def_inner [
+                    i32 341197656, label %hit
+                    i32 1688341424, label %inner_alt
+                    i32 7, label %inner_small
+                ]
+            hit:
+                ret i32 777
+            inner_alt:
+                %a = xor i32 %sub, 19
+                ret i32 %a
+            inner_small:
+                %b = add i32 %sub, 100
+                ret i32 %b
+            def_inner:
+                ret i32 -1
+            arm_alt:
+                %c = add i32 %sub, 42
+                ret i32 %c
+            arm_small:
+                %d = xor i32 %sub, 55
+                ret i32 %d
+            def_outer:
+                %t = trunc i64 %cmd to i32
+                %e = xor i32 %t, %sub
+                ret i32 %e
+            }
+            attributes #0 = { nounwind memory(none) }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert_eq!((stats.switches, stats.switch_cases), (2, 6));
+        let full_ir = obf.print_to_string().to_string();
+        assert!(full_ir.contains("@__lyra_pf_check"));
+        assert!(full_ir.contains(".lyra.pf.swtbl"));
+        assert!(full_ir.contains(".lyra.pf.swp0"));
+        // Non-trivial switch case targets must vanish from IR/bytecode.
+        assert!(!full_ir.contains("-8014060559394316584"));
+        assert!(!full_ir.contains("881034410676174282"));
+        assert!(!full_ir.contains("341197656"));
+        assert!(!full_ir.contains("1688341424"));
+        let fn_ir = body(&obf, "vm_switch_pf");
+        assert!(fn_ir.contains("vm.pf.sw.eq"));
+        assert!(
+            !fn_ir.contains("llvm.memset") && !fn_ir.contains("llvm.memcpy"),
+            "memory(none) purity violated: {fn_ir}"
+        );
+
+        // Verify opaque_symbols renames __lyra_pf_check and .lyra.pf.sw* globals cleanly.
+        {
+            let mut renamed_mod = obf.clone();
+            super::super::opaque_symbols::apply(&context, &mut renamed_mod).unwrap();
+            renamed_mod.verify().unwrap();
+            let renamed = renamed_mod.print_to_string().to_string();
+            assert!(!renamed.contains("__lyra_pf_check"));
+            assert!(!renamed.contains(".lyra.pf.swtbl"));
+            assert!(!renamed.contains(".lyra.pf.swp0"));
+        }
+
+        const CMD_HIT: u64 = 0x90c8_57eb_575b_5ed8;
+        const CMD_ALT: u64 = 0x0c3a_0fca_b68e_3dca;
+        const SUB_HIT: u32 = 0x1456_4358;
+        const SUB_ALT: u32 = 0x64a2_0bb0;
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_mod = parse(&context, ir);
+            util::set_native_test_target(&run_mod);
+            transform_with_options(
+                &mut run_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let engine = run_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type SwFn = unsafe extern "C" fn(u64, u32) -> i32;
+                let ref_fn = plain_engine.get_function::<SwFn>("vm_switch_pf").unwrap();
+                let obf_fn = engine.get_function::<SwFn>("vm_switch_pf").unwrap();
+                for &(cmd, sub) in &[
+                    (CMD_HIT, SUB_HIT),
+                    (CMD_HIT, SUB_ALT),
+                    (CMD_HIT, 7),
+                    (CMD_HIT, 99),
+                    (CMD_ALT, SUB_HIT),
+                    (3, 123),
+                    (0, 0),
+                    (u64::MAX, u32::MAX),
+                ] {
+                    assert_eq!(obf_fn.call(cmd, sub), ref_fn.call(cmd, sub));
+                }
+                for bit in 0..64u32 {
+                    let flipped = CMD_HIT ^ (1u64 << bit);
+                    assert_eq!(obf_fn.call(flipped, SUB_HIT), ref_fn.call(flipped, SUB_HIT));
+                }
+                for bit in 0..32u32 {
+                    let flipped = SUB_HIT ^ (1u32 << bit);
+                    assert_eq!(obf_fn.call(CMD_HIT, flipped), ref_fn.call(CMD_HIT, flipped));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_prioritizes_complex_functions_over_noise_helpers() {
+        let ir = r#"
+            define i32 @noise_a(i32 noundef %x) {
+            entry:
+                %a = xor i32 %x, 999
+                %b = add i32 %a, 7
+                %c = xor i32 %b, 13
+                ret i32 %c
+            }
+            define i32 @noise_b(i32 noundef %x) {
+            entry:
+                %a = mul i32 %x, 31
+                %b = add i32 %a, 11
+                %c = xor i32 %b, 29
+                ret i32 %c
+            }
+            define i32 @core_switch(i32 noundef %x) {
+            entry:
+                switch i32 %x, label %def [
+                    i32 100001, label %a
+                    i32 200002, label %b
+                ]
+            a:
+                ret i32 1
+            b:
+                ret i32 2
+            def:
+                ret i32 0
+            }
+            define i32 @core_branch_1(i32 noundef %x, i32 noundef %y) {
+            entry:
+                %c = icmp eq i32 %x, %y
+                br i1 %c, label %t, label %f
+            t:
+                %r1 = add i32 %x, 5
+                ret i32 %r1
+            f:
+                %r2 = xor i32 %y, 9
+                ret i32 %r2
+            }
+            define i32 @core_branch_2(i32 noundef %x, i32 noundef %y) {
+            entry:
+                %c = icmp ne i32 %x, 1234567
+                br i1 %c, label %t, label %f
+            t:
+                %r1 = mul i32 %x, 3
+                ret i32 %r1
+            f:
+                %r2 = sub i32 %y, 1
+                ret i32 %r2
+            }
+            define i32 @core_branch_3(i32 noundef %x, i32 noundef %y) {
+            entry:
+                %c = icmp eq i32 %x, 7654321
+                br i1 %c, label %t, label %f
+            t:
+                %r1 = xor i32 %x, %y
+                ret i32 %r1
+            f:
+                %r2 = add i32 %x, %y
+                ret i32 %r2
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut counts = Counts::default();
+        let stats = transform_with_options(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, MAX_FUNCTIONS);
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
+        for name in [
+            "core_switch",
+            "core_branch_1",
+            "core_branch_2",
+            "core_branch_3",
+        ] {
+            assert!(
+                module
+                    .get_function(name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{name} should be prioritized over tiny noise helpers"
+            );
+        }
+        for name in ["noise_a", "noise_b"] {
+            assert!(
+                module
+                    .get_function(name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{name} should be skipped in favor of complex functions"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_copy_jump_and_register_coloring_preserve_cyclic_phis() {
+        // Contains BOTH a cyclic PHI swap (%a, %b = %b, %a) AND non-conflicting
+        // multi-temporary chains so register coloring and CopyJump are both exercised.
+        let ir = r#"
+            define i32 @cyclic_phi_loop(i32 noundef %a0, i32 noundef %b0, i32 noundef %n) {
+            entry:
+                %z = icmp eq i32 %n, 0
+                br i1 %z, label %done, label %loop
+            loop:
+                %a = phi i32 [ %a0, %entry ], [ %b, %body ]
+                %b = phi i32 [ %b0, %entry ], [ %next_b, %body ]
+                %i = phi i32 [ 0, %entry ], [ %i1, %body ]
+                br label %body
+            body:
+                %t0 = xor i32 %a, 12345
+                %t1 = add i32 %t0, %b
+                %t2 = mul i32 %t1, 17
+                %t3 = xor i32 %t2, %i
+                %next_b = add i32 %t3, %a
+                %i1 = add i32 %i, 1
+                %cont = icmp ult i32 %i1, %n
+                br i1 %cont, label %loop, label %done
+            done:
+                %res = phi i32 [ %a0, %entry ], [ %next_b, %body ]
+                ret i32 %res
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_mod = parse(&context, ir);
+            util::set_native_test_target(&run_mod);
+            let stats = transform_with_options(
+                &mut run_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            let engine = run_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type LoopFn = unsafe extern "C" fn(u32, u32, u32) -> u32;
+                let ref_fn = plain_engine
+                    .get_function::<LoopFn>("cyclic_phi_loop")
+                    .unwrap();
+                let obf_fn = engine.get_function::<LoopFn>("cyclic_phi_loop").unwrap();
+                for &(a, b, n) in &[
+                    (0u32, 0u32, 0u32),
+                    (1, 2, 1),
+                    (1, 2, 2),
+                    (0x1357_9bdf, 0x2468_ace0, 7),
+                    (u32::MAX, 0x5555_aaaa, 19),
+                ] {
+                    assert_eq!(obf_fn.call(a, b, n), ref_fn.call(a, b, n));
                 }
             }
         }
