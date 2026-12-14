@@ -101,6 +101,7 @@ fn retained(function: FunctionValue<'_>, marker: u32) -> usize {
         .count()
 }
 
+#[cfg(test)]
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
     apply_with_options(context, module, false)
 }

@@ -531,10 +531,18 @@ and/or `--vm-keyed-bytecode` to encode every bytecode record word with a
 per-PC/per-word key and blind scalar VM integer constants via pure register barriers,
 plus `--vm-opaque-dispatch` (requiring `--vm-keyed-bytecode`) to shuffle physical
 bytecode slots, replace sequential `PC + 1` increments with a keyed transition table
-and affine-encoded PCs, and remap dispatched opcodes through barriered affine
-transforms.
+and affine-encoded PCs, dispatch handlers via `indirectbr` jump tables with
+branchless PC selection and cubic equality comparisons, couple per-slot register
+storage (`X = (x ^ B) * A`) to Feistel-hashed dynamic nonces under invocation-dynamic
+nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs in a
+dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructions`),
+initialize constant pools through keyed tables, fold constant equality comparisons
+through a 7-step Klimov-Shamir bijection, and mix periodic keyed register-file tag
+checks into dispatch (with volatile stack scrubbing on effectful returns and pure
+loops on `memory(none)` functions).
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
+None of these modifiers guarantee runtime secrecy or prevent white-box emulation.
 With `--string-enc`, repeat `--wide-string-global NAME` to add eligible UTF-16/
 UTF-32 storage by exact LLVM global name. In a profile, enable `string-enc` in
 `passes` and list names in `wide-string-globals`. This adds wide arrays to normal

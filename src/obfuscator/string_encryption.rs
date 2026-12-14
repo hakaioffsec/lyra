@@ -2466,7 +2466,7 @@ mod tests {
             apply(&context, &mut module, &[]).unwrap();
             units.push(module);
         }
-        let mut linked = units.remove(0);
+        let linked = units.remove(0);
         linked.link_in_module(units.pop().unwrap()).unwrap();
         linked.verify().unwrap();
         let canonical = linked.get_global("inline_text").unwrap();

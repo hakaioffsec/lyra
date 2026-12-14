@@ -179,6 +179,7 @@ fn reason(code: u32) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
     apply_with_options(context, module, false)
 }
