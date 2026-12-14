@@ -975,6 +975,48 @@ establishes source-reuse clearance for external files.
     do not prevent concrete forward execution of black-box oracles
     (`q_oracle_hex`) or bytewise emulation of non-VM token loops
     (`heldout_token_check`).
+- **Exact RSA-512 byte-slice (`memcmp`/`bcmp`), multi-word/`i128` `OR`-tree, and
+  loop-free `switch` case protection (Tier 12, extending `--constant-blind-icmp`):**
+  - *Change & cost:* Extends `point_function.h` and `point_function.cpp` with a
+    shared `memory(argmem: read) nounwind willreturn noinline "lyra.runtime"`
+    helper `@__lyra_pf_memeq` (packing `4..56` bytes / up to 448 bits directly
+    into `[2^510, 2^511) < N_rsa` with mathematically zero false positives) and
+    covers three additional real-world constant-equality patterns under
+    `--constant-blind-icmp` (no new flags, unchanged pipeline costs for code
+    without these patterns):
+    1. Loop-free `memcmp`/`bcmp` `== 0`/`!= 0` calls against non-trivial 4–56
+       byte constant arrays (running before `--string-enc` and erasing dead
+       discardable-if-unused secret globals completely from `.rodata` on Linux,
+       macOS, and Windows MSVC).
+    2. Loop-free multi-word / `i128` `OR`-trees (`(x_0 ^ C_0) | ... | (x_{k-1}
+       ^ C_{k-1}) ==/!= 0`, `<= 7` `i64` words) and direct `i128` constant
+       equality — covering Clang/Rust `-O2` `ExpandMemCmp` (`i64` chains on
+       ARM64 and `i128` chains on x86-64 Linux/Windows) and Rust `u128`/struct
+       comparisons while erasing dead `xor`/`or` secret chunks.
+    3. Loop-free `SwitchInst` non-trivial 32/64-bit cases (`<= 4` cases/switch,
+       sharing the per-function 8-site / module 16-site budget) with exact
+       duplicate-edge `PHINode` preservation.
+    Verified with zero external runtime libcalls (including zero `memcmp`/`bcmp`
+    or `__multi3`) across `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`,
+    and `arm64-apple-darwin` at `-O0`/`-O2`/`-O3` and `small`/`large` code
+    models.
+  - *Blinded A/B evaluation (`ab_fixture.c` with 32/64-bit `icmp`, 25-byte and
+    56-byte `memcmp` tokens, and 32-bit `switch` tag, macOS ARM64, seed 42,
+    8-call prompt budget, 600s cap, zero errors/timeouts):*
+    - `openai-codex/gpt-6-luna`: `2/5` (`plain`) -> `1/5` (Tier 11
+      `--preset balanced`, solving `q_sw_tag32_hex`) -> **`0/5`** (Tier 12
+      `--preset balanced`).
+    - `openai-codex/gpt-6.3-astra`: **`5/5`** (`plain`, `26.4s`, `3` calls) ->
+      **`3/5`** (Tier 11 `--preset balanced`, `181.8s`, immediately decoding
+      `q_tok25`, `q_tok56`, and `q_sw_tag32_hex`) -> **`0/5`** (Tier 12
+      `--preset balanced`, `373.1s`, `8/8` calls, blocking all five targets
+      without virtualization overhead).
+  - *Evidence limits:* Dictionary-known/textbook constants (such as MurmurHash3
+    finalizers or `0xdeadbeefcafebabe`) remain discoverable via forward
+    dictionary evaluation of the public RSA-512 check, as observed on an
+    intermediate fixture run before switching to high-entropy test targets.
+    Ordering `memcmp` uses (`< 0` / `> 0`), lengths outside `4..56` bytes,
+    all-identical byte patterns, and loop bodies remain intentionally excluded.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

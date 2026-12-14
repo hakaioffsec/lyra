@@ -177,8 +177,29 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
+    pub fn apply_constant_blind_memeq(&mut self) -> Result<constant_blinding::PointFunctionStats> {
+        constant_blinding::apply_memeq(&mut self.module)
+    }
+
+    #[cfg(test)]
     pub fn apply_constant_blinding(&mut self, fp: bool, icmp: bool) -> Result<()> {
         constant_blinding::apply_with_options(self.context, &mut self.module, fp, icmp)?;
+        Ok(())
+    }
+
+    pub fn apply_constant_blinding_with_pre_memeq(
+        &mut self,
+        fp: bool,
+        icmp: bool,
+        pre_memeq: constant_blinding::PointFunctionStats,
+    ) -> Result<()> {
+        constant_blinding::apply_with_options_and_pre_memeq(
+            self.context,
+            &mut self.module,
+            fp,
+            icmp,
+            pre_memeq,
+        )?;
         Ok(())
     }
 

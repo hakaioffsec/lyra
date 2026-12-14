@@ -28,14 +28,19 @@ const FP_MARKER: &str = "lyra.constant_blind_fp";
 const ICMP_MARKER: &str = "lyra.constant_blind_icmp";
 
 #[repr(C)]
-#[derive(Default)]
-struct PointFunctionStats {
-    functions_transformed: u64,
-    sites_transformed: u64,
-    instructions_added: u64,
+#[derive(Clone, Copy, Default)]
+pub struct PointFunctionStats {
+    pub functions_transformed: u64,
+    pub sites_transformed: u64,
+    pub instructions_added: u64,
 }
 
 unsafe extern "C" {
+    fn lyra_constant_blind_memeq_module(
+        module: llvm_sys::prelude::LLVMModuleRef,
+        seed: u64,
+        stats: *mut PointFunctionStats,
+    ) -> i32;
     fn lyra_constant_blind_icmp_module(
         module: llvm_sys::prelude::LLVMModuleRef,
         seed: u64,
@@ -105,15 +110,56 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     apply_with_options(context, module, false, false)
 }
 
+pub fn apply_memeq<'ctx>(module: &mut Module<'ctx>) -> Result<PointFunctionStats> {
+    let mut memeq_rng = seed::for_pass(
+        "constant_blinding_memeq",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let stats = transform_memeq(module, &mut memeq_rng)?;
+    if stats.sites_transformed > 0 {
+        println!(
+            "        Protected {} constant byte-slice equality comparison(s) in {} function(s) via RSA-512 point functions",
+            stats.sites_transformed, stats.functions_transformed
+        );
+    }
+    Ok(stats)
+}
+
 pub fn apply_with_options<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     fp: bool,
     icmp: bool,
 ) -> Result<()> {
+    apply_with_options_and_pre_memeq(context, module, fp, icmp, PointFunctionStats::default())
+}
+
+pub fn apply_with_options_and_pre_memeq<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    fp: bool,
+    icmp: bool,
+    pre_memeq: PointFunctionStats,
+) -> Result<()> {
     println!("[*] Applying Constant Blinding...");
+    let mut memeq_stats = pre_memeq;
+    let memeq_result = if icmp {
+        let mut memeq_rng = seed::for_pass(
+            "constant_blinding_memeq",
+            module.get_name().to_str().unwrap_or("module"),
+            module.get_source_file_name().to_str().unwrap_or(""),
+        );
+        transform_memeq(module, &mut memeq_rng).map(|stats| {
+            memeq_stats.functions_transformed += stats.functions_transformed;
+            memeq_stats.sites_transformed += stats.sites_transformed;
+            memeq_stats.instructions_added += stats.instructions_added;
+        })
+    } else {
+        Ok(())
+    };
     let mut icmp_stats = PointFunctionStats::default();
-    let icmp_result = if icmp {
+    let icmp_result = if icmp && memeq_result.is_ok() {
         let mut icmp_rng = seed::for_pass(
             "constant_blinding_icmp",
             module.get_name().to_str().unwrap_or("module"),
@@ -131,13 +177,13 @@ pub fn apply_with_options<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = if icmp_result.is_ok() {
+    let result = if memeq_result.is_ok() && icmp_result.is_ok() {
         transform(context, module, &mut rng, counts.as_mut())
     } else {
         Ok(0)
     };
     let mut fp_transformed = 0usize;
-    let fp_result = if fp && icmp_result.is_ok() && result.is_ok() {
+    let fp_result = if fp && memeq_result.is_ok() && icmp_result.is_ok() && result.is_ok() {
         let mut fp_rng = seed::for_pass(
             "constant_blinding_fp",
             module.get_name().to_str().unwrap_or("module"),
@@ -151,7 +197,7 @@ pub fn apply_with_options<'ctx>(
     } else {
         Ok(0)
     };
-    let ok = icmp_result.is_ok() && result.is_ok() && fp_result.is_ok();
+    let ok = memeq_result.is_ok() && icmp_result.is_ok() && result.is_ok() && fp_result.is_ok();
     if let Some(counts) = counts.as_mut() {
         if !ok {
             counts.skip(
@@ -164,17 +210,24 @@ pub fn apply_with_options<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},",
+                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
                 ok,
-                counts.transformed * 2 + fp_transformed * 3 + icmp_stats.instructions_added as usize,
+                counts.transformed * 2
+                    + fp_transformed * 3
+                    + icmp_stats.instructions_added as usize
+                    + memeq_stats.instructions_added as usize,
                 fp_transformed,
                 fp_transformed * 3,
                 icmp_stats.sites_transformed,
                 icmp_stats.functions_transformed,
                 icmp_stats.instructions_added,
+                memeq_stats.sites_transformed,
+                memeq_stats.functions_transformed,
+                memeq_stats.instructions_added,
             ),
         );
     }
+    memeq_result?;
     icmp_result?;
     let transformed = result?;
     let _ = fp_result?;
@@ -183,12 +236,33 @@ pub fn apply_with_options<'ctx>(
         println!("        Blinded {fp_transformed} floating-point constant operand(s)");
     }
     if icmp {
+        if memeq_stats.sites_transformed > 0 {
+            println!(
+                "        Protected {} constant byte-slice equality comparison(s) in {} function(s) via RSA-512 point functions",
+                memeq_stats.sites_transformed, memeq_stats.functions_transformed
+            );
+        }
         println!(
             "        Protected {} constant equality comparison(s) in {} function(s) via RSA-512 point functions",
             icmp_stats.sites_transformed, icmp_stats.functions_transformed
         );
     }
     Ok(())
+}
+
+fn transform_memeq<'ctx>(
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<PointFunctionStats> {
+    let mut stats = PointFunctionStats::default();
+    let pass_seed = rng.random::<u64>();
+    let rc =
+        unsafe { lyra_constant_blind_memeq_module(module.as_mut_ptr(), pass_seed, &mut stats) };
+    anyhow::ensure!(rc == 0, "point-function constant-blind-memeq bridge failed");
+    if stats.sites_transformed > 0 {
+        util::verify_module(module)?;
+    }
+    Ok(stats)
 }
 
 fn transform_icmp<'ctx>(
@@ -1253,6 +1327,372 @@ entry:
                     assert_eq!(
                         obf_fn.call(hit_a, hit_b ^ (1u64 << bit)),
                         ref_fn.call(hit_a, hit_b ^ (1u64 << bit))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_point_function_memeq_erases_secrets_preserves_semantics_and_skips_unsafe_uses() {
+        let ir = r#"
+@sec16 = private unnamed_addr constant [16 x i8] c"LYRA_SECRET_K16!"
+@sec56 = private unnamed_addr constant [56 x i8] c"0123456789abcdef_LYRA_MAX_56_BYTE_POINT_FUNCTION_TOKEN!!"
+@sec_shared = private unnamed_addr constant [12 x i8] c"SHARED_TOKEN"
+@sec_offset = private unnamed_addr constant [20 x i8] c"XXXXOFFSET_SECRET_12"
+@sec_zeros = private unnamed_addr constant [16 x i8] zeroinitializer
+@sec_order = private unnamed_addr constant [8 x i8] c"ORDER_8B"
+@sec_short = private unnamed_addr constant [3 x i8] c"ABC"
+@sec_long = private unnamed_addr constant [57 x i8] c"0123456789abcdef_LYRA_OVER_56_BYTE_SECRET_SHOULD_SKIP_57!"
+@sec_noobf = private unnamed_addr constant [8 x i8] c"NOOBF_8B", !lyra.no_obfuscate !0
+@mut_buf = internal global [16 x i8] zeroinitializer
+
+!0 = !{}
+
+declare i32 @memcmp(ptr, ptr, i64)
+declare i32 @bcmp(ptr, ptr, i64)
+
+define i32 @check_memeq(ptr %a, ptr %b, ptr %c) {
+entry:
+  %c1 = call i32 @memcmp(ptr %a, ptr @sec16, i64 16)
+  %eq1 = icmp eq i32 %c1, 0
+  %c2 = call i32 @bcmp(ptr @sec56, ptr %b, i64 56)
+  %ne2 = icmp ne i32 %c2, 0
+  %off_ptr = getelementptr inbounds [20 x i8], ptr @sec_offset, i64 0, i64 4
+  %c3 = call i32 @memcmp(ptr %c, ptr %off_ptr, i64 16)
+  %eq3 = icmp eq i32 %c3, 0
+  %c4 = call i32 @memcmp(ptr @mut_buf, ptr @sec_shared, i64 12)
+  %eq4 = icmp eq i32 %c4, 0
+  %r1 = select i1 %eq1, i32 1, i32 0
+  %r2 = select i1 %ne2, i32 0, i32 2
+  %r3 = select i1 %eq3, i32 4, i32 0
+  %r4 = select i1 %eq4, i32 8, i32 0
+  %s1 = or i32 %r1, %r2
+  %s2 = or i32 %r3, %r4
+  %res = or i32 %s1, %s2
+  ret i32 %res
+}
+
+define i8 @keep_shared_live() {
+  %v = load i8, ptr @sec_shared
+  ret i8 %v
+}
+
+define i32 @skip_unsafe_memcmp(ptr %p, i32 %n) {
+entry:
+  %ord = call i32 @memcmp(ptr %p, ptr @sec_order, i64 8)
+  %lt = icmp slt i32 %ord, 0
+  %z = call i32 @memcmp(ptr %p, ptr @sec_zeros, i64 16)
+  %zq = icmp eq i32 %z, 0
+  %sh = call i32 @memcmp(ptr %p, ptr @sec_short, i64 3)
+  %shq = icmp eq i32 %sh, 0
+  %lg = call i32 @memcmp(ptr %p, ptr @sec_long, i64 57)
+  %lgq = icmp eq i32 %lg, 0
+  %no = call i32 @memcmp(ptr %p, ptr @sec_noobf, i64 8)
+  %noq = icmp eq i32 %no, 0
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %lc = call i32 @memcmp(ptr %p, ptr @sec_order, i64 8)
+  %lq = icmp eq i32 %lc, 0
+  %ni = add i32 %i, 1
+  %done = icmp uge i32 %ni, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %a = zext i1 %lt to i32
+  %b = zext i1 %zq to i32
+  %c = zext i1 %shq to i32
+  %d = zext i1 %lgq to i32
+  %e = zext i1 %noq to i32
+  %f = zext i1 %lq to i32
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %c, %d
+  %s3 = add i32 %e, %f
+  %s4 = add i32 %s1, %s2
+  %tot = add i32 %s4, %s3
+  ret i32 %tot
+}
+"#;
+        let context = Context::create();
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.functions_transformed, 1);
+        assert_eq!(stats.sites_transformed, 4);
+        assert!(obf.verify().is_ok());
+
+        let text = obf.print_to_string().to_string();
+        assert!(text.contains("@__lyra_pf_memeq"));
+        // Dead secret globals must be completely erased from IR / .rodata.
+        assert!(!text.contains("LYRA_SECRET_K16!"));
+        assert!(!text.contains("LYRA_MAX_56_BYTE_POINT_FUNCTION_TOKEN!!"));
+        assert!(!text.contains("OFFSET_SECRET_12"));
+        // Live shared global and unsafe/skipped globals must remain untouched.
+        assert!(text.contains("SHARED_TOKEN"));
+        assert!(text.contains("ORDER_8B"));
+        assert!(text.contains("NOOBF_8B"));
+
+        // Verify opaque_symbols renames __lyra_pf_memeq and .lyra.pf.mem.* cleanly.
+        {
+            let mut m = parse(&context, ir);
+            util::set_native_test_target(&m);
+            transform_memeq(&mut m, &mut StdRng::seed_from_u64(42)).unwrap();
+            crate::obfuscator::opaque_symbols::apply(&context, &mut m).unwrap();
+            assert!(m.verify().is_ok());
+            let renamed = m.print_to_string().to_string();
+            assert!(!renamed.contains("__lyra_pf_memeq"));
+            assert!(!renamed.contains(".lyra.pf.mem."));
+            assert!(!renamed.contains("LYRA_SECRET_K16!"));
+        }
+
+        let sec16 = *b"LYRA_SECRET_K16!";
+        let sec56 = *b"0123456789abcdef_LYRA_MAX_56_BYTE_POINT_FUNCTION_TOKEN!!";
+        let sec_off = *b"OFFSET_SECRET_12";
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_m = parse(&context, ir);
+            util::set_native_test_target(&run_m);
+            transform_memeq(&mut run_m, &mut StdRng::seed_from_u64(42)).unwrap();
+            let engine = run_m.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type CheckFn = unsafe extern "C" fn(*const u8, *const u8, *const u8) -> i32;
+                let obf_fn = engine.get_function::<CheckFn>("check_memeq").unwrap();
+                // Exact hits (mut_buf is zeroinitializer != SHARED_TOKEN, so bit 8 is 0).
+                assert_eq!(
+                    obf_fn.call(sec16.as_ptr(), sec56.as_ptr(), sec_off.as_ptr()),
+                    1 | 2 | 4
+                );
+                // Unaligned buffer check (+1 offset inside larger slice).
+                let mut unaligned = [0u8; 64];
+                unaligned[1..17].copy_from_slice(&sec16);
+                assert_eq!(
+                    obf_fn.call(unaligned[1..].as_ptr(), sec56.as_ptr(), sec_off.as_ptr()),
+                    1 | 2 | 4
+                );
+                // Exhaustive single-bit flips across all 128 bits of sec16.
+                for bit in 0..128usize {
+                    let mut flipped = sec16;
+                    flipped[bit / 8] ^= 1u8 << (bit % 8);
+                    assert_eq!(
+                        obf_fn.call(flipped.as_ptr(), sec56.as_ptr(), sec_off.as_ptr()),
+                        2 | 4
+                    );
+                }
+                // Exhaustive single-bit flips across all 448 bits of sec56.
+                for bit in 0..448usize {
+                    let mut flipped = sec56;
+                    flipped[bit / 8] ^= 1u8 << (bit % 8);
+                    assert_eq!(
+                        obf_fn.call(sec16.as_ptr(), flipped.as_ptr(), sec_off.as_ptr()),
+                        1 | 4
+                    );
+                }
+                // Single-bit flips on offset slice sec_off.
+                for bit in 0..128usize {
+                    let mut flipped = sec_off;
+                    flipped[bit / 8] ^= 1u8 << (bit % 8);
+                    assert_eq!(
+                        obf_fn.call(sec16.as_ptr(), sec56.as_ptr(), flipped.as_ptr()),
+                        1 | 2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_point_function_switch_cases_preserve_phis_and_exactness() {
+        let ir = r#"
+define i32 @pf_switch_dispatch(i32 %x, i64 %y) {
+entry:
+  switch i32 %x, label %def [
+    i32 0, label %small
+    i32 -559038737, label %shared_phi
+    i32 -1640531527, label %shared_phi
+    i32 -889275714, label %def
+  ]
+
+small:
+  br label %merge
+
+shared_phi:
+  %p = phi i32 [ 77, %entry ], [ 77, %entry ]
+  br label %merge
+
+def:
+  %dp = phi i32 [ 99, %entry ], [ 99, %entry ]
+  switch i64 %y, label %def64 [
+    i64 11190919529460323855, label %hit64
+    i64 7, label %small64
+  ]
+
+hit64:
+  %h64 = add i32 %dp, 1000
+  br label %merge
+
+small64:
+  %s64 = add i32 %dp, 7
+  br label %merge
+
+def64:
+  br label %merge
+
+merge:
+  %out = phi i32 [ 11, %small ], [ %p, %shared_phi ], [ %h64, %hit64 ], [ %s64, %small64 ], [ %dp, %def64 ]
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.functions_transformed, 1);
+        assert_eq!(stats.sites_transformed, 4);
+        assert!(obf.verify().is_ok());
+
+        let text = obf.print_to_string().to_string();
+        assert!(text.contains("@__lyra_pf_check"));
+        assert!(text.contains("lyra.pf.sw.chk"));
+        assert!(!text.contains("-559038737"));
+        assert!(!text.contains("-1640531527"));
+        assert!(!text.contains("-889275714"));
+        assert!(!text.contains("11190919529460323855"));
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_m = parse(&context, ir);
+            util::set_native_test_target(&run_m);
+            transform_icmp(&mut run_m, &mut StdRng::seed_from_u64(42)).unwrap();
+            let engine = run_m.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type SwFn = unsafe extern "C" fn(u32, u64) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<SwFn>("pf_switch_dispatch")
+                    .unwrap();
+                let obf_fn = engine.get_function::<SwFn>("pf_switch_dispatch").unwrap();
+                let c1 = 0xdead_beefu32;
+                let c2 = 0x9e37_79b9u32;
+                let c3 = 0xcafe_babeu32;
+                let c64 = 0x9b4e_21c7_5a83_d60fu64;
+                for &(x, y) in &[
+                    (0u32, 0u64),
+                    (1, 7),
+                    (c1, 0),
+                    (c2, c64),
+                    (c3, c64),
+                    (c3, 7),
+                    (c3, 0),
+                    (u32::MAX, u64::MAX),
+                ] {
+                    assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
+                }
+                for bit in 0..32u32 {
+                    assert_eq!(
+                        obf_fn.call(c1 ^ (1u32 << bit), 0),
+                        ref_fn.call(c1 ^ (1u32 << bit), 0)
+                    );
+                    assert_eq!(
+                        obf_fn.call(c2 ^ (1u32 << bit), c64),
+                        ref_fn.call(c2 ^ (1u32 << bit), c64)
+                    );
+                }
+                for bit in 0..64u32 {
+                    assert_eq!(
+                        obf_fn.call(c3, c64 ^ (1u64 << bit)),
+                        ref_fn.call(c3, c64 ^ (1u64 << bit))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_point_function_i128_and_or_tree_with_zero_leaf_execute_exactly() {
+        let ir = r#"
+define i32 @pf_i128_and_ortree(i128 %u, i128 %v, i64 %w0, i64 %w1) {
+entry:
+  %eq128 = icmp eq i128 %u, 104039579620319426262964791539928291660
+  %x0 = xor i128 %u, 104039579620319426262964791539928291660
+  %x1 = xor i128 %v, 65388606685710968035179064027675647825
+  %or128 = or i128 %x0, %x1
+  %eq_pair = icmp eq i128 %or128, 0
+  %d0 = xor i64 %w0, 5567941585826634060
+  %or64 = or i64 %d0, %w1
+  %ne_zero = icmp ne i64 %or64, 0
+  %r1 = select i1 %eq128, i32 1, i32 0
+  %r2 = select i1 %eq_pair, i32 2, i32 0
+  %r3 = select i1 %ne_zero, i32 0, i32 4
+  %s = or i32 %r1, %r2
+  %out = or i32 %s, %r3
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.functions_transformed, 1);
+        assert_eq!(stats.sites_transformed, 3);
+        assert!(obf.verify().is_ok());
+
+        let text = obf.print_to_string().to_string();
+        assert!(text.contains("@__lyra_pf_memeq"));
+        assert!(!text.contains("104039579620319426262964791539928291660"));
+        assert!(!text.contains("65388606685710968035179064027675647825"));
+        assert!(!text.contains("5567941585826634060"));
+
+        let u_hit: u128 = 104039579620319426262964791539928291660;
+        let v_hit: u128 = 65388606685710968035179064027675647825;
+        let w0_hit: u64 = 5567941585826634060;
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_m = parse(&context, ir);
+            util::set_native_test_target(&run_m);
+            transform_icmp(&mut run_m, &mut StdRng::seed_from_u64(42)).unwrap();
+            let engine = run_m.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type Fn128 = unsafe extern "C" fn(u128, u128, u64, u64) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<Fn128>("pf_i128_and_ortree")
+                    .unwrap();
+                let obf_fn = engine.get_function::<Fn128>("pf_i128_and_ortree").unwrap();
+                for &(u, v, w0, w1) in &[
+                    (u_hit, v_hit, w0_hit, 0u64),
+                    (u_hit, 0, w0_hit, 1),
+                    (0, v_hit, w0_hit, 0),
+                    (u128::MAX, u128::MAX, u64::MAX, u64::MAX),
+                ] {
+                    assert_eq!(obf_fn.call(u, v, w0, w1), ref_fn.call(u, v, w0, w1));
+                }
+                for bit in 0..128u32 {
+                    assert_eq!(
+                        obf_fn.call(u_hit ^ (1u128 << bit), v_hit, w0_hit, 0),
+                        ref_fn.call(u_hit ^ (1u128 << bit), v_hit, w0_hit, 0)
+                    );
+                    assert_eq!(
+                        obf_fn.call(u_hit, v_hit ^ (1u128 << bit), w0_hit, 0),
+                        ref_fn.call(u_hit, v_hit ^ (1u128 << bit), w0_hit, 0)
+                    );
+                }
+                for bit in 0..64u32 {
+                    assert_eq!(
+                        obf_fn.call(u_hit, v_hit, w0_hit ^ (1u64 << bit), 0),
+                        ref_fn.call(u_hit, v_hit, w0_hit ^ (1u64 << bit), 0)
+                    );
+                    assert_eq!(
+                        obf_fn.call(u_hit, v_hit, w0_hit, 1u64 << bit),
+                        ref_fn.call(u_hit, v_hit, w0_hit, 1u64 << bit)
                     );
                 }
             }

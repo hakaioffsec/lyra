@@ -36,7 +36,10 @@ namespace lyra {
 
 constexpr unsigned kPfLimbs = 8;
 constexpr unsigned kPfTableWords = 33; // N[8], Ninv[1], R2[8], PadK[8], Target[8]
+constexpr unsigned kPfMinMemEqBytes = 4;
+constexpr unsigned kPfMaxMemEqBytes = 56;
 constexpr const char *kPfHelperName = "__lyra_pf_check";
+constexpr const char *kPfMemEqHelperName = "__lyra_pf_memeq";
 
 // Portable FIPS 180-4 SHA-256 for cryptographically one-way, domain-separated
 // RSA prime and pad-parameter derivation (no invertible PRNG state shared
@@ -508,6 +511,63 @@ inline void pfBuildParams(uint64_t TargetConst, uint64_t &Seed, uint64_t &OutP0,
     OutTable[25 + I] = Target[I];
 }
 
+// Builds RSA-512 point-function parameters for an exact byte-slice equality
+// check on `Bytes[0..Len)` (`4 <= Len <= 56`, i.e., up to 448 bits packed
+// directly into limbs 0..6, leaving limb 7 fixed in [2^62, 2^63) so Pad < N
+// is strictly injective with mathematically zero false positives).
+inline void pfBuildMemEqParams(const uint8_t *Bytes, size_t Len, uint64_t &Seed,
+                               std::array<uint64_t, kPfTableWords> &OutTable) {
+  uint8_t DigMsg[16 + 8 + kPfMaxMemEqBytes] = {};
+  static constexpr const char kDigDom[16] = "lyra.pf.mdig.v1";
+  for (unsigned I = 0; I != 15; ++I)
+    DigMsg[I] = static_cast<uint8_t>(kDigDom[I]);
+  uint64_t Len64 = static_cast<uint64_t>(Len);
+  for (unsigned B = 0; B != 8; ++B)
+    DigMsg[16 + B] = static_cast<uint8_t>(Len64 >> (8 * B));
+  for (size_t K = 0; K != Len && K != kPfMaxMemEqBytes; ++K)
+    DigMsg[24 + K] = Bytes[K];
+  auto Digest = pfSha256(DigMsg, 24 + (Len <= kPfMaxMemEqBytes ? Len : kPfMaxMemEqBytes));
+  uint64_t D0 = 0;
+  uint64_t D1 = 0;
+  for (unsigned B = 0; B != 8; ++B) {
+    D0 |= static_cast<uint64_t>(Digest[B]) << (8 * B);
+    D1 |= static_cast<uint64_t>(Digest[8 + B]) << (8 * B);
+  }
+
+  PfCsprng PrimeRng = PfCsprng::derive("lyra.pf.mprm.v1", Seed, D0, D1);
+  PfCsprng PadRng = PfCsprng::derive("lyra.pf.mpad.v1", Seed, 0, 0);
+  PfCsprng AdvRng = PfCsprng::derive("lyra.pf.madv.v1", Seed, 0, 0);
+  Seed = AdvRng.nextU64();
+
+  auto P = pfGeneratePrime256(PrimeRng);
+  auto Q = pfGeneratePrime256(PrimeRng);
+  while (Q == P ||
+         (P[3] > Q[3] ? (P[3] - Q[3]) : (Q[3] - P[3])) < (UINT64_C(1) << 32)) {
+    Q = pfGeneratePrime256(PrimeRng);
+  }
+  auto N = pfMul4x4To8(P, Q);
+  uint64_t Ninv = pfMontInv(N[0]);
+  auto R2 = pfComputeR2<kPfLimbs>(N);
+  std::array<uint64_t, kPfLimbs> PadK{};
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    PadK[I] = PadRng.nextU64();
+  PadK[kPfLimbs - 1] = (PadK[kPfLimbs - 1] & UINT64_C(0x3fffffffffffffff)) |
+                       UINT64_C(0x4000000000000000);
+  std::array<uint64_t, kPfLimbs> Pad = PadK;
+  for (size_t K = 0; K != Len && K != kPfMaxMemEqBytes; ++K)
+    Pad[K >> 3] ^= static_cast<uint64_t>(Bytes[K]) << ((K & 7u) * 8u);
+  auto Target = pfMontExp65537(Pad, N, Ninv, R2);
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[I] = N[I];
+  OutTable[8] = Ninv;
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[9 + I] = R2[I];
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[17 + I] = PadK[I];
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[25 + I] = Target[I];
+}
+
 inline llvm::GlobalVariable *
 pfCreateParamGlobal(llvm::Module &M, const llvm::Twine &Name,
                     const std::array<uint64_t, kPfTableWords> &Table) {
@@ -527,43 +587,17 @@ pfCreateParamGlobal(llvm::Module &M, const llvm::Twine &Name,
   return GV;
 }
 
-inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
-                                                      bool &CreatedNew) {
-  if (llvm::Function *Existing = M.getFunction(kPfHelperName)) {
-    CreatedNew = false;
-    return Existing;
-  }
-  llvm::LLVMContext &C = M.getContext();
-  llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
+inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
+                                 llvm::Function *Fn, llvm::AllocaInst *Pad,
+                                 llvm::AllocaInst *Base, llvm::AllocaInst *Acc,
+                                 llvm::AllocaInst *Tmp, llvm::AllocaInst *Diff,
+                                 llvm::BasicBlock *PadDoneBB,
+                                 llvm::Value *NPtr, llvm::Value *Ninv,
+                                 llvm::Value *R2Ptr, llvm::Value *TgtPtr) {
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
   llvm::IntegerType *I128 = llvm::Type::getInt128Ty(C);
-  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
-  llvm::FunctionType *FnTy = llvm::FunctionType::get(I1, {I64, PtrTy}, false);
-  llvm::Function *Fn = llvm::Function::Create(
-      FnTy, llvm::GlobalValue::InternalLinkage, kPfHelperName, &M);
-  Fn->setCallingConv(llvm::CallingConv::C);
-  Fn->addFnAttr(llvm::Attribute::NoUnwind);
-  Fn->addFnAttr(llvm::Attribute::WillReturn);
-  Fn->addFnAttr(llvm::Attribute::NoInline);
-  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
-      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
-  Fn->addFnAttr("lyra.runtime");
-  Fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  Fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  Fn->addParamAttr(1, llvm::Attribute::NonNull);
 
-  llvm::Argument *L0Arg = Fn->getArg(0);
-  llvm::Argument *ParamsArg = Fn->getArg(1);
-  L0Arg->setName("l0");
-  ParamsArg->setName("params");
-
-  llvm::ArrayType *Arr8 = llvm::ArrayType::get(I64, kPfLimbs);
-  llvm::ArrayType *Arr9 = llvm::ArrayType::get(I64, kPfLimbs + 1);
-
-  auto *EntryBB = llvm::BasicBlock::Create(C, "pf.entry", Fn);
-  auto *PadLoopBB = llvm::BasicBlock::Create(C, "pf.pad.loop", Fn);
-  auto *PadDoneBB = llvm::BasicBlock::Create(C, "pf.pad.done", Fn);
   auto *ExpHeadBB = llvm::BasicBlock::Create(C, "pf.exp.head", Fn);
   auto *ZeroLoopBB = llvm::BasicBlock::Create(C, "pf.zero.loop", Fn);
   auto *CiosHeadBB = llvm::BasicBlock::Create(C, "pf.cios.i", Fn);
@@ -582,61 +616,11 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
   auto *CmpLoopBB = llvm::BasicBlock::Create(C, "pf.cmp.j", Fn);
   auto *RetBB = llvm::BasicBlock::Create(C, "pf.ret", Fn);
 
-  llvm::IRBuilder<> B(EntryBB);
-  llvm::AllocaInst *Pad = B.CreateAlloca(Arr8, nullptr, "pf.pad");
-  llvm::AllocaInst *Base = B.CreateAlloca(Arr8, nullptr, "pf.base");
-  llvm::AllocaInst *Acc = B.CreateAlloca(Arr8, nullptr, "pf.acc");
-  llvm::AllocaInst *Tmp = B.CreateAlloca(Arr9, nullptr, "pf.tmp");
-  llvm::AllocaInst *Diff = B.CreateAlloca(Arr8, nullptr, "pf.diff");
-
   auto Idx64Ptr = [&](llvm::Value *BasePtr, llvm::Value *Idx,
                       const char *Name) {
     return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
   };
 
-  llvm::Value *NPtr = ParamsArg;
-  llvm::Value *Ninv =
-      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pf.ninv.p"),
-                   "pf.ninv");
-  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(9), "pf.r2.p");
-  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pf.padk.p");
-  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pf.tgt.p");
-
-  B.CreateStore(L0Arg, Idx64Ptr(Pad, B.getInt32(0), "pf.pad0"));
-  B.CreateBr(PadLoopBB);
-
-  // Pad[1..7] = splitmix chain over Pad[0..6] and PadK[0..7].
-  B.SetInsertPoint(PadLoopBB);
-  llvm::PHINode *PadI = B.CreatePHI(I32, 2, "pf.pi");
-  llvm::PHINode *PadPrev = B.CreatePHI(I64, 2, "pf.pprev");
-  PadI->addIncoming(B.getInt32(1), EntryBB);
-  PadPrev->addIncoming(L0Arg, EntryBB);
-  llvm::Value *PM =
-      B.CreateXor(PadPrev, B.CreateLShr(PadPrev, llvm::ConstantInt::get(I64, 30)),
-                  "pf.pm");
-  llvm::Value *PKCur =
-      B.CreateLoad(I64, Idx64Ptr(PadKPtr, PadI, "pf.pkc.p"), "pf.pkc");
-  llvm::Value *PKPrev = B.CreateLoad(
-      I64,
-      Idx64Ptr(PadKPtr, B.CreateSub(PadI, B.getInt32(1), "pf.pi.m1"), "pf.pkp.p"),
-      "pf.pkp");
-  llvm::Value *PT = B.CreateAdd(B.CreateMul(PM, PKCur, "pf.ptm"), PKPrev, "pf.pt");
-  llvm::Value *PVal =
-      B.CreateXor(PT, B.CreateLShr(PT, llvm::ConstantInt::get(I64, 27)), "pf.pv");
-  B.CreateStore(PVal, Idx64Ptr(Pad, PadI, "pf.pad.i"));
-  llvm::Value *PadNext = B.CreateAdd(PadI, B.getInt32(1), "pf.pi.n");
-  PadI->addIncoming(PadNext, PadLoopBB);
-  PadPrev->addIncoming(PVal, PadLoopBB);
-  B.CreateCondBr(B.CreateICmpEQ(PadNext, B.getInt32(kPfLimbs), "pf.pdone"),
-                 PadDoneBB, PadLoopBB);
-
-  B.SetInsertPoint(PadDoneBB);
-  llvm::Value *Pad7P = Idx64Ptr(Pad, B.getInt32(kPfLimbs - 1), "pf.pad7.p");
-  llvm::Value *Pad7Raw = B.CreateLoad(I64, Pad7P, "pf.pad7.r");
-  llvm::Value *Pad7Clamp = B.CreateOr(
-      B.CreateAnd(Pad7Raw, llvm::ConstantInt::get(I64, UINT64_C(0x3fffffffffffffff))),
-      llvm::ConstantInt::get(I64, UINT64_C(0x4000000000000000)), "pf.pad7");
-  B.CreateStore(Pad7Clamp, Pad7P);
   B.CreateBr(ExpHeadBB);
 
   // Outer exponentiation loop:
@@ -864,6 +848,238 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
   B.SetInsertPoint(RetBB);
   B.CreateRet(
       B.CreateICmpEQ(QNextDiff, llvm::ConstantInt::get(I64, 0), "pf.eq"));
+}
+
+inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
+                                                      bool &CreatedNew) {
+  if (llvm::Function *Existing = M.getFunction(kPfHelperName)) {
+    CreatedNew = false;
+    return Existing;
+  }
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::FunctionType *FnTy = llvm::FunctionType::get(I1, {I64, PtrTy}, false);
+  llvm::Function *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage, kPfHelperName, &M);
+  Fn->setCallingConv(llvm::CallingConv::C);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  Fn->addFnAttr(llvm::Attribute::WillReturn);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  Fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(1, llvm::Attribute::NoAlias);
+  Fn->addParamAttr(1, llvm::Attribute::NonNull);
+
+  llvm::Argument *L0Arg = Fn->getArg(0);
+  llvm::Argument *ParamsArg = Fn->getArg(1);
+  L0Arg->setName("l0");
+  ParamsArg->setName("params");
+
+  llvm::ArrayType *Arr8 = llvm::ArrayType::get(I64, kPfLimbs);
+  llvm::ArrayType *Arr9 = llvm::ArrayType::get(I64, kPfLimbs + 1);
+
+  auto *EntryBB = llvm::BasicBlock::Create(C, "pf.entry", Fn);
+  auto *PadLoopBB = llvm::BasicBlock::Create(C, "pf.pad.loop", Fn);
+  auto *PadDoneBB = llvm::BasicBlock::Create(C, "pf.pad.done", Fn);
+
+  llvm::IRBuilder<> B(EntryBB);
+  llvm::AllocaInst *Pad = B.CreateAlloca(Arr8, nullptr, "pf.pad");
+  llvm::AllocaInst *Base = B.CreateAlloca(Arr8, nullptr, "pf.base");
+  llvm::AllocaInst *Acc = B.CreateAlloca(Arr8, nullptr, "pf.acc");
+  llvm::AllocaInst *Tmp = B.CreateAlloca(Arr9, nullptr, "pf.tmp");
+  llvm::AllocaInst *Diff = B.CreateAlloca(Arr8, nullptr, "pf.diff");
+
+  auto Idx64Ptr = [&](llvm::Value *BasePtr, llvm::Value *Idx,
+                      const char *Name) {
+    return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
+  };
+
+  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *Ninv =
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pf.ninv.p"),
+                   "pf.ninv");
+  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(9), "pf.r2.p");
+  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pf.padk.p");
+  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pf.tgt.p");
+
+  B.CreateStore(L0Arg, Idx64Ptr(Pad, B.getInt32(0), "pf.pad0"));
+  B.CreateBr(PadLoopBB);
+
+  // Pad[1..7] = splitmix chain over Pad[0..6] and PadK[0..7].
+  B.SetInsertPoint(PadLoopBB);
+  llvm::PHINode *PadI = B.CreatePHI(I32, 2, "pf.pi");
+  llvm::PHINode *PadPrev = B.CreatePHI(I64, 2, "pf.pprev");
+  PadI->addIncoming(B.getInt32(1), EntryBB);
+  PadPrev->addIncoming(L0Arg, EntryBB);
+  llvm::Value *PM =
+      B.CreateXor(PadPrev, B.CreateLShr(PadPrev, llvm::ConstantInt::get(I64, 30)),
+                  "pf.pm");
+  llvm::Value *PKCur =
+      B.CreateLoad(I64, Idx64Ptr(PadKPtr, PadI, "pf.pkc.p"), "pf.pkc");
+  llvm::Value *PKPrev = B.CreateLoad(
+      I64,
+      Idx64Ptr(PadKPtr, B.CreateSub(PadI, B.getInt32(1), "pf.pi.m1"), "pf.pkp.p"),
+      "pf.pkp");
+  llvm::Value *PT = B.CreateAdd(B.CreateMul(PM, PKCur, "pf.ptm"), PKPrev, "pf.pt");
+  llvm::Value *PVal =
+      B.CreateXor(PT, B.CreateLShr(PT, llvm::ConstantInt::get(I64, 27)), "pf.pv");
+  B.CreateStore(PVal, Idx64Ptr(Pad, PadI, "pf.pad.i"));
+  llvm::Value *PadNext = B.CreateAdd(PadI, B.getInt32(1), "pf.pi.n");
+  PadI->addIncoming(PadNext, PadLoopBB);
+  PadPrev->addIncoming(PVal, PadLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(PadNext, B.getInt32(kPfLimbs), "pf.pdone"),
+                 PadDoneBB, PadLoopBB);
+
+  B.SetInsertPoint(PadDoneBB);
+  llvm::Value *Pad7P = Idx64Ptr(Pad, B.getInt32(kPfLimbs - 1), "pf.pad7.p");
+  llvm::Value *Pad7Raw = B.CreateLoad(I64, Pad7P, "pf.pad7.r");
+  llvm::Value *Pad7Clamp = B.CreateOr(
+      B.CreateAnd(Pad7Raw, llvm::ConstantInt::get(I64, UINT64_C(0x3fffffffffffffff))),
+      llvm::ConstantInt::get(I64, UINT64_C(0x4000000000000000)), "pf.pad7");
+  B.CreateStore(Pad7Clamp, Pad7P);
+
+  emitPfMontVerifyBody(B, C, Fn, Pad, Base, Acc, Tmp, Diff, PadDoneBB, NPtr,
+                       Ninv, R2Ptr, TgtPtr);
+
+  if (llvm::verifyFunction(*Fn, &llvm::errs())) {
+    Fn->eraseFromParent();
+    CreatedNew = false;
+    return nullptr;
+  }
+  CreatedNew = true;
+  return Fn;
+}
+
+// Exact byte-slice RSA-512 point-function helper:
+//   i1 @__lyra_pf_memeq(ptr readonly nonnull %buf, i64 %len, ptr readonly noalias nonnull %params)
+// Loads exactly %len bytes (`1 <= len <= 56`, alignment 1) into Pad[0..6] XOR
+// PadK[0..6] with Pad[7] clamped into [2^62, 2^63), then checks
+// MontExp(Pad, 65537, N) == Target with zero external libcalls.
+inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
+                                                            bool &CreatedNew) {
+  if (llvm::Function *Existing = M.getFunction(kPfMemEqHelperName)) {
+    CreatedNew = false;
+    return Existing;
+  }
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
+  llvm::IntegerType *I8 = llvm::Type::getInt8Ty(C);
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I1, {PtrTy, I64, PtrTy}, false);
+  llvm::Function *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage, kPfMemEqHelperName, &M);
+  Fn->setCallingConv(llvm::CallingConv::C);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  Fn->addFnAttr(llvm::Attribute::WillReturn);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  Fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(2, llvm::Attribute::NoAlias);
+  Fn->addParamAttr(2, llvm::Attribute::NonNull);
+
+  llvm::Argument *BufArg = Fn->getArg(0);
+  llvm::Argument *LenArg = Fn->getArg(1);
+  llvm::Argument *ParamsArg = Fn->getArg(2);
+  BufArg->setName("buf");
+  LenArg->setName("len");
+  ParamsArg->setName("params");
+
+  llvm::ArrayType *Arr8 = llvm::ArrayType::get(I64, kPfLimbs);
+  llvm::ArrayType *Arr9 = llvm::ArrayType::get(I64, kPfLimbs + 1);
+
+  auto *EntryBB = llvm::BasicBlock::Create(C, "pf.m.entry", Fn);
+  auto *InitLoopBB = llvm::BasicBlock::Create(C, "pf.m.init", Fn);
+  auto *XorPrepBB = llvm::BasicBlock::Create(C, "pf.m.xprep", Fn);
+  auto *XorLoopBB = llvm::BasicBlock::Create(C, "pf.m.xloop", Fn);
+  auto *PadDoneBB = llvm::BasicBlock::Create(C, "pf.m.done", Fn);
+
+  llvm::IRBuilder<> B(EntryBB);
+  llvm::AllocaInst *Pad = B.CreateAlloca(Arr8, nullptr, "pf.pad");
+  llvm::AllocaInst *Base = B.CreateAlloca(Arr8, nullptr, "pf.base");
+  llvm::AllocaInst *Acc = B.CreateAlloca(Arr8, nullptr, "pf.acc");
+  llvm::AllocaInst *Tmp = B.CreateAlloca(Arr9, nullptr, "pf.tmp");
+  llvm::AllocaInst *Diff = B.CreateAlloca(Arr8, nullptr, "pf.diff");
+
+  auto Idx64Ptr = [&](llvm::Value *BasePtr, llvm::Value *Idx,
+                      const char *Name) {
+    return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
+  };
+
+  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *Ninv =
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pf.ninv.p"),
+                   "pf.ninv");
+  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(9), "pf.r2.p");
+  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pf.padk.p");
+  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pf.tgt.p");
+  B.CreateBr(InitLoopBB);
+
+  // Copy PadK[0..7] into Pad[0..7].
+  B.SetInsertPoint(InitLoopBB);
+  llvm::PHINode *InitI = B.CreatePHI(I32, 2, "pf.mi");
+  InitI->addIncoming(B.getInt32(0), EntryBB);
+  llvm::Value *PK =
+      B.CreateLoad(I64, Idx64Ptr(PadKPtr, InitI, "pf.mpk.p"), "pf.mpk");
+  B.CreateStore(PK, Idx64Ptr(Pad, InitI, "pf.mpad.p"));
+  llvm::Value *InitNext = B.CreateAdd(InitI, B.getInt32(1), "pf.mi.n");
+  InitI->addIncoming(InitNext, InitLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(InitNext, B.getInt32(kPfLimbs), "pf.midone"),
+                 XorPrepBB, InitLoopBB);
+
+  // Clamp Pad[7] into [2^62, 2^63) and clamp loop bound to <= 56 bytes.
+  B.SetInsertPoint(XorPrepBB);
+  llvm::Value *Pad7P = Idx64Ptr(Pad, B.getInt32(kPfLimbs - 1), "pf.mp7.p");
+  llvm::Value *Pad7Raw = B.CreateLoad(I64, Pad7P, "pf.mp7.r");
+  llvm::Value *Pad7Clamp = B.CreateOr(
+      B.CreateAnd(Pad7Raw,
+                  llvm::ConstantInt::get(I64, UINT64_C(0x3fffffffffffffff))),
+      llvm::ConstantInt::get(I64, UINT64_C(0x4000000000000000)), "pf.mp7");
+  B.CreateStore(Pad7Clamp, Pad7P);
+  llvm::Value *MaxLen = llvm::ConstantInt::get(I64, kPfMaxMemEqBytes);
+  llvm::Value *ClampedLen = B.CreateSelect(
+      B.CreateICmpUGT(LenArg, MaxLen, "pf.mgt"), MaxLen, LenArg, "pf.mlen");
+  B.CreateCondBr(
+      B.CreateICmpEQ(ClampedLen, llvm::ConstantInt::get(I64, 0), "pf.mz"),
+      PadDoneBB, XorLoopBB);
+
+  // Bytewise little-endian XOR into Pad[0..6] (alignment 1, exact length).
+  B.SetInsertPoint(XorLoopBB);
+  llvm::PHINode *ByteI = B.CreatePHI(I64, 2, "pf.mb");
+  ByteI->addIncoming(llvm::ConstantInt::get(I64, 0), XorPrepBB);
+  llvm::Value *BytePtr = B.CreateInBoundsGEP(I8, BufArg, ByteI, "pf.mbp");
+  llvm::LoadInst *ByteVal = B.CreateLoad(I8, BytePtr, "pf.mbv");
+  ByteVal->setAlignment(llvm::Align(1));
+  llvm::Value *Byte64 = B.CreateZExt(ByteVal, I64, "pf.mb64");
+  llvm::Value *WIdx = B.CreateTrunc(
+      B.CreateLShr(ByteI, llvm::ConstantInt::get(I64, 3), "pf.mws"), I32,
+      "pf.mw");
+  llvm::Value *Shift = B.CreateShl(
+      B.CreateAnd(ByteI, llvm::ConstantInt::get(I64, 7), "pf.mbo"),
+      llvm::ConstantInt::get(I64, 3), "pf.msh");
+  llvm::Value *Shifted = B.CreateShl(Byte64, Shift, "pf.mval");
+  llvm::Value *WP = Idx64Ptr(Pad, WIdx, "pf.mwp");
+  llvm::Value *OldW = B.CreateLoad(I64, WP, "pf.mow");
+  B.CreateStore(B.CreateXor(OldW, Shifted, "pf.mnw"), WP);
+  llvm::Value *ByteNext =
+      B.CreateAdd(ByteI, llvm::ConstantInt::get(I64, 1), "pf.mb.n");
+  ByteI->addIncoming(ByteNext, XorLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(ByteNext, ClampedLen, "pf.mbdone"), PadDoneBB,
+                 XorLoopBB);
+
+  B.SetInsertPoint(PadDoneBB);
+  emitPfMontVerifyBody(B, C, Fn, Pad, Base, Acc, Tmp, Diff, PadDoneBB, NPtr,
+                       Ninv, R2Ptr, TgtPtr);
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();
