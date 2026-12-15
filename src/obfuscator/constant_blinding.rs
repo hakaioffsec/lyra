@@ -54,6 +54,21 @@ struct Site<'ctx> {
     index: u32,
     literal: IntValue<'ctx>,
     bits: u64,
+    order: usize,
+}
+
+fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
+    if width < 32 {
+        return false;
+    }
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let value = bits & mask;
+    let inverted = (!value) & mask;
+    value > 0xff && inverted > 0xff
 }
 
 #[derive(Clone, Copy)]
@@ -297,6 +312,7 @@ fn transform<'ctx>(
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
     let opaque_coupled_marker = context.get_kind_id(super::opaque_predicates::COUPLED_MARKER);
+    let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
     let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
@@ -304,8 +320,15 @@ fn transform<'ctx>(
         let function_used = retained(function, marker);
         let exclusion = exclusions.reason(function);
         // Snapshot source-order operands before insertion, never the new decoder.
-        // Capacity and length stay bounded even for enormous input functions.
-        let mut sites = Vec::new();
+        // Capacity and length stay bounded even for enormous input functions,
+        // prioritizing non-trivial 32/64-bit literals over small coefficients.
+        let func_cap = FUNCTION_LIMIT.saturating_sub(function_used);
+        let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
+        let remaining = func_cap.min(mod_cap);
+        let mut high_sites = Vec::new();
+        let mut mid_sites = Vec::new();
+        let mut low_sites = Vec::new();
+        let mut eligible_count = 0usize;
         for block in function.get_basic_block_iter() {
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
@@ -350,27 +373,50 @@ fn transform<'ctx>(
                     if let Some(counts) = counts.as_deref_mut() {
                         counts.eligible += 1;
                     }
-                    if module_used + sites.len() >= MODULE_LIMIT {
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.skip("module_budget", 1);
+                    let order = eligible_count;
+                    eligible_count += 1;
+                    let bits = literal
+                        .get_zero_extended_constant()
+                        .expect("supported ConstantInt width");
+                    if remaining > 0 {
+                        let bucket = if is_high_entropy_literal(width, bits) {
+                            if instruction.get_metadata(mba_coeff_marker).is_none() {
+                                &mut high_sites
+                            } else {
+                                &mut mid_sites
+                            }
+                        } else {
+                            &mut low_sites
+                        };
+                        if bucket.len() < remaining {
+                            if bucket.capacity() == 0 {
+                                bucket.reserve_exact(remaining);
+                            }
+                            bucket.push(Site {
+                                instruction,
+                                index,
+                                literal,
+                                bits,
+                                order,
+                            });
                         }
-                    } else if function_used + sites.len() >= FUNCTION_LIMIT {
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.skip("function_budget", 1);
-                        }
-                    } else {
-                        if sites.capacity() == 0 {
-                            sites.reserve_exact(FUNCTION_LIMIT);
-                        }
-                        sites.push(Site {
-                            instruction,
-                            index,
-                            literal,
-                            bits: literal
-                                .get_zero_extended_constant()
-                                .expect("supported ConstantInt width"),
-                        });
                     }
+                }
+            }
+        }
+        let mut sites = high_sites;
+        let mid_take = remaining.saturating_sub(sites.len());
+        sites.extend(mid_sites.into_iter().take(mid_take));
+        let low_take = remaining.saturating_sub(sites.len());
+        sites.extend(low_sites.into_iter().take(low_take));
+        sites.sort_by_key(|site| site.order);
+        let skipped = eligible_count.saturating_sub(sites.len());
+        if skipped > 0 {
+            if let Some(counts) = counts.as_deref_mut() {
+                if mod_cap <= func_cap {
+                    counts.skip("module_budget", skipped);
+                } else {
+                    counts.skip("function_budget", skipped);
                 }
             }
         }
@@ -1815,5 +1861,55 @@ entry:
         assert!(after.contains("88888882"));
         assert!(!after.contains("99999993"));
         m.verify().unwrap();
+    }
+
+    #[test]
+    fn prioritizes_source_high_entropy_literals_over_mba_coeffs_and_small_constants() {
+        let ir = r#"
+            define i32 @priority_test(i32 noundef %x) nounwind {
+            entry:
+                %s0 = add i32 %x, 1
+                %s1 = add i32 %s0, 2
+                %s2 = add i32 %s1, 3
+                %s3 = add i32 %s2, 4
+                %s4 = add i32 %s3, 5
+                %s5 = add i32 %s4, 6
+                %s6 = add i32 %s5, 7
+                %s7 = add i32 %s6, 8
+                %secret = xor i32 %s7, 1662111840
+                ret i32 %secret
+            }
+        "#;
+        let context = Context::create();
+        let mut m = parse(&context, ir);
+        util::set_native_test_target(&m);
+        let plain_mod = m.clone();
+
+        // Run --mba-nonlinear first so synthetic polynomial coefficients are inserted
+        // alongside the source constant 1662111840 (0x6311d060) and small constants 1..8.
+        crate::obfuscator::nonlinear_mba::apply(&context, &mut m).unwrap();
+        let counts = run(&context, &mut m, 42);
+        assert_eq!(counts.transformed, FUNCTION_LIMIT);
+        let after = m.print_to_string().to_string();
+        assert!(
+            !after.contains("1662111840"),
+            "high-entropy source constant 0x6311d060 must not be starved by MBA coeffs or small constants:\n{after}"
+        );
+        m.verify().unwrap();
+
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_engine = m
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(u32) -> u32;
+            let ref_fn = plain_engine.get_function::<F>("priority_test").unwrap();
+            let obf_fn = obf_engine.get_function::<F>("priority_test").unwrap();
+            for x in [0u32, 1, 42, 0x1234_5678, u32::MAX] {
+                assert_eq!(obf_fn.call(x), ref_fn.call(x));
+            }
+        }
     }
 }

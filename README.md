@@ -491,7 +491,7 @@ mean every function will be transformed.
 | Flag | What it does |
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
-| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or per-element Boolean-inner affine/XOR schedules, closed `select`-chosen table groups, and consumer-coupled split-share fusion for `xor`/`and`/`or`/`add`/`sub`/`mul` with `--array-encode-indexed`). |
+| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or per-element Boolean-inner affine/XOR schedules, closed `select`-chosen table groups, and dominated cross-block consumer-coupled split-share fusion for `xor`/`and`/`or`/`add`/`sub`/`mul` with `--array-encode-indexed`). |
 | `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`, or ephemerally onto the stack with volatile normal/unwind zero-on-exit via `--string-stack`). |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
@@ -532,7 +532,8 @@ per-PC/per-word key and blind scalar VM integer constants via pure register barr
 plus `--vm-opaque-dispatch` (requiring `--vm-keyed-bytecode`) to shuffle physical
 bytecode slots, replace sequential `PC + 1` increments with a keyed transition table
 and affine-encoded PCs, dispatch handlers via `indirectbr` jump tables with
-branchless PC selection and cubic equality comparisons, couple per-slot register
+branchless PC selection and masked nonlinear multiplicative/cubic equality
+comparisons, couple per-slot register
 storage (`X = (x ^ B) * A`) to Feistel-hashed dynamic nonces under invocation-dynamic
 nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs
 (folding small constant shift counts directly inside masked shift handlers) in a
@@ -546,7 +547,8 @@ constant pools through keyed tables, fold loop-free non-trivial 32/64-bit consta
 equality comparisons and `switch` cases through a 512-bit RSA trapdoor point function on
 supported 64-bit targets (discarding compile-time prime factors `p` and `q`; narrow or
 small constants retain the 7-step Klimov-Shamir bijection or standard `SwitchCase`),
-share per-pool Boolean and additive-to-Boolean register-commit blocks, and mix periodic
+share per-pool dynamically blinded Boolean and additive-to-Boolean
+register-commit blocks, and mix periodic
 invocation-keyed nonlinear integrity checks over both register and nonce storage into
 dispatch and rolling write-mask state (with volatile stack scrubbing on effectful
 returns and pure loops on `memory(none)` functions).

@@ -6110,4 +6110,242 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn vm_opaque_dispatch_blinds_commits_and_masks_dynamic_eq() {
+        let ir = r#"
+            define i32 @dyn_eq_all_widths(i64 %a, i64 %b) nounwind {
+            entry:
+                %a32 = trunc i64 %a to i32
+                %b32 = trunc i64 %b to i32
+                %a16 = trunc i64 %a to i16
+                %b16 = trunc i64 %b to i16
+                %a8 = trunc i64 %a to i8
+                %b8 = trunc i64 %b to i8
+                %eq64 = icmp eq i64 %a, %b
+                %ne32 = icmp ne i32 %a32, %b32
+                %eq16 = icmp eq i16 %a16, %b16
+                %eq8 = icmp eq i8 %a8, %b8
+                %r0 = select i1 %eq64, i32 1, i32 0
+                %r1 = select i1 %ne32, i32 2, i32 0
+                %r2 = select i1 %eq16, i32 4, i32 0
+                %r3 = select i1 %eq8, i32 8, i32 0
+                %s0 = add i32 %r0, %r1
+                %s1 = add i32 %s0, %r2
+                %out = add i32 %s1, %r3
+                ret i32 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        for nonlinear in [false, true] {
+            for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+                let plain_run = plain_mod.clone();
+                let plain_engine = plain_run.create_jit_execution_engine(opt).unwrap();
+                let mut obf_mod = plain_mod.clone();
+                let stats = transform_with_options(
+                    &mut obf_mod,
+                    &mut StdRng::seed_from_u64(42),
+                    None,
+                    true,
+                    true,
+                    true,
+                    nonlinear,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                let text = obf_mod.print_to_string().to_string();
+                assert!(
+                    text.contains("vm.cb.a"),
+                    "expected blinded bool commit:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.cm.bwadj"),
+                    "expected commit unblind:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.sa"),
+                    "expected masked dynamic eq:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.k"),
+                    "expected dynamic odd multiplier:\n{text}"
+                );
+                assert!(
+                    !text.contains("vm.aff.cmpl"),
+                    "legacy plaintext-XOR dynamic eq must not remain on 8..64-bit widths:\n{text}"
+                );
+                let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+                unsafe {
+                    type FnEq = unsafe extern "C" fn(u64, u64) -> u32;
+                    let ref_fn = plain_engine
+                        .get_function::<FnEq>("dyn_eq_all_widths")
+                        .unwrap();
+                    let obf_fn = obf_engine
+                        .get_function::<FnEq>("dyn_eq_all_widths")
+                        .unwrap();
+                    for &(a, b) in &[
+                        (0u64, 0u64),
+                        (0, 1),
+                        (0x1122_3344_5566_7788, 0x1122_3344_5566_7788),
+                        (0x1122_3344_5566_7788, 0x99aa_bbcc_5566_7788),
+                        (0x1122_3344_5566_7788, 0x1122_3344_0000_7788),
+                        (0x1122_3344_5566_7788, 0x1122_3344_5566_0088),
+                        (u64::MAX, u64::MAX),
+                        (u64::MAX, u64::MAX - 1),
+                        (0x8000_0000_0000_0000, 0),
+                    ] {
+                        assert_eq!(obf_fn.call(a, b), ref_fn.call(a, b));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_in_memory_constants_lower_on_x86_64() {
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        use inkwell::values::BasicValueEnum;
+
+        Target::initialize_x86(&InitializationConfig::default());
+        let ir = r#"
+define i32 @homomorphic_loop(ptr %p, i32 %n) {
+entry:
+  %v0 = load i32, ptr %p, align 4
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ %v0, %entry ], [ %acc.next, %latch ]
+  %t3 = trunc i32 %acc to i3
+  %t3m = add i3 %t3, 3
+  %t3e = zext i3 %t3m to i32
+  %t7 = trunc i32 %acc to i7
+  %t7m = mul i7 %t7, 19
+  %t7e = zext i7 %t7m to i32
+  %mix = xor i32 %t3e, %t7e
+  %sel = and i32 %acc, 3
+  switch i32 %sel, label %def [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+
+c0:
+  %a0 = add i32 %acc, %mix
+  %m0 = mul i32 %a0, 668265261
+  br label %latch
+
+c1:
+  %a1 = sub i32 %acc, %mix
+  br label %latch
+
+def:
+  %a2 = xor i32 %acc, %mix
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %m0, %c0 ], [ %a1, %c1 ], [ %a2, %def ]
+  %i.next = add i32 %i, 1
+  %done = icmp eq i32 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %hit = icmp eq i32 %acc.next, 2083629541
+  %out = select i1 %hit, i32 777, i32 %acc.next
+  ret i32 %out
+}
+
+define i32 @dyn_eq_narrow(i64 %a, i64 %b) {
+entry:
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %a16 = trunc i64 %a to i16
+  %b16 = trunc i64 %b to i16
+  %a8 = trunc i64 %a to i8
+  %b8 = trunc i64 %b to i8
+  %e32 = icmp eq i32 %a32, %b32
+  %e16 = icmp ne i16 %a16, %b16
+  %e8 = icmp eq i8 %a8, %b8
+  %s0 = select i1 %e32, i32 1, i32 0
+  %s1 = select i1 %e16, i32 2, i32 0
+  %s2 = select i1 %e8, i32 4, i32 0
+  %t0 = add i32 %s0, %s1
+  %out = add i32 %t0, %s2
+  ret i32 %out
+}
+"#;
+        for triple_name in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let triple = TargetTriple::create(triple_name);
+            let target = Target::from_triple(&triple).unwrap();
+            let machine = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Static,
+                    CodeModel::Large,
+                )
+                .unwrap();
+            let layout = machine.get_target_data().get_data_layout();
+
+            for seed in [0u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                module.set_triple(&triple);
+                module.set_data_layout(&layout);
+                let stats = transform_with_options(
+                    &mut module,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 2);
+                assert!(module.verify().is_ok());
+
+                // Every in-memory narrow ConstantInt operand must have zeroed
+                // upper APInt bits so SelectionDAG InstrEmitter never emits
+                // MO_CImmediate for <= 64-bit immediates.
+                for func in module.get_functions() {
+                    for bb in func.get_basic_blocks() {
+                        for inst in bb.get_instructions() {
+                            for op in inst.get_operands().flatten() {
+                                if let inkwell::values::Operand::Value(BasicValueEnum::IntValue(
+                                    iv,
+                                )) = op
+                                {
+                                    if let Some(raw) = iv.get_zero_extended_constant() {
+                                        let bw = iv.get_type().get_bit_width();
+                                        if bw < 64 {
+                                            let max_val = (1u64 << bw) - 1;
+                                            assert!(
+                                                raw <= max_val,
+                                                "{triple_name} seed {seed}: narrow i{bw} constant has dirty upper APInt bits: {raw:#x} in {inst}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Direct in-memory x86-64 object emission (without textual IR
+                // round-trip) must succeed at -O3 static/large (MCJIT config).
+                let obj = machine
+                    .write_to_memory_buffer(&module, FileType::Object)
+                    .unwrap();
+                assert!(!obj.as_slice().is_empty());
+            }
+        }
+    }
 }

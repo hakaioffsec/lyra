@@ -6,6 +6,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -160,14 +161,28 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
   return ConstantArray::get(A, Elements);
 }
 
-constexpr unsigned MaxFusedArrayUsers = 4;
+constexpr unsigned MaxFusedArrayUsers = 8;
 
 bool isFusibleArrayConsumer(const LoadInst *L, const User *U,
-                            uint64_t &NetDelta) {
+                            uint64_t &NetDelta, const DominatorTree *DT,
+                            const LoopInfo *LI) {
   const auto *BO = dyn_cast<BinaryOperator>(U);
-  if (!BO || BO->getParent() != L->getParent() ||
-      BO->getType() != L->getType())
+  if (!BO || BO->getType() != L->getType())
     return false;
+  if (BO->getParent() != L->getParent()) {
+    if (!DT || !LI || BO->getFunction() != L->getFunction())
+      return false;
+    if (!DT->isReachableFromEntry(L->getParent()) ||
+        !DT->isReachableFromEntry(BO->getParent()) ||
+        !DT->dominates(L, BO))
+      return false;
+    Loop *LoadLoop = LI->getLoopFor(L->getParent());
+    Loop *UserLoop = LI->getLoopFor(BO->getParent());
+    // Never sink decoding into a deeper or unrelated loop.
+    if (UserLoop && UserLoop != LoadLoop &&
+        (!LoadLoop || !UserLoop->contains(LoadLoop)))
+      return false;
+  }
   if (BO->getOperand(0) == L && BO->getOperand(1) == L)
     return false;
   switch (BO->getOpcode()) {
@@ -192,7 +207,8 @@ bool isFusibleArrayConsumer(const LoadInst *L, const User *U,
   }
 }
 
-bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain) {
+bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain,
+                        const DominatorTree *DT, const LoopInfo *LI) {
   ExtraOverPlain = 0;
   if (L->use_empty())
     return false;
@@ -202,7 +218,7 @@ bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain) {
     if (++Count > MaxFusedArrayUsers)
       return false;
     uint64_t Delta = 0;
-    if (!isFusibleArrayConsumer(L, U, Delta))
+    if (!isFusibleArrayConsumer(L, U, Delta, DT, LI))
       return false;
     Sum += Delta;
   }
@@ -212,13 +228,14 @@ bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain) {
 
 // Consumer-coupled split-share decoding: keeps the loaded table element in
 // Boolean shares (BoolU = Plain ^ BoolR, BoolR) and fuses decoding directly
-// into fusible BinaryOperator users (direct XOR, distributive AND/OR, and
-// state-re-masked zero-A2B B2A for ADD/SUB/MUL) so plaintext Plain[i] never
+// into fusible dominated BinaryOperator users (direct XOR, distributive AND/OR,
+// and state-re-masked zero-A2B B2A for ADD/SUB/MUL) so plaintext Plain[i] never
 // materializes in any intermediate register or VM slot.
 void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
-                      int64_t &Instructions) {
+                      int64_t &Instructions, const DominatorTree *DT,
+                      const LoopInfo *LI) {
   uint64_t UnusedExtra = 0;
-  if (!canFuseIndexedLoad(L, UnusedExtra)) {
+  if (!canFuseIndexedLoad(L, UnusedExtra, DT, LI)) {
     IRBuilder<NoFolder> B(L);
     B.SetCurrentDebugLocation(L->getDebugLoc());
     auto *Plain = cast<Instruction>(B.CreateXor(BoolU, BoolR, "array.decode"));
@@ -478,9 +495,14 @@ bool storage(GlobalVariable &G, const DataLayout &D, uint64_t &Bytes) {
 }
 
 Constant *encode(Constant *C, uint8_t Key) {
-  if (auto *I = dyn_cast<ConstantInt>(C))
-    return ConstantInt::get(I->getType(), I->getZExtValue() ^
-                           (uint64_t(Key) * UINT64_C(0x0101010101010101)));
+  if (auto *I = dyn_cast<ConstantInt>(C)) {
+    unsigned W = I->getBitWidth();
+    uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+    return ConstantInt::get(
+        I->getType(),
+        (I->getZExtValue() ^ (uint64_t(Key) * UINT64_C(0x0101010101010101))) &
+            Mask);
+  }
   SmallVector<Constant *, 16> Elements;
   if (auto *A = dyn_cast<ArrayType>(C->getType())) {
     for (uint64_t I = 0; I != A->getNumElements(); ++I)
@@ -517,10 +539,26 @@ struct Policy {
   SmallVector<uint64_t, 8> GroupBytes;
   SmallSetVector<SelectInst *, 16> GroupSelects;
   SmallVector<SelectAccess, 16> TopoSelects;
+  DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
+  DenseMap<Function *, std::unique_ptr<LoopInfo>> LIs;
   bool UseIndexed = false;
   bool UseSelectGroup = false;
   unsigned IndexedElemBits = 0;
   unsigned Reason = 0;
+
+  DominatorTree &getDT(Function *F) {
+    auto &Slot = DTs[F];
+    if (!Slot)
+      Slot = std::make_unique<DominatorTree>(*F);
+    return *Slot;
+  }
+
+  LoopInfo &getLI(Function *F) {
+    auto &Slot = LIs[F];
+    if (!Slot)
+      Slot = std::make_unique<LoopInfo>(getDT(F));
+    return *Slot;
+  }
 
   explicit Policy(Module &M) : M(M) {
     if (!supported(M)) {
@@ -844,13 +882,6 @@ struct Policy {
 
     // Verify entry reachability and SSA dominance in every touched function so
     // unreachable-block cycles or non-dominating operands are cleanly rejected.
-    DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
-    auto getDT = [&](Function *F) -> DominatorTree & {
-      auto &Slot = DTs[F];
-      if (!Slot)
-        Slot = std::make_unique<DominatorTree>(*F);
-      return *Slot;
-    };
     auto dominatesUser = [&](Value *Val, Instruction *Usr) -> bool {
       auto *Inst = dyn_cast<Instruction>(Val);
       if (!Inst)
@@ -934,10 +965,11 @@ struct Policy {
     }
     for (const IndexedLoad &Entry : Planned) {
       uint64_t FuseExtra = 0;
-      canFuseIndexedLoad(Entry.Load, FuseExtra);
+      Function *F = Entry.Load->getFunction();
+      canFuseIndexedLoad(Entry.Load, FuseExtra, &getDT(F), &getLI(F));
       uint64_t Charge = 16 + 3 * Entry.VarTerms.size() +
                         (isa<SelectInst>(Entry.Base) ? 1 : 0) + FuseExtra;
-      PendingGrowth[Entry.Load->getFunction()] += Charge;
+      PendingGrowth[F] += Charge;
       Growth += Charge;
     }
 
@@ -1058,9 +1090,10 @@ struct Policy {
           // Conservative upper bound: up to 14 index/schedule/decode instructions beyond
           // the base 2 already charged per scalar load, plus consumer-fusion delta.
           uint64_t FuseExtra = 0;
-          canFuseIndexedLoad(Entry.Load, FuseExtra);
+          Function *F = Entry.Load->getFunction();
+          canFuseIndexedLoad(Entry.Load, FuseExtra, &getDT(F), &getLI(F));
           uint64_t Extra = 14 + 3 * Entry.VarTerms.size() + FuseExtra;
-          IndexedPending[Entry.Load->getFunction()] += Extra;
+          IndexedPending[F] += Extra;
           ExtraTotal += Extra;
         }
         bool Fits = Used[5] + Growth + ExtraTotal <= ModuleGrowth;
@@ -1264,7 +1297,9 @@ struct Policy {
       Value *BoolU =
           B.CreateMul(Unb, ConstantInt::get(ElemTy, Key.MulInv), "array.boolu");
       Instructions += 2;
-      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions);
+      Function *LF = L->getFunction();
+      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions, &getDT(LF),
+                       &getLI(LF));
     }
 
     Global->setInitializer(encodeIndexedArray(Global->getInitializer(), IndexedElemBits, Key));
@@ -1450,7 +1485,9 @@ struct Policy {
       Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
       Value *BoolU = B.CreateMul(Unb, RK.MulInv, "array.boolu");
       Instructions += 2;
-      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions);
+      Function *LF = L->getFunction();
+      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions, &getDT(LF),
+                       &getLI(LF));
     }
 
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {

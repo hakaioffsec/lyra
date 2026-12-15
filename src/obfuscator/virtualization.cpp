@@ -2271,7 +2271,10 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
       Value *Term =
           (Norm == 1)
               ? BoolVal
-              : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+              : B.CreateMul(BoolVal,
+                            Width <= 64
+                                ? ConstantInt::get(Ty, Norm)
+                                : ConstantInt::getSigned(Ty, Coeffs[Mask]));
       if (I < Split)
         U = U ? B.CreateAdd(U, Term) : Term;
       else
@@ -2312,7 +2315,10 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
     Value *Term =
         (Norm == 1)
             ? BoolVal
-            : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+            : B.CreateMul(BoolVal,
+                          Width <= 64
+                              ? ConstantInt::get(Ty, Norm)
+                              : ConstantInt::getSigned(Ty, Coeffs[Mask]));
     Sum = Sum ? B.CreateAdd(Sum, Term) : Term;
   }
   return Sum;
@@ -2997,6 +3003,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   Value *DispatchPcMix64 = nullptr;
   Value *DispatchPcMix32 = nullptr;
+  Value *DispatchCommitMask64 = nullptr;
+  Value *DispatchCommitMask32 = nullptr;
   // Storage holds X = (x ^ B_W) * AffA (for W > 1; plain x ^ B_W for W == 1).
   // NonceStorage[SlotKey & Mask] holds (BNT + SlotKey) ^ H(X), where
   // SlotKey = (PhysIndex * RegMul + RegAdd) ^ RegSalt.
@@ -3199,6 +3207,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PHINode *AddWPhi = nullptr;
   };
   SmallVector<CommitTarget, 16> CommitTargets(P.Pools.size());
+  auto CommitBlind = [&](Type *Ty, Value *Idx) -> Value * {
+    if (!DispatchCommitMask64)
+      return nullptr;
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    if (W > 32) {
+      Value *IdxMix = B.CreateMul(B.CreateZExt(Idx, I64, "vm.cb.i"), RegMulVal,
+                                  "vm.cb.im");
+      Value *M = B.CreateXor(DispatchCommitMask64, IdxMix, "vm.cb.m");
+      return TruncOrSame(M, Ty, "vm.cb.t");
+    }
+    Value *IdxMix = B.CreateMul(Idx, RegMul32, "vm.cb.im");
+    Value *M = B.CreateXor(DispatchCommitMask32, IdxMix, "vm.cb.m");
+    return TruncOrSame(M, Ty, "vm.cb.t");
+  };
   auto EmitBoolCommitJump = [&](Type *Ty, Value *Index, Value *ShareA,
                                 Value *ShareB) {
     unsigned N = PoolIndex(Ty);
@@ -3210,9 +3232,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CT.APhi = CB.CreatePHI(Ty, 8, "vm.cm.a");
       CT.BPhi = CB.CreatePHI(Ty, 8, "vm.cm.b");
     }
+    Value *InA = ShareA;
+    if (Value *CB = CommitBlind(Ty, Index))
+      InA = B.CreateXor(ShareA, CB, "vm.cb.a");
     BasicBlock *FromBB = B.GetInsertBlock();
     CT.IdxPhi->addIncoming(Index, FromBB);
-    CT.APhi->addIncoming(ShareA, FromBB);
+    CT.APhi->addIncoming(InA, FromBB);
     CT.BPhi->addIncoming(ShareB, FromBB);
     B.CreateBr(CT.BB);
   };
@@ -3232,9 +3257,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CT.AddUPhi = CB.CreatePHI(Ty, 8, "vm.cma.u");
       CT.AddWPhi = CB.CreatePHI(Ty, 8, "vm.cma.w");
     }
+    Value *InU = ShareU;
+    if (Value *CB = CommitBlind(Ty, Index))
+      InU = B.CreateAdd(ShareU, CB, "vm.cba.u");
     BasicBlock *FromBB = B.GetInsertBlock();
     CT.AddIdxPhi->addIncoming(Index, FromBB);
-    CT.AddUPhi->addIncoming(ShareU, FromBB);
+    CT.AddUPhi->addIncoming(InU, FromBB);
     CT.AddWPhi->addIncoming(ShareW, FromBB);
     B.CreateBr(CT.AddBB);
   };
@@ -3359,6 +3387,74 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     } else {
       EmitBoolCommitJump(Ty, DstIdx, MV.A, MV.B);
     }
+  };
+  auto EmitMaskedValEqCmp = [&](ICmpInst *Cmp, MaskedVal LHS, MaskedVal RHS,
+                                Value *&MaskState, uint64_t &SeedIn,
+                                bool UseCubic) -> Value * {
+    auto *ITy = cast<IntegerType>(LHS.A->getType());
+    unsigned W = ITy->getBitWidth();
+    if (!P.EnableOpaqueDispatch ||
+        !(W == 8 || W == 16 || W == 32 || W == 64)) {
+      Value *L = nullptr;
+      Value *R = nullptr;
+      if (LHS.IsAdd && RHS.IsAdd) {
+        L = B.CreateSub(LHS.A, RHS.A, "vm.aff.cmpl");
+        R = B.CreateSub(RHS.B, LHS.B, "vm.aff.cmpr");
+      } else {
+        MaskedVal X = EnsureBool(LHS, MaskState);
+        MaskedVal Y = EnsureBool(RHS, MaskState);
+        L = B.CreateXor(X.A, Y.A, "vm.aff.cmpl");
+        R = B.CreateXor(X.B, Y.B, "vm.aff.cmpr");
+      }
+      return UseCubic ? emitCubicEqICmp(B, Cmp->getPredicate(), L, R, SeedIn,
+                                        /*FreezeOperands=*/true)
+                      : B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
+    }
+    // Masked nonlinear multiplicative equality test:
+    //   1) Zero-A2B B2A (or direct additive shares): A0 + B0 == lhs, A1 + B1 == rhs
+    //   2) Difference shares: Da + Db == lhs - rhs (mod 2^W)
+    //   3) Data-coupled + invocation-dynamic odd multiplier K (always
+    //      invertible mod 2^W) and fresh mask M:
+    //        Sa = Da * K + M,  Sb = M - Db * K  =>  Sa - Sb == (lhs - rhs) * K.
+    // Neither lhs, rhs, lhs^rhs, nor lhs-rhs materializes, and Sa == Sb iff
+    // lhs == rhs across all bit patterns.
+    MaskedVal A0M = LHS.IsAdd ? LHS : ToAdd(LHS, MaskState);
+    MaskedVal A1M = RHS.IsAdd ? RHS : ToAdd(RHS, MaskState);
+    Value *A0 = B.CreateFreeze(A0M.A, "vm.eq.a0f");
+    Value *B0 = B.CreateFreeze(A0M.B, "vm.eq.b0f");
+    Value *A1 = B.CreateFreeze(A1M.A, "vm.eq.a1f");
+    Value *B1 = B.CreateFreeze(A1M.B, "vm.eq.b1f");
+    Value *Da = B.CreateSub(A0, A1, "vm.eq.da");
+    Value *Db = B.CreateSub(B0, B1, "vm.eq.db");
+    Value *PcMix = TruncOrSame(
+        DispatchPcMix64 ? DispatchPcMix64 : RegSaltShrVal, ITy, "vm.eq.pm");
+    uint64_t Mask = widthMask64(W);
+    uint64_t Odd1 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
+    uint64_t Odd2 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
+    uint64_t Odd3 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
+    Value *T0 = B.CreateMul(
+        B.CreateXor(B.CreateXor(A0, B1, "vm.eq.k0"), PcMix, "vm.eq.k1"),
+        ConstantInt::get(ITy, Odd1), "vm.eq.k2");
+    Value *T1 = B.CreateXor(
+        T0, B.CreateLShr(T0, ConstantInt::get(ITy, W / 2 - 1), "vm.eq.k3"),
+        "vm.eq.k4");
+    Value *K = B.CreateOr(B.CreateMul(T1, ConstantInt::get(ITy, Odd2), "vm.eq.k5"),
+                          ConstantInt::get(ITy, 1), "vm.eq.k");
+    Value *M = B.CreateMul(
+        B.CreateXor(B.CreateXor(A1, B0, "vm.eq.m0"), PcMix, "vm.eq.m1"),
+        ConstantInt::get(ITy, Odd3), "vm.eq.m");
+    Value *Sa = B.CreateAdd(B.CreateMul(Da, K, "vm.eq.dk0"), M, "vm.eq.sa");
+    Value *Sb = B.CreateSub(M, B.CreateMul(Db, K, "vm.eq.dk1"), "vm.eq.sb");
+    return UseCubic ? emitCubicEqICmp(B, Cmp->getPredicate(), Sa, Sb, SeedIn,
+                                      /*FreezeOperands=*/false)
+                    : B.CreateICmp(Cmp->getPredicate(), Sa, Sb, "vm.aff.icmp");
+  };
+  auto EmitMaskedAffEqCmp = [&](ICmpInst *Cmp, Value *X0, Value *B0, Value *X1,
+                                Value *B1, uint64_t &SeedIn,
+                                bool UseCubic) -> Value * {
+    Value *DummyState = nullptr;
+    return EmitMaskedValEqCmp(Cmp, {X0, B0, false}, {X1, B1, false}, DummyState,
+                              SeedIn, UseCubic);
   };
   auto HasFoldedConstICmp = [&](const Instruction *I, unsigned &VarOpIdx,
                                 const ConstantInt *&CI) -> bool {
@@ -3664,21 +3760,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ICmpInst::Predicate Pred = Cmp->getPredicate();
         if ((Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
             Cmp->getOperand(0)->getType()->isIntegerTy()) {
-          Value *L = nullptr;
-          Value *R = nullptr;
-          if (Ops[0].IsAdd && Ops[1].IsAdd) {
-            L = B.CreateSub(Ops[0].A, Ops[1].A, "vm.aff.cmpl");
-            R = B.CreateSub(Ops[1].B, Ops[0].B, "vm.aff.cmpr");
-          } else {
-            MaskedVal X = EnsureBool(Ops[0], MaskState);
-            MaskedVal Y = EnsureBool(Ops[1], MaskState);
-            L = B.CreateXor(X.A, Y.A, "vm.aff.cmpl");
-            R = B.CreateXor(X.B, Y.B, "vm.aff.cmpr");
-          }
-          Cond = CubicICmp
-                     ? emitCubicEqICmp(B, Pred, L, R, DivSeedRef,
-                                       /*FreezeOperands=*/true)
-                     : B.CreateICmp(Pred, L, R, "vm.aff.icmp");
+          Cond = EmitMaskedValEqCmp(Cmp, Ops[0], Ops[1], MaskState, DivSeedRef,
+                                    CubicICmp);
         } else {
           Cond = B.CreateICmp(Pred, UnmaskShare(Ops[0]), UnmaskShare(Ops[1]),
                               "vm.mcmp.p");
@@ -4038,6 +4121,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     DispatchPcMix32 = B.CreateXor(PcKey, RegSaltShr32, "vm.disp.pm32");
     DispatchPcMix64 = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
                                   RegSaltShrVal, "vm.disp.pm64");
+    Value *CntMix64 = B.CreateMul(
+        B.CreateXor(B.CreateZExt(DispCnt, I64, "vm.disp.c64"), DispatchPcMix64,
+                    "vm.disp.cx"),
+        RegStepMulVal, "vm.disp.cm");
+    DispatchCommitMask64 = B.CreateXor(
+        CntMix64,
+        B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
+        "vm.disp.cb64");
+    DispatchCommitMask32 =
+        B.CreateTrunc(DispatchCommitMask64, I32, "vm.disp.cb32");
   }
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
@@ -4339,10 +4432,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (IsAffEqCmp(Cmp)) {
           auto [X0, B0] = ReadAff(OpTy, Field(2));
           auto [X1, B1] = ReadAff(OpTy, Field(3));
-          Value *L = B.CreateXor(X0, X1, "vm.aff.cmpl");
-          Value *R = B.CreateXor(B0, B1, "vm.aff.cmpr");
-          FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), L, R, DivSeed,
-                                     /*FreezeOperands=*/true);
+          FirstVal =
+              EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed, /*UseCubic=*/true);
         } else {
           Value *Op0 = ReadReg(OpTy, Field(2));
           Value *Op1 = ReadReg(OpTy, Field(3));
@@ -4354,9 +4445,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Type *OpTy = Cmp->getOperand(0)->getType();
         auto [X0, B0] = ReadAff(OpTy, Field(2));
         auto [X1, B1] = ReadAff(OpTy, Field(3));
-        Value *L = B.CreateXor(X0, X1, "vm.aff.cmpl");
-        Value *R = B.CreateXor(B0, B1, "vm.aff.cmpr");
-        FirstVal = B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
+        FirstVal =
+            EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed, /*UseCubic=*/false);
       } else {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
@@ -4502,10 +4592,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (IsAffEqCmp(Cmp)) {
           auto [X0, B0] = ReadAff(OpTy, Field(2));
           auto [X1, B1] = ReadAff(OpTy, Field(3));
-          Value *L = B.CreateXor(X0, X1, "vm.aff.cmpl");
-          Value *R = B.CreateXor(B0, B1, "vm.aff.cmpr");
-          Res = emitCubicEqICmp(B, Cmp->getPredicate(), L, R, DivSeed,
-                                /*FreezeOperands=*/true);
+          Res =
+              EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed, /*UseCubic=*/true);
         } else {
           Value *LHS = ReadReg(OpTy, Field(2));
           Value *RHS = ReadReg(OpTy, Field(3));
@@ -4521,9 +4609,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Type *OpTy = Cmp->getOperand(0)->getType();
         auto [X0, B0] = ReadAff(OpTy, Field(2));
         auto [X1, B1] = ReadAff(OpTy, Field(3));
-        Value *L = B.CreateXor(X0, X1, "vm.aff.cmpl");
-        Value *R = B.CreateXor(B0, B1, "vm.aff.cmpr");
-        Value *Res = B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
+        Value *Res =
+            EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed, /*UseCubic=*/false);
         if (!WriteReg(Cmp->getType(), Field(1), Res))
           Next = FallthroughNext();
         break;
@@ -4709,16 +4796,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(CT.AddBB);
       Value *Mix = TruncOrSame(
           DispatchPcMix64 ? DispatchPcMix64 : RegSaltShrVal, Ty, "vm.cma.mix");
-      Value *MOut = B.CreateXor(CT.AddWPhi, Mix, "vm.cma.m");
-      MaskedVal BoolOut =
-          ToBoolWithMask({CT.AddUPhi, CT.AddWPhi, true}, MOut);
+      Value *UIn = CT.AddUPhi;
+      Value *WIn = CT.AddWPhi;
+      if (Value *CB = CommitBlind(Ty, CT.AddIdxPhi)) {
+        UIn = B.CreateSub(B.CreateAdd(UIn, Mix, "vm.cma.re1"), CB, "vm.cma.u2");
+        WIn = B.CreateSub(WIn, Mix, "vm.cma.w2");
+      }
+      Value *MOut = B.CreateXor(WIn, Mix, "vm.cma.m");
+      MaskedVal BoolOut = ToBoolWithMask({UIn, WIn, true}, MOut);
       EmitBoolCommitJump(Ty, CT.AddIdxPhi, BoolOut.A, BoolOut.B);
     }
     if (!CT.BB)
       continue;
     B.SetInsertPoint(CT.BB);
     AffWrite W = BeginWriteB(Ty, CT.IdxPhi, /*IsInit=*/false);
-    Value *EncV = B.CreateXor(B.CreateXor(CT.APhi, W.BW, "vm.cm.m1"), CT.BPhi,
+    Value *BW = W.BW;
+    if (Value *CB = CommitBlind(Ty, CT.IdxPhi))
+      BW = B.CreateXor(BW, CB, "vm.cm.bwadj");
+    Value *EncV = B.CreateXor(B.CreateXor(CT.APhi, BW, "vm.cm.m1"), CT.BPhi,
                               "vm.reg.enc");
     FinishWriteX(Ty, CT.IdxPhi, EncV, W.BNT, W.CurStep, /*AdvanceStep=*/true,
                  W.SlotKey);
