@@ -1852,4 +1852,109 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn indexed_cross_block_switch_fusion_and_inner_loop_guard() {
+        let ir = r#"
+            @tbl_sw = internal unnamed_addr constant [4 x i32] [i32 1779033703, i32 -1150833019, i32 1013904242, i32 -1521486534], align 4
+            @tbl_hoist = internal unnamed_addr constant [4 x i32] [i32 1359893119, i32 -1694144372, i32 528734635, i32 1541459225], align 4
+
+            define i32 @cross_block_switch(i32 %x, i64 %idx, i32 %mode) nounwind {
+            entry:
+                %i = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i32], ptr @tbl_sw, i64 0, i64 %i
+                %v = load i32, ptr %p, align 4
+                switch i32 %mode, label %c3 [
+                    i32 0, label %c0
+                    i32 1, label %c1
+                    i32 2, label %c2
+                ]
+            c0:
+                %r0 = add i32 %x, %v
+                ret i32 %r0
+            c1:
+                %r1 = xor i32 %x, %v
+                ret i32 %r1
+            c2:
+                %r2 = sub i32 %x, %v
+                ret i32 %r2
+            c3:
+                %r3 = mul i32 %x, %v
+                ret i32 %r3
+            }
+
+            define i32 @hoisted_loop_load(i32 %x, i64 %idx, i32 %n) nounwind {
+            entry:
+                %i = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i32], ptr @tbl_hoist, i64 0, i64 %i
+                %v = load i32, ptr %p, align 4
+                br label %loop
+            loop:
+                %cnt = phi i32 [ 0, %entry ], [ %next, %loop ]
+                %acc = phi i32 [ %x, %entry ], [ %upd, %loop ]
+                %upd = add i32 %acc, %v
+                %next = add i32 %cnt, 1
+                %done = icmp uge i32 %next, %n
+                br i1 %done, label %exit, label %loop
+            exit:
+                ret i32 %upd
+            }
+        "#;
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let plain_mod = module.clone();
+            let plain = plain_mod.create_jit_execution_engine(level).unwrap();
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 2);
+            assert_eq!(added.indexed_arrays, 2);
+
+            let text = module.print_to_string().to_string();
+            let sw_body = text
+                .split("define i32 @cross_block_switch")
+                .nth(1)
+                .unwrap()
+                .split("\n}\n")
+                .next()
+                .unwrap();
+            assert!(
+                !sw_body.contains("array.decode"),
+                "dominated cross-block switch consumers must fuse without plaintext array.decode:\n{sw_body}"
+            );
+            assert!(sw_body.contains("array.b2a.shl"));
+            assert!(sw_body.contains("array.fuse.x1"));
+
+            let loop_body = text
+                .split("define i32 @hoisted_loop_load")
+                .nth(1)
+                .unwrap()
+                .split("\n}\n")
+                .next()
+                .unwrap();
+            assert!(
+                !loop_body.contains("array.b2a.shl")
+                    && loop_body.contains("xor i32 %array.boolu, %array.ks.xm"),
+                "hoisted load outside inner loop must NOT sink fusion into inner loop:\n{loop_body}"
+            );
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type FSw = unsafe extern "C" fn(u32, u64, u32) -> u32;
+                let asw = plain.get_function::<FSw>("cross_block_switch").unwrap();
+                let bsw = encoded.get_function::<FSw>("cross_block_switch").unwrap();
+                let alp = plain.get_function::<FSw>("hoisted_loop_load").unwrap();
+                let blp = encoded.get_function::<FSw>("hoisted_loop_load").unwrap();
+                for &x in &[0u32, 1, 0xdead_beef, u32::MAX] {
+                    for idx in 0..4u64 {
+                        for mode in 0..4u32 {
+                            assert_eq!(bsw.call(x, idx, mode), asw.call(x, idx, mode));
+                        }
+                        assert_eq!(blp.call(x, idx, 5), alp.call(x, idx, 5));
+                    }
+                }
+            }
+        }
+    }
 }

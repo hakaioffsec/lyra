@@ -6110,4 +6110,97 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn vm_opaque_dispatch_blinds_commits_and_masks_dynamic_eq() {
+        let ir = r#"
+            define i32 @dyn_eq_all_widths(i64 %a, i64 %b) nounwind {
+            entry:
+                %a32 = trunc i64 %a to i32
+                %b32 = trunc i64 %b to i32
+                %a16 = trunc i64 %a to i16
+                %b16 = trunc i64 %b to i16
+                %a8 = trunc i64 %a to i8
+                %b8 = trunc i64 %b to i8
+                %eq64 = icmp eq i64 %a, %b
+                %ne32 = icmp ne i32 %a32, %b32
+                %eq16 = icmp eq i16 %a16, %b16
+                %eq8 = icmp eq i8 %a8, %b8
+                %r0 = select i1 %eq64, i32 1, i32 0
+                %r1 = select i1 %ne32, i32 2, i32 0
+                %r2 = select i1 %eq16, i32 4, i32 0
+                %r3 = select i1 %eq8, i32 8, i32 0
+                %s0 = add i32 %r0, %r1
+                %s1 = add i32 %s0, %r2
+                %out = add i32 %s1, %r3
+                ret i32 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        for nonlinear in [false, true] {
+            for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+                let plain_run = plain_mod.clone();
+                let plain_engine = plain_run.create_jit_execution_engine(opt).unwrap();
+                let mut obf_mod = plain_mod.clone();
+                let stats = transform_with_options(
+                    &mut obf_mod,
+                    &mut StdRng::seed_from_u64(42),
+                    None,
+                    true,
+                    true,
+                    true,
+                    nonlinear,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                let text = obf_mod.print_to_string().to_string();
+                assert!(
+                    text.contains("vm.cb.a"),
+                    "expected blinded bool commit:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.cm.bwadj"),
+                    "expected commit unblind:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.sa"),
+                    "expected masked dynamic eq:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.k"),
+                    "expected dynamic odd multiplier:\n{text}"
+                );
+                assert!(
+                    !text.contains("vm.aff.cmpl"),
+                    "legacy plaintext-XOR dynamic eq must not remain on 8..64-bit widths:\n{text}"
+                );
+                let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+                unsafe {
+                    type FnEq = unsafe extern "C" fn(u64, u64) -> u32;
+                    let ref_fn = plain_engine
+                        .get_function::<FnEq>("dyn_eq_all_widths")
+                        .unwrap();
+                    let obf_fn = obf_engine
+                        .get_function::<FnEq>("dyn_eq_all_widths")
+                        .unwrap();
+                    for &(a, b) in &[
+                        (0u64, 0u64),
+                        (0, 1),
+                        (0x1122_3344_5566_7788, 0x1122_3344_5566_7788),
+                        (0x1122_3344_5566_7788, 0x99aa_bbcc_5566_7788),
+                        (0x1122_3344_5566_7788, 0x1122_3344_0000_7788),
+                        (0x1122_3344_5566_7788, 0x1122_3344_5566_0088),
+                        (u64::MAX, u64::MAX),
+                        (u64::MAX, u64::MAX - 1),
+                        (0x8000_0000_0000_0000, 0),
+                    ] {
+                        assert_eq!(obf_fn.call(a, b), ref_fn.call(a, b));
+                    }
+                }
+            }
+        }
+    }
 }

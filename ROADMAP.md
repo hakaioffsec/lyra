@@ -1281,6 +1281,111 @@ establishes source-reuse clearance for external files.
     ELF timings were collected under Docker `linux/amd64` emulation on an
     ARM64 host, so relative ratios are container-emulated rather than
     bare-metal x86-64 measurements.
+- **Cross-block array consumer fusion, blinded VM commit channels, masked
+  dynamic equality, and source high-entropy constant-blinding priority
+  (Tier 16):**
+  - *Root causes addressed:* Forensic inspection of Tier 15 blinded traces
+    exposed four specific leaks: (1) `array_encoding.cpp` required
+    `BO->getParent() == L->getParent()` (`<= 4` users), rejecting split-share
+    fusion on loop-header loads consumed across `switch` arms in both
+    `heldout_state_machine` (`SBOX[idx]`) and `proto_cipher_round`
+    (`K_TBL[idx]`), causing plaintext table entries to materialize in a single
+    VM slot; (2) shared `vm.commit.<pool>` blocks received unblinded share
+    pairs (`APhi ^ BPhi == x`), allowing a single hook to dump every VM
+    instruction's plaintext output on `preset-vm-hardened`; (3) dynamic VM
+    `ICmp EQ`/`NE` handlers compared `X0 ^ X1 == B0 ^ B1`, letting a single
+    hook compute `r[lhs] ^ r[rhs] ^ y == expected` on `proto_dynamic_handshake`;
+    and (4) `--constant-blind` took eligible constants strictly in linear order
+    (`FUNCTION_LIMIT = 8`), so synthetic `--mba-nonlinear` polynomial
+    coefficients and small constants (`3`, `-2`, `-4`, `-1`) starved real
+    source literals like `K_TBL[7]` (`0x6311d060`) into literal plaintext on
+    `protocol max-nonlinear`.
+  - *Changes & measured costs:*
+    1. **Cross-block dominated array consumer fusion (`array_encoding.cpp`):**
+       Raises `MaxFusedArrayUsers` to `8` and permits dominated cross-block
+       `BinaryOperator` consumers whenever `DominatorTree::dominates(L, BO)`
+       holds and `LoopInfo` proves `BO` is not in a deeper or unrelated loop
+       (never sinking decoding into an inner loop). Eliminates all plaintext
+       `array.decode` fallbacks in `heldout_state_machine` and
+       `proto_cipher_round`.
+    2. **Dynamically blinded `vm.commit` / `vm.commit.add` channels
+       (`virtualization.cpp`):** Computes `DispatchCommitMask` in `Dispatch`
+       from `DispCnt`, `DispatchPcMix64`, and `RegStepMulVal`, mixes each
+       destination slot via `CommitBlind(Ty, Idx)`, blinds Boolean/additive
+       shares before branching to shared commit blocks, and strips the mask
+       only inside `W.BW ^ CB` (or additive re-masking) without forming
+       plaintext `x`.
+    3. **Masked nonlinear multiplicative dynamic `ICmp EQ`/`NE`
+       (`virtualization.cpp`):** Replaces `L = X0 ^ X1; R = B0 ^ B1` across
+       all 8/16/32/64-bit dynamic equality sites (including `SuperDag`
+       `EmitMaskedInst`, `SuperBranch`, `SuperSelect`, and `Kind::Operation`)
+       with Zero-A2B difference shares `(Da, Db)` scaled by a data-coupled
+       and invocation-dynamic odd multiplier `K` plus fresh mask `M`
+       (`Sa = Da * K + M`, `Sb = M - Db * K`, so `Sa - Sb == (lhs - rhs) * K`)
+       prior to cubic equality.
+    4. **Source high-entropy constant-blinding priority (`nonlinear_mba.rs`,
+       `constant_blinding.rs`):** Marks synthetic `--mba-nonlinear` polynomial
+       coefficient instructions with `!lyra.mba_coeff` and uses bounded
+       three-tier priority buckets (non-coeff high-entropy 32/64-bit literals,
+       then MBA coefficients, then small/narrow literals) within the unchanged
+       `FUNCTION_LIMIT = 8` / `MODULE_LIMIT = 128` budgets and exact 2-inst
+       XOR decoder, eliminating all plaintext `1662111840` (`0x6311d060`) in
+       `protocol max-nonlinear`.
+    5. **Measured idle 5-sample ARM64 cost deltas vs Tier 15 (seed 42):**
+       - `protocol`: `preset-balanced` `-4.7%` runtime / `-1.2%` `.text`
+         (`11,580 B`); `preset-vm-hardened` `+3.1%` runtime (`19.25 ms`,
+         `2.32x` vs `no-passes`) / `+2.6%` `.text` (`45,536 B`, `-4.6%` vs
+         Tier 14); `max-nonlinear` `+4.4%` runtime (`32.61 ms`, `3.93x` vs
+         `no-passes`) / `+2.1%` `.text` (`49,000 B`, `-4.7%` vs Tier 14).
+       - `default` / `coupled`: `preset-balanced` `-2.4%` / `-2.9%` `.text`
+         (`6,908 B` / `5,848 B`); `preset-vm-hardened` & `max-nonlinear`
+         `+5.4%–+6.0%` `.text` (`47.1–50.0 KiB`, still smaller than Tier 14)
+         and `+19.7%–+21.0%` runtime on the VM-hosted `heldout_state_machine`
+         inner loop (`vm-opaque-dispatch` alone: `+6.4%–+8.4%` runtime,
+         `+0.9%–+1.4%` `.text`).
+       - Linux x86-64 static ELF `protocol` (PIC, `-g0`, in-container Docker
+         `linux/amd64` 8/8 oracles passed): `preset-balanced` `2.06x` /
+         `7,856 B`, `preset-vm-hardened` `1.97x` / `33,424 B`, `max-nonlinear`
+         `3.88x` / `36,092 B` vs `no-passes` `1,269 B`.
+       Verified across 407 Rust/LLVM unit/JIT tests, 152 Python tests,
+       `constant_blind_icmp_smoke.py`, 54/54 cross-target `llc` zero-libcall
+       matrices, and 1,621/1,621 native macOS `ci_smoke.py --suite smoke`.
+  - *Blinded multi-model, multi-architecture evaluation (320 questions across
+    macOS ARM64 Mach-O `default`/`coupled`/`protocol` and Linux x86-64 ELF
+    `protocol`, seed 42, 8-call prompt budget, zero refusals, zero timeouts,
+    zero errors after clean rerun of one API-stalled variant):*
+    - **ARM64 `preset-vm-hardened` (`gpt-6.3-astra`):** improves from `4/5`
+      (Tier 15) to **`3/5`** on **both** `default` (`333.7s`, `+52%` analyst
+      time) and `coupled` (`169.4s`), blocking `q_sbox0_hex` across **all
+      four** `default`/`coupled` VM presets (`0/4` `q_sbox0_hex` solved vs
+      `2/4` in Tier 15) alongside `0/4` `q_trigger_hex`/`q_coupled_hex`.
+    - **ARM64 `protocol` (`gpt-6.3-astra`):** `30/40` (`max-nonlinear`
+      **`2/5`** blocking `q_canary_label`, `q_ktbl7_hex`, and `q_cmd_tag_hex`;
+      `constant-blind-icmp`, `preset-balanced`, and `preset-vm-hardened` all
+      **`3/5`**). Overall ARM64 `gpt-6.3-astra`: `98/120` (`34/40` `default`,
+      `34/40` `coupled`, `30/40` `protocol`; note Tier 15's `95/120` included
+      two `1/5` `max-nonlinear` runs where the analyst hit script bugs during
+      token tracing, whereas Tier 16 blocked `q_sbox0_hex` consistently on
+      every VM preset).
+    - **Linux x86-64 ELF `protocol`:** `gpt-6-luna` improves from `14/40`
+      (Tier 15) to **`12/40` (`30.0%`)** (`1/5` on `constant-blind-icmp` and
+      `vm-opaque-dispatch`, `0/5` on all 3 presets); `gpt-6.3-astra` scores
+      `31/40` (`3/5` on `constant-blind-icmp`, `preset-balanced`,
+      `preset-vm-hardened`, and `max-nonlinear`; `0/5` `q_cmd_tag_hex` and
+      `0/4` `q_canary_label` solved).
+    - **`gpt-6-luna` aggregate:** **`58/160` (`36.2%`)** (`46/120` ARM64 +
+      `12/40` x86-64 ELF) with **`0/60`** (`0/5` across all 12 composed
+      presets on both architectures).
+  - *Evidence limits:* Blinding `vm.commit` and dynamic `ICmp` eliminates
+    single-hook plaintext recombination at those merge sites, but a white-box
+    emulator with arbitrary register-level hooks can still XOR `ReadAff`'s
+    Boolean shares (`r[x] ^ r[b]`) immediately after register reads inside
+    `proto_dynamic_handshake` (solving `q_dynamic_hex`) or algebraically
+    invert native `.rodata` array key schedules when call budget permits.
+    Fusing cross-block array loads into virtualized loop bodies adds
+    `~20%` runtime on tight VM-hosted table loops (`default`/`coupled`),
+    whereas workloads whose hot table loop remains native (`protocol`) incur
+    only `+3.1%–+4.4%` runtime.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

@@ -41,6 +41,8 @@ use super::{mba, seed, util};
 
 const MIN_WIDTH: u32 = 8;
 const MAX_WIDTH: u32 = 64;
+pub(crate) const COEFF_MARKER: &str = "lyra.mba_coeff";
+
 const MAX_REWRITES: usize = 8;
 const MAX_ICMP_REWRITES: usize = 4;
 const FUNCTION_GROWTH: usize = 256;
@@ -172,36 +174,37 @@ fn transform<'ctx>(
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
-            let reason =
-                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
-                    Some("function_budget")
-                } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
-                    > MODULE_GROWTH
-                {
-                    Some("module_budget")
-                } else if inst.get_first_use().is_none() {
-                    Some("dead_instruction")
-                } else {
-                    let (lhs, rhs) = integer_operands(inst)?;
-                    let width = lhs.get_type().get_bit_width();
-                    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
-                        Some("unsupported_width")
-                    } else if lhs.is_constant_int() && rhs.is_constant_int() {
-                        Some("constant_operands")
-                    } else if let Some(growth) = substitute(&builder, inst, lhs, rhs, rng)? {
-                        function_growth += growth;
-                        stats.instructions_added += growth;
-                        stats.degree2_encodes += 1;
-                        stats.degree3_inverses += 1;
-                        rewritten += 1;
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.transformed += 1;
-                        }
-                        None
-                    } else {
-                        Some("substitution_declined")
+            let reason = if rewritten == MAX_REWRITES
+                || function_growth + RESERVATION > FUNCTION_GROWTH
+            {
+                Some("function_budget")
+            } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
+                > MODULE_GROWTH
+            {
+                Some("module_budget")
+            } else if inst.get_first_use().is_none() {
+                Some("dead_instruction")
+            } else {
+                let (lhs, rhs) = integer_operands(inst)?;
+                let width = lhs.get_type().get_bit_width();
+                if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+                    Some("unsupported_width")
+                } else if lhs.is_constant_int() && rhs.is_constant_int() {
+                    Some("constant_operands")
+                } else if let Some(growth) = substitute(context, &builder, inst, lhs, rhs, rng)? {
+                    function_growth += growth;
+                    stats.instructions_added += growth;
+                    stats.degree2_encodes += 1;
+                    stats.degree3_inverses += 1;
+                    rewritten += 1;
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.transformed += 1;
                     }
-                };
+                    None
+                } else {
+                    Some("substitution_declined")
+                }
+            };
             if let (Some(reason), Some(counts)) = (reason, counts.as_deref_mut()) {
                 counts.skip(reason, 1);
             }
@@ -414,6 +417,7 @@ fn collect_icmp_targets<'ctx>(
 }
 
 fn build_cubic_horner<'ctx>(
+    context: &'ctx Context,
     builder: &Builder<'ctx>,
     x: IntValue<'ctx>,
     perm: CubicPerm,
@@ -423,16 +427,27 @@ fn build_cubic_horner<'ctx>(
         let mask = width_mask(ty.get_bit_width());
         return Ok((ty.const_int(eval_cubic_perm(c, perm, mask), false), 0));
     }
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let coeff_md = context.metadata_node(&[]);
+    let mark_coeff = |val: IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction_value() {
+            let _ = inst.set_metadata(coeff_md, coeff_kind);
+        }
+    };
     let a3 = ty.const_int(perm.a3, false);
     let a2 = ty.const_int(perm.a2, false);
     let a1 = ty.const_int(perm.a1, false);
     let a0 = ty.const_int(perm.a0, false);
     let t0 = builder.build_int_mul(x, a3, "")?;
+    mark_coeff(t0);
     let t1 = builder.build_int_add(t0, a2, "")?;
+    mark_coeff(t1);
     let t2 = builder.build_int_mul(t1, x, "")?;
     let t3 = builder.build_int_add(t2, a1, "")?;
+    mark_coeff(t3);
     let t4 = builder.build_int_mul(t3, x, "")?;
     let t5 = builder.build_int_add(t4, a0, "")?;
+    mark_coeff(t5);
     Ok((t5, 6))
 }
 
@@ -467,8 +482,8 @@ fn substitute_icmp<'ctx>(
         || is_trivial_const(rhs);
     let perm = make_cubic_perm(width, rng);
     builder.position_before(&inst);
-    let (p_lhs, added_lhs) = build_cubic_horner(builder, lhs, perm)?;
-    let (p_rhs, added_rhs) = build_cubic_horner(builder, rhs, perm)?;
+    let (p_lhs, added_lhs) = build_cubic_horner(context, builder, lhs, perm)?;
+    let (p_rhs, added_rhs) = build_cubic_horner(context, builder, rhs, perm)?;
     let cmp = builder.build_int_compare(pred, p_lhs, p_rhs, "")?;
     if mark_synthetic {
         if let Some(cmp_inst) = cmp.as_instruction_value() {
@@ -578,6 +593,7 @@ fn build_partial_sum<'ctx>(
 }
 
 fn substitute<'ctx>(
+    context: &'ctx Context,
     builder: &Builder<'ctx>,
     inst: InstructionValue<'ctx>,
     lhs: IntValue<'ctx>,
@@ -636,27 +652,45 @@ fn substitute<'ctx>(
     let c_q2 = ty.const_int(poly.q2, false);
     let c_q3 = ty.const_int(poly.q3, false);
 
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let coeff_md = context.metadata_node(&[]);
+    let mark_coeff = |val: IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction_value() {
+            let _ = inst.set_metadata(coeff_md, coeff_kind);
+        }
+    };
+
     // z = P(u + v) = ((a2*u + a1)*u + a0) + ((a2*v + 2*a2*u + a1)*v)
     let p1a = builder.build_int_mul(u, c_a2, "")?;
+    mark_coeff(p1a);
     let p1b = builder.build_int_add(p1a, c_a1, "")?;
+    mark_coeff(p1b);
     let p1c = builder.build_int_mul(p1b, u, "")?;
     let p1 = builder.build_int_add(p1c, c_a0, "")?;
+    mark_coeff(p1);
 
     let p2a = builder.build_int_mul(v, c_a2, "")?;
+    mark_coeff(p2a);
     let p2b = builder.build_int_mul(u, c_two_a2, "")?;
+    mark_coeff(p2b);
     let p2c = builder.build_int_add(p2a, p2b, "")?;
     let p2d = builder.build_int_add(p2c, c_a1, "")?;
+    mark_coeff(p2d);
     let p2 = builder.build_int_mul(p2d, v, "")?;
 
     let z = builder.build_int_add(p1, p2, "")?;
 
     // Q(z) = ((q3*z + q2)*z + q1)*z + q0
     let qa = builder.build_int_mul(z, c_q3, "")?;
+    mark_coeff(qa);
     let qb = builder.build_int_add(qa, c_q2, "")?;
+    mark_coeff(qb);
     let qc = builder.build_int_mul(qb, z, "")?;
     let qd = builder.build_int_add(qc, c_q1, "")?;
+    mark_coeff(qd);
     let qe = builder.build_int_mul(qd, z, "")?;
     let result = builder.build_int_add(qe, c_q0, "")?;
+    mark_coeff(result);
 
     let mut inserted = [None; MAX_NEW];
     let mut count = 0;
