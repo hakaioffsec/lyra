@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numeric>
 
 using namespace llvm;
 
@@ -28,7 +29,8 @@ constexpr StringLiteral Marker = "lyra.array_encode";
 constexpr StringLiteral Budget = "lyra.array_encode.budget";
 constexpr uint64_t ArrayLimit = 8, ArrayBytes = 4096, ModuleBytes = 16384;
 constexpr uint64_t ArrayLoads = 32, ArrayCopies = 4, ModuleLoads = 128,
-                   ModuleCopies = 16, FunctionGrowth = 256, ModuleGrowth = 2048;
+                   ModuleCopies = 16, FunctionGrowth = 256, ModuleGrowth = 2048,
+                   IndexedFunctionGrowth = 512, IndexedModuleGrowth = 4096;
 // A scalar load adds two instructions. A copy uses at most two address
 // calculations, a load, barrier, XOR and store per 8/4/2/1-byte chunk, minus
 // the original call. Zero-length copies add nothing (and remove one call).
@@ -63,13 +65,141 @@ struct SelectAccess {
 };
 
 struct SelectRuntimeKeys {
-  Value *BaseIdx; // nullptr if guaranteed constant 0
-  Value *K0;
-  Value *K1;
-  Value *B0;
-  Value *B1;
-  Value *MulInv;
+  Value *BasePtr = nullptr;
+  Value *BaseIdx = nullptr; // nullptr if guaranteed constant 0
+  Value *Root = nullptr;
+  Value *K0Mask = nullptr;
+  Value *K1Mask = nullptr;
+  Value *M2Mask = nullptr;
+  Value *B0Mask = nullptr;
+  Value *MulInvMask = nullptr;
+  Value *PermXorMask = nullptr;
+  Value *PermMulMask = nullptr;
+  Value *PermStrideMask = nullptr;
+  Value *PermAddMask = nullptr;
+  Value *ElemCountMask = nullptr;
 };
+
+struct UnblindedSelectKeys {
+  Value *BasePtr = nullptr;
+  Value *BaseIdx = nullptr;
+  Value *K0 = nullptr;
+  Value *K1 = nullptr;
+  Value *M2 = nullptr;
+  Value *B0 = nullptr;
+  Value *MulInv = nullptr;
+  Value *PermXor = nullptr;
+  Value *PermMul = nullptr;
+  Value *PermStride = nullptr;
+  Value *PermAdd = nullptr;
+  Value *ElemCount = nullptr;
+};
+
+struct ShareTriple {
+  Value *S0 = nullptr;
+  Value *S1 = nullptr;
+  Value *S2 = nullptr;
+  Value *Bias = nullptr;
+  unsigned RotA = 1;
+  unsigned RotB = 2;
+};
+
+static uint64_t splitMix64(uint64_t X) {
+  X += UINT64_C(0x9e3779b97f4a7c15);
+  X = (X ^ (X >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  X = (X ^ (X >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return X ^ (X >> 31);
+}
+
+struct IndexedPlan {
+  IndexedKey Key;
+  uint64_t ElemCount = 0;
+  uint64_t Root = 0;
+  uint64_t M2 = 0;
+  unsigned RotA = 1;
+  unsigned RotB = 2;
+  bool HasPerm = false;
+  bool IsPow2 = false;
+  uint64_t PermXor = 0;
+  uint64_t PermMul = 1;
+  uint64_t PermStride = 1;
+  uint64_t PermAdd = 0;
+
+  uint64_t physIndex(uint64_t LogicalIdx) const {
+    if (!HasPerm)
+      return LogicalIdx;
+    if (IsPow2)
+      return (((LogicalIdx ^ PermXor) * PermMul) + PermAdd) & (ElemCount - 1);
+    return (LogicalIdx * PermStride + PermAdd) % ElemCount;
+  }
+
+  uint64_t encodeElement(uint64_t Plain, uint64_t LogicalIdx,
+                         uint64_t MaskW) const {
+    uint64_t State0 = Key.K0 + LogicalIdx * Key.K1;
+    uint64_t State1 = (State0 ^ (State0 >> 17)) * M2;
+    uint64_t XMask1 = (State1 ^ (State1 >> 17)) & MaskW;
+    uint64_t Bias64 = State1 + Key.B0;
+    uint64_t XMask2 = (Bias64 ^ (Bias64 >> 17)) & MaskW;
+    uint64_t Bias = Bias64 & MaskW;
+    return (((Plain ^ XMask1 ^ XMask2) * Key.Mul) + Bias) & MaskW;
+  }
+};
+
+IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
+                              unsigned ElemBits, bool AllowPerm,
+                              bool ForceModN = false) {
+  IndexedPlan P;
+  P.Key = Key;
+  P.ElemCount = ElemCount;
+  uint64_t S = splitMix64(Key.K0 ^ (Key.K1 * UINT64_C(0x9e3779b97f4a7c15)) ^
+                          Key.B0 ^ (Key.B1 * UINT64_C(0xbf58476d1ce4e5b9)));
+  P.Root = splitMix64(S);
+  if (P.Root == 0)
+    P.Root = UINT64_C(0xd1b54a32d192ed03);
+  P.M2 = Key.B1 | UINT64_C(1);
+  if (P.M2 == 1)
+    P.M2 = UINT64_C(0x94d049bb133111eb);
+
+  unsigned W = ElemBits >= 8 ? ElemBits : 8;
+  unsigned Half = W / 2;
+  P.RotA = 1 + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x44)) % (Half - 1));
+  P.RotB = Half + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x55)) % Half);
+
+  if (AllowPerm && ElemCount >= 2) {
+    P.HasPerm = true;
+    P.IsPow2 = !ForceModN && ((ElemCount & (ElemCount - 1)) == 0);
+    if (P.IsPow2) {
+      uint64_t IdxMask = ElemCount - 1;
+      P.PermXor = splitMix64(S ^ UINT64_C(0x11)) & IdxMask;
+      if (P.PermXor == 0)
+        P.PermXor = 1;
+      P.PermMul = (splitMix64(S ^ UINT64_C(0x22)) | UINT64_C(1)) & IdxMask;
+      if (ElemCount >= 4 && P.PermMul == 1)
+        P.PermMul = 3;
+      P.PermAdd = splitMix64(S ^ UINT64_C(0x33)) & IdxMask;
+      if (P.PermAdd == 0)
+        P.PermAdd = 1;
+      // Guarantee logical index 0 never stays at physical index 0.
+      if (((P.PermXor * P.PermMul + P.PermAdd) & IdxMask) == 0)
+        P.PermAdd = (P.PermAdd + 1) & IdxMask;
+    } else {
+      uint64_t Start = (splitMix64(S ^ UINT64_C(0x22)) % (ElemCount - 1)) + 1;
+      uint64_t Stride = 1;
+      for (uint64_t Off = 0; Off != ElemCount - 1; ++Off) {
+        uint64_t Cand = ((Start - 1 + Off) % (ElemCount - 1)) + 1;
+        if (ElemCount >= 3 && Cand == 1)
+          continue;
+        if (std::gcd(Cand, ElemCount) == 1) {
+          Stride = Cand;
+          break;
+        }
+      }
+      P.PermStride = Stride;
+      P.PermAdd = (splitMix64(S ^ UINT64_C(0x33)) % (ElemCount - 1)) + 1;
+    }
+  }
+  return P;
+}
 
 constexpr unsigned MaxGroupSelects = 16;
 
@@ -139,214 +269,683 @@ bool extractElementIndex(Value *Ptr, GlobalVariable &G, const DataLayout &D,
 }
 
 Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
-                             const IndexedKey &Key) {
+                             const IndexedKey &Key, bool AllowPerm,
+                             bool ForceModN = false) {
   if (auto *S = dyn_cast<StructType>(C->getType())) {
-    Constant *Inner = encodeIndexedArray(C->getAggregateElement(0u), ElemBits, Key);
+    Constant *Inner = encodeIndexedArray(C->getAggregateElement(0u), ElemBits,
+                                         Key, AllowPerm, ForceModN);
     return ConstantStruct::get(S, {Inner});
   }
   auto *A = cast<ArrayType>(C->getType());
+  uint64_t Count = A->getNumElements();
   uint64_t MaskW =
       (ElemBits == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ElemBits) - 1);
-  SmallVector<Constant *, 16> Elements;
-  Elements.reserve(A->getNumElements());
-  for (uint64_t I = 0; I != A->getNumElements(); ++I) {
-    auto *CI = cast<ConstantInt>(C->getAggregateElement(static_cast<unsigned>(I)));
+  IndexedPlan Plan =
+      deriveIndexedPlan(Key, Count, ElemBits, AllowPerm, ForceModN);
+  SmallVector<Constant *, 16> Elements(Count, nullptr);
+  for (uint64_t I = 0; I != Count; ++I) {
+    auto *CI =
+        cast<ConstantInt>(C->getAggregateElement(static_cast<unsigned>(I)));
     uint64_t Plain = CI->getZExtValue() & MaskW;
-    uint64_t State = Key.K0 + I * Key.K1;
-    uint64_t XMask = (State ^ (State >> 7) ^ (State >> 15)) & MaskW;
-    uint64_t Bias = (Key.B0 + I * Key.B1) & MaskW;
-    uint64_t Enc = (((Plain ^ XMask) * Key.Mul) + Bias) & MaskW;
-    Elements.push_back(ConstantInt::get(CI->getType(), Enc));
+    uint64_t Enc = Plan.encodeElement(Plain, I, MaskW);
+    uint64_t Phys = Plan.physIndex(I);
+    Elements[Phys] = ConstantInt::get(CI->getType(), Enc);
   }
   return ConstantArray::get(A, Elements);
 }
 
 constexpr unsigned MaxFusedArrayUsers = 8;
+constexpr unsigned MaxFusedArrayPhis = 8;
 
-bool isFusibleArrayConsumer(const LoadInst *L, const User *U,
-                            uint64_t &NetDelta, const DominatorTree *DT,
-                            const LoopInfo *LI) {
-  const auto *BO = dyn_cast<BinaryOperator>(U);
-  if (!BO || BO->getType() != L->getType())
+bool dominatedNonDeeperLoop(const Instruction *Def, const Instruction *UseInst,
+                            const DominatorTree *DT, const LoopInfo *LI) {
+  if (UseInst->getParent() == Def->getParent())
+    return true;
+  if (!DT || !LI || UseInst->getFunction() != Def->getFunction())
     return false;
-  if (BO->getParent() != L->getParent()) {
-    if (!DT || !LI || BO->getFunction() != L->getFunction())
-      return false;
-    if (!DT->isReachableFromEntry(L->getParent()) ||
-        !DT->isReachableFromEntry(BO->getParent()) ||
-        !DT->dominates(L, BO))
-      return false;
-    Loop *LoadLoop = LI->getLoopFor(L->getParent());
-    Loop *UserLoop = LI->getLoopFor(BO->getParent());
-    // Never sink decoding into a deeper or unrelated loop.
-    if (UserLoop && UserLoop != LoadLoop &&
-        (!LoadLoop || !UserLoop->contains(LoadLoop)))
-      return false;
-  }
-  if (BO->getOperand(0) == L && BO->getOperand(1) == L)
+  if (!DT->isReachableFromEntry(Def->getParent()) ||
+      !DT->isReachableFromEntry(UseInst->getParent()) ||
+      !DT->dominates(Def, UseInst))
+    return false;
+  Loop *DefLoop = LI->getLoopFor(Def->getParent());
+  Loop *UseLoop = LI->getLoopFor(UseInst->getParent());
+  // Never sink decoding into a deeper or unrelated loop.
+  if (UseLoop && UseLoop != DefLoop &&
+      (!DefLoop || !UseLoop->contains(DefLoop)))
+    return false;
+  return true;
+}
+
+static uint64_t luLinearConst(uint64_t V, unsigned W, unsigned /*ShiftA*/,
+                              unsigned ShiftB) {
+  uint64_t Mask = (W == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+  V &= Mask;
+  return (V ^ (V >> ShiftB)) & Mask;
+}
+
+static std::pair<unsigned, unsigned> luShiftsForWidth(unsigned W, unsigned RotA,
+                                                      unsigned RotB) {
+  unsigned Bound = (W >= 8) ? (W / 2 - 1) : 1;
+  if (Bound == 0)
+    Bound = 1;
+  unsigned A = 1 + (RotA % Bound);
+  unsigned B = 1 + (RotB % Bound);
+  if (A == B && Bound > 1)
+    B = (B % Bound) + 1;
+  return {A, B};
+}
+
+static Value *emitLuLinear(IRBuilder<NoFolder> &B, Value *V, unsigned /*ShiftA*/,
+                           unsigned ShiftB, int64_t &Instructions) {
+  Type *Ty = V->getType();
+  Value *Lshr = B.CreateLShr(V, ConstantInt::get(Ty, ShiftB), "array.lu.lshr");
+  Value *Out = B.CreateXor(V, Lshr, "array.lu.x2");
+  Instructions += 2;
+  return Out;
+}
+
+bool isFusibleBinOp(const Instruction *Src, const User *U, uint64_t &NetDelta,
+                    const DominatorTree *DT, const LoopInfo *LI) {
+  const auto *BO = dyn_cast<BinaryOperator>(U);
+  if (!BO || BO->getType() != Src->getType())
+    return false;
+  if (!dominatedNonDeeperLoop(Src, BO, DT, LI))
+    return false;
+  if (BO->getOperand(0) == Src && BO->getOperand(1) == Src)
     return false;
   switch (BO->getOpcode()) {
   case Instruction::Xor:
-    NetDelta = 1; // 2 xor - 1 erased
+    NetDelta = 2; // 3-share xor: 3 xor - 1 erased
+    if (BO->hasOneUse()) {
+      if (const auto *Next = dyn_cast<BinaryOperator>(*BO->user_begin())) {
+        unsigned NOp = Next->getOpcode();
+        if ((NOp == Instruction::Add || NOp == Instruction::Sub ||
+             NOp == Instruction::Mul) &&
+            Next->getType() == BO->getType() &&
+            Next->getOperand(0) != Next->getOperand(1) &&
+            Next->getOperand(0) != Src && Next->getOperand(1) != Src &&
+            dominatedNonDeeperLoop(BO, Next, DT, LI)) {
+          NetDelta = (NOp == Instruction::Mul) ? 12 : 11;
+        }
+      }
+    }
     return true;
   case Instruction::And:
-    NetDelta = 3; // freeze + 2 and + xor - 1 erased
+    NetDelta = 5; // freeze + 3 and + 2 xor - 1 erased
     return true;
   case Instruction::Or:
-    NetDelta = 5; // freeze + not + 2 and + 2 xor - 1 erased
+    NetDelta = 7; // freeze + not + 3 and + 3 xor - 1 erased
     return true;
   case Instruction::Add:
   case Instruction::Sub:
-    NetDelta = 8; // freeze + 6 masked B2A + 2 add/sub - 1 erased
+    NetDelta = 9; // freeze + 7 masked 3->2 B2A + 2 add/sub - 1 erased
     return true;
   case Instruction::Mul:
-    NetDelta = 9; // freeze + 6 masked B2A + 2 mul + add - 1 erased
+    NetDelta = 10; // freeze + 7 masked 3->2 B2A + 2 mul + add - 1 erased
     return true;
   default:
     return false;
   }
 }
 
-bool canFuseIndexedLoad(const LoadInst *L, uint64_t &ExtraOverPlain,
-                        const DominatorTree *DT, const LoopInfo *LI) {
-  ExtraOverPlain = 0;
-  if (L->use_empty())
+bool isFusibleICmp(const Instruction *Src, const User *U, uint64_t &NetDelta,
+                   const DominatorTree *DT, const LoopInfo *LI) {
+  const auto *IC = dyn_cast<ICmpInst>(U);
+  if (!IC)
     return false;
-  unsigned Count = 0;
-  uint64_t Sum = 0;
-  for (const User *U : L->users()) {
-    if (++Count > MaxFusedArrayUsers)
-      return false;
-    uint64_t Delta = 0;
-    if (!isFusibleArrayConsumer(L, U, Delta, DT, LI))
-      return false;
-    Sum += Delta;
-  }
-  ExtraOverPlain = Sum > 1 ? (Sum - 1) : 0;
+  ICmpInst::Predicate Pred = IC->getPredicate();
+  if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+    return false;
+  Type *Ty = Src->getType();
+  if (!Ty->isIntegerTy() || Ty->getIntegerBitWidth() < 8 ||
+      Ty->getIntegerBitWidth() > 64 || IC->getOperand(0)->getType() != Ty)
+    return false;
+  if (IC->getOperand(0) == Src && IC->getOperand(1) == Src)
+    return false;
+  if (!dominatedNonDeeperLoop(Src, IC, DT, LI))
+    return false;
+  Value *Other =
+      (IC->getOperand(0) == Src) ? IC->getOperand(1) : IC->getOperand(0);
+  // 3 * 4 (LU) + 1 (L0^L1) + optional 4 (LU(Other)) + optional 1 (L2^LO)
+  // + 3 (OddM, mul LHS, mul RHS)
+  NetDelta = isa<ConstantInt>(Other) ? 17 : 21;
   return true;
 }
 
-// Consumer-coupled split-share decoding: keeps the loaded table element in
-// Boolean shares (BoolU = Plain ^ BoolR, BoolR) and fuses decoding directly
-// into fusible dominated BinaryOperator users (direct XOR, distributive AND/OR,
-// and state-re-masked zero-A2B B2A for ADD/SUB/MUL) so plaintext Plain[i] never
-// materializes in any intermediate register or VM slot.
-void emitFusedOrPlain(LoadInst *L, Value *BoolU, Value *BoolR, Value *Bias,
-                      int64_t &Instructions, const DominatorTree *DT,
-                      const LoopInfo *LI) {
-  uint64_t UnusedExtra = 0;
-  if (!canFuseIndexedLoad(L, UnusedExtra, DT, LI)) {
-    IRBuilder<NoFolder> B(L);
-    B.SetCurrentDebugLocation(L->getDebugLoc());
-    auto *Plain = cast<Instruction>(B.CreateXor(BoolU, BoolR, "array.decode"));
-    Plain->setDebugLoc(L->getDebugLoc());
+// Linear-over-XOR unary/constant-shift/rotate wrappers whose 3 Boolean shares
+// distribute exact-bit-for-bit: f(S0 ^ S1 ^ S2) == f(S0) ^ f(S1) ^ f(S2).
+bool isLinearXorWrapper(const Instruction *Src, const User *U,
+                        uint64_t &WrapDelta, const DominatorTree *DT,
+                        const LoopInfo *LI) {
+  const auto *I = dyn_cast<Instruction>(U);
+  if (!I || I->use_empty() || !dominatedNonDeeperLoop(Src, I, DT, LI))
+    return false;
+  if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
+    Intrinsic::ID ID = II->getIntrinsicID();
+    if ((ID == Intrinsic::fshl || ID == Intrinsic::fshr) &&
+        II->arg_size() == 3 && II->getArgOperand(0) == Src &&
+        II->getArgOperand(1) == Src && isa<ConstantInt>(II->getArgOperand(2)) &&
+        II->getType() == Src->getType()) {
+      WrapDelta = 2; // 3 calls - 1 erased
+      return true;
+    }
+    return false;
+  }
+  if (isa<ZExtInst>(I) || isa<TruncInst>(I)) {
+    if (I->getOperand(0) == Src && I->getType()->isIntegerTy() &&
+        I->getType()->getIntegerBitWidth() >= 8 &&
+        I->getType()->getIntegerBitWidth() <= 64) {
+      WrapDelta = 3; // 3 casts + optional bias cast - 1 erased
+      return true;
+    }
+    return false;
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(I)) {
+    if ((BO->getOpcode() == Instruction::Shl ||
+         BO->getOpcode() == Instruction::LShr) &&
+        BO->getOperand(0) == Src) {
+      if (const auto *Amt = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+        if (Amt->getValue().ult(Src->getType()->getIntegerBitWidth())) {
+          WrapDelta = 2; // 3 shifts - 1 erased
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool canFuseNodeUsers(const Instruction *Src, uint64_t &ExtraOverPlain,
+                      const DominatorTree *DT, const LoopInfo *LI,
+                      const SmallPtrSetImpl<const PHINode *> *AllowedPhis) {
+  ExtraOverPlain = 0;
+  if (Src->use_empty())
+    return false;
+  unsigned LeafCount = 0;
+  uint64_t Sum = 0;
+  SmallPtrSet<const User *, 16> SeenUsers;
+  for (const User *U : Src->users()) {
+    if (!SeenUsers.insert(U).second)
+      continue;
+    if (AllowedPhis) {
+      if (const auto *PN = dyn_cast<PHINode>(U)) {
+        if (AllowedPhis->contains(PN))
+          continue;
+      }
+    }
+    uint64_t Delta = 0;
+    if (isFusibleBinOp(Src, U, Delta, DT, LI) ||
+        isFusibleICmp(Src, U, Delta, DT, LI)) {
+      if (++LeafCount > MaxFusedArrayUsers)
+        return false;
+      Sum += Delta;
+      continue;
+    }
+    uint64_t WrapDelta = 0;
+    if (isLinearXorWrapper(Src, U, WrapDelta, DT, LI)) {
+      const auto *WI = cast<Instruction>(U);
+      Sum += WrapDelta;
+      for (const User *WU : WI->users()) {
+        uint64_t SubDelta = 0;
+        if (!isFusibleBinOp(WI, WU, SubDelta, DT, LI) &&
+            !isFusibleICmp(WI, WU, SubDelta, DT, LI))
+          return false;
+        if (++LeafCount > MaxFusedArrayUsers)
+          return false;
+        Sum += SubDelta;
+      }
+      continue;
+    }
+    return false;
+  }
+  ExtraOverPlain = Sum > 2 ? (Sum - 2) : 0;
+  return true;
+}
+
+void collectFusiblePhis(ArrayRef<IndexedLoad> Planned, unsigned ElemBits,
+                        const std::function<DominatorTree &(Function *)> &GetDT,
+                        const std::function<LoopInfo &(Function *)> &GetLI,
+                        SmallSetVector<PHINode *, 8> &OutPhis) {
+  OutPhis.clear();
+  SmallPtrSet<const Value *, 32> LoadSet;
+  for (const IndexedLoad &E : Planned)
+    LoadSet.insert(E.Load);
+
+  SmallPtrSet<const PHINode *, 8> Candidates;
+  SmallVector<PHINode *, 8> Work;
+  for (const IndexedLoad &E : Planned) {
+    for (User *U : E.Load->users()) {
+      if (auto *PN = dyn_cast<PHINode>(U)) {
+        if (PN->getType()->isIntegerTy(ElemBits) &&
+            PN->getNumIncomingValues() >= 1 &&
+            Candidates.size() < MaxFusedArrayPhis &&
+            Candidates.insert(PN).second) {
+          Work.push_back(PN);
+        }
+      }
+    }
+  }
+  while (!Work.empty()) {
+    PHINode *PN = Work.pop_back_val();
+    for (User *U : PN->users()) {
+      if (auto *NextPN = dyn_cast<PHINode>(U)) {
+        if (NextPN->getType()->isIntegerTy(ElemBits) &&
+            NextPN->getNumIncomingValues() >= 1 &&
+            Candidates.size() < MaxFusedArrayPhis &&
+            Candidates.insert(NextPN).second) {
+          Work.push_back(NextPN);
+        }
+      }
+    }
+  }
+  if (Candidates.empty())
+    return;
+
+  // Fixed-point prune: every PHI in the closed set must have all incoming
+  // values from LoadSet or Candidates, all users fusible, and all incoming
+  // loads also fully fusible with respect to Candidates.
+  bool Changed = true;
+  while (Changed && !Candidates.empty()) {
+    Changed = false;
+    SmallVector<const PHINode *, 8> ToRemove;
+    for (const PHINode *PN : Candidates) {
+      Function *F = const_cast<Function *>(PN->getFunction());
+      DominatorTree &DT = GetDT(F);
+      LoopInfo &LI = GetLI(F);
+      bool Ok = DT.isReachableFromEntry(PN->getParent());
+      for (unsigned I = 0; Ok && I != PN->getNumIncomingValues(); ++I) {
+        Value *Inc = PN->getIncomingValue(I);
+        if (LoadSet.contains(Inc)) {
+          uint64_t Unused = 0;
+          if (!canFuseNodeUsers(cast<LoadInst>(Inc), Unused, &DT, &LI,
+                                &Candidates))
+            Ok = false;
+        } else if (auto *IncPN = dyn_cast<PHINode>(Inc)) {
+          if (!Candidates.contains(IncPN))
+            Ok = false;
+        } else {
+          Ok = false;
+        }
+      }
+      if (Ok) {
+        uint64_t Unused = 0;
+        if (!canFuseNodeUsers(PN, Unused, &DT, &LI, &Candidates))
+          Ok = false;
+      }
+      if (!Ok)
+        ToRemove.push_back(PN);
+    }
+    for (const PHINode *Bad : ToRemove) {
+      Candidates.erase(Bad);
+      Changed = true;
+    }
+  }
+
+  for (const IndexedLoad &E : Planned) {
+    for (User *U : E.Load->users()) {
+      if (auto *PN = dyn_cast<PHINode>(U)) {
+        if (Candidates.contains(PN))
+          OutPhis.insert(PN);
+      }
+    }
+  }
+  for (size_t I = 0; I < OutPhis.size(); ++I) {
+    for (User *U : OutPhis[I]->users()) {
+      if (auto *PN = dyn_cast<PHINode>(U)) {
+        if (Candidates.contains(PN))
+          OutPhis.insert(PN);
+      }
+    }
+  }
+}
+
+void fuseICmpUser(Instruction *Src, ICmpInst *IC, const ShareTriple &Sh,
+                  int64_t &Instructions) {
+  IRBuilder<NoFolder> UB(IC);
+  UB.SetCurrentDebugLocation(IC->getDebugLoc());
+  Type *OpTy = Src->getType();
+  unsigned W = OpTy->getIntegerBitWidth();
+  auto [ShiftA, ShiftB] = luShiftsForWidth(W, Sh.RotA, Sh.RotB);
+  Value *Other =
+      (IC->getOperand(0) == Src) ? IC->getOperand(1) : IC->getOperand(0);
+
+  Value *L0 = emitLuLinear(UB, Sh.S0, ShiftA, ShiftB, Instructions);
+  Value *L1 = emitLuLinear(UB, Sh.S1, ShiftA, ShiftB, Instructions);
+  Value *L2 = emitLuLinear(UB, Sh.S2, ShiftA, ShiftB, Instructions);
+  Value *LHS = UB.CreateXor(L0, L1, "array.cmp.lhs");
+  ++Instructions;
+  Value *RHS = L2;
+  if (auto *CI = dyn_cast<ConstantInt>(Other)) {
+    uint64_t LC = luLinearConst(CI->getZExtValue(), W, ShiftA, ShiftB);
+    if (LC != 0) {
+      RHS = UB.CreateXor(L2, ConstantInt::get(OpTy, LC), "array.cmp.rhs");
+      ++Instructions;
+    }
+  } else {
+    Value *LO = emitLuLinear(UB, Other, ShiftA, ShiftB, Instructions);
+    RHS = UB.CreateXor(L2, LO, "array.cmp.rhs");
     ++Instructions;
-    L->replaceAllUsesWith(Plain);
-    Plain->takeName(L);
-    L->eraseFromParent();
+  }
+
+  Value *BiasOp = Sh.Bias;
+  if (BiasOp->getType() != OpTy) {
+    BiasOp = UB.CreateZExtOrTrunc(BiasOp, OpTy, "array.cmp.bt");
+    ++Instructions;
+  }
+  Value *OddM = UB.CreateOr(BiasOp, ConstantInt::get(OpTy, 1), "array.cmp.odd");
+  Value *LHSM = UB.CreateMul(LHS, OddM, "array.cmp.ml");
+  Value *RHSM = UB.CreateMul(RHS, OddM, "array.cmp.mr");
+  Instructions += 3;
+
+  IC->setOperand(0, LHSM);
+  IC->setOperand(1, RHSM);
+}
+
+void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
+                    int64_t &Instructions, const DominatorTree *DT,
+                    const LoopInfo *LI,
+                    SmallPtrSetImpl<Instruction *> &ProtectedBatch) {
+  IRBuilder<NoFolder> UB(BO);
+  UB.SetCurrentDebugLocation(BO->getDebugLoc());
+  Type *OpTy = BO->getType();
+  bool LoadIsLHS = (BO->getOperand(0) == Src);
+  Value *Other = LoadIsLHS ? BO->getOperand(1) : BO->getOperand(0);
+  Value *Fused = nullptr;
+
+  auto emitMaskedB2A2 = [&](IRBuilder<NoFolder> &B, Value *BoolU, Value *BoolR,
+                            Value *OtherF) -> std::pair<Value *, Value *> {
+    Value *BiasOp = Sh.Bias;
+    if (BiasOp->getType() != OpTy) {
+      BiasOp = B.CreateZExtOrTrunc(BiasOp, OpTy, "array.b2a.bt");
+      ++Instructions;
+    }
+    Value *Gamma = B.CreateXor(OtherF, BiasOp, "array.b2a.gam");
+    Value *U2 = B.CreateXor(BoolU, Gamma, "array.b2a.u");
+    Value *R2 = B.CreateXor(BoolR, Gamma, "array.b2a.r");
+    Value *And = B.CreateAnd(U2, R2, "array.b2a.and");
+    Value *Carry = B.CreateShl(And, ConstantInt::get(OpTy, 1), "array.b2a.shl");
+    Value *ArithA = B.CreateSub(U2, Carry, "array.b2a.a");
+    Instructions += 6;
+    return {ArithA, R2};
+  };
+
+  auto emitMaskedB2A3 = [&](Value *OtherF) -> std::pair<Value *, Value *> {
+    Value *BiasOp = Sh.Bias;
+    if (BiasOp->getType() != OpTy) {
+      BiasOp = UB.CreateZExtOrTrunc(BiasOp, OpTy, "array.b2a.bt");
+      ++Instructions;
+    }
+    // Re-masks 3 Boolean shares (S0 ^ S1 ^ S2 == Plain) with state-dependent
+    // Gamma = OtherF ^ Bias into 2 masked shares (U', R') without ever forming
+    // S0 ^ S1 or Plain, then computes ArithA = U' - 2*(U' & R').
+    Value *Gamma = UB.CreateXor(OtherF, BiasOp, "array.b2a.gam");
+    Value *U1 = UB.CreateXor(Sh.S0, Gamma, "array.b2a.u1");
+    Value *U2 = UB.CreateXor(U1, Sh.S1, "array.b2a.u");
+    Value *R2 = UB.CreateXor(Sh.S2, Gamma, "array.b2a.r");
+    Value *And = UB.CreateAnd(U2, R2, "array.b2a.and");
+    Value *Carry =
+        UB.CreateShl(And, ConstantInt::get(OpTy, 1), "array.b2a.shl");
+    Value *ArithA = UB.CreateSub(U2, Carry, "array.b2a.a");
+    Instructions += 7;
+    return {ArithA, R2};
+  };
+
+  switch (BO->getOpcode()) {
+  case Instruction::Xor: {
+    Value *T1 = UB.CreateXor(Other, Sh.S0, "array.fuse.x1");
+    Value *T2 = UB.CreateXor(T1, Sh.S1, "array.fuse.x2");
+    Instructions += 2;
+    // Two-stage xor -> mul/add/sub fusion: keeps (Other ^ Plain) split in
+    // shares (T2, S2) directly into a single dominated mul/add/sub consumer so
+    // even (Other, Other ^ Plain) never appear as a 2-stream XOR pair!
+    if (BO->hasOneUse()) {
+      if (auto *NextBO = dyn_cast<BinaryOperator>(*BO->user_begin())) {
+        unsigned NOp = NextBO->getOpcode();
+        bool NextLHS = (NextBO->getOperand(0) == BO);
+        Value *NextOther =
+            NextLHS ? NextBO->getOperand(1) : NextBO->getOperand(0);
+        auto *NextOtherInst = dyn_cast<Instruction>(NextOther);
+        if ((NOp == Instruction::Add || NOp == Instruction::Sub ||
+             NOp == Instruction::Mul) &&
+            NextBO->getType() == OpTy &&
+            NextBO->getOperand(0) != NextBO->getOperand(1) &&
+            NextOther != Src && !ProtectedBatch.contains(NextBO) &&
+            (!NextOtherInst || !ProtectedBatch.contains(NextOtherInst)) &&
+            dominatedNonDeeperLoop(BO, NextBO, DT, LI)) {
+          ProtectedBatch.insert(NextBO);
+          IRBuilder<NoFolder> NB(NextBO);
+          NB.SetCurrentDebugLocation(NextBO->getDebugLoc());
+          Value *Other2F = NB.CreateFreeze(NextOther, "array.fuse2.xf");
+          ++Instructions;
+          auto [ArithA, R2] = emitMaskedB2A2(NB, T2, Sh.S2, Other2F);
+          Value *Fused2 = nullptr;
+          if (NOp == Instruction::Add) {
+            Value *A1 = NB.CreateAdd(Other2F, ArithA, "array.fuse2.add1");
+            Fused2 = NB.CreateAdd(A1, R2, "array.fuse2.add2");
+            Instructions += 2;
+          } else if (NOp == Instruction::Sub) {
+            if (NextLHS) {
+              Value *S1 = NB.CreateSub(ArithA, Other2F, "array.fuse2.sub1");
+              Fused2 = NB.CreateAdd(S1, R2, "array.fuse2.sub2");
+            } else {
+              Value *S1 = NB.CreateSub(Other2F, ArithA, "array.fuse2.sub1");
+              Fused2 = NB.CreateSub(S1, R2, "array.fuse2.sub2");
+            }
+            Instructions += 2;
+          } else {
+            Value *M1 = NB.CreateMul(Other2F, ArithA, "array.fuse2.mul1");
+            Value *M2 = NB.CreateMul(Other2F, R2, "array.fuse2.mul2");
+            Fused2 = NB.CreateAdd(M1, M2, "array.fuse2.mul3");
+            Instructions += 3;
+          }
+          auto *Fused2Inst = cast<Instruction>(Fused2);
+          Fused2Inst->setDebugLoc(NextBO->getDebugLoc());
+          NextBO->replaceAllUsesWith(Fused2Inst);
+          Fused2Inst->takeName(NextBO);
+          NextBO->eraseFromParent();
+          BO->eraseFromParent();
+          Instructions -= 2;
+          return;
+        }
+      }
+    }
+    Fused = UB.CreateXor(T2, Sh.S2, "array.fuse.x3");
+    ++Instructions;
+    break;
+  }
+  case Instruction::And: {
+    Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+    Value *T0 = UB.CreateAnd(OtherF, Sh.S0, "array.fuse.a0");
+    Value *T1 = UB.CreateAnd(OtherF, Sh.S1, "array.fuse.a1");
+    Value *T2 = UB.CreateAnd(OtherF, Sh.S2, "array.fuse.a2");
+    Value *T3 = UB.CreateXor(T0, T1, "array.fuse.a3");
+    Fused = UB.CreateXor(T3, T2, "array.fuse.a4");
+    Instructions += 6;
+    break;
+  }
+  case Instruction::Or: {
+    Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+    Value *NotX = UB.CreateNot(OtherF, "array.fuse.on");
+    Value *T0 = UB.CreateAnd(NotX, Sh.S0, "array.fuse.o0");
+    Value *T1 = UB.CreateAnd(NotX, Sh.S1, "array.fuse.o1");
+    Value *T2 = UB.CreateAnd(NotX, Sh.S2, "array.fuse.o2");
+    Value *T3 = UB.CreateXor(T0, T1, "array.fuse.o3");
+    Value *T4 = UB.CreateXor(T3, T2, "array.fuse.o4");
+    Fused = UB.CreateXor(OtherF, T4, "array.fuse.o5");
+    Instructions += 8;
+    break;
+  }
+  case Instruction::Add: {
+    Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+    ++Instructions;
+    auto [ArithA, R2] = emitMaskedB2A3(OtherF);
+    Value *T1 = UB.CreateAdd(OtherF, ArithA, "array.fuse.add1");
+    Fused = UB.CreateAdd(T1, R2, "array.fuse.add2");
+    Instructions += 2;
+    break;
+  }
+  case Instruction::Sub: {
+    Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+    ++Instructions;
+    auto [ArithA, R2] = emitMaskedB2A3(OtherF);
+    if (LoadIsLHS) {
+      Value *T1 = UB.CreateSub(ArithA, OtherF, "array.fuse.sub1");
+      Fused = UB.CreateAdd(T1, R2, "array.fuse.sub2");
+    } else {
+      Value *T1 = UB.CreateSub(OtherF, ArithA, "array.fuse.sub1");
+      Fused = UB.CreateSub(T1, R2, "array.fuse.sub2");
+    }
+    Instructions += 2;
+    break;
+  }
+  case Instruction::Mul: {
+    Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
+    ++Instructions;
+    auto [ArithA, R2] = emitMaskedB2A3(OtherF);
+    Value *T1 = UB.CreateMul(OtherF, ArithA, "array.fuse.mul1");
+    Value *T2 = UB.CreateMul(OtherF, R2, "array.fuse.mul2");
+    Fused = UB.CreateAdd(T1, T2, "array.fuse.mul3");
+    Instructions += 3;
+    break;
+  }
+  default:
+    llvm_unreachable("unexpected binary operator in fuseBinaryUser");
+  }
+
+  auto *FusedInst = cast<Instruction>(Fused);
+  FusedInst->setDebugLoc(BO->getDebugLoc());
+  BO->replaceAllUsesWith(FusedInst);
+  FusedInst->takeName(BO);
+  BO->eraseFromParent();
+  --Instructions;
+}
+
+// Consumer-coupled 3-share decoding: keeps the loaded table element (or closed
+// PHI over table elements) in 3 Boolean shares (S0 ^ S1 ^ S2 == Plain) and
+// fuses decoding directly into dominated BinaryOperators, ICmpInst eq/ne (via
+// LU GF(2) linear map + per-index odd multiplier), and linear-over-XOR wrappers
+// (fshl/fshr/zext/trunc/shl/lshr), with optional 2-stage xor->mul/add/sub
+// fusion, so plaintext Plain[i] never materializes.
+void emitFusedOrPlain(Instruction *Src, const ShareTriple &Sh,
+                      int64_t &Instructions, const DominatorTree *DT,
+                      const LoopInfo *LI,
+                      const SmallPtrSetImpl<const PHINode *> *AllowedPhis,
+                      SmallPtrSetImpl<Instruction *> &ProtectedBatch,
+                      bool EraseSrc = true) {
+  uint64_t UnusedExtra = 0;
+  if (!canFuseNodeUsers(Src, UnusedExtra, DT, LI, AllowedPhis)) {
+    IRBuilder<NoFolder> B(Src);
+    B.SetCurrentDebugLocation(Src->getDebugLoc());
+    Value *T = B.CreateXor(Sh.S0, Sh.S1, "array.decode.t");
+    auto *Plain = cast<Instruction>(B.CreateXor(T, Sh.S2, "array.decode"));
+    Plain->setDebugLoc(Src->getDebugLoc());
+    Instructions += 2;
+    Src->replaceAllUsesWith(Plain);
+    Plain->takeName(Src);
+    if (EraseSrc)
+      Src->eraseFromParent();
     return;
   }
 
-  Type *ElemTy = L->getType();
-  SmallVector<BinaryOperator *, MaxFusedArrayUsers> Users;
-  for (User *U : L->users())
-    Users.push_back(cast<BinaryOperator>(U));
-
-  for (BinaryOperator *BO : Users) {
-    IRBuilder<NoFolder> UB(BO);
-    UB.SetCurrentDebugLocation(BO->getDebugLoc());
-    bool LoadIsLHS = (BO->getOperand(0) == L);
-    Value *Other = LoadIsLHS ? BO->getOperand(1) : BO->getOperand(0);
-    Value *Fused = nullptr;
-
-    auto emitMaskedB2A = [&](Value *OtherF) -> std::pair<Value *, Value *> {
-      // Re-masks Boolean shares (BoolU = Plain ^ BoolR, BoolR) with fresh
-      // state-dependent mask Gamma = OtherF ^ Bias into (U', R') where
-      // U' ^ R' == Plain, then applies the exact bit-addition identity
-      // ArithA = U' - 2*(U' & R') so (ArithA + R') == Plain (mod 2^W) with
-      // zero sub->xor transitions (avoiding in-VM A2B loops) and without
-      // materializing Plain.
-      Value *Gamma = UB.CreateXor(OtherF, Bias, "array.b2a.gam");
-      Value *U2 = UB.CreateXor(BoolU, Gamma, "array.b2a.u");
-      Value *R2 = UB.CreateXor(BoolR, Gamma, "array.b2a.r");
-      Value *And = UB.CreateAnd(U2, R2, "array.b2a.and");
-      Value *Carry =
-          UB.CreateShl(And, ConstantInt::get(ElemTy, 1), "array.b2a.shl");
-      Value *ArithA = UB.CreateSub(U2, Carry, "array.b2a.a");
-      Instructions += 6;
-      return {ArithA, R2};
-    };
-
-    switch (BO->getOpcode()) {
-    case Instruction::Xor: {
-      Value *T1 = UB.CreateXor(Other, BoolU, "array.fuse.x1");
-      Fused = UB.CreateXor(T1, BoolR, "array.fuse.x2");
-      Instructions += 2;
-      break;
-    }
-    case Instruction::And: {
-      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
-      Value *T1 = UB.CreateAnd(OtherF, BoolU, "array.fuse.a1");
-      Value *T2 = UB.CreateAnd(OtherF, BoolR, "array.fuse.a2");
-      Fused = UB.CreateXor(T1, T2, "array.fuse.a3");
-      Instructions += 4;
-      break;
-    }
-    case Instruction::Or: {
-      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
-      Value *NotX = UB.CreateNot(OtherF, "array.fuse.on");
-      Value *T1 = UB.CreateAnd(NotX, BoolU, "array.fuse.o1");
-      Value *T2 = UB.CreateAnd(NotX, BoolR, "array.fuse.o2");
-      Value *T3 = UB.CreateXor(T1, T2, "array.fuse.o3");
-      Fused = UB.CreateXor(OtherF, T3, "array.fuse.o4");
-      Instructions += 6;
-      break;
-    }
-    case Instruction::Add: {
-      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
-      ++Instructions;
-      auto [ArithA, R2] = emitMaskedB2A(OtherF);
-      Value *T1 = UB.CreateAdd(OtherF, ArithA, "array.fuse.add1");
-      Fused = UB.CreateAdd(T1, R2, "array.fuse.add2");
-      Instructions += 2;
-      break;
-    }
-    case Instruction::Sub: {
-      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
-      ++Instructions;
-      auto [ArithA, R2] = emitMaskedB2A(OtherF);
-      if (LoadIsLHS) {
-        Value *T1 = UB.CreateSub(ArithA, OtherF, "array.fuse.sub1");
-        Fused = UB.CreateAdd(T1, R2, "array.fuse.sub2");
-      } else {
-        Value *T1 = UB.CreateSub(OtherF, ArithA, "array.fuse.sub1");
-        Fused = UB.CreateSub(T1, R2, "array.fuse.sub2");
+  SmallVector<BinaryOperator *, MaxFusedArrayUsers> DirectBinOps;
+  SmallVector<ICmpInst *, MaxFusedArrayUsers> DirectICmps;
+  SmallVector<Instruction *, MaxFusedArrayUsers> WrapperUsers;
+  SmallPtrSet<const User *, 16> SeenUsers;
+  for (User *U : Src->users()) {
+    if (!SeenUsers.insert(U).second)
+      continue;
+    if (AllowedPhis) {
+      if (const auto *PN = dyn_cast<PHINode>(U)) {
+        if (AllowedPhis->contains(PN))
+          continue;
       }
-      Instructions += 2;
-      break;
     }
-    case Instruction::Mul: {
-      Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
-      ++Instructions;
-      auto [ArithA, R2] = emitMaskedB2A(OtherF);
-      Value *T1 = UB.CreateMul(OtherF, ArithA, "array.fuse.mul1");
-      Value *T2 = UB.CreateMul(OtherF, R2, "array.fuse.mul2");
-      Fused = UB.CreateAdd(T1, T2, "array.fuse.mul3");
+    uint64_t Delta = 0;
+    if (isFusibleBinOp(Src, U, Delta, DT, LI)) {
+      DirectBinOps.push_back(cast<BinaryOperator>(U));
+    } else if (isFusibleICmp(Src, U, Delta, DT, LI)) {
+      DirectICmps.push_back(cast<ICmpInst>(U));
+    } else {
+      WrapperUsers.push_back(cast<Instruction>(U));
+    }
+  }
+
+  for (BinaryOperator *BO : DirectBinOps)
+    ProtectedBatch.insert(BO);
+  for (ICmpInst *IC : DirectICmps)
+    ProtectedBatch.insert(IC);
+  for (Instruction *W : WrapperUsers) {
+    ProtectedBatch.insert(W);
+    for (User *SU : W->users())
+      if (auto *SI = dyn_cast<Instruction>(SU))
+        ProtectedBatch.insert(SI);
+  }
+
+  for (BinaryOperator *BO : DirectBinOps)
+    fuseBinaryUser(Src, BO, Sh, Instructions, DT, LI, ProtectedBatch);
+  for (ICmpInst *IC : DirectICmps)
+    fuseICmpUser(Src, IC, Sh, Instructions);
+
+  for (Instruction *W : WrapperUsers) {
+    IRBuilder<NoFolder> WB(W);
+    WB.SetCurrentDebugLocation(W->getDebugLoc());
+    ShareTriple WSh{nullptr, nullptr, nullptr, Sh.Bias, Sh.RotA, Sh.RotB};
+    if (auto *II = dyn_cast<IntrinsicInst>(W)) {
+      Function *Callee = II->getCalledFunction();
+      Value *Amt = II->getArgOperand(2);
+      auto *C0 = WB.CreateCall(Callee, {Sh.S0, Sh.S0, Amt}, "array.rot.u");
+      auto *C1 = WB.CreateCall(Callee, {Sh.S1, Sh.S1, Amt}, "array.rot.r1");
+      auto *C2 = WB.CreateCall(Callee, {Sh.S2, Sh.S2, Amt}, "array.rot.r2");
+      C0->setDebugLoc(W->getDebugLoc());
+      C1->setDebugLoc(W->getDebugLoc());
+      C2->setDebugLoc(W->getDebugLoc());
+      WSh.S0 = C0;
+      WSh.S1 = C1;
+      WSh.S2 = C2;
       Instructions += 3;
-      break;
-    }
-    default:
-      llvm_unreachable("unexpected binary operator in emitFusedOrPlain");
+    } else if (isa<ZExtInst>(W)) {
+      WSh.S0 = WB.CreateZExt(Sh.S0, W->getType(), "array.ext.s0");
+      WSh.S1 = WB.CreateZExt(Sh.S1, W->getType(), "array.ext.s1");
+      WSh.S2 = WB.CreateZExt(Sh.S2, W->getType(), "array.ext.s2");
+      Instructions += 3;
+    } else if (isa<TruncInst>(W)) {
+      WSh.S0 = WB.CreateTrunc(Sh.S0, W->getType(), "array.tr.s0");
+      WSh.S1 = WB.CreateTrunc(Sh.S1, W->getType(), "array.tr.s1");
+      WSh.S2 = WB.CreateTrunc(Sh.S2, W->getType(), "array.tr.s2");
+      Instructions += 3;
+    } else {
+      auto *Shift = cast<BinaryOperator>(W);
+      Value *Amt = Shift->getOperand(1);
+      if (Shift->getOpcode() == Instruction::Shl) {
+        WSh.S0 = WB.CreateShl(Sh.S0, Amt, "array.shl.s0");
+        WSh.S1 = WB.CreateShl(Sh.S1, Amt, "array.shl.s1");
+        WSh.S2 = WB.CreateShl(Sh.S2, Amt, "array.shl.s2");
+      } else {
+        WSh.S0 = WB.CreateLShr(Sh.S0, Amt, "array.lshr.s0");
+        WSh.S1 = WB.CreateLShr(Sh.S1, Amt, "array.lshr.s1");
+        WSh.S2 = WB.CreateLShr(Sh.S2, Amt, "array.lshr.s2");
+      }
+      Instructions += 3;
     }
 
-    auto *FusedInst = cast<Instruction>(Fused);
-    FusedInst->setDebugLoc(BO->getDebugLoc());
-    BO->replaceAllUsesWith(FusedInst);
-    FusedInst->takeName(BO);
-    BO->eraseFromParent();
+    SmallVector<BinaryOperator *, MaxFusedArrayUsers> SubBinOps;
+    SmallVector<ICmpInst *, MaxFusedArrayUsers> SubICmps;
+    for (User *SU : W->users()) {
+      if (auto *SBO = dyn_cast<BinaryOperator>(SU))
+        SubBinOps.push_back(SBO);
+      else
+        SubICmps.push_back(cast<ICmpInst>(SU));
+    }
+    for (BinaryOperator *SBO : SubBinOps)
+      fuseBinaryUser(W, SBO, WSh, Instructions, DT, LI, ProtectedBatch);
+    for (ICmpInst *SIC : SubICmps)
+      fuseICmpUser(W, SIC, WSh, Instructions);
+    W->eraseFromParent();
     --Instructions;
   }
-  L->eraseFromParent();
+
+  if (EraseSrc)
+    Src->eraseFromParent();
 }
 
 bool ordinaryPointer(Type *T) {
@@ -544,6 +1143,7 @@ struct Policy {
   bool UseIndexed = false;
   bool UseSelectGroup = false;
   unsigned IndexedElemBits = 0;
+  uint64_t IndexedElemCount = 0;
   unsigned Reason = 0;
 
   DominatorTree &getDT(Function *F) {
@@ -597,7 +1197,7 @@ struct Policy {
       return;
     }
     if (Used[1] > ArrayLimit || Used[2] > ModuleBytes || Used[3] > ModuleLoads ||
-        Used[4] > ModuleCopies || Used[5] > ModuleGrowth) {
+        Used[4] > ModuleCopies || Used[5] > IndexedModuleGrowth) {
       Reason = 4;
       return;
     }
@@ -608,7 +1208,8 @@ struct Policy {
         if (!N || !integers(MD, V) || !G.hasInitializer() || !G.isConstant() ||
             !storageBytes(G.getValueType(), M.getDataLayout(), ActualBytes) ||
             V[1] != ActualBytes ||
-            V[2] > ArrayLoads || V[3] > ArrayCopies || V[4] > ModuleGrowth) {
+            V[2] > ArrayLoads || V[3] > ArrayCopies ||
+            V[4] > IndexedModuleGrowth) {
           Reason = 4;
           return;
         }
@@ -626,7 +1227,7 @@ struct Policy {
     for (Function &F : M) {
       if (MDNode *MD = F.getMetadata(Budget)) {
         uint64_t V[2];
-        if (!N || !integers(MD, V) || V[1] > FunctionGrowth) {
+        if (!N || !integers(MD, V) || V[1] > IndexedFunctionGrowth) {
           Reason = 4;
           return;
         }
@@ -749,6 +1350,7 @@ struct Policy {
     UseIndexed = false;
     UseSelectGroup = false;
     IndexedElemBits = 0;
+    IndexedElemCount = 0;
 
     const DataLayout &D = M.getDataLayout();
     unsigned ElemBits = 0;
@@ -956,18 +1558,36 @@ struct Policy {
       Planned.push_back(std::move(Entry));
     }
 
-    // Conservative budget accounting for select key muxes and indexed loads.
+    // Conservative budget accounting for select key muxes, closed PHIs, and
+    // 3-share indexed loads.
+    SmallSetVector<PHINode *, 8> FusiblePhis;
+    collectFusiblePhis(
+        Planned, ElemBits,
+        [&](Function *F) -> DominatorTree & { return getDT(F); },
+        [&](Function *F) -> LoopInfo & { return getLI(F); }, FusiblePhis);
+    SmallPtrSet<const PHINode *, 8> PhiSet;
+    for (PHINode *PN : FusiblePhis)
+      PhiSet.insert(PN);
+
     for (const SelectAccess &SA : TopoSelects) {
       uint64_t Charge =
-          7 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
+          18 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
       PendingGrowth[SA.Sel->getFunction()] += Charge;
+      Growth += Charge;
+    }
+    for (PHINode *PN : FusiblePhis) {
+      uint64_t PhiExtra = 0;
+      Function *F = PN->getFunction();
+      canFuseNodeUsers(PN, PhiExtra, &getDT(F), &getLI(F), &PhiSet);
+      uint64_t Charge = 4 + PhiExtra;
+      PendingGrowth[F] += Charge;
       Growth += Charge;
     }
     for (const IndexedLoad &Entry : Planned) {
       uint64_t FuseExtra = 0;
       Function *F = Entry.Load->getFunction();
-      canFuseIndexedLoad(Entry.Load, FuseExtra, &getDT(F), &getLI(F));
-      uint64_t Charge = 16 + 3 * Entry.VarTerms.size() +
+      canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
+      uint64_t Charge = 24 + 3 * Entry.VarTerms.size() +
                         (isa<SelectInst>(Entry.Base) ? 1 : 0) + FuseExtra;
       PendingGrowth[F] += Charge;
       Growth += Charge;
@@ -976,10 +1596,11 @@ struct Policy {
     if (Used[1] + GroupGlobals.size() > ArrayLimit ||
         Used[2] + Bytes > ModuleBytes ||
         Used[3] + Loads.size() > ModuleLoads ||
-        Used[5] + Growth > ModuleGrowth)
+        Used[5] + Growth > IndexedModuleGrowth)
       return 11;
     for (const auto &Entry : PendingGrowth)
-      if (FunctionUsed.lookup(Entry.first) + Entry.second > FunctionGrowth)
+      if (FunctionUsed.lookup(Entry.first) + Entry.second >
+          IndexedFunctionGrowth)
         return 12;
 
     IndexedLoads = std::move(Planned);
@@ -1004,6 +1625,7 @@ struct Policy {
     UseIndexed = false;
     UseSelectGroup = false;
     IndexedElemBits = 0;
+    IndexedElemCount = 0;
     if (Reason)
       return Reason;
     if (G.getMetadata(Marker))
@@ -1083,39 +1705,64 @@ struct Policy {
         Planned.push_back(std::move(Entry));
       }
       if (AllOk) {
-        // Check if indexed growth fits within existing function and module budgets.
+        // Check if 3-share indexed growth fits within indexed function/module budgets.
+        SmallSetVector<PHINode *, 8> FusiblePhis;
+        collectFusiblePhis(
+            Planned, ElemBits,
+            [&](Function *F) -> DominatorTree & { return getDT(F); },
+            [&](Function *F) -> LoopInfo & { return getLI(F); }, FusiblePhis);
+        SmallPtrSet<const PHINode *, 8> PhiSet;
+        for (PHINode *PN : FusiblePhis)
+          PhiSet.insert(PN);
+
         uint64_t ExtraTotal = 0;
         DenseMap<Function *, uint64_t> IndexedPending = PendingGrowth;
+        SmallPtrSet<Function *, 8> HoistedFns;
+        bool HasPerm = ElemCount >= 2;
+        for (PHINode *PN : FusiblePhis) {
+          uint64_t PhiExtra = 0;
+          Function *F = PN->getFunction();
+          canFuseNodeUsers(PN, PhiExtra, &getDT(F), &getLI(F), &PhiSet);
+          uint64_t Charge = 4 + PhiExtra;
+          IndexedPending[F] += Charge;
+          ExtraTotal += Charge;
+        }
         for (const IndexedLoad &Entry : Planned) {
-          // Conservative upper bound: up to 14 index/schedule/decode instructions beyond
-          // the base 2 already charged per scalar load, plus consumer-fusion delta.
+          // Entry-hoisted blinded keys charged once per function; per-load
+          // 3-share schedule + optional permutation + consumer-fusion delta.
           uint64_t FuseExtra = 0;
           Function *F = Entry.Load->getFunction();
-          canFuseIndexedLoad(Entry.Load, FuseExtra, &getDT(F), &getLI(F));
-          uint64_t Extra = 14 + 3 * Entry.VarTerms.size() + FuseExtra;
+          canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
+          uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 10 : 7) : 0;
+          uint64_t PermCost = HasPerm ? 5 : 0;
+          uint64_t Extra =
+              Hoist + 17 + PermCost + 3 * Entry.VarTerms.size() + FuseExtra;
           IndexedPending[F] += Extra;
           ExtraTotal += Extra;
         }
-        bool Fits = Used[5] + Growth + ExtraTotal <= ModuleGrowth;
+        bool Fits = Used[5] + Growth + ExtraTotal <= IndexedModuleGrowth;
         for (const auto &E : IndexedPending) {
-          if (FunctionUsed.lookup(E.first) + E.second > FunctionGrowth)
+          if (FunctionUsed.lookup(E.first) + E.second > IndexedFunctionGrowth)
             Fits = false;
         }
         if (Fits) {
           UseIndexed = true;
           IndexedElemBits = ElemBits;
+          IndexedElemCount = ElemCount;
           IndexedLoads = std::move(Planned);
           PendingGrowth = std::move(IndexedPending);
           Growth += ExtraTotal;
         }
       }
     }
+    uint64_t MaxModG = UseIndexed ? IndexedModuleGrowth : ModuleGrowth;
+    uint64_t MaxFnG = UseIndexed ? IndexedFunctionGrowth : FunctionGrowth;
     if (Used[1] == ArrayLimit || Used[2] + Bytes > ModuleBytes ||
         Used[3] + Loads.size() > ModuleLoads || Used[4] + Copies.size() > ModuleCopies ||
-        Used[5] + Growth > ModuleGrowth)
+        Used[5] + Growth > MaxModG)
       return 11;
     for (const auto &Entry : PendingGrowth)
-      if (FunctionUsed.lookup(Entry.first) + Entry.second > FunctionGrowth)
+      if (FunctionUsed.lookup(Entry.first) + Entry.second > MaxFnG)
         return 12;
     Global = &G;
     GroupGlobals.insert(&G);
@@ -1220,24 +1867,135 @@ struct Policy {
     MDNode *Scalar = kind(C, "scalar");
     Type *I64 = Type::getInt64Ty(C);
     Type *ElemTy = Type::getIntNTy(C, IndexedElemBits);
+    unsigned ElemBytes = IndexedElemBits / 8;
+    uint64_t MaskW = (IndexedElemBits == 64)
+                         ? ~UINT64_C(0)
+                         : ((UINT64_C(1) << IndexedElemBits) - 1);
+    IndexedPlan Plan =
+        deriveIndexedPlan(Key, IndexedElemCount, IndexedElemBits,
+                          /*AllowPerm=*/true);
     int64_t Instructions = 0;
+
+    SmallSetVector<PHINode *, 8> FusiblePhis;
+    collectFusiblePhis(
+        IndexedLoads, IndexedElemBits,
+        [&](Function *F) -> DominatorTree & { return getDT(F); },
+        [&](Function *F) -> LoopInfo & { return getLI(F); }, FusiblePhis);
+    SmallPtrSet<const PHINode *, 8> PhiSet;
+    for (PHINode *PN : FusiblePhis)
+      PhiSet.insert(PN);
+
+    DenseMap<PHINode *, ShareTriple> PhiShares;
+    for (PHINode *PN : FusiblePhis) {
+      IRBuilder<NoFolder> PB(PN);
+      PB.SetCurrentDebugLocation(PN->getDebugLoc());
+      unsigned N = PN->getNumIncomingValues();
+      auto *P0 = PB.CreatePHI(ElemTy, N, "array.phi.s0");
+      auto *P1 = PB.CreatePHI(ElemTy, N, "array.phi.s1");
+      auto *P2 = PB.CreatePHI(ElemTy, N, "array.phi.s2");
+      auto *PBias = PB.CreatePHI(ElemTy, N, "array.phi.bias");
+      Instructions += 4;
+      PhiShares[PN] = ShareTriple{P0, P1, P2, PBias, Plan.RotA, Plan.RotB};
+    }
+
+    struct FnBlindKeys {
+      Value *K0 = nullptr;
+      Value *K1 = nullptr;
+      Value *M2 = nullptr;
+      Value *B0 = nullptr;
+      Value *MulInv = nullptr;
+      Value *PermXor = nullptr;
+      Value *PermMul = nullptr;
+      Value *PermStride = nullptr;
+      Value *PermAdd = nullptr;
+    };
+    DenseMap<Function *, FnBlindKeys> HoistedKeys;
+
+    auto getOrCreateFnKeys = [&](Function *F, FnBlindKeys &Out) -> bool {
+      auto It = HoistedKeys.find(F);
+      if (It != HoistedKeys.end()) {
+        Out = It->second;
+        return true;
+      }
+      BasicBlock &EntryBB = F->getEntryBlock();
+      Instruction *Anchor = &*EntryBB.getFirstInsertionPt();
+      while (isa<AllocaInst>(Anchor) && Anchor->getNextNode())
+        Anchor = Anchor->getNextNode();
+      IRBuilder<NoFolder> EB(Anchor);
+      LLVMValueRef RawRoot =
+          Barrier(Opaque, wrap(Anchor), wrap(ConstantInt::get(I64, Plan.Root)));
+      if (!RawRoot)
+        return false;
+      Value *OpaqueRoot = unwrap(RawRoot);
+      ++Instructions;
+
+      FnBlindKeys FK;
+      FK.K0 = EB.CreateXor(OpaqueRoot,
+                           ConstantInt::get(I64, Key.K0 ^ Plan.Root),
+                           "array.key.k0");
+      FK.K1 = EB.CreateXor(OpaqueRoot,
+                           ConstantInt::get(I64, Key.K1 ^ Plan.Root),
+                           "array.key.k1");
+      FK.M2 = EB.CreateXor(OpaqueRoot,
+                           ConstantInt::get(I64, Plan.M2 ^ Plan.Root),
+                           "array.key.m2");
+      FK.B0 = EB.CreateXor(OpaqueRoot,
+                           ConstantInt::get(I64, Key.B0 ^ Plan.Root),
+                           "array.key.b0");
+      Instructions += 4;
+      Value *RootW = OpaqueRoot;
+      if (IndexedElemBits < 64) {
+        RootW = EB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        ++Instructions;
+      }
+      FK.MulInv = EB.CreateXor(
+          RootW, ConstantInt::get(ElemTy, (Key.MulInv ^ Plan.Root) & MaskW),
+          "array.key.mi");
+      ++Instructions;
+
+      if (Plan.HasPerm) {
+        if (Plan.IsPow2) {
+          FK.PermXor = EB.CreateXor(
+              OpaqueRoot, ConstantInt::get(I64, Plan.PermXor ^ Plan.Root),
+              "array.perm.x");
+          FK.PermMul = EB.CreateXor(
+              OpaqueRoot, ConstantInt::get(I64, Plan.PermMul ^ Plan.Root),
+              "array.perm.m");
+          FK.PermAdd = EB.CreateXor(
+              OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
+              "array.perm.a");
+          Instructions += 3;
+        } else {
+          FK.PermStride = EB.CreateXor(
+              OpaqueRoot, ConstantInt::get(I64, Plan.PermStride ^ Plan.Root),
+              "array.perm.s");
+          FK.PermAdd = EB.CreateXor(
+              OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
+              "array.perm.a");
+          Instructions += 2;
+        }
+      }
+      HoistedKeys[F] = FK;
+      Out = FK;
+      return true;
+    };
+
+    Align PermAlign = commonAlignment(Global->getAlign().valueOrOne(), ElemBytes);
+    bool WrappedStruct = isa<StructType>(Global->getValueType());
+    Type *I32 = Type::getInt32Ty(C);
+    DenseMap<LoadInst *, ShareTriple> LoadShares;
 
     for (const IndexedLoad &Entry : IndexedLoads) {
       LoadInst *L = Entry.Load;
+      Function *LF = L->getFunction();
+      FnBlindKeys FK;
+      if (!getOrCreateFnKeys(LF, FK))
+        return false;
+
       IRBuilder<NoFolder> B(L);
       B.SetCurrentDebugLocation(L->getDebugLoc());
 
-      auto *Cipher = cast<LoadInst>(L->clone());
-      B.Insert(Cipher, "array.cipher");
-      Cipher->setMetadata(Marker, Scalar);
-      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
-      if (!RawOpaque)
-        return false;
-      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
-      OpaqueCipher->setDebugLoc(L->getDebugLoc());
-      ++Instructions;
-
-      // Reconstruct the 64-bit element index from the GEP chain without ptrtoint.
+      // Reconstruct the 64-bit logical element index from the GEP chain without ptrtoint.
       Value *IdxVal = ConstantInt::get(I64, static_cast<uint64_t>(Entry.ConstElems));
       bool HasDynamicIdx = false;
       for (const auto &Term : Entry.VarTerms) {
@@ -1260,49 +2018,128 @@ struct Policy {
         HasDynamicIdx = true;
       }
 
-      // Pass K0 through a pure register barrier so even constant-index reads
-      // cannot fold the key schedule statically.
-      LLVMValueRef RawK0 = Barrier(Opaque, wrap(L), wrap(ConstantInt::get(I64, Key.K0)));
-      if (!RawK0)
-        return false;
-      auto *OpaqueK0 = cast<Instruction>(unwrap(RawK0));
-      OpaqueK0->setDebugLoc(L->getDebugLoc());
-      ++Instructions;
-
-      Value *IdxK1 = B.CreateMul(IdxVal, ConstantInt::get(I64, Key.K1), "array.ks.mul");
-      Value *State = B.CreateAdd(OpaqueK0, IdxK1, "array.ks.st");
-      Value *Shr7 = B.CreateLShr(State, ConstantInt::get(I64, 7), "array.ks.s7");
-      Value *X1 = B.CreateXor(State, Shr7, "array.ks.x1");
-      Value *Shr15 = B.CreateLShr(State, ConstantInt::get(I64, 15), "array.ks.s15");
-      Value *X2 = B.CreateXor(X1, Shr15, "array.ks.x2");
-      Instructions += 6;
-
-      Value *XMask = X2;
-      if (IndexedElemBits < 64) {
-        XMask = B.CreateTrunc(X2, ElemTy, "array.ks.xm");
+      LoadInst *Cipher = nullptr;
+      if (Plan.HasPerm) {
+        Value *PhysIdx = nullptr;
+        if (Plan.IsPow2) {
+          Value *PX = B.CreateXor(IdxVal, FK.PermXor, "array.p.xor");
+          Value *PM = B.CreateMul(PX, FK.PermMul, "array.p.mul");
+          Value *PA = B.CreateAdd(PM, FK.PermAdd, "array.p.add");
+          PhysIdx = B.CreateAnd(PA, ConstantInt::get(I64, Plan.ElemCount - 1),
+                                "array.p.idx");
+          Instructions += 4;
+        } else {
+          Value *PM = B.CreateMul(IdxVal, FK.PermStride, "array.p.mul");
+          Value *PA = B.CreateAdd(PM, FK.PermAdd, "array.p.add");
+          PhysIdx = B.CreateURem(PA, ConstantInt::get(I64, Plan.ElemCount),
+                                 "array.p.idx");
+          Instructions += 3;
+        }
+        Value *PermPtr = nullptr;
+        if (WrappedStruct) {
+          PermPtr = B.CreateInBoundsGEP(
+              Global->getValueType(), Global,
+              {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0), PhysIdx},
+              "array.p.ptr");
+        } else {
+          PermPtr = B.CreateInBoundsGEP(
+              Global->getValueType(), Global,
+              {ConstantInt::get(I64, 0), PhysIdx}, "array.p.ptr");
+        }
         ++Instructions;
+        Cipher = B.CreateAlignedLoad(ElemTy, PermPtr, PermAlign, "array.cipher");
+        Cipher->copyMetadata(*L);
+        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+        Cipher->setMetadata(Marker, Scalar);
+      } else {
+        Cipher = cast<LoadInst>(L->clone());
+        B.Insert(Cipher, "array.cipher");
+        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+        Cipher->setMetadata(Marker, Scalar);
       }
 
-      Value *IdxB1 = B.CreateMul(IdxVal, ConstantInt::get(I64, Key.B1), "array.ks.bmul");
-      Value *Bias64 = B.CreateAdd(ConstantInt::get(I64, Key.B0), IdxB1, "array.ks.b");
-      Instructions += 2;
+      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
+      if (!RawOpaque)
+        return false;
+      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
+      OpaqueCipher->setDebugLoc(L->getDebugLoc());
+      ++Instructions;
 
+      // 3-share nonlinear blinded multiply-xorshift keystream over logical IdxVal.
+      Value *IdxK1 = B.CreateMul(IdxVal, FK.K1, "array.ks.mul");
+      Value *State0 = B.CreateAdd(FK.K0, IdxK1, "array.ks.st");
+      Value *Shr0 = B.CreateLShr(State0, ConstantInt::get(I64, 17), "array.ks.s0");
+      Value *X0 = B.CreateXor(State0, Shr0, "array.ks.x0");
+      Value *State1 = B.CreateMul(X0, FK.M2, "array.ks.st1");
+      Value *Shr17 = B.CreateLShr(State1, ConstantInt::get(I64, 17), "array.ks.s17");
+      Value *X1_64 = B.CreateXor(State1, Shr17, "array.ks.x1");
+      Value *Bias64 = B.CreateAdd(State1, FK.B0, "array.ks.b");
+      Value *BShr17 = B.CreateLShr(Bias64, ConstantInt::get(I64, 17), "array.ks.bs17");
+      Value *X2_64 = B.CreateXor(Bias64, BShr17, "array.ks.x2");
+      Instructions += 10;
+
+      Value *XMask1 = X1_64;
+      Value *XMask2 = X2_64;
       Value *Bias = Bias64;
       if (IndexedElemBits < 64) {
+        XMask1 = B.CreateTrunc(X1_64, ElemTy, "array.ks.xm1");
+        XMask2 = B.CreateTrunc(X2_64, ElemTy, "array.ks.xm2");
         Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
-        ++Instructions;
+        Instructions += 3;
       }
 
       Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
-      Value *BoolU =
-          B.CreateMul(Unb, ConstantInt::get(ElemTy, Key.MulInv), "array.boolu");
+      Value *S0 = B.CreateMul(Unb, FK.MulInv, "array.s0");
       Instructions += 2;
-      Function *LF = L->getFunction();
-      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions, &getDT(LF),
-                       &getLI(LF));
+      LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, Plan.RotA, Plan.RotB};
     }
 
-    Global->setInitializer(encodeIndexedArray(Global->getInitializer(), IndexedElemBits, Key));
+    for (PHINode *PN : FusiblePhis) {
+      const ShareTriple &PSh = PhiShares[PN];
+      auto *P0 = cast<PHINode>(PSh.S0);
+      auto *P1 = cast<PHINode>(PSh.S1);
+      auto *P2 = cast<PHINode>(PSh.S2);
+      auto *PBias = cast<PHINode>(PSh.Bias);
+      for (unsigned I = 0; I != PN->getNumIncomingValues(); ++I) {
+        BasicBlock *BB = PN->getIncomingBlock(I);
+        Value *Inc = PN->getIncomingValue(I);
+        const ShareTriple &IncSh =
+            isa<PHINode>(Inc) ? PhiShares[cast<PHINode>(Inc)]
+                              : LoadShares[cast<LoadInst>(Inc)];
+        P0->addIncoming(IncSh.S0, BB);
+        P1->addIncoming(IncSh.S1, BB);
+        P2->addIncoming(IncSh.S2, BB);
+        PBias->addIncoming(IncSh.Bias, BB);
+      }
+    }
+
+    SmallPtrSet<Instruction *, 32> ProtectedBatch;
+    for (const IndexedLoad &Entry : IndexedLoads)
+      ProtectedBatch.insert(Entry.Load);
+    for (PHINode *PN : FusiblePhis)
+      ProtectedBatch.insert(PN);
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      LoadInst *L = Entry.Load;
+      Function *LF = L->getFunction();
+      emitFusedOrPlain(L, LoadShares[L], Instructions, &getDT(LF), &getLI(LF),
+                       &PhiSet, ProtectedBatch, /*EraseSrc=*/false);
+    }
+    for (PHINode *PN : FusiblePhis) {
+      Function *PF = PN->getFunction();
+      emitFusedOrPlain(PN, PhiShares[PN], Instructions, &getDT(PF), &getLI(PF),
+                       &PhiSet, ProtectedBatch, /*EraseSrc=*/false);
+    }
+    for (PHINode *PN : FusiblePhis) {
+      PN->eraseFromParent();
+      --Instructions;
+    }
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      Entry.Load->eraseFromParent();
+    }
+
+    Global->setInitializer(encodeIndexedArray(Global->getInitializer(),
+                                              IndexedElemBits, Key,
+                                              /*AllowPerm=*/true));
     Global->setMetadata(Marker, numbers(C, {1, Bytes, Loads.size(), Copies.size(), Growth}));
     ++Used[1];
     Used[2] += Bytes;
@@ -1335,18 +2172,84 @@ struct Policy {
     MDNode *Scalar = kind(C, "scalar");
     Type *I64 = Type::getInt64Ty(C);
     Type *ElemTy = Type::getIntNTy(C, IndexedElemBits);
+    unsigned ElemBytes = IndexedElemBits / 8;
+    uint64_t MaskW = (IndexedElemBits == 64)
+                         ? ~UINT64_C(0)
+                         : ((UINT64_C(1) << IndexedElemBits) - 1);
     int64_t Instructions = 0;
+
+    SmallVector<uint64_t, 8> GroupCounts;
+    bool AllPermOk = true;
+    uint64_t FirstCount = 0;
+    bool AllSamePow2 = true;
+    Align GroupPermAlign(ElemBytes);
+    for (size_t I = 0; I != GroupGlobals.size(); ++I) {
+      unsigned Bits = 0;
+      uint64_t Count = 0;
+      flatElementArray(GroupGlobals[I]->getValueType(), M.getDataLayout(), Bits,
+                       Count);
+      GroupCounts.push_back(Count);
+      if (Count < 2)
+        AllPermOk = false;
+      if (I == 0) {
+        FirstCount = Count;
+        if (Count < 2 || (Count & (Count - 1)) != 0)
+          AllSamePow2 = false;
+      } else if (Count != FirstCount) {
+        AllSamePow2 = false;
+      }
+      Align GA = commonAlignment(GroupGlobals[I]->getAlign().valueOrOne(),
+                                 ElemBytes);
+      if (GA < GroupPermAlign)
+        GroupPermAlign = GA;
+    }
+    bool ForceModN = AllPermOk && !AllSamePow2;
+
+    IndexedPlan GroupRefPlan = deriveIndexedPlan(
+        Keys[0], GroupCounts[0], IndexedElemBits, AllPermOk, ForceModN);
+
+    SmallSetVector<PHINode *, 8> FusiblePhis;
+    collectFusiblePhis(
+        IndexedLoads, IndexedElemBits,
+        [&](Function *F) -> DominatorTree & { return getDT(F); },
+        [&](Function *F) -> LoopInfo & { return getLI(F); }, FusiblePhis);
+    SmallPtrSet<const PHINode *, 8> PhiSet;
+    for (PHINode *PN : FusiblePhis)
+      PhiSet.insert(PN);
+
+    DenseMap<PHINode *, ShareTriple> PhiShares;
+    for (PHINode *PN : FusiblePhis) {
+      IRBuilder<NoFolder> PB(PN);
+      PB.SetCurrentDebugLocation(PN->getDebugLoc());
+      unsigned N = PN->getNumIncomingValues();
+      auto *P0 = PB.CreatePHI(ElemTy, N, "array.phi.s0");
+      auto *P1 = PB.CreatePHI(ElemTy, N, "array.phi.s1");
+      auto *P2 = PB.CreatePHI(ElemTy, N, "array.phi.s2");
+      auto *PBias = PB.CreatePHI(ElemTy, N, "array.phi.bias");
+      Instructions += 4;
+      PhiShares[PN] =
+          ShareTriple{P0, P1, P2, PBias, GroupRefPlan.RotA, GroupRefPlan.RotB};
+    }
 
     DenseMap<GlobalVariable *, SelectRuntimeKeys> GlobalKeys;
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {
       const IndexedKey &K = Keys[I];
+      IndexedPlan P = deriveIndexedPlan(K, GroupCounts[I], IndexedElemBits,
+                                        AllPermOk, ForceModN);
       GlobalKeys[GroupGlobals[I]] = SelectRuntimeKeys{
+          GroupGlobals[I],
           nullptr,
-          ConstantInt::get(I64, K.K0),
-          ConstantInt::get(I64, K.K1),
-          ConstantInt::get(I64, K.B0),
-          ConstantInt::get(I64, K.B1),
-          ConstantInt::get(ElemTy, K.MulInv),
+          ConstantInt::get(I64, P.Root),
+          ConstantInt::get(I64, K.K0 ^ P.Root),
+          ConstantInt::get(I64, K.K1 ^ P.Root),
+          ConstantInt::get(I64, P.M2 ^ P.Root),
+          ConstantInt::get(I64, K.B0 ^ P.Root),
+          ConstantInt::get(ElemTy, (K.MulInv ^ P.Root) & MaskW),
+          AllSamePow2 ? ConstantInt::get(I64, P.PermXor ^ P.Root) : nullptr,
+          AllSamePow2 ? ConstantInt::get(I64, P.PermMul ^ P.Root) : nullptr,
+          ForceModN ? ConstantInt::get(I64, P.PermStride ^ P.Root) : nullptr,
+          AllPermOk ? ConstantInt::get(I64, P.PermAdd ^ P.Root) : nullptr,
+          ForceModN ? ConstantInt::get(I64, P.ElemCount ^ P.Root) : nullptr,
       };
     }
 
@@ -1393,6 +2296,7 @@ struct Policy {
       return IdxVal; // nullptr means constant 0
     };
 
+    DenseMap<SelectInst *, Instruction *> SelectAfterAnchor;
     for (const SelectAccess &SA : TopoSelects) {
       SelectInst *Sel = SA.Sel;
       IRBuilder<NoFolder> B(Sel);
@@ -1407,7 +2311,17 @@ struct Policy {
       const SelectRuntimeKeys &TK = keysFor(SA.TrueBase);
       const SelectRuntimeKeys &FK = keysFor(SA.FalseBase);
 
-      B.SetInsertPoint(Sel->getNextNode());
+      Instruction *AfterSel = Sel->getNextNode();
+      B.SetInsertPoint(AfterSel);
+      Value *BasePtr = Sel;
+      if (SA.TrueConstElems != 0 || !SA.TrueVarTerms.empty() ||
+          SA.FalseConstElems != 0 || !SA.FalseVarTerms.empty() ||
+          TK.BasePtr != Sel->getTrueValue() ||
+          FK.BasePtr != Sel->getFalseValue()) {
+        BasePtr =
+            B.CreateSelect(FrozenCond, TK.BasePtr, FK.BasePtr, "array.sel.ptr");
+        ++Instructions;
+      }
       Value *TrueIdx =
           buildIdx(B, TK.BaseIdx, SA.TrueConstElems, SA.TrueVarTerms);
       Value *FalseIdx =
@@ -1419,24 +2333,163 @@ struct Policy {
         BaseIdx = B.CreateSelect(FrozenCond, TVal, FVal, "array.sel.idx");
         ++Instructions;
       }
-      Value *K0 = B.CreateSelect(FrozenCond, TK.K0, FK.K0, "array.sel.k0");
-      Value *K1 = B.CreateSelect(FrozenCond, TK.K1, FK.K1, "array.sel.k1");
-      Value *B0 = B.CreateSelect(FrozenCond, TK.B0, FK.B0, "array.sel.b0");
-      Value *B1 = B.CreateSelect(FrozenCond, TK.B1, FK.B1, "array.sel.b1");
-      Value *MulInv =
-          B.CreateSelect(FrozenCond, TK.MulInv, FK.MulInv, "array.sel.minv");
-      Instructions += 5;
-      SelectKeys[Sel] = SelectRuntimeKeys{BaseIdx, K0, K1, B0, B1, MulInv};
+      Value *Root = B.CreateSelect(FrozenCond, TK.Root, FK.Root, "array.sel.rt");
+      Value *K0M = B.CreateSelect(FrozenCond, TK.K0Mask, FK.K0Mask, "array.sel.k0");
+      Value *K1M = B.CreateSelect(FrozenCond, TK.K1Mask, FK.K1Mask, "array.sel.k1");
+      Value *M2M = B.CreateSelect(FrozenCond, TK.M2Mask, FK.M2Mask, "array.sel.m2");
+      Value *B0M = B.CreateSelect(FrozenCond, TK.B0Mask, FK.B0Mask, "array.sel.b0");
+      Value *MinvM =
+          B.CreateSelect(FrozenCond, TK.MulInvMask, FK.MulInvMask, "array.sel.minv");
+      Instructions += 6;
+      Value *PX = nullptr, *PM = nullptr, *PS = nullptr, *PA = nullptr,
+            *EC = nullptr;
+      if (AllSamePow2) {
+        PX = B.CreateSelect(FrozenCond, TK.PermXorMask, FK.PermXorMask,
+                            "array.sel.px");
+        PM = B.CreateSelect(FrozenCond, TK.PermMulMask, FK.PermMulMask,
+                            "array.sel.pm");
+        PA = B.CreateSelect(FrozenCond, TK.PermAddMask, FK.PermAddMask,
+                            "array.sel.pa");
+        Instructions += 3;
+      } else if (ForceModN) {
+        PS = B.CreateSelect(FrozenCond, TK.PermStrideMask, FK.PermStrideMask,
+                            "array.sel.ps");
+        PA = B.CreateSelect(FrozenCond, TK.PermAddMask, FK.PermAddMask,
+                            "array.sel.pa");
+        EC = B.CreateSelect(FrozenCond, TK.ElemCountMask, FK.ElemCountMask,
+                            "array.sel.ec");
+        Instructions += 3;
+      }
+      SelectKeys[Sel] = SelectRuntimeKeys{BasePtr, BaseIdx, Root, K0M, K1M, M2M,
+                                          B0M,     MinvM,   PX,   PM,  PS,  PA,
+                                          EC};
+      SelectAfterAnchor[Sel] = AfterSel;
     }
 
+    // Hoist Root barrier and key unblinding once per (SelectInst) or
+    // (Function, GlobalVariable) rather than repeating them inside loops.
+    DenseMap<SelectInst *, UnblindedSelectKeys> UnblindedSelects;
+    DenseMap<std::pair<Function *, GlobalVariable *>, UnblindedSelectKeys>
+        UnblindedGlobals;
+
+    auto unblindAt = [&](Instruction *Anchor, const SelectRuntimeKeys &RK,
+                         UnblindedSelectKeys &Out) -> bool {
+      IRBuilder<NoFolder> UB(Anchor);
+      UB.SetCurrentDebugLocation(Anchor->getDebugLoc());
+      LLVMValueRef RawRoot = Barrier(Opaque, wrap(Anchor), wrap(RK.Root));
+      if (!RawRoot)
+        return false;
+      auto *OpaqueRoot = cast<Instruction>(unwrap(RawRoot));
+      OpaqueRoot->setDebugLoc(Anchor->getDebugLoc());
+      ++Instructions;
+
+      Out.BasePtr = RK.BasePtr;
+      Out.BaseIdx = RK.BaseIdx;
+      Out.K0 = UB.CreateXor(OpaqueRoot, RK.K0Mask, "array.key.k0");
+      Out.K1 = UB.CreateXor(OpaqueRoot, RK.K1Mask, "array.key.k1");
+      Out.M2 = UB.CreateXor(OpaqueRoot, RK.M2Mask, "array.key.m2");
+      Out.B0 = UB.CreateXor(OpaqueRoot, RK.B0Mask, "array.key.b0");
+      Instructions += 4;
+      Value *RootW = OpaqueRoot;
+      if (IndexedElemBits < 64) {
+        RootW = UB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        ++Instructions;
+      }
+      Out.MulInv = UB.CreateXor(RootW, RK.MulInvMask, "array.key.mi");
+      ++Instructions;
+      if (AllSamePow2) {
+        Out.PermXor = UB.CreateXor(OpaqueRoot, RK.PermXorMask, "array.perm.x");
+        Out.PermMul = UB.CreateXor(OpaqueRoot, RK.PermMulMask, "array.perm.m");
+        Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
+        Instructions += 3;
+      } else if (ForceModN) {
+        Out.PermStride =
+            UB.CreateXor(OpaqueRoot, RK.PermStrideMask, "array.perm.s");
+        Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
+        Out.ElemCount =
+            UB.CreateXor(OpaqueRoot, RK.ElemCountMask, "array.perm.ec");
+        Instructions += 3;
+      }
+      return true;
+    };
+
+    auto getUnblinded = [&](Function *LF, Value *Base,
+                            UnblindedSelectKeys &Out) -> bool {
+      if (auto *Sel = dyn_cast<SelectInst>(Base)) {
+        auto It = UnblindedSelects.find(Sel);
+        if (It != UnblindedSelects.end()) {
+          Out = It->second;
+          return true;
+        }
+        if (!unblindAt(SelectAfterAnchor[Sel], SelectKeys[Sel], Out))
+          return false;
+        UnblindedSelects[Sel] = Out;
+        return true;
+      }
+      auto *GV = cast<GlobalVariable>(Base);
+      auto KeyPair = std::make_pair(LF, GV);
+      auto It = UnblindedGlobals.find(KeyPair);
+      if (It != UnblindedGlobals.end()) {
+        Out = It->second;
+        return true;
+      }
+      BasicBlock &EntryBB = LF->getEntryBlock();
+      Instruction *Anchor = &*EntryBB.getFirstInsertionPt();
+      while (isa<AllocaInst>(Anchor) && Anchor->getNextNode())
+        Anchor = Anchor->getNextNode();
+      if (!unblindAt(Anchor, GlobalKeys[GV], Out))
+        return false;
+      UnblindedGlobals[KeyPair] = Out;
+      return true;
+    };
+
+    DenseMap<LoadInst *, ShareTriple> LoadShares;
     for (const IndexedLoad &Entry : IndexedLoads) {
       LoadInst *L = Entry.Load;
+      Function *LF = L->getFunction();
+      UnblindedSelectKeys UK;
+      if (!getUnblinded(LF, Entry.Base, UK))
+        return false;
+
       IRBuilder<NoFolder> B(L);
       B.SetCurrentDebugLocation(L->getDebugLoc());
 
-      auto *Cipher = cast<LoadInst>(L->clone());
-      B.Insert(Cipher, "array.cipher");
-      Cipher->setMetadata(Marker, Scalar);
+      Value *IdxVal =
+          buildIdx(B, UK.BaseIdx, Entry.ConstElems, Entry.VarTerms);
+      if (!IdxVal)
+        IdxVal = ConstantInt::get(I64, 0);
+
+      LoadInst *Cipher = nullptr;
+      if (AllPermOk) {
+        Value *PhysIdx = nullptr;
+        if (AllSamePow2) {
+          Value *PX = B.CreateXor(IdxVal, UK.PermXor, "array.p.xor");
+          Value *PM = B.CreateMul(PX, UK.PermMul, "array.p.mul");
+          Value *PA = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
+          PhysIdx = B.CreateAnd(PA, ConstantInt::get(I64, FirstCount - 1),
+                                "array.p.idx");
+          Instructions += 4;
+        } else {
+          Value *PM = B.CreateMul(IdxVal, UK.PermStride, "array.p.mul");
+          Value *PA = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
+          PhysIdx = B.CreateURem(PA, UK.ElemCount, "array.p.idx");
+          Instructions += 3;
+        }
+        Value *PermPtr =
+            B.CreateInBoundsGEP(ElemTy, UK.BasePtr, PhysIdx, "array.p.ptr");
+        ++Instructions;
+        Cipher =
+            B.CreateAlignedLoad(ElemTy, PermPtr, GroupPermAlign, "array.cipher");
+        Cipher->copyMetadata(*L);
+        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+        Cipher->setMetadata(Marker, Scalar);
+      } else {
+        Cipher = cast<LoadInst>(L->clone());
+        B.Insert(Cipher, "array.cipher");
+        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+        Cipher->setMetadata(Marker, Scalar);
+      }
+
       LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
       if (!RawOpaque)
         return false;
@@ -1444,56 +2497,83 @@ struct Policy {
       OpaqueCipher->setDebugLoc(L->getDebugLoc());
       ++Instructions;
 
-      const SelectRuntimeKeys &RK = keysFor(Entry.Base);
-      Value *IdxVal =
-          buildIdx(B, RK.BaseIdx, Entry.ConstElems, Entry.VarTerms);
-      if (!IdxVal)
-        IdxVal = ConstantInt::get(I64, 0);
+      Value *IdxK1 = B.CreateMul(IdxVal, UK.K1, "array.ks.mul");
+      Value *State0 = B.CreateAdd(UK.K0, IdxK1, "array.ks.st");
+      Value *Shr0 = B.CreateLShr(State0, ConstantInt::get(I64, 17), "array.ks.s0");
+      Value *X0 = B.CreateXor(State0, Shr0, "array.ks.x0");
+      Value *State1 = B.CreateMul(X0, UK.M2, "array.ks.st1");
+      Value *Shr17 = B.CreateLShr(State1, ConstantInt::get(I64, 17), "array.ks.s17");
+      Value *X1_64 = B.CreateXor(State1, Shr17, "array.ks.x1");
+      Value *Bias64 = B.CreateAdd(State1, UK.B0, "array.ks.b");
+      Value *BShr17 = B.CreateLShr(Bias64, ConstantInt::get(I64, 17), "array.ks.bs17");
+      Value *X2_64 = B.CreateXor(Bias64, BShr17, "array.ks.x2");
+      Instructions += 10;
 
-      LLVMValueRef RawK0 = Barrier(Opaque, wrap(L), wrap(RK.K0));
-      if (!RawK0)
-        return false;
-      auto *OpaqueK0 = cast<Instruction>(unwrap(RawK0));
-      OpaqueK0->setDebugLoc(L->getDebugLoc());
-      ++Instructions;
-
-      Value *IdxK1 = B.CreateMul(IdxVal, RK.K1, "array.ks.mul");
-      Value *State = B.CreateAdd(OpaqueK0, IdxK1, "array.ks.st");
-      Value *Shr7 = B.CreateLShr(State, ConstantInt::get(I64, 7), "array.ks.s7");
-      Value *X1 = B.CreateXor(State, Shr7, "array.ks.x1");
-      Value *Shr15 =
-          B.CreateLShr(State, ConstantInt::get(I64, 15), "array.ks.s15");
-      Value *X2 = B.CreateXor(X1, Shr15, "array.ks.x2");
-      Instructions += 6;
-
-      Value *XMask = X2;
-      if (IndexedElemBits < 64) {
-        XMask = B.CreateTrunc(X2, ElemTy, "array.ks.xm");
-        ++Instructions;
-      }
-
-      Value *IdxB1 = B.CreateMul(IdxVal, RK.B1, "array.ks.bmul");
-      Value *Bias64 = B.CreateAdd(RK.B0, IdxB1, "array.ks.b");
-      Instructions += 2;
-
+      Value *XMask1 = X1_64;
+      Value *XMask2 = X2_64;
       Value *Bias = Bias64;
       if (IndexedElemBits < 64) {
+        XMask1 = B.CreateTrunc(X1_64, ElemTy, "array.ks.xm1");
+        XMask2 = B.CreateTrunc(X2_64, ElemTy, "array.ks.xm2");
         Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
-        ++Instructions;
+        Instructions += 3;
       }
 
       Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
-      Value *BoolU = B.CreateMul(Unb, RK.MulInv, "array.boolu");
+      Value *S0 = B.CreateMul(Unb, UK.MulInv, "array.s0");
       Instructions += 2;
+      LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, GroupRefPlan.RotA,
+                                  GroupRefPlan.RotB};
+    }
+
+    for (PHINode *PN : FusiblePhis) {
+      const ShareTriple &PSh = PhiShares[PN];
+      auto *P0 = cast<PHINode>(PSh.S0);
+      auto *P1 = cast<PHINode>(PSh.S1);
+      auto *P2 = cast<PHINode>(PSh.S2);
+      auto *PBias = cast<PHINode>(PSh.Bias);
+      for (unsigned I = 0; I != PN->getNumIncomingValues(); ++I) {
+        BasicBlock *BB = PN->getIncomingBlock(I);
+        Value *Inc = PN->getIncomingValue(I);
+        const ShareTriple &IncSh =
+            isa<PHINode>(Inc) ? PhiShares[cast<PHINode>(Inc)]
+                              : LoadShares[cast<LoadInst>(Inc)];
+        P0->addIncoming(IncSh.S0, BB);
+        P1->addIncoming(IncSh.S1, BB);
+        P2->addIncoming(IncSh.S2, BB);
+        PBias->addIncoming(IncSh.Bias, BB);
+      }
+    }
+
+    SmallPtrSet<Instruction *, 32> ProtectedBatch;
+    for (const IndexedLoad &Entry : IndexedLoads)
+      ProtectedBatch.insert(Entry.Load);
+    for (PHINode *PN : FusiblePhis)
+      ProtectedBatch.insert(PN);
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      LoadInst *L = Entry.Load;
       Function *LF = L->getFunction();
-      emitFusedOrPlain(L, BoolU, XMask, Bias, Instructions, &getDT(LF),
-                       &getLI(LF));
+      emitFusedOrPlain(L, LoadShares[L], Instructions, &getDT(LF), &getLI(LF),
+                       &PhiSet, ProtectedBatch, /*EraseSrc=*/false);
+    }
+    for (PHINode *PN : FusiblePhis) {
+      Function *PF = PN->getFunction();
+      emitFusedOrPlain(PN, PhiShares[PN], Instructions, &getDT(PF), &getLI(PF),
+                       &PhiSet, ProtectedBatch, /*EraseSrc=*/false);
+    }
+    for (PHINode *PN : FusiblePhis) {
+      PN->eraseFromParent();
+      --Instructions;
+    }
+    for (const IndexedLoad &Entry : IndexedLoads) {
+      Entry.Load->eraseFromParent();
     }
 
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {
       GlobalVariable *GV = GroupGlobals[I];
-      GV->setInitializer(
-          encodeIndexedArray(GV->getInitializer(), IndexedElemBits, Keys[I]));
+      GV->setInitializer(encodeIndexedArray(
+          GV->getInitializer(), IndexedElemBits, Keys[I], AllPermOk,
+          ForceModN));
       if (I == 0) {
         GV->setMetadata(
             Marker, numbers(C, {1, GroupBytes[0], Loads.size(), 0, Growth}));

@@ -88,14 +88,21 @@ fn encrypt_scheduled_byte(plain: u8, index: u32, seed: u32, step: u32) -> u8 {
     plain.wrapping_add(add_mask) ^ xor_mask
 }
 
-fn emit_scheduled_decrypt_byte<'ctx>(
+fn decrypt_scheduled_byte(cipher: u8, index: u32, seed: u32, step: u32) -> u8 {
+    let (xor_mask, add_mask) = schedule_byte_masks(index, seed, step);
+    (cipher ^ xor_mask).wrapping_sub(add_mask)
+}
+
+fn emit_schedule_masks<'ctx>(
     context: &'ctx Context,
     builder: &inkwell::builder::Builder<'ctx>,
-    cipher_byte: inkwell::values::IntValue<'ctx>,
     idx: inkwell::values::IntValue<'ctx>,
     seed: inkwell::values::IntValue<'ctx>,
     step: inkwell::values::IntValue<'ctx>,
-) -> Result<inkwell::values::IntValue<'ctx>> {
+) -> Result<(
+    inkwell::values::IntValue<'ctx>,
+    inkwell::values::IntValue<'ctx>,
+)> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
     let mul = builder
@@ -132,6 +139,18 @@ fn emit_scheduled_decrypt_byte<'ctx>(
     let amask = builder
         .build_int_truncate(m2s, i8_ty, "ks_am")
         .context("key schedule trunc amask failed")?;
+    Ok((xmask, amask))
+}
+
+fn emit_scheduled_decrypt_byte<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    cipher_byte: inkwell::values::IntValue<'ctx>,
+    idx: inkwell::values::IntValue<'ctx>,
+    seed: inkwell::values::IntValue<'ctx>,
+    step: inkwell::values::IntValue<'ctx>,
+) -> Result<inkwell::values::IntValue<'ctx>> {
+    let (xmask, amask) = emit_schedule_masks(context, builder, idx, seed, step)?;
     let unx = builder
         .build_xor(cipher_byte, xmask, "ks_unx")
         .context("key schedule unxor failed")?;
@@ -492,9 +511,17 @@ pub fn apply_with_mode<'ctx>(
     if !stack_records.is_empty() {
         let dec_name = format!("__lyra_stack_dec_{:08x}__", rng.random::<u32>());
         let zero_name = format!("__lyra_stack_zero_{:08x}__", rng.random::<u32>());
-        let stack_dec_fn = build_stack_decrypt_function(context, module, &dec_name)?;
+        let masked_dec_name = format!("__lyra_stack_dec_masked_{:08x}__", rng.random::<u32>());
         let stack_zero_fn = build_stack_zero_function(context, module, &zero_name)?;
-        emit_stack_sites(context, stack_dec_fn, stack_zero_fn, &stack_records)?;
+        emit_stack_sites(
+            context,
+            module,
+            &dec_name,
+            &masked_dec_name,
+            stack_zero_fn,
+            &stack_records,
+            &mut rng,
+        )?;
     }
 
     if !lazy_records.is_empty() || !ctor_records.is_empty() {
@@ -1910,6 +1937,106 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
     Some(sites)
 }
 
+#[derive(Clone, Copy)]
+struct StackPermParams {
+    start: u32,
+    stride: u32,
+    odd_mul: u8,
+    odd_inv: u8,
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn mod_inv_u8(a: u8) -> u8 {
+    debug_assert!(a & 1 == 1, "mod_inv_u8 requires an odd multiplier");
+    let mut x = 1u8;
+    for _ in 0..4 {
+        x = x.wrapping_mul(2u8.wrapping_sub(a.wrapping_mul(x)));
+    }
+    debug_assert_eq!(a.wrapping_mul(x), 1);
+    x
+}
+
+fn derive_stack_perm_params(len: u32, rng: &mut impl RngExt) -> StackPermParams {
+    let (start, stride) = if len <= 1 {
+        (0, 1)
+    } else if len == 2 {
+        (1, 1)
+    } else {
+        let start = 1 + (rng.random::<u32>() % (len - 1));
+        let base = 2 + (rng.random::<u32>() % (len - 2));
+        let mut stride = len - 1;
+        for off in 0..(len - 2) {
+            let cand = 2 + ((base - 2 + off) % (len - 2));
+            if gcd_u32(cand, len) == 1 {
+                stride = cand;
+                break;
+            }
+        }
+        (start, stride)
+    };
+    let mut odd_mul = rng.random::<u8>() | 1;
+    if odd_mul == 1 || odd_mul == 255 {
+        odd_mul = 0x5d;
+    }
+    let odd_inv = mod_inv_u8(odd_mul);
+    StackPermParams {
+        start,
+        stride,
+        odd_mul,
+        odd_inv,
+    }
+}
+
+fn reencode_stack_global_permuted<'ctx>(
+    context: &'ctx Context,
+    rec: &EncryptedString<'ctx>,
+    perm: StackPermParams,
+) -> Result<()> {
+    let init = rec
+        .global
+        .get_initializer()
+        .ok_or_else(|| anyhow::anyhow!("stack string global missing initializer"))?;
+    let BasicValueEnum::ArrayValue(arr) = init else {
+        anyhow::bail!("stack string global initializer is not a byte array");
+    };
+    let old_cipher = string_bytes(&arr)
+        .ok_or_else(|| anyhow::anyhow!("stack string global initializer is not const bytes"))?;
+    anyhow::ensure!(
+        old_cipher.len() == rec.len as usize,
+        "stack string global length mismatch"
+    );
+    let plain: Vec<u8> = old_cipher
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| decrypt_scheduled_byte(c, i as u32, rec.key_seed, rec.key_step))
+        .collect();
+    let len = rec.len;
+    let mut new_cipher = vec![0u8; len as usize];
+    let mut pos = perm.start;
+    for slot in new_cipher.iter_mut() {
+        let (xmask, amask) = schedule_byte_masks(pos, rec.key_seed, rec.key_step);
+        *slot = (plain[pos as usize] ^ xmask)
+            .wrapping_mul(perm.odd_mul)
+            .wrapping_add(amask);
+        pos += perm.stride;
+        if pos >= len {
+            pos -= len;
+        }
+    }
+    let new_arr = context.const_string(&new_cipher, false);
+    rec.global.set_initializer(&new_arr);
+    rec.global.set_constant(true);
+    Ok(())
+}
+
 fn build_stack_decrypt_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
@@ -1925,6 +2052,9 @@ fn build_stack_decrypt_function<'ctx>(
             i32_ty.into(),
             i32_ty.into(),
             i32_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+            i8_ty.into(),
         ],
         false,
     );
@@ -1951,14 +2081,23 @@ fn build_stack_decrypt_function<'ctx>(
     let len_val = f.get_nth_param(2).unwrap().into_int_value();
     let seed_val = f.get_nth_param(3).unwrap().into_int_value();
     let step_val = f.get_nth_param(4).unwrap().into_int_value();
+    let start_val = f.get_nth_param(5).unwrap().into_int_value();
+    let stride_val = f.get_nth_param(6).unwrap().into_int_value();
+    let odd_inv = f.get_nth_param(7).unwrap().into_int_value();
 
     builder.position_at_end(entry);
     let idx_slot = builder
         .build_alloca(i32_ty, "i")
         .context("stack dec alloca failed")?;
+    let pos_slot = builder
+        .build_alloca(i32_ty, "pos")
+        .context("stack dec pos alloca failed")?;
     builder
         .build_store(idx_slot, i32_ty.const_zero())
         .context("stack dec init store failed")?;
+    builder
+        .build_store(pos_slot, start_val)
+        .context("stack dec pos store failed")?;
     builder
         .build_unconditional_branch(cond_bb)
         .context("stack dec br cond failed")?;
@@ -1976,18 +2115,49 @@ fn build_stack_decrypt_function<'ctx>(
         .context("stack dec cbr failed")?;
 
     builder.position_at_end(body_bb);
+    let pos = builder
+        .build_load(i32_ty, pos_slot, "cur_pos")
+        .context("stack dec load pos failed")?
+        .into_int_value();
     let s_gep = unsafe { builder.build_in_bounds_gep(i8_ty, src_ptr, &[idx], "s") }
         .context("stack dec src gep failed")?;
-    let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[idx], "d") }
+    let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[pos], "d") }
         .context("stack dec dst gep failed")?;
     let c_byte = builder
         .build_load(i8_ty, s_gep, "cb")
         .context("stack dec load c failed")?
         .into_int_value();
-    let p_byte = emit_scheduled_decrypt_byte(context, &builder, c_byte, idx, seed_val, step_val)?;
+    let (xmask, amask) = emit_schedule_masks(context, &builder, pos, seed_val, step_val)?;
+    let unadd = builder
+        .build_int_sub(c_byte, amask, "unadd")
+        .context("stack dec unadd failed")?;
+    let unaff = builder
+        .build_int_mul(unadd, odd_inv, "unaff")
+        .context("stack dec unaff failed")?;
+    let p_byte = builder
+        .build_xor(unaff, xmask, "p")
+        .context("stack dec unxor failed")?;
     builder
         .build_store(d_gep, p_byte)
         .context("stack dec store failed")?;
+
+    let pos_next = builder
+        .build_int_add(pos, stride_val, "pos_next")
+        .context("stack dec pos add failed")?;
+    let wrap = builder
+        .build_int_compare(inkwell::IntPredicate::UGE, pos_next, len_val, "pos_wrap")
+        .context("stack dec pos wrap cmp failed")?;
+    let pos_sub = builder
+        .build_int_sub(pos_next, len_val, "pos_sub")
+        .context("stack dec pos sub failed")?;
+    let pos_upd = builder
+        .build_select(wrap, pos_sub, pos_next, "pos_upd")
+        .context("stack dec pos select failed")?
+        .into_int_value();
+    builder
+        .build_store(pos_slot, pos_upd)
+        .context("stack dec store pos failed")?;
+
     let next = builder
         .build_int_add(idx, i32_ty.const_int(1, false), "next")
         .context("stack dec add failed")?;
@@ -2000,6 +2170,213 @@ fn build_stack_decrypt_function<'ctx>(
 
     builder.position_at_end(exit_bb);
     builder.build_return(None).context("stack dec ret failed")?;
+    Ok(f)
+}
+
+const STACK_DYN_MUL: u32 = 0x27D4_EB2D;
+
+fn build_stack_decrypt_masked_function<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    name: &str,
+) -> Result<FunctionValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let fn_ty = context.void_type().fn_type(
+        &[
+            ptr_ty.into(), // 0: dst_2n ([2*len x i8]: [0..len)=U, [len..2*len)=reversed E)
+            ptr_ty.into(), // 1: src (permuted ciphertext)
+            i32_ty.into(), // 2: len
+            i32_ty.into(), // 3: seed
+            i32_ty.into(), // 4: step
+            i32_ty.into(), // 5: start
+            i32_ty.into(), // 6: stride
+            i8_ty.into(),  // 7: odd_inv
+            i32_ty.into(), // 8: dyn_seed
+            i8_ty.into(),  // 9: a_odd
+            i8_ty.into(),  // 10: c_dyn
+            i8_ty.into(),  // 11: k_dyn
+        ],
+        false,
+    );
+    let f = module.add_function(name, fn_ty, None);
+    f.set_linkage(Linkage::Internal);
+    mark_runtime_helper(context, f);
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("noinline"), 0),
+    );
+    f.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0),
+    );
+
+    let entry = context.append_basic_block(f, "entry");
+    let cond_bb = context.append_basic_block(f, "cond");
+    let body_bb = context.append_basic_block(f, "body");
+    let exit_bb = context.append_basic_block(f, "exit");
+
+    let builder = context.create_builder();
+    let dst_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
+    let src_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(2).unwrap().into_int_value();
+    let seed_val = f.get_nth_param(3).unwrap().into_int_value();
+    let step_val = f.get_nth_param(4).unwrap().into_int_value();
+    let start_val = f.get_nth_param(5).unwrap().into_int_value();
+    let stride_val = f.get_nth_param(6).unwrap().into_int_value();
+    let odd_inv = f.get_nth_param(7).unwrap().into_int_value();
+    let dyn_seed = f.get_nth_param(8).unwrap().into_int_value();
+    let a_odd = f.get_nth_param(9).unwrap().into_int_value();
+    let c_dyn = f.get_nth_param(10).unwrap().into_int_value();
+    let k_dyn = f.get_nth_param(11).unwrap().into_int_value();
+
+    builder.position_at_end(entry);
+    let idx_slot = builder
+        .build_alloca(i32_ty, "i")
+        .context("masked stack dec alloca failed")?;
+    let pos_slot = builder
+        .build_alloca(i32_ty, "pos")
+        .context("masked stack dec pos alloca failed")?;
+    let two_len = builder
+        .build_left_shift(len_val, i32_ty.const_int(1, false), "two_len")
+        .context("masked stack dec 2*len failed")?;
+    let rev_base = builder
+        .build_int_sub(two_len, i32_ty.const_int(1, false), "rev_base")
+        .context("masked stack dec rev_base failed")?;
+    builder
+        .build_store(idx_slot, i32_ty.const_zero())
+        .context("masked stack dec init store failed")?;
+    builder
+        .build_store(pos_slot, start_val)
+        .context("masked stack dec pos store failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("masked stack dec br cond failed")?;
+
+    builder.position_at_end(cond_bb);
+    let idx = builder
+        .build_load(i32_ty, idx_slot, "idx")
+        .context("masked stack dec load idx failed")?
+        .into_int_value();
+    let cmp = builder
+        .build_int_compare(inkwell::IntPredicate::ULT, idx, len_val, "cmp")
+        .context("masked stack dec cmp failed")?;
+    builder
+        .build_conditional_branch(cmp, body_bb, exit_bb)
+        .context("masked stack dec cbr failed")?;
+
+    builder.position_at_end(body_bb);
+    let pos = builder
+        .build_load(i32_ty, pos_slot, "cur_pos")
+        .context("masked stack dec load pos failed")?
+        .into_int_value();
+    let s_gep = unsafe { builder.build_in_bounds_gep(i8_ty, src_ptr, &[idx], "s") }
+        .context("masked stack dec src gep failed")?;
+    let c_byte = builder
+        .build_load(i8_ty, s_gep, "cb")
+        .context("masked stack dec load c failed")?
+        .into_int_value();
+    let (xmask, amask) = emit_schedule_masks(context, &builder, pos, seed_val, step_val)?;
+    // Unwrap affine layer only: c_unaff == plain[pos] ^ xmask (plaintext never forms).
+    let unadd = builder
+        .build_int_sub(c_byte, amask, "unadd")
+        .context("masked stack dec unadd failed")?;
+    let c_unaff = builder
+        .build_int_mul(unadd, odd_inv, "c_unaff")
+        .context("masked stack dec unaff failed")?;
+
+    // Fresh per-call dynamic mask r = dyn_mask(pos, dyn_seed).
+    let dm_mul = builder
+        .build_int_mul(
+            pos,
+            i32_ty.const_int(u64::from(STACK_DYN_MUL), false),
+            "dm_mul",
+        )
+        .context("masked stack dec dm mul failed")?;
+    let dm_st = builder
+        .build_int_add(dyn_seed, dm_mul, "dm_st")
+        .context("masked stack dec dm add failed")?;
+    let dm_s11 = builder
+        .build_right_shift(dm_st, i32_ty.const_int(11, false), false, "dm_s11")
+        .context("masked stack dec dm shr11 failed")?;
+    let dm_x1 = builder
+        .build_xor(dm_st, dm_s11, "dm_x1")
+        .context("masked stack dec dm xor1 failed")?;
+    let dm_s19 = builder
+        .build_right_shift(dm_x1, i32_ty.const_int(19, false), false, "dm_s19")
+        .context("masked stack dec dm shr19 failed")?;
+    let dm_x2 = builder
+        .build_xor(dm_x1, dm_s19, "dm_x2")
+        .context("masked stack dec dm xor2 failed")?;
+    let r_byte = builder
+        .build_int_truncate(dm_x2, i8_ty, "r_byte")
+        .context("masked stack dec trunc r failed")?;
+
+    // Re-mask directly from static mask to dynamic mask without forming plaintext:
+    // u = (plain ^ xmask) ^ (xmask ^ r) == plain ^ r.
+    let xmask_r = builder
+        .build_xor(xmask, r_byte, "xm_r")
+        .context("masked stack dec xm_r failed")?;
+    let u_byte = builder
+        .build_xor(c_unaff, xmask_r, "u_byte")
+        .context("masked stack dec u_byte failed")?;
+    // Encode shadow mask byte: e = ((r + c_dyn) * a_odd) ^ k_dyn.
+    let r_add = builder
+        .build_int_add(r_byte, c_dyn, "r_add")
+        .context("masked stack dec r_add failed")?;
+    let r_mul = builder
+        .build_int_mul(r_add, a_odd, "r_mul")
+        .context("masked stack dec r_mul failed")?;
+    let e_byte = builder
+        .build_xor(r_mul, k_dyn, "e_byte")
+        .context("masked stack dec e_byte failed")?;
+
+    let du_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[pos], "du") }
+        .context("masked stack dec du gep failed")?;
+    builder
+        .build_store(du_gep, u_byte)
+        .context("masked stack dec store u failed")?;
+    let rev_pos = builder
+        .build_int_sub(rev_base, pos, "rev_pos")
+        .context("masked stack dec rev_pos failed")?;
+    let de_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[rev_pos], "de") }
+        .context("masked stack dec de gep failed")?;
+    builder
+        .build_store(de_gep, e_byte)
+        .context("masked stack dec store e failed")?;
+
+    let pos_next = builder
+        .build_int_add(pos, stride_val, "pos_next")
+        .context("masked stack dec pos add failed")?;
+    let wrap = builder
+        .build_int_compare(inkwell::IntPredicate::UGE, pos_next, len_val, "pos_wrap")
+        .context("masked stack dec pos wrap cmp failed")?;
+    let pos_sub = builder
+        .build_int_sub(pos_next, len_val, "pos_sub")
+        .context("masked stack dec pos sub failed")?;
+    let pos_upd = builder
+        .build_select(wrap, pos_sub, pos_next, "pos_upd")
+        .context("masked stack dec pos select failed")?
+        .into_int_value();
+    builder
+        .build_store(pos_slot, pos_upd)
+        .context("masked stack dec store pos failed")?;
+
+    let next = builder
+        .build_int_add(idx, i32_ty.const_int(1, false), "next")
+        .context("masked stack dec add failed")?;
+    builder
+        .build_store(idx_slot, next)
+        .context("masked stack dec store next failed")?;
+    builder
+        .build_unconditional_branch(cond_bb)
+        .context("masked stack dec backedge failed")?;
+
+    builder.position_at_end(exit_bb);
+    builder
+        .build_return(None)
+        .context("masked stack dec ret failed")?;
     Ok(f)
 }
 
@@ -2133,19 +2510,1419 @@ fn rewrite_phi_predecessor(
     }
 }
 
+struct ClosedMaskedGroup {
+    loads: Vec<llvm_sys::prelude::LLVMValueRef>,
+    phis: Vec<llvm_sys::prelude::LLVMValueRef>,
+    selects: Vec<llvm_sys::prelude::LLVMValueRef>,
+    gep_indices: HashMap<usize, llvm_sys::prelude::LLVMValueRef>,
+}
+
+fn extract_byte_gep_index(
+    gep: llvm_sys::prelude::LLVMValueRef,
+) -> Option<llvm_sys::prelude::LLVMValueRef> {
+    use llvm_sys::core::{
+        LLVMConstIntGetZExtValue, LLVMGetElementType, LLVMGetGEPSourceElementType,
+        LLVMGetIntTypeWidth, LLVMGetNumIndices, LLVMGetOperand, LLVMGetTypeKind,
+        LLVMIsAConstantInt, LLVMTypeOf,
+    };
+    use llvm_sys::LLVMTypeKind;
+    unsafe {
+        let src_ty = LLVMGetGEPSourceElementType(gep);
+        let num_idx = LLVMGetNumIndices(gep);
+        let idx = match LLVMGetTypeKind(src_ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind
+                if LLVMGetIntTypeWidth(src_ty) == 8 && num_idx == 1 =>
+            {
+                LLVMGetOperand(gep, 1)
+            }
+            LLVMTypeKind::LLVMArrayTypeKind if num_idx == 2 => {
+                let elem_ty = LLVMGetElementType(src_ty);
+                if LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind
+                    || LLVMGetIntTypeWidth(elem_ty) != 8
+                {
+                    return None;
+                }
+                let idx0 = LLVMGetOperand(gep, 1);
+                if LLVMIsAConstantInt(idx0).is_null() || LLVMConstIntGetZExtValue(idx0) != 0 {
+                    return None;
+                }
+                LLVMGetOperand(gep, 2)
+            }
+            _ => return None,
+        };
+        let idx_ty = LLVMTypeOf(idx);
+        if LLVMGetTypeKind(idx_ty) != LLVMTypeKind::LLVMIntegerTypeKind
+            || LLVMGetIntTypeWidth(idx_ty) > 64
+        {
+            return None;
+        }
+        Some(idx)
+    }
+}
+
+fn analyze_closed_masked_group<'ctx>(
+    func: FunctionValue<'ctx>,
+    local_globals: &[llvm_sys::prelude::LLVMValueRef],
+) -> Option<ClosedMaskedGroup> {
+    use llvm_sys::core::{
+        LLVMCountIncoming, LLVMGetBasicBlockParent, LLVMGetFirstUse, LLVMGetIncomingValue,
+        LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetNextUse, LLVMGetNumOperands,
+        LLVMGetOperand, LLVMGetOrdering, LLVMGetPointerAddressSpace, LLVMGetTypeKind, LLVMGetUser,
+        LLVMGetVolatile, LLVMIsAAddrSpaceCastInst, LLVMIsABitCastInst, LLVMIsAGetElementPtrInst,
+        LLVMIsAInstruction, LLVMIsALoadInst, LLVMIsAPHINode, LLVMIsASelectInst, LLVMTypeOf,
+    };
+    use llvm_sys::{LLVMAtomicOrdering, LLVMTypeKind};
+
+    let func_raw = func.as_value_ref();
+    let global_set: HashSet<usize> = local_globals.iter().map(|&g| g as usize).collect();
+    let mut closed_ptrs: HashSet<usize> = global_set.clone();
+    let mut worklist: Vec<llvm_sys::prelude::LLVMValueRef> = local_globals.to_vec();
+    let mut loads: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut load_seen: HashSet<usize> = HashSet::new();
+    let mut phis: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut selects: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut gep_indices: HashMap<usize, llvm_sys::prelude::LLVMValueRef> = HashMap::new();
+
+    while let Some(val) = worklist.pop() {
+        let is_global = global_set.contains(&(val as usize));
+        let mut u = unsafe { LLVMGetFirstUse(val) };
+        while !u.is_null() {
+            let user = unsafe { LLVMGetUser(u) };
+            u = unsafe { LLVMGetNextUse(u) };
+            if user.is_null() || unsafe { LLVMIsAInstruction(user).is_null() } {
+                return None;
+            }
+            let bb = unsafe { LLVMGetInstructionParent(user) };
+            if bb.is_null() {
+                return None;
+            }
+            let parent_fn = unsafe { LLVMGetBasicBlockParent(bb) };
+            if is_global && parent_fn != func_raw {
+                continue;
+            }
+            if parent_fn != func_raw {
+                return None;
+            }
+
+            let num_ops = unsafe { LLVMGetNumOperands(user) } as u32;
+            let mut matched_ops: Vec<u32> = Vec::new();
+            for op_idx in 0..num_ops {
+                if unsafe { LLVMGetOperand(user, op_idx) } == val {
+                    matched_ops.push(op_idx);
+                }
+            }
+            if matched_ops.is_empty() {
+                return None;
+            }
+
+            if unsafe { !LLVMIsAGetElementPtrInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx != 0) {
+                    return None;
+                }
+                let idx_val = extract_byte_gep_index(user)?;
+                gep_indices.insert(user as usize, idx_val);
+                if closed_ptrs.insert(user as usize) {
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsABitCastInst(user).is_null() } {
+                if closed_ptrs.insert(user as usize) {
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsAAddrSpaceCastInst(user).is_null() } {
+                let res_ty = unsafe { LLVMTypeOf(user) };
+                if unsafe { LLVMGetTypeKind(res_ty) } != LLVMTypeKind::LLVMPointerTypeKind
+                    || unsafe { LLVMGetPointerAddressSpace(res_ty) } != 0
+                {
+                    return None;
+                }
+                if closed_ptrs.insert(user as usize) {
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsASelectInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx == 0) {
+                    return None;
+                }
+                if closed_ptrs.insert(user as usize) {
+                    selects.push(user);
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsAPHINode(user).is_null() } {
+                if closed_ptrs.insert(user as usize) {
+                    phis.push(user);
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsALoadInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx != 0) {
+                    return None;
+                }
+                let is_vol = unsafe { LLVMGetVolatile(user) != 0 };
+                let ord = unsafe { LLVMGetOrdering(user) };
+                let res_ty = unsafe { LLVMTypeOf(user) };
+                if is_vol
+                    || ord != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
+                    || unsafe { LLVMGetTypeKind(res_ty) } != LLVMTypeKind::LLVMIntegerTypeKind
+                    || unsafe { LLVMGetIntTypeWidth(res_ty) } != 8
+                {
+                    return None;
+                }
+                if load_seen.insert(user as usize) {
+                    loads.push(user);
+                }
+            } else {
+                // Any call, store, pointer icmp, ptrtoint, etc. falls back to Layer 1A.
+                return None;
+            }
+        }
+    }
+
+    if loads.is_empty() {
+        return None;
+    }
+
+    // Strict closure: every arm of every select and phi in the graph must stay
+    // inside closed_ptrs so no external unmasked pointer ever mixes with masked buffers.
+    for &sel in &selects {
+        let t_arm = unsafe { LLVMGetOperand(sel, 1) };
+        let f_arm = unsafe { LLVMGetOperand(sel, 2) };
+        if !closed_ptrs.contains(&(t_arm as usize)) || !closed_ptrs.contains(&(f_arm as usize)) {
+            return None;
+        }
+    }
+    for &phi in &phis {
+        let n = unsafe { LLVMCountIncoming(phi) };
+        if n == 0 {
+            return None;
+        }
+        for i in 0..n {
+            let inc = unsafe { LLVMGetIncomingValue(phi, i) };
+            if !closed_ptrs.contains(&(inc as usize)) {
+                return None;
+            }
+        }
+    }
+
+    Some(ClosedMaskedGroup {
+        loads,
+        phis,
+        selects,
+        gep_indices,
+    })
+}
+
+fn lu_linear_u8(v: u8, shift_a: u8, shift_b: u8) -> u8 {
+    let t = v ^ v.wrapping_shl(u32::from(shift_a));
+    t ^ t.wrapping_shr(u32::from(shift_b))
+}
+
+fn emit_lu_linear_u8<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    v: inkwell::values::IntValue<'ctx>,
+    shift_a: u8,
+    shift_b: u8,
+) -> Result<inkwell::values::IntValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    let shl = builder
+        .build_left_shift(v, i8_ty.const_int(u64::from(shift_a), false), "str.lu.shl")
+        .context("masked stack lu shl failed")?;
+    let x1 = builder
+        .build_xor(v, shl, "str.lu.x1")
+        .context("masked stack lu x1 failed")?;
+    let lshr = builder
+        .build_right_shift(
+            x1,
+            i8_ty.const_int(u64::from(shift_b), false),
+            false,
+            "str.lu.lshr",
+        )
+        .context("masked stack lu lshr failed")?;
+    builder
+        .build_xor(x1, lshr, "str.lu.x2")
+        .context("masked stack lu x2 failed")
+}
+
+fn is_fusible_binop_raw(
+    src: llvm_sys::prelude::LLVMValueRef,
+    user: llvm_sys::prelude::LLVMValueRef,
+    src_bb: llvm_sys::prelude::LLVMBasicBlockRef,
+) -> bool {
+    use llvm_sys::core::{
+        LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetOperand, LLVMTypeOf,
+    };
+    use llvm_sys::LLVMOpcode;
+    unsafe {
+        if LLVMGetInstructionParent(user) != src_bb {
+            return false;
+        }
+        if !matches!(
+            LLVMGetInstructionOpcode(user),
+            LLVMOpcode::LLVMXor
+                | LLVMOpcode::LLVMAnd
+                | LLVMOpcode::LLVMOr
+                | LLVMOpcode::LLVMAdd
+                | LLVMOpcode::LLVMSub
+                | LLVMOpcode::LLVMMul
+        ) {
+            return false;
+        }
+        if LLVMTypeOf(user) != LLVMTypeOf(src) {
+            return false;
+        }
+        let op0 = LLVMGetOperand(user, 0);
+        let op1 = LLVMGetOperand(user, 1);
+        !(op0 == src && op1 == src)
+    }
+}
+
+fn collect_unique_users(
+    val: llvm_sys::prelude::LLVMValueRef,
+) -> Vec<llvm_sys::prelude::LLVMValueRef> {
+    use llvm_sys::core::{LLVMGetFirstUse, LLVMGetNextUse, LLVMGetUser};
+    let mut users = Vec::new();
+    let mut seen = HashSet::new();
+    let mut u = unsafe { LLVMGetFirstUse(val) };
+    while !u.is_null() {
+        let usr = unsafe { LLVMGetUser(u) };
+        u = unsafe { LLVMGetNextUse(u) };
+        if !usr.is_null() && seen.insert(usr as usize) {
+            users.push(usr);
+        }
+    }
+    users
+}
+
+fn emit_masked_b2a_pair<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    u_val: inkwell::values::IntValue<'ctx>,
+    r_val: inkwell::values::IntValue<'ctx>,
+    bias_val: inkwell::values::IntValue<'ctx>,
+    other_f: inkwell::values::IntValue<'ctx>,
+) -> Result<(
+    inkwell::values::IntValue<'ctx>,
+    inkwell::values::IntValue<'ctx>,
+)> {
+    let ty = other_f.get_type();
+    let gamma = builder
+        .build_xor(other_f, bias_val, "str.b2a.gam")
+        .context("str b2a gamma failed")?;
+    let u2 = builder
+        .build_xor(u_val, gamma, "str.b2a.u")
+        .context("str b2a u failed")?;
+    let r2 = builder
+        .build_xor(r_val, gamma, "str.b2a.r")
+        .context("str b2a r failed")?;
+    let and = builder
+        .build_and(u2, r2, "str.b2a.and")
+        .context("str b2a and failed")?;
+    let carry = builder
+        .build_left_shift(and, ty.const_int(1, false), "str.b2a.shl")
+        .context("str b2a shl failed")?;
+    let arith_a = builder
+        .build_int_sub(u2, carry, "str.b2a.a")
+        .context("str b2a sub failed")?;
+    Ok((arith_a, r2))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_masked_binop_user<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    src: llvm_sys::prelude::LLVMValueRef,
+    bo: llvm_sys::prelude::LLVMValueRef,
+    u_val: inkwell::values::IntValue<'ctx>,
+    r_val: inkwell::values::IntValue<'ctx>,
+    bias_val: inkwell::values::IntValue<'ctx>,
+    protected_batch: &mut HashSet<usize>,
+) -> Result<()> {
+    use llvm_sys::core::{
+        LLVMBuildFreeze, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetOperand,
+        LLVMInstructionEraseFromParent, LLVMPositionBuilderBefore, LLVMReplaceAllUsesWith,
+        LLVMTypeOf,
+    };
+    use llvm_sys::LLVMOpcode;
+
+    let bo_op = unsafe { LLVMGetInstructionOpcode(bo) };
+    let op0 = unsafe { LLVMGetOperand(bo, 0) };
+    let op1 = unsafe { LLVMGetOperand(bo, 1) };
+    let src_is_lhs = op0 == src;
+    let other_raw = if src_is_lhs { op1 } else { op0 };
+    let other = unsafe { inkwell::values::IntValue::new(other_raw) };
+
+    unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), bo) };
+
+    if bo_op == LLVMOpcode::LLVMXor {
+        let t1 = builder
+            .build_xor(other, u_val, "str.fuse.x1")
+            .context("str fuse x1 failed")?;
+        // Two-stage xor -> mul/add/sub fusion: avoids materializing (other ^ plain).
+        let bo_users = collect_unique_users(bo);
+        if bo_users.len() == 1 {
+            let next_bo = bo_users[0];
+            let next_op = unsafe { LLVMGetInstructionOpcode(next_bo) };
+            let bo_bb = unsafe { LLVMGetInstructionParent(bo) };
+            if matches!(
+                next_op,
+                LLVMOpcode::LLVMAdd | LLVMOpcode::LLVMSub | LLVMOpcode::LLVMMul
+            ) && unsafe { LLVMGetInstructionParent(next_bo) == bo_bb }
+                && unsafe { LLVMTypeOf(next_bo) == LLVMTypeOf(bo) }
+                && !protected_batch.contains(&(next_bo as usize))
+            {
+                let n0 = unsafe { LLVMGetOperand(next_bo, 0) };
+                let n1 = unsafe { LLVMGetOperand(next_bo, 1) };
+                let next_lhs = n0 == bo;
+                let next_other_raw = if next_lhs { n1 } else { n0 };
+                if n0 != n1
+                    && next_other_raw != src
+                    && !protected_batch.contains(&(next_other_raw as usize))
+                {
+                    protected_batch.insert(next_bo as usize);
+                    unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), next_bo) };
+                    let other2_f = unsafe {
+                        inkwell::values::IntValue::new(LLVMBuildFreeze(
+                            builder.as_mut_ptr(),
+                            next_other_raw,
+                            c"str.fuse2.xf".as_ptr(),
+                        ))
+                    };
+                    let (arith_a, r2) =
+                        emit_masked_b2a_pair(builder, t1, r_val, bias_val, other2_f)?;
+                    let fused2 = match next_op {
+                        LLVMOpcode::LLVMAdd => {
+                            let a1 = builder
+                                .build_int_add(other2_f, arith_a, "str.fuse2.add1")
+                                .context("str fuse2 add1 failed")?;
+                            builder
+                                .build_int_add(a1, r2, "str.fuse2.add2")
+                                .context("str fuse2 add2 failed")?
+                        }
+                        LLVMOpcode::LLVMSub => {
+                            if next_lhs {
+                                let s1 = builder
+                                    .build_int_sub(arith_a, other2_f, "str.fuse2.sub1")
+                                    .context("str fuse2 sub1 failed")?;
+                                builder
+                                    .build_int_add(s1, r2, "str.fuse2.sub2")
+                                    .context("str fuse2 sub2 failed")?
+                            } else {
+                                let s1 = builder
+                                    .build_int_sub(other2_f, arith_a, "str.fuse2.sub1")
+                                    .context("str fuse2 sub1 failed")?;
+                                builder
+                                    .build_int_sub(s1, r2, "str.fuse2.sub2")
+                                    .context("str fuse2 sub2 failed")?
+                            }
+                        }
+                        LLVMOpcode::LLVMMul => {
+                            let m1 = builder
+                                .build_int_mul(other2_f, arith_a, "str.fuse2.mul1")
+                                .context("str fuse2 mul1 failed")?;
+                            let m2 = builder
+                                .build_int_mul(other2_f, r2, "str.fuse2.mul2")
+                                .context("str fuse2 mul2 failed")?;
+                            builder
+                                .build_int_add(m1, m2, "str.fuse2.mul3")
+                                .context("str fuse2 mul3 failed")?
+                        }
+                        _ => unreachable!(),
+                    };
+                    unsafe {
+                        LLVMReplaceAllUsesWith(next_bo, fused2.as_value_ref());
+                        LLVMInstructionEraseFromParent(next_bo);
+                        LLVMInstructionEraseFromParent(bo);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let fused = builder
+            .build_xor(t1, r_val, "str.fuse.x2")
+            .context("str fuse x2 failed")?;
+        unsafe {
+            LLVMReplaceAllUsesWith(bo, fused.as_value_ref());
+            LLVMInstructionEraseFromParent(bo);
+        }
+        return Ok(());
+    }
+
+    let other_f = unsafe {
+        inkwell::values::IntValue::new(LLVMBuildFreeze(
+            builder.as_mut_ptr(),
+            other_raw,
+            c"str.fuse.xf".as_ptr(),
+        ))
+    };
+    let fused = match bo_op {
+        LLVMOpcode::LLVMAnd => {
+            let a1 = builder
+                .build_and(other_f, u_val, "str.fuse.a1")
+                .context("str fuse a1 failed")?;
+            let a2 = builder
+                .build_and(other_f, r_val, "str.fuse.a2")
+                .context("str fuse a2 failed")?;
+            builder
+                .build_xor(a1, a2, "str.fuse.a3")
+                .context("str fuse a3 failed")?
+        }
+        LLVMOpcode::LLVMOr => {
+            let not_x = builder
+                .build_not(other_f, "str.fuse.on")
+                .context("str fuse not failed")?;
+            let o1 = builder
+                .build_and(not_x, u_val, "str.fuse.o1")
+                .context("str fuse o1 failed")?;
+            let o2 = builder
+                .build_and(not_x, r_val, "str.fuse.o2")
+                .context("str fuse o2 failed")?;
+            let o3 = builder
+                .build_xor(o1, o2, "str.fuse.o3")
+                .context("str fuse o3 failed")?;
+            builder
+                .build_xor(other_f, o3, "str.fuse.o4")
+                .context("str fuse o4 failed")?
+        }
+        LLVMOpcode::LLVMAdd => {
+            let (arith_a, r2) = emit_masked_b2a_pair(builder, u_val, r_val, bias_val, other_f)?;
+            let a1 = builder
+                .build_int_add(other_f, arith_a, "str.fuse.add1")
+                .context("str fuse add1 failed")?;
+            builder
+                .build_int_add(a1, r2, "str.fuse.add2")
+                .context("str fuse add2 failed")?
+        }
+        LLVMOpcode::LLVMSub => {
+            let (arith_a, r2) = emit_masked_b2a_pair(builder, u_val, r_val, bias_val, other_f)?;
+            if src_is_lhs {
+                let s1 = builder
+                    .build_int_sub(arith_a, other_f, "str.fuse.sub1")
+                    .context("str fuse sub1 failed")?;
+                builder
+                    .build_int_add(s1, r2, "str.fuse.sub2")
+                    .context("str fuse sub2 failed")?
+            } else {
+                let s1 = builder
+                    .build_int_sub(other_f, arith_a, "str.fuse.sub1")
+                    .context("str fuse sub1 failed")?;
+                builder
+                    .build_int_sub(s1, r2, "str.fuse.sub2")
+                    .context("str fuse sub2 failed")?
+            }
+        }
+        LLVMOpcode::LLVMMul => {
+            let (arith_a, r2) = emit_masked_b2a_pair(builder, u_val, r_val, bias_val, other_f)?;
+            let m1 = builder
+                .build_int_mul(other_f, arith_a, "str.fuse.mul1")
+                .context("str fuse mul1 failed")?;
+            let m2 = builder
+                .build_int_mul(other_f, r2, "str.fuse.mul2")
+                .context("str fuse mul2 failed")?;
+            builder
+                .build_int_add(m1, m2, "str.fuse.mul3")
+                .context("str fuse mul3 failed")?
+        }
+        _ => unreachable!(),
+    };
+    unsafe {
+        LLVMReplaceAllUsesWith(bo, fused.as_value_ref());
+        LLVMInstructionEraseFromParent(bo);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_byte_node_users<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    src: llvm_sys::prelude::LLVMValueRef,
+    u_val: inkwell::values::IntValue<'ctx>,
+    r_val: inkwell::values::IntValue<'ctx>,
+    e_val: inkwell::values::IntValue<'ctx>,
+    fallback_anchor: llvm_sys::prelude::LLVMValueRef,
+    shift_a: u8,
+    shift_b: u8,
+    skip_phis: &HashSet<usize>,
+    protected_batch: &mut HashSet<usize>,
+) -> Result<()> {
+    use llvm_sys::core::{
+        LLVMConstIntGetZExtValue, LLVMGetICmpPredicate, LLVMGetInstructionParent,
+        LLVMGetIntTypeWidth, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTypeKind,
+        LLVMInstructionEraseFromParent, LLVMIsAConstantInt, LLVMIsAICmpInst, LLVMIsAZExtInst,
+        LLVMPositionBuilderBefore, LLVMSetOperand, LLVMTypeOf,
+    };
+    use llvm_sys::{LLVMIntPredicate, LLVMTypeKind};
+
+    let i8_ty = context.i8_type();
+    let src_bb = unsafe { LLVMGetInstructionParent(src) };
+    let users = collect_unique_users(src);
+    let mut unfused_users: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut icmp_users: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut zext_users: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut direct_binops: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+
+    for usr in users {
+        if skip_phis.contains(&(usr as usize)) {
+            continue;
+        }
+        if unsafe { !LLVMIsAICmpInst(usr).is_null() } {
+            let pred = unsafe { LLVMGetICmpPredicate(usr) };
+            let op0 = unsafe { LLVMGetOperand(usr, 0) };
+            let op1 = unsafe { LLVMGetOperand(usr, 1) };
+            if matches!(
+                pred,
+                LLVMIntPredicate::LLVMIntEQ | LLVMIntPredicate::LLVMIntNE
+            ) && unsafe { LLVMGetInstructionParent(usr) == src_bb }
+                && !(op0 == src && op1 == src)
+            {
+                icmp_users.push(usr);
+                protected_batch.insert(usr as usize);
+                continue;
+            }
+        }
+        if unsafe { !LLVMIsAZExtInst(usr).is_null() } {
+            let dst_ty = unsafe { LLVMTypeOf(usr) };
+            if unsafe { LLVMGetTypeKind(dst_ty) } == LLVMTypeKind::LLVMIntegerTypeKind
+                && matches!(unsafe { LLVMGetIntTypeWidth(dst_ty) }, 16 | 32 | 64)
+            {
+                let z_bb = unsafe { LLVMGetInstructionParent(usr) };
+                let z_users = collect_unique_users(usr);
+                if !z_users.is_empty()
+                    && z_users
+                        .iter()
+                        .all(|&zu| is_fusible_binop_raw(usr, zu, z_bb))
+                {
+                    zext_users.push(usr);
+                    protected_batch.insert(usr as usize);
+                    for zu in z_users {
+                        protected_batch.insert(zu as usize);
+                    }
+                    continue;
+                }
+            }
+        }
+        if is_fusible_binop_raw(src, usr, src_bb) {
+            direct_binops.push(usr);
+            protected_batch.insert(usr as usize);
+            continue;
+        }
+        unfused_users.push(usr);
+    }
+
+    for ic in icmp_users {
+        unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), ic) };
+        let op0 = unsafe { LLVMGetOperand(ic, 0) };
+        let op1 = unsafe { LLVMGetOperand(ic, 1) };
+        let other = if op0 == src { op1 } else { op0 };
+        let lu = emit_lu_linear_u8(context, builder, u_val, shift_a, shift_b)?;
+        let lr = emit_lu_linear_u8(context, builder, r_val, shift_a, shift_b)?;
+        let rhs = if unsafe { !LLVMIsAConstantInt(other).is_null() } {
+            let c = (unsafe { LLVMConstIntGetZExtValue(other) } & 0xff) as u8;
+            let lc = lu_linear_u8(c, shift_a, shift_b);
+            if lc == 0 {
+                lr
+            } else {
+                builder
+                    .build_xor(lr, i8_ty.const_int(u64::from(lc), false), "str.cmp.rhs")
+                    .context("masked stack cmp rhs const failed")?
+            }
+        } else {
+            let other_v = unsafe { inkwell::values::IntValue::new(other) };
+            let lo = emit_lu_linear_u8(context, builder, other_v, shift_a, shift_b)?;
+            builder
+                .build_xor(lr, lo, "str.cmp.rhs")
+                .context("masked stack cmp rhs dyn failed")?
+        };
+        let odd_m = builder
+            .build_or(e_val, i8_ty.const_int(1, false), "str.cmp.odd")
+            .context("masked stack cmp odd failed")?;
+        let lhs_m = builder
+            .build_int_mul(lu, odd_m, "str.cmp.ml")
+            .context("masked stack cmp mul lhs failed")?;
+        let rhs_m = builder
+            .build_int_mul(rhs, odd_m, "str.cmp.mr")
+            .context("masked stack cmp mul rhs failed")?;
+        unsafe {
+            LLVMSetOperand(ic, 0, lhs_m.as_value_ref());
+            LLVMSetOperand(ic, 1, rhs_m.as_value_ref());
+        }
+    }
+
+    for zext in zext_users {
+        let dst_ty_raw = unsafe { LLVMTypeOf(zext) };
+        let dst_ty = unsafe { inkwell::types::IntType::new(dst_ty_raw) };
+        unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), zext) };
+        let u_ext = builder
+            .build_int_z_extend(u_val, dst_ty, "str.zext.u")
+            .context("masked stack zext u failed")?;
+        let r_ext = builder
+            .build_int_z_extend(r_val, dst_ty, "str.zext.r")
+            .context("masked stack zext r failed")?;
+        let e_ext = builder
+            .build_int_z_extend(e_val, dst_ty, "str.zext.e")
+            .context("masked stack zext e failed")?;
+        let z_users = collect_unique_users(zext);
+        for zu in z_users {
+            fuse_masked_binop_user(builder, zext, zu, u_ext, r_ext, e_ext, protected_batch)?;
+        }
+        unsafe { LLVMInstructionEraseFromParent(zext) };
+    }
+
+    for bo in direct_binops {
+        fuse_masked_binop_user(builder, src, bo, u_val, r_val, e_val, protected_batch)?;
+    }
+
+    if !unfused_users.is_empty() {
+        unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), fallback_anchor) };
+        let plain = builder
+            .build_xor(u_val, r_val, "str.unmask")
+            .context("masked stack fallback xor failed")?;
+        let plain_ref = plain.as_value_ref();
+        for usr in unfused_users {
+            let n = unsafe { LLVMGetNumOperands(usr) } as u32;
+            for i in 0..n {
+                if unsafe { LLVMGetOperand(usr, i) } == src {
+                    unsafe { LLVMSetOperand(usr, i, plain_ref) };
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_masked_local_read_function<'ctx>(
+    context: &'ctx Context,
+    func: FunctionValue<'ctx>,
+    group: &ClosedMaskedGroup,
+    items: &[(&EncryptedString<'ctx>, &StackSite<'ctx>, StackPermParams)],
+    masked_dec_fn: FunctionValue<'ctx>,
+    stack_zero_fn: FunctionValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<()> {
+    use llvm_sys::core::{
+        LLVMAddIncoming, LLVMBuildAddrSpaceCast, LLVMBuildBitCast, LLVMBuildFreeze, LLVMBuildGEP2,
+        LLVMBuildLoad2, LLVMBuildPhi, LLVMBuildSelect, LLVMBuildSub, LLVMCountIncoming,
+        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetIncomingBlock,
+        LLVMGetIncomingValue, LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetNextBasicBlock,
+        LLVMGetNextInstruction, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTypeKind,
+        LLVMInstructionEraseFromParent, LLVMIsAAddrSpaceCastInst, LLVMIsAAllocaInst,
+        LLVMIsABitCastInst, LLVMIsAGetElementPtrInst, LLVMIsAPHINode, LLVMIsAReturnInst,
+        LLVMIsASelectInst, LLVMPositionBuilderBefore, LLVMSetAlignment, LLVMSetMetadata,
+        LLVMSetOperand, LLVMTypeOf,
+    };
+    use llvm_sys::LLVMTypeKind;
+
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let i8_ty_ref = i8_ty.as_type_ref();
+    let ptr_ty_ref = ptr_ty.as_type_ref();
+    let builder = context.create_builder();
+
+    let entry = func
+        .get_first_basic_block()
+        .ok_or_else(|| anyhow::anyhow!("masked stack string caller missing entry block"))?;
+
+    // 1. Allocate contiguous [2 * len x i8] buffers in the entry block.
+    let mut bufs: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(items.len());
+    for &(rec, site, _perm) in items {
+        if let Some(first) = entry.get_first_instruction() {
+            builder.position_before(&first);
+        } else {
+            builder.position_at_end(entry);
+        }
+        let doubled_ty = i8_ty.array_type(rec.len * 2);
+        let buf = builder
+            .build_alloca(doubled_ty, "lyra.str.stack")
+            .context("masked stack alloca failed")?;
+        let global_align = rec.global.get_alignment().max(1);
+        if let Some(inst) = buf.as_instruction() {
+            let _ = inst.set_alignment(site.min_align.max(global_align));
+        }
+        bufs.push(buf);
+    }
+
+    // 2. Entry anchor right after static allocas: barrier-blinded per-call mask params.
+    let mut dec_anchor = unsafe { LLVMGetFirstInstruction(entry.as_mut_ptr()) };
+    while !dec_anchor.is_null() && unsafe { !LLVMIsAAllocaInst(dec_anchor).is_null() } {
+        dec_anchor = unsafe { LLVMGetNextInstruction(dec_anchor) };
+    }
+    anyhow::ensure!(
+        !dec_anchor.is_null(),
+        "masked stack entry block missing non-alloca instruction"
+    );
+    let anchor_inst = unsafe { InstructionValue::new(dec_anchor) };
+
+    let mut root_u32 = rng.random::<u32>();
+    if root_u32 == 0 {
+        root_u32 = 0x51F3_A92B;
+    }
+    let mut a_odd_u8 = rng.random::<u8>() | 1;
+    if a_odd_u8 == 1 || a_odd_u8 == 255 {
+        a_odd_u8 = 0x6b;
+    }
+    let a_inv_u8 = mod_inv_u8(a_odd_u8);
+    let c_dyn_u8 = rng.random::<u8>() | 1;
+    let k_dyn_u8 = rng.random::<u8>() | 1;
+    let root8_u8 = (root_u32 & 0xff) as u8;
+    let shift_a = 1 + (rng.random::<u8>() % 3);
+    let mut shift_b = 1 + (rng.random::<u8>() % 3);
+    if shift_a == shift_b {
+        shift_b = (shift_b % 3) + 1;
+    }
+
+    let marker = context.get_kind_id("lyra.string_stack");
+    let mut decoder =
+        super::integer_decoder::Decoder::new(context, marker, c"str.opaque", "str.decode");
+    let opaque_root =
+        decoder.emit_barrier(anchor_inst, i32_ty.const_int(u64::from(root_u32), false))?;
+
+    builder.position_before(&anchor_inst);
+    // Mix opaque_root with integer function parameters so dyn_seed varies per call.
+    let mut dyn_seed = opaque_root;
+    let mut mix_c: u32 = 0x9E37_79B9;
+    for param in func.get_param_iter() {
+        if let BasicValueEnum::IntValue(iv) = param {
+            let bw = iv.get_type().get_bit_width();
+            if bw <= 64 {
+                let p32 = if bw < 32 {
+                    builder
+                        .build_int_z_extend(iv, i32_ty, "str.dm.zext")
+                        .context("masked stack param zext failed")?
+                } else if bw > 32 {
+                    builder
+                        .build_int_truncate(iv, i32_ty, "str.dm.tr")
+                        .context("masked stack param trunc failed")?
+                } else {
+                    iv
+                };
+                let pm = builder
+                    .build_int_mul(p32, i32_ty.const_int(u64::from(mix_c), false), "str.dm.pm")
+                    .context("masked stack param mul failed")?;
+                dyn_seed = builder
+                    .build_xor(dyn_seed, pm, "str.dm.mix")
+                    .context("masked stack param mix failed")?;
+                mix_c = mix_c.wrapping_mul(0x85EB_CA6B) | 1;
+            }
+        }
+    }
+
+    let root8 = builder
+        .build_int_truncate(opaque_root, i8_ty, "str.rt8")
+        .context("masked stack root8 trunc failed")?;
+    let a_odd = builder
+        .build_xor(
+            root8,
+            i8_ty.const_int(u64::from(a_odd_u8 ^ root8_u8), false),
+            "str.k.a",
+        )
+        .context("masked stack a_odd unblind failed")?;
+    let a_inv = builder
+        .build_xor(
+            root8,
+            i8_ty.const_int(u64::from(a_inv_u8 ^ root8_u8), false),
+            "str.k.ai",
+        )
+        .context("masked stack a_inv unblind failed")?;
+    let c_dyn = builder
+        .build_xor(
+            root8,
+            i8_ty.const_int(u64::from(c_dyn_u8 ^ root8_u8), false),
+            "str.k.c",
+        )
+        .context("masked stack c_dyn unblind failed")?;
+    let k_dyn = builder
+        .build_xor(
+            root8,
+            i8_ty.const_int(u64::from(k_dyn_u8 ^ root8_u8), false),
+            "str.k.k",
+        )
+        .context("masked stack k_dyn unblind failed")?;
+
+    // 3. Call masked decryptor for each string and record buf / shadow_base.
+    let mut dec_call_refs: HashSet<usize> = HashSet::new();
+    let mut global_to_buf: HashMap<usize, llvm_sys::prelude::LLVMValueRef> = HashMap::new();
+    let mut shadow_map: HashMap<usize, llvm_sys::prelude::LLVMValueRef> = HashMap::new();
+    for (idx, &(rec, _site, perm)) in items.iter().enumerate() {
+        let buf = bufs[idx];
+        let len_val = i32_ty.const_int(u64::from(rec.len), false);
+        let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
+        let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
+        let start_val = i32_ty.const_int(u64::from(perm.start), false);
+        let stride_val = i32_ty.const_int(u64::from(perm.stride), false);
+        let odd_inv_val = i8_ty.const_int(u64::from(perm.odd_inv), false);
+        let dec_call = builder
+            .build_call(
+                masked_dec_fn,
+                &[
+                    buf.into(),
+                    rec.global.as_pointer_value().into(),
+                    len_val.into(),
+                    seed_val.into(),
+                    step_val.into(),
+                    start_val.into(),
+                    stride_val.into(),
+                    odd_inv_val.into(),
+                    dyn_seed.into(),
+                    a_odd.into(),
+                    c_dyn.into(),
+                    k_dyn.into(),
+                ],
+                "",
+            )
+            .context("masked stack decode call failed")?;
+        dec_call_refs.insert(dec_call.as_value_ref() as usize);
+        let rev_off = i32_ty.const_int(u64::from(rec.len * 2 - 1), false);
+        let sh_base = unsafe { builder.build_gep(i8_ty, buf, &[rev_off], "str.sh.base") }
+            .context("masked stack shadow base gep failed")?;
+        let g_key = rec.global.as_value_ref() as usize;
+        global_to_buf.insert(g_key, buf.as_value_ref());
+        shadow_map.insert(g_key, sh_base.as_value_ref());
+    }
+
+    // 4. Three-phase SSA shadow pointer construction across phi/select/gep/casts.
+    // Phase 4a: Pre-create empty shadow PHIs right before each closed pointer PHI.
+    for &phi in &group.phis {
+        unsafe {
+            LLVMPositionBuilderBefore(builder.as_mut_ptr(), phi);
+            let sh_phi = LLVMBuildPhi(builder.as_mut_ptr(), ptr_ty_ref, c"str.sh.phi".as_ptr());
+            shadow_map.insert(phi as usize, sh_phi);
+        }
+    }
+
+    // Phase 4b: Recursively resolve shadows for select/gep/bitcast/addrspacecast.
+    fn resolve_shadow<'ctx>(
+        builder: &inkwell::builder::Builder<'ctx>,
+        i8_ty_ref: llvm_sys::prelude::LLVMTypeRef,
+        val: llvm_sys::prelude::LLVMValueRef,
+        gep_indices: &HashMap<usize, llvm_sys::prelude::LLVMValueRef>,
+        shadow_map: &mut HashMap<usize, llvm_sys::prelude::LLVMValueRef>,
+    ) -> Result<llvm_sys::prelude::LLVMValueRef> {
+        if let Some(&existing) = shadow_map.get(&(val as usize)) {
+            return Ok(existing);
+        }
+        unsafe {
+            if !LLVMIsASelectInst(val).is_null() {
+                let t_arm = LLVMGetOperand(val, 1);
+                let f_arm = LLVMGetOperand(val, 2);
+                let sh_t = resolve_shadow(builder, i8_ty_ref, t_arm, gep_indices, shadow_map)?;
+                let sh_f = resolve_shadow(builder, i8_ty_ref, f_arm, gep_indices, shadow_map)?;
+                let cond = LLVMGetOperand(val, 0);
+                LLVMPositionBuilderBefore(builder.as_mut_ptr(), val);
+                let frozen_cond =
+                    LLVMBuildFreeze(builder.as_mut_ptr(), cond, c"str.sel.cond".as_ptr());
+                LLVMSetOperand(val, 0, frozen_cond);
+                let next = LLVMGetNextInstruction(val);
+                anyhow::ensure!(!next.is_null(), "masked stack select missing next inst");
+                LLVMPositionBuilderBefore(builder.as_mut_ptr(), next);
+                let sh_sel = LLVMBuildSelect(
+                    builder.as_mut_ptr(),
+                    frozen_cond,
+                    sh_t,
+                    sh_f,
+                    c"str.sh.sel".as_ptr(),
+                );
+                shadow_map.insert(val as usize, sh_sel);
+                return Ok(sh_sel);
+            }
+            if !LLVMIsAGetElementPtrInst(val).is_null() {
+                let base_ptr = LLVMGetOperand(val, 0);
+                let sh_base =
+                    resolve_shadow(builder, i8_ty_ref, base_ptr, gep_indices, shadow_map)?;
+                let idx_val = *gep_indices
+                    .get(&(val as usize))
+                    .ok_or_else(|| anyhow::anyhow!("missing byte gep index"))?;
+                let next = LLVMGetNextInstruction(val);
+                anyhow::ensure!(!next.is_null(), "masked stack gep missing next inst");
+                LLVMPositionBuilderBefore(builder.as_mut_ptr(), next);
+                let idx_ty = LLVMTypeOf(idx_val);
+                let zero = llvm_sys::core::LLVMConstNull(idx_ty);
+                let mut neg_idx =
+                    LLVMBuildSub(builder.as_mut_ptr(), zero, idx_val, c"str.sh.neg".as_ptr());
+                let sh_gep = LLVMBuildGEP2(
+                    builder.as_mut_ptr(),
+                    i8_ty_ref,
+                    sh_base,
+                    &mut neg_idx,
+                    1,
+                    c"str.sh.gep".as_ptr(),
+                );
+                shadow_map.insert(val as usize, sh_gep);
+                return Ok(sh_gep);
+            }
+            if !LLVMIsABitCastInst(val).is_null() {
+                let op0 = LLVMGetOperand(val, 0);
+                let sh_op0 = resolve_shadow(builder, i8_ty_ref, op0, gep_indices, shadow_map)?;
+                let next = LLVMGetNextInstruction(val);
+                anyhow::ensure!(!next.is_null(), "masked stack bitcast missing next inst");
+                LLVMPositionBuilderBefore(builder.as_mut_ptr(), next);
+                let sh_cast = LLVMBuildBitCast(
+                    builder.as_mut_ptr(),
+                    sh_op0,
+                    LLVMTypeOf(val),
+                    c"str.sh.bc".as_ptr(),
+                );
+                shadow_map.insert(val as usize, sh_cast);
+                return Ok(sh_cast);
+            }
+            if !LLVMIsAAddrSpaceCastInst(val).is_null() {
+                let op0 = LLVMGetOperand(val, 0);
+                let sh_op0 = resolve_shadow(builder, i8_ty_ref, op0, gep_indices, shadow_map)?;
+                let next = LLVMGetNextInstruction(val);
+                anyhow::ensure!(
+                    !next.is_null(),
+                    "masked stack addrspacecast missing next inst"
+                );
+                LLVMPositionBuilderBefore(builder.as_mut_ptr(), next);
+                let sh_cast = LLVMBuildAddrSpaceCast(
+                    builder.as_mut_ptr(),
+                    sh_op0,
+                    LLVMTypeOf(val),
+                    c"str.sh.asc".as_ptr(),
+                );
+                shadow_map.insert(val as usize, sh_cast);
+                return Ok(sh_cast);
+            }
+        }
+        anyhow::bail!("unexpected pointer value in closed masked stack group")
+    }
+
+    for &sel in &group.selects {
+        resolve_shadow(
+            &builder,
+            i8_ty_ref,
+            sel,
+            &group.gep_indices,
+            &mut shadow_map,
+        )?;
+    }
+    for &load in &group.loads {
+        let ptr_op = unsafe { LLVMGetOperand(load, 0) };
+        resolve_shadow(
+            &builder,
+            i8_ty_ref,
+            ptr_op,
+            &group.gep_indices,
+            &mut shadow_map,
+        )?;
+    }
+    // Phase 4c: Populate incoming arms of every shadow PHI.
+    for &phi in &group.phis {
+        let sh_phi = shadow_map[&(phi as usize)];
+        let n = unsafe { LLVMCountIncoming(phi) };
+        let mut inc_vals = Vec::with_capacity(n as usize);
+        let mut inc_bbs = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let inc_v = unsafe { LLVMGetIncomingValue(phi, i) };
+            let inc_b = unsafe { LLVMGetIncomingBlock(phi, i) };
+            let sh_inc = resolve_shadow(
+                &builder,
+                i8_ty_ref,
+                inc_v,
+                &group.gep_indices,
+                &mut shadow_map,
+            )?;
+            inc_vals.push(sh_inc);
+            inc_bbs.push(inc_b);
+        }
+        unsafe { LLVMAddIncoming(sh_phi, inc_vals.as_mut_ptr(), inc_bbs.as_mut_ptr(), n) };
+    }
+
+    // 5. Replace direct global uses inside func (except our dec_call_refs) with bufs,
+    //    and collect all return instructions for wiping.
+    let mut returns: Vec<InstructionValue<'ctx>> = Vec::new();
+    unsafe {
+        let mut bb = LLVMGetFirstBasicBlock(func.as_value_ref());
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                if !dec_call_refs.contains(&(inst as usize)) {
+                    let num_ops = LLVMGetNumOperands(inst) as u32;
+                    for op_idx in 0..num_ops {
+                        let op = LLVMGetOperand(inst, op_idx);
+                        if let Some(&buf_ref) = global_to_buf.get(&(op as usize)) {
+                            LLVMSetOperand(inst, op_idx, buf_ref);
+                        }
+                    }
+                }
+                if !LLVMIsAReturnInst(inst).is_null() {
+                    returns.push(InstructionValue::new(inst));
+                }
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+    }
+
+    // 6. Discover closed i8 PHINodes whose incoming values all come from group.loads
+    //    (or other closed i8 PHIs) so loops like `heldout_token_check` stay fused too.
+    let load_set: HashSet<usize> = group.loads.iter().map(|&l| l as usize).collect();
+    let mut byte_phi_set: HashSet<usize> = HashSet::new();
+    let mut byte_phi_work: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    for &l in &group.loads {
+        for usr in collect_unique_users(l) {
+            if unsafe { !LLVMIsAPHINode(usr).is_null() } {
+                let ty = unsafe { LLVMTypeOf(usr) };
+                if unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMIntegerTypeKind
+                    && unsafe { LLVMGetIntTypeWidth(ty) } == 8
+                    && byte_phi_set.insert(usr as usize)
+                {
+                    byte_phi_work.push(usr);
+                }
+            }
+        }
+    }
+    while let Some(pn) = byte_phi_work.pop() {
+        for usr in collect_unique_users(pn) {
+            if unsafe { !LLVMIsAPHINode(usr).is_null() } {
+                let ty = unsafe { LLVMTypeOf(usr) };
+                if unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMIntegerTypeKind
+                    && unsafe { LLVMGetIntTypeWidth(ty) } == 8
+                    && byte_phi_set.insert(usr as usize)
+                {
+                    byte_phi_work.push(usr);
+                }
+            }
+        }
+    }
+    loop {
+        let mut removed = Vec::new();
+        for &pn_key in &byte_phi_set {
+            let pn = pn_key as llvm_sys::prelude::LLVMValueRef;
+            let n = unsafe { LLVMCountIncoming(pn) };
+            let mut ok = n > 0;
+            for i in 0..n {
+                let inc = unsafe { LLVMGetIncomingValue(pn, i) } as usize;
+                if !load_set.contains(&inc) && !byte_phi_set.contains(&inc) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                removed.push(pn_key);
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for k in removed {
+            byte_phi_set.remove(&k);
+        }
+    }
+    let mut closed_byte_phis: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut seen_bp = HashSet::new();
+    for &l in &group.loads {
+        for usr in collect_unique_users(l) {
+            if byte_phi_set.contains(&(usr as usize)) && seen_bp.insert(usr as usize) {
+                closed_byte_phis.push(usr);
+            }
+        }
+    }
+    let mut bp_idx = 0;
+    while bp_idx < closed_byte_phis.len() {
+        let pn = closed_byte_phis[bp_idx];
+        bp_idx += 1;
+        for usr in collect_unique_users(pn) {
+            if byte_phi_set.contains(&(usr as usize)) && seen_bp.insert(usr as usize) {
+                closed_byte_phis.push(usr);
+            }
+        }
+    }
+
+    // Create shadow (phi_u, phi_r, phi_e) for each closed i8 PHI.
+    let mut byte_phi_triples: HashMap<
+        usize,
+        (
+            inkwell::values::IntValue<'ctx>,
+            inkwell::values::IntValue<'ctx>,
+            inkwell::values::IntValue<'ctx>,
+        ),
+    > = HashMap::new();
+    for &pn in &closed_byte_phis {
+        unsafe {
+            LLVMPositionBuilderBefore(builder.as_mut_ptr(), pn);
+            let pu = LLVMBuildPhi(builder.as_mut_ptr(), i8_ty_ref, c"str.phi.u".as_ptr());
+            let pr = LLVMBuildPhi(builder.as_mut_ptr(), i8_ty_ref, c"str.phi.r".as_ptr());
+            let pe = LLVMBuildPhi(builder.as_mut_ptr(), i8_ty_ref, c"str.phi.e".as_ptr());
+            byte_phi_triples.insert(
+                pn as usize,
+                (
+                    inkwell::values::IntValue::new(pu),
+                    inkwell::values::IntValue::new(pr),
+                    inkwell::values::IntValue::new(pe),
+                ),
+            );
+        }
+    }
+
+    // 7. At each closed load i8: strip MD_range, load shadow E, unwrap R, record (U, R, E).
+    let range_md_kind = context.get_kind_id("range");
+    let mut load_triples: HashMap<
+        usize,
+        (
+            inkwell::values::IntValue<'ctx>,
+            inkwell::values::IntValue<'ctx>,
+            inkwell::values::IntValue<'ctx>,
+            llvm_sys::prelude::LLVMValueRef,
+        ),
+    > = HashMap::new();
+    for &load in &group.loads {
+        let ptr_op = unsafe { LLVMGetOperand(load, 0) };
+        let sh_ptr = if let Some(&p) = shadow_map.get(&(ptr_op as usize)) {
+            p
+        } else {
+            // If load directly used a global already replaced with buf, look up via global_to_buf reverse.
+            let mut found = None;
+            for (&g_key, &b_ref) in &global_to_buf {
+                if b_ref == ptr_op {
+                    found = shadow_map.get(&g_key).copied();
+                    break;
+                }
+            }
+            found.ok_or_else(|| anyhow::anyhow!("masked stack load missing shadow pointer"))?
+        };
+        unsafe { LLVMSetMetadata(load, range_md_kind, std::ptr::null_mut()) };
+        let after_load = unsafe { LLVMGetNextInstruction(load) };
+        anyhow::ensure!(!after_load.is_null(), "masked stack load missing next inst");
+        unsafe { LLVMPositionBuilderBefore(builder.as_mut_ptr(), after_load) };
+        let e_raw = unsafe {
+            let l = LLVMBuildLoad2(
+                builder.as_mut_ptr(),
+                i8_ty_ref,
+                sh_ptr,
+                c"str.sh.e".as_ptr(),
+            );
+            LLVMSetAlignment(l, 1);
+            l
+        };
+        let e_val = unsafe { inkwell::values::IntValue::new(e_raw) };
+        let ex = builder
+            .build_xor(e_val, k_dyn, "str.sh.ex")
+            .context("masked stack unxor e failed")?;
+        let em = builder
+            .build_int_mul(ex, a_inv, "str.sh.em")
+            .context("masked stack unmul e failed")?;
+        let r_val = builder
+            .build_int_sub(em, c_dyn, "str.sh.r")
+            .context("masked stack unsub e failed")?;
+        let u_val = unsafe { inkwell::values::IntValue::new(load) };
+        load_triples.insert(load as usize, (u_val, r_val, e_val, after_load));
+    }
+
+    // Populate incoming values of closed i8 PHIs.
+    for &pn in &closed_byte_phis {
+        let (pu, pr, pe) = byte_phi_triples[&(pn as usize)];
+        let n = unsafe { LLVMCountIncoming(pn) };
+        let mut u_vals = Vec::with_capacity(n as usize);
+        let mut r_vals = Vec::with_capacity(n as usize);
+        let mut e_vals = Vec::with_capacity(n as usize);
+        let mut bbs = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let inc = unsafe { LLVMGetIncomingValue(pn, i) } as usize;
+            let bb = unsafe { LLVMGetIncomingBlock(pn, i) };
+            let (iu, ir, ie) = if let Some(&(u, r, e, _)) = load_triples.get(&inc) {
+                (u, r, e)
+            } else {
+                byte_phi_triples[&inc]
+            };
+            u_vals.push(iu.as_value_ref());
+            r_vals.push(ir.as_value_ref());
+            e_vals.push(ie.as_value_ref());
+            bbs.push(bb);
+        }
+        unsafe {
+            LLVMAddIncoming(pu.as_value_ref(), u_vals.as_mut_ptr(), bbs.as_mut_ptr(), n);
+            LLVMAddIncoming(pr.as_value_ref(), r_vals.as_mut_ptr(), bbs.as_mut_ptr(), n);
+            LLVMAddIncoming(pe.as_value_ref(), e_vals.as_mut_ptr(), bbs.as_mut_ptr(), n);
+        }
+    }
+
+    // 8. Fuse consumers of every load and closed i8 PHI.
+    let mut skip_phis = byte_phi_set.clone();
+    let mut protected_batch: HashSet<usize> = HashSet::new();
+    for &l in &group.loads {
+        protected_batch.insert(l as usize);
+    }
+    for &pn in &closed_byte_phis {
+        protected_batch.insert(pn as usize);
+        let (pu, pr, pe) = byte_phi_triples[&(pn as usize)];
+        skip_phis.insert(pu.as_value_ref() as usize);
+        skip_phis.insert(pr.as_value_ref() as usize);
+        skip_phis.insert(pe.as_value_ref() as usize);
+        protected_batch.insert(pu.as_value_ref() as usize);
+    }
+    for &l in &group.loads {
+        let (u_val, r_val, e_val, after_load) = load_triples[&(l as usize)];
+        fuse_byte_node_users(
+            context,
+            &builder,
+            l,
+            u_val,
+            r_val,
+            e_val,
+            after_load,
+            shift_a,
+            shift_b,
+            &skip_phis,
+            &mut protected_batch,
+        )?;
+    }
+    for &pn in &closed_byte_phis {
+        let (pu, pr, pe) = byte_phi_triples[&(pn as usize)];
+        let bb = unsafe { LLVMGetInstructionParent(pn) };
+        let non_phi = first_non_phi_instruction(bb)
+            .ok_or_else(|| anyhow::anyhow!("masked stack phi block missing non-phi inst"))?;
+        fuse_byte_node_users(
+            context,
+            &builder,
+            pn,
+            pu,
+            pr,
+            pe,
+            non_phi,
+            shift_a,
+            shift_b,
+            &skip_phis,
+            &mut protected_batch,
+        )?;
+    }
+    for &pn in &closed_byte_phis {
+        unsafe { LLVMInstructionEraseFromParent(pn) };
+    }
+
+    // 9. Wipe each contiguous [2 * len x i8] stack buffer before every return.
+    for ret_inst in returns {
+        builder.position_before(&ret_inst);
+        for (idx, &(rec, _site, _perm)) in items.iter().enumerate() {
+            let wipe_len = i32_ty.const_int(u64::from(rec.len * 2), false);
+            builder
+                .build_call(stack_zero_fn, &[bufs[idx].into(), wipe_len.into()], "")
+                .context("masked stack return zero call failed")?;
+        }
+    }
+    Ok(())
+}
+
 fn emit_stack_sites<'ctx>(
     context: &'ctx Context,
-    stack_dec_fn: FunctionValue<'ctx>,
+    module: &mut Module<'ctx>,
+    dec_name: &str,
+    masked_dec_name: &str,
     stack_zero_fn: FunctionValue<'ctx>,
     records: &[(EncryptedString<'ctx>, Vec<StackSite<'ctx>>)],
+    rng: &mut impl RngExt,
 ) -> Result<()> {
     use inkwell::types::AsTypeRef;
     use llvm_sys::core::{
-        LLVMBuildCallWithOperandBundles, LLVMCreateOperandBundle, LLVMDisposeOperandBundle,
-        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetInstructionParent,
-        LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNormalDest, LLVMGetNumOperands,
-        LLVMGetOperand, LLVMGetUnwindDest, LLVMIsAAllocaInst, LLVMIsAReturnInst, LLVMSetNormalDest,
-        LLVMSetOperand, LLVMSetTailCall,
+        LLVMBuildCallWithOperandBundles, LLVMCreateOperandBundle, LLVMGetFirstBasicBlock,
+        LLVMGetFirstInstruction, LLVMGetInstructionParent, LLVMGetNextBasicBlock,
+        LLVMGetNextInstruction, LLVMGetNormalDest, LLVMGetNumOperands, LLVMGetOperand,
+        LLVMGetUnwindDest, LLVMIsAAllocaInst, LLVMIsAReturnInst, LLVMSetNormalDest, LLVMSetOperand,
+        LLVMSetTailCall,
+    };
+
+    // Derive per-string physical permutation + odd affine multiplier and re-encode
+    // each stack string global into immutable permuted ciphertext (shared by Layer 1A & 1B).
+    let mut perms: Vec<StackPermParams> = Vec::with_capacity(records.len());
+    for (rec, _sites) in records {
+        let perm = derive_stack_perm_params(rec.len, rng);
+        reencode_stack_global_permuted(context, rec, perm)?;
+        perms.push(perm);
+    }
+
+    // Group LocalReadFunction sites per function and check Layer 1B eligibility
+    // (pure closed `load i8` graph + 2*len fits within MAX_STACK_BYTES_PER_FN).
+    let mut total_bytes_per_fn: HashMap<usize, u32> = HashMap::new();
+    let mut local_by_fn_order: Vec<usize> = Vec::new();
+    let mut local_by_fn: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (rec_idx, (rec, sites)) in records.iter().enumerate() {
+        for (site_idx, site) in sites.iter().enumerate() {
+            let fn_key = site.func.as_value_ref() as usize;
+            *total_bytes_per_fn.entry(fn_key).or_insert(0) += rec.len;
+            if site.kind == StackSiteKind::LocalReadFunction {
+                local_by_fn
+                    .entry(fn_key)
+                    .or_insert_with(|| {
+                        local_by_fn_order.push(fn_key);
+                        Vec::new()
+                    })
+                    .push((rec_idx, site_idx));
+            }
+        }
+    }
+
+    let mut masked_groups: HashMap<usize, ClosedMaskedGroup> = HashMap::new();
+    for &fn_key in &local_by_fn_order {
+        let pairs = &local_by_fn[&fn_key];
+        let mut all_pure = true;
+        let mut extra_bytes = 0u32;
+        let mut local_globals = Vec::with_capacity(pairs.len());
+        let func = records[pairs[0].0].1[pairs[0].1].func;
+        for &(rec_idx, site_idx) in pairs {
+            let rec = &records[rec_idx].0;
+            let site = &records[rec_idx].1[site_idx];
+            if !site.clear_tail_calls.is_empty() {
+                all_pure = false;
+                break;
+            }
+            extra_bytes = extra_bytes.saturating_add(rec.len);
+            local_globals.push(rec.global.as_value_ref());
+        }
+        let base_bytes = total_bytes_per_fn.get(&fn_key).copied().unwrap_or(0);
+        if all_pure && base_bytes.saturating_add(extra_bytes) <= MAX_STACK_BYTES_PER_FN {
+            if let Some(group) = analyze_closed_masked_group(func, &local_globals) {
+                masked_groups.insert(fn_key, group);
+            }
+        }
+    }
+
+    let need_masked = !masked_groups.is_empty();
+    let need_plain = records.iter().any(|(_, sites)| {
+        sites.iter().any(|site| {
+            site.kind != StackSiteKind::LocalReadFunction
+                || !masked_groups.contains_key(&(site.func.as_value_ref() as usize))
+        })
+    });
+
+    let masked_dec_fn = if need_masked {
+        Some(build_stack_decrypt_masked_function(
+            context,
+            module,
+            masked_dec_name,
+        )?)
+    } else {
+        None
+    };
+    let stack_dec_fn = if need_plain {
+        Some(build_stack_decrypt_function(context, module, dec_name)?)
+    } else {
+        None
+    };
+
+    // Emit Layer 1B functions first (consuming all their LocalReadFunction sites).
+    if let Some(mdec_fn) = masked_dec_fn {
+        for &fn_key in &local_by_fn_order {
+            if let Some(group) = masked_groups.get(&fn_key) {
+                let pairs = &local_by_fn[&fn_key];
+                let func = records[pairs[0].0].1[pairs[0].1].func;
+                let items: Vec<(&EncryptedString<'ctx>, &StackSite<'ctx>, StackPermParams)> = pairs
+                    .iter()
+                    .map(|&(r_idx, s_idx)| {
+                        (&records[r_idx].0, &records[r_idx].1[s_idx], perms[r_idx])
+                    })
+                    .collect();
+                emit_masked_local_read_function(
+                    context,
+                    func,
+                    group,
+                    &items,
+                    mdec_fn,
+                    stack_zero_fn,
+                    rng,
+                )?;
+            }
+        }
+    }
+
+    let Some(stack_dec_fn) = stack_dec_fn else {
+        return Ok(());
     };
 
     let i8_ty = context.i8_type();
@@ -2153,19 +3930,23 @@ fn emit_stack_sites<'ctx>(
     let align_id = Attribute::get_named_enum_kind_id("align");
     let builder = context.create_builder();
 
-    for (rec, sites) in records {
-        // Keep ciphertext immutable in read-only storage; plaintext only lives
-        // ephemerally in per-call stack buffers.
-        rec.global.set_constant(true);
+    for (rec_idx, (rec, sites)) in records.iter().enumerate() {
+        let perm = perms[rec_idx];
         let global_align = rec.global.get_alignment().max(1);
         let arr_ty = i8_ty.array_type(rec.len);
-        let len_val = i32_ty.const_int(rec.len as u64, false);
+        let len_val = i32_ty.const_int(u64::from(rec.len), false);
         let cipher_ptr = rec.global.as_pointer_value();
         let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
         let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
+        let start_val = i32_ty.const_int(u64::from(perm.start), false);
+        let stride_val = i32_ty.const_int(u64::from(perm.stride), false);
+        let odd_inv_val = i8_ty.const_int(u64::from(perm.odd_inv), false);
 
         for site in sites {
             if site.kind == StackSiteKind::LocalReadFunction {
+                if masked_groups.contains_key(&(site.func.as_value_ref() as usize)) {
+                    continue;
+                }
                 let entry = site
                     .func
                     .get_first_basic_block()
@@ -2202,6 +3983,9 @@ fn emit_stack_sites<'ctx>(
                             len_val.into(),
                             seed_val.into(),
                             step_val.into(),
+                            start_val.into(),
+                            stride_val.into(),
+                            odd_inv_val.into(),
                         ],
                         "",
                     )
@@ -2289,6 +4073,9 @@ fn emit_stack_sites<'ctx>(
                         len_val.into(),
                         seed_val.into(),
                         step_val.into(),
+                        start_val.into(),
+                        stride_val.into(),
+                        odd_inv_val.into(),
                     ],
                     "",
                 )
@@ -2370,7 +4157,7 @@ fn emit_stack_sites<'ctx>(
                                 1,
                                 c"".as_ptr(),
                             );
-                            LLVMDisposeOperandBundle(bundle);
+                            llvm_sys::core::LLVMDisposeOperandBundle(bundle);
                         }
                     }
                 }
@@ -3929,6 +5716,265 @@ mod tests {
                 text.contains("llvm.global_ctors"),
                 "fallback must still encrypt via ctor: {ir}\n{text}"
             );
+        }
+    }
+
+    #[test]
+    fn stack_mode_masked_different_lengths_phi_icmp_and_open_select_fallback() {
+        let ir = r#"
+            @tok_a = private constant [28 x i8] c"LYRA_HELDOUT_TOKEN_7f9a3c11\00", align 1
+            @tok_b = private constant [29 x i8] c"LYRA_HELDOUT_REJECT_99b2e401\00", align 1
+            @open_s = private constant [13 x i8] c"OPEN_SELECT!\00", align 1
+            @call_s = private constant [15 x i8] c"PERMUTED_CALL!\00", align 1
+
+            define i32 @sink_sum(ptr readonly captures(none) %p, i32 %n) nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %acc = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+              %gep = getelementptr inbounds i8, ptr %p, i32 %i
+              %b = load i8, ptr %gep, align 1
+              %bz = zext i8 %b to i32
+              %acc2 = add i32 %acc, %bz
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret i32 %acc2
+            }
+
+            define i32 @call_site_sum() {
+            entry:
+              %r = call i32 @sink_sum(ptr @call_s, i32 14)
+              ret i32 %r
+            }
+
+            define i32 @diff_len_token_hash(i32 %seed, i32 %pick, i8 %target) {
+            entry:
+              %c = icmp eq i32 %pick, 0
+              %base = select i1 %c, ptr @tok_a, ptr @tok_b
+              %h0 = xor i32 %seed, -2128831035
+              %ch0 = load i8, ptr %base, align 1
+              %z0 = icmp eq i8 %ch0, 0
+              br i1 %z0, label %done, label %loop
+
+            loop:
+              %ch = phi i8 [ %ch0, %entry ], [ %chn, %loop ]
+              %idx = phi i64 [ 0, %entry ], [ %next, %loop ]
+              %h = phi i32 [ %h0, %entry ], [ %hn2, %loop ]
+              %hit = icmp eq i8 %ch, %target
+              %bonus = select i1 %hit, i32 17, i32 0
+              %ext = zext i8 %ch to i32
+              %x = xor i32 %h, %ext
+              %hn = mul i32 %x, 16777619
+              %hn2 = add i32 %hn, %bonus
+              %next = add i64 %idx, 1
+              %gep = getelementptr inbounds i8, ptr %base, i64 %next
+              %chn = load i8, ptr %gep, align 1
+              %zn = icmp eq i8 %chn, 0
+              br i1 %zn, label %done, label %loop
+
+            done:
+              %out = phi i32 [ %h0, %entry ], [ %hn2, %loop ]
+              ret i32 %out
+            }
+
+            define i8 @open_select_reader(ptr %ext, i1 %use_local) {
+            entry:
+              %p = select i1 %use_local, ptr @open_s, ptr %ext
+              %ch = load i8, ptr %p, align 1
+              ret i8 %ch
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        apply_with_mode(&context, &mut obf, &[], false, true).unwrap();
+        obf.verify().unwrap();
+
+        let text = obf.print_to_string().to_string();
+        assert!(!text.contains("LYRA_HELDOUT_TOKEN"));
+        assert!(!text.contains("LYRA_HELDOUT_REJECT"));
+        assert!(!text.contains("OPEN_SELECT"));
+        assert!(!text.contains("PERMUTED_CALL"));
+        assert!(!text.contains("llvm.global_ctors"));
+        assert!(text.contains("__lyra_stack_dec_masked_"));
+        assert!(text.contains("str.phi.u"));
+        assert!(text.contains("str.cmp.ml"));
+        assert!(text.contains("str.fuse2."));
+        // Closed masked function must not emit any fallback unmask XOR.
+        let diff_body = text
+            .split("define i32 @diff_len_token_hash")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(
+            !diff_body.contains("str.unmask"),
+            "closed masked function must not materialize plaintext via str.unmask:\n{diff_body}"
+        );
+        // Open select must fall back to Layer 1A (never Layer 1B masked).
+        let open_body = text
+            .split("define i8 @open_select_reader")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(open_body.contains("__lyra_stack_dec_"));
+        assert!(!open_body.contains("__lyra_stack_dec_masked_"));
+        // Permuted decode helpers must be division-free (no urem/udiv).
+        assert!(!text.contains(" urem ") && !text.contains(" udiv "));
+
+        for opt in [
+            inkwell::OptimizationLevel::None,
+            inkwell::OptimizationLevel::Aggressive,
+        ] {
+            let mut obf_run = parse(&context, ir);
+            super::super::util::set_native_test_target(&obf_run);
+            apply_with_mode(&context, &mut obf_run, &[], false, true).unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type CallSumFn = unsafe extern "C" fn() -> u32;
+                type DiffFn = unsafe extern "C" fn(u32, u32, u8) -> u32;
+                type OpenFn = unsafe extern "C" fn(*const u8, bool) -> u8;
+                let r_sum = plain_engine
+                    .get_function::<CallSumFn>("call_site_sum")
+                    .unwrap();
+                let o_sum = engine.get_function::<CallSumFn>("call_site_sum").unwrap();
+                assert_eq!(o_sum.call(), r_sum.call());
+
+                let r_diff = plain_engine
+                    .get_function::<DiffFn>("diff_len_token_hash")
+                    .unwrap();
+                let o_diff = engine
+                    .get_function::<DiffFn>("diff_len_token_hash")
+                    .unwrap();
+                for seed in [0u32, 42, 0x1234_5678, u32::MAX] {
+                    for pick in [0u32, 1, 2] {
+                        for target in [b'L', b'7', b'9', b'Z', 0u8] {
+                            assert_eq!(
+                                o_diff.call(seed, pick, target),
+                                r_diff.call(seed, pick, target)
+                            );
+                        }
+                    }
+                }
+
+                let r_open = plain_engine
+                    .get_function::<OpenFn>("open_select_reader")
+                    .unwrap();
+                let o_open = engine.get_function::<OpenFn>("open_select_reader").unwrap();
+                let ext = b"XYZ\0";
+                for use_local in [false, true] {
+                    assert_eq!(
+                        o_open.call(ext.as_ptr(), use_local),
+                        r_open.call(ext.as_ptr(), use_local)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_mode_tier17_in_memory_constants_lower_on_x86_64() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        use inkwell::OptimizationLevel;
+
+        super::super::util::init_llvm_test_targets();
+        let ir = r#"
+            @tok_a = private constant [18 x i8] c"X64_MASKED_TOK_A!\00", align 1
+            @tok_b = private constant [19 x i8] c"X64_MASKED_TOK_BB!\00", align 1
+            @call_s = private constant [12 x i8] c"X64_CALL_S!\00", align 1
+
+            declare i32 @ext_sink(ptr readonly captures(none)) nounwind
+
+            define i32 @call_wrapper() {
+            entry:
+              %r = call i32 @ext_sink(ptr @call_s)
+              ret i32 %r
+            }
+
+            define i32 @masked_loop(i32 %seed, i1 %pick) {
+            entry:
+              %base = select i1 %pick, ptr @tok_a, ptr @tok_b
+              br label %loop
+            loop:
+              %p = phi ptr [ %base, %entry ], [ %np, %body ]
+              %h = phi i32 [ %seed, %entry ], [ %nh, %body ]
+              %ch = load i8, ptr %p, align 1
+              %done = icmp eq i8 %ch, 0
+              br i1 %done, label %exit, label %body
+            body:
+              %z = zext i8 %ch to i32
+              %x = xor i32 %h, %z
+              %nh = mul i32 %x, 16777619
+              %np = getelementptr inbounds i8, ptr %p, i64 1
+              br label %loop
+            exit:
+              ret i32 %h
+            }
+        "#;
+        for triple_name in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let triple = TargetTriple::create(triple_name);
+            let target = Target::from_triple(&triple).unwrap();
+            let machine = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Static,
+                    CodeModel::Large,
+                )
+                .unwrap();
+            let layout = machine.get_target_data().get_data_layout();
+            for seed in [0u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                module.set_name(&format!("stack_x64_seed_{seed}"));
+                module.set_triple(&triple);
+                module.set_data_layout(&layout);
+                apply_with_mode(&context, &mut module, &[], false, true).unwrap();
+                module.verify().unwrap();
+                for func in module.get_functions() {
+                    for bb in func.get_basic_blocks() {
+                        for inst in bb.get_instructions() {
+                            for op in inst.get_operands().flatten() {
+                                if let inkwell::values::Operand::Value(BasicValueEnum::IntValue(
+                                    iv,
+                                )) = op
+                                {
+                                    let bw = iv.get_type().get_bit_width();
+                                    if iv.is_const() && (1..64).contains(&bw) {
+                                        if let Some(raw) = iv.get_zero_extended_constant() {
+                                            let max_val = (1u64 << bw) - 1;
+                                            assert!(
+                                                raw <= max_val,
+                                                "dirty APInt on {triple_name} seed={seed}: i{bw} value {raw:#x} > {max_val:#x}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let obj = machine
+                    .write_to_memory_buffer(&module, FileType::Object)
+                    .unwrap_or_else(|e| {
+                        panic!("in-memory x86_64 emit failed ({triple_name}, seed={seed}): {e}")
+                    });
+                assert!(!obj.as_slice().is_empty());
+            }
         }
     }
 }

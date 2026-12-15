@@ -491,8 +491,8 @@ mean every function will be transformed.
 | Flag | What it does |
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected imports through an explicitly chosen provider. |
-| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or per-element Boolean-inner affine/XOR schedules, closed `select`-chosen table groups, and dominated cross-block consumer-coupled split-share fusion for `xor`/`and`/`or`/`add`/`sub`/`mul` with `--array-encode-indexed`). |
-| `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`, or ephemerally onto the stack with volatile normal/unwind zero-on-exit via `--string-stack`). |
+| `--array-encode` | Keep eligible constant tables encoded; decode scalar reads and supported fixed-size copies (or physically permuted elements, barrier-blinded keys, nonlinear 3-share keystreams, closed `select`-chosen table groups including differing lengths, and dominated cross-block/PHI/equality-`ICmp`/wrapper/2-stage consumer-coupled split-share fusion with `--array-encode-indexed`). |
+| `--string-enc` | Encrypt eligible byte strings and explicitly selected wide arrays; decrypt at startup (or lazily on first use with `--string-lazy`, or ephemerally onto the stack from permuted `.rodata` in non-linear write order—plus masked dual-buffer consumer-coupled decoding for closed non-escaping byte-read loops—with volatile normal/unwind zero-on-exit via `--string-stack`). |
 | `--virtualize` | Turn selected small functions into bytecode interpreted inside the original function. |
 | `--function-clone` | Split calls between an original local function and a diversified copy. |
 | `--function-merge` | Combine compatible local non-address-taken functions behind a seeded dispatcher (plus heterogeneous parameter lists and `void`/non-`void` peers via typed union slots with `--function-merge-heterogeneous`). |
@@ -539,9 +539,10 @@ nonce addressing, fuse single-block pure-integer `SuperDag` expression graphs
 (folding small constant shift counts directly inside masked shift handlers) in a
 dual-share Boolean/Additive masked domain (when paired with `--vm-superinstructions`),
 prioritize eligible functions by deterministic structural complexity under the
-4-function VM cap (expanding source-instruction eligibility to 320 with `freeze`
-support so post-array-encoded functions still qualify while preserving the 256
-post-coloring register slot ceiling), compact non-conflicting PHI edges (`CopyJump`)
+4-function VM cap (expanding source-instruction eligibility to 512 and per-function
+net IR growth to 6,144 with `freeze` support so post-array-encoded functions still
+qualify while preserving the 256 post-coloring register slot ceiling and 24 combined
+superinstruction-handler cap), compact non-conflicting PHI edges (`CopyJump`)
 and temporary register lifetimes via exact backward-liveness slot coloring, initialize
 constant pools through keyed tables, fold loop-free non-trivial 32/64-bit constant
 equality comparisons and `switch` cases through a 512-bit RSA trapdoor point function on

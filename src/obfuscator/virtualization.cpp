@@ -77,7 +77,7 @@ enum Reason : uint64_t {
 constexpr unsigned MaxRegisters = 256;
 constexpr unsigned MaxPreColorRegisters = 512;
 constexpr unsigned MaxInstructionsLegacy = 128;
-constexpr unsigned MaxInstructionsOpaque = 320;
+constexpr unsigned MaxInstructionsOpaque = 512;
 constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
@@ -1461,7 +1461,7 @@ struct Plan {
   void selectSuperinstructions() {
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
-        if (Superinstructions - SuperDagCount == MaxSuperinstructions)
+        if (Superinstructions - SuperDagCount >= MaxSuperinstructions)
           return;
         if (FusionSeconds.contains(&I) || DagSkipped.contains(&I) ||
             DagRoots.count(&I) || !I.hasOneUse())
@@ -1523,7 +1523,8 @@ struct Plan {
             break;
         }
         if (H == Handlers.size()) {
-          if (SuperinstructionHandlers == MaxSuperinstructionHandlers)
+          if (SuperinstructionHandlers - SuperDagHandlerCount >=
+              MaxSuperinstructionHandlers)
             continue;
           unsigned OpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
           if (OpsNeeded > 0 && DiversifiedOps + OpsNeeded > maxDiversifiedOps()) {
@@ -4915,7 +4916,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   buildCandidate(P, Seed, C);
   uint64_t After = C.Body->getInstructionCount();
   uint64_t Added = After > Before ? After - Before : 0;
-  if (Added > 4096)
+  const uint64_t MaxAdded = EnableOpaqueDispatch ? 6144 : 4096;
+  if (Added > MaxAdded)
     return Skip(GrowthBudget);
   if (verifyFunction(*C.Body, &errs()))
     return -1;

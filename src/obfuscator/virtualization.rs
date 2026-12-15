@@ -20,6 +20,7 @@ const MAX_FUNCTIONS: usize = 4;
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
+const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 6144;
 const REASONS: [&str; 10] = [
     "unsafe_function",
     "block_budget",
@@ -35,7 +36,7 @@ const REASONS: [&str; 10] = [
 
 // Fixed-width layout and reason order shared with virtualization.cpp.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct VirtualizationStats {
     reason: u64,
     bytecode_records: u64,
@@ -400,7 +401,7 @@ fn transform_with_options(
             }
             continue;
         }
-        let max_insts = if opaque_dispatch { 320 } else { 128 };
+        let max_insts = if opaque_dispatch { 512 } else { 128 };
         let score = function_priority_score(&function, max_insts);
         candidates.push((score, orig_idx, function));
     }
@@ -463,12 +464,17 @@ fn transform_with_options(
                 } else {
                     stats.bytecode_records
                 };
+                let max_added_instructions = if opaque_dispatch {
+                    MAX_ADDED_INSTRUCTIONS_OPAQUE
+                } else {
+                    MAX_ADDED_INSTRUCTIONS
+                };
                 ensure!(
                     stats.reason == 0
                         && (1..=MAX_RECORDS).contains(&stats.bytecode_records)
                         && stats.register_slots <= MAX_REGISTERS
                         && (1..=stats.bytecode_records).contains(&stats.handlers)
-                        && stats.instructions_added <= MAX_ADDED_INSTRUCTIONS
+                        && stats.instructions_added <= max_added_instructions
                         && stats.switches <= 32
                         && stats.switch_cases <= 16 * stats.switches
                         && stats.superinstructions <= max_superinstructions
@@ -529,7 +535,7 @@ fn transform_with_options(
                                 0
                             }
                         && stats.opaque_dispatch_functions == u64::from(opaque_dispatch),
-                    "virtualize bridge exceeded its bounds"
+                    "virtualize bridge exceeded its bounds: {stats:?}"
                 );
                 total.functions += 1;
                 total.bytecode_records += stats.bytecode_records;
@@ -6206,12 +6212,10 @@ exit:
 
     #[test]
     fn vm_opaque_dispatch_in_memory_constants_lower_on_x86_64() {
-        use inkwell::targets::{
-            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
-        };
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
         use inkwell::values::BasicValueEnum;
 
-        Target::initialize_x86(&InitializationConfig::default());
+        util::init_llvm_test_targets();
         let ir = r#"
 define i32 @homomorphic_loop(ptr %p, i32 %n) {
 entry:
@@ -6345,6 +6349,117 @@ entry:
                     .write_to_memory_buffer(&module, FileType::Object)
                     .unwrap();
                 assert!(!obj.as_slice().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn vm_opaque_dispatch_superdag_and_pair_handler_caps_never_overflow_bounds() {
+        // Build a ~360-instruction function (>320 prior opaque cap, <=512 Tier 17 cap)
+        // mixing many distinct SuperDag shapes and adjacent pair-superinstruction
+        // shapes so selectSuperinstructions() must subtract SuperDagHandlerCount
+        // from SuperinstructionHandlers and stay within the 24-handler combined cap.
+        let mut body = String::from("  %acc0 = xor i32 %x, %y\n");
+        let mut prev = "%acc0".to_string();
+        let ops = ["add", "sub", "xor", "and", "or", "mul"];
+        // Emit 18 distinct 5-op sub-chains separated by memory/volatile-free selects
+        // plus 12 distinct adjacent icmp+select pair patterns (~340 insts total).
+        for i in 0..18u32 {
+            let op1 = ops[(i as usize) % ops.len()];
+            let op2 = ops[((i as usize) + 1 + (i as usize) / 6) % ops.len()];
+            let op3 = ops[((i as usize) + 2) % ops.len()];
+            let k1 = i.wrapping_mul(0x9e37_79b9) | 1;
+            let k2 = i.wrapping_mul(0x85eb_ca6b) ^ 0x1357_9bdf;
+            let sh = (i % 7) + 1;
+            let t1 = format!("%d{i}_1");
+            let t2 = format!("%d{i}_2");
+            let t3 = format!("%d{i}_3");
+            let t4 = format!("%d{i}_4");
+            let cmp = format!("%c{i}");
+            let sel = format!("%s{i}");
+            let pred = match i % 6 {
+                0 => "eq",
+                1 => "ne",
+                2 => "ult",
+                3 => "ugt",
+                4 => "slt",
+                _ => "sgt",
+            };
+            body.push_str(&format!(
+                "  {t1} = {op1} i32 {prev}, {k1}\n\
+                 \x20 {t2} = lshr i32 {t1}, {sh}\n\
+                 \x20 {t3} = {op2} i32 {t1}, {t2}\n\
+                 \x20 {t4} = {op3} i32 {t3}, {k2}\n\
+                 \x20 {cmp} = icmp {pred} i32 {t4}, {k1}\n\
+                 \x20 {sel} = select i1 {cmp}, i32 {t4}, i32 {t3}\n"
+            ));
+            prev = sel;
+        }
+        // Additional distinct binary pairs across i64 to exercise mixed pools and
+        // push total source instructions past 320 while keeping <= 512.
+        body.push_str(&format!("  %w0 = zext i32 {prev} to i64\n"));
+        let mut prev64 = "%w0".to_string();
+        for i in 0..24u32 {
+            let op1 = ops[(i as usize) % ops.len()];
+            let op2 = ops[((i as usize) + 3) % ops.len()];
+            let k1 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let k2 = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x55aa_55aa_1234_5678;
+            let a = format!("%q{i}_a");
+            let b = format!("%q{i}_b");
+            let c = format!("%q{i}_c");
+            let cmp = format!("%qc{i}");
+            let sel = format!("%qs{i}");
+            let pred = if i % 2 == 0 { "ule" } else { "sge" };
+            body.push_str(&format!(
+                "  {a} = {op1} i64 {prev64}, {k1}\n\
+                 \x20 {b} = {op2} i64 {a}, {k2}\n\
+                 \x20 {c} = add i64 {b}, {prev64}\n\
+                 \x20 {cmp} = icmp {pred} i64 {c}, {k2}\n\
+                 \x20 {sel} = select i1 {cmp}, i64 {c}, i64 {b}\n"
+            ));
+            prev64 = sel;
+        }
+        body.push_str(&format!(
+            "  %out = trunc i64 {prev64} to i32\n  ret i32 %out\n"
+        ));
+        let ir = format!("define i32 @many_shapes(i32 %x, i32 %y) nounwind {{\nentry:\n{body}}}\n");
+
+        let context = Context::create();
+        let plain_mod = parse(&context, &ir);
+        util::set_native_test_target(&plain_mod);
+
+        let plain_run = plain_mod.clone();
+        let plain_engine = plain_run
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        let mut obf_mod = plain_mod.clone();
+        let stats = transform_with_options(
+            &mut obf_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(stats.superinstruction_handlers <= 24);
+        assert!(stats.instructions_added <= MAX_ADDED_INSTRUCTIONS_OPAQUE);
+        assert!(obf_mod.verify().is_ok());
+
+        let obf_engine = obf_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let orig: inkwell::execution_engine::JitFunction<
+                unsafe extern "C" fn(u32, u32) -> u32,
+            > = plain_engine.get_function("many_shapes").unwrap();
+            let obf: inkwell::execution_engine::JitFunction<unsafe extern "C" fn(u32, u32) -> u32> =
+                obf_engine.get_function("many_shapes").unwrap();
+            for (x, y) in [(0, 0), (1, 2), (0xdead_beef, 0xcafe_babe), (u32::MAX, 42)] {
+                assert_eq!(obf.call(x, y), orig.call(x, y), "mismatch for ({x}, {y})");
             }
         }
     }

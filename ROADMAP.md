@@ -1386,6 +1386,116 @@ establishes source-reuse clearance for external files.
     `~20%` runtime on tight VM-hosted table loops (`default`/`coupled`),
     whereas workloads whose hot table loop remains native (`protocol`) incur
     only `+3.1%–+4.4%` runtime.
+- **Permuted/masked `--string-stack`, hardened 3-share permuted
+  `--array-encode-indexed`, and post-array VM budget alignment (Tier 17):**
+  - *Root causes addressed:* Tier 16 forensic traces showed three remaining
+    storage/fusion gaps: (1) `--string-stack` decrypted sequentially onto stack
+    buffers (`plain[i]` in ascending index order), making ephemeral stack
+    writes trivial to reconstruct from a single memory trace; (2)
+    `--array-encode-indexed` left elements in logical order (including
+    unpermuted `SelectGroup`s), used a linear 2-share keystream with unblinded
+    multipliers/constants, fell back to plaintext `array.decode` across closed
+    `PHINode`s, equality `ICmp`s, and `fshl`/`fshr`/`zext`/`trunc`/shift
+    wrappers (exposing `TOKEN_BANNER` and `TOKEN_ERR` in `heldout_token_check`),
+    and allowed 2-stream `a ^ b` / `a + b` / `a - b` pairwise recovery; and
+    (3) `virtualization.cpp` checked `SuperinstructionHandlers ==
+    MaxSuperinstructionHandlers` without subtracting `SuperDagHandlerCount`
+    (risking overflow past the 24-handler combined ceiling) while its
+    `320`-instruction / `4,096`-added-instruction opaque-dispatch caps skipped
+    post-array `proto_cipher_round` or `proto_dynamic_handshake`, wasting a VM
+    slot on 5-instruction `proto_noise_pad_a`.
+  - *Changes:*
+    1. **Permuted & masked `--string-stack` (`string_encryption.rs`):**
+       Layer 1A stores permuted `.rodata` bytes and decodes in a zero-division
+       step-and-wrap write order with odd affine mixing for all `--string-stack`
+       sites (`Call`, `Invoke*`, and non-closed local reads). Layer 1B detects
+       closed non-escaping pure-`load i8` `LocalReadFunction` groups fitting
+       `2 * len <= 1024`, allocates contiguous `[2 * len x i8]` stack buffers
+       populated by `__lyra_stack_dec_masked_*` with per-call barrier-blinded
+       keys (`U = plain ^ R` forward, affine-XOR `E` reversed), threads SSA
+       shadow pointers through `phi`/`select`/`gep`/`bitcast`/`addrspacecast`,
+       strips `MD_range` on masked loads, splits closed `i8` `PHINode`s, fuses
+       equality `ICmp` (bijective `GF(2)^8` + odd `E | 1`), `zext`/binary ops,
+       and 2-stage `xor -> mul/add/sub`, and volatile-scrubs all `2 * len`
+       bytes before every `ret`. Eager, lazy, wide, and RNG paths stay
+       unchanged when `stack == false`.
+    2. **Hardened 3-share permuted `--array-encode-indexed`
+       (`array_encoding.cpp`, `array_encoding.rs`):** Adds physical element
+       permutation (power-of-2 affine-XOR and general coprime mod-`N`
+       supporting differing-length `SelectGroup`s), entry/select-hoisted
+       barrier-blinded keys, a single-shift (`lshr i64 17`) nonlinear
+       carry-mixed 3-share keystream, closed `PHINode` splitting, bijective
+       `GF(2)^w` (`x ^ (x >> b)`) + per-index odd-multiplier `ICmp` fusion,
+       `fshl`/`fshr`/`zext`/`trunc`/`shl`/`lshr` wrapper fusion (with
+       multi-use deduplication), and `ProtectedBatch`-guarded 2-stage
+       `xor -> mul/add/sub` fusion, eliminating all `array.decode` fallbacks
+       across `heldout.c`, `coupled.c`, and `protocol.c` while keeping legacy
+       non-indexed budgets (`256` / `2,048`) unchanged.
+    3. **Post-array VM budget alignment & superinstruction-handler cap fix
+       (`virtualization.cpp`, `virtualization.rs`):** Fixes
+       `selectSuperinstructions()` to check
+       `SuperinstructionHandlers - SuperDagHandlerCount >=
+       MaxSuperinstructionHandlers`, and scales `--vm-opaque-dispatch` source
+       eligibility to `512` (matching `MaxPreColorRegisters = 512`) and net
+       growth to `6,144` (legacy non-opaque VM unchanged at `128` / `4,096`),
+       virtualizing all four real `protocol` witness functions
+       (`proto_dynamic_handshake`, `proto_cipher_round`, `proto_verify_token`,
+       `proto_dispatch_tag`) with zero VM slots spent on `proto_noise_pad_a`.
+  - *Measured costs & deterministic verification (seed 42):*
+    - **macOS ARM64 (5-run idle medians vs `no-passes`):**
+      - `default`: `preset-balanced` `16.09 ms` (`2.33x`, `7,696 B` `.text`,
+        `+11.4%` vs Tier 16, `0/2` strings, `SBOX` hidden);
+        `preset-vm-hardened` `494.51 ms` (`71.64x`, `64,156 B`, `0/4` magic);
+        `max-nonlinear` `498.36 ms` (`72.19x`, `64,536 B`, `0/4` magic).
+      - `coupled`: `preset-balanced` `16.60 ms` (`2.13x`, `6,656 B`);
+        `preset-vm-hardened` `488.81 ms` (`62.58x`, `65,492 B`);
+        `max-nonlinear` `489.63 ms` (`62.68x`, `65,816 B`).
+      - `protocol`: `preset-balanced` `17.07 ms` (`2.10x`, `12,044 B`, `+4.0%`
+        vs Tier 16); `preset-vm-hardened` `581.13 ms` (`71.53x`, `87,040 B`,
+        all 4 real witness functions virtualized including hot
+        `proto_cipher_round` and `proto_dynamic_handshake`); `max-nonlinear`
+        `589.10 ms` (`72.51x`, `87,976 B`).
+    - **Linux x86-64 static ELF `protocol` (PIC, `-g0`, 8/8 Docker
+      `linux/amd64` runtime oracles passed):** `preset-balanced` `53.05 ms`
+      (`1.99x`, `8,560 B` vs `no-passes` `1,232 B`); `preset-vm-hardened`
+      `1,943.86 ms` (`72.76x`, `56,016 B`); `max-nonlinear` `1,943.81 ms`
+      (`72.76x`, `57,748 B`); `vm-opaque-dispatch` `1,181.09 ms` (`44.21x`,
+      `21,280 B`).
+    - **Deterministic IR & test gate:** Confirmed `0` `array.decode` and `0`
+      `str.unmask` across `heldout.c`, `coupled.c`, `protocol.c`, and a
+      standalone Clang `-O2` closed-loop `--string-stack` C witness
+      (`__lyra_stack_dec_masked`, `str.phi.u`, `str.cmp.ml`, `str.fuse2`,
+      `0/2` plaintext strings). Verified across `cargo fmt`, zero Rust
+      warnings, `413/413` debug and release Rust/LLVM unit/JIT/x86-64
+      in-memory-lowering tests, `152/152` Python unit tests,
+      `constant_blind_icmp_smoke.py`, `10/10` `--suite string-stack`, `54/54`
+      cross-target `llc` zero-libcall matrices, and native macOS
+      `ci_smoke.py --suite smoke`.
+  - *Blinded LLM evaluation status & evidence limits:*
+    - Blinded task packets were exported and oracle-verified for all four
+      suites (`default`, `coupled`, `protocol`, `protocol-x64`), but **full
+      320-question blinded multi-model LLM re-evaluation is currently
+      PENDING**: `openai-codex` (`gpt-6.3-astra` / `gpt-6-luna`) hit upstream
+      weekly account quota (`usage_limit_reached`), direct external API keys
+      were rate-limited or exhausted, and gateway-routed Gemini/Claude models
+      triggered `<conceptual_placeholder>` refusals or mid-trajectory output
+      content-safety blocks (excluded per policy and never counted as
+      obfuscation resistance).
+    - Do not infer LLM analysis resistance from IR structure, zero
+      `array.decode`/`str.unmask` counts, or raw byte scans; empirical LLM
+      accuracy deltas against Tier 16 require completing the blinded
+      `gpt-6.3-astra` and `gpt-6-luna` (or comparable zero-refusal) cohorts
+      once provider quota resets.
+    - Virtualizing hot inner loops (`proto_cipher_round`) increases composed
+      VM `protocol` runtime from `1.82x–2.89x` (when native in Tier 16) to
+      `71.5x–72.8x` and grows `.text` to `87–88 KiB` (`56–58 KiB` x86-64);
+      workloads needing low runtime overhead should use `preset-balanced`
+      (`1.99x–2.33x`) or exclude hot loops with `--exclude-function`. In
+      addition, `--string-stack` conservatively falls back to startup
+      constructor encryption on functions carrying LLVM `memory(...)`
+      restriction attributes due to volatile scrub semantics, and encoded
+      tables/keys remain algebraically recoverable given sufficient white-box
+      analysis budget.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
