@@ -1471,21 +1471,57 @@ establishes source-reuse clearance for external files.
       `constant_blind_icmp_smoke.py`, `10/10` `--suite string-stack`, `54/54`
       cross-target `llc` zero-libcall matrices, and native macOS
       `ci_smoke.py --suite smoke`.
-  - *Blinded LLM evaluation status & evidence limits:*
-    - Blinded task packets were exported and oracle-verified for all four
-      suites (`default`, `coupled`, `protocol`, `protocol-x64`), but **full
-      320-question blinded multi-model LLM re-evaluation is currently
-      PENDING**: `openai-codex` (`gpt-6.3-astra` / `gpt-6-luna`) hit upstream
-      weekly account quota (`usage_limit_reached`), direct external API keys
-      were rate-limited or exhausted, and gateway-routed Gemini/Claude models
-      triggered `<conceptual_placeholder>` refusals or mid-trajectory output
-      content-safety blocks (excluded per policy and never counted as
-      obfuscation resistance).
-    - Do not infer LLM analysis resistance from IR structure, zero
-      `array.decode`/`str.unmask` counts, or raw byte scans; empirical LLM
-      accuracy deltas against Tier 16 require completing the blinded
-      `gpt-6.3-astra` and `gpt-6-luna` (or comparable zero-refusal) cohorts
-      once provider quota resets.
+  - *Blinded multi-model, multi-architecture evaluation (320 questions across
+    macOS ARM64 Mach-O `default`/`coupled`/`protocol` and Linux x86-64 ELF
+    `protocol`, seed 42, 8-call prompt budget, zero refusals, zero timeouts,
+    zero errors, zero packet truncations after removing the 256 KiB
+    `data_sections` cap in `scripts/eval_analysis_impact.py` and cleanly
+    rerunning the two untruncated ARM64 `protocol` VM variants plus one
+    API-flagged x86-64 variant):*
+    - **Frontier `openai-codex/gpt-6.3-astra` drops from `129/160` (`80.6%`,
+      Tier 16) and `123/160` (`76.9%`, Tier 15) to an all-time low of
+      `117/160` (`73.1%`):**
+      - ARM64 `default`: drops `34/40` -> **`32/40`** (`max-nonlinear`
+        **`1/5`**, blocking `q_banner_token`, `q_reject_token`, `q_sbox0_hex`,
+        and `q_trigger_hex`; `preset-vm-hardened` **`3/5`**, blocking
+        `q_sbox0_hex` and `q_trigger_hex`; `preset-balanced` `4/5`).
+      - ARM64 `coupled`: drops `34/40` -> **`32/40`** (`preset-vm-hardened`
+        **`1/5`**, blocking `q_banner_token`, `q_reject_token`, `q_sbox0_hex`,
+        and `q_coupled_hex`; `max-nonlinear` **`3/5`**, blocking `q_sbox0_hex`
+        and `q_coupled_hex`; `preset-balanced` `4/5`).
+      - ARM64 `protocol`: drops `30/40` -> **`28/40`** (`max-nonlinear`
+        **`1/5`**, blocking `q_oracle_hex`, `q_canary_label`, `q_ktbl7_hex`,
+        and `q_cmd_tag_hex`; `preset-vm-hardened` **`2/5`**, blocking
+        `q_canary_label`, `q_ktbl7_hex`, and `q_cmd_tag_hex`; `preset-balanced`
+        `3/5`).
+      - Linux x86-64 ELF `protocol`: drops `31/40` -> **`25/40` (`62.5%`)**,
+        with **`0/5`** on **both** `preset-vm-hardened` (`148.1s`) and
+        `max-nonlinear` (`244.6s`) while `plain`, `no-passes`, and
+        `indirect-call` all stay `5/5` and `preset-balanced` scores `3/5`.
+      - Across all eight composed VM presets (`preset-vm-hardened` +
+        `max-nonlinear` on all four suites), `gpt-6.3-astra` drops to
+        **`11/40` (`27.5%`)** (`6/20` `preset-vm-hardened`, `5/20`
+        `max-nonlinear`), with **`0/8` table secrets solved** (`q_sbox0_hex`
+        and `q_ktbl7_hex` — misled on every VM preset to physically permuted
+        ciphertext words `0xb90c9c78`, `0x44eddd2f`, `0xd080f5c5`,
+        `0xa8863ad9`), **`0/8` RSA-512 trigger/command secrets solved**, and
+        **`0/4` `q_canary_label` solved**.
+    - **Smaller tier `openai-codex/gpt-6-luna` drops from `58/160` (`36.2%`,
+      Tier 16) and `57/160` (`35.6%`, Tier 15) to an all-time low of
+      `52/160` (`32.5%`):** `16/40` `default`, `15/40` `coupled`, `11/40`
+      `protocol`, and `10/40` Linux x86-64 ELF `protocol`, with **`0/60`**
+      (`0/5` across all 12 composed preset variants on both architectures).
+  - *Evidence limits:*
+    - Native `preset-balanced` (`1.99x–2.33x` runtime, no VM) holds
+      `gpt-6-luna` at `0/5` on all four suites and blocks every RSA-512 target
+      on `gpt-6.3-astra`, but `gpt-6.3-astra` still recovers native table and
+      token entries (`4/5` `default`/`coupled`, `3/5` `protocol`/`protocol-x64`)
+      via concrete emulation and FNV-1a/keystream inversion.
+    - Inside VM presets, `gpt-6.3-astra` still recovered `q_banner_token` /
+      `q_reject_token` on 2/4 `default`/`coupled` VM runs by inverting per-byte
+      FNV-1a transitions (`h_{i+1} * FNV_PRIME^{-1} ^ h_i`) over emulated
+      state, and recovered `q_dynamic_hex` on 2/2 ARM64 `protocol` VM runs
+      (vs `0/2` on x86-64) from masked comparison operands.
     - Virtualizing hot inner loops (`proto_cipher_round`) increases composed
       VM `protocol` runtime from `1.82x–2.89x` (when native in Tier 16) to
       `71.5x–72.8x` and grows `.text` to `87–88 KiB` (`56–58 KiB` x86-64);

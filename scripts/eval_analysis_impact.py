@@ -949,7 +949,7 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
             "symbol_table": "\n".join(sym_lines),
             "relocations": "\n".join(reloc_lines),
             "disassembly": "\n".join(sanitized_lines),
-            "data_sections": "\n".join(data_lines)[:262144],
+            "data_sections": "\n".join(data_lines),
         }
         packet_path = tasks_dir / f"{vid}.json"
         packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
