@@ -328,6 +328,38 @@ entry:
             self.assertEqual(graded["total_correct"], 5)
             self.assertEqual(graded["overall_accuracy"], 1.0)
 
+    def test_export_blinded_tasks_preserves_large_data_sections(self):
+        oracle = eai.expected_heldout_oracle("protocol")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            disasm = out_dir / "plain.txt"
+            disasm.write_text("0000000000000000 <_proto_dispatch_tag>:\n 0: d65f03c0 ret\n", encoding="utf-8")
+            big_data = out_dir / "big_data.txt"
+            payload = (" 0000 01020304 05060708 090a0b0c 0d0e0f10  ................\n" * 6000) + "TAIL_SENTINEL_MARKER\n"
+            self.assertGreater(len(payload), 300_000)
+            big_data.write_text(payload, encoding="utf-8")
+            report = {
+                "suite": "protocol",
+                "oracle": oracle,
+                "profiles": {
+                    "plain": {
+                        "runtime_ratio_vs_no_pass": 1.0,
+                        "text_ratio_vs_no_pass": 1.0,
+                        "static_recovery": {"recovered_canary_strings": []},
+                        "artifacts": {
+                            "disassembly": str(disasm),
+                            "data_sections": str(big_data),
+                            "symbol_table": str(disasm),
+                            "relocations": str(disasm),
+                        },
+                    }
+                },
+            }
+            exported = eai.export_blinded_tasks(report, out_dir, seed=42)
+            packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
+            self.assertIn("TAIL_SENTINEL_MARKER", packet["data_sections"])
+            self.assertGreater(len(packet["data_sections"]), 300_000)
+
     def test_output_directory_rejects_repo_overlap(self):
         with self.assertRaises(RuntimeError):
             eai.evaluate_profiles(

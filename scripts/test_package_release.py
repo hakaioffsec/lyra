@@ -18,7 +18,7 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(meta["package_name"], "lyra-ir")
         pr.validate_tag(f"v{meta['version']}", meta["version"])
         with self.assertRaises(ValueError):
-            pr.validate_tag("0.1.0", meta["version"])
+            pr.validate_tag(meta["version"], meta["version"])
         with self.assertRaises(ValueError):
             pr.validate_tag("v9.9.9", meta["version"])
         pr.validate_tag("v9.9.9-rc.1", meta["version"], allow_mismatch=True)
@@ -85,10 +85,14 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertIn(win_zip.name, sums.read_text(encoding="utf-8"))
 
     def test_extract_release_notes_falls_back_to_unreleased(self):
-        notes = pr.extract_release_notes("v0.1.0", pr.ROOT / "CHANGELOG.md")
-        self.assertIn("Frontends & Developer Experience", notes)
-        self.assertIn("LYRA_LLVM_BIN", notes)
-        self.assertIn("SHA256SUMS.txt", notes)
+        notes_v01 = pr.extract_release_notes("v0.1.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("Frontends & Developer Experience", notes_v01)
+        self.assertIn("LYRA_LLVM_BIN", notes_v01)
+        self.assertIn("SHA256SUMS.txt", notes_v01)
+        notes_v02 = pr.extract_release_notes("v0.2.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("RSA-512", notes_v02)
+        self.assertIn("windows_llvm_sdk.py", notes_v02)
+        self.assertIn("SHA256SUMS.txt", notes_v02)
 
 
 if __name__ == "__main__":

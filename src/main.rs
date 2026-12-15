@@ -245,7 +245,10 @@ fn main() -> Result<()> {
     }
 
     println!("\n╔═══════════════════════════════════════╗");
-    println!("║      Lyra LLVM Obfuscator v0.1.0     ║");
+    println!(
+        "║      Lyra LLVM Obfuscator v{}     ║",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("╚═══════════════════════════════════════╝\n");
 
     println!("[*] Project: {}", args.project.display());

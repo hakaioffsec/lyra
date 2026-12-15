@@ -8,6 +8,69 @@ evidence limits.
 
 ## Unreleased
 
+## v0.2.0 (2026-12-15)
+
+### Obfuscation Passes & Hardening
+- **Opaque symbol renaming (`--opaque-symbols`):** Neutral seeded renaming for
+  eligible internal/private functions, globals, aliases, and Lyra block labels
+  while preserving external/ABI exports and policy exclusions.
+- **Opaque-dispatch bytecode virtualization (`--vm-opaque-dispatch`):**
+  Shuffled physical bytecode slots, keyed PC transition tables, affine
+  PC/opcode encoding, `indirectbr` handler dispatch with branchless PC
+  blending, masked nonlinear dynamic equality comparisons, per-slot/rolling
+  Feistel-coupled register-file masking with invocation-dynamic nonce
+  addressing, dual-share Boolean/Additive `SuperDag` expression fusion (with
+  folded constant shift counts), shared per-pool dynamically blinded
+  `vm.commit` / `vm.commit.add` channels, periodic nonlinear storage+nonce
+  integrity checks, RSA-512 trapdoor point-function folding for non-trivial
+  32/64-bit constant `ICmp`s and `SwitchCase`s, complexity-guided 4-function
+  prioritization (with expanded `512`-instruction / `6,144`-added-instruction
+  post-array eligibility and `freeze` support), and effect-safe volatile return
+  scrubbing.
+- **RSA-512 point-function constant comparisons (`--constant-blind-icmp`) &
+  constant-blinding priority:** Portable zero-libcall 512-bit RSA trapdoor
+  point functions (discarding compile-time prime factors `p` and `q`) for
+  loop-free non-trivial 32/64/128-bit constant `ICmp`s, multi-word/expanded-`memcmp`
+  OR-trees, `memcmp`/`bcmp` constant byte-slice checks up to 56 bytes, and
+  non-trivial 32/64-bit `switch` cases, plus source high-entropy priority
+  buckets in `--constant-blind` so synthetic MBA coefficients no longer crowd
+  out real source constants.
+- **Hardened indexed array encoding (`--array-encode-indexed`):** Physical
+  element permutation (power-of-2 affine-XOR and general coprime mod-`N`,
+  including differing-length closed `select`-chosen table groups), hoisted
+  barrier-blinded keys, nonlinear carry-mixed 3-share keystreams, 6-op Zero-A2B
+  masked B2A, dominated cross-block consumer-coupled split-share fusion, closed
+  `PHINode` splitting, bijective `GF(2)^w` + odd-multiplier equality `ICmp`
+  fusion, `fshl`/`fshr`/`zext`/`trunc`/shift wrapper fusion, and 2-stage
+  `xor -> mul/add/sub` fusion.
+- **Hardened string encryption & masked stack strings (`--string-enc`,
+  `--string-stack`):** Per-index affine/XOR key schedules replacing static key
+  blobs, extension of `--string-stack` to non-escaping local read loops,
+  permuted `.rodata` storage with zero-division step-and-wrap write order, and
+  masked dual-buffer `[2 * len x i8]` consumer-coupled decoding with volatile
+  `2 * len`-byte zeroing for closed byte-read loops.
+- **Indirect-table & nonlinear-MBA hardening:** Barriered MBA/affine table-index
+  encoding in `--indirect-branch`, `--indirect-call`, and `--indirect-global`,
+  plus Rivest cubic permutation-polynomial equality `ICmp` encoding in
+  `--mba-nonlinear`.
+
+### Fixes, Packaging & Evaluation
+- **Windows release archive fix (`scripts/package_release.py`):** Bundle
+  `scripts/windows_llvm_sdk.py` alongside `scripts/build_llvm.py` inside
+  release archives so standalone Windows LLVM 23.1.6 SDK preparation succeeds
+  without cloning the repository.
+- **Correctness & budget fixes:** Prevent 1-in-N identity function permutations
+  in `--shuffle-layout`; exclude Lyra internal startup helpers from the
+  4-function VM budget; skip synthetic `lyra.merge` / trivial MBA comparisons
+  in RSA-512 folding; fix `selectSuperinstructions()` combined handler-cap
+  accounting (`SuperinstructionHandlers - SuperDagHandlerCount`); and sync the
+  CLI banner version with `CARGO_PKG_VERSION`.
+- **Held-out evaluation suites (`scripts/eval_analysis_impact.py`):** Added
+  the `2^64` structural trigger (`default`), 4-round non-triangular `coupled`
+  suite, Held-Out Suite v2 `protocol`, complete `llvm-objdump -r` relocation
+  and symbol-table packets, and untruncated `data_sections` exports for
+  reproducible multi-model blinded evaluations.
+
 ## v0.1.0 (2026-12-12)
 
 ### Frontends & Developer Experience
