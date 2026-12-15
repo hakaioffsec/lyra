@@ -1347,7 +1347,7 @@ establishes source-reuse clearance for external files.
          `linux/amd64` 8/8 oracles passed): `preset-balanced` `2.06x` /
          `7,856 B`, `preset-vm-hardened` `1.97x` / `33,424 B`, `max-nonlinear`
          `3.88x` / `36,092 B` vs `no-passes` `1,269 B`.
-       Verified across 407 Rust/LLVM unit/JIT tests, 152 Python tests,
+       Verified across 408 Rust/LLVM unit/JIT tests, 152 Python tests,
        `constant_blind_icmp_smoke.py`, 54/54 cross-target `llc` zero-libcall
        matrices, and 1,621/1,621 native macOS `ci_smoke.py --suite smoke`.
   - *Blinded multi-model, multi-architecture evaluation (320 questions across

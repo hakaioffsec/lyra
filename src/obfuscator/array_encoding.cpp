@@ -495,9 +495,14 @@ bool storage(GlobalVariable &G, const DataLayout &D, uint64_t &Bytes) {
 }
 
 Constant *encode(Constant *C, uint8_t Key) {
-  if (auto *I = dyn_cast<ConstantInt>(C))
-    return ConstantInt::get(I->getType(), I->getZExtValue() ^
-                           (uint64_t(Key) * UINT64_C(0x0101010101010101)));
+  if (auto *I = dyn_cast<ConstantInt>(C)) {
+    unsigned W = I->getBitWidth();
+    uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+    return ConstantInt::get(
+        I->getType(),
+        (I->getZExtValue() ^ (uint64_t(Key) * UINT64_C(0x0101010101010101))) &
+            Mask);
+  }
   SmallVector<Constant *, 16> Elements;
   if (auto *A = dyn_cast<ArrayType>(C->getType())) {
     for (uint64_t I = 0; I != A->getNumElements(); ++I)

@@ -2271,7 +2271,10 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
       Value *Term =
           (Norm == 1)
               ? BoolVal
-              : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+              : B.CreateMul(BoolVal,
+                            Width <= 64
+                                ? ConstantInt::get(Ty, Norm)
+                                : ConstantInt::getSigned(Ty, Coeffs[Mask]));
       if (I < Split)
         U = U ? B.CreateAdd(U, Term) : Term;
       else
@@ -2312,7 +2315,10 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
     Value *Term =
         (Norm == 1)
             ? BoolVal
-            : B.CreateMul(BoolVal, ConstantInt::getSigned(Ty, Coeffs[Mask]));
+            : B.CreateMul(BoolVal,
+                          Width <= 64
+                              ? ConstantInt::get(Ty, Norm)
+                              : ConstantInt::getSigned(Ty, Coeffs[Mask]));
     Sum = Sum ? B.CreateAdd(Sum, Term) : Term;
   }
   return Sum;
@@ -3422,9 +3428,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Db = B.CreateSub(B0, B1, "vm.eq.db");
     Value *PcMix = TruncOrSame(
         DispatchPcMix64 ? DispatchPcMix64 : RegSaltShrVal, ITy, "vm.eq.pm");
-    uint64_t Odd1 = nextRandom(SeedIn) | UINT64_C(1);
-    uint64_t Odd2 = nextRandom(SeedIn) | UINT64_C(1);
-    uint64_t Odd3 = nextRandom(SeedIn) | UINT64_C(1);
+    uint64_t Mask = widthMask64(W);
+    uint64_t Odd1 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
+    uint64_t Odd2 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
+    uint64_t Odd3 = (nextRandom(SeedIn) | UINT64_C(1)) & Mask;
     Value *T0 = B.CreateMul(
         B.CreateXor(B.CreateXor(A0, B1, "vm.eq.k0"), PcMix, "vm.eq.k1"),
         ConstantInt::get(ITy, Odd1), "vm.eq.k2");
