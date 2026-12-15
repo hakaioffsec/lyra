@@ -76,6 +76,7 @@ class PackageReleaseTests(unittest.TestCase):
                 for name in pr.BINARIES:
                     self.assertIn(f"{prefix}/bin/{name}.exe", names)
                 self.assertIn(f"{prefix}/MANIFEST.json", names)
+                self.assertIn(f"{prefix}/scripts/windows_llvm_sdk.py", names)
 
             sums = out_dir / "SHA256SUMS.txt"
             lines = pr.write_checksums(out_dir, sums)

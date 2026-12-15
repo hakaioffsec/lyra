@@ -26,6 +26,7 @@ SUPPORT_FILES = (
     "scripts/build_llvm.py",
     "scripts/clang_sdk.py",
     "scripts/clang_driver_regress.py",
+    "scripts/windows_llvm_sdk.py",
     "patches/llvm23-static-alloca-unmerge.patch",
     "patches/clang23-dry-run-database.patch",
     "tests/llvm23_static_alloca.ir",
