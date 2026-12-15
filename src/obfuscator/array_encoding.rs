@@ -1935,7 +1935,7 @@ mod tests {
                 .unwrap();
             assert!(
                 !loop_body.contains("array.b2a.shl")
-                    && loop_body.contains("xor i32 %array.boolu, %array.ks.xm"),
+                    && loop_body.contains("xor i32 %array.s0, %array.ks.xm1"),
                 "hoisted load outside inner loop must NOT sink fusion into inner loop:\n{loop_body}"
             );
 
@@ -1954,6 +1954,225 @@ mod tests {
                         assert_eq!(blp.call(x, idx, 5), alp.call(x, idx, 5));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_permutation_3share_phi_icmp_and_wrapper_fusion_execute_and_blind_keys() {
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+@ktbl = internal constant [16 x i32] [
+  i32 1779033703, i32 -1150833019, i32 1013904242, i32 -1521486534,
+  i32 1359893119, i32 -1694144372, i32 528734635, i32 1541459225,
+  i32 -876896931, i32 1654270250, i32 -1856437926, i32 355462360,
+  i32 1731405415, i32 -1900787065, i32 -619958771, i32 1203062813
+], align 4
+@prime_tbl = internal constant [13 x i32] [
+  i32 11, i32 29, i32 47, i32 71, i32 101, i32 137, i32 173,
+  i32 211, i32 251, i32 293, i32 347, i32 401, i32 461
+], align 4
+@tok_short = internal constant [11 x i8] c"SHORT_OK_1\00", align 1
+@tok_long  = internal constant [15 x i8] c"LONGER_TOK_99!\00", align 1
+
+define i32 @wrap_pow2(i32 %x, i64 %i) {
+entry:
+  %idx = and i64 %i, 15
+  %p = getelementptr inbounds [16 x i32], ptr @ktbl, i64 0, i64 %idx
+  %v = load i32, ptr %p, align 4
+  %rot = call i32 @llvm.fshl.i32(i32 %v, i32 %v, i32 13)
+  %a = add i32 %rot, %x
+  %sh = lshr i32 %v, 5
+  %b = xor i32 %a, %sh
+  %tr = trunc i32 %v to i16
+  %tx = xor i16 %tr, 21845
+  %tz = zext i16 %tx to i32
+  %res = add i32 %b, %tz
+  ret i32 %res
+}
+
+define i32 @non_pow2_reader(i32 %x, i64 %i) {
+entry:
+  %idx = urem i64 %i, 13
+  %p = getelementptr inbounds [13 x i32], ptr @prime_tbl, i64 0, i64 %idx
+  %v = load i32, ptr %p, align 4
+  %eq = icmp eq i32 %v, 101
+  %s = select i1 %eq, i32 999, i32 0
+  %m = xor i32 %x, %v
+  %r = add i32 %m, %s
+  ret i32 %r
+}
+
+define i32 @select_phi_token(i32 %seed, i32 %pick) {
+entry:
+  %c = icmp eq i32 %pick, 0
+  %base = select i1 %c, ptr @tok_short, ptr @tok_long
+  %h0 = xor i32 %seed, -2128831035
+  %ch0 = load i8, ptr %base, align 1
+  %z0 = icmp eq i8 %ch0, 0
+  br i1 %z0, label %done, label %loop
+
+loop:
+  %ch = phi i8 [ %ch0, %entry ], [ %chn, %loop ]
+  %idx = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %h = phi i32 [ %h0, %entry ], [ %hn, %loop ]
+  %ext = zext i8 %ch to i32
+  %x = xor i32 %h, %ext
+  %hn = mul i32 %x, 16777619
+  %next = add i64 %idx, 1
+  %gep = getelementptr inbounds i8, ptr %base, i64 %next
+  %chn = load i8, ptr %gep, align 1
+  %zn = icmp eq i8 %chn, 0
+  br i1 %zn, label %done, label %loop
+
+done:
+  %out = phi i32 [ %h0, %entry ], [ %hn, %loop ]
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let (_, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(added.arrays, 4);
+            let text = module.print_to_string().to_string();
+            assert!(
+                !text.contains("array.decode"),
+                "all consumers (wrappers, icmp, closed phi, select group) must fuse without plaintext array.decode:\n{text}"
+            );
+            assert!(text.contains("array.p.idx"));
+            assert!(text.contains("array.key.k0"));
+            assert!(text.contains("array.s0"));
+            assert!(text.contains("array.ks.xm2"));
+            assert!(text.contains("array.rot.u"));
+            assert!(text.contains("array.phi.s0"));
+            assert!(text.contains("array.cmp.ml"));
+            assert!(text.contains("array.fuse2."));
+            assert!(!text.contains("SHORT_OK_1"));
+            assert!(!text.contains("LONGER_TOK_99!"));
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type FPow = unsafe extern "C" fn(u32, u64) -> u32;
+                type FTok = unsafe extern "C" fn(u32, u32) -> u32;
+                let aw = plain.get_function::<FPow>("wrap_pow2").unwrap();
+                let bw = encoded.get_function::<FPow>("wrap_pow2").unwrap();
+                let an = plain.get_function::<FPow>("non_pow2_reader").unwrap();
+                let bn = encoded.get_function::<FPow>("non_pow2_reader").unwrap();
+                let at = plain.get_function::<FTok>("select_phi_token").unwrap();
+                let bt = encoded.get_function::<FTok>("select_phi_token").unwrap();
+                for &x in &[0u32, 1, 0x1357_9bdf, u32::MAX] {
+                    for i in 0..16u64 {
+                        assert_eq!(bw.call(x, i), aw.call(x, i));
+                        assert_eq!(bn.call(x, i), an.call(x, i));
+                    }
+                    for pick in [0u32, 1, 2] {
+                        assert_eq!(bt.call(x, pick), at.call(x, pick));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_tier17_in_memory_constants_lower_on_x86_64() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        use inkwell::values::BasicValueEnum;
+
+        util::init_llvm_test_targets();
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+@t8 = internal constant [10 x i8] c"012345678\00", align 1
+@t8b = internal constant [13 x i8] c"ABCDEFGHIJKL\00", align 1
+@t16 = internal constant [8 x i16] [i16 11, i16 22, i16 33, i16 44, i16 55, i16 66, i16 77, i16 88], align 2
+@t32 = internal constant [16 x i32] [i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16], align 4
+
+define i32 @mixed_widths(i32 %x, i64 %i, i1 %sel) {
+entry:
+  %b = select i1 %sel, ptr @t8, ptr @t8b
+  %c = load i8, ptr %b, align 1
+  %eq8 = icmp eq i8 %c, 48
+  %e8 = zext i8 %c to i32
+  %m8 = xor i32 %x, %e8
+  %m8p = mul i32 %m8, 16777619
+  %i16 = and i64 %i, 7
+  %p16 = getelementptr inbounds [8 x i16], ptr @t16, i64 0, i64 %i16
+  %v16 = load i16, ptr %p16, align 2
+  %eq16 = icmp ne i16 %v16, 44
+  %e16 = zext i16 %v16 to i32
+  %i32 = and i64 %i, 15
+  %p32 = getelementptr inbounds [16 x i32], ptr @t32, i64 0, i64 %i32
+  %v32 = load i32, ptr %p32, align 4
+  %rot = call i32 @llvm.fshl.i32(i32 %v32, i32 %v32, i32 9)
+  %s0 = add i32 %m8p, %e16
+  %s1 = add i32 %s0, %rot
+  %b0 = select i1 %eq8, i32 1, i32 0
+  %b1 = select i1 %eq16, i32 2, i32 0
+  %s2 = xor i32 %s1, %b0
+  %out = xor i32 %s2, %b1
+  ret i32 %out
+}
+"#;
+        for triple_name in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let triple = TargetTriple::create(triple_name);
+            let target = Target::from_triple(&triple).unwrap();
+            let machine = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Static,
+                    CodeModel::Large,
+                )
+                .unwrap();
+            let layout = machine.get_target_data().get_data_layout();
+            for seed in [0u64, 1, 42] {
+                let context = Context::create();
+                let mut module = parse(&context, ir);
+                module.set_triple(&triple);
+                module.set_data_layout(&layout);
+                let (_, added) = run_mode(&context, &mut module, seed, true);
+                assert_eq!(added.arrays, 4);
+                assert!(module.verify().is_ok());
+                for func in module.get_functions() {
+                    for bb in func.get_basic_blocks() {
+                        for inst in bb.get_instructions() {
+                            for op in inst.get_operands().flatten() {
+                                if let inkwell::values::Operand::Value(BasicValueEnum::IntValue(
+                                    iv,
+                                )) = op
+                                {
+                                    let bw = iv.get_type().get_bit_width();
+                                    if iv.is_const() && (1..64).contains(&bw) {
+                                        if let Some(raw) = iv.get_zero_extended_constant() {
+                                            let max_val = (1u64 << bw) - 1;
+                                            assert!(
+                                                raw <= max_val,
+                                                "dirty APInt on {triple_name} seed={seed}: i{bw} value {raw:#x} > {max_val:#x}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let obj = machine
+                    .write_to_memory_buffer(&module, FileType::Object)
+                    .unwrap_or_else(|e| {
+                        panic!("in-memory x86_64 emit failed ({triple_name}, seed={seed}): {e}")
+                    });
+                assert!(!obj.as_slice().is_empty());
             }
         }
     }

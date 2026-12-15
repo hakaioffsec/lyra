@@ -26,10 +26,21 @@ use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionOpcode}
 /// a pointer width. In particular, Mach-O JIT symbols require its `m:o` layout.
 /// Deliberately non-native layout tests must not call this helper.
 #[cfg(test)]
+pub(crate) fn init_llvm_test_targets() {
+    use inkwell::targets::{InitializationConfig, Target};
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        Target::initialize_native(&InitializationConfig::default()).expect("native LLVM target");
+        Target::initialize_x86(&InitializationConfig::default());
+    });
+}
+
+#[cfg(test)]
 pub(crate) fn set_native_test_target(module: &Module) {
-    use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
+    use inkwell::targets::{CodeModel, RelocMode, Target, TargetMachine};
     use inkwell::OptimizationLevel;
-    Target::initialize_native(&InitializationConfig::default()).expect("native LLVM target");
+    init_llvm_test_targets();
     let triple = TargetMachine::get_default_triple();
     let machine = Target::from_triple(&triple)
         .expect("native target triple")
