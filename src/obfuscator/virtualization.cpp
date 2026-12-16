@@ -121,13 +121,25 @@ bool unsafeParameter(AttributeSet A) {
          A.hasAttribute(Attribute::SwiftAsync) || A.hasAttribute(Attribute::Nest);
 }
 
+bool hasExceptionHandling(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<InvokeInst>(&I) || I.isEHPad() || isa<ResumeInst>(&I) ||
+          isa<CleanupReturnInst>(&I) || isa<CatchReturnInst>(&I) ||
+          isa<CatchSwitchInst>(&I))
+        return true;
+    }
+  }
+  return false;
+}
+
 bool unsafeFunction(const Function &F) {
   StringRef Name = F.getName();
   if (F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.runtime") ||
       Name.starts_with("__lyra_") ||
       Name.starts_with("lyra_decrypt_strings_stub_") ||
       unsafeCC(F.getCallingConv()) ||
-      F.isVarArg() || F.hasPersonalityFn() || F.hasGC() ||
+      F.isVarArg() || hasExceptionHandling(F) || F.hasGC() ||
       F.getAddressSpace() != 0 || F.hasSection() || F.hasPrefixData() ||
       F.hasPrologueData() || unsafeAttributes(F.getAttributes()) ||
       F.getDataLayout().getAllocaAddrSpace() != 0)

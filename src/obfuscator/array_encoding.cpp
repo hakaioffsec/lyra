@@ -277,9 +277,34 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
     return ConstantStruct::get(S, {Inner});
   }
   auto *A = cast<ArrayType>(C->getType());
-  uint64_t Count = A->getNumElements();
   uint64_t MaskW =
       (ElemBits == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ElemBits) - 1);
+  // Byte-backed uniform scalar array (e.g. rustc lowering of `static [u32; N]`
+  // to `[4*N x i8]` on little-endian targets).
+  if (A->getElementType()->isIntegerTy(8) && ElemBits > 8) {
+    unsigned ElemBytes = ElemBits / 8;
+    uint64_t TotalBytes = A->getNumElements();
+    uint64_t Count = TotalBytes / ElemBytes;
+    IndexedPlan Plan =
+        deriveIndexedPlan(Key, Count, ElemBits, AllowPerm, ForceModN);
+    SmallVector<uint8_t, 64> OutBytes(static_cast<size_t>(TotalBytes), 0);
+    for (uint64_t I = 0; I != Count; ++I) {
+      uint64_t Plain = 0;
+      for (unsigned BIdx = 0; BIdx != ElemBytes; ++BIdx) {
+        auto *ByteC = cast<ConstantInt>(
+            C->getAggregateElement(static_cast<unsigned>(I * ElemBytes + BIdx)));
+        Plain |= (ByteC->getZExtValue() & UINT64_C(0xFF)) << (8u * BIdx);
+      }
+      uint64_t Enc = Plan.encodeElement(Plain & MaskW, I, MaskW);
+      uint64_t Phys = Plan.physIndex(I);
+      for (unsigned BIdx = 0; BIdx != ElemBytes; ++BIdx) {
+        OutBytes[static_cast<size_t>(Phys * ElemBytes + BIdx)] =
+            static_cast<uint8_t>((Enc >> (8u * BIdx)) & UINT64_C(0xFF));
+      }
+    }
+    return ConstantDataArray::get(C->getContext(), OutBytes);
+  }
+  uint64_t Count = A->getNumElements();
   IndexedPlan Plan =
       deriveIndexedPlan(Key, Count, ElemBits, AllowPerm, ForceModN);
   SmallVector<Constant *, 16> Elements(Count, nullptr);
@@ -1141,6 +1166,7 @@ struct Policy {
   DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
   DenseMap<Function *, std::unique_ptr<LoopInfo>> LIs;
   bool UseIndexed = false;
+  bool IndexedByteBacked = false;
   bool UseSelectGroup = false;
   unsigned IndexedElemBits = 0;
   uint64_t IndexedElemCount = 0;
@@ -1348,6 +1374,7 @@ struct Policy {
     TopoSelects.clear();
     Bytes = Growth = 0;
     UseIndexed = false;
+    IndexedByteBacked = false;
     UseSelectGroup = false;
     IndexedElemBits = 0;
     IndexedElemCount = 0;
@@ -1623,6 +1650,7 @@ struct Policy {
     TopoSelects.clear();
     Bytes = Growth = 0;
     UseIndexed = false;
+    IndexedByteBacked = false;
     UseSelectGroup = false;
     IndexedElemBits = 0;
     IndexedElemCount = 0;
@@ -1687,6 +1715,20 @@ struct Policy {
     uint64_t ElemCount = 0;
     if (WantIndexed && Copies.empty() && !Loads.empty() &&
         flatElementArray(G.getValueType(), M.getDataLayout(), ElemBits, ElemCount)) {
+      bool ByteBackedScalar = false;
+      if (ElemBits == 8 && M.getDataLayout().isLittleEndian()) {
+        Type *FirstLoadTy = Loads[0]->getType();
+        if (FirstLoadTy->isIntegerTy(16) || FirstLoadTy->isIntegerTy(32) ||
+            FirstLoadTy->isIntegerTy(64)) {
+          unsigned LoadBits = FirstLoadTy->getIntegerBitWidth();
+          unsigned LoadBytes = LoadBits / 8;
+          if (ElemCount % LoadBytes == 0 && ElemCount / LoadBytes >= 2) {
+            ElemBits = LoadBits;
+            ElemCount /= LoadBytes;
+            ByteBackedScalar = true;
+          }
+        }
+      }
       unsigned ElemBytes = ElemBits / 8;
       bool AllOk = true;
       SmallVector<IndexedLoad, 32> Planned;
@@ -1747,6 +1789,7 @@ struct Policy {
         }
         if (Fits) {
           UseIndexed = true;
+          IndexedByteBacked = ByteBackedScalar;
           IndexedElemBits = ElemBits;
           IndexedElemCount = ElemCount;
           IndexedLoads = std::move(Planned);
@@ -2036,7 +2079,9 @@ struct Policy {
           Instructions += 3;
         }
         Value *PermPtr = nullptr;
-        if (WrappedStruct) {
+        if (IndexedByteBacked) {
+          PermPtr = B.CreateInBoundsGEP(ElemTy, Global, {PhysIdx}, "array.p.ptr");
+        } else if (WrappedStruct) {
           PermPtr = B.CreateInBoundsGEP(
               Global->getValueType(), Global,
               {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0), PhysIdx},
@@ -2159,6 +2204,7 @@ struct Policy {
     Added[3] = Instructions;
     Global = nullptr;
     UseIndexed = false;
+    IndexedByteBacked = false;
     UseSelectGroup = false;
     return true;
   }
@@ -2598,6 +2644,7 @@ struct Policy {
     Added[3] = Instructions;
     Global = nullptr;
     UseIndexed = false;
+    IndexedByteBacked = false;
     UseSelectGroup = false;
     return true;
   }

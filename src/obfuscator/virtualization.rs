@@ -6670,4 +6670,79 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn vm_virtualizes_unused_personality_but_skips_actual_eh_functions() {
+        let ir = r#"
+declare i32 @dummy_personality(...)
+declare i32 @may_throw(i32)
+
+define i32 @rust_style_no_eh(i32 %x, i32 %y) personality ptr @dummy_personality {
+entry:
+  %a = xor i32 %x, 1650317971
+  %b = add i32 %a, %y
+  %c = mul i32 %b, 2654435761
+  %d = xor i32 %c, 305419896
+  ret i32 %d
+}
+
+define i32 @real_eh_function(i32 %x) personality ptr @dummy_personality {
+entry:
+  %v = invoke i32 @may_throw(i32 %x)
+       to label %ok unwind label %lpad
+ok:
+  %r = add i32 %v, 1
+  ret i32 %r
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let no_eh = obf.get_function("rust_style_no_eh").unwrap();
+        assert!(no_eh
+            .get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
+            .is_some());
+        let with_eh = obf.get_function("real_eh_function").unwrap();
+        assert!(with_eh
+            .get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
+            .is_none());
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(u32, u32) -> u32;
+            let ref_fn = plain_engine
+                .get_function::<FnTy>("rust_style_no_eh")
+                .unwrap();
+            let obf_fn = obf_engine.get_function::<FnTy>("rust_style_no_eh").unwrap();
+            for (x, y) in [(0, 0), (1, 2), (0x1234_5678, 0x9abc_def0), (u32::MAX, 7)] {
+                assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
+            }
+        }
+    }
 }

@@ -2176,4 +2176,54 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn byte_backed_rust_table_uses_permuted_three_share_indexed_encoding() {
+        // Mirrors rustc's lowering of `static TBL: [u32; 4] = [0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00]`:
+        // constant `[16 x i8]` accessed via `getelementptr [4 x i8]` + `load i32`.
+        let ir = r#"
+            @rust_tbl = internal unnamed_addr constant [16 x i8] c"\44\33\22\11\88\77\66\55\cc\bb\aa\99\00\ff\ee\dd", align 4
+
+            define i32 @lookup_and_xor(i64 %idx, i32 %salt) memory(read) nounwind willreturn {
+            entry:
+                %m = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i8], ptr @rust_tbl, i64 %m
+                %v = load i32, ptr %p, align 4
+                %out = xor i32 %v, %salt
+                ret i32 %out
+            }
+        "#;
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let plain_mod = module.clone();
+            let plain = plain_mod.create_jit_execution_engine(level).unwrap();
+
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 1);
+            assert_eq!(added.indexed_arrays, 1);
+            let ir_text = module.print_to_string().to_string();
+            assert!(
+                !ir_text.contains("array.decode"),
+                "expected xor consumer fusion without array.decode fallback: {ir_text}"
+            );
+            assert!(
+                ir_text.contains("array.p.ptr"),
+                "expected physical permutation on byte-backed Rust table"
+            );
+
+            let encoded = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type LookupFn = unsafe extern "C" fn(u64, u32) -> u32;
+                let ref_fn = plain.get_function::<LookupFn>("lookup_and_xor").unwrap();
+                let obf_fn = encoded.get_function::<LookupFn>("lookup_and_xor").unwrap();
+                for idx in 0u64..8u64 {
+                    for salt in [0u32, 0x1234_5678, 0xffff_ffff] {
+                        assert_eq!(obf_fn.call(idx, salt), ref_fn.call(idx, salt));
+                    }
+                }
+            }
+        }
+    }
 }

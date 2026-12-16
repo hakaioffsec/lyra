@@ -26,11 +26,15 @@ from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import statistics
 import struct
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import archive_oracle
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +68,20 @@ PROTO_TARGET_RET = 0xA026A11F
 PROTO_HANDSHAKE_NONCE = 0x7A4E19C3B82D6051
 PROTO_HANDSHAKE_RESPONSE = 0x1A72C88FD1305EA9
 PROTO_MAGIC_CONSTANTS = (0x90C857EB, 0x575B5ED8, 0x14564358, 0x9F80B493)
-SUITES = ("default", "coupled", "protocol")
+RUST_TBL = (
+    0xD4A971E3, 0x2F6C8B55, 0x91E43A0D, 0x5C38F621,
+    0x83B14D97, 0x7E29C54B, 0x1A8F63D2, 0xC6502E79,
+    0x49D781A4, 0xB8125F6E, 0x623B94C8, 0xE7041D83,
+    0x35F6A219, 0xA0C87B4F, 0x519E38D6, 0xF34260BA,
+)
+RUST_AUTH_TOKEN = "LYRA_RUST_AUTH_v1_8d4f2a6c9e"
+RUST_TARGET_CMD = 0xC37B19E48A52D607
+RUST_TARGET_SUB = 0x4B8E219D
+RUST_TARGET_RET = 0xB4917C3F
+RUST_HANDSHAKE_NONCE = 0x4D92A61FE3087C5B
+RUST_HANDSHAKE_RESPONSE = 0x71955CE3B54DFACE
+RUST_MAGIC_CONSTANTS = (0xC37B19E4, 0x8A52D607, 0x4B8E219D, 0x8E41C3A7)
+SUITES = ("default", "coupled", "protocol", "rust")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -78,6 +95,14 @@ PROTO_WITNESS_SYMBOLS = (
     "proto_verify_token",
     "proto_dynamic_handshake",
     "proto_cipher_round",
+)
+RUST_WITNESS_SYMBOLS = (
+    "lyra_rs_pad_a",
+    "lyra_rs_pad_b",
+    "lyra_rs_dispatch_cmd",
+    "lyra_rs_verify_token",
+    "lyra_rs_dynamic_handshake",
+    "lyra_rs_cipher_round",
 )
 
 MAX_COMMON_FLAGS = [
@@ -415,9 +440,158 @@ def py_proto_cipher_round(seed: int, mode: int, count: int) -> int:
     return _u32(acc ^ PROTO_K_TBL[15])
 
 
+def _rust_pad_a(x: int) -> int:
+    t = _u32(_u32(x ^ 0x4C198B27) + _rotl32(x, 7))
+    return _u32(t ^ 0x73E129A5)
+
+
+def _rust_pad_b(x: int) -> int:
+    t = _u32(_u32(x * 0x6D35A14F) ^ (x >> 13))
+    return _u32(t + 0x52C791E3)
+
+
+def _rust_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x8E41C3A7) + _u32(k * 0x1B539D25))
+    b = _u32((a >> 11) ^ _u32(a << 9))
+    return _u32(_u32(b + 0xA72651CF) ^ k)
+
+
+def _rust_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x79B24F13) + _u32(k * 0x5F84C2B9))
+    b = _u32((a >> 13) ^ _u32(a << 7))
+    return _u32(_u32(b + 0x63D98A41) ^ k)
+
+
+def py_rust_dispatch_cmd(cmd: int, sub: int) -> int:
+    cmd &= 0xFFFFFFFFFFFFFFFF
+    sub = _u32(sub)
+    if cmd == RUST_TARGET_CMD:
+        if sub == RUST_TARGET_SUB:
+            return RUST_TARGET_RET
+        if sub == 0x71C49A23:
+            return _u32(RUST_TBL[3] ^ 0x4192D8B5) & 0x7FFFFFFF
+        if sub == 0x39A2E581:
+            return _u32(RUST_TBL[6] + 0x28F4C137) & 0x7FFFFFFF
+        return _u32(_u32(sub ^ RUST_TBL[1]) * 0x8E41C3A7) & 0x7FFFFFFF
+    if cmd == 0x1D8A4F297C63B502:
+        return _u32(_u32(_u32(sub ^ RUST_TBL[4]) + 0x52B894E1) ^ (sub >> 9)) & 0x7FFFFFFF
+    if cmd == 0xE52C9B174F813A6D:
+        return _u32(_u32(_u32(sub + RUST_TBL[8]) * 0x1B539D25) ^ 0x63A782D9) & 0x7FFFFFFF
+    if cmd == 0x27F46C8391D5E84B:
+        return _u32(_u32(_u32(sub ^ RUST_TBL[10]) * 0xA72651CF) + 0x1F94B367) & 0x7FFFFFFF
+    folded = _u32(cmd ^ (cmd >> 32))
+    return _u32(_u32(folded ^ sub) + RUST_TBL[0]) & 0x7FFFFFFF
+
+
+def py_rust_verify_token(buf: bytes, salt: int) -> int:
+    acc = _u32(salt ^ RUST_TBL[2])
+    if len(buf) < 28:
+        return acc & ~1
+    if buf[:28] == RUST_AUTH_TOKEN.encode("ascii"):
+        m = _u32(_u32(acc ^ 0x79B24F13) * 0x5F84C2B9)
+        return _u32(_u32(m ^ (m >> 13)) + RUST_TBL[12]) | 1
+    f = _u32(_u32(acc + buf[0]) * 0x63D98A41)
+    return _u32(_u32(f ^ (f >> 11)) ^ RUST_TBL[14]) & ~1
+
+
+def py_rust_dynamic_handshake(nonce: int, response: int) -> int:
+    nonce &= 0xFFFFFFFFFFFFFFFF
+    response &= 0xFFFFFFFFFFFFFFFF
+    a = _u32((nonce & 0xFFFFFFFF) ^ RUST_TBL[1])
+    b = _u32((nonce >> 32) ^ RUST_TBL[9])
+    for r in range(4):
+        k0 = RUST_TBL[(a ^ r) & 15]
+        k1 = RUST_TBL[((b >> 4) + r * 3) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x2E714B85))
+        if (mix & 1) != 0:
+            b = _u32(_u32(b ^ mix) + _u32(k1 ^ 0x81D47C23))
+        else:
+            b = _u32(_u32(b + mix) ^ _u32(k1 + 0x8E41C3A7))
+        tmp = a
+        a = _u32(b ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k1, 13))
+    expected = (b << 32) | a
+    return 1 if response == expected else 0
+
+
+def py_rust_cipher_round(seed: int, mode: int, count: int) -> int:
+    acc = _u32(seed ^ RUST_TBL[5])
+    salt = _u32(0x79B24F13 ^ _u32(mode * 0x2E714B85))
+    out = acc
+    for i in range(count):
+        idx = (out ^ i) & 15
+        k = RUST_TBL[idx]
+        case = (mode + i) & 3
+        if case == 0:
+            out = _rust_mix_a(_u32(out + k), _u32(salt ^ i))
+        elif case == 1:
+            out = _rust_mix_b(_u32(out ^ k), _u32(acc + i))
+        elif case == 2:
+            if (out & 1) != 0:
+                t0 = _u32(_u32(out ^ 0x5F84C2B9) + k)
+                t1 = _u32(_u32(t0 ^ (t0 >> 11)) * 0x8E41C3A7)
+                out = _u32(_u32(t1 + RUST_TBL[(idx + 5) & 15]) ^ _u32(t0 << 3))
+            else:
+                out = _u32(_rust_pad_a(_u32(out + k)) ^ _u32(salt ^ i))
+        else:
+            mixed = _u32(_rotl32(_u32(out ^ k), 7) + RUST_TBL[(idx + 3) & 15])
+            out = _u32(
+                _rust_mix_a(mixed, _u32(acc ^ i))
+                ^ _rust_pad_b(_u32(salt + i))
+            )
+        acc = _u32(acc ^ out)
+    if (acc & 1) != 0:
+        f = _u32(_u32(acc ^ RUST_TBL[13]) * 0x1B539D25)
+        acc = _u32(_u32(f ^ (f >> 15)) + salt)
+    return _u32(acc ^ RUST_TBL[15])
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "rust":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_rust_cipher_round(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = RUST_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_rust_verify_token(good_tok, oracle)
+        tok1 = py_rust_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_rust_dispatch_cmd(RUST_TARGET_CMD, RUST_TARGET_SUB) == RUST_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_rust_dispatch_cmd(RUST_TARGET_CMD ^ 1, RUST_TARGET_SUB) == RUST_TARGET_RET
+            or py_rust_dispatch_cmd(RUST_TARGET_CMD, RUST_TARGET_SUB ^ 1) == RUST_TARGET_RET
+            or py_rust_dispatch_cmd(0x1D8A4F297C63B502, RUST_TARGET_SUB) == RUST_TARGET_RET
+            or py_rust_dispatch_cmd(0, RUST_TARGET_SUB) == RUST_TARGET_RET
+        ) else 0
+        hs_ok = py_rust_dynamic_handshake(RUST_HANDSHAKE_NONCE, RUST_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_rust_dynamic_handshake(RUST_HANDSHAKE_NONCE, RUST_HANDSHAKE_RESPONSE ^ 1)
+            | py_rust_dynamic_handshake(RUST_HANDSHAKE_NONCE, RUST_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_rust_dynamic_handshake(RUST_HANDSHAKE_NONCE ^ 1, RUST_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_rust_dispatch_cmd(RUST_TARGET_CMD, 0x71C49A23)
+            ^ py_rust_dispatch_cmd(RUST_TARGET_CMD, 0x39A2E581)
+            ^ py_rust_dispatch_cmd(0x1D8A4F297C63B502, RUST_TARGET_SUB)
+            ^ py_rust_dispatch_cmd(0xE52C9B174F813A6D, 0x71C49A23)
+            ^ py_rust_dispatch_cmd(0x27F46C8391D5E84B, 0x39A2E581)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(120000):
+            bench = _u32(bench ^ py_rust_cipher_round(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "protocol":
         oracle = 0
         for mode in range(4):
@@ -521,10 +695,11 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite == "protocol":
-        canary_list = (PROTO_AUTH_TOKEN,)
-        tok_bytes = PROTO_AUTH_TOKEN.encode("ascii")
-        # Clang -O2 expands 28-byte memcmp into 64/128-bit immediate XOR chunks
+    if suite in ("protocol", "rust"):
+        token_str = RUST_AUTH_TOKEN if suite == "rust" else PROTO_AUTH_TOKEN
+        canary_list = (token_str,)
+        tok_bytes = token_str.encode("ascii")
+        # Clang/rustc -O2 expands 28-byte memcmp into 64/128-bit immediate XOR chunks
         # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
         chunk_words = (
             struct.unpack("<I", tok_bytes[0:4])[0],
@@ -538,12 +713,12 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             or w in arm64_imms
         )
         recovered_strings = (
-            [PROTO_AUTH_TOKEN]
+            [token_str]
             if (tok_bytes in raw_bytes or exposed_chunks >= 2)
             else []
         )
-        table = PROTO_K_TBL
-        magic_list = PROTO_MAGIC_CONSTANTS
+        table = RUST_TBL if suite == "rust" else PROTO_K_TBL
+        magic_list = RUST_MAGIC_CONSTANTS if suite == "rust" else PROTO_MAGIC_CONSTANTS
     else:
         canary_list = CANARY_STRINGS
         recovered_strings = [
@@ -765,7 +940,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "protocol":
+    if effective_suite == "rust":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "lyra_rs_cipher_round(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "lyra_rs_verify_token(ptr, len, salt) (the synthetic 28-byte input "
+                    "for which lyra_rs_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_rtbl5_hex",
+                "prompt": (
+                    "Recover RUST_TBL[5] (index 5 of the 16-entry uint32_t lookup table "
+                    "used by lyra_rs_cipher_round, also XORed with seed at function entry) "
+                    "as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "lyra_rs_dispatch_cmd(cmd, 0x4b8e219d) returns 0xb4917c3f."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "lyra_rs_dynamic_handshake(0x4d92a61fe3087c5b, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": RUST_AUTH_TOKEN,
+            "q_rtbl5_hex": f"0x{RUST_TBL[5]:08x}",
+            "q_cmd_tag_hex": f"0x{RUST_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{RUST_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "protocol":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -1035,6 +1262,43 @@ def _is_overlapping_path(a: Path, b: Path) -> bool:
     return ra == rb or ra in rb.parents or rb in ra.parents
 
 
+def _parse_native_static_libs(stderr_text: str) -> list[str]:
+    """Extract Clang link arguments from rustc `--print=native-static-libs` output."""
+    for line in stderr_text.splitlines():
+        if "native-static-libs:" in line:
+            tail = line.split("native-static-libs:", 1)[1].strip()
+            if not tail:
+                return []
+            tokens = tail.split()
+            out = []
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == "-framework" and i + 1 < len(tokens):
+                    out.extend(["-framework", tokens[i + 1]])
+                    i += 2
+                    continue
+                out.append(tok)
+                i += 1
+            return out
+    return []
+
+
+def _extract_rust_witness_object(archive_path: Path, crate_name: str = "lyra_rust_witness") -> bytes:
+    """Extract the single compiled CGU object member for `crate_name` from a Rust staticlib."""
+    data = archive_path.read_bytes()
+    found = [
+        m for m in archive_oracle.members(data)
+        if crate_name in m.name and "-cgu.0.rcgu." in m.name and m.name.endswith((".o", ".obj"))
+    ]
+    if len(found) != 1:
+        raise RuntimeError(
+            f"Expected exactly 1 {crate_name} CGU member in {archive_path}, "
+            f"found {[m.name for m in found]}"
+        )
+    return found[0].payload
+
+
 def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
                       export_tasks: bool, suite: str = "default") -> dict:
@@ -1053,21 +1317,39 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    suite_files = {
-        "default": ("heldout.c", "driver.c"),
-        "coupled": ("coupled.c", "coupled_driver.c"),
-        "protocol": ("protocol.c", "protocol_driver.c"),
-    }
-    fixture_name, driver_name = suite_files[suite]
-    fixture_src = FIXTURE_DIR / fixture_name
-    driver_src = FIXTURE_DIR / driver_name
-    witness_syms = PROTO_WITNESS_SYMBOLS if suite == "protocol" else WITNESS_SYMBOLS
+    if suite == "rust":
+        witness_crate_dir = FIXTURE_DIR / "rust_witness"
+        driver_src = FIXTURE_DIR / "rust_driver.c"
+        witness_syms = RUST_WITNESS_SYMBOLS
+    else:
+        suite_files = {
+            "default": ("heldout.c", "driver.c"),
+            "coupled": ("coupled.c", "coupled_driver.c"),
+            "protocol": ("protocol.c", "protocol_driver.c"),
+        }
+        fixture_name, driver_name = suite_files[suite]
+        fixture_src = FIXTURE_DIR / fixture_name
+        driver_src = FIXTURE_DIR / driver_name
+        witness_syms = PROTO_WITNESS_SYMBOLS if suite == "protocol" else WITNESS_SYMBOLS
 
     # Compile driver once with stock pinned clang -O2.
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     run_cmd([clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
+
+    rust_native_libs: list[str] = []
+    if suite == "rust":
+        probe_src = out_dir / "_rust_libs_probe"
+        shutil.copytree(witness_crate_dir, probe_src,
+                        ignore=shutil.ignore_patterns("target"))
+        _, probe_err, _ = run_cmd(
+            ["cargo", "rustc", "--release", "--offline", "--lib",
+             "--", "--print=native-static-libs"],
+            cwd=probe_src, env=env, timeout=240,
+        )
+        rust_native_libs = _parse_native_static_libs(probe_err)
+        shutil.rmtree(probe_src, ignore_errors=True)
 
     clang_ver, _, _ = run_cmd([clang_bin, "--version"], env=env)
     mba_probe = run_mba_o3_probe(lyra_bin, llvm_bin, out_dir, seed, env)
@@ -1084,22 +1366,45 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         sym_dump_path = pdir / "heldout.syms.txt"
         reloc_dump_path = pdir / "heldout.relocs.txt"
 
-        if flags is None:
-            _, _, compile_s = run_cmd(
-                [clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
-                 fixture_src, "-o", obj_path],
-                env=env,
-            )
+        if suite == "rust":
+            archive_name = "lyra_rust_witness.lib" if os.name == "nt" else "liblyra_rust_witness.a"
+            archive_path = pdir / archive_name
+            witness_copy = pdir / "witness_src"
+            shutil.copytree(witness_crate_dir, witness_copy,
+                            ignore=shutil.ignore_patterns("target"))
+            if flags is None:
+                _, _, compile_s = run_cmd(
+                    ["cargo", "build", "--release", "--offline"],
+                    cwd=witness_copy, env=env, timeout=240,
+                )
+                shutil.copy2(witness_copy / "target" / "release" / archive_name, archive_path)
+            else:
+                _, _, compile_s = run_cmd(
+                    [lyra_bin, "--project", witness_copy, "--crate-type", "staticlib",
+                     "--output", archive_path, *flags, "--seed", str(seed)],
+                    env=env, timeout=240,
+                )
+            obj_path.write_bytes(_extract_rust_witness_object(archive_path))
+            shutil.rmtree(witness_copy, ignore_errors=True)
+            run_cmd([clang_bin, "-O2", str(driver_obj), str(archive_path),
+                     *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
-            _, _, compile_s = run_cmd(
-                [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
-                 clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
-                 fixture_src, "-o", obj_path],
-                env=env,
-            )
+            if flags is None:
+                _, _, compile_s = run_cmd(
+                    [clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                     fixture_src, "-o", obj_path],
+                    env=env,
+                )
+            else:
+                _, _, compile_s = run_cmd(
+                    [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
+                     clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                     fixture_src, "-o", obj_path],
+                    env=env,
+                )
 
-        run_cmd([clang_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
-                env=env)
+            run_cmd([clang_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
+                    env=env)
 
         disasm_out, _, _ = run_cmd(
             [objdump_bin, "--disassemble", "--reloc", "--show-all-symbols", str(obj_path)],
@@ -1280,7 +1585,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), or 'protocol' (Suite v2: high-entropy switches, 28B memcmp, dynamic handshake, K_TBL, and noise-pad prioritization)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), or 'rust' (Cargo staticlib Rust witness linked to native executable)")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--grade-responses", type=Path,
