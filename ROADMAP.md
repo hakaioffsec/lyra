@@ -126,9 +126,9 @@ measured costs for each addition.
   rustc. Preserve exceptions/RAII, RTTI/virtual calls, constructors, TLS,
   COMDAT/inline identity and shared-library ABI boundaries across added targets.
 - Exact function include/exclude controls, versioned JSON pass profiles, and
-  built-in curated `--preset` bundles (`balanced`, `max-advanced`, `max-nonlinear`,
-  `vm-hardened`) now share the Rust, C/C++, CMake (`lyra cmake`), and textual-IR
-  pipeline. Selection only restricts existing eligibility; it does not add a
+  built-in curated `--preset` bundles (`balanced`, `balanced-vm`, `max-advanced`,
+  `max-nonlinear`, `vm-hardened`) now share the Rust, C/C++, CMake (`lyra cmake`),
+  and textual-IR pipeline. Selection only restricts existing eligibility; it does not add a
   stage or a stable custom Rust attribute API. Keep exclusion boundaries and
   profile/CLI equivalence when extending policy.
 - Ordinary Clang PCH creation/consumption supports native C/C++ and CMake
@@ -1532,6 +1532,71 @@ establishes source-reuse clearance for external files.
       restriction attributes due to volatile scrub semantics, and encoded
       tables/keys remain algebraically recoverable given sufficient white-box
       analysis budget.
+- **Loop-aware hybrid VM (`--vm-skip-loops`, `--preset balanced-vm`) and VM
+  interpreter throughput optimization (Tier 18, Part 1):**
+  - *Problem addressed:* Tier 17 showed a sharp runtime cliff between
+    `preset-balanced` (`~2x–3.5x`, no VM) and `preset-vm-hardened` /
+    `max-nonlinear` (`~63x–113x` when hot inner loops such as
+    `proto_cipher_round` or `heldout_state_machine` are virtualized).
+  - *Changes:*
+    1. **Transitive loop-aware VM exclusion (`--vm-skip-loops`, requiring
+       `--virtualize`):** Adds `lyra_collect_loop_hot_functions` in
+       `virtualization.cpp` using LLVM `DominatorTree` and `LoopInfo` to
+       identify every defined function containing a natural CFG loop and the
+       transitive direct-callee closure of all `CallBase` sites inside natural
+       loops (leaving cold callees invoked only outside loops eligible).
+       Skipped functions report `"loop_function"` / `skipped_loop_functions` in
+       `LYRA_COVERAGE` and never consume the 4-function VM budget.
+    2. **Curated hybrid preset (`--preset balanced-vm`):** Combines every pass
+       in `balanced` with full opaque-dispatch VM virtualization
+       (`--virtualize`, `--vm-superinstructions`, `--vm-handler-diversify`,
+       `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`,
+       `--vm-skip-loops`), without control-flow flattening or indirect branches,
+       so hot data loops stay native while loop-free dispatch, authentication,
+       and unrolled handshake functions receive full VM protection.
+    3. **VM interpreter throughput cleanup (`virtualization.cpp`):** Unrolls
+       the Kogge-Stone A2B carry network with constant shifts inside shared
+       per-pool `vm.commit.add.<pool>` blocks (and `<= 16`-bit widths) while
+       keeping inline `SuperDag` conversions compact within the 6,144-instruction
+       budget; shares `Idx * RegMul` between `BeginWriteB` and `CommitBlind` in
+       `vm.commit.<pool>`; and widens `TagCheckMask` from `31` to `255` while
+       preserving the seeded `5..20` early first-check window so short
+       invocations are still integrity-checked while loops incur 8x fewer
+       full-pool scans.
+  - *Measured costs & deterministic verification (seed 42, 5-run medians vs
+    `no-passes`, exact native oracle pass on every profile):*
+    - **macOS ARM64:**
+      - `default`: `preset-balanced` `15.01 ms` (`3.06x`, `7,588 B`),
+        `preset-balanced-vm` `15.82 ms` (`3.22x`, `24,976 B`, 1 VM / 4 loop skips),
+        `vm-skip-loops` `4.91 ms` (`1.00x`, `11,617 B`), `preset-vm-hardened`
+        `464.69 ms` (`94.60x`, down `-9.2%` from `511.90 ms`, `62,916 B` vs
+        `63,496 B` baseline).
+      - `coupled`: `preset-balanced` `15.69 ms` (`3.20x`, `6,600 B`),
+        `preset-balanced-vm` `15.90 ms` (`3.25x`, `26,836 B`, 1 VM / 4 loop skips),
+        `vm-skip-loops` `5.38 ms` (`1.10x`, `12,029 B`), `preset-vm-hardened`
+        `462.51 ms` (`94.43x`, `65,924 B`).
+      - `protocol`: `preset-balanced` `16.89 ms` (`3.16x`, `11,924 B`),
+        `preset-balanced-vm` `17.53 ms` (`3.28x`, `63,024 B`, **31x faster**
+        than `preset-vm-hardened` while virtualizing all 3 control/auth/handshake
+        functions `proto_dispatch_tag`, `proto_verify_token`,
+        `proto_dynamic_handshake` and keeping 5 loop/in-loop functions native),
+        `vm-skip-loops` `5.25 ms` (`0.98x`, `34,840 B`), `preset-vm-hardened`
+        `543.35 ms` (`101.66x`, down `-8.4%` from `593.05 ms`, `86,004 B`).
+    - **Linux x86-64 static ELF `protocol` (Docker `linux/amd64`):**
+      `preset-balanced` `52.19 ms` (`1.78x`, `11,240 B`), `preset-balanced-vm`
+      `82.33 ms` (`2.81x`, `57,535 B`, **22.5x faster** than
+      `preset-vm-hardened`), `vm-skip-loops` `31.65 ms` (`1.08x`, `28,520 B`),
+      `preset-vm-hardened` `1,854.71 ms` (`63.28x`, `86,312 B`), `max-nonlinear`
+      `1,859.83 ms` (`63.46x`, `88,146 B`).
+    - **Evidence limits:** `--vm-skip-loops` tracks intra-module direct
+      `CallBase` targets inside natural CFG loops; functions invoked exclusively
+      through indirect function pointers inside a loop or across separate
+      translation units without LTO are not classified as in-loop callees.
+      Native loop bodies remain unvirtualized under `balanced-vm`, so
+      table/loop secrets inside hot loops rely on native passes (`--array-encode-indexed`,
+      `--mba-advanced`, `--constant-blind`, `--opaque-symbols`) rather than VM
+      protection; blinded multi-model LLM evaluation of `preset-balanced-vm` and
+      optimized `preset-vm-hardened` is pending in the Tier 18 evaluation run.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

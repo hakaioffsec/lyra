@@ -282,7 +282,13 @@ fn main() -> Result<()> {
     }
     if args.passes.virtualize {
         passes.push(if args.passes.vm_opaque_dispatch {
-            "VM Virtualization (opaque dispatch)"
+            if args.passes.vm_skip_loops {
+                "VM Virtualization (opaque dispatch, skip loops)"
+            } else {
+                "VM Virtualization (opaque dispatch)"
+            }
+        } else if args.passes.vm_skip_loops {
+            "VM Virtualization (skip loops)"
         } else {
             match (
                 args.passes.vm_superinstructions,
@@ -1177,7 +1183,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, vm_skip_loops={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1193,6 +1199,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.vm_handler_nonlinear,
         flags.vm_keyed_bytecode,
         flags.vm_opaque_dispatch,
+        flags.vm_skip_loops,
         flags.function_clone,
         flags.function_merge,
         flags.function_merge_heterogeneous,
@@ -1586,6 +1593,7 @@ mod tests {
             "--vm-handler-diversify",
             "--vm-keyed-bytecode",
             "--vm-opaque-dispatch",
+            "--vm-skip-loops",
             "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
@@ -1616,6 +1624,7 @@ mod tests {
                 && parsed.vm_handler_diversify
                 && parsed.vm_keyed_bytecode
                 && parsed.vm_opaque_dispatch
+                && parsed.vm_skip_loops
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed

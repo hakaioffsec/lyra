@@ -398,6 +398,7 @@ mod tests {
         let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
         for preset in [
             Preset::Balanced,
+            Preset::BalancedVm,
             Preset::MaxAdvanced,
             Preset::MaxNonlinear,
             Preset::VmHardened,

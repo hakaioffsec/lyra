@@ -325,7 +325,7 @@ lyra cc --string-enc --constant-blind --seed 42 -- `
 For a CMake project, your `CMakeLists.txt` does **not** need any Lyra-specific
 changes. The fastest way (on Linux, macOS, or Windows VS x64 PowerShell) is the
 built-in **`lyra cmake`** driver with a curated **`--preset`** (`balanced`,
-`max-advanced`, `max-nonlinear`, or `vm-hardened`):
+`balanced-vm`, `max-advanced`, `max-nonlinear`, or `vm-hardened`):
 
 ```sh
 lyra cmake --source . --build build --preset balanced --seed 42
@@ -548,11 +548,15 @@ constant pools through keyed tables, fold loop-free non-trivial 32/64-bit consta
 equality comparisons and `switch` cases through a 512-bit RSA trapdoor point function on
 supported 64-bit targets (discarding compile-time prime factors `p` and `q`; narrow or
 small constants retain the 7-step Klimov-Shamir bijection or standard `SwitchCase`),
-share per-pool dynamically blinded Boolean and additive-to-Boolean
+share per-pool dynamically blinded Boolean and unrolled additive-to-Boolean
 register-commit blocks, and mix periodic
 invocation-keyed nonlinear integrity checks over both register and nonce storage into
 dispatch and rolling write-mask state (with volatile stack scrubbing on effectful
 returns and pure loops on `memory(none)` functions).
+Add `--vm-skip-loops` (requiring `--virtualize`, bundled into `--preset balanced-vm`)
+to keep functions containing natural CFG loops and their transitive direct in-loop
+callees native while still virtualizing loop-free control, dispatch, authentication,
+and unrolled handshake functions.
 These are VM modifiers, not extra passes; unproven operands stay on ordinary
 handlers, and code-size, retention, and runtime effects depend on the workload.
 None of these modifiers guarantee runtime secrecy or prevent white-box emulation.

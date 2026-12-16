@@ -79,6 +79,7 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_virtualization(
         &mut self,
         superinstructions: bool,
@@ -86,6 +87,7 @@ impl<'ctx> Obfuscator<'ctx> {
         keyed_bytecode: bool,
         handler_nonlinear: bool,
         opaque_dispatch: bool,
+        skip_loops: bool,
     ) -> Result<()> {
         virtualization::apply(
             self.context,
@@ -95,6 +97,7 @@ impl<'ctx> Obfuscator<'ctx> {
             keyed_bytecode,
             handler_nonlinear,
             opaque_dispatch,
+            skip_loops,
         )?;
         Ok(())
     }
