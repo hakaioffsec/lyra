@@ -17,8 +17,10 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/NoFolder.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
@@ -39,11 +41,14 @@ struct PointFunctionStats {
   uint64_t functions_transformed;
   uint64_t sites_transformed;
   uint64_t instructions_added;
+  uint64_t dyn_eq_sites_transformed;
 };
 
 constexpr unsigned kMaxSitesPerFunc = 8;
 constexpr unsigned kMaxSitesPerModule = 16;
 constexpr unsigned kMaxSwitchCasesPerInst = 4;
+constexpr unsigned kMaxDynEqSitesPerFunc = 4;
+constexpr unsigned kMaxDynEqSitesPerModule = 8;
 
 static bool supportedTarget(const Module &M) {
   const StringRef Arch = M.getTargetTriple().getArchName();
@@ -426,6 +431,514 @@ static void rewriteMultiWordOrTree(Module &M, Function *MemEqFn,
   }
 }
 
+struct DynBoolPair {
+  Value *A;
+  Value *B;
+};
+
+struct DynPack64Match {
+  Value *Lo32 = nullptr;
+  Value *Hi32 = nullptr;
+  SmallVector<Instruction *, 4> Dead;
+};
+
+static bool matchDynPack64(Value *V, BasicBlock *CmpBB, DynPack64Match &Out) {
+  auto *Pack = dyn_cast<BinaryOperator>(V);
+  if (!Pack || !Pack->hasOneUse() || Pack->getParent() != CmpBB)
+    return false;
+  if (Pack->getOpcode() != Instruction::Or &&
+      Pack->getOpcode() != Instruction::Add)
+    return false;
+  if (!Pack->getType()->isIntegerTy(64))
+    return false;
+  for (unsigned Order = 0; Order != 2; ++Order) {
+    Value *LoCand = Pack->getOperand(Order);
+    Value *HiCand = Pack->getOperand(1 - Order);
+    auto *LoZ = dyn_cast<ZExtInst>(LoCand);
+    if (!LoZ || !LoZ->hasOneUse() || LoZ->getParent() != CmpBB ||
+        !LoZ->getOperand(0)->getType()->isIntegerTy(32))
+      continue;
+    auto *HiShl = dyn_cast<BinaryOperator>(HiCand);
+    if (!HiShl || !HiShl->hasOneUse() || HiShl->getParent() != CmpBB ||
+        HiShl->getOpcode() != Instruction::Shl)
+      continue;
+    auto *Amt = dyn_cast<ConstantInt>(HiShl->getOperand(1));
+    if (!Amt || !Amt->equalsInt(32))
+      continue;
+    auto *HiZ = dyn_cast<ZExtInst>(HiShl->getOperand(0));
+    if (!HiZ || !HiZ->hasOneUse() || HiZ->getParent() != CmpBB ||
+        !HiZ->getOperand(0)->getType()->isIntegerTy(32))
+      continue;
+    Out.Lo32 = LoZ->getOperand(0);
+    Out.Hi32 = HiZ->getOperand(0);
+    Out.Dead.assign({Pack, HiShl, HiZ, LoZ});
+    return true;
+  }
+  return false;
+}
+
+// Tier 21 non-VM branchless multi-limb nonlinear dynamic equality hardening.
+// Replaces loop-free dynamic `icmp eq/ne` on i32/i64 outside VM/runtime/startup
+// functions with pure register-only (`memory(none)`) evaluation:
+//   1) Decomposes single-use 64-bit `(zext(hi32) << 32) | zext(lo32)` packers
+//      and absorbs single-use in-block `xor`/`add`/`sub` 32-bit limb producers
+//      (using 32-bit masked Kogge-Stone SecAdd for `add`/`sub`) so neither the
+//      packed 64-bit value nor its 32-bit limbs ever materialize in plaintext.
+//   2) 4-way cross-masks shares and cross-rotates 32-bit limbs via `fshl.i32`
+//      by a runtime-dynamic odd bit count derived from opaque barriers + A-shares.
+//   3) Evaluates non-Goubin `(a|b)+R` / `(a&b)+R` affine scaling + 2-round
+//      Klimov-Shamir + xorshift + odd-mul bijection with cross-limb `Sym0`
+//      entanglement and opaque-barriered branchless `((zext(D32)-1)>>63)`.
+static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
+                                      unsigned DynSiteId, MDNode *MarkerNode) {
+  LLVMContext &C = M.getContext();
+  IntegerType *I16 = Type::getInt16Ty(C);
+  IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
+  BasicBlock *CmpBB = Cmp->getParent();
+  unsigned W = cast<IntegerType>(Cmp->getOperand(0)->getType())->getBitWidth();
+
+  Instruction *Anchor = Cmp->getPrevNode();
+  IRBuilder<NoFolder> B(Cmp);
+  B.SetCurrentDebugLocation(Cmp->getDebugLoc());
+
+  lyra::PfCsprng Rng =
+      lyra::PfCsprng::derive("lyra.pf.dyneq.v1", Seed, DynSiteId, W);
+
+  auto WidthMask = [](unsigned Bits) -> uint64_t {
+    return Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
+  };
+  auto RandOdd = [&](unsigned Bits, uint64_t Fallback) -> uint64_t {
+    uint64_t Mask = WidthMask(Bits);
+    uint64_t V = (Rng.nextU64() | UINT64_C(1)) & Mask;
+    return V == 1 ? (Fallback & Mask) : V;
+  };
+  auto MakeBar32 = [&](Value *V, const Twine &Name) -> CallInst * {
+    FunctionType *BarTy = FunctionType::get(I32, {I32}, false);
+    InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", false);
+    CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Name);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(Attribute::WillReturn);
+    return CI;
+  };
+  auto MakeBar64 = [&](Value *V, const Twine &Name) -> CallInst * {
+    FunctionType *BarTy = FunctionType::get(I64, {I64}, false);
+    InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", false);
+    CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Name);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(Attribute::WillReturn);
+    return CI;
+  };
+
+  uint64_t RootConst0 = Rng.nextU64();
+  Value *MaskState = MakeBar64(ConstantInt::get(I64, RootConst0), "pf.deq.r0");
+  auto NextMask32 = [&]() -> Value * {
+    uint64_t StepMul = RandOdd(64, 3);
+    uint64_t StepAdd = Rng.nextU64() | UINT64_C(1);
+    MaskState = B.CreateAdd(
+        B.CreateMul(MaskState, ConstantInt::get(I64, StepMul), "pf.deq.msm"),
+        ConstantInt::get(I64, StepAdd), "pf.deq.ms");
+    return B.CreateTrunc(
+        B.CreateXor(
+            MaskState,
+            B.CreateLShr(MaskState, ConstantInt::get(I64, 29), "pf.deq.msh"),
+            "pf.deq.mx"),
+        I32, "pf.deq.m32");
+  };
+
+  auto SecAnd32 = [&](DynBoolPair X, DynBoolPair Y) -> DynBoolPair {
+    Value *R = NextMask32();
+    Value *T0 = B.CreateXor(R, B.CreateAnd(X.A, Y.A, "pf.sa.aa"), "pf.sa.0");
+    Value *T1 = B.CreateXor(T0, B.CreateAnd(X.A, Y.B, "pf.sa.ab"), "pf.sa.1");
+    Value *T2 = B.CreateXor(T1, B.CreateAnd(X.B, Y.A, "pf.sa.ba"), "pf.sa.2");
+    Value *OutA = B.CreateXor(T2, B.CreateAnd(X.B, Y.B, "pf.sa.bb"), "pf.sa.a");
+    return {OutA, R};
+  };
+
+  // Masked 32-bit Kogge-Stone addition (SecAdd): returns Boolean shares (SA, SB)
+  // with SA ^ SB == U + V (mod 2^32) without ever materializing U + V.
+  auto EmitMaskedAdd32 = [&](Value *U, Value *V) -> DynBoolPair {
+    Value *RU = NextMask32();
+    Value *RV = NextMask32();
+    DynBoolPair UX{B.CreateXor(U, RU, "pf.ka.ua"), RU};
+    DynBoolPair VX{B.CreateXor(V, RV, "pf.ka.va"), RV};
+    DynBoolPair P0{B.CreateXor(UX.A, VX.A, "pf.ka.p0a"),
+                   B.CreateXor(UX.B, VX.B, "pf.ka.p0b")};
+    DynBoolPair P = P0;
+    DynBoolPair G = SecAnd32(UX, VX);
+    for (unsigned D : {1u, 2u, 4u, 8u, 16u}) {
+      Value *DC = ConstantInt::get(I32, D);
+      DynBoolPair GSh{B.CreateShl(G.A, DC, "pf.ka.gsa"),
+                      B.CreateShl(G.B, DC, "pf.ka.gsb")};
+      DynBoolPair PG = SecAnd32(P, GSh);
+      G = {B.CreateXor(G.A, PG.A, "pf.ka.ga"),
+           B.CreateXor(G.B, PG.B, "pf.ka.gb")};
+      if (D < 16u) {
+        DynBoolPair PSh{B.CreateShl(P.A, DC, "pf.ka.psa"),
+                        B.CreateShl(P.B, DC, "pf.ka.psb")};
+        P = SecAnd32(P, PSh);
+      }
+    }
+    Value *One = ConstantInt::get(I32, 1);
+    Value *CarryA = B.CreateShl(G.A, One, "pf.ka.ca");
+    Value *CarryB = B.CreateShl(G.B, One, "pf.ka.cb");
+    Value *ROut = NextMask32();
+    return {B.CreateXor(B.CreateXor(P0.A, CarryA, "pf.ka.sa0"), ROut,
+                        "pf.ka.sa"),
+            B.CreateXor(B.CreateXor(P0.B, CarryB, "pf.ka.sb0"), ROut,
+                        "pf.ka.sb")};
+  };
+
+  SmallVector<Instruction *, 16> DeadInsts;
+  auto SplitLimb32 = [&](Value *Limb, bool AllowAbsorb) -> DynBoolPair {
+    if (AllowAbsorb) {
+      if (auto *BO = dyn_cast<BinaryOperator>(Limb)) {
+        if (BO->hasOneUse() && BO->getParent() == CmpBB) {
+          unsigned Opc = BO->getOpcode();
+          if (Opc == Instruction::Xor || Opc == Instruction::Add ||
+              Opc == Instruction::Sub) {
+            Value *FU = B.CreateFreeze(BO->getOperand(0), "pf.deq.fu");
+            Value *FV = B.CreateFreeze(BO->getOperand(1), "pf.deq.fv");
+            DeadInsts.push_back(BO);
+            if (Opc == Instruction::Xor) {
+              Value *Rm = NextMask32();
+              return {B.CreateXor(FU, Rm, "pf.deq.xa"),
+                      B.CreateXor(FV, Rm, "pf.deq.xb")};
+            }
+            if (Opc == Instruction::Add)
+              return EmitMaskedAdd32(FU, FV);
+            // U - V == ~((~U) + V) mod 2^32.
+            DynBoolPair SubS =
+                EmitMaskedAdd32(B.CreateNot(FU, "pf.deq.nu"), FV);
+            return {B.CreateNot(SubS.A, "pf.deq.sna"), SubS.B};
+          }
+        }
+      }
+    }
+    Value *FX = B.CreateFreeze(Limb, "pf.deq.fx");
+    Value *Rm = NextMask32();
+    return {B.CreateXor(FX, Rm, "pf.deq.pa"), Rm};
+  };
+
+  auto EmitLimbDiff = [&](IntegerType *LimbTy, Value *La, Value *Lb, Value *Ra,
+                          Value *Rb, Value *Ent) -> std::pair<Value *, Value *> {
+    unsigned LW = LimbTy->getBitWidth();
+    uint64_t LMask = WidthMask(LW);
+    Value *RL = B.CreateAdd(
+        B.CreateMul(Ent, ConstantInt::get(LimbTy, RandOdd(LW, 3)),
+                    "pf.deq.rl0"),
+        ConstantInt::get(LimbTy, Rng.nextU64() & LMask), "pf.deq.rl");
+    Value *RR = B.CreateMul(
+        B.CreateXor(Ent, ConstantInt::get(LimbTy, Rng.nextU64() & LMask),
+                    "pf.deq.rr0"),
+        ConstantInt::get(LimbTy, RandOdd(LW, 5)), "pf.deq.rr");
+    Value *S0 =
+        B.CreateMul(Ent, ConstantInt::get(LimbTy, RandOdd(LW, 7)), "pf.deq.s0");
+    Value *S1 = B.CreateXor(
+        S0, B.CreateLShr(S0, ConstantInt::get(LimbTy, LW / 2 - 1), "pf.deq.s1"),
+        "pf.deq.s2");
+    Value *Scale = B.CreateOr(
+        B.CreateMul(S1, ConstantInt::get(LimbTy, RandOdd(LW, 11)), "pf.deq.s3"),
+        ConstantInt::get(LimbTy, 1), "pf.deq.s");
+    Value *MaskM = B.CreateMul(
+        B.CreateXor(Ent, ConstantInt::get(LimbTy, Rng.nextU64() & LMask),
+                    "pf.deq.m0"),
+        ConstantInt::get(LimbTy, RandOdd(LW, 13)), "pf.deq.m");
+    Value *AL = B.CreateAdd(B.CreateOr(La, Lb, "pf.deq.lo"), RL, "pf.deq.a");
+    Value *BL = B.CreateAdd(B.CreateAnd(La, Lb, "pf.deq.la"), RL, "pf.deq.b");
+    Value *CR = B.CreateAdd(B.CreateOr(Ra, Rb, "pf.deq.ro"), RR, "pf.deq.c");
+    Value *DR = B.CreateAdd(B.CreateAnd(Ra, Rb, "pf.deq.ra"), RR, "pf.deq.d");
+    Value *U = B.CreateAdd(
+        B.CreateMul(B.CreateAdd(AL, DR, "pf.deq.ad"), Scale, "pf.deq.us"),
+        MaskM, "pf.deq.u");
+    Value *V = B.CreateAdd(
+        B.CreateMul(B.CreateAdd(CR, BL, "pf.deq.cb"), Scale, "pf.deq.vs"),
+        MaskM, "pf.deq.v");
+    uint64_t C1O = RandOdd(LW, 3);
+    uint64_t C1A = Rng.nextU64() & LMask;
+    uint64_t C1K = (Rng.nextU64() | UINT64_C(5)) & LMask;
+    uint64_t C2O = RandOdd(LW, 5);
+    uint64_t C2A = Rng.nextU64() & LMask;
+    uint64_t C2K = (Rng.nextU64() | UINT64_C(5)) & LMask;
+    uint64_t C3O = RandOdd(LW, 7);
+    unsigned Sh1 = LW / 2 - 1;
+    unsigned Sh2 = LW / 3;
+    auto EvalPi = [&](Value *Z) -> Value * {
+      Value *T = B.CreateAdd(
+          B.CreateMul(Z, ConstantInt::get(LimbTy, C1O), "pf.deq.p1m"),
+          ConstantInt::get(LimbTy, C1A), "pf.deq.p1a");
+      T = B.CreateAdd(
+          T,
+          B.CreateOr(B.CreateMul(T, T, "pf.deq.p1q"),
+                     ConstantInt::get(LimbTy, C1K), "pf.deq.p1k"),
+          "pf.deq.p1t");
+      T = B.CreateXor(
+          T, B.CreateLShr(T, ConstantInt::get(LimbTy, Sh1), "pf.deq.p1s"),
+          "pf.deq.p1x");
+      T = B.CreateAdd(
+          B.CreateMul(T, ConstantInt::get(LimbTy, C2O), "pf.deq.p2m"),
+          ConstantInt::get(LimbTy, C2A), "pf.deq.p2a");
+      T = B.CreateAdd(
+          T,
+          B.CreateOr(B.CreateMul(T, T, "pf.deq.p2q"),
+                     ConstantInt::get(LimbTy, C2K), "pf.deq.p2k"),
+          "pf.deq.p2t");
+      T = B.CreateXor(
+          T, B.CreateLShr(T, ConstantInt::get(LimbTy, Sh2), "pf.deq.p2s"),
+          "pf.deq.p2x");
+      return B.CreateMul(T, ConstantInt::get(LimbTy, C3O), "pf.deq.p3");
+    };
+    Value *P = EvalPi(U);
+    Value *Q = EvalPi(V);
+    Value *Sym = B.CreateAdd(P, Q, "pf.deq.sym");
+    Value *KOut = B.CreateOr(
+        B.CreateMul(B.CreateXor(Sym, Ent, "pf.deq.ko0"),
+                    ConstantInt::get(LimbTy, RandOdd(LW, 17)), "pf.deq.ko1"),
+        ConstantInt::get(LimbTy, 1), "pf.deq.k");
+    Value *Diff =
+        B.CreateMul(B.CreateSub(P, Q, "pf.deq.pq"), KOut, "pf.deq.df");
+    return {Diff, Sym};
+  };
+
+  Function *Fshl32 =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I32});
+  Value *D32 = nullptr;
+
+  if (W == 64) {
+    auto SplitOp64 =
+        [&](Value *Op) -> std::pair<DynBoolPair, DynBoolPair> {
+      DynPack64Match PM;
+      if (matchDynPack64(Op, CmpBB, PM)) {
+        for (Instruction *DI : PM.Dead)
+          DeadInsts.push_back(DI);
+        DynBoolPair Lo = SplitLimb32(PM.Lo32, /*AllowAbsorb=*/true);
+        DynBoolPair Hi = SplitLimb32(PM.Hi32, /*AllowAbsorb=*/true);
+        return {Lo, Hi};
+      }
+      Value *Frz = B.CreateFreeze(Op, "pf.deq.f64");
+      Value *Lo32 = B.CreateTrunc(Frz, I32, "pf.deq.lo32");
+      Value *Hi32 = B.CreateTrunc(
+          B.CreateLShr(Frz, ConstantInt::get(I64, 32), "pf.deq.hi32s"), I32,
+          "pf.deq.hi32");
+      return {SplitLimb32(Lo32, /*AllowAbsorb=*/false),
+              SplitLimb32(Hi32, /*AllowAbsorb=*/false)};
+    };
+
+    auto [LLo, LHi] = SplitOp64(Cmp->getOperand(0));
+    auto [RLo, RHi] = SplitOp64(Cmp->getOperand(1));
+
+    // Mix opaque root with ONLY A-shares (never combining A and B of a limb)
+    // so rotation count and affine masks vary dynamically per invocation.
+    Value *Root1 =
+        MakeBar64(ConstantInt::get(I64, Rng.nextU64()), "pf.deq.r1");
+    Value *MixLo = B.CreateXor(LLo.A, RHi.A, "pf.deq.mlo");
+    Value *MixHi = B.CreateXor(LHi.A, RLo.A, "pf.deq.mhi");
+    Value *Mix64 = B.CreateOr(
+        B.CreateShl(B.CreateZExt(MixHi, I64, "pf.deq.mhz"),
+                    ConstantInt::get(I64, 32), "pf.deq.mhs"),
+        B.CreateZExt(MixLo, I64, "pf.deq.mlz"), "pf.deq.m64");
+    Value *DynEnt64 = B.CreateMul(
+        B.CreateXor(Root1, Mix64, "pf.deq.e0"),
+        ConstantInt::get(I64, RandOdd(64, 5)), "pf.deq.ent");
+    DynEnt64 = B.CreateXor(
+        DynEnt64,
+        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 23), "pf.deq.es"),
+        "pf.deq.ent2");
+
+    auto Derive32Masks = [&](Value *Ent64, Value *&M1, Value *&M2, Value *&M3) {
+      M1 = B.CreateTrunc(
+          B.CreateMul(Ent64, ConstantInt::get(I64, RandOdd(64, 7)),
+                      "pf.deq.m1p"),
+          I32, "pf.deq.m1");
+      M2 = B.CreateTrunc(
+          B.CreateXor(Ent64, ConstantInt::get(I64, Rng.nextU64()),
+                      "pf.deq.m2x"),
+          I32, "pf.deq.m2");
+      M3 = B.CreateMul(
+          B.CreateXor(M1, ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL),
+                      "pf.deq.m3x"),
+          ConstantInt::get(I32, RandOdd(32, 9)), "pf.deq.m3");
+    };
+    Value *M1Lo = nullptr, *M2Lo = nullptr, *M3Lo = nullptr;
+    Value *M1Hi = nullptr, *M2Hi = nullptr, *M3Hi = nullptr;
+    Derive32Masks(DynEnt64, M1Lo, M2Lo, M3Lo);
+    Value *EntHi64 = B.CreateXor(
+        B.CreateMul(DynEnt64, ConstantInt::get(I64, RandOdd(64, 11)),
+                    "pf.deq.eh0"),
+        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 19), "pf.deq.eh1"),
+        "pf.deq.eh");
+    Derive32Masks(EntHi64, M1Hi, M2Hi, M3Hi);
+
+    // 4-way cross-mask both 32-bit halves independently.
+    Value *PALo = B.CreateXor(B.CreateXor(LLo.A, M1Lo, "pf.deq.pal0"), M2Lo,
+                              "pf.deq.palo");
+    Value *PBLo = B.CreateXor(B.CreateXor(RLo.B, M1Lo, "pf.deq.pbl0"), M3Lo,
+                              "pf.deq.pblo");
+    Value *QALo = B.CreateXor(B.CreateXor(RLo.A, M1Lo, "pf.deq.qal0"), M2Lo,
+                              "pf.deq.qalo");
+    Value *QBLo = B.CreateXor(B.CreateXor(LLo.B, M1Lo, "pf.deq.qbl0"), M3Lo,
+                              "pf.deq.qblo");
+    Value *PAHi = B.CreateXor(B.CreateXor(LHi.A, M1Hi, "pf.deq.pah0"), M2Hi,
+                              "pf.deq.pahi");
+    Value *PBHi = B.CreateXor(B.CreateXor(RHi.B, M1Hi, "pf.deq.pbh0"), M3Hi,
+                              "pf.deq.pbhi");
+    Value *QAHi = B.CreateXor(B.CreateXor(RHi.A, M1Hi, "pf.deq.qah0"), M2Hi,
+                              "pf.deq.qahi");
+    Value *QBHi = B.CreateXor(B.CreateXor(LHi.B, M1Hi, "pf.deq.qbh0"), M3Hi,
+                              "pf.deq.qbhi");
+
+    // Cross-limb 64-bit left rotation by odd Rot32 in [1..31] using only
+    // 32-bit fshl.i32 so no 64-bit share pair ever materializes.
+    Value *Rot32 = B.CreateOr(
+        B.CreateAnd(B.CreateTrunc(DynEnt64, I32, "pf.deq.rt"),
+                    ConstantInt::get(I32, 30), "pf.deq.rm"),
+        ConstantInt::get(I32, 1), "pf.deq.rot");
+    Value *La0 = B.CreateCall(Fshl32, {PALo, PAHi, Rot32}, "pf.deq.la0");
+    Value *La1 = B.CreateCall(Fshl32, {PAHi, PALo, Rot32}, "pf.deq.la1");
+    Value *Lb0 = B.CreateCall(Fshl32, {PBLo, PBHi, Rot32}, "pf.deq.lb0");
+    Value *Lb1 = B.CreateCall(Fshl32, {PBHi, PBLo, Rot32}, "pf.deq.lb1");
+    Value *Ra0 = B.CreateCall(Fshl32, {QALo, QAHi, Rot32}, "pf.deq.ra0");
+    Value *Ra1 = B.CreateCall(Fshl32, {QAHi, QALo, Rot32}, "pf.deq.ra1");
+    Value *Rb0 = B.CreateCall(Fshl32, {QBLo, QBHi, Rot32}, "pf.deq.rb0");
+    Value *Rb1 = B.CreateCall(Fshl32, {QBHi, QBLo, Rot32}, "pf.deq.rb1");
+
+    Value *Ent0 = B.CreateTrunc(DynEnt64, I32, "pf.deq.ent0");
+    auto [Diff0, Sym0] = EmitLimbDiff(I32, La0, Lb0, Ra0, Rb0, Ent0);
+    Value *Ent1 = B.CreateAdd(
+        B.CreateXor(
+            B.CreateMul(Sym0, ConstantInt::get(I32, RandOdd(32, 19)),
+                        "pf.deq.e1m"),
+            B.CreateTrunc(
+                B.CreateLShr(DynEnt64, ConstantInt::get(I64, 32), "pf.deq.ehs"),
+                I32, "pf.deq.e1h"),
+            "pf.deq.e1x"),
+        ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL), "pf.deq.ent1");
+    auto [Diff1, Sym1] = EmitLimbDiff(I32, La1, Lb1, Ra1, Rb1, Ent1);
+    (void)Sym1;
+    D32 = B.CreateOr(Diff0, Diff1, "pf.deq.dor");
+  } else {
+    // W == 32
+    DynBoolPair L32 = SplitLimb32(Cmp->getOperand(0), /*AllowAbsorb=*/true);
+    DynBoolPair R32 = SplitLimb32(Cmp->getOperand(1), /*AllowAbsorb=*/true);
+
+    Value *Root1 =
+        MakeBar64(ConstantInt::get(I64, Rng.nextU64()), "pf.deq.r1");
+    Value *Mix64 = B.CreateOr(
+        B.CreateShl(B.CreateZExt(L32.A, I64, "pf.deq.mlz"),
+                    ConstantInt::get(I64, 32), "pf.deq.mls"),
+        B.CreateZExt(R32.A, I64, "pf.deq.mrz"), "pf.deq.m64");
+    Value *DynEnt64 = B.CreateMul(
+        B.CreateXor(Root1, Mix64, "pf.deq.e0"),
+        ConstantInt::get(I64, RandOdd(64, 5)), "pf.deq.ent");
+    DynEnt64 = B.CreateXor(
+        DynEnt64,
+        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 23), "pf.deq.es"),
+        "pf.deq.ent2");
+
+    Value *M1 = B.CreateTrunc(
+        B.CreateMul(DynEnt64, ConstantInt::get(I64, RandOdd(64, 7)),
+                    "pf.deq.m1p"),
+        I32, "pf.deq.m1");
+    Value *M2 = B.CreateTrunc(
+        B.CreateXor(DynEnt64, ConstantInt::get(I64, Rng.nextU64()),
+                    "pf.deq.m2x"),
+        I32, "pf.deq.m2");
+    Value *M3 = B.CreateMul(
+        B.CreateXor(M1, ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL),
+                    "pf.deq.m3x"),
+        ConstantInt::get(I32, RandOdd(32, 9)), "pf.deq.m3");
+
+    Value *PA = B.CreateXor(B.CreateXor(L32.A, M1, "pf.deq.pa0"), M2,
+                            "pf.deq.pa");
+    Value *PB = B.CreateXor(B.CreateXor(R32.B, M1, "pf.deq.pb0"), M3,
+                            "pf.deq.pb");
+    Value *QA = B.CreateXor(B.CreateXor(R32.A, M1, "pf.deq.qa0"), M2,
+                            "pf.deq.qa");
+    Value *QB = B.CreateXor(B.CreateXor(L32.B, M1, "pf.deq.qb0"), M3,
+                            "pf.deq.qb");
+
+    Value *Rot32 = B.CreateOr(
+        B.CreateAnd(B.CreateTrunc(DynEnt64, I32, "pf.deq.rt"),
+                    ConstantInt::get(I32, 30), "pf.deq.rm"),
+        ConstantInt::get(I32, 1), "pf.deq.rot");
+    PA = B.CreateCall(Fshl32, {PA, PA, Rot32}, "pf.deq.rla");
+    PB = B.CreateCall(Fshl32, {PB, PB, Rot32}, "pf.deq.rlb");
+    QA = B.CreateCall(Fshl32, {QA, QA, Rot32}, "pf.deq.rra");
+    QB = B.CreateCall(Fshl32, {QB, QB, Rot32}, "pf.deq.rrb");
+
+    Value *Sh16 = ConstantInt::get(I32, 16);
+    Value *La0 = B.CreateTrunc(PA, I16, "pf.deq.la0");
+    Value *Lb0 = B.CreateTrunc(PB, I16, "pf.deq.lb0");
+    Value *Ra0 = B.CreateTrunc(QA, I16, "pf.deq.ra0");
+    Value *Rb0 = B.CreateTrunc(QB, I16, "pf.deq.rb0");
+    Value *La1 = B.CreateTrunc(B.CreateLShr(PA, Sh16, "pf.deq.las"), I16,
+                               "pf.deq.la1");
+    Value *Lb1 = B.CreateTrunc(B.CreateLShr(PB, Sh16, "pf.deq.lbs"), I16,
+                               "pf.deq.lb1");
+    Value *Ra1 = B.CreateTrunc(B.CreateLShr(QA, Sh16, "pf.deq.ras"), I16,
+                               "pf.deq.ra1");
+    Value *Rb1 = B.CreateTrunc(B.CreateLShr(QB, Sh16, "pf.deq.rbs"), I16,
+                               "pf.deq.rb1");
+
+    Value *Ent0 = B.CreateTrunc(DynEnt64, I16, "pf.deq.ent0");
+    auto [Diff0, Sym0] = EmitLimbDiff(I16, La0, Lb0, Ra0, Rb0, Ent0);
+    Value *Ent1 = B.CreateAdd(
+        B.CreateXor(
+            B.CreateMul(Sym0, ConstantInt::get(I16, RandOdd(16, 19)),
+                        "pf.deq.e1m"),
+            B.CreateTrunc(
+                B.CreateLShr(DynEnt64, ConstantInt::get(I64, 16), "pf.deq.ehs"),
+                I16, "pf.deq.e1h"),
+            "pf.deq.e1x"),
+        ConstantInt::get(I16, Rng.nextU64() & 0xffffULL), "pf.deq.ent1");
+    auto [Diff1, Sym1] = EmitLimbDiff(I16, La1, Lb1, Ra1, Rb1, Ent1);
+    (void)Sym1;
+    D32 = B.CreateOr(
+        B.CreateZExt(Diff0, I32, "pf.deq.d0z"),
+        B.CreateShl(B.CreateZExt(Diff1, I32, "pf.deq.d1z"),
+                    ConstantInt::get(I32, 16), "pf.deq.d1s"),
+        "pf.deq.dor");
+  }
+
+  // Opaque-barriered branchless zero-reduction: ((zext(D32) - 1) >> 63).
+  CallInst *D32Bar = MakeBar32(D32, "pf.deq.dbar");
+  Value *D64 = B.CreateZExt(D32Bar, I64, "pf.deq.d64");
+  Value *Sub =
+      B.CreateAdd(D64, ConstantInt::get(I64, ~UINT64_C(0)), "pf.deq.sub");
+  CallInst *SubBar = MakeBar64(Sub, "pf.deq.sbar");
+  Value *EqBit = B.CreateTrunc(
+      B.CreateLShr(SubBar, ConstantInt::get(I64, 63), "pf.deq.shr"),
+      B.getInt1Ty(), "pf.deq.bit");
+  Value *Res = Cmp->getPredicate() == ICmpInst::ICMP_NE
+                   ? B.CreateXor(EqBit, B.getInt1(true), "pf.deq.ne")
+                   : EqBit;
+
+  // Mark every inserted instruction so scalar constant-blinding skips them.
+  Instruction *Start = Anchor ? Anchor->getNextNode() : &CmpBB->front();
+  for (Instruction *Cur = Start; Cur && Cur != Cmp; Cur = Cur->getNextNode())
+    Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+
+  Cmp->replaceAllUsesWith(Res);
+  Cmp->eraseFromParent();
+
+  bool Progress = true;
+  SmallPtrSet<Instruction *, 16> Erased;
+  while (Progress) {
+    Progress = false;
+    for (Instruction *DI : DeadInsts) {
+      if (Erased.contains(DI))
+        continue;
+      if (DI->use_empty()) {
+        DI->eraseFromParent();
+        Erased.insert(DI);
+        Progress = true;
+      }
+    }
+  }
+}
+
 } // namespace
 
 extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
@@ -698,8 +1211,10 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     Functions.push_back(&F);
 
   unsigned ModuleSites = 0;
+  unsigned ModuleDynEqSites = 0;
   for (Function *FPtr : Functions) {
-    if (ModuleSites >= kMaxSitesPerModule)
+    if (ModuleSites >= kMaxSitesPerModule &&
+        ModuleDynEqSites >= kMaxDynEqSitesPerModule)
       break;
     Function &F = *FPtr;
     if (shouldSkipFunction(F, StartupSet))
@@ -724,7 +1239,9 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     SmallVector<Site, kMaxSitesPerFunc> Sites;
     SmallVector<OrTreeSite, kMaxSitesPerFunc> OrTreeSites;
     SmallVector<SwitchSite, 4> SwitchSites;
+    SmallVector<ICmpInst *, kMaxDynEqSitesPerFunc> DynEqSites;
     unsigned PlannedFuncSites = 0;
+    unsigned PlannedFuncDynEqSites = 0;
 
     auto isSyntheticMergeDispatch = [&](const BasicBlock &BB,
                                         const Value *V) -> bool {
@@ -782,12 +1299,17 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     };
 
     for (BasicBlock &BB : F) {
-      // Keep RSA-512 checks out of loops to preserve bounded O(1) cost per call.
+      // Keep RSA-512 checks and dynamic equality hardening out of loops to
+      // preserve bounded O(1) cost per call.
       if (LI.getLoopFor(&BB) != nullptr)
         continue;
       for (Instruction &I : BB) {
-        if (PlannedFuncSites >= kMaxSitesPerFunc ||
-            ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
+        bool ConstBudget = PlannedFuncSites < kMaxSitesPerFunc &&
+                           ModuleSites + PlannedFuncSites < kMaxSitesPerModule;
+        bool DynBudget =
+            PlannedFuncDynEqSites < kMaxDynEqSitesPerFunc &&
+            ModuleDynEqSites + PlannedFuncDynEqSites < kMaxDynEqSitesPerModule;
+        if (!ConstBudget && !DynBudget)
           break;
         auto *Cmp = dyn_cast<ICmpInst>(&I);
         if (!Cmp)
@@ -803,12 +1325,51 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
           continue;
         if (hasSkipMetadata(*Cmp))
           continue;
-        auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
-        auto *C1 = dyn_cast<ConstantInt>(Cmp->getOperand(1));
-        if ((C0 != nullptr) == (C1 != nullptr))
+        Value *Op0 = Cmp->getOperand(0);
+        Value *Op1 = Cmp->getOperand(1);
+        auto *C0 = dyn_cast<ConstantInt>(Op0);
+        auto *C1 = dyn_cast<ConstantInt>(Op1);
+        if (C0 == nullptr && C1 == nullptr) {
+          if (!DynBudget || (W != 32 && W != 64))
+            continue;
+          if (Op0 == Op1 || isa<Constant>(Op0) || isa<Constant>(Op1))
+            continue;
+          auto isMaskedSelfCompare = [](Value *A, Value *B) -> bool {
+            auto *BO = dyn_cast<BinaryOperator>(A);
+            if (!BO)
+              return false;
+            unsigned Opc = BO->getOpcode();
+            if (Opc != Instruction::And && Opc != Instruction::Or)
+              return false;
+            return (BO->getOperand(0) == B &&
+                    isa<ConstantInt>(BO->getOperand(1))) ||
+                   (BO->getOperand(1) == B &&
+                    isa<ConstantInt>(BO->getOperand(0)));
+          };
+          // Skip compiler-generated vector-epilogue trip-count guards like
+          // `(n & ~15) == n`, which test low bits against zero rather than
+          // comparing two independent dynamic values.
+          if (isMaskedSelfCompare(Op0, Op1) || isMaskedSelfCompare(Op1, Op0))
+            continue;
+          if (isSyntheticMergeDispatch(BB, Op0) ||
+              isSyntheticMergeDispatch(BB, Op1))
+            continue;
+          if (const auto *L0 = dyn_cast<LoadInst>(Op0)) {
+            if (L0->isVolatile())
+              continue;
+          }
+          if (const auto *L1 = dyn_cast<LoadInst>(Op1)) {
+            if (L1->isVolatile())
+              continue;
+          }
+          DynEqSites.push_back(Cmp);
+          ++PlannedFuncDynEqSites;
+          continue;
+        }
+        if (!ConstBudget || (C0 != nullptr && C1 != nullptr))
           continue;
         ConstantInt *CI = C0 ? C0 : C1;
-        Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
+        Value *Var = C0 ? Op1 : Op0;
         if (isa<Constant>(Var))
           continue;
         if (isSyntheticMergeDispatch(BB, Var))
@@ -881,12 +1442,15 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
         }
       }
 
-      if (PlannedFuncSites >= kMaxSitesPerFunc ||
-          ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
+      if ((PlannedFuncSites >= kMaxSitesPerFunc ||
+           ModuleSites + PlannedFuncSites >= kMaxSitesPerModule) &&
+          (PlannedFuncDynEqSites >= kMaxDynEqSitesPerFunc ||
+           ModuleDynEqSites + PlannedFuncDynEqSites >= kMaxDynEqSitesPerModule))
         break;
     }
 
-    if (Sites.empty() && OrTreeSites.empty() && SwitchSites.empty())
+    if (Sites.empty() && OrTreeSites.empty() && SwitchSites.empty() &&
+        DynEqSites.empty())
       continue;
 
     bool NeedScalarHelper = !Sites.empty() || !SwitchSites.empty();
@@ -1035,11 +1599,20 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       }
     }
 
+    unsigned FuncDynEqSites = 0;
+    for (ICmpInst *DynCmp : DynEqSites) {
+      emitNativeBranchlessDynEq(M, DynCmp, Seed, ModuleDynEqSites, MarkerNode);
+      ++ModuleDynEqSites;
+      ++FuncDynEqSites;
+    }
+
     if (verifyFunction(F, &errs()))
       return -1;
     uint64_t AfterInsts = F.getInstructionCount();
-    Stats->functions_transformed += 1;
+    if (FuncSites > 0)
+      Stats->functions_transformed += 1;
     Stats->sites_transformed += FuncSites;
+    Stats->dyn_eq_sites_transformed += FuncDynEqSites;
     Stats->instructions_added +=
         AfterInsts > BeforeInsts ? AfterInsts - BeforeInsts : 0;
   }
