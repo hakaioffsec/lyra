@@ -68,6 +68,7 @@ struct SelectRuntimeKeys {
   Value *BasePtr = nullptr;
   Value *BaseIdx = nullptr; // nullptr if guaranteed constant 0
   Value *Root = nullptr;
+  Value *KeyMul = nullptr;
   Value *K0Mask = nullptr;
   Value *K1Mask = nullptr;
   Value *M2Mask = nullptr;
@@ -111,10 +112,15 @@ static uint64_t splitMix64(uint64_t X) {
   return X ^ (X >> 31);
 }
 
+static uint64_t advanceKeyState(uint64_t St, uint64_t Mul, unsigned Shift) {
+  return (St ^ (St >> Shift)) * Mul;
+}
+
 struct IndexedPlan {
   IndexedKey Key;
   uint64_t ElemCount = 0;
   uint64_t Root = 0;
+  uint64_t KeyMul = 1;
   uint64_t M2 = 0;
   unsigned RotA = 1;
   unsigned RotB = 2;
@@ -156,6 +162,9 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
   P.Root = splitMix64(S);
   if (P.Root == 0)
     P.Root = UINT64_C(0xd1b54a32d192ed03);
+  P.KeyMul = splitMix64(S ^ UINT64_C(0x66)) | UINT64_C(1);
+  if (P.KeyMul == 1)
+    P.KeyMul = UINT64_C(0xbf58476d1ce4e5b9);
   P.M2 = Key.B1 | UINT64_C(1);
   if (P.M2 == 1)
     P.M2 = UINT64_C(0x94d049bb133111eb);
@@ -182,6 +191,14 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
       // Guarantee logical index 0 never stays at physical index 0.
       if (((P.PermXor * P.PermMul + P.PermAdd) & IdxMask) == 0)
         P.PermAdd = (P.PermAdd + 1) & IdxMask;
+      // Populate upper bits above IdxMask with independent 64-bit noise so
+      // blinded permutation constants never leak upper bits of the key state.
+      // Because & IdxMask is applied after ((idx ^ PermXor)*PermMul + PermAdd),
+      // bits above IdxMask never affect physical indices mod 2^k.
+      uint64_t HiMask = ~IdxMask;
+      P.PermXor |= splitMix64(S ^ UINT64_C(0x1111)) & HiMask;
+      P.PermMul |= splitMix64(S ^ UINT64_C(0x2222)) & HiMask;
+      P.PermAdd |= splitMix64(S ^ UINT64_C(0x3333)) & HiMask;
     } else {
       uint64_t Start = (splitMix64(S ^ UINT64_C(0x22)) % (ElemCount - 1)) + 1;
       uint64_t Stride = 1;
@@ -1598,7 +1615,7 @@ struct Policy {
 
     for (const SelectAccess &SA : TopoSelects) {
       uint64_t Charge =
-          18 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
+          24 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
       PendingGrowth[SA.Sel->getFunction()] += Charge;
       Growth += Charge;
     }
@@ -1775,7 +1792,7 @@ struct Policy {
           uint64_t FuseExtra = 0;
           Function *F = Entry.Load->getFunction();
           canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
-          uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 10 : 7) : 0;
+          uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 32 : 20) : 0;
           uint64_t PermCost = HasPerm ? 5 : 0;
           uint64_t Extra =
               Hoist + 17 + PermCost + 3 * Entry.VarTerms.size() + FuseExtra;
@@ -1971,63 +1988,92 @@ struct Policy {
         return false;
       Value *OpaqueRoot = unwrap(RawRoot);
       ++Instructions;
+      LLVMValueRef RawMul = Barrier(Opaque, wrap(Anchor),
+                                    wrap(ConstantInt::get(I64, Plan.KeyMul)));
+      if (!RawMul)
+        return false;
+      Value *OpaqueMul = unwrap(RawMul);
+      ++Instructions;
 
       auto MarkArrayInst = [&](Value *V) {
         if (auto *Inst = dyn_cast<Instruction>(V))
           Inst->setMetadata(Marker, Scalar);
       };
+      auto StepState = [&](Value *St, unsigned Shift) -> Value * {
+        Value *Sh =
+            EB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
+        Value *Xr = EB.CreateXor(St, Sh, "array.key.rx");
+        Value *Nx = EB.CreateMul(Xr, OpaqueMul, "array.key.rm");
+        MarkArrayInst(Sh);
+        MarkArrayInst(Xr);
+        MarkArrayInst(Nx);
+        Instructions += 3;
+        return Nx;
+      };
+      // Tier 21 nonlinear rolling key state: each hoisted key uses an
+      // independent xorshift+mul state derived from two opaque barriers so no
+      // linear XOR relation holds between blinded key immediates.
+      uint64_t S0 = Plan.Root;
+      uint64_t S1 = advanceKeyState(S0, Plan.KeyMul, 19);
+      uint64_t S2 = advanceKeyState(S1, Plan.KeyMul, 23);
+      uint64_t S3 = advanceKeyState(S2, Plan.KeyMul, 17);
+      uint64_t S4 = advanceKeyState(S3, Plan.KeyMul, 21);
+      Value *St0 = OpaqueRoot;
+      Value *St1 = StepState(St0, 19);
+      Value *St2 = StepState(St1, 23);
+      Value *St3 = StepState(St2, 17);
+      Value *St4 = StepState(St3, 21);
+
       FnBlindKeys FK;
-      FK.K0 = EB.CreateXor(OpaqueRoot,
-                           ConstantInt::get(I64, Key.K0 ^ Plan.Root),
+      FK.K0 = EB.CreateXor(St0, ConstantInt::get(I64, Key.K0 ^ S0),
                            "array.key.k0");
-      FK.K1 = EB.CreateXor(OpaqueRoot,
-                           ConstantInt::get(I64, Key.K1 ^ Plan.Root),
+      FK.K1 = EB.CreateXor(St1, ConstantInt::get(I64, Key.K1 ^ S1),
                            "array.key.k1");
-      FK.M2 = EB.CreateXor(OpaqueRoot,
-                           ConstantInt::get(I64, Plan.M2 ^ Plan.Root),
+      FK.M2 = EB.CreateXor(St2, ConstantInt::get(I64, Plan.M2 ^ S2),
                            "array.key.m2");
-      FK.B0 = EB.CreateXor(OpaqueRoot,
-                           ConstantInt::get(I64, Key.B0 ^ Plan.Root),
+      FK.B0 = EB.CreateXor(St3, ConstantInt::get(I64, Key.B0 ^ S3),
                            "array.key.b0");
       MarkArrayInst(FK.K0);
       MarkArrayInst(FK.K1);
       MarkArrayInst(FK.M2);
       MarkArrayInst(FK.B0);
       Instructions += 4;
-      Value *RootW = OpaqueRoot;
+      Value *RootW = St4;
       if (IndexedElemBits < 64) {
-        RootW = EB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        RootW = EB.CreateTrunc(St4, ElemTy, "array.key.rt");
         MarkArrayInst(RootW);
         ++Instructions;
       }
       FK.MulInv = EB.CreateXor(
-          RootW, ConstantInt::get(ElemTy, (Key.MulInv ^ Plan.Root) & MaskW),
+          RootW, ConstantInt::get(ElemTy, (Key.MulInv ^ S4) & MaskW),
           "array.key.mi");
       MarkArrayInst(FK.MulInv);
       ++Instructions;
 
       if (Plan.HasPerm) {
+        uint64_t S5 = advanceKeyState(S4, Plan.KeyMul, 19);
+        uint64_t S6 = advanceKeyState(S5, Plan.KeyMul, 23);
+        Value *St5 = StepState(St4, 19);
+        Value *St6 = StepState(St5, 23);
         if (Plan.IsPow2) {
+          uint64_t S7 = advanceKeyState(S6, Plan.KeyMul, 17);
+          Value *St7 = StepState(St6, 17);
           FK.PermXor = EB.CreateXor(
-              OpaqueRoot, ConstantInt::get(I64, Plan.PermXor ^ Plan.Root),
-              "array.perm.x");
+              St5, ConstantInt::get(I64, Plan.PermXor ^ S5), "array.perm.x");
           FK.PermMul = EB.CreateXor(
-              OpaqueRoot, ConstantInt::get(I64, Plan.PermMul ^ Plan.Root),
-              "array.perm.m");
+              St6, ConstantInt::get(I64, Plan.PermMul ^ S6), "array.perm.m");
           FK.PermAdd = EB.CreateXor(
-              OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
-              "array.perm.a");
+              St7, ConstantInt::get(I64, Plan.PermAdd ^ S7), "array.perm.a");
           MarkArrayInst(FK.PermXor);
           MarkArrayInst(FK.PermMul);
           MarkArrayInst(FK.PermAdd);
           Instructions += 3;
         } else {
           FK.PermStride = EB.CreateXor(
-              OpaqueRoot, ConstantInt::get(I64, Plan.PermStride ^ Plan.Root),
+              St5, ConstantInt::get(I64, Plan.PermStride ^ S5),
               "array.perm.s");
           FK.PermAdd = EB.CreateXor(
-              OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
-              "array.perm.a");
+              St6, ConstantInt::get(I64, Plan.PermAdd ^ S6), "array.perm.a");
           MarkArrayInst(FK.PermStride);
           MarkArrayInst(FK.PermAdd);
           Instructions += 2;
@@ -2297,20 +2343,31 @@ struct Policy {
       const IndexedKey &K = Keys[I];
       IndexedPlan P = deriveIndexedPlan(K, GroupCounts[I], IndexedElemBits,
                                         AllPermOk, ForceModN);
+      uint64_t S0 = P.Root;
+      uint64_t S1 = advanceKeyState(S0, P.KeyMul, 19);
+      uint64_t S2 = advanceKeyState(S1, P.KeyMul, 23);
+      uint64_t S3 = advanceKeyState(S2, P.KeyMul, 17);
+      uint64_t S4 = advanceKeyState(S3, P.KeyMul, 21);
+      uint64_t S5 = advanceKeyState(S4, P.KeyMul, 19);
+      uint64_t S6 = advanceKeyState(S5, P.KeyMul, 23);
+      uint64_t S7 = advanceKeyState(S6, P.KeyMul, 17);
       GlobalKeys[GroupGlobals[I]] = SelectRuntimeKeys{
           GroupGlobals[I],
           nullptr,
           ConstantInt::get(I64, P.Root),
-          ConstantInt::get(I64, K.K0 ^ P.Root),
-          ConstantInt::get(I64, K.K1 ^ P.Root),
-          ConstantInt::get(I64, P.M2 ^ P.Root),
-          ConstantInt::get(I64, K.B0 ^ P.Root),
-          ConstantInt::get(ElemTy, (K.MulInv ^ P.Root) & MaskW),
-          AllSamePow2 ? ConstantInt::get(I64, P.PermXor ^ P.Root) : nullptr,
-          AllSamePow2 ? ConstantInt::get(I64, P.PermMul ^ P.Root) : nullptr,
-          ForceModN ? ConstantInt::get(I64, P.PermStride ^ P.Root) : nullptr,
-          AllPermOk ? ConstantInt::get(I64, P.PermAdd ^ P.Root) : nullptr,
-          ForceModN ? ConstantInt::get(I64, P.ElemCount ^ P.Root) : nullptr,
+          ConstantInt::get(I64, P.KeyMul),
+          ConstantInt::get(I64, K.K0 ^ S0),
+          ConstantInt::get(I64, K.K1 ^ S1),
+          ConstantInt::get(I64, P.M2 ^ S2),
+          ConstantInt::get(I64, K.B0 ^ S3),
+          ConstantInt::get(ElemTy, (K.MulInv ^ S4) & MaskW),
+          AllSamePow2 ? ConstantInt::get(I64, P.PermXor ^ S5) : nullptr,
+          AllSamePow2 ? ConstantInt::get(I64, P.PermMul ^ S6) : nullptr,
+          ForceModN ? ConstantInt::get(I64, P.PermStride ^ S5) : nullptr,
+          AllSamePow2
+              ? ConstantInt::get(I64, P.PermAdd ^ S7)
+              : (ForceModN ? ConstantInt::get(I64, P.PermAdd ^ S6) : nullptr),
+          ForceModN ? ConstantInt::get(I64, P.ElemCount ^ S7) : nullptr,
       };
     }
 
@@ -2395,13 +2452,15 @@ struct Policy {
         ++Instructions;
       }
       Value *Root = B.CreateSelect(FrozenCond, TK.Root, FK.Root, "array.sel.rt");
+      Value *KeyMul =
+          B.CreateSelect(FrozenCond, TK.KeyMul, FK.KeyMul, "array.sel.km");
       Value *K0M = B.CreateSelect(FrozenCond, TK.K0Mask, FK.K0Mask, "array.sel.k0");
       Value *K1M = B.CreateSelect(FrozenCond, TK.K1Mask, FK.K1Mask, "array.sel.k1");
       Value *M2M = B.CreateSelect(FrozenCond, TK.M2Mask, FK.M2Mask, "array.sel.m2");
       Value *B0M = B.CreateSelect(FrozenCond, TK.B0Mask, FK.B0Mask, "array.sel.b0");
       Value *MinvM =
           B.CreateSelect(FrozenCond, TK.MulInvMask, FK.MulInvMask, "array.sel.minv");
-      Instructions += 6;
+      Instructions += 7;
       Value *PX = nullptr, *PM = nullptr, *PS = nullptr, *PA = nullptr,
             *EC = nullptr;
       if (AllSamePow2) {
@@ -2421,9 +2480,9 @@ struct Policy {
                             "array.sel.ec");
         Instructions += 3;
       }
-      SelectKeys[Sel] = SelectRuntimeKeys{BasePtr, BaseIdx, Root, K0M, K1M, M2M,
-                                          B0M,     MinvM,   PX,   PM,  PS,  PA,
-                                          EC};
+      SelectKeys[Sel] = SelectRuntimeKeys{BasePtr, BaseIdx, Root, KeyMul, K0M,
+                                          K1M,     M2M,     B0M,  MinvM,  PX,
+                                          PM,      PS,      PA,   EC};
       SelectAfterAnchor[Sel] = AfterSel;
     }
 
@@ -2443,25 +2502,48 @@ struct Policy {
       auto *OpaqueRoot = cast<Instruction>(unwrap(RawRoot));
       OpaqueRoot->setDebugLoc(Anchor->getDebugLoc());
       ++Instructions;
+      LLVMValueRef RawMul = Barrier(Opaque, wrap(Anchor), wrap(RK.KeyMul));
+      if (!RawMul)
+        return false;
+      auto *OpaqueMul = cast<Instruction>(unwrap(RawMul));
+      OpaqueMul->setDebugLoc(Anchor->getDebugLoc());
+      ++Instructions;
 
       auto MarkArrayInst = [&](Value *V) {
         if (auto *Inst = dyn_cast<Instruction>(V))
           Inst->setMetadata(Marker, Scalar);
       };
+      auto StepState = [&](Value *St, unsigned Shift) -> Value * {
+        Value *Sh =
+            UB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
+        Value *Xr = UB.CreateXor(St, Sh, "array.key.rx");
+        Value *Nx = UB.CreateMul(Xr, OpaqueMul, "array.key.rm");
+        MarkArrayInst(Sh);
+        MarkArrayInst(Xr);
+        MarkArrayInst(Nx);
+        Instructions += 3;
+        return Nx;
+      };
+      Value *St0 = OpaqueRoot;
+      Value *St1 = StepState(St0, 19);
+      Value *St2 = StepState(St1, 23);
+      Value *St3 = StepState(St2, 17);
+      Value *St4 = StepState(St3, 21);
+
       Out.BasePtr = RK.BasePtr;
       Out.BaseIdx = RK.BaseIdx;
-      Out.K0 = UB.CreateXor(OpaqueRoot, RK.K0Mask, "array.key.k0");
-      Out.K1 = UB.CreateXor(OpaqueRoot, RK.K1Mask, "array.key.k1");
-      Out.M2 = UB.CreateXor(OpaqueRoot, RK.M2Mask, "array.key.m2");
-      Out.B0 = UB.CreateXor(OpaqueRoot, RK.B0Mask, "array.key.b0");
+      Out.K0 = UB.CreateXor(St0, RK.K0Mask, "array.key.k0");
+      Out.K1 = UB.CreateXor(St1, RK.K1Mask, "array.key.k1");
+      Out.M2 = UB.CreateXor(St2, RK.M2Mask, "array.key.m2");
+      Out.B0 = UB.CreateXor(St3, RK.B0Mask, "array.key.b0");
       MarkArrayInst(Out.K0);
       MarkArrayInst(Out.K1);
       MarkArrayInst(Out.M2);
       MarkArrayInst(Out.B0);
       Instructions += 4;
-      Value *RootW = OpaqueRoot;
+      Value *RootW = St4;
       if (IndexedElemBits < 64) {
-        RootW = UB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        RootW = UB.CreateTrunc(St4, ElemTy, "array.key.rt");
         MarkArrayInst(RootW);
         ++Instructions;
       }
@@ -2469,19 +2551,23 @@ struct Policy {
       MarkArrayInst(Out.MulInv);
       ++Instructions;
       if (AllSamePow2) {
-        Out.PermXor = UB.CreateXor(OpaqueRoot, RK.PermXorMask, "array.perm.x");
-        Out.PermMul = UB.CreateXor(OpaqueRoot, RK.PermMulMask, "array.perm.m");
-        Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
+        Value *St5 = StepState(St4, 19);
+        Value *St6 = StepState(St5, 23);
+        Value *St7 = StepState(St6, 17);
+        Out.PermXor = UB.CreateXor(St5, RK.PermXorMask, "array.perm.x");
+        Out.PermMul = UB.CreateXor(St6, RK.PermMulMask, "array.perm.m");
+        Out.PermAdd = UB.CreateXor(St7, RK.PermAddMask, "array.perm.a");
         MarkArrayInst(Out.PermXor);
         MarkArrayInst(Out.PermMul);
         MarkArrayInst(Out.PermAdd);
         Instructions += 3;
       } else if (ForceModN) {
-        Out.PermStride =
-            UB.CreateXor(OpaqueRoot, RK.PermStrideMask, "array.perm.s");
-        Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
-        Out.ElemCount =
-            UB.CreateXor(OpaqueRoot, RK.ElemCountMask, "array.perm.ec");
+        Value *St5 = StepState(St4, 19);
+        Value *St6 = StepState(St5, 23);
+        Value *St7 = StepState(St6, 17);
+        Out.PermStride = UB.CreateXor(St5, RK.PermStrideMask, "array.perm.s");
+        Out.PermAdd = UB.CreateXor(St6, RK.PermAddMask, "array.perm.a");
+        Out.ElemCount = UB.CreateXor(St7, RK.ElemCountMask, "array.perm.ec");
         MarkArrayInst(Out.PermStride);
         MarkArrayInst(Out.PermAdd);
         MarkArrayInst(Out.ElemCount);

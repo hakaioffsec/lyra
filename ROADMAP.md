@@ -1886,6 +1886,123 @@ establishes source-reuse clearance for external files.
     - All Tier 20 blinded evaluations used a fixed 8-tool-call budget and two
       OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
       generalize to unbounded human/symbolic budgets or untested model families.
+- **Low-overhead dynamic equality, 32-bit-halves VM comparison, and rolling
+  indexed-array key hardening (Tier 21):**
+  - *Implementation (`src/obfuscator/point_function.cpp`,
+    `src/obfuscator/constant_blinding.rs`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/obfuscator/array_encoding.cpp`,
+    `src/obfuscator/array_encoding.rs`, `scripts/constant_blind_icmp_smoke.py`):*
+    1. **Non-VM branchless multi-limb dynamic equality hardening
+       (`emitNativeBranchlessDynEq` under `--constant-blind-icmp`):** Rewrites
+       loop-free dynamic-vs-dynamic `icmp eq/ne` on `i32`/`i64` (capped at
+       4/function and 8/module, skipping VM/runtime/startup/EH functions,
+       synthetic/merge/volatile checks, and compiler vector-epilogue trip-count
+       guards `(n & C) == n`) using pure `memory(none)` register-only IR.
+       Decomposes single-use in-block `(zext(hi32) << 32) | zext(lo32)` packers
+       and absorbs single-use `xor`/`add`/`sub` 32-bit limb producers (via
+       32-bit masked Kogge-Stone `SecAdd` for `add`/`sub`), applies 4-way
+       cross-masking + dynamic odd-count cross-limb `llvm.fshl.i32` rotation +
+       2-round Klimov-Shamir bijection with cross-limb `Sym0` entanglement, and
+       reduces branchlessly via opaque-barriered `((zext(D32)-1)>>63)`. Reports
+       dynamic sites separately (`dyn_eq_transformed`) without perturbing
+       existing RSA-512 `icmp_transformed` counts.
+    2. **VM `SuperDag` tag-loop hoisting and 32-bit-halves dynamic equality
+       (`EmitMaskedValEqCmp64Halves`, `Kind::SuperDag`):** Hoists
+       `DagTagDelta32 = FoldDelta(EmitTagDelta(), I32)` to the start of
+       `Kind::SuperDag` (before `ReadAff` and `H.Dag.Ops`, where VM storage and
+       `TagCell` are untouched until `CommitMaskedStore`), eliminating stack
+       spills of intermediate 64-bit shares across `vm.tag.loop`. Simultaneously
+       matches single-use internal `or`/`add(shl(zext(hi32), 32), zext(lo32))`
+       packers feeding dynamic `icmp eq/ne i64` inside `SuperDag`, skipping
+       64-bit share construction (`vm.mor.dv`/`vm.mor.dm`) and comparing 32-bit
+       halves directly via unrolled `ToBoolWithMask` + cross-limb `fshl.i32`
+       rotation. Directly closes the Tier 20 `rust/preset-balanced-vm` 64-bit
+       pairwise-XOR stack-spill leak.
+    3. **Nonlinear rolling key derivation and full-width permutation masks
+       (`array_encoding.cpp`):** Populates the unused upper bits `~IdxMask` of
+       power-of-two `PermXor`, `PermMul`, and `PermAdd` with independent 64-bit
+       pseudorandom noise (zero extra runtime instructions since `& IdxMask`
+       masks the physical index mod `2^k`), eliminating the shared upper-bit
+       `Plan.Root` prefix beacon. Replaces single-barrier linear XOR key
+       unblinding in `getOrCreateFnKeys` and select-group `unblindAt` with a
+       rolling `(St ^ (St >> shift)) * OpaqueMul` state across two opaque
+       barriers (`OpaqueRoot`, `OpaqueMul`), keeping all derived instructions
+       tagged `!lyra.array_encode` so scalar constant blinding is never starved.
+  - *Measured costs (macOS ARM64 idle 5-run/3-run medians & Linux x86-64 static
+    ELF Docker `linux/amd64`, seed 42, 100% oracle & upstream `ctest` pass):*
+    - **Unmodified upstream `zlib 1.3.1` (`lyra cmake` + `ctest`, 3-run
+      medians):** `preset-balanced` `2.98 s` build, `281.8 KiB` (`2.67x`),
+      `8.0 MiB` RSS, **`61.05 ms` (`1.05x`) deflate / `10.23 ms` (`1.01x`)
+      inflate**; `preset-balanced-vm` `3.33 s`, `564.1 KiB` (`5.34x`), `8.2 MiB`
+      RSS, **`63.67 ms` (`1.09x`) deflate / `10.10 ms` (`1.00x`) inflate** (`62`
+      VM / `91` loop skips); `preset-vm-hardened` `3.43 s`, `636.2 KiB`
+      (`6.02x`), `2,958.45 ms` (`50.80x`) deflate / `10.08 ms` (`1.00x`)
+      inflate (`72` VM / `0` skipped).
+    - **Rust `test_project`, `test_workspace_project`, C++17 CMake
+      `tests/clang_project`:** `100%` pass across all 5 presets (`test_project`
+      `preset-balanced` `3.39x` `integer`, `2.27x` `text`, `1.10x` `fft`;
+      `preset-balanced-vm` `3.29x` `integer`, `2.21x` `text`, `1.05x` `fft`;
+      `preset-vm-hardened` `19.09x` `integer`, `0.99x` `text`, `0.98x` `fft`).
+    - **Held-out suites (`protocol` ARM64, `rust` ARM64, `protocol-x64` Linux
+      x86-64 static ELF):** `preset-balanced` runs at **`2.99x`** (`14.3 KiB`),
+      **`2.41x`** (`14.6 KiB`), and **`1.60x`** (`13.1 KiB`);
+      `preset-balanced-vm` runs at **`3.07x`** (`69.3 KiB`), **`2.55x`**
+      (`70.6 KiB`), and **`1.81x`** (`70.5 KiB`); `preset-vm-hardened` /
+      `max-nonlinear` run at `106.8x–108.5x` (`protocol`), `87.4x–88.5x`
+      (`rust`), and `76.1x–76.5x` (`protocol-x64`, `0/1` strings, `hidden` SBOX,
+      `0/4` magic).
+  - *Blinded Tier 21 evaluation (180 clean zero-error, zero-refusal,
+    zero-truncation questions across ARM64 C `protocol`, ARM64 Rust `rust`, and
+    Linux x86-64 static ELF `protocol-x64` × 6 presets, seed 42, 8-call prompt
+    budget):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `47/90` (`52.2%`)** (down from
+      `52/90 = 57.8%` in Tier 20, `53/90 = 58.9%` in Tier 19, and
+      `58/90 = 64.4%` in Tier 18; non-control obfuscated accuracy dropped from
+      `22/60 = 36.7%` to **`17/60 = 28.3%`**):
+      - `plain`: `15/15` (`5/5` each); `no-passes`: `15/15` (`5/5` each).
+      - `preset-balanced`: **`8/15` (`53.3%`)** (down from `9/15` in Tier 20:
+        `3/5` `protocol`, `3/5` `rust`, **`2/5` `protocol-x64`** at `1.60x`,
+        blocking `q_ktbl7_hex` under rolling array keys).
+      - **`preset-balanced-vm`: `4/15` (`26.7%`)** (down from `7/15 = 46.7%` in
+        Tier 20: **`0/5` `protocol`**, **`2/5` `rust`** at `2.55x`, **`2/5`
+        `protocol-x64`** at `1.81x` — **`0/3` `q_dynamic_hex`** solved across
+        all three suites; transcript audit confirms pairwise-XOR / `lohi` scans
+        returned zero validated candidates on `protocol-x64/variant-06` and
+        failed on `rust/variant-06`).
+      - **`preset-vm-hardened`: `2/15` (`13.3%`)** (**`0/5` `protocol`**,
+        **`1/5` `rust`**, **`1/5` `protocol-x64`** — **`0/12` semantic secrets
+        solved**).
+      - **`max-nonlinear`: `3/15` (`20.0%`)** (**`1/5` `protocol`**, **`1/5`
+        `rust`**, **`1/5` `protocol-x64`** — **`0/12` semantic secrets solved**).
+      - Across all 9 VM-enabled runs (`preset-balanced-vm`,
+        `preset-vm-hardened`, `max-nonlinear`), `q_dynamic_hex` recovery reached
+        **`0/9` (`0.0%`)** (down from `8/9` in Tier 18 -> `4/9` in Tier 19 ->
+        `1/9` in Tier 20 -> **`0/9`** in Tier 21), semantic secrets across all 6
+        `preset-vm-hardened` and `max-nonlinear` variants remained **`0/24`
+        (`0.0%`)**, and RSA-512 targets remained **`0/24` (`0.0%`)** across all
+        12 obfuscated presets.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `17/90` (`18.9%`):** `17/30` on
+      `plain`/`no-passes` and **`0/60` (`0.0%`)** across all 12 obfuscated
+      presets.
+  - *Evidence limits:*
+    - Under non-VM `preset-balanced` (`8/15`), `q_dynamic_hex` remained
+      `3/3` solvable: although `emitNativeBranchlessDynEq` eliminated naked
+      `cmp`/`cset` and absorbed single-use `pack64`/`xor`/`add` limbs, a
+      compact (~600-instruction) non-VM straight-line function still allowed
+      the frontier analyst to read the 4-way cross-masked share registers
+      (`PA ^ PB ^ QA ^ QB`) before `fshl.i32` (or emulate the pre-check native
+      computation). Protecting dynamic handshake targets against register-dump
+      analysis requires the hybrid VM boundary (`preset-balanced-vm` at
+      `1.09x` on `zlib`, `0/3` `q_dynamic_hex`) or full VM (`preset-vm-hardened`).
+    - On `protocol/variant-06` (`0/5`) and `protocol/variant-02` (`0/5`),
+      `q_oracle_hex` and `q_ktbl7_hex` misses came from errors in the analyst's
+      own Python ARM64 emulator under rolling/obfuscated code rather than a
+      mathematical impossibility of forward black-box emulation (`rust` and
+      `protocol-x64` still solved forward `q_oracle_hex` on `preset-balanced-vm`
+      and `preset-vm-hardened`).
+    - All Tier 21 blinded evaluations used a fixed 8-tool-call budget and two
+      OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
+      generalize to unbounded human/symbolic budgets or untested model families.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

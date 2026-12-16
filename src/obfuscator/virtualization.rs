@@ -7299,4 +7299,137 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn superdag_hoists_tag_loop_and_compares_packed_i64_in_32bit_halves() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let ir = r#"
+define i32 @vm_packed_handshake(i32 noundef %a0, i32 noundef %a1, i32 noundef %b0, i32 noundef %b1, i64 noundef %resp) {
+entry:
+  %lo = xor i32 %a0, %a1
+  %hi = add i32 %b0, %b1
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi to i64
+  %shl = shl nuw i64 %hi64, 32
+  %exp = or disjoint i64 %shl, %lo64
+  %ok = icmp eq i64 %resp, %exp
+  %out = zext i1 %ok to i32
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let stats = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("vm_packed_handshake")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !fn_ir.contains("vm.mor.dv") && !fn_ir.contains("vm.mor.dm"),
+                "packed i64 dynamic eq inside SuperDag must not emit 64-bit share pair:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.eq.rla0") && fn_ir.contains("vm.eq.td"),
+                "expected 32-bit cross-limb fshl.i32 halves eq with TagCell enforcement:\n{fn_ir}"
+            );
+            // Verify the SuperDag's vm.tag.loop appears before its vm.eq.rla0 comparison.
+            let eq_pos = fn_ir.find("vm.eq.rla0").unwrap();
+            let tag_pos = fn_ir[..eq_pos].rfind("vm.tag.loop");
+            assert!(
+                tag_pos.is_some(),
+                "expected hoisted vm.tag.loop before SuperDag 32-bit halves equality:\n{fn_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type HsFn = unsafe extern "C" fn(u32, u32, u32, u32, u64) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<HsFn>("vm_packed_handshake")
+                    .unwrap();
+                let obf_fn = obf_engine
+                    .get_function::<HsFn>("vm_packed_handshake")
+                    .unwrap();
+                for &(a0, a1, b0, b1) in &[
+                    (0u32, 0u32, 0u32, 0u32),
+                    (0x1357_9bdf, 0x2468_ace0, 0x8000_0000, 0x8000_0000),
+                    (0xdead_beef, 0xcafe_babe, 0x9e37_79b9, 0x7f4a_7c15),
+                ] {
+                    let expected = ((b0.wrapping_add(b1) as u64) << 32) | ((a0 ^ a1) as u64);
+                    assert_eq!(
+                        obf_fn.call(a0, a1, b0, b1, expected),
+                        ref_fn.call(a0, a1, b0, b1, expected)
+                    );
+                    assert_eq!(obf_fn.call(a0, a1, b0, b1, expected), 1);
+                    for bit in 0..64u32 {
+                        let wrong = expected ^ (1u64 << bit);
+                        assert_eq!(
+                            obf_fn.call(a0, a1, b0, b1, wrong),
+                            ref_fn.call(a0, a1, b0, b1, wrong)
+                        );
+                        assert_eq!(obf_fn.call(a0, a1, b0, b1, wrong), 0);
+                    }
+                }
+            }
+        }
+
+        // Verify clean x86-64 ELF lowering.
+        let mut x64_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_triple(&triple);
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let st = transform_with_all_options(
+            &mut x64_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
+    }
 }

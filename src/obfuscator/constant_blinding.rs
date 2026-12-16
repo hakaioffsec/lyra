@@ -33,6 +33,7 @@ pub struct PointFunctionStats {
     pub functions_transformed: u64,
     pub sites_transformed: u64,
     pub instructions_added: u64,
+    pub dyn_eq_sites_transformed: u64,
 }
 
 unsafe extern "C" {
@@ -225,7 +226,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
+                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
                 ok,
                 counts.transformed * 2
                     + fp_transformed * 3
@@ -236,6 +237,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
                 icmp_stats.sites_transformed,
                 icmp_stats.functions_transformed,
                 icmp_stats.instructions_added,
+                icmp_stats.dyn_eq_sites_transformed,
                 memeq_stats.sites_transformed,
                 memeq_stats.functions_transformed,
                 memeq_stats.instructions_added,
@@ -261,6 +263,12 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             "        Protected {} constant equality comparison(s) in {} function(s) via RSA-512 point functions",
             icmp_stats.sites_transformed, icmp_stats.functions_transformed
         );
+        if icmp_stats.dyn_eq_sites_transformed > 0 {
+            println!(
+                "        Protected {} dynamic equality comparison(s) via branchless nonlinear evaluation",
+                icmp_stats.dyn_eq_sites_transformed
+            );
+        }
     }
     Ok(())
 }
@@ -1911,5 +1919,215 @@ entry:
                 assert_eq!(obf_fn.call(x), ref_fn.call(x));
             }
         }
+    }
+
+    #[test]
+    fn native_branchless_dyn_eq_absorbs_pack64_and_limbs_with_exact_jit_and_x64_lowering() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let ir = r#"
+define i32 @dyn_handshake64(i32 noundef %a0, i32 noundef %a1, i32 noundef %b0, i32 noundef %b1, i64 noundef %resp) memory(none) {
+entry:
+  %lo32 = xor i32 %a0, %a1
+  %hi32 = add i32 %b0, %b1
+  %lo64 = zext i32 %lo32 to i64
+  %hi64 = zext i32 %hi32 to i64
+  %shl = shl nuw i64 %hi64, 32
+  %packed = or disjoint i64 %shl, %lo64
+  %eq = icmp eq i64 %resp, %packed
+  %res = zext i1 %eq to i32
+  ret i32 %res
+}
+
+define i32 @dyn_sub_ne32(i32 noundef %x, i32 noundef %y, i32 noundef %z) memory(none) {
+entry:
+  %diff = sub i32 %x, %y
+  %ne = icmp ne i32 %diff, %z
+  %r = select i1 %ne, i32 77, i32 13
+  ret i32 %r
+}
+
+define i32 @dyn_loop_and_synth_skip(i32 noundef %n, i32 noundef %a, i32 noundef %b) memory(none) {
+entry:
+  %synth = icmp eq i32 %a, %b, !lyra.synthetic_icmp !0
+  %vec_n = and i32 %n, -16
+  %trip = icmp eq i32 %vec_n, %n
+  %s0 = zext i1 %synth to i32
+  %s1 = zext i1 %trip to i32
+  %base = add i32 %s0, %s1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %base, %entry ], [ %nacc, %loop ]
+  %hit = icmp eq i32 %i, %a
+  %inc = zext i1 %hit to i32
+  %nacc = add i32 %acc, %inc
+  %ni = add i32 %i, 1
+  %done = icmp eq i32 %ni, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %nacc
+}
+
+define i32 @dyn_excluded(i64 noundef %x, i64 noundef %y) "lyra.no_obfuscate" {
+entry:
+  %eq = icmp eq i64 %x, %y
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+
+!0 = !{}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf_mod = parse(&context, ir);
+        util::set_native_test_target(&obf_mod);
+        let stats = transform_icmp(&mut obf_mod, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.sites_transformed, 0);
+        assert_eq!(stats.functions_transformed, 0);
+        assert_eq!(stats.dyn_eq_sites_transformed, 2);
+        assert!(obf_mod.verify().is_ok());
+
+        let full_ir = obf_mod.print_to_string().to_string();
+        // No unused RSA-512 helper should be emitted when only dynamic sites exist.
+        assert!(!full_ir.contains("@__lyra_pf_check"));
+
+        let hs_ir = obf_mod
+            .get_function("dyn_handshake64")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !hs_ir.contains("icmp eq i64") && !hs_ir.contains("or disjoint i64"),
+            "packed 64-bit dynamic eq and its packer must be eliminated:\n{hs_ir}"
+        );
+        assert!(
+            !hs_ir.contains("%lo32 =") && !hs_ir.contains("%hi32 ="),
+            "absorbed single-use xor/add 32-bit limbs must be erased:\n{hs_ir}"
+        );
+        assert!(
+            hs_ir.contains("pf.ka.sa") && hs_ir.contains("llvm.fshl.i32") && hs_ir.contains("pf.deq.dbar"),
+            "expected masked Kogge-Stone SecAdd, cross-limb fshl.i32, and branchless barrier:\n{hs_ir}"
+        );
+
+        let sub_ir = obf_mod
+            .get_function("dyn_sub_ne32")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !sub_ir.contains("icmp ne i32") && !sub_ir.contains("%diff = sub"),
+            "32-bit dynamic ne and absorbed sub producer must be eliminated:\n{sub_ir}"
+        );
+
+        let skip_ir = obf_mod
+            .get_function("dyn_loop_and_synth_skip")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !skip_ir.contains("pf.deq."),
+            "synthetic and in-loop dynamic icmps must be skipped:\n{skip_ir}"
+        );
+
+        let excl_ir = obf_mod
+            .get_function("dyn_excluded")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            excl_ir.contains("icmp eq i64") && !excl_ir.contains("pf.deq."),
+            "lyra.no_obfuscate function must remain untouched:\n{excl_ir}"
+        );
+
+        // Verify exact JIT execution at both -O0 and -O3 across hits, edge cases, and all bit flips.
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut run_mod = parse(&context, ir);
+            util::set_native_test_target(&run_mod);
+            let st = transform_icmp(&mut run_mod, &mut StdRng::seed_from_u64(42)).unwrap();
+            assert_eq!(st.dyn_eq_sites_transformed, 2);
+            let obf_engine = run_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type HsFn = unsafe extern "C" fn(u32, u32, u32, u32, u64) -> i32;
+                type SubFn = unsafe extern "C" fn(u32, u32, u32) -> i32;
+                let ref_hs = plain_engine
+                    .get_function::<HsFn>("dyn_handshake64")
+                    .unwrap();
+                let obf_hs = obf_engine.get_function::<HsFn>("dyn_handshake64").unwrap();
+                for &(a0, a1, b0, b1) in &[
+                    (0u32, 0u32, 0u32, 0u32),
+                    (u32::MAX, 0, u32::MAX, 1),
+                    (0x1357_9bdf, 0x2468_ace0, 0x8000_0000, 0x8000_0000),
+                    (0xdead_beef, 0xcafe_babe, 0x9e37_79b9, 0x7f4a_7c15),
+                ] {
+                    let lo = (a0 ^ a1) as u64;
+                    let hi = (b0.wrapping_add(b1)) as u64;
+                    let expected = (hi << 32) | lo;
+                    assert_eq!(
+                        obf_hs.call(a0, a1, b0, b1, expected),
+                        ref_hs.call(a0, a1, b0, b1, expected)
+                    );
+                    assert_eq!(obf_hs.call(a0, a1, b0, b1, expected), 1);
+                    for bit in 0..64u32 {
+                        let wrong = expected ^ (1u64 << bit);
+                        assert_eq!(
+                            obf_hs.call(a0, a1, b0, b1, wrong),
+                            ref_hs.call(a0, a1, b0, b1, wrong)
+                        );
+                        assert_eq!(obf_hs.call(a0, a1, b0, b1, wrong), 0);
+                    }
+                }
+
+                let ref_sub = plain_engine.get_function::<SubFn>("dyn_sub_ne32").unwrap();
+                let obf_sub = obf_engine.get_function::<SubFn>("dyn_sub_ne32").unwrap();
+                for &(x, y) in &[
+                    (0u32, 0u32),
+                    (0, 1),
+                    (1, 0),
+                    (u32::MAX, u32::MAX),
+                    (0x8000_0000, 1),
+                    (0x1234_5678, 0x9abc_def0),
+                ] {
+                    let d = x.wrapping_sub(y);
+                    assert_eq!(obf_sub.call(x, y, d), ref_sub.call(x, y, d));
+                    assert_eq!(obf_sub.call(x, y, d), 13);
+                    for bit in 0..32u32 {
+                        let wrong = d ^ (1u32 << bit);
+                        assert_eq!(obf_sub.call(x, y, wrong), ref_sub.call(x, y, wrong));
+                        assert_eq!(obf_sub.call(x, y, wrong), 77);
+                    }
+                }
+            }
+        }
+
+        // Verify clean x86-64 ELF lowering.
+        let mut x64_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_triple(&triple);
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let st_x64 = transform_icmp(&mut x64_mod, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(st_x64.dyn_eq_sites_transformed, 2);
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
     }
 }

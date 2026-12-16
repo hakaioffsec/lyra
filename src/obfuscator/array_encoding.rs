@@ -2281,4 +2281,110 @@ entry:
             );
         }
     }
+
+    #[test]
+    fn indexed_rolling_keys_and_pow2_perm_masks_hide_upper_bits_and_execute_exactly() {
+        let ir = r#"
+            @tbl_a = internal constant [16 x i32] [
+                i32 11, i32 22, i32 33, i32 44, i32 55, i32 66, i32 77, i32 88,
+                i32 99, i32 110, i32 121, i32 132, i32 143, i32 154, i32 165, i32 176
+            ], align 4
+            @tbl_b = internal constant [16 x i32] [
+                i32 101, i32 202, i32 303, i32 404, i32 505, i32 606, i32 707, i32 808,
+                i32 909, i32 1010, i32 1111, i32 1212, i32 1313, i32 1414, i32 1515, i32 1616
+            ], align 4
+            @tbl_solo = internal constant [16 x i32] [
+                i32 314, i32 159, i32 265, i32 358, i32 979, i32 323, i32 846, i32 264,
+                i32 338, i32 327, i32 950, i32 288, i32 419, i32 716, i32 939, i32 937
+            ], align 4
+
+            define i32 @read_solo(i64 %i) {
+                %m = and i64 %i, 15
+                %p = getelementptr inbounds [16 x i32], ptr @tbl_solo, i64 0, i64 %m
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+
+            define i32 @read_sel(i1 %cond, i64 %i) {
+                %m = and i64 %i, 15
+                %base = select i1 %cond, ptr @tbl_a, ptr @tbl_b
+                %p = getelementptr inbounds i32, ptr %base, i64 %m
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf_mod = parse(&context, ir);
+        util::set_native_test_target(&obf_mod);
+        let (counts, added) = run_mode(&context, &mut obf_mod, 42, true);
+        assert_eq!(counts.transformed, 3);
+        assert_eq!(added.indexed_arrays, 3);
+        assert!(obf_mod.verify().is_ok());
+
+        let solo_ir = obf_mod
+            .get_function("read_solo")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            solo_ir.contains("array.key.rm") && solo_ir.contains("array.key.rx"),
+            "expected nonlinear rolling key state in hoisted array key derivation:\n{solo_ir}"
+        );
+        // Extract 64-bit immediates from array.perm.{x,m,a} and verify upper 60 bits are distinct.
+        let mut perm_imms: Vec<u64> = Vec::new();
+        for line in solo_ir.lines() {
+            if line.contains("%array.perm.x =")
+                || line.contains("%array.perm.m =")
+                || line.contains("%array.perm.a =")
+            {
+                let rhs = line.split(',').nth(1).unwrap().trim();
+                let tok = rhs.split_whitespace().next().unwrap();
+                let val: i64 = tok.parse().unwrap();
+                perm_imms.push(val as u64);
+            }
+        }
+        assert_eq!(
+            perm_imms.len(),
+            3,
+            "expected 3 pow2 permutation masks:\n{solo_ir}"
+        );
+        assert_ne!(
+            perm_imms[0] & !0xfu64,
+            perm_imms[1] & !0xfu64,
+            "upper 60 bits of perm.x and perm.m must not match"
+        );
+        assert_ne!(
+            perm_imms[1] & !0xfu64,
+            perm_imms[2] & !0xfu64,
+            "upper 60 bits of perm.m and perm.a must not match"
+        );
+        assert_ne!(
+            perm_imms[0] & !0xfu64,
+            perm_imms[2] & !0xfu64,
+            "upper 60 bits of perm.x and perm.a must not match"
+        );
+
+        let obf_engine = obf_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type SoloFn = unsafe extern "C" fn(u64) -> i32;
+            type SelFn = unsafe extern "C" fn(bool, u64) -> i32;
+            let ref_solo = plain_engine.get_function::<SoloFn>("read_solo").unwrap();
+            let obf_solo = obf_engine.get_function::<SoloFn>("read_solo").unwrap();
+            let ref_sel = plain_engine.get_function::<SelFn>("read_sel").unwrap();
+            let obf_sel = obf_engine.get_function::<SelFn>("read_sel").unwrap();
+            for i in 0..32u64 {
+                assert_eq!(obf_solo.call(i), ref_solo.call(i));
+                assert_eq!(obf_sel.call(true, i), ref_sel.call(true, i));
+                assert_eq!(obf_sel.call(false, i), ref_sel.call(false, i));
+            }
+        }
+    }
 }

@@ -37,12 +37,14 @@ U32_SW_CHUNKS = ("#0xc1b7", "#0x517c")
 
 
 def _disassemble(runner, directory, label, obj):
-    stdout, _ = runner.run(
+    runner.run(
         directory, label + "-disasm",
         [runner.llvm_bin / ("llvm-objdump" + EXE), "--disassemble", obj],
-        cwd=directory, timeout=30, capture=True,
+        cwd=directory, timeout=30,
     )
-    return stdout.decode("utf-8", errors="replace")
+    return (directory / f"{label}-disasm.stdout.log").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
 
 def _disasm_body(disasm):

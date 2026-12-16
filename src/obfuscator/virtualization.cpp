@@ -3849,6 +3849,230 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                ? B.CreateXor(EqBit, B.getInt1(true), "vm.eq.ne")
                : EqBit;
   };
+  // Tier 21 32-bit-halves 64-bit dynamic equality: compares two 64-bit values
+  // kept strictly as 32-bit masked halves (Lo, Hi) using cross-limb fshl.i32
+  // rotation so no 64-bit expected register or 2-share pair ever materializes.
+  auto EmitMaskedValEqCmp64Halves =
+      [&](ICmpInst *Cmp, MaskedVal LLo, MaskedVal LHi, MaskedVal RLo,
+          MaskedVal RHi, Value *&MaskState, uint64_t &SeedIn,
+          Value *TagDelta32 = nullptr) -> Value * {
+    Value *LocalMask = MaskState ? MaskState : InitDynMaskState();
+    auto ToBool32Unrolled = [&](MaskedVal MV) -> MaskedVal {
+      return MV.IsAdd ? ToBoolWithMask(MV, NextDynMask(LocalMask, I32),
+                                       /*Unroll=*/true)
+                      : MV;
+    };
+    MaskedVal LL = ToBool32Unrolled(LLo);
+    MaskedVal LH = ToBool32Unrolled(LHi);
+    MaskedVal RL = ToBool32Unrolled(RLo);
+    MaskedVal RH = ToBool32Unrolled(RHi);
+
+    Value *LLoA = B.CreateFreeze(LL.A, "vm.eq.lalo");
+    Value *LLoB = B.CreateFreeze(LL.B, "vm.eq.lblo");
+    Value *LHiA = B.CreateFreeze(LH.A, "vm.eq.lahi");
+    Value *LHiB = B.CreateFreeze(LH.B, "vm.eq.lbhi");
+    Value *RLoA = B.CreateFreeze(RL.A, "vm.eq.ralo");
+    Value *RLoB = B.CreateFreeze(RL.B, "vm.eq.rblo");
+    Value *RHiA = B.CreateFreeze(RH.A, "vm.eq.rahi");
+    Value *RHiB = B.CreateFreeze(RH.B, "vm.eq.rbhi");
+
+    Value *PcMix64 = DispatchPcMix64 ? DispatchPcMix64 : RegSaltShrVal;
+    Value *TagCur64 = B.CreateLoad(I64, TagCell, "vm.eq.tag");
+    Value *DynEnt64 = B.CreateMul(
+        B.CreateXor(B.CreateXor(LocalMask, PcMix64, "vm.eq.e0"), TagCur64,
+                    "vm.eq.e1"),
+        ConstantInt::get(I64, nextRandom(SeedIn) | UINT64_C(1)), "vm.eq.ent");
+    DynEnt64 = B.CreateXor(
+        DynEnt64, B.CreateLShr(DynEnt64, ConstantInt::get(I64, 23), "vm.eq.es"),
+        "vm.eq.ent2");
+
+    auto Derive32Masks = [&](Value *Ent64, Value *&M1, Value *&M2, Value *&M3) {
+      M1 = B.CreateTrunc(
+          B.CreateMul(Ent64,
+                      ConstantInt::get(I64, nextRandom(SeedIn) | UINT64_C(1)),
+                      "vm.eq.m1p"),
+          I32, "vm.eq.m1");
+      M2 = B.CreateTrunc(
+          B.CreateXor(Ent64, ConstantInt::get(I64, nextRandom(SeedIn)),
+                      "vm.eq.m2x"),
+          I32, "vm.eq.m2");
+      M3 = B.CreateMul(
+          B.CreateXor(M1,
+                      ConstantInt::get(I32, nextRandom(SeedIn) & 0xffffffffULL),
+                      "vm.eq.m3x"),
+          ConstantInt::get(I32, (nextRandom(SeedIn) | UINT64_C(1)) &
+                                    0xffffffffULL),
+          "vm.eq.m3");
+    };
+    Value *M1Lo = nullptr, *M2Lo = nullptr, *M3Lo = nullptr;
+    Value *M1Hi = nullptr, *M2Hi = nullptr, *M3Hi = nullptr;
+    Derive32Masks(DynEnt64, M1Lo, M2Lo, M3Lo);
+    Value *EntHi64 = B.CreateXor(
+        B.CreateMul(DynEnt64,
+                    ConstantInt::get(I64, nextRandom(SeedIn) | UINT64_C(1)),
+                    "vm.eq.eh0"),
+        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 19), "vm.eq.eh1"),
+        "vm.eq.eh");
+    Derive32Masks(EntHi64, M1Hi, M2Hi, M3Hi);
+
+    Value *PALo = B.CreateXor(B.CreateXor(LLoA, M1Lo, "vm.eq.pal0"), M2Lo,
+                              "vm.eq.palo");
+    Value *PBLo = B.CreateXor(B.CreateXor(RLoB, M1Lo, "vm.eq.pbl0"), M3Lo,
+                              "vm.eq.pblo");
+    Value *QALo = B.CreateXor(B.CreateXor(RLoA, M1Lo, "vm.eq.qal0"), M2Lo,
+                              "vm.eq.qalo");
+    Value *QBLo = B.CreateXor(B.CreateXor(LLoB, M1Lo, "vm.eq.qbl0"), M3Lo,
+                              "vm.eq.qblo");
+    Value *PAHi = B.CreateXor(B.CreateXor(LHiA, M1Hi, "vm.eq.pah0"), M2Hi,
+                              "vm.eq.pahi");
+    Value *PBHi = B.CreateXor(B.CreateXor(RHiB, M1Hi, "vm.eq.pbh0"), M3Hi,
+                              "vm.eq.pbhi");
+    Value *QAHi = B.CreateXor(B.CreateXor(RHiA, M1Hi, "vm.eq.qah0"), M2Hi,
+                              "vm.eq.qahi");
+    Value *QBHi = B.CreateXor(B.CreateXor(LHiB, M1Hi, "vm.eq.qbh0"), M3Hi,
+                              "vm.eq.qbhi");
+
+    Value *Rot32 = B.CreateOr(
+        B.CreateAnd(B.CreateTrunc(DynEnt64, I32, "vm.eq.rt"),
+                    ConstantInt::get(I32, 30), "vm.eq.rm"),
+        ConstantInt::get(I32, 1), "vm.eq.rot");
+    Function *Fshl32 =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I32});
+    Value *La0 = B.CreateCall(Fshl32, {PALo, PAHi, Rot32}, "vm.eq.rla0");
+    Value *La1 = B.CreateCall(Fshl32, {PAHi, PALo, Rot32}, "vm.eq.rla1");
+    Value *Lb0 = B.CreateCall(Fshl32, {PBLo, PBHi, Rot32}, "vm.eq.rlb0");
+    Value *Lb1 = B.CreateCall(Fshl32, {PBHi, PBLo, Rot32}, "vm.eq.rlb1");
+    Value *Ra0 = B.CreateCall(Fshl32, {QALo, QAHi, Rot32}, "vm.eq.rra0");
+    Value *Ra1 = B.CreateCall(Fshl32, {QAHi, QALo, Rot32}, "vm.eq.rra1");
+    Value *Rb0 = B.CreateCall(Fshl32, {QBLo, QBHi, Rot32}, "vm.eq.rrb0");
+    Value *Rb1 = B.CreateCall(Fshl32, {QBHi, QBLo, Rot32}, "vm.eq.rrb1");
+
+    auto EmitLimbDiff32 = [&](Value *La, Value *Lb, Value *Ra, Value *Rb,
+                              Value *Ent) -> std::pair<Value *, Value *> {
+      uint64_t LMask = 0xffffffffULL;
+      auto RandOdd = [&](uint64_t Fallback) -> uint64_t {
+        uint64_t V = (nextRandom(SeedIn) | UINT64_C(1)) & LMask;
+        return V == 1 ? (Fallback & LMask) : V;
+      };
+      Value *RLv = B.CreateAdd(
+          B.CreateMul(Ent, ConstantInt::get(I32, RandOdd(3)), "vm.eq.rl0"),
+          ConstantInt::get(I32, nextRandom(SeedIn) & LMask), "vm.eq.rl");
+      Value *RRv = B.CreateMul(
+          B.CreateXor(Ent, ConstantInt::get(I32, nextRandom(SeedIn) & LMask),
+                      "vm.eq.rr0"),
+          ConstantInt::get(I32, RandOdd(5)), "vm.eq.rr");
+      Value *S0 =
+          B.CreateMul(Ent, ConstantInt::get(I32, RandOdd(7)), "vm.eq.s0");
+      Value *S1 = B.CreateXor(
+          S0, B.CreateLShr(S0, ConstantInt::get(I32, 15), "vm.eq.s1"),
+          "vm.eq.s2");
+      Value *Scale = B.CreateOr(
+          B.CreateMul(S1, ConstantInt::get(I32, RandOdd(11)), "vm.eq.s3"),
+          ConstantInt::get(I32, 1), "vm.eq.s");
+      Value *MaskM = B.CreateMul(
+          B.CreateXor(Ent, ConstantInt::get(I32, nextRandom(SeedIn) & LMask),
+                      "vm.eq.m0"),
+          ConstantInt::get(I32, RandOdd(13)), "vm.eq.m");
+      Value *AL = B.CreateAdd(B.CreateOr(La, Lb, "vm.eq.lo"), RLv, "vm.eq.a");
+      Value *BL = B.CreateAdd(B.CreateAnd(La, Lb, "vm.eq.la"), RLv, "vm.eq.b");
+      Value *CR = B.CreateAdd(B.CreateOr(Ra, Rb, "vm.eq.ro"), RRv, "vm.eq.c");
+      Value *DR = B.CreateAdd(B.CreateAnd(Ra, Rb, "vm.eq.ra"), RRv, "vm.eq.d");
+      Value *U = B.CreateAdd(
+          B.CreateMul(B.CreateAdd(AL, DR, "vm.eq.ad"), Scale, "vm.eq.us"),
+          MaskM, "vm.eq.u");
+      Value *V = B.CreateAdd(
+          B.CreateMul(B.CreateAdd(CR, BL, "vm.eq.cb"), Scale, "vm.eq.vs"),
+          MaskM, "vm.eq.v");
+      uint64_t C1O = RandOdd(3);
+      uint64_t C1A = nextRandom(SeedIn) & LMask;
+      uint64_t C1K = (nextRandom(SeedIn) | UINT64_C(5)) & LMask;
+      uint64_t C2O = RandOdd(5);
+      uint64_t C2A = nextRandom(SeedIn) & LMask;
+      uint64_t C2K = (nextRandom(SeedIn) | UINT64_C(5)) & LMask;
+      uint64_t C3O = RandOdd(7);
+      auto EvalPi = [&](Value *Z) -> Value * {
+        Value *T = B.CreateAdd(
+            B.CreateMul(Z, ConstantInt::get(I32, C1O), "vm.eq.p1m"),
+            ConstantInt::get(I32, C1A), "vm.eq.p1a");
+        T = B.CreateAdd(
+            T,
+            B.CreateOr(B.CreateMul(T, T, "vm.eq.p1q"),
+                       ConstantInt::get(I32, C1K), "vm.eq.p1k"),
+            "vm.eq.p1t");
+        T = B.CreateXor(
+            T, B.CreateLShr(T, ConstantInt::get(I32, 15), "vm.eq.p1s"),
+            "vm.eq.p1x");
+        T = B.CreateAdd(
+            B.CreateMul(T, ConstantInt::get(I32, C2O), "vm.eq.p2m"),
+            ConstantInt::get(I32, C2A), "vm.eq.p2a");
+        T = B.CreateAdd(
+            T,
+            B.CreateOr(B.CreateMul(T, T, "vm.eq.p2q"),
+                       ConstantInt::get(I32, C2K), "vm.eq.p2k"),
+            "vm.eq.p2t");
+        T = B.CreateXor(
+            T, B.CreateLShr(T, ConstantInt::get(I32, 10), "vm.eq.p2s"),
+            "vm.eq.p2x");
+        return B.CreateMul(T, ConstantInt::get(I32, C3O), "vm.eq.p3");
+      };
+      Value *P = EvalPi(U);
+      Value *Q = EvalPi(V);
+      Value *Sym = B.CreateAdd(P, Q, "vm.eq.sym");
+      Value *KOut = B.CreateOr(
+          B.CreateMul(B.CreateXor(Sym, Ent, "vm.eq.ko0"),
+                      ConstantInt::get(I32, RandOdd(17)), "vm.eq.ko1"),
+          ConstantInt::get(I32, 1), "vm.eq.k");
+      Value *Diff =
+          B.CreateMul(B.CreateSub(P, Q, "vm.eq.pq"), KOut, "vm.eq.df");
+      return {Diff, Sym};
+    };
+
+    Value *Ent0 = B.CreateTrunc(DynEnt64, I32, "vm.eq.ent0");
+    auto [Diff0, Sym0] = EmitLimbDiff32(La0, Lb0, Ra0, Rb0, Ent0);
+    Value *Ent1 = B.CreateAdd(
+        B.CreateXor(
+            B.CreateMul(
+                Sym0,
+                ConstantInt::get(I32, (nextRandom(SeedIn) | UINT64_C(1)) &
+                                          0xffffffffULL),
+                "vm.eq.e1m"),
+            B.CreateTrunc(
+                B.CreateLShr(DynEnt64, ConstantInt::get(I64, 32), "vm.eq.ehs"),
+                I32, "vm.eq.e1h"),
+            "vm.eq.e1x"),
+        ConstantInt::get(I32, nextRandom(SeedIn) & 0xffffffffULL),
+        "vm.eq.ent1");
+    auto [Diff1, Sym1] = EmitLimbDiff32(La1, Lb1, Ra1, Rb1, Ent1);
+    (void)Sym1;
+    Value *D32 = B.CreateOr(Diff0, Diff1, "vm.eq.dor");
+    if (MaskState)
+      MaskState = LocalMask;
+    if (TagDelta32)
+      D32 = B.CreateOr(D32, TagDelta32, "vm.eq.td");
+    FunctionType *Bar32Ty = FunctionType::get(I32, {I32}, false);
+    InlineAsm *Bar32 =
+        InlineAsm::get(Bar32Ty, "", "=r,0", /*hasSideEffects=*/false);
+    CallInst *D32Bar = B.CreateCall(Bar32Ty, Bar32, {D32}, "vm.eq.dbar");
+    D32Bar->setDoesNotAccessMemory();
+    D32Bar->setDoesNotThrow();
+    D32Bar->addFnAttr(Attribute::WillReturn);
+    Value *D64 = B.CreateZExt(D32Bar, I64, "vm.eq.d64");
+    Value *Sub =
+        B.CreateAdd(D64, ConstantInt::get(I64, ~UINT64_C(0)), "vm.eq.sub");
+    FunctionType *Bar64Ty = FunctionType::get(I64, {I64}, false);
+    InlineAsm *Bar64 =
+        InlineAsm::get(Bar64Ty, "", "=r,0", /*hasSideEffects=*/false);
+    CallInst *SubBar = B.CreateCall(Bar64Ty, Bar64, {Sub}, "vm.eq.sbar");
+    SubBar->setDoesNotAccessMemory();
+    SubBar->setDoesNotThrow();
+    SubBar->addFnAttr(Attribute::WillReturn);
+    Value *EqBit = B.CreateTrunc(
+        B.CreateLShr(SubBar, ConstantInt::get(I64, 63), "vm.eq.shr"),
+        B.getInt1Ty(), "vm.eq.bit");
+    return Cmp->getPredicate() == ICmpInst::ICMP_NE
+               ? B.CreateXor(EqBit, B.getInt1(true), "vm.eq.ne")
+               : EqBit;
+  };
   auto EmitMaskedAffEqCmp = [&](ICmpInst *Cmp, Value *X0, Value *B0, Value *X1,
                                 Value *B1, uint64_t &SeedIn, bool UseCubic,
                                 bool CheckIntegrity = false) -> Value * {
@@ -4670,6 +4894,137 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     switch (H.K) {
     case Kind::SuperDag: {
       if (UseRegMask) {
+        // Tier 21: hoist tag integrity verification before ReadAff / Dag.Ops
+        // (Storage/NonceStorage/TagCell are unmodified until CommitMaskedStore)
+        // so intermediate 64-bit masked shares are never spilled across
+        // vm.tag.loop.
+        bool NeedTagDelta = false;
+        for (const DagOp &Op : H.Dag.Ops) {
+          if (!Op.CheckIntegrity)
+            continue;
+          if (auto *Cmp = dyn_cast<ICmpInst>(Op.Inst)) {
+            unsigned UnusedVar = 0;
+            const ConstantInt *UnusedCI = nullptr;
+            ICmpInst::Predicate Pred = Cmp->getPredicate();
+            if (!HasFoldedConstICmp(Cmp, UnusedVar, UnusedCI) &&
+                (Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
+                Cmp->getOperand(0)->getType()->isIntegerTy()) {
+              NeedTagDelta = true;
+              break;
+            }
+          }
+        }
+        Value *DagTagDelta32 =
+            NeedTagDelta ? FoldDelta(EmitTagDelta(), I32) : nullptr;
+
+        // Tier 21: detect internal 64-bit dynamic equality comparisons whose
+        // operands are single-use internal `(zext(hi32) << 32) | zext(lo32)`
+        // packers, so we skip emitting 64-bit shares entirely and compare via
+        // 32-bit cross-rotated halves (EmitMaskedValEqCmp64Halves).
+        struct DagHalvesEqInfo {
+          bool Active = false;
+          bool Packed[2] = {false, false};
+          int32_t LoRef[2] = {0, 0};
+          int32_t HiRef[2] = {0, 0};
+        };
+        SmallVector<bool, MaxSuperDagOps> SkipDagOp(H.Dag.Ops.size(), false);
+        SmallVector<DagHalvesEqInfo, MaxSuperDagOps> HalvesEq(H.Dag.Ops.size());
+        if (P.EnableOpaqueDispatch && CanBarrier) {
+          SmallVector<unsigned, MaxSuperDagOps> InternalUses(H.Dag.Ops.size(),
+                                                             0);
+          for (const DagOp &Op : H.Dag.Ops) {
+            for (int32_t Ref : Op.OperandRef) {
+              if (Ref < 0)
+                ++InternalUses[static_cast<size_t>(-1 - Ref)];
+            }
+          }
+          if (!H.Dag.Ops.empty())
+            ++InternalUses[H.Dag.Ops.size() - 1];
+
+          auto MatchDagPack64 = [&](int32_t Ref, int32_t &LoRef, int32_t &HiRef,
+                                    SmallVectorImpl<size_t> &PackNodes) -> bool {
+            if (Ref >= 0)
+              return false;
+            size_t PackIdx = static_cast<size_t>(-1 - Ref);
+            if (InternalUses[PackIdx] != 1)
+              return false;
+            const DagOp &PO = H.Dag.Ops[PackIdx];
+            unsigned Opc = PO.Inst->getOpcode();
+            if ((Opc != Instruction::Or && Opc != Instruction::Add) ||
+                !PO.Inst->getType()->isIntegerTy(64) ||
+                PO.OperandRef.size() != 2)
+              return false;
+            for (unsigned Order = 0; Order != 2; ++Order) {
+              int32_t LoZRef = PO.OperandRef[Order];
+              int32_t HiShlRef = PO.OperandRef[1 - Order];
+              if (LoZRef >= 0 || HiShlRef >= 0)
+                continue;
+              size_t LoZIdx = static_cast<size_t>(-1 - LoZRef);
+              size_t HiShlIdx = static_cast<size_t>(-1 - HiShlRef);
+              if (InternalUses[LoZIdx] != 1 || InternalUses[HiShlIdx] != 1)
+                continue;
+              const DagOp &LoZOp = H.Dag.Ops[LoZIdx];
+              if (!isa<ZExtInst>(LoZOp.Inst) || LoZOp.OperandRef.size() != 1 ||
+                  !LoZOp.Inst->getOperand(0)->getType()->isIntegerTy(32))
+                continue;
+              const DagOp &HiShlOp = H.Dag.Ops[HiShlIdx];
+              if (HiShlOp.Inst->getOpcode() != Instruction::Shl ||
+                  HiShlOp.OperandRef.size() != 1)
+                continue;
+              auto *Amt = dyn_cast<ConstantInt>(HiShlOp.Inst->getOperand(1));
+              if (!Amt || !Amt->equalsInt(32))
+                continue;
+              int32_t HiZRef = HiShlOp.OperandRef[0];
+              if (HiZRef >= 0)
+                continue;
+              size_t HiZIdx = static_cast<size_t>(-1 - HiZRef);
+              if (InternalUses[HiZIdx] != 1)
+                continue;
+              const DagOp &HiZOp = H.Dag.Ops[HiZIdx];
+              if (!isa<ZExtInst>(HiZOp.Inst) || HiZOp.OperandRef.size() != 1 ||
+                  !HiZOp.Inst->getOperand(0)->getType()->isIntegerTy(32))
+                continue;
+              LoRef = LoZOp.OperandRef[0];
+              HiRef = HiZOp.OperandRef[0];
+              PackNodes.assign({PackIdx, LoZIdx, HiShlIdx, HiZIdx});
+              return true;
+            }
+            return false;
+          };
+
+          for (size_t Idx = 0; Idx != H.Dag.Ops.size(); ++Idx) {
+            const DagOp &Op = H.Dag.Ops[Idx];
+            auto *Cmp = dyn_cast<ICmpInst>(Op.Inst);
+            if (!Cmp)
+              continue;
+            unsigned UnusedVar = 0;
+            const ConstantInt *UnusedCI = nullptr;
+            if (HasFoldedConstICmp(Cmp, UnusedVar, UnusedCI))
+              continue;
+            ICmpInst::Predicate Pred = Cmp->getPredicate();
+            if ((Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE) ||
+                !Cmp->getOperand(0)->getType()->isIntegerTy(64) ||
+                Op.OperandRef.size() != 2)
+              continue;
+            DagHalvesEqInfo Info;
+            SmallVector<size_t, 8> AllSkip;
+            for (unsigned Side = 0; Side != 2; ++Side) {
+              SmallVector<size_t, 4> SideSkip;
+              if (MatchDagPack64(Op.OperandRef[Side], Info.LoRef[Side],
+                                 Info.HiRef[Side], SideSkip)) {
+                Info.Packed[Side] = true;
+                Info.Active = true;
+                AllSkip.append(SideSkip.begin(), SideSkip.end());
+              }
+            }
+            if (Info.Active) {
+              HalvesEq[Idx] = Info;
+              for (size_t S : AllSkip)
+                SkipDagOp[S] = true;
+            }
+          }
+        }
+
         Value *MaskState = InitDynMaskState();
         SmallVector<MaskedVal, MaxSuperDagInputs> ExtVals;
         SmallVector<MaskedVal, MaxSuperDagInputs> ExtAddCache;
@@ -4709,6 +5064,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           return false;
         };
+        auto ResolveRaw = [&](int32_t Ref) -> MaskedVal {
+          return Ref >= 0 ? ExtVals[static_cast<size_t>(Ref)]
+                          : IntVals[static_cast<size_t>(-1 - Ref)];
+        };
         auto ResolveFor = [&](int32_t Ref, const Instruction *Consumer,
                               unsigned ArgIdx) -> MaskedVal {
           if (Ref >= 0) {
@@ -4734,8 +5093,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           return Base;
         };
-        Value *DagTagDelta32 = nullptr;
-        for (const DagOp &Op : H.Dag.Ops) {
+        for (size_t Idx = 0; Idx != H.Dag.Ops.size(); ++Idx) {
+          if (SkipDagOp[Idx]) {
+            IntVals.push_back({nullptr, nullptr, false});
+            continue;
+          }
+          const DagOp &Op = H.Dag.Ops[Idx];
+          if (HalvesEq[Idx].Active) {
+            const DagHalvesEqInfo &Info = HalvesEq[Idx];
+            auto ExtractHalves =
+                [&](unsigned Side) -> std::pair<MaskedVal, MaskedVal> {
+              if (Info.Packed[Side]) {
+                return {ResolveRaw(Info.LoRef[Side]),
+                        ResolveRaw(Info.HiRef[Side])};
+              }
+              MaskedVal Full = ResolveRaw(Op.OperandRef[Side]);
+              if (Full.IsAdd)
+                Full = ToBoolWithMask(Full, NextDynMask(MaskState, I64),
+                                      /*Unroll=*/true);
+              MaskedVal Lo{B.CreateTrunc(Full.A, I32, "vm.eq.slo"),
+                           B.CreateTrunc(Full.B, I32, "vm.eq.smlo"), false};
+              MaskedVal Hi{
+                  B.CreateTrunc(
+                      B.CreateLShr(Full.A, ConstantInt::get(I64, 32),
+                                   "vm.eq.shis"),
+                      I32, "vm.eq.shi"),
+                  B.CreateTrunc(
+                      B.CreateLShr(Full.B, ConstantInt::get(I64, 32),
+                                   "vm.eq.smhis"),
+                      I32, "vm.eq.smhi"),
+                  false};
+              return {Lo, Hi};
+            };
+            auto [LLo, LHi] = ExtractHalves(0);
+            auto [RLo, RHi] = ExtractHalves(1);
+            Value *Cond = EmitMaskedValEqCmp64Halves(
+                cast<ICmpInst>(Op.Inst), LLo, LHi, RLo, RHi, MaskState, DivSeed,
+                Op.CheckIntegrity ? DagTagDelta32 : nullptr);
+            Value *M1 = NextDynMask(MaskState, B.getInt1Ty());
+            IntVals.push_back(
+                {B.CreateXor(Cond, M1, "vm.mcmp.v"), M1, false});
+            continue;
+          }
           SmallVector<MaskedVal, 4> OpArgs;
           OpArgs.reserve(Op.OperandRef.size());
           for (unsigned K = 0; K != Op.OperandRef.size(); ++K)
