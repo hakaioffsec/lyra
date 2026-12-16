@@ -1704,6 +1704,97 @@ establishes source-reuse clearance for external files.
       limit / Google third-party monthly quota; `zai/glm-5.4` solved
       `protocol/plain` `5/5` in `590 s` but timed out at `900 s` on `no-passes`
       and all four obfuscated presets).
+- **Branchless multi-limb dynamic equality, comparison-prioritized `SuperDag`s,
+  nonlinear mixed VM register-file encoding, and array-key metadata fix (Tier 19):**
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/array_encoding.cpp`):*
+    1. **Comparison-prioritized `SuperDag` formation (`selectSuperDags()`):**
+       Runs a 2-pass priority scan that fuses clusters containing dynamic
+       `ICMP_EQ`/`ICMP_NE` comparisons or exit/branch comparisons before early
+       blocks exhaust `MaxSuperDagHandlers`, keeping final comparison operands
+       out of VM register pools; also extends `fixedDagShiftOperand()` to
+       constant funnel-shift counts (`llvm.fshl`/`llvm.fshr`).
+    2. **Branchless multi-limb secret-rotated dynamic equality
+       (`EmitMaskedValEqCmp` under `--vm-opaque-dispatch`):** Replaces single-word
+       Goubin B2A + linear difference (`Da + Db == lhs - rhs`) + cubic `cmp`
+       with 4-way cross-masked share scrambling (`PA, PB, QA, QB` where no pair
+       XORs to `lhs`, `rhs`, or `lhs ^ rhs`), invocation-dynamic odd bit-rotation
+       (`llvm.fshl`), two-limb splitting (`2×i32` for `i64`, `2×i16` for `i32`),
+       non-Goubin `(a|b)+R` / `(a&b)+R` cross-swapped affine scaling with odd
+       multipliers, independent 2-round Klimov-Shamir + xorshift bijections
+       symmetrically entangled across limbs, and opaque-barriered branchless
+       zero-reduction (`((zext(D32) - 1) >> 63)`), eliminating 64-bit
+       `cmp`/`cset`/`cmpq` and textbook Goubin B2A beacons.
+    3. **Nonlinear mixed Boolean + Additive VM register-file encoding
+       (`DeriveSlotMasks`, `ReadAff`, `FinishWriteX`, `ToAdd`):** Upgrades
+       `Storage` from `((x ^ BNT) * AffA)` to
+       `(((x ^ BNT) + trunc(BNT * SlotKey)) * AffA)` (reusing existing
+       `Storage`/`NonceStorage` with zero extra stack arrays and zero extra A2B
+       loops) and replaces Goubin `ToAdd` with non-Goubin `(a|b)` / `-(a&b)`.
+    4. **Array-key metadata exclusion (`array_encoding.cpp`):** Attaches
+       `!lyra.array_encode` to hoisted `array.key.*` and `array.perm.*`
+       instructions so `--constant-blind` stops spending per-function slots on
+       already-blinded array keys.
+  - *Measured costs (macOS ARM64 & Linux x86-64 static ELF Docker `linux/amd64`,
+    seed 42, 100% oracle & upstream `ctest` pass):*
+    - **Unmodified upstream `zlib 1.3.1` (`lyra cmake` + `ctest`, 3-run
+      medians):** `preset-balanced-vm` `2.92 s` build, `527.1 KiB` (`4.99x`),
+      `7.9 MiB` RSS, **`62.26 ms` (`1.09x`) deflate / `10.09 ms` (`1.01x`)
+      inflate** (`62` VM / `91` loop skips); `preset-vm-hardened` `2.95 s`,
+      `589.1 KiB` (`5.58x`), `2,548.07 ms` (`44.62x`) deflate / `10.12 ms`
+      (`1.02x`) inflate (`72` VM / `0` skipped).
+    - **Rust `test_project`, `test_workspace_project`, C++17 CMake
+      `tests/clang_project`:** `100%` pass across all 5 presets (`test_project`
+      `preset-balanced-vm` `3.30x` `integer`, `2.22x` `text`, `1.05x` `fft`,
+      `506.8 KiB` `1.07x`).
+    - **Held-out suites (`protocol` ARM64, `rust` ARM64, `protocol-x64` Linux
+      x86-64 static ELF):** `preset-balanced-vm` runs at **`2.92x`** (`63.3 KiB`),
+      **`3.17x`** (`65.9 KiB`), and **`1.73x`** (`36.8 KiB`) — faster than
+      `preset-balanced` (`3.12x`, `3.29x`, `1.90x`) due to comparison-priority
+      `SuperDag` fusion; `preset-vm-hardened` / `max-nonlinear` run at
+      `111.3x–116.4x` ARM64 (`64.4x–65.2x` Linux x86-64, `0/1` strings, `hidden`
+      SBOX, `0/4` magic).
+  - *Blinded Tier 19 evaluation (180 clean zero-error, zero-truncation questions
+    across ARM64 C `protocol`, ARM64 Rust `rust`, and Linux x86-64 static ELF
+    `protocol-x64` × 6 presets, seed 42, 8-call prompt budget; single transient
+    `cyber_policy` event on `protocol-x64/preset-vm-hardened` cleanly retried):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `53/90` (`58.9%`)** (down from
+      `58/90 = 64.4%` in Tier 18):
+      - `plain`: `15/15` (`5/5` each); `no-passes`: `15/15` (`5/5` each).
+      - `preset-balanced`: `9/15` (`3/5` each).
+      - `preset-balanced-vm`: **`7/15` (`46.7%`)** (`3/5` `protocol` at `384.8 s`,
+        `3/5` `rust`, **`1/5` `protocol-x64`** at `1.73x` runtime — first
+        separation from `preset-balanced` on `gpt-6.3-astra`).
+      - `preset-vm-hardened`: `5/15` (`1/5` `protocol`, **`1/5` `rust`** blocking
+        `q_dynamic_hex`, `3/5` `protocol-x64`).
+      - **`max-nonlinear`: `2/15` (`13.3%`)** (down from `5/15 = 33.3%` in Tier
+        18: **`0/5` `protocol`**, **`1/5` `rust`**, **`1/5` `protocol-x64`** —
+        **`0/12` semantic secrets solved** across all three suites, blocking
+        `3/3` `q_dynamic_hex`, `3/3` table constants, and `6/6` RSA-512 targets;
+        only 2 black-box `q_oracle_hex` executions succeeded).
+      - Across all 9 VM runs (`preset-balanced-vm`, `preset-vm-hardened`,
+        `max-nonlinear`), `q_dynamic_hex` solve rate was cut in half from
+        **`8/9` (`88.9%`)** in Tier 18 to **`4/9` (`44.4%`)** in Tier 19
+        (`2/6` on `preset-vm-hardened`/`max-nonlinear`, `0/3` on `max-nonlinear`),
+        while RSA-512 targets remained **`0/24`**.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `18/90` (`20.0%`):** `18/30` on
+      `plain`/`no-passes` (`6/10` each) and **`0/60` (`0.0%`)** across all 12
+      obfuscated presets.
+  - *Evidence limits:*
+    - Transcript audit on the 4 VM runs where `gpt-6.3-astra` still recovered
+      `q_dynamic_hex` confirmed that multi-input differential tracing returned
+      zero matches against Tier 19 `EmitMaskedValEqCmp` and `expected` never
+      appeared in `[32 x i64]`, but Astra bypassed the prologue by either
+      snapshotting CPU/VM state at the final `SuperDag` entry to inject forged
+      register values after the last periodic `TagCell` check, or decoding
+      32-bit `ReadAff` inputs just before the final `SuperDag` and completing
+      the last two round-4 operations manually. Enforcing a final `TagCell`
+      check inside `Kind::Return`/dynamic-comparison paths and diversifying
+      per-slot register encoding further are the natural next targets.
+    - `preset-balanced-vm` still tied `preset-balanced` (`3/5`) on ARM64
+      `protocol` and `rust` because keeping hot loops native leaves more tool
+      budget for the cold handshake function; only Linux x86-64 `protocol-x64`
+      separated (`1/5` vs `3/5`).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

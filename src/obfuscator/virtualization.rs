@@ -6250,16 +6250,32 @@ exit:
                     "expected commit unblind:\n{text}"
                 );
                 assert!(
-                    text.contains("vm.eq.sa"),
-                    "expected masked dynamic eq:\n{text}"
+                    text.contains("vm.eq.u"),
+                    "expected masked multi-limb dynamic eq:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.rot"),
+                    "expected dynamic odd bit-rotation in dynamic eq:\n{text}"
+                );
+                assert!(
+                    text.contains("vm.eq.dbar"),
+                    "expected branchless zero-reduction barrier in dynamic eq:\n{text}"
                 );
                 assert!(
                     text.contains("vm.eq.k"),
                     "expected dynamic odd multiplier:\n{text}"
                 );
                 assert!(
+                    text.contains("vm.rm.unadd") && text.contains("vm.rm.add"),
+                    "expected nonlinear mixed Boolean+Additive VM register encoding:\n{text}"
+                );
+                assert!(
                     !text.contains("vm.aff.cmpl"),
                     "legacy plaintext-XOR dynamic eq must not remain on 8..64-bit widths:\n{text}"
+                );
+                assert!(
+                    !text.contains("icmp eq i64") && !text.contains("icmp ne i64"),
+                    "branchless dynamic eq must not emit 64-bit icmp eq/ne:\n{text}"
                 );
                 let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
                 unsafe {
@@ -6744,5 +6760,219 @@ lpad:
                 assert_eq!(obf_fn.call(x, y), ref_fn.call(x, y));
             }
         }
+    }
+
+    #[test]
+    fn vm_tier19_prioritizes_dynamic_icmp_superdag_and_lowers_branchless_x86_64() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        // Build >18 distinct early basic-block DAGs before a final dynamic 64-bit
+        // equality + zext epilogue so forward-only SuperDag selection would exhaust
+        // MaxSuperDagHandlers (16) before reaching the final comparison block.
+        let mut ir = String::from(
+            "declare i32 @llvm.fshl.i32(i32, i32, i32)\n\
+             define i32 @late_dyn_eq(i64 %nonce, i64 %resp) nounwind {\n\
+             entry:\n\
+               %a0 = trunc i64 %nonce to i32\n\
+               %hi = lshr i64 %nonce, 32\n\
+               %b0 = trunc i64 %hi to i32\n\
+               br label %blk0\n",
+        );
+        let ops = ["add", "sub", "xor", "and", "or", "mul"];
+        let mut prev_a = "%a0".to_string();
+        let mut prev_b = "%b0".to_string();
+        for i in 0..18u32 {
+            let op1 = ops[(i as usize) % ops.len()];
+            let op2 = ops[((i as usize) + 2) % ops.len()];
+            let k1 = i.wrapping_mul(0x9e37_79b9) | 1;
+            let sh = (i % 7) + 1;
+            let next_lbl = if i + 1 < 18 {
+                format!("blk{}", i + 1)
+            } else {
+                "final".to_string()
+            };
+            ir.push_str(&format!(
+                "blk{i}:\n\
+                   %t{i}_1 = {op1} i32 {prev_a}, {k1}\n\
+                   %t{i}_2 = lshr i32 %t{i}_1, {sh}\n\
+                   %t{i}_3 = {op2} i32 %t{i}_1, %t{i}_2\n\
+                   %t{i}_4 = add i32 %t{i}_3, {prev_b}\n\
+                   br label %{next_lbl}\n"
+            ));
+            prev_a = format!("%t{i}_3");
+            prev_b = format!("%t{i}_4");
+        }
+        ir.push_str(&format!(
+            "final:\n\
+               %r0 = call i32 @llvm.fshl.i32(i32 {prev_a}, i32 {prev_a}, i32 13)\n\
+               %lo = xor i32 %r0, {prev_b}\n\
+               %hi32 = add i32 {prev_b}, 305419896\n\
+               %z_hi = zext i32 %hi32 to i64\n\
+               %s_hi = shl nuw i64 %z_hi, 32\n\
+               %z_lo = zext i32 %lo to i64\n\
+               %expected = or disjoint i64 %s_hi, %z_lo\n\
+               %eq = icmp eq i64 %resp, %expected\n\
+               %out = zext i1 %eq to i32\n\
+               ret i32 %out\n\
+             }}\n"
+        ));
+
+        let context = Context::create();
+        let plain = parse(&context, &ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let func_ir = obf
+            .get_function("late_dyn_eq")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            func_ir.contains("vm.eq.rot")
+                && func_ir.contains("vm.eq.pa")
+                && func_ir.contains("vm.eq.dbar")
+                && func_ir.contains("vm.eq.sbar"),
+            "expected Tier 19 scrambled rotated multi-limb branchless dynamic eq:\n{func_ir}"
+        );
+        assert!(
+            !func_ir.contains("icmp eq i64") && !func_ir.contains("icmp ne i64"),
+            "dynamic 64-bit eq must be completely branchless:\n{func_ir}"
+        );
+        // Because the final block fused into a priority SuperDag, the 64-bit
+        // register pool only holds the 2 function arguments (`%nonce`, `%resp`)
+        // and never spills `%expected`.
+        assert!(
+            func_ir.contains("alloca [2 x i64]"),
+            "expected final dynamic eq SuperDag to prevent 64-bit expected spill:\n{func_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, &ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_all_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u64, u64) -> u32;
+                let ref_fn = plain_engine.get_function::<FnTy>("late_dyn_eq").unwrap();
+                let obf_fn = engine.get_function::<FnTy>("late_dyn_eq").unwrap();
+                for nonce in [0u64, 1, 0x7a4e_19c3_b82d_6051, u64::MAX] {
+                    // Recover expected from plain_engine? Compute directly via ref_fn probing
+                    // isn't needed; test mismatches plus exact match derived from running IR:
+                    let a0 = nonce as u32;
+                    let b0 = (nonce >> 32) as u32;
+                    let mut pa = a0;
+                    let mut pb = b0;
+                    for i in 0..18u32 {
+                        let k1 = i.wrapping_mul(0x9e37_79b9) | 1;
+                        let sh = (i % 7) + 1;
+                        let t1 = match i % 6 {
+                            0 => pa.wrapping_add(k1),
+                            1 => pa.wrapping_sub(k1),
+                            2 => pa ^ k1,
+                            3 => pa & k1,
+                            4 => pa | k1,
+                            _ => pa.wrapping_mul(k1),
+                        };
+                        let t2 = t1 >> sh;
+                        let t3 = match (i + 2) % 6 {
+                            0 => t1.wrapping_add(t2),
+                            1 => t1.wrapping_sub(t2),
+                            2 => t1 ^ t2,
+                            3 => t1 & t2,
+                            4 => t1 | t2,
+                            _ => t1.wrapping_mul(t2),
+                        };
+                        let t4 = t3.wrapping_add(pb);
+                        pa = t3;
+                        pb = t4;
+                    }
+                    let lo = pa.rotate_left(13) ^ pb;
+                    let hi = pb.wrapping_add(305419896);
+                    let expected = ((hi as u64) << 32) | (lo as u64);
+                    assert_eq!(ref_fn.call(nonce, expected), 1);
+                    for resp in [
+                        expected,
+                        0,
+                        1,
+                        expected ^ 1,
+                        expected ^ (1u64 << 31),
+                        expected ^ (1u64 << 32),
+                        expected ^ (1u64 << 63),
+                        !expected,
+                    ] {
+                        assert_eq!(
+                            obf_fn.call(nonce, resp),
+                            ref_fn.call(nonce, resp),
+                            "mismatch for nonce={nonce:#x} resp={resp:#x} (expected={expected:#x})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify clean lowering to an x86-64 ELF object without backend errors.
+        let mut x64_mod = parse(&context, &ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        x64_mod.set_triple(&triple);
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        transform_with_all_options(
+            &mut x64_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
     }
 }

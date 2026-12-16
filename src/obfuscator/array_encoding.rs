@@ -2226,4 +2226,59 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn array_encode_keys_carry_marker_and_preserve_constant_blinding_budget() {
+        let ir = r#"
+            @tbl = internal constant [8 x i32] [
+                i32 1001, i32 2002, i32 3003, i32 4004,
+                i32 5005, i32 6006, i32 7007, i32 8008
+            ], align 4
+
+            define i32 @mix_tbl(i64 %i, i32 %x) {
+                %m = and i64 %i, 7
+                %p = getelementptr inbounds [8 x i32], ptr @tbl, i64 0, i64 %m
+                %v = load i32, ptr %p, align 4
+                %a = xor i32 %v, 1662111840
+                %b = xor i32 %a, %x
+                %c = add i32 %b, -2059682297
+                %d = mul i32 %c, 531190675
+                %e = xor i32 %d, 1383002635
+                ret i32 %e
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+
+        let (counts, added) = run_mode(&context, &mut module, 42, true);
+        assert_eq!(counts.transformed, 1);
+        assert_eq!(added.indexed_arrays, 1);
+
+        let marker = context.get_kind_id(MARKER);
+        let func = module.get_function("mix_tbl").unwrap();
+        let mut key_insts = 0usize;
+        for bb in func.get_basic_block_iter() {
+            for inst in bb.get_instructions() {
+                let name = inst.get_name().and_then(|n| n.to_str().ok()).unwrap_or("");
+                if name.starts_with("array.key.") || name.starts_with("array.perm.") {
+                    key_insts += 1;
+                    assert!(
+                        inst.get_metadata(marker).is_some(),
+                        "expected {MARKER} metadata on {name}"
+                    );
+                }
+            }
+        }
+        assert!(key_insts >= 5, "expected hoisted array key instructions");
+
+        super::super::constant_blinding::apply(&context, &mut module).unwrap();
+        let ir_text = module.print_to_string().to_string();
+        for lit in ["1662111840", "-2059682297", "531190675", "1383002635"] {
+            assert!(
+                !ir_text.contains(lit),
+                "source high-entropy constant {lit} should not be starved by array keys:\n{ir_text}"
+            );
+        }
+    }
 }
