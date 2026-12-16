@@ -1972,6 +1972,10 @@ struct Policy {
       Value *OpaqueRoot = unwrap(RawRoot);
       ++Instructions;
 
+      auto MarkArrayInst = [&](Value *V) {
+        if (auto *Inst = dyn_cast<Instruction>(V))
+          Inst->setMetadata(Marker, Scalar);
+      };
       FnBlindKeys FK;
       FK.K0 = EB.CreateXor(OpaqueRoot,
                            ConstantInt::get(I64, Key.K0 ^ Plan.Root),
@@ -1985,15 +1989,21 @@ struct Policy {
       FK.B0 = EB.CreateXor(OpaqueRoot,
                            ConstantInt::get(I64, Key.B0 ^ Plan.Root),
                            "array.key.b0");
+      MarkArrayInst(FK.K0);
+      MarkArrayInst(FK.K1);
+      MarkArrayInst(FK.M2);
+      MarkArrayInst(FK.B0);
       Instructions += 4;
       Value *RootW = OpaqueRoot;
       if (IndexedElemBits < 64) {
         RootW = EB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        MarkArrayInst(RootW);
         ++Instructions;
       }
       FK.MulInv = EB.CreateXor(
           RootW, ConstantInt::get(ElemTy, (Key.MulInv ^ Plan.Root) & MaskW),
           "array.key.mi");
+      MarkArrayInst(FK.MulInv);
       ++Instructions;
 
       if (Plan.HasPerm) {
@@ -2007,6 +2017,9 @@ struct Policy {
           FK.PermAdd = EB.CreateXor(
               OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
               "array.perm.a");
+          MarkArrayInst(FK.PermXor);
+          MarkArrayInst(FK.PermMul);
+          MarkArrayInst(FK.PermAdd);
           Instructions += 3;
         } else {
           FK.PermStride = EB.CreateXor(
@@ -2015,6 +2028,8 @@ struct Policy {
           FK.PermAdd = EB.CreateXor(
               OpaqueRoot, ConstantInt::get(I64, Plan.PermAdd ^ Plan.Root),
               "array.perm.a");
+          MarkArrayInst(FK.PermStride);
+          MarkArrayInst(FK.PermAdd);
           Instructions += 2;
         }
       }
@@ -2429,24 +2444,37 @@ struct Policy {
       OpaqueRoot->setDebugLoc(Anchor->getDebugLoc());
       ++Instructions;
 
+      auto MarkArrayInst = [&](Value *V) {
+        if (auto *Inst = dyn_cast<Instruction>(V))
+          Inst->setMetadata(Marker, Scalar);
+      };
       Out.BasePtr = RK.BasePtr;
       Out.BaseIdx = RK.BaseIdx;
       Out.K0 = UB.CreateXor(OpaqueRoot, RK.K0Mask, "array.key.k0");
       Out.K1 = UB.CreateXor(OpaqueRoot, RK.K1Mask, "array.key.k1");
       Out.M2 = UB.CreateXor(OpaqueRoot, RK.M2Mask, "array.key.m2");
       Out.B0 = UB.CreateXor(OpaqueRoot, RK.B0Mask, "array.key.b0");
+      MarkArrayInst(Out.K0);
+      MarkArrayInst(Out.K1);
+      MarkArrayInst(Out.M2);
+      MarkArrayInst(Out.B0);
       Instructions += 4;
       Value *RootW = OpaqueRoot;
       if (IndexedElemBits < 64) {
         RootW = UB.CreateTrunc(OpaqueRoot, ElemTy, "array.key.rt");
+        MarkArrayInst(RootW);
         ++Instructions;
       }
       Out.MulInv = UB.CreateXor(RootW, RK.MulInvMask, "array.key.mi");
+      MarkArrayInst(Out.MulInv);
       ++Instructions;
       if (AllSamePow2) {
         Out.PermXor = UB.CreateXor(OpaqueRoot, RK.PermXorMask, "array.perm.x");
         Out.PermMul = UB.CreateXor(OpaqueRoot, RK.PermMulMask, "array.perm.m");
         Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
+        MarkArrayInst(Out.PermXor);
+        MarkArrayInst(Out.PermMul);
+        MarkArrayInst(Out.PermAdd);
         Instructions += 3;
       } else if (ForceModN) {
         Out.PermStride =
@@ -2454,6 +2482,9 @@ struct Policy {
         Out.PermAdd = UB.CreateXor(OpaqueRoot, RK.PermAddMask, "array.perm.a");
         Out.ElemCount =
             UB.CreateXor(OpaqueRoot, RK.ElemCountMask, "array.perm.ec");
+        MarkArrayInst(Out.PermStride);
+        MarkArrayInst(Out.PermAdd);
+        MarkArrayInst(Out.ElemCount);
         Instructions += 3;
       }
       return true;
