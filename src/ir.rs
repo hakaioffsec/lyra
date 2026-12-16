@@ -20,6 +20,8 @@ use std::sync::Once;
 pub(crate) enum Preset {
     /// Practical low-overhead hardening: data, structural, arithmetic, and constant blinding without VM or flattening.
     Balanced,
+    /// Hybrid low-overhead VM hardening: all `balanced` passes plus opaque-dispatch VM on loop-free/cold functions (`--vm-skip-loops`).
+    BalancedVm,
     /// All 17 non-import passes with advanced linear MBA and all compatible hardening modifiers.
     MaxAdvanced,
     /// All 17 non-import passes with nonlinear polynomial MBA and all compatible hardening modifiers.
@@ -36,6 +38,39 @@ impl Preset {
                 "array-encode-indexed",
                 "string-enc",
                 "string-lazy",
+                "function-clone",
+                "function-merge",
+                "function-merge-heterogeneous",
+                "arg-encode",
+                "arg-pack",
+                "block-outline",
+                "opaque-predicates",
+                "opaque-predicates-coupled",
+                "shuffle-blocks",
+                "shuffle-layout",
+                "indirect-global",
+                "indirect-global-extended",
+                "indirect-call",
+                "gep-offset",
+                "gep-dynamic",
+                "mba-advanced",
+                "constant-blind",
+                "constant-blind-fp",
+                "constant-blind-icmp",
+                "opaque-symbols",
+            ],
+            Preset::BalancedVm => &[
+                "array-encode",
+                "array-encode-indexed",
+                "string-enc",
+                "string-lazy",
+                "virtualize",
+                "vm-superinstructions",
+                "vm-handler-diversify",
+                "vm-handler-nonlinear",
+                "vm-keyed-bytecode",
+                "vm-opaque-dispatch",
+                "vm-skip-loops",
                 "function-clone",
                 "function-merge",
                 "function-merge-heterogeneous",
@@ -212,6 +247,9 @@ pub(crate) struct PassOptions {
     /// Shuffle VM bytecode layout and encode PCs/opcodes through barriered affine transforms; requires --vm-keyed-bytecode.
     #[arg(long)]
     pub(crate) vm_opaque_dispatch: bool,
+    /// Keep functions containing natural loops and their transitive in-loop callees native; requires --virtualize.
+    #[arg(long)]
+    pub(crate) vm_skip_loops: bool,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -360,6 +398,10 @@ impl PassOptions {
             "--vm-opaque-dispatch requires --vm-keyed-bytecode"
         );
         anyhow::ensure!(
+            !self.vm_skip_loops || self.virtualize,
+            "--vm-skip-loops requires --virtualize"
+        );
+        anyhow::ensure!(
             !self.function_merge_heterogeneous || self.function_merge,
             "--function-merge-heterogeneous requires --function-merge"
         );
@@ -498,7 +540,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 39] {
+    fn switches(&self) -> [(bool, &'static str); 40] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -512,6 +554,7 @@ impl PassOptions {
             (self.vm_handler_nonlinear, "--vm-handler-nonlinear"),
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.vm_opaque_dispatch, "--vm-opaque-dispatch"),
+            (self.vm_skip_loops, "--vm-skip-loops"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (
@@ -847,6 +890,7 @@ fn process_file_as(
                 passes.vm_keyed_bytecode,
                 passes.vm_handler_nonlinear,
                 passes.vm_opaque_dispatch,
+                passes.vm_skip_loops,
             )
             .context("VM virtualization failed")?;
     }
@@ -1670,7 +1714,11 @@ entry:
             )
             .is_err());
         }
-        for flag in ["--import-obfuscate", "--vm-superinstructions"] {
+        for flag in [
+            "--import-obfuscate",
+            "--vm-superinstructions",
+            "--vm-skip-loops",
+        ] {
             let args = IrArgs::try_parse_from([
                 "lyra ir",
                 "--input",
@@ -1709,12 +1757,13 @@ entry:
         .unwrap();
         assert!(nl.passes.mba_nonlinear && !nl.passes.mba && !nl.passes.mba_advanced);
 
-        // Built-in presets resolve cleanly across all four variants and never leak --preset into internal_args.
-        for (name, expect_vm, expect_flatten, expect_nl) in [
-            ("balanced", false, false, false),
-            ("max-advanced", true, true, false),
-            ("max-nonlinear", true, true, true),
-            ("vm-hardened", true, false, false),
+        // Built-in presets resolve cleanly across all five variants and never leak --preset into internal_args.
+        for (name, expect_vm, expect_skip_loops, expect_flatten, expect_nl) in [
+            ("balanced", false, false, false, false),
+            ("balanced-vm", true, true, false, false),
+            ("max-advanced", true, false, true, false),
+            ("max-nonlinear", true, false, true, true),
+            ("vm-hardened", true, false, false, false),
         ] {
             let mut parsed = IrArgs::try_parse_from([
                 "lyra ir",
@@ -1734,6 +1783,7 @@ entry:
                 Some(42)
             );
             assert_eq!(parsed.passes.virtualize, expect_vm);
+            assert_eq!(parsed.passes.vm_skip_loops, expect_skip_loops);
             assert_eq!(parsed.passes.control_flow_flatten, expect_flatten);
             assert_eq!(parsed.passes.mba_nonlinear, expect_nl);
             assert_eq!(parsed.passes.exclude_function, vec!["keep_me"]);

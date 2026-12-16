@@ -16,7 +16,7 @@ def run_suite(runner):
     cmake_src = ROOT / "tests/clang_project"
 
     def test_preset_cli_and_ir(directory):
-        for preset in ("balanced", "max-advanced", "max-nonlinear", "vm-hardened"):
+        for preset in ("balanced", "balanced-vm", "max-advanced", "max-nonlinear", "vm-hardened"):
             out_ll = directory / f"{preset}.ll"
             prev = runner.env.get("LYRA_COVERAGE")
             runner.env["LYRA_COVERAGE"] = "1"
@@ -38,8 +38,11 @@ def run_suite(runner):
             seen = {r["pass"] for r in rows}
             require("constant-blind" in seen and "string-enc" in seen,
                     f"{preset}: missing expected core passes in {seen}")
-            if preset in ("max-advanced", "max-nonlinear", "vm-hardened"):
+            if preset in ("balanced-vm", "max-advanced", "max-nonlinear", "vm-hardened"):
                 require("virtualize" in seen, f"{preset}: expected virtualize pass in {seen}")
+                if preset == "balanced-vm":
+                    require("control-flow-flatten" not in seen,
+                            f"balanced-vm unexpectedly enabled flattening: {seen}")
             else:
                 require("virtualize" not in seen and "control-flow-flatten" not in seen,
                         f"balanced preset unexpectedly enabled VM/flattening: {seen}")
@@ -54,6 +57,69 @@ def run_suite(runner):
         )
         require(proc.returncode != 0, "expected --preset max-advanced + --mba-nonlinear to fail")
         require(not bad_out.exists(), "conflicting preset invocation must not create output")
+
+        # --preset balanced-vm (--vm-skip-loops) keeps natural loops and in-loop callees native
+        # while virtualizing loop-free control functions in the same module.
+        loop_ir = directory / "loop_vs_cold.ll"
+        loop_ir.write_text(
+            "define internal i32 @in_loop_leaf(i32 %x) noinline {\n"
+            "entry:\n"
+            "  %a = xor i32 %x, 1650317971\n"
+            "  %b = add i32 %a, 2971215073\n"
+            "  %c = mul i32 %b, 2654435761\n"
+            "  ret i32 %c\n"
+            "}\n"
+            "define i32 @hot_loop_fn(i32 %seed, i32 %n) {\n"
+            "entry:\n"
+            "  %z = icmp eq i32 %n, 0\n"
+            "  br i1 %z, label %done, label %loop\n"
+            "loop:\n"
+            "  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]\n"
+            "  %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]\n"
+            "  %s = call i32 @in_loop_leaf(i32 %acc)\n"
+            "  %nacc = xor i32 %s, %i\n"
+            "  %ni = add i32 %i, 1\n"
+            "  %c = icmp ult i32 %ni, %n\n"
+            "  br i1 %c, label %loop, label %done\n"
+            "done:\n"
+            "  %out = phi i32 [ %seed, %entry ], [ %nacc, %loop ]\n"
+            "  ret i32 %out\n"
+            "}\n"
+            "define i32 @cold_gate(i64 %k) {\n"
+            "entry:\n"
+            "  %a = xor i64 %k, 11400714819323198485\n"
+            "  %b = mul i64 %a, 7046029254386353131\n"
+            "  %eq = icmp eq i64 %b, 11190917226401535503\n"
+            "  %res = select i1 %eq, i32 1, i32 0\n"
+            "  ret i32 %res\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        loop_out = directory / "loop_vs_cold.balanced_vm.ll"
+        prev = runner.env.get("LYRA_COVERAGE")
+        runner.env["LYRA_COVERAGE"] = "1"
+        try:
+            stdout, stderr = runner.run(
+                directory, "ir-balanced-vm-loop-skip",
+                [runner.lyra, "ir", "--input", loop_ir, "--output", loop_out,
+                 "--preset", "balanced-vm", "--seed", "42"],
+                cwd=directory, timeout=60, capture=True,
+            )
+        finally:
+            if prev is None:
+                runner.env.pop("LYRA_COVERAGE", None)
+            else:
+                runner.env["LYRA_COVERAGE"] = prev
+        text = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
+        vm_rows = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                   for line in text.splitlines()
+                   if line.startswith("LYRA_COVERAGE ")
+                   and json.loads(line.removeprefix("LYRA_COVERAGE ")).get("pass") == "virtualize"]
+        require(len(vm_rows) == 1, f"expected 1 virtualize coverage row, got {vm_rows}")
+        require(vm_rows[0].get("skipped_loop_functions") == 2 and vm_rows[0].get("transformed") == 1,
+                f"expected 2 loop/callee skips and 1 VM transform: {vm_rows[0]}")
+        out_text = loop_out.read_text(encoding="utf-8")
+        require("lyra.vm.opaque_dispatch" in out_text, "expected cold_gate to be virtualized")
 
     runner.case("presets-cmake/ir-presets", test_preset_cli_and_ir)
 

@@ -9,7 +9,7 @@ use anyhow::{ensure, Result};
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::values::{AsValueRef, FunctionValue};
-use llvm_sys::prelude::LLVMValueRef;
+use llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
 use rand::RngExt;
 use std::collections::HashSet;
 
@@ -76,11 +76,19 @@ unsafe extern "C" {
         enable_opaque_dispatch: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
+
+    fn lyra_collect_loop_hot_functions(
+        module: LLVMModuleRef,
+        out_fns: *mut LLVMValueRef,
+        capacity: usize,
+        out_count: *mut usize,
+    ) -> i32;
 }
 
 #[derive(Default)]
 struct Stats {
     functions: usize,
+    skipped_loop_functions: u64,
     bytecode_records: u64,
     register_slots: u64,
     handlers: u64,
@@ -107,6 +115,7 @@ struct Stats {
     opaque_dispatch_functions: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply<'ctx>(
     _context: &'ctx Context,
     module: &mut Module<'ctx>,
@@ -115,6 +124,7 @@ pub fn apply<'ctx>(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    skip_loops: bool,
 ) -> Result<()> {
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
@@ -123,7 +133,7 @@ pub fn apply<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with_options(
+    let result = transform_with_all_options(
         module,
         &mut rng,
         counts.as_mut(),
@@ -132,6 +142,7 @@ pub fn apply<'ctx>(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        skip_loops,
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -142,7 +153,7 @@ pub fn apply<'ctx>(
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"skipped_loop_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -151,7 +162,8 @@ pub fn apply<'ctx>(
                 stats.funnel_shift_calls, stats.minmax_calls, stats.abs_calls,
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
-                stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions
+                stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
+                stats.skipped_loop_functions
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -193,6 +205,12 @@ pub fn apply<'ctx>(
         println!(
             "        Shuffled VM bytecode layout and applied affine PC/opcode dispatch to {} function(s)",
             stats.opaque_dispatch_functions
+        );
+    }
+    if skip_loops && stats.skipped_loop_functions > 0 {
+        println!(
+            "        Kept {} loop/in-loop-callee function(s) native (--vm-skip-loops)",
+            stats.skipped_loop_functions
         );
     }
     Ok(())
@@ -368,8 +386,55 @@ fn function_priority_score(function: &FunctionValue<'_>, max_insts: u64) -> u64 
         + inst_count
 }
 
+fn collect_loop_hot_functions(module: &Module<'_>) -> Result<HashSet<LLVMValueRef>> {
+    let fn_count = module.get_functions().count();
+    if fn_count == 0 {
+        return Ok(HashSet::new());
+    }
+    let mut buf = vec![std::ptr::null_mut(); fn_count];
+    let mut written: usize = 0;
+    let rc = unsafe {
+        lyra_collect_loop_hot_functions(
+            module.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut written,
+        )
+    };
+    ensure!(
+        rc == 0 && written <= buf.len(),
+        "loop-hot function analysis failed"
+    );
+    Ok(buf.into_iter().take(written).collect())
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transform_with_options(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+    superinstructions: bool,
+    handler_diversify: bool,
+    keyed_bytecode: bool,
+    handler_nonlinear: bool,
+    opaque_dispatch: bool,
+) -> Result<Stats> {
+    transform_with_all_options(
+        module,
+        rng,
+        counts,
+        superinstructions,
+        handler_diversify,
+        keyed_bytecode,
+        handler_nonlinear,
+        opaque_dispatch,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_with_all_options(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
@@ -378,9 +443,15 @@ fn transform_with_options(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    skip_loops: bool,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
+    let loop_hot_fns = if skip_loops {
+        collect_loop_hot_functions(module)?
+    } else {
+        HashSet::new()
+    };
     // Prioritize eligible defined functions by deterministic structural
     // complexity (breaking ties by original module order) before applying the
     // bounded MAX_FUNCTIONS = 4 cap. Excluded functions are recorded first so
@@ -398,6 +469,13 @@ fn transform_with_options(
         {
             if let Some(counts) = counts.as_deref_mut() {
                 counts.skip("function_exclusion", 1);
+            }
+            continue;
+        }
+        if skip_loops && loop_hot_fns.contains(&function.as_value_ref()) {
+            total.skipped_loop_functions += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.skip("loop_function", 1);
             }
             continue;
         }
@@ -5140,8 +5218,8 @@ attributes #0 = { nounwind memory(none) willreturn }
             "missing Boolean->Additive conversion"
         );
         assert!(
-            func_ir.contains("vm.a2b.loop"),
-            "missing Additive->Boolean loop"
+            func_ir.contains("vm.a2b.c") && func_ir.contains("vm.a2b.gn"),
+            "missing Kogge-Stone Additive->Boolean conversion"
         );
         assert!(
             func_ir.contains("vm.rm.mul"),
@@ -6460,6 +6538,135 @@ entry:
                 obf_engine.get_function("many_shapes").unwrap();
             for (x, y) in [(0, 0), (1, 2), (0xdead_beef, 0xcafe_babe), (u32::MAX, 42)] {
                 assert_eq!(obf.call(x, y), orig.call(x, y), "mismatch for ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn vm_skip_loops_excludes_loops_and_transitive_in_loop_callees_while_keeping_cold_paths() {
+        let ir = r#"
+define internal i32 @deep_in_loop(i32 %x) noinline {
+entry:
+  %a = xor i32 %x, 1650317971
+  %b = add i32 %a, 2971215073
+  %c = mul i32 %b, 2654435761
+  %d = xor i32 %c, %x
+  ret i32 %d
+}
+
+define internal i32 @in_loop_helper(i32 %x) noinline {
+entry:
+  %a = add i32 %x, 101
+  %b = call i32 @deep_in_loop(i32 %a)
+  %c = xor i32 %b, 305419896
+  %d = add i32 %c, %x
+  ret i32 %d
+}
+
+define internal i32 @cold_pre_loop(i32 %x) noinline {
+entry:
+  %a = xor i32 %x, 2246822519
+  %b = mul i32 %a, 3266489917
+  %c = lshr i32 %b, 13
+  %d = xor i32 %b, %c
+  %e = add i32 %d, 668265263
+  ret i32 %e
+}
+
+define i32 @hot_loop_driver(i32 %seed, i32 %n) {
+entry:
+  %init = call i32 @cold_pre_loop(i32 %seed)
+  %zero = icmp eq i32 %n, 0
+  br i1 %zero, label %done, label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %acc = phi i32 [ %init, %entry ], [ %next_acc, %loop ]
+  %step = call i32 @in_loop_helper(i32 %acc)
+  %next_acc = xor i32 %step, %i
+  %next_i = add i32 %i, 1
+  %cont = icmp ult i32 %next_i, %n
+  br i1 %cont, label %loop, label %done
+
+done:
+  %out = phi i32 [ %init, %entry ], [ %next_acc, %loop ]
+  ret i32 %out
+}
+
+define i32 @cold_auth_gate(i64 %k) {
+entry:
+  %a = xor i64 %k, 11400714819323198485
+  %b = mul i64 %a, 7046029254386353131
+  %eq = icmp eq i64 %b, 11190917226401535503
+  %res = select i1 %eq, i32 1, i32 0
+  ret i32 %res
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.skipped_loop_functions, 3);
+        assert_eq!(stats.functions, 2);
+        assert!(obf.verify().is_ok());
+
+        // Loop driver, direct in-loop helper, and transitive in-loop callee stay native.
+        for native_name in ["hot_loop_driver", "in_loop_helper", "deep_in_loop"] {
+            let f = obf.get_function(native_name).unwrap();
+            assert!(
+                !f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{native_name} must remain native under --vm-skip-loops"
+            );
+        }
+        // Cold pre-loop callee and loop-free auth gate both get virtualized.
+        for vm_name in ["cold_pre_loop", "cold_auth_gate"] {
+            let f = obf.get_function(vm_name).unwrap();
+            assert!(
+                f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{vm_name} should be virtualized under --vm-skip-loops"
+            );
+        }
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type DriverFn = unsafe extern "C" fn(u32, u32) -> u32;
+            type GateFn = unsafe extern "C" fn(u64) -> u32;
+            let ref_driver = plain_engine
+                .get_function::<DriverFn>("hot_loop_driver")
+                .unwrap();
+            let obf_driver = obf_engine
+                .get_function::<DriverFn>("hot_loop_driver")
+                .unwrap();
+            for (s, n) in [(0, 0), (1, 1), (0x1234_5678, 12), (u32::MAX, 5)] {
+                assert_eq!(obf_driver.call(s, n), ref_driver.call(s, n));
+            }
+            let ref_gate = plain_engine
+                .get_function::<GateFn>("cold_auth_gate")
+                .unwrap();
+            let obf_gate = obf_engine.get_function::<GateFn>("cold_auth_gate").unwrap();
+            for k in [0u64, 1, 42, u64::MAX] {
+                assert_eq!(obf_gate.call(k), ref_gate.call(k));
             }
         }
     }

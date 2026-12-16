@@ -2488,7 +2488,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t InitStepXor64 = 0;
   uint64_t TagMul64 = 1;
   uint32_t TagCheckPhase = 6;
-  constexpr uint32_t TagCheckMask = 31;
+  constexpr uint32_t TagCheckMask = 255;
   SmallVector<uint64_t, 16> TagPoolSalts(P.Pools.size(), 0);
   auto IsAffType = [&](Type *Ty) -> bool {
     return UseRegMask && Ty->isIntegerTy() &&
@@ -2962,9 +2962,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto AffAInv = [&](Type *Ty) -> Value * {
     return ParamTy(AffAInvVal, AffAInv32, Ty, "vm.aff.ai.ty");
   };
-  auto ComputeSlotKey = [&](bool Wide, Value *PhysIndex) -> Value * {
+  auto ComputeSlotKey = [&](bool Wide, Value *PhysIndex,
+                            Value **OutTerm = nullptr) -> Value * {
     Value *Idx = Wide ? B.CreateZExt(PhysIndex, I64, "vm.rm.idx") : PhysIndex;
     Value *Term = B.CreateMul(Idx, Wide ? RegMulVal : RegMul32, "vm.rm.term");
+    if (OutTerm)
+      *OutTerm = Term;
     Value *Biased = B.CreateAdd(Term, Wide ? RegAddVal : RegAdd32, "vm.rm.bias");
     return B.CreateXor(Biased, Wide ? RegSaltVal : RegSalt32, "vm.rm.sk");
   };
@@ -3001,6 +3004,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *BNT;
     Value *CurStep;
     Value *SlotKey;
+    Value *IdxMul;
   };
   Value *DispatchPcMix64 = nullptr;
   Value *DispatchPcMix32 = nullptr;
@@ -3032,7 +3036,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
-    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *IdxMul = nullptr;
+    Value *SlotKey = ComputeSlotKey(Wide, Index, &IdxMul);
     Value *CurStep = nullptr;
     Value *BNT = nullptr;
     if (IsInit) {
@@ -3049,7 +3054,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                          : (DispatchPcMix32 ? DispatchPcMix32 : RegSaltShr32);
       BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
-    return {TruncOrSame(BNT, Ty, "vm.aff.b"), BNT, CurStep, SlotKey};
+    return {TruncOrSame(BNT, Ty, "vm.aff.b"), BNT, CurStep, SlotKey, IdxMul};
   };
   // Nonlinear, position-dependent, invocation-keyed slot integrity hash over
   // BOTH NonceStorage and Storage:
@@ -3208,17 +3213,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PHINode *AddWPhi = nullptr;
   };
   SmallVector<CommitTarget, 16> CommitTargets(P.Pools.size());
-  auto CommitBlind = [&](Type *Ty, Value *Idx) -> Value * {
+  auto CommitBlind = [&](Type *Ty, Value *Idx,
+                         Value *PreIdxMul = nullptr) -> Value * {
     if (!DispatchCommitMask64)
       return nullptr;
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     if (W > 32) {
-      Value *IdxMix = B.CreateMul(B.CreateZExt(Idx, I64, "vm.cb.i"), RegMulVal,
+      Value *IdxMix =
+          PreIdxMul ? PreIdxMul
+                    : B.CreateMul(B.CreateZExt(Idx, I64, "vm.cb.i"), RegMulVal,
                                   "vm.cb.im");
       Value *M = B.CreateXor(DispatchCommitMask64, IdxMix, "vm.cb.m");
       return TruncOrSame(M, Ty, "vm.cb.t");
     }
-    Value *IdxMix = B.CreateMul(Idx, RegMul32, "vm.cb.im");
+    Value *IdxMix =
+        PreIdxMul ? PreIdxMul : B.CreateMul(Idx, RegMul32, "vm.cb.im");
     Value *M = B.CreateXor(DispatchCommitMask32, IdxMix, "vm.cb.m");
     return TruncOrSame(M, Ty, "vm.cb.t");
   };
@@ -3325,7 +3334,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *U = B.CreateSub(VF, Carry, "vm.b2a.u");
     return {U, MV.B, true};
   };
-  auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut) -> MaskedVal {
+  auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut,
+                            bool Unroll = false) -> MaskedVal {
     if (!MV.IsAdd) {
       Value *Re = B.CreateXor(B.CreateXor(MV.A, MOut, "vm.msk.re1"), MV.B,
                               "vm.msk.re");
@@ -3341,31 +3351,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *P0 = B.CreateXor(UF, WF, "vm.a2b.p0");
     Value *G0 = B.CreateAnd(UF, WF, "vm.a2b.g0");
-    BasicBlock *PreBB = B.GetInsertBlock();
-    BasicBlock *LoopBB = BasicBlock::Create(C, "vm.a2b.loop", &T);
-    BasicBlock *ExitBB = BasicBlock::Create(C, "vm.a2b.exit", &T);
-    B.CreateBr(LoopBB);
-    B.SetInsertPoint(LoopBB);
-    PHINode *GPhi = B.CreatePHI(ITy, 2, "vm.a2b.g");
-    PHINode *PPhi = B.CreatePHI(ITy, 2, "vm.a2b.p");
-    PHINode *SPhi = B.CreatePHI(I32, 2, "vm.a2b.s");
-    GPhi->addIncoming(G0, PreBB);
-    PPhi->addIncoming(P0, PreBB);
-    SPhi->addIncoming(B.getInt32(1), PreBB);
-    Value *SAmt = B.CreateZExtOrTrunc(SPhi, ITy, "vm.a2b.sa");
-    Value *GS = B.CreateShl(GPhi, SAmt, "vm.a2b.gs");
-    Value *GNext =
-        B.CreateOr(GPhi, B.CreateAnd(PPhi, GS, "vm.a2b.pg"), "vm.a2b.gn");
-    Value *PS = B.CreateShl(PPhi, SAmt, "vm.a2b.ps");
-    Value *PNext = B.CreateAnd(PPhi, PS, "vm.a2b.pn");
-    Value *SNext = B.CreateShl(SPhi, B.getInt32(1), "vm.a2b.sn");
-    GPhi->addIncoming(GNext, LoopBB);
-    PPhi->addIncoming(PNext, LoopBB);
-    SPhi->addIncoming(SNext, LoopBB);
-    Value *Done = B.CreateICmpUGE(SNext, B.getInt32(Bits), "vm.a2b.done");
-    B.CreateCondBr(Done, ExitBB, LoopBB);
-    B.SetInsertPoint(ExitBB);
-    Value *Carry = B.CreateShl(GNext, ConstantInt::get(ITy, 1), "vm.a2b.c");
+    Value *GFinal = nullptr;
+    if (Unroll || Bits <= 16) {
+      Value *G = G0;
+      Value *P = P0;
+      for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
+        Value *SAmt = ConstantInt::get(ITy, Shift);
+        Value *GS = B.CreateShl(G, SAmt, "vm.a2b.gs");
+        G = B.CreateOr(G, B.CreateAnd(P, GS, "vm.a2b.pg"), "vm.a2b.gn");
+        if (Shift * 2 < Bits) {
+          Value *PS = B.CreateShl(P, SAmt, "vm.a2b.ps");
+          P = B.CreateAnd(P, PS, "vm.a2b.pn");
+        }
+      }
+      GFinal = G;
+    } else {
+      BasicBlock *PreBB = B.GetInsertBlock();
+      BasicBlock *LoopBB = BasicBlock::Create(C, "vm.a2b.loop", &T);
+      BasicBlock *ExitBB = BasicBlock::Create(C, "vm.a2b.exit", &T);
+      B.CreateBr(LoopBB);
+      B.SetInsertPoint(LoopBB);
+      PHINode *GPhi = B.CreatePHI(ITy, 2, "vm.a2b.g");
+      PHINode *PPhi = B.CreatePHI(ITy, 2, "vm.a2b.p");
+      PHINode *SPhi = B.CreatePHI(I32, 2, "vm.a2b.s");
+      GPhi->addIncoming(G0, PreBB);
+      PPhi->addIncoming(P0, PreBB);
+      SPhi->addIncoming(B.getInt32(1), PreBB);
+      Value *SAmt = B.CreateZExtOrTrunc(SPhi, ITy, "vm.a2b.sa");
+      Value *GS = B.CreateShl(GPhi, SAmt, "vm.a2b.gs");
+      Value *GNext =
+          B.CreateOr(GPhi, B.CreateAnd(PPhi, GS, "vm.a2b.pg"), "vm.a2b.gn");
+      Value *PS = B.CreateShl(PPhi, SAmt, "vm.a2b.ps");
+      Value *PNext = B.CreateAnd(PPhi, PS, "vm.a2b.pn");
+      Value *SNext = B.CreateShl(SPhi, B.getInt32(1), "vm.a2b.sn");
+      GPhi->addIncoming(GNext, LoopBB);
+      PPhi->addIncoming(PNext, LoopBB);
+      SPhi->addIncoming(SNext, LoopBB);
+      Value *Done = B.CreateICmpUGE(SNext, B.getInt32(Bits), "vm.a2b.done");
+      B.CreateCondBr(Done, ExitBB, LoopBB);
+      B.SetInsertPoint(ExitBB);
+      GFinal = GNext;
+    }
+    Value *Carry = B.CreateShl(GFinal, ConstantInt::get(ITy, 1), "vm.a2b.c");
     Value *VOut =
         B.CreateXor(B.CreateXor(P0, MOut, "vm.a2b.pm"), Carry, "vm.a2b.v");
     return {VOut, MOut, false};
@@ -4804,7 +4831,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         WIn = B.CreateSub(WIn, Mix, "vm.cma.w2");
       }
       Value *MOut = B.CreateXor(WIn, Mix, "vm.cma.m");
-      MaskedVal BoolOut = ToBoolWithMask({UIn, WIn, true}, MOut);
+      MaskedVal BoolOut =
+          ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/true);
       EmitBoolCommitJump(Ty, CT.AddIdxPhi, BoolOut.A, BoolOut.B);
     }
     if (!CT.BB)
@@ -4812,7 +4840,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.SetInsertPoint(CT.BB);
     AffWrite W = BeginWriteB(Ty, CT.IdxPhi, /*IsInit=*/false);
     Value *BW = W.BW;
-    if (Value *CB = CommitBlind(Ty, CT.IdxPhi))
+    if (Value *CB = CommitBlind(Ty, CT.IdxPhi, W.IdxMul))
       BW = B.CreateXor(BW, CB, "vm.cm.bwadj");
     Value *EncV = B.CreateXor(B.CreateXor(CT.APhi, BW, "vm.cm.m1"), CT.BPhi,
                               "vm.reg.enc");
@@ -4989,4 +5017,87 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->nonlinear_diversified_handlers = P.NonlinearDiversifiedHandlers;
   Stats->opaque_dispatch_functions = P.EnableOpaqueDispatch ? 1 : 0;
   return 1;
+}
+
+// Collects every defined function in the module that either contains a natural
+// CFG loop (`!LoopInfo::empty()`) or is transitively directly called from
+// inside any natural loop in the module. Cold callees invoked only outside
+// loops (even from a caller that also contains a loop) remain eligible.
+extern "C" int32_t lyra_collect_loop_hot_functions(LLVMModuleRef ModuleRef,
+                                                   LLVMValueRef *OutFns,
+                                                   size_t Capacity,
+                                                   size_t *OutCount) {
+  if (!ModuleRef || !OutCount)
+    return -1;
+  *OutCount = 0;
+  auto *M = unwrap(ModuleRef);
+  SmallPtrSet<const Function *, 32> HasLoop;
+  SmallPtrSet<const Function *, 32> InLoopCallees;
+  SmallVector<const Function *, 32> Worklist;
+
+  auto EnqueueInLoopCallee = [&](const Function *Callee) {
+    if (Callee && !Callee->isDeclaration() &&
+        InLoopCallees.insert(Callee).second)
+      Worklist.push_back(Callee);
+  };
+
+  for (const Function &F : *M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    bool WellTerminated = true;
+    for (const BasicBlock &BB : F) {
+      if (!BB.getTerminator()) {
+        WellTerminated = false;
+        break;
+      }
+    }
+    if (!WellTerminated)
+      continue;
+    DominatorTree DT(const_cast<Function &>(F));
+    LoopInfo LI(DT);
+    if (LI.empty())
+      continue;
+    HasLoop.insert(&F);
+    for (const BasicBlock &BB : F) {
+      if (!LI.getLoopFor(&BB))
+        continue;
+      for (const Instruction &I : BB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        const Value *CalleeVal = CB->getCalledOperand();
+        if (CalleeVal)
+          CalleeVal = CalleeVal->stripPointerCasts();
+        if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
+          EnqueueInLoopCallee(Callee);
+      }
+    }
+  }
+
+  while (!Worklist.empty()) {
+    const Function *Cur = Worklist.pop_back_val();
+    for (const BasicBlock &BB : *Cur) {
+      for (const Instruction &I : BB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        const Value *CalleeVal = CB->getCalledOperand();
+        if (CalleeVal)
+          CalleeVal = CalleeVal->stripPointerCasts();
+        if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
+          EnqueueInLoopCallee(Callee);
+      }
+    }
+  }
+
+  size_t Written = 0;
+  for (Function &F : *M) {
+    if (!HasLoop.contains(&F) && !InLoopCallees.contains(&F))
+      continue;
+    if (Written >= Capacity || !OutFns)
+      return -1;
+    OutFns[Written++] = wrap(&F);
+  }
+  *OutCount = Written;
+  return 0;
 }
