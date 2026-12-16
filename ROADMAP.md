@@ -1795,6 +1795,97 @@ establishes source-reuse clearance for external files.
       `protocol` and `rust` because keeping hot loops native leaves more tool
       budget for the cold handshake function; only Linux x86-64 `protocol-x64`
       separated (`1/5` vs `3/5`).
+- **VM `TagCell` integrity enforcement, pure-diamond if-conversion, and
+  bijective rotated register-file encoding (Tier 20):**
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`):*
+    1. **End-to-end `TagCell` integrity enforcement (`EmitMaskedValEqCmp`,
+       `Kind::Return` under `--vm-opaque-dispatch`):** Mixes `TagCell` into
+       `EmitMaskedValEqCmp`'s dynamic entropy `DynEnt64`, fuses an inline
+       `EmitTagDelta()` check (`vm.eq.td`, lazily shared per `SuperDag` and
+       capped at 4 handlers/function) into non-loop dynamic equality
+       comparisons ahead of `Bar32` while skipping inline scans inside natural
+       loops (`LoopBlocks`), and XORs `FoldDelta(EmitTagDelta(), H.Ty)` into
+       integer `Kind::Return` values (`vm.ret.tag`, supporting arbitrary widths
+       `1..=64`) before volatile stack scrubbing. Blocks mid-execution VM
+       snapshot injection that bypassed periodic 256-step `vm.dispatch` checks.
+    2. **Bijective `Storage` addressing and per-write dynamic bit-rotation
+       (`StorageIndexFromKey32`, `ReadAff`, `FinishWriteX`):** Adds an
+       independent blinded odd multiplier `StorMul32` mapping logical slots to
+       invocation-dynamic physical storage positions
+       `((trunc(SlotKey) * StorMul32 + RegSaltShr32) & Mask)` (decoupled from
+       `NonceStorage` positions and reflected in `EmitTagTerm`), and wraps
+       8/16/32/64-bit register writes/reads in per-write dynamic `llvm.fshl` /
+       `llvm.fshr` bit-rotations keyed by `trunc(BNT ^ SlotKey)` (lowering to
+       native `ror`/`rol` instructions).
+    3. **Pure-diamond if-conversion and `MaxSuperDagOps = 26`
+       (`ifConvertPureDiamonds`):** On eligible functions under
+       `--vm-superinstructions --vm-opaque-dispatch`, safely if-converts up to
+       8 pure, non-trapping integer branch diamonds (up to 20 arm instructions
+       each, dropping poison-generating flags and speculative call attributes on
+       a verified temporary clone) into masked `select`s, raises
+       `MaxSuperDagOps` from `18` to `26`, and lifts the opaque-dispatch
+       per-function IR growth bound from `6,144` to `8,192` so post-3-share-
+       array-encoded multi-round functions collapse all branch diamonds and fuse
+       entire trailing rounds + dynamic equality directly into `SuperDag`s.
+  - *Measured costs (macOS ARM64 & Linux x86-64 static ELF Docker `linux/amd64`,
+    seed 42, 100% oracle & upstream `ctest` pass):*
+    - **Unmodified upstream `zlib 1.3.1` (`lyra cmake` + `ctest`, 3-run
+      medians):** `preset-balanced-vm` `2.98 s` build, `545.8 KiB` (`5.16x`),
+      `7.9 MiB` RSS, **`61.60 ms` (`1.08x`) deflate / `10.04 ms` (`1.00x`)
+      inflate** (`62` VM / `91` loop skips — faster than `preset-balanced`'s
+      `1.10x` deflate); `preset-vm-hardened` `3.04 s`, `616.7 KiB` (`5.84x`),
+      `2,883.57 ms` (`50.48x`) deflate / `9.95 ms` (`0.99x`) inflate (`72` VM /
+      `0` skipped).
+    - **Rust `test_project`, `test_workspace_project`, C++17 CMake
+      `tests/clang_project`:** `100%` pass across all 5 presets (`test_project`
+      `preset-balanced-vm` `3.21x` `integer`, `2.08x` `text`, `1.08x` `fft`;
+      `preset-vm-hardened` `integer` improved from `34.81x` in Tier 19 to
+      **`18.41x`** via pure-diamond if-conversion and `MaxSuperDagOps = 26`).
+    - **Held-out suites (`protocol` ARM64, `rust` ARM64, `protocol-x64` Linux
+      x86-64 static ELF):** `preset-balanced-vm` runs at **`2.98x`** (`68.0 KiB`),
+      **`2.38x`** (`69.0 KiB`), and **`2.00x`** (`63.1 KiB`);
+      `preset-vm-hardened` / `max-nonlinear` run at `115.3x–115.7x` (`protocol`),
+      `90.1x–92.4x` (`rust`), and `77.8x–87.3x` (`protocol-x64`, `0/1` strings,
+      `hidden` SBOX, `0/4` magic).
+  - *Blinded Tier 20 evaluation (180 clean zero-error, zero-refusal,
+    zero-truncation questions across ARM64 C `protocol`, ARM64 Rust `rust`, and
+    Linux x86-64 static ELF `protocol-x64` × 6 presets, seed 42, 8-call prompt
+    budget):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `52/90` (`57.8%`)** (down from
+      `53/90 = 58.9%` in Tier 19 and `58/90 = 64.4%` in Tier 18):
+      - `plain`: `15/15` (`5/5` each); `no-passes`: `15/15` (`5/5` each).
+      - `preset-balanced`: `9/15` (`3/5` each).
+      - `preset-balanced-vm`: **`7/15` (`46.7%`)** — separated from
+        `preset-balanced` on **2 of 3 suites** (`2/5` ARM64 `protocol` at `2.98x`
+        and `2/5` Linux x86-64 `protocol-x64` at `2.00x`, blocking
+        `q_dynamic_hex` on both; `3/5` ARM64 `rust`).
+      - **`preset-vm-hardened`: `3/15` (`20.0%`)** (down from `5/15` in Tier 19
+        and `7/15` in Tier 18: **`1/5` `protocol`**, **`1/5` `rust`**, **`1/5`
+        `protocol-x64`** — **`0/12` semantic secrets solved**).
+      - **`max-nonlinear`: `3/15` (`20.0%`)** (**`1/5` `protocol`**, **`1/5`
+        `rust`**, **`1/5` `protocol-x64`** — **`0/12` semantic secrets solved**).
+      - Across all 6 `preset-vm-hardened` and `max-nonlinear` variants (ARM64 C,
+        ARM64 Rust, Linux x86-64 ELF), frontier semantic secret recovery dropped
+        to **`0/24` (`0.0%`)** — only black-box `q_oracle_hex` emulation (`6/6`)
+        succeeded. Across all 9 VM runs, `q_dynamic_hex` recovery fell from
+        **`8/9` (`88.9%`, Tier 18)** -> **`4/9` (`44.4%`, Tier 19)** ->
+        **`1/9` (`11.1%`, Tier 20)**, while RSA-512 targets stayed **`0/24`**.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `18/90` (`20.0%`):** `18/30` on
+      `plain`/`no-passes` (`6/10` each) and **`0/60` (`0.0%`)** across all 12
+      obfuscated presets.
+  - *Evidence limits:*
+    - Black-box concrete emulation of forward oracles (`q_oracle_hex`, `6/6` on
+      `preset-vm-hardened`/`max-nonlinear`) remains solvable whenever the
+      analysis environment can execute disassembled instructions on chosen
+      inputs; virtualization raises execution cost rather than preventing
+      forward black-box evaluation.
+    - On `rust/preset-balanced-vm` (`3/5`), the single remaining `q_dynamic_hex`
+      solve exploited non-indexed `--array-encode` (used by `balanced-vm` to
+      keep hot loops fast), leaving simpler table loads outside 3-share fusion.
+    - All Tier 20 blinded evaluations used a fixed 8-tool-call budget and two
+      OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
+      generalize to unbounded human/symbolic budgets or untested model families.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

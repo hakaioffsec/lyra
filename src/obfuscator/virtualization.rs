@@ -20,7 +20,7 @@ const MAX_FUNCTIONS: usize = 4;
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
-const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 6144;
+const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
 const REASONS: [&str; 10] = [
     "unsafe_function",
     "block_budget",
@@ -563,7 +563,7 @@ fn transform_with_all_options(
                             stats.unfused_bytecode_records
                                 >= stats.bytecode_records + stats.superinstructions
                                 && stats.unfused_bytecode_records
-                                    <= stats.bytecode_records + stats.superinstructions * 17
+                                    <= stats.bytecode_records + stats.superinstructions * 25
                         } else {
                             stats.unfused_bytecode_records
                                 == stats.bytecode_records + stats.superinstructions
@@ -599,7 +599,9 @@ fn transform_with_all_options(
                         && stats.blinded_vm_constants
                             <= if keyed_bytecode {
                                 if opaque_dispatch {
-                                    stats.register_slots + stats.handlers + stats.switch_cases
+                                    stats.register_slots
+                                        + stats.unfused_bytecode_records
+                                        + stats.switch_cases
                                 } else {
                                     stats.register_slots
                                 }
@@ -6974,5 +6976,327 @@ lpad:
             .write_to_memory_buffer(&x64_mod, FileType::Object)
             .unwrap();
         assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn vm_tier20_ifconverts_pure_diamonds_fuses_round_and_enforces_tag_integrity() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let ir = "\
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i32 @diamond_handshake(i64 %nonce, i64 %resp) nounwind {
+entry:
+  %a0 = trunc i64 %nonce to i32
+  %hi = lshr i64 %nonce, 32
+  %b0 = trunc i64 %hi to i32
+  %x0 = xor i32 %a0, 2878888871
+  %r0 = tail call noundef i32 @llvm.fshl.i32(i32 %x0, i32 %x0, i32 9)
+  %m0 = mul i32 %b0, 531190675
+  %mix = add i32 %r0, %m0
+  %bit = and i32 %mix, 1
+  %is_zero = icmp eq i32 %bit, 0
+  br i1 %is_zero, label %else_arm, label %then_arm
+
+then_arm:
+  %t0 = xor i32 %mix, %b0
+  %t1 = xor i32 %a0, -1866031775
+  %t2 = add nuw nsw i32 %t0, %t1
+  br label %merge
+
+else_arm:
+  %e0 = add nuw i32 %mix, %b0
+  %e1 = add nsw i32 %a0, -1618955117
+  %e2 = xor i32 %e0, %e1
+  br label %merge
+
+merge:
+  %b_sel = phi i32 [ %t2, %then_arm ], [ %e2, %else_arm ]
+  %shr = lshr i32 %mix, 11
+  %a1 = xor i32 %b_sel, %shr
+  %rk = tail call noundef i32 @llvm.fshl.i32(i32 %b0, i32 %b0, i32 13)
+  %b1 = add i32 %rk, %a0
+  %zb = zext i32 %b1 to i64
+  %sb = shl nuw i64 %zb, 32
+  %za = zext i32 %a1 to i64
+  %expected = or disjoint i64 %sb, %za
+  %eq = icmp eq i64 %resp, %expected
+  %out = zext i1 %eq to i32
+  ret i32 %out
+}
+
+define i32 @unsafe_div_diamond(i32 %x, i32 %d) nounwind {
+entry:
+  %nz = icmp ne i32 %d, 0
+  br i1 %nz, label %do_div, label %zero_arm
+
+do_div:
+  %q = udiv i32 %x, %d
+  %q1 = xor i32 %q, 3735928559
+  br label %join
+
+zero_arm:
+  %z1 = add i32 %x, 19
+  br label %join
+
+join:
+  %res = phi i32 [ %q1, %do_div ], [ %z1, %zero_arm ]
+  ret i32 %res
+}
+";
+
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(obf.verify().is_ok());
+
+        let hs_ir = obf
+            .get_function("diamond_handshake")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            hs_ir.contains("vm.sperm")
+                && hs_ir.contains("vm.rm.rdec")
+                && hs_ir.contains("vm.rm.renc")
+                && hs_ir.contains("vm.eq.tag")
+                && hs_ir.contains("vm.eq.td")
+                && hs_ir.contains("vm.ret.tag"),
+            "expected Tier 20 bijective storage, rotated register encoding, and TagCell integrity:\n{hs_ir}"
+        );
+        assert!(
+            !hs_ir.contains("icmp eq i64")
+                && !hs_ir.contains("icmp ne i64")
+                && !hs_ir.contains("vm.super.branch")
+                && !hs_ir.contains("vm.br.mask"),
+            "pure diamond must if-convert cleanly without branch handlers or raw 64-bit eq:\n{hs_ir}"
+        );
+        // The entire pure-diamond round + expected + eq + zext fused into a
+        // SuperDag so `alloca [2 x i64]` holds only the two i64 arguments.
+        assert!(
+            hs_ir.contains("alloca [2 x i64]"),
+            "expected if-converted diamond handshake to avoid spilling 64-bit expected:\n{hs_ir}"
+        );
+
+        let div_ir = obf
+            .get_function("unsafe_div_diamond")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            div_ir.contains("vm.br.mask"),
+            "unsafe udiv diamond must NOT be speculatively if-converted:\n{div_ir}"
+        );
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_run = parse(&context, ir);
+            util::set_native_test_target(&obf_run);
+            transform_with_all_options(
+                &mut obf_run,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            let engine = obf_run.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type HsFn = unsafe extern "C" fn(u64, u64) -> u32;
+                type DivFn = unsafe extern "C" fn(u32, u32) -> u32;
+                let ref_hs = plain_engine
+                    .get_function::<HsFn>("diamond_handshake")
+                    .unwrap();
+                let obf_hs = engine.get_function::<HsFn>("diamond_handshake").unwrap();
+                for nonce in [
+                    0u64,
+                    1,
+                    2,
+                    0x7a4e_19c3_b82d_6051,
+                    0x1122_3344_5566_7788,
+                    u64::MAX,
+                ] {
+                    let a0 = nonce as u32;
+                    let b0 = (nonce >> 32) as u32;
+                    let mix = (a0 ^ 2878888871u32)
+                        .rotate_left(9)
+                        .wrapping_add(b0.wrapping_mul(531190675u32));
+                    let b_sel = if (mix & 1) != 0 {
+                        (mix ^ b0).wrapping_add(a0 ^ (-1866031775i32 as u32))
+                    } else {
+                        mix.wrapping_add(b0) ^ a0.wrapping_add(-1618955117i32 as u32)
+                    };
+                    let a1 = b_sel ^ (mix >> 11);
+                    let b1 = b0.rotate_left(13).wrapping_add(a0);
+                    let expected = ((b1 as u64) << 32) | (a1 as u64);
+                    assert_eq!(ref_hs.call(nonce, expected), 1);
+                    for resp in [
+                        expected,
+                        0,
+                        expected ^ 1,
+                        expected ^ (1u64 << 31),
+                        expected ^ (1u64 << 32),
+                        expected ^ (1u64 << 63),
+                        !expected,
+                    ] {
+                        assert_eq!(obf_hs.call(nonce, resp), ref_hs.call(nonce, resp));
+                    }
+                }
+                let ref_div = plain_engine
+                    .get_function::<DivFn>("unsafe_div_diamond")
+                    .unwrap();
+                let obf_div = engine.get_function::<DivFn>("unsafe_div_diamond").unwrap();
+                for (x, d) in [(0u32, 0u32), (100, 0), (100, 7), (u32::MAX, 13), (42, 1)] {
+                    assert_eq!(obf_div.call(x, d), ref_div.call(x, d));
+                }
+            }
+        }
+
+        let mut x64_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        x64_mod.set_triple(&triple);
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        transform_with_all_options(
+            &mut x64_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn vm_tier20_loop_dynamic_eq_skips_inline_tag_scan_and_return_handles_i48() {
+        util::init_llvm_test_targets();
+        let ir = "\
+define i32 @loop_dyn_eq(i32 %n, i32 %target) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %hits = phi i32 [ 0, %entry ], [ %next_hits, %loop ]
+  %val = mul i32 %i, 3
+  %eq = icmp eq i32 %val, %target
+  %inc = zext i1 %eq to i32
+  %next_hits = add i32 %hits, %inc
+  %next_i = add i32 %i, 1
+  %cont = icmp ult i32 %next_i, %n
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  ret i32 %next_hits
+}
+
+define i48 @ret_i48_helper(i48 %a, i48 %b) nounwind {
+entry:
+  %x = xor i48 %a, %b
+  %y = add i48 %x, 123456789
+  %z = mul i48 %y, 3
+  ret i48 %z
+}
+";
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(7),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(obf.verify().is_ok());
+
+        let loop_ir = obf
+            .get_function("loop_dyn_eq")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            loop_ir.contains("vm.eq.tag") && loop_ir.contains("vm.ret.tag"),
+            "expected TagCell entropy in loop eq and TagCell verification in return:\n{loop_ir}"
+        );
+        assert!(
+            !loop_ir.contains("vm.eq.td"),
+            "in-loop dynamic eq must NOT run full inline EmitTagDelta scan:\n{loop_ir}"
+        );
+        let i48_ir = obf
+            .get_function("ret_i48_helper")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            i48_ir.contains("vm.ret.tag"),
+            "expected i48 return to emit valid FoldDelta TagCell check:\n{i48_ir}"
+        );
+
+        let engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type LoopFn = unsafe extern "C" fn(u32, u32) -> u32;
+            let ref_loop = plain_engine.get_function::<LoopFn>("loop_dyn_eq").unwrap();
+            let obf_loop = engine.get_function::<LoopFn>("loop_dyn_eq").unwrap();
+            for (n, target) in [(10u32, 9u32), (10, 10), (1, 0), (32, 27)] {
+                assert_eq!(obf_loop.call(n, target), ref_loop.call(n, target));
+            }
+        }
     }
 }
