@@ -1595,8 +1595,115 @@ establishes source-reuse clearance for external files.
       Native loop bodies remain unvirtualized under `balanced-vm`, so
       table/loop secrets inside hot loops rely on native passes (`--array-encode-indexed`,
       `--mba-advanced`, `--constant-blind`, `--opaque-symbols`) rather than VM
-      protection; blinded multi-model LLM evaluation of `preset-balanced-vm` and
-      optimized `preset-vm-hardened` is pending in the Tier 18 evaluation run.
+      protection; see Tier 18 Part 2 below for blinded multi-model results.
+- **Held-out Rust Cargo suite (`--suite rust`), real-world corpus qualification
+  (`scripts/corpus_benchmark.py`), and Rust-IR hardening fixes (Tier 18, Part 2):**
+  - *Real-world Rust IR gaps discovered & fixed:*
+    1. **Unused `personality` functions in VM (`src/obfuscator/virtualization.cpp`):**
+       `rustc` attaches `personality ptr @rust_eh_personality` to non-EH
+       functions (even under `panic = "abort"`). `unsafeFunction()` previously
+       rejected `F.hasPersonalityFn()` unconditionally, skipping real Rust
+       functions with zero exception handling. Replaced with
+       `hasExceptionHandling(F)`, which rejects only functions containing actual
+       EH instructions (`invoke`, EH pads, `resume`, `cleanupret`, `catchret`,
+       `catchswitch`) while preserving original function personality/unwind
+       metadata.
+    2. **Byte-backed Rust scalar tables in `--array-encode-indexed`
+       (`src/obfuscator/array_encoding.cpp`):** `rustc` lowers `static [u32; N]`
+       (and `[u16; N]`/`[u64; N]`) to `[N*W x i8]` accessed via `[W x i8]` GEPs
+       and `load i16`/`i32`/`i64`, previously causing silent fallback to weak
+       1-byte non-indexed XOR. Added little-endian byte-backed uniform scalar
+       support in `encodeIndexedArray()` and `materializeIndexed()` (using
+       `ElemTy`-strided physical GEPs while preserving the `[N*W x i8]` global
+       type), upgrading Rust constant lookup tables to full 3-share permuted
+       indexed encoding and split-share consumer fusion.
+  - *New evaluation & real-world qualification infrastructure:*
+    - **Held-out Rust Cargo crate suite (`--suite rust`):** Added
+      `tests/heldout_analysis/rust_witness/` (pure-Rust `staticlib` built
+      through `lyra --crate-type staticlib` with its target CGU extracted via
+      `archive_oracle`) and `tests/heldout_analysis/rust_driver.c`, wired into
+      `scripts/eval_analysis_impact.py --suite rust` with independent Python
+      oracle, retention probes, blinded 5-question export/grading, and unit
+      tests (`scripts/test_eval_analysis_impact.py`).
+    - **Real-world corpus benchmark (`scripts/corpus_benchmark.py` +
+      `scripts/test_corpus_benchmark.py`):** Qualifies and measures build time,
+      binary/archive size, peak RSS, runtime/throughput, and `LYRA_COVERAGE`
+      across `plain`, `no-passes`, `preset-balanced`, `preset-balanced-vm`, and
+      `preset-vm-hardened` on `test_project` (`startup`/`integer`/`text`/`fft`),
+      `test_workspace_project`, `tests/clang_project` (`lyra cmake` C++17
+      exceptions/RTTI/direct/static/shared), and unmodified upstream
+      `zlib 1.3.1` (`lyra cmake` + upstream `ctest` + 2 MiB deflate/inflate/CRC-32
+      round-trip oracle).
+  - *Measured real-world corpus results (macOS ARM64, seed 42, 3-run medians,
+    100% oracle & upstream test pass on every profile):*
+    - **Unmodified upstream `zlib 1.3.1` (`lyra cmake`, `ctest` PASS on 5/5):**
+      `plain` `1.88 s` build, `105.6 KiB` `libz.a`, `7.9 MiB` RSS, `56.66 ms`
+      deflate / `9.88 ms` inflate; `no-passes` `2.30 s`, `56.56 ms` (`1.00x`) /
+      `9.94 ms` (`1.00x`); `preset-balanced` `2.70 s`, `258.2 KiB` (`2.44x`),
+      `8.0 MiB`, `57.48 ms` (`1.02x`) / `9.93 ms` (`1.00x`);
+      **`preset-balanced-vm`** `2.99 s`, `520.2 KiB` (`4.92x`), `8.2 MiB`,
+      **`63.51 ms` (`1.12x`) deflate / `10.14 ms` (`1.02x`) inflate** (**37.4x
+      faster** than `preset-vm-hardened`, virtualizing **62 functions** while
+      keeping **91 loop/in-loop functions** native); `preset-vm-hardened`
+      `3.04 s`, `585.0 KiB` (`5.54x`), `8.2 MiB`, `2,376.08 ms` (`42.01x`)
+      deflate / `10.07 ms` (`1.01x`) inflate (`72` VM / `0` skipped).
+    - **Rust multi-workload (`test_project`):** `preset-balanced-vm` runs
+      `integer` at `31.01 ms` (`3.27x`), `text` at `5.13 ms` (`2.29x`), `fft`
+      at `2.29 ms` (`1.10x`), `506.8 KiB` (`1.07x`), `1.9 MiB` RSS (`3` VM /
+      `10` loop skips, keeping in-loop `bench_integer_step` native — **10.7x
+      faster** on `integer` than `preset-vm-hardened`'s `332.99 ms` / `35.13x`
+      with `4` VM / `0` skipped).
+    - **Multi-crate Rust workspace (`test_workspace_project`) & C++17 CMake
+      (`tests/clang_project`):** 100% pass across all 5 presets (`0.88–0.92 s` /
+      `1.04x–1.07x` binary on Rust workspace; `1.49–1.50 s` / `1.19x–1.43x`
+      direct binary on C++17 CMake with `5` VM / `23` loop skips under
+      `preset-balanced-vm`).
+    - **Held-out Rust suite (`--suite rust`, 5-run medians vs `no-passes`):**
+      `preset-balanced` `16.92 ms` (`2.73x`, `12,184 B`, `RUST_TBL` hidden via
+      3-share permuted encoding); `preset-balanced-vm` `16.90 ms` (`2.73x`,
+      `64,000 B`, all 3 cold Rust functions virtualized, **31.3x faster** than
+      `preset-vm-hardened`); `preset-vm-hardened` `528.40 ms` (`85.34x`,
+      `85,904 B`, all 4 real Rust functions virtualized, `0/1` strings, `0/4`
+      magic); `max-nonlinear` `536.71 ms` (`86.68x`, `86,904 B`).
+  - *Blinded Tier 18 evaluation (180 clean zero-error, zero-truncation questions
+    across ARM64 C `protocol`, ARM64 Rust `rust`, and Linux x86-64 static ELF
+    `protocol-x64` × 6 presets, seed 42, 8-call prompt budget):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `58/90` (`64.4%`):**
+      - `plain`: `15/15` (`5/5` each); `no-passes`: `15/15` (`5/5` each).
+      - `preset-balanced`: `9/15` (`3/5` `protocol`, `3/5` `rust`, `3/5`
+        `protocol-x64`).
+      - `preset-balanced-vm`: `9/15` (`3/5` `protocol` at `3.13x`, `3/5` `rust`
+        at `3.29x`, `3/5` `protocol-x64` at `2.71x`).
+      - Optimized `preset-vm-hardened`: **`5/15` (`33.3%`)** (`1/5` ARM64
+        `protocol`, `2/5` ARM64 `rust`, `2/5` Linux x86-64 `protocol-x64`).
+      - Optimized `max-nonlinear`: **`5/15` (`33.3%`)** (`2/5` ARM64 `protocol`,
+        **`1/5` ARM64 `rust`**, `2/5` Linux x86-64 `protocol-x64`).
+      - Across all 3 suites (including real compiled Rust), `0/24` RSA-512
+        targets (`q_canary_label`, `q_cmd_tag_hex`) and `0/6` VM-hosted table
+        secrets (`q_ktbl7_hex`, `q_rtbl5_hex`) were solved, confirming both
+        zero resistance regression from the VM throughput optimizations and
+        Rust parity with C.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `18/90` (`20.0%`):** `18/30` on
+      `plain`/`no-passes` (`7/10` `protocol`, `5/10` `rust`, `6/10`
+      `protocol-x64`) and **`0/60` (`0.0%`)** across all 12 composed presets
+      (including all 4 presets on real compiled Rust).
+  - *Evidence limits:*
+    - On `gpt-6.3-astra`, `preset-balanced-vm` currently matches
+      `preset-balanced` at `3/5` across all three suites despite virtualizing
+      all three cold control/auth/handshake functions at `2.71x–3.29x` runtime
+      (vs `68.8x–102.4x`): hot-loop table lookups (`q_ktbl7_hex`/`q_rtbl5_hex`)
+      stay native under `--vm-skip-loops`, and `q_dynamic_hex` inside
+      VM-virtualized `*_dynamic_handshake` remained recoverable via white-box
+      emulation of `ReadAff`'s linear 2-share registers (`5/6` on
+      `preset-vm-hardened`/`max-nonlinear`, `3/3` on `preset-balanced-vm`).
+      Hardening VM register-file share recombination (Tier 19) is therefore the
+      highest-leverage next step to separate `preset-balanced-vm` from
+      `preset-balanced` on frontier models.
+    - Cross-family frontier model evaluation beyond OpenAI Codex was not
+      completed in this run due to external provider limits (Anthropic rate
+      limit / Google third-party monthly quota; `zai/glm-5.4` solved
+      `protocol/plain` `5/5` in `590 s` but timed out at `900 s` on `no-passes`
+      and all four obfuscated presets).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
