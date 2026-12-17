@@ -33,6 +33,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import zipfile
 import zlib as py_zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -45,6 +46,14 @@ EXE = ".exe" if os.name == "nt" else ""
 ZLIB_VERSION = "1.3.1"
 ZLIB_URL = f"https://github.com/madler/zlib/releases/download/v{ZLIB_VERSION}/zlib-{ZLIB_VERSION}.tar.gz"
 ZLIB_SHA256 = "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+
+FMT_VERSION = "12.2.1"
+FMT_URL = f"https://github.com/fmtlib/fmt/releases/download/{FMT_VERSION}/fmt-{FMT_VERSION}.zip"
+FMT_SHA256 = "870a49acec5bcdab236aeea834ebd7f0b8548a7d8cea33c996b6873a37f2d50c"
+
+LZ4_FLEX_VERSION = "0.11.5"
+LZ4_FLEX_URL = f"https://static.crates.io/crates/lz4_flex/lz4_flex-{LZ4_FLEX_VERSION}.crate"
+LZ4_FLEX_SHA256 = "08ab2867e3eeeca90e844d1940eab391c9dc5228783db2ed999acbc0a9ed375a"
 
 CORPUS_PROFILES = {
     "plain": None,
@@ -109,6 +118,149 @@ int main(void) {
     free(comp);
     free(dst);
     return 0;
+}
+"""
+
+FMT_BENCH_CPP = r"""
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <fmt/core.h>
+#include <fmt/format.h>
+
+static uint32_t crc32_update(uint32_t crc, const char *data, size_t len) {
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint8_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t run_fmt_workload(size_t records, size_t &total_bytes, int &caught_errors) {
+    uint32_t crc = 0;
+    total_bytes = 0;
+    uint32_t st = 0x51a7c389u;
+    std::string out;
+    out.reserve(96);
+    for (size_t i = 0; i < records; ++i) {
+        st = st * 1664525u + 1013904223u;
+        int32_t signed_v = static_cast<int32_t>((st >> 8) % 20001u) - 10000;
+        double exact_fp = static_cast<double>(i & 63u) * 0.125;
+        out.clear();
+        fmt::format_to(std::back_inserter(out),
+                       "rec={:05d}|hex={:08x}|s={:+6d}|fp={:.3f}\n",
+                       static_cast<int>(i), st, signed_v, exact_fp);
+        crc = crc32_update(crc, out.data(), out.size());
+        total_bytes += out.size();
+    }
+    /* Verify C++17 fmt::format_error exception unwinding across obfuscated libfmt. */
+    caught_errors = 0;
+    std::string bad_arg("not-an-int");
+    for (int k = 0; k < 4; ++k) {
+        try {
+            volatile auto s = fmt::vformat("{:d}", fmt::make_format_args(bad_arg));
+            (void)s;
+        } catch (const fmt::format_error &) {
+            ++caught_errors;
+        }
+    }
+    return crc;
+}
+
+int main() {
+    const size_t RECORDS = 20000;
+    size_t wbytes = 0;
+    int wcaught = 0;
+    uint32_t warm_crc = run_fmt_workload(2000, wbytes, wcaught);
+    if (wcaught != 4) return 2;
+
+    size_t total_bytes = 0;
+    int caught = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    uint32_t crc = run_fmt_workload(RECORDS, total_bytes, caught);
+    auto t1 = std::chrono::steady_clock::now();
+    if (caught != 4 || warm_crc == 0u) return 3;
+    uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    std::printf("records=%zu bytes=%zu caught=%d crc=%08x fmt_ns=%llu\n",
+                RECORDS, total_bytes, caught, crc, static_cast<unsigned long long>(ns));
+    return 0;
+}
+"""
+
+LZ4_BENCH_CARGO_TOML = r"""[package]
+name = "lyra_lz4_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lz4_flex = { path = "lz4_flex", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+"""
+
+LZ4_BENCH_MAIN_RS = r"""use std::time::Instant;
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn main() {
+    const N: usize = 2 * 1024 * 1024;
+    let mut src = vec![0u8; N];
+    let mut st = 0x1234_5678u32;
+    for (i, slot) in src.iter_mut().enumerate() {
+        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *slot = if (i & 3) != 0 {
+            b'A' + (((i / 7) + ((st >> 28) as usize)) % 26) as u8
+        } else {
+            (st >> 24) as u8
+        };
+    }
+    let crc_in = crc32(&src);
+
+    // Warmup + checked-decode negative error path.
+    let warm_comp = lz4_flex::compress_prepend_size(&src);
+    let warm_dst = lz4_flex::decompress_size_prepended(&warm_comp).expect("warmup decompress");
+    assert_eq!(warm_dst.len(), N);
+    assert_eq!(warm_dst, src);
+    assert!(lz4_flex::decompress_size_prepended(&[16, 0, 0, 0, 0xf0, 0x01]).is_err());
+
+    const ITERS: usize = 50;
+    let t0 = Instant::now();
+    let mut comp = Vec::new();
+    for _ in 0..ITERS {
+        comp = lz4_flex::compress_prepend_size(&src);
+    }
+    let t1 = Instant::now();
+    let mut dst = Vec::new();
+    for _ in 0..ITERS {
+        dst = lz4_flex::decompress_size_prepended(&comp).expect("decompress");
+    }
+    let t2 = Instant::now();
+
+    let crc_out = crc32(&dst);
+    assert_eq!(dst.len(), N);
+    assert_eq!(crc_out, crc_in);
+    assert_eq!(dst, src);
+
+    println!(
+        "bytes={} comp_bytes={} crc={:08x} comp_ns={} uncomp_ns={}",
+        N * ITERS,
+        comp.len(),
+        crc_out,
+        (t1 - t0).as_nanos(),
+        (t2 - t1).as_nanos()
+    );
 }
 """
 
@@ -196,7 +348,7 @@ def _run_cmd(cmd, cwd=None, env=None, timeout=600, measure_rss=False):
 
 
 def expected_zlib_crc() -> str:
-    """Independent Python CRC-32 oracle for the deterministic 2 MiB zlib payload."""
+    """Independent Python CRC-32 oracle for the deterministic 2 MiB zlib/lz4 payload."""
     n = 2 * 1024 * 1024
     buf = bytearray(n)
     st = 0x12345678
@@ -207,6 +359,19 @@ def expected_zlib_crc() -> str:
         else:
             buf[i] = (st >> 24) & 0xFF
     return f"{py_zlib.crc32(buf) & 0xFFFFFFFF:08x}"
+
+
+def expected_fmt_crc(records: int = 20000) -> str:
+    """Independent Python CRC-32 oracle for the deterministic fmt 12.2.1 workload."""
+    crc = 0
+    st = 0x51A7C389
+    for i in range(records):
+        st = (st * 1664525 + 1013904223) & 0xFFFFFFFF
+        signed_v = ((st >> 8) % 20001) - 10000
+        exact_fp = (i & 63) * 0.125
+        line = f"rec={i:05d}|hex={st:08x}|s={signed_v:+6d}|fp={exact_fp:.3f}\n"
+        crc = py_zlib.crc32(line.encode("ascii"), crc)
+    return f"{crc & 0xFFFFFFFF:08x}"
 
 
 def run_rust_workloads(lyra_bin: Path, out_dir: Path, profiles: list[str],
@@ -418,22 +583,220 @@ def run_cpp_cmake(lyra_bin: Path, llvm_bin: Path, out_dir: Path, profiles: list[
     return results
 
 
-def _obtain_zlib_tarball(out_dir: Path, explicit: Path | None) -> Path:
+def _obtain_verified_archive(out_dir: Path, explicit: Path | None,
+                             filename: str, url: str, expected_sha256: str,
+                             label: str) -> Path:
     if explicit is not None:
-        tb = explicit.expanduser().resolve()
-        if not tb.is_file():
-            raise RuntimeError(f"zlib tarball does not exist: {tb}")
-        if _sha256_file(tb) != ZLIB_SHA256:
-            raise RuntimeError(f"zlib tarball SHA-256 mismatch: {tb}")
-        return tb
-    cache_tb = out_dir / f"zlib-{ZLIB_VERSION}.tar.gz"
-    tmp_tb = cache_tb.with_suffix(".download")
-    with urllib.request.urlopen(ZLIB_URL, timeout=120) as resp, tmp_tb.open("wb") as fh:
+        arch = explicit.expanduser().resolve()
+        if not arch.is_file():
+            raise RuntimeError(f"{label} archive does not exist: {arch}")
+        if _sha256_file(arch) != expected_sha256:
+            raise RuntimeError(f"{label} archive SHA-256 mismatch: {arch}")
+        return arch
+    cache_arch = out_dir / filename
+    tmp_arch = cache_arch.with_suffix(".download")
+    req = urllib.request.Request(url, headers={"User-Agent": "lyra-corpus-benchmark"})
+    with urllib.request.urlopen(req, timeout=120) as resp, tmp_arch.open("wb") as fh:
         shutil.copyfileobj(resp, fh)
-    if _sha256_file(tmp_tb) != ZLIB_SHA256:
-        raise RuntimeError(f"Downloaded zlib SHA-256 mismatch: {tmp_tb}")
-    tmp_tb.replace(cache_tb)
-    return cache_tb
+    if _sha256_file(tmp_arch) != expected_sha256:
+        raise RuntimeError(f"Downloaded {label} SHA-256 mismatch: {tmp_arch}")
+    tmp_arch.replace(cache_arch)
+    return cache_arch
+
+
+def _obtain_zlib_tarball(out_dir: Path, explicit: Path | None) -> Path:
+    return _obtain_verified_archive(
+        out_dir, explicit, f"zlib-{ZLIB_VERSION}.tar.gz",
+        ZLIB_URL, ZLIB_SHA256, "zlib",
+    )
+
+
+def run_cpp_fmt_corpus(lyra_bin: Path, llvm_bin: Path, out_dir: Path, profiles: list[str],
+                       seed: int, runs: int, env: dict, archive: Path | None) -> dict:
+    """Build unmodified upstream C++17 fmt 12.2.1 via `lyra cmake` + formatting/EH oracle."""
+    arch = _obtain_verified_archive(
+        out_dir, archive, f"fmt-{FMT_VERSION}.zip", FMT_URL, FMT_SHA256, "fmt",
+    )
+    wdir = out_dir / f"fmt-{FMT_VERSION}"
+    wdir.mkdir(parents=True)
+    bench_cpp = wdir / "fmt_bench.cpp"
+    bench_cpp.write_text(FMT_BENCH_CPP, encoding="utf-8")
+    expected_crc = expected_fmt_crc()
+    clangxx_bin = llvm_bin / ("clang++" + EXE)
+    clang_bin = llvm_bin / ("clang" + EXE)
+    extra_cmake = [
+        "-DFMT_TEST=OFF", "-DFMT_DOC=OFF", "-DFMT_INSTALL=OFF",
+        "-DBUILD_SHARED_LIBS=OFF",
+    ]
+    if env.get("SDKROOT"):
+        extra_cmake.append(f"-DCMAKE_OSX_SYSROOT={env['SDKROOT']}")
+
+    results = {}
+    for prof in profiles:
+        flags = CORPUS_PROFILES[prof]
+        pdir = wdir / prof
+        pdir.mkdir(parents=True)
+        with zipfile.ZipFile(arch, "r") as zf:
+            zf.extractall(pdir)
+        src_dir = pdir / f"fmt-{FMT_VERSION}"
+        build_dir = pdir / "build"
+        build_env = dict(env, LYRA_COVERAGE="1")
+
+        if flags is None:
+            t0 = time.perf_counter()
+            _run_cmd(
+                ["cmake", "-S", src_dir, "-B", build_dir, "-G", "Ninja",
+                 "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DCMAKE_C_COMPILER={clang_bin}",
+                 f"-DCMAKE_CXX_COMPILER={clangxx_bin}",
+                 *extra_cmake],
+                env=build_env,
+            )
+            _run_cmd(["cmake", "--build", build_dir, "--parallel", "4"], env=build_env)
+            build_s = time.perf_counter() - t0
+            cov = {}
+        else:
+            out_s, err_s, build_s, _ = _run_cmd(
+                [lyra_bin, "cmake", "--source", src_dir, "--build", build_dir,
+                 *flags, "--seed", str(seed), "--jobs", "4", "--", *extra_cmake],
+                env=build_env,
+            )
+            cov = parse_coverage_summary(out_s + "\n" + err_s)
+
+        libfmt = build_dir / ("fmt.lib" if os.name == "nt" else "libfmt.a")
+        if not libfmt.is_file():
+            candidates = list(build_dir.glob("libfmt*.a")) + list(build_dir.glob("fmt*.lib"))
+            if not candidates:
+                raise RuntimeError(f"Could not locate built static fmt archive in {build_dir}")
+            libfmt = candidates[0]
+
+        bench_exe = pdir / ("fmt_bench" + EXE)
+        _run_cmd(
+            [clangxx_bin, "-O2", "-std=c++17", f"-I{src_dir / 'include'}",
+             bench_cpp, libfmt, "-o", bench_exe],
+            env=env,
+        )
+
+        fmt_ms = []
+        peak_rss = None
+        for _ in range(runs):
+            wo, _, _, rss = _run_cmd([bench_exe], env=env, measure_rss=True)
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            m = re.search(
+                r"records=(\d+)\s+bytes=(\d+)\s+caught=(\d+)\s+crc=([0-9a-f]{8})\s+fmt_ns=(\d+)",
+                wo,
+            )
+            if not m:
+                raise RuntimeError(f"cpp-fmt/{prof}: unexpected bench output: {wo!r}")
+            if int(m.group(3)) != 4:
+                raise RuntimeError(f"cpp-fmt/{prof}: expected 4 caught format_error exceptions, got {m.group(3)}")
+            if m.group(4) != expected_crc:
+                raise RuntimeError(f"cpp-fmt/{prof}: CRC-32 mismatch {m.group(4)} != {expected_crc}")
+            fmt_ms.append(int(m.group(5)) / 1e6)
+
+        results[prof] = {
+            "build_seconds": round(build_s, 3),
+            "libfmt_bytes": libfmt.stat().st_size,
+            "fmt_median_ms": round(statistics.median(fmt_ms), 3),
+            "peak_rss_bytes": peak_rss,
+            "exceptions_verified": 4,
+            "coverage": cov,
+        }
+        shutil.rmtree(src_dir, ignore_errors=True)
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+    base = results.get("no-passes") or results.get("plain")
+    if base:
+        for d in results.values():
+            d["libfmt_ratio"] = round(d["libfmt_bytes"] / base["libfmt_bytes"], 3)
+            if base["fmt_median_ms"] > 0:
+                d["fmt_ratio"] = round(d["fmt_median_ms"] / base["fmt_median_ms"], 3)
+    return results
+
+
+def run_rust_lz4_corpus(lyra_bin: Path, out_dir: Path, profiles: list[str],
+                        seed: int, runs: int, env: dict, crate_archive: Path | None) -> dict:
+    """Build unmodified upstream pure-Rust lz4_flex 0.11.5 via `lyra` + 2 MiB round-trip oracle."""
+    arch = _obtain_verified_archive(
+        out_dir, crate_archive, f"lz4_flex-{LZ4_FLEX_VERSION}.crate",
+        LZ4_FLEX_URL, LZ4_FLEX_SHA256, "lz4_flex",
+    )
+    wdir = out_dir / f"lz4_flex-{LZ4_FLEX_VERSION}"
+    wdir.mkdir(parents=True)
+    expected_crc = expected_zlib_crc()
+
+    results = {}
+    for prof in profiles:
+        flags = CORPUS_PROFILES[prof]
+        pdir = wdir / prof
+        proj = pdir / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "Cargo.toml").write_text(LZ4_BENCH_CARGO_TOML, encoding="utf-8")
+        (proj / "src" / "main.rs").write_text(LZ4_BENCH_MAIN_RS, encoding="utf-8")
+        with tarfile.open(arch, "r:gz") as tf:
+            tf.extractall(proj, filter="data")
+        (proj / f"lz4_flex-{LZ4_FLEX_VERSION}").rename(proj / "lz4_flex")
+
+        exe = pdir / ("lyra_lz4_bench" + EXE)
+        build_env = dict(env, LYRA_COVERAGE="1")
+        if flags is None:
+            out_s, err_s, build_s, _ = _run_cmd(
+                ["cargo", "build", "--release", "--offline"],
+                cwd=proj, env=build_env,
+            )
+            shutil.copy2(proj / "target" / "release" / ("lyra_lz4_bench" + EXE), exe)
+            cov = {}
+        else:
+            out_s, err_s, build_s, _ = _run_cmd(
+                [lyra_bin, "--project", proj, "--bin", "lyra_lz4_bench",
+                 "--obfuscate-crate", "lz4_flex", "--obfuscate-crate", "lyra_lz4_bench",
+                 "--output", exe, *flags, "--seed", str(seed)],
+                env=build_env,
+            )
+            cov = parse_coverage_summary(out_s + "\n" + err_s)
+        shutil.rmtree(proj, ignore_errors=True)
+
+        comp_ms = []
+        uncomp_ms = []
+        peak_rss = None
+        comp_bytes = None
+        for _ in range(runs):
+            wo, _, _, rss = _run_cmd([exe], env=env, measure_rss=True)
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            m = re.search(
+                r"bytes=(\d+)\s+comp_bytes=(\d+)\s+crc=([0-9a-f]{8})\s+"
+                r"comp_ns=(\d+)\s+uncomp_ns=(\d+)",
+                wo,
+            )
+            if not m:
+                raise RuntimeError(f"rust-lz4/{prof}: unexpected bench output: {wo!r}")
+            if m.group(3) != expected_crc:
+                raise RuntimeError(f"rust-lz4/{prof}: CRC-32 mismatch {m.group(3)} != {expected_crc}")
+            comp_bytes = int(m.group(2))
+            comp_ms.append(int(m.group(4)) / 1e6)
+            uncomp_ms.append(int(m.group(5)) / 1e6)
+
+        results[prof] = {
+            "build_seconds": round(build_s, 3),
+            "binary_bytes": exe.stat().st_size,
+            "comp_bytes": comp_bytes,
+            "comp_median_ms": round(statistics.median(comp_ms), 3),
+            "uncomp_median_ms": round(statistics.median(uncomp_ms), 3),
+            "peak_rss_bytes": peak_rss,
+            "coverage": cov,
+        }
+
+    base = results.get("no-passes") or results.get("plain")
+    if base:
+        for d in results.values():
+            d["binary_ratio"] = round(d["binary_bytes"] / base["binary_bytes"], 3)
+            if base["comp_median_ms"] > 0:
+                d["comp_ratio"] = round(d["comp_median_ms"] / base["comp_median_ms"], 3)
+            if base["uncomp_median_ms"] > 0:
+                d["uncomp_ratio"] = round(d["uncomp_median_ms"] / base["uncomp_median_ms"], 3)
+    return results
 
 
 def run_zlib_corpus(lyra_bin: Path, llvm_bin: Path, out_dir: Path, profiles: list[str],
@@ -627,6 +990,42 @@ def format_markdown_summary(report: dict) -> str:
             )
         lines.append("")
 
+    if f"fmt-{FMT_VERSION}" in report["workloads"]:
+        lines.extend([
+            f"## 5. Unmodified Upstream C++17 `fmt {FMT_VERSION}` (`lyra cmake` + 20k records + EH oracle)",
+            "",
+            "| Profile | Build (s) | `libfmt.a` (B) | Peak RSS (MB) | Format 20k (ms) | EH | VM (xf / skip_loop) |",
+            "|---|---:|---:|---:|---:|---|---|",
+        ])
+        for prof, d in report["workloads"][f"fmt-{FMT_VERSION}"].items():
+            rss = f"{d['peak_rss_bytes'] / (1024 * 1024):.1f}" if d.get("peak_rss_bytes") else "-"
+            vm = d["coverage"].get("virtualize")
+            vm_s = f"{vm['transformed']} / {vm['skipped_loop_functions']}" if vm else "-"
+            lines.append(
+                f"| `{prof}` | {d['build_seconds']:.2f} | {d['libfmt_bytes']} ({d.get('libfmt_ratio', 1.0):.2f}x) "
+                f"| {rss} | {d['fmt_median_ms']:.2f} ({d.get('fmt_ratio', 1.0):.2f}x) "
+                f"| PASS ({d.get('exceptions_verified', 0)}) | {vm_s} |"
+            )
+        lines.append("")
+
+    if f"lz4_flex-{LZ4_FLEX_VERSION}" in report["workloads"]:
+        lines.extend([
+            f"## 6. Unmodified Upstream Pure-Rust `lz4_flex {LZ4_FLEX_VERSION}` (`lyra` + 50x 2 MiB = 100 MiB round-trip)",
+            "",
+            "| Profile | Build (s) | Binary (B) | Peak RSS (MB) | Compress 100 MiB (ms) | Decompress 100 MiB (ms) | VM (xf / skip_loop) |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ])
+        for prof, d in report["workloads"][f"lz4_flex-{LZ4_FLEX_VERSION}"].items():
+            rss = f"{d['peak_rss_bytes'] / (1024 * 1024):.1f}" if d.get("peak_rss_bytes") else "-"
+            vm = d["coverage"].get("virtualize")
+            vm_s = f"{vm['transformed']} / {vm['skipped_loop_functions']}" if vm else "-"
+            lines.append(
+                f"| `{prof}` | {d['build_seconds']:.2f} | {d['binary_bytes']} ({d.get('binary_ratio', 1.0):.2f}x) "
+                f"| {rss} | {d['comp_median_ms']:.2f} ({d.get('comp_ratio', 1.0):.2f}x) "
+                f"| {d['uncomp_median_ms']:.2f} ({d.get('uncomp_ratio', 1.0):.2f}x) | {vm_s} |"
+            )
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -638,10 +1037,14 @@ def main():
     parser.add_argument("--profiles", nargs="+", choices=list(CORPUS_PROFILES.keys()),
                         default=list(CORPUS_PROFILES.keys()))
     parser.add_argument("--workloads", nargs="+",
-                        choices=["rust-workloads", "rust-workspace", "cpp-cmake", "zlib"],
+                        choices=["rust-workloads", "rust-workspace", "cpp-cmake", "zlib", "cpp-fmt", "rust-lz4"],
                         default=["rust-workloads", "rust-workspace", "cpp-cmake"])
     parser.add_argument("--zlib-tarball", type=Path,
                         help="Optional local path to verified zlib-1.3.1.tar.gz")
+    parser.add_argument("--fmt-archive", type=Path,
+                        help=f"Optional local path to verified fmt-{FMT_VERSION}.zip")
+    parser.add_argument("--lz4-crate", type=Path,
+                        help=f"Optional local path to verified lz4_flex-{LZ4_FLEX_VERSION}.crate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
@@ -682,6 +1085,16 @@ def main():
         workloads["zlib-1.3.1"] = run_zlib_corpus(
             lyra_bin, llvm_bin, out_dir, args.profiles, args.seed, args.runs, env,
             args.zlib_tarball,
+        )
+    if "cpp-fmt" in args.workloads:
+        workloads[f"fmt-{FMT_VERSION}"] = run_cpp_fmt_corpus(
+            lyra_bin, llvm_bin, out_dir, args.profiles, args.seed, args.runs, env,
+            args.fmt_archive,
+        )
+    if "rust-lz4" in args.workloads:
+        workloads[f"lz4_flex-{LZ4_FLEX_VERSION}"] = run_rust_lz4_corpus(
+            lyra_bin, out_dir, args.profiles, args.seed, args.runs, env,
+            args.lz4_crate,
         )
 
     report = {

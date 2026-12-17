@@ -33,6 +33,13 @@ class CorpusBenchmarkTests(unittest.TestCase):
         self.assertEqual(len(c1), 8)
         int(c1, 16)
 
+    def test_expected_fmt_crc_is_deterministic_8_hex(self):
+        c1 = cb.expected_fmt_crc(records=64)
+        c2 = cb.expected_fmt_crc(records=64)
+        self.assertEqual(c1, c2)
+        self.assertEqual(len(c1), 8)
+        int(c1, 16)
+
     def test_format_markdown_summary_renders_all_sections(self):
         report = {
             "host": {"system": "Darwin", "machine": "arm64"},
@@ -70,12 +77,45 @@ class CorpusBenchmarkTests(unittest.TestCase):
                         },
                     },
                 },
+                f"fmt-{cb.FMT_VERSION}": {
+                    "preset-balanced-vm": {
+                        "build_seconds": 4.2,
+                        "libfmt_bytes": 310000,
+                        "libfmt_ratio": 1.35,
+                        "fmt_median_ms": 9.5,
+                        "fmt_ratio": 1.08,
+                        "peak_rss_bytes": 6 * 1024 * 1024,
+                        "exceptions_verified": 4,
+                        "coverage": {
+                            "virtualize": {"transformed": 8, "skipped_loop_functions": 19},
+                        },
+                    },
+                },
+                f"lz4_flex-{cb.LZ4_FLEX_VERSION}": {
+                    "preset-balanced-vm": {
+                        "build_seconds": 2.1,
+                        "binary_bytes": 520000,
+                        "binary_ratio": 1.12,
+                        "comp_median_ms": 7.4,
+                        "comp_ratio": 1.05,
+                        "uncomp_median_ms": 1.9,
+                        "uncomp_ratio": 1.02,
+                        "peak_rss_bytes": 8 * 1024 * 1024,
+                        "coverage": {
+                            "virtualize": {"transformed": 6, "skipped_loop_functions": 14},
+                        },
+                    },
+                },
             },
         }
         md = cb.format_markdown_summary(report)
         self.assertIn("Rust Multi-Workload", md)
         self.assertIn("zlib 1.3.1", md)
         self.assertIn("18 / 45", md)
+        self.assertIn(f"fmt {cb.FMT_VERSION}", md)
+        self.assertIn("PASS (4)", md)
+        self.assertIn(f"lz4_flex {cb.LZ4_FLEX_VERSION}", md)
+        self.assertIn("6 / 14", md)
 
 
 if __name__ == "__main__":

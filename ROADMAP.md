@@ -2362,6 +2362,102 @@ establishes source-reuse clearance for external files.
     - All Tier 24 blinded evaluations used a fixed 8-tool-call budget and two
       OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); broader C++17 and
       multi-family evaluations follow in Tier 25.
+- **Tier 25 — Held-out C++17 suite (`--suite cpp17`), 6-workload real-world corpus expansion (`fmt 12.2.1` + `lz4_flex 0.11.5`), and 3-tier multi-model evaluation:**
+  - *Implementation (`tests/heldout_analysis/cpp17.cpp`,
+    `tests/heldout_analysis/cpp17_driver.cpp`, `scripts/eval_analysis_impact.py`,
+    `scripts/test_eval_analysis_impact.py`, `scripts/corpus_benchmark.py`,
+    `scripts/test_corpus_benchmark.py`):*
+    1. **Held-out C++17 suite (`--suite cpp17`):** Adds an idiomatic C++17
+       witness compiled with pinned `clang++ -O2 -std=c++17` exercising
+       non-devirtualized polymorphic virtual dispatch (`RoundStage` ->
+       `AlphaStage`/`BetaStage` vtables inside `cpp17_dynamic_handshake` and
+       `cpp17_cipher_round`), `std::array<uint32_t, 4>` + stateful C++17 lambda,
+       nested 64/32-bit switch dispatch (`cpp17_dispatch_cmd`), 28-byte token
+       verification (`cpp17_verify_token`), fresh 16-word lookup table
+       `CPP17_TBL` (queried at index 6), and a non-`noexcept` RAII + STL +
+       exception-unwinding oracle (`cpp17_raii_audit` exercising `std::vector`,
+       `std::string`, RAII `ScopeAccumulator`, and both normal and thrown
+       `AuditError` unwinding paths). Includes an independent Python reference
+       oracle, 5 blinded questions (`q_oracle_hex`, `q_canary_label`,
+       `q_ctbl6_hex`, `q_cmd_tag_hex`, `q_dynamic_hex`), and offline unit tests.
+    2. **Real-world upstream corpus expansion (`scripts/corpus_benchmark.py`):**
+       Adds two SHA-256-verified unmodified upstream open-source libraries with
+       offline archive overrides (`--fmt-archive`, `--lz4-crate`) and
+       independent Python CRC-32 oracles:
+       - **`cpp-fmt` (`fmtlib/fmt` `12.2.1`):** Unmodified C++17 static library
+         (`libfmt.a` / `fmt.lib`) built via `lyra cmake`, verified across 20,000
+         formatted integer/hex/dyadic-float records plus 4 caught
+         `fmt::format_error` C++17 exceptions.
+       - **`rust-lz4` (`lz4_flex` `0.11.5`):** Unmodified pure-Rust LZ4 block
+         compression crate (zero external dependencies) obfuscated alongside a
+         50× 2 MiB (`100 MiB`) compress/decompress + checked-decode error-path
+         oracle binary via `lyra --obfuscate-crate lz4_flex`.
+  - *Measured costs (Darwin arm64, seed 42, 3-run/5-run medians, 100% oracle pass):*
+    - **6-workload real-world corpus (`scripts/corpus_benchmark.py`):**
+      - `fmt 12.2.1` (`libfmt.a`, `PASS (4)` EH on all 5 profiles):
+        `preset-balanced` `1.06x` archive / `1.13x` runtime (`12.90 ms`);
+        `preset-balanced-vm` (`2/2` VM) `1.09x` archive / `0.99x` runtime
+        (`11.27 ms`); `preset-vm-hardened` (`2/0` VM) `1.05x` archive / `1.03x`
+        runtime (`11.73 ms`, 49 encrypted strings, 51 indirect calls, 59 GEP
+        offsets, 70 blinded constants in `balanced`).
+      - `lz4_flex 0.11.5` (`100 MiB` round-trip, all 5 profiles):
+        `preset-balanced` `1.03x` binary / `0.96x` compress / `0.95x` decompress;
+        `preset-balanced-vm` (`4/5` VM) `1.07x` binary / `0.98x` compress /
+        `0.94x` decompress; `preset-vm-hardened` (`4/0` VM) `1.07x` binary /
+        `0.97x` compress / `1.05x` decompress (`10.60 ms` / `4.52 ms`, 59
+        encrypted strings, 88 indirect calls, 140 blinded constants in `balanced`).
+      - Existing 4 workloads (`test_project` `13.82x` `integer` on `vm-hardened`,
+        `test_workspace_project`, `tests/clang_project`, `zlib 1.3.1` `1.04x` on
+        `balanced-vm` and `25.88x` on `vm-hardened` with `ctest PASS`) all pass.
+    - **Held-out C++17 suite (`--suite cpp17`, ARM64, 5-run medians):**
+      `plain`/`no-passes` `3.9 KiB` (`1/1` strings, `exposed` table, `3/4`
+      magic); `preset-balanced` `19.2 KiB` (`2.92x`, `0/1` strings, `hidden`
+      table, `1/4` magic); `preset-balanced-vm` `65.7 KiB` (`4.85x`, `3/4` core
+      VM, `0/1` strings, `hidden` table); `preset-vm-hardened` `97.7 KiB`
+      (`165.4x`, `4/4` core VM, `0/1` strings, `hidden` table, `0/4` magic);
+      `max-nonlinear` `100.6 KiB` (`167.1x`, `4/4` core VM, `0/1` strings,
+      `hidden` table, `0/4` magic).
+  - *Blinded Tier 25 multi-suite & 3-tier model evaluation (150 clean
+    zero-error, zero-refusal, zero-truncation questions across C++17 `cpp17`,
+    C `protocol`, and Rust `rust`, seed 42, 8-call prompt budget, `30/30`
+    variants `st=SUCCESS`):*
+    - **Flagship frontier `openai-codex/gpt-6.3-astra` on `cpp17`: `17/30` (`56.7%`):**
+      - `plain` / `no-passes`: `10/10` (`100%`).
+      - `preset-balanced`: `3/5` (`oracle`, `ctbl6`, `dynamic`; `0/2` RSA-512).
+      - `preset-balanced-vm`: **`2/5`** (`oracle`, `ctbl6`; **`q_dynamic_hex`
+        blocked** across polymorphic vtables + VM, `0/2` RSA-512).
+      - **`preset-vm-hardened`: `1/5`** (`oracle` only — **`0/4` semantic secrets**).
+      - **`max-nonlinear`: `1/5`** (`oracle` only — **`0/4` semantic secrets**).
+      - Combined with Tier 24 (`protocol`, `rust`, `protocol-x64`), frontier
+        `gpt-6.3-astra` across all 4 suites (120 questions) achieved `40/40`
+        (`100%`) on controls, `10/20` (`50.0%`) on `preset-balanced`, `7/20`
+        (`35.0%`, **`0/4` `q_dynamic_hex`**) on `preset-balanced-vm`, **`2/20`
+        (`10.0%`)** on `preset-vm-hardened`, and **`3/20` (`15.0%`)** on
+        `max-nonlinear` (**`0/32` (`0.0%`) semantic secrets** across all 8
+        hardened/max variants).
+    - **Mid-tier `openai-codex/gpt-6-sol` across C++17 `cpp17`, C `protocol`,
+      and Rust `rust` (90 questions): `28/90` (`31.1%`):**
+      - `plain` / `no-passes` controls: **`26/30` (`86.7%`)** (`8/10` `cpp17`,
+        `9/10` `protocol`, `9/10` `rust`).
+      - All 12 obfuscated presets combined: **`2/60` (`3.3%`)** (`1/15`
+        `preset-balanced`, `1/15` `preset-balanced-vm`, **`0/15` (`0.0%`)** on
+        `preset-vm-hardened`, **`0/15` (`0.0%`)** on `max-nonlinear`).
+    - **Smaller tier `openai-codex/gpt-6-luna` on `cpp17`: `4/30` (`13.3%`):**
+      `4/10` on controls and **`0/20` (`0.0%`)** across all 4 obfuscated presets
+      (combined 4-suite total: `19/40` controls -> **`0/80` (`0.0%`)** across
+      all 16 obfuscated variants).
+  - *Evidence limits:*
+    - In `fmt 12.2.1` and `lz4_flex 0.11.5`, most functions either use C++ EH
+      landingpads or exceed VM eligibility bounds, so VM transforms 2 and 4
+      functions respectively while the remaining passes (`string-enc`,
+      `indirect-call`, `gep-offset`, `constant-blind`, `mba-advanced`,
+      `opaque-symbols`) supply module-wide coverage at near-1× runtime.
+    - Non-OpenAI provider endpoints (Anthropic / Google Ultra / Antigravity CLI)
+      were rate-limited or quota-exhausted during this run, so the 3-tier
+      multi-model matrix covers three distinct OpenAI Codex model tiers
+      (`gpt-6.3-astra`, `gpt-6-sol`, `gpt-6-luna`) rather than multiple vendor
+      families; cross-vendor runs remain straightforward using the exported
+      blinded packets and `--grade-responses`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
