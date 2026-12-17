@@ -8,6 +8,59 @@ evidence limits.
 
 ## Unreleased
 
+## v0.3.0 (2026-12-17)
+
+### Presets & VM Throughput
+- **New `--preset balanced-vm` & `--vm-skip-loops`:** Adds transitive natural-loop
+  and in-loop callee skipping (`--vm-skip-loops`) bundled into `--preset balanced-vm`,
+  virtualizing loop-free control, dispatch, authentication, and handshake paths while
+  keeping inner hot loops native (`1.04x` `zlib 1.3.1` deflate, `0.99x` `fmt 12.2.1`,
+  `0.98x`/`0.94x` `lz4_flex 0.11.5`, and `~2.4x–4.9x` on held-out C/Rust/C++17 suites).
+- **Hardened VM throughput & code-size optimization:** Introduces branchless
+  pure-diamond if-conversion, copy coalescing (`CopyJump`), cyclic PHI swap support,
+  dense switch dispatch, zero-init / tag-loop / scrub-loop elimination for small
+  register pools (`<= 4` live slots), direct scalar register caching in `SuperDag`,
+  and fused inner-loop `SuperLoad` (`PreBinOp`), `SuperStore`, and `SuperRmw`
+  super-instructions with unified multi-set fusion claim checking. Cuts
+  `preset-vm-hardened` deflate overhead on `zlib 1.3.1` from `>100x` to `25.88x`
+  (`1.01x` inflate) and Rust `test_project` integer overhead to `13.82x` without
+  dropping any virtualized functions or weakening blinded security scores.
+
+### Obfuscation Hardening
+- **Hardened VM register storage, dynamic equality & integrity enforcement:**
+  Upgrades `--vm-opaque-dispatch` register files to rotated bijective nonlinear
+  storage with invocation-dynamic nonce addressing and 32-bit half-width protection,
+  enforces `TagCell` integrity checks directly on dynamic equality and `Kind::Return`,
+  expands dual-share comparison `SuperDag` fusion, removes plaintext comparison
+  beacons (`vm.eq.zero`) via masked nonlinear dynamic equality, and preserves
+  barriers around shared `vm.commit` channels.
+- **Native `balanced` / `balanced-vm` hardening & Rust IR coverage:** Adds
+  nonlinear MBA constant splitting (`--mba-advanced`) so intermediate plaintext
+  constants never materialize, barriered rolling-key consumer-coupled array fusion
+  (`--array-encode-indexed`), beacon-free native dynamic equality hardening
+  (`--constant-blind-icmp`), and Rust IR hardening (`--suite rust`).
+
+### Qualification, Corpus & Held-Out Evaluation
+- **Production preset qualification across Rust `dylib`, full LTO & `lyra cmake`:**
+  Qualifies `--preset balanced`, `--preset balanced-vm`, and `--preset vm-hardened`
+  on pinned Rust 1.100.0 `dylib` producer/consumer builds (`dylib_smoke.py`: 22 pairs
+  across seeds `0, 1, 42`, preserving Rust ABI, embedded metadata, ownership drops,
+  TLS, callbacks, bit-exact IEEE-754 floats, and bidirectional caught Rust panics),
+  multi-TU Clang/LLD full-LTO `archive` and `shared` libraries (`lto_smoke.py`), and
+  end-to-end `lyra cmake` builds across `direct`/`static`/`shared` C++17 targets
+  (`presets_cmake_smoke.py`).
+- **Held-out Rust & C++17 suites + 6-workload real-world corpus:** Adds `--suite rust`
+  and `--suite cpp17` (polymorphic virtual dispatch, `std::array` + stateful lambdas,
+  RAII/STL, and thrown/caught `AuditError` unwinding) to `scripts/eval_analysis_impact.py`,
+  and adds `scripts/corpus_benchmark.py` covering `test_project`, `test_workspace_project`,
+  `tests/clang_project`, and SHA-256-verified unmodified upstream `zlib 1.3.1`,
+  C++17 `fmt 12.2.1`, and pure-Rust `lz4_flex 0.11.5`.
+- **Blinded multi-suite evaluation (`ROADMAP.md`):** Recorded blinded evaluations across
+  C `protocol` (ARM64 & x86-64 ELF), Rust `rust`, and C++17 `cpp17` on three model tiers
+  (`gpt-6.3-astra`, `gpt-6-sol`, `gpt-6-luna`), blocking `32/32` semantic secrets across
+  `preset-vm-hardened` and `max-nonlinear` under the recorded 8-call prompt budget while
+  documenting explicit provider, budget, and static-analysis evidence limits.
+
 ## v0.2.0 (2026-12-15)
 
 ### Obfuscation Passes & Hardening

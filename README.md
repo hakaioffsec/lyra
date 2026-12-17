@@ -333,8 +333,18 @@ lyra cmake --source . --build build --preset balanced --seed 42
 
 Extra CMake configure arguments can be passed after `--` (for example
 `lyra cmake --source . --build build --preset max-nonlinear --seed 42 -- -DBUILD_TESTING=OFF`).
-Built-in `--preset` profiles also work in Cargo, `lyra ir`, and `lyra cc` modes
-and combine with `--exclude-function`, `--include-function`, and `--import-obfuscate`.
+Built-in `--preset` profiles also work in Cargo (including Rust `dylib` for
+`balanced`, `balanced-vm`, and `vm-hardened`), `lyra ir`, `lyra cc` (including
+multi-TU full LTO), and combine with `--exclude-function`, `--include-function`,
+and `--import-obfuscate`.
+
+| Preset | Focus | Key passes |
+|---|---|---|
+| `balanced` | Low-overhead default hardening (no VM or flattening) | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), `--function-clone`, `--function-merge-heterogeneous`, `--arg-pack`, `--block-outline`, `--opaque-predicates-coupled`, `--shuffle-layout`, `--indirect-global-extended`, `--indirect-call`, `--gep-dynamic`, `--mba-advanced`, `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
+| `balanced-vm` | Loop-safe VM + balanced native hardening | Adds `--virtualize` (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`) to `balanced`, keeping natural CFG loops and transitive in-loop callees native |
+| `vm-hardened` | Focused opaque-dispatch VM hardening | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), full `--virtualize` stack (including loop-containing eligible functions), `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
+| `max-advanced` | Full non-import stack with linear MBA | All 17 non-import passes with `--mba-advanced`, `--string-lazy`, and full VM/flattening stack |
+| `max-nonlinear` | Full non-import stack with nonlinear polynomial MBA | All 17 non-import passes with `--mba-nonlinear`, `--string-lazy`, and full VM/flattening stack |
 
 If you prefer invoking `cmake` directly (Unix shell, Ninja generator):
 
@@ -659,6 +669,16 @@ Other target/artifact combinations need their own runtime validation.
 Rust `--crate-type staticlib` archives (and mixed `staticlib`/`rlib`/`cdylib`
 targets) replace their exact selected main-CGU object atomically and emit
 `rustc`'s `native-static-libs` diagnostic for downstream C/C++ linkers.
+Pinned Rust `dylib` builds, multi-TU Clang/LLD full-LTO builds, and `lyra cmake`
+targets are qualified with the three production presets (`balanced`, `balanced-vm`,
+and `vm-hardened`); see [AGENTS.md](AGENTS.md) for the exact qualified matrices.
+
+For reproducible cost and blinded analysis evaluation across held-out C, Rust,
+and C++17 suites (`scripts/eval_analysis_impact.py`) and real-world upstream
+workloads (`scripts/corpus_benchmark.py`: `zlib 1.3.1`, C++17 `fmt 12.2.1`, and
+pure-Rust `lz4_flex 0.11.5`), see [ROADMAP.md](ROADMAP.md). Static metrics and
+fixed-budget LLM runs measure bounded resistance-to-cost tradeoffs, not universal
+resistance or runtime secrecy.
 
 Passes can increase runtime, stack use, build time and binary size. Measure on
 your workload and test the final artifact on its intended platform before shipping.

@@ -93,6 +93,10 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("RSA-512", notes_v02)
         self.assertIn("windows_llvm_sdk.py", notes_v02)
         self.assertIn("SHA256SUMS.txt", notes_v02)
+        notes_v03 = pr.extract_release_notes("v0.3.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("balanced-vm", notes_v03)
+        self.assertIn("lz4_flex", notes_v03)
+        self.assertIn("SHA256SUMS.txt", notes_v03)
 
 
 if __name__ == "__main__":
