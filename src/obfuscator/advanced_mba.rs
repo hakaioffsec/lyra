@@ -117,29 +117,30 @@ fn transform<'ctx>(
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
-            let reason =
-                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
-                    Some("function_budget")
-                } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
-                    Some("module_budget")
-                } else if inst.get_first_use().is_none() {
-                    Some("dead_instruction")
-                } else {
-                    let (lhs, rhs) = integer_operands(inst)?;
-                    if lhs.is_constant_int() && rhs.is_constant_int() {
-                        Some("constant_operands")
-                    } else if let Some(growth) = substitute(&builder, inst, lhs, rhs, rng)? {
-                        function_growth += growth;
-                        stats.instructions_added += growth;
-                        rewritten += 1;
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.transformed += 1;
-                        }
-                        None
-                    } else {
-                        Some("substitution_declined")
+            let reason = if rewritten == MAX_REWRITES
+                || function_growth + RESERVATION > FUNCTION_GROWTH
+            {
+                Some("function_budget")
+            } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
+                Some("module_budget")
+            } else if inst.get_first_use().is_none() {
+                Some("dead_instruction")
+            } else {
+                let (lhs, rhs) = integer_operands(inst)?;
+                if lhs.is_constant_int() && rhs.is_constant_int() {
+                    Some("constant_operands")
+                } else if let Some(growth) = substitute(context, &builder, inst, lhs, rhs, rng)? {
+                    function_growth += growth;
+                    stats.instructions_added += growth;
+                    rewritten += 1;
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.transformed += 1;
                     }
-                };
+                    None
+                } else {
+                    Some("substitution_declined")
+                }
+            };
             if let (Some(reason), Some(counts)) = (reason, counts.as_deref_mut()) {
                 counts.skip(reason, 1);
             }
@@ -230,7 +231,88 @@ fn boolean<'ctx>(
     Ok(value)
 }
 
+pub(crate) fn split_high_entropy_constant<'ctx>(
+    builder: &Builder<'ctx>,
+    opcode: InstructionOpcode,
+    lhs: IntValue<'ctx>,
+    rhs: IntValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<Option<(IntValue<'ctx>, IntValue<'ctx>, InstructionValue<'ctx>)>> {
+    if !matches!(
+        opcode,
+        InstructionOpcode::Xor | InstructionOpcode::Add | InstructionOpcode::Sub
+    ) {
+        return Ok(None);
+    }
+    let ty = lhs.get_type();
+    let width = ty.get_bit_width();
+    if !matches!(width, 32 | 64) {
+        return Ok(None);
+    }
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let (const_on_rhs, dyn_val, c_bits) = match (
+        lhs.get_zero_extended_constant(),
+        rhs.get_zero_extended_constant(),
+    ) {
+        (None, Some(bits)) if super::constant_blinding::is_high_entropy_literal(width, bits) => {
+            (true, lhs, bits & mask)
+        }
+        (Some(bits), None) if super::constant_blinding::is_high_entropy_literal(width, bits) => {
+            (false, rhs, bits & mask)
+        }
+        _ => return Ok(None),
+    };
+    let compute_c2 = |k: u64| -> u64 {
+        match opcode {
+            InstructionOpcode::Xor => (c_bits ^ k) & mask,
+            InstructionOpcode::Add => c_bits.wrapping_sub(k) & mask,
+            InstructionOpcode::Sub => c_bits.wrapping_add(k) & mask,
+            _ => unreachable!(),
+        }
+    };
+    let mut k = 0u64;
+    let mut c2 = 0u64;
+    for _ in 0..16 {
+        let cand = rng.random::<u64>() & mask;
+        let rem = compute_c2(cand);
+        if super::constant_blinding::is_high_entropy_literal(width, cand)
+            && super::constant_blinding::is_high_entropy_literal(width, rem)
+        {
+            k = cand;
+            c2 = rem;
+            break;
+        }
+    }
+    if k == 0 {
+        k = (c_bits ^ 0x5a5a_5a5a_a5a5_a5a5u64) & mask;
+        c2 = compute_c2(k);
+    }
+    let k_val = ty.const_int(k, false);
+    let c2_val = ty.const_int(c2, false);
+    let masked = match opcode {
+        InstructionOpcode::Xor => builder.build_xor(dyn_val, k_val, "")?,
+        InstructionOpcode::Add | InstructionOpcode::Sub => {
+            builder.build_int_add(dyn_val, k_val, "")?
+        }
+        _ => unreachable!(),
+    };
+    let Some(pre_inst) = masked.as_instruction_value() else {
+        return Ok(None);
+    };
+    let (new_lhs, new_rhs) = if const_on_rhs {
+        (masked, c2_val)
+    } else {
+        (c2_val, masked)
+    };
+    Ok(Some((new_lhs, new_rhs, pre_inst)))
+}
+
 fn substitute<'ctx>(
+    context: &'ctx Context,
     builder: &Builder<'ctx>,
     inst: InstructionValue<'ctx>,
     lhs: IntValue<'ctx>,
@@ -254,9 +336,14 @@ fn substitute<'ctx>(
     masks[..terms].shuffle(rng);
     let previous = inst.get_previous_instruction();
     builder.position_before(&inst);
+    let (mba_lhs, mba_rhs, pre_mask_inst) =
+        match split_high_entropy_constant(builder, inst.get_opcode(), lhs, rhs, rng)? {
+            Some((nl, nr, pre)) => (nl, nr, Some(pre)),
+            None => (lhs, rhs, None),
+        };
     let mut cache = [None; 16];
-    cache[10] = Some(rhs);
-    cache[12] = Some(lhs);
+    cache[10] = Some(mba_rhs);
+    cache[12] = Some(mba_lhs);
     let mut sum = None;
     for &mask in &masks[..terms] {
         let value = boolean(mask, builder, &mut cache)?;
@@ -287,13 +374,23 @@ fn substitute<'ctx>(
         count += 1;
         current = instruction.get_previous_instruction();
     }
-    if count <= 1 || !inserted[..count].contains(&sum.as_instruction_value()) {
+    let min_count = if pre_mask_inst.is_some() { 2 } else { 1 };
+    if count <= min_count || !inserted[..count].contains(&sum.as_instruction_value()) {
         // Builder folding can make a generated expression trivial. Remove the
         // temporary DAG in reverse insertion order, leaving the original intact.
         for instruction in inserted[..count].iter().flatten() {
             unsafe { llvm_sys::core::LLVMInstructionEraseFromParent(instruction.as_value_ref()) };
         }
         return Ok(None);
+    }
+    if let Some(pre) = pre_mask_inst {
+        let coeff_kind = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
+        let coeff_md = context.metadata_node(&[]);
+        for instruction in inserted[..count].iter().flatten() {
+            if *instruction != pre {
+                let _ = instruction.set_metadata(coeff_md, coeff_kind);
+            }
+        }
     }
     unsafe {
         llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), sum.as_value_ref());
@@ -667,5 +764,88 @@ mod tests {
         }
         assert_eq!(module.print_to_string(), repeat.print_to_string());
         assert_ne!(module.print_to_string(), different.print_to_string());
+    }
+
+    #[test]
+    fn high_entropy_constants_split_cleanly_and_preserve_constant_blinding_budget() {
+        let ir = r#"
+            define i32 @mix_consts(i32 noundef %x, i32 noundef %y) {
+                %a = xor i32 %x, 1662111840
+                %b = add i32 %a, -2059682297
+                %c = sub i32 %b, 1828229037
+                %d = sub i32 1382586861, %c
+                %e = xor i32 %d, %y
+                %f = add i32 %e, 531190675
+                %g = xor i32 %f, -1618955117
+                ret i32 %g
+            }
+            define i64 @mix_consts64(i64 noundef %x) {
+                %a = xor i64 %x, 7094818852499832419
+                %b = sub i64 -3819410105021120785, %a
+                %c = add i64 %b, 1234567890123456789
+                ret i64 %c
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for (use_nonlinear, opt) in [
+            (false, OptimizationLevel::None),
+            (false, OptimizationLevel::Aggressive),
+            (true, OptimizationLevel::Aggressive),
+        ] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            if use_nonlinear {
+                super::super::nonlinear_mba::apply(&context, &mut obf_mod).unwrap();
+            } else {
+                transform(&context, &mut obf_mod, &mut StdRng::seed_from_u64(42), None).unwrap();
+            }
+            super::super::constant_blinding::apply(&context, &mut obf_mod).unwrap();
+            assert!(obf_mod.verify().is_ok());
+
+            let ir_text = obf_mod.print_to_string().to_string();
+            for lit in [
+                "1662111840",
+                "-2059682297",
+                "1828229037",
+                "1382586861",
+                "531190675",
+                "-1618955117",
+                "7094818852499832419",
+                "-3819410105021120785",
+                "1234567890123456789",
+            ] {
+                assert!(
+                    !ir_text.contains(lit),
+                    "high-entropy literal {lit} leaked (nonlinear={use_nonlinear}):\n{ir_text}"
+                );
+            }
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type Fn32 = unsafe extern "C" fn(u32, u32) -> u32;
+                type Fn64 = unsafe extern "C" fn(u64) -> u64;
+                let ref32 = plain_engine.get_function::<Fn32>("mix_consts").unwrap();
+                let obf32 = obf_engine.get_function::<Fn32>("mix_consts").unwrap();
+                let ref64 = plain_engine.get_function::<Fn64>("mix_consts64").unwrap();
+                let obf64 = obf_engine.get_function::<Fn64>("mix_consts64").unwrap();
+                for &(x, y) in &[
+                    (0u32, 0u32),
+                    (1, u32::MAX),
+                    (0xdead_beef, 0xcafe_babe),
+                    (0x8000_0000, 0x7fff_ffff),
+                ] {
+                    assert_eq!(obf32.call(x, y), ref32.call(x, y));
+                }
+                for &x in &[0u64, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
+                    assert_eq!(obf64.call(x), ref64.call(x));
+                }
+            }
+        }
     }
 }

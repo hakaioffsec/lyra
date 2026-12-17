@@ -386,6 +386,61 @@ static Value *emitLuLinear(IRBuilder<NoFolder> &B, Value *V, unsigned /*ShiftA*/
   return Out;
 }
 
+static Value *maskBarrier(IRBuilder<NoFolder> &B, Value *V, const Twine &Name,
+                          int64_t &Instructions, MDNode *ScalarMD) {
+  Type *Ty = V->getType();
+  if (!Ty->isIntegerTy())
+    return V;
+  unsigned W = Ty->getIntegerBitWidth();
+  if (W < 8 || W > 64)
+    return V;
+  FunctionType *BarTy = FunctionType::get(Ty, {Ty}, false);
+  InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
+  CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Name);
+  CI->setDoesNotAccessMemory();
+  CI->setDoesNotThrow();
+  CI->addFnAttr(Attribute::WillReturn);
+  if (ScalarMD)
+    CI->setMetadata(Marker, ScalarMD);
+  ++Instructions;
+  return CI;
+}
+
+static User *singleUniqueUser(const Value *V) {
+  User *Found = nullptr;
+  for (const User *U : V->users()) {
+    if (!Found)
+      Found = const_cast<User *>(U);
+    else if (Found != U)
+      return nullptr;
+  }
+  return Found;
+}
+
+bool isSameWidthLinearXorBridge(const Instruction *Src, const User *U,
+                                const DominatorTree *DT, const LoopInfo *LI) {
+  const auto *I = dyn_cast<Instruction>(U);
+  if (!I || !I->hasOneUse() || I->getType() != Src->getType() ||
+      !dominatedNonDeeperLoop(Src, I, DT, LI))
+    return false;
+  if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
+    Intrinsic::ID ID = II->getIntrinsicID();
+    return (ID == Intrinsic::fshl || ID == Intrinsic::fshr) &&
+           II->arg_size() == 3 && II->getArgOperand(0) == Src &&
+           II->getArgOperand(1) == Src &&
+           isa<ConstantInt>(II->getArgOperand(2));
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(I)) {
+    if ((BO->getOpcode() == Instruction::Shl ||
+         BO->getOpcode() == Instruction::LShr) &&
+        BO->getOperand(0) == Src) {
+      if (const auto *Amt = dyn_cast<ConstantInt>(BO->getOperand(1)))
+        return Amt->getValue().ult(Src->getType()->getIntegerBitWidth());
+    }
+  }
+  return false;
+}
+
 bool isFusibleBinOp(const Instruction *Src, const User *U, uint64_t &NetDelta,
                     const DominatorTree *DT, const LoopInfo *LI) {
   const auto *BO = dyn_cast<BinaryOperator>(U);
@@ -397,33 +452,50 @@ bool isFusibleBinOp(const Instruction *Src, const User *U, uint64_t &NetDelta,
     return false;
   switch (BO->getOpcode()) {
   case Instruction::Xor:
-    NetDelta = 2; // 3-share xor: 3 xor - 1 erased
-    if (BO->hasOneUse()) {
-      if (const auto *Next = dyn_cast<BinaryOperator>(*BO->user_begin())) {
+    NetDelta = 4; // 3-share xor + 2 barriers - 1 erased
+    if (const User *OnlyU = singleUniqueUser(BO)) {
+      const Instruction *Feed = BO;
+      const BinaryOperator *Next =
+          BO->hasOneUse() ? dyn_cast<BinaryOperator>(OnlyU) : nullptr;
+      if (Next && Next->getOpcode() != Instruction::Add &&
+          Next->getOpcode() != Instruction::Sub &&
+          Next->getOpcode() != Instruction::Mul)
+        Next = nullptr;
+      uint64_t BridgeExtra = 0;
+      if (!Next && isSameWidthLinearXorBridge(BO, OnlyU, DT, LI)) {
+        const auto *MidW = cast<Instruction>(OnlyU);
+        if (const auto *Cand = dyn_cast<BinaryOperator>(*MidW->user_begin())) {
+          Feed = MidW;
+          Next = Cand;
+          BridgeExtra = 1; // 2 wrapped shares - 1 erased bridge
+        }
+      }
+      if (Next) {
         unsigned NOp = Next->getOpcode();
         if ((NOp == Instruction::Add || NOp == Instruction::Sub ||
              NOp == Instruction::Mul) &&
             Next->getType() == BO->getType() &&
             Next->getOperand(0) != Next->getOperand(1) &&
             Next->getOperand(0) != Src && Next->getOperand(1) != Src &&
-            dominatedNonDeeperLoop(BO, Next, DT, LI)) {
-          NetDelta = (NOp == Instruction::Mul) ? 12 : 11;
+            Next->getOperand(0) != BO && Next->getOperand(1) != BO &&
+            dominatedNonDeeperLoop(Feed, Next, DT, LI)) {
+          NetDelta = ((NOp == Instruction::Mul) ? 15 : 14) + BridgeExtra;
         }
       }
     }
     return true;
   case Instruction::And:
-    NetDelta = 5; // freeze + 3 and + 2 xor - 1 erased
+    NetDelta = 6; // freeze + 3 and + 2 xor + 1 barrier - 1 erased
     return true;
   case Instruction::Or:
-    NetDelta = 7; // freeze + not + 3 and + 3 xor - 1 erased
+    NetDelta = 9; // freeze + not + 3 and + 3 xor + 2 barriers - 1 erased
     return true;
   case Instruction::Add:
   case Instruction::Sub:
-    NetDelta = 9; // freeze + 7 masked 3->2 B2A + 2 add/sub - 1 erased
+    NetDelta = 13; // freeze + 10 barriered 3->2 B2A + 2 add/sub + 1 barrier - 1
     return true;
   case Instruction::Mul:
-    NetDelta = 10; // freeze + 7 masked 3->2 B2A + 2 mul + add - 1 erased
+    NetDelta = 14; // freeze + 10 barriered 3->2 B2A + 2 mul + add + 1 barrier - 1
     return true;
   default:
     return false;
@@ -449,8 +521,8 @@ bool isFusibleICmp(const Instruction *Src, const User *U, uint64_t &NetDelta,
   Value *Other =
       (IC->getOperand(0) == Src) ? IC->getOperand(1) : IC->getOperand(0);
   // 3 * 4 (LU) + 1 (L0^L1) + optional 4 (LU(Other)) + optional 1 (L2^LO)
-  // + 3 (OddM, mul LHS, mul RHS)
-  NetDelta = isa<ConstantInt>(Other) ? 17 : 21;
+  // + 2 barriers (LHS, RHS) + 3 (OddM, mul LHS, mul RHS)
+  NetDelta = isa<ConstantInt>(Other) ? 19 : 23;
   return true;
 }
 
@@ -642,7 +714,7 @@ void collectFusiblePhis(ArrayRef<IndexedLoad> Planned, unsigned ElemBits,
 }
 
 void fuseICmpUser(Instruction *Src, ICmpInst *IC, const ShareTriple &Sh,
-                  int64_t &Instructions) {
+                  int64_t &Instructions, MDNode *ScalarMD) {
   IRBuilder<NoFolder> UB(IC);
   UB.SetCurrentDebugLocation(IC->getDebugLoc());
   Type *OpTy = Src->getType();
@@ -654,7 +726,8 @@ void fuseICmpUser(Instruction *Src, ICmpInst *IC, const ShareTriple &Sh,
   Value *L0 = emitLuLinear(UB, Sh.S0, ShiftA, ShiftB, Instructions);
   Value *L1 = emitLuLinear(UB, Sh.S1, ShiftA, ShiftB, Instructions);
   Value *L2 = emitLuLinear(UB, Sh.S2, ShiftA, ShiftB, Instructions);
-  Value *LHS = UB.CreateXor(L0, L1, "array.cmp.lhs");
+  Value *LHS = maskBarrier(UB, UB.CreateXor(L0, L1, "array.cmp.lhs"),
+                           "array.cmp.lhsb", Instructions, ScalarMD);
   ++Instructions;
   Value *RHS = L2;
   if (auto *CI = dyn_cast<ConstantInt>(Other)) {
@@ -668,6 +741,7 @@ void fuseICmpUser(Instruction *Src, ICmpInst *IC, const ShareTriple &Sh,
     RHS = UB.CreateXor(L2, LO, "array.cmp.rhs");
     ++Instructions;
   }
+  RHS = maskBarrier(UB, RHS, "array.cmp.rhsb", Instructions, ScalarMD);
 
   Value *BiasOp = Sh.Bias;
   if (BiasOp->getType() != OpTy) {
@@ -686,7 +760,8 @@ void fuseICmpUser(Instruction *Src, ICmpInst *IC, const ShareTriple &Sh,
 void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
                     int64_t &Instructions, const DominatorTree *DT,
                     const LoopInfo *LI,
-                    SmallPtrSetImpl<Instruction *> &ProtectedBatch) {
+                    SmallPtrSetImpl<Instruction *> &ProtectedBatch,
+                    MDNode *ScalarMD) {
   IRBuilder<NoFolder> UB(BO);
   UB.SetCurrentDebugLocation(BO->getDebugLoc());
   Type *OpTy = BO->getType();
@@ -702,8 +777,10 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
       ++Instructions;
     }
     Value *Gamma = B.CreateXor(OtherF, BiasOp, "array.b2a.gam");
-    Value *U2 = B.CreateXor(BoolU, Gamma, "array.b2a.u");
-    Value *R2 = B.CreateXor(BoolR, Gamma, "array.b2a.r");
+    Value *U2 = maskBarrier(B, B.CreateXor(BoolU, Gamma, "array.b2a.u"),
+                            "array.b2a.ub", Instructions, ScalarMD);
+    Value *R2 = maskBarrier(B, B.CreateXor(BoolR, Gamma, "array.b2a.r"),
+                            "array.b2a.rb", Instructions, ScalarMD);
     Value *And = B.CreateAnd(U2, R2, "array.b2a.and");
     Value *Carry = B.CreateShl(And, ConstantInt::get(OpTy, 1), "array.b2a.shl");
     Value *ArithA = B.CreateSub(U2, Carry, "array.b2a.a");
@@ -718,12 +795,16 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
       ++Instructions;
     }
     // Re-masks 3 Boolean shares (S0 ^ S1 ^ S2 == Plain) with state-dependent
-    // Gamma = OtherF ^ Bias into 2 masked shares (U', R') without ever forming
-    // S0 ^ S1 or Plain, then computes ArithA = U' - 2*(U' & R').
+    // Gamma = OtherF ^ Bias into 2 masked shares (U', R') with zero-op barriers
+    // so SelectionDAG cannot reassociate S0 ^ S1 or fold ArithA + R2 back to
+    // Plain, then computes ArithA = U' - 2*(U' & R').
     Value *Gamma = UB.CreateXor(OtherF, BiasOp, "array.b2a.gam");
-    Value *U1 = UB.CreateXor(Sh.S0, Gamma, "array.b2a.u1");
-    Value *U2 = UB.CreateXor(U1, Sh.S1, "array.b2a.u");
-    Value *R2 = UB.CreateXor(Sh.S2, Gamma, "array.b2a.r");
+    Value *U1 = maskBarrier(UB, UB.CreateXor(Sh.S0, Gamma, "array.b2a.u1"),
+                            "array.b2a.u1b", Instructions, ScalarMD);
+    Value *U2 = maskBarrier(UB, UB.CreateXor(U1, Sh.S1, "array.b2a.u"),
+                            "array.b2a.ub", Instructions, ScalarMD);
+    Value *R2 = maskBarrier(UB, UB.CreateXor(Sh.S2, Gamma, "array.b2a.r"),
+                            "array.b2a.rb", Instructions, ScalarMD);
     Value *And = UB.CreateAnd(U2, R2, "array.b2a.and");
     Value *Carry =
         UB.CreateShl(And, ConstantInt::get(OpTy, 1), "array.b2a.shl");
@@ -734,16 +815,36 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
 
   switch (BO->getOpcode()) {
   case Instruction::Xor: {
-    Value *T1 = UB.CreateXor(Other, Sh.S0, "array.fuse.x1");
-    Value *T2 = UB.CreateXor(T1, Sh.S1, "array.fuse.x2");
+    Value *T1 = maskBarrier(UB, UB.CreateXor(Other, Sh.S0, "array.fuse.x1"),
+                            "array.fuse.x1b", Instructions, ScalarMD);
+    Value *T2 = maskBarrier(UB, UB.CreateXor(T1, Sh.S1, "array.fuse.x2"),
+                            "array.fuse.x2b", Instructions, ScalarMD);
     Instructions += 2;
-    // Two-stage xor -> mul/add/sub fusion: keeps (Other ^ Plain) split in
-    // shares (T2, S2) directly into a single dominated mul/add/sub consumer so
+    // Two-stage xor -> [optional linear-over-XOR wrap] -> mul/add/sub fusion:
+    // keeps (Other ^ Plain) split in shares (T2, S2) through an optional
+    // rotate/shift bridge directly into a dominated mul/add/sub consumer so
     // even (Other, Other ^ Plain) never appear as a 2-stream XOR pair!
-    if (BO->hasOneUse()) {
-      if (auto *NextBO = dyn_cast<BinaryOperator>(*BO->user_begin())) {
+    if (User *OnlyU = singleUniqueUser(BO)) {
+      Instruction *MidW = nullptr;
+      BinaryOperator *NextBO =
+          BO->hasOneUse() ? dyn_cast<BinaryOperator>(OnlyU) : nullptr;
+      if (NextBO && NextBO->getOpcode() != Instruction::Add &&
+          NextBO->getOpcode() != Instruction::Sub &&
+          NextBO->getOpcode() != Instruction::Mul)
+        NextBO = nullptr;
+      if (!NextBO && isSameWidthLinearXorBridge(BO, OnlyU, DT, LI)) {
+        auto *CandW = cast<Instruction>(OnlyU);
+        if (!ProtectedBatch.contains(CandW)) {
+          if (auto *CandBO = dyn_cast<BinaryOperator>(*CandW->user_begin())) {
+            MidW = CandW;
+            NextBO = CandBO;
+          }
+        }
+      }
+      if (NextBO) {
+        Instruction *Feed = MidW ? MidW : static_cast<Instruction *>(BO);
         unsigned NOp = NextBO->getOpcode();
-        bool NextLHS = (NextBO->getOperand(0) == BO);
+        bool NextLHS = (NextBO->getOperand(0) == Feed);
         Value *NextOther =
             NextLHS ? NextBO->getOperand(1) : NextBO->getOperand(0);
         auto *NextOtherInst = dyn_cast<Instruction>(NextOther);
@@ -751,31 +852,71 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
              NOp == Instruction::Mul) &&
             NextBO->getType() == OpTy &&
             NextBO->getOperand(0) != NextBO->getOperand(1) &&
-            NextOther != Src && !ProtectedBatch.contains(NextBO) &&
+            NextOther != Src && NextOther != BO && NextOther != MidW &&
+            !ProtectedBatch.contains(NextBO) &&
             (!NextOtherInst || !ProtectedBatch.contains(NextOtherInst)) &&
-            dominatedNonDeeperLoop(BO, NextBO, DT, LI)) {
+            dominatedNonDeeperLoop(Feed, NextBO, DT, LI)) {
+          if (MidW)
+            ProtectedBatch.insert(MidW);
           ProtectedBatch.insert(NextBO);
+          Value *ShareA = T2;
+          Value *ShareB = Sh.S2;
+          if (MidW) {
+            IRBuilder<NoFolder> WB(MidW);
+            WB.SetCurrentDebugLocation(MidW->getDebugLoc());
+            if (auto *II = dyn_cast<IntrinsicInst>(MidW)) {
+              Function *Callee = II->getCalledFunction();
+              Value *Amt = II->getArgOperand(2);
+              auto *C0 =
+                  WB.CreateCall(Callee, {ShareA, ShareA, Amt}, "array.fuse2.r0");
+              auto *C1 =
+                  WB.CreateCall(Callee, {ShareB, ShareB, Amt}, "array.fuse2.r1");
+              C0->setDebugLoc(MidW->getDebugLoc());
+              C1->setDebugLoc(MidW->getDebugLoc());
+              ShareA = C0;
+              ShareB = C1;
+            } else {
+              auto *Shift = cast<BinaryOperator>(MidW);
+              Value *Amt = Shift->getOperand(1);
+              if (Shift->getOpcode() == Instruction::Shl) {
+                ShareA = WB.CreateShl(ShareA, Amt, "array.fuse2.s0");
+                ShareB = WB.CreateShl(ShareB, Amt, "array.fuse2.s1");
+              } else {
+                ShareA = WB.CreateLShr(ShareA, Amt, "array.fuse2.s0");
+                ShareB = WB.CreateLShr(ShareB, Amt, "array.fuse2.s1");
+              }
+            }
+            Instructions += 2;
+          }
           IRBuilder<NoFolder> NB(NextBO);
           NB.SetCurrentDebugLocation(NextBO->getDebugLoc());
           Value *Other2F = NB.CreateFreeze(NextOther, "array.fuse2.xf");
           ++Instructions;
-          auto [ArithA, R2] = emitMaskedB2A2(NB, T2, Sh.S2, Other2F);
+          auto [ArithA, R2] = emitMaskedB2A2(NB, ShareA, ShareB, Other2F);
           Value *Fused2 = nullptr;
           if (NOp == Instruction::Add) {
-            Value *A1 = NB.CreateAdd(Other2F, ArithA, "array.fuse2.add1");
+            Value *A1 =
+                maskBarrier(NB, NB.CreateAdd(Other2F, ArithA, "array.fuse2.add1"),
+                            "array.fuse2.add1b", Instructions, ScalarMD);
             Fused2 = NB.CreateAdd(A1, R2, "array.fuse2.add2");
             Instructions += 2;
           } else if (NOp == Instruction::Sub) {
             if (NextLHS) {
-              Value *S1 = NB.CreateSub(ArithA, Other2F, "array.fuse2.sub1");
+              Value *S1 = maskBarrier(
+                  NB, NB.CreateSub(ArithA, Other2F, "array.fuse2.sub1"),
+                  "array.fuse2.sub1b", Instructions, ScalarMD);
               Fused2 = NB.CreateAdd(S1, R2, "array.fuse2.sub2");
             } else {
-              Value *S1 = NB.CreateSub(Other2F, ArithA, "array.fuse2.sub1");
+              Value *S1 = maskBarrier(
+                  NB, NB.CreateSub(Other2F, ArithA, "array.fuse2.sub1"),
+                  "array.fuse2.sub1b", Instructions, ScalarMD);
               Fused2 = NB.CreateSub(S1, R2, "array.fuse2.sub2");
             }
             Instructions += 2;
           } else {
-            Value *M1 = NB.CreateMul(Other2F, ArithA, "array.fuse2.mul1");
+            Value *M1 =
+                maskBarrier(NB, NB.CreateMul(Other2F, ArithA, "array.fuse2.mul1"),
+                            "array.fuse2.mul1b", Instructions, ScalarMD);
             Value *M2 = NB.CreateMul(Other2F, R2, "array.fuse2.mul2");
             Fused2 = NB.CreateAdd(M1, M2, "array.fuse2.mul3");
             Instructions += 3;
@@ -785,6 +926,10 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
           NextBO->replaceAllUsesWith(Fused2Inst);
           Fused2Inst->takeName(NextBO);
           NextBO->eraseFromParent();
+          if (MidW) {
+            MidW->eraseFromParent();
+            --Instructions;
+          }
           BO->eraseFromParent();
           Instructions -= 2;
           return;
@@ -800,7 +945,8 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
     Value *T0 = UB.CreateAnd(OtherF, Sh.S0, "array.fuse.a0");
     Value *T1 = UB.CreateAnd(OtherF, Sh.S1, "array.fuse.a1");
     Value *T2 = UB.CreateAnd(OtherF, Sh.S2, "array.fuse.a2");
-    Value *T3 = UB.CreateXor(T0, T1, "array.fuse.a3");
+    Value *T3 = maskBarrier(UB, UB.CreateXor(T0, T1, "array.fuse.a3"),
+                            "array.fuse.a3b", Instructions, ScalarMD);
     Fused = UB.CreateXor(T3, T2, "array.fuse.a4");
     Instructions += 6;
     break;
@@ -811,8 +957,10 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
     Value *T0 = UB.CreateAnd(NotX, Sh.S0, "array.fuse.o0");
     Value *T1 = UB.CreateAnd(NotX, Sh.S1, "array.fuse.o1");
     Value *T2 = UB.CreateAnd(NotX, Sh.S2, "array.fuse.o2");
-    Value *T3 = UB.CreateXor(T0, T1, "array.fuse.o3");
-    Value *T4 = UB.CreateXor(T3, T2, "array.fuse.o4");
+    Value *T3 = maskBarrier(UB, UB.CreateXor(T0, T1, "array.fuse.o3"),
+                            "array.fuse.o3b", Instructions, ScalarMD);
+    Value *T4 = maskBarrier(UB, UB.CreateXor(T3, T2, "array.fuse.o4"),
+                            "array.fuse.o4b", Instructions, ScalarMD);
     Fused = UB.CreateXor(OtherF, T4, "array.fuse.o5");
     Instructions += 8;
     break;
@@ -821,7 +969,8 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
     Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
     ++Instructions;
     auto [ArithA, R2] = emitMaskedB2A3(OtherF);
-    Value *T1 = UB.CreateAdd(OtherF, ArithA, "array.fuse.add1");
+    Value *T1 = maskBarrier(UB, UB.CreateAdd(OtherF, ArithA, "array.fuse.add1"),
+                            "array.fuse.add1b", Instructions, ScalarMD);
     Fused = UB.CreateAdd(T1, R2, "array.fuse.add2");
     Instructions += 2;
     break;
@@ -831,10 +980,14 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
     ++Instructions;
     auto [ArithA, R2] = emitMaskedB2A3(OtherF);
     if (LoadIsLHS) {
-      Value *T1 = UB.CreateSub(ArithA, OtherF, "array.fuse.sub1");
+      Value *T1 =
+          maskBarrier(UB, UB.CreateSub(ArithA, OtherF, "array.fuse.sub1"),
+                      "array.fuse.sub1b", Instructions, ScalarMD);
       Fused = UB.CreateAdd(T1, R2, "array.fuse.sub2");
     } else {
-      Value *T1 = UB.CreateSub(OtherF, ArithA, "array.fuse.sub1");
+      Value *T1 =
+          maskBarrier(UB, UB.CreateSub(OtherF, ArithA, "array.fuse.sub1"),
+                      "array.fuse.sub1b", Instructions, ScalarMD);
       Fused = UB.CreateSub(T1, R2, "array.fuse.sub2");
     }
     Instructions += 2;
@@ -844,7 +997,8 @@ void fuseBinaryUser(Instruction *Src, BinaryOperator *BO, const ShareTriple &Sh,
     Value *OtherF = UB.CreateFreeze(Other, "array.fuse.xf");
     ++Instructions;
     auto [ArithA, R2] = emitMaskedB2A3(OtherF);
-    Value *T1 = UB.CreateMul(OtherF, ArithA, "array.fuse.mul1");
+    Value *T1 = maskBarrier(UB, UB.CreateMul(OtherF, ArithA, "array.fuse.mul1"),
+                            "array.fuse.mul1b", Instructions, ScalarMD);
     Value *T2 = UB.CreateMul(OtherF, R2, "array.fuse.mul2");
     Fused = UB.CreateAdd(T1, T2, "array.fuse.mul3");
     Instructions += 3;
@@ -923,10 +1077,12 @@ void emitFusedOrPlain(Instruction *Src, const ShareTriple &Sh,
         ProtectedBatch.insert(SI);
   }
 
+  MDNode *ScalarMD =
+      MDNode::get(Src->getContext(), MDString::get(Src->getContext(), "scalar"));
   for (BinaryOperator *BO : DirectBinOps)
-    fuseBinaryUser(Src, BO, Sh, Instructions, DT, LI, ProtectedBatch);
+    fuseBinaryUser(Src, BO, Sh, Instructions, DT, LI, ProtectedBatch, ScalarMD);
   for (ICmpInst *IC : DirectICmps)
-    fuseICmpUser(Src, IC, Sh, Instructions);
+    fuseICmpUser(Src, IC, Sh, Instructions, ScalarMD);
 
   for (Instruction *W : WrapperUsers) {
     IRBuilder<NoFolder> WB(W);
@@ -979,9 +1135,9 @@ void emitFusedOrPlain(Instruction *Src, const ShareTriple &Sh,
         SubICmps.push_back(cast<ICmpInst>(SU));
     }
     for (BinaryOperator *SBO : SubBinOps)
-      fuseBinaryUser(W, SBO, WSh, Instructions, DT, LI, ProtectedBatch);
+      fuseBinaryUser(W, SBO, WSh, Instructions, DT, LI, ProtectedBatch, ScalarMD);
     for (ICmpInst *SIC : SubICmps)
-      fuseICmpUser(W, SIC, WSh, Instructions);
+      fuseICmpUser(W, SIC, WSh, Instructions, ScalarMD);
     W->eraseFromParent();
     --Instructions;
   }

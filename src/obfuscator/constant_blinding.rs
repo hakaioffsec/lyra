@@ -58,7 +58,7 @@ struct Site<'ctx> {
     order: usize,
 }
 
-fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
+pub(crate) fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
     if width < 32 {
         return false;
     }
@@ -2129,5 +2129,104 @@ entry:
             .write_to_memory_buffer(&x64_mod, FileType::Object)
             .unwrap();
         assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn tier23_native_dyneq_depth2_select_rotate_barriers_and_beacon_free_feistel() {
+        let ir = r#"
+            declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+            define i32 @deep_dyn_eq64(i1 %cond, i32 %a, i32 %b, i32 %c, i64 %resp) {
+                %sel = select i1 %cond, i32 %a, i32 %b
+                %sh = lshr i32 %c, 11
+                %lo = xor i32 %sel, %sh
+                %rot = call i32 @llvm.fshl.i32(i32 %b, i32 %b, i32 13)
+                %bar = call i32 asm "", "=r,0"(i32 %rot) #0
+                %hi = add i32 %bar, %a
+                %z_hi = zext i32 %hi to i64
+                %s_hi = shl nuw i64 %z_hi, 32
+                %z_lo = zext i32 %lo to i64
+                %pack = or disjoint i64 %s_hi, %z_lo
+                %eq = icmp eq i64 %resp, %pack
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            attributes #0 = { nounwind willreturn memory(none) }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_icmp(&mut obf_mod, &mut StdRng::seed_from_u64(42)).unwrap();
+            assert_eq!(st.dyn_eq_sites_transformed, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("deep_dyn_eq64")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !fn_ir.contains("pf.deq.rm") && !fn_ir.contains("and i32 %pf.deq.rt, 30"),
+                "native dyneq must not emit and #0x1e beacon:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("pf.deq.fb1")
+                    && fn_ir.contains("pf.deq.fb4")
+                    && fn_ir.contains("pf.deq.sab")
+                    && fn_ir.contains("pf.deq.rtab")
+                    && fn_ir.contains("pf.deq.shab"),
+                "expected depth-2 select/rotate/shift absorption and Feistel barriers:\n{fn_ir}"
+            );
+            // Verify every fshl.i32 call uses identical first two operands (no shldl beacon).
+            for line in fn_ir.lines() {
+                if let Some(args) = line
+                    .split("@llvm.fshl.i32(")
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                {
+                    let parts: Vec<&str> = args.split(',').map(|s| s.trim()).collect();
+                    assert_eq!(parts.len(), 3);
+                    assert_eq!(
+                        parts[0], parts[1],
+                        "unexpected cross-operand fshl (shldl beacon): {line}"
+                    );
+                }
+            }
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(bool, u32, u32, u32, u64) -> i32;
+                let ref_fn = plain_engine.get_function::<FnTy>("deep_dyn_eq64").unwrap();
+                let obf_fn = obf_engine.get_function::<FnTy>("deep_dyn_eq64").unwrap();
+                for &cond in &[false, true] {
+                    for &(a, b, c) in &[
+                        (0u32, 0u32, 0u32),
+                        (0x1357_9bdf, 0x2468_ace0, 0xfedc_ba98),
+                        (u32::MAX, 0x8000_0001, 0x7fff_ffff),
+                    ] {
+                        let lo = (if cond { a } else { b }) ^ (c >> 11);
+                        let hi = b.rotate_left(13).wrapping_add(a);
+                        let expected = ((hi as u64) << 32) | (lo as u64);
+                        assert_eq!(
+                            obf_fn.call(cond, a, b, c, expected),
+                            ref_fn.call(cond, a, b, c, expected)
+                        );
+                        assert_eq!(obf_fn.call(cond, a, b, c, expected), 1);
+                        for bit in [0u32, 1, 15, 31, 32, 47, 63] {
+                            let wrong = expected ^ (1u64 << bit);
+                            assert_eq!(obf_fn.call(cond, a, b, c, wrong), 0);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
