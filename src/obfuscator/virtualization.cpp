@@ -4337,6 +4337,7 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
 struct Candidate {
   Function *Body = nullptr;
   Function *CreatedPfHelper = nullptr;
+  Function *CreatedDynEqHelper = nullptr;
   unsigned TrapdoorSites = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
@@ -4377,6 +4378,10 @@ struct Candidate {
     if (CreatedPfHelper && CreatedPfHelper->use_empty()) {
       CreatedPfHelper->eraseFromParent();
       CreatedPfHelper = nullptr;
+    }
+    if (CreatedDynEqHelper && CreatedDynEqHelper->use_empty()) {
+      CreatedDynEqHelper->eraseFromParent();
+      CreatedDynEqHelper = nullptr;
     }
     HandlerSlots.clear();
     TrapdoorSites = 0;
@@ -4516,6 +4521,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t AffA64 = 1;
   uint64_t AffAInv64 = 1;
   uint64_t FeistelMul64 = 1;
+  uint64_t XorMaskMul1_64 = 1;
+  uint64_t XorMaskSalt64 = 0;
   uint64_t RegStepMul64 = 1;
   uint64_t InitStepXor64 = 0;
   uint64_t TagMul64 = 1;
@@ -4623,6 +4630,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       FeistelMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (FeistelMul64 == 1)
         FeistelMul64 = 0x9e3779b97f4a7c15ULL;
+      uint64_t XorMaskSeed = FeistelMul64 ^ UINT64_C(0x584f524d534b3238);
+      XorMaskMul1_64 = nextRandom(XorMaskSeed) | UINT64_C(1);
+      if (XorMaskMul1_64 == 1)
+        XorMaskMul1_64 = 0xbf58476d1ce4e5b9ULL;
+      XorMaskSalt64 = nextRandom(XorMaskSeed);
+      if (XorMaskSalt64 == 0)
+        XorMaskSalt64 = 0x517cc1b727220a95ULL;
       RegStepMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (RegStepMul64 == 1)
         RegStepMul64 = 13;
@@ -4987,6 +5001,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *AffAVal = nullptr;
   Value *AffAInvVal = nullptr;
   Value *FeistelMulVal = nullptr;
+  Value *XorMaskMul1Val = nullptr;
+  Value *XorMaskSaltVal = nullptr;
   Function *SwPfFn = nullptr;
   GlobalVariable *SwParamTbl = nullptr;
   ArrayType *SwParamTblTy = nullptr;
@@ -5055,6 +5071,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *AffA32 = nullptr;
   Value *AffAInv32 = nullptr;
   Value *FeistelMul32 = nullptr;
+  Value *XorMaskMul1_32 = nullptr;
+  Value *XorMaskSalt32 = nullptr;
   if (UseRegMask) {
     Value *RegKeyVal = emitBlindedInt(B, I64, RegKey64, KeySeed,
                                       "vm.rm.key.opaque", "vm.rm.key");
@@ -5070,6 +5088,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                 "vm.aff.ai.opaque", "vm.aff.ai");
     FeistelMulVal = emitBlindedInt(B, I64, FeistelMul64, KeySeed,
                                    "vm.rm.fmul.opaque", "vm.rm.fmul");
+    uint64_t XorBlindSeed = KeySeed ^ UINT64_C(0x584d424c494e4432);
+    XorMaskMul1Val = emitBlindedInt(B, I64, XorMaskMul1_64, XorBlindSeed,
+                                    "vm.rm.xm1.opaque", "vm.rm.xm1");
+    XorMaskSaltVal = emitBlindedInt(B, I64, XorMaskSalt64, XorBlindSeed,
+                                    "vm.rm.xms.opaque", "vm.rm.xms");
     RegStepMulVal = emitBlindedInt(B, I64, RegStepMul64, KeySeed,
                                    "vm.rm.smul.opaque", "vm.rm.smul");
     TagMulVal = emitBlindedInt(B, I64, TagMul64, KeySeed,
@@ -5114,6 +5137,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     AffA32 = B.CreateTrunc(AffAVal, I32, "vm.aff.a32");
     AffAInv32 = B.CreateTrunc(AffAInvVal, I32, "vm.aff.ai32");
     FeistelMul32 = B.CreateTrunc(FeistelMulVal, I32, "vm.rm.fm32");
+    XorMaskMul1_32 = B.CreateTrunc(XorMaskMul1Val, I32, "vm.rm.xm1.32");
+    XorMaskSalt32 = B.CreateTrunc(XorMaskSaltVal, I32, "vm.rm.xms.32");
     CurStepVal = B.CreateXor(RegSaltVal, ConstantInt::get(I64, InitStepXor64),
                              "vm.rm.step.init");
   }
@@ -5188,7 +5213,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   struct AffWrite {
     Value *BW;
     Value *AddM;
-    Value *BNT;
+    Value *BiasedBNT;
+    Value *Rot;
     Value *CurStep;
     Value *SlotKey;
     Value *IdxMul;
@@ -5225,17 +5251,33 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
         "vm.disp.cb64");
   };
-  // Nonlinear mixed Boolean + Additive per-write slot mask derived from
+  // Nonlinear decoupled Boolean + Additive per-write slot masks derived from
   // `(BNT, SlotKey)` without extra memory:
-  //   AddM = trunc(BNT * SlotKey)
-  // Storage holds X = ((x ^ BNT) + AddM) * AffA (for W > 1; x ^ B_1 for W == 1).
+  //   XorM = trunc(Feistel2(BNT, SlotKey))  (never equals trunc(BNT))
+  //   AddM = trunc((BNT + XorMaskSalt) * SlotKey)
+  // Decoupling XorM from BNT ensures that even observing BiasedBNT/Rot/AddM at
+  // FinishWriteX never yields a 1-instruction `EncV ^ BNT` plaintext dump.
   auto DeriveSlotMasks = [&](Type *Ty, Value *BNT,
                              Value *SlotKey) -> std::pair<Value *, Value *> {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     if (W == 1)
       return {TruncOrSame(BNT, Ty, "vm.aff.b"), nullptr};
-    Value *Mix = B.CreateMul(BNT, SlotKey, "vm.rm.mm");
-    return {TruncOrSame(BNT, Ty, "vm.aff.b"),
+    bool Wide = W > 32;
+    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
+    Value *Salt = Wide ? XorMaskSaltVal : XorMaskSalt32;
+    Value *Mul1 = Wide ? XorMaskMul1Val : XorMaskMul1_32;
+    Value *XM0 = B.CreateMul(B.CreateXor(BNT, Salt, "vm.rm.xmsx"), Mul1,
+                             "vm.rm.xm0");
+    Value *XM1 = B.CreateXor(
+        B.CreateXor(
+            XM0,
+            B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15),
+                         "vm.rm.xm1s"),
+            "vm.rm.xm1"),
+        SlotKey, "vm.rm.xm3");
+    Value *Mix =
+        B.CreateMul(B.CreateAdd(BNT, Salt, "vm.rm.am0"), SlotKey, "vm.rm.mm");
+    return {TruncOrSame(XM1, Ty, "vm.aff.b"),
             TruncOrSame(Mix, Ty, "vm.rm.addm")};
   };
   // Storage[StorageIndex] holds:
@@ -5297,7 +5339,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
     auto [XorM, AddM] = DeriveSlotMasks(Ty, BNT, SlotKey);
-    return {XorM, AddM, BNT, CurStep, SlotKey, IdxMul};
+    // Precompute BiasedBNT = BNT + SlotKey and Rot = trunc(BNT ^ SlotKey) here
+    // so BNT itself is dead before EncV = (APhi ^ XorM) ^ BPhi and FinishWriteX.
+    Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
+    Value *Rot = (W == 8 || W == 16 || W == 32 || W == 64)
+                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), Ty,
+                                   "vm.rm.rot")
+                     : nullptr;
+    return {XorM, AddM, BiasedBNT, Rot, CurStep, SlotKey, IdxMul};
   };
   // Nonlinear, position-dependent, invocation-keyed slot integrity hash over
   // BOTH NonceStorage and Storage:
@@ -5437,10 +5486,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         "vm.tag.f32");
     return TruncOrSame(Fold32, Ty, "vm.tag.ft");
   };
-  auto FinishWriteX = [&](Type *Ty, Value *Index, Value *V, Value *BNT,
+  auto FinishWriteX = [&](Type *Ty, Value *Index, Value *V, Value *BiasedBNT,
                           Value *CurStep, bool AdvanceStep,
                           Value *PreSlotKey = nullptr, Value *AddM = nullptr,
-                          Value **TagAccInOut = nullptr) {
+                          Value **TagAccInOut = nullptr,
+                          Value *PreRot = nullptr) {
     unsigned N = PoolIndex(Ty);
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
@@ -5482,8 +5532,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *VRot = V;
     if (W == 8 || W == 16 || W == 32 || W == 64) {
-      Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), Ty,
-                               "vm.rm.rot");
+      Value *Rot = PreRot
+                       ? PreRot
+                       : TruncOrSame(B.CreateXor(BiasedBNT, SlotKey, "vm.rm.rk"),
+                                     Ty, "vm.rm.rot");
       Function *FshlFn =
           Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {Ty});
       VRot = B.CreateCall(FshlFn, {V, V, Rot}, "vm.rm.renc");
@@ -5493,9 +5545,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
     B.CreateStore(FrzX, SlotAddr);
     Value *H = ComputeFeistelHash(FrzX, Wide);
-    Value *Biased = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
     Value *StoredB =
-        B.CreateFreeze(B.CreateXor(Biased, H, "vm.rm.sb"), "vm.rm.sb.frz");
+        B.CreateFreeze(B.CreateXor(BiasedBNT, H, "vm.rm.sb"), "vm.rm.sb.frz");
     B.CreateStore(StoredB, NonceAddr);
     Value *NB64 = StoredB->getType() == I64
                       ? StoredB
@@ -5689,7 +5740,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     AffWrite W = BeginWriteB(Ty, Index, IsInit);
     Value *V = B.CreateXor(Val, W.BW, "vm.reg.enc");
-    FinishWriteX(Ty, Index, V, W.BNT, W.CurStep, !IsInit, W.SlotKey, W.AddM);
+    FinishWriteX(Ty, Index, V, W.BiasedBNT, W.CurStep, !IsInit, W.SlotKey,
+                 W.AddM, nullptr, W.Rot);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) -> bool {
     if (!UseRegMask || !Ty->isIntegerTy()) {
@@ -5710,7 +5762,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     bool IsAdd = false;
   };
   auto InitDynMaskState = [&]() -> Value * {
-    Value *Base = B.CreateXor(CurStepVal, RegSaltVal, "vm.msk.init");
+    // Never XOR CurStepVal directly with RegSaltVal: on single-SuperDag
+    // functions before FinishWriteX updates CurStepVal, CurStepVal equals
+    // (RegSaltVal ^ InitStepXor64), so direct XOR cancels RegSaltVal and all
+    // argument entropy completely.
+    Value *Base = B.CreateXor(
+        B.CreateMul(CurStepVal, RegStepMulVal, "vm.msk.sm"), RegSaltShrVal,
+        "vm.msk.init");
     return (UseRegMask && DispatchPcKey)
                ? B.CreateAdd(Base, GetPcMix64(), "vm.msk.pc")
                : Base;
@@ -5737,8 +5795,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                            B.CreateAnd(VF, BF, "vm.b2a.and"), "vm.b2a.w");
     return {U, W, true};
   };
-  auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut,
-                            bool Unroll = false) -> MaskedVal {
+  auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut, bool Unroll = false,
+                            bool BarrierMasked = false) -> MaskedVal {
     if (!MV.IsAdd) {
       Value *Re = B.CreateXor(B.CreateXor(MV.A, MOut, "vm.msk.re1"), MV.B,
                               "vm.msk.re");
@@ -5796,8 +5854,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       GFinal = GNext;
     }
     Value *Carry = B.CreateShl(GFinal, ConstantInt::get(ITy, 1), "vm.a2b.c");
-    Value *VOut =
-        B.CreateXor(B.CreateXor(P0, MOut, "vm.a2b.pm"), Carry, "vm.a2b.v");
+    Value *P0Masked = B.CreateXor(P0, MOut, "vm.a2b.pm");
+    if (BarrierMasked && CanBarrier && Bits >= 32)
+      P0Masked = MaskBarrier(P0Masked, "vm.a2b.pmb");
+    Value *VOut = B.CreateXor(P0Masked, Carry, "vm.a2b.v");
     return {VOut, MOut, false};
   };
   auto EnsureBool = [&](MaskedVal MV, Value *&MaskState) -> MaskedVal {
@@ -5831,8 +5891,290 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           MaskBarrier(B.CreateXor(MV.A, W.BW, "vm.dag.m1"), "vm.dag.m1b");
       Enc = B.CreateXor(M1, MV.B, "vm.reg.enc");
     }
-    FinishWriteX(Ty, DstIdx, Enc, W.BNT, W.CurStep, /*AdvanceStep=*/true,
-                 W.SlotKey, W.AddM);
+    FinishWriteX(Ty, DstIdx, Enc, W.BiasedBNT, W.CurStep, /*AdvanceStep=*/true,
+                 W.SlotKey, W.AddM, nullptr, W.Rot);
+  };
+  unsigned VmDynEqSites = 0;
+  constexpr unsigned MaxVmDynEqSitesPerFunc = 4;
+  auto IsVmHomDynEqEligible = [&](const ICmpInst *Cmp) -> bool {
+    if (VmDynEqSites >= MaxVmDynEqSitesPerFunc)
+      return false;
+    auto HasNonlinearOrigin = [](const Value *Start) -> bool {
+      SmallVector<std::pair<const Value *, unsigned>, 16> Work{{Start, 4}};
+      while (!Work.empty()) {
+        auto [V, D] = Work.pop_back_val();
+        if (!V || D == 0)
+          continue;
+        const auto *I = dyn_cast<Instruction>(V);
+        if (!I)
+          continue;
+        if (const auto *BO = dyn_cast<BinaryOperator>(I)) {
+          switch (BO->getOpcode()) {
+          case Instruction::Xor:
+          case Instruction::Mul:
+          case Instruction::UDiv:
+          case Instruction::SDiv:
+          case Instruction::URem:
+          case Instruction::SRem:
+            return true;
+          case Instruction::Or:
+            if (!isa<ConstantInt>(BO->getOperand(0)) &&
+                !isa<ConstantInt>(BO->getOperand(1)))
+              return true;
+            break;
+          default:
+            break;
+          }
+          Work.push_back({BO->getOperand(0), D - 1});
+          Work.push_back({BO->getOperand(1), D - 1});
+          continue;
+        }
+        if (const auto *CI = dyn_cast<CallInst>(I)) {
+          if (CI->isInlineAsm()) {
+            if (CI->arg_size() == 1)
+              Work.push_back({CI->getArgOperand(0), D - 1});
+            continue;
+          }
+          Intrinsic::ID IID = CI->getIntrinsicID();
+          if (IID != Intrinsic::not_intrinsic) {
+            switch (IID) {
+            case Intrinsic::fshl:
+            case Intrinsic::fshr:
+            case Intrinsic::bswap:
+            case Intrinsic::bitreverse:
+            case Intrinsic::ctpop:
+              return true;
+            default:
+              continue;
+            }
+          }
+          return true;
+        }
+        if (isa<CastInst>(I) || isa<FreezeInst>(I)) {
+          Work.push_back({I->getOperand(0), D - 1});
+          continue;
+        }
+        if (const auto *Sel = dyn_cast<SelectInst>(I)) {
+          Work.push_back({Sel->getTrueValue(), D - 1});
+          Work.push_back({Sel->getFalseValue(), D - 1});
+        }
+      }
+      return false;
+    };
+    if (!HasNonlinearOrigin(Cmp->getOperand(0)) &&
+        !HasNonlinearOrigin(Cmp->getOperand(1)))
+      return false;
+    for (const User *U : F.users()) {
+      const auto *CB = dyn_cast<CallBase>(U);
+      if (!CB || CB->getCalledOperand()->stripPointerCasts() != &F)
+        continue;
+      auto *Caller = const_cast<Function *>(CB->getFunction());
+      if (!Caller || Caller->isDeclaration())
+        continue;
+      DominatorTree DT(*Caller);
+      LoopInfo LI(DT);
+      if (LI.getLoopFor(CB->getParent()) != nullptr)
+        return false;
+    }
+    return true;
+  };
+  // Homomorphic 2-share 512-bit one-way dynamic equality for loop-free
+  // 32/64-bit comparisons: derives per-invocation share-entangled bijection
+  // keys BEFORE converting/packing masked halves, folds (XorK ^ ReMask) into
+  // each half (including directly into Kogge-Stone A2B for additive shares so
+  // unmasked 2-share pairs never materialize), completes LHS before RHS, and
+  // verifies `g^((A'+B') mod 2^64) == g^((C'+D') mod 2^64) (mod N)` inside
+  // `__lyra_pf_dyneq` without exposing 32-bit limbs or 2-adic valuations.
+  auto EmitVmHomDynEq = [&](ICmpInst *Cmp, bool IsHalves, MaskedVal LLo,
+                            MaskedVal LHi, MaskedVal RLo, MaskedVal RHi,
+                            Value *LocalMask, uint64_t &SeedIn,
+                            Value *TagDelta32) -> Value * {
+    bool CreatedDynEq = false;
+    Function *DynEqFn =
+        lyra::getOrCreatePointFunctionDynEqHelper(M, CreatedDynEq);
+    if (!DynEqFn)
+      return nullptr;
+    if (CreatedDynEq)
+      Out.CreatedDynEqHelper = DynEqFn;
+    std::array<uint64_t, lyra::kPfDynEqTableWords> DynTable{};
+    if (!lyra::pfBuildDynEqParams(SeedIn, DynTable))
+      return nullptr;
+    GlobalVariable *DynParamGV = lyra::pfCreateDynEqParamGlobal(
+        M, P.Name + ".lyra.pf.vmdeq." + std::to_string(VmDynEqSites++),
+        DynTable);
+    Out.ExtraGlobals.push_back(DynParamGV);
+
+    auto RandOdd64 = [&](uint64_t Fallback) -> uint64_t {
+      uint64_t V = nextRandom(SeedIn) | UINT64_C(1);
+      return V == 1 ? Fallback : V;
+    };
+    auto HashShareTo64 = [&](Value *Share) -> Value * {
+      Value *Frz = B.CreateFreeze(Share, "vm.deq.hsf");
+      Value *S64 = Frz->getType() == I64
+                       ? Frz
+                       : B.CreateZExt(Frz, I64, "vm.deq.hsz");
+      Value *X = B.CreateXor(S64, ConstantInt::get(I64, nextRandom(SeedIn)),
+                             "vm.deq.hsx");
+      Value *Pr = B.CreateMul(X, ConstantInt::get(I64, RandOdd64(5)),
+                              "vm.deq.hsm");
+      return B.CreateXor(
+          Pr, B.CreateLShr(Pr, ConstantInt::get(I64, 29), "vm.deq.hss"),
+          "vm.deq.hso");
+    };
+    Value *PcMix64 = GetPcMix64();
+    Value *TagCur64 = B.CreateXor(CurTagVal, PcMix64, "vm.deq.tag");
+    Value *EntMix = B.CreateXor(
+        B.CreateXor(TagCur64, HashShareTo64(LocalMask), "vm.deq.em0"),
+        HashShareTo64(RegSaltVal), "vm.deq.emr");
+    auto MixPair = [&](MaskedVal MV) {
+      EntMix = B.CreateXor(EntMix, HashShareTo64(MV.A), "vm.deq.ema");
+      EntMix = B.CreateXor(EntMix, HashShareTo64(MV.B), "vm.deq.emb");
+    };
+    MixPair(LLo);
+    if (IsHalves)
+      MixPair(LHi);
+    MixPair(RLo);
+    if (IsHalves)
+      MixPair(RHi);
+    Value *EntP = B.CreateMul(EntMix, ConstantInt::get(I64, RandOdd64(7)),
+                              "vm.deq.ep");
+    Value *DynEnt64 = B.CreateXor(
+        EntP, B.CreateLShr(EntP, ConstantInt::get(I64, 23), "vm.deq.es"),
+        "vm.deq.ent");
+    auto Derive64 = [&](uint64_t Fallback) -> Value * {
+      Value *Tm = B.CreateMul(
+          DynEnt64, ConstantInt::get(I64, RandOdd64(Fallback)), "vm.deq.dm");
+      return B.CreateXor(Tm, ConstantInt::get(I64, nextRandom(SeedIn)),
+                         "vm.deq.dv");
+    };
+    Value *XorK = MaskBarrier(Derive64(11), "vm.deq.xk");
+    Value *Rot64 = B.CreateOr(
+        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 57), "vm.deq.rts"),
+        ConstantInt::get(I64, 1), "vm.deq.rot");
+    Value *MulK = MaskBarrier(
+        B.CreateOr(Derive64(13), ConstantInt::get(I64, 1), "vm.deq.mko"),
+        "vm.deq.mk");
+    Value *AddK = Derive64(17);
+    Value *ReMaskL = MaskBarrier(Derive64(19), "vm.deq.rml");
+    Value *ReMaskR = MaskBarrier(Derive64(23), "vm.deq.rmr");
+    Value *AddL1 = MaskBarrier(Derive64(29), "vm.deq.al1");
+    Value *AddL2 =
+        MaskBarrier(B.CreateSub(AddK, AddL1, "vm.deq.al2"), "vm.deq.al2b");
+    Value *AddR1 = MaskBarrier(Derive64(31), "vm.deq.ar1");
+    Value *AddR2 =
+        MaskBarrier(B.CreateSub(AddK, AddR1, "vm.deq.ar2"), "vm.deq.ar2b");
+
+    auto FoldPartToBool = [&](MaskedVal MV, Value *XorKP,
+                              Value *ReMP) -> std::pair<Value *, Value *> {
+      Value *KComb =
+          MaskBarrier(B.CreateXor(XorKP, ReMP, "vm.deq.kc"), "vm.deq.kcb");
+      if (MV.IsAdd) {
+        MaskedVal Conv =
+            ToBoolWithMask(MV, KComb, /*Unroll=*/true, /*BarrierMasked=*/true);
+        Value *T =
+            MaskBarrier(B.CreateFreeze(Conv.A, "vm.deq.af"), "vm.deq.ta");
+        Value *S = MaskBarrier(ReMP, "vm.deq.sb");
+        return {T, S};
+      }
+      Value *AF = B.CreateFreeze(MV.A, "vm.deq.af");
+      Value *BF = B.CreateFreeze(MV.B, "vm.deq.bf");
+      Value *T =
+          MaskBarrier(B.CreateXor(AF, KComb, "vm.deq.ta0"), "vm.deq.ta");
+      Value *S = MaskBarrier(B.CreateXor(BF, ReMP, "vm.deq.sb0"), "vm.deq.sb");
+      return {T, S};
+    };
+
+    Value *Sh32 = ConstantInt::get(I64, 32);
+    Value *XorKLo =
+        MaskBarrier(B.CreateTrunc(XorK, I32, "vm.deq.xkl"), "vm.deq.xklb");
+    Value *XorKHi = MaskBarrier(
+        B.CreateTrunc(B.CreateLShr(XorK, Sh32, "vm.deq.xkhs"), I32,
+                      "vm.deq.xkh"),
+        "vm.deq.xkhb");
+    Function *Fshl64 =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I64});
+    auto EmitSideToAdd2 = [&](MaskedVal Lo, MaskedVal Hi, Value *ReMask,
+                              Value *Add1,
+                              Value *Add2) -> std::pair<Value *, Value *> {
+      Value *T0 = nullptr;
+      Value *S0 = nullptr;
+      if (IsHalves) {
+        Value *ReLo = B.CreateTrunc(ReMask, I32, "vm.deq.rmlo");
+        Value *ReHi = B.CreateTrunc(B.CreateLShr(ReMask, Sh32, "vm.deq.rmhs"),
+                                    I32, "vm.deq.rmhi");
+        auto [TLo, SLo] = FoldPartToBool(Lo, XorKLo, ReLo);
+        auto [THi, SHi] = FoldPartToBool(Hi, XorKHi, ReHi);
+        T0 = MaskBarrier(
+            B.CreateOr(B.CreateShl(B.CreateZExt(THi, I64, "vm.deq.thz"), Sh32,
+                                   "vm.deq.ths"),
+                       B.CreateZExt(TLo, I64, "vm.deq.tlz"), "vm.deq.t0"),
+            "vm.deq.t0b");
+        S0 = MaskBarrier(
+            B.CreateOr(B.CreateShl(B.CreateZExt(SHi, I64, "vm.deq.shz"), Sh32,
+                                   "vm.deq.shs"),
+                       B.CreateZExt(SLo, I64, "vm.deq.slz"), "vm.deq.s0"),
+            "vm.deq.s0b");
+      } else if (cast<IntegerType>(Lo.A->getType())->getBitWidth() == 64) {
+        auto [T64, S64] = FoldPartToBool(Lo, XorK, ReMask);
+        T0 = T64;
+        S0 = S64;
+      } else {
+        // W == 32: embed XorKHi ^ ReHi in high 32 bits of T0 and ReHi in S0
+        // so T0 ^ S0 == zext(val32) ^ XorK with non-zero random high 32 bits.
+        Value *ReLo = B.CreateTrunc(ReMask, I32, "vm.deq.rmlo");
+        Value *ReHi = B.CreateTrunc(B.CreateLShr(ReMask, Sh32, "vm.deq.rmhs"),
+                                    I32, "vm.deq.rmhi");
+        auto [TLo, SLo] = FoldPartToBool(Lo, XorKLo, ReLo);
+        Value *THi =
+            MaskBarrier(B.CreateXor(XorKHi, ReHi, "vm.deq.thi"), "vm.deq.thib");
+        Value *SHi = MaskBarrier(ReHi, "vm.deq.shib");
+        T0 = MaskBarrier(
+            B.CreateOr(B.CreateShl(B.CreateZExt(THi, I64, "vm.deq.thz"), Sh32,
+                                   "vm.deq.ths"),
+                       B.CreateZExt(TLo, I64, "vm.deq.tlz"), "vm.deq.t0"),
+            "vm.deq.t0b");
+        S0 = MaskBarrier(
+            B.CreateOr(B.CreateShl(B.CreateZExt(SHi, I64, "vm.deq.shz"), Sh32,
+                                   "vm.deq.shs"),
+                       B.CreateZExt(SLo, I64, "vm.deq.slz"), "vm.deq.s0"),
+            "vm.deq.s0b");
+      }
+      Value *TR =
+          MaskBarrier(B.CreateCall(Fshl64, {T0, T0, Rot64}, "vm.deq.tr"),
+                      "vm.deq.trb");
+      Value *SR =
+          MaskBarrier(B.CreateCall(Fshl64, {S0, S0, Rot64}, "vm.deq.sr"),
+                      "vm.deq.srb");
+      Value *Carry = B.CreateShl(B.CreateAnd(TR, SR, "vm.deq.ba"),
+                                 ConstantInt::get(I64, 1), "vm.deq.bc");
+      Value *ArithA =
+          MaskBarrier(B.CreateSub(TR, Carry, "vm.deq.aa"), "vm.deq.aab");
+      Value *OutA = MaskBarrier(
+          B.CreateAdd(B.CreateMul(ArithA, MulK, "vm.deq.ma"), Add1,
+                      "vm.deq.oa"),
+          "vm.deq.oab");
+      Value *OutB = MaskBarrier(
+          B.CreateAdd(B.CreateMul(SR, MulK, "vm.deq.mb"), Add2, "vm.deq.ob"),
+          "vm.deq.obb");
+      return {OutA, OutB};
+    };
+
+    auto [OutLA, OutLB] = EmitSideToAdd2(LLo, LHi, ReMaskL, AddL1, AddL2);
+    auto [OutRA, OutRB] = EmitSideToAdd2(RLo, RHi, ReMaskR, AddR1, AddR2);
+    if (TagDelta32)
+      OutLA = B.CreateAdd(OutLA, B.CreateZExt(TagDelta32, I64, "vm.deq.tdz"),
+                          "vm.deq.tda");
+    CallInst *EqCall = B.CreateCall(
+        DynEqFn, {OutLA, OutLB, OutRA, OutRB, DynParamGV}, "vm.deq.eq");
+    EqCall->setCallingConv(DynEqFn->getCallingConv());
+    Value *EqBit = EqCall;
+    if (TagDelta32)
+      EqBit = B.CreateAnd(
+          EqBit, B.CreateICmpEQ(TagDelta32, B.getInt32(0), "vm.deq.td0"),
+          "vm.deq.tdeq");
+    return Cmp->getPredicate() == ICmpInst::ICMP_NE
+               ? B.CreateXor(EqBit, B.getInt1(true), "vm.deq.ne")
+               : EqBit;
   };
   auto EmitMaskedValEqCmp = [&](ICmpInst *Cmp, MaskedVal LHS, MaskedVal RHS,
                                 Value *&MaskState, uint64_t &SeedIn,
@@ -5928,6 +6270,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     //   3) Branchless zero-reduction via opaque-barriered `((zext(D32)-1)>>63)`,
     //      eliminating `cmp`/`cset`/`sete` and textbook Goubin B2A beacons.
     Value *LocalMask = MaskState ? MaskState : InitDynMaskState();
+    if (!CompactLoop && (W == 32 || W == 64) && UseRegMask && CanBarrier &&
+        IsVmHomDynEqEligible(Cmp)) {
+      if (Value *HomRes = EmitVmHomDynEq(Cmp, /*IsHalves=*/false, LHS,
+                                         MaskedVal{}, RHS, MaskedVal{},
+                                         LocalMask, SeedIn, TagDelta32)) {
+        if (MaskState)
+          MaskState = LocalMask;
+        return HomRes;
+      }
+    }
     MaskedVal LM = LHS.IsAdd ? ToBoolWithMask(LHS, NextDynMask(LocalMask, ITy))
                              : LHS;
     MaskedVal RM = RHS.IsAdd ? ToBoolWithMask(RHS, NextDynMask(LocalMask, ITy))
@@ -6220,13 +6572,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto EmitMaskedValEqCmp64Halves =
       [&](ICmpInst *Cmp, MaskedVal LLo, MaskedVal LHi, MaskedVal RLo,
           MaskedVal RHi, Value *&MaskState, uint64_t &SeedIn,
-          Value *TagDelta32 = nullptr) -> Value * {
+          Value *TagDelta32 = nullptr, bool InLoop = false) -> Value * {
     Value *LocalMask = MaskState ? MaskState : InitDynMaskState();
     auto ToBool32Unrolled = [&](MaskedVal MV) -> MaskedVal {
       return MV.IsAdd ? ToBoolWithMask(MV, NextDynMask(LocalMask, I32),
                                        /*Unroll=*/true)
                       : MV;
     };
+    if (!InLoop && UseRegMask && CanBarrier && IsVmHomDynEqEligible(Cmp)) {
+      if (Value *HomRes = EmitVmHomDynEq(Cmp, /*IsHalves=*/true, LLo, LHi, RLo,
+                                         RHi, LocalMask, SeedIn, TagDelta32)) {
+        if (MaskState)
+          MaskState = LocalMask;
+        return HomRes;
+      }
+    }
 
     // Derive dynamic entropy & cross-masks BEFORE unrolling arithmetic shares
     // so each half is re-masked and barriered immediately as it is produced,
@@ -7132,8 +7492,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       AffWrite W = BeginWriteB(ITy, IdxVal, /*IsInit=*/true);
       Value *EncConst = B.CreateXor(B.CreateXor(ScaledVal, W.BW, "vm.msk.c1"),
                                     AffA(ITy), "vm.aff.const");
-      FinishWriteX(ITy, IdxVal, EncConst, W.BNT, W.CurStep,
-                   /*AdvanceStep=*/false, W.SlotKey, W.AddM);
+      FinishWriteX(ITy, IdxVal, EncConst, W.BiasedBNT, W.CurStep,
+                   /*AdvanceStep=*/false, W.SlotKey, W.AddM, nullptr, W.Rot);
       continue;
     }
     Value *InitVal = K;
@@ -7239,11 +7599,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SlotKey = ComputeSlotKey(Wide, PhysIdx);
     Value *BNT = TruncOrSame(InitMix, NTy, "vm.rm.bnt");
     auto [BW, AddM] = DeriveSlotMasks(ITy, BNT, SlotKey);
+    Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
+    Value *Rot = (Width == 8 || Width == 16 || Width == 32 || Width == 64)
+                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), ITy,
+                                   "vm.rm.rot")
+                     : nullptr;
     Value *EncConst = B.CreateXor(B.CreateXor(EncC, BW, "vm.msk.c1"), EntryKey,
                                   "vm.aff.const");
     Value *NextTagVal = TagPhi;
-    FinishWriteX(ITy, PhysIdx, EncConst, BNT, nullptr, /*AdvanceStep=*/false,
-                 SlotKey, AddM, &NextTagVal);
+    FinishWriteX(ITy, PhysIdx, EncConst, BiasedBNT, nullptr,
+                 /*AdvanceStep=*/false, SlotKey, AddM, &NextTagVal, Rot);
     Value *NextI = B.CreateAdd(IdxPhi, B.getInt32(1), "vm.cinit.next");
     IdxPhi->addIncoming(NextI, LoopBB);
     TagPhi->addIncoming(NextTagVal, LoopBB);
@@ -7727,7 +8092,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             auto [RLo, RHi] = ExtractHalves(1);
             Value *Cond = EmitMaskedValEqCmp64Halves(
                 cast<ICmpInst>(Op.Inst), LLo, LHi, RLo, RHi, MaskState, DivSeed,
-                Op.CheckIntegrity ? DagTagDelta32 : nullptr);
+                Op.CheckIntegrity ? DagTagDelta32 : nullptr, Op.InLoop);
             Value *M1 = NextDynMask(MaskState, B.getInt1Ty());
             IntVals.push_back(
                 {B.CreateXor(Cond, M1, "vm.mcmp.v"), M1, false});
@@ -8391,10 +8756,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         V1 = ReadReg(H.Ty2, Field(4));
       if (S0A) {
         AffWrite W0 = BeginWriteB(H.Ty, Dst0, /*IsInit=*/false);
-        Value *Enc0 = B.CreateXor(B.CreateXor(S0A, W0.BW, "vm.cp2.m1"), S0B,
-                                  "vm.reg.enc");
-        FinishWriteX(H.Ty, Dst0, Enc0, W0.BNT, W0.CurStep, /*AdvanceStep=*/true,
-                     W0.SlotKey, W0.AddM);
+        Value *M0 =
+            MaskBarrier(B.CreateXor(S0A, W0.BW, "vm.cp2.m1"), "vm.cp2.m1b");
+        Value *Enc0 = B.CreateXor(M0, S0B, "vm.reg.enc");
+        FinishWriteX(H.Ty, Dst0, Enc0, W0.BiasedBNT, W0.CurStep,
+                     /*AdvanceStep=*/true, W0.SlotKey, W0.AddM, nullptr,
+                     W0.Rot);
       } else {
         WriteRegCore(H.Ty, Dst0, V0, /*IsInit=*/false);
       }
@@ -8427,19 +8794,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         V2 = ReadReg(H.Ty3, Field(6));
       if (S0A) {
         AffWrite W0 = BeginWriteB(H.Ty, Dst0, /*IsInit=*/false);
-        Value *Enc0 = B.CreateXor(B.CreateXor(S0A, W0.BW, "vm.cp3.m0"), S0B,
-                                  "vm.reg.enc");
-        FinishWriteX(H.Ty, Dst0, Enc0, W0.BNT, W0.CurStep, /*AdvanceStep=*/true,
-                     W0.SlotKey, W0.AddM);
+        Value *M0 =
+            MaskBarrier(B.CreateXor(S0A, W0.BW, "vm.cp3.m0"), "vm.cp3.m0b");
+        Value *Enc0 = B.CreateXor(M0, S0B, "vm.reg.enc");
+        FinishWriteX(H.Ty, Dst0, Enc0, W0.BiasedBNT, W0.CurStep,
+                     /*AdvanceStep=*/true, W0.SlotKey, W0.AddM, nullptr,
+                     W0.Rot);
       } else {
         WriteRegCore(H.Ty, Dst0, V0, /*IsInit=*/false);
       }
       if (S1A) {
         AffWrite W1 = BeginWriteB(H.Ty2, Dst1, /*IsInit=*/false);
-        Value *Enc1 = B.CreateXor(B.CreateXor(S1A, W1.BW, "vm.cp3.m1"), S1B,
-                                  "vm.reg.enc");
-        FinishWriteX(H.Ty2, Dst1, Enc1, W1.BNT, W1.CurStep,
-                     /*AdvanceStep=*/true, W1.SlotKey, W1.AddM);
+        Value *M1 =
+            MaskBarrier(B.CreateXor(S1A, W1.BW, "vm.cp3.m1"), "vm.cp3.m1b");
+        Value *Enc1 = B.CreateXor(M1, S1B, "vm.reg.enc");
+        FinishWriteX(H.Ty2, Dst1, Enc1, W1.BiasedBNT, W1.CurStep,
+                     /*AdvanceStep=*/true, W1.SlotKey, W1.AddM, nullptr,
+                     W1.Rot);
       } else {
         WriteRegCore(H.Ty2, Dst1, V1, /*IsInit=*/false);
       }
@@ -8609,8 +8980,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (Value *CB = CommitBlind(Ty, CT.IdxPhi, W.IdxMul))
       M2 = MaskBarrier(B.CreateXor(CT.BPhi, CB, "vm.cm.bwadj"), "vm.cm.m2b");
     Value *EncV = B.CreateXor(M1, M2, "vm.reg.enc");
-    FinishWriteX(Ty, CT.IdxPhi, EncV, W.BNT, W.CurStep, /*AdvanceStep=*/true,
-                 W.SlotKey, W.AddM);
+    FinishWriteX(Ty, CT.IdxPhi, EncV, W.BiasedBNT, W.CurStep,
+                 /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
     Value *Next = FallthroughNext();
     if (CT.UsePcPhi)
       Next = SelectPC(CT.UsePcPhi, CT.OverridePcPhi, Next);
@@ -8994,6 +9365,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Body->eraseFromParent();
   C.Body = nullptr;
   C.CreatedPfHelper = nullptr;
+  C.CreatedDynEqHelper = nullptr;
   C.Code = nullptr;
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;

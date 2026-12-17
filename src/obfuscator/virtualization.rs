@@ -6307,9 +6307,14 @@ exit:
                     !text.contains("vm.aff.cmpl"),
                     "legacy plaintext-XOR dynamic eq must not remain on 8..64-bit widths:\n{text}"
                 );
+                let fn_ir = obf_mod
+                    .get_function("dyn_eq_all_widths")
+                    .unwrap()
+                    .print_to_string()
+                    .to_string();
                 assert!(
-                    !text.contains("icmp eq i64") && !text.contains("icmp ne i64"),
-                    "branchless dynamic eq must not emit 64-bit icmp eq/ne:\n{text}"
+                    !fn_ir.contains("icmp eq i64") && !fn_ir.contains("icmp ne i64"),
+                    "branchless dynamic eq must not emit 64-bit icmp eq/ne in VM dispatcher:\n{fn_ir}"
                 );
                 let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
                 unsafe {
@@ -6882,11 +6887,10 @@ lpad:
             .print_to_string()
             .to_string();
         assert!(
-            func_ir.contains("vm.eq.rot")
-                && func_ir.contains("vm.eq.pa")
-                && func_ir.contains("vm.eq.dbar")
-                && func_ir.contains("vm.eq.sbar"),
-            "expected Tier 19 scrambled rotated multi-limb branchless dynamic eq:\n{func_ir}"
+            func_ir.contains("vm.deq.rot")
+                && func_ir.contains("vm.deq.aab")
+                && func_ir.contains("@__lyra_pf_dyneq"),
+            "expected Tier 28 homomorphic 2-share 512-bit dynamic eq:\n{func_ir}"
         );
         assert!(
             !func_ir.contains("icmp eq i64") && !func_ir.contains("icmp ne i64"),
@@ -7111,10 +7115,12 @@ join:
             hs_ir.contains("vm.sperm")
                 && hs_ir.contains("vm.rm.rdec")
                 && hs_ir.contains("vm.rm.renc")
-                && hs_ir.contains("vm.eq.tag")
-                && hs_ir.contains("vm.eq.td")
+                && hs_ir.contains("vm.rm.xm3")
+                && hs_ir.contains("vm.deq.tag")
+                && hs_ir.contains("vm.deq.tda")
+                && hs_ir.contains("@__lyra_pf_dyneq")
                 && hs_ir.contains("vm.ret.tag"),
-            "expected Tier 20 bijective storage, rotated register encoding, and TagCell integrity:\n{hs_ir}"
+            "expected bijective storage, decoupled rotated register encoding, homomorphic 512-bit eq, and TagCell integrity:\n{hs_ir}"
         );
         assert!(
             !hs_ir.contains("icmp eq i64")
@@ -7386,15 +7392,17 @@ entry:
                 "packed i64 dynamic eq inside SuperDag must not emit 64-bit share pair:\n{fn_ir}"
             );
             assert!(
-                fn_ir.contains("vm.eq.rla0") && fn_ir.contains("vm.eq.td"),
-                "expected 32-bit cross-limb fshl.i32 halves eq with TagCell enforcement:\n{fn_ir}"
+                fn_ir.contains("@__lyra_pf_dyneq")
+                    && fn_ir.contains("vm.deq.tda")
+                    && fn_ir.contains("vm.deq.tdeq"),
+                "expected homomorphic 512-bit dynamic eq with TagCell enforcement:\n{fn_ir}"
             );
-            // Verify the SuperDag's vm.tag.loop appears before its vm.eq.rla0 comparison.
-            let eq_pos = fn_ir.find("vm.eq.rla0").unwrap();
+            // Verify the SuperDag's vm.tag.loop appears before its @__lyra_pf_dyneq comparison.
+            let eq_pos = fn_ir.find("@__lyra_pf_dyneq").unwrap();
             let tag_pos = fn_ir[..eq_pos].rfind("vm.tag.loop");
             assert!(
                 tag_pos.is_some(),
-                "expected hoisted vm.tag.loop before SuperDag 32-bit halves equality:\n{fn_ir}"
+                "expected hoisted vm.tag.loop before SuperDag homomorphic 512-bit equality:\n{fn_ir}"
             );
 
             let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
@@ -7726,10 +7734,12 @@ exit:
                 .unwrap()
                 .print_to_string()
                 .to_string();
-            // Outside-loop dynamic equality must retain full 2-stage Klimov-Shamir + TagCell check.
+            // Outside-loop dynamic equality must use 512-bit homomorphic trapdoor + TagCell check.
             assert!(
-                hs_ir.contains("vm.eq.p2m") && hs_ir.contains("vm.eq.td"),
-                "outside-loop dynamic equality must keep full 2-stage Klimov-Shamir + integrity check:\n{hs_ir}"
+                hs_ir.contains("@__lyra_pf_dyneq")
+                    && hs_ir.contains("vm.deq.tda")
+                    && hs_ir.contains("vm.deq.tdeq"),
+                "outside-loop dynamic equality must use homomorphic 512-bit trapdoor + integrity check:\n{hs_ir}"
             );
 
             let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
@@ -7977,8 +7987,10 @@ exit:
             "VM equality must not emit and #0x1e / and #(W-1) beacons:\n{fn_ir}"
         );
         assert!(
-            fn_ir.contains("vm.eq.fb1") && fn_ir.contains("vm.eq.fb4"),
-            "VM 64-bit halves equality must retain barriered Feistel diffusion:\n{fn_ir}"
+            fn_ir.contains("@__lyra_pf_dyneq")
+                && fn_ir.contains("vm.deq.oab")
+                && fn_ir.contains("vm.deq.obb"),
+            "VM loop-free 64-bit dynamic equality must use barriered homomorphic 512-bit trapdoor:\n{fn_ir}"
         );
 
         let obf_engine = obf_mod
@@ -8473,6 +8485,142 @@ entry:
                     assert_eq!(c_obf, c_ref);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier28_vm_decoupled_xorm_and_loop_free_homomorphic_dyneq_msvc_x64() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        let ir = r#"
+define i32 @vm_t28_loop_vs_handshake(i64 %nonce, i64 %resp, i32 %n) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i64 [ %nonce, %entry ], [ %nacc, %loop ]
+  %step = xor i64 %acc, 11400714819323198485
+  %nacc = add i64 %step, 2654435761
+  %ni = add i32 %i, 1
+  %in_loop_eq = icmp eq i32 %ni, %n
+  br i1 %in_loop_eq, label %exit, label %loop, !llvm.loop !0
+
+exit:
+  %ok = icmp eq i64 %nacc, %resp
+  %out = zext i1 %ok to i32
+  ret i32 %out
+}
+
+!0 = distinct !{!0}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(obf.verify().is_ok());
+
+        let fn_ir = obf
+            .get_function("vm_t28_loop_vs_handshake")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        // Decoupled XorM Feistel + precomputed badd/rk before vm.cm.m1b.
+        assert!(
+            fn_ir.contains("vm.rm.xm0")
+                && fn_ir.contains("vm.rm.xm1")
+                && fn_ir.contains("vm.rm.xm3"),
+            "expected decoupled nonlinear XorM derivation:\n{fn_ir}"
+        );
+        let commit_block = fn_ir.split("vm.commit.0:").nth(1).unwrap();
+        let badd_pos = commit_block.find("vm.rm.badd").unwrap();
+        let m1b_pos = commit_block.find("vm.cm.m1b").unwrap();
+        let renc_pos = commit_block.find("vm.rm.renc").unwrap();
+        assert!(
+            badd_pos < m1b_pos && m1b_pos < renc_pos,
+            "BNT must be consumed into BiasedBNT/Rot before MaskBarrier and FinishWriteX:\n{commit_block}"
+        );
+        // Exactly 1 @__lyra_pf_dyneq call (for the exit handshake; in-loop cmp stays fast).
+        assert_eq!(
+            fn_ir.matches("@__lyra_pf_dyneq(").count(),
+            1,
+            "expected exactly one homomorphic 512-bit dyneq call (loop-free exit only):\n{fn_ir}"
+        );
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(u64, u64, u32) -> i32;
+            let ref_fn = plain_engine
+                .get_function::<FnTy>("vm_t28_loop_vs_handshake")
+                .unwrap();
+            let obf_fn = obf_engine
+                .get_function::<FnTy>("vm_t28_loop_vs_handshake")
+                .unwrap();
+            for &(nonce, n) in &[(0u64, 1u32), (0x7a4e_19c3_b82d_6051, 5), (u64::MAX, 3)] {
+                let mut acc = nonce;
+                for _ in 0..n {
+                    acc = (acc ^ 11400714819323198485u64).wrapping_add(2654435761u64);
+                }
+                assert_eq!(obf_fn.call(nonce, acc, n), ref_fn.call(nonce, acc, n));
+                assert_eq!(obf_fn.call(nonce, acc, n), 1);
+                assert_eq!(obf_fn.call(nonce, acc ^ 1, n), 0);
+                assert_eq!(obf_fn.call(nonce, acc ^ (1u64 << 63), n), 0);
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_all_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 1);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
         }
     }
 }
