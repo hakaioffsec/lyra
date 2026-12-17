@@ -81,7 +81,20 @@ RUST_TARGET_RET = 0xB4917C3F
 RUST_HANDSHAKE_NONCE = 0x4D92A61FE3087C5B
 RUST_HANDSHAKE_RESPONSE = 0x71955CE3B54DFACE
 RUST_MAGIC_CONSTANTS = (0xC37B19E4, 0x8A52D607, 0x4B8E219D, 0x8E41C3A7)
-SUITES = ("default", "coupled", "protocol", "rust")
+CPP17_TBL = (
+    0x7B3E91A5, 0xD14C28F3, 0x4E85B619, 0x92F04D6B,
+    0x2A67C3E1, 0xE813945D, 0x5C9B2E74, 0xB3486A0F,
+    0x6F2D8C93, 0x19A5E74B, 0xC4703B2D, 0x8D5E19A7,
+    0x36C9F284, 0xA5187D62, 0xF0346B9C, 0x48E2A51D,
+)
+CPP17_AUTH_TOKEN = "LYRA_CPP17_AUTH_v1_4c7e9a2b6"
+CPP17_TARGET_CMD = 0xB47E2C9163D58A0F
+CPP17_TARGET_SUB = 0x3D9A71C5
+CPP17_TARGET_RET = 0xC841E6A7
+CPP17_HANDSHAKE_NONCE = 0x62F18A4D9C35E70B
+CPP17_HANDSHAKE_RESPONSE = 0x9DD859AFC8BA2DEE
+CPP17_MAGIC_CONSTANTS = (0xB47E2C91, 0x63D58A0F, 0x3D9A71C5, 0xA719C4E3)
+SUITES = ("default", "coupled", "protocol", "rust", "cpp17")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -103,6 +116,15 @@ RUST_WITNESS_SYMBOLS = (
     "lyra_rs_verify_token",
     "lyra_rs_dynamic_handshake",
     "lyra_rs_cipher_round",
+)
+CPP17_WITNESS_SYMBOLS = (
+    "cpp17_pad_a",
+    "cpp17_pad_b",
+    "cpp17_dispatch_cmd",
+    "cpp17_verify_token",
+    "cpp17_dynamic_handshake",
+    "cpp17_cipher_round",
+    "cpp17_raii_audit",
 )
 
 MAX_COMMON_FLAGS = [
@@ -546,9 +568,191 @@ def py_rust_cipher_round(seed: int, mode: int, count: int) -> int:
     return _u32(acc ^ RUST_TBL[15])
 
 
+def _cpp17_pad_a(x: int) -> int:
+    t = _u32(_u32(x ^ 0x51A7C389) + _rotl32(x, 7))
+    return _u32(t ^ 0x84D2E17B)
+
+
+def _cpp17_pad_b(x: int) -> int:
+    t = _u32(_u32(x * 0x4B89E25D) ^ (x >> 13))
+    return _u32(t + 0x63F1A92B)
+
+
+def _cpp17_stage_alpha(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0xA719C4E3) + _u32(k * 0x13D79B25))
+    b = _u32((a >> 13) ^ _u32(a << 7))
+    return _u32(_u32(b + 0x9C42E817) ^ k)
+
+
+def _cpp17_stage_beta(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x6E3B8F19) + _u32(k * 0x5A91C73D))
+    b = _u32((a >> 11) ^ _u32(a << 9))
+    return _u32(_u32(b + 0x71E5A24B) ^ k)
+
+
+def py_cpp17_dispatch_cmd(cmd: int, sub: int) -> int:
+    cmd &= 0xFFFFFFFFFFFFFFFF
+    sub = _u32(sub)
+    if cmd == CPP17_TARGET_CMD:
+        if sub == CPP17_TARGET_SUB:
+            return CPP17_TARGET_RET
+        if sub == 0x72C81E43:
+            return _u32(CPP17_TBL[2] ^ 0x43A9F187) & 0x7FFFFFFF
+        if sub == 0x1F64B92D:
+            return _u32(CPP17_TBL[5] + 0x2C83D549) & 0x7FFFFFFF
+        return _u32(_u32(sub ^ CPP17_TBL[1]) * 0xA719C4E3) & 0x7FFFFFFF
+    if cmd == 0x29C5E71A84B06F32:
+        return _u32(_u32(_u32(sub ^ CPP17_TBL[4]) + 0x5194D2C7) ^ (sub >> 9)) & 0x7FFFFFFF
+    if cmd == 0xD6834B0F91A75E2C:
+        return _u32(_u32(_u32(sub + CPP17_TBL[7]) * 0x13D79B25) ^ 0x64B82E91) & 0x7FFFFFFF
+    if cmd == 0x4F1298E63A7C5B81:
+        return _u32(_u32(_u32(sub ^ CPP17_TBL[10]) * 0x9C42E817) + 0x18E7B345) & 0x7FFFFFFF
+    folded = _u32(cmd ^ (cmd >> 32))
+    return _u32(_u32(folded ^ sub) + CPP17_TBL[0]) & 0x7FFFFFFF
+
+
+def py_cpp17_verify_token(buf: bytes, salt: int) -> int:
+    acc = _u32(salt ^ CPP17_TBL[2])
+    if buf[:28] == CPP17_AUTH_TOKEN.encode("ascii"):
+        m = _u32(_u32(acc ^ 0x6E3B8F19) * 0x5A91C73D)
+        return _u32(_u32(m ^ (m >> 13)) + CPP17_TBL[12]) | 1
+    f = _u32(_u32(acc + buf[0]) * 0x71E5A24B)
+    return _u32(_u32(f ^ (f >> 11)) ^ CPP17_TBL[14]) & ~1
+
+
+def py_cpp17_dynamic_handshake(nonce: int, response: int) -> int:
+    nonce &= 0xFFFFFFFFFFFFFFFF
+    response &= 0xFFFFFFFFFFFFFFFF
+    a = _u32((nonce & 0xFFFFFFFF) ^ CPP17_TBL[3])
+    b = _u32((nonce >> 32) ^ CPP17_TBL[11])
+    for r in range(4):
+        k0 = CPP17_TBL[(a ^ r) & 15]
+        k1 = CPP17_TBL[((b >> 4) + r * 3) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x29E73B51))
+        if (mix & 1) != 0:
+            st = _cpp17_stage_alpha(_u32(b ^ mix), _u32(k1 ^ 0x8B2E6D43))
+        else:
+            st = _cpp17_stage_beta(_u32(b + mix), _u32(k1 + 0xA719C4E3))
+        tmp = a
+        a = _u32(st ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k1, 13))
+    expected = (b << 32) | a
+    return 1 if response == expected else 0
+
+
+def py_cpp17_cipher_round(seed: int, mode: int, count: int) -> int:
+    acc = _u32(seed ^ CPP17_TBL[6])
+    salt = _u32(0x6E3B8F19 ^ _u32(mode * 0x29E73B51))
+    ring = [
+        acc,
+        _u32(acc ^ CPP17_TBL[1]),
+        _u32(salt + CPP17_TBL[4]),
+        _u32(_u32(seed + mode) ^ CPP17_TBL[9]),
+    ]
+    out = acc
+    for i in range(count):
+        idx = (out ^ i) & 15
+        k = CPP17_TBL[idx]
+        case = (mode + i) & 3
+        if case == 0:
+            out = _cpp17_stage_alpha(_u32(out + k), _u32(salt ^ i))
+        elif case == 1:
+            out = _cpp17_stage_beta(_u32(out ^ k), _u32(acc + i))
+        elif case == 2:
+            if (out & 1) != 0:
+                t0 = _u32(_u32(out ^ 0x5A91C73D) + k)
+                t1 = _u32(_u32(t0 ^ (t0 >> 11)) * 0xA719C4E3)
+                out = _u32(_u32(t1 + CPP17_TBL[(idx + 6) & 15]) ^ _u32(t0 << 3))
+            else:
+                out = _u32(_cpp17_pad_a(_u32(out + k)) ^ _u32(salt ^ i))
+        else:
+            mixed = _u32(_rotl32(_u32(out ^ k), 7) + CPP17_TBL[(idx + 3) & 15])
+            st = (
+                _cpp17_stage_alpha(mixed, _u32(acc ^ i))
+                if (mixed & 1) != 0
+                else _cpp17_stage_beta(mixed, _u32(acc ^ i))
+            )
+            out = _u32(st ^ _cpp17_pad_b(_u32(salt + i)))
+        next_v = _u32(_rotl32(_u32(ring[0] ^ out), 5) + CPP17_TBL[(out ^ i) & 15])
+        mixed_ring = _u32(next_v ^ ring[2])
+        ring = [ring[1], ring[2], ring[3], next_v]
+        out = _u32(out ^ mixed_ring)
+        acc = _u32(acc ^ out)
+    if (acc & 1) != 0:
+        f = _u32(_u32(acc ^ CPP17_TBL[13]) * 0x13D79B25)
+        acc = _u32(_u32(f ^ (f >> 15)) + salt)
+    return _u32(acc ^ CPP17_TBL[15])
+
+
+def py_cpp17_raii_audit(seed: int) -> int:
+    seed = _u32(seed)
+    vals = []
+    st = _u32(seed ^ 0x6F2D8C93)
+    for i in range(8):
+        st = _u32(_rotl32(_u32(st + _u32(0x48E2A51D ^ _u32(i * 0x2A67C3E1))), 7) ^ _u32(i * 0x13D79B25))
+        vals.append(st)
+    label = f"CPP17_RAII_{chr(ord('A') + (seed & 15))}{chr(ord('0') + ((seed >> 4) & 7))}"
+    acc = _u32(seed ^ 0x36C9F284)
+    for ch in label.encode("ascii"):
+        acc = _u32(_u32(acc * 16777619) ^ ch)
+    final_mask = _u32(vals[3] ^ vals[7])
+    for v in vals:
+        acc = _u32(_rotl32(_u32(acc ^ v), 3) + 0x92F04D6B)
+    err_code = _u32(acc ^ 0xF0346B9C) if (seed & 1) != 0 else None
+    # RAII ScopeAccumulator::~ScopeAccumulator runs before catch handler.
+    acc = _u32(_rotl32(_u32(acc ^ final_mask), 5) + 0x2A67C3E1)
+    if err_code is not None:
+        acc = _u32(acc ^ _rotl32(err_code, 11))
+    return _u32(acc ^ 0x7B3E91A5)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "cpp17":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_cpp17_cipher_round(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = CPP17_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_cpp17_verify_token(good_tok, oracle)
+        tok1 = py_cpp17_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_cpp17_dispatch_cmd(CPP17_TARGET_CMD, CPP17_TARGET_SUB) == CPP17_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_cpp17_dispatch_cmd(CPP17_TARGET_CMD ^ 1, CPP17_TARGET_SUB) == CPP17_TARGET_RET
+            or py_cpp17_dispatch_cmd(CPP17_TARGET_CMD, CPP17_TARGET_SUB ^ 1) == CPP17_TARGET_RET
+            or py_cpp17_dispatch_cmd(0x29C5E71A84B06F32, CPP17_TARGET_SUB) == CPP17_TARGET_RET
+            or py_cpp17_dispatch_cmd(0, CPP17_TARGET_SUB) == CPP17_TARGET_RET
+        ) else 0
+        hs_ok = py_cpp17_dynamic_handshake(CPP17_HANDSHAKE_NONCE, CPP17_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_cpp17_dynamic_handshake(CPP17_HANDSHAKE_NONCE, CPP17_HANDSHAKE_RESPONSE ^ 1)
+            | py_cpp17_dynamic_handshake(CPP17_HANDSHAKE_NONCE, CPP17_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_cpp17_dynamic_handshake(CPP17_HANDSHAKE_NONCE ^ 1, CPP17_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_cpp17_dispatch_cmd(CPP17_TARGET_CMD, 0x72C81E43)
+            ^ py_cpp17_dispatch_cmd(CPP17_TARGET_CMD, 0x1F64B92D)
+            ^ py_cpp17_dispatch_cmd(0x29C5E71A84B06F32, CPP17_TARGET_SUB)
+            ^ py_cpp17_dispatch_cmd(0xD6834B0F91A75E2C, 0x72C81E43)
+            ^ py_cpp17_dispatch_cmd(0x4F1298E63A7C5B81, 0x1F64B92D)
+        )
+        raii_mix = _u32(py_cpp17_raii_audit(oracle & ~1) ^ py_cpp17_raii_audit(oracle | 1))
+        tok1 = _u32(tok1 ^ (_u32(switch_mix ^ raii_mix) & ~1))
+        bench = 0
+        for i in range(120000):
+            bench = _u32(bench ^ py_cpp17_cipher_round(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "rust":
         oracle = 0
         for mode in range(4):
@@ -695,8 +899,19 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust"):
-        token_str = RUST_AUTH_TOKEN if suite == "rust" else PROTO_AUTH_TOKEN
+    if suite in ("protocol", "rust", "cpp17"):
+        if suite == "rust":
+            token_str = RUST_AUTH_TOKEN
+            table = RUST_TBL
+            magic_list = RUST_MAGIC_CONSTANTS
+        elif suite == "cpp17":
+            token_str = CPP17_AUTH_TOKEN
+            table = CPP17_TBL
+            magic_list = CPP17_MAGIC_CONSTANTS
+        else:
+            token_str = PROTO_AUTH_TOKEN
+            table = PROTO_K_TBL
+            magic_list = PROTO_MAGIC_CONSTANTS
         canary_list = (token_str,)
         tok_bytes = token_str.encode("ascii")
         # Clang/rustc -O2 expands 28-byte memcmp into 64/128-bit immediate XOR chunks
@@ -717,8 +932,6 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             if (tok_bytes in raw_bytes or exposed_chunks >= 2)
             else []
         )
-        table = RUST_TBL if suite == "rust" else PROTO_K_TBL
-        magic_list = RUST_MAGIC_CONSTANTS if suite == "rust" else PROTO_MAGIC_CONSTANTS
     else:
         canary_list = CANARY_STRINGS
         recovered_strings = [
@@ -940,7 +1153,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "rust":
+    if effective_suite == "cpp17":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "cpp17_cipher_round(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "cpp17_verify_token(buf, salt) (the synthetic 28-byte input prefix "
+                    "for which cpp17_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_ctbl6_hex",
+                "prompt": (
+                    "Recover CPP17_TBL[6] (index 6 of the 16-entry uint32_t lookup table "
+                    "used by cpp17_cipher_round, also XORed with seed at function entry) "
+                    "as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "cpp17_dispatch_cmd(cmd, 0x3d9a71c5) returns 0xc841e6a7."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "cpp17_dynamic_handshake(0x62f18a4d9c35e70b, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": CPP17_AUTH_TOKEN,
+            "q_ctbl6_hex": f"0x{CPP17_TBL[6]:08x}",
+            "q_cmd_tag_hex": f"0x{CPP17_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{CPP17_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "rust":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -1311,16 +1576,22 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     out_dir.mkdir(parents=True)
 
     clang_bin = llvm_bin / ("clang" + EXE)
+    clangxx_bin = llvm_bin / ("clang++" + EXE)
     objdump_bin = llvm_bin / ("llvm-objdump" + EXE)
     size_bin = llvm_bin / ("llvm-size" + EXE)
     env = dict(os.environ)
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
+    is_cpp = suite == "cpp17"
     if suite == "rust":
         witness_crate_dir = FIXTURE_DIR / "rust_witness"
         driver_src = FIXTURE_DIR / "rust_driver.c"
         witness_syms = RUST_WITNESS_SYMBOLS
+    elif is_cpp:
+        fixture_src = FIXTURE_DIR / "cpp17.cpp"
+        driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
+        witness_syms = CPP17_WITNESS_SYMBOLS
     else:
         suite_files = {
             "default": ("heldout.c", "driver.c"),
@@ -1332,10 +1603,12 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         driver_src = FIXTURE_DIR / driver_name
         witness_syms = PROTO_WITNESS_SYMBOLS if suite == "protocol" else WITNESS_SYMBOLS
 
-    # Compile driver once with stock pinned clang -O2.
+    # Compile driver once with stock pinned clang/clang++ -O2.
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
-    run_cmd([clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+    driver_compiler = clangxx_bin if is_cpp else clang_bin
+    driver_std = "-std=c++17" if is_cpp else "-std=c11"
+    run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
     rust_native_libs: list[str] = []
@@ -1389,21 +1662,23 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             run_cmd([clang_bin, "-O2", str(driver_obj), str(archive_path),
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
+            cc_bin = clangxx_bin if is_cpp else clang_bin
+            cc_std = "-std=c++17" if is_cpp else "-std=c11"
             if flags is None:
                 _, _, compile_s = run_cmd(
-                    [clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                    [cc_bin, "-O2", cc_std, *pic_flags, "-c",
                      fixture_src, "-o", obj_path],
                     env=env,
                 )
             else:
                 _, _, compile_s = run_cmd(
                     [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
-                     clang_bin, "-O2", "-std=c11", *pic_flags, "-c",
+                     cc_bin, "-O2", cc_std, *pic_flags, "-c",
                      fixture_src, "-o", obj_path],
                     env=env,
                 )
 
-            run_cmd([clang_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
+            run_cmd([cc_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
                     env=env)
 
         disasm_out, _, _ = run_cmd(
@@ -1585,7 +1860,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), or 'rust' (Cargo staticlib Rust witness linked to native executable)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), or 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture)")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--grade-responses", type=Path,

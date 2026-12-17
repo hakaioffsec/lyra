@@ -417,6 +417,96 @@ entry:
             self.assertEqual(graded["total_correct"], 5)
             self.assertEqual(graded["overall_accuracy"], 1.0)
 
+    def test_cpp17_suite_oracle_artifact_scan_and_blinded_grading(self):
+        oracle = eai.expected_heldout_oracle("cpp17")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_cpp17_dispatch_cmd(eai.CPP17_TARGET_CMD, eai.CPP17_TARGET_SUB),
+            eai.CPP17_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_cpp17_dispatch_cmd(eai.CPP17_TARGET_CMD ^ 1, eai.CPP17_TARGET_SUB),
+            eai.CPP17_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_cpp17_dynamic_handshake(
+                eai.CPP17_HANDSHAKE_NONCE, eai.CPP17_HANDSHAKE_RESPONSE
+            ),
+            1,
+        )
+        self.assertEqual(
+            eai.py_cpp17_dynamic_handshake(
+                eai.CPP17_HANDSHAKE_NONCE, eai.CPP17_HANDSHAKE_RESPONSE ^ 1
+            ),
+            0,
+        )
+        self.assertNotEqual(
+            eai.py_cpp17_raii_audit(0x12345678),
+            eai.py_cpp17_raii_audit(0x12345679),
+        )
+
+        raw = (
+            eai.CPP17_AUTH_TOKEN.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.CPP17_TBL[:4])
+            + struct.pack("<I", eai.CPP17_MAGIC_CONSTANTS[0])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="cpp17")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            dummy = out_dir / "plain.txt"
+            dummy.write_text("0000000000000000 <_cpp17_dispatch_cmd>:\n 0: d65f03c0 ret\n", encoding="utf-8")
+            report = {
+                "suite": "cpp17",
+                "oracle": oracle,
+                "profiles": {
+                    "plain": {
+                        "runtime_ratio_vs_no_pass": 1.0,
+                        "text_ratio_vs_no_pass": 1.0,
+                        "static_recovery": {"recovered_canary_strings": [eai.CPP17_AUTH_TOKEN]},
+                        "artifacts": {
+                            "disassembly": str(dummy),
+                            "data_sections": str(dummy),
+                            "symbol_table": str(dummy),
+                            "relocations": str(dummy),
+                        },
+                    }
+                },
+            }
+            exported = eai.export_blinded_tasks(report, out_dir, seed=42)
+            packet = json.loads(Path(exported["variants"][0]["packet"]).read_text(encoding="utf-8"))
+            qids = [q["id"] for q in packet["questions"]]
+            self.assertEqual(
+                qids,
+                ["q_oracle_hex", "q_canary_label", "q_ctbl6_hex", "q_cmd_tag_hex", "q_dynamic_hex"],
+            )
+            vid = packet["variant_id"]
+            resp = out_dir / "resp.json"
+            resp.write_text(json.dumps({
+                "model": "test-model",
+                "tools": ["python3"],
+                "budget": "8 calls",
+                "answers": {
+                    vid: {
+                        "q_oracle_hex": oracle["oracle"],
+                        "q_canary_label": eai.CPP17_AUTH_TOKEN,
+                        "q_ctbl6_hex": f"0x{eai.CPP17_TBL[6]:08x}",
+                        "q_cmd_tag_hex": f"0x{eai.CPP17_TARGET_CMD:016x}",
+                        "q_dynamic_hex": f"0x{eai.CPP17_HANDSHAKE_RESPONSE:016x}",
+                    }
+                },
+            }), encoding="utf-8")
+            graded = eai.grade_responses(resp, Path(exported["private_answer_key"]))
+            self.assertEqual(graded["total_correct"], 5)
+            self.assertEqual(graded["overall_accuracy"], 1.0)
+
     def test_export_blinded_tasks_preserves_large_data_sections(self):
         oracle = eai.expected_heldout_oracle("protocol")
         with tempfile.TemporaryDirectory() as tmp:
