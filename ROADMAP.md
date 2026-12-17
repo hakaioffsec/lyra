@@ -2458,6 +2458,60 @@ establishes source-reuse clearance for external files.
       (`gpt-6.3-astra`, `gpt-6-sol`, `gpt-6-luna`) rather than multiple vendor
       families; cross-vendor runs remain straightforward using the exported
       blinded packets and `--grade-responses`.
+- **Tier 26 — Production preset qualification on Rust `dylib`, Clang/LLD full-LTO multi-TU builds, and `lyra cmake`:**
+  - *Implementation (`scripts/dylib_smoke.py`, `scripts/lto_smoke.py`,
+    `scripts/presets_cmake_smoke.py`, `AGENTS.md`):*
+    1. **Pinned Rust `dylib` production-preset matrix (`scripts/dylib_smoke.py`):**
+       Extends `dylib_smoke.py` (`smoke`: 6 pairs at seed `0`; `full`: 22 pairs
+       across seeds `0`, `1`, `42`) to qualify `--preset balanced`,
+       `--preset balanced-vm`, and `--preset vm-hardened` alongside the
+       existing `no-passes`, `constant-blind`, `mba-advanced`, and
+       `constant-advanced` profiles. Retains all Rust ABI, embedded metadata,
+       loaded-image ownership, cross-boundary `String`/`Vec` allocation & drop,
+       trait-object, callback/reentry, fresh-thread TLS, bidirectional caught
+       Rust unwinding (`unwind-drops=2/2`), bit-exact IEEE-754 floating-point
+       (`-0.0`, `f64::INFINITY`), untouched host build-dependency, IR/machine-code
+       witness delta, and positive `constant-blind`, `opaque-symbols`,
+       `mba-advanced`, and opaque-dispatch `virtualize` coverage assertions.
+    2. **Multi-TU Clang/LLD full-LTO preset qualification (`scripts/lto_smoke.py`):**
+       Extends native full-LTO qualification across both static `archive` and
+       `shared` multi-TU C++ builds (`--suite lto`, seeds `0` and `42`) with
+       `--preset balanced`, `--preset balanced-vm`, and `--preset vm-hardened`,
+       verifying positive `constant-blind` and `virtualize` coverage, prepared
+       static-LLVM LLD validation (`--full-lto-link`), and exact runtime oracles.
+    3. **End-to-end `lyra cmake` preset qualification
+       (`scripts/presets_cmake_smoke.py`):** Expands `presets-cmake/cmake-end-to-end`
+       to qualify all three production presets (`balanced`, `balanced-vm`,
+       `vm-hardened`) across `direct`, `static`, and `shared` C++17 CMake
+       targets, checking `.lyra-cmake-profile.json`, `LYRA_COVERAGE` VM
+       transformed and `--vm-skip-loops` counts, runtime oracle parity, and
+       binary deltas.
+  - *Measured macOS ARM64 qualification results:*
+    - `ci_smoke.py --suite presets-cmake`: PASS (`11s`; `balanced-vm` reports
+      `5` VM functions / `23` loop skips, `vm-hardened` reports `9` VM functions
+      / `0` loop skips across `direct`/`static`/`shared`).
+    - `dylib_smoke.py --suite full`: PASS (`35s`, `22/22` pairs; seed `42`
+      coverage: `preset-balanced` `94` blinded constants / `26` MBA / `29`
+      strings / `68` opaque symbols; `preset-balanced-vm` `3` VM functions /
+      `92` blinded constants / `24` MBA / `77` opaque symbols; `preset-vm-hardened`
+      `3` VM functions / `38` blinded constants / `77` opaque symbols).
+    - `ci_smoke.py --suite lto`: PASS (`82s`, `48/48` cases across static
+      `archive` and `shared` multi-TU full-LTO builds; seed `42` coverage:
+      `preset-balanced` `46` blinded constants / `9–10` MBA / `16` opaque
+      symbols; `preset-balanced-vm` `5` VM / `30` blinded constants / `35`
+      opaque symbols; `preset-vm-hardened` `5` VM / `16` blinded constants /
+      `33` opaque symbols).
+    - `ci_smoke.py --suite smoke` (`735s`) and `ci_smoke.py --suite full`
+      (`1,095s`, `1,936/1,936` passed), plus 3-OS native CI on Linux x86-64,
+      macOS ARM64, and Windows x86-64 MSVC.
+  - *Evidence limits:* Rust `dylib` qualification covers the three production
+    presets (`balanced`, `balanced-vm`, `vm-hardened`) plus the integer-only
+    controls on the pinned Rust 1.100.0 toolchain; `max-advanced`,
+    `max-nonlinear`, `--import-obfuscate`, cross-version Rust ABI, and dynamic
+    plugin unloading remain unqualified for Rust `dylib`. Full-LTO preset
+    qualification verifies pre-link IR passes followed by prepared static-LLVM
+    LLD link-time optimization, which may still simplify some pre-link
+    obfuscation patterns.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

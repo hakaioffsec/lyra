@@ -259,11 +259,14 @@ variables apply. `ci_smoke.py --suite dylib` runs this full focused matrix.
 MSVC 17.9 can reject long paths to Rust-generated import libraries; use a short,
 owned output root while retaining the fixture's paths with spaces.
 The regular `smoke` and `full` suites include the corresponding dylib matrix:
-smoke runs one plain build, no-pass seed 0 and advanced-MBA/constant-blinding
-seed 0 (three producer/consumer pairs); full runs one plain build plus no-pass,
-constant-blinding, advanced MBA and their composition at seeds 0, 1 and 42
-(thirteen pairs). The seed-independent plain result is shared within the run.
-These selected profiles do not qualify the other passes for Rust dylibs.
+smoke runs one plain build, no-pass seed 0, advanced-MBA/constant-blinding
+seed 0, and `--preset balanced`, `balanced-vm`, and `vm-hardened` at seed 0
+(six producer/consumer pairs); full runs one plain build plus no-pass,
+constant-blinding, advanced MBA, their composition, and those three production
+presets at seeds 0, 1 and 42 (twenty-two pairs). The seed-independent plain
+result is shared within the run. Presets outside this matrix (for example,
+`max-advanced`, `max-nonlinear`, or `--import-obfuscate`) remain unqualified
+for Rust dylibs.
 
 The consumer uses only the delivered dylib's embedded metadata and native import
 library where required, never an rlib or C-ABI substitute. It checks the owning
