@@ -337,8 +337,9 @@ establishes source-reuse clearance for external files.
   (CodeGenPrepare static-alloca GEP unmerging cycle) and
   [`llvm/llvm-project#250885`](https://github.com/llvm/llvm-project/pull/250885)
   (Clang `-MJ` compilation-database preservation during `-###` dry runs) remain
-  open as of `llvmorg-23.1.7` (2026-12-02), and Rust 1.100.0 remains pinned to
-  LLVM 23.1.6. Retain both local patches and schema-4 prepared SDK verification
+  open as of `llvmorg-23.1.7` (2026-12-02), while Rust 1.100.1 ships LLVM
+  23.1.5 and Lyra stays pinned to LLVM 23.1.6. Retain both local patches and
+  schema-4 prepared SDK verification
   until both fixes land in a matching Rust/LLVM release and pass the same
   compiler regressions and native Linux, macOS, and Windows runtime suites.
 - Broaden native ABI, loader, TLS, and pre-constructor coverage beyond the

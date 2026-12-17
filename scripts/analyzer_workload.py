@@ -37,11 +37,14 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 
 
+ROOT = Path(__file__).resolve().parents[1]
+RUST_VERSION = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 UPSTREAM_REVISION = "c8e2fba1449f4b3435d914dfd54339d4c61a7d07"
 UPSTREAM_URL = "https://github.com/rust-lang/rust-analyzer"
-FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "analyzer_workspace"
+FIXTURE = ROOT / "tests" / "analyzer_workspace"
 MAX_FRAME = 8 * 1024 * 1024
 MAX_HEADER = 8192
 MAX_MESSAGES = 5000
@@ -54,8 +57,8 @@ def build_inputs():
     return {
         "source": {"url": UPSTREAM_URL, "revision": UPSTREAM_REVISION,
                    "license": "MIT OR Apache-2.0"},
-        "rust_version": "1.100.0", "manifest_msrv": "1.98", "edition": "2024",
-        "command": ["cargo", "+1.100.0", "build", "--frozen", "--release", "-p",
+        "rust_version": RUST_VERSION, "manifest_msrv": "1.98", "edition": "2024",
+        "command": ["cargo", f"+{RUST_VERSION}", "build", "--frozen", "--release", "-p",
                     "rust-analyzer", "--bin", "rust-analyzer", "--no-default-features",
                     "--target-dir", "<fresh-owned-target-directory>"],
         "cwd": "<checkout-at-source-revision>",
@@ -65,7 +68,7 @@ def build_inputs():
                                       "reason": "existing Cargo object-substitution contract"}},
         "features": [],
         "requirements": [
-            "Preinstalled Rust 1.100.0 toolchain and native platform linker; --frozen needs a populated Cargo cache.",
+            f"Preinstalled Rust {RUST_VERSION} toolchain and native platform linker; --frozen needs a populated Cargo cache.",
             "Build from the pinned Git checkout with git on PATH; initialize must advertise its matching commit prefix.",
             "No jemalloc, mimalloc, dhat, or in-rust-tree feature is requested.",
             "Match compiler/features/target/crate selection and profile between Lyra no-pass and transformed controls.",

@@ -11,10 +11,11 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/rust_dylib_project"
-TOOLCHAIN = "1.100.0"
+TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 EXE = ".exe" if os.name == "nt" else ""
 CRATE = "lyra_rust_dylib"
 PROFILES = {
@@ -71,8 +72,8 @@ class DylibSuite:
         env["PATH"] = str(self.rustc.parent) + os.pathsep + env.get("PATH", "")
         env["RUSTC"] = str(self.rustc)
         self.runner.preflight(directory)
-        require(re.search(r"^release: 1\.100\.0$", self.runner.report["versions"]["rustc"], re.MULTILINE),
-                "Rust dylib producer and consumer require exactly Rust 1.100.0")
+        require(re.search(rf"^release: {re.escape(TOOLCHAIN)}$", self.runner.report["versions"]["rustc"], re.MULTILINE),
+                f"Rust dylib producer and consumer require exactly Rust {TOOLCHAIN}")
         for version in self.runner.report["versions"]["llvm"].values():
             require(re.search(r"version 23\.1\.6\b", version), "use the prepared LLVM 23.1.6 SDK")
         output, _ = self.run(directory, "target-libdir", [self.rustc, "--print", "target-libdir",

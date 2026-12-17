@@ -43,7 +43,7 @@ programs against LLM-led analysis while preserving practical performance.
 
 ## Toolchain and compiler patch
 
-Use Rust **1.100.0**, Python **3.12+**, and the prepared LLVM **23.1.6** SDK.
+Use Rust **1.100.1**, Python **3.12+**, and the prepared LLVM **23.1.6** SDK.
 Mixed LLVM versions are unsupported. `LLVM_SYS_231_PREFIX` selects
 libraries and headers; `LYRA_LLVM_BIN` must be that same prefix's `bin` directory.
 The outlining, VM, and import bridges must use those C++ headers and an ABI-compatible compiler.
@@ -103,8 +103,8 @@ directory outside the checkout. On macOS, first set
 `export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"`. From the repository root:
 
 ```sh
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-export RUSTUP_TOOLCHAIN=1.100.0
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+export RUSTUP_TOOLCHAIN=1.100.1
 export LLVM_SYS_231_PREFIX="<private-prefix>"
 python3 scripts/build_llvm.py --base-prefix "<stock-prefix>" \
   --prefix "$LLVM_SYS_231_PREFIX" --jobs 4
@@ -246,7 +246,7 @@ coverage without changing existing generic profiles or using dummy import maps.
 ### Rust dylib qualification
 
 `dylib` carries Rust metadata and Rust ABI exports; it is not the C-ABI `cdylib`
-tested by the Python shared-library probe. Use the same Rust 1.100.0 installation
+tested by the Python shared-library probe. Use the same Rust 1.100.1 installation
 for producer, consumer and dynamic standard library. The focused native oracle is:
 
 ```sh
@@ -327,7 +327,7 @@ Windows SDK; `LIB` must contain its real library directories. Prepare the SDK wi
 Before Cargo commands:
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = "1.100.0"
+$env:RUSTUP_TOOLCHAIN = "1.100.1"
 $env:LLVM_SYS_231_PREFIX = "<private-prefix>"
 $env:LYRA_LLVM_BIN = "$env:LLVM_SYS_231_PREFIX\bin"
 $flags = @("-C", "target-feature=+crt-static", "-Lnative=$env:LLVM_SYS_231_PREFIX\lib")

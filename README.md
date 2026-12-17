@@ -7,7 +7,7 @@ Obfuscation changes representation; it does not guarantee secrecy or detection e
 
 ## Build and install
 
-Lyra requires **Rust 1.100.0**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6**
+Lyra requires **Rust 1.100.1**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6**
 SDK. You can install prebuilt Lyra binaries from GitHub Releases or build from
 source below; either way, runtime execution requires `LYRA_LLVM_BIN` pointing to
 a prepared LLVM 23.1.6 SDK (`scripts/build_llvm.py` and the required patches are
@@ -86,8 +86,8 @@ Then prepare the pinned toolchain and checkout:
 
 ```sh
 . "$HOME/.cargo/env"
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-export RUSTUP_TOOLCHAIN=1.100.0
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+export RUSTUP_TOOLCHAIN=1.100.1
 
 mkdir -p "$HOME/src"
 git clone https://github.com/hakaioffsec/lyra.git "$HOME/src/lyra"
@@ -137,7 +137,7 @@ run them directly from `target/release`.
 Keep the environment settings for later terminals:
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.100.0
+export RUSTUP_TOOLCHAIN=1.100.1
 export LLVM_SYS_231_PREFIX="$HOME/.local/opt/lyra-llvm-23.1.6"
 export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
 # macOS only:
@@ -167,8 +167,8 @@ environment; a regular PowerShell window is not sufficient.
 ```powershell
 where.exe cl
 python --version
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-$env:RUSTUP_TOOLCHAIN = "1.100.0"
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+$env:RUSTUP_TOOLCHAIN = "1.100.1"
 
 New-Item -ItemType Directory -Force "$env:USERPROFILE\src" | Out-Null
 git clone https://github.com/hakaioffsec/lyra.git "$env:USERPROFILE\src\lyra"
@@ -610,7 +610,7 @@ provider loaded. This is **explicit binding**, not transparent loader emulation.
 
 - Ordinary C calls only; interposition, explicit symbol versions, weak/ordinal/
   delay-load imports and cross-image forwarding/reexports are unsupported.
-- With Rust 1.100.0, Windows GNU/GNU LLVM imports remain unobfuscated, including
+- With Rust 1.100.1, Windows GNU/GNU LLVM imports remain unobfuscated, including
   `raw-dylib` bindings; the pass skips those declarations.
 - A missing export or wrong provider **terminates the process with exit code 127**.
   Binding failures can therefore occur when the call first executes.
