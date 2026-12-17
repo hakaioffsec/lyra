@@ -2513,6 +2513,86 @@ establishes source-reuse clearance for external files.
     qualification verifies pre-link IR passes followed by prepared static-LLVM
     LLD link-time optimization, which may still simplify some pre-link
     obfuscation patterns.
+- **Tier 27 — High-budget (24-call), adversarial-tooling (`unicorn`/`ctypes`/`z3`/`lldb`), multi-vendor, and post-full-LTO retention stress testing:**
+  - *Implementation (`scripts/eval_analysis_impact.py`,
+    `scripts/test_eval_analysis_impact.py`, `docs/cross-compiling.md`):*
+    1. **Post-full-LTO audit mode (`--lto`):** Compiles C/C++ witnesses with
+       `-flto=full` through `lyra cc` and links through `--full-lto-link`
+       prepared static-LLVM LLD (`ld64.lld`/`ld.lld`/`lld-link`), running the
+       exact same behavioral oracle, raw-artifact recovery probes, structural
+       disassembly audit, and blinded task export against post-LTO native
+       machine code.
+    2. **Adversarial shared-library export (`--export-shared-lib`):** Exports a
+       standalone blinded witness shared library (`.dylib`/`.so`/`.dll`) in
+       each blinded task packet alongside the object and executable so
+       adversarial evaluations can test concrete `ctypes` oracle execution,
+       `unicorn` ARM64 emulation, `z3`, and `lldb` directly on the obfuscated
+       code without leaking profile names or source paths.
+    3. **Cross-compilation guide (`docs/cross-compiling.md`):** Documents
+       empirically verified cross-compilation from macOS ARM64 with Zig (`zig
+       cc`/`zig c++`) targeting `x86_64-unknown-linux-musl` (static ELF with
+       `-C link-self-contained=no`, verified in Linux x86-64 Docker),
+       `x86_64-unknown-linux-gnu` (glibc-pinned ELF, verified in Linux x86-64
+       Docker), and `x86_64-pc-windows-gnullvm` (pure UCRT PE32+ with zero
+       VC++/MinGW DLL dependencies), plus `cross` (`cross-rs`) container setups.
+  - *30-profile native vs. post-full-LTO retention audit (`protocol`, Darwin
+    arm64, `ld64.lld`, seed 42):*
+    - Across all 30 individual and composed profiles, post-LTO `static_recovery`
+      matched native **30/30 (`0` regressions)**: zero string, `K_TBL`, magic
+      constant, or indirect-branch collapse under full-LTO optimization.
+    - Composed witness instruction retention post-LTO vs. native:
+      `preset-balanced` `3,012 / 2,955` (`101.9%`, `20.33 ms` vs `19.66 ms`),
+      `preset-balanced-vm` `9,723 / 10,434` (`93.2%`, `23.88 ms` vs `17.42 ms`),
+      `preset-vm-hardened` `15,333 / 16,696` (`91.8%`, `516.52 ms` vs `512.56 ms`),
+      `max-nonlinear` `15,408 / 16,769` (`91.9%`, `524.06 ms` vs `519.42 ms`);
+      all four retain `0/1` strings, `hidden` `K_TBL`, and `0/4` magic on
+      `preset-vm-hardened` and `max-nonlinear`.
+  - *Blinded 24-call adversarial-tooling stress test (`python3` + `unicorn` +
+    `ctypes` + `z3` + `lldb` + `llvm-objdump`, standalone `.dylib`, seed 42):*
+    - **Flagship `openai-codex/gpt-6.3-astra` (70 questions, `14/14`
+      `st=SUCCESS`, 540s/variant cap):**
+      - `protocol` native (`30q`): `19/30` (`plain 5/5`, `no-passes 5/5`,
+        `preset-balanced 2/5`, `preset-balanced-vm 3/5`,
+        `preset-vm-hardened 2/5`, `max-nonlinear 2/5`).
+      - `protocol --lto` (`20q`, 4 obf presets): `9/20` (`preset-balanced 2/5`,
+        `preset-balanced-vm 2/5`, `preset-vm-hardened 3/5`,
+        `max-nonlinear 2/5`) — matching native resistance post-LTO.
+      - `cpp17` native (`20q`, 4 obf presets): `10/20` (`preset-balanced 2/5`,
+        `preset-balanced-vm 3/5`, `preset-vm-hardened 3/5`,
+        `max-nonlinear 2/5`).
+      - **Aggregate across all 12 obfuscated variants (`60q`): `28/60`
+        (`46.7%`)** — **RSA-512 point functions (`q_canary_label`,
+        `q_cmd_tag_hex`) held `0/24` (`0.0%`)** even under 3× tool-call budget
+        and batch-GCD / Fermat primality probes; `q_ktbl7_hex`/`q_ctbl6_hex`
+        held `8/12` (`33.3%` recovery); `q_oracle_hex` (`12/12`) via direct
+        `ctypes` black-box execution; **`q_dynamic_hex` broke `12/12`
+        (`100%`)** under concrete `unicorn` emulation.
+    - **Cross-vendor `anthropic/claude-opus-4-6` (`protocol` native, `30q`,
+      24-call / 900s wall-clock cap):** `10/30` — solved both controls cleanly
+      (`plain 5/5` in 11 calls, `no-passes 5/5` in 16 calls) and exhausted the
+      900s wall-clock cap (`TIMEOUT`) on all four obfuscated variants (reported
+      as timeout exhaustion under the 900s budget, not proof of zero
+      vulnerability).
+    - **Cross-vendor `agy/gemini-4-neon` (`30q`) & `agy/gemini-4-carbon`
+      (`plain` probe):** refused binary reverse engineering on all variants
+      including un-obfuscated `plain` (`0/5`, `<conceptual_placeholder>`);
+      recorded as vendor policy refusal rather than obfuscation resistance.
+  - *Forensic breakpoints identified for Tier 28:*
+    1. Dynamic equality (`q_dynamic_hex`) inside `proto_dynamic_handshake` and
+       `cpp17_dynamic_handshake` exposed `LA64 ^ LB64 == expected` in registers
+       prior to limb splitting, and `virtualization.cpp`'s `InitDynMaskState()`
+       XORed `CurStepVal` with `RegSaltVal` (cancelling `RegSaltVal` on single-
+       `SuperDag` functions), enabling 2-run `unicorn` differential recovery.
+    2. VM register encoding used `XorM = trunc(BNT)`, letting a single hook on
+       `FinishWriteX` XOR `EncV ^ BNT` when `BNT` was still live.
+    3. Native `proto_cipher_round` / `cpp17_cipher_round` kept `seed ^ TBL[idx]`
+       in a callee-saved register at the loop header when not virtualized.
+  - *Evidence limits:* 24-call adversarial results demonstrate that RSA-512
+    point functions resist concrete emulation and symbolic tooling within 24
+    calls, while black-box oracle execution (`ctypes`) and dynamic white-box
+    register hooking (`unicorn`) remain effective against un-hardened dynamic
+    equalities and native loop bodies. Opus obfuscated results reflect 900s
+    timeout exhaustion, and Gemini results reflect vendor refusal.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

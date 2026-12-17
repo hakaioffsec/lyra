@@ -1140,8 +1140,108 @@ def run_mba_o3_probe(lyra_bin: Path, llvm_bin: Path, out_dir: Path, seed: int, e
     return results
 
 
+def resolve_lld_bin(llvm_bin: Path, system: str | None = None) -> Path:
+    """Resolve the prepared SDK's LLD binary matching the current host platform."""
+    host_sys = system or platform.system()
+    if host_sys == "Darwin":
+        name = "ld64.lld"
+    elif host_sys == "Windows":
+        name = "lld-link.exe"
+    else:
+        name = "ld.lld"
+    lld_path = llvm_bin / name
+    if not lld_path.is_file():
+        raise RuntimeError(
+            f"Full-LTO evaluation requires prepared SDK linker {lld_path}; "
+            "prepare the SDK with scripts/build_llvm.py --with-lld"
+        )
+    return lld_path
+
+
+def _extract_post_lto_object(pdir: Path, exe_path: Path, dst_obj: Path,
+                             system: str | None = None) -> Path:
+    """Locate the native post-LTO object emitted by LLD and copy it to `dst_obj`."""
+    host_sys = system or platform.system()
+    candidates: list[Path] = []
+    if host_sys == "Darwin":
+        lto_dir = pdir / "lto_objs"
+        if lto_dir.is_dir():
+            candidates = sorted(p for p in lto_dir.iterdir() if p.is_file() and p.suffix == ".o")
+        elif lto_dir.is_file():
+            candidates = [lto_dir]
+    elif host_sys == "Windows":
+        candidates = sorted(pdir.glob("*.lto.obj"))
+    else:
+        candidates = sorted(pdir.glob(f"{exe_path.name}.*.lto.o"))
+        if not candidates:
+            candidates = sorted(pdir.glob(f"{exe_path.name}.lto.o"))
+        if not candidates:
+            candidates = sorted(pdir.glob("*.lto.o"))
+    if len(candidates) != 1:
+        raise RuntimeError(
+            f"Expected exactly 1 post-LTO native object in {pdir}, found {candidates}"
+        )
+    shutil.copy2(candidates[0], dst_obj)
+    return dst_obj
+
+
+def _build_blinded_shared_lib(
+    vid: str,
+    entry: dict,
+    tasks_dir: Path,
+    suite: str,
+    clang_bin: Path,
+    clangxx_bin: Path,
+    rust_native_libs: list[str],
+    out_dir: Path,
+    env: dict,
+) -> Path:
+    """Link ONLY the witness object/archive (never driver.o) into a blinded shared library."""
+    host_sys = platform.system()
+    if host_sys == "Darwin":
+        ext = ".dylib"
+    elif host_sys == "Windows":
+        ext = ".dll"
+    else:
+        ext = ".so"
+    shlib_path = tasks_dir / f"{vid}{ext}"
+    cc_bin = clangxx_bin if suite == "cpp17" else clang_bin
+    cmd: list[object] = [cc_bin, "-shared"]
+    if host_sys == "Darwin":
+        # Strip N_OSO / STABS debug map entries so archive/object paths (which
+        # contain profile directory names) never leak into blinded dylibs.
+        cmd.extend([f"-Wl,-install_name,@rpath/{shlib_path.name}", "-Wl,-S"])
+    elif host_sys != "Windows":
+        cmd.extend([f"-Wl,-soname,{shlib_path.name}", "-Wl,--strip-debug"])
+    if suite == "rust":
+        archive_path = Path(entry["artifacts"]["archive"])
+        if host_sys == "Darwin":
+            cmd.extend([f"-Wl,-force_load,{archive_path}", *rust_native_libs])
+        elif host_sys == "Windows":
+            cmd.extend([f"-Wl,/WHOLEARCHIVE:{archive_path}", *rust_native_libs])
+        else:
+            cmd.extend(["-Wl,--whole-archive", archive_path, "-Wl,--no-whole-archive", *rust_native_libs])
+    else:
+        cmd.append(Path(entry["artifacts"]["object"]))
+    cmd.extend(["-o", shlib_path])
+    run_cmd(cmd, env=env)
+    raw = shlib_path.read_bytes()
+    out_marker = str(out_dir).encode("utf-8")
+    if out_marker in raw:
+        raise RuntimeError(f"Blinding violation: {out_dir} leaked into {shlib_path}")
+    for forbidden in (b"preset-balanced", b"preset-vm-hardened", b"max-nonlinear", b"no-passes"):
+        if forbidden in raw:
+            raise RuntimeError(f"Blinding violation: profile label {forbidden!r} leaked into {shlib_path}")
+    return shlib_path
+
+
 def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
-                         suite: str | None = None) -> dict:
+                         suite: str | None = None,
+                         export_shared_lib: bool = False,
+                         clang_bin: Path | None = None,
+                         clangxx_bin: Path | None = None,
+                         rust_native_libs: list[str] | None = None,
+                         env: dict | None = None) -> dict:
     """Export label-blinded analysis task packets and a separate private answer key."""
     effective_suite = suite or report.get("suite", "default")
     if effective_suite not in SUITES:
@@ -1453,6 +1553,16 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
             "disassembly": "\n".join(sanitized_lines),
             "data_sections": "\n".join(data_lines),
         }
+        shlib_path = None
+        if export_shared_lib:
+            if clang_bin is None or clangxx_bin is None:
+                raise ValueError("export_shared_lib requires clang_bin and clangxx_bin")
+            shlib_path = _build_blinded_shared_lib(
+                vid, entry, tasks_dir, effective_suite,
+                clang_bin, clangxx_bin, rust_native_libs or [], out_dir,
+                env or dict(os.environ),
+            )
+            packet["shared_lib_filename"] = shlib_path.name
         packet_path = tasks_dir / f"{vid}.json"
         packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
         answer_key["variants"][vid] = {
@@ -1460,7 +1570,10 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
             "runtime_ratio_vs_no_pass": entry.get("runtime_ratio_vs_no_pass"),
             "text_ratio_vs_no_pass": entry.get("text_ratio_vs_no_pass"),
         }
-        manifest.append({"variant_id": vid, "packet": str(packet_path)})
+        manifest_entry = {"variant_id": vid, "packet": str(packet_path)}
+        if shlib_path is not None:
+            manifest_entry["shared_lib"] = str(shlib_path)
+        manifest.append(manifest_entry)
 
     key_path = out_dir / "private_answer_key.json"
     key_path.write_text(json.dumps(answer_key, indent=2) + "\n", encoding="utf-8")
@@ -1566,13 +1679,20 @@ def _extract_rust_witness_object(archive_path: Path, crate_name: str = "lyra_rus
 
 def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
-                      export_tasks: bool, suite: str = "default") -> dict:
+                      export_tasks: bool, suite: str = "default",
+                      lto: bool = False,
+                      export_shared_lib: bool = False) -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if lto and suite == "rust":
+        raise ValueError("Full-LTO evaluation is only supported for C/C++ suites, not 'rust'")
+    if export_shared_lib and not export_tasks:
+        raise ValueError("--export-shared-lib requires --export-tasks")
     if _is_overlapping_path(out_dir, ROOT) or _is_overlapping_path(out_dir, FIXTURE_DIR):
         raise RuntimeError(f"Output directory must stay outside repository/fixture trees: {out_dir}")
     if out_dir.exists():
         raise RuntimeError(f"Output directory must not already exist: {out_dir}")
+    lld_bin = resolve_lld_bin(llvm_bin) if lto else None
     out_dir.mkdir(parents=True)
 
     clang_bin = llvm_bin / ("clang" + EXE)
@@ -1639,6 +1759,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         sym_dump_path = pdir / "heldout.syms.txt"
         reloc_dump_path = pdir / "heldout.relocs.txt"
 
+        archive_path: Path | None = None
         if suite == "rust":
             archive_name = "lyra_rust_witness.lib" if os.name == "nt" else "liblyra_rust_witness.a"
             archive_path = pdir / archive_name
@@ -1664,22 +1785,55 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
             cc_std = "-std=c++17" if is_cpp else "-std=c11"
-            if flags is None:
-                _, _, compile_s = run_cmd(
-                    [cc_bin, "-O2", cc_std, *pic_flags, "-c",
-                     fixture_src, "-o", obj_path],
-                    env=env,
-                )
+            if lto:
+                bc_path = pdir / "heldout.bc.o"
+                if flags is None:
+                    _, _, compile_s = run_cmd(
+                        [cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                         fixture_src, "-o", bc_path],
+                        env=env,
+                    )
+                else:
+                    _, _, compile_s = run_cmd(
+                        [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
+                         cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                         fixture_src, "-o", bc_path],
+                        env=env,
+                    )
+                host_sys = platform.system()
+                link_cmd: list[object] = [
+                    lyra_bin, "cc", "--full-lto-link", "--",
+                    cc_bin, "-flto=full", "-fuse-ld=lld",
+                ]
+                if host_sys != "Windows":
+                    link_cmd.append(f"--ld-path={lld_bin}")
+                if host_sys == "Darwin":
+                    link_cmd.append(f"-Wl,-object_path_lto,{pdir / 'lto_objs'}")
+                elif host_sys == "Windows":
+                    link_cmd.append("-Wl,/lldsavetemps")
+                else:
+                    link_cmd.append("-Wl,--save-temps")
+                link_cmd.extend([bc_path, driver_obj, "-o", exe_path])
+                _, _, link_s = run_cmd(link_cmd, env=env)
+                compile_s += link_s
+                _extract_post_lto_object(pdir, exe_path, obj_path)
             else:
-                _, _, compile_s = run_cmd(
-                    [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
-                     cc_bin, "-O2", cc_std, *pic_flags, "-c",
-                     fixture_src, "-o", obj_path],
-                    env=env,
-                )
+                if flags is None:
+                    _, _, compile_s = run_cmd(
+                        [cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                         fixture_src, "-o", obj_path],
+                        env=env,
+                    )
+                else:
+                    _, _, compile_s = run_cmd(
+                        [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
+                         cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                         fixture_src, "-o", obj_path],
+                        env=env,
+                    )
 
-            run_cmd([cc_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
-                    env=env)
+                run_cmd([cc_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
+                        env=env)
 
         disasm_out, _, _ = run_cmd(
             [objdump_bin, "--disassemble", "--reloc", "--show-all-symbols", str(obj_path)],
@@ -1753,6 +1907,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 "data_sections": str(data_dump_path),
                 "symbol_table": str(sym_dump_path),
                 "relocations": str(reloc_dump_path),
+                **({"archive": str(archive_path)} if archive_path is not None else {}),
             },
         }
 
@@ -1782,6 +1937,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     report = {
         "schema": 1,
         "suite": suite,
+        "lto": lto,
         "host": {
             "system": platform.system(),
             "machine": platform.machine(),
@@ -1795,7 +1951,12 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         "limitations": LIMITATIONS,
     }
     if export_tasks:
-        report["blinded_export"] = export_blinded_tasks(report, out_dir, seed, suite=suite)
+        report["blinded_export"] = export_blinded_tasks(
+            report, out_dir, seed, suite=suite,
+            export_shared_lib=export_shared_lib,
+            clang_bin=clang_bin, clangxx_bin=clangxx_bin,
+            rust_native_libs=rust_native_libs, env=env,
+        )
 
     (out_dir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -1810,7 +1971,7 @@ def format_markdown_summary(report: dict) -> str:
         "",
         f"- Host: `{report['host']['system']} {report['host']['machine']}`",
         f"- Clang: `{report['host']['clang_version']}`",
-        f"- Suite: `{report.get('suite', 'default')}` | Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
+        f"- Suite: `{report.get('suite', 'default')}` | Mode: `{'full-LTO' if report.get('lto') else 'native'}` | Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
         "",
         "## Static Artifact Recovery, Structure & Runtime Cost",
         "",
@@ -1861,8 +2022,12 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
                         help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), or 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture)")
+    parser.add_argument("--lto", action="store_true",
+                        help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
+    parser.add_argument("--export-shared-lib", action="store_true",
+                        help="With --export-tasks, also export a standalone blinded witness shared library (without driver/oracle) for dynamic/debugger evaluation")
     parser.add_argument("--grade-responses", type=Path,
                         help="Grade a recorded analyst/LLM responses JSON file")
     parser.add_argument("--answer-key", type=Path,
@@ -1882,7 +2047,8 @@ def main():
     report = evaluate_profiles(
         args.lyra.resolve(), llvm_bin, args.output.resolve(),
         args.profiles, args.seed, args.runs, args.export_tasks,
-        suite=args.suite,
+        suite=args.suite, lto=args.lto,
+        export_shared_lib=args.export_shared_lib,
     )
     print(format_markdown_summary(report))
     return 0

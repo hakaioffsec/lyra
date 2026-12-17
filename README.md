@@ -111,6 +111,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 - [docs/building.md](docs/building.md): Preparing the patched LLVM 23.1.6 SDK (`--base-prefix`, full source, `--with-lld` for full LTO) and building Lyra on Linux, macOS, and Windows.
 - [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cc`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
+- [docs/cross-compiling.md](docs/cross-compiling.md): Cross-compiling Rust, C, and C++ targets (`linux-musl`, `linux-gnu`, `windows-gnullvm`) using Zig or `cross` containers.
 - [docs/passes.md](docs/passes.md): All 19 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.
 - [AGENTS.md](AGENTS.md): Maintainer invariants, budgets, and qualification matrices.
 - [ROADMAP.md](ROADMAP.md): Measured corpus benchmarks, held-out evaluations, evidence limits, and roadmap.
