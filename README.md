@@ -74,16 +74,44 @@ All passes are off by default. Use `--help`, `lyra cc --help`, `lyra cmake --hel
 | `balanced` | Low-overhead default hardening across data, CFG, MBA, constants, and symbols (no VM or flattening). |
 | `balanced-vm` | Adds opaque-dispatch VM on loop-free/cold functions (`--vm-skip-loops`) while keeping hot loops native. |
 | `vm-hardened` | Focused opaque-dispatch VM hardening (including eligible loop functions), array/string encoding, and RSA-512 constant/comparison blinding. |
-| `max-advanced` | Full 17-pass non-import stack with linear `--mba-advanced`. |
-| `max-nonlinear` | Full 17-pass non-import stack with nonlinear polynomial `--mba-nonlinear`. |
+| `max-advanced` | Full 18-pass non-import stack with linear `--mba-advanced`. |
+| `max-nonlinear` | Full 18-pass non-import stack with nonlinear polynomial `--mba-nonlinear`. |
 
-Presets work across Cargo, `lyra cc`, `lyra cmake`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`. See [docs/passes.md](docs/passes.md) for the exact pass list and pipeline order.
+Presets work across Cargo, `lyra cc`, `lyra cmake`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`.
+
+## Passes
+
+All 19 opt-in IR passes run in fixed order (off by default); see [docs/passes.md](docs/passes.md) for modifiers, VM options, supported subsets, and contracts.
+
+| Flag | Summary |
+|---|---|
+| `--import-obfuscate` | Resolve explicitly mapped C imports at runtime through an anchor provider (`--import-map`). |
+| `--array-encode` | Keep eligible constant integer tables encoded (`--array-encode-indexed` adds permutation and split-share fusion). |
+| `--string-enc` | Encrypt eligible byte and selected wide strings (startup, `--string-lazy`, or `--string-stack`). |
+| `--virtualize` | Compile bounded functions to private bytecode (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`). |
+| `--function-clone` | Split local calls between an original function and an MBA-diversified clone. |
+| `--function-merge` | Merge compatible local functions behind a seeded dispatcher (`--function-merge-heterogeneous`). |
+| `--arg-encode` | Bijectively encode scalar arguments and returns across local calls (`--arg-pack`). |
+| `--block-outline` | Outline eligible single-block or acyclic multi-block regions into helper functions. |
+| `--block-duplicate` | Duplicate eligible multi-predecessor merge blocks with MBA diversification. |
+| `--opaque-predicates` | Guard branches with known-outcome predicates (`--opaque-predicates-coupled`). |
+| `--control-flow-flatten` | Route eligible functions and switches through a state dispatcher (`--flatten-keyed`, `--flatten-distributed`). |
+| `--shuffle-blocks` | Shuffle non-entry blocks (`--shuffle-layout` also shuffles module order and pure SSA scheduling). |
+| `--indirect-branch` | Route branches and switches through encoded block-address tables. |
+| `--indirect-global` | Route local data references through immutable pointer tables (`--indirect-global-extended`). |
+| `--indirect-call` | Load local call targets from an encoded pointer table. |
+| `--gep-offset` | Encode nonzero structure/array offsets (`--gep-dynamic` adds dynamic strides). |
+| `--mba` / `--mba-advanced` / `--mba-nonlinear` | Mutually exclusive fixed, linear truth-table, or polynomial MBA substitution. |
+| `--constant-blind` | Blind integer literals (`--constant-blind-fp` for floats, `--constant-blind-icmp` for RSA-512 comparisons/switches). |
+| `--opaque-symbols` | Rename eligible internal symbols and Lyra block labels to neutral seeded identifiers. |
+
+Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--randomize-section-names`, `--jitter-section-sizes`.
 
 ## Documentation
 
 - [docs/building.md](docs/building.md): Preparing the patched LLVM 23.1.6 SDK (`--base-prefix`, full source, `--with-lld` for full LTO) and building Lyra on Linux, macOS, and Windows.
 - [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cc`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
-- [docs/passes.md](docs/passes.md): All 18 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.
+- [docs/passes.md](docs/passes.md): All 19 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.
 - [AGENTS.md](AGENTS.md): Maintainer invariants, budgets, and qualification matrices.
 - [ROADMAP.md](ROADMAP.md): Measured corpus benchmarks, held-out evaluations, evidence limits, and roadmap.
 - [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

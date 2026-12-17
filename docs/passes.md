@@ -9,8 +9,8 @@ All IR passes are **off by default** and run in the fixed order below. Unsupport
 | `balanced` | Low-overhead default hardening (no VM or flattening) | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), `--function-clone`, `--function-merge-heterogeneous`, `--arg-pack`, `--block-outline`, `--opaque-predicates-coupled`, `--shuffle-layout`, `--indirect-global-extended`, `--indirect-call`, `--gep-dynamic`, `--mba-advanced`, `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
 | `balanced-vm` | Loop-safe VM + balanced native hardening | Adds `--virtualize` (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`) to `balanced`, keeping natural CFG loops and transitive in-loop callees native |
 | `vm-hardened` | Focused opaque-dispatch VM hardening | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), full `--virtualize` stack (including loop-containing eligible functions), `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
-| `max-advanced` | Full non-import stack with linear MBA | All 17 non-import passes with `--mba-advanced`, `--string-lazy`, and full VM/flattening stack |
-| `max-nonlinear` | Full non-import stack with nonlinear polynomial MBA | All 17 non-import passes with `--mba-nonlinear`, `--string-lazy`, and full VM/flattening stack |
+| `max-advanced` | Full non-import stack with linear MBA | All 18 non-import passes with `--mba-advanced`, `--string-lazy`, and full VM/flattening stack |
+| `max-nonlinear` | Full non-import stack with nonlinear polynomial MBA | All 18 non-import passes with `--mba-nonlinear`, `--string-lazy`, and full VM/flattening stack |
 
 Built-in presets compose additively with `--include-function`, `--exclude-function`, `--profile`, and `--import-obfuscate`.
 
