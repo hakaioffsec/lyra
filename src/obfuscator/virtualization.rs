@@ -581,7 +581,7 @@ fn transform_with_all_options(
                             stats.unfused_bytecode_records
                                 >= stats.bytecode_records + stats.superinstructions
                                 && stats.unfused_bytecode_records
-                                    <= stats.bytecode_records + stats.superinstructions * 25
+                                    <= stats.bytecode_records + stats.superinstructions * 26
                         } else {
                             stats.unfused_bytecode_records
                                 == stats.bytecode_records + stats.superinstructions
@@ -4805,8 +4805,8 @@ entry:
             "missing register encode: {pure_ir}"
         );
         assert!(
-            pure_ir.contains("vm.reg.dec"),
-            "missing register decode: {pure_ir}"
+            pure_ir.contains("vm.rm.rdec") || pure_ir.contains("vm.reg.dec"),
+            "missing masked register decode: {pure_ir}"
         );
         assert!(
             !pure_ir.contains("llvm.memset"),
@@ -6239,6 +6239,20 @@ exit:
                 %out = add i32 %s1, %r3
                 ret i32 %out
             }
+
+            define i32 @commit_probe(i32 %x, i32 %n) nounwind {
+            entry:
+                br label %loop
+            loop:
+                %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+                %acc = phi i32 [ %x, %entry ], [ %nacc, %loop ]
+                %nacc = xor i32 %acc, %i
+                %ni = add i32 %i, 1
+                %done = icmp uge i32 %ni, %n
+                br i1 %done, label %exit, label %loop
+            exit:
+                ret i32 %nacc
+            }
         "#;
         let context = Context::create();
         let plain_mod = parse(&context, ir);
@@ -6259,7 +6273,7 @@ exit:
                     true,
                 )
                 .unwrap();
-                assert_eq!(stats.functions, 1);
+                assert_eq!(stats.functions, 2);
                 let text = obf_mod.print_to_string().to_string();
                 assert!(
                     text.contains("vm.cb.a"),
@@ -7993,6 +8007,385 @@ exit:
                 assert_eq!(obf_fn.call(a, expected), 1);
                 assert_eq!(obf_fn.call(a, expected ^ 1), 0);
                 assert_eq!(obf_fn.call(a, expected ^ (1u64 << 32)), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier24_superdagret_and_zero_const_lean_eq_execute() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+        let ir = r#"
+define i64 @leaf_step_pure(i64 noundef %state, i64 noundef %input) nounwind memory(none) {
+entry:
+  %sum = add i64 %input, %state
+  %rot = call i64 @llvm.fshl.i64(i64 %input, i64 %input, i64 17)
+  %mix = xor i64 %sum, %rot
+  %bit = and i64 %mix, 1
+  %is0 = icmp eq i64 %bit, 0
+  br i1 %is0, label %even, label %odd
+
+even:
+  %e0 = mul i64 %mix, -7046029288634856825
+  %e1 = call i64 @llvm.fshl.i64(i64 %state, i64 %state, i64 23)
+  %e2 = xor i64 %e0, %e1
+  br label %join
+
+odd:
+  %o0 = add i64 %mix, 3335678366873096957
+  %o1 = call i64 @llvm.fshl.i64(i64 %state, i64 %state, i64 53)
+  %o2 = xor i64 %o0, %o1
+  br label %join
+
+join:
+  %sel = phi i64 [ %e2, %even ], [ %o2, %odd ]
+  %tail = xor i64 %input, -6884282663029611473
+  %out = add i64 %sel, %tail
+  ret i64 %out
+}
+
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert_eq!(
+                st.bytecode_records, 1,
+                "single-block leaf after if-conversion should fuse into 1 SuperDagRet record"
+            );
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("leaf_step_pure")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("vm.super.dagret:") && fn_ir.contains("vm.ret.tag"),
+                "expected SuperDagRet with TagCell return enforcement:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.bij.pa")
+                    && fn_ir.contains("vm.bij.dbar")
+                    && fn_ir.contains("vm.bij.tgt"),
+                "expected lean blinded zero check inside SuperDagRet:\n{fn_ir}"
+            );
+            assert!(
+                !fn_ir.contains("vm.commit.") && !fn_ir.contains("llvm.memset"),
+                "SuperDagRet on memory(none) leaf must skip commit blocks and memset:\n{fn_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type StepFn = unsafe extern "C" fn(u64, u64) -> u64;
+                let ref_fn = plain_engine
+                    .get_function::<StepFn>("leaf_step_pure")
+                    .unwrap();
+                let obf_fn = obf_engine.get_function::<StepFn>("leaf_step_pure").unwrap();
+                let mut s = 0x1234_5678_9abc_def0u64;
+                for i in 0..64u64 {
+                    let inp = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let want = ref_fn.call(s, inp);
+                    let got = obf_fn.call(s, inp);
+                    assert_eq!(got, want, "mismatch at iter {i}");
+                    s = want;
+                }
+            }
+        }
+
+        // Verify x86-64 backend lowering of SuperDagRet + lean zero check.
+        let mut x64_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        x64_mod.set_triple(&triple);
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        transform_with_all_options(
+            &mut x64_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn vm_tier24_superload_prebinop_casts_gepcast_and_rmw_execute() {
+        let ir = r#"
+define i32 @table_and_rmw(ptr %tab, ptr %bytes, ptr %out, ptr %pos_ptr, i32 %idx, i32 %mask) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %cur = phi i32 [ %idx, %entry ], [ %next_cur, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %nacc, %loop ]
+  %ext_cur = zext i32 %cur to i64
+  %p0 = getelementptr inbounds i8, ptr %bytes, i64 %ext_cur
+  %b0 = load i8, ptr %p0, align 1
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %b1_32 = zext i8 %b1 to i32
+  %masked = and i32 %cur, %mask
+  %ext_m = zext i32 %masked to i64
+  %tptr = getelementptr inbounds i16, ptr %tab, i64 %ext_m
+  %tval = load i16, ptr %tptr, align 2
+  %next_cur = zext i16 %tval to i32
+  %idx1 = add i32 %i, 1
+  %ext_i1 = zext i32 %idx1 to i64
+  %bp = getelementptr inbounds i8, ptr %bytes, i64 %ext_i1
+  %bv = load i8, ptr %bp, align 1
+  %bv32 = zext i8 %bv to i32
+  %old_pos = load i64, ptr %pos_ptr, align 8
+  %new_pos = add i64 %old_pos, 1
+  store i64 %new_pos, ptr %pos_ptr, align 8
+  %out_p = getelementptr inbounds i8, ptr %out, i64 %old_pos
+  store i8 %b0, ptr %out_p, align 1
+  %s0 = add i32 %acc, %b1_32
+  %s1 = add i32 %s0, %bv32
+  %nacc = xor i32 %s1, %next_cur
+  %ni = add i32 %i, 1
+  %done = icmp eq i32 %ni, 6
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i32 %nacc
+}
+
+define i64 @rmw_blocked_by_store(ptr %a, ptr %b) nounwind {
+entry:
+  %v0 = load i64, ptr %a, align 8
+  store i64 99, ptr %b, align 8
+  %v1 = add i64 %v0, 1
+  store i64 %v1, ptr %a, align 8
+  ret i64 %v0
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2);
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("table_and_rmw")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("vm.super.gepc:")
+                    && fn_ir.contains("vm.super.rmw:")
+                    && fn_ir.contains("vm.super.load:")
+                    && fn_ir.contains("vm.super.loadi:"),
+                "expected SuperGepCast, SuperMemPostInc, SuperLoad, and SuperLoadImm:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.bij.pa") && fn_ir.contains("vm.bij.dbar"),
+                "expected lean in-loop small-const equality on loop exit:\n{fn_ir}"
+            );
+
+            let neg_ir = obf_mod
+                .get_function("rmw_blocked_by_store")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !neg_ir.contains("vm.super.rmw:"),
+                "intervening store must prevent SuperMemPostInc:\n{neg_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type TabFn =
+                    unsafe extern "C" fn(*const u16, *const u8, *mut u8, *mut u64, u32, u32) -> u32;
+                type AliasFn = unsafe extern "C" fn(*mut u64, *mut u64) -> u64;
+                let ref_tab = plain_engine.get_function::<TabFn>("table_and_rmw").unwrap();
+                let obf_tab = obf_engine.get_function::<TabFn>("table_and_rmw").unwrap();
+                let tab: [u16; 8] = [3, 5, 7, 1, 6, 2, 0, 4];
+                let bytes: [u8; 16] = [
+                    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                    0xee, 0xff, 0x10,
+                ];
+                let mut out_ref = [0u8; 8];
+                let mut out_obf = [0u8; 8];
+                let mut pos_ref = 0u64;
+                let mut pos_obf = 0u64;
+                let want = ref_tab.call(
+                    tab.as_ptr(),
+                    bytes.as_ptr(),
+                    out_ref.as_mut_ptr(),
+                    &mut pos_ref,
+                    2,
+                    7,
+                );
+                let got = obf_tab.call(
+                    tab.as_ptr(),
+                    bytes.as_ptr(),
+                    out_obf.as_mut_ptr(),
+                    &mut pos_obf,
+                    2,
+                    7,
+                );
+                assert_eq!(got, want);
+                assert_eq!(pos_obf, pos_ref);
+                assert_eq!(out_obf, out_ref);
+
+                // Aliasing pointers test: store 99 to *b aliases *a, so %v0 must stay old value
+                // and *a must become old+1 (not 100).
+                let ref_alias = plain_engine
+                    .get_function::<AliasFn>("rmw_blocked_by_store")
+                    .unwrap();
+                let obf_alias = obf_engine
+                    .get_function::<AliasFn>("rmw_blocked_by_store")
+                    .unwrap();
+                let mut a_ref = 10u64;
+                let mut a_obf = 10u64;
+                assert_eq!(
+                    obf_alias.call(&mut a_obf, &mut a_obf),
+                    ref_alias.call(&mut a_ref, &mut a_ref)
+                );
+                assert_eq!(a_obf, a_ref);
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier24_loop_priority_copy_coalescing_eliminates_hot_loop_copies() {
+        let ir = r#"
+define i32 @hot_chain_vs_cold_update(ptr %buf, i32 %n, i32 %init_best) nounwind {
+entry:
+  br label %head
+
+head:
+  %best = phi i32 [ %init_best, %entry ], [ %best_next, %tail ]
+  %i = phi i32 [ 0, %entry ], [ %i_next, %tail ]
+  %tag = phi i8 [ 7, %entry ], [ %tag_next, %tail ]
+  %ie = zext i32 %i to i64
+  %p = getelementptr inbounds i8, ptr %buf, i64 %ie
+  %b = load i8, ptr %p, align 1
+  %m0 = icmp eq i8 %b, %tag
+  br i1 %m0, label %check_cand, label %tail
+
+check_cand:
+  %cand = add i32 %i, 3
+  %better = icmp sgt i32 %cand, %best
+  br i1 %better, label %update, label %tail
+
+update:
+  %new_tag = xor i8 %tag, 5
+  br label %tail
+
+tail:
+  %best_next = phi i32 [ %best, %head ], [ %best, %check_cand ], [ %cand, %update ]
+  %tag_next = phi i8 [ %tag, %head ], [ %tag, %check_cand ], [ %new_tag, %update ]
+  %i_next = add i32 %i, 1
+  %done = icmp uge i32 %i_next, %n
+  br i1 %done, label %exit, label %head
+
+exit:
+  ret i32 %best_next
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type ChainFn = unsafe extern "C" fn(*const u8, u32, i32) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<ChainFn>("hot_chain_vs_cold_update")
+                    .unwrap();
+                let obf_fn = obf_engine
+                    .get_function::<ChainFn>("hot_chain_vs_cold_update")
+                    .unwrap();
+                let buf: [u8; 16] = [1, 2, 7, 4, 2, 6, 7, 8, 2, 7, 10, 11, 2, 13, 7, 15];
+                for &(n, init) in &[(1u32, 0i32), (8, 0), (16, 0), (16, 10), (16, 100)] {
+                    assert_eq!(
+                        obf_fn.call(buf.as_ptr(), n, init),
+                        ref_fn.call(buf.as_ptr(), n, init),
+                        "mismatch for n={n}, init={init}"
+                    );
+                }
             }
         }
     }

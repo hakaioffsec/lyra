@@ -606,6 +606,40 @@ bool foldedConstICmpOperand(const Instruction &I, unsigned Operand,
   return ThisC != nullptr && OtherC == nullptr;
 }
 
+bool sameMemInstForSuper(const Instruction &A, const Instruction &B) {
+  if (!A.isSameOperationAs(&B) ||
+      A.getRawSubclassOptionalData() != B.getRawSubclassOptionalData())
+    return false;
+  if (const auto *AL = dyn_cast<LoadInst>(&A)) {
+    const auto &BL = cast<LoadInst>(B);
+    return AL->getAlign() == BL.getAlign() &&
+           AL->isVolatile() == BL.isVolatile() &&
+           AL->isAtomic() == BL.isAtomic() &&
+           AL->getOrdering() == BL.getOrdering() &&
+           AL->getSyncScopeID() == BL.getSyncScopeID() &&
+           AL->getPointerAddressSpace() == BL.getPointerAddressSpace();
+  }
+  if (const auto *AS = dyn_cast<StoreInst>(&A)) {
+    const auto &BS = cast<StoreInst>(B);
+    return AS->getAlign() == BS.getAlign() &&
+           AS->isVolatile() == BS.isVolatile() &&
+           AS->isAtomic() == BS.isAtomic() &&
+           AS->getOrdering() == BS.getOrdering() &&
+           AS->getSyncScopeID() == BS.getSyncScopeID() &&
+           AS->getPointerAddressSpace() == BS.getPointerAddressSpace();
+  }
+  if (const auto *AG = dyn_cast<GetElementPtrInst>(&A)) {
+    const auto &BG = cast<GetElementPtrInst>(B);
+    if (AG->getSourceElementType() != BG.getSourceElementType())
+      return false;
+    for (unsigned N = 0; N != AG->getNumOperands(); ++N)
+      if (fixedOperand(*AG, N) && AG->getOperand(N) != BG.getOperand(N))
+        return false;
+    return true;
+  }
+  return true;
+}
+
 bool sameOperation(const Instruction &A, const Instruction &B,
                    bool FoldConstICmp = false) {
   if (!A.isSameOperationAs(&B) ||
@@ -647,7 +681,8 @@ enum class Kind {
   Operation, Copy, CopyJump, Copy2, Copy2Jump, Copy3, Copy3Jump, Jump, Branch,
   SwitchCase, SwitchCasePf, SwitchDense, Return, Unreachable,
   SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore, SuperLoadImm,
-  SuperStoreImm, SuperLoadBranch, SuperLoad2Branch, SuperDag, SuperDagBranch
+  SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
+  SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet
 };
 struct DagOp {
   Instruction *Inst = nullptr;
@@ -740,6 +775,9 @@ struct Handler {
   Type *Ty3 = nullptr;
   uint32_t Opcode = 0;
   Instruction *Second = nullptr;
+  Instruction *PreBinOp = nullptr;
+  Instruction *PreCast = nullptr;
+  Instruction *PostCast = nullptr;
   unsigned Forward = 0;
   uint32_t LoadAlign = 1;
   bool DiversifyFirst = false;
@@ -786,13 +824,31 @@ struct Plan {
   SmallVector<AllocaInst *, 8> Allocas;
   std::vector<Handler> Handlers;
   std::vector<Record> Records;
+  SmallVector<uint8_t, 64> RecordDepth;
+  uint8_t CurrentLoopDepth = 0;
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
   SmallVector<SwitchPfEntry, 8> SwitchPfEntries;
+  struct FusionSite {
+    unsigned HandlerIdx = 0;
+    Instruction *First = nullptr;
+    Instruction *PreBinOp = nullptr;
+    Instruction *PreCast = nullptr;
+    Instruction *PostCast = nullptr;
+  };
+  struct MemPostIncSite {
+    unsigned HandlerIdx = 0;
+    LoadInst *Ld = nullptr;
+    Value *Ptr = nullptr;
+    int32_t Delta = 0;
+  };
   DenseMap<Instruction *, unsigned> FusionStarts;
   SmallPtrSet<Instruction *, 16> FusionSeconds;
   SmallPtrSet<const Instruction *, 32> FusionSkipped;
-  DenseMap<Instruction *, std::pair<unsigned, Instruction *>> FusionAtSecond;
+  SmallPtrSet<const Instruction *, 32> FusionNoReg;
+  DenseMap<Instruction *, FusionSite> FusionAtSecond;
+  DenseMap<const Instruction *, MemPostIncSite> MemPostIncRoots;
+  SmallPtrSet<const Instruction *, 32> MemPostIncSkipped;
   struct DagSite {
     unsigned HandlerIdx = 0;
     SmallVector<Value *, 3> Outputs;
@@ -807,6 +863,7 @@ struct Plan {
   };
   DenseMap<const Instruction *, DagSite> DagRoots;
   DenseMap<const Instruction *, DagSite> DagBranchRoots;
+  DenseMap<const Instruction *, DagSite> DagRetRoots;
   SmallPtrSet<const Instruction *, 32> DagSkipped;
   DenseMap<const Instruction *, LoadBranchSite> LoadBranchRoots;
   SmallPtrSet<const Instruction *, 32> LoadBranchSkipped;
@@ -1047,6 +1104,7 @@ struct Plan {
 
   unsigned append(unsigned H) {
     Records.push_back({H, {}});
+    RecordDepth.push_back(CurrentLoopDepth);
     return Records.size() - 1;
   }
 
@@ -1179,6 +1237,11 @@ struct Plan {
         Succs[RIdx].push_back(R.Words[2 + M + KLen]);
         break;
       }
+      case Kind::SuperDagRet: {
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          AddUse(H.Dag.InputTypes[K], R.Words[1 + K]);
+        break;
+      }
       case Kind::SuperLoadBranch:
         AddUse(H.Ty2, R.Words[1]);
         if (!foldedConstICmpOperand(*H.Source, 1 - H.Forward, FoldConstICmp))
@@ -1218,22 +1281,38 @@ struct Plan {
         Succs[RIdx].push_back(R.Words[5]);
         break;
       case Kind::SuperLoad:
-        SetDef(H.Second->getType(), R.Words[1]);
-        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            AddUse(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        SetDef(H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+               R.Words[1]);
+        if (H.PreBinOp) {
+          AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
+          AddUse(H.PreBinOp->getOperand(0)->getType(), R.Words[3]);
+          AddUse(H.PreBinOp->getOperand(1)->getType(), R.Words[4]);
+        } else {
+          for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+            if (!fixedOperand(*H.Source, O)) {
+              Type *OpTy = (O == 1 && H.PreCast)
+                               ? H.PreCast->getOperand(0)->getType()
+                               : H.Source->getOperand(O)->getType();
+              AddUse(OpTy, R.Words[2 + O]);
+            }
+        }
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
       case Kind::SuperStore:
         AddUse(cast<StoreInst>(H.Second)->getValueOperand()->getType(),
                R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            AddUse(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+          if (!fixedOperand(*H.Source, O)) {
+            Type *OpTy = (O == 1 && H.PreCast)
+                             ? H.PreCast->getOperand(0)->getType()
+                             : H.Source->getOperand(O)->getType();
+            AddUse(OpTy, R.Words[2 + O]);
+          }
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
       case Kind::SuperLoadImm:
-        SetDef(H.Second->getType(), R.Words[1]);
+        SetDef(H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+               R.Words[1]);
         AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
@@ -1241,6 +1320,17 @@ struct Plan {
         AddUse(cast<StoreInst>(H.Second)->getValueOperand()->getType(),
                R.Words[1]);
         AddUse(H.Source->getOperand(0)->getType(), R.Words[2]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::SuperGepCast:
+        SetDef(H.Second->getType(), R.Words[1]);
+        AddUse(H.Second->getOperand(0)->getType(), R.Words[2]);
+        AddUse(H.Source->getOperand(0)->getType(), R.Words[3]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      case Kind::SuperMemPostInc:
+        SetDef(H.Ty, R.Words[1]);
+        AddUse(H.Ty2, R.Words[2]);
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
       case Kind::Operation:
@@ -1394,7 +1484,7 @@ struct Plan {
               AddEdge(A, B);
         }
       }
-      SmallVector<std::pair<unsigned, unsigned>, 32> CopyPairs;
+      DenseMap<std::pair<unsigned, unsigned>, uint32_t> CopyWeights;
       for (size_t RIdx = 0; RIdx != NumRecs; ++RIdx) {
         const Record &R = Records[RIdx];
         const Handler &H = Handlers[R.HandlerIndex];
@@ -1404,13 +1494,19 @@ struct Plan {
              H.K == Kind::Copy3Jump);
         if (IsCopyRec) {
           size_t NumMoves = Defs[RIdx].size();
+          unsigned Depth =
+              RIdx < RecordDepth.size() ? static_cast<unsigned>(RecordDepth[RIdx]) : 0u;
+          uint32_t EdgeWeight = 1u << std::min(Depth, 4u);
           for (size_t M = 0; M != NumMoves; ++M) {
             auto [DP, D] = Defs[RIdx][M];
             auto [UP, S] = Uses[RIdx][M];
             if (DP != PoolIdx)
               continue;
-            if (UP == PoolIdx && D != S)
-              CopyPairs.push_back({D, S});
+            if (UP == PoolIdx && D != S) {
+              unsigned Lo = std::min(D, S);
+              unsigned Hi = std::max(D, S);
+              CopyWeights[{Lo, Hi}] += EdgeWeight;
+            }
             for (unsigned U = 0; U != N; ++U)
               if (LiveOut[RIdx].test(U) && !(UP == PoolIdx && U == S))
                 AddEdge(D, U);
@@ -1440,10 +1536,26 @@ struct Plan {
         }
       }
 
-      // Conservative Chaitin-Briggs copy coalescing: merge non-interfering
-      // copy-related registers (never merging constants or two pinned entry
-      // slots) before graph coloring so redundant PHI copies collapse to
-      // self-copies and disappear from hot loops.
+      // Loop-depth & frequency-weighted conservative Chaitin-Briggs copy
+      // coalescing: prioritize hot-loop PHI pairs over cold side-entry copies
+      // so inner loops never ping-pong registers across backedges.
+      struct WeightedCopy {
+        uint32_t Weight;
+        unsigned A;
+        unsigned B;
+      };
+      SmallVector<WeightedCopy, 32> CopyPairs;
+      CopyPairs.reserve(CopyWeights.size());
+      for (const auto &Entry : CopyWeights)
+        CopyPairs.push_back({Entry.second, Entry.first.first, Entry.first.second});
+      std::sort(CopyPairs.begin(), CopyPairs.end(),
+                [](const WeightedCopy &L, const WeightedCopy &R) {
+                  if (L.Weight != R.Weight)
+                    return L.Weight > R.Weight;
+                  if (L.A != R.A)
+                    return L.A < R.A;
+                  return L.B < R.B;
+                });
       std::vector<unsigned> Rep(N);
       for (unsigned S = 0; S != N; ++S)
         Rep[S] = S;
@@ -1454,9 +1566,9 @@ struct Plan {
         }
         return X;
       };
-      for (auto [A, B] : CopyPairs) {
-        unsigned RA = FindRep(A);
-        unsigned RB = FindRep(B);
+      for (const WeightedCopy &CP : CopyPairs) {
+        unsigned RA = FindRep(CP.A);
+        unsigned RB = FindRep(CP.B);
         if (RA == RB || Interfere[RA].test(RB))
           continue;
         if (IsConst.test(RA) || IsConst.test(RB))
@@ -1520,6 +1632,11 @@ struct Plan {
           R.Words[1 + M + K] = MapSlot(H.Dag.InputTypes[K], R.Words[1 + M + K]);
         break;
       }
+      case Kind::SuperDagRet: {
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          R.Words[1 + K] = MapSlot(H.Dag.InputTypes[K], R.Words[1 + K]);
+        break;
+      }
       case Kind::SuperLoadBranch:
         R.Words[1] = MapSlot(H.Ty2, R.Words[1]);
         if (!foldedConstICmpOperand(*H.Source, 1 - H.Forward, FoldConstICmp))
@@ -1552,23 +1669,42 @@ struct Plan {
           R.Words[3] = MapSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
         break;
       case Kind::SuperLoad:
-        R.Words[1] = MapSlot(H.Second->getType(), R.Words[1]);
-        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            R.Words[2 + O] =
-                MapSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        R.Words[1] = MapSlot(
+            H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+            R.Words[1]);
+        if (H.PreBinOp) {
+          R.Words[2] =
+              MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+          R.Words[3] =
+              MapSlot(H.PreBinOp->getOperand(0)->getType(), R.Words[3]);
+          R.Words[4] =
+              MapSlot(H.PreBinOp->getOperand(1)->getType(), R.Words[4]);
+        } else {
+          for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+            if (!fixedOperand(*H.Source, O)) {
+              Type *OpTy = (O == 1 && H.PreCast)
+                               ? H.PreCast->getOperand(0)->getType()
+                               : H.Source->getOperand(O)->getType();
+              R.Words[2 + O] = MapSlot(OpTy, R.Words[2 + O]);
+            }
+        }
         break;
       case Kind::SuperStore:
         R.Words[1] = MapSlot(
             cast<StoreInst>(H.Second)->getValueOperand()->getType(),
             R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            R.Words[2 + O] =
-                MapSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+          if (!fixedOperand(*H.Source, O)) {
+            Type *OpTy = (O == 1 && H.PreCast)
+                             ? H.PreCast->getOperand(0)->getType()
+                             : H.Source->getOperand(O)->getType();
+            R.Words[2 + O] = MapSlot(OpTy, R.Words[2 + O]);
+          }
         break;
       case Kind::SuperLoadImm:
-        R.Words[1] = MapSlot(H.Second->getType(), R.Words[1]);
+        R.Words[1] = MapSlot(
+            H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+            R.Words[1]);
         R.Words[2] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
         break;
       case Kind::SuperStoreImm:
@@ -1576,6 +1712,15 @@ struct Plan {
             cast<StoreInst>(H.Second)->getValueOperand()->getType(),
             R.Words[1]);
         R.Words[2] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        break;
+      case Kind::SuperGepCast:
+        R.Words[1] = MapSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] = MapSlot(H.Second->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] = MapSlot(H.Source->getOperand(0)->getType(), R.Words[3]);
+        break;
+      case Kind::SuperMemPostInc:
+        R.Words[1] = MapSlot(H.Ty, R.Words[1]);
+        R.Words[2] = MapSlot(H.Ty2, R.Words[2]);
         break;
       case Kind::Operation:
         if (!H.Source->getType()->isVoidTy())
@@ -1707,11 +1852,13 @@ struct Plan {
       return K == Kind::SuperDag || K == Kind::SuperBinary ||
              K == Kind::SuperSelect || K == Kind::SuperLoad ||
              K == Kind::SuperStore || K == Kind::SuperLoadImm ||
-             K == Kind::SuperStoreImm || K == Kind::Operation ||
+             K == Kind::SuperStoreImm || K == Kind::SuperGepCast ||
+             K == Kind::SuperMemPostInc || K == Kind::Operation ||
              K == Kind::Copy || K == Kind::Copy2 || K == Kind::Copy3;
     };
     std::vector<bool> RemoveRec(NumRecs, false);
     bool PrevFallsThrough = false;
+    int32_t PrevLiveIdx = -1;
     bool AnyRemovedOrJump = false;
     for (size_t RIdx = 0; RIdx != NumRecs; ++RIdx) {
       if (NoopTarget[RIdx] >= 0) {
@@ -1721,21 +1868,49 @@ struct Plan {
             RemoveRec[RIdx] = true;
           } else {
             PrevFallsThrough = true;
+            PrevLiveIdx = 0;
           }
         } else {
           if (!PrevFallsThrough && RIdx > 0) {
             RemoveRec[RIdx] = true;
           } else {
-            Record &R = Records[RIdx];
             uint32_t Tgt = ResolveTarget(static_cast<uint32_t>(NoopTarget[RIdx]));
-            R.Words.fill(0);
-            R.HandlerIndex = handler(Kind::Jump);
-            R.Words[2] = Tgt;
-            PrevFallsThrough = false;
+            bool FoldedIntoPrevCopy = false;
+            if (PrevLiveIdx >= 0) {
+              Record &PrevR = Records[static_cast<size_t>(PrevLiveIdx)];
+              const Handler PrevH = Handlers[PrevR.HandlerIndex];
+              if (PrevH.K == Kind::Copy) {
+                PrevR.HandlerIndex = handler(Kind::CopyJump, nullptr, PrevH.Ty);
+                PrevR.Words[3] = Tgt;
+                FoldedIntoPrevCopy = true;
+              } else if (PrevH.K == Kind::Copy2) {
+                PrevR.HandlerIndex = handler(Kind::Copy2Jump, nullptr, PrevH.Ty,
+                                             false, false, PrevH.Ty2);
+                PrevR.Words[5] = Tgt;
+                FoldedIntoPrevCopy = true;
+              } else if (PrevH.K == Kind::Copy3) {
+                PrevR.HandlerIndex = handler(Kind::Copy3Jump, nullptr, PrevH.Ty,
+                                             false, false, PrevH.Ty2, PrevH.Ty3);
+                PrevR.Words[7] = Tgt;
+                FoldedIntoPrevCopy = true;
+              }
+            }
+            if (FoldedIntoPrevCopy) {
+              RemoveRec[RIdx] = true;
+              PrevFallsThrough = false;
+            } else {
+              Record &R = Records[RIdx];
+              R.Words.fill(0);
+              R.HandlerIndex = handler(Kind::Jump);
+              R.Words[2] = Tgt;
+              PrevFallsThrough = false;
+              PrevLiveIdx = static_cast<int32_t>(RIdx);
+            }
           }
         }
       } else {
         PrevFallsThrough = RecordFallsThrough(Records[RIdx]);
+        PrevLiveIdx = static_cast<int32_t>(RIdx);
       }
     }
 
@@ -2175,6 +2350,350 @@ struct Plan {
     }
   }
 
+  // Fuses hot memory/address patterns under `--vm-opaque-dispatch` prior to
+  // pure-integer DAG selection:
+  //   1) `SuperMemPostInc`: `Ld = load i32/i64, Ptr; Add = add Ld, Imm32;
+  //      store Add, Ptr` (returning OldVal without Kogge-Stone A2B).
+  //   2) `SuperLoad`/`SuperLoadImm`/`SuperStore`/`SuperStoreImm` with optional
+  //      single-use `ZExt`/`SExt` index (`PreCast`) and load-output (`PostCast`)
+  //      absorption, merging duplicate `!tbaa`-only handlers.
+  //   3) `SuperGepCast`: single-use `ZExt`/`SExt` feeding a multi-use 2-op GEP.
+  void selectSuperLoadStore() {
+    if (!EnableOpaqueDispatch)
+      return;
+    const DataLayout &DL = F.getDataLayout();
+    unsigned MaxSuper = MaxSuperinstructionsOpaque;
+    unsigned MaxSuperHdl = MaxSuperinstructionHandlersOpaque;
+    SmallVector<BasicBlock *, 32> OrderedBBs;
+    for (BasicBlock &BB : F)
+      OrderedBBs.push_back(&BB);
+    std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
+                     [&](const BasicBlock *A, const BasicBlock *B) {
+                       return BlockLoopDepth.lookup(A) >
+                              BlockLoopDepth.lookup(B);
+                     });
+    auto SafeVal = [&](Value *V) -> bool {
+      if (!V || isa<BasicBlock>(V) || !safeType(V->getType()))
+        return false;
+      if (auto *Const = dyn_cast<Constant>(V)) {
+        SmallPtrSet<const Constant *, 16> Seen;
+        return safeConstant(Const, DL, Seen);
+      }
+      return isa<Argument, Instruction>(V);
+    };
+    auto IsClaimed = [&](const Instruction *I) -> bool {
+      return DeadSkipped.contains(I) || LoadBranchSkipped.contains(I) ||
+             LoadBranchRoots.count(I) || MemPostIncSkipped.contains(I) ||
+             MemPostIncRoots.count(I) || FusionSkipped.contains(I) ||
+             FusionAtSecond.count(I) || FusionSeconds.contains(I) ||
+             FusionStarts.count(I);
+    };
+    auto NoMemBarrierBetween = [&](Instruction *First,
+                                   Instruction *End) -> bool {
+      for (Instruction *Cur = First->getNextNode(); Cur && Cur != End;
+           Cur = Cur->getNextNode()) {
+        if (Cur->mayWriteToMemory() || Cur->mayThrow() || isa<CallBase>(Cur))
+          return false;
+        if (auto *Ld = dyn_cast<LoadInst>(Cur))
+          if (Ld->isVolatile() || Ld->isAtomic())
+            return false;
+      }
+      return true;
+    };
+
+    // Pass A: SuperMemPostInc (`load i32/i64, Ptr; add Imm32; store Ptr`).
+    if (EnableKeyedBytecode) {
+      for (BasicBlock *BBPtr : OrderedBBs) {
+        BasicBlock &BB = *BBPtr;
+        if (Superinstructions - SuperDagCount >= MaxSuper)
+          return;
+        DenseMap<const Instruction *, unsigned> InstOrder;
+        unsigned Pos = 0;
+        for (const Instruction &I : BB)
+          InstOrder[&I] = Pos++;
+        for (Instruction &I : BB) {
+          if (Superinstructions - SuperDagCount >= MaxSuper)
+            return;
+          auto *Ld = dyn_cast<LoadInst>(&I);
+          if (!Ld || IsClaimed(Ld) || Ld->isVolatile() || Ld->isAtomic() ||
+              Ld->getPointerAddressSpace() != 0 ||
+              !(Ld->getType()->isIntegerTy(32) ||
+                Ld->getType()->isIntegerTy(64)))
+            continue;
+          Value *Ptr = Ld->getPointerOperand();
+          if (!SafeVal(Ptr))
+            continue;
+          BinaryOperator *Add = nullptr;
+          int32_t Delta = 0;
+          StoreInst *St = nullptr;
+          for (User *U : Ld->users()) {
+            auto *BO = dyn_cast<BinaryOperator>(U);
+            if (!BO || BO->getParent() != &BB ||
+                BO->getOpcode() != Instruction::Add || !BO->hasOneUse() ||
+                IsClaimed(BO))
+              continue;
+            Value *Other = BO->getOperand(0) == Ld ? BO->getOperand(1)
+                                                   : BO->getOperand(0);
+            auto *CI = dyn_cast<ConstantInt>(Other);
+            if (!CI || !CI->getValue().isSignedIntN(32))
+              continue;
+            auto *CandSt = dyn_cast<StoreInst>(*BO->user_begin());
+            if (!CandSt || CandSt->getParent() != &BB ||
+                CandSt->isVolatile() || CandSt->isAtomic() ||
+                CandSt->getValueOperand() != BO ||
+                CandSt->getPointerOperand() != Ptr || IsClaimed(CandSt))
+              continue;
+            if (!NoMemBarrierBetween(Ld, CandSt))
+              continue;
+            unsigned StPos = InstOrder.lookup(CandSt);
+            bool UsersSafe = true;
+            for (User *LU : Ld->users()) {
+              if (LU == BO)
+                continue;
+              auto *LUI = dyn_cast<Instruction>(LU);
+              if (!LUI || (LUI->getParent() == &BB && !isa<PHINode>(LUI) &&
+                           InstOrder.lookup(LUI) <= StPos)) {
+                UsersSafe = false;
+                break;
+              }
+            }
+            if (!UsersSafe)
+              continue;
+            Add = BO;
+            Delta = static_cast<int32_t>(CI->getSExtValue());
+            St = CandSt;
+            break;
+          }
+          if (!Add || !St)
+            continue;
+          uint32_t AlignVal = static_cast<uint32_t>(
+              std::min(Ld->getAlign(), St->getAlign()).value());
+          unsigned H = static_cast<unsigned>(Handlers.size());
+          for (unsigned E = 0; E != Handlers.size(); ++E) {
+            const Handler &Old = Handlers[E];
+            if (Old.K == Kind::SuperMemPostInc && Old.Ty == Ld->getType() &&
+                Old.Ty2 == Ptr->getType() && Old.LoadAlign == AlignVal) {
+              H = E;
+              break;
+            }
+          }
+          if (H == Handlers.size()) {
+            if (SuperinstructionHandlers - SuperDagHandlerCount >= MaxSuperHdl)
+              continue;
+            Handler NewH{};
+            NewH.K = Kind::SuperMemPostInc;
+            NewH.Source = Ld;
+            NewH.Second = St;
+            NewH.Ty = Ld->getType();
+            NewH.Ty2 = Ptr->getType();
+            NewH.LoadAlign = AlignVal;
+            Handlers.push_back(std::move(NewH));
+            ++SuperinstructionHandlers;
+          }
+          MemPostIncSkipped.insert(Ld);
+          MemPostIncSkipped.insert(Add);
+          FusionNoReg.insert(Add);
+          MemPostIncRoots.insert({St, {H, Ld, Ptr, Delta}});
+          ++Superinstructions;
+          FusedInstructionsSaved += 2u;
+        }
+      }
+    }
+
+    // Pass B: SuperLoad / SuperLoadImm / SuperStore / SuperStoreImm with
+    // optional single-use index cast (PreCast) and load output cast (PostCast).
+    for (BasicBlock *BBPtr : OrderedBBs) {
+      BasicBlock &BB = *BBPtr;
+      if (Superinstructions - SuperDagCount >= MaxSuper)
+        return;
+      for (Instruction &I : BB) {
+        if (Superinstructions - SuperDagCount >= MaxSuper)
+          return;
+        auto *Gep = dyn_cast<GetElementPtrInst>(&I);
+        if (!Gep || IsClaimed(Gep) || !Gep->hasOneUse() ||
+            Gep->getNumOperands() > RecordWords - 2 || !safeType(Gep->getType()))
+          continue;
+        auto *Second = dyn_cast<Instruction>(*Gep->user_begin());
+        if (!Second || Second->getParent() != &BB || IsClaimed(Second))
+          continue;
+        bool OpsSafe = true;
+        for (unsigned O = 0; O != Gep->getNumOperands(); ++O) {
+          if (!fixedOperand(*Gep, O) &&
+              !safeType(Gep->getOperand(O)->getType())) {
+            OpsSafe = false;
+            break;
+          }
+        }
+        if (!OpsSafe)
+          continue;
+        bool IsImmOffset = false;
+        if (EnableKeyedBytecode && Gep->getNumOperands() == 2 &&
+            !fixedOperand(*Gep, 1)) {
+          if (const auto *CI = dyn_cast<ConstantInt>(Gep->getOperand(1))) {
+            if (CI->getType()->isIntegerTy() && safeType(CI->getType()) &&
+                CI->getValue().isSignedIntN(32))
+              IsImmOffset = true;
+          }
+        }
+        Instruction *PreCast = nullptr;
+        Instruction *PreBinOp = nullptr;
+        if (!IsImmOffset && Gep->getNumOperands() == 2 &&
+            !fixedOperand(*Gep, 1)) {
+          if (auto *Cast = dyn_cast<Instruction>(Gep->getOperand(1))) {
+            if ((isa<ZExtInst>(Cast) || isa<SExtInst>(Cast)) &&
+                Cast->getParent() == &BB && Cast->hasOneUse() &&
+                !IsClaimed(Cast) &&
+                Cast->getOperand(0)->getType()->isIntegerTy() &&
+                safeType(Cast->getOperand(0)->getType()) &&
+                SafeVal(Cast->getOperand(0)))
+              PreCast = Cast;
+          }
+        }
+        Instruction *PostCast = nullptr;
+        Kind K;
+        if (auto *Ld = dyn_cast<LoadInst>(Second)) {
+          if (Ld->getPointerOperand() != Gep || !safeType(Ld->getType()))
+            continue;
+          if (!IsImmOffset && Gep->getNumOperands() == 2 &&
+              !fixedOperand(*Gep, 1)) {
+            Value *IdxBase =
+                PreCast ? PreCast->getOperand(0) : Gep->getOperand(1);
+            if (auto *BO = dyn_cast<BinaryOperator>(IdxBase)) {
+              if ((BO->getOpcode() == Instruction::And ||
+                   BO->getOpcode() == Instruction::Add) &&
+                  BO->getParent() == &BB && BO->hasOneUse() &&
+                  !IsClaimed(BO) && BO->getType()->isIntegerTy() &&
+                  safeType(BO->getType()) &&
+                  BO->getOperand(0)->getType()->isIntegerTy() &&
+                  BO->getOperand(1)->getType()->isIntegerTy() &&
+                  SafeVal(BO->getOperand(0)) && SafeVal(BO->getOperand(1)))
+                PreBinOp = BO;
+            }
+          }
+          if (Ld->hasOneUse()) {
+            if (auto *PC = dyn_cast<Instruction>(*Ld->user_begin())) {
+              if ((isa<ZExtInst>(PC) || isa<SExtInst>(PC)) &&
+                  PC->getParent() == &BB && !IsClaimed(PC) &&
+                  safeType(PC->getType()))
+                PostCast = PC;
+            }
+          }
+          K = IsImmOffset ? Kind::SuperLoadImm : Kind::SuperLoad;
+        } else if (auto *St = dyn_cast<StoreInst>(Second)) {
+          if (St->getPointerOperand() != Gep || St->getValueOperand() == Gep ||
+              !safeType(St->getValueOperand()->getType()))
+            continue;
+          K = IsImmOffset ? Kind::SuperStoreImm : Kind::SuperStore;
+        } else {
+          continue;
+        }
+        unsigned H = static_cast<unsigned>(Handlers.size());
+        for (unsigned E = 0; E != Handlers.size(); ++E) {
+          const Handler &Old = Handlers[E];
+          if (Old.K == K && sameMemInstForSuper(*Old.Source, *Gep) &&
+              sameMemInstForSuper(*Old.Second, *Second) &&
+              (Old.PreBinOp == nullptr) == (PreBinOp == nullptr) &&
+              (!PreBinOp ||
+               (Old.PreBinOp->getOpcode() == PreBinOp->getOpcode() &&
+                Old.PreBinOp->getType() == PreBinOp->getType())) &&
+              (Old.PreCast == nullptr) == (PreCast == nullptr) &&
+              (!PreCast ||
+               (Old.PreCast->getOpcode() == PreCast->getOpcode() &&
+                Old.PreCast->getOperand(0)->getType() ==
+                    PreCast->getOperand(0)->getType() &&
+                Old.PreCast->getType() == PreCast->getType())) &&
+              (Old.PostCast == nullptr) == (PostCast == nullptr) &&
+              (!PostCast ||
+               (Old.PostCast->getOpcode() == PostCast->getOpcode() &&
+                Old.PostCast->getOperand(0)->getType() ==
+                    PostCast->getOperand(0)->getType() &&
+                Old.PostCast->getType() == PostCast->getType()))) {
+            H = E;
+            break;
+          }
+        }
+        if (H == Handlers.size()) {
+          if (SuperinstructionHandlers - SuperDagHandlerCount >= MaxSuperHdl)
+            continue;
+          Handler NewH{};
+          NewH.K = K;
+          NewH.Source = Gep;
+          NewH.Second = Second;
+          NewH.PreBinOp = PreBinOp;
+          NewH.PreCast = PreCast;
+          NewH.PostCast = PostCast;
+          Handlers.push_back(std::move(NewH));
+          ++SuperinstructionHandlers;
+        }
+        FusionSkipped.insert(Gep);
+        FusionNoReg.insert(Gep);
+        if (PreBinOp) {
+          FusionSkipped.insert(PreBinOp);
+          FusionNoReg.insert(PreBinOp);
+        }
+        if (PreCast) {
+          FusionSkipped.insert(PreCast);
+          FusionNoReg.insert(PreCast);
+        }
+        if (PostCast) {
+          FusionSkipped.insert(PostCast);
+          FusionNoReg.insert(Second);
+        }
+        FusionAtSecond.insert({Second, {H, Gep, PreBinOp, PreCast, PostCast}});
+        ++Superinstructions;
+        FusedInstructionsSaved += 1u + (PreBinOp ? 1u : 0u) +
+                                  (PreCast ? 1u : 0u) + (PostCast ? 1u : 0u);
+      }
+    }
+
+    // Pass C: SuperGepCast (`ZExt`/`SExt` -> multi-use 2-op GEP).
+    for (BasicBlock *BBPtr : OrderedBBs) {
+      BasicBlock &BB = *BBPtr;
+      if (Superinstructions - SuperDagCount >= MaxSuper)
+        return;
+      for (Instruction &I : BB) {
+        if (Superinstructions - SuperDagCount >= MaxSuper)
+          return;
+        if ((!isa<ZExtInst>(&I) && !isa<SExtInst>(&I)) || IsClaimed(&I) ||
+            !I.hasOneUse() || !I.getOperand(0)->getType()->isIntegerTy() ||
+            !safeType(I.getOperand(0)->getType()) || !SafeVal(I.getOperand(0)))
+          continue;
+        auto *Gep = dyn_cast<GetElementPtrInst>(*I.user_begin());
+        if (!Gep || Gep->getParent() != &BB || IsClaimed(Gep) ||
+            Gep->getNumOperands() != 2 || fixedOperand(*Gep, 1) ||
+            Gep->getOperand(1) != &I || !safeType(Gep->getType()) ||
+            !safeType(Gep->getOperand(0)->getType()) ||
+            !SafeVal(Gep->getOperand(0)))
+          continue;
+        unsigned H = static_cast<unsigned>(Handlers.size());
+        for (unsigned E = 0; E != Handlers.size(); ++E) {
+          const Handler &Old = Handlers[E];
+          if (Old.K == Kind::SuperGepCast &&
+              sameMemInstForSuper(*Old.Source, I) &&
+              sameMemInstForSuper(*Old.Second, *Gep)) {
+            H = E;
+            break;
+          }
+        }
+        if (H == Handlers.size()) {
+          if (SuperinstructionHandlers - SuperDagHandlerCount >= MaxSuperHdl)
+            continue;
+          Handler NewH{};
+          NewH.K = Kind::SuperGepCast;
+          NewH.Source = &I;
+          NewH.Second = Gep;
+          Handlers.push_back(std::move(NewH));
+          ++SuperinstructionHandlers;
+        }
+        FusionSkipped.insert(&I);
+        FusionNoReg.insert(&I);
+        FusionAtSecond.insert({Gep, {H, &I, nullptr, nullptr, nullptr}});
+        ++Superinstructions;
+        ++FusedInstructionsSaved;
+      }
+    }
+  }
+
   // Greedy single-block pure-integer DAG fusion (up to 3 outputs for SuperDag,
   // up to 2 side-outputs for SuperDagBranch, including internal diamond sharing
   // and adjacent loop/shared-input sibling merging) under `--vm-opaque-dispatch`.
@@ -2226,22 +2745,36 @@ struct Plan {
         Instruction *Root = &*It;
         if (DeadSkipped.contains(Root) || DagSkipped.contains(Root) ||
             DagRoots.count(Root) || LoadBranchSkipped.contains(Root) ||
-            LoadBranchRoots.count(Root) ||
+            LoadBranchRoots.count(Root) || FusionSkipped.contains(Root) ||
+            FusionAtSecond.count(Root) || MemPostIncSkipped.contains(Root) ||
+            MemPostIncRoots.count(Root) ||
             !isSuperDagNode(*Root, DL, MetadataSeen))
           continue;
         CondBrInst *BrUser = nullptr;
-        if (Root->getType()->isIntegerTy(1) && Root->hasOneUse()) {
-          if (auto *Br = dyn_cast<CondBrInst>(*Root->user_begin());
-              Br && Br->getParent() == &BB && Br->getCondition() == Root &&
-              !DagBranchRoots.count(Br) && !LoadBranchRoots.count(Br) &&
-              superBranchMetadata(*Br, EnableOpaqueDispatch))
-            BrUser = Br;
+        ReturnInst *RetUser = nullptr;
+        if (Root->hasOneUse()) {
+          if (Root->getType()->isIntegerTy(1)) {
+            if (auto *Br = dyn_cast<CondBrInst>(*Root->user_begin());
+                Br && Br->getParent() == &BB && Br->getCondition() == Root &&
+                !DagBranchRoots.count(Br) && !LoadBranchRoots.count(Br) &&
+                superBranchMetadata(*Br, EnableOpaqueDispatch))
+              BrUser = Br;
+          }
+          if (!BrUser) {
+            if (auto *Ret = dyn_cast<ReturnInst>(*Root->user_begin());
+                Ret && Ret->getParent() == &BB &&
+                Ret->getReturnValue() == Root && !DagRetRoots.count(Ret) &&
+                !Ret->hasMetadataOtherThanDebugLoc())
+              RetUser = Ret;
+          }
         }
         const Instruction *Anchor =
-            BrUser ? static_cast<const Instruction *>(BrUser) : Root;
+            BrUser ? static_cast<const Instruction *>(BrUser)
+                   : (RetUser ? static_cast<const Instruction *>(RetUser)
+                              : Root);
         const unsigned AnchorPos = InstOrder.lookup(Anchor);
         const unsigned MaxOutputs =
-            BrUser ? (InLoopBB ? 2u : 0u) : (InLoopBB ? 2u : 1u);
+            RetUser ? 0u : (BrUser ? (InLoopBB ? 2u : 0u) : (InLoopBB ? 2u : 1u));
         const unsigned MaxWordsAvail =
             BrUser ? (RecordWords - 3u) : (RecordWords - 1u);
         const unsigned BaseMaxOps =
@@ -2284,7 +2817,8 @@ struct Plan {
               HasOutside = true;
               return false;
             }
-            if (ClusterSet.contains(UI) || (BrUser && UI == BrUser))
+            if (ClusterSet.contains(UI) || (BrUser && UI == BrUser) ||
+                (RetUser && UI == RetUser))
               continue;
             HasOutside = true;
             if (UI->getParent() == &BB && !isa<PHINode>(UI) &&
@@ -2294,7 +2828,7 @@ struct Plan {
           return true;
         };
         auto CountOutputsWith = [&](const Instruction *Cand) -> unsigned {
-          unsigned Outs = BrUser ? 0u : 1u;
+          unsigned Outs = (BrUser || RetUser) ? 0u : 1u;
           auto CheckOut = [&](const Instruction *N) {
             if (N == Root)
               return;
@@ -2305,7 +2839,7 @@ struct Plan {
                 return;
               }
               if (ClusterSet.contains(UI) || UI == Cand ||
-                  (BrUser && UI == BrUser))
+                  (BrUser && UI == BrUser) || (RetUser && UI == RetUser))
                 continue;
               ++Outs;
               return;
@@ -2335,6 +2869,8 @@ struct Plan {
                 if (!U || U->getParent() != &BB || ClusterSet.contains(U) ||
                     DeadSkipped.contains(U) || DagSkipped.contains(U) ||
                     DagRoots.count(U) || LoadBranchSkipped.contains(U) ||
+                    FusionSkipped.contains(U) || FusionAtSecond.count(U) ||
+                    MemPostIncSkipped.contains(U) || MemPostIncRoots.count(U) ||
                     !isSuperDagNode(*U, DL, MetadataSeen))
                   continue;
                 bool HasOutside = false;
@@ -2358,8 +2894,8 @@ struct Plan {
         if (Cluster.size() < 2)
           continue;
         // Leave bare 2-op `icmp + select` for homomorphic `SuperSelect`.
-        if (Cluster.size() == 2 && !BrUser && isa<SelectInst>(Root) &&
-            isa<ICmpInst>(Cluster[1]))
+        if (Cluster.size() == 2 && !BrUser && !RetUser &&
+            isa<SelectInst>(Root) && isa<ICmpInst>(Cluster[1]))
           continue;
         if (PriorityOnly && !IsPriorityCluster(Cluster, Root))
           continue;
@@ -2400,12 +2936,13 @@ struct Plan {
           }
           Desc.Ops.push_back(std::move(Op));
           InternalIdx.insert({Inst, static_cast<int32_t>(I)});
-          bool IsOut = (!BrUser && Inst == Root);
-          if (!IsOut && !(BrUser && Inst == Root)) {
+          bool IsOut = (!BrUser && !RetUser && Inst == Root);
+          if (!IsOut && !((BrUser || RetUser) && Inst == Root)) {
             for (const User *Usr : Inst->users()) {
               const auto *UI = dyn_cast<Instruction>(Usr);
               if (!UI || (!ClusterSet.contains(UI) &&
-                          !(BrUser && UI == BrUser))) {
+                          !(BrUser && UI == BrUser) &&
+                          !(RetUser && UI == RetUser))) {
                 IsOut = true;
                 break;
               }
@@ -2419,10 +2956,11 @@ struct Plan {
         }
         if (ExtInputs.size() > MaxSuperDagInputs ||
             Outputs.size() > MaxOutputs ||
-            (!BrUser && Outputs.empty()) ||
+            (!BrUser && !RetUser && Outputs.empty()) ||
             Outputs.size() + ExtInputs.size() > MaxWordsAvail)
           continue;
-        Kind DagKind = BrUser ? Kind::SuperDagBranch : Kind::SuperDag;
+        Kind DagKind = BrUser ? Kind::SuperDagBranch
+                              : (RetUser ? Kind::SuperDagRet : Kind::SuperDag);
         SmallVector<size_t, 8> DivCandidates;
         bool DagHasIntegrity = false;
         for (size_t I = 0; I != Desc.Ops.size(); ++I) {
@@ -2508,6 +3046,14 @@ struct Plan {
           ++SuperDagCount;
           ++Superinstructions;
           FusedInstructionsSaved += Cluster.size();
+        } else if (RetUser) {
+          for (size_t I = 0; I != Cluster.size(); ++I)
+            DagSkipped.insert(Cluster[I]);
+          DagRetRoots.insert(
+              {RetUser, {H, {}, std::move(ExtInputs)}});
+          ++SuperDagCount;
+          ++Superinstructions;
+          FusedInstructionsSaved += Cluster.size();
         } else {
           for (size_t I = 0; I + 1 < Cluster.size(); ++I)
             DagSkipped.insert(Cluster[I]);
@@ -2549,6 +3095,7 @@ struct Plan {
             FusionSkipped.contains(&I) || FusionAtSecond.count(&I) ||
             DagSkipped.contains(&I) || DagRoots.count(&I) ||
             LoadBranchSkipped.contains(&I) || LoadBranchRoots.count(&I) ||
+            MemPostIncSkipped.contains(&I) || MemPostIncRoots.count(&I) ||
             !I.hasOneUse())
           continue;
         Instruction *Second = nullptr;
@@ -2597,51 +3144,6 @@ struct Plan {
               continue;
             K = Kind::SuperSelect;
             EmitAtSecond = EnableOpaqueDispatch;
-          } else {
-            continue;
-          }
-        } else if (EnableOpaqueDispatch && isa<GetElementPtrInst>(&I)) {
-          auto *Gep = cast<GetElementPtrInst>(&I);
-          Second = dyn_cast<Instruction>(*I.user_begin());
-          if (!Second || Second->getParent() != &BB ||
-              DeadSkipped.contains(Second) || DagSkipped.contains(Second) ||
-              DagRoots.count(Second) || LoadBranchSkipped.contains(Second) ||
-              LoadBranchRoots.count(Second) ||
-              FusionSeconds.contains(Second) || FusionAtSecond.count(Second) ||
-              Gep->getNumOperands() > RecordWords - 2 ||
-              !safeType(Gep->getType()))
-            continue;
-          bool OpsSafe = true;
-          for (unsigned O = 0; O != Gep->getNumOperands(); ++O) {
-            if (!fixedOperand(*Gep, O) &&
-                !safeType(Gep->getOperand(O)->getType())) {
-              OpsSafe = false;
-              break;
-            }
-          }
-          if (!OpsSafe)
-            continue;
-          bool IsImmOffset = false;
-          if (EnableKeyedBytecode && Gep->getNumOperands() == 2 &&
-              !fixedOperand(*Gep, 1)) {
-            if (const auto *CI = dyn_cast<ConstantInt>(Gep->getOperand(1))) {
-              if (CI->getType()->isIntegerTy() && safeType(CI->getType()) &&
-                  CI->getValue().isSignedIntN(32))
-                IsImmOffset = true;
-            }
-          }
-          if (auto *Ld = dyn_cast<LoadInst>(Second)) {
-            if (Ld->getPointerOperand() != Gep || !safeType(Ld->getType()))
-              continue;
-            K = IsImmOffset ? Kind::SuperLoadImm : Kind::SuperLoad;
-            EmitAtSecond = true;
-          } else if (auto *St = dyn_cast<StoreInst>(Second)) {
-            if (St->getPointerOperand() != Gep ||
-                St->getValueOperand() == Gep ||
-                !safeType(St->getValueOperand()->getType()))
-              continue;
-            K = IsImmOffset ? Kind::SuperStoreImm : Kind::SuperStore;
-            EmitAtSecond = true;
           } else {
             continue;
           }
@@ -2723,7 +3225,8 @@ struct Plan {
         }
         if (EmitAtSecond) {
           FusionSkipped.insert(&I);
-          FusionAtSecond.insert({Second, {H, &I}});
+          FusionNoReg.insert(&I);
+          FusionAtSecond.insert({Second, {H, &I, nullptr, nullptr, nullptr}});
         } else {
           FusionStarts.insert({&I, H});
           FusionSeconds.insert(Second);
@@ -2761,7 +3264,7 @@ struct Plan {
         if (!I.getType()->isVoidTy()) {
           if (!safeType(I.getType()))
             return UnsupportedType;
-          if (!FusionStarts.count(&I) && !FusionSkipped.contains(&I) &&
+          if (!FusionStarts.count(&I) && !FusionNoReg.contains(&I) &&
               !DagSkipped.contains(&I))
             reg(&I);
           if (Failure != Success)
@@ -2995,11 +3498,14 @@ struct Plan {
     };
 
     for (BasicBlock &BB : F) {
+      CurrentLoopDepth =
+          static_cast<uint8_t>(std::min(BlockLoopDepth.lookup(&BB), 15u));
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
         if (isa<PHINode, AllocaInst>(I) || DeadSkipped.contains(&I) ||
             FusionSeconds.contains(&I) || FusionSkipped.contains(&I) ||
-            DagSkipped.contains(&I) || LoadBranchSkipped.contains(&I))
+            DagSkipped.contains(&I) || LoadBranchSkipped.contains(&I) ||
+            MemPostIncSkipped.contains(&I))
           continue;
         auto *S = dyn_cast<SwitchInst>(&I);
         unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
@@ -3007,7 +3513,9 @@ struct Plan {
           return BytecodeBudget;
         auto DagIt = DagRoots.find(&I);
         auto DagBrIt = DagBranchRoots.find(&I);
+        auto DagRetIt = DagRetRoots.find(&I);
         auto LdBrIt = LoadBranchRoots.find(&I);
+        auto MemIncIt = MemPostIncRoots.find(&I);
         auto FusionSec = FusionAtSecond.find(&I);
         auto Fusion = FusionStarts.find(&I);
         if (DagIt != DagRoots.end()) {
@@ -3035,6 +3543,13 @@ struct Plan {
               1 + static_cast<unsigned>(M + Site.ExtInputs.size());
           Edges.push_back({&BB, Br->getSuccessor(0), R, TrueW});
           Edges.push_back({&BB, Br->getSuccessor(1), R, TrueW + 1});
+        } else if (DagRetIt != DagRetRoots.end()) {
+          const DagSite &Site = DagRetIt->second;
+          unsigned R = append(Site.HandlerIdx);
+          if (Handlers[Site.HandlerIdx].DiversifyFirst)
+            ++DiversifiedSites;
+          for (size_t K = 0; K != Site.ExtInputs.size(); ++K)
+            Records[R].Words[1 + K] = reg(Site.ExtInputs[K]).Index;
         } else if (LdBrIt != LoadBranchRoots.end()) {
           const LoadBranchSite &Site = LdBrIt->second;
           unsigned R = append(Site.HandlerIdx);
@@ -3054,9 +3569,16 @@ struct Plan {
             Edges.push_back({&BB, Br->getSuccessor(0), R, 4});
             Edges.push_back({&BB, Br->getSuccessor(1), R, 5});
           }
+        } else if (MemIncIt != MemPostIncRoots.end()) {
+          const MemPostIncSite &Site = MemIncIt->second;
+          unsigned R = append(Site.HandlerIdx);
+          Records[R].Words[1] = reg(Site.Ld).Index;
+          Records[R].Words[2] = reg(Site.Ptr).Index;
+          Records[R].Words[3] = static_cast<uint32_t>(Site.Delta);
         } else if (FusionSec != FusionAtSecond.end()) {
-          unsigned HIdx = FusionSec->second.first;
-          Instruction *First = FusionSec->second.second;
+          const FusionSite &Site = FusionSec->second;
+          unsigned HIdx = Site.HandlerIdx;
+          Instruction *First = Site.First;
           Instruction *Second = &I;
           unsigned R = append(HIdx);
           const Handler &H = Handlers[HIdx];
@@ -3064,7 +3586,8 @@ struct Plan {
             ++DiversifiedSites;
           if (H.K == Kind::SuperLoadImm || H.K == Kind::SuperStoreImm) {
             if (H.K == Kind::SuperLoadImm) {
-              Records[R].Words[1] = reg(Second).Index;
+              Records[R].Words[1] =
+                  reg(Site.PostCast ? Site.PostCast : Second).Index;
             } else {
               Records[R].Words[1] =
                   reg(cast<StoreInst>(Second)->getValueOperand()).Index;
@@ -3075,14 +3598,29 @@ struct Plan {
                 static_cast<uint32_t>(static_cast<int32_t>(CI->getSExtValue()));
           } else if (H.K == Kind::SuperLoad || H.K == Kind::SuperStore) {
             if (H.K == Kind::SuperLoad) {
-              Records[R].Words[1] = reg(Second).Index;
+              Records[R].Words[1] =
+                  reg(Site.PostCast ? Site.PostCast : Second).Index;
             } else {
               Records[R].Words[1] =
                   reg(cast<StoreInst>(Second)->getValueOperand()).Index;
             }
-            for (unsigned O = 0; O != First->getNumOperands(); ++O)
-              if (!fixedOperand(*First, O))
-                Records[R].Words[2 + O] = reg(First->getOperand(O)).Index;
+            if (Site.PreBinOp) {
+              Records[R].Words[2] = reg(First->getOperand(0)).Index;
+              Records[R].Words[3] = reg(Site.PreBinOp->getOperand(0)).Index;
+              Records[R].Words[4] = reg(Site.PreBinOp->getOperand(1)).Index;
+            } else {
+              for (unsigned O = 0; O != First->getNumOperands(); ++O)
+                if (!fixedOperand(*First, O)) {
+                  Value *OpV = (O == 1 && Site.PreCast)
+                                   ? Site.PreCast->getOperand(0)
+                                   : First->getOperand(O);
+                  Records[R].Words[2 + O] = reg(OpV).Index;
+                }
+            }
+          } else if (H.K == Kind::SuperGepCast) {
+            Records[R].Words[1] = reg(Second).Index;
+            Records[R].Words[2] = reg(Second->getOperand(0)).Index;
+            Records[R].Words[3] = reg(First->getOperand(0)).Index;
           } else {
             if (!foldedConstICmpOperand(*First, 0, FoldConstICmp))
               Records[R].Words[2] = reg(First->getOperand(0)).Index;
@@ -3124,9 +3662,14 @@ struct Plan {
           }
         } else if (auto *B = dyn_cast<UncondBrInst>(&I)) {
           if (EnableOpaqueDispatch && !B->getSuccessor()->phis().empty()) {
+            uint8_t SavedDepth = CurrentLoopDepth;
+            CurrentLoopDepth = static_cast<uint8_t>(std::min(
+                {BlockLoopDepth.lookup(&BB),
+                 BlockLoopDepth.lookup(B->getSuccessor()), 15u}));
             unsigned IgnoredPC = 0;
             Reason ER =
                 EmitOpaquePhiEdge(&BB, B->getSuccessor(), true, IgnoredPC);
+            CurrentLoopDepth = SavedDepth;
             if (ER != Success)
               return ER;
           } else {
@@ -3247,6 +3790,8 @@ struct Plan {
         continue;
       }
       if (EnableOpaqueDispatch) {
+        CurrentLoopDepth = static_cast<uint8_t>(std::min(
+            {BlockLoopDepth.lookup(E.From), BlockLoopDepth.lookup(E.To), 15u}));
         unsigned StartPC = 0;
         Reason ER = EmitOpaquePhiEdge(E.From, E.To, false, StartPC);
         if (ER != Success)
@@ -3323,6 +3868,16 @@ struct Plan {
           return false;
         break;
       }
+      case Kind::SuperDagRet: {
+        size_t KLen = H.Dag.InputTypes.size();
+        if (!H.Dag.OutputTypes.empty() || KLen > RecordWords - 1 ||
+            H.Ty != F.getReturnType())
+          return false;
+        for (size_t K = 0; K != KLen; ++K)
+          if (!ValidReg(H.Dag.InputTypes[K], R.Words[1 + K]))
+            return false;
+        break;
+      }
       case Kind::SuperLoadBranch:
         if (!ValidReg(H.Ty2, R.Words[1]) ||
             (!foldedConstICmpOperand(*H.Source, 1 - H.Forward, FoldConstICmp) &&
@@ -3336,13 +3891,25 @@ struct Plan {
           return false;
         break;
       case Kind::SuperLoad:
-        if (!ValidReg(H.Second->getType(), R.Words[1]) ||
+        if (!ValidReg(H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+                      R.Words[1]) ||
             N + 1 == Records.size())
           return false;
-        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O) &&
-              !ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
+        if (H.PreBinOp) {
+          if (!ValidReg(H.Source->getOperand(0)->getType(), R.Words[2]) ||
+              !ValidReg(H.PreBinOp->getOperand(0)->getType(), R.Words[3]) ||
+              !ValidReg(H.PreBinOp->getOperand(1)->getType(), R.Words[4]))
             return false;
+        } else {
+          for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+            if (!fixedOperand(*H.Source, O)) {
+              Type *OpTy = (O == 1 && H.PreCast)
+                               ? H.PreCast->getOperand(0)->getType()
+                               : H.Source->getOperand(O)->getType();
+              if (!ValidReg(OpTy, R.Words[2 + O]))
+                return false;
+            }
+        }
         break;
       case Kind::SuperStore:
         if (!ValidReg(cast<StoreInst>(H.Second)->getValueOperand()->getType(),
@@ -3350,12 +3917,17 @@ struct Plan {
             N + 1 == Records.size())
           return false;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O) &&
-              !ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
-            return false;
+          if (!fixedOperand(*H.Source, O)) {
+            Type *OpTy = (O == 1 && H.PreCast)
+                             ? H.PreCast->getOperand(0)->getType()
+                             : H.Source->getOperand(O)->getType();
+            if (!ValidReg(OpTy, R.Words[2 + O]))
+              return false;
+          }
         break;
       case Kind::SuperLoadImm:
-        if (!ValidReg(H.Second->getType(), R.Words[1]) ||
+        if (!ValidReg(H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+                      R.Words[1]) ||
             !ValidReg(H.Source->getOperand(0)->getType(), R.Words[2]) ||
             N + 1 == Records.size())
           return false;
@@ -3364,6 +3936,18 @@ struct Plan {
         if (!ValidReg(cast<StoreInst>(H.Second)->getValueOperand()->getType(),
                       R.Words[1]) ||
             !ValidReg(H.Source->getOperand(0)->getType(), R.Words[2]) ||
+            N + 1 == Records.size())
+          return false;
+        break;
+      case Kind::SuperGepCast:
+        if (!ValidReg(H.Second->getType(), R.Words[1]) ||
+            !ValidReg(H.Second->getOperand(0)->getType(), R.Words[2]) ||
+            !ValidReg(H.Source->getOperand(0)->getType(), R.Words[3]) ||
+            N + 1 == Records.size())
+          return false;
+        break;
+      case Kind::SuperMemPostInc:
+        if (!ValidReg(H.Ty, R.Words[1]) || !ValidReg(H.Ty2, R.Words[2]) ||
             N + 1 == Records.size())
           return false;
         break;
@@ -3939,7 +4523,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t InitStepXor64 = 0;
   uint64_t TagMul64 = 1;
   uint32_t TagCheckPhase = 6;
-  constexpr uint32_t TagCheckMask = 255;
+  constexpr uint32_t TagCheckMask = 1023;
   SmallVector<uint64_t, 16> TagPoolSalts(P.Pools.size(), 0);
   auto IsAffType = [&](Type *Ty) -> bool {
     return UseRegMask && Ty->isIntegerTy() &&
@@ -4080,6 +4664,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         R.Words[2 + M + KLen] = EncodePhysPc(LogToPhys[R.Words[2 + M + KLen]]);
         break;
       }
+      case Kind::SuperDagRet: {
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+          R.Words[1 + K] = PermuteSlot(H.Dag.InputTypes[K], R.Words[1 + K]);
+        break;
+      }
       case Kind::SuperLoadBranch:
         R.Words[1] = PermuteSlot(H.Ty2, R.Words[1]);
         if (!foldedConstICmpOperand(*H.Source, 1 - H.Forward, P.FoldConstICmp))
@@ -4118,23 +4707,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         R.Words[5] = EncodePhysPc(LogToPhys[R.Words[5]]);
         break;
       case Kind::SuperLoad:
-        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
-        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            R.Words[2 + O] =
-                PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+        R.Words[1] = PermuteSlot(
+            H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+            R.Words[1]);
+        if (H.PreBinOp) {
+          R.Words[2] =
+              PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+          R.Words[3] =
+              PermuteSlot(H.PreBinOp->getOperand(0)->getType(), R.Words[3]);
+          R.Words[4] =
+              PermuteSlot(H.PreBinOp->getOperand(1)->getType(), R.Words[4]);
+        } else {
+          for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
+            if (!fixedOperand(*H.Source, O)) {
+              Type *OpTy = (O == 1 && H.PreCast)
+                               ? H.PreCast->getOperand(0)->getType()
+                               : H.Source->getOperand(O)->getType();
+              R.Words[2 + O] = PermuteSlot(OpTy, R.Words[2 + O]);
+            }
+        }
         break;
       case Kind::SuperStore:
         R.Words[1] = PermuteSlot(
             cast<StoreInst>(H.Second)->getValueOperand()->getType(),
             R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedOperand(*H.Source, O))
-            R.Words[2 + O] =
-                PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+          if (!fixedOperand(*H.Source, O)) {
+            Type *OpTy = (O == 1 && H.PreCast)
+                             ? H.PreCast->getOperand(0)->getType()
+                             : H.Source->getOperand(O)->getType();
+            R.Words[2 + O] = PermuteSlot(OpTy, R.Words[2 + O]);
+          }
         break;
       case Kind::SuperLoadImm:
-        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
+        R.Words[1] = PermuteSlot(
+            H.PostCast ? H.PostCast->getType() : H.Second->getType(),
+            R.Words[1]);
         R.Words[2] =
             PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
         break;
@@ -4144,6 +4752,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             R.Words[1]);
         R.Words[2] =
             PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        break;
+      case Kind::SuperGepCast:
+        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] =
+            PermuteSlot(H.Second->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] =
+            PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[3]);
+        break;
+      case Kind::SuperMemPostInc:
+        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Ty2, R.Words[2]);
         break;
       case Kind::Operation:
         if (!H.Source->getType()->isVoidTy())
@@ -4260,7 +4879,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           (H.K == Kind::SuperDag || H.K == Kind::SuperBinary ||
            H.K == Kind::SuperSelect || H.K == Kind::SuperLoad ||
            H.K == Kind::SuperStore || H.K == Kind::SuperLoadImm ||
-           H.K == Kind::SuperStoreImm || H.K == Kind::Operation ||
+           H.K == Kind::SuperStoreImm || H.K == Kind::SuperGepCast ||
+           H.K == Kind::SuperMemPostInc || H.K == Kind::Operation ||
            H.K == Kind::Copy || H.K == Kind::Copy2 || H.K == Kind::Copy3);
       uint32_t NextEnc =
           H.K == Kind::CopyJump
@@ -4578,15 +5198,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   Value *DispatchPcKey = nullptr;
   Value *DispatchCntVal = nullptr;
+  Value *DispatchPcMix64 = nullptr;
+  Value *DispatchPcMix32 = nullptr;
   auto GetPcMix64 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey)
       return RegSaltShrVal;
+    if (DispatchPcMix64)
+      return DispatchPcMix64;
     return B.CreateXor(B.CreateZExt(DispatchPcKey, I64, "vm.disp.pc64"),
                        RegSaltShrVal, "vm.disp.pm64");
   };
   auto GetPcMix32 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey)
       return RegSaltShr32;
+    if (DispatchPcMix32)
+      return DispatchPcMix32;
     return B.CreateXor(DispatchPcKey, RegSaltShr32, "vm.disp.pm32");
   };
   auto GetCommitMask64 = [&]() -> Value * {
@@ -4727,12 +5353,43 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.tag.i");
         PHINode *Acc0Phi = B.CreatePHI(I64, 2, "vm.tag.a");
         PHINode *Acc1Phi = B.CreatePHI(I64, 2, "vm.tag.a1");
+        PHINode *Acc2Phi = B.CreatePHI(I64, 2, "vm.tag.a2");
+        PHINode *Acc3Phi = B.CreatePHI(I64, 2, "vm.tag.a3");
+        IdxPhi->addIncoming(B.getInt32(0), PreBB);
+        Acc0Phi->addIncoming(Acc, PreBB);
+        Acc1Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
+        Acc2Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
+        Acc3Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
+        Value *Sum0 = EmitPoolSlotTag(IdxPhi);
+        Value *Sum1 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
+        Value *Sum2 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(2), "vm.tag.i2"));
+        Value *Sum3 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(3), "vm.tag.i3"));
+        Value *NextAcc0 = B.CreateAdd(Acc0Phi, Sum0, "vm.tag.an");
+        Value *NextAcc1 = B.CreateAdd(Acc1Phi, Sum1, "vm.tag.an1");
+        Value *NextAcc2 = B.CreateAdd(Acc2Phi, Sum2, "vm.tag.an2");
+        Value *NextAcc3 = B.CreateAdd(Acc3Phi, Sum3, "vm.tag.an3");
+        Value *NextI = B.CreateAdd(IdxPhi, B.getInt32(4), "vm.tag.in");
+        IdxPhi->addIncoming(NextI, LoopBB);
+        Acc0Phi->addIncoming(NextAcc0, LoopBB);
+        Acc1Phi->addIncoming(NextAcc1, LoopBB);
+        Acc2Phi->addIncoming(NextAcc2, LoopBB);
+        Acc3Phi->addIncoming(NextAcc3, LoopBB);
+        B.CreateCondBr(
+            B.CreateICmpEQ(NextI, B.getInt32(NSize), "vm.tag.done"), ExitBB,
+            LoopBB);
+        B.SetInsertPoint(ExitBB);
+        Value *Join01 = B.CreateAdd(NextAcc0, NextAcc1, "vm.tag.join01");
+        Value *Join23 = B.CreateAdd(NextAcc2, NextAcc3, "vm.tag.join23");
+        Acc = B.CreateAdd(Join01, Join23, "vm.tag.join4");
+      } else if (NSize >= 2) {
+        PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.tag.i");
+        PHINode *Acc0Phi = B.CreatePHI(I64, 2, "vm.tag.a");
+        PHINode *Acc1Phi = B.CreatePHI(I64, 2, "vm.tag.a1");
         IdxPhi->addIncoming(B.getInt32(0), PreBB);
         Acc0Phi->addIncoming(Acc, PreBB);
         Acc1Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
         Value *Sum0 = EmitPoolSlotTag(IdxPhi);
-        Value *Idx1 = B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1");
-        Value *Sum1 = EmitPoolSlotTag(Idx1);
+        Value *Sum1 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
         Value *NextAcc0 = B.CreateAdd(Acc0Phi, Sum0, "vm.tag.an");
         Value *NextAcc1 = B.CreateAdd(Acc1Phi, Sum1, "vm.tag.an1");
         Value *NextI = B.CreateAdd(IdxPhi, B.getInt32(2), "vm.tag.in");
@@ -4848,12 +5505,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                       : B.CreateZExt(StoredB, I64, "vm.tag.nb");
     Value *NX64 =
         FrzX->getType() == I64 ? FrzX : B.CreateZExt(FrzX, I64, "vm.tag.nx");
-    Value *NewNTerm = EmitTagTerm(NB64, NIdx, TagPoolSaltVals[N]);
-    Value *NewSTerm = EmitTagTerm(NX64, SIdx, TagStorSaltVals[N]);
+    Value *NPosMix = B.CreateAdd(
+        TagPoolSaltVals[N], B.CreateZExt(NIdx, I64, "vm.tag.i64"), "vm.tag.pm");
+    Value *SPosMix = B.CreateAdd(
+        TagStorSaltVals[N], B.CreateZExt(SIdx, I64, "vm.tag.i64"), "vm.tag.pm");
+    auto EmitTagTermAt = [&](Value *Val64, Value *PosMix) -> Value * {
+      Value *Factor = B.CreateOr(B.CreateXor(Val64, PosMix, "vm.tag.vx"),
+                                 ConstantInt::get(I64, 1), "vm.tag.fac");
+      return B.CreateMul(Val64, Factor, "vm.tag.term");
+    };
+    Value *NewNTerm = EmitTagTermAt(NB64, NPosMix);
+    Value *NewSTerm = EmitTagTermAt(NX64, SPosMix);
     Value *DT = nullptr;
     if (OldB) {
-      Value *OldNTerm = EmitTagTerm(OB64, NIdx, TagPoolSaltVals[N]);
-      Value *OldSTerm = EmitTagTerm(OX64, SIdx, TagStorSaltVals[N]);
+      Value *OldNTerm = EmitTagTermAt(OB64, NPosMix);
+      Value *OldSTerm = EmitTagTermAt(OX64, SPosMix);
       DT = B.CreateAdd(B.CreateSub(NewNTerm, OldNTerm, "vm.tag.dn"),
                        B.CreateSub(NewSTerm, OldSTerm, "vm.tag.ds"),
                        "vm.tag.dt");
@@ -4907,9 +5573,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return CI;
   };
   SmallVector<CommitTarget, 16> CommitTargets(P.Pools.size());
-  auto CommitBlind = [&](Type *Ty, Value *Idx,
-                         Value *PreIdxMul = nullptr) -> Value * {
-    Value *CM64 = GetCommitMask64();
+  auto CommitBlind = [&](Type *Ty, Value *Idx, Value *PreIdxMul = nullptr,
+                         Value *PreCM64 = nullptr) -> Value * {
+    Value *CM64 = PreCM64 ? PreCM64 : GetCommitMask64();
     if (!CM64)
       return nullptr;
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
@@ -4929,7 +5595,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto EmitBoolCommitJump = [&](Type *Ty, Value *Index, Value *ShareA,
                                 Value *ShareB, Value *UsePc = nullptr,
-                                Value *OverridePc = nullptr) {
+                                Value *OverridePc = nullptr,
+                                Value *PreCB = nullptr) {
     unsigned N = PoolIndex(Ty);
     CommitTarget &CT = CommitTargets[N];
     if (!CT.BB) {
@@ -4952,7 +5619,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
     }
     Value *InA = ShareA;
-    if (Value *CB = CommitBlind(Ty, Index))
+    if (Value *CB = PreCB ? PreCB : CommitBlind(Ty, Index))
       InA = B.CreateXor(ShareA, CB, "vm.cb.a");
     BasicBlock *FromBB = B.GetInsertBlock();
     CT.IdxPhi->addIncoming(Index, FromBB);
@@ -5194,6 +5861,64 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                       : B.CreateICmp(Cmp->getPredicate(), L, R, "vm.aff.icmp");
     }
     (void)UseCubic;
+    auto IsSmallConstEq = [](const ICmpInst *C) -> bool {
+      for (unsigned O = 0; O != 2; ++O) {
+        if (const auto *CI = dyn_cast<ConstantInt>(C->getOperand(O))) {
+          uint64_t U = CI->getZExtValue();
+          uint64_t Mask = widthMask64(CI->getBitWidth());
+          uint64_t Neg = (0 - U) & Mask;
+          if (U <= 255 || Neg <= 255)
+            return true;
+        }
+      }
+      return false;
+    };
+    if (CompactLoop && !TagDelta32 && (W <= 16 || IsSmallConstEq(Cmp))) {
+      // Tier 24 lean in-loop dynamic-keyed cross-masked bijective equality for
+      // narrow (i8/i16) and small-constant in-loop checks: avoids 60-op
+      // Klimov-Shamir + Kogge-Stone A2B while preserving cross-masked shares,
+      // TagCell/StepCell/PC entropy, odd bijective scaling, and barriers.
+      uint64_t WMask = widthMask64(W);
+      uint64_t ScaleC = (nextRandom(SeedIn) | UINT64_C(1)) & WMask;
+      if (ScaleC == 1)
+        ScaleC = 3 & WMask;
+      Value *PcMix64 = GetPcMix64();
+      Value *TagCur64 = B.CreateXor(CurTagVal, PcMix64, "vm.eq.tag");
+      Value *Ent = TruncOrSame(B.CreateXor(CurStepVal, TagCur64, "vm.eq.e1"),
+                               ITy, "vm.eq.ent0");
+      Value *Scale = B.CreateOr(
+          B.CreateMul(Ent, ConstantInt::get(ITy, ScaleC), "vm.eq.s0"),
+          ConstantInt::get(ITy, 1), "vm.eq.s");
+      Value *L = nullptr;
+      Value *R = nullptr;
+      if (!LHS.IsAdd && !RHS.IsAdd) {
+        Value *LA = B.CreateFreeze(LHS.A, "vm.eq.laf");
+        Value *LB = B.CreateFreeze(LHS.B, "vm.eq.lbf");
+        Value *RA = B.CreateFreeze(RHS.A, "vm.eq.raf");
+        Value *RB = B.CreateFreeze(RHS.B, "vm.eq.rbf");
+        Value *PA = MaskBarrier(B.CreateXor(LA, Ent, "vm.eq.pa"), "vm.eq.pab");
+        Value *QA = MaskBarrier(B.CreateXor(RA, Ent, "vm.eq.qa"), "vm.eq.qab");
+        L = B.CreateXor(PA, RB, "vm.eq.l");
+        R = B.CreateXor(QA, LB, "vm.eq.r");
+      } else {
+        Value *DummyState = nullptr;
+        MaskedVal LM = ToAdd(LHS, DummyState);
+        MaskedVal RM = ToAdd(RHS, DummyState);
+        Value *LU = B.CreateFreeze(LM.A, "vm.eq.laf");
+        Value *LW = B.CreateFreeze(LM.B, "vm.eq.lbf");
+        Value *RU = B.CreateFreeze(RM.A, "vm.eq.raf");
+        Value *RW = B.CreateFreeze(RM.B, "vm.eq.rbf");
+        Value *PA = MaskBarrier(B.CreateAdd(LU, Ent, "vm.eq.pa"), "vm.eq.pab");
+        Value *QA = MaskBarrier(B.CreateAdd(RU, Ent, "vm.eq.qa"), "vm.eq.qab");
+        L = B.CreateSub(PA, RW, "vm.eq.l");
+        R = B.CreateSub(QA, LW, "vm.eq.r");
+      }
+      Value *Diff = MaskBarrier(
+          B.CreateMul(B.CreateSub(L, R, "vm.eq.pq"), Scale, "vm.eq.df"),
+          "vm.eq.dbar");
+      return B.CreateICmp(Cmp->getPredicate(), Diff, ConstantInt::get(ITy, 0),
+                          "vm.eq.bit");
+    }
     // Tier 19 branchless multi-limb secret-rotated nonlinear dynamic equality:
     //   1) Normalize to Boolean shares and rotate all 4 shares by an invocation-
     //      dynamic odd bit count `rot` (for W >= 16), splicing low/high halves
@@ -5827,7 +6552,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   constexpr unsigned MaxTrapdoorSitesPerFunc = 8;
   auto EmitFoldedConstICmp =
       [&](const ICmpInst *Cmp, MaskedVal VarMV, const ConstantInt *CI,
-          uint64_t &DivSeedRef) -> Value * {
+          uint64_t &DivSeedRef, bool CompactLoop = false) -> Value * {
     auto *ITy = cast<IntegerType>(CI->getType());
     unsigned W = ITy->getBitWidth();
     uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
@@ -5879,6 +6604,67 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                    ? B.CreateXor(Eq, B.getInt1(true), "vm.pf.ne")
                    : static_cast<Value *>(Eq);
       }
+    }
+    if ((CompactLoop || CI->isZero()) &&
+        !lyra::pfEligibleConstant(W, CI->getZExtValue()) &&
+        UseRegMask && CanBarrier) {
+      // Tier 24 lean in-loop blinded small-constant check: keeps target
+      // constant blinded behind emitBlindedInt, avoids 42-op Klimov-Shamir +
+      // cubic perm + Kogge-Stone on loop `== 0` / small-int counters.
+      uint64_t K1 = nextRandom(DivSeedRef) & Mask;
+      if (K1 == 0)
+        K1 = 0x5a & Mask;
+      uint64_t ScaleC = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
+      if (ScaleC == 1)
+        ScaleC = 3 & Mask;
+      Value *PcMix64 = GetPcMix64();
+      Value *TagCur64 = B.CreateXor(CurTagVal, PcMix64, "vm.bij.tag");
+      Value *Ent = TruncOrSame(B.CreateXor(CurStepVal, TagCur64, "vm.bij.e1"),
+                               ITy, "vm.bij.ent");
+      Value *Scale = B.CreateOr(
+          B.CreateMul(Ent, ConstantInt::get(ITy, ScaleC), "vm.bij.s0"),
+          ConstantInt::get(ITy, 1), "vm.bij.s");
+      uint64_t CVal = CI->getZExtValue() & Mask;
+      Value *PA = nullptr;
+      Value *QA = nullptr;
+      if (VarMV.IsAdd) {
+        uint64_t TargetBits = (CVal + K1) & Mask;
+        Value *TargetVal = emitBlindedInt(B, ITy, TargetBits, KeySeed,
+                                          "vm.bij.tgt.op", "vm.bij.tgt");
+        if (P.EnableKeyedBytecode && CanBarrier)
+          ++P.BlindedVmConstants;
+        Value *UF = B.CreateFreeze(VarMV.A, "vm.bij.af");
+        Value *WF = B.CreateFreeze(VarMV.B, "vm.bij.bf");
+        PA = MaskBarrier(
+            B.CreateAdd(B.CreateAdd(UF, ConstantInt::get(ITy, K1), "vm.bij.a0"),
+                        Ent, "vm.bij.pa"),
+            "vm.bij.pab");
+        QA = MaskBarrier(
+            B.CreateAdd(B.CreateSub(TargetVal, WF, "vm.bij.q0"), Ent,
+                        "vm.bij.qa"),
+            "vm.bij.qab");
+      } else {
+        uint64_t TargetBits = (CVal ^ K1) & Mask;
+        Value *TargetVal = emitBlindedInt(B, ITy, TargetBits, KeySeed,
+                                          "vm.bij.tgt.op", "vm.bij.tgt");
+        if (P.EnableKeyedBytecode && CanBarrier)
+          ++P.BlindedVmConstants;
+        Value *AF = B.CreateFreeze(VarMV.A, "vm.bij.af");
+        Value *BF = B.CreateFreeze(VarMV.B, "vm.bij.bf");
+        PA = MaskBarrier(
+            B.CreateXor(B.CreateXor(AF, ConstantInt::get(ITy, K1), "vm.bij.a0"),
+                        Ent, "vm.bij.pa"),
+            "vm.bij.pab");
+        QA = MaskBarrier(
+            B.CreateXor(B.CreateXor(BF, TargetVal, "vm.bij.q0"), Ent,
+                        "vm.bij.qa"),
+            "vm.bij.qab");
+      }
+      Value *Diff = MaskBarrier(
+          B.CreateMul(B.CreateSub(PA, QA, "vm.bij.pq"), Scale, "vm.bij.df"),
+          "vm.bij.dbar");
+      return B.CreateICmp(Cmp->getPredicate(), Diff, ConstantInt::get(ITy, 0),
+                          "vm.bij.cmp");
     }
     uint64_t M1 = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
     uint64_t M2 = (nextRandom(DivSeedRef) | UINT64_C(1)) & Mask;
@@ -6102,7 +6888,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       const ConstantInt *FoldCI = nullptr;
       Value *Cond = nullptr;
       if (HasFoldedConstICmp(Cmp, VarOpIdx, FoldCI)) {
-        Cond = EmitFoldedConstICmp(Cmp, Ops[0], FoldCI, DivSeedRef);
+        Cond = EmitFoldedConstICmp(Cmp, Ops[0], FoldCI, DivSeedRef, CompactLoop);
       } else {
         ICmpInst::Predicate Pred = Cmp->getPredicate();
         if ((Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
@@ -6275,7 +7061,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(LoopBB);
       PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.zinit.i");
       IdxPhi->addIncoming(B.getInt32(0), PreBB);
-      unsigned Step = NSize >= 4 ? 4u : 1u;
+      unsigned Step = NSize >= 8 ? 8u : (NSize >= 4 ? 4u : (NSize >= 2 ? 2u : 1u));
       for (unsigned U = 0; U != Step; ++U) {
         Value *SlotIdx = U == 0 ? static_cast<Value *>(IdxPhi)
                                 : B.CreateOr(IdxPhi, B.getInt32(U), "vm.zinit.u");
@@ -6509,6 +7295,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                      : nullptr;
   DispatchPcKey = PcKey;
   DispatchCntVal = DispCnt;
+  if (UseRegMask && PcKey) {
+    DispatchPcMix64 = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
+                                  RegSaltShrVal, "vm.disp.pm64");
+    DispatchPcMix32 = B.CreateTrunc(DispatchPcMix64, I32, "vm.disp.pm32");
+  }
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
                                     {B.getInt32(0), PhysSlot, B.getInt32(N)},
@@ -6622,10 +7413,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   std::vector<std::array<int64_t, 16>> HandlerCoeffs(P.Handlers.size());
   std::vector<bool> HasCoeffs(P.Handlers.size(), false);
 
+  auto EmitReturnCore = [&](Value *RetVal, Type *RetTy,
+                            Value *PreTagDelta64 = nullptr) {
+    if (UseRegMask && RetVal && RetTy->isIntegerTy()) {
+      Value *RetDelta = PreTagDelta64 ? PreTagDelta64 : EmitTagDelta();
+      RetVal = B.CreateXor(RetVal, FoldDelta(RetDelta, RetTy), "vm.ret.tag");
+    }
+    if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
+        !F.hasFnAttribute(Attribute::Speculatable)) {
+      const DataLayout &DL = M.getDataLayout();
+      for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+        if (!P.Pools[PoolIdx].Ty->isIntegerTy())
+          continue;
+        uint64_t Bytes =
+            DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
+        if (Bytes != 0) {
+          B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
+                               B.getInt8(0), ConstantInt::get(I64, Bytes),
+                               /*IsVolatile=*/true);
+        }
+        if (NonceStorage[PoolIdx]) {
+          uint64_t NBytes =
+              DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
+          if (NBytes != 0) {
+            B.CreateMemSetInline(NonceStorage[PoolIdx],
+                                 NonceStorage[PoolIdx]->getAlign(),
+                                 B.getInt8(0), ConstantInt::get(I64, NBytes),
+                                 /*IsVolatile=*/true);
+          }
+        }
+      }
+    }
+    if (RetVal)
+      B.CreateRet(RetVal);
+    else
+      B.CreateRetVoid();
+  };
+
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
     const Handler &H = P.Handlers[HIdx];
     const char *Name = H.K == Kind::SuperDag ? "vm.super.dag" :
                        H.K == Kind::SuperDagBranch ? "vm.super.dagbr" :
+                       H.K == Kind::SuperDagRet ? "vm.super.dagret" :
                        H.K == Kind::SuperBinary ? "vm.super.binary" :
                        H.K == Kind::SuperBranch ? "vm.super.branch" :
                        H.K == Kind::SuperSelect ? "vm.super.select" :
@@ -6633,6 +7462,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                        H.K == Kind::SuperStore ? "vm.super.store" :
                        H.K == Kind::SuperLoadImm ? "vm.super.loadi" :
                        H.K == Kind::SuperStoreImm ? "vm.super.storei" :
+                       H.K == Kind::SuperGepCast ? "vm.super.gepc" :
+                       H.K == Kind::SuperMemPostInc ? "vm.super.rmw" :
                        H.K == Kind::SuperLoadBranch ? "vm.super.lbr" :
                        H.K == Kind::SuperLoad2Branch ? "vm.super.l2br" :
                        H.K == Kind::SwitchDense ? "vm.sw.dense" :
@@ -6656,7 +7487,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Next = nullptr;
     switch (H.K) {
     case Kind::SuperDag:
-    case Kind::SuperDagBranch: {
+    case Kind::SuperDagBranch:
+    case Kind::SuperDagRet: {
       if (UseRegMask) {
         // Tier 21: hoist tag integrity verification before ReadAff / Dag.Ops
         // (Storage/NonceStorage/TagCell are unmodified until CommitMaskedStore)
@@ -6678,8 +7510,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             }
           }
         }
+        Value *DagTagDelta64 = NeedTagDelta ? EmitTagDelta() : nullptr;
         Value *DagTagDelta32 =
-            NeedTagDelta ? FoldDelta(EmitTagDelta(), I32) : nullptr;
+            DagTagDelta64 ? FoldDelta(DagTagDelta64, I32) : nullptr;
 
         // Tier 21: detect internal 64-bit dynamic equality comparisons whose
         // operands are single-use internal `(zext(hi32) << 32) | zext(lo32)`
@@ -6935,6 +7768,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                               IntVals[LastOutIdx], FixName, B.getInt1(true),
                               BranchNext);
           }
+        } else if (H.K == Kind::SuperDagRet) {
+          Value *RetVal = UnmaskShare(IntVals.back());
+          EmitReturnCore(RetVal, H.Ty, DagTagDelta64);
+          continue;
         } else {
           for (size_t J = 0; J + 1 < NumOuts; ++J) {
             InlineMaskedStore(H.Dag.OutputTypes[J],
@@ -7014,6 +7851,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           unsigned TrueW =
               1 + static_cast<unsigned>(NumOuts + H.Dag.InputTypes.size());
           Next = SelectPC(IntVals.back(), Field(TrueW), Field(TrueW + 1));
+        } else if (H.K == Kind::SuperDagRet) {
+          EmitReturnCore(IntVals.back(), H.Ty);
+          continue;
         } else {
           for (size_t J = 0; J + 1 < NumOuts; ++J) {
             WriteRegCore(H.Dag.OutputTypes[J],
@@ -7069,7 +7909,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         auto *Cmp = cast<ICmpInst>(H.Source);
         Type *OpTy = Cmp->getOperand(0)->getType();
         auto [XV, BV] = ReadAff(OpTy, Field(2 + FoldVarOpIdx));
-        FirstVal = EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI, DivSeed);
+        FirstVal =
+            EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI, DivSeed, H.InLoop);
       } else if (H.CubicICmp) {
         auto *Cmp = cast<ICmpInst>(H.Source);
         Type *OpTy = Cmp->getOperand(0)->getType();
@@ -7176,18 +8017,71 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Instruction *GepClone = H.Source->clone();
       GepClone->setDebugLoc(DebugLoc());
       GepClone->dropDbgRecords();
-      for (unsigned O = 0; O != GepClone->getNumOperands(); ++O)
-        if (!fixedOperand(*H.Source, O))
-          GepClone->setOperand(
-              O, ReadReg(H.Source->getOperand(O)->getType(), Field(2 + O)));
+      GepClone->dropUnknownNonDebugMetadata();
+      if (H.PreBinOp) {
+        GepClone->setOperand(
+            0, ReadReg(H.Source->getOperand(0)->getType(), Field(2)));
+        Value *Lhs = ReadReg(H.PreBinOp->getOperand(0)->getType(), Field(3));
+        Value *Rhs = ReadReg(H.PreBinOp->getOperand(1)->getType(), Field(4));
+        Instruction *BoClone = H.PreBinOp->clone();
+        BoClone->setDebugLoc(DebugLoc());
+        BoClone->dropDbgRecords();
+        BoClone->dropPoisonGeneratingFlags();
+        BoClone->dropUnknownNonDebugMetadata();
+        BoClone->setOperand(0, Lhs);
+        BoClone->setOperand(1, Rhs);
+        B.Insert(BoClone);
+        Value *IdxVal = BoClone;
+        if (H.PreCast) {
+          Instruction *CastClone = H.PreCast->clone();
+          CastClone->setDebugLoc(DebugLoc());
+          CastClone->dropDbgRecords();
+          CastClone->dropPoisonGeneratingFlags();
+          CastClone->dropUnknownNonDebugMetadata();
+          CastClone->setOperand(0, BoClone);
+          B.Insert(CastClone);
+          IdxVal = CastClone;
+        }
+        GepClone->setOperand(1, IdxVal);
+      } else {
+        for (unsigned O = 0; O != GepClone->getNumOperands(); ++O)
+          if (!fixedOperand(*H.Source, O)) {
+            if (O == 1 && H.PreCast) {
+              Instruction *CastClone = H.PreCast->clone();
+              CastClone->setDebugLoc(DebugLoc());
+              CastClone->dropDbgRecords();
+              CastClone->dropPoisonGeneratingFlags();
+              CastClone->dropUnknownNonDebugMetadata();
+              CastClone->setOperand(
+                  0, ReadReg(H.PreCast->getOperand(0)->getType(), Field(3)));
+              B.Insert(CastClone);
+              GepClone->setOperand(1, CastClone);
+            } else {
+              GepClone->setOperand(
+                  O, ReadReg(H.Source->getOperand(O)->getType(), Field(2 + O)));
+            }
+          }
+      }
       B.Insert(GepClone);
       Instruction *MemClone = H.Second->clone();
       MemClone->setDebugLoc(DebugLoc());
       MemClone->dropDbgRecords();
+      MemClone->dropUnknownNonDebugMetadata();
       if (H.K == Kind::SuperLoad) {
         MemClone->setOperand(0, GepClone);
         B.Insert(MemClone);
-        if (!WriteReg(MemClone->getType(), Field(1), MemClone))
+        Value *OutVal = MemClone;
+        if (H.PostCast) {
+          Instruction *PostClone = H.PostCast->clone();
+          PostClone->setDebugLoc(DebugLoc());
+          PostClone->dropDbgRecords();
+          PostClone->dropPoisonGeneratingFlags();
+          PostClone->dropUnknownNonDebugMetadata();
+          PostClone->setOperand(0, MemClone);
+          B.Insert(PostClone);
+          OutVal = PostClone;
+        }
+        if (!WriteReg(OutVal->getType(), Field(1), OutVal))
           Next = FallthroughNext();
       } else {
         auto *St = cast<StoreInst>(H.Second);
@@ -7204,6 +8098,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Instruction *GepClone = H.Source->clone();
       GepClone->setDebugLoc(DebugLoc());
       GepClone->dropDbgRecords();
+      GepClone->dropUnknownNonDebugMetadata();
       GepClone->setOperand(
           0, ReadReg(H.Source->getOperand(0)->getType(), Field(2)));
       Value *OffImm = B.CreateSExtOrTrunc(
@@ -7213,10 +8108,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Instruction *MemClone = H.Second->clone();
       MemClone->setDebugLoc(DebugLoc());
       MemClone->dropDbgRecords();
+      MemClone->dropUnknownNonDebugMetadata();
       if (H.K == Kind::SuperLoadImm) {
         MemClone->setOperand(0, GepClone);
         B.Insert(MemClone);
-        if (!WriteReg(MemClone->getType(), Field(1), MemClone))
+        Value *OutVal = MemClone;
+        if (H.PostCast) {
+          Instruction *PostClone = H.PostCast->clone();
+          PostClone->setDebugLoc(DebugLoc());
+          PostClone->dropDbgRecords();
+          PostClone->dropUnknownNonDebugMetadata();
+          PostClone->setOperand(0, MemClone);
+          B.Insert(PostClone);
+          OutVal = PostClone;
+        }
+        if (!WriteReg(OutVal->getType(), Field(1), OutVal))
           Next = FallthroughNext();
       } else {
         auto *St = cast<StoreInst>(H.Second);
@@ -7226,6 +8132,37 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.Insert(MemClone);
         Next = FallthroughNext();
       }
+      break;
+    }
+    case Kind::SuperGepCast: {
+      Value *BasePtr = ReadReg(H.Second->getOperand(0)->getType(), Field(2));
+      Value *RawIdx = ReadReg(H.Source->getOperand(0)->getType(), Field(3));
+      Instruction *CastClone = H.Source->clone();
+      CastClone->setDebugLoc(DebugLoc());
+      CastClone->dropDbgRecords();
+      CastClone->dropUnknownNonDebugMetadata();
+      CastClone->setOperand(0, RawIdx);
+      B.Insert(CastClone);
+      Instruction *GepClone = H.Second->clone();
+      GepClone->setDebugLoc(DebugLoc());
+      GepClone->dropDbgRecords();
+      GepClone->dropUnknownNonDebugMetadata();
+      GepClone->setOperand(0, BasePtr);
+      GepClone->setOperand(1, CastClone);
+      B.Insert(GepClone);
+      if (!WriteReg(GepClone->getType(), Field(1), GepClone))
+        Next = FallthroughNext();
+      break;
+    }
+    case Kind::SuperMemPostInc: {
+      Value *Ptr = ReadReg(H.Ty2, Field(2));
+      Value *OldVal =
+          B.CreateAlignedLoad(H.Ty, Ptr, Align(H.LoadAlign), "vm.rmw.ld");
+      Value *Delta = B.CreateSExtOrTrunc(Field(3), H.Ty, "vm.rmw.imm");
+      Value *NewVal = B.CreateAdd(OldVal, Delta, "vm.rmw.add");
+      B.CreateAlignedStore(NewVal, Ptr, Align(H.LoadAlign));
+      if (!WriteReg(H.Ty, Field(1), OldVal))
+        Next = FallthroughNext();
       break;
     }
     case Kind::SuperLoadBranch:
@@ -7243,9 +8180,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *V0 = EmitByteOffLoad(Field(1), Field(2));
         Value *V1 = EmitByteOffLoad(Field(3), Field(4));
         if (IsAffEqCmp(Cmp)) {
-          Value *MaskState = InitDynMaskState();
-          Value *M0 = NextDynMask(MaskState, H.Ty);
-          Value *M1 = NextDynMask(MaskState, H.Ty);
+          bool LeanMask = H.InLoop && !H.CheckIntegrity &&
+                          cast<IntegerType>(H.Ty)->getBitWidth() <= 16;
+          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
+                               : NextDynMask(MaskState, H.Ty);
+          Value *M1 = LeanMask ? TruncOrSame(GetPcMix64(), H.Ty, "vm.lbr.m1")
+                               : NextDynMask(MaskState, H.Ty);
           MaskedVal LHS{B.CreateXor(V0, M0, "vm.lbr.l"), M0, false};
           MaskedVal RHS{B.CreateXor(V1, M1, "vm.lbr.r"), M1, false};
           Value *TD32 = (H.CheckIntegrity && UseRegMask)
@@ -7265,15 +8206,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         unsigned FoldVarOpIdx = 0;
         const ConstantInt *FoldCI = nullptr;
         if (HasFoldedConstICmp(Cmp, FoldVarOpIdx, FoldCI)) {
-          Value *MaskState = InitDynMaskState();
-          Value *M0 = NextDynMask(MaskState, H.Ty);
+          bool LeanMask =
+              H.InLoop &&
+              !lyra::pfEligibleConstant(
+                  cast<IntegerType>(H.Ty)->getBitWidth(),
+                  FoldCI->getZExtValue()) &&
+              UseRegMask && CanBarrier;
+          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
+                               : NextDynMask(MaskState, H.Ty);
           Cond = EmitFoldedConstICmp(
               Cmp, {B.CreateXor(VL, M0, "vm.lbr.l"), M0, false}, FoldCI,
-              DivSeed);
+              DivSeed, H.InLoop);
         } else if (IsAffEqCmp(Cmp)) {
           auto [OX, OB] = ReadAff(H.Ty, Field(3));
-          Value *MaskState = InitDynMaskState();
-          Value *M0 = NextDynMask(MaskState, H.Ty);
+          bool LeanMask = H.InLoop && !H.CheckIntegrity &&
+                          cast<IntegerType>(H.Ty)->getBitWidth() <= 16;
+          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
+                               : NextDynMask(MaskState, H.Ty);
           MaskedVal LMV{B.CreateXor(VL, M0, "vm.lbr.l"), M0, false};
           MaskedVal OMV{OX, OB, false};
           Value *TD32 = (H.CheckIntegrity && UseRegMask)
@@ -7349,8 +8300,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           auto *Cmp = cast<ICmpInst>(H.Source);
           Type *OpTy = Cmp->getOperand(0)->getType();
           auto [XV, BV] = ReadAff(OpTy, Field(2 + FoldVarOpIdx));
-          Value *Res =
-              EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI, DivSeed);
+          Value *Res = EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI,
+                                           DivSeed, H.InLoop);
           if (!WriteReg(Cmp->getType(), Field(1), Res))
             Next = FallthroughNext();
           break;
@@ -7605,39 +8556,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     case Kind::Return: {
       Value *RetVal = H.Ty->isVoidTy() ? nullptr : ReadReg(H.Ty, Field(2));
-      if (UseRegMask && RetVal && H.Ty->isIntegerTy()) {
-        Value *RetDelta = EmitTagDelta();
-        RetVal = B.CreateXor(RetVal, FoldDelta(RetDelta, H.Ty), "vm.ret.tag");
-      }
-      if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
-          !F.hasFnAttribute(Attribute::Speculatable)) {
-        const DataLayout &DL = M.getDataLayout();
-        for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
-          if (!P.Pools[PoolIdx].Ty->isIntegerTy())
-            continue;
-          uint64_t Bytes =
-              DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
-          if (Bytes != 0) {
-            B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
-                                 B.getInt8(0), ConstantInt::get(I64, Bytes),
-                                 /*IsVolatile=*/true);
-          }
-          if (NonceStorage[PoolIdx]) {
-            uint64_t NBytes =
-                DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
-            if (NBytes != 0) {
-              B.CreateMemSetInline(NonceStorage[PoolIdx],
-                                   NonceStorage[PoolIdx]->getAlign(),
-                                   B.getInt8(0), ConstantInt::get(I64, NBytes),
-                                   /*IsVolatile=*/true);
-            }
-          }
-        }
-      }
-      if (RetVal)
-        B.CreateRet(RetVal);
-      else
-        B.CreateRetVoid();
+      EmitReturnCore(RetVal, H.Ty);
       continue;
     }
     case Kind::Unreachable:
@@ -7666,7 +8585,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Mix = TruncOrSame(GetPcMix64(), Ty, "vm.cma.mix");
       Value *UIn = CT.AddUPhi;
       Value *WIn = CT.AddWPhi;
-      if (Value *CB = CommitBlind(Ty, CT.AddIdxPhi)) {
+      Value *CB = CommitBlind(Ty, CT.AddIdxPhi);
+      if (CB) {
         UIn = MaskBarrier(B.CreateAdd(UIn, Mix, "vm.cma.re1"), "vm.cma.re1b");
         UIn = B.CreateSub(UIn, CB, "vm.cma.u2");
         WIn = MaskBarrier(B.CreateSub(WIn, Mix, "vm.cma.w2"), "vm.cma.w2b");
@@ -7675,7 +8595,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       MaskedVal BoolOut =
           ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/true);
       EmitBoolCommitJump(Ty, CT.AddIdxPhi, BoolOut.A, BoolOut.B,
-                         CT.AddUsePcPhi, CT.AddOverridePcPhi);
+                         CT.AddUsePcPhi, CT.AddOverridePcPhi, CB);
     }
     if (!CT.BB)
       continue;
@@ -8036,6 +8956,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (EnableSuperinstructions) {
     if (EnableOpaqueDispatch) {
       P.selectSuperLoadBranches();
+      P.selectSuperLoadStore();
       P.selectSuperDags();
     }
     P.selectSuperinstructions();

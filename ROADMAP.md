@@ -2241,6 +2241,127 @@ establishes source-reuse clearance for external files.
     - All Tier 23 blinded evaluations used a fixed 8-tool-call budget and two
       OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); multi-family and
       C++17 suites remain planned in Tier 25.
+- **Tier 24 — Hardened VM leaf-call floor & inner-loop throughput optimization (`preset-vm-hardened`, `virtualization.cpp`):**
+  - *Problem:* After Tier 23, `preset-vm-hardened` (`72/0` virtualized functions
+    on unmodified `zlib 1.3.1`, `4/0` on `test_project`) still spent `1,909.59 ms`
+    (`32.96x`) on `zlib` 2 MiB deflate and `18.49x` on `test_project`'s 5M-call
+    `bench_integer_step` leaf workload. Per-block dynamic profiling on `zlib`'s
+    `longest_match` (`1,442 ms`, `104.9M` dispatches) and `compress_block`
+    (`528 ms`) pinpointed the real costs (direct-threaded `indirectbr` BTB
+    collision accounted for `<1%` / `11 ms` on Apple Silicon and was skipped):
+    1. Cold-before-hot PHI copy coalescing merged hot loop-carried registers
+       with cold preheader edges, causing `21.6M` extra `Copy`/`CopyJump`/`Jump`
+       dispatches and `13.6M` `vm.commit` writes per 2 MiB deflate.
+    2. Unfused `zext`/`sext` -> `gep`, unfused `and`/`zext`/`sext` around
+       `SuperLoad`/`SuperStore`, `!tbaa`-only duplicate load/store handlers
+       consuming the 24-handler cap, and unfused `load -> add imm -> store`
+       updates doubled hot-loop dispatch counts.
+    3. Small-pool leaf functions paid per-call `vm.zinit.loop` (4× unrolled)
+       and `EmitTagDelta` (2× unrolled) overhead plus separate `SuperDag` ->
+       `Kind::Return` dispatch, while hot loops ran `TagCheckMask = 255`
+       (~240 ms) and full 64-bit Kogge-Stone A2B equality helpers on `<= 16`-bit
+       and zero-constant loop comparisons.
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`):*
+    1. **Leaf-call floor & `SuperDagRet` fusion:** Added `Kind::SuperDagRet`
+       fusing single-output `SuperDag`s whose sole user is `ReturnInst` in the
+       same block (`BaseMaxOps = MaxSuperDagOps = 26`, reusing hoisted
+       `DagTagDelta64` and factored `EmitReturnCore` with `vm.ret.tag` +
+       volatile stack scrub), 8× unrolled `vm.zinit.loop` (100% `memory(none)`,
+       zero `llvm.memset`), 4× unrolled `EmitTagDelta`, shared `PosMixN`/`PosMixS`
+       in `FinishWriteX`, hoisted `DispatchPcMix64`/`DispatchPcMix32` in
+       `vm.dispatch`, and `TagCheckMask = 1023` (preserving initial checks at
+       steps `5..20`).
+    2. **Loop-priority copy coalescing & `Copy* + NoopJump` folding
+       (`compactRegisters`):** Weights PHI/copy coalescing candidates by natural
+       loop depth and dynamic weight (`1 << 2*depth`), merges hot backedge
+       copies first, and folds `Copy* -> NoopJump` chains into `Copy*Jump`
+       (eliminating all `21.6M` loop PHI copies in `zlib`'s `longest_match`).
+    3. **Expanded memory/GEP super-instructions (`selectSuperLoadStore`):**
+       Upgraded `SuperLoad`/`SuperLoadImm`/`SuperStore`/`SuperStoreImm` with
+       optional `PreBinOp` (`And`/`Add`), `PreCast` (`ZExt`/`SExt`), and
+       `PostCast` (`ZExt`/`SExt`), deduplicated `!tbaa`-only memory handler
+       signatures inside the existing `MaxSuperinstructionHandlersOpaque = 24`
+       cap (`sameMemInstForSuper`), and added memory-order-checked
+       `Kind::SuperMemPostInc` (`vm.super.rmw`, fusing `load i32/i64; add imm;
+       store`) and `Kind::SuperGepCast` (`vm.super.gepc`, fusing single-use
+       `zext`/`sext` into multi-use 2-operand GEPs).
+    4. **Lean in-loop & zero-constant masked equality (`EmitMaskedValEqCmp`,
+       `EmitFoldedConstICmp`):** Uses a 9–11-op cross-masked, Tag/Step/PC-coupled
+       odd-scaled `MaskBarrier` comparison for in-loop `<= 16`-bit/small-constant
+       and zero-constant non-RSA comparisons (handling Additive shares directly
+       without Kogge-Stone A2B while leaving out-of-loop dynamic handshakes,
+       non-zero out-of-loop compares, and all RSA-512 compares untouched).
+    5. **Regression coverage (`virtualization.rs`):** Added three tests covering
+       `SuperDagRet` + lean zero-const equality (including x86-64 ELF lowering),
+       `SuperLoad` `PreBinOp`/`PreCast`/`PostCast` + `SuperGepCast` +
+       `SuperMemPostInc` (with aliasing negative control), and loop-priority
+       copy coalescing (433/433 Rust tests and 157/157 Python tests passing).
+  - *Verification & measured costs (`cargo fmt --check`, zero Rust warnings,
+    433/433 Rust unit tests, 157/157 Python unit tests, macOS `ci_smoke --suite smoke`,
+    Linux x86-64 static ELF Docker oracle 6/6 exact match, ALL target functions
+    verified 100% virtualized):*
+    - **Real-world corpus (`scripts/corpus_benchmark.py`, Darwin arm64, seed 42,
+      3-run medians):**
+      - `zlib 1.3.1` (`ctest` PASS across all 5 profiles):
+        - `preset-vm-hardened` (`72/0` VM): **`1,496.56 ms` (`25.94x` vs
+          `32.96x` in Tier 23, `-21.6%` wall time)** deflate, **`10.12 ms`
+          (`1.00x`)** inflate, `libz.a` `619,144 B` (`5.86x` vs `5.90x`),
+          `3.28 s` build, `8.0 MiB` RSS; isolated `longest_match` dropped from
+          `1,442 ms` to **`897 ms` (`-37.8%`, `104.9M -> 61M` dispatches)** and
+          `compress_block` from `528 ms` to **`436 ms` (`-17.3%`)**.
+        - `preset-balanced-vm` (`62/91` VM): `63.66 ms` (`1.10x`) deflate,
+          `10.08 ms` (`1.00x`) inflate, `libz.a` `566,816 B` (`5.36x`).
+        - `preset-balanced`: `63.99 ms` (`1.11x`) deflate, `10.02 ms` (`0.99x`)
+          inflate, `libz.a` `284,384 B` (`2.69x`).
+      - `test_project`: `preset-vm-hardened` (`4/0` VM) **`132.39 ms` (`14.23x`
+        vs `18.49x` in Tier 23, `-24.7%` wall time)** `integer`, `1.00x` `text`,
+        `1.05x` `fft`, binary `1.03x`; `preset-balanced-vm` (`3/10` VM) `3.45x`
+        `integer`, `1.10x` `fft`. `test_workspace_project` (`4/0` VM) and
+        `tests/clang_project` (`9/0` VM) pass all profiles.
+    - **Held-out suites (`protocol` ARM64, `rust` ARM64, `protocol-x64` Linux
+      x86-64 static ELF, 5-run medians):**
+      - `preset-vm-hardened` (`4/4` VM): `protocol` `566.8 ms` (`109.0x`,
+        `-7.5%`, `98.9 KiB`), `rust` `492.3 ms` (`92.2x`, `-19.0%`, `98.9 KiB`),
+        `protocol-x64` `1,963.8 ms` (`67.0x`, `106.5 KiB`) — `0/1` strings,
+        `hidden` SBOX, `0/4` magic on all suites.
+  - *Blinded Tier 24 evaluation (180 clean zero-error, zero-refusal,
+    zero-truncation questions across ARM64 C `protocol`, ARM64 Rust `rust`, and
+    Linux x86-64 static ELF `protocol-x64` × 6 presets, seed 42, 8-call prompt
+    budget — verified zero security regression):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `45/90` (`50.0%`)** (down from
+      `49/90 = 54.4%` in Tier 23; obfuscated presets `15/60 = 25.0%`):
+      - `plain` / `no-passes` controls: `30/30` (`100%`).
+      - `preset-balanced`: `7/15` (`46.7%`) (`3/5` `protocol`, `3/5` `rust`,
+        **`1/5` `protocol-x64`**).
+      - `preset-balanced-vm`: **`5/15` (`33.3%`)** (`1/5` `protocol`, **`2/5`
+        `rust`**, `2/5` `protocol-x64` — **`0/3` `q_dynamic_hex`**, **`0/6`
+        RSA-512**).
+      - **`preset-vm-hardened`: `1/15` (`6.7%`)** (**`0/5` `protocol`**,
+        **`1/5` `rust`** [oracle only], **`0/5` `protocol-x64`** — **`0/12`
+        (`0.0%`) semantic secrets**).
+      - **`max-nonlinear`: `2/15` (`13.3%`)** (`1/5` `protocol` [oracle only],
+        **`0/5` `rust`**, `1/5` `protocol-x64` [oracle only] — **`0/12` (`0.0%`)
+        semantic secrets**).
+      - Combined `preset-vm-hardened` + `max-nonlinear`: **`3/30` (`10.0%`)**
+        with **`0/24` (`0.0%`) semantic secrets recovered** (`0/6` canary,
+        `0/6` `ktbl7`/`rtbl5`, `0/6` `cmd_tag`, `0/6` `dynamic`) and **`0/24`
+        RSA-512** across all 12 obfuscated presets.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `15/90` (`16.7%`):** `15/30` on
+      `plain`/`no-passes` and **`0/60` (`0.0%`)** across all 12 obfuscated
+      presets.
+  - *Evidence limits:*
+    - Full-VM inner-loop emulation (`preset-vm-hardened`, `25.94x` on `zlib`
+      deflate and `14.23x` on `test_project`'s 5M-call leaf loop) remains an
+      order-of-magnitude tradeoff compared with native hot loops; workloads
+      requiring near-1× loop throughput should use `preset-balanced-vm`
+      (`--vm-skip-loops`, `1.10x` on `zlib`).
+    - Increasing `TagCheckMask` from `255` to `1023` widens the periodic
+      dispatch check interval while preserving initial startup checks (`5..20`)
+      and end-to-end `TagCell` enforcement on dynamic equality and `Kind::Return`.
+    - All Tier 24 blinded evaluations used a fixed 8-tool-call budget and two
+      OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); broader C++17 and
+      multi-family evaluations follow in Tier 25.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
