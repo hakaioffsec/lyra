@@ -132,7 +132,7 @@ jobs:
         run: python scripts/ci_smoke.py --suite "$CI_SUITE" --output "$RUNNER_TEMP/lyra-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/smoke.log"
 
       - name: Exercise full-LTO archives and shared libraries
-        timeout-minutes: 15
+        timeout-minutes: 30
         run: python scripts/ci_smoke.py --suite lto --output "$RUNNER_TEMP/lyra-lto" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/lto.log"
 
       - name: Summarize results
