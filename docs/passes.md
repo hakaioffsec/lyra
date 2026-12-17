@@ -1,0 +1,80 @@
+# Passes, Presets, and Contracts
+
+All IR passes are **off by default** and run in the fixed order below. Unsupported constructs stay intact, and each pass enforces bounded per-function and per-module limits.
+
+## Built-in presets (`--preset`)
+
+| Preset | Focus | Key passes |
+|---|---|---|
+| `balanced` | Low-overhead default hardening (no VM or flattening) | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), `--function-clone`, `--function-merge-heterogeneous`, `--arg-pack`, `--block-outline`, `--opaque-predicates-coupled`, `--shuffle-layout`, `--indirect-global-extended`, `--indirect-call`, `--gep-dynamic`, `--mba-advanced`, `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
+| `balanced-vm` | Loop-safe VM + balanced native hardening | Adds `--virtualize` (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`) to `balanced`, keeping natural CFG loops and transitive in-loop callees native |
+| `vm-hardened` | Focused opaque-dispatch VM hardening | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), full `--virtualize` stack (including loop-containing eligible functions), `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
+| `max-advanced` | Full non-import stack with linear MBA | All 17 non-import passes with `--mba-advanced`, `--string-lazy`, and full VM/flattening stack |
+| `max-nonlinear` | Full non-import stack with nonlinear polynomial MBA | All 17 non-import passes with `--mba-nonlinear`, `--string-lazy`, and full VM/flattening stack |
+
+Built-in presets compose additively with `--include-function`, `--exclude-function`, `--profile`, and `--import-obfuscate`.
+
+## Pipeline order
+
+| Flag | What it does |
+|---|---|
+| `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected C imports at runtime through an explicitly named anchor provider. |
+| `--array-encode` (`--array-encode-indexed`) | Keep eligible constant local integer tables encoded; decode scalar reads and fixed-size copies, or apply physical permutation, barrier-blinded rolling keys, nonlinear 3-share keystreams, closed `select`-chosen groups, and consumer-coupled split-share fusion (`--array-encode-indexed`). |
+| `--string-enc` (`--string-lazy`, `--string-stack`, `--wide-string-global NAME`) | Encrypt eligible byte strings and explicitly selected UTF-16/UTF-32 globals; decrypt at startup, lazily with atomic caching (`--string-lazy`), or ephemerally onto the stack from permuted `.rodata` with normal and C++ EH unwind zero-on-exit (`--string-stack`). |
+| `--virtualize` | Turn selected bounded functions into private per-function bytecode interpreted inside the original ABI. |
+| `--function-clone` | Split local calls between an original function and an MBA-diversified copy. |
+| `--function-merge` (`--function-merge-heterogeneous`) | Merge compatible non-address-taken local functions behind a seeded dispatcher (including heterogeneous parameter lists and `void`/non-`void` peers via typed union slots). |
+| `--arg-encode` (`--arg-pack`) | Bijectively encode scalar `i32`/`i64` parameters and returns across direct local calls (and pack narrow integer parameter pairs into encoded `i64` registers). |
+| `--block-outline` | Outline eligible single-block or bounded acyclic multi-block regions into helper functions. |
+| `--block-duplicate` | Duplicate eligible multi-predecessor merge blocks across split incoming edges with bounded MBA diversification. |
+| `--opaque-predicates` (`--opaque-predicates-coupled`) | Guard branches with known-outcome arithmetic predicates (or live-parameter state-coupled guards through tied-register barriers). |
+| `--control-flow-flatten` (`--flatten-keyed`, `--flatten-distributed`) | Route eligible functions and bounded switches through a state dispatcher (with rolling-key state encoding and 2–3 chained dispatchers). |
+| `--shuffle-blocks` (`--shuffle-layout`) | Shuffle non-entry blocks (plus module function order and pure SSA DAG instruction scheduling). |
+| `--indirect-branch` | Route branches and bounded switches through block-address tables with encoded indices. |
+| `--indirect-global` (`--indirect-global-extended`) | Route local data references (plus PHI-edge and local-alias operands) through immutable pointer tables. |
+| `--indirect-call` | Load eligible local call targets from an encoded pointer table. |
+| `--gep-offset` (`--gep-dynamic`) | Encode nonzero constant structure/array offsets (plus 1–2 dynamic scalar indices with decoded strides) while retaining the base pointer. |
+| `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Mutually exclusive penultimate MBA stage: fixed, seeded linear truth-table, or quadratic/cubic polynomial MBA. |
+| `--constant-blind` (`--constant-blind-fp`, `--constant-blind-icmp`) | Reconstruct selected integer literals via register barriers, scalar IEEE-754 `float`/`double` literals bit-exactly (`-fp`), and loop-free non-trivial constant equality checks, byte-slice checks up to 56 bytes, and switch cases via zero-libcall RSA-512 trapdoor point functions (`-icmp`). |
+| `--opaque-symbols` | Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers while preserving external/ABI exports. |
+
+## Virtualization details and modifiers
+
+`--virtualize` supports bounded integer/pointer code, switches up to 16 cases, and direct scalar intrinsics (`bswap`, `bitreverse`, `ctpop`, `ctlz`/`cttz`, `fshl`/`fshr`, `smin`/`smax`/`umin`/`umax`, `sadd.sat`/`ssub.sat`/`uadd.sat`/`usub.sat`, `abs`). Floating-point, vector, and EH instructions stay native. Virtualized functions skip later passes.
+
+Modifiers (require `--virtualize`):
+- `--vm-superinstructions`: fuse adjacent integer ops, compare/select, compare/branch, memory/GEP chains, and pure-integer `SuperDag` expression graphs into shared handlers.
+- `--vm-handler-diversify`: synthesize seeded linear-MBA binary handler bodies (up to 2 variants per shape) for proven-defined `i2`–`i64` ops.
+- `--vm-handler-nonlinear` (requires `--vm-handler-diversify`): upgrade `i8`–`i64` diversified handlers to quadratic-encode/cubic-inverse nonlinear MBA.
+- `--vm-keyed-bytecode`: per-PC/per-word bytecode encoding and barrier-blinded scalar VM constants.
+- `--vm-opaque-dispatch` (requires `--vm-keyed-bytecode`): shuffled bytecode slots, keyed transition tables, affine PCs, `indirectbr` handler dispatch, rotated bijective nonlinear register storage with invocation-dynamic nonce addressing, shared blinded commit blocks, periodic `TagCell` integrity checks, complexity-guided 4-function selection, RSA-512 folding of non-trivial 32/64-bit constant `ICmp`/switch cases, and effect-safe return scrubbing.
+- `--vm-skip-loops`: keep functions containing natural CFG loops and their transitive direct in-loop callees native while virtualizing loop-free control/dispatch/auth functions (bundled into `--preset balanced-vm`).
+
+The VM is not a sandbox, and virtualization does not guarantee runtime secrecy or prevent white-box emulation.
+
+## Supported subset notes
+
+- **Wide strings (`--wide-string-global NAME`):** Requires `--string-enc`. Extends legacy byte-string handling to explicitly named constant private/internal `i16`/`i32` arrays; see [AGENTS.md](../AGENTS.md#wide-string-qualification). Strings needed by TLS or pre-initialization code remain plaintext.
+- **Array encoding (`--array-encode`):** Closed local integer arrays on x86-64/AArch64; escaping pointers, volatile/atomic accesses, and startup dependencies leave the array unchanged.
+- **Flattening (`--control-flow-flatten`):** Switches up to 16 cases, at most 8 switches per function, within whole-function limits.
+- **GEP offsets (`--gep-offset`):** Fixed nonzero offsets on x86-64/AArch64 (8 sites/function, 128/module); `--gep-dynamic` adds 1–2 dynamic scalar indices.
+- **Indirect globals (`--indirect-global`):** Local non-TLS data on x86-64/AArch64; startup/shutdown dependencies, imports, and aliases stay direct.
+
+## Import obfuscation contract
+
+Import obfuscation requires explicit `SYMBOL=ANCHOR` bindings:
+
+```sh
+lyra --project ./app --output ./app-obfuscated \
+  --import-obfuscate --import-map selected_export=provider_anchor
+```
+
+The anchor must be a separate ordinary import from the intended provider; it stays visible and keeps that provider loaded.
+
+- Ordinary C calls only: interposition, symbol versioning, weak/ordinal/delay-load imports, and cross-image forwarding are unsupported.
+- With Rust 1.100.1, Windows GNU/GNU LLVM imports (including `raw-dylib`) stay unobfuscated.
+- A missing export or wrong provider terminates the process with **exit code 127** on first call.
+- Do not map calls in loader-locked, signal-handler, or sensitive startup/shutdown paths.
+- POSIX requires PIC.
+
+For C/C++, pass the same `--import-obfuscate` and `--import-map` options to both compiler and linker launchers (`CMAKE_C_LINKER_LAUNCHER` / `CMAKE_CXX_LINKER_LAUNCHER`). With MSVC direct linkers (`link.exe` / `lld-link.exe`), add `--linker` to the linker launcher only (`lyra;cc;--linker;--import-obfuscate;--import-map;SYMBOL=ANCHOR;--`). Manual links must supply `-ldl` on Linux or `kernel32.lib` (`-lkernel32` on GNU) on Windows. See [AGENTS.md](../AGENTS.md#invariants) for full rules.
