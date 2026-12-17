@@ -3086,17 +3086,23 @@ struct Plan {
                                 BlockLoopDepth.lookup(B);
                        });
     }
+    auto IsClaimed = [&](const Instruction *Inst) -> bool {
+      return !Inst || DeadSkipped.contains(Inst) ||
+             FusionStarts.count(const_cast<Instruction *>(Inst)) ||
+             FusionSeconds.contains(const_cast<Instruction *>(Inst)) ||
+             FusionSkipped.contains(Inst) ||
+             FusionAtSecond.count(const_cast<Instruction *>(Inst)) ||
+             DagSkipped.contains(Inst) || DagRoots.count(Inst) ||
+             DagBranchRoots.count(Inst) || DagRetRoots.count(Inst) ||
+             LoadBranchSkipped.contains(Inst) || LoadBranchRoots.count(Inst) ||
+             MemPostIncSkipped.contains(Inst) || MemPostIncRoots.count(Inst);
+    };
     for (BasicBlock *BBPtr : OrderedBBs) {
       BasicBlock &BB = *BBPtr;
       for (Instruction &I : BB) {
         if (Superinstructions - SuperDagCount >= MaxSuper)
           return;
-        if (DeadSkipped.contains(&I) || FusionSeconds.contains(&I) ||
-            FusionSkipped.contains(&I) || FusionAtSecond.count(&I) ||
-            DagSkipped.contains(&I) || DagRoots.count(&I) ||
-            LoadBranchSkipped.contains(&I) || LoadBranchRoots.count(&I) ||
-            MemPostIncSkipped.contains(&I) || MemPostIncRoots.count(&I) ||
-            !I.hasOneUse())
+        if (IsClaimed(&I) || !I.hasOneUse())
           continue;
         Instruction *Second = nullptr;
         bool EmitAtSecond = false;
@@ -3104,11 +3110,7 @@ struct Plan {
         unsigned Forward = 0;
         if (superBinary(I)) {
           Second = I.getNextNode();
-          if (!Second || DeadSkipped.contains(Second) ||
-              DagSkipped.contains(Second) || DagRoots.count(Second) ||
-              LoadBranchSkipped.contains(Second) ||
-              LoadBranchRoots.count(Second) ||
-              FusionAtSecond.count(Second) || !superBinary(*Second) ||
+          if (IsClaimed(Second) || !superBinary(*Second) ||
               I.getType() != Second->getType())
             continue;
           if (Second->getOperand(0) == &I)
@@ -3124,12 +3126,7 @@ struct Plan {
             continue;
           Second = EnableOpaqueDispatch ? dyn_cast<Instruction>(*I.user_begin())
                                         : I.getNextNode();
-          if (!Second || Second->getParent() != &BB ||
-              DeadSkipped.contains(Second) || DagSkipped.contains(Second) ||
-              DagRoots.count(Second) || DagBranchRoots.count(Second) ||
-              LoadBranchSkipped.contains(Second) ||
-              LoadBranchRoots.count(Second) ||
-              FusionSeconds.contains(Second) || FusionAtSecond.count(Second))
+          if (!Second || Second->getParent() != &BB || IsClaimed(Second))
             continue;
           if (auto *Branch = dyn_cast<CondBrInst>(Second)) {
             if (Branch->getCondition() != Cmp ||

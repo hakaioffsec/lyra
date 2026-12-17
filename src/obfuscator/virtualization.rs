@@ -8389,4 +8389,90 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn vm_tier24_superbinary_never_double_claims_superload_prebinop_or_rmw() {
+        // Regression test: when `lshr` immediately precedes `and -> zext -> gep -> load`
+        // (where `and` is claimed by `SuperLoad` as `PreBinOp`) or a binary op precedes
+        // `load -> add -> store` (`SuperMemPostInc`), `selectSuperinstructions` must not
+        // double-claim the already-fused second instruction into a `SuperBinary`.
+        let ir = r#"
+@TBL = private constant [16 x i32] [i32 11, i32 22, i32 33, i32 44, i32 55, i32 66, i32 77, i32 88, i32 99, i32 110, i32 121, i32 132, i32 143, i32 154, i32 165, i32 176], align 4
+
+define i32 @shift_into_superload_prebinop(i64 %nonce, ptr %ctr) nounwind {
+entry:
+  %lo = trunc i64 %nonce to i32
+  %a = xor i32 %lo, 305419896
+  %hi64 = lshr i64 %nonce, 32
+  %hi = trunc i64 %hi64 to i32
+  %b = xor i32 %hi, -1985229329
+  %a_idx32 = and i32 %a, 15
+  %a_idx = zext nneg i32 %a_idx32 to i64
+  %a_ptr = getelementptr inbounds [4 x i8], ptr @TBL, i64 %a_idx
+  %k0 = load i32, ptr %a_ptr, align 4
+  %b_shr = lshr i32 %b, 4
+  %b_idx32 = and i32 %b_shr, 15
+  %b_idx = zext nneg i32 %b_idx32 to i64
+  %b_ptr = getelementptr inbounds [4 x i8], ptr @TBL, i64 %b_idx
+  %k1 = load i32, ptr %b_ptr, align 4
+  %c0 = load i32, ptr %ctr, align 4
+  %c1 = add i32 %c0, 3
+  store i32 %c1, ptr %ctr, align 4
+  %sum = add i32 %k0, %k1
+  %out = xor i32 %sum, %c0
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type ShiftFn = unsafe extern "C" fn(u64, *mut i32) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<ShiftFn>("shift_into_superload_prebinop")
+                    .unwrap();
+                let obf_fn = obf_engine
+                    .get_function::<ShiftFn>("shift_into_superload_prebinop")
+                    .unwrap();
+                for &nonce in &[
+                    0u64,
+                    0x62f1_8a4d_9c35_e70b,
+                    0xdead_beef_cafe_babe,
+                    0xffff_ffff_ffff_ffff,
+                ] {
+                    let mut c_ref = 17i32;
+                    let mut c_obf = 17i32;
+                    assert_eq!(
+                        obf_fn.call(nonce, &mut c_obf),
+                        ref_fn.call(nonce, &mut c_ref),
+                        "mismatch for nonce={nonce:#x}"
+                    );
+                    assert_eq!(c_obf, c_ref);
+                }
+            }
+        }
+    }
 }
