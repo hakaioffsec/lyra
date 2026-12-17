@@ -307,12 +307,26 @@ fn function_priority_score(function: &FunctionValue<'_>, max_insts: u64) -> u64 
     let mut switches = 0u64;
     let mut switch_cases = 0u64;
     let mut rich_cmps = 0u64;
+    let mut raw_inst_count = 0u64;
     let mut cond_branches = 0u64;
     let mut calls = 0u64;
+    let ignore_inline_asm_barriers = max_insts > 128;
 
     for bb in function.get_basic_blocks() {
         bb_count += 1;
         for inst in bb.get_instructions() {
+            raw_inst_count += 1;
+            if ignore_inline_asm_barriers
+                && inst.get_opcode() == InstructionOpcode::Call
+                && unsafe {
+                    !llvm_sys::core::LLVMIsAInlineAsm(llvm_sys::core::LLVMGetCalledValue(
+                        inst.as_value_ref(),
+                    ))
+                    .is_null()
+                }
+            {
+                continue;
+            }
             inst_count += 1;
             match inst.get_opcode() {
                 InstructionOpcode::Switch => {
@@ -374,7 +388,11 @@ fn function_priority_score(function: &FunctionValue<'_>, max_insts: u64) -> u64 
         }
     }
 
-    if bb_count == 0 || bb_count > 32 || !(4..=max_insts).contains(&inst_count) {
+    if bb_count == 0
+        || bb_count > 32
+        || !(4..=max_insts).contains(&inst_count)
+        || (ignore_inline_asm_barriers && raw_inst_count > max_insts * 2)
+    {
         return 0;
     }
     switches * 40
@@ -7878,5 +7896,104 @@ exit:
             .write_to_memory_buffer(&x64_mod, FileType::Object)
             .unwrap();
         assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn tier23_vm_beacon_free_eq_and_barrier_transparent_instruction_budget() {
+        // Build a function with ~460 real instructions + 80 pure scalar barriers
+        // (raw=540 > 512, non-barrier=460 <= 512) ending in a packed 64-bit dynamic eq.
+        let mut ir = String::from("define i32 @barrier_heavy_eq(i64 %a, i64 %resp) {\n");
+        ir.push_str("  %lo0 = trunc i64 %a to i32\n");
+        ir.push_str("  %hi0 = trunc i64 %a to i32\n");
+        let mut prev_lo = String::from("%lo0");
+        let mut prev_hi = String::from("%hi0");
+        for i in 0..80 {
+            ir.push_str(&format!("  %x{i} = xor i32 {prev_lo}, {}\n", i * 37 + 11));
+            ir.push_str(&format!(
+                "  %bx{i} = call i32 asm \"\", \"=r,0\"(i32 %x{i}) #0\n"
+            ));
+            ir.push_str(&format!("  %y{i} = add i32 %bx{i}, {prev_hi}\n"));
+            ir.push_str(&format!("  %z{i} = xor i32 {prev_hi}, {}\n", i * 19 + 5));
+            ir.push_str(&format!("  %w{i} = add i32 %z{i}, %y{i}\n"));
+            prev_lo = format!("%y{i}");
+            prev_hi = format!("%w{i}");
+        }
+        ir.push_str(&format!("  %zlo = zext i32 {prev_lo} to i64\n"));
+        ir.push_str(&format!("  %zhi = zext i32 {prev_hi} to i64\n"));
+        ir.push_str("  %shi = shl nuw i64 %zhi, 32\n");
+        ir.push_str("  %pack = or disjoint i64 %shi, %zlo\n");
+        ir.push_str("  %eq = icmp eq i64 %resp, %pack\n");
+        ir.push_str("  %res = zext i1 %eq to i32\n");
+        ir.push_str("  ret i32 %res\n}\nattributes #0 = { nounwind willreturn memory(none) }\n");
+
+        let context = Context::create();
+        let plain_mod = parse(&context, &ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf_mod = parse(&context, &ir);
+        util::set_native_test_target(&obf_mod);
+        let st = transform_with_all_options(
+            &mut obf_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            st.functions, 1,
+            "pure scalar barriers must not push function over opaque instruction cap"
+        );
+        assert!(obf_mod.verify().is_ok());
+
+        let fn_ir = obf_mod
+            .get_function("barrier_heavy_eq")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !fn_ir.contains("vm.eq.frm") && !fn_ir.contains("vm.eq.rm"),
+            "VM equality must not emit and #0x1e / and #(W-1) beacons:\n{fn_ir}"
+        );
+        assert!(
+            fn_ir.contains("vm.eq.fb1") && fn_ir.contains("vm.eq.fb4"),
+            "VM 64-bit halves equality must retain barriered Feistel diffusion:\n{fn_ir}"
+        );
+
+        let obf_engine = obf_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(u64, u64) -> i32;
+            let ref_fn = plain_engine
+                .get_function::<FnTy>("barrier_heavy_eq")
+                .unwrap();
+            let obf_fn = obf_engine.get_function::<FnTy>("barrier_heavy_eq").unwrap();
+            for &a in &[0u64, 1, 0x1234_5678_9abc_def0] {
+                // Compute reference pack directly to check both equal and near-miss.
+                let mut lo = a as u32;
+                let mut hi = a as u32;
+                for i in 0..80u32 {
+                    let x = lo ^ (i * 37 + 11);
+                    let y = x.wrapping_add(hi);
+                    let z = hi ^ (i * 19 + 5);
+                    let w = z.wrapping_add(y);
+                    lo = y;
+                    hi = w;
+                }
+                let expected = ((hi as u64) << 32) | (lo as u64);
+                assert_eq!(obf_fn.call(a, expected), ref_fn.call(a, expected));
+                assert_eq!(obf_fn.call(a, expected), 1);
+                assert_eq!(obf_fn.call(a, expected ^ 1), 0);
+                assert_eq!(obf_fn.call(a, expected ^ (1u64 << 32)), 0);
+            }
+        }
     }
 }

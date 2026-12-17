@@ -2140,6 +2140,107 @@ establishes source-reuse clearance for external files.
     - All Tier 22 blinded evaluations used a fixed 8-tool-call budget and two
       OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
       generalize to unbounded human/symbolic budgets or untested model families.
+- **Tier 23 — `preset-balanced` / `preset-balanced-vm` share-readout, MBA constant-splitting & beacon-free equality hardening (shipped):**
+  - *Problem:* Post-Tier 22 audits showed three remaining low-hanging leakage
+    vectors on `preset-balanced` and `preset-balanced-vm`:
+    1. `--mba-advanced` and `--mba-nonlinear` replicated high-entropy `i32`/`i64`
+       constant operands up to 6–7 times across generated Boolean terms without
+       `lyra.mba_coeff` tagging, exhausting `--constant-blind`'s 8-site
+       per-function budget on a single literal and leaving constants such as
+       `K_TBL[7]` (`0x6311f2a0` / `0x6311d060`) exposed in plaintext.
+    2. `array_encoding.cpp`'s fused consumers lacked zero-instruction
+       `InlineAsm("", "=r,0")` barriers on intermediate Boolean/B2A shares and
+       only performed 2-stage `Xor -> Add/Sub/Mul` fusion on direct edges,
+       missing `Xor -> fshl/fshr/shl/lshr -> Add/Sub/Mul` bridges.
+    3. Native `emitNativeBranchlessDynEq` (`point_function.cpp`) still emitted
+       `and #0x1e` rotation beacons and 2-operand `fshl.i32(Lo, Hi, r)`
+       (`shldl` on x86-64) while only absorbing depth-1 `Xor`/`Add`/`Sub`, and
+       VM `EmitMaskedValEqCmp` / `EmitMaskedValEqCmp64Halves`
+       (`virtualization.cpp`) still emitted `and #0x1e` / `and #(W-1)` beacons
+       and held all 8 pre-comparison shares live simultaneously before cross-masking.
+  - *Implementation:*
+    - **High-entropy constant splitting in MBA (`src/obfuscator/advanced_mba.rs`,
+      `src/obfuscator/nonlinear_mba.rs`, `src/obfuscator/constant_blinding.rs`):**
+      For `Xor`/`Add`/`Sub` on `i32`/`i64` with one high-entropy constant `C`,
+      emit one unmarked pre-masking op (`x op' K`) and pass the masked residual
+      `C2` into the MBA body tagged with `lyra.mba_coeff`. `C` never appears in
+      IR or `.text`, and each distinct source constant consumes only one
+      high-priority `--constant-blind` slot while preserving `FUNCTION_LIMIT = 8`,
+      `MODULE_LIMIT = 128`, and 1:1 retained decoder site counts.
+    - **Barriered array fusion & bridged 2-stage `Xor -> Wrap -> Add/Sub/Mul`
+      (`src/obfuscator/array_encoding.cpp`, `src/obfuscator/virtualization.cpp`,
+      `src/obfuscator/virtualization.rs`):** Added zero-machine-instruction
+      `lyra.array_encode`-tagged `InlineAsm("", "=r,0")` barriers on fused
+      Boolean/B2A/ICmp intermediates, extended 2-stage `Xor` fusion across
+      single-unique-user same-width `fshl`/`fshr`/`shl`/`lshr` bridges, and
+      excluded zero-op `lyraPureScalarBarrier` calls from `MaxInstructionsOpaque`
+      counting (with a strict `2 * MaxInsts` raw ceiling) so barriered functions
+      remain virtualized in `preset-balanced-vm` and `preset-vm-hardened`.
+    - **Beacon-free native & VM dynamic equality (`src/obfuscator/point_function.cpp`,
+      `src/obfuscator/virtualization.cpp`):** Replaced `(S & 30) | 1` and
+      `(S & (W-1)) | 1` with `S | 1` (using `fshl`'s implicit mod-W reduction,
+      eliminating all `and #0x1e` beacons on ARM64 and x86-64), replaced
+      2-operand `fshl(Lo, Hi, r)` (`shldl`) in `emitNativeBranchlessDynEq` with
+      single-operand `fshl(X, X, RotLo/RotHi)` + barriered 3-round cross-half
+      GF(2)-linear Feistel diffusion, upgraded `SplitLimb32` to recursive
+      depth-2 absorption through `Xor`/`Add`/`Sub`/`Select`/`fshl`/`fshr`/`shl`/`lshr`
+      and pure scalar barriers via `EmitMaskedAdd32Pairs`, and hoisted
+      `EmitMaskedValEqCmp64Halves` mask derivation before `ToBool32Unrolled`
+      with barriered Feistel rounds.
+  - *Verification & measured costs (`cargo fmt --check`, zero Rust warnings,
+    430/430 Rust unit tests, 157/157 Python unit tests, macOS `ci_smoke --suite smoke`,
+    Linux x86-64 static ELF Docker oracle 6/6 exact match, 0 `and #0x1e` beacons
+    on ARM64/x86-64, 0 `shldl` beacons in `preset-balanced`, 0 plaintext
+    `K_TBL[7]` across all presets):*
+    - **Real-world corpus (`scripts/corpus_benchmark.py`, Darwin arm64, seed 42,
+      3-run medians):**
+      - `zlib 1.3.1` (`ctest` PASS across all 5 profiles): `preset-balanced`
+        `64.26 ms` (`1.11x` deflate, `1.01x` inflate, `libz.a` `2.70x`);
+        `preset-balanced-vm` (`62/91` VM) `64.74 ms` (`1.12x` deflate, `1.02x`
+        inflate, `libz.a` `5.42x`); `preset-vm-hardened` (`72/0` VM)
+        `1,909.59 ms` (`32.96x` deflate, `1.02x` inflate, `libz.a` `5.90x`).
+      - `test_project`: `preset-vm-hardened` (`4/0` VM) `18.49x` `integer`,
+        `1.01x` `text`, `0.99x` `fft`; `preset-balanced-vm` (`3/10` VM) `3.44x`
+        `integer`, `1.10x` `fft`. `test_workspace_project` (`4/0` VM) and
+        `tests/clang_project` (`9/0` VM) pass all profiles.
+  - *Blinded Tier 23 evaluation (180 clean zero-error, zero-refusal,
+    zero-truncation questions across ARM64 C `protocol`, ARM64 Rust `rust`, and
+    Linux x86-64 static ELF `protocol-x64` × 6 presets, seed 42, 8-call prompt
+    budget):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `49/90` (`54.4%`):**
+      - `plain` / `no-passes` controls: `30/30` (`100%`).
+      - **`preset-balanced-vm` (`1.12x` on `zlib`): `5/15` (`33.3%`)** (down
+        from `7/15` in Tier 22: **`1/5` `protocol`**, **`1/5` `protocol-x64`**,
+        `3/5` `rust` — **`0/8` semantic secrets across both C ARM64 and C
+        x86-64**, with both `q_ktbl7_hex` and `q_dynamic_hex` blocked on both C
+        suites).
+      - **`preset-balanced` (zero VM, `1.11x` on `zlib`): `7/15` (`46.7%`)**
+        (`2/5` `protocol`, `2/5` `protocol-x64`, `3/5` `rust`; `q_ktbl7_hex`
+        blocked on both C suites, `0/6` on `canary`/`ktbl7`/`cmd_tag` across C).
+      - **`preset-vm-hardened`: `2/15` (`13.3%`)** (`0/5` `protocol`, `1/5`
+        `rust`, `1/5` `protocol-x64` — **`0/12` (`0.0%`) semantic secrets**).
+      - `max-nonlinear`: `5/15` (`33.3%`) (`2/5` `protocol`, `2/5` `rust`,
+        `1/5` `protocol-x64`; `0/9` on `canary`/`ktbl7`/`cmd_tag`).
+      - Across all 12 obfuscated variants, `q_ktbl7`/`q_rtbl5` dropped from
+        `5/12` to **`2/12`** (`0/8` on C ARM64 & C x86-64), and RSA-512
+        remained **`0/24` (`0.0%`)**.
+    - **Smaller tier `openai-codex/gpt-6-luna`: `21/90` (`23.3%`):** `21/30` on
+      `plain`/`no-passes` (`5/5` on `protocol-x64/plain`) and **`0/60` (`0.0%`)**
+      across all 12 obfuscated presets.
+  - *Evidence limits:*
+    - In non-VM `preset-balanced`, white-box static emulation of the short
+      straight-line handshake still recovered `q_dynamic_hex` (`3/3`) and on
+      `rust` ARM64 recovered `q_rtbl5_hex` by reversing the unvirtualized entry
+      keystream formula; workloads requiring strong dynamic-equality protection
+      should use `preset-balanced-vm` or `preset-vm-hardened`.
+    - On ARM64 `max-nonlinear` (`2/2`) and `rust` `preset-balanced-vm` (`1/1`),
+      the frontier analyst still isolated pre-comparison VM shares via custom
+      ARM64 emulation within the 8-call budget, whereas `preset-vm-hardened`
+      held `0/3` `q_dynamic_hex` and `0/12` semantic secrets across all three
+      suites.
+    - All Tier 23 blinded evaluations used a fixed 8-tool-call budget and two
+      OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); multi-family and
+      C++17 suites remain planned in Tier 25.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

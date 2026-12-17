@@ -2387,4 +2387,94 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn tier23_barriered_two_stage_xor_rotate_add_fusion_executes_exactly() {
+        let ir = r#"
+            @ktbl = internal constant [16 x i32] [
+                i32 195935983, i32 -1412567295, i32 823415789, i32 -1982341213,
+                i32 1193046511, i32 -876543211, i32 456789123, i32 1662111840,
+                i32 -234567891, i32 987654321, i32 -1543219877, i32 678912345,
+                i32 -1111111111, i32 222222223, i32 -555555559, i32 777777773
+            ], align 4
+
+            declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+            define i32 @bridged_ops(i64 %i, i32 %a, i32 %b) {
+                %m0 = and i64 %i, 15
+                %p0 = getelementptr inbounds [16 x i32], ptr @ktbl, i64 0, i64 %m0
+                %k0 = load i32, ptr %p0, align 4
+                %x0 = xor i32 %k0, %a
+                %r0 = call i32 @llvm.fshl.i32(i32 %x0, i32 %x0, i32 9)
+                %s0 = add i32 %r0, %b
+
+                %m1 = xor i64 %m0, 3
+                %p1 = getelementptr inbounds [16 x i32], ptr @ktbl, i64 0, i64 %m1
+                %k1 = load i32, ptr %p1, align 4
+                %x1 = xor i32 %k1, %s0
+                %r1 = shl i32 %x1, 5
+                %s1 = sub i32 %b, %r1
+
+                %m2 = xor i64 %m0, 7
+                %p2 = getelementptr inbounds [16 x i32], ptr @ktbl, i64 0, i64 %m2
+                %k2 = load i32, ptr %p2, align 4
+                %x2 = xor i32 %k2, %s1
+                %r2 = lshr i32 %x2, 3
+                %s2 = mul i32 %r2, %a
+                ret i32 %s2
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let (counts, added) = run_mode(&context, &mut obf_mod, 42, true);
+            assert_eq!(counts.transformed, 1);
+            assert_eq!(added.indexed_arrays, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("bridged_ops")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("array.fuse2.r0")
+                    && fn_ir.contains("array.fuse2.s0")
+                    && fn_ir.contains("array.fuse.x1b")
+                    && fn_ir.contains("array.b2a.ub")
+                    && fn_ir.contains("array.fuse2.add1b")
+                    && fn_ir.contains("array.fuse2.sub1b")
+                    && fn_ir.contains("array.fuse2.mul1b"),
+                "expected barriered bridged 2-stage fusion in bridged_ops:\n{fn_ir}"
+            );
+            assert!(
+                !fn_ir.contains("array.decode"),
+                "bridged_ops should not fall back to plain decode:\n{fn_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u64, u32, u32) -> u32;
+                let ref_fn = plain_engine.get_function::<FnTy>("bridged_ops").unwrap();
+                let obf_fn = obf_engine.get_function::<FnTy>("bridged_ops").unwrap();
+                for i in 0..16u64 {
+                    for &(a, b) in &[
+                        (0u32, 0u32),
+                        (1, u32::MAX),
+                        (0x1357_9bdf, 0x2468_ace0),
+                        (0xdead_beef, 0xcafe_babe),
+                    ] {
+                        assert_eq!(obf_fn.call(i, a, b), ref_fn.call(i, a, b));
+                    }
+                }
+            }
+        }
+    }
 }

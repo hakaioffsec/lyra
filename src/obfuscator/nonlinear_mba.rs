@@ -48,12 +48,13 @@ const MAX_ICMP_REWRITES: usize = 4;
 const FUNCTION_GROWTH: usize = 256;
 const MODULE_GROWTH: usize = 2048;
 // Worst case per site:
+// - up to 1 pre-mask instruction for high-entropy constant splitting
 // - up to 12 cached Boolean instructions
 // - up to 6 nonzero linear terms -> up to 6 muls + 4 adds (for two non-empty sums u, v)
 // - 10 instructions for P(u + v)
 // - 6 instructions for cubic Horner Q(z)
-// Total <= 38 new instructions replacing 1 original (net +37).
-const MAX_NEW: usize = 38;
+// Total <= 39 new instructions replacing 1 original (net +38).
+const MAX_NEW: usize = 39;
 const RESERVATION: usize = MAX_NEW - 1;
 // Worst case per cubic permutation icmp eq/ne site: 6 Horner ops per dynamic
 // operand (up to 12) + 1 replacement icmp replacing 1 original => net +12.
@@ -622,9 +623,19 @@ fn substitute<'ctx>(
 
     let previous = inst.get_previous_instruction();
     builder.position_before(&inst);
+    let (mba_lhs, mba_rhs, pre_mask_inst) = match super::advanced_mba::split_high_entropy_constant(
+        builder,
+        inst.get_opcode(),
+        lhs,
+        rhs,
+        rng,
+    )? {
+        Some((nl, nr, pre)) => (nl, nr, Some(pre)),
+        None => (lhs, rhs, None),
+    };
     let mut cache = [None; 16];
-    cache[10] = Some(rhs);
-    cache[12] = Some(lhs);
+    cache[10] = Some(mba_rhs);
+    cache[12] = Some(mba_lhs);
 
     let u = build_partial_sum(
         builder,
@@ -706,11 +717,19 @@ fn substitute<'ctx>(
         count += 1;
         current = instruction.get_previous_instruction();
     }
-    if count <= 1 || !inserted[..count].contains(&result.as_instruction_value()) {
+    let min_count = if pre_mask_inst.is_some() { 2 } else { 1 };
+    if count <= min_count || !inserted[..count].contains(&result.as_instruction_value()) {
         for instruction in inserted[..count].iter().flatten() {
             unsafe { llvm_sys::core::LLVMInstructionEraseFromParent(instruction.as_value_ref()) };
         }
         return Ok(None);
+    }
+    if let Some(pre) = pre_mask_inst {
+        for instruction in inserted[..count].iter().flatten() {
+            if *instruction != pre {
+                let _ = instruction.set_metadata(coeff_md, coeff_kind);
+            }
+        }
     }
     unsafe {
         llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), result.as_value_ref());

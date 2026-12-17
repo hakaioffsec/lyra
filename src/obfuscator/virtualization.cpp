@@ -5247,10 +5247,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *QA = B.CreateXor(B.CreateXor(RA, M1, "vm.eq.qa0"), M2, "vm.eq.qa");
     Value *QB = B.CreateXor(B.CreateXor(LB, M1, "vm.eq.qb0"), M3, "vm.eq.qb");
     if (W >= 16) {
-      Value *Rot = B.CreateOr(
-          B.CreateAnd(TruncOrSame(DynEnt64, ITy, "vm.eq.rt"),
-                      ConstantInt::get(ITy, W - 1), "vm.eq.rm"),
-          ConstantInt::get(ITy, 1), "vm.eq.rot");
+      // fshl reduces shift mod W implicitly for power-of-two W (16/32/64), so
+      // `rt | 1` is always an odd rotation without emitting an `and #(W-1)` beacon.
+      Value *Rot = B.CreateOr(TruncOrSame(DynEnt64, ITy, "vm.eq.rt"),
+                              ConstantInt::get(ITy, 1), "vm.eq.rot");
       Function *FshlFn =
           Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {ITy});
       PA = B.CreateCall(FshlFn, {PA, PA, Rot}, "vm.eq.rla");
@@ -5505,20 +5505,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                        /*Unroll=*/true)
                       : MV;
     };
-    MaskedVal LL = ToBool32Unrolled(LLo);
-    MaskedVal LH = ToBool32Unrolled(LHi);
-    MaskedVal RL = ToBool32Unrolled(RLo);
-    MaskedVal RH = ToBool32Unrolled(RHi);
 
-    Value *LLoA = B.CreateFreeze(LL.A, "vm.eq.lalo");
-    Value *LLoB = B.CreateFreeze(LL.B, "vm.eq.lblo");
-    Value *LHiA = B.CreateFreeze(LH.A, "vm.eq.lahi");
-    Value *LHiB = B.CreateFreeze(LH.B, "vm.eq.lbhi");
-    Value *RLoA = B.CreateFreeze(RL.A, "vm.eq.ralo");
-    Value *RLoB = B.CreateFreeze(RL.B, "vm.eq.rblo");
-    Value *RHiA = B.CreateFreeze(RH.A, "vm.eq.rahi");
-    Value *RHiB = B.CreateFreeze(RH.B, "vm.eq.rbhi");
-
+    // Derive dynamic entropy & cross-masks BEFORE unrolling arithmetic shares
+    // so each half is re-masked and barriered immediately as it is produced,
+    // avoiding a live window where all 8 raw shares sit together in registers.
     Value *PcMix64 = GetPcMix64();
     Value *TagCur64 = B.CreateXor(CurTagVal, PcMix64, "vm.eq.tag");
     Value *DynEnt64 = B.CreateMul(
@@ -5557,45 +5547,59 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         "vm.eq.eh");
     Derive32Masks(EntHi64, M1Hi, M2Hi, M3Hi);
 
+    MaskedVal LL = ToBool32Unrolled(LLo);
+    Value *LLoA = B.CreateFreeze(LL.A, "vm.eq.lalo");
+    Value *LLoB = B.CreateFreeze(LL.B, "vm.eq.lblo");
     Value *PALo = MaskBarrier(
         B.CreateXor(B.CreateXor(LLoA, M1Lo, "vm.eq.pal0"), M2Lo, "vm.eq.palo"),
         "vm.eq.palb");
+    Value *QBLo = MaskBarrier(
+        B.CreateXor(B.CreateXor(LLoB, M1Lo, "vm.eq.qbl0"), M3Lo, "vm.eq.qblo"),
+        "vm.eq.qblb");
+
+    MaskedVal LH = ToBool32Unrolled(LHi);
+    Value *LHiA = B.CreateFreeze(LH.A, "vm.eq.lahi");
+    Value *LHiB = B.CreateFreeze(LH.B, "vm.eq.lbhi");
+    Value *PAHi = MaskBarrier(
+        B.CreateXor(B.CreateXor(LHiA, M1Hi, "vm.eq.pah0"), M2Hi, "vm.eq.pahi"),
+        "vm.eq.pahb");
+    Value *QBHi = MaskBarrier(
+        B.CreateXor(B.CreateXor(LHiB, M1Hi, "vm.eq.qbh0"), M3Hi, "vm.eq.qbhi"),
+        "vm.eq.qbhb");
+
+    MaskedVal RL = ToBool32Unrolled(RLo);
+    Value *RLoA = B.CreateFreeze(RL.A, "vm.eq.ralo");
+    Value *RLoB = B.CreateFreeze(RL.B, "vm.eq.rblo");
     Value *PBLo = MaskBarrier(
         B.CreateXor(B.CreateXor(RLoB, M1Lo, "vm.eq.pbl0"), M3Lo, "vm.eq.pblo"),
         "vm.eq.pblb");
     Value *QALo = MaskBarrier(
         B.CreateXor(B.CreateXor(RLoA, M1Lo, "vm.eq.qal0"), M2Lo, "vm.eq.qalo"),
         "vm.eq.qalb");
-    Value *QBLo = MaskBarrier(
-        B.CreateXor(B.CreateXor(LLoB, M1Lo, "vm.eq.qbl0"), M3Lo, "vm.eq.qblo"),
-        "vm.eq.qblb");
-    Value *PAHi = MaskBarrier(
-        B.CreateXor(B.CreateXor(LHiA, M1Hi, "vm.eq.pah0"), M2Hi, "vm.eq.pahi"),
-        "vm.eq.pahb");
+
+    MaskedVal RH = ToBool32Unrolled(RHi);
+    Value *RHiA = B.CreateFreeze(RH.A, "vm.eq.rahi");
+    Value *RHiB = B.CreateFreeze(RH.B, "vm.eq.rbhi");
     Value *PBHi = MaskBarrier(
         B.CreateXor(B.CreateXor(RHiB, M1Hi, "vm.eq.pbh0"), M3Hi, "vm.eq.pbhi"),
         "vm.eq.pbhb");
     Value *QAHi = MaskBarrier(
         B.CreateXor(B.CreateXor(RHiA, M1Hi, "vm.eq.qah0"), M2Hi, "vm.eq.qahi"),
         "vm.eq.qahb");
-    Value *QBHi = MaskBarrier(
-        B.CreateXor(B.CreateXor(LHiB, M1Hi, "vm.eq.qbh0"), M3Hi, "vm.eq.qbhb"),
-        "vm.eq.qbhb");
 
     // Rotate each 32-bit half independently via single-operand fshl(x, x, r)
-    // (lowers to ordinary roll/ror rather than a unique x86-64 shldl beacon
-    // that exposes both halves simultaneously) followed by 3-round cross-half
-    // GF(2)-linear Feistel diffusion under dynamic runtime rotations and
-    // independent L/R re-masking keys.
+    // (lowers to ordinary roll/ror without x86-64 shldl or `and #0x1e` beacons
+    // since fshl.i32 reduces r mod 32 implicitly, so `S | 1` is always odd)
+    // followed by 3-round cross-half GF(2)-linear Feistel diffusion under
+    // dynamic runtime rotations and independent L/R re-masking keys.
     auto DynRot32 = [&](Value *Src64, unsigned Shift, const char *Tag) {
       Value *S = Shift == 0
-                     ? B.CreateTrunc(Src64, I32, Tag)
+                     ? B.CreateTrunc(Src64, I32, "vm.eq.rt")
                      : B.CreateTrunc(
                            B.CreateLShr(Src64, ConstantInt::get(I64, Shift),
-                                        Tag),
+                                        "vm.eq.frs"),
                            I32, "vm.eq.frt");
-      return B.CreateOr(B.CreateAnd(S, ConstantInt::get(I32, 30), "vm.eq.frm"),
-                        ConstantInt::get(I32, 1), "vm.eq.fr");
+      return B.CreateOr(S, ConstantInt::get(I32, 1), Tag);
     };
     Value *RotLo = DynRot32(DynEnt64, 0, "vm.eq.rot");
     Value *RotHi = DynRot32(EntHi64, 3, "vm.eq.roth");
@@ -5633,22 +5637,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *KR3 = DynMask32(DynEnt64);
     auto FeistelMix = [&](Value *&H0, Value *&H1, Value *K0, Value *K1,
                           Value *K2, Value *K3) {
-      H1 = B.CreateXor(
-          H1,
-          B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh1}, "vm.eq.fm1"), K0,
-                      "vm.eq.fx1"),
-          "vm.eq.fh1");
-      H0 = B.CreateXor(
-          H0,
-          B.CreateXor(B.CreateCall(Fshl32, {H1, H1, FSh2}, "vm.eq.fm2"), K1,
-                      "vm.eq.fx2"),
-          "vm.eq.fh2");
-      H1 = B.CreateXor(
-          H1,
-          B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh3}, "vm.eq.fm3"), K2,
-                      "vm.eq.fx3"),
-          "vm.eq.fh3");
-      H0 = B.CreateXor(H0, K3, "vm.eq.fh4");
+      H1 = MaskBarrier(
+          B.CreateXor(
+              H1,
+              B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh1}, "vm.eq.fm1"), K0,
+                          "vm.eq.fx1"),
+              "vm.eq.fh1"),
+          "vm.eq.fb1");
+      H0 = MaskBarrier(
+          B.CreateXor(
+              H0,
+              B.CreateXor(B.CreateCall(Fshl32, {H1, H1, FSh2}, "vm.eq.fm2"), K1,
+                          "vm.eq.fx2"),
+              "vm.eq.fh2"),
+          "vm.eq.fb2");
+      H1 = MaskBarrier(
+          B.CreateXor(
+              H1,
+              B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh3}, "vm.eq.fm3"), K2,
+                          "vm.eq.fx3"),
+              "vm.eq.fh3"),
+          "vm.eq.fb3");
+      H0 = MaskBarrier(B.CreateXor(H0, K3, "vm.eq.fh4"), "vm.eq.fb4");
     };
     FeistelMix(La0, La1, KL0, KL1, KL2, KL3);
     FeistelMix(Lb0, Lb1, KL0, KL1, KL2, KL3);
@@ -7931,7 +7941,19 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     return Skip(BlockBudget);
   const uint64_t MaxInsts =
       EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
-  const uint64_t Before = F->getInstructionCount();
+  const uint64_t RawBefore = F->getInstructionCount();
+  uint64_t Before = RawBefore;
+  if (EnableOpaqueDispatch) {
+    if (RawBefore > MaxInsts * 2)
+      return Skip(InstructionBudget);
+    uint64_t Barriers = 0;
+    for (const BasicBlock &BB : *F)
+      for (const Instruction &I : BB)
+        if (const auto *C = dyn_cast<CallInst>(&I))
+          if (lyraPureScalarBarrier(*C))
+            ++Barriers;
+    Before = RawBefore - Barriers;
+  }
   if (Before < 4 || Before > MaxInsts)
     return Skip(InstructionBudget);
   unsigned Transformed = 0;
