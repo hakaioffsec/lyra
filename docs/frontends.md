@@ -1,0 +1,202 @@
+# Frontends, Profiles, and Build Integration
+
+All frontends (`lyra`, `lyra cc`, `lyra cmake`, `lyra ir`) share the same option validation, profile format, and fixed pass pipeline.
+
+## Pass profiles and function selection
+
+`--profile profile.json` works with Cargo, `ir`, `cc`, and `cmake`:
+
+```json
+{
+  "version": 1,
+  "seed": 42,
+  "passes": ["mba-advanced", "constant-blind"],
+  "include-functions": ["work"]
+}
+```
+
+- Repeat `--include-function NAME` or `--exclude-function NAME` for exact UTF-8 LLVM linkage names (not wildcards or source-name patterns).
+- Missing names are no-matches, not errors. Exclusions take precedence over includes.
+- CLI-enabled passes and selectors add to the profile; an explicit `--seed` wins.
+- Excluded bodies and directly referenced storage remain untransformed. See [AGENTS.md](../AGENTS.md#function-policy-qualification) for exact limits.
+- `--seed <u64>` repeats transformation choices for fixed inputs, not necessarily identical final binary bytes.
+- `--keep-temps` retains intermediate files for inspection; review them before sharing.
+
+## Rust (Cargo)
+
+```sh
+cargo new --bin "$HOME/src/lyra-hello"
+lyra --project "$HOME/src/lyra-hello" --output "$HOME/src/lyra-hello-obf" \
+  --preset balanced-vm --seed 42
+"$HOME/src/lyra-hello-obf"
+```
+
+Windows PowerShell:
+
+```powershell
+cargo new --bin "$env:USERPROFILE\src\lyra-hello"
+lyra --project "$env:USERPROFILE\src\lyra-hello" `
+  --output "$env:USERPROFILE\src\lyra-hello-obf.exe" --preset balanced-vm --seed 42
+& "$env:USERPROFILE\src\lyra-hello-obf.exe"
+```
+
+Options:
+- `--bin <name>`: select a binary in a multi-binary crate.
+- `--crate-type cdylib`: build a C-ABI shared library.
+- `--crate-type dylib`: build a Rust-ABI shared library. Producer, consumer, and dynamic `std` must use the exact same pinned Rust toolchain (`1.100.1`). Qualified with integer-only controls and the `balanced`, `balanced-vm`, and `vm-hardened` presets (see [AGENTS.md](../AGENTS.md#rust-dylib-qualification)).
+- `--crate-type staticlib`: transform selected CGU members in place and propagate `rustc`'s `native-static-libs` diagnostic.
+- `--features <names>`: forward Cargo features (repeatable or comma-separated).
+- `--obfuscate-crate <name>`: explicitly select target crates (replaces default application-crate selection; host build dependencies stay untouched).
+- `--target <triple>`: cross-target triple (requires matching Rust `std`, linker, and SDK).
+
+## C and C++ (`lyra cc`)
+
+Compile one translation unit at a time with the prepared SDK's Clang, then link normally:
+
+```sh
+# Linux / macOS
+lyra cc --preset balanced --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -std=c++17 -O2 -c example.cpp -o example.o
+"$LYRA_LLVM_BIN/clang++" example.o -o example
+```
+
+```powershell
+# Windows (x64 VS developer PowerShell)
+lyra cc --preset balanced --seed 42 -- `
+  "$env:LYRA_LLVM_BIN\clang-cl.exe" /nologo /O2 /EHsc /c example.cpp /Foexample.obj
+& "$env:LYRA_LLVM_BIN\clang-cl.exe" /nologo example.obj /Feexample.exe
+```
+
+Contract notes:
+- `lyra cc` is a Clang launcher, not a GCC or MSVC `cl.exe` plugin.
+- Link-only, query, and preprocessing commands pass through without claiming obfuscation.
+- Combined compile-and-link, ThinLTO, fat objects, offloading, implicit modules, header units, and PCH/full-LTO module mixtures are rejected rather than silently weakened. Use separate `-c`/`/c` compile and link steps.
+- Debug metadata is retained unless `--strip-debug` is passed. C++ exceptions and RTTI remain enabled; unsafe EH/frame constructs stay outside relevant pass subsets.
+- Serialized diagnostics must name files. Hidden argument rewriting via `CCC_OVERRIDE_OPTIONS` and response markers in `CL` / `_CL_` are unsupported.
+
+## CMake (`lyra cmake` and manual launchers)
+
+Your `CMakeLists.txt` does not need Lyra-specific edits:
+
+```sh
+lyra cmake --source . --build build --preset balanced-vm --seed 42
+# Extra CMake arguments follow --:
+lyra cmake --source . --build build --preset vm-hardened --seed 42 -- -DBUILD_TESTING=OFF
+```
+
+Manual `cmake` launcher (Unix + Ninja):
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_C_COMPILER="$LYRA_LLVM_BIN/clang" \
+  -DCMAKE_CXX_COMPILER="$LYRA_LLVM_BIN/clang++" \
+  "-DCMAKE_C_COMPILER_LAUNCHER=lyra;cc;--preset;balanced;--seed;42;--" \
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=lyra;cc;--preset;balanced;--seed;42;--"
+cmake --build build
+```
+
+Windows PowerShell + Ninja:
+
+```powershell
+cmake -S . -B build -G Ninja `
+  -DCMAKE_C_COMPILER="$env:LYRA_LLVM_BIN\clang-cl.exe" `
+  -DCMAKE_CXX_COMPILER="$env:LYRA_LLVM_BIN\clang-cl.exe" `
+  "-DCMAKE_C_COMPILER_LAUNCHER=lyra.exe;cc;--preset;balanced;--seed;42;--" `
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=lyra.exe;cc;--preset;balanced;--seed;42;--"
+cmake --build build
+```
+
+Visual Studio **Open Folder** `CMakePresets.json` (with pass flags in `lyra.json`):
+
+```json
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-lyra",
+      "displayName": "Windows x64 (Lyra)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/lyra",
+      "architecture": { "value": "x64", "strategy": "external" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "$env{LYRA_LLVM_BIN}/clang-cl.exe",
+        "CMAKE_CXX_COMPILER": "$env{LYRA_LLVM_BIN}/clang-cl.exe",
+        "CMAKE_C_COMPILER_LAUNCHER": "lyra.exe;cc;--profile;${sourceDir}/lyra.json;--",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "lyra.exe;cc;--profile;${sourceDir}/lyra.json;--"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-lyra", "configurePreset": "windows-lyra" }
+  ]
+}
+```
+
+Classic MSBuild `.vcxproj` projects batch multiple `.cpp` files per invocation and use `/Yc`/`/Yu` through-header PCH; use CMake + Ninja or per-file `lyra.exe cc` commands instead.
+
+## Precompiled headers (PCH)
+
+Ordinary C/C++ PCH creation (`-x c-header` / `-x c++-header`) and consuming a single `-include-pch` input are supported, including CMake `target_precompile_headers`. PCH files remain unobfuscated Clang AST artifacts; passes run on consuming object compilations. Chained PCH, PCH codegen/debug sidecars, and clang-cl through-header modes remain unsupported.
+
+## C++20 named modules
+
+Explicit two-phase compilation of named module interfaces and interface partitions is supported; PCM files remain unobfuscated AST artifacts and their object jobs run the normal pipeline:
+
+```sh
+lyra cc -- "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 --precompile math.cppm -o math.pcm
+lyra cc --constant-blind --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 -c math.pcm -o math.o
+lyra cc --constant-blind --seed 42 -- "$LYRA_LLVM_BIN/clang++" -std=c++20 -O2 \
+  -fmodule-file=math=math.pcm -c main.cpp -o main.o
+"$LYRA_LLVM_BIN/clang++" main.o math.o -o example
+```
+
+Supply explicit `-fmodule-file=NAME=PCM` bindings and matching compiler flags. Implicit modules, header units, implementation-partition caches, PCH/module mixtures, and combined object/BMI outputs remain unsupported. For CMake, see [tests/modules_cmake_project/CMakeLists.txt](../tests/modules_cmake_project/CMakeLists.txt).
+
+## Full LTO
+
+With an SDK prepared via `scripts/build_llvm.py --with-lld`, compile each TU to full-LTO bitcode and validate the prepared linker with `--full-lto-link`:
+
+```sh
+# Linux: ld.lld | macOS: ld64.lld | Windows GNU: ld.lld.exe | Windows MSVC: lld-link.exe
+LTO_LINKER="$LYRA_LLVM_BIN/ld.lld"
+lyra cc --preset balanced-vm --seed 42 -- \
+  "$LYRA_LLVM_BIN/clang++" -O2 -flto=full -c example.cpp -o example.o
+lyra cc --full-lto-link -- \
+  "$LYRA_LLVM_BIN/clang++" -flto=full -fuse-ld=lld --ld-path="$LTO_LINKER" example.o -o example
+```
+
+- On Windows MSVC, use `-fuse-ld=lld` and omit `--ld-path` (ignored by MSVC Clang); Lyra validates the actual SDK `lld-link.exe`.
+- On x86 macOS full-LTO executables exchanging C++ exceptions/RTTI with shared libraries, pass `-Wl,-export_dynamic` explicitly.
+- Passes run pre-link; LLD LTO runs afterwards and can simplify some transformations. `--full-lto-link` validates the prepared linker rather than enabling LTO. Cargo keeps LTO off.
+
+## Textual LLVM IR (`lyra ir`)
+
+```sh
+lyra ir --input input.ll --output output.ll --virtualize --seed 42
+```
+
+Processes textual LLVM 23 IR only (verified before and after transformation).
+
+## Windows PE post-link options (`lyra pe` and Cargo)
+
+These run after linking, separately from IR passes:
+
+| Flag | Effect |
+|---|---|
+| `--strip-rich-header` | Zeroes validated MSVC Rich build metadata. |
+| `--randomize-section-names` | Renames standard PE section labels in place without moving layout or contents. |
+| `--jitter-section-sizes` | Adds bounded zero padding inside an eligible terminal initialized-data section's existing page extent. |
+
+```powershell
+# Cargo workflow:
+lyra --project .\app --output .\app-clean.exe --target x86_64-pc-windows-msvc `
+  --strip-rich-header --randomize-section-names --seed 42
+
+# Standalone C/C++ or unsigned EXE/DLL:
+lyra pe --input .\app.exe --output .\app-clean.exe `
+  --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
+```
+
+Apply before signing. Embedded signatures, managed/system images, and malformed inputs are refused.

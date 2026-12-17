@@ -12,7 +12,7 @@ The penultimate MBA stage offers mutually exclusive legacy `--mba`, seeded
 truth-table-generated linear `--mba-advanced`, and seeded quadratic/cubic
 permutation-polynomial `--mba-nonlinear` modes; constant blinding runs after
 any chosen mode. Function cloning's independent fixed-identity MBA is unchanged.
-See [README.md](README.md#passes) for their fixed order and user-facing options,
+See [docs/passes.md](docs/passes.md) for their fixed order and user-facing options,
 and [AGENTS.md](AGENTS.md#invariants) for supported subsets and IR-growth budgets.
 Advanced MBA does not promise semantic secrecy:
 LLVM or other simplifiers may recover the equations.
@@ -84,7 +84,7 @@ without fallback, handle pinning, or loading an absent provider. Loader-lock,
 signal, and restrictive effect contexts are
 outside its contract. It preserves ABI/effect attributes by excluding unsafe
 imports, with at most eight resolvers and 32 rewritten calls per module.
-Names remain recoverable; see the [binding contract](README.md#import-obfuscation-contract).
+Names remain recoverable; see the [binding contract](docs/passes.md#import-obfuscation-contract).
 Generic all-eleven profiles remain; mapped all-twelve baselines are unchanged.
 Explicit all-twelve-gep and mapped all-thirteen profiles remain GEP baselines.
 All-thirteen-global and mapped all-fourteen profiles remain global-indirection
