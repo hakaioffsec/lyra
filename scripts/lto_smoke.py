@@ -180,6 +180,16 @@ class LtoSuite:
         rows = library_rows + consumer_rows
         if flags:
             require(any(row["transformed"] > 0 for row in rows), "requested full-LTO profile transformed no sites")
+            if "--preset" in flags:
+                preset_name = flags[flags.index("--preset") + 1]
+                by_pass = {}
+                for row in rows:
+                    by_pass[row["pass"]] = by_pass.get(row["pass"], 0) + int(row.get("transformed", 0))
+                require(by_pass.get("constant-blind", 0) > 0,
+                        f"full-LTO {kind}/{name}: missing positive constant-blind coverage: {by_pass}")
+                if preset_name in ("balanced-vm", "vm-hardened"):
+                    require(by_pass.get("virtualize", 0) > 0,
+                            f"full-LTO {kind}/{name}: missing positive virtualize coverage: {by_pass}")
         else:
             require(all(row["transformed"] == 0 for row in rows), "plain/no-pass full LTO claimed transformations")
         exclusion_reason = None
@@ -315,7 +325,10 @@ def run_suite(runner, *, full=False, export_dynamic=False):
         selected = ["--constant-blind", "--include-function", "lto_selected"]
         profiles = {"plain": None, "no-passes": [], "selected-constant": selected,
                     "all-fourteen": ARRAY_FLAGS,
-                    "all-fourteen-advanced-super": [*ARRAY_ADVANCED_FLAGS, "--vm-superinstructions"]}
+                    "all-fourteen-advanced-super": [*ARRAY_ADVANCED_FLAGS, "--vm-superinstructions"],
+                    "preset-balanced": ["--preset", "balanced"],
+                    "preset-balanced-vm": ["--preset", "balanced-vm"],
+                    "preset-vm-hardened": ["--preset", "vm-hardened"]}
         for kind in ("archive", "shared"):
             cases = dict(profiles)
             if kind == "shared":
@@ -328,7 +341,13 @@ def run_suite(runner, *, full=False, export_dynamic=False):
             for name, flags in cases.items():
                 consumer_name = ("import_consumer.c" if name.startswith(("mapped-", "c-import-"))
                                  else "consumer.cpp")
-                for seed in ((0,) if flags is None or not full else (0, 1, 42)):
+                if flags is None or not full:
+                    case_seeds = (0,)
+                elif name.startswith("preset-"):
+                    case_seeds = (0, 42)
+                else:
+                    case_seeds = (0, 1, 42)
+                for seed in case_seeds:
                     runner.case(f"lto/native/{kind}/{name}/seed-{seed}",
                                 lambda directory, kind=kind, name=name, flags=flags, seed=seed,
                                 consumer_name=consumer_name:

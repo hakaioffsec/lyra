@@ -144,7 +144,6 @@ def run_suite(runner):
         src_copy = directory / "src"
         shutil.copytree(cmake_src, src_copy)
         plain_build = directory / "plain-build"
-        obf_build = directory / "obf-build"
 
         extra_cmake = []
         if os.name == "nt":
@@ -163,43 +162,85 @@ def run_suite(runner):
              "--seed", "42", "--jobs", "2", "--", *extra_cmake],
             cwd=directory, timeout=240,
         )
-        # Obfuscated balanced preset build through lyra cmake
-        runner.run(
-            directory, "cmake-balanced",
-            [runner.lyra, "cmake", "--source", src_copy, "--build", obf_build,
-             "--preset", "balanced", "--seed", "42", "--jobs", "2", "--", *extra_cmake],
-            cwd=directory, timeout=240,
-        )
-        profile_file = obf_build / ".lyra-cmake-profile.json"
-        require(profile_file.is_file(), "expected lyra cmake to write .lyra-cmake-profile.json")
-        profile_data = json.loads(profile_file.read_text(encoding="utf-8"))
-        require(profile_data["version"] == 1 and profile_data["seed"] == 42
-                and "mba-advanced" in profile_data["passes"]
-                and "constant-blind-fp" in profile_data["passes"]
-                and "constant-blind-icmp" in profile_data["passes"],
-                f"unexpected generated CMake profile: {profile_data}")
-
+        plain_outputs = {}
         for kind in ("direct", "static", "shared"):
             plain_out, plain_err = runner.run(
                 directory, f"run-plain-{kind}",
                 [plain_build / "bin" / ("consumer_" + kind + EXE)],
                 cwd=directory, timeout=30, capture=True,
             )
-            obf_out, obf_err = runner.run(
-                directory, f"run-obf-{kind}",
-                [obf_build / "bin" / ("consumer_" + kind + EXE)],
-                cwd=directory, timeout=30, capture=True,
-            )
             plain_out = plain_out.replace(b"\r\n", b"\n")
-            obf_out = obf_out.replace(b"\r\n", b"\n")
-            require(not plain_err and not obf_err, f"{kind}: unexpected stderr")
-            require(re.fullmatch(rb"clang native: \d+ revision=\d+\n", obf_out),
-                    f"{kind}: unexpected output {obf_out!r}")
-            require(obf_out == plain_out, f"{kind}: obfuscated output {obf_out!r} != plain {plain_out!r}")
-
-        # Verify obfuscated executable actually differs from no-pass baseline.
+            require(not plain_err, f"{kind}: unexpected plain stderr")
+            require(re.fullmatch(rb"clang native: \d+ revision=\d+\n", plain_out),
+                    f"{kind}: unexpected plain output {plain_out!r}")
+            plain_outputs[kind] = plain_out
         plain_bin = (plain_build / "bin" / ("consumer_direct" + EXE)).read_bytes()
-        obf_bin = (obf_build / "bin" / ("consumer_direct" + EXE)).read_bytes()
-        require(obf_bin != plain_bin, "lyra cmake balanced output matched no-pass binary")
+
+        # Qualify all three production presets through `lyra cmake` across direct/static/shared.
+        preset_specs = (
+            ("balanced", ("mba-advanced", "constant-blind-fp", "constant-blind-icmp"), False, False),
+            ("balanced-vm", ("mba-advanced", "virtualize", "vm-opaque-dispatch", "vm-skip-loops"), True, True),
+            ("vm-hardened", ("virtualize", "vm-opaque-dispatch", "vm-handler-nonlinear", "constant-blind-icmp"), True, False),
+        )
+        prev_cov = runner.env.get("LYRA_COVERAGE")
+        runner.env["LYRA_COVERAGE"] = "1"
+        try:
+            for preset_name, expected_passes, expect_vm, expect_skip_loops in preset_specs:
+                preset_build = directory / f"obf-{preset_name}-build"
+                stdout, stderr = runner.run(
+                    directory, f"cmake-{preset_name}",
+                    [runner.lyra, "cmake", "--source", src_copy, "--build", preset_build,
+                     "--preset", preset_name, "--seed", "42", "--jobs", "2", "--", *extra_cmake],
+                    cwd=directory, timeout=240, capture=True,
+                )
+                profile_file = preset_build / ".lyra-cmake-profile.json"
+                require(profile_file.is_file(),
+                        f"{preset_name}: expected lyra cmake to write .lyra-cmake-profile.json")
+                profile_data = json.loads(profile_file.read_text(encoding="utf-8"))
+                require(profile_data["version"] == 1 and profile_data["seed"] == 42,
+                        f"{preset_name}: unexpected profile metadata: {profile_data}")
+                for pass_name in expected_passes:
+                    require(pass_name in profile_data["passes"],
+                            f"{preset_name}: missing {pass_name} in generated profile {profile_data['passes']}")
+                cov_text = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
+                vm_rows = []
+                for raw_line in cov_text.splitlines():
+                    line = raw_line.strip()
+                    if line.startswith("LYRA_COVERAGE "):
+                        row = json.loads(line.removeprefix("LYRA_COVERAGE "))
+                        if row.get("pass") == "virtualize":
+                            vm_rows.append(row)
+                if expect_vm:
+                    require(vm_rows and sum(int(r.get("transformed", 0)) for r in vm_rows) > 0,
+                            f"{preset_name}: expected positive VM coverage across CMake build: {vm_rows}")
+                    total_skips = sum(int(r.get("skipped_loop_functions", 0)) for r in vm_rows)
+                    if expect_skip_loops:
+                        require(total_skips > 0,
+                                f"{preset_name}: expected --vm-skip-loops skips > 0, got {vm_rows}")
+                    else:
+                        require(total_skips == 0,
+                                f"{preset_name}: unexpected loop skips without --vm-skip-loops: {vm_rows}")
+                else:
+                    require(not vm_rows, f"{preset_name}: unexpectedly ran virtualize: {vm_rows}")
+
+                for kind in ("direct", "static", "shared"):
+                    obf_out, obf_err = runner.run(
+                        directory, f"run-{preset_name}-{kind}",
+                        [preset_build / "bin" / ("consumer_" + kind + EXE)],
+                        cwd=directory, timeout=30, capture=True,
+                    )
+                    obf_out = obf_out.replace(b"\r\n", b"\n")
+                    require(not obf_err, f"{preset_name}/{kind}: unexpected stderr")
+                    require(obf_out == plain_outputs[kind],
+                            f"{preset_name}/{kind}: obfuscated output {obf_out!r} != plain {plain_outputs[kind]!r}")
+
+                obf_bin = (preset_build / "bin" / ("consumer_direct" + EXE)).read_bytes()
+                require(obf_bin != plain_bin,
+                        f"lyra cmake {preset_name} output matched no-pass binary")
+        finally:
+            if prev_cov is None:
+                runner.env.pop("LYRA_COVERAGE", None)
+            else:
+                runner.env["LYRA_COVERAGE"] = prev_cov
 
     runner.case("presets-cmake/cmake-end-to-end", test_cmake_end_to_end)

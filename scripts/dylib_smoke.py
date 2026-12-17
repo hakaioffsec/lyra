@@ -17,9 +17,15 @@ FIXTURE = ROOT / "tests/rust_dylib_project"
 TOOLCHAIN = "1.100.0"
 EXE = ".exe" if os.name == "nt" else ""
 CRATE = "lyra_rust_dylib"
-PROFILES = {"no-passes": [], "constant-blind": ["--constant-blind"],
-            "mba-advanced": ["--mba-advanced"],
-            "constant-advanced": ["--mba-advanced", "--constant-blind"]}
+PROFILES = {
+    "no-passes": [],
+    "constant-blind": ["--constant-blind"],
+    "mba-advanced": ["--mba-advanced"],
+    "constant-advanced": ["--mba-advanced", "--constant-blind"],
+    "preset-balanced": ["--preset", "balanced"],
+    "preset-balanced-vm": ["--preset", "balanced-vm"],
+    "preset-vm-hardened": ["--preset", "vm-hardened"],
+}
 EXPECTED = (b"Rust dylib: loaded=delivered metadata=ok identity=ok ownership-drops=3 "
             b"unwind-drops=2/2 tls=4/3 callbacks=2 witness=66\n")
 
@@ -115,15 +121,44 @@ class DylibSuite:
         transformed = paths[0].read_text(encoding="utf-8")
         before = function_body(original, "lyra_dylib_witness")
         after = function_body(transformed, "lyra_dylib_witness")
-        # Integer-only profiles must leave this unsupported floating body intact;
-        # ignore only LLVM's textual metadata numbering, not instructions/flags.
         normalize = lambda body: re.sub(r"!\d+", "!N", body).strip()
-        require(normalize(function_body(original, "lyra_dylib_float")) ==
-                normalize(function_body(transformed, "lyra_dylib_float")),
-                "integer profiles mutated the unsupported floating-point witness")
+        is_preset = "--preset" in flags
+        preset_name = flags[flags.index("--preset") + 1] if is_preset else None
+        if not is_preset:
+            # Integer-only profiles must leave this unsupported floating body intact;
+            # ignore only LLVM's textual metadata numbering, not instructions/flags.
+            require(normalize(function_body(original, "lyra_dylib_float")) ==
+                    normalize(function_body(transformed, "lyra_dylib_float")),
+                    "integer profiles mutated the unsupported floating-point witness")
         records = [json.loads(line.removeprefix("LYRA_COVERAGE ")) for line in
                    (directory / "producer.stdout.log").read_text(encoding="utf-8").splitlines()
                    if line.startswith("LYRA_COVERAGE ")]
+        if is_preset:
+            seen = {row["pass"]: row for row in records}
+            for row in records:
+                require(row["considered"] == row["transformed"] + row["skipped"],
+                        f"preset pass reported inconsistent coverage: {row}")
+            require("constant-blind" in seen and seen["constant-blind"]["transformed"] > 0,
+                    f"{preset_name}: missing positive constant-blind coverage: {records}")
+            require("opaque-symbols" in seen and seen["opaque-symbols"]["transformed"] > 0,
+                    f"{preset_name}: missing positive opaque-symbols coverage: {records}")
+            if preset_name in ("balanced-vm", "vm-hardened"):
+                require("virtualize" in seen and seen["virtualize"]["transformed"] > 0,
+                        f"{preset_name}: missing positive virtualize coverage: {records}")
+                require("lyra.vm.opaque_dispatch" in transformed,
+                        f"{preset_name}: missing opaque-dispatch VM markers in dylib IR")
+            if preset_name in ("balanced", "balanced-vm"):
+                require("mba-advanced" in seen and seen["mba-advanced"]["transformed"] > 0,
+                        f"{preset_name}: missing positive mba-advanced coverage: {records}")
+                require("control-flow-flatten" not in seen,
+                        f"{preset_name}: unexpectedly enabled control-flow-flatten: {seen.keys()}")
+            sites = constant_sites(transformed)
+            witness_sites = constant_sites(after)
+            require(normalize(before) != normalize(after),
+                    f"{preset_name}: selected executed witness stayed untransformed")
+            return {"records": records, "constant_sites": sites, "witness_constant_sites": witness_sites,
+                    "transformed_target_modules": len(paths), "transformed_host_modules": 0,
+                    "unsupported_float_body_unchanged": None}
         require(len(records) == len(flags) and {row["pass"] for row in records} ==
                 {flag[2:] for flag in flags}, "coverage must contain exactly the selected target passes")
         for row in records:
@@ -228,7 +263,9 @@ def run_suite(runner, *, full=True):
     # Preserve toolchain dependency search paths; never inherit loader injection.
     for key in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
         runner.env.pop(key, None)
-    profiles = PROFILES if full else {name: PROFILES[name] for name in ("no-passes", "constant-advanced")}
+    smoke_names = ("no-passes", "constant-advanced",
+                   "preset-balanced", "preset-balanced-vm", "preset-vm-hardened")
+    profiles = PROFILES if full else {name: PROFILES[name] for name in smoke_names}
     seeds = (0, 1, 42) if full else (0,)
     runner.report["rust_dylib"] = {"suite": "full" if full else "smoke", "compiler": TOOLCHAIN,
                                   "profiles": {"plain": None, **profiles}, "seeds": list(seeds),
