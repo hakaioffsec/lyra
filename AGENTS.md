@@ -37,7 +37,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `scripts/dylib_smoke.py`, `tests/rust_dylib_project/`: pinned Rust-dylib producer/consumer ABI and lifetime qualification.
 - `scripts/function_policy_smoke.py`, `tests/function_policy*`: native IR, Clang and Cargo selection/profile contracts.
 - `scripts/check_startup_policy.py`, `tests/string_tls.c`, `tests/string_preinit.c`: startup safety.
-- `test_project/`, `test_dll_project/`, `test_workspace_project/`: portable Cargo fixtures.
+- `tests/test_project/`, `tests/test_dll_project/`, `tests/test_workspace_project/`, `tests/test_import_project/`, `tests/test_pe_project/`: portable Cargo fixtures.
 - `scripts/measure_passes.py`: optional cost/coverage measurements, not a correctness substitute.
 - `scripts/eval_analysis_impact.py`, `tests/heldout_analysis/`: reproducible held-out behavioral oracle, raw-artifact/disassembly/`opt -O3` retention probes, blinded task export, and provenance-checked response grading.
 

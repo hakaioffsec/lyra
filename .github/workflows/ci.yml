@@ -105,8 +105,8 @@ jobs:
         timeout-minutes: 15
         run: |
           cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/fetch-root.log"
-          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_project/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/fetch-bin.log"
-          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_dll_project/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/fetch-dll.log"
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path tests/test_project/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/fetch-bin.log"
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path tests/test_dll_project/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/fetch-dll.log"
 
       - name: Check Rust formatting
         if: matrix.platform == 'linux-x86_64'

@@ -377,7 +377,7 @@ def expected_fmt_crc(records: int = 20000) -> str:
 def run_rust_workloads(lyra_bin: Path, out_dir: Path, profiles: list[str],
                        seed: int, runs: int, env: dict) -> dict:
     """Benchmark `test_project` (startup, integer, text, fft) with mathematical oracles."""
-    src = ROOT / "test_project"
+    src = ROOT / "tests" / "test_project"
     wdir = out_dir / "rust-workloads"
     wdir.mkdir(parents=True)
     results = {}
@@ -451,7 +451,7 @@ def run_rust_workloads(lyra_bin: Path, out_dir: Path, profiles: list[str],
 def run_rust_workspace(lyra_bin: Path, out_dir: Path, profiles: list[str],
                        seed: int, runs: int, env: dict) -> dict:
     """Qualify & measure multi-crate `test_workspace_project`."""
-    src = ROOT / "test_workspace_project"
+    src = ROOT / "tests" / "test_workspace_project"
     wdir = out_dir / "rust-workspace"
     wdir.mkdir(parents=True)
     results = {}
