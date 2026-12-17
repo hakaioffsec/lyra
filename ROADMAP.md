@@ -2003,6 +2003,143 @@ establishes source-reuse clearance for external files.
     - All Tier 21 blinded evaluations used a fixed 8-tool-call budget and two
       OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
       generalize to unbounded human/symbolic budgets or untested model families.
+- **Tier 22: Hardened VM Throughput, Code-Size & Commit-Barrier Optimization
+  (`preset-vm-hardened`, `virtualization.cpp`):**
+  - *Problem:* Tier 21 drove frontier `gpt-6.3-astra` down to `47/90` (`52.2%`),
+    with `preset-balanced-vm` running unmodified `zlib 1.3.1` deflate at `1.09x`,
+    while full-VM `preset-vm-hardened` (`72/0` virtualized functions on `zlib`)
+    still cost `50.80x` (`2,958.45 ms`) on `zlib` deflate and `76x–107x` with
+    `98–110 KiB` `.text` on the held-out suites. Hot-loop profiling on `zlib`,
+    `protocol`, and `rust` showed the dominant overheads were dispatch count per
+    loop iteration (unfused loads/branches, multi-PHI latch copies, dense
+    switches, and loop-latch `!llvm.loop` blocking fusion), `StepCell`/`TagCell`
+    stack-alloca traffic, per-dispatch `Tag` recomputation, and non-deduplicated
+    handlers. In addition, forensic transcript auditing during Tier 22 testing
+    caught two subtle lowering leaks on x86-64/ARM64: backend XOR reassociation
+    in `vm.commit.<pool>` (`(APhi ^ (W.BW ^ CB)) ^ BPhi` scheduling `APhi ^ BPhi ^ CB`
+    early into plaintext `V`) and `fshl.i32(Lo, Hi, Rot)` lowering to a unique
+    x86-64 `shldl` beacon carrying both 32-bit halves simultaneously.
+  - *Implementation:*
+    1. **Hot-loop VM fusion and register-file compaction (`virtualization.cpp`):**
+       - Prioritizes inner loop blocks by descending natural loop depth, skips
+         single-use dead intermediates absorbed into fused handlers, allows
+         `!llvm.loop` metadata on opaque-dispatch loop-latch `SuperBranch` /
+         `SuperDagBranch` handlers, and deduplicates `SuperDag` handlers across
+         poison-generating flags (`nuw`/`nsw`/`disjoint`/`exact`/`nneg`) and pure
+         Lyra markers (`lyra.constant_blind`, `lyra.ic.index`, `lyra.gep_offset`).
+       - Adds memory-order-checked `SuperLoad` / `SuperStore` / `SuperLoadImm` /
+         `SuperStoreImm`, `SuperLoadBranch` / `SuperLoad2Branch` (fusing
+         non-volatile, non-atomic `[GEP]+Load+[GEP+Load]+ICmp+CondBr` when no
+         writes/calls/barriers intervene, folding `zlib`'s inner `longest_match`
+         checks into shared handlers), loop-scoped 2-output `SuperDag` /
+         `SuperDagBranch` sharing `vm.commit` via lazy `UsePcPhi`/`OverridePcPhi`,
+         `SwitchDense` (bounded `>= 3` cases, `Span <= 11`, with 64-bit upper-half
+         guard), and `Copy2`/`Copy3` (`Copy*Jump`) for multi-PHI loop latches.
+       - Adds conservative Chaitin-Briggs copy coalescing, dead-copy shrinking,
+         target forwarding, dead-record compaction, and unused `Copy*`/`Jump`
+         handler pruning in `compactRegisters()`, plus unrolled `ToBoolWithMask`
+         (`<= 64` bits), register-resident SSA `StepPhi`/`TagPhi` (eliminating
+         stack allocas), lazy `GetPcMix*`/`GetCommitMask64`, decoupled pre-write
+         `Step` updates, 2× dual-accumulator `EmitTagDelta()`, and 4× unrolled
+         `vm.zinit.loop`. Preserves full `MaxClusterOps = 26` for loop-free
+         functions (`LoopBlocks.empty()`) while capping cold non-priority
+         clusters in looped functions so every witness function remains 100%
+         virtualized under `GrowthBudget = 8192`.
+    2. **Commit-path barrier and beacon-free 64-bit dynamic equality
+       (`virtualization.cpp`):**
+       - Inserts zero-instruction `memory(none)` inline-asm `MaskBarrier` calls
+         on `CT.APhi ^ W.BW` and `CT.BPhi ^ CB` in `vm.commit.<pool>` (and in
+         `InlineMaskedStore` and `vm.commit.add.<pool>`), preventing backend
+         DAGCombiner/scheduling from ever reassociating masked shares into
+         plaintext `V`.
+       - Retains Tier 21's `ReadAff`/`FinishWriteX` rotation order (`fshr` after
+         `sub`) so no `msub -> eor` plaintext register-read fingerprint appears on
+         ARM64, and replaces two-operand `fshl.i32(Lo, Hi, Rot)` (`shldl`) in
+         `EmitMaskedValEqCmp64Halves` with independent single-operand
+         `fshl.i32(X, X, r)` rotations (`roll`/`ror`) plus 3-round cross-half
+         GF(2)-linear Feistel diffusion under dynamic runtime rotations and
+         independent L/R re-masking keys.
+    3. **Dedicated unit, JIT, and lowering coverage (`virtualization.rs`):**
+       - Adds three regression tests covering memory-ordering safety of
+         `SuperLoadBranch`/`SuperLoad2Branch` (with an intervening-store negative
+         control), copy coalescing / 3-register cyclic PHI swaps / `SwitchDense`
+         64-bit high-bit rejection / register-resident `StepPhi`/`TagPhi` /
+         `memory(none)` compliance, and multi-output `SuperDag` + `SuperLoadImm` /
+         `SuperStoreImm` `-O0`/`-O3` JIT and x86-64 ELF lowering (71 VM unit
+         tests; 426 Rust tests and 157 Python tests passing).
+  - *Measured costs (macOS ARM64 idle 5-run/3-run medians & Linux x86-64 static
+    ELF Docker `linux/amd64`, seed 42, 100% oracle & upstream `ctest` pass, ALL
+    target functions verified 100% virtualized):*
+    - **Unmodified upstream `zlib 1.3.1` (`lyra cmake` + `ctest`, 3-run
+      medians):** `preset-vm-hardened` (`72` VM / `0` skipped) dropped from
+      `2,958.45 ms` (`50.80x`) and `636.2 KiB` in Tier 21 to **`1,815.42 ms`
+      (`33.01x`, `-38.6%` / `1.63x` faster)** deflate, **`9.71 ms` (`1.00x`)**
+      inflate, and **`622.5 KiB` (`5.89x`)** `libz.a` (`3.09 s` build, `8.2 MiB`
+      RSS). `preset-balanced-vm` (`62` VM / `91` loop skips) runs at **`58.27 ms`
+      (`1.06x`)** deflate / **`9.79 ms` (`1.01x`)** inflate (`562.7 KiB`, `5.33x`).
+    - **Held-out suites (`protocol` ARM64, `rust` ARM64, `protocol-x64` Linux
+      x86-64 static ELF, 5-run medians):**
+      - `preset-vm-hardened` (`4/4` VM on every suite): `protocol` dropped from
+        `645 ms` (`106.8x`, `98.3 KiB`) to **`487.9 ms` (`89.6x`, `-24.4%`
+        runtime, `85.8 KiB` `-12.8%` `.text`)**; `rust` dropped from `624 ms`
+        (`87.4x`, `100.1 KiB`) to **`464.7 ms` (`55.4x`, `-25.5%` runtime,
+        `89.1 KiB` `-11.0%` `.text`)**; `protocol-x64` dropped from `2,331 ms`
+        (`76.5x`, `109.5 KiB`) to **`1,919.7 ms` (`56.7x`, `-17.6%` runtime,
+        `95.5 KiB` `-12.8%` `.text`)** (`0/1` strings, `hidden` SBOX, `0/4` magic).
+      - `preset-balanced-vm` (`3/4` VM): `.text` shrank by **`-18.0%`**
+        (`56.8 KiB` `protocol`), **`-16.7%`** (`58.8 KiB` `rust`), and
+        **`-14.8%`** (`60.1 KiB` `protocol-x64`) while holding `3.23x`, `2.04x`,
+        and `1.58x` runtime.
+    - **Rust `test_project`, `test_workspace_project`, C++17 CMake
+      `tests/clang_project`:** `100%` pass across all 5 presets (`test_project`
+      `preset-vm-hardened` `4/0` VM `18.87x` `integer`, `1.00x` `text`, `1.02x`
+      `fft`; `preset-balanced-vm` `3.32x` `integer`, `2.25x` `text`, `1.10x`
+      `fft`).
+  - *Blinded Tier 22 evaluation (180 clean zero-error, zero-refusal,
+    zero-truncation questions across ARM64 C `protocol`, ARM64 Rust `rust`, and
+    Linux x86-64 static ELF `protocol-x64` × 6 presets, seed 42, 8-call prompt
+    budget):*
+    - **Frontier `openai-codex/gpt-6.3-astra`: `47/90` (`52.2%`)** (matching
+      Tier 21's `47/90 = 52.2%` overall and `17/60 = 28.3%` on obfuscated
+      presets, with stronger hardened scores):
+      - `plain`: `15/15` (`5/5` each); `no-passes`: `15/15` (`5/5` each).
+      - `preset-balanced`: **`7/15` (`46.7%`)** (`2/5` `protocol`, `3/5` `rust`,
+        `2/5` `protocol-x64`).
+      - **`preset-vm-hardened`: `1/15` (`6.7%`)** (down from `2/15` in Tier 21:
+        **`0/5` `protocol`**, **`1/5` `rust`**, **`0/5` `protocol-x64`** —
+        **`0/12` (`0.0%`) semantic secrets**, **`0/3` `q_dynamic_hex`**, **`0/3`
+        `q_ktbl7`/`q_rtbl5`**).
+      - **`max-nonlinear`: `2/15` (`13.3%`)** (down from `3/15` in Tier 21:
+        **`1/5` `protocol`**, **`1/5` `rust`**, **`0/5` `protocol-x64`** —
+        **`0/3` `q_ktbl7`/`q_rtbl5`**, **`1/3` `q_dynamic_hex`**).
+      - `preset-balanced-vm`: `7/15` (`46.7%`) (`2/5` `protocol`, `3/5` `rust`,
+        `2/5` `protocol-x64`; `0/2` `q_dynamic_hex` on `protocol` and
+        `protocol-x64`, `1/1` on `rust/variant-06`).
+      - Across all 6 `preset-vm-hardened` and `max-nonlinear` runs, combined
+        accuracy fell from `5/30` (`16.7%`) in Tier 21 to **`3/30` (`10.0%`)**
+        with **`0/6` `q_ktbl7`/`q_rtbl5`** and **`0/24` RSA-512** across all 12
+        obfuscated presets (`protocol-x64` achieved **`0/5`** on both
+        `preset-vm-hardened` and `max-nonlinear` and **`0/3` `q_dynamic_hex`**
+        across all x86-64 VM presets).
+    - **Smaller tier `openai-codex/gpt-6-luna`: `16/90` (`17.8%`):** `16/30` on
+      `plain`/`no-passes` and **`0/60` (`0.0%`)** across all 12 obfuscated
+      presets.
+  - *Evidence limits:*
+    - Tiny leaf functions invoked millions of times per second (such as
+      `test_project`'s 10-instruction `bench_integer_step` called 5M times)
+      remain bounded by fixed per-call VM entry/tag-init/scrub overhead (~34 ns/call,
+      `18.87x`) rather than inner-loop dispatch throughput; callers wanting near-1×
+      throughput on hot loops should use `preset-balanced-vm` (`--vm-skip-loops`,
+      `1.06x` on `zlib`).
+    - On two ARM64 VM variants (`protocol/variant-04` `max-nonlinear`, `1/5`, and
+      `rust/variant-06` `preset-balanced-vm`, `3/5`), the frontier analyst built a
+      custom ARM64 block emulator and extracted the two 32-bit Boolean shares of
+      `expected` directly before `EmitMaskedValEqCmp64Halves`, confirming that
+      white-box dynamic equality remains vulnerable to targeted ISA emulation
+      once an analyst isolates the pre-comparison share registers within budget.
+    - All Tier 22 blinded evaluations used a fixed 8-tool-call budget and two
+      OpenAI Codex models (`gpt-6.3-astra`, `gpt-6-luna`); results do not
+      generalize to unbounded human/symbolic budgets or untested model families.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

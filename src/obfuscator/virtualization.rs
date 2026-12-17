@@ -519,14 +519,14 @@ fn transform_with_all_options(
                 let max_superinstructions = if !superinstructions {
                     0
                 } else if opaque_dispatch {
-                    48
+                    160
                 } else {
                     16
                 };
                 let max_superinstruction_handlers = if !superinstructions {
                     0
                 } else if opaque_dispatch {
-                    24
+                    52
                 } else {
                     8
                 };
@@ -7423,6 +7423,453 @@ entry:
             false,
             true,
             true,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(x64_mod.verify().is_ok());
+        let obj = tm
+            .write_to_memory_buffer(&x64_mod, FileType::Object)
+            .unwrap();
+        assert!(!obj.as_slice().is_empty());
+    }
+
+    #[test]
+    fn vm_tier22_superload_branches_respect_memory_ordering_and_execute() {
+        let ir = r#"
+define i32 @byte_match_loop(ptr %a, ptr %b, i32 %n, i8 %sentinel) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %step2 ]
+  %idx = zext i32 %i to i64
+  %pa0 = getelementptr inbounds i8, ptr %a, i64 %idx
+  %pb0 = getelementptr inbounds i8, ptr %b, i64 %idx
+  %va0 = load i8, ptr %pa0, align 1
+  %eq0 = icmp eq i8 %va0, %sentinel
+  br i1 %eq0, label %exit, label %step1
+
+step1:
+  %pa1 = getelementptr inbounds i8, ptr %pa0, i64 1
+  %va1 = load i8, ptr %pa1, align 1
+  %pb1 = getelementptr inbounds i8, ptr %pb0, i64 1
+  %vb1 = load i8, ptr %pb1, align 1
+  %eq1 = icmp eq i8 %va1, %vb1
+  br i1 %eq1, label %step2, label %exit
+
+step2:
+  %next = add i32 %i, 1
+  %cont = icmp ult i32 %next, %n
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  %res = phi i32 [ %i, %loop ], [ %i, %step1 ], [ %next, %step2 ]
+  ret i32 %res
+}
+
+define i32 @store_between_load_and_branch(ptr %p, i8 %new_v) nounwind {
+entry:
+  %old = load i8, ptr %p, align 1
+  store i8 %new_v, ptr %p, align 1
+  %cur = load i8, ptr %p, align 1
+  %eq = icmp eq i8 %old, %cur
+  br i1 %eq, label %same, label %diff
+
+same:
+  ret i32 1
+
+diff:
+  ret i32 0
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let stats = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2);
+            assert!(obf_mod.verify().is_ok());
+
+            let loop_ir = obf_mod
+                .get_function("byte_match_loop")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                loop_ir.contains("vm.super.lbr:") && loop_ir.contains("vm.super.l2br:"),
+                "expected SuperLoadBranch and SuperLoad2Branch in byte_match_loop:\n{loop_ir}"
+            );
+            assert!(
+                loop_ir.contains("vm.eq.pa") && loop_ir.contains("vm.eq.dbar"),
+                "SuperLoadBranch/SuperLoad2Branch must keep masked nonlinear equality:\n{loop_ir}"
+            );
+
+            let neg_ir = obf_mod
+                .get_function("store_between_load_and_branch")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !neg_ir.contains("vm.super.l2br:"),
+                "intervening store must prevent fusing loads across store:\n{neg_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type MatchFn = unsafe extern "C" fn(*const u8, *const u8, u32, u8) -> i32;
+                type StoreFn = unsafe extern "C" fn(*mut u8, u8) -> i32;
+                let ref_m = plain_engine
+                    .get_function::<MatchFn>("byte_match_loop")
+                    .unwrap();
+                let obf_m = obf_engine
+                    .get_function::<MatchFn>("byte_match_loop")
+                    .unwrap();
+                let a = *b"abcdefg!";
+                let b = *b"abcdXfg!";
+                for (n, sent) in [(6u32, b'!'), (6, b'c'), (6, b'a'), (2, b'!')] {
+                    assert_eq!(
+                        obf_m.call(a.as_ptr(), b.as_ptr(), n, sent),
+                        ref_m.call(a.as_ptr(), b.as_ptr(), n, sent)
+                    );
+                }
+
+                let ref_s = plain_engine
+                    .get_function::<StoreFn>("store_between_load_and_branch")
+                    .unwrap();
+                let obf_s = obf_engine
+                    .get_function::<StoreFn>("store_between_load_and_branch")
+                    .unwrap();
+                for (init_v, new_v) in [(10u8, 10u8), (10, 20), (0, 255), (42, 42)] {
+                    let mut cell_ref = init_v;
+                    let mut cell_obf = init_v;
+                    assert_eq!(
+                        obf_s.call(&mut cell_obf, new_v),
+                        ref_s.call(&mut cell_ref, new_v)
+                    );
+                    assert_eq!(cell_obf, cell_ref);
+                    assert_eq!(cell_obf, new_v);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier22_copy_coalescing_cyclic_phi_swaps_and_dense_switch_execute() {
+        let ir = r#"
+define i64 @cyclic_phi_rotate3(i64 %a0, i64 %b0, i64 %c0, i64 %sel, i32 %n) memory(none) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %a = phi i64 [ %a0, %entry ], [ %b, %latch ]
+  %b = phi i64 [ %b0, %entry ], [ %c, %latch ]
+  %c = phi i64 [ %c0, %entry ], [ %a, %latch ]
+  %i = phi i32 [ 0, %entry ], [ %next_i, %latch ]
+  %mix = xor i64 %a, %sel
+  switch i64 %sel, label %def [
+    i64 0, label %case0
+    i64 1, label %case1
+    i64 2, label %case2
+    i64 3, label %case3
+  ]
+
+case0:
+  %v0 = add i64 %mix, 11
+  br label %latch
+
+case1:
+  %v1 = add i64 %mix, 23
+  br label %latch
+
+case2:
+  %v2 = add i64 %mix, 37
+  br label %latch
+
+case3:
+  %v3 = add i64 %mix, 53
+  br label %latch
+
+def:
+  %vd = add i64 %mix, 99
+  br label %latch
+
+latch:
+  %acc = phi i64 [ %v0, %case0 ], [ %v1, %case1 ], [ %v2, %case2 ], [ %v3, %case3 ], [ %vd, %def ]
+  %next_i = add i32 %i, 1
+  %done = icmp eq i32 %next_i, %n
+  br i1 %done, label %exit, label %loop, !llvm.loop !0
+
+exit:
+  %out = add i64 %acc, %b
+  ret i64 %out
+}
+
+define i32 @outside_loop_handshake(i32 %a, i32 %b, i32 %n) memory(none) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %acc = phi i32 [ %a, %entry ], [ %next_acc, %loop ]
+  %next_acc = xor i32 %acc, %i
+  %next_i = add i32 %i, 1
+  %done = icmp eq i32 %next_i, %n
+  br i1 %done, label %exit, label %loop, !llvm.loop !0
+
+exit:
+  %ok = icmp eq i32 %next_acc, %b
+  %r = zext i1 %ok to i32
+  ret i32 %r
+}
+
+!0 = distinct !{!0}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let stats = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2);
+            assert!(obf_mod.verify().is_ok());
+
+            let rot_ir = obf_mod
+                .get_function("cyclic_phi_rotate3")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                rot_ir.contains("vm.sw.dense:"),
+                "expected SwitchDense for 4-case i64 dense switch:\n{rot_ir}"
+            );
+            assert!(
+                rot_ir.contains("vm.super.dagbr:") && rot_ir.contains("vm.cm.upc"),
+                "expected SuperDagBranch on !llvm.loop latch sharing commit block:\n{rot_ir}"
+            );
+            assert!(
+                !rot_ir.contains("llvm.memset"),
+                "memory(none) function must not emit llvm.memset:\n{rot_ir}"
+            );
+            assert!(
+                rot_ir.contains("%vm.rm.step = phi i64")
+                    && rot_ir.contains("%vm.tag.acc = phi i64"),
+                "expected register-resident StepPhi and TagPhi in vm.dispatch:\n{rot_ir}"
+            );
+
+            let hs_ir = obf_mod
+                .get_function("outside_loop_handshake")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            // Outside-loop dynamic equality must retain full 2-stage Klimov-Shamir + TagCell check.
+            assert!(
+                hs_ir.contains("vm.eq.p2m") && hs_ir.contains("vm.eq.td"),
+                "outside-loop dynamic equality must keep full 2-stage Klimov-Shamir + integrity check:\n{hs_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type RotFn = unsafe extern "C" fn(u64, u64, u64, u64, u32) -> u64;
+                type HsFn = unsafe extern "C" fn(u32, u32, u32) -> i32;
+                let ref_rot = plain_engine
+                    .get_function::<RotFn>("cyclic_phi_rotate3")
+                    .unwrap();
+                let obf_rot = obf_engine
+                    .get_function::<RotFn>("cyclic_phi_rotate3")
+                    .unwrap();
+                // Include high-bit i64 values whose low 32 bits match cases 0..3 to verify
+                // SwitchDense rejects upper-32-bit-nonzero selectors into default.
+                for &sel in &[
+                    0u64,
+                    1,
+                    2,
+                    3,
+                    4,
+                    0x1_0000_0000,
+                    0x1_0000_0001,
+                    0x1_0000_0002,
+                    0x1_0000_0003,
+                ] {
+                    for &n in &[1u32, 2, 3, 4, 7] {
+                        assert_eq!(
+                            obf_rot.call(0x1111_2222, 0x3333_4444, 0x5555_6666, sel, n),
+                            ref_rot.call(0x1111_2222, 0x3333_4444, 0x5555_6666, sel, n)
+                        );
+                    }
+                }
+
+                let ref_hs = plain_engine
+                    .get_function::<HsFn>("outside_loop_handshake")
+                    .unwrap();
+                let obf_hs = obf_engine
+                    .get_function::<HsFn>("outside_loop_handshake")
+                    .unwrap();
+                for (a, n) in [(0x1234_5678u32, 5u32), (0, 8), (0xdead_beef, 1)] {
+                    let mut exp = a;
+                    for k in 0..n {
+                        exp ^= k;
+                    }
+                    assert_eq!(obf_hs.call(a, exp, n), ref_hs.call(a, exp, n));
+                    assert_eq!(obf_hs.call(a, exp, n), 1);
+                    assert_eq!(obf_hs.call(a, exp ^ 1, n), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier22_multi_output_superdag_and_x86_64_lowering() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let ir = r#"
+define i32 @multi_out_loop_and_mem(ptr %buf, i32 %n, i32 %seed) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %next_acc, %loop ]
+  %mix = xor i32 %acc, %i
+  %slot = and i32 %mix, 7
+  %slot64 = zext i32 %slot to i64
+  %p = getelementptr inbounds i32, ptr %buf, i64 %slot64
+  %v = load i32, ptr %p, align 4
+  %p_prev = getelementptr inbounds i32, ptr %buf, i64 1
+  %v1 = load i32, ptr %p_prev, align 4
+  %p_out = getelementptr inbounds i32, ptr %buf, i64 2
+  %sum = add i32 %v, %v1
+  store i32 %sum, ptr %p_out, align 4
+  %next_acc = add i32 %mix, %sum
+  %next_i = add i32 %i, 1
+  %done = icmp eq i32 %next_i, %n
+  br i1 %done, label %exit, label %loop, !llvm.loop !0
+
+exit:
+  ret i32 %next_acc
+}
+
+!0 = distinct !{!0}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for opt in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let stats = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let fn_ir = obf_mod
+                .get_function("multi_out_loop_and_mem")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("vm.super.loadi:") && fn_ir.contains("vm.super.storei:"),
+                "expected SuperLoadImm and SuperStoreImm in multi_out_loop_and_mem:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.dag.m1") || fn_ir.contains("vm.super.dagbr:"),
+                "expected multi-output SuperDag / SuperDagBranch:\n{fn_ir}"
+            );
+
+            let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+                let ref_fn = plain_engine
+                    .get_function::<FnTy>("multi_out_loop_and_mem")
+                    .unwrap();
+                let obf_fn = obf_engine
+                    .get_function::<FnTy>("multi_out_loop_and_mem")
+                    .unwrap();
+                for &(n, seed) in &[(1i32, 0x1234i32), (8, 0x55aa), (16, -777)] {
+                    let mut buf_ref = [3i32, 7, 11, 13, 17, 19, 23, 29];
+                    let mut buf_obf = buf_ref;
+                    assert_eq!(
+                        obf_fn.call(buf_obf.as_mut_ptr(), n, seed),
+                        ref_fn.call(buf_ref.as_mut_ptr(), n, seed)
+                    );
+                    assert_eq!(buf_obf, buf_ref);
+                }
+            }
+        }
+
+        // Verify clean x86-64 ELF lowering.
+        let mut x64_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        x64_mod.set_triple(&triple);
+        x64_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let st = transform_with_all_options(
+            &mut x64_mod,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
         )
         .unwrap();
         assert_eq!(st.functions, 1);
