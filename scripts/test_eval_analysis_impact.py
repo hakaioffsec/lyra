@@ -551,6 +551,87 @@ entry:
                 export_tasks=False,
             )
 
+    def test_lto_rejects_rust_and_export_shared_lib_requires_export_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            with self.assertRaises(ValueError):
+                eai.evaluate_profiles(
+                    Path("/nonexistent/lyra"),
+                    Path("/nonexistent/llvm/bin"),
+                    out,
+                    ["plain"],
+                    seed=0,
+                    runs=1,
+                    export_tasks=False,
+                    suite="rust",
+                    lto=True,
+                )
+            with self.assertRaises(ValueError):
+                eai.evaluate_profiles(
+                    Path("/nonexistent/lyra"),
+                    Path("/nonexistent/llvm/bin"),
+                    out,
+                    ["plain"],
+                    seed=0,
+                    runs=1,
+                    export_tasks=False,
+                    suite="protocol",
+                    export_shared_lib=True,
+                )
+
+    def test_resolve_lld_bin_and_extract_post_lto_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("ld.lld", "ld64.lld", "lld-link.exe"):
+                (bin_dir / name).write_bytes(b"lld")
+            self.assertEqual(eai.resolve_lld_bin(bin_dir, system="Linux").name, "ld.lld")
+            self.assertEqual(eai.resolve_lld_bin(bin_dir, system="Darwin").name, "ld64.lld")
+            self.assertEqual(eai.resolve_lld_bin(bin_dir, system="Windows").name, "lld-link.exe")
+
+            darwin_dir = root / "darwin"
+            (darwin_dir / "lto_objs").mkdir(parents=True)
+            (darwin_dir / "lto_objs" / "0.o").write_bytes(b"macho-lto")
+            dst = darwin_dir / "heldout.o"
+            eai._extract_post_lto_object(darwin_dir, darwin_dir / "heldout", dst, system="Darwin")
+            self.assertEqual(dst.read_bytes(), b"macho-lto")
+
+            linux_dir = root / "linux"
+            linux_dir.mkdir()
+            (linux_dir / "heldout.0.5.lto.o").write_bytes(b"elf-lto")
+            dst2 = linux_dir / "heldout.o"
+            eai._extract_post_lto_object(linux_dir, linux_dir / "heldout", dst2, system="Linux")
+            self.assertEqual(dst2.read_bytes(), b"elf-lto")
+
+    def test_format_markdown_summary_reports_lto_mode(self):
+        sample = {
+            "suite": "protocol",
+            "lto": True,
+            "host": {"system": "Darwin", "machine": "arm64", "clang_version": "clang 23.1.6"},
+            "seed": 42,
+            "runs": 1,
+            "profiles": {
+                "plain": {
+                    "sections": {"text": 100},
+                    "structural": {"total_instructions": 25, "total_indirect_branches": 0},
+                    "static_recovery": {
+                        "canary_strings_exposed": 1,
+                        "canary_strings_total": 1,
+                        "sbox_plaintext_exposed": True,
+                        "magic_constants_exposed": 3,
+                        "magic_constants_total": 4,
+                    },
+                    "runtime_ns_median": 1000,
+                    "runtime_ratio_vs_no_pass": 1.0,
+                }
+            },
+            "mba_o3_probe": {},
+            "limitations": [],
+        }
+        md = eai.format_markdown_summary(sample)
+        self.assertIn("Mode: `full-LTO`", md)
+
 
 if __name__ == "__main__":
     unittest.main()
