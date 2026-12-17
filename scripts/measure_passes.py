@@ -441,7 +441,7 @@ def main():
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute, previously nonexistent directory")
     args.output = args.output.resolve()
-    if any(args.output.is_relative_to(ROOT / fixture) for fixture in CANARIES):
+    if any(args.output.is_relative_to(ROOT / "tests" / fixture) for fixture in CANARIES):
         parser.error("--output must not be inside a source fixture")
     if args.runs < 1 or args.build_runs < 1 or args.warmups < 0 or any(not 0 <= seed < 2**64 for seed in args.seeds):
         parser.error("runs/build-runs must be positive, warmups nonnegative, and seeds u64")
@@ -509,7 +509,7 @@ def main():
         order = random.Random(args.order_seed)
         for fixture in args.fixtures:
             project = args.output / "projects" / fixture / "project with spaces"
-            shutil.copytree(ROOT / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
+            shutil.copytree(ROOT / "tests" / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
             runner.report["measurement"].setdefault("inputs", {})[fixture] = {
                 "directory": str(project.relative_to(args.output)),
                 "sha256": {str(path.relative_to(project)): sha256(path)

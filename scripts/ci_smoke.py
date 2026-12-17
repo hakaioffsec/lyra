@@ -377,7 +377,7 @@ class Runner:
 
         def baseline(directory):
             nonlocal baseline_stdout
-            shutil.copytree(ROOT / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
+            shutil.copytree(ROOT / "tests" / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
             self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release", "--target", self.target,
                      *( ["--bin", "test_project"] if is_bin else ["--lib"])], cwd=project)
             artifact = directory / artifact_name
@@ -564,7 +564,7 @@ class Runner:
 
         def baseline(directory):
             nonlocal baseline_stdout
-            shutil.copytree(ROOT / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
+            shutil.copytree(ROOT / "tests" / fixture, project, ignore=shutil.ignore_patterns("target", ".git"))
             self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release",
                      "--target", self.target, *(["--bin", "test_project"] if is_bin else ["--lib"])],
                      cwd=project)
@@ -687,7 +687,7 @@ class Runner:
 
         def baseline(directory):
             nonlocal baseline_stdout
-            shutil.copytree(ROOT / "test_pe_project", project,
+            shutil.copytree(ROOT / "tests" / "test_pe_project", project,
                             ignore=shutil.ignore_patterns("target", ".git"))
             self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release",
                      "--target", self.target, *(["--bin", "pe-section-probe"] if kind == "bin" else ["--lib"])],
@@ -875,7 +875,7 @@ class Runner:
             artifact_name = "pe-section-probe.exe" if kind == "bin" else "pe_section_probe.dll"
             def native_probe(directory, kind=kind, artifact_name=artifact_name):
                 project = directory / "project with spaces"
-                shutil.copytree(ROOT / "test_pe_project", project,
+                shutil.copytree(ROOT / "tests" / "test_pe_project", project,
                                 ignore=shutil.ignore_patterns("target", ".git"))
                 previous = self.env.get("CARGO_ENCODED_RUSTFLAGS")
                 self.env["CARGO_ENCODED_RUSTFLAGS"] = "-Clink-arg=/RELEASE"
@@ -993,7 +993,7 @@ class Runner:
                         f"{crate}: plaintext canary does not match the selected encryption scope")
 
         def baseline(directory):
-            shutil.copytree(ROOT / "test_workspace_project", project, ignore=shutil.ignore_patterns("target", ".git"))
+            shutil.copytree(ROOT / "tests" / "test_workspace_project", project, ignore=shutil.ignore_patterns("target", ".git"))
             self.run(directory, "cargo-baseline", ["cargo", "build", "--locked", "--release",
                      "--target", self.target, "--bin", "hyphen-app"], cwd=project)
             artifact = directory / artifact_name
@@ -2625,7 +2625,7 @@ class Runner:
 
     def import_cargo(self, directory, prepared):
         project = directory / "project with spaces"
-        shutil.copytree(ROOT / "test_import_project", project, ignore=shutil.ignore_patterns("target", ".git"))
+        shutil.copytree(ROOT / "tests" / "test_import_project", project, ignore=shutil.ignore_patterns("target", ".git"))
         provider_dir = prepared["directory"]
         loader_var = "PATH" if os.name == "nt" else "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
         previous = {key: self.env.get(key) for key in ("IMPORT_PROVIDER_DIR", loader_var, "LYRA_COVERAGE")}
@@ -2836,8 +2836,7 @@ def main():
     if not args.output.is_absolute() or args.output.exists():
         parser.error("--output must be an absolute path that does not yet exist")
     args.output = args.output.resolve()
-    if any(args.output.is_relative_to(ROOT / fixture) for fixture in
-           (*CANARIES, "test_workspace_project", "test_import_project", "test_pe_project", "tests")):
+    if any(args.output.is_relative_to(ROOT / fixture) for fixture in ("tests",)):
         parser.error("--output must not be inside a sample source project")
     args.output.mkdir(parents=True)
     configured = args.llvm_bin or os.environ.get("LYRA_LLVM_BIN")

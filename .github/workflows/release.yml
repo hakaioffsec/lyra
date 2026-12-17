@@ -105,8 +105,8 @@ jobs:
         timeout-minutes: 15
         run: |
           cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET"
-          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_project/Cargo.toml
-          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path test_dll_project/Cargo.toml
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path tests/test_project/Cargo.toml
+          cargo fetch --locked --target "$LYRA_CI_EXPECTED_TARGET" --manifest-path tests/test_dll_project/Cargo.toml
 
       - name: Build release binaries
         timeout-minutes: 25

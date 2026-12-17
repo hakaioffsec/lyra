@@ -56,7 +56,7 @@ class FixtureOutputTests(unittest.TestCase):
                                ("policy", "tests/function_policy_project"),
                                ("dylib", "tests/rust_dylib_project"),
                                ("clang", "tests/clang_project"),
-                               ("smoke", "test_project")):
+                               ("smoke", "tests/test_project")):
             with self.subTest(suite=suite, fixture=fixture):
                 source, sentinel = self.fixture(fixture)
                 before = sentinel.read_bytes()

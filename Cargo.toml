@@ -84,4 +84,10 @@ cc = "1"
 shlex = "2"
 
 [workspace]
-exclude = ["test_project", "test_dll_project", "test_workspace_project", "test_import_project", "test_pe_project"]
+exclude = [
+    "tests/test_project",
+    "tests/test_dll_project",
+    "tests/test_workspace_project",
+    "tests/test_import_project",
+    "tests/test_pe_project",
+]
