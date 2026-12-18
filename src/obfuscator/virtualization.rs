@@ -9684,4 +9684,228 @@ done:
             }
         }
     }
+
+    #[test]
+    fn tier35_small_fixed_vector_slp_scalarization_and_fail_closed() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define void @slp_const_store_2xi32(ptr %dst, i32 %flag) nounwind {
+entry:
+  %c = icmp ne i32 %flag, 0
+  br i1 %c, label %t, label %f
+t:
+  store <2 x i32> <i32 16180, i32 -1>, ptr %dst, align 4
+  br label %done
+f:
+  store <2 x i32> zeroinitializer, ptr %dst, align 4
+  br label %done
+done:
+  ret void
+}
+
+define void @slp_overlap_copy_2xi64(ptr %src, ptr %dst) nounwind {
+entry:
+  %v = load <2 x i64>, ptr %src, align 8
+  %a = add <2 x i64> %v, <i64 11, i64 29>
+  %s = shufflevector <2 x i64> %a, <2 x i64> poison, <2 x i32> <i32 1, i32 0>
+  store <2 x i64> %s, ptr %dst, align 8
+  ret void
+}
+
+define i32 @slp_insert_select_extract_4xi32(i32 %a, i32 %b, i32 %flag) nounwind {
+entry:
+  %v0 = insertelement <4 x i32> <i32 10, i32 20, i32 30, i32 40>, i32 %a, i64 0
+  %v1 = insertelement <4 x i32> %v0, i32 %b, i64 2
+  %v2 = xor <4 x i32> %v1, <i32 3, i32 5, i32 7, i32 9>
+  %c = icmp ne i32 %flag, 0
+  %sel = select i1 %c, <4 x i32> %v2, <4 x i32> %v1
+  %e0 = extractelement <4 x i32> %sel, i64 0
+  %e1 = extractelement <4 x i32> %sel, i64 1
+  %e2 = extractelement <4 x i32> %sel, i64 2
+  %e3 = extractelement <4 x i32> %sel, i64 3
+  %s0 = add i32 %e0, %e1
+  %s1 = add i32 %e2, %e3
+  %sum = xor i32 %s0, %s1
+  ret i32 %sum
+}
+
+define void @reject_wide_8xi32(ptr %dst) nounwind {
+entry:
+  store <8 x i32> zeroinitializer, ptr %dst, align 4
+  ret void
+}
+
+define void @reject_fp_2xfloat(ptr %dst) nounwind {
+entry:
+  store <2 x float> zeroinitializer, ptr %dst, align 4
+  ret void
+}
+
+define void @reject_volatile_2xi32(ptr %dst) nounwind {
+entry:
+  store volatile <2 x i32> zeroinitializer, ptr %dst, align 4
+  ret void
+}
+
+define <2 x i32> @reject_abi_vec(<2 x i32> %x) nounwind {
+entry:
+  %r = add <2 x i32> %x, <i32 1, i32 2>
+  ret <2 x i32> %r
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+
+        // Legacy non-opaque --virtualize must keep vector functions unchanged.
+        let mut legacy = parse(&context, ir);
+        util::set_native_test_target(&legacy);
+        let legacy_st = transform_with_budget(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy_st.functions, 0);
+
+        // Opaque-dispatch VM virtualizes the 3 valid SLP vector functions and
+        // fails closed on wide/FP/volatile/ABI vector functions.
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 3);
+        assert!(obf.verify().is_ok());
+
+        for name in [
+            "slp_const_store_2xi32",
+            "slp_overlap_copy_2xi64",
+            "slp_insert_select_extract_4xi32",
+        ] {
+            assert!(
+                obf.get_function(name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{name} should be virtualized via small-vector SLP scalarization"
+            );
+        }
+        for name in [
+            "reject_wide_8xi32",
+            "reject_fp_2xfloat",
+            "reject_volatile_2xi32",
+            "reject_abi_vec",
+        ] {
+            assert!(
+                obf.get_function(name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{name} must fail closed and stay native"
+            );
+        }
+
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type StoreFn = unsafe extern "C" fn(*mut u32, i32);
+            type CopyFn = unsafe extern "C" fn(*const u64, *mut u64);
+            type MixFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
+
+            let r_st = plain_engine
+                .get_function::<StoreFn>("slp_const_store_2xi32")
+                .unwrap();
+            let o_st = obf_engine
+                .get_function::<StoreFn>("slp_const_store_2xi32")
+                .unwrap();
+            for flag in [0, 1] {
+                let mut ref_buf = [0xaaaa_aaaau32; 2];
+                let mut obf_buf = [0xaaaa_aaaau32; 2];
+                r_st.call(ref_buf.as_mut_ptr(), flag);
+                o_st.call(obf_buf.as_mut_ptr(), flag);
+                assert_eq!(obf_buf, ref_buf);
+            }
+
+            // Overlapping src/dst: dst = src + 1 (8 bytes overlap!)
+            let r_cp = plain_engine
+                .get_function::<CopyFn>("slp_overlap_copy_2xi64")
+                .unwrap();
+            let o_cp = obf_engine
+                .get_function::<CopyFn>("slp_overlap_copy_2xi64")
+                .unwrap();
+            let mut ref_ov = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999];
+            let mut obf_ov = ref_ov;
+            r_cp.call(ref_ov.as_ptr(), ref_ov.as_mut_ptr().add(1));
+            o_cp.call(obf_ov.as_ptr(), obf_ov.as_mut_ptr().add(1));
+            assert_eq!(obf_ov, ref_ov);
+
+            let r_mx = plain_engine
+                .get_function::<MixFn>("slp_insert_select_extract_4xi32")
+                .unwrap();
+            let o_mx = obf_engine
+                .get_function::<MixFn>("slp_insert_select_extract_4xi32")
+                .unwrap();
+            for (a, b, flag) in [(1, 2, 0), (1, 2, 1), (-7, 0x1234_5678, 1), (0, -1, 0)] {
+                assert_eq!(o_mx.call(a, b, flag), r_mx.call(a, b, flag));
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                8,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 3);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
 }

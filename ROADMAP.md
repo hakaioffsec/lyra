@@ -2986,6 +2986,61 @@ establishes source-reuse clearance for external files.
     LTO; static Linux musl CI qualifies `x86_64-unknown-linux-musl` executables
     and does not qualify dynamic `dylib`/`cdylib`, ARM64 musl, or host-built
     musl Lyra binaries.
+- **Broader real-world corpus (`sqlite3`, `sha2`, `serde_json`) and
+  small-vector SLP VM coverage (Tier 35):**
+  - *Goal:* Expand the open-source qualification corpus across large C
+    databases, Rust cryptography, and Rust serialization libraries, and close
+    the top observed real-world non-budget `unsupported_type` skip reason in
+    `--vm-opaque-dispatch` (Clang/rustc `-O2` SLP-vectorized `2..=4`-lane
+    integer/pointer struct-field loads, stores, and updates).
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `scripts/corpus_benchmark.py`,
+    `scripts/test_corpus_benchmark.py`, `docs/passes.md`):*
+    1. **Opaque-dispatch small fixed-vector SLP scalarization
+       (`virtualization.cpp`, `virtualization.rs`):** Adds
+       `scalarizeSmallFixedVectors` on the temporary pre-normalization clone
+       under `--vm-opaque-dispatch` (leaving legacy non-opaque `--virtualize`
+       unchanged). Scalarizes closed graphs of up to `64` `2..=4`-lane
+       byte-sized integer (`i8`/`i16`/`i32`/`i64`) or AS0 pointer fixed-vector
+       instructions (non-volatile/non-atomic `load`/`store` with exact
+       `commonAlignment`, `insertelement`/`extractelement`, `shufflevector`,
+       scalar-condition `select`, `phi`, integer bitwise/arithmetic ops, and
+       `zext`/`sext`/`trunc`), failing closed on ABI vector params/returns,
+       scalable vectors, `>4` lanes, FP/`i1` vectors, volatile/atomic ops, and
+       variable lane indices.
+    2. **Six-library open-source corpus (`corpus_benchmark.py`,
+       `test_corpus_benchmark.py`):** Adds `c-sqlite3` (unmodified SQLite
+       `3.49.2` amalgamation via `lyra cc`, 4k-row indexed SQL + `GROUP BY` +
+       rollback oracle), `rust-sha2` (`sha2 0.10.9`, NIST FIPS 180-4 KAT +
+       10 MiB SHA-256/512), and `rust-serde-json` (`serde_json 1.0.157`,
+       2k-record structured round-trip + malformed-JSON error-path oracle).
+  - *Qualification (macOS ARM64, seed 42, 3-run medians, `453/453` Rust tests
+    including JIT overlap-safe vector copy + cross-target Linux ELF/Windows
+    MSVC lowering, `179/179` Python tests):*
+    - **Coverage gains from SLP scalarization (`lyra inspect` / full build):**
+      - `zlib 1.3.1` (`ctest PASS`): `unsupported_type` skips **`8 -> 1`
+        (`-87.5%`)**, eligible functions **`51 -> 58`**, transformed VM
+        functions **`64 -> 66`** (`preset-balanced-vm`, `1.13x` deflate /
+        `1.00x` inflate) and **`80 -> 82`** (`preset-vm-hardened`).
+      - `fmt 12.2.1` (`EH PASS (4)`): `unsupported_type` skips **`3 -> 1`
+        (`-66.7%`)**, VM coverage **`3 -> 5` (`+66.7%`)** on both
+        `preset-balanced-vm` (`1.25x`) and `preset-vm-hardened` (`0.98x`).
+      - `lz4_flex 0.11.5` (100 MiB): `preset-balanced-vm` `1.00x`/`1.04x`,
+        `6 / 5` VM/skipped loops.
+    - **New corpus libraries (exact oracle parity across all 4 profiles):**
+      - **`sqlite3 3.49.2` (250k-line C amalgamation):** `preset-balanced-vm`
+        `6.73 ms` (`1.35x`, `1.84x` `.o`, `4 / 1071` VM/skipped loops);
+        `preset-vm-hardened` `3.49 ms` (`0.70x`, `1.15x` `.o`, `4 / 0` VM).
+      - **`sha2 0.10.9` (10 MiB SHA-256/512):** `preset-balanced-vm` `48.64 ms`
+        (`1.00x`, `1.07x` bin, `4 / 2` VM/skipped loops); `preset-vm-hardened`
+        `48.34 ms` (`0.99x`, `4 / 0` VM).
+      - **`serde_json 1.0.157` (2k-record round-trip):** `preset-balanced-vm`
+        `2.50 ms` (`1.82x`, `1.22x` bin, `8 / 67` VM/skipped loops — `8.8x`
+        faster than `preset-vm-hardened` at `21.97 ms` / `15.97x`, `8 / 0` VM).
+  - *Evidence limits:* Wide SIMD (`>4` lanes), scalable vectors, floating-point
+    or `<N x i1>` vectors, ABI vector parameters/returns, and vector-intrinsic
+    loops remain outside VM eligibility. Cost/coverage benchmarks establish
+    buildability and overhead bounds, not LLM analysis resistance.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

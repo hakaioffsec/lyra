@@ -106,6 +106,45 @@ class CorpusBenchmarkTests(unittest.TestCase):
                         },
                     },
                 },
+                f"sqlite-{cb.SQLITE_VERSION}": {
+                    "preset-balanced-vm": {
+                        "build_seconds": 9.1,
+                        "obj_bytes": 1600000,
+                        "obj_ratio": 1.25,
+                        "median_ms": 14.2,
+                        "time_ratio": 1.04,
+                        "peak_rss_bytes": 10 * 1024 * 1024,
+                        "coverage": {
+                            "virtualize": {"transformed": 4, "skipped_loop_functions": 512},
+                        },
+                    },
+                },
+                f"sha2-{cb.SHA2_VERSION}": {
+                    "preset-balanced-vm": {
+                        "build_seconds": 2.4,
+                        "binary_bytes": 490000,
+                        "binary_ratio": 1.09,
+                        "median_ms": 22.5,
+                        "time_ratio": 1.02,
+                        "peak_rss_bytes": 5 * 1024 * 1024,
+                        "coverage": {
+                            "virtualize": {"transformed": 5, "skipped_loop_functions": 9},
+                        },
+                    },
+                },
+                f"serde_json-{cb.SERDE_JSON_VERSION}": {
+                    "preset-balanced-vm": {
+                        "build_seconds": 3.8,
+                        "binary_bytes": 740000,
+                        "binary_ratio": 1.18,
+                        "median_ms": 8.6,
+                        "time_ratio": 1.07,
+                        "peak_rss_bytes": 7 * 1024 * 1024,
+                        "coverage": {
+                            "virtualize": {"transformed": 8, "skipped_loop_functions": 31},
+                        },
+                    },
+                },
             },
         }
         md = cb.format_markdown_summary(report)
@@ -116,6 +155,14 @@ class CorpusBenchmarkTests(unittest.TestCase):
         self.assertIn("PASS (4)", md)
         self.assertIn(f"lz4_flex {cb.LZ4_FLEX_VERSION}", md)
         self.assertIn("6 / 14", md)
+        self.assertIn(f"sqlite3 {cb.SQLITE_VERSION}", md)
+        self.assertIn("4 / 512", md)
+        self.assertIn(f"sha2 {cb.SHA2_VERSION}", md)
+        self.assertIn("5 / 9", md)
+        self.assertIn(f"serde_json {cb.SERDE_JSON_VERSION}", md)
+        self.assertIn("8 / 31", md)
+        self.assertEqual(len(cb.SQLITE_SHA256), 64)
+        int(cb.SQLITE_SHA256, 16)
 
 
 if __name__ == "__main__":

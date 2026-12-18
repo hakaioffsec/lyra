@@ -55,6 +55,15 @@ LZ4_FLEX_VERSION = "0.11.5"
 LZ4_FLEX_URL = f"https://static.crates.io/crates/lz4_flex/lz4_flex-{LZ4_FLEX_VERSION}.crate"
 LZ4_FLEX_SHA256 = "08ab2867e3eeeca90e844d1940eab391c9dc5228783db2ed999acbc0a9ed375a"
 
+SQLITE_VERSION = "3.49.2"
+SQLITE_ARCHIVE_ID = "3490200"
+SQLITE_URL = f"https://www.sqlite.org/2025/sqlite-amalgamation-{SQLITE_ARCHIVE_ID}.zip"
+SQLITE_SHA256 = "921fc725517a694df7df38a2a3dfede6684024b5788d9de464187c612afb5918"
+
+SHA2_VERSION = "0.10.9"
+SERDE_VERSION = "1.0.230"
+SERDE_JSON_VERSION = "1.0.157"
+
 CORPUS_PROFILES = {
     "plain": None,
     "no-passes": [],
@@ -909,6 +918,401 @@ def run_zlib_corpus(lyra_bin: Path, llvm_bin: Path, out_dir: Path, profiles: lis
     return results
 
 
+SQLITE_BENCH_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "sqlite3.h"
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int exec_ok(sqlite3 *db, const char *sql) {
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "sqlite3_exec failed (%d): %s\n", rc, err ? err : "");
+        sqlite3_free(err);
+        return 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) return 2;
+    if (!exec_ok(db,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER NOT NULL, val INTEGER NOT NULL, tag TEXT NOT NULL);"
+        "CREATE INDEX idx_items_cat ON items(cat);")) return 3;
+
+    uint64_t t0 = now_ns();
+    if (!exec_ok(db, "BEGIN TRANSACTION;")) return 4;
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO items(id, cat, val, tag) VALUES (?1, ?2, ?3, ?4);", -1, &ins, NULL) != SQLITE_OK) return 5;
+    uint32_t st = 0x51a7c329u;
+    for (int i = 1; i <= 4000; ++i) {
+        st = st * 1664525u + 1013904223u;
+        int cat = (int)((st >> 16) % 32u);
+        int val = (int)((st >> 8) & 0xfffu);
+        char tag[24];
+        snprintf(tag, sizeof(tag), "item_%04d_%02d", i, cat);
+        sqlite3_bind_int(ins, 1, i);
+        sqlite3_bind_int(ins, 2, cat);
+        sqlite3_bind_int(ins, 3, val);
+        sqlite3_bind_text(ins, 4, tag, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(ins) != SQLITE_DONE) return 6;
+        sqlite3_reset(ins);
+    }
+    sqlite3_finalize(ins);
+    if (!exec_ok(db, "COMMIT;")) return 7;
+
+    if (!exec_ok(db, "BEGIN TRANSACTION; INSERT INTO items VALUES (999999, 0, 123456, 'rolled_back'); ROLLBACK;")) return 8;
+
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(db,
+        "SELECT cat, COUNT(*), SUM(val), MIN(val), MAX(val) FROM items GROUP BY cat ORDER BY cat;",
+        -1, &q, NULL) != SQLITE_OK) return 9;
+    uint64_t digest = 0xcbf29ce484222325ULL;
+    int rows = 0;
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        for (int c = 0; c < 5; ++c) {
+            uint64_t v = (uint64_t)sqlite3_column_int64(q, c);
+            digest ^= v;
+            digest *= 0x100000001b3ULL;
+        }
+        ++rows;
+    }
+    sqlite3_finalize(q);
+    uint64_t dt = now_ns() - t0;
+    sqlite3_close(db);
+
+    if (rows != 32) return 10;
+    printf("rows=%d digest=%016llx elapsed_ns=%llu\n",
+           rows, (unsigned long long)digest, (unsigned long long)dt);
+    return 0;
+}
+"""
+
+SHA2_BENCH_CARGO_TOML = f"""\
+[package]
+name = "lyra_sha2_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sha2 = "={SHA2_VERSION}"
+"""
+
+SHA2_BENCH_MAIN_RS = r"""
+use sha2::{Digest, Sha256, Sha512};
+use std::hint::black_box;
+use std::time::Instant;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn main() {
+    assert_eq!(
+        hex(&Sha256::digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex(&Sha512::digest(b"abc")),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+
+    const TOTAL_BYTES: usize = 10 * 1024 * 1024;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut st: u32 = 0x243f_6a88;
+    for b in &mut buf {
+        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (st >> 24) as u8;
+    }
+
+    let t0 = Instant::now();
+    let mut h256 = Sha256::new();
+    let mut h512 = Sha512::new();
+    for round in 0..(TOTAL_BYTES / buf.len()) {
+        buf[0] ^= (round as u8).wrapping_mul(13);
+        h256.update(black_box(&buf));
+        h512.update(black_box(&buf));
+        buf[0] ^= (round as u8).wrapping_mul(13);
+    }
+    let d256 = hex(&h256.finalize());
+    let d512 = hex(&h512.finalize());
+    let ns = t0.elapsed().as_nanos() as u64;
+    println!("bytes={TOTAL_BYTES} sha256={d256} sha512={} elapsed_ns={ns}", &d512[..32]);
+}
+"""
+
+SERDE_JSON_BENCH_CARGO_TOML = f"""\
+[package]
+name = "lyra_serde_json_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = {{ version = "={SERDE_VERSION}", features = ["derive"] }}
+serde_json = "={SERDE_JSON_VERSION}"
+"""
+
+SERDE_JSON_BENCH_MAIN_RS = r"""
+use serde::{Deserialize, Serialize};
+use std::hint::black_box;
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Mode {
+    Alpha(u32),
+    Beta { tag: String, active: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Record {
+    id: u64,
+    name: String,
+    scores: Vec<i64>,
+    mode: Mode,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn main() {
+    assert!(serde_json::from_str::<Record>("{invalid").is_err());
+
+    let mut records = Vec::with_capacity(2000);
+    let mut st: u32 = 0x9e37_79b9;
+    for i in 0..2000u64 {
+        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mode = if (i & 1) == 0 {
+            Mode::Alpha(st)
+        } else {
+            Mode::Beta {
+                tag: format!("rec_{i}_{:04x}", st & 0xffff),
+                active: (st & 4) != 0,
+            }
+        };
+        records.push(Record {
+            id: i,
+            name: format!("node-{i:04}"),
+            scores: vec![i64::from(st & 0xff), -i64::from((st >> 8) & 0xff), i as i64],
+            mode,
+        });
+    }
+
+    let t0 = Instant::now();
+    let encoded = serde_json::to_string(black_box(&records)).expect("serialize");
+    let decoded: Vec<Record> = serde_json::from_str(black_box(&encoded)).expect("deserialize");
+    let ns = t0.elapsed().as_nanos() as u64;
+    assert_eq!(decoded, records);
+    let digest = fnv1a(encoded.as_bytes());
+    println!("records={} json_bytes={} digest={digest:016x} elapsed_ns={ns}", decoded.len(), encoded.len());
+}
+"""
+
+
+def run_sqlite3_corpus(lyra_bin: Path, llvm_bin: Path, out_dir: Path, profiles: list[str],
+                       seed: int, runs: int, env: dict, archive: Path | None) -> dict:
+    """Build unmodified upstream SQLite 3.49.2 amalgamation via `lyra cc` + SQL/transaction oracle."""
+    arch = _obtain_verified_archive(
+        out_dir, archive, f"sqlite-amalgamation-{SQLITE_ARCHIVE_ID}.zip",
+        SQLITE_URL, SQLITE_SHA256, "sqlite3",
+    )
+    wdir = out_dir / f"sqlite-{SQLITE_VERSION}"
+    wdir.mkdir(parents=True)
+    bench_c = wdir / "sqlite_bench.c"
+    bench_c.write_text(SQLITE_BENCH_C, encoding="utf-8")
+    clang_bin = llvm_bin / ("clang" + EXE)
+    common_cflags = [
+        "-O2",
+        "-DSQLITE_THREADSAFE=0",
+        "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+        "-DSQLITE_OMIT_DEPRECATED=1",
+    ]
+    if env.get("SDKROOT"):
+        common_cflags.extend(["-isysroot", env["SDKROOT"]])
+
+    results = {}
+    baseline_digest = None
+    for prof in profiles:
+        flags = CORPUS_PROFILES[prof]
+        pdir = wdir / prof
+        pdir.mkdir(parents=True)
+        with zipfile.ZipFile(arch, "r") as zf:
+            zf.extractall(pdir)
+        src_dir = pdir / f"sqlite-amalgamation-{SQLITE_ARCHIVE_ID}"
+        sqlite_c = src_dir / "sqlite3.c"
+        sqlite_obj = pdir / "sqlite3.o"
+        bench_exe = pdir / ("sqlite_bench" + EXE)
+        build_env = dict(env, LYRA_COVERAGE="1")
+
+        if flags is None:
+            out_s, err_s, build_s, _ = _run_cmd(
+                [clang_bin, *common_cflags, "-c", sqlite_c, "-o", sqlite_obj],
+                env=build_env, timeout=300,
+            )
+            cov = {}
+        else:
+            out_s, err_s, build_s, _ = _run_cmd(
+                [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
+                 clang_bin, *common_cflags, "-c", sqlite_c, "-o", sqlite_obj],
+                env=build_env, timeout=300,
+            )
+            cov = parse_coverage_summary(out_s + "\n" + err_s)
+
+        _run_cmd(
+            [clang_bin, *common_cflags, f"-I{src_dir}", bench_c, sqlite_obj, "-o", bench_exe],
+            env=env, timeout=120,
+        )
+        obj_bytes = sqlite_obj.stat().st_size
+        shutil.rmtree(src_dir, ignore_errors=True)
+
+        times_ms = []
+        peak_rss = None
+        for _ in range(runs):
+            wo, _, _, rss = _run_cmd([bench_exe], env=env, measure_rss=True)
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            m = re.search(r"rows=(\d+)\s+digest=([0-9a-f]{16})\s+elapsed_ns=(\d+)", wo)
+            if not m or int(m.group(1)) != 32:
+                raise RuntimeError(f"c-sqlite3/{prof}: unexpected bench output: {wo!r}")
+            if baseline_digest is None:
+                baseline_digest = m.group(2)
+            elif m.group(2) != baseline_digest:
+                raise RuntimeError(f"c-sqlite3/{prof}: digest mismatch {m.group(2)} != {baseline_digest}")
+            times_ms.append(int(m.group(3)) / 1e6)
+
+        results[prof] = {
+            "build_seconds": round(build_s, 3),
+            "obj_bytes": obj_bytes,
+            "median_ms": round(statistics.median(times_ms), 3),
+            "peak_rss_bytes": peak_rss,
+            "digest": baseline_digest,
+            "coverage": cov,
+        }
+
+    base = results.get("no-passes") or results.get("plain")
+    if base:
+        for d in results.values():
+            d["obj_ratio"] = round(d["obj_bytes"] / base["obj_bytes"], 3)
+            if base["median_ms"] > 0:
+                d["time_ratio"] = round(d["median_ms"] / base["median_ms"], 3)
+    return results
+
+
+def _run_rust_crate_corpus(
+    lyra_bin: Path, out_dir: Path, profiles: list[str], seed: int, runs: int, env: dict,
+    *, label: str, bin_name: str, crate_name: str, cargo_toml: str, main_rs: str, output_re: str,
+) -> dict:
+    wdir = out_dir / label
+    wdir.mkdir(parents=True)
+    results = {}
+    baseline_sig = None
+
+    for prof in profiles:
+        flags = CORPUS_PROFILES[prof]
+        pdir = wdir / prof
+        proj = pdir / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+        (proj / "src" / "main.rs").write_text(main_rs, encoding="utf-8")
+
+        exe = pdir / (bin_name + EXE)
+        build_env = dict(env, LYRA_COVERAGE="1")
+        if flags is None:
+            out_s, err_s, build_s, _ = _run_cmd(
+                ["cargo", "build", "--release"],
+                cwd=proj, env=build_env, timeout=300,
+            )
+            shutil.copy2(proj / "target" / "release" / (bin_name + EXE), exe)
+            cov = {}
+        else:
+            out_s, err_s, build_s, _ = _run_cmd(
+                [lyra_bin, "--project", proj, "--bin", bin_name,
+                 "--obfuscate-crate", crate_name, "--obfuscate-crate", bin_name,
+                 "--output", exe, *flags, "--seed", str(seed)],
+                env=build_env, timeout=300,
+            )
+            cov = parse_coverage_summary(out_s + "\n" + err_s)
+        shutil.rmtree(proj, ignore_errors=True)
+
+        times_ms = []
+        peak_rss = None
+        for _ in range(runs):
+            wo, _, _, rss = _run_cmd([exe], env=env, measure_rss=True)
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            m = re.search(output_re, wo)
+            if not m:
+                raise RuntimeError(f"{label}/{prof}: unexpected bench output: {wo!r}")
+            sig = m.groups()[:-1]
+            if baseline_sig is None:
+                baseline_sig = sig
+            elif sig != baseline_sig:
+                raise RuntimeError(f"{label}/{prof}: oracle mismatch {sig} != {baseline_sig}")
+            times_ms.append(int(m.groups()[-1]) / 1e6)
+
+        results[prof] = {
+            "build_seconds": round(build_s, 3),
+            "binary_bytes": exe.stat().st_size,
+            "median_ms": round(statistics.median(times_ms), 3),
+            "peak_rss_bytes": peak_rss,
+            "coverage": cov,
+        }
+
+    base = results.get("no-passes") or results.get("plain")
+    if base:
+        for d in results.values():
+            d["binary_ratio"] = round(d["binary_bytes"] / base["binary_bytes"], 3)
+            if base["median_ms"] > 0:
+                d["time_ratio"] = round(d["median_ms"] / base["median_ms"], 3)
+    return results
+
+
+def run_rust_sha2_corpus(lyra_bin: Path, out_dir: Path, profiles: list[str],
+                         seed: int, runs: int, env: dict) -> dict:
+    return _run_rust_crate_corpus(
+        lyra_bin, out_dir, profiles, seed, runs, env,
+        label=f"sha2-{SHA2_VERSION}",
+        bin_name="lyra_sha2_bench",
+        crate_name="sha2",
+        cargo_toml=SHA2_BENCH_CARGO_TOML,
+        main_rs=SHA2_BENCH_MAIN_RS,
+        output_re=r"bytes=(\d+)\s+sha256=([0-9a-f]{64})\s+sha512=([0-9a-f]{32})\s+elapsed_ns=(\d+)",
+    )
+
+
+def run_rust_serde_json_corpus(lyra_bin: Path, out_dir: Path, profiles: list[str],
+                               seed: int, runs: int, env: dict) -> dict:
+    return _run_rust_crate_corpus(
+        lyra_bin, out_dir, profiles, seed, runs, env,
+        label=f"serde_json-{SERDE_JSON_VERSION}",
+        bin_name="lyra_serde_json_bench",
+        crate_name="serde_json",
+        cargo_toml=SERDE_JSON_BENCH_CARGO_TOML,
+        main_rs=SERDE_JSON_BENCH_MAIN_RS,
+        output_re=r"records=(\d+)\s+json_bytes=(\d+)\s+digest=([0-9a-f]{16})\s+elapsed_ns=(\d+)",
+    )
+
+
 def format_markdown_summary(report: dict) -> str:
     lines = [
         "# Lyra Real-World Corpus & Multi-Workload Qualification Summary",
@@ -1026,6 +1430,57 @@ def format_markdown_summary(report: dict) -> str:
             )
         lines.append("")
 
+    if f"sqlite-{SQLITE_VERSION}" in report["workloads"]:
+        lines.extend([
+            f"## 7. Unmodified Upstream C `sqlite3 {SQLITE_VERSION}` (`lyra cc` + 4k-row indexed SQL/rollback oracle)",
+            "",
+            "| Profile | Build (s) | `sqlite3.o` (B) | Peak RSS (MB) | SQL Workload (ms) | VM (xf / skip_loop) |",
+            "|---|---:|---:|---:|---:|---|",
+        ])
+        for prof, d in report["workloads"][f"sqlite-{SQLITE_VERSION}"].items():
+            rss = f"{d['peak_rss_bytes'] / (1024 * 1024):.1f}" if d.get("peak_rss_bytes") else "-"
+            vm = d["coverage"].get("virtualize")
+            vm_s = f"{vm['transformed']} / {vm['skipped_loop_functions']}" if vm else "-"
+            lines.append(
+                f"| `{prof}` | {d['build_seconds']:.2f} | {d['obj_bytes']} ({d.get('obj_ratio', 1.0):.2f}x) "
+                f"| {rss} | {d['median_ms']:.2f} ({d.get('time_ratio', 1.0):.2f}x) | {vm_s} |"
+            )
+        lines.append("")
+
+    if f"sha2-{SHA2_VERSION}" in report["workloads"]:
+        lines.extend([
+            f"## 8. Unmodified Upstream Pure-Rust `sha2 {SHA2_VERSION}` (`lyra` + NIST KAT + 10 MiB SHA-256/512)",
+            "",
+            "| Profile | Build (s) | Binary (B) | Peak RSS (MB) | Hash 10 MiB (ms) | VM (xf / skip_loop) |",
+            "|---|---:|---:|---:|---:|---|",
+        ])
+        for prof, d in report["workloads"][f"sha2-{SHA2_VERSION}"].items():
+            rss = f"{d['peak_rss_bytes'] / (1024 * 1024):.1f}" if d.get("peak_rss_bytes") else "-"
+            vm = d["coverage"].get("virtualize")
+            vm_s = f"{vm['transformed']} / {vm['skipped_loop_functions']}" if vm else "-"
+            lines.append(
+                f"| `{prof}` | {d['build_seconds']:.2f} | {d['binary_bytes']} ({d.get('binary_ratio', 1.0):.2f}x) "
+                f"| {rss} | {d['median_ms']:.2f} ({d.get('time_ratio', 1.0):.2f}x) | {vm_s} |"
+            )
+        lines.append("")
+
+    if f"serde_json-{SERDE_JSON_VERSION}" in report["workloads"]:
+        lines.extend([
+            f"## 9. Unmodified Upstream Pure-Rust `serde_json {SERDE_JSON_VERSION}` (`lyra` + 2k-record JSON round-trip)",
+            "",
+            "| Profile | Build (s) | Binary (B) | Peak RSS (MB) | Round-Trip 2k (ms) | VM (xf / skip_loop) |",
+            "|---|---:|---:|---:|---:|---|",
+        ])
+        for prof, d in report["workloads"][f"serde_json-{SERDE_JSON_VERSION}"].items():
+            rss = f"{d['peak_rss_bytes'] / (1024 * 1024):.1f}" if d.get("peak_rss_bytes") else "-"
+            vm = d["coverage"].get("virtualize")
+            vm_s = f"{vm['transformed']} / {vm['skipped_loop_functions']}" if vm else "-"
+            lines.append(
+                f"| `{prof}` | {d['build_seconds']:.2f} | {d['binary_bytes']} ({d.get('binary_ratio', 1.0):.2f}x) "
+                f"| {rss} | {d['median_ms']:.2f} ({d.get('time_ratio', 1.0):.2f}x) | {vm_s} |"
+            )
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -1037,7 +1492,11 @@ def main():
     parser.add_argument("--profiles", nargs="+", choices=list(CORPUS_PROFILES.keys()),
                         default=list(CORPUS_PROFILES.keys()))
     parser.add_argument("--workloads", nargs="+",
-                        choices=["rust-workloads", "rust-workspace", "cpp-cmake", "zlib", "cpp-fmt", "rust-lz4"],
+                        choices=[
+                            "rust-workloads", "rust-workspace", "cpp-cmake",
+                            "zlib", "cpp-fmt", "rust-lz4",
+                            "c-sqlite3", "rust-sha2", "rust-serde-json",
+                        ],
                         default=["rust-workloads", "rust-workspace", "cpp-cmake"])
     parser.add_argument("--zlib-tarball", type=Path,
                         help="Optional local path to verified zlib-1.3.1.tar.gz")
@@ -1045,6 +1504,8 @@ def main():
                         help=f"Optional local path to verified fmt-{FMT_VERSION}.zip")
     parser.add_argument("--lz4-crate", type=Path,
                         help=f"Optional local path to verified lz4_flex-{LZ4_FLEX_VERSION}.crate")
+    parser.add_argument("--sqlite-archive", type=Path,
+                        help=f"Optional local path to verified sqlite-amalgamation-{SQLITE_ARCHIVE_ID}.zip")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
@@ -1095,6 +1556,19 @@ def main():
         workloads[f"lz4_flex-{LZ4_FLEX_VERSION}"] = run_rust_lz4_corpus(
             lyra_bin, out_dir, args.profiles, args.seed, args.runs, env,
             args.lz4_crate,
+        )
+    if "c-sqlite3" in args.workloads:
+        workloads[f"sqlite-{SQLITE_VERSION}"] = run_sqlite3_corpus(
+            lyra_bin, llvm_bin, out_dir, args.profiles, args.seed, args.runs, env,
+            args.sqlite_archive,
+        )
+    if "rust-sha2" in args.workloads:
+        workloads[f"sha2-{SHA2_VERSION}"] = run_rust_sha2_corpus(
+            lyra_bin, out_dir, args.profiles, args.seed, args.runs, env,
+        )
+    if "rust-serde-json" in args.workloads:
+        workloads[f"serde_json-{SERDE_JSON_VERSION}"] = run_rust_serde_json_corpus(
+            lyra_bin, out_dir, args.profiles, args.seed, args.runs, env,
         )
 
     report = {
