@@ -53,6 +53,103 @@ pub(crate) fn check_llc_version(program: &Path) -> Result<()> {
     require_version(Command::new(program), "LLVM version ")
 }
 
+/// Emit textual LLVM IR for a single C/C++ translation unit into `dest_ll`
+/// without mutating or creating any user compiler/dependency outputs. Used by
+/// `lyra inspect -- <clang|clang++|clang-cl> ...`.
+pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Result<PathBuf> {
+    ensure!(
+        !compiler.is_empty(),
+        "expected a compiler command after `--`"
+    );
+    let sdk = Sdk::resolve(&compiler[0])?;
+    let driver_args = &compiler[1..];
+    ensure!(
+        !driver_args.iter().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("-###" | "--version" | "--help" | "-help" | "/?")
+            )
+        }),
+        "lyra inspect expects a single-TU compile invocation (with -c or /c), not a driver probe"
+    );
+    let prepared = crate::clang_args::prepare(&sdk.driver, driver_args, false)?;
+    let output = prepared
+        .command(&sdk.driver, driver_args, true)
+        .output()
+        .context("start pinned Clang driver planning (-###)")?;
+    let text = std::str::from_utf8(&output.stderr)
+        .context("Clang driver plan is not UTF-8; non-UTF-8 job paths are unsupported")?;
+    ensure!(
+        output.status.success(),
+        "Clang driver planning failed ({}):\n{text}",
+        output.status
+    );
+    let mut plan = Plan::parse(text)?;
+    prepared.restore(&mut plan.jobs)?;
+    let frontends: Vec<_> = plan
+        .jobs
+        .iter()
+        .filter(|job| job.iter().any(|arg| arg == "-cc1"))
+        .collect();
+    ensure!(
+        plan.jobs.len() == 1 && frontends.len() == 1,
+        "lyra inspect supports one C/C++ translation unit at a time (pass -c / clang-cl /c)"
+    );
+    let job = frontends[0];
+    let output_kind = compile_output(job)?;
+    ensure!(
+        matches!(output_kind, CompileOutput::Object | CompileOutput::FullLto),
+        "lyra inspect supports C/C++ object or full-LTO compile jobs (not PCH/PCM/preprocess)"
+    );
+    ensure!(
+        fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
+            == fs::canonicalize(&sdk.driver)?,
+        "driver selected a frontend outside the prepared LLVM SDK"
+    );
+    let source = PathBuf::from(job.last().context("missing Clang source input")?);
+    ensure!(
+        source != Path::new("-") && !source.as_os_str().is_empty(),
+        "stdin sources are unsupported; pass an explicit source file path"
+    );
+    ensure!(
+        fs::metadata(&source)
+            .with_context(|| format!("inspect source {}", source.display()))?
+            .is_file(),
+        "source input must be a regular file"
+    );
+
+    let mut frontend = Command::new(&job[0]);
+    for (arg, value) in frontend_options(job) {
+        match arg {
+            "-emit-obj" | "-emit-llvm-bc" => {
+                frontend.arg("-emit-llvm");
+            }
+            "-o" => {
+                frontend.arg("-o").arg(dest_ll);
+            }
+            // Strip side-output flags so `lyra inspect` stays strictly read-only.
+            "-dependency-file"
+            | "-MT"
+            | "-MQ"
+            | "-sys-header-deps"
+            | "-serialize-diagnostic-file" => {}
+            other => {
+                frontend.arg(other);
+                if let Some(value) = value {
+                    frontend.arg(value);
+                }
+            }
+        }
+    }
+    frontend.arg(&source);
+    execute(&mut frontend, "Clang LLVM frontend (inspect)")?;
+    ensure!(
+        dest_ll.is_file(),
+        "Clang frontend did not emit textual IR for inspection"
+    );
+    Ok(source)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "lyra cc",

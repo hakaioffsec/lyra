@@ -6,12 +6,14 @@
 //! native pointer registers. Unsupported functions remain unchanged.
 
 use anyhow::{ensure, Result};
+use inkwell::attributes::AttributeLoc;
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::values::{AsValueRef, FunctionValue};
 use llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
 use rand::RngExt;
-use std::collections::HashSet;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 
 use super::coverage::{self, Counts};
 use super::{seed, util};
@@ -66,6 +68,21 @@ struct VirtualizationStats {
     opaque_dispatch_functions: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FunctionInspectInfo {
+    fn_ref: LLVMValueRef,
+    basic_blocks: u64,
+    instructions: u64,
+    max_bounded_trip_count: u64,
+    loop_class: u32,
+    loop_count: u32,
+    max_loop_depth: u32,
+    has_eh: u32,
+    vm_hardened_eligible: u32,
+    vm_hardened_reason: u64,
+}
+
 unsafe extern "C" {
     fn lyra_virtualize_function(
         function: LLVMValueRef,
@@ -85,6 +102,174 @@ unsafe extern "C" {
         capacity: usize,
         out_count: *mut usize,
     ) -> i32;
+
+    fn lyra_inspect_module_functions(
+        module: LLVMModuleRef,
+        out_info: *mut FunctionInspectInfo,
+        capacity: usize,
+        out_count: *mut usize,
+    ) -> i32;
+}
+
+/// Classification of natural loops in a defined function for `--vm-skip-loops`
+/// / `--preset balanced-vm` and `lyra inspect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LoopKind {
+    None,
+    BoundedSmall,
+    UnboundedOrNested,
+    InHotLoopCallee,
+}
+
+impl LoopKind {
+    pub(crate) fn is_hot(self) -> bool {
+        matches!(self, Self::UnboundedOrNested | Self::InHotLoopCallee)
+    }
+}
+
+/// Read-only per-function inspection record shared by `lyra inspect`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct InspectedFunction {
+    pub(crate) name: String,
+    pub(crate) linkage: &'static str,
+    pub(crate) module_index: usize,
+    pub(crate) basic_blocks: u64,
+    pub(crate) instructions: u64,
+    pub(crate) has_eh: bool,
+    pub(crate) has_no_obfuscate: bool,
+    pub(crate) loop_kind: LoopKind,
+    pub(crate) loop_count: u32,
+    pub(crate) max_loop_depth: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_bounded_trip_count: Option<u64>,
+    pub(crate) vm_priority_score: u64,
+    pub(crate) vm_hardened_eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vm_hardened_skip_reason: Option<String>,
+    pub(crate) balanced_vm_eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) balanced_vm_skip_reason: Option<String>,
+}
+
+fn linkage_label(linkage: Linkage) -> &'static str {
+    match linkage {
+        Linkage::External => "external",
+        Linkage::AvailableExternally => "available_externally",
+        Linkage::LinkOnceAny => "linkonce",
+        Linkage::LinkOnceODR => "linkonce_odr",
+        Linkage::WeakAny => "weak",
+        Linkage::WeakODR => "weak_odr",
+        Linkage::Appending => "appending",
+        Linkage::Internal => "internal",
+        Linkage::Private => "private",
+        Linkage::ExternalWeak => "extern_weak",
+        Linkage::Common => "common",
+        _ => "other",
+    }
+}
+
+/// Read-only inspection of every defined function in `module`, sharing exact
+/// exclusion, loop-hot classification, priority scoring, and opaque-dispatch VM
+/// planning rules with `virtualization::apply`.
+pub(crate) fn inspect_module_functions(module: &Module<'_>) -> Result<Vec<InspectedFunction>> {
+    let defined: Vec<(usize, FunctionValue<'_>)> = module
+        .get_functions()
+        .enumerate()
+        .filter(|(_, f)| f.count_basic_blocks() > 0)
+        .collect();
+    if defined.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut raw = vec![FunctionInspectInfo::default(); defined.len()];
+    let mut written: usize = 0;
+    let rc = unsafe {
+        lyra_inspect_module_functions(
+            module.as_mut_ptr(),
+            raw.as_mut_ptr(),
+            raw.len(),
+            &mut written,
+        )
+    };
+    ensure!(
+        rc == 0 && written == defined.len(),
+        "virtualize module inspection failed"
+    );
+    let mut info_by_ref: HashMap<LLVMValueRef, FunctionInspectInfo> =
+        HashMap::with_capacity(written);
+    for entry in raw.into_iter().take(written) {
+        info_by_ref.insert(entry.fn_ref, entry);
+    }
+
+    let ctor_dtor_fns = collect_ctor_dtor_functions(module);
+    let mut out = Vec::with_capacity(defined.len());
+    for (module_index, function) in defined {
+        let info = info_by_ref
+            .get(&function.as_value_ref())
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("missing inspection record for defined function"))?;
+        let name = function.get_name().to_string_lossy().into_owned();
+        let has_no_obfuscate = function
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+            .is_some();
+        let excluded = util::should_skip_function(&function)
+            || is_excluded_internal_helper(&function, &ctor_dtor_fns);
+        let loop_kind = match info.loop_class {
+            0 => LoopKind::None,
+            1 => LoopKind::BoundedSmall,
+            2 => LoopKind::UnboundedOrNested,
+            3 => LoopKind::InHotLoopCallee,
+            other => anyhow::bail!("invalid loop class from inspection bridge: {other}"),
+        };
+        let max_bounded_trip_count =
+            (loop_kind == LoopKind::BoundedSmall).then_some(info.max_bounded_trip_count);
+        let vm_priority_score = if excluded {
+            0
+        } else {
+            function_priority_score(&function, 512)
+        };
+        let (vm_hardened_eligible, vm_hardened_skip_reason) = if excluded {
+            (false, Some("function_exclusion".to_string()))
+        } else if info.vm_hardened_eligible != 0 {
+            (true, None)
+        } else {
+            ensure!(
+                (1..=REASONS.len() as u64).contains(&info.vm_hardened_reason),
+                "invalid virtualize inspection skip reason"
+            );
+            (
+                false,
+                Some(REASONS[info.vm_hardened_reason as usize - 1].to_string()),
+            )
+        };
+        let (balanced_vm_eligible, balanced_vm_skip_reason) = if excluded {
+            (false, Some("function_exclusion".to_string()))
+        } else if loop_kind.is_hot() {
+            (false, Some("loop_function".to_string()))
+        } else {
+            (vm_hardened_eligible, vm_hardened_skip_reason.clone())
+        };
+
+        out.push(InspectedFunction {
+            name,
+            linkage: linkage_label(function.get_linkage()),
+            module_index,
+            basic_blocks: info.basic_blocks,
+            instructions: info.instructions,
+            has_eh: info.has_eh != 0,
+            has_no_obfuscate,
+            loop_kind,
+            loop_count: info.loop_count,
+            max_loop_depth: info.max_loop_depth,
+            max_bounded_trip_count,
+            vm_priority_score,
+            vm_hardened_eligible,
+            vm_hardened_skip_reason,
+            balanced_vm_eligible,
+            balanced_vm_skip_reason,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -9252,6 +9437,251 @@ entry:
             assert!(m.verify().is_ok());
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn tier33_bounded_small_loops_stay_eligible_while_hot_nested_and_overbudget_loops_skip() {
+        let ir = r#"
+define internal i32 @called_from_small_loop(i32 %x) noinline {
+entry:
+  %a = xor i32 %x, 1650317971
+  %b = mul i32 %a, 666066193
+  %c = add i32 %b, 305419896
+  ret i32 %c
+}
+
+define i32 @small_countup_4(i32 %seed) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]
+  %t = call i32 @called_from_small_loop(i32 %acc)
+  %nacc = xor i32 %t, %i
+  %ni = add nuw nsw i32 %i, 1
+  %c = icmp ult i32 %ni, 4
+  br i1 %c, label %loop, label %done
+done:
+  ret i32 %nacc
+}
+
+define i32 @small_countdown_16(i32 %seed) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 16, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]
+  %t0 = mul i32 %acc, 666066193
+  %nacc = xor i32 %t0, %i
+  %ni = add nsw i32 %i, -1
+  %c = icmp ne i32 %ni, 0
+  br i1 %c, label %loop, label %done
+done:
+  ret i32 %nacc
+}
+
+define i32 @small_unrotated_8(i32 %seed) nounwind {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i32 [ 0, %entry ], [ %ni, %body ]
+  %acc = phi i32 [ %seed, %entry ], [ %nacc, %body ]
+  %c = icmp ult i32 %i, 8
+  br i1 %c, label %body, label %done
+body:
+  %t0 = xor i32 %acc, 1833642405
+  %nacc = add i32 %t0, %i
+  %ni = add nuw nsw i32 %i, 1
+  br label %hdr
+done:
+  ret i32 %acc
+}
+
+define i32 @too_large_17(i32 %seed) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]
+  %t0 = mul i32 %acc, 666066193
+  %nacc = xor i32 %t0, %i
+  %ni = add nuw nsw i32 %i, 1
+  %c = icmp ult i32 %ni, 17
+  br i1 %c, label %loop, label %done
+done:
+  ret i32 %nacc
+}
+
+define i32 @nested_4x4(i32 %seed) nounwind {
+entry:
+  br label %outer
+outer:
+  %i = phi i32 [ 0, %entry ], [ %ni, %outer_latch ]
+  %acc0 = phi i32 [ %seed, %entry ], [ %inner_acc, %outer_latch ]
+  br label %inner
+inner:
+  %j = phi i32 [ 0, %outer ], [ %nj, %inner ]
+  %inner_acc = phi i32 [ %acc0, %outer ], [ %next_inner, %inner ]
+  %next_inner = xor i32 %inner_acc, %j
+  %nj = add nuw nsw i32 %j, 1
+  %cj = icmp ult i32 %nj, 4
+  br i1 %cj, label %inner, label %outer_latch
+outer_latch:
+  %ni = add nuw nsw i32 %i, 1
+  %ci = icmp ult i32 %ni, 4
+  br i1 %ci, label %outer, label %done
+done:
+  ret i32 %inner_acc
+}
+
+define internal i32 @small_loop_called_from_hot(i32 %x) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %x, %entry ], [ %nacc, %loop ]
+  %nacc = add i32 %acc, %i
+  %ni = add nuw nsw i32 %i, 1
+  %c = icmp ult i32 %ni, 4
+  br i1 %c, label %loop, label %done
+done:
+  ret i32 %nacc
+}
+
+define i32 @unbounded_caller(i32 %x, i32 %n) nounwind {
+entry:
+  %z = icmp eq i32 %n, 0
+  br i1 %z, label %done, label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %x, %entry ], [ %nacc, %loop ]
+  %nacc = call i32 @small_loop_called_from_hot(i32 %acc)
+  %ni = add nuw nsw i32 %i, 1
+  %c = icmp ult i32 %ni, %n
+  br i1 %c, label %loop, label %done
+done:
+  %out = phi i32 [ %x, %entry ], [ %nacc, %loop ]
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+
+        // Read-only inspect must classify every function accurately without mutating IR.
+        let before_ir = plain.print_to_string().to_string();
+        let inspected = inspect_module_functions(&plain).unwrap();
+        assert_eq!(plain.print_to_string().to_string(), before_ir);
+        let by_name: HashMap<&str, &InspectedFunction> =
+            inspected.iter().map(|f| (f.name.as_str(), f)).collect();
+        assert_eq!(by_name["small_countup_4"].loop_kind, LoopKind::BoundedSmall);
+        assert_eq!(by_name["small_countup_4"].max_bounded_trip_count, Some(4));
+        assert!(by_name["small_countup_4"].balanced_vm_eligible);
+        assert_eq!(by_name["called_from_small_loop"].loop_kind, LoopKind::None);
+        assert!(by_name["called_from_small_loop"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["small_countdown_16"].loop_kind,
+            LoopKind::BoundedSmall
+        );
+        assert_eq!(
+            by_name["small_countdown_16"].max_bounded_trip_count,
+            Some(16)
+        );
+        assert!(by_name["small_countdown_16"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["small_unrotated_8"].loop_kind,
+            LoopKind::BoundedSmall
+        );
+        assert_eq!(by_name["small_unrotated_8"].max_bounded_trip_count, Some(8));
+        assert!(by_name["small_unrotated_8"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["too_large_17"].loop_kind,
+            LoopKind::UnboundedOrNested
+        );
+        assert!(!by_name["too_large_17"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["too_large_17"].balanced_vm_skip_reason.as_deref(),
+            Some("loop_function")
+        );
+        assert_eq!(by_name["nested_4x4"].loop_kind, LoopKind::UnboundedOrNested);
+        assert_eq!(by_name["nested_4x4"].max_loop_depth, 2);
+        assert!(!by_name["nested_4x4"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["small_loop_called_from_hot"].loop_kind,
+            LoopKind::InHotLoopCallee
+        );
+        assert!(!by_name["small_loop_called_from_hot"].balanced_vm_eligible);
+        assert_eq!(
+            by_name["unbounded_caller"].loop_kind,
+            LoopKind::UnboundedOrNested
+        );
+        assert!(!by_name["unbounded_caller"].balanced_vm_eligible);
+
+        // Now run actual transform with skip_loops=true and max_functions=8.
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.skipped_loop_functions, 4);
+        assert_eq!(st.functions, 4);
+        assert!(obf.verify().is_ok());
+
+        for vm_name in [
+            "small_countup_4",
+            "small_countdown_16",
+            "small_unrotated_8",
+            "called_from_small_loop",
+        ] {
+            assert!(
+                obf.get_function(vm_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{vm_name} should be virtualized under bounded-loop --vm-skip-loops"
+            );
+        }
+        for native_name in [
+            "too_large_17",
+            "nested_4x4",
+            "small_loop_called_from_hot",
+            "unbounded_caller",
+        ] {
+            assert!(
+                obf.get_function(native_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{native_name} must remain native under --vm-skip-loops"
+            );
+        }
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Fn1 = unsafe extern "C" fn(u32) -> u32;
+            for name in ["small_countup_4", "small_countdown_16", "small_unrotated_8"] {
+                let rf = plain_engine.get_function::<Fn1>(name).unwrap();
+                let of = obf_engine.get_function::<Fn1>(name).unwrap();
+                for s in [0u32, 1, 42, 0xdead_beef, u32::MAX] {
+                    assert_eq!(of.call(s), rf.call(s), "mismatch in {name}({s:#x})");
+                }
+            }
         }
     }
 }

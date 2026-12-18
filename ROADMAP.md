@@ -2900,6 +2900,62 @@ establishes source-reuse clearance for external files.
       and a fixed 24-call budget; host background variance shifted `no-passes`
       median runtime (`~5.5 ms` vs `~12.5 ms`) between export runs while
       absolute obfuscated runtimes stayed flat.
+- **`lyra inspect` and bounded-loop `balanced-vm` heuristics (Tier 33):**
+  - *Goal:* Give operators a zero-mutation way to inspect exact UTF-8 LLVM
+    linkage names, loop classification, EH/opt-out flags, and VM eligibility
+    (emitting a validated starter version-2 profile JSON), and refine
+    `--vm-skip-loops` / `--preset balanced-vm` so cold functions with small
+    constant-bounded loops (`<= 16` trips) stay VM-eligible while hot/unbounded
+    loops and their callees remain native.
+  - *Implementation (`src/inspect.rs`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/clang.rs`, `src/ir.rs`,
+    `src/profile.rs`, `src/main.rs`, `scripts/function_policy_smoke.py`,
+    `README.md`, `docs/frontends.md`, `docs/passes.md`, `AGENTS.md`):*
+    1. **Bounded-loop classifier for `--vm-skip-loops` / `balanced-vm`
+       (`virtualization.cpp`, `virtualization.rs`):** Replaces binary
+       `!LoopInfo::empty()` loop skipping with `classifyModuleLoops` +
+       `computeSmallBoundedTripCount` using exact `APInt` stepping over both
+       rotated (latch-exiting) and unrotated (header-exiting) single-latch
+       integer induction loops. Functions whose loops are all depth `1` with
+       statically proven constant trip count `<= 16` (and total bounded trips
+       `<= 32`, not invoked from inside a hot loop) stay eligible under
+       `--vm-skip-loops`; unbounded, nested, multi-latch, >16-trip, and
+       in-hot-loop callee functions remain native.
+    2. **`lyra inspect` subcommand (`inspect.rs`, `clang.rs`, `ir.rs`,
+       `profile.rs`, `virtualization.cpp`, `main.rs`):** Adds read-only
+       `lyra inspect [--input FILE.ll | -- <clang|clang++|clang-cl> ARGS]
+       [--json] [--emit-profile OUT.json] [--seed U64] [--vm-max-functions N]
+       [--base-preset NAME] [--override-preset NAME]`. Shares exact exclusion,
+       loop-classification, priority-scoring, and opaque-dispatch VM planning
+       checks without mutating inputs or creating compiler/dependency side
+       outputs, and self-validates generated version-2 starter profiles through
+       `profile::parse_bytes` before atomic publication.
+  - *Qualification (macOS ARM64, seed 42, 3-run medians, `452/452` Rust tests
+    passing with zero Rust warnings, `170/170` Python tests, `25/25`
+    `ci_smoke --suite policy` including `policy/inspect-ir-and-clang`):*
+    - **`protocol.c` (`-Os`, unroll-off) & `multitu_auth.c` (`-Os`):**
+      `proto_dynamic_handshake` and `mtu_dynamic_handshake` are classified
+      `bounded(<=4)` and virtualized under `--preset balanced-vm` (`3/3` auth
+      functions virtualized, `93` bytecode records / `86` registers / `50`
+      handlers on `protocol.c`), while `proto_cipher_round` (`unbounded`) and
+      its 4 in-hot-loop callees stay native; `lyra inspect --emit-profile`
+      generates the matching v2 layered profile automatically.
+    - **Real-world corpus (`scripts/corpus_benchmark.py`, seed 42, 3-run
+      medians, zero regressions):**
+      - `zlib 1.3.1` (`ctest PASS`): `preset-balanced-vm` `58.26 ms` (`1.03x`
+        deflate) / `10.03 ms` (`1.01x` inflate), `64 / 91` VM/skipped loops
+        (vs `28.06x` deflate on `preset-vm-hardened`).
+      - `fmt 12.2.1` (`EH PASS (4)`): `preset-balanced-vm` `14.47 ms`
+        (`0.82x`), `3 / 2` VM/skipped loops.
+      - `lz4_flex 0.11.5` (100 MiB): `preset-balanced-vm` `10.76 ms` (`0.99x`
+        compress) / `4.38 ms` (`1.03x` decompress), `6 / 5` VM/skipped loops.
+      - `tests/clang_project`, `test_project`, `test_workspace_project`:
+        `7 / 21`, `4 / 10`, and `5 / 0` VM/skipped loops respectively.
+  - *Evidence limits:* `lyra inspect` shares planning/validation checks with
+    `virtualization::apply`, while the post-lowering `growth_budget` (`8192`
+    instructions) is only enforced during full transformation. Pointer
+    induction variables, multi-latch loops, nested loops, and runtime-bounded
+    loops fail closed to hot/unbounded under `--vm-skip-loops`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

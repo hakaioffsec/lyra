@@ -151,8 +151,16 @@ pub(crate) fn load(path: &Path) -> Result<Profile> {
         bytes.len() as u64 <= MAX_PROFILE_BYTES,
         "profile exceeds 4 MiB"
     );
+    parse_bytes(&bytes)
+}
+
+pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<Profile> {
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PROFILE_BYTES,
+        "profile exceeds 4 MiB"
+    );
     let raw: RawProfile =
-        serde_json::from_slice(&bytes).context("parse version-1 or version-2 JSON profile")?;
+        serde_json::from_slice(bytes).context("parse version-1 or version-2 JSON profile")?;
     match raw.version {
         1 => {
             let passes = raw

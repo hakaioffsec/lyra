@@ -7,7 +7,7 @@ All IR passes are **off by default** and run in the fixed order below. Unsupport
 | Preset | Focus | Key passes |
 |---|---|---|
 | `balanced` | Low-overhead default hardening (no VM or flattening) | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), `--function-clone`, `--function-merge-heterogeneous`, `--arg-pack`, `--block-outline`, `--opaque-predicates-coupled`, `--shuffle-layout`, `--indirect-global-extended`, `--indirect-call`, `--gep-dynamic`, `--mba-advanced`, `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
-| `balanced-vm` | Loop-safe VM + balanced native hardening | Adds `--virtualize` (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`) to `balanced`, keeping natural CFG loops and transitive in-loop callees native |
+| `balanced-vm` | Loop-safe VM + balanced native hardening | Adds `--virtualize` (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`) to `balanced`, keeping unbounded/nested CFG loops, >16-trip loops, and transitive in-hot-loop callees native while keeping loop-free and small constant-bounded (`<= 16` trips, depth `1`, `<= 32` total trips) functions eligible |
 | `vm-hardened` | Focused opaque-dispatch VM hardening | `--array-encode-indexed`, `--string-enc` (`--string-lazy`), full `--virtualize` stack (including loop-containing eligible functions), `--constant-blind` (`-fp`, `-icmp`), `--opaque-symbols` |
 | `max-advanced` | Full non-import stack with linear MBA | All 18 non-import passes with `--mba-advanced`, `--string-lazy`, and full VM/flattening stack |
 | `max-nonlinear` | Full non-import stack with nonlinear polynomial MBA | All 18 non-import passes with `--mba-nonlinear`, `--string-lazy`, and full VM/flattening stack |
@@ -48,7 +48,7 @@ Modifiers (require `--virtualize`):
 - `--vm-handler-nonlinear` (requires `--vm-handler-diversify`): upgrade `i8`–`i64` diversified handlers to quadratic-encode/cubic-inverse nonlinear MBA.
 - `--vm-keyed-bytecode`: per-PC/per-word bytecode encoding and barrier-blinded scalar VM constants.
 - `--vm-opaque-dispatch` (requires `--vm-keyed-bytecode`): shuffled bytecode slots, keyed transition tables, affine PCs, `indirectbr` handler dispatch, rotated bijective nonlinear register storage with invocation-dynamic nonce addressing, shared blinded commit blocks, periodic `TagCell` integrity checks, complexity-guided 4-function selection, RSA-512 folding of non-trivial 32/64-bit constant `ICmp`/switch cases, and effect-safe return scrubbing.
-- `--vm-skip-loops`: keep functions containing natural CFG loops and their transitive direct in-loop callees native while virtualizing loop-free control/dispatch/auth functions (bundled into `--preset balanced-vm`).
+- `--vm-skip-loops`: keep functions containing unbounded, nested, or large (`> 16` trips or `> 32` total bounded trips) natural CFG loops and their transitive direct in-hot-loop callees native while virtualizing loop-free and small constant-bounded-loop (`<= 16` trips, depth `1`) control/dispatch/auth functions (bundled into `--preset balanced-vm`).
 - `--vm-max-functions <N>`: bound cumulative virtualized functions per module (`1..=16`, default `4`).
 
 The VM is not a sandbox, and virtualization does not guarantee runtime secrecy or prevent white-box emulation.
