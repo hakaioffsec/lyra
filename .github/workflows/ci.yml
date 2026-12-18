@@ -147,6 +147,68 @@ jobs:
         timeout-minutes: 30
         run: python scripts/ci_smoke.py --suite lto --output "$RUNNER_TEMP/lyra-lto" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/lto.log"
 
+      - name: Install Linux musl target and musl-tools
+        if: matrix.platform == 'linux-x86_64'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
+          sudo apt-get update 2>&1 | tee -a "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
+          sudo apt-get install -y --no-install-recommends musl-tools 2>&1 | tee -a "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
+
+      - name: Exercise static Linux musl (Rust and C)
+        if: matrix.platform == 'linux-x86_64'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          python scripts/musl_smoke.py \
+            --lyra "$PWD/target/debug/lyra" \
+            --output "$RUNNER_TEMP/lyra-musl" \
+            --require-c-musl 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/musl.log"
+
+      - name: Cache pinned LLVM-MinGW 23.1.6 archives
+        if: matrix.platform == 'windows-x86_64-msvc'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lyra-mingw/downloads
+          key: llvm-mingw-20261117-x86_64-ucrt-msvcrt
+
+      - name: Install pinned LLVM-MinGW 23.1.6 UCRT and MSVCRT SDKs
+        if: matrix.platform == 'windows-x86_64-msvc'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          python scripts/setup_mingw.py \
+            --crt both \
+            --root "$RUNNER_TEMP/lyra-mingw" \
+            --github-env 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-setup.log"
+
+      - name: Exercise Windows gnullvm (UCRT) C/C++ suites
+        if: matrix.platform == 'windows-x86_64-msvc'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          for suite in clang pch wide-strings; do
+            python scripts/ci_smoke.py \
+              --suite "$suite" \
+              --clang-target x86_64-pc-windows-gnullvm \
+              --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
+              --output "$RUNNER_TEMP/lyra-mingw-gnullvm-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnullvm-$suite.log"
+          done
+
+      - name: Exercise Windows gnu (MSVCRT) C/C++ suites
+        if: matrix.platform == 'windows-x86_64-msvc'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          for suite in clang pch wide-strings; do
+            python scripts/ci_smoke.py \
+              --suite "$suite" \
+              --clang-target x86_64-pc-windows-gnu \
+              --mingw-prefix "$LYRA_MINGW_MSVCRT_PREFIX" \
+              --output "$RUNNER_TEMP/lyra-mingw-gnu-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnu-$suite.log"
+          done
+
       - name: Summarize results
         if: always()
         timeout-minutes: 2
@@ -159,13 +221,22 @@ jobs:
 
           with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
               summary.write(f"## {os.environ['LYRA_CI_EXPECTED_TARGET']} ({os.environ['CI_SUITE']})\n\n")
-              for label, directory in (('Core', 'lyra-smoke'), ('Full LTO', 'lyra-lto')):
+              suites = [('Core', 'lyra-smoke'), ('Full LTO', 'lyra-lto')]
+              if os.environ['LYRA_CI_EXPECTED_TARGET'] == 'x86_64-unknown-linux-gnu':
+                  suites.append(('Linux musl', 'lyra-musl'))
+              if os.environ['LYRA_CI_EXPECTED_TARGET'] == 'x86_64-pc-windows-msvc':
+                  for crt_label, prefix in (('Windows gnullvm (UCRT)', 'lyra-mingw-gnullvm'),
+                                            ('Windows gnu (MSVCRT)', 'lyra-mingw-gnu')):
+                      for s in ('clang', 'pch', 'wide-strings'):
+                          suites.append((f'{crt_label} {s}', f'{prefix}-{s}'))
+              for label, directory in suites:
                   report = Path(os.environ['RUNNER_TEMP']) / directory / 'report.json'
                   if report.is_file():
                       data = json.loads(report.read_text(encoding='utf-8'))
                       counts = collections.Counter(item['status'] for item in data['results'])
                       summary.write(f"{label}: **{counts['passed']}** passed; **{counts['failed']}** failed.\n\n")
-                      summary.write('Versions: `' + json.dumps(data['versions'], sort_keys=True) + '`\n')
+                      if 'versions' in data:
+                          summary.write('Versions: `' + json.dumps(data['versions'], sort_keys=True) + '`\n')
                   else:
                       summary.write(f'{label} report unavailable: inspect setup/build/test logs and the failed step.\n')
           PY
@@ -180,9 +251,13 @@ jobs:
             ${{ runner.temp }}/lyra-ci-logs/
             ${{ runner.temp }}/lyra-smoke/
             ${{ runner.temp }}/lyra-lto/
+            ${{ runner.temp }}/lyra-musl/
+            ${{ runner.temp }}/lyra-mingw-gnullvm-*/
+            ${{ runner.temp }}/lyra-mingw-gnu-*/
             ${{ runner.temp }}/lyra-toolchain/private/logs/
             !${{ runner.temp }}/lyra-smoke/**/target/**
             !${{ runner.temp }}/lyra-smoke/**/.git/**
+            !${{ runner.temp }}/lyra-musl/**/target/**
           if-no-files-found: error
           retention-days: 7
           compression-level: 6

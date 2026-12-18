@@ -2956,6 +2956,36 @@ establishes source-reuse clearance for external files.
     instructions) is only enforced during full transformation. Pointer
     induction variables, multi-latch loops, nested loops, and runtime-bounded
     loops fail closed to hot/unbounded under `--vm-skip-loops`.
+- **CI-enforced Windows `gnullvm`/`gnu` (LLVM-MinGW 23.1.6) and static Linux
+  `musl` qualification (Tier 34):**
+  - *Goal:* Turn manual Windows GNU/GNULLVM C/C++ qualification and Linux
+    static `x86_64-unknown-linux-musl` cross-compilation into automated,
+    CI-enforced checks on every PR with pinned, hash-verified toolchains.
+  - *Implementation (`scripts/setup_mingw.py`, `scripts/test_setup_mingw.py`,
+    `scripts/musl_smoke.py`, `scripts/test_musl_smoke.py`,
+    `.github/workflows/ci.yml`, `AGENTS.md`, `README.md`,
+    `docs/cross-compiling.md`):*
+    1. **Pinned LLVM-MinGW 23.1.6 installer & Windows CI suites
+       (`setup_mingw.py`, `test_setup_mingw.py`, `ci.yml`):** Downloads,
+       SHA-256-verifies, and safely extracts `llvm-mingw` `20261117` (LLVM
+       `23.1.6`) UCRT and MSVCRT archives (rejecting zip-slip traversal,
+       absolute paths, drive prefixes, and symlinks) with cached marker reuse,
+       and runs `ci_smoke.py` `--suite clang`, `--suite pch`, and
+       `--suite wide-strings` for both `x86_64-pc-windows-gnullvm` (UCRT) and
+       `x86_64-pc-windows-gnu` (MSVCRT) on `windows-2022`.
+    2. **Static `x86_64-unknown-linux-musl` Rust & C smoke (`musl_smoke.py`,
+       `test_musl_smoke.py`, `ci.yml`):** Builds `tests/test_project` for
+       `x86_64-unknown-linux-musl` across `no-passes`, `balanced`,
+       `balanced-vm`, and `vm-hardened`, plus `lyra cc --preset balanced-vm` C
+       compilation linked with `musl-gcc -static`, verifying via `llvm-readobj`
+       that every binary is a genuine static `elf64-x86-64` (`EM_X86_64`)
+       executable (zero `PT_INTERP` / `DT_NEEDED`) and executes natively on
+       `ubuntu-24.04` with exact oracle parity.
+  - *Evidence limits:* Windows GNU/GNULLVM CI qualifies C/C++ (`clang`, `pch`,
+    `wide-strings`) and does not qualify Rust GNU selected-rlib imports or full
+    LTO; static Linux musl CI qualifies `x86_64-unknown-linux-musl` executables
+    and does not qualify dynamic `dylib`/`cdylib`, ARM64 musl, or host-built
+    musl Lyra binaries.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
