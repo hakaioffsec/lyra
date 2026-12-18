@@ -157,3 +157,26 @@ export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
 ## Optional full-LTO SDK (`--with-lld`)
 
 For C/C++ full-LTO support (`-flto=full` + `--full-lto-link`), add `--with-lld` to either `scripts/build_llvm.py` route using fresh private/work directories. This builds a matching static-LLVM LLD (`ld.lld`, `ld64.lld`, or `lld-link.exe`); an existing stock LLD is not accepted.
+
+## Verify your environment (`lyra doctor`)
+
+After installing Lyra and exporting `LYRA_LLVM_BIN`, run:
+
+```sh
+lyra doctor
+# Strict checks for Cargo + C/C++ full LTO, or machine-readable JSON:
+lyra doctor --require-rust --require-lto
+lyra doctor --json
+```
+
+`lyra doctor` checks that `lyra`, `lyra_wrapper`, and `lyra_linker` are co-located, validates the schema-4 `.lyra-llvm-sdk.json` receipt and both required LLVM 23.1.6 patch digests, verifies `llc` and `clang` versions without reading user compiler settings, checks full-LTO LLD readiness, and checks the pinned Rust `1.100.1` toolchain.
+
+## Prebuilt host targets vs. cross-compilation targets
+
+Prebuilt GitHub Release archives are natively built and qualified on:
+- `x86_64-unknown-linux-gnu`
+- `aarch64-unknown-linux-gnu`
+- `aarch64-apple-darwin`
+- `x86_64-pc-windows-msvc` (static `/MT` CRT; also served to `x86_64-pc-windows-gnu` and `x86_64-pc-windows-gnullvm` hosts via `cargo-binstall`)
+
+Intel macOS (`x86_64-apple-darwin`) and static `x86_64-unknown-linux-musl` host archives are not published because GitHub Actions retired Intel macOS runners and upstream LLVM does not publish static musl development SDKs. To compile **obfuscated outputs** for `x86_64-unknown-linux-musl`, `x86_64-pc-windows-gnullvm`, or other targets from a supported host, see [cross-compiling.md](cross-compiling.md); to run Lyra natively on Intel macOS, build from source on that host following the macOS steps above.

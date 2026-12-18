@@ -9,6 +9,7 @@ mod argument_codec;
 mod clang;
 mod clang_args;
 mod cmake;
+mod doctor;
 mod ir;
 mod obfuscator;
 mod pe;
@@ -76,9 +77,10 @@ impl CrateKind {
 #[derive(Parser, Debug)]
 #[command(
     name = "lyra",
+    version,
     about = "LLVM-based code obfuscator for Rust, C and C++",
     long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates, C/C++ compiler jobs and textual LLVM IR, with optional post-link processing for Cargo Windows PE outputs.",
-    after_help = "Additional commands:\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
+    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -202,6 +204,7 @@ fn main() -> Result<()> {
     match raw.get(1).and_then(|arg| arg.to_str()) {
         Some("cc") => return clang::run(&raw[2..]),
         Some("cmake") => return cmake::run(&raw[2..]),
+        Some("doctor") => return doctor::run(&raw[2..]),
         Some("ir") => return ir::run(&raw[2..]),
         Some("pe") => return pe::run(&raw[2..]),
         Some("__obfuscate-ir") => return run_internal_obfuscate(&raw[2..]),

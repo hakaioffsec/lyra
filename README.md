@@ -16,11 +16,13 @@ Lyra uses two required LLVM 23.1.6 patches and refuses unpatched stock installat
 
 ### Prebuilt binaries
 
-Download the archive for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc` from [GitHub Releases](https://github.com/hakaioffsec/lyra/releases) and verify it against `SHA256SUMS.txt`, or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+Download the archive for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc` from [GitHub Releases](https://github.com/hakaioffsec/lyra/releases) and verify it against `SHA256SUMS.txt`, or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
 cargo binstall lyra-ir
 ```
+
+Windows `x86_64-pc-windows-gnu` and `x86_64-pc-windows-gnullvm` hosts automatically receive the static-CRT (`/MT`) Windows x64 archive through `cargo-binstall` (with no MSVC runtime DLL dependency). Prebuilt Intel macOS (`x86_64-apple-darwin`) and static musl Linux host binaries are not published because GitHub retired Intel macOS runners and upstream LLVM does not ship static musl SDKs; see [docs/building.md](docs/building.md) to build from source or [docs/cross-compiling.md](docs/cross-compiling.md) to target musl or Windows GNU via cross-compilation.
 
 Each archive bundles `lyra`, `lyra_linker`, and `lyra_wrapper` together in `bin/` alongside `scripts/build_llvm.py` and `patches/` so you can prepare your local LLVM 23.1.6 SDK without cloning the repository.
 
@@ -30,7 +32,11 @@ Raw `cargo install lyra-ir` compiles the native C++/LLVM bridges and requires `L
 
 ## Quick start
 
-Ensure `LYRA_LLVM_BIN` points to your prepared LLVM 23.1.6 `bin/` directory.
+Ensure `LYRA_LLVM_BIN` points to your prepared LLVM 23.1.6 `bin/` directory, and verify your environment:
+
+```sh
+lyra doctor
+```
 
 ### Rust (Cargo)
 
@@ -65,7 +71,7 @@ lyra pe --input .\app.exe --output .\app-clean.exe `
   --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
 ```
 
-All passes are off by default. Use `--help`, `lyra cc --help`, `lyra cmake --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
+All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra cc --help`, `lyra cmake --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
 
 ## Presets
 
@@ -119,7 +125,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 ## Platform support and verification
 
-Native CI qualifies **Linux x86-64**, **macOS ARM64**, and **Windows x86-64 MSVC** (plus Windows GNU MSVCRT/UCRT for Clang C/C++). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, and `lyra cmake` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
+Native CI qualifies **Linux x86-64**, **Linux ARM64**, **macOS ARM64**, and **Windows x86-64 MSVC** (plus Windows GNU MSVCRT/UCRT for Clang C/C++). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, and `lyra cmake` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
 
 Run the test and smoke suite locally from a checkout:
 

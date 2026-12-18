@@ -20,8 +20,12 @@ F32_CANARIES = (
 )
 
 
-F64_PI_CHUNKS = ("#0x2d18", "#0x5444", "#0x21fb", "#0x4009")
-F64_E_CHUNKS = ("#0x5769", "#0x8b14", "#0xbf0a", "#0xc005")
+def _canary_chunks(canary):
+    return tuple(f"#0x{word:x}" for word in struct.unpack(f"<{len(canary) // 2}H", canary))
+
+
+def _canary_exposed(canary, raw, disasm):
+    return canary in raw or all(chunk in disasm for chunk in _canary_chunks(canary))
 
 
 def _disassemble(runner, directory, label, obj):
@@ -38,21 +42,11 @@ def _disasm_body(disasm):
 
 
 def _has_exposed_fp_literals(raw, disasm):
-    if all(canary in raw for canary in (*F64_CANARIES, *F32_CANARIES)):
-        return True
-    if all(chunk in disasm for chunk in (*F64_PI_CHUNKS, *F64_E_CHUNKS)):
-        return True
-    return False
+    return all(_canary_exposed(canary, raw, disasm) for canary in (*F64_CANARIES, *F32_CANARIES))
 
 
 def _has_any_exposed_fp_literal(raw, disasm):
-    if any(canary in raw for canary in (*F64_CANARIES, *F32_CANARIES)):
-        return True
-    if all(chunk in disasm for chunk in F64_PI_CHUNKS):
-        return True
-    if all(chunk in disasm for chunk in F64_E_CHUNKS):
-        return True
-    return False
+    return any(_canary_exposed(canary, raw, disasm) for canary in (*F64_CANARIES, *F32_CANARIES))
 def _clang_flags(runner):
     if os.name == "nt":
         return (runner.llvm_bin / "clang-cl.exe", ["/nologo", "/O2", "/c"])

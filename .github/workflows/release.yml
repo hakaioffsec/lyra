@@ -31,6 +31,9 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - platform: macos-arm64
             runner: macos-15
             target: aarch64-apple-darwin
@@ -123,6 +126,7 @@ jobs:
           if [[ "$LYRA_CI_EXPECTED_TARGET" == *windows* ]]; then
             LYRA_BIN="${LYRA_BIN}.exe"
           fi
+          "$LYRA_BIN" doctor --require-rust --require-lto 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/doctor.log"
           python scripts/ci_smoke.py --suite smoke --lyra "$LYRA_BIN" --output "$RUNNER_TEMP/lyra-release-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-release-logs/smoke.log"
 
       - name: Package release archive

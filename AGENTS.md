@@ -20,6 +20,7 @@ programs against LLM-led analysis while preserving practical performance.
 ## Project map
 
 - `src/main.rs`: public mode dispatch and Cargo orchestration.
+- `src/doctor.rs`: `lyra doctor` environment, sibling-binary, schema-4 SDK receipt, full-LTO LLD, and Rust toolchain diagnostics.
 - `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
 - `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
@@ -119,8 +120,8 @@ python3 scripts/ci_smoke.py --suite smoke --lyra "$PWD/target/release/lyra" \
 
 For release qualification, use `--suite full` in a fresh output directory.
 Smoke covers no-pass and combined profiles; full adds individual passes and
-seeds 0, 1, and 42. Run native jobs for Linux x86-64, macOS ARM64, and Windows
-x86-64 MSVC. A result on one host does not qualify another target or artifact type.
+seeds 0, 1, and 42. Run native jobs for Linux x86-64, Linux ARM64, macOS ARM64,
+and Windows x86-64 MSVC. A result on one host does not qualify another target or artifact type.
 Retain nine-native-pass `all-native`/`all-native-advanced` and explicit ten-pass
 `all-ten`/`all-ten-advanced` baselines alongside eleven-pass Cargo and VM profiles.
 The VM fixture checks four transformed functions in standalone, branch/call,
