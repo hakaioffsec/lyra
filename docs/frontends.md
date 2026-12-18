@@ -192,6 +192,21 @@ lyra cc --full-lto-link -- \
 - On x86 macOS full-LTO executables exchanging C++ exceptions/RTTI with shared libraries, pass `-Wl,-export_dynamic` explicitly.
 - Passes run pre-link; LLD LTO runs afterwards and can simplify some transformations. `--full-lto-link` validates the prepared linker rather than enabling LTO. Cargo keeps LTO off.
 
+## Function inspection and starter v2 profiles (`lyra inspect`)
+
+Inspect exact UTF-8 LLVM linkage names, loop classification (`none`, `bounded(<=N)`, `unbounded`, `in-hot-loop`), EH presence, `lyra.no_obfuscate` opt-outs, and VM eligibility (`vm-hardened` vs `balanced-vm`) without modifying any inputs or compiler outputs:
+
+```sh
+# Inspect textual LLVM 23 IR and write a validated starter v2 profile:
+lyra inspect --input input.ll --emit-profile starter-v2.json --seed 42
+
+# Inspect a single C/C++ translation unit via the prepared Clang SDK (JSON):
+lyra inspect --json --emit-profile starter-v2.json -- \
+  "$LYRA_LLVM_BIN/clang++" -std=c++17 -O2 -c auth.cpp
+```
+
+`--emit-profile` writes a version-2 profile (`balanced` base + `vm-hardened` override targeting the top cold/bounded-loop VM-eligible functions, bounded by `--vm-max-functions`). Eligibility shares `virtualization`'s planning checks (`growth_budget` is only enforced during full transformation).
+
 ## Textual LLVM IR (`lyra ir`)
 
 ```sh

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "llvm-c/Core.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +65,27 @@ struct VirtualizationStats {
   uint64_t nonlinear_diversified_handlers;
   uint64_t opaque_dispatch_functions;
 };
+// Keep the layout and loop-class numbers in sync with virtualization.rs.
+enum LoopClass : uint32_t {
+  LoopNone = 0,
+  LoopBoundedSmall = 1,
+  LoopUnboundedOrNested = 2,
+  LoopInHotCallee = 3,
+};
+struct FunctionInspectInfo {
+  LLVMValueRef fn;
+  uint64_t basic_blocks;
+  uint64_t instructions;
+  uint64_t max_bounded_trip_count;
+  uint32_t loop_class;
+  uint32_t loop_count;
+  uint32_t max_loop_depth;
+  uint32_t has_eh;
+  uint32_t vm_hardened_eligible;
+  uint64_t vm_hardened_reason;
+};
+constexpr uint64_t MaxSmallLoopTrips = 16;
+constexpr uint64_t MaxFunctionBoundedTrips = 32;
 enum Reason : uint64_t {
   Success = 0,
   UnsafeFunction = 1,
@@ -6507,9 +6530,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Split32(Derive64(61), "vm.deq.q32c2l", "vm.deq.q32c2h");
     auto [Q32C1LoRaw, Q32C1HiRaw] =
         Split32(Derive64(67), "vm.deq.q32c1l", "vm.deq.q32c1h");
-    auto [Q32C0Lo, Q32C0Hi] =
+    Value *Q32C0Lo = nullptr;
+    Value *Q32C0Hi = nullptr;
+    Value *Q32ShLo = nullptr;
+    Value *Q32ShHi = nullptr;
+    std::tie(Q32C0Lo, Q32C0Hi) =
         Split32(Derive64(71), "vm.deq.q32c0l", "vm.deq.q32c0h");
-    auto [Q32ShLo, Q32ShHi] =
+    std::tie(Q32ShLo, Q32ShHi) =
         Split32(Derive64(73), "vm.deq.q32shl", "vm.deq.q32shh");
     Value *Q32TwoC2Lo = MaskBarrier(
         B.CreateShl(B.CreateOr(Q32C2LoRaw, B.getInt32(1), "vm.deq.q32l2o"),
@@ -10542,31 +10569,214 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   return 1;
 }
 
-// Collects every defined function in the module that either contains a natural
-// CFG loop (`!LoopInfo::empty()`) or is transitively directly called from
-// inside any natural loop in the module. Cold callees invoked only outside
-// loops (even from a caller that also contains a loop) remain eligible.
-extern "C" int32_t lyra_collect_loop_hot_functions(LLVMModuleRef ModuleRef,
-                                                   LLVMValueRef *OutFns,
-                                                   size_t Capacity,
-                                                   size_t *OutCount) {
-  if (!ModuleRef || !OutCount)
-    return -1;
-  *OutCount = 0;
-  auto *M = unwrap(ModuleRef);
-  SmallPtrSet<const Function *, 32> HasLoop;
-  SmallPtrSet<const Function *, 32> InLoopCallees;
+// Evaluates whether a top-level natural loop has a statically proven constant
+// iteration bound <= MaxSmallLoopTrips. Supports both rotated (latch-exiting)
+// and unrotated (header-exiting) integer induction loops via exact APInt
+// stepping so wrap-around and signed/unsigned predicates are always sound.
+// Any nested, multi-latch, non-constant, or > MaxSmallLoopTrips loop returns
+// std::nullopt (fail-closed -> treated as hot).
+static std::optional<uint64_t> computeSmallBoundedTripCount(const Loop *L) {
+  if (!L || !L->getSubLoops().empty() || L->getLoopDepth() != 1)
+    return std::nullopt;
+  BasicBlock *Header = L->getHeader();
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Header || !Latch)
+    return std::nullopt;
+
+  auto TryAnalyzeExit = [&](BasicBlock *ExitBB,
+                            bool HeaderExit) -> std::optional<uint64_t> {
+    auto *Br = dyn_cast<CondBrInst>(ExitBB->getTerminator());
+    if (!Br)
+      return std::nullopt;
+    BasicBlock *S0 = Br->getSuccessor(0);
+    BasicBlock *S1 = Br->getSuccessor(1);
+    bool TrueContinues = HeaderExit ? L->contains(S0) : (S0 == Header);
+    bool FalseContinues = HeaderExit ? L->contains(S1) : (S1 == Header);
+    if (TrueContinues == FalseContinues)
+      return std::nullopt;
+    BasicBlock *ExitSucc = TrueContinues ? S1 : S0;
+    if (L->contains(ExitSucc))
+      return std::nullopt;
+
+    auto *Cond = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cond)
+      return std::nullopt;
+    ICmpInst::Predicate Pred = Cond->getPredicate();
+    Value *IVVal = nullptr;
+    const ConstantInt *BoundCI = nullptr;
+    if (auto *C1 = dyn_cast<ConstantInt>(Cond->getOperand(1))) {
+      IVVal = Cond->getOperand(0);
+      BoundCI = C1;
+    } else if (auto *C0 = dyn_cast<ConstantInt>(Cond->getOperand(0))) {
+      Pred = Cond->getSwappedPredicate();
+      IVVal = Cond->getOperand(1);
+      BoundCI = C0;
+    } else {
+      return std::nullopt;
+    }
+    if (!IVVal->getType()->isIntegerTy() || BoundCI->getBitWidth() > 64)
+      return std::nullopt;
+
+    auto ExtractStep = [&](const Value *V, const PHINode *&OutPhi,
+                           APInt &OutStep) -> bool {
+      auto *BO = dyn_cast<BinaryOperator>(V);
+      if (!BO)
+        return false;
+      if (BO->getOpcode() == Instruction::Add) {
+        if (auto *P = dyn_cast<PHINode>(BO->getOperand(0))) {
+          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+            OutPhi = P;
+            OutStep = C->getValue();
+            return true;
+          }
+        }
+        if (auto *P = dyn_cast<PHINode>(BO->getOperand(1))) {
+          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0))) {
+            OutPhi = P;
+            OutStep = C->getValue();
+            return true;
+          }
+        }
+      } else if (BO->getOpcode() == Instruction::Sub) {
+        if (auto *P = dyn_cast<PHINode>(BO->getOperand(0))) {
+          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+            OutPhi = P;
+            OutStep = -C->getValue();
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const PHINode *IVPhi = nullptr;
+    APInt StepAP;
+    bool CompareNext = false;
+    if (!HeaderExit && ExtractStep(IVVal, IVPhi, StepAP)) {
+      if (!IVPhi || IVPhi->getParent() != Header)
+        return std::nullopt;
+      if (IVPhi->getIncomingValueForBlock(Latch) != IVVal)
+        return std::nullopt;
+      CompareNext = true;
+    } else if (auto *P = dyn_cast<PHINode>(IVVal)) {
+      if (P->getParent() != Header)
+        return std::nullopt;
+      const PHINode *StepPhi = nullptr;
+      if (!ExtractStep(P->getIncomingValueForBlock(Latch), StepPhi, StepAP) ||
+          StepPhi != P)
+        return std::nullopt;
+      IVPhi = P;
+      CompareNext = false;
+    } else {
+      return std::nullopt;
+    }
+
+    if (StepAP.isZero() || StepAP.getBitWidth() != BoundCI->getBitWidth())
+      return std::nullopt;
+
+    SmallVector<APInt, 4> InitVals;
+    bool SawLatchEdge = false;
+    for (unsigned I = 0, E = IVPhi->getNumIncomingValues(); I != E; ++I) {
+      BasicBlock *PredBB = IVPhi->getIncomingBlock(I);
+      if (L->contains(PredBB)) {
+        if (PredBB != Latch)
+          return std::nullopt;
+        SawLatchEdge = true;
+        continue;
+      }
+      auto *InitCI = dyn_cast<ConstantInt>(IVPhi->getIncomingValue(I));
+      if (!InitCI || InitCI->getBitWidth() != BoundCI->getBitWidth())
+        return std::nullopt;
+      if (InitVals.size() >= 4)
+        return std::nullopt;
+      InitVals.push_back(InitCI->getValue());
+    }
+    if (!SawLatchEdge || InitVals.empty())
+      return std::nullopt;
+
+    const APInt &BoundAP = BoundCI->getValue();
+    uint64_t MaxTrips = 0;
+    for (const APInt &InitAP : InitVals) {
+      APInt Cur = InitAP;
+      bool Exited = false;
+      if (HeaderExit) {
+        for (uint64_t BodyIters = 0; BodyIters <= MaxSmallLoopTrips;
+             ++BodyIters) {
+          bool CondRes = ICmpInst::compare(Cur, BoundAP, Pred);
+          bool StaysInLoop = TrueContinues ? CondRes : !CondRes;
+          if (!StaysInLoop) {
+            MaxTrips = std::max(MaxTrips, BodyIters);
+            Exited = true;
+            break;
+          }
+          Cur += StepAP;
+        }
+      } else {
+        for (uint64_t Exec = 1; Exec <= MaxSmallLoopTrips; ++Exec) {
+          APInt Next = Cur + StepAP;
+          const APInt &CmpVal = CompareNext ? Next : Cur;
+          bool CondRes = ICmpInst::compare(CmpVal, BoundAP, Pred);
+          bool TakeBackedge = TrueContinues ? CondRes : !CondRes;
+          if (!TakeBackedge) {
+            MaxTrips = std::max(MaxTrips, Exec);
+            Exited = true;
+            break;
+          }
+          Cur = Next;
+        }
+      }
+      if (!Exited)
+        return std::nullopt;
+    }
+    return MaxTrips;
+  };
+
+  if (auto Trips = TryAnalyzeExit(Latch, /*HeaderExit=*/false))
+    return Trips;
+  if (Header != Latch) {
+    if (auto Trips = TryAnalyzeExit(Header, /*HeaderExit=*/true))
+      return Trips;
+  }
+  return std::nullopt;
+}
+
+struct FunctionLoopSummary {
+  LoopClass Class = LoopNone;
+  uint32_t LoopCount = 0;
+  uint32_t MaxLoopDepth = 0;
+  uint64_t MaxBoundedTripCount = 0;
+};
+
+static bool functionHasEhInstructions(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<InvokeInst>(&I) || isa<LandingPadInst>(&I) ||
+          isa<FuncletPadInst>(&I) || isa<ResumeInst>(&I) ||
+          isa<CatchSwitchInst>(&I) || isa<CatchReturnInst>(&I) ||
+          isa<CleanupReturnInst>(&I))
+        return true;
+    }
+  }
+  return false;
+}
+
+static DenseMap<const Function *, FunctionLoopSummary>
+classifyModuleLoops(const Module &M) {
+  DenseMap<const Function *, FunctionLoopSummary> Summaries;
+  SmallPtrSet<const Function *, 32> HotLoopFns;
+  SmallPtrSet<const Function *, 32> InHotLoopCallees;
   SmallVector<const Function *, 32> Worklist;
 
-  auto EnqueueInLoopCallee = [&](const Function *Callee) {
+  auto EnqueueHotCallee = [&](const Function *Callee) {
     if (Callee && !Callee->isDeclaration() &&
-        InLoopCallees.insert(Callee).second)
+        InHotLoopCallees.insert(Callee).second)
       Worklist.push_back(Callee);
   };
 
-  for (const Function &F : *M) {
+  for (const Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
+    FunctionLoopSummary S;
     bool WellTerminated = true;
     for (const BasicBlock &BB : F) {
       if (!BB.getTerminator()) {
@@ -10574,27 +10784,69 @@ extern "C" int32_t lyra_collect_loop_hot_functions(LLVMModuleRef ModuleRef,
         break;
       }
     }
-    if (!WellTerminated)
+    if (!WellTerminated) {
+      Summaries[&F] = S;
       continue;
+    }
     DominatorTree DT(const_cast<Function &>(F));
     LoopInfo LI(DT);
-    if (LI.empty())
+    if (LI.empty()) {
+      Summaries[&F] = S;
       continue;
-    HasLoop.insert(&F);
-    for (const BasicBlock &BB : F) {
-      if (!LI.getLoopFor(&BB))
-        continue;
-      for (const Instruction &I : BB) {
-        auto *CB = dyn_cast<CallBase>(&I);
-        if (!CB)
-          continue;
-        const Value *CalleeVal = CB->getCalledOperand();
-        if (CalleeVal)
-          CalleeVal = CalleeVal->stripPointerCasts();
-        if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
-          EnqueueInLoopCallee(Callee);
+    }
+
+    SmallPtrSet<const Loop *, 8> SmallBoundedLoops;
+    SmallVector<const Loop *, 8> Stack(LI.begin(), LI.end());
+    uint64_t TotalBoundedTrips = 0;
+    uint64_t MaxBoundedTrips = 0;
+    bool HasHotLoop = false;
+    while (!Stack.empty()) {
+      const Loop *L = Stack.pop_back_val();
+      ++S.LoopCount;
+      S.MaxLoopDepth = std::max<uint32_t>(S.MaxLoopDepth, L->getLoopDepth());
+      for (const Loop *Sub : L->getSubLoops())
+        Stack.push_back(Sub);
+    }
+    for (const Loop *Top : LI) {
+      if (auto Trips = computeSmallBoundedTripCount(Top)) {
+        SmallBoundedLoops.insert(Top);
+        TotalBoundedTrips += *Trips;
+        MaxBoundedTrips = std::max(MaxBoundedTrips, *Trips);
+      } else {
+        HasHotLoop = true;
       }
     }
+    if (TotalBoundedTrips > MaxFunctionBoundedTrips)
+      HasHotLoop = true;
+
+    if (HasHotLoop) {
+      S.Class = LoopUnboundedOrNested;
+      HotLoopFns.insert(&F);
+      for (const BasicBlock &BB : F) {
+        const Loop *BL = LI.getLoopFor(&BB);
+        if (!BL)
+          continue;
+        // Propagate callees from any hot loop (or when total bounded loop
+        // work in F exceeds MaxFunctionBoundedTrips).
+        if (SmallBoundedLoops.contains(BL) &&
+            TotalBoundedTrips <= MaxFunctionBoundedTrips)
+          continue;
+        for (const Instruction &I : BB) {
+          auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB)
+            continue;
+          const Value *CalleeVal = CB->getCalledOperand();
+          if (CalleeVal)
+            CalleeVal = CalleeVal->stripPointerCasts();
+          if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
+            EnqueueHotCallee(Callee);
+        }
+      }
+    } else {
+      S.Class = LoopBoundedSmall;
+      S.MaxBoundedTripCount = MaxBoundedTrips;
+    }
+    Summaries[&F] = S;
   }
 
   while (!Worklist.empty()) {
@@ -10608,18 +10860,217 @@ extern "C" int32_t lyra_collect_loop_hot_functions(LLVMModuleRef ModuleRef,
         if (CalleeVal)
           CalleeVal = CalleeVal->stripPointerCasts();
         if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
-          EnqueueInLoopCallee(Callee);
+          EnqueueHotCallee(Callee);
       }
     }
   }
 
+  for (const Function *Callee : InHotLoopCallees) {
+    auto It = Summaries.find(Callee);
+    if (It != Summaries.end() && !HotLoopFns.contains(Callee)) {
+      It->second.Class = LoopInHotCallee;
+      It->second.MaxBoundedTripCount = 0;
+    }
+  }
+  return Summaries;
+}
+
+// Read-only eligibility check sharing exact planning/validation rules with
+// lyra_virtualize_function without modifying F or creating module globals.
+static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructions,
+                                      uint32_t EnableHandlerDiversify,
+                                      uint32_t EnableKeyedBytecode,
+                                      uint32_t EnableHandlerNonlinear,
+                                      uint32_t EnableOpaqueDispatch) {
+  if (unsafeFunction(F) || !pred_empty(&F.getEntryBlock()) ||
+      !F.getEntryBlock().phis().empty())
+    return UnsafeFunction;
+  if (F.size() > 32)
+    return BlockBudget;
+  const uint64_t MaxInsts =
+      EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
+  const uint64_t RawBefore = F.getInstructionCount();
+  uint64_t Before = RawBefore;
+  if (EnableOpaqueDispatch) {
+    if (RawBefore > MaxInsts * 2)
+      return InstructionBudget;
+    uint64_t Barriers = 0;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        if (const auto *C = dyn_cast<CallInst>(&I))
+          if (lyraPureScalarBarrier(*C))
+            ++Barriers;
+    Before = RawBefore - Barriers;
+  }
+  if (Before < 4 || Before > MaxInsts)
+    return InstructionBudget;
+
+  SmallPtrSet<BasicBlock *, 32> Reachable;
+  SmallVector<BasicBlock *, 32> Work{&F.getEntryBlock()};
+  while (!Work.empty()) {
+    BasicBlock *BB = Work.pop_back_val();
+    if (!Reachable.insert(BB).second)
+      continue;
+    if (!BB->getTerminator())
+      return UnsupportedInstruction;
+    if (auto *S = dyn_cast<SwitchInst>(BB->getTerminator())) {
+      if (!safeType(S->getCondition()->getType()))
+        return UnsupportedType;
+      if (S->getNumCases() > MaxSwitchCases)
+        return SwitchCaseBudget;
+    }
+    for (BasicBlock *Next : successors(BB))
+      Work.push_back(Next);
+  }
+  if (Reachable.size() != F.size())
+    return UnreachableBlock;
+
+  struct TempWorkFunction {
+    Function *Fn = nullptr;
+    ~TempWorkFunction() {
+      if (Fn) {
+        Fn->removeDeadConstantUsers();
+        Fn->eraseFromParent();
+      }
+    }
+  } WorkGuard;
+  Function *PlanF = &F;
+  NormalizedAggInfo AggInfo;
+  bool NeedAggInfo = false;
+  bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(F);
+  if (NeedNorm ||
+      (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(F))) {
+    Function *WorkF = Function::Create(
+        F.getFunctionType(), GlobalValue::InternalLinkage, F.getAddressSpace(),
+        "", F.getParent());
+    WorkGuard.Fn = WorkF;
+    WorkF->setCallingConv(F.getCallingConv());
+    WorkF->setAttributes(F.getAttributes());
+    ValueToValueMapTy VMap;
+    for (auto OldIt = F.arg_begin(), NewIt = WorkF->arg_begin();
+         OldIt != F.arg_end(); ++OldIt, ++NewIt) {
+      VMap[&*OldIt] = &*NewIt;
+    }
+    SmallVector<ReturnInst *, 8> ClonedReturns;
+    CloneFunctionInto(WorkF, &F, VMap, CloneFunctionChangeType::LocalChangesOnly,
+                      ClonedReturns);
+    WorkF->setLinkage(GlobalValue::InternalLinkage);
+    WorkF->setVisibility(GlobalValue::DefaultVisibility);
+    WorkF->setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    WorkF->setDSOLocal(true);
+    WorkF->setComdat(nullptr);
+    WorkF->clearMetadata();
+    for (BasicBlock &BB : *WorkF) {
+      for (Instruction &I : BB) {
+        I.setDebugLoc(DebugLoc());
+        I.dropDbgRecords();
+      }
+    }
+    if (NeedNorm)
+      stripHintsAndExpects(*WorkF);
+    if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
+      ifConvertPureDiamonds(*WorkF);
+    if (NeedNorm) {
+      Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
+                                             AggInfo);
+      if (NormR != Success)
+        return NormR;
+      NeedAggInfo = !AggInfo.ArgExtractSet.empty() ||
+                    !AggInfo.GlueSkipped.empty() ||
+                    !AggInfo.RetFields.empty() ||
+                    !AggInfo.AggCallRetSlots.empty() ||
+                    !AggInfo.AggCallArgSlots.empty();
+    }
+    if (verifyFunction(*WorkF, &errs()))
+      return UnsafeFunction;
+    PlanF = WorkF;
+  }
+
+  Plan P(*PlanF, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0,
+         EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F.getName(),
+         NeedAggInfo ? &AggInfo : nullptr);
+  P.computeLoopBlocks();
+  P.computeDeadSkipped();
+  if (EnableHandlerDiversify)
+    P.computeDefined();
+  if (EnableSuperinstructions) {
+    if (EnableOpaqueDispatch) {
+      P.selectSuperLoadBranches();
+      P.selectSuperLoadStore();
+      P.selectSuperDags();
+    }
+    P.selectSuperinstructions();
+  }
+  Reason R = P.prepare();
+  if (R != Success)
+    return R;
+  return P.validate() ? Success : UnsafeFunction;
+}
+
+// Collects every defined function in the module that either contains a hot
+// natural loop (unbounded, nested, > MaxSmallLoopTrips, or exceeding
+// MaxFunctionBoundedTrips total bounded trips) or is transitively directly
+// called from inside any hot loop in the module. Cold functions with only
+// small constant-bounded loops (<= 16 trips, depth 1, <= 32 total trips) and
+// callees invoked only outside hot loops remain eligible under --vm-skip-loops.
+extern "C" int32_t lyra_collect_loop_hot_functions(LLVMModuleRef ModuleRef,
+                                                   LLVMValueRef *OutFns,
+                                                   size_t Capacity,
+                                                   size_t *OutCount) {
+  if (!ModuleRef || !OutCount)
+    return -1;
+  *OutCount = 0;
+  auto *M = unwrap(ModuleRef);
+  auto Summaries = classifyModuleLoops(*M);
   size_t Written = 0;
   for (Function &F : *M) {
-    if (!HasLoop.contains(&F) && !InLoopCallees.contains(&F))
+    auto It = Summaries.find(&F);
+    if (It == Summaries.end())
+      continue;
+    if (It->second.Class != LoopUnboundedOrNested &&
+        It->second.Class != LoopInHotCallee)
       continue;
     if (Written >= Capacity || !OutFns)
       return -1;
     OutFns[Written++] = wrap(&F);
+  }
+  *OutCount = Written;
+  return 0;
+}
+
+// Read-only module inspection bridge used by `lyra inspect`. Reports exact
+// loop classification, EH presence, and opaque-dispatch VM planning eligibility
+// for every defined function without mutating the module.
+extern "C" int32_t lyra_inspect_module_functions(LLVMModuleRef ModuleRef,
+                                                 FunctionInspectInfo *OutInfo,
+                                                 size_t Capacity,
+                                                 size_t *OutCount) {
+  if (!ModuleRef || !OutCount)
+    return -1;
+  *OutCount = 0;
+  auto *M = unwrap(ModuleRef);
+  auto Summaries = classifyModuleLoops(*M);
+  size_t Written = 0;
+  for (Function &F : *M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    if (Written >= Capacity || !OutInfo)
+      return -1;
+    const FunctionLoopSummary S = Summaries.lookup(&F);
+    Reason VmR = checkVirtualizePlanOnly(F, /*Super=*/1, /*Div=*/1, /*Keyed=*/1,
+                                         /*Nonlinear=*/1, /*Opaque=*/1);
+    FunctionInspectInfo Info{};
+    Info.fn = wrap(&F);
+    Info.basic_blocks = F.size();
+    Info.instructions = F.getInstructionCount();
+    Info.max_bounded_trip_count = S.MaxBoundedTripCount;
+    Info.loop_class = static_cast<uint32_t>(S.Class);
+    Info.loop_count = S.LoopCount;
+    Info.max_loop_depth = S.MaxLoopDepth;
+    Info.has_eh = functionHasEhInstructions(F) ? 1u : 0u;
+    Info.vm_hardened_eligible = (VmR == Success) ? 1u : 0u;
+    Info.vm_hardened_reason = static_cast<uint64_t>(VmR);
+    OutInfo[Written++] = Info;
   }
   *OutCount = Written;
   return 0;

@@ -71,14 +71,14 @@ lyra pe --input .\app.exe --output .\app-clean.exe `
   --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
 ```
 
-All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra cc --help`, `lyra cmake --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
+All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect --help`, `lyra cc --help`, `lyra cmake --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
 
 ## Presets
 
 | Preset | Purpose |
 |---|---|
 | `balanced` | Low-overhead default hardening across data, CFG, MBA, constants, and symbols (no VM or flattening). |
-| `balanced-vm` | Adds opaque-dispatch VM on loop-free/cold functions (`--vm-skip-loops`) while keeping hot loops native. |
+| `balanced-vm` | Adds opaque-dispatch VM on loop-free and small constant-bounded-loop (`<= 16` trips) cold functions (`--vm-skip-loops`) while keeping hot/unbounded loops native. |
 | `vm-hardened` | Focused opaque-dispatch VM hardening (including eligible loop functions), array/string encoding, and RSA-512 constant/comparison blinding. |
 | `max-advanced` | Full 18-pass non-import stack with linear `--mba-advanced`. |
 | `max-nonlinear` | Full 18-pass non-import stack with nonlinear polynomial `--mba-nonlinear`. |

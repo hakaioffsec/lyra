@@ -967,16 +967,12 @@ enum Serialization {
     Bitcode,
 }
 
-fn process_file_as(
+/// Parse and verify a textual LLVM 23 IR file into `context`.
+/// Rejects NUL bytes (bitcode/object files) and invalid IR.
+pub(crate) fn load_verified_ir_module<'ctx>(
+    context: &'ctx LLVMContext,
     input: &Path,
-    output: &Path,
-    passes: &PassOptions,
-    strip_debug: bool,
-    serialization: Serialization,
-) -> Result<()> {
-    passes.validate()?;
-    passes.protect_profile(output)?;
-    reject_alias(input, output)?;
+) -> Result<inkwell::module::Module<'ctx>> {
     let mut bytes = fs::read_to_string(input)
         .context("read textual LLVM IR file")?
         .into_bytes();
@@ -986,7 +982,6 @@ fn process_file_as(
     );
     bytes.push(0);
     initialize_llvm();
-    let context = LLVMContext::create();
     let buffer = MemoryBuffer::create_from_memory_range_copy(
         &bytes,
         input
@@ -1000,6 +995,21 @@ fn process_file_as(
     module
         .verify()
         .map_err(|error| anyhow::anyhow!("verify input IR: {error}"))?;
+    Ok(module)
+}
+
+fn process_file_as(
+    input: &Path,
+    output: &Path,
+    passes: &PassOptions,
+    strip_debug: bool,
+    serialization: Serialization,
+) -> Result<()> {
+    passes.validate()?;
+    passes.protect_profile(output)?;
+    reject_alias(input, output)?;
+    let context = LLVMContext::create();
+    let module = load_verified_ir_module(&context, input)?;
     if strip_debug {
         unsafe {
             inkwell::llvm_sys::debuginfo::LLVMStripModuleDebugInfo(module.as_mut_ptr());

@@ -360,6 +360,64 @@ class PolicySuite:
         require(stdout.replace(b"\r\n", b"\n") == b"function policy: ok\n" and not stderr,
                 "Cargo layered-v2 native oracle failed")
 
+    def inspect_ir_and_clang(self, directory):
+        starter = directory / "starter-ir.json"
+        stdout, stderr = self.run(
+            directory, "inspect-ir",
+            [self.runner.lyra, "inspect", "--input", self.original,
+             "--json", "--seed", "42", "--emit-profile", starter],
+            capture=True,
+        )
+        require(not stderr, f"unexpected stderr from lyra inspect --input: {stderr!r}")
+        report = json.loads(stdout.decode("utf-8"))
+        require(report["schema_version"] == 1, f"unexpected inspect schema: {report}")
+        by_name = {row["name"]: row for row in report["functions"]}
+        require("selection_source_excluded" in by_name and by_name["selection_source_excluded"]["has_no_obfuscate"],
+                "lyra inspect missed source lyra.no_obfuscate attribute")
+        require(not by_name["selection_source_excluded"]["vm_hardened_eligible"],
+                "lyra inspect marked source-excluded function VM-eligible")
+        require(len(report["recommended_vm_override_functions"]) > 0,
+                "lyra inspect produced no VM override recommendations on function_policy.ir")
+        require(starter.is_file(), "lyra inspect --emit-profile did not create starter profile")
+
+        # Round-trip the emitted starter v2 profile through `lyra ir` + native oracle.
+        out_ll = directory / "inspect-roundtrip.ll"
+        self.run(directory, "inspect-roundtrip",
+                 [self.runner.lyra, "ir", "--input", self.original,
+                  "--output", out_ll, "--profile", starter])
+        self.execute(directory, out_ll)
+
+        # Inspect single-TU C compilation at -Os (verifies bounded-loop balanced-vm heuristic + read-only Clang IR).
+        driver = self.runner.llvm_bin / ("clang" + EXE)
+        toolchain = self.runner.import_toolchain(directory)
+        clang_starter = directory / "starter-clang.json"
+        ghost_obj = directory / "must-not-be-created.o"
+        c_stdout, c_stderr = self.run(
+            directory, "inspect-clang",
+            [self.runner.lyra, "inspect", "--json", "--seed", "42",
+             "--emit-profile", clang_starter, "--",
+             driver, *toolchain, "-Os", "-c", ROOT / "tests/heldout_analysis/protocol.c",
+             "-o", ghost_obj],
+            capture=True,
+        )
+        require(not c_stderr, f"unexpected stderr from lyra inspect -- clang: {c_stderr!r}")
+        require(not ghost_obj.exists(), "lyra inspect -- clang unexpectedly created compiler object output")
+        c_report = json.loads(c_stdout.decode("utf-8"))
+        c_by_name = {row["name"]: row for row in c_report["functions"]}
+        require("proto_dynamic_handshake" in c_by_name
+                and c_by_name["proto_dynamic_handshake"]["balanced_vm_eligible"]
+                and c_by_name["proto_dynamic_handshake"]["loop_kind"] in ("bounded_small", "none"),
+                f"expected proto_dynamic_handshake balanced-vm eligible: {c_by_name.get('proto_dynamic_handshake')}")
+        require("proto_cipher_round" in c_by_name
+                and c_by_name["proto_cipher_round"]["loop_kind"] == "unbounded_or_nested"
+                and not c_by_name["proto_cipher_round"]["balanced_vm_eligible"],
+                f"expected proto_cipher_round loop-hot: {c_by_name.get('proto_cipher_round')}")
+        recs = set(c_report["recommended_vm_override_functions"])
+        require({"proto_dispatch_tag", "proto_verify_token", "proto_dynamic_handshake"}.issubset(recs)
+                and "proto_cipher_round" not in recs,
+                f"unexpected protocol.c recommendations: {recs}")
+        require(clang_starter.is_file(), "lyra inspect -- clang did not create starter profile")
+
 
 def run_suite(runner):
     from ci_smoke import ADVANCED_FLAGS
@@ -391,6 +449,7 @@ def run_suite(runner):
     runner.case("policy/cargo-quoted-names", suite.cargo)
     runner.case("policy/layered-v2-ir", suite.layered_v2_ir)
     runner.case("policy/layered-v2-cargo", suite.layered_v2_cargo)
+    runner.case("policy/inspect-ir-and-clang", suite.inspect_ir_and_clang)
 
 
 def main():
