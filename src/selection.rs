@@ -52,9 +52,33 @@ impl<'ctx> SelectionGuard<'ctx> {
         include: &[String],
         exclude: &[String],
     ) -> Self {
-        let context = module.get_context();
         let included: HashSet<&[u8]> = include.iter().map(|name| name.as_bytes()).collect();
         let excluded_names: HashSet<&[u8]> = exclude.iter().map(|name| name.as_bytes()).collect();
+        let mut selected = HashSet::new();
+        for function in module.get_functions() {
+            if function.count_basic_blocks() == 0 {
+                continue;
+            }
+            let name = function.get_name().to_bytes();
+            let excluded =
+                (!included.is_empty() && !included.contains(name)) || excluded_names.contains(name);
+            if !excluded {
+                selected.insert(function.as_value_ref());
+            }
+        }
+        unsafe { Self::apply_selected(module, &selected) }
+    }
+
+    /// # Safety
+    /// Keep the module alive and do not remove its excluded functions or protected
+    /// globals until the guard is dropped. Every defined function not in `selected`
+    /// (as well as any source `lyra.no_obfuscate` function) is protected along with
+    /// its reachable constant globals/aliases until the guard drops.
+    pub(crate) unsafe fn apply_selected(
+        module: &Module<'ctx>,
+        selected: &HashSet<LLVMValueRef>,
+    ) -> Self {
+        let context = module.get_context();
         let metadata_kind = unsafe {
             LLVMGetMDKindIDInContext(context.raw(), MARKER.as_ptr().cast(), MARKER.len() as u32)
         };
@@ -68,13 +92,10 @@ impl<'ctx> SelectionGuard<'ctx> {
             if function.count_basic_blocks() == 0 {
                 continue;
             }
-            let name = function.get_name().to_bytes();
             let source_opt_out = function
                 .get_string_attribute(AttributeLoc::Function, MARKER)
                 .is_some();
-            let excluded = source_opt_out
-                || (!included.is_empty() && !included.contains(name))
-                || excluded_names.contains(name);
+            let excluded = source_opt_out || !selected.contains(&function.as_value_ref());
             if !excluded {
                 continue;
             }

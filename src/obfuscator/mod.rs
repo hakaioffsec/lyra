@@ -88,6 +88,7 @@ impl<'ctx> Obfuscator<'ctx> {
         handler_nonlinear: bool,
         opaque_dispatch: bool,
         skip_loops: bool,
+        max_functions: usize,
     ) -> Result<()> {
         virtualization::apply(
             self.context,
@@ -98,6 +99,7 @@ impl<'ctx> Obfuscator<'ctx> {
             handler_nonlinear,
             opaque_dispatch,
             skip_loops,
+            max_functions,
         )?;
         Ok(())
     }

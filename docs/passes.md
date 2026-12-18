@@ -49,6 +49,7 @@ Modifiers (require `--virtualize`):
 - `--vm-keyed-bytecode`: per-PC/per-word bytecode encoding and barrier-blinded scalar VM constants.
 - `--vm-opaque-dispatch` (requires `--vm-keyed-bytecode`): shuffled bytecode slots, keyed transition tables, affine PCs, `indirectbr` handler dispatch, rotated bijective nonlinear register storage with invocation-dynamic nonce addressing, shared blinded commit blocks, periodic `TagCell` integrity checks, complexity-guided 4-function selection, RSA-512 folding of non-trivial 32/64-bit constant `ICmp`/switch cases, and effect-safe return scrubbing.
 - `--vm-skip-loops`: keep functions containing natural CFG loops and their transitive direct in-loop callees native while virtualizing loop-free control/dispatch/auth functions (bundled into `--preset balanced-vm`).
+- `--vm-max-functions <N>`: bound cumulative virtualized functions per module (`1..=16`, default `4`).
 
 The VM is not a sandbox, and virtualization does not guarantee runtime secrecy or prevent white-box emulation.
 

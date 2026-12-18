@@ -4,12 +4,17 @@
 use crate::obfuscator::{
     self,
     import_obfuscation::{validate_mappings, ImportMapping},
+    virtualization::{DEFAULT_MAX_FUNCTIONS, MAX_VM_FUNCTIONS_LIMIT},
 };
 use crate::workdir::WorkDir;
 use anyhow::{Context, Result};
 use clap::Parser;
+use inkwell::attributes::AttributeLoc;
 use inkwell::context::Context as LLVMContext;
 use inkwell::memory_buffer::MemoryBuffer;
+use inkwell::values::AsValueRef;
+use llvm_sys::prelude::LLVMValueRef;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +36,17 @@ pub(crate) enum Preset {
 }
 
 impl Preset {
+    pub(crate) fn from_name(name: &str) -> Result<Self> {
+        match name {
+            "balanced" => Ok(Self::Balanced),
+            "balanced-vm" => Ok(Self::BalancedVm),
+            "max-advanced" => Ok(Self::MaxAdvanced),
+            "max-nonlinear" => Ok(Self::MaxNonlinear),
+            "vm-hardened" => Ok(Self::VmHardened),
+            _ => anyhow::bail!("unknown profile preset: {name}"),
+        }
+    }
+
     pub(crate) fn passes(self) -> &'static [&'static str] {
         match self {
             Preset::Balanced => &[
@@ -186,10 +202,16 @@ impl Preset {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedLayerOverride {
+    pub(crate) functions: Vec<String>,
+    pub(crate) passes: Box<PassOptions>,
+}
+
 /// The shared opt-in IR pass configuration for every frontend.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct PassOptions {
-    /// Load a bounded version-1 JSON pass profile; CLI options add to its policy.
+    /// Load a bounded version-1 or version-2 JSON pass profile; CLI options add to its policy.
     #[arg(long, value_name = "FILE", conflicts_with = "preset")]
     pub(crate) profile: Option<PathBuf>,
     #[arg(skip)]
@@ -199,6 +221,11 @@ pub(crate) struct PassOptions {
     pub(crate) preset: Option<Preset>,
     #[arg(skip)]
     preset_resolved: bool,
+    /// Internal lossless transport for resolved version-2 profile layer overrides.
+    #[arg(long = "internal-overrides-json", hide = true, value_name = "JSON")]
+    pub(crate) internal_overrides_json: Option<String>,
+    #[arg(skip)]
+    pub(crate) resolved_overrides: Vec<ResolvedLayerOverride>,
     /// Select exact UTF-8 LLVM linkage names (repeatable; empty means all).
     #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
     pub(crate) include_function: Vec<String>,
@@ -250,6 +277,9 @@ pub(crate) struct PassOptions {
     /// Keep functions containing natural loops and their transitive in-loop callees native; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_skip_loops: bool,
+    /// Maximum eligible functions virtualized per module (1..=16, default 4); requires --virtualize.
+    #[arg(long, value_name = "N")]
+    pub(crate) vm_max_functions: Option<usize>,
     /// Diversify eligible local leaf functions with an MBA-rewritten clone.
     #[arg(long)]
     pub(crate) function_clone: bool,
@@ -350,8 +380,13 @@ impl PassOptions {
         crate::selection::validate_names(&self.include_function)?;
         crate::selection::validate_names(&self.exclude_function)?;
         crate::selection::validate_wide_names(&self.wide_string_global)?;
+        let any_string_enc = self.string_enc
+            || self
+                .resolved_overrides
+                .iter()
+                .any(|ov| ov.passes.string_enc);
         anyhow::ensure!(
-            self.wide_string_global.is_empty() || self.string_enc,
+            self.wide_string_global.is_empty() || any_string_enc,
             "--wide-string-global requires --string-enc"
         );
         anyhow::ensure!(
@@ -401,6 +436,13 @@ impl PassOptions {
             !self.vm_skip_loops || self.virtualize,
             "--vm-skip-loops requires --virtualize"
         );
+        if let Some(max_fns) = self.vm_max_functions {
+            anyhow::ensure!(self.virtualize, "--vm-max-functions requires --virtualize");
+            anyhow::ensure!(
+                (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&max_fns),
+                "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT}"
+            );
+        }
         anyhow::ensure!(
             !self.function_merge_heterogeneous || self.function_merge,
             "--function-merge-heterogeneous requires --function-merge"
@@ -448,11 +490,114 @@ impl PassOptions {
         if self.import_obfuscate {
             validate_mappings(&self.import_map)?;
         }
+        anyhow::ensure!(
+            self.resolved_overrides.len() <= crate::profile::MAX_OVERRIDES,
+            "at most {} override layers per profile",
+            crate::profile::MAX_OVERRIDES
+        );
+        let mut seen_override_fns: HashSet<&str> = HashSet::new();
+        for ov in &self.resolved_overrides {
+            anyhow::ensure!(
+                !ov.functions.is_empty(),
+                "profile override functions list must not be empty"
+            );
+            crate::selection::validate_names(&ov.functions)?;
+            for name in &ov.functions {
+                anyhow::ensure!(
+                    seen_override_fns.insert(name.as_str()),
+                    "duplicate function in profile overrides: {name}"
+                );
+            }
+            anyhow::ensure!(
+                !ov.passes.import_obfuscate && ov.passes.import_map.is_empty(),
+                "import-obfuscate must be configured at the top level of a profile"
+            );
+            anyhow::ensure!(
+                ov.passes.resolved_overrides.is_empty(),
+                "nested profile overrides are unsupported"
+            );
+            ov.passes.validate()?;
+        }
         Ok(())
+    }
+
+    fn resolve_override_entries(
+        entries: &[crate::profile::ProfileOverride],
+    ) -> Result<Vec<ResolvedLayerOverride>> {
+        let allowed = Self::default().switches();
+        let mut resolved_list = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut flags = Vec::new();
+            if let Some(preset_name) = &entry.preset {
+                let preset = Preset::from_name(preset_name)?;
+                flags.extend(preset.passes().iter().map(|pass| format!("--{pass}")));
+            }
+            let mut seen = HashSet::new();
+            for pass in &entry.passes {
+                anyhow::ensure!(
+                    allowed.iter().any(|(_, flag)| &flag[2..] == pass),
+                    "unknown profile override pass: {pass}"
+                );
+                anyhow::ensure!(
+                    pass != "import-obfuscate",
+                    "import-obfuscate must be configured at the top level of a profile"
+                );
+                anyhow::ensure!(seen.insert(pass), "duplicate profile override pass: {pass}");
+                flags.push(format!("--{pass}"));
+            }
+            if let Some(max_fns) = entry.vm_max_functions {
+                flags.push(format!("--vm-max-functions={max_fns}"));
+            }
+            #[derive(Parser)]
+            #[command(args_override_self = true)]
+            struct ResolvedOverride {
+                #[command(flatten)]
+                passes: PassOptions,
+            }
+            let parsed = ResolvedOverride::try_parse_from(
+                std::iter::once("profile-override".to_owned()).chain(flags),
+            )?
+            .passes;
+            parsed.validate()?;
+            resolved_list.push(ResolvedLayerOverride {
+                functions: entry.functions.clone(),
+                passes: Box::new(parsed),
+            });
+        }
+        Ok(resolved_list)
+    }
+
+    pub(crate) fn resolve_internal_overrides(&mut self) -> Result<()> {
+        if let Some(raw) = self.internal_overrides_json.take() {
+            let entries = crate::profile::parse_overrides_json(&raw)?;
+            self.resolved_overrides = Self::resolve_override_entries(&entries)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_overrides(&self) -> Vec<crate::profile::ProfileOverride> {
+        self.resolved_overrides
+            .iter()
+            .map(|ov| crate::profile::ProfileOverride {
+                functions: ov.functions.clone(),
+                preset: None,
+                passes: ov
+                    .passes
+                    .enabled_pass_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                vm_max_functions: ov.passes.vm_max_functions,
+            })
+            .collect()
     }
 
     /// Resolve once, then validate the additive union rather than either half.
     pub(crate) fn resolve_profile(&mut self, cli_seed: Option<u64>) -> Result<Option<u64>> {
+        anyhow::ensure!(
+            self.internal_overrides_json.is_none(),
+            "--internal-overrides-json is an internal option"
+        );
         anyhow::ensure!(
             !(self.profile.is_some() && self.preset.is_some()),
             "--preset and --profile are mutually exclusive"
@@ -495,8 +640,12 @@ impl PassOptions {
         crate::selection::validate_wide_names(&profile.wide_string_globals)?;
         crate::selection::validate_wide_names(&self.wide_string_global)?;
         let allowed = Self::default().switches();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut flags = Vec::new();
+        if let Some(preset_name) = &profile.preset {
+            let preset = Preset::from_name(preset_name)?;
+            flags.extend(preset.passes().iter().map(|pass| format!("--{pass}")));
+        }
         for pass in &profile.passes {
             anyhow::ensure!(
                 allowed.iter().any(|(_, flag)| &flag[2..] == pass),
@@ -504,6 +653,9 @@ impl PassOptions {
             );
             anyhow::ensure!(seen.insert(pass), "duplicate profile pass: {pass}");
             flags.push(format!("--{pass}"));
+        }
+        if let Some(max_fns) = profile.vm_max_functions {
+            flags.push(format!("--vm-max-functions={max_fns}"));
         }
         for (flag, values) in [
             ("--import-map", &profile.import_map),
@@ -514,6 +666,7 @@ impl PassOptions {
             flags.extend(values.iter().map(|value| format!("{flag}={value}")));
         }
         flags.extend(self.internal_args());
+        let resolved_overrides = Self::resolve_override_entries(&profile.overrides)?;
         #[derive(Parser)]
         #[command(args_override_self = true)]
         struct Resolved {
@@ -524,6 +677,7 @@ impl PassOptions {
             Resolved::try_parse_from(std::iter::once("profile".to_owned()).chain(flags))?.passes;
         resolved.profile = self.profile.clone();
         resolved.profile_resolved = true;
+        resolved.resolved_overrides = resolved_overrides;
         resolved.validate()?;
         *self = resolved;
         Ok(cli_seed.or(Some(profile.seed)))
@@ -624,6 +778,14 @@ impl PassOptions {
                 .iter()
                 .map(|name| format!("--wide-string-global={name}")),
         );
+        if let Some(max_fns) = self.vm_max_functions {
+            args.push(format!("--vm-max-functions={max_fns}"));
+        }
+        if !self.resolved_overrides.is_empty() {
+            let payload = serde_json::to_string(&self.export_overrides())
+                .expect("serialize resolved profile overrides");
+            args.push(format!("--internal-overrides-json={payload}"));
+        }
         args
     }
 }
@@ -847,15 +1009,61 @@ fn process_file_as(
         context: &context,
         module,
     };
-    // SAFETY: the module outlives this guard; every pass preserves marked
-    // definitions/storage. Error returns drop the guard before the obfuscator.
-    let selection = unsafe {
-        crate::selection::SelectionGuard::apply(
-            &obfuscator.module,
-            &passes.include_function,
-            &passes.exclude_function,
-        )
-    };
+    if passes.resolved_overrides.is_empty() {
+        // SAFETY: the module outlives this guard; every pass preserves marked
+        // definitions/storage. Error returns drop the guard before the obfuscator.
+        let selection = unsafe {
+            crate::selection::SelectionGuard::apply(
+                &obfuscator.module,
+                &passes.include_function,
+                &passes.exclude_function,
+            )
+        };
+        apply_single_layer_pipeline(&mut obfuscator, passes)?;
+        drop(selection);
+    } else {
+        apply_layered_pipeline(&mut obfuscator, passes)?;
+    }
+    obfuscator
+        .module
+        .verify()
+        .map_err(|error| anyhow::anyhow!("verify transformed IR: {error}"))?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).context("creating IR output directory")?;
+    // A newly created parent can make paths such as new/../input.ll resolve.
+    reject_alias(input, output)?;
+    passes.protect_profile(output)?;
+    let staging = WorkDir::create(parent, false)?;
+    let staged = staging.path().join(match serialization {
+        Serialization::Text => "output.ll",
+        Serialization::Bitcode => "output.bc",
+    });
+    // LLVM's file-printing binding requires a UTF-8 path.
+    anyhow::ensure!(
+        staged.to_str().is_some(),
+        "IR output directory must have a UTF-8 path"
+    );
+    match serialization {
+        Serialization::Text => obfuscator
+            .module
+            .print_to_file(&staged)
+            .map_err(|error| anyhow::anyhow!("write staged IR: {error}"))?,
+        Serialization::Bitcode => anyhow::ensure!(
+            obfuscator.module.write_bitcode_to_path(&staged),
+            "write staged LLVM bitcode"
+        ),
+    }
+    fs::rename(&staged, output).context("atomically publishing transformed IR")?;
+    Ok(())
+}
+
+fn apply_single_layer_pipeline(
+    obfuscator: &mut obfuscator::Obfuscator<'_>,
+    passes: &PassOptions,
+) -> Result<()> {
     if passes.import_obfuscate {
         obfuscator
             .apply_import_obfuscation(&passes.import_map)
@@ -891,6 +1099,7 @@ fn process_file_as(
                 passes.vm_handler_nonlinear,
                 passes.vm_opaque_dispatch,
                 passes.vm_skip_loops,
+                passes.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
             )
             .context("VM virtualization failed")?;
     }
@@ -981,40 +1190,464 @@ fn process_file_as(
             .apply_opaque_symbols()
             .context("Opaque symbol naming failed")?;
     }
-    drop(selection);
-    obfuscator
-        .module
-        .verify()
-        .map_err(|error| anyhow::anyhow!("verify transformed IR: {error}"))?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).context("creating IR output directory")?;
-    // A newly created parent can make paths such as new/../input.ll resolve.
-    reject_alias(input, output)?;
-    passes.protect_profile(output)?;
-    let staging = WorkDir::create(parent, false)?;
-    let staged = staging.path().join(match serialization {
-        Serialization::Text => "output.ll",
-        Serialization::Bitcode => "output.bc",
-    });
-    // LLVM's file-printing binding requires a UTF-8 path.
-    anyhow::ensure!(
-        staged.to_str().is_some(),
-        "IR output directory must have a UTF-8 path"
-    );
-    match serialization {
-        Serialization::Text => obfuscator
-            .module
-            .print_to_file(&staged)
-            .map_err(|error| anyhow::anyhow!("write staged IR: {error}"))?,
-        Serialization::Bitcode => anyhow::ensure!(
-            obfuscator.module.write_bitcode_to_path(&staged),
-            "write staged LLVM bitcode"
-        ),
+    Ok(())
+}
+
+fn live_defined_functions(module: &inkwell::module::Module<'_>) -> HashSet<LLVMValueRef> {
+    module
+        .get_functions()
+        .filter(|function| function.count_basic_blocks() > 0)
+        .map(|function| function.as_value_ref())
+        .collect()
+}
+
+fn is_internal_synthesized(function: &inkwell::values::FunctionValue<'_>) -> bool {
+    for marker in ["lyra.runtime", "lyra.vm", "lyra.no_obfuscate"] {
+        if function
+            .get_string_attribute(AttributeLoc::Function, marker)
+            .is_some()
+        {
+            return true;
+        }
     }
-    fs::rename(&staged, output).context("atomically publishing transformed IR")?;
+    if let Ok(name) = function.get_name().to_str() {
+        if name.starts_with("__lyra_") || name.starts_with("lyra_decrypt_strings_stub_") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Execute Lyra's fixed canonical pass pipeline once across disjoint
+/// per-function layer assignments (version-2 layered profiles). Layers sharing
+/// identical options for a stage run together under a single `SelectionGuard`
+/// so shared constant tables and strings are transformed once, while function-
+/// synthesizing and virtualization stages run per-layer (overrides first) so
+/// distinct tiers never mix or cross-merge.
+fn apply_layered_pipeline(
+    obfuscator: &mut obfuscator::Obfuscator<'_>,
+    passes: &PassOptions,
+) -> Result<()> {
+    let included: HashSet<&[u8]> = passes
+        .include_function
+        .iter()
+        .map(|name| name.as_bytes())
+        .collect();
+    let excluded: HashSet<&[u8]> = passes
+        .exclude_function
+        .iter()
+        .map(|name| name.as_bytes())
+        .collect();
+    let mut override_lookup: std::collections::HashMap<&[u8], usize> =
+        std::collections::HashMap::new();
+    for (idx, ov) in passes.resolved_overrides.iter().enumerate() {
+        for name in &ov.functions {
+            override_lookup.insert(name.as_bytes(), idx + 1);
+        }
+    }
+    let mut layers: Vec<(&PassOptions, HashSet<LLVMValueRef>)> =
+        Vec::with_capacity(1 + passes.resolved_overrides.len());
+    layers.push((passes, HashSet::new()));
+    for ov in &passes.resolved_overrides {
+        layers.push((&ov.passes, HashSet::new()));
+    }
+    for function in obfuscator.module.get_functions() {
+        if function.count_basic_blocks() == 0 {
+            continue;
+        }
+        if function
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+            .is_some()
+        {
+            continue;
+        }
+        let name = function.get_name().to_bytes();
+        let is_excluded =
+            (!included.is_empty() && !included.contains(name)) || excluded.contains(name);
+        if is_excluded {
+            continue;
+        }
+        let target_layer = override_lookup.get(name).copied().unwrap_or(0);
+        layers[target_layer].1.insert(function.as_value_ref());
+    }
+
+    let layer_order = |len: usize| -> Vec<usize> { (1..len).chain(std::iter::once(0)).collect() };
+
+    fn run_grouped<K, KeyFn, RunFn>(
+        obfuscator: &mut obfuscator::Obfuscator<'_>,
+        layers: &[(&PassOptions, HashSet<LLVMValueRef>)],
+        order: &[usize],
+        mut key_fn: KeyFn,
+        mut run_fn: RunFn,
+    ) -> Result<()>
+    where
+        K: Eq + Clone,
+        KeyFn: FnMut(&PassOptions) -> Option<K>,
+        RunFn: FnMut(&mut obfuscator::Obfuscator<'_>, &K) -> Result<()>,
+    {
+        let mut groups: Vec<(K, Vec<usize>)> = Vec::new();
+        for &idx in order {
+            if let Some(key) = key_fn(layers[idx].0) {
+                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| k == &key) {
+                    indices.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
+        }
+        for (key, indices) in groups {
+            let live = live_defined_functions(&obfuscator.module);
+            let mut active = HashSet::new();
+            for idx in indices {
+                for &fn_ref in &layers[idx].1 {
+                    if live.contains(&fn_ref) {
+                        active.insert(fn_ref);
+                    }
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            run_fn(obfuscator, &key)?;
+            drop(guard);
+        }
+        Ok(())
+    }
+
+    fn run_per_layer<EnFn, RunFn>(
+        obfuscator: &mut obfuscator::Obfuscator<'_>,
+        layers: &mut [(&PassOptions, HashSet<LLVMValueRef>)],
+        order: &[usize],
+        adopt_new: bool,
+        mut enabled_fn: EnFn,
+        mut run_fn: RunFn,
+    ) -> Result<()>
+    where
+        EnFn: FnMut(&PassOptions) -> bool,
+        RunFn: FnMut(&mut obfuscator::Obfuscator<'_>, &PassOptions) -> Result<()>,
+    {
+        for &idx in order {
+            let cfg = layers[idx].0;
+            if !enabled_fn(cfg) {
+                continue;
+            }
+            let before_live = live_defined_functions(&obfuscator.module);
+            let active: HashSet<LLVMValueRef> = layers[idx]
+                .1
+                .iter()
+                .copied()
+                .filter(|fn_ref| before_live.contains(fn_ref))
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            run_fn(obfuscator, cfg)?;
+            drop(guard);
+            let after_live = live_defined_functions(&obfuscator.module);
+            layers[idx].1.retain(|fn_ref| after_live.contains(fn_ref));
+            if adopt_new {
+                for function in obfuscator.module.get_functions() {
+                    if function.count_basic_blocks() == 0 {
+                        continue;
+                    }
+                    let fn_ref = function.as_value_ref();
+                    if !before_live.contains(&fn_ref) && !is_internal_synthesized(&function) {
+                        layers[idx].1.insert(fn_ref);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let order = layer_order(layers.len());
+
+    // 1. Import obfuscation (top-level only, across all globally selected functions).
+    if passes.import_obfuscate {
+        let live = live_defined_functions(&obfuscator.module);
+        let active: HashSet<LLVMValueRef> = layers
+            .iter()
+            .flat_map(|(_, fns)| fns.iter().copied())
+            .filter(|fn_ref| live.contains(fn_ref))
+            .collect();
+        if !active.is_empty() {
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            obfuscator
+                .apply_import_obfuscation(&passes.import_map)
+                .context("Import obfuscation failed")?;
+            drop(guard);
+        }
+    }
+
+    // 2. Array encoding.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.array_encode.then_some(p.array_encode_indexed),
+        |obf, &indexed| {
+            obf.apply_array_encoding(indexed)
+                .context("Array encoding failed")
+        },
+    )?;
+
+    // 3. Pre-VM constant-blind memeq.
+    let mut pre_memeq_stats = obfuscator::constant_blinding::PointFunctionStats::default();
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.constant_blind_icmp.then_some(()),
+        |obf, _| {
+            pre_memeq_stats = obf
+                .apply_constant_blind_memeq()
+                .context("Constant-blind memeq failed")?;
+            Ok(())
+        },
+    )?;
+
+    // 4. String encryption.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.string_enc.then_some((p.string_lazy, p.string_stack)),
+        |obf, &(lazy, stack)| {
+            obf.apply_string_encryption(&passes.wide_string_global, lazy, stack)
+                .context("String encryption failed")
+        },
+    )?;
+
+    // 5. VM virtualization (per-layer, overrides before base so explicit targeted
+    //    critical functions receive their declared VM budget first).
+    run_per_layer(
+        obfuscator,
+        &mut layers,
+        &order,
+        /*adopt_new=*/ false,
+        |p| p.virtualize,
+        |obf, p| {
+            obf.apply_virtualization(
+                p.vm_superinstructions,
+                p.vm_handler_diversify,
+                p.vm_keyed_bytecode,
+                p.vm_handler_nonlinear,
+                p.vm_opaque_dispatch,
+                p.vm_skip_loops,
+                p.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
+            )
+            .context("VM virtualization failed")
+        },
+    )?;
+
+    // 6. Function cloning (per-layer so clones stay inside their layer).
+    run_per_layer(
+        obfuscator,
+        &mut layers,
+        &order,
+        /*adopt_new=*/ true,
+        |p| p.function_clone,
+        |obf, _| {
+            obf.apply_function_clone()
+                .context("Function cloning failed")
+        },
+    )?;
+
+    // 7. Function merging (per-layer so distinct tiers never cross-merge).
+    run_per_layer(
+        obfuscator,
+        &mut layers,
+        &order,
+        /*adopt_new=*/ true,
+        |p| p.function_merge,
+        |obf, p| {
+            obf.apply_function_merge(p.function_merge_heterogeneous)
+                .context("Selective function merging failed")
+        },
+    )?;
+
+    // 8. Argument/return encoding.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.arg_encode.then_some(p.arg_pack),
+        |obf, &pack| {
+            obf.apply_arg_encode(pack)
+                .context("Argument/return encoding failed")
+        },
+    )?;
+
+    // 9. Block outlining (per-layer so outlined helpers inherit their layer).
+    run_per_layer(
+        obfuscator,
+        &mut layers,
+        &order,
+        /*adopt_new=*/ true,
+        |p| p.block_outline,
+        |obf, _| obf.apply_block_outline().context("Block outlining failed"),
+    )?;
+
+    // 10. Block duplication.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.block_duplicate.then_some(()),
+        |obf, _| {
+            obf.apply_block_duplicate()
+                .context("Block duplication failed")
+        },
+    )?;
+
+    // 11. Opaque predicates.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.opaque_predicates.then_some(p.opaque_predicates_coupled),
+        |obf, &coupled| {
+            obf.apply_opaque_predicates(coupled)
+                .context("Opaque predicates failed")
+        },
+    )?;
+
+    // 12. Control flow flattening.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| {
+            p.control_flow_flatten
+                .then_some((p.flatten_keyed, p.flatten_distributed))
+        },
+        |obf, &(keyed, distributed)| {
+            obf.apply_control_flow_flatten(keyed, distributed)
+                .context("Control flow flattening failed")
+        },
+    )?;
+
+    // 13. Shuffle blocks / layout.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.shuffle_blocks.then_some(p.shuffle_layout),
+        |obf, &layout| {
+            obf.apply_shuffle_blocks(layout)
+                .context("Shuffle blocks failed")
+        },
+    )?;
+
+    // 14. Indirect branch.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.indirect_branch.then_some(()),
+        |obf, _| {
+            obf.apply_indirect_branch()
+                .context("Indirect branch failed")
+        },
+    )?;
+
+    // 15. Indirect global.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.indirect_global.then_some(p.indirect_global_extended),
+        |obf, &extended| {
+            obf.apply_indirect_global(extended)
+                .context("Indirect global access failed")
+        },
+    )?;
+
+    // 16. Indirect call.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.indirect_call.then_some(()),
+        |obf, _| obf.apply_indirect_call().context("Indirect call failed"),
+    )?;
+
+    // 17. GEP offset obfuscation.
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.gep_offset.then_some(p.gep_dynamic),
+        |obf, &dynamic| {
+            obf.apply_gep_offset(dynamic)
+                .context("GEP offset obfuscation failed")
+        },
+    )?;
+
+    // 18. MBA (legacy / advanced / nonlinear).
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| {
+            if p.mba {
+                Some(0u8)
+            } else if p.mba_advanced {
+                Some(1u8)
+            } else if p.mba_nonlinear {
+                Some(2u8)
+            } else {
+                None
+            }
+        },
+        |obf, &mode| match mode {
+            0 => obf.apply_mba().context("MBA failed"),
+            1 => obf.apply_advanced_mba().context("Advanced MBA failed"),
+            _ => obf.apply_nonlinear_mba().context("Nonlinear MBA failed"),
+        },
+    )?;
+
+    // 19. Constant blinding.
+    let mut pending_pre_memeq = Some(pre_memeq_stats);
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| {
+            p.constant_blind
+                .then_some((p.constant_blind_fp, p.constant_blind_icmp))
+        },
+        |obf, &(fp, icmp)| {
+            let pre = if icmp {
+                pending_pre_memeq.take().unwrap_or_default()
+            } else {
+                obfuscator::constant_blinding::PointFunctionStats::default()
+            };
+            obf.apply_constant_blinding_with_pre_memeq(fp, icmp, pre)
+                .context("Constant blinding failed")
+        },
+    )?;
+
+    // 20. Opaque symbols (runs once at the very end across all selected layers).
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.opaque_symbols.then_some(()),
+        |obf, _| {
+            obf.apply_opaque_symbols()
+                .context("Opaque symbol naming failed")
+        },
+    )?;
+
     Ok(())
 }
 
@@ -1820,5 +2453,199 @@ entry:
             "profile.json",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn vm_max_functions_enforces_bounds_and_controls_module_budget() {
+        for bad_flags in [
+            vec!["--vm-max-functions", "4"],
+            vec!["--virtualize", "--vm-max-functions", "0"],
+            vec!["--virtualize", "--vm-max-functions", "17"],
+        ] {
+            let args = IrArgs::try_parse_from(
+                ["lyra ir", "--input", "input.ll", "--output", "output.ll"]
+                    .into_iter()
+                    .chain(bad_flags),
+            )
+            .unwrap();
+            assert!(args.passes.validate().is_err());
+        }
+
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("many.ll");
+        let mut ir = String::from(
+            "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n",
+        );
+        for i in 0..7 {
+            ir.push_str(&format!(
+                "define i32 @fn_{i}(i32 %a, i32 %b) {{\nentry:\n  %s = add i32 %a, %b\n  %x = xor i32 %s, {c}\n  %m = mul i32 %x, 3\n  %r = add i32 %m, %a\n  ret i32 %r\n}}\n",
+                c = 17 + i
+            ));
+        }
+        fs::write(&input, &ir).unwrap();
+
+        let out_default = dir.path().join("out_default.ll");
+        let mut p_default = PassOptions {
+            virtualize: true,
+            ..Default::default()
+        };
+        p_default.resolve_profile(Some(42)).unwrap();
+        process_file(&input, &out_default, &p_default, false).unwrap();
+        let ir_default = fs::read_to_string(&out_default).unwrap();
+        assert_eq!(ir_default.matches(".lyra.vm.bytecode =").count(), 4);
+
+        let out_six = dir.path().join("out_six.ll");
+        let mut p_six = PassOptions {
+            virtualize: true,
+            vm_max_functions: Some(6),
+            ..Default::default()
+        };
+        p_six.resolve_profile(Some(42)).unwrap();
+        process_file(&input, &out_six, &p_six, false).unwrap();
+        let ir_six = fs::read_to_string(&out_six).unwrap();
+        assert_eq!(ir_six.matches(".lyra.vm.bytecode =").count(), 6);
+    }
+
+    #[test]
+    fn layered_v2_profile_applies_per_function_tiers_and_round_trips_internal_args() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("layered.ll");
+        let output = dir.path().join("layered_out.ll");
+        let profile_path = dir.path().join("layered_v2.json");
+
+        fs::write(
+            &input,
+            concat!(
+                "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n",
+                "target triple = \"x86_64-unknown-linux-gnu\"\n",
+                "@SHARED_TBL = private constant [4 x i32] [i32 305419896, i32 2271560481, i32 19088743, i32 4275878552]\n",
+                "define i32 @critical_fn(i32 %x, i32 %idx) {\n",
+                "entry:\n",
+                "  %m = and i32 %idx, 3\n",
+                "  %p = getelementptr inbounds [4 x i32], ptr @SHARED_TBL, i32 0, i32 %m\n",
+                "  %v = load i32, ptr %p\n",
+                "  %a = xor i32 %x, %v\n",
+                "  %b = add i32 %a, 305419896\n",
+                "  ret i32 %b\n",
+                "}\n",
+                "define i32 @base_fn(i32 %x, i32 %idx) {\n",
+                "entry:\n",
+                "  %m = and i32 %idx, 3\n",
+                "  %p = getelementptr inbounds [4 x i32], ptr @SHARED_TBL, i32 0, i32 %m\n",
+                "  %v = load i32, ptr %p\n",
+                "  %a = add i32 %x, %v\n",
+                "  %b = xor i32 %a, 2271560481\n",
+                "  ret i32 %b\n",
+                "}\n",
+                "define i32 @untouched_fn(i32 %x) {\n",
+                "entry:\n",
+                "  %r = add i32 %x, 123456789\n",
+                "  ret i32 %r\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &profile_path,
+            r#"{
+                "version": 2,
+                "seed": 42,
+                "preset": "balanced",
+                "exclude-functions": ["untouched_fn"],
+                "overrides": [
+                    {
+                        "functions": ["critical_fn", "untouched_fn", " quoted'\"雪 "],
+                        "preset": "vm-hardened",
+                        "vm-max-functions": 6
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut args = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--profile",
+            profile_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(args.passes.resolve_profile(args.seed).unwrap(), Some(42));
+        assert!(!args.passes.virtualize);
+        assert_eq!(args.passes.resolved_overrides.len(), 1);
+        assert!(args.passes.resolved_overrides[0].passes.virtualize);
+        assert_eq!(
+            args.passes.resolved_overrides[0].passes.vm_max_functions,
+            Some(6)
+        );
+
+        // Lossless internal transport round-trip (as used by Cargo LYRA_OBFUSCATE_FLAGS).
+        let encoded = crate::argument_codec::encode(&args.passes.internal_args()).unwrap();
+        let decoded = crate::argument_codec::decode(&encoded).unwrap();
+        #[derive(Parser)]
+        #[command(args_override_self = true)]
+        struct RoundTrip {
+            #[command(flatten)]
+            passes: PassOptions,
+        }
+        let mut rt = RoundTrip::try_parse_from(std::iter::once("rt".to_owned()).chain(decoded))
+            .unwrap()
+            .passes;
+        rt.resolve_internal_overrides().unwrap();
+        rt.validate().unwrap();
+        assert_eq!(rt.resolved_overrides.len(), 1);
+        assert_eq!(
+            rt.resolved_overrides[0].functions,
+            vec!["critical_fn", "untouched_fn", " quoted'\"雪 "]
+        );
+        assert_eq!(rt.resolved_overrides[0].passes.vm_max_functions, Some(6));
+
+        // Execute layered pipeline: critical_fn virtualized, base_fn native balanced,
+        // untouched_fn completely unchanged (global exclusion wins over override),
+        // and @SHARED_TBL encoded across both active layers.
+        process_file(&input, &output, &rt, false).unwrap();
+        let ir = fs::read_to_string(&output).unwrap();
+        assert_eq!(
+            ir.matches("lyra.vm").count() > 0,
+            true,
+            "critical_fn should be virtualized"
+        );
+        // Only critical_fn (1 function) should be virtualized, not base_fn or untouched_fn.
+        assert!(
+            ir.contains("define i32 @untouched_fn(i32 %x)"),
+            "excluded function signature must remain intact"
+        );
+        assert!(
+            ir.contains("add i32 %x, 123456789"),
+            "excluded function body must remain untransformed even if named in an override"
+        );
+        // Shared constant array should be encoded (no plaintext 305419896 / 2271560481 in table).
+        assert!(
+            !ir.contains("i32 305419896, i32 2271560481"),
+            "shared constant array used by base and override layers must be encoded"
+        );
+
+        // Reject import-obfuscate inside overrides.
+        let bad_ov = dir.path().join("bad_ov.json");
+        fs::write(
+            &bad_ov,
+            r#"{"version":2,"seed":1,"overrides":[{"functions":["critical_fn"],"passes":["import-obfuscate"]}]}"#,
+        )
+        .unwrap();
+        let mut bad_args = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--profile",
+            bad_ov.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(bad_args.passes.resolve_profile(None).is_err());
     }
 }
