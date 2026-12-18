@@ -2720,6 +2720,69 @@ establishes source-reuse clearance for external files.
     compilers or refactoring require updated linkage names; increasing
     `--vm-max-functions` above `4` scales `.text`/bytecode size proportionally
     to the number of virtualized functions.
+- **Idiomatic Rust and C++17 VM and array-encoding eligibility (Tier 30):**
+  - *Goal:* Expand opaque-dispatch VM and constant-table coverage on idiomatic
+    Rust and C++17 LLVM IR (`llvm.lifetime.*`, `llvm.assume`, `llvm.expect`,
+    AS0 `memcpy`/`memmove`/`memset`, checked-overflow intrinsics, flat scalar
+    aggregates, EH-bearing readers of constant tables, and padding-free arrays
+    of literal integer structs) without relaxing ABI, EH, or legacy
+    `--virtualize` contracts.
+  - *Implementation (`virtualization.cpp`, `virtualization.rs`,
+    `array_encoding.cpp`, `array_encoding.rs`, `integer_decoder.rs`,
+    `util.rs`):*
+    1. **Opaque-dispatch VM pre-normalization and flat scalar aggregates
+       (`virtualization.cpp`):** Under `--vm-opaque-dispatch` (leaving legacy
+       non-opaque `--virtualize` counts untouched):
+       - Strips dead optimization hints (`llvm.lifetime.start`,
+         `llvm.lifetime.end`, `llvm.assume`,
+         `llvm.experimental.noalias.scope.decl`) and folds `llvm.expect` /
+         `llvm.expect.with.probability` to arg 0 on the temporary working copy.
+       - Supports AS0 `llvm.memcpy`/`llvm.memmove`/`llvm.memset` with constant
+         `i1 immarg` volatility (`callAttributes` keeps intrinsic call-site
+         attributes unchanged so `immarg` is never merged onto `noundef`).
+       - Scalarizes all six checked-overflow intrinsics
+         (`llvm.{u,s}{add,sub,mul}.with.overflow.{i1..i32,i64}`, branchless
+         zero-`i128` overflow math) and flat 1–4-field scalar aggregates
+         (`[2 x i64]`, `{ ptr, i64 }`, `{ i64, i1 }`), covering
+         `extractvalue`/`insertvalue`, aggregate `PHINode`/`SelectInst`,
+         aggregate `Argument`/`ReturnInst`, and `Kind::AggCall` within
+         `RecordWords = 16`.
+    2. **Padding-free struct-array and EH-reader array encoding
+       (`array_encoding.cpp`, `array_encoding.rs`, `integer_decoder.rs`,
+       `util.rs`):** Extends `array_encoding` to padding-free arrays of literal
+       integer structs (depth `<= 4`, fields `<= 16`, verifying zero internal
+       or tail ABI padding via `StructLayout`) and introduces
+       `should_skip_function_allowing_eh` / `Exclusions::reason_allowing_eh` so
+       `array_encoding` (which never alters CFG or unwind edges) encodes
+       constant tables read inside Itanium EH (`landingpad`) and Windows MSVC
+       SEH (`catchpad`/`cleanuppad`) functions while keeping COMDAT,
+       `linkonce_odr`/`weak_odr`, `lyra.no_obfuscate`, `lyra.vm`,
+       `lyra.runtime`, `llvm.coro.*`, and `musttail` strictly excluded.
+  - *Qualification (macOS ARM64, seed 42, 3-run medians, `444/444` Rust tests
+    including cross-target Linux ELF + Windows MSVC lowering with zero warnings,
+    `162/162` Python tests, `1,624/1,624` native macOS `ci_smoke --suite smoke`):*
+    - **`fmt 12.2.1` (`PASS (4)` EH):** VM coverage **`2/2 -> 3/2`**
+      (`preset-balanced-vm`, `12.06 ms` / `0.82x`) and **`2/0 -> 3/0`**
+      (`preset-vm-hardened`, `10.75 ms` / `0.73x`, `+50%` VM coverage);
+      `array-encode` **`4 -> 6` arrays (`+50%`)**.
+    - **`lz4_flex 0.11.5` (100 MiB):** VM coverage **`4/5 -> 6/5`**
+      (`preset-balanced-vm`, `+50%`, `1.08x`/`1.24x`) and **`4/0 -> 7/0`**
+      (`preset-vm-hardened`, `+75%`, `1.01x`/`0.95x`).
+    - **`zlib 1.3.1` (`ctest PASS`):** VM coverage **`62/91 -> 64/91`**
+      (`preset-balanced-vm`, `1.07x`/`1.03x`) and **`72/0 -> 80/0`** (`+11%`,
+      `preset-vm-hardened`, `28.65x` deflate / `1.01x` inflate).
+    - **`test_project` & `test_workspace_project`:** `test_project` VM eligible
+      functions `4 -> 21` (`preset-balanced-vm` `3/10 -> 4/10`,
+      `preset-vm-hardened` `1.69x` integer / `0.99x` text / `1.04x` fft);
+      `test_workspace_project` VM **`4/0 -> 5/0`** on both VM presets.
+    - **`cpp17.cpp`:** `array-encode` **`1 -> 2` (`+100%`)** covering `@.str`
+      inside `cpp17_raii_audit`, with `0` `unsupported_instruction` and `0`
+      `unsupported_type` VM skips.
+  - *Evidence limits:* Functions using SIMD vectors, floating-point arithmetic,
+    EH pads (`landingpad`/`catchpad`/`cleanuppad`), `musttail`, coroutines, or
+    nested/`>4`-field/memory-loaded aggregates remain outside VM eligibility;
+    COMDAT/`linkonce_odr`/`weak_odr` templates and padded or pointer-containing
+    struct arrays remain excluded from `array_encoding`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

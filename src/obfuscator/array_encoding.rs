@@ -269,7 +269,7 @@ fn transform<'ctx>(
     let policy = Policy(unsafe { lyra_array_encoding_create(module.as_mut_ptr()) });
     let exclusions = Exclusions::new();
     for function in module.get_functions() {
-        if exclusions.reason(function).is_some() {
+        if exclusions.reason_allowing_eh(function).is_some() {
             unsafe { lyra_array_encoding_exclude(policy.0, function.as_value_ref()) };
         }
     }
@@ -2475,6 +2475,321 @@ entry:
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier30_padding_free_struct_arrays_and_padded_rejections() {
+        let ir = r#"
+            %pair8 = type { i8, i8 }
+            %pair32 = type { i32, i32 }
+            %packed5 = type <{ i32, i8 }>
+            %padded = type { i8, i32 }
+            %tailpad = type { i32, i8 }
+            %hasptr = type { ptr, i64 }
+
+            @s_pairs = internal constant [4 x %pair8] [
+                %pair8 { i8 1, i8 11 },
+                %pair8 { i8 2, i8 22 },
+                %pair8 { i8 3, i8 33 },
+                %pair8 { i8 4, i8 44 }
+            ], align 2
+            @s_words = private constant [2 x %pair32] [
+                %pair32 { i32 305419896, i32 -1985229329 },
+                %pair32 { i32 287454020, i32 1432778632 }
+            ], align 4
+            @s_packed = private constant [2 x %packed5] [
+                %packed5 <{ i32 1144201745, i8 90 }>,
+                %packed5 <{ i32 -1412567295, i8 -91 }>
+            ], align 1
+            @s_padded = private constant [2 x %padded] [
+                %padded { i8 1, i32 2 },
+                %padded { i8 3, i32 4 }
+            ], align 4
+            @s_tailpad = private constant [2 x %tailpad] [
+                %tailpad { i32 5, i8 6 },
+                %tailpad { i32 7, i8 8 }
+            ], align 4
+            @s_hasptr = private constant [1 x %hasptr] [
+                %hasptr { ptr @s_pairs, i64 8 }
+            ], align 8
+
+            define i32 @read_pairs(i64 %idx) {
+                %m = and i64 %idx, 3
+                %p0 = getelementptr inbounds [4 x %pair8], ptr @s_pairs, i64 0, i64 %m, i32 0
+                %p1 = getelementptr inbounds [4 x %pair8], ptr @s_pairs, i64 0, i64 %m, i32 1
+                %a = load i8, ptr %p0, align 1
+                %b = load i8, ptr %p1, align 1
+                %az = zext i8 %a to i32
+                %bz = zext i8 %b to i32
+                %sh = shl i32 %bz, 8
+                %out = or i32 %az, %sh
+                ret i32 %out
+            }
+
+            define i32 @read_words(i64 %idx) {
+                %m = and i64 %idx, 1
+                %p0 = getelementptr inbounds [2 x %pair32], ptr @s_words, i64 0, i64 %m, i32 0
+                %p1 = getelementptr inbounds [2 x %pair32], ptr @s_words, i64 0, i64 %m, i32 1
+                %a = load i32, ptr %p0, align 4
+                %b = load i32, ptr %p1, align 4
+                %out = xor i32 %a, %b
+                ret i32 %out
+            }
+
+            define i32 @read_packed(i64 %idx) {
+                %m = and i64 %idx, 1
+                %p0 = getelementptr inbounds [2 x %packed5], ptr @s_packed, i64 0, i64 %m, i32 0
+                %p1 = getelementptr inbounds [2 x %packed5], ptr @s_packed, i64 0, i64 %m, i32 1
+                %a = load i32, ptr %p0, align 1
+                %b = load i8, ptr %p1, align 1
+                %bz = zext i8 %b to i32
+                %out = add i32 %a, %bz
+                ret i32 %out
+            }
+
+            define i32 @read_padded(i64 %idx) {
+                %m = and i64 %idx, 1
+                %p = getelementptr inbounds [2 x %padded], ptr @s_padded, i64 0, i64 %m, i32 1
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+
+            define i32 @read_tailpad(i64 %idx) {
+                %m = and i64 %idx, 1
+                %p = getelementptr inbounds [2 x %tailpad], ptr @s_tailpad, i64 0, i64 %m, i32 0
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+
+            define i64 @read_hasptr() {
+                %p = getelementptr inbounds [1 x %hasptr], ptr @s_hasptr, i64 0, i64 0, i32 1
+                %v = load i64, ptr %p, align 8
+                ret i64 %v
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for indexed in [false, true] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let padded_before = obf_mod.get_global("s_padded").unwrap().print_to_string();
+            let tailpad_before = obf_mod.get_global("s_tailpad").unwrap().print_to_string();
+            let hasptr_before = obf_mod.get_global("s_hasptr").unwrap().print_to_string();
+
+            let (counts, added) = run_mode(&context, &mut obf_mod, 42, indexed);
+            // @s_pairs is referenced by @s_hasptr (unsupported global pointer escape),
+            // so only @s_words and @s_packed are encoded; padded/tailpad/hasptr stay untouched!
+            assert_eq!(counts.transformed, 2, "indexed={indexed}");
+            assert_eq!(added.arrays, 2, "indexed={indexed}");
+            assert!(is_encoded(obf_mod.get_global("s_words").unwrap()));
+            assert!(is_encoded(obf_mod.get_global("s_packed").unwrap()));
+            assert!(!is_encoded(obf_mod.get_global("s_pairs").unwrap()));
+            assert_eq!(
+                obf_mod.get_global("s_padded").unwrap().print_to_string(),
+                padded_before
+            );
+            assert_eq!(
+                obf_mod.get_global("s_tailpad").unwrap().print_to_string(),
+                tailpad_before
+            );
+            assert_eq!(
+                obf_mod.get_global("s_hasptr").unwrap().print_to_string(),
+                hasptr_before
+            );
+
+            let obf_engine = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type ReadFn = unsafe extern "C" fn(u64) -> i32;
+                for name in ["read_pairs", "read_words", "read_packed"] {
+                    let ref_fn = plain_engine.get_function::<ReadFn>(name).unwrap();
+                    let obf_fn = obf_engine.get_function::<ReadFn>(name).unwrap();
+                    for i in 0..4u64 {
+                        assert_eq!(obf_fn.call(i), ref_fn.call(i), "{name}:{i}");
+                    }
+                }
+            }
+        }
+
+        // Also verify standalone padding-free [4 x { i8, i8 }] encodes cleanly when non-escaping.
+        let solo_ir = r#"
+            %pair8 = type { i8, i8 }
+            @solo_pairs = internal constant [4 x %pair8] [
+                %pair8 { i8 10, i8 20 },
+                %pair8 { i8 30, i8 40 },
+                %pair8 { i8 50, i8 60 },
+                %pair8 { i8 70, i8 80 }
+            ], align 2
+            define i32 @read_solo_pairs(i64 %idx) {
+                %m = and i64 %idx, 3
+                %p0 = getelementptr inbounds [4 x %pair8], ptr @solo_pairs, i64 0, i64 %m, i32 0
+                %p1 = getelementptr inbounds [4 x %pair8], ptr @solo_pairs, i64 0, i64 %m, i32 1
+                %a = load i8, ptr %p0, align 1
+                %b = load i8, ptr %p1, align 1
+                %az = zext i8 %a to i32
+                %bz = zext i8 %b to i32
+                %sum = add i32 %az, %bz
+                ret i32 %sum
+            }
+        "#;
+        let mut solo_mod = parse(&context, solo_ir);
+        util::set_native_test_target(&solo_mod);
+        let (counts, _) = run_mode(&context, &mut solo_mod, 7, true);
+        assert_eq!(counts.transformed, 1);
+        assert!(is_encoded(solo_mod.get_global("solo_pairs").unwrap()));
+        let solo_engine = solo_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type ReadFn = unsafe extern "C" fn(u64) -> i32;
+            let f = solo_engine
+                .get_function::<ReadFn>("read_solo_pairs")
+                .unwrap();
+            assert_eq!(f.call(0), 30);
+            assert_eq!(f.call(1), 70);
+            assert_eq!(f.call(2), 110);
+            assert_eq!(f.call(3), 150);
+        }
+    }
+
+    #[test]
+    fn tier30_eh_functions_encode_arrays_and_lower_itanium_and_msvc_seh() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+
+        // 1) Itanium EH (landingpad + invoke + memcpy + indexed load)
+        let itanium_ir = r#"
+            target triple = "x86_64-unknown-linux-gnu"
+            target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+
+            @eh_tbl = private constant [4 x i32] [i32 111, i32 222, i32 333, i32 444], align 4
+            @eh_str = private constant [8 x i8] c"RAII_OK\00", align 1
+            @linkonce_tbl = private constant [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
+
+            declare i32 @__gxx_personality_v0(...)
+            declare void @may_throw()
+            declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+            define i32 @eh_reader(i64 %idx, ptr noundef %out) personality ptr @__gxx_personality_v0 {
+            entry:
+                %m = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i32], ptr @eh_tbl, i64 0, i64 %m
+                %v = load i32, ptr %p, align 4
+                call void @llvm.memcpy.p0.p0.i64(ptr align 1 %out, ptr align 1 @eh_str, i64 8, i1 false)
+                invoke void @may_throw() to label %cont unwind label %lpad
+            cont:
+                %r = xor i32 %v, 19
+                ret i32 %r
+            lpad:
+                %lp = landingpad { ptr, i32 } catch ptr null
+                %v2 = load i32, ptr @eh_tbl, align 4
+                %r2 = add i32 %v2, 5
+                ret i32 %r2
+            }
+
+            define linkonce_odr i32 @odr_reader(i64 %idx) {
+                %m = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i32], ptr @linkonce_tbl, i64 0, i64 %m
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+        "#;
+        let context = Context::create();
+        for indexed in [false, true] {
+            let mut module = parse(&context, itanium_ir);
+            let odr_before = module.get_global("linkonce_tbl").unwrap().print_to_string();
+            let (counts, _) = run_mode(&context, &mut module, 42, indexed);
+            assert_eq!(counts.transformed, 2, "indexed={indexed}");
+            assert!(is_encoded(module.get_global("eh_tbl").unwrap()));
+            assert!(is_encoded(module.get_global("eh_str").unwrap()));
+            // linkonce_odr must remain strictly excluded for COMDAT/ODR safety.
+            assert!(!is_encoded(module.get_global("linkonce_tbl").unwrap()));
+            assert_eq!(
+                module.get_global("linkonce_tbl").unwrap().print_to_string(),
+                odr_before
+            );
+            let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+
+        // 2) Windows MSVC SEH (__CxxFrameHandler3 with catchpad + cleanuppad)
+        let msvc_ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+            @seh_tbl = private constant [4 x i32] [i32 71, i32 82, i32 93, i32 104], align 4
+
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+            declare void @dtor()
+
+            define i32 @seh_reader(i64 %idx) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %m = and i64 %idx, 3
+                %p = getelementptr inbounds [4 x i32], ptr @seh_tbl, i64 0, i64 %m
+                %v = load i32, ptr %p, align 4
+                invoke void @may_throw() to label %cont unwind label %cs
+            cont:
+                %r = xor i32 %v, 7
+                ret i32 %r
+            cs:
+                %sw = catchswitch within none [label %catch] unwind label %ehcleanup
+            catch:
+                %cp = catchpad within %sw [ptr null, i32 64, ptr null]
+                %p2 = getelementptr inbounds [4 x i32], ptr @seh_tbl, i64 0, i64 %m
+                %v2 = load i32, ptr %p2, align 4
+                %r2 = add i32 %v2, 3
+                catchret from %cp to label %after_catch
+            after_catch:
+                ret i32 %r2
+            ehcleanup:
+                %cl = cleanuppad within none []
+                call void @dtor() [ "funclet"(token %cl) ]
+                cleanupret from %cl unwind to caller
+            }
+        "#;
+        for indexed in [false, true] {
+            let mut module = parse(&context, msvc_ir);
+            let (counts, _) = run_mode(&context, &mut module, 42, indexed);
+            assert_eq!(counts.transformed, 1, "msvc indexed={indexed}");
+            assert!(is_encoded(module.get_global("seh_tbl").unwrap()));
+            let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
         }
     }
 }

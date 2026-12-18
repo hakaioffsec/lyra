@@ -1209,62 +1209,97 @@ bool memoryMetadata(const Instruction &I, bool Copy) {
   return true;
 }
 
-bool literalArray(Constant *C, unsigned Depth = 0) {
-  auto *A = dyn_cast<ArrayType>(C->getType());
-  if (!A || Depth == 4)
+bool literalAggregate(Constant *C, unsigned Depth = 0) {
+  if (!C || Depth == 4)
     return false;
-  Type *E = A->getElementType();
-  if (!E->isArrayTy() &&
-      !(E->isIntegerTy(8) || E->isIntegerTy(16) || E->isIntegerTy(32) ||
-        E->isIntegerTy(64)))
-    return false;
-  for (uint64_t I = 0; I != A->getNumElements(); ++I) {
-    Constant *V = C->getAggregateElement(static_cast<unsigned>(I));
-    if (!V || (E->isArrayTy() ? !literalArray(V, Depth + 1)
-                             : !isa<ConstantInt>(V)))
-      return false;
+  if (auto *I = dyn_cast<ConstantInt>(C)) {
+    unsigned W = I->getBitWidth();
+    return W == 8 || W == 16 || W == 32 || W == 64;
   }
-  return true;
+  if (auto *A = dyn_cast<ArrayType>(C->getType())) {
+    for (uint64_t I = 0; I != A->getNumElements(); ++I) {
+      Constant *V = C->getAggregateElement(static_cast<unsigned>(I));
+      if (!literalAggregate(V, Depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (auto *S = dyn_cast<StructType>(C->getType())) {
+    for (unsigned I = 0; I != S->getNumElements(); ++I) {
+      Constant *V = C->getAggregateElement(I);
+      if (!literalAggregate(V, Depth + 1))
+        return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 // Bound dimensions before asking DataLayout about an aggregate: multiplying
 // attacker-controlled array lengths there can wrap, and zero-size children
 // otherwise permit an enormous initializer walk with a tiny allocation size.
-bool boundedArray(Type *T, const DataLayout &D, uint64_t &Bytes,
-                  unsigned Depth = 0) {
-  auto *A = dyn_cast<ArrayType>(T);
-  if (!A || Depth == 4 || !A->getNumElements() ||
-      A->getNumElements() > ArrayBytes)
+// Padding-free structs of scalar integers/arrays (e.g. C++/Rust constant lookup
+// tables like `[N x { i8, i8 }]` or `[N x { i32, i32 }]`) are accepted because
+// every storage byte is a literal integer byte with zero ABI padding.
+bool boundedLiteralElement(Type *T, const DataLayout &D, uint64_t &Bytes,
+                           unsigned Depth = 0) {
+  if (Depth == 4)
     return false;
-  uint64_t ElementBytes = 0;
-  Type *E = A->getElementType();
-  if (E->isArrayTy()) {
-    if (!boundedArray(E, D, ElementBytes, Depth + 1))
+  if (auto *A = dyn_cast<ArrayType>(T)) {
+    if (!A->getNumElements() || A->getNumElements() > ArrayBytes)
       return false;
-  } else {
-    if (!(E->isIntegerTy(8) || E->isIntegerTy(16) || E->isIntegerTy(32) ||
-          E->isIntegerTy(64)))
+    uint64_t ElementBytes = 0;
+    if (!boundedLiteralElement(A->getElementType(), D, ElementBytes, Depth + 1))
       return false;
-    ElementBytes = E->getIntegerBitWidth() / 8;
-    // Every storage byte must come from a literal, not integer ABI padding.
-    if (D.getTypeAllocSize(E) != ElementBytes)
+    if (!ElementBytes || A->getNumElements() > ArrayBytes / ElementBytes)
       return false;
+    Bytes = A->getNumElements() * ElementBytes;
+    return true;
   }
-  if (A->getNumElements() > ArrayBytes / ElementBytes)
+  if (auto *S = dyn_cast<StructType>(T)) {
+    if (S->isOpaque() || S->getNumElements() == 0 || S->getNumElements() > 16)
+      return false;
+    const StructLayout *SL = D.getStructLayout(S);
+    uint64_t Offset = 0;
+    for (unsigned I = 0; I != S->getNumElements(); ++I) {
+      if (SL->getElementOffset(I) != Offset)
+        return false;
+      uint64_t FieldBytes = 0;
+      if (!boundedLiteralElement(S->getElementType(I), D, FieldBytes,
+                                 Depth + 1))
+        return false;
+      if (!FieldBytes || FieldBytes > ArrayBytes - Offset)
+        return false;
+      Offset += FieldBytes;
+    }
+    if (D.getTypeAllocSize(S) != Offset)
+      return false;
+    Bytes = Offset;
+    return true;
+  }
+  if (!(T->isIntegerTy(8) || T->isIntegerTy(16) || T->isIntegerTy(32) ||
+        T->isIntegerTy(64)))
     return false;
-  Bytes = A->getNumElements() * ElementBytes;
+  uint64_t ElementBytes = T->getIntegerBitWidth() / 8;
+  // Every storage byte must come from a literal, not integer ABI padding.
+  if (D.getTypeAllocSize(T) != ElementBytes)
+    return false;
+  Bytes = ElementBytes;
   return true;
 }
 
 bool storageBytes(Type *T, const DataLayout &D, uint64_t &Bytes) {
   if (auto *S = dyn_cast<StructType>(T)) {
     if (S->isOpaque() || S->getNumElements() != 1 ||
-        !boundedArray(S->getElementType(0), D, Bytes))
+        !isa<ArrayType>(S->getElementType(0)) ||
+        !boundedLiteralElement(S->getElementType(0), D, Bytes, 0))
       return false;
     return D.getStructLayout(S)->getElementOffset(0) == 0 &&
            D.getTypeAllocSize(S) == Bytes;
   }
-  return boundedArray(T, D, Bytes);
+  if (!isa<ArrayType>(T))
+    return false;
+  return boundedLiteralElement(T, D, Bytes, 0);
 }
 
 bool storage(GlobalVariable &G, const DataLayout &D, uint64_t &Bytes) {
@@ -1288,7 +1323,7 @@ bool storage(GlobalVariable &G, const DataLayout &D, uint64_t &Bytes) {
   Constant *C = G.getInitializer();
   if (isa<StructType>(T))
     C = C->getAggregateElement(0u);
-  return C && literalArray(C);
+  return C && literalAggregate(C);
 }
 
 Constant *encode(Constant *C, uint8_t Key) {
@@ -1307,7 +1342,8 @@ Constant *encode(Constant *C, uint8_t Key) {
     return ConstantArray::get(A, Elements);
   }
   auto *S = cast<StructType>(C->getType());
-  Elements.push_back(encode(C->getAggregateElement(0u), Key));
+  for (unsigned I = 0; I != S->getNumElements(); ++I)
+    Elements.push_back(encode(C->getAggregateElement(I), Key));
   return ConstantStruct::get(S, Elements);
 }
 

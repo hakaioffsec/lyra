@@ -89,7 +89,20 @@ impl Exclusions {
     }
 
     pub(super) fn reason(&self, function: FunctionValue<'_>) -> Option<&'static str> {
-        if util::should_skip_function(&function)
+        self.reason_with_eh(function, false)
+    }
+
+    pub(super) fn reason_allowing_eh(&self, function: FunctionValue<'_>) -> Option<&'static str> {
+        self.reason_with_eh(function, true)
+    }
+
+    fn reason_with_eh(&self, function: FunctionValue<'_>, allow_eh: bool) -> Option<&'static str> {
+        let skipped = if allow_eh {
+            util::should_skip_function_allowing_eh(&function)
+        } else {
+            util::should_skip_function(&function)
+        };
+        if skipped
             || self.attributes.iter().any(|&kind| {
                 function
                     .get_enum_attribute(AttributeLoc::Function, kind)
