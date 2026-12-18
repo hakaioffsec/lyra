@@ -8615,4 +8615,491 @@ exit:
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn vm_tier30_hints_expect_and_memory_transfer_intrinsics_execute_exactly() {
+        let ir = r#"
+declare void @llvm.lifetime.start.p0(ptr nocapture)
+declare void @llvm.lifetime.end.p0(ptr nocapture)
+declare void @llvm.assume(i1)
+declare void @llvm.experimental.noalias.scope.decl(metadata)
+declare i32 @llvm.expect.i32(i32, i32)
+declare i32 @llvm.expect.with.probability.i32(i32, i32, double immarg)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg)
+
+define i32 @hints_and_mem(ptr noundef %src, i8 noundef %fill, i32 noundef %k) nounwind {
+entry:
+  %buf = alloca [16 x i8], align 8
+  call void @llvm.lifetime.start.p0(ptr nonnull %buf)
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %nz = icmp ne ptr %src, null
+  call void @llvm.assume(i1 %nz)
+  call void @llvm.assume(i1 true) [ "align"(ptr %src, i64 1) ]
+  call void @llvm.memset.p0.i64(ptr noundef writeonly align 1 %buf, i8 noundef %fill, i64 noundef 16, i1 noundef false)
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef align 1 %buf, ptr noundef align 1 %src, i64 noundef 8, i1 noundef false)
+  %dst_ov = getelementptr inbounds i8, ptr %buf, i64 4
+  call void @llvm.memmove.p0.p0.i64(ptr noundef align 1 %dst_ov, ptr noundef align 1 %buf, i64 noundef 8, i1 noundef false)
+  %p11 = getelementptr inbounds i8, ptr %buf, i64 11
+  %b0 = load i8, ptr %buf, align 1
+  %b11 = load i8, ptr %p11, align 1
+  %p15 = getelementptr inbounds i8, ptr %buf, i64 15
+  %b15 = load i8, ptr %p15, align 1
+  call void @llvm.lifetime.end.p0(ptr nonnull %buf)
+  %e1 = call i32 @llvm.expect.i32(i32 %k, i32 7)
+  %e2 = call i32 @llvm.expect.with.probability.i32(i32 %e1, i32 7, double 0.9)
+  %z0 = zext i8 %b0 to i32
+  %z11 = zext i8 %b11 to i32
+  %z15 = zext i8 %b15 to i32
+  %s1 = add i32 %z0, %z11
+  %s2 = xor i32 %s1, %z15
+  %out = add i32 %s2, %e2
+  ret i32 %out
+}
+
+!0 = !{!1}
+!1 = distinct !{!1, !2}
+!2 = distinct !{!2}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for (sup, div, keyed, nl, opq) in [
+            (false, false, true, false, true),
+            (true, true, true, true, true),
+        ] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                sup,
+                div,
+                keyed,
+                nl,
+                opq,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let obf_engine = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(*const u8, u8, i32) -> i32;
+                let ref_fn = plain_engine.get_function::<FnTy>("hints_and_mem").unwrap();
+                let obf_fn = obf_engine.get_function::<FnTy>("hints_and_mem").unwrap();
+                let src: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+                for &(fill, k) in &[(0u8, 0i32), (0xaa, 7), (0xff, -12345)] {
+                    assert_eq!(
+                        obf_fn.call(src.as_ptr(), fill, k),
+                        ref_fn.call(src.as_ptr(), fill, k)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier30_overflow_intrinsics_all_six_exact_boundaries() {
+        let ir = r#"
+declare {i64, i1} @llvm.uadd.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.usub.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)
+declare {i32, i1} @llvm.umul.with.overflow.i32(i32, i32)
+declare {i32, i1} @llvm.smul.with.overflow.i32(i32, i32)
+
+define i64 @check_overflows(i64 %a, i64 %b, ptr %flags_out) nounwind {
+entry:
+  %ua = call {i64, i1} @llvm.uadd.with.overflow.i64(i64 %a, i64 %b)
+  %ua_v = extractvalue {i64, i1} %ua, 0
+  %ua_f = extractvalue {i64, i1} %ua, 1
+  %us = call {i64, i1} @llvm.usub.with.overflow.i64(i64 %a, i64 %b)
+  %us_v = extractvalue {i64, i1} %us, 0
+  %us_f = extractvalue {i64, i1} %us, 1
+  %sa = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)
+  %sa_v = extractvalue {i64, i1} %sa, 0
+  %sa_f = extractvalue {i64, i1} %sa, 1
+  %ss = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)
+  %ss_v = extractvalue {i64, i1} %ss, 0
+  %ss_f = extractvalue {i64, i1} %ss, 1
+  %um = call {i64, i1} @llvm.umul.with.overflow.i64(i64 %a, i64 %b)
+  %um_v = extractvalue {i64, i1} %um, 0
+  %um_f = extractvalue {i64, i1} %um, 1
+  %sm = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
+  %sm_v = extractvalue {i64, i1} %sm, 0
+  %sm_f = extractvalue {i64, i1} %sm, 1
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %um32 = call {i32, i1} @llvm.umul.with.overflow.i32(i32 %a32, i32 %b32)
+  %um32_f = extractvalue {i32, i1} %um32, 1
+  %sm32 = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %a32, i32 %b32)
+  %sm32_f = extractvalue {i32, i1} %sm32, 1
+
+  %f0 = zext i1 %ua_f to i32
+  %f1 = shl i32 (zext i1 %us_f to i32), 1
+  %f2 = shl i32 (zext i1 %sa_f to i32), 2
+  %f3 = shl i32 (zext i1 %ss_f to i32), 3
+  %f4 = shl i32 (zext i1 %um_f to i32), 4
+  %f5 = shl i32 (zext i1 %sm_f to i32), 5
+  %f6 = shl i32 (zext i1 %um32_f to i32), 6
+  %f7 = shl i32 (zext i1 %sm32_f to i32), 7
+  %m01 = or i32 %f0, %f1
+  %m23 = or i32 %f2, %f3
+  %m45 = or i32 %f4, %f5
+  %m67 = or i32 %f6, %f7
+  %m03 = or i32 %m01, %m23
+  %m47 = or i32 %m45, %m67
+  %mask = or i32 %m03, %m47
+  store i32 %mask, ptr %flags_out, align 4
+
+  %x1 = xor i64 %ua_v, %us_v
+  %x2 = xor i64 %sa_v, %ss_v
+  %x3 = xor i64 %um_v, %sm_v
+  %out = xor i64 (xor i64 %x1, %x2), %x3
+  ret i64 %out
+}
+"#;
+        // Rewrite nested constant-expr-like shorthand cleanly in valid LLVM IR:
+        let ir = ir
+            .replace(
+                "%f1 = shl i32 (zext i1 %us_f to i32), 1",
+                "%z1 = zext i1 %us_f to i32\n  %f1 = shl i32 %z1, 1",
+            )
+            .replace(
+                "%f2 = shl i32 (zext i1 %sa_f to i32), 2",
+                "%z2 = zext i1 %sa_f to i32\n  %f2 = shl i32 %z2, 2",
+            )
+            .replace(
+                "%f3 = shl i32 (zext i1 %ss_f to i32), 3",
+                "%z3 = zext i1 %ss_f to i32\n  %f3 = shl i32 %z3, 3",
+            )
+            .replace(
+                "%f4 = shl i32 (zext i1 %um_f to i32), 4",
+                "%z4 = zext i1 %um_f to i32\n  %f4 = shl i32 %z4, 4",
+            )
+            .replace(
+                "%f5 = shl i32 (zext i1 %sm_f to i32), 5",
+                "%z5 = zext i1 %sm_f to i32\n  %f5 = shl i32 %z5, 5",
+            )
+            .replace(
+                "%f6 = shl i32 (zext i1 %um32_f to i32), 6",
+                "%z6 = zext i1 %um32_f to i32\n  %f6 = shl i32 %z6, 6",
+            )
+            .replace(
+                "%f7 = shl i32 (zext i1 %sm32_f to i32), 7",
+                "%z7 = zext i1 %sm32_f to i32\n  %f7 = shl i32 %z7, 7",
+            )
+            .replace(
+                "%out = xor i64 (xor i64 %x1, %x2), %x3",
+                "%x12 = xor i64 %x1, %x2\n  %out = xor i64 %x12, %x3",
+            );
+
+        let context = Context::create();
+        let plain_mod = parse(&context, &ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let cases: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (0, u64::MAX),
+            (u64::MAX, 0),
+            (0, i64::MIN as u64),
+            (i64::MIN as u64, 0),
+            (i64::MIN as u64, 1),
+            (i64::MIN as u64, u64::MAX), // INT64_MIN * -1 overflows signed!
+            (i64::MIN as u64, 2),
+            (i64::MIN as u64, i64::MIN as u64),
+            (i64::MAX as u64, 1),
+            (i64::MAX as u64, u64::MAX),
+            (i64::MAX as u64, 2),
+            (u64::MAX, 1),
+            (u64::MAX, u64::MAX),
+            (0xFFFF_FFFF, 0xFFFF_FFFF),
+            (1u64 << 32, 1u64 << 32),
+            (1u64 << 31, 1u64 << 32),
+            ((-(1i64 << 31)) as u64, 1u64 << 32), // -2^31 * 2^32 == INT64_MIN (no signed ov!)
+            ((-(1i64 << 31)) as u64, (-(1i64 << 32)) as u64), // +2^63 (signed ov!)
+            (0x1_0000_0001, 0xFFFF_FFFF),
+            (10, 1_844_674_407_370_955_161),
+            (10, 1_844_674_407_370_955_162),
+        ];
+
+        for (sup, div, keyed, nl, opq) in [
+            (false, false, true, false, true),
+            (true, true, true, true, true),
+        ] {
+            let mut obf_mod = parse(&context, &ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                sup,
+                div,
+                keyed,
+                nl,
+                opq,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let obf_engine = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u64, u64, *mut u32) -> u64;
+                let ref_fn = plain_engine
+                    .get_function::<FnTy>("check_overflows")
+                    .unwrap();
+                let obf_fn = obf_engine.get_function::<FnTy>("check_overflows").unwrap();
+                for &(a, b) in cases {
+                    let mut rf = 0u32;
+                    let mut of = 0u32;
+                    let rv = ref_fn.call(a, b, &mut rf);
+                    let ov = obf_fn.call(a, b, &mut of);
+                    assert_eq!((ov, of), (rv, rf), "mismatch for a={a:#x} b={b:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_tier30_flat_scalar_aggregates_args_ret_phi_select_aggcall_and_lowering() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+
+        let ir = r#"
+define internal [2 x i64] @helper_pair([2 x i64] %in, i64 %k) noinline nounwind "lyra.no_obfuscate" {
+entry:
+  %a = extractvalue [2 x i64] %in, 0
+  %b = extractvalue [2 x i64] %in, 1
+  %na = xor i64 %a, %k
+  %nb = add i64 %b, %na
+  %r0 = insertvalue [2 x i64] poison, i64 %na, 0
+  %r1 = insertvalue [2 x i64] %r0, i64 %nb, 1
+  ret [2 x i64] %r1
+}
+
+define [2 x i64] @agg_pipeline([2 x i64] %seed, i32 %n) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %cur = phi [2 x i64] [ %seed, %entry ], [ %next_agg, %loop ]
+  %done = icmp uge i32 %i, %n
+  br i1 %done, label %exit, label %body
+
+body:
+  %iz = zext i32 %i to i64
+  %step = call [2 x i64] @helper_pair([2 x i64] %cur, i64 %iz)
+  %s0 = extractvalue [2 x i64] %step, 0
+  %s1 = extractvalue [2 x i64] %step, 1
+  %odd = trunc i32 %i to i1
+  %alt0 = insertvalue [2 x i64] [i64 17, i64 29], i64 %s1, 0
+  %alt1 = insertvalue [2 x i64] %alt0, i64 %s0, 1
+  %next_agg = select i1 %odd, [2 x i64] %alt1, [2 x i64] %step
+  %ni = add i32 %i, 1
+  br label %loop
+
+exit:
+  ret [2 x i64] %cur
+}
+
+; Wrapper so C ABI call is simple across platforms for JIT verification.
+define i64 @call_agg_pipeline(i64 %a, i64 %b, i32 %n, ptr %out_hi) nounwind "lyra.no_obfuscate" {
+entry:
+  %s0 = insertvalue [2 x i64] poison, i64 %a, 0
+  %s1 = insertvalue [2 x i64] %s0, i64 %b, 1
+  %res = call [2 x i64] @agg_pipeline([2 x i64] %s1, i32 %n)
+  %r0 = extractvalue [2 x i64] %res, 0
+  %r1 = extractvalue [2 x i64] %res, 1
+  store i64 %r1, ptr %out_hi, align 8
+  ret i64 %r0
+}
+"#;
+        // Fix loop backedge predecessor label (%body, not %loop):
+        let ir = ir
+            .replace("[ %ni, %loop ]", "[ %ni, %body ]")
+            .replace("[ %next_agg, %loop ]", "[ %next_agg, %body ]");
+
+        let context = Context::create();
+        let plain_mod = parse(&context, &ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_engine = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for (sup, div, keyed, nl, opq) in [
+            (false, false, true, false, true),
+            (true, true, true, true, true),
+        ] {
+            let mut obf_mod = parse(&context, &ir);
+            util::set_native_test_target(&obf_mod);
+            let st = transform_with_all_options(
+                &mut obf_mod,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                sup,
+                div,
+                keyed,
+                nl,
+                opq,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1);
+            assert!(obf_mod.verify().is_ok());
+
+            let obf_engine = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u64, u64, u32, *mut u64) -> u64;
+                let ref_fn = plain_engine
+                    .get_function::<FnTy>("call_agg_pipeline")
+                    .unwrap();
+                let obf_fn = obf_engine
+                    .get_function::<FnTy>("call_agg_pipeline")
+                    .unwrap();
+                for &(a, b, n) in &[
+                    (0u64, 0u64, 0u32),
+                    (1, 2, 1),
+                    (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 5),
+                    (u64::MAX, 42, 8),
+                ] {
+                    let mut rhi = 0u64;
+                    let mut ohi = 0u64;
+                    let rlo = ref_fn.call(a, b, n, &mut rhi);
+                    let olo = obf_fn.call(a, b, n, &mut ohi);
+                    assert_eq!((olo, ohi), (rlo, rhi), "a={a:#x} b={b:#x} n={n}");
+                }
+            }
+        }
+
+        // Cross-target object lowering verification (Linux x86-64 + Windows MSVC x86-64).
+        for (triple_str, dl) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+        ] {
+            let targeted_ir =
+                format!("target triple = \"{triple_str}\"\ntarget datalayout = \"{dl}\"\n{ir}");
+            let mut m = parse(&context, &targeted_ir);
+            let st = transform_with_all_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "{triple_str}");
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn vm_tier30_unsupported_aggregates_and_non_as0_memcpy_stay_untouched() {
+        let cases = [
+            // Nested struct aggregate (>1 level)
+            r#"define i32 @nested({ { i32, i32 }, i32 } %a) {
+                %inner = extractvalue { { i32, i32 }, i32 } %a, 0
+                %v = extractvalue { i32, i32 } %inner, 0
+                %x = add i32 %v, 1
+                %y = xor i32 %x, 3
+                ret i32 %y
+            }"#,
+            // >4 fields
+            r#"define i32 @five({ i32, i32, i32, i32, i32 } %a) {
+                %v = extractvalue { i32, i32, i32, i32, i32 } %a, 0
+                %x = add i32 %v, 1
+                %y = xor i32 %x, 3
+                ret i32 %y
+            }"#,
+            // Floating-point aggregate element
+            r#"define i64 @fp_agg({ double, i64 } %a) {
+                %v = extractvalue { double, i64 } %a, 1
+                %x = add i64 %v, 1
+                %y = xor i64 %x, 3
+                ret i64 %y
+            }"#,
+            // Aggregate load (not flat SSA scalarization)
+            r#"define i64 @agg_load(ptr %p) {
+                %a = load [2 x i64], ptr %p, align 8
+                %v = extractvalue [2 x i64] %a, 0
+                %x = add i64 %v, 1
+                %y = xor i64 %x, 3
+                ret i64 %y
+            }"#,
+            // Non-AS0 memcpy
+            r#"declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1 immarg)
+            define i32 @as1_memcpy(ptr addrspace(1) %d, ptr %s, i32 %x) {
+                call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) %d, ptr %s, i64 4, i1 false)
+                %a = add i32 %x, 1
+                %b = xor i32 %a, 2
+                ret i32 %b
+            }"#,
+        ];
+        let context = Context::create();
+        for src in cases {
+            let mut m = parse(&context, src);
+            util::set_native_test_target(&m);
+            let before = m.print_to_string();
+            let st = transform_with_all_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 0, "{src}");
+            assert_eq!(m.print_to_string(), before, "{src}");
+        }
+    }
 }

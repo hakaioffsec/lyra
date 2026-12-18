@@ -3,6 +3,7 @@
 
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -101,6 +102,40 @@ bool safeType(Type *T) {
   if (auto *P = dyn_cast<PointerType>(T))
     return P->getAddressSpace() == 0;
   return false;
+}
+
+bool safeFlatAggregateType(Type *T) {
+  if (auto *S = dyn_cast<StructType>(T)) {
+    if (S->isOpaque() || S->getNumElements() == 0 || S->getNumElements() > 4)
+      return false;
+    for (unsigned I = 0; I != S->getNumElements(); ++I)
+      if (!safeType(S->getElementType(I)))
+        return false;
+    return true;
+  }
+  if (auto *A = dyn_cast<ArrayType>(T)) {
+    return A->getNumElements() >= 1 && A->getNumElements() <= 4 &&
+           safeType(A->getElementType());
+  }
+  return false;
+}
+
+unsigned aggNumElements(Type *T) {
+  if (auto *S = dyn_cast<StructType>(T))
+    return S->getNumElements();
+  return static_cast<unsigned>(cast<ArrayType>(T)->getNumElements());
+}
+
+Type *aggElementType(Type *T, unsigned Idx) {
+  if (auto *S = dyn_cast<StructType>(T))
+    return S->getElementType(Idx);
+  return cast<ArrayType>(T)->getElementType();
+}
+
+unsigned aggFlatCount(Type *T) {
+  if (T->isVoidTy())
+    return 0;
+  return safeFlatAggregateType(T) ? aggNumElements(T) : 1;
 }
 
 bool unsafeCC(CallingConv::ID CC) {
@@ -232,12 +267,104 @@ bool lyraPureScalarBarrier(const CallInst &C) {
   return C.doesNotAccessMemory() && C.doesNotThrow();
 }
 
+bool isIgnorableHintIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  if (!F || !C.getType()->isVoidTy())
+    return false;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  return ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end ||
+         ID == Intrinsic::assume ||
+         ID == Intrinsic::experimental_noalias_scope_decl;
+}
+
+bool isTransparentExpectIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  if (!F || F->getFunctionType() != C.getFunctionType() ||
+      !safeType(C.getType()))
+    return false;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  if (ID == Intrinsic::expect && C.arg_size() == 2 &&
+      C.getArgOperand(0)->getType() == C.getType())
+    return true;
+  if (ID == Intrinsic::expect_with_probability && C.arg_size() == 3 &&
+      C.getArgOperand(0)->getType() == C.getType())
+    return true;
+  return false;
+}
+
+Intrinsic::ID memoryTransferIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  if (!F || F->getAddressSpace() != 0 || !C.getType()->isVoidTy() ||
+      F->getFunctionType() != C.getFunctionType() || C.arg_size() != 4 ||
+      C.hasOperandBundles() || C.isMustTailCall() ||
+      unsafeCC(C.getCallingConv()) || unsafeAttributes(C.getAttributes()))
+    return Intrinsic::not_intrinsic;
+  if (!C.getArgOperand(3)->getType()->isIntegerTy(1) ||
+      !isa<ConstantInt>(C.getArgOperand(3)))
+    return Intrinsic::not_intrinsic;
+  Type *DstTy = C.getArgOperand(0)->getType();
+  Type *LenTy = C.getArgOperand(2)->getType();
+  if (!DstTy->isPointerTy() || DstTy->getPointerAddressSpace() != 0 ||
+      !(LenTy->isIntegerTy(32) || LenTy->isIntegerTy(64)))
+    return Intrinsic::not_intrinsic;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  switch (ID) {
+  case Intrinsic::memcpy:
+  case Intrinsic::memmove: {
+    Type *SrcTy = C.getArgOperand(1)->getType();
+    if (!SrcTy->isPointerTy() || SrcTy->getPointerAddressSpace() != 0)
+      return Intrinsic::not_intrinsic;
+    return ID;
+  }
+  case Intrinsic::memset:
+    if (!C.getArgOperand(1)->getType()->isIntegerTy(8))
+      return Intrinsic::not_intrinsic;
+    return ID;
+  default:
+    return Intrinsic::not_intrinsic;
+  }
+}
+
+Intrinsic::ID overflowIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  if (!F || F->getAddressSpace() != 0 ||
+      F->getFunctionType() != C.getFunctionType() || C.arg_size() != 2 ||
+      C.hasOperandBundles())
+    return Intrinsic::not_intrinsic;
+  const auto *ST = dyn_cast<StructType>(C.getType());
+  if (!ST || ST->isOpaque() || ST->getNumElements() != 2 ||
+      !ST->getElementType(1)->isIntegerTy(1))
+    return Intrinsic::not_intrinsic;
+  const auto *ITy = dyn_cast<IntegerType>(ST->getElementType(0));
+  if (!ITy || C.getArgOperand(0)->getType() != ITy ||
+      C.getArgOperand(1)->getType() != ITy)
+    return Intrinsic::not_intrinsic;
+  unsigned W = ITy->getBitWidth();
+  if (W < 1 || W > 64)
+    return Intrinsic::not_intrinsic;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  switch (ID) {
+  case Intrinsic::uadd_with_overflow:
+  case Intrinsic::usub_with_overflow:
+  case Intrinsic::sadd_with_overflow:
+  case Intrinsic::ssub_with_overflow:
+    return ID;
+  case Intrinsic::umul_with_overflow:
+  case Intrinsic::smul_with_overflow:
+    return (W <= 32 || W == 64) ? ID : Intrinsic::not_intrinsic;
+  default:
+    return Intrinsic::not_intrinsic;
+  }
+}
+
 bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
   const auto *C = dyn_cast<CallInst>(&I);
   if (!C)
     return false;
   if (lyraPureScalarBarrier(*C))
     return Operand == C->getCalledOperandUse().getOperandNo();
+  if (memoryTransferIntrinsic(*C) != Intrinsic::not_intrinsic)
+    return Operand == C->getCalledOperandUse().getOperandNo() || Operand == 3;
   Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
   if (ID == Intrinsic::not_intrinsic)
     return false;
@@ -256,7 +383,9 @@ bool unsafeCall(const CallInst &C, bool AllowPureBarrier) {
     return true;
   const Function *F = directCallee(C);
   if (F && ((F->isIntrinsic() &&
-             scalarIntegerIntrinsic(C) == Intrinsic::not_intrinsic) ||
+             scalarIntegerIntrinsic(C) == Intrinsic::not_intrinsic &&
+             (!AllowPureBarrier ||
+              memoryTransferIntrinsic(C) == Intrinsic::not_intrinsic)) ||
             F->isVarArg() || F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
     return true;
@@ -274,7 +403,7 @@ bool unsafeCall(const CallInst &C, bool AllowPureBarrier) {
 AttributeList callAttributes(const CallInst &C) {
   AttributeList A = C.getAttributes();
   const Function *F = directCallee(C);
-  if (!F)
+  if (!F || F->isIntrinsic())
     return A;
   auto Inherit = [&](unsigned Index, AttributeSet Source) {
     AttributeSet Existing = A.getAttributes(Index);
@@ -678,8 +807,8 @@ struct Pool {
   unsigned Count = 0;
 };
 enum class Kind {
-  Operation, Copy, CopyJump, Copy2, Copy2Jump, Copy3, Copy3Jump, Jump, Branch,
-  SwitchCase, SwitchCasePf, SwitchDense, Return, Unreachable,
+  Operation, AggCall, Copy, CopyJump, Copy2, Copy2Jump, Copy3, Copy3Jump, Jump,
+  Branch, SwitchCase, SwitchCasePf, SwitchDense, Return, Unreachable,
   SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore, SuperLoadImm,
   SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
   SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet
@@ -806,9 +935,19 @@ struct SwitchPfEntry {
   unsigned Width = 0;
 };
 
+struct NormalizedAggInfo {
+  SmallPtrSet<const Instruction *, 8> ArgExtractSet;
+  SmallPtrSet<const Instruction *, 32> GlueSkipped;
+  DenseMap<const ReturnInst *, SmallVector<Value *, 4>> RetFields;
+  DenseMap<const CallInst *, SmallVector<Value *, 4>> AggCallRetSlots;
+  DenseMap<const CallInst *, SmallVector<SmallVector<Value *, 4>, 8>>
+      AggCallArgSlots;
+};
+
 struct Plan {
   Function &F;
   StringRef Name;
+  const NormalizedAggInfo *AggInfo = nullptr;
   bool EnableHandlerDiversify = false;
   SmallPtrSet<const Value *, 32> Defined;
   SmallPtrSet<const BasicBlock *, 32> LoopBlocks;
@@ -822,6 +961,7 @@ struct Plan {
   DenseMap<PHINode *, Register> Scratch;
   SmallVector<Constant *, 32> Constants;
   SmallVector<AllocaInst *, 8> Allocas;
+  SmallVector<ExtractValueInst *, 8> ArgExtracts;
   std::vector<Handler> Handlers;
   std::vector<Record> Records;
   SmallVector<uint8_t, 64> RecordDepth;
@@ -900,8 +1040,9 @@ struct Plan {
                 bool EnableKeyedBytecode = false,
                 bool EnableHandlerNonlinear = false,
                 bool EnableOpaqueDispatch = false,
-                StringRef Name = StringRef())
-      : F(F), Name(Name.empty() ? F.getName() : Name),
+                StringRef Name = StringRef(),
+                const NormalizedAggInfo *AggInfo = nullptr)
+      : F(F), Name(Name.empty() ? F.getName() : Name), AggInfo(AggInfo),
         EnableHandlerDiversify(EnableHandlerDiversify),
         EnableKeyedBytecode(EnableKeyedBytecode),
         EnableHandlerNonlinear(EnableHandlerNonlinear),
@@ -931,7 +1072,8 @@ struct Plan {
         for (const Instruction &I : BB) {
           if (DeadSkipped.contains(&I) || I.isTerminator() ||
               I.mayHaveSideEffects() || I.mayReadOrWriteMemory() ||
-              isa<AllocaInst, PHINode, CallInst>(&I))
+              isa<AllocaInst, PHINode, CallInst>(&I) ||
+              (AggInfo && AggInfo->GlueSkipped.contains(&I)))
             continue;
           bool AllUsersDead = true;
           for (const User *U : I.users()) {
@@ -1033,7 +1175,7 @@ struct Plan {
       if (Old.K == K && Old.Ty == T && Old.Ty2 == T2 && Old.Ty3 == T3 &&
           Old.CubicICmp == CubicICmp &&
           Old.CheckIntegrity == CheckIntegrity && Old.InLoop == InLoop &&
-          (K != Kind::Operation ||
+          ((K != Kind::Operation && K != Kind::AggCall) ||
            (!Old.DiversifyFirst &&
             sameOperation(*Old.Source, *I, FoldConstICmp))))
         return H;
@@ -1342,6 +1484,29 @@ struct Plan {
             AddUse(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
+      case Kind::AggCall: {
+        unsigned DstCount = aggFlatCount(H.Source->getType());
+        if (safeFlatAggregateType(H.Source->getType())) {
+          for (unsigned K = 0; K != DstCount; ++K)
+            SetDef(aggElementType(H.Source->getType(), K), R.Words[1 + K]);
+        } else if (DstCount == 1) {
+          SetDef(H.Source->getType(), R.Words[1]);
+        }
+        unsigned WordPos = 1 + DstCount;
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
+          if (fixedIntrinsicOperand(*H.Source, O))
+            continue;
+          Type *OpTy = H.Source->getOperand(O)->getType();
+          if (safeFlatAggregateType(OpTy)) {
+            for (unsigned K = 0; K != aggNumElements(OpTy); ++K)
+              AddUse(aggElementType(OpTy, K), R.Words[WordPos++]);
+          } else {
+            AddUse(OpTy, R.Words[WordPos++]);
+          }
+        }
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
+        break;
+      }
       case Kind::Copy:
         SetDef(H.Ty, R.Words[1]);
         AddUse(H.Ty, R.Words[2]);
@@ -1405,8 +1570,12 @@ struct Plan {
           Succs[RIdx].push_back(R.Words[5 + K]);
         break;
       case Kind::Return:
-        if (!H.Ty->isVoidTy())
+        if (safeFlatAggregateType(H.Ty)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            AddUse(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else if (!H.Ty->isVoidTy()) {
           AddUse(H.Ty, R.Words[2]);
+        }
         break;
       case Kind::Unreachable:
         break;
@@ -1432,12 +1601,19 @@ struct Plan {
         }
       }
       for (Argument &A : F.args()) {
+        if (safeFlatAggregateType(A.getType()))
+          continue;
         Register Reg = Registers.lookup(&A);
         if (Reg.Pool == PoolIdx)
           IsPinned.set(Reg.Index);
       }
       for (AllocaInst *Al : Allocas) {
         Register Reg = Registers.lookup(Al);
+        if (Reg.Pool == PoolIdx)
+          IsPinned.set(Reg.Index);
+      }
+      for (ExtractValueInst *AE : ArgExtracts) {
+        Register Reg = Registers.lookup(AE);
         if (Reg.Pool == PoolIdx)
           IsPinned.set(Reg.Index);
       }
@@ -1731,6 +1907,33 @@ struct Plan {
             R.Words[2 + O] =
                 MapSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
         break;
+      case Kind::AggCall: {
+        unsigned DstCount = aggFlatCount(H.Source->getType());
+        if (safeFlatAggregateType(H.Source->getType())) {
+          for (unsigned K = 0; K != DstCount; ++K)
+            R.Words[1 + K] =
+                MapSlot(aggElementType(H.Source->getType(), K), R.Words[1 + K]);
+        } else if (DstCount == 1) {
+          R.Words[1] = MapSlot(H.Source->getType(), R.Words[1]);
+        }
+        unsigned WordPos = 1 + DstCount;
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
+          if (fixedIntrinsicOperand(*H.Source, O))
+            continue;
+          Type *OpTy = H.Source->getOperand(O)->getType();
+          if (safeFlatAggregateType(OpTy)) {
+            for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
+              R.Words[WordPos] =
+                  MapSlot(aggElementType(OpTy, K), R.Words[WordPos]);
+              ++WordPos;
+            }
+          } else {
+            R.Words[WordPos] = MapSlot(OpTy, R.Words[WordPos]);
+            ++WordPos;
+          }
+        }
+        break;
+      }
       case Kind::Copy:
       case Kind::CopyJump:
         R.Words[1] = MapSlot(H.Ty, R.Words[1]);
@@ -1764,8 +1967,12 @@ struct Plan {
         R.Words[2] = MapSlot(H.Ty, R.Words[2]);
         break;
       case Kind::Return:
-        if (!H.Ty->isVoidTy())
+        if (safeFlatAggregateType(H.Ty)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            R.Words[2 + K] = MapSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else if (!H.Ty->isVoidTy()) {
           R.Words[2] = MapSlot(H.Ty, R.Words[2]);
+        }
         break;
       }
     }
@@ -1854,7 +2061,8 @@ struct Plan {
              K == Kind::SuperStore || K == Kind::SuperLoadImm ||
              K == Kind::SuperStoreImm || K == Kind::SuperGepCast ||
              K == Kind::SuperMemPostInc || K == Kind::Operation ||
-             K == Kind::Copy || K == Kind::Copy2 || K == Kind::Copy3;
+             K == Kind::AggCall || K == Kind::Copy || K == Kind::Copy2 ||
+             K == Kind::Copy3;
     };
     std::vector<bool> RemoveRec(NumRecs, false);
     bool PrevFallsThrough = false;
@@ -3237,13 +3445,16 @@ struct Plan {
     const DataLayout &DL = F.getDataLayout();
     SmallPtrSet<const Metadata *, 32> MetadataSeen;
     for (Argument &A : F.args()) {
-      if (!safeType(A.getType()))
+      if (safeType(A.getType())) {
+        reg(&A);
+        if (Failure != Success)
+          return Failure;
+      } else if (!safeFlatAggregateType(A.getType())) {
         return UnsupportedType;
-      reg(&A);
-      if (Failure != Success)
-        return Failure;
+      }
     }
-    if (!F.getReturnType()->isVoidTy() && !safeType(F.getReturnType()))
+    if (!F.getReturnType()->isVoidTy() && !safeType(F.getReturnType()) &&
+        !safeFlatAggregateType(F.getReturnType()))
       return UnsupportedType;
 
     // Allocate all definitions first, so backedges and forward references have
@@ -3258,6 +3469,96 @@ struct Plan {
       for (Instruction &I : BB) {
         if (DeadSkipped.contains(&I))
           continue;
+        if (AggInfo && AggInfo->GlueSkipped.contains(&I)) {
+          if (isa<ExtractValueInst>(&I)) {
+            if (!safeType(I.getType()))
+              return UnsupportedType;
+            reg(&I);
+            if (Failure != Success)
+              return Failure;
+          }
+          continue;
+        }
+        if (AggInfo && AggInfo->ArgExtractSet.contains(&I)) {
+          if (!safeType(I.getType()))
+            return UnsupportedType;
+          reg(&I);
+          if (Failure != Success)
+            return Failure;
+          ArgExtracts.push_back(cast<ExtractValueInst>(&I));
+          continue;
+        }
+        if (auto *C = dyn_cast<CallInst>(&I);
+            C && AggInfo &&
+            (AggInfo->AggCallArgSlots.count(C) ||
+             AggInfo->AggCallRetSlots.count(C))) {
+          if (unsafeCall(*C, EnableOpaqueDispatch))
+            return UnsupportedInstruction;
+          MetadataList MD;
+          I.getAllMetadataOtherThanDebugLoc(MD);
+          for (const auto &M : MD)
+            if (!safeMetadata(M.second, DL, MetadataSeen))
+              return UnsupportedInstruction;
+          if (!C->getType()->isVoidTy() && !safeFlatAggregateType(C->getType())) {
+            if (!safeType(C->getType()))
+              return UnsupportedType;
+            reg(&I);
+            if (Failure != Success)
+              return Failure;
+          }
+          unsigned FlatWords = 1 + aggFlatCount(C->getType());
+          auto ArgIt = AggInfo->AggCallArgSlots.find(C);
+          if (ArgIt == AggInfo->AggCallArgSlots.end() ||
+              ArgIt->second.size() != C->getNumOperands())
+            return UnsupportedType;
+          for (unsigned O = 0; O != C->getNumOperands(); ++O) {
+            if (fixedIntrinsicOperand(*C, O))
+              continue;
+            const auto &Comps = ArgIt->second[O];
+            if (Comps.empty() || FlatWords + Comps.size() > RecordWords)
+              return UnsupportedInstruction;
+            FlatWords += static_cast<unsigned>(Comps.size());
+            for (Value *V : Comps) {
+              if (!safeType(V->getType()))
+                return UnsupportedType;
+              if (auto *KC = dyn_cast<Constant>(V)) {
+                SmallPtrSet<const Constant *, 16> Seen;
+                if (!safeConstant(KC, DL, Seen))
+                  return UnsupportedInstruction;
+              } else if (!isa<Argument, Instruction>(V)) {
+                return UnsupportedInstruction;
+              }
+            }
+          }
+          continue;
+        }
+        if (auto *Ret = dyn_cast<ReturnInst>(&I);
+            Ret && Ret->getReturnValue() &&
+            safeFlatAggregateType(F.getReturnType())) {
+          MetadataList MD;
+          I.getAllMetadataOtherThanDebugLoc(MD);
+          for (const auto &M : MD)
+            if (!safeMetadata(M.second, DL, MetadataSeen))
+              return UnsupportedInstruction;
+          if (!AggInfo)
+            return UnsupportedType;
+          auto RetIt = AggInfo->RetFields.find(Ret);
+          if (RetIt == AggInfo->RetFields.end() ||
+              RetIt->second.size() != aggNumElements(F.getReturnType()))
+            return UnsupportedType;
+          for (Value *V : RetIt->second) {
+            if (!safeType(V->getType()))
+              return UnsupportedType;
+            if (auto *KC = dyn_cast<Constant>(V)) {
+              SmallPtrSet<const Constant *, 16> Seen;
+              if (!safeConstant(KC, DL, Seen))
+                return UnsupportedInstruction;
+            } else if (!isa<Argument, Instruction>(V)) {
+              return UnsupportedInstruction;
+            }
+          }
+          continue;
+        }
         if (!I.getType()->isVoidTy()) {
           if (!safeType(I.getType()))
             return UnsupportedType;
@@ -3500,6 +3801,8 @@ struct Plan {
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
         if (isa<PHINode, AllocaInst>(I) || DeadSkipped.contains(&I) ||
+            (AggInfo && (AggInfo->ArgExtractSet.contains(&I) ||
+                         AggInfo->GlueSkipped.contains(&I))) ||
             FusionSeconds.contains(&I) || FusionSkipped.contains(&I) ||
             DagSkipped.contains(&I) || LoadBranchSkipped.contains(&I) ||
             MemPostIncSkipped.contains(&I))
@@ -3751,8 +4054,37 @@ struct Plan {
           }
         } else if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
           unsigned R = append(handler(Kind::Return, nullptr, F.getReturnType()));
-          if (Value *V = Ret->getReturnValue())
-            Records[R].Words[2] = reg(V).Index;
+          if (Value *V = Ret->getReturnValue()) {
+            if (safeFlatAggregateType(F.getReturnType())) {
+              const auto &Fields = AggInfo->RetFields.find(Ret)->second;
+              for (unsigned K = 0; K != Fields.size(); ++K)
+                Records[R].Words[2 + K] = reg(Fields[K]).Index;
+            } else {
+              Records[R].Words[2] = reg(V).Index;
+            }
+          }
+        } else if (auto *AC = dyn_cast<CallInst>(&I);
+                   AC && AggInfo &&
+                   (AggInfo->AggCallArgSlots.count(AC) ||
+                    AggInfo->AggCallRetSlots.count(AC))) {
+          unsigned HIdx = handler(Kind::AggCall, AC);
+          unsigned R = append(HIdx);
+          unsigned DstCount = aggFlatCount(AC->getType());
+          if (safeFlatAggregateType(AC->getType())) {
+            const auto &Slots = AggInfo->AggCallRetSlots.find(AC)->second;
+            for (unsigned K = 0; K != DstCount; ++K)
+              Records[R].Words[1 + K] = reg(Slots[K]).Index;
+          } else if (DstCount == 1) {
+            Records[R].Words[1] = reg(AC).Index;
+          }
+          unsigned WordPos = 1 + DstCount;
+          const auto &ArgSlots = AggInfo->AggCallArgSlots.find(AC)->second;
+          for (unsigned O = 0; O != AC->getNumOperands(); ++O) {
+            if (fixedIntrinsicOperand(*AC, O))
+              continue;
+            for (Value *SV : ArgSlots[O])
+              Records[R].Words[WordPos++] = reg(SV).Index;
+          }
         } else if (isa<UnreachableInst>(I)) {
           append(handler(Kind::Unreachable));
         } else {
@@ -3985,6 +4317,39 @@ struct Plan {
         if (N + 1 == Records.size())
           return false;
         break;
+      case Kind::AggCall: {
+        unsigned DstCount = aggFlatCount(H.Source->getType());
+        if (1 + DstCount > RecordWords)
+          return false;
+        if (safeFlatAggregateType(H.Source->getType())) {
+          for (unsigned K = 0; K != DstCount; ++K)
+            if (!ValidReg(aggElementType(H.Source->getType(), K),
+                          R.Words[1 + K]))
+              return false;
+        } else if (DstCount == 1) {
+          if (!ValidReg(H.Source->getType(), R.Words[1]))
+            return false;
+        }
+        unsigned WordPos = 1 + DstCount;
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
+          if (fixedIntrinsicOperand(*H.Source, O))
+            continue;
+          Type *OpTy = H.Source->getOperand(O)->getType();
+          if (safeFlatAggregateType(OpTy)) {
+            for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
+              if (WordPos >= RecordWords ||
+                  !ValidReg(aggElementType(OpTy, K), R.Words[WordPos++]))
+                return false;
+            }
+          } else {
+            if (WordPos >= RecordWords || !ValidReg(OpTy, R.Words[WordPos++]))
+              return false;
+          }
+        }
+        if (N + 1 == Records.size())
+          return false;
+        break;
+      }
       case Kind::Copy:
         if (!ValidReg(H.Ty, R.Words[1]) || !ValidReg(H.Ty, R.Words[2]) ||
             N + 1 == Records.size())
@@ -4061,8 +4426,13 @@ struct Plan {
         break;
       }
       case Kind::Return:
-        if (!H.Ty->isVoidTy() && !ValidReg(H.Ty, R.Words[2]))
+        if (safeFlatAggregateType(H.Ty)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            if (!ValidReg(aggElementType(H.Ty, K), R.Words[2 + K]))
+              return false;
+        } else if (!H.Ty->isVoidTy() && !ValidReg(H.Ty, R.Words[2])) {
           return false;
+        }
         break;
       case Kind::Unreachable:
         break;
@@ -4784,6 +5154,33 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             R.Words[2 + O] =
                 PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
         break;
+      case Kind::AggCall: {
+        unsigned DstCount = aggFlatCount(H.Source->getType());
+        if (safeFlatAggregateType(H.Source->getType())) {
+          for (unsigned K = 0; K != DstCount; ++K)
+            R.Words[1 + K] = PermuteSlot(
+                aggElementType(H.Source->getType(), K), R.Words[1 + K]);
+        } else if (DstCount == 1) {
+          R.Words[1] = PermuteSlot(H.Source->getType(), R.Words[1]);
+        }
+        unsigned WordPos = 1 + DstCount;
+        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
+          if (fixedIntrinsicOperand(*H.Source, O))
+            continue;
+          Type *OpTy = H.Source->getOperand(O)->getType();
+          if (safeFlatAggregateType(OpTy)) {
+            for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
+              R.Words[WordPos] =
+                  PermuteSlot(aggElementType(OpTy, K), R.Words[WordPos]);
+              ++WordPos;
+            }
+          } else {
+            R.Words[WordPos] = PermuteSlot(OpTy, R.Words[WordPos]);
+            ++WordPos;
+          }
+        }
+        break;
+      }
       case Kind::Copy:
         R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
         R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
@@ -4857,8 +5254,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           R.Words[5 + K] = EncodePhysPc(LogToPhys[R.Words[5 + K]]);
         break;
       case Kind::Return:
-        if (!H.Ty->isVoidTy())
+        if (safeFlatAggregateType(H.Ty)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            R.Words[2 + K] =
+                PermuteSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else if (!H.Ty->isVoidTy()) {
           R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        }
         break;
       case Kind::Unreachable:
         break;
@@ -4892,7 +5294,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
            H.K == Kind::SuperStore || H.K == Kind::SuperLoadImm ||
            H.K == Kind::SuperStoreImm || H.K == Kind::SuperGepCast ||
            H.K == Kind::SuperMemPostInc || H.K == Kind::Operation ||
-           H.K == Kind::Copy || H.K == Kind::Copy2 || H.K == Kind::Copy3);
+           H.K == Kind::AggCall || H.K == Kind::Copy || H.K == Kind::Copy2 ||
+           H.K == Kind::Copy3);
       uint32_t NextEnc =
           H.K == Kind::CopyJump
               ? R.Words[3]
@@ -5105,16 +5508,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
     }
     Value *Salt = RegKeyVal;
+    auto MixSaltInt = [&](Value *IntVal) {
+      Value *Frz = B.CreateFreeze(IntVal, "vm.rm.arg.frz");
+      Value *Ext = B.CreateZExtOrTrunc(Frz, I64, "vm.rm.arg.ext");
+      Value *Mixed = B.CreateXor(Salt, Ext, "vm.rm.salt.xor");
+      Value *Prod = B.CreateMul(Mixed, ConstantInt::get(I64, RegMixMul64),
+                                "vm.rm.salt.mul");
+      Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
+                                "vm.rm.salt.shr");
+      Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
+    };
     for (Argument &A : F.args()) {
       if (A.getType()->isIntegerTy()) {
-        Value *Frz = B.CreateFreeze(T.getArg(A.getArgNo()), "vm.rm.arg.frz");
-        Value *Ext = B.CreateZExtOrTrunc(Frz, I64, "vm.rm.arg.ext");
-        Value *Mixed = B.CreateXor(Salt, Ext, "vm.rm.salt.xor");
-        Value *Prod = B.CreateMul(Mixed, ConstantInt::get(I64, RegMixMul64),
-                                  "vm.rm.salt.mul");
-        Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
-                                  "vm.rm.salt.shr");
-        Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
+        MixSaltInt(T.getArg(A.getArgNo()));
+      } else if (safeFlatAggregateType(A.getType())) {
+        for (unsigned I = 0; I != aggNumElements(A.getType()); ++I) {
+          if (aggElementType(A.getType(), I)->isIntegerTy()) {
+            Value *Elem = B.CreateExtractValue(T.getArg(A.getArgNo()), {I},
+                                               "vm.rm.aarg");
+            MixSaltInt(Elem);
+          }
+        }
       }
     }
     RegSaltVal = Salt;
@@ -7440,7 +7854,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
   }
   for (Argument &A : F.args())
-    Initialize(&A, T.getArg(A.getArgNo()));
+    if (!safeFlatAggregateType(A.getType()))
+      Initialize(&A, T.getArg(A.getArgNo()));
+  for (ExtractValueInst *AE : P.ArgExtracts) {
+    auto *Arg = cast<Argument>(AE->getAggregateOperand());
+    Value *Field = B.CreateExtractValue(T.getArg(Arg->getArgNo()),
+                                        AE->getIndices(), "vm.arg.ext");
+    Initialize(AE, Field);
+  }
   for (size_t I = 0; I != P.Allocas.size(); ++I)
     Initialize(P.Allocas[I], ClonedAllocas[I]);
   SmallVector<Constant *, 32> OrderedConstants(P.Constants.begin(),
@@ -8718,6 +9139,51 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Next = FallthroughNext();
       break;
     }
+    case Kind::AggCall: {
+      Instruction *Clone = H.Source->clone();
+      Clone->setDebugLoc(DebugLoc());
+      Clone->dropDbgRecords();
+      auto *Call = cast<CallInst>(Clone);
+      unsigned DstCount = aggFlatCount(Call->getType());
+      unsigned WordPos = 1 + DstCount;
+      for (unsigned O = 0; O != Call->getNumOperands(); ++O) {
+        if (fixedOperand(*H.Source, O))
+          continue;
+        Type *OpTy = H.Source->getOperand(O)->getType();
+        if (safeFlatAggregateType(OpTy)) {
+          Value *Agg = PoisonValue::get(OpTy);
+          for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
+            Value *FV = ReadReg(aggElementType(OpTy, K), Field(WordPos++));
+            Agg = B.CreateInsertValue(Agg, FV, {K}, "vm.acall.arg");
+          }
+          Call->setOperand(O, Agg);
+        } else {
+          Call->setOperand(O, ReadReg(OpTy, Field(WordPos++)));
+        }
+      }
+      Call->setAttributes(callAttributes(cast<CallInst>(*H.Source)));
+      if (Call->getTailCallKind() == CallInst::TCK_Tail)
+        Call->setTailCallKind(CallInst::TCK_None);
+      B.Insert(Call);
+      if (Call->getType()->isVoidTy()) {
+        Next = FallthroughNext();
+      } else if (safeFlatAggregateType(Call->getType())) {
+        unsigned N = aggNumElements(Call->getType());
+        for (unsigned K = 0; K + 1 < N; ++K) {
+          Value *FV = B.CreateExtractValue(Call, {K}, "vm.acall.ret");
+          WriteRegCore(aggElementType(Call->getType(), K), Field(1 + K), FV,
+                       /*IsInit=*/false);
+        }
+        Value *LastFV = B.CreateExtractValue(Call, {N - 1}, "vm.acall.ret");
+        if (!WriteReg(aggElementType(Call->getType(), N - 1), Field(1 + N - 1),
+                      LastFV))
+          Next = FallthroughNext();
+      } else {
+        if (!WriteReg(Call->getType(), Field(1), Call))
+          Next = FallthroughNext();
+      }
+      break;
+    }
     case Kind::Copy: {
       if (IsAffType(H.Ty)) {
         auto [SV, SB] = ReadAff(H.Ty, Field(2));
@@ -8923,6 +9389,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::Return: {
+      if (safeFlatAggregateType(H.Ty)) {
+        Value *Agg = PoisonValue::get(H.Ty);
+        Value *RetDelta = UseRegMask ? EmitTagDelta() : nullptr;
+        bool AppliedTag = false;
+        for (unsigned I = 0; I != aggNumElements(H.Ty); ++I) {
+          Type *FTy = aggElementType(H.Ty, I);
+          Value *FV = ReadReg(FTy, Field(2 + I));
+          if (RetDelta && !AppliedTag && FTy->isIntegerTy()) {
+            FV = B.CreateXor(FV, FoldDelta(RetDelta, FTy), "vm.ret.tag");
+            AppliedTag = true;
+          }
+          Agg = B.CreateInsertValue(Agg, FV, {I}, "vm.ret.agg");
+        }
+        EmitReturnCore(Agg, H.Ty);
+        continue;
+      }
       Value *RetVal = H.Ty->isVoidTy() ? nullptr : ReadReg(H.Ty, Field(2));
       EmitReturnCore(RetVal, H.Ty);
       continue;
@@ -9196,6 +9678,441 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
   }
   return Converted;
 }
+
+bool needsPreNormalization(const Function &F) {
+  if (safeFlatAggregateType(F.getReturnType()))
+    return true;
+  for (const Argument &A : F.args())
+    if (safeFlatAggregateType(A.getType()))
+      return true;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (auto *C = dyn_cast<CallInst>(&I)) {
+        if (isIgnorableHintIntrinsic(*C) || isTransparentExpectIntrinsic(*C) ||
+            overflowIntrinsic(*C) != Intrinsic::not_intrinsic)
+          return true;
+      }
+      if (isa<ExtractValueInst, InsertValueInst>(&I) ||
+          safeFlatAggregateType(I.getType()))
+        return true;
+      for (const Use &U : I.operands())
+        if (safeFlatAggregateType(U->getType()))
+          return true;
+    }
+  }
+  return false;
+}
+
+std::pair<Value *, Value *> emitUMul64Overflow(IRBuilder<> &B, Value *A,
+                                               Value *BV) {
+  Type *I64 = A->getType();
+  Value *Mask32 = ConstantInt::get(I64, UINT64_C(0xFFFFFFFF));
+  Value *C32 = ConstantInt::get(I64, 32);
+  Value *Zero = ConstantInt::get(I64, 0);
+  Value *Res = B.CreateMul(A, BV, "vm.umul64.res");
+  Value *ALo = B.CreateAnd(A, Mask32, "vm.umul64.al");
+  Value *AHi = B.CreateLShr(A, C32, "vm.umul64.ah");
+  Value *BLo = B.CreateAnd(BV, Mask32, "vm.umul64.bl");
+  Value *BHi = B.CreateLShr(BV, C32, "vm.umul64.bh");
+  Value *BothHi = B.CreateAnd(B.CreateICmpNE(AHi, Zero, "vm.umul64.ahn"),
+                              B.CreateICmpNE(BHi, Zero, "vm.umul64.bhn"),
+                              "vm.umul64.both");
+  Value *LoCarry = B.CreateLShr(B.CreateMul(ALo, BLo, "vm.umul64.ll"), C32,
+                                "vm.umul64.lc");
+  Value *Mid = B.CreateAdd(
+      B.CreateAdd(LoCarry, B.CreateMul(AHi, BLo, "vm.umul64.hl"),
+                  "vm.umul64.m1"),
+      B.CreateMul(ALo, BHi, "vm.umul64.lh"), "vm.umul64.mid");
+  Value *MidHi = B.CreateICmpNE(B.CreateLShr(Mid, C32, "vm.umul64.mh"), Zero,
+                                "vm.umul64.mov");
+  Value *Ov = B.CreateOr(BothHi, MidHi, "vm.umul64.ov");
+  return {Res, Ov};
+}
+
+std::pair<Value *, Value *> emitOverflowScalar(CallInst *C, Intrinsic::ID ID) {
+  IRBuilder<> B(C);
+  Value *A = C->getArgOperand(0);
+  Value *BV = C->getArgOperand(1);
+  auto *ITy = cast<IntegerType>(A->getType());
+  unsigned W = ITy->getBitWidth();
+  Value *Zero = ConstantInt::get(ITy, 0);
+  switch (ID) {
+  case Intrinsic::uadd_with_overflow: {
+    Value *Res = B.CreateAdd(A, BV, "vm.uadd.res");
+    Value *Ov = B.CreateICmpULT(Res, A, "vm.uadd.ov");
+    return {Res, Ov};
+  }
+  case Intrinsic::usub_with_overflow: {
+    Value *Res = B.CreateSub(A, BV, "vm.usub.res");
+    Value *Ov = B.CreateICmpULT(A, BV, "vm.usub.ov");
+    return {Res, Ov};
+  }
+  case Intrinsic::sadd_with_overflow: {
+    Value *Res = B.CreateAdd(A, BV, "vm.sadd.res");
+    Value *Ov = B.CreateICmpSLT(
+        B.CreateAnd(B.CreateXor(Res, A, "vm.sadd.xa"),
+                    B.CreateXor(Res, BV, "vm.sadd.xb"), "vm.sadd.m"),
+        Zero, "vm.sadd.ov");
+    return {Res, Ov};
+  }
+  case Intrinsic::ssub_with_overflow: {
+    Value *Res = B.CreateSub(A, BV, "vm.ssub.res");
+    Value *Ov = B.CreateICmpSLT(
+        B.CreateAnd(B.CreateXor(A, BV, "vm.ssub.xab"),
+                    B.CreateXor(A, Res, "vm.ssub.xar"), "vm.ssub.m"),
+        Zero, "vm.ssub.ov");
+    return {Res, Ov};
+  }
+  case Intrinsic::umul_with_overflow: {
+    if (W <= 32) {
+      Type *I64 = B.getInt64Ty();
+      Value *AW = B.CreateZExt(A, I64, "vm.umul.aw");
+      Value *BW = B.CreateZExt(BV, I64, "vm.umul.bw");
+      Value *PW = B.CreateMul(AW, BW, "vm.umul.pw");
+      Value *Res = B.CreateTrunc(PW, ITy, "vm.umul.res");
+      Value *Hi = B.CreateLShr(PW, ConstantInt::get(I64, W), "vm.umul.hi");
+      Value *Ov = B.CreateICmpNE(Hi, ConstantInt::get(I64, 0), "vm.umul.ov");
+      return {Res, Ov};
+    }
+    return emitUMul64Overflow(B, A, BV);
+  }
+  case Intrinsic::smul_with_overflow: {
+    if (W <= 32) {
+      Type *I64 = B.getInt64Ty();
+      Value *AW = B.CreateSExt(A, I64, "vm.smul.aw");
+      Value *BW = B.CreateSExt(BV, I64, "vm.smul.bw");
+      Value *PW = B.CreateMul(AW, BW, "vm.smul.pw");
+      Value *Res = B.CreateTrunc(PW, ITy, "vm.smul.res");
+      Value *Check = B.CreateSExt(Res, I64, "vm.smul.chk");
+      Value *Ov = B.CreateICmpNE(Check, PW, "vm.smul.ov");
+      return {Res, Ov};
+    }
+    Value *Res = B.CreateMul(A, BV, "vm.smul64.res");
+    Value *ANeg = B.CreateICmpSLT(A, Zero, "vm.smul64.an");
+    Value *BNeg = B.CreateICmpSLT(BV, Zero, "vm.smul64.bn");
+    Value *UA = B.CreateSelect(ANeg, B.CreateSub(Zero, A, "vm.smul64.na"), A,
+                               "vm.smul64.ua");
+    Value *UB = B.CreateSelect(BNeg, B.CreateSub(Zero, BV, "vm.smul64.nb"), BV,
+                               "vm.smul64.ub");
+    auto [UMag, UOv] = emitUMul64Overflow(B, UA, UB);
+    Value *ProdNeg = B.CreateXor(ANeg, BNeg, "vm.smul64.pn");
+    Value *Limit = B.CreateSelect(
+        ProdNeg, ConstantInt::get(ITy, UINT64_C(0x8000000000000000)),
+        ConstantInt::get(ITy, UINT64_C(0x7FFFFFFFFFFFFFFF)), "vm.smul64.lim");
+    Value *Ov = B.CreateOr(UOv, B.CreateICmpUGT(UMag, Limit, "vm.smul64.gt"),
+                           "vm.smul64.ov");
+    return {Res, Ov};
+  }
+  default:
+    llvm_unreachable("unexpected overflow intrinsic");
+  }
+}
+
+void stripHintsAndExpects(Function &WorkF) {
+  SmallVector<CallInst *, 16> Hints;
+  SmallVector<CallInst *, 8> Expects;
+  for (BasicBlock &BB : WorkF) {
+    for (Instruction &I : BB) {
+      if (auto *C = dyn_cast<CallInst>(&I)) {
+        if (isIgnorableHintIntrinsic(*C))
+          Hints.push_back(C);
+        else if (isTransparentExpectIntrinsic(*C))
+          Expects.push_back(C);
+      }
+    }
+  }
+  for (CallInst *C : Expects) {
+    C->replaceAllUsesWith(C->getArgOperand(0));
+    C->eraseFromParent();
+  }
+  for (CallInst *C : Hints)
+    C->eraseFromParent();
+}
+
+// Scalarize flat scalar aggregates (up to 4 integer/pointer fields) plus
+// checked-overflow intrinsics on a temporary clone before VM planning,
+// preserving exact ABI and semantics.
+Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
+                               NormalizedAggInfo &Out) {
+  bool HasAggregates = safeFlatAggregateType(WorkF.getReturnType());
+  for (Argument &A : WorkF.args())
+    HasAggregates |= safeFlatAggregateType(A.getType());
+  if (!HasAggregates) {
+    for (BasicBlock &BB : WorkF) {
+      for (Instruction &I : BB) {
+        if (isa<ExtractValueInst, InsertValueInst>(&I) ||
+            safeFlatAggregateType(I.getType())) {
+          HasAggregates = true;
+          break;
+        }
+        for (const Use &U : I.operands()) {
+          if (safeFlatAggregateType(U->getType())) {
+            HasAggregates = true;
+            break;
+          }
+        }
+        if (HasAggregates)
+          break;
+      }
+      if (HasAggregates)
+        break;
+    }
+  }
+  if (!HasAggregates)
+    return Success;
+
+  if (!WorkF.getReturnType()->isVoidTy() && !safeType(WorkF.getReturnType()) &&
+      !safeFlatAggregateType(WorkF.getReturnType()))
+    return UnsupportedType;
+  for (Argument &A : WorkF.args())
+    if (!safeType(A.getType()) && !safeFlatAggregateType(A.getType()))
+      return UnsupportedType;
+
+  const DataLayout &DL = WorkF.getParent()->getDataLayout();
+  DenseMap<Value *, SmallVector<Value *, 4>> ScalarMap;
+  SmallVector<Instruction *, 32> ToErase;
+
+  BasicBlock &Entry = WorkF.getEntryBlock();
+  Instruction *ArgAnchor = &*Entry.getFirstInsertionPt();
+  while (isa<AllocaInst>(ArgAnchor) && ArgAnchor->getNextNode())
+    ArgAnchor = ArgAnchor->getNextNode();
+  IRBuilder<> ArgB(ArgAnchor);
+  for (Argument &A : WorkF.args()) {
+    if (!safeFlatAggregateType(A.getType()))
+      continue;
+    unsigned N = aggNumElements(A.getType());
+    SmallVector<Value *, 4> Comps;
+    Comps.reserve(N);
+    for (unsigned I = 0; I != N; ++I) {
+      auto *EV = cast<ExtractValueInst>(
+          ArgB.CreateExtractValue(&A, {I}, "vm.arg.f"));
+      Out.ArgExtractSet.insert(EV);
+      Comps.push_back(EV);
+    }
+    ScalarMap[&A] = std::move(Comps);
+  }
+
+  SmallVector<PHINode *, 8> AggPhis;
+  for (BasicBlock &BB : WorkF) {
+    for (PHINode &PN : BB.phis()) {
+      if (safeType(PN.getType()))
+        continue;
+      if (!safeFlatAggregateType(PN.getType()))
+        return UnsupportedType;
+      unsigned N = aggNumElements(PN.getType());
+      IRBuilder<> PB(&PN);
+      SmallVector<Value *, 4> Comps;
+      Comps.reserve(N);
+      for (unsigned I = 0; I != N; ++I) {
+        Comps.push_back(PB.CreatePHI(aggElementType(PN.getType(), I),
+                                     PN.getNumIncomingValues(), "vm.phi.f"));
+      }
+      ScalarMap[&PN] = std::move(Comps);
+      AggPhis.push_back(&PN);
+      ToErase.push_back(&PN);
+    }
+  }
+
+  auto getComponents = [&](Value *V, Type *AggTy,
+                           SmallVectorImpl<Value *> &Comps) -> bool {
+    Comps.clear();
+    auto It = ScalarMap.find(V);
+    if (It != ScalarMap.end()) {
+      Comps.assign(It->second.begin(), It->second.end());
+      return true;
+    }
+    unsigned N = aggNumElements(AggTy);
+    if (isa<PoisonValue, UndefValue>(V)) {
+      for (unsigned I = 0; I != N; ++I)
+        Comps.push_back(Constant::getNullValue(aggElementType(AggTy, I)));
+      return true;
+    }
+    if (auto *C = dyn_cast<Constant>(V);
+        C && isa<ConstantAggregate, ConstantAggregateZero,
+                 ConstantDataSequential>(C)) {
+      for (unsigned I = 0; I != N; ++I) {
+        Constant *Elem = C->getAggregateElement(I);
+        if (!Elem)
+          return false;
+        if (isa<PoisonValue, UndefValue>(Elem))
+          Elem = Constant::getNullValue(aggElementType(AggTy, I));
+        SmallPtrSet<const Constant *, 16> Seen;
+        if (!safeConstant(Elem, DL, Seen))
+          return false;
+        Comps.push_back(Elem);
+      }
+      return true;
+    }
+    return false;
+  };
+
+  auto emitCanonicalPack = [&](IRBuilder<> &B, Type *AggTy,
+                               ArrayRef<Value *> Comps) -> Value * {
+    Value *Agg = PoisonValue::get(AggTy);
+    for (unsigned I = 0; I != Comps.size(); ++I) {
+      Value *Ins = B.CreateInsertValue(Agg, Comps[I], {I}, "vm.agg.pack");
+      if (auto *Inst = dyn_cast<Instruction>(Ins))
+        Out.GlueSkipped.insert(Inst);
+      Agg = Ins;
+    }
+    return Agg;
+  };
+
+  ReversePostOrderTraversal<Function *> RPOT(&WorkF);
+  for (BasicBlock *BB : RPOT) {
+    for (auto It = BB->begin(); It != BB->end();) {
+      Instruction &I = *It++;
+      if (isa<PHINode>(&I) || Out.ArgExtractSet.contains(&I) ||
+          Out.GlueSkipped.contains(&I))
+        continue;
+      if (auto *C = dyn_cast<CallInst>(&I)) {
+        Intrinsic::ID OvID = overflowIntrinsic(*C);
+        if (OvID != Intrinsic::not_intrinsic) {
+          auto [Res, Ov] = emitOverflowScalar(C, OvID);
+          ScalarMap[C] = {Res, Ov};
+          ToErase.push_back(C);
+          continue;
+        }
+        bool RetAgg = safeFlatAggregateType(C->getType());
+        bool ArgAgg = false;
+        for (const Use &U : C->operands())
+          ArgAgg |= safeFlatAggregateType(U->getType());
+        if (RetAgg || ArgAgg) {
+          if (unsafeCall(*C, EnableOpaqueDispatch))
+            return UnsupportedInstruction;
+          if (!C->getType()->isVoidTy() && !safeType(C->getType()) && !RetAgg)
+            return UnsupportedType;
+          SmallVector<SmallVector<Value *, 4>, 8> ArgSlots(C->getNumOperands());
+          IRBuilder<> CallB(C);
+          for (unsigned O = 0; O != C->getNumOperands(); ++O) {
+            if (fixedIntrinsicOperand(*C, O))
+              continue;
+            Value *Op = C->getOperand(O);
+            if (safeFlatAggregateType(Op->getType())) {
+              SmallVector<Value *, 4> Comps;
+              if (!getComponents(Op, Op->getType(), Comps))
+                return UnsupportedType;
+              if (!isa<Argument, Constant>(Op))
+                C->setOperand(O, emitCanonicalPack(CallB, Op->getType(), Comps));
+              ArgSlots[O] = std::move(Comps);
+            } else if (safeType(Op->getType())) {
+              ArgSlots[O].push_back(Op);
+            } else {
+              return UnsupportedType;
+            }
+          }
+          Out.AggCallArgSlots[C] = std::move(ArgSlots);
+          if (RetAgg) {
+            if (C->getTailCallKind() == CallInst::TCK_Tail)
+              C->setTailCallKind(CallInst::TCK_None);
+            IRBuilder<> AfterB(C->getNextNode());
+            unsigned N = aggNumElements(C->getType());
+            SmallVector<Value *, 4> RetComps;
+            RetComps.reserve(N);
+            for (unsigned K = 0; K != N; ++K) {
+              auto *EV = cast<ExtractValueInst>(
+                  AfterB.CreateExtractValue(C, {K}, "vm.acall.r"));
+              Out.GlueSkipped.insert(EV);
+              RetComps.push_back(EV);
+            }
+            Out.AggCallRetSlots[C] = RetComps;
+            ScalarMap[C] = std::move(RetComps);
+          }
+          continue;
+        }
+      }
+      if (auto *IV = dyn_cast<InsertValueInst>(&I)) {
+        if (!safeFlatAggregateType(IV->getType()) || IV->getNumIndices() != 1)
+          return UnsupportedType;
+        SmallVector<Value *, 4> Comps;
+        if (!getComponents(IV->getAggregateOperand(), IV->getType(), Comps))
+          return UnsupportedType;
+        unsigned Idx = IV->getIndices()[0];
+        if (Idx >= Comps.size())
+          return UnsupportedType;
+        Comps[Idx] = IV->getInsertedValueOperand();
+        ScalarMap[IV] = std::move(Comps);
+        ToErase.push_back(IV);
+        continue;
+      }
+      if (auto *EV = dyn_cast<ExtractValueInst>(&I)) {
+        Type *SrcTy = EV->getAggregateOperand()->getType();
+        if (!safeFlatAggregateType(SrcTy) || EV->getNumIndices() != 1)
+          return UnsupportedType;
+        SmallVector<Value *, 4> Comps;
+        if (!getComponents(EV->getAggregateOperand(), SrcTy, Comps))
+          return UnsupportedType;
+        unsigned Idx = EV->getIndices()[0];
+        if (Idx >= Comps.size())
+          return UnsupportedType;
+        EV->replaceAllUsesWith(Comps[Idx]);
+        ToErase.push_back(EV);
+        continue;
+      }
+      if (auto *Sel = dyn_cast<SelectInst>(&I);
+          Sel && safeFlatAggregateType(Sel->getType())) {
+        if (!Sel->getCondition()->getType()->isIntegerTy(1))
+          return UnsupportedType;
+        SmallVector<Value *, 4> TComps, FComps;
+        if (!getComponents(Sel->getTrueValue(), Sel->getType(), TComps) ||
+            !getComponents(Sel->getFalseValue(), Sel->getType(), FComps))
+          return UnsupportedType;
+        IRBuilder<> SB(Sel);
+        SmallVector<Value *, 4> OutComps;
+        OutComps.reserve(TComps.size());
+        for (unsigned K = 0; K != TComps.size(); ++K) {
+          OutComps.push_back(SB.CreateSelect(Sel->getCondition(), TComps[K],
+                                             FComps[K], "vm.sel.f"));
+        }
+        ScalarMap[Sel] = std::move(OutComps);
+        ToErase.push_back(Sel);
+        continue;
+      }
+      if (auto *Ret = dyn_cast<ReturnInst>(&I);
+          Ret && Ret->getReturnValue() &&
+          safeFlatAggregateType(WorkF.getReturnType())) {
+        SmallVector<Value *, 4> Comps;
+        if (!getComponents(Ret->getReturnValue(), WorkF.getReturnType(), Comps))
+          return UnsupportedType;
+        Out.RetFields[Ret] = Comps;
+        IRBuilder<> RB(Ret);
+        Ret->setOperand(0, emitCanonicalPack(RB, WorkF.getReturnType(), Comps));
+        continue;
+      }
+      if (isa<StructType, ArrayType>(I.getType()))
+        return UnsupportedType;
+      for (const Use &U : I.operands())
+        if (isa<StructType, ArrayType>(U->getType()))
+          return UnsupportedType;
+    }
+  }
+
+  for (PHINode *PN : AggPhis) {
+    const auto &DstComps = ScalarMap[PN];
+    for (unsigned In = 0; In != PN->getNumIncomingValues(); ++In) {
+      SmallVector<Value *, 4> InComps;
+      if (!getComponents(PN->getIncomingValue(In), PN->getType(), InComps))
+        return UnsupportedType;
+      BasicBlock *Pred = PN->getIncomingBlock(In);
+      for (unsigned K = 0; K != DstComps.size(); ++K)
+        cast<PHINode>(DstComps[K])->addIncoming(InComps[K], Pred);
+    }
+  }
+
+  SmallPtrSet<const Instruction *, 32> EraseSet(ToErase.begin(), ToErase.end());
+  for (Instruction *I : ToErase) {
+    for (const User *U : I->users()) {
+      const auto *UI = dyn_cast<Instruction>(U);
+      if (!UI || !EraseSet.contains(UI))
+        return UnsupportedType;
+    }
+  }
+  for (Instruction *I : ToErase)
+    I->dropAllReferences();
+  for (Instruction *I : ToErase)
+    I->eraseFromParent();
+  return Success;
+}
 } // namespace
 
 extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
@@ -9284,7 +10201,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     }
   } WorkGuard;
   Function *PlanF = F;
-  if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*F)) {
+  NormalizedAggInfo AggInfo;
+  bool NeedAggInfo = false;
+  bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(*F);
+  if (NeedNorm ||
+      (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*F))) {
     Function *WorkF = Function::Create(
         F->getFunctionType(), GlobalValue::InternalLinkage, F->getAddressSpace(),
         "", F->getParent());
@@ -9311,14 +10232,29 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
         I.dropDbgRecords();
       }
     }
-    ifConvertPureDiamonds(*WorkF);
+    if (NeedNorm)
+      stripHintsAndExpects(*WorkF);
+    if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
+      ifConvertPureDiamonds(*WorkF);
+    if (NeedNorm) {
+      Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
+                                             AggInfo);
+      if (NormR != Success)
+        return Skip(NormR);
+      NeedAggInfo = !AggInfo.ArgExtractSet.empty() ||
+                    !AggInfo.GlueSkipped.empty() ||
+                    !AggInfo.RetFields.empty() ||
+                    !AggInfo.AggCallRetSlots.empty() ||
+                    !AggInfo.AggCallArgSlots.empty();
+    }
     if (verifyFunction(*WorkF, &errs()))
       return -1;
     PlanF = WorkF;
   }
 
   Plan P(*PlanF, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0,
-         EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F->getName());
+         EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F->getName(),
+         NeedAggInfo ? &AggInfo : nullptr);
   P.computeLoopBlocks();
   P.computeDeadSkipped();
   if (EnableHandlerDiversify)

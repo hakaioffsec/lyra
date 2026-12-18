@@ -89,6 +89,18 @@ pub(super) fn is_protected_global(global: GlobalValue<'_>) -> bool {
 ///   runs much later in the pipeline and expects the IR in a very
 ///   specific shape.
 pub fn should_skip_function(function: &FunctionValue) -> bool {
+    should_skip_function_inner(function, false)
+}
+
+/// Like `should_skip_function`, but permits functions containing exception-
+/// handling pads (`landingpad`, `catchpad`, `cleanuppad`, `catchswitch`).
+/// Only safe for local non-CFG, non-unwinding rewrites such as `array_encoding`,
+/// which never split basic blocks or alter unwind edges.
+pub fn should_skip_function_allowing_eh(function: &FunctionValue) -> bool {
+    should_skip_function_inner(function, true)
+}
+
+fn should_skip_function_inner(function: &FunctionValue, allow_eh: bool) -> bool {
     if function.get_first_basic_block().is_none()
         || !matches!(
             function.get_linkage(),
@@ -120,7 +132,11 @@ pub fn should_skip_function(function: &FunctionValue) -> bool {
                 InstructionOpcode::LandingPad
                 | InstructionOpcode::CatchPad
                 | InstructionOpcode::CleanupPad
-                | InstructionOpcode::CatchSwitch => return true,
+                | InstructionOpcode::CatchSwitch
+                    if !allow_eh =>
+                {
+                    return true;
+                }
                 InstructionOpcode::Call => {
                     if callee_name_matches(&inst, |n| n.starts_with("llvm.coro.")) {
                         return true;
