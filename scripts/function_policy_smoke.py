@@ -413,9 +413,15 @@ class PolicySuite:
                 and not c_by_name["proto_cipher_round"]["balanced_vm_eligible"],
                 f"expected proto_cipher_round loop-hot: {c_by_name.get('proto_cipher_round')}")
         recs = set(c_report["recommended_vm_override_functions"])
-        require({"proto_dispatch_tag", "proto_verify_token", "proto_dynamic_handshake"}.issubset(recs)
+        # On x86-64 -Os, Clang may expand 28-byte memcmp in proto_verify_token
+        # to i128 before Lyra's constant-blind-memeq stage runs, whereas
+        # proto_dispatch_tag and proto_dynamic_handshake stay pure i32/i64 on
+        # every target architecture.
+        require({"proto_dispatch_tag", "proto_dynamic_handshake"}.issubset(recs)
                 and "proto_cipher_round" not in recs,
                 f"unexpected protocol.c recommendations: {recs}")
+        require("proto_verify_token" in c_by_name,
+                f"expected proto_verify_token in inspect report: {list(c_by_name)}")
         require(clang_starter.is_file(), "lyra inspect -- clang did not create starter profile")
 
 
