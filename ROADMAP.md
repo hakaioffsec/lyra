@@ -2819,6 +2819,87 @@ establishes source-reuse clearance for external files.
     `x86_64-unknown-linux-musl` host binaries (no upstream static musl LLVM
     SDK) are not published; `docs/building.md` and `docs/cross-compiling.md`
     document source builds and cross-compilation workflows honestly.
+- **Decompiler-assisted / multi-TU blinded evaluation and 2-round nonlinear
+  SPN dynamic-equality hardening (Tier 32):**
+  - *Goal:* Upgrade the held-out analysis benchmark with a 2-TU C witness
+    (`multitu`, exercising cross-TU boundaries and post-LTO IPO) and automated
+    headless Ghidra 12.2 (`DecompInterface`) C export, measure resistance
+    against LLM-led reverse engineering armed with Ghidra C + Unicorn + Z3 +
+    LLDB + live `.dylib`, and harden the top observed upstream dynamic-equality
+    breakpoints.
+  - *Implementation (`tests/heldout_analysis/multitu*.{h,c}`,
+    `scripts/ghidra_export_c.java`, `scripts/eval_analysis_impact.py`,
+    `scripts/test_eval_analysis_impact.py`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/obfuscator/point_function.cpp`,
+    `src/obfuscator/constant_blinding.rs`):*
+    1. **Held-out Suite v5 (`multitu`) & Headless Ghidra 12.2 export
+       (`multitu*.{h,c}`, `ghidra_export_c.java`, `eval_analysis_impact.py`):**
+       Adds a portable 2-TU C fixture (`multitu_core.c` + `multitu_auth.c` +
+       `multitu_driver.c`) supporting both native multi-object linking and
+       `--lto` post-LTO auditing, plus `--export-decompiled` /
+       `--ghidra-headless` running `ghidra_export_c.java` with path/profile
+       sanitization and decompiled function/line/goto/indirect-call/warning
+       metrics.
+    2. **2-round 2-share nonlinear quadratic SPN dynamic equality &
+       zero-co-residency VM raw-slot reader (`virtualization.cpp`,
+       `point_function.cpp`):** Replaces the single-round Goubin-B2A affine
+       pre-image before `@__lyra_pf_dyneq` with a 2-round 2-share quadratic
+       permutation-polynomial SPN (`Q32_lo/hi -> Rot64 -> Q64`, where
+       `Q(z) = 2*C2*z^2 + C1*z + C0` with odd `C1` is a bijection on
+       `Z/2^w Z`), using non-Goubin B2A `(TA|TB) - (TA&TB)` + Kogge-Stone A2B
+       and adding `ReadAffToDyneqPair` / `TryEmitVmRawSlotHomDynEq` ahead of
+       `EmitVmHomDynEq` so neither linear `XorK` `response=0` cancellation nor
+       Goubin B2A fingerprints appear at `@__lyra_pf_dyneq`.
+  - *Qualification (macOS ARM64, seed 42, `449/449` Rust tests including JIT
+    64-bit/32-bit parity + Linux ELF & Windows MSVC lowering with zero warnings,
+    `170/170` Python tests, blinded evaluation across 3 suites x 4 obfuscated
+    presets = 60 questions, 24 bash tool calls / 540s budget per variant with
+    Ghidra 12.2 C + `python3`/`ctypes`/`z3`/`unicorn` + `lldb` + `llvm-objdump`
+    + live `.dylib`):*
+    - **Before vs After hardening (`openai-codex/gpt-6.3-astra`, `thinking=medium`,
+      `no-passes` baseline `5/5` in `3` calls / `25.2s`):**
+      - **`multitu` native:** `preset-vm-hardened` `14 -> 21` calls (`+50.0%`),
+        `109.7s -> 178.1s` (`+62.4%`, `.text` `+1.3%`, `542.9 ms -> 536.2 ms`);
+        `max-nonlinear` **`2/5 -> 1/5`** (`q_oracle_hex` only, `0/4` on all
+        reverse-engineering questions, `11 -> 12` calls, `76.5s -> 99.0s`).
+      - **`multitu` full-LTO:** all three VM presets hit the hard **`24/24`
+        call ceiling** (`preset-balanced-vm` `17 -> 24` calls / `+41.2%`,
+        `119.0s -> 166.2s`; `preset-vm-hardened` `19 -> 24` calls / `+26.3%`,
+        `161.2s -> 198.0s`, holding `2/5`; `max-nonlinear` `23 -> 24` calls,
+        `205.0s`; `.text` `+1.2%` to `+2.0%`, `553.4 ms -> 540.7 ms`).
+      - **`cpp17` native:** `preset-balanced-vm` `14 -> 18` calls (`+28.6%`,
+        `122.8s -> 131.9s`), `preset-vm-hardened` `21 -> 22` calls (`160.5s`),
+        `max-nonlinear` `20 -> 19` calls (`158.0s`; `.text` `+2.3%` to `+2.6%`,
+        `27.6 ms -> 27.9 ms`).
+      - **Aggregates across all 9 VM variants (`45` questions):** adversary tool
+        calls rose **`153 -> 179` (`+17.0%`)** and analysis time rose
+        **`1,216.9s -> 1,433.5s` (`+17.8%`)** at `+1.2%` to `+2.6%` `.text`
+        size and `~0%` runtime delta; `@__lyra_pf_dyneq` and `Rot64`/`Q64`
+        differential attacks were **`0/12` cracked** across all presets.
+      - **Static point-function resistance (`q_canary_label`, `q_cmd_tag_hex`):**
+        **`0/24` (`0.0%`)** cracked across all 12 obfuscated variants even with
+        Ghidra 12.2 decompiled C, Unicorn, Z3, and LLDB.
+      - **Secondary model control (`openai-codex/gpt-6-luna`, `multitu`
+        full-LTO, pre-hardening, same 24-call Ghidra+Unicorn toolchain):**
+        `no-passes` `2/5`, obfuscated presets `0/5` (`preset-balanced-vm`) and
+        `1/5` (`preset-balanced`, `preset-vm-hardened`, `max-nonlinear`,
+        `q_oracle_hex` only) -> **`0/16` (`0.0%`)** non-oracle RE questions.
+  - *Evidence limits:*
+    - Under full-instruction-trace dynamic emulation (`Unicorn`), `q_dynamic_hex`
+      remains vulnerable upstream of `Q32` (`11/12` cracked overall, `0/1` on
+      `multitu-native max-nonlinear`) because `expected = f(nonce)` is computed
+      independently of `response` into a 2-share VM operand pair before the
+      comparison site; hardening the comparison boundary increases tracing work
+      but cannot turn a runtime-computed equality check into a non-materializing
+      cryptographic MAC.
+    - On `q_mtbl9_hex` (`multitu`) and `q_ctbl6_hex` (`cpp17`), raw table bytes
+      remain hidden (`0` plaintext exposed), but the exported witness APIs
+      (`*_cipher_round(0, 0, 0)` and `mtu_table_mix(i, 1<<k)`) act as black-box
+      `ctypes` oracles independent of binary obfuscation.
+    - Blinded evaluations were measured on macOS ARM64 with two recorded models
+      and a fixed 24-call budget; host background variance shifted `no-passes`
+      median runtime (`~5.5 ms` vs `~12.5 ms`) between export runs while
+      absolute obfuscated runtimes stayed flat.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

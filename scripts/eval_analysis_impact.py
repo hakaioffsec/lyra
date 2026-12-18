@@ -94,7 +94,20 @@ CPP17_TARGET_RET = 0xC841E6A7
 CPP17_HANDSHAKE_NONCE = 0x62F18A4D9C35E70B
 CPP17_HANDSHAKE_RESPONSE = 0x9DD859AFC8BA2DEE
 CPP17_MAGIC_CONSTANTS = (0xB47E2C91, 0x63D58A0F, 0x3D9A71C5, 0xA719C4E3)
-SUITES = ("default", "coupled", "protocol", "rust", "cpp17")
+MTU_TBL = (
+    0xD3194A2B, 0x6F8E21C4, 0x91A7C503, 0x2B5D8E61,
+    0xE4C20F97, 0x5836B7D1, 0x0C94F1E8, 0xB7613845,
+    0x4A0D93F2, 0x83E56C19, 0xF270B4A6, 0x19C84D7B,
+    0x7E41A28D, 0xA529F60C, 0x36B0D85E, 0xC8F7143A,
+)
+MTU_AUTH_TOKEN = "LYRA_MULTITU_v5_6a9c2e84b1d7"
+MTU_TARGET_CMD = 0x7B4E91C2308F5A6D
+MTU_TARGET_SUB = 0x2E85C419
+MTU_TARGET_RET = 0xD93A7E51
+MTU_HANDSHAKE_NONCE = 0x53A7C189D4E20F6B
+MTU_HANDSHAKE_RESPONSE = 0x82011BF552004ADD
+MTU_MAGIC_CONSTANTS = (0x7B4E91C2, 0x308F5A6D, 0x2E85C419, 0x6D4B29A5)
+SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -125,6 +138,14 @@ CPP17_WITNESS_SYMBOLS = (
     "cpp17_dynamic_handshake",
     "cpp17_cipher_round",
     "cpp17_raii_audit",
+)
+MTU_WITNESS_SYMBOLS = (
+    "mtu_table_mix",
+    "mtu_derive_lane",
+    "mtu_cipher_round",
+    "mtu_dispatch_cmd",
+    "mtu_verify_token",
+    "mtu_dynamic_handshake",
 )
 
 MAX_COMMON_FLAGS = [
@@ -706,9 +727,151 @@ def py_cpp17_raii_audit(seed: int) -> int:
     return _u32(acc ^ 0x7B3E91A5)
 
 
+def _mtu_core_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x6D4B29A5) + _u32(k * 0x27B35D11))
+    b = _u32((a >> 12) ^ _u32(a << 9))
+    return _u32(_u32(b + 0xC1934F67) ^ k)
+
+
+def _mtu_core_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0xA3C917E1) + _u32(k * 0x518D7E4B))
+    b = _u32((a >> 10) ^ _u32(a << 11))
+    return _u32(_u32(b + 0x4E72A81D) ^ k)
+
+
+def py_mtu_table_mix(idx: int, mask: int) -> int:
+    k = MTU_TBL[idx & 15]
+    return _u32(_rotl32(_u32(k ^ mask), 5) + _u32(k * 0x1B7C35A9))
+
+
+def py_mtu_derive_lane(a: int, b: int, r: int) -> int:
+    k0 = MTU_TBL[(a ^ r) & 15]
+    k1 = MTU_TBL[((b >> 5) + r * 5) & 15]
+    mix = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x3A61D28B))
+    if (mix & 1) != 0:
+        return _u32(_u32(b ^ mix) + _u32(k1 ^ 0x7C491B35))
+    return _u32(_u32(b + mix) ^ _u32(k1 + 0x93E24A17))
+
+
+def py_mtu_dispatch_cmd(cmd: int, sub: int) -> int:
+    cmd &= 0xFFFFFFFFFFFFFFFF
+    sub = _u32(sub)
+    if cmd == MTU_TARGET_CMD:
+        if sub == MTU_TARGET_SUB:
+            return MTU_TARGET_RET
+        if sub == 0x51A73D82:
+            return _u32(py_mtu_table_mix(3, sub) ^ 0x419C2E7B) & 0x7FFFFFFF
+        if sub == 0x8C24F065:
+            return _u32(py_mtu_table_mix(7, sub) + 0x29B814A3) & 0x7FFFFFFF
+        return _u32(py_mtu_table_mix(1, sub) * 0x6D4B29A5) & 0x7FFFFFFF
+    if cmd == 0x19C6A48E5D20B731:
+        return _u32(_u32(py_mtu_table_mix(4, sub) + 0x35E18C2D) ^ (sub >> 7)) & 0x7FFFFFFF
+    if cmd == 0xD4027B9F8A61E3C5:
+        return _u32(_u32(_u32(sub ^ py_mtu_table_mix(8, sub)) * 0x27B35D11) ^ 0x61A4927D) & 0x7FFFFFFF
+    if cmd == 0x4E815C3AB9720F69:
+        return _u32(_u32(py_mtu_table_mix(12, sub) * 0x518D7E4B) + 0x18C3E751) & 0x7FFFFFFF
+    folded = _u32((cmd & 0xFFFFFFFF) ^ (cmd >> 32))
+    return _u32(py_mtu_table_mix(0, _u32(folded ^ sub)) + 0x13579BDF) & 0x7FFFFFFF
+
+
+def py_mtu_verify_token(buf: bytes, salt: int) -> int:
+    acc = _u32(salt ^ py_mtu_table_mix(5, salt))
+    if buf[:28] == MTU_AUTH_TOKEN.encode("ascii"):
+        m = _u32(_u32(acc ^ 0x7C491B35) * 0x518D7E4B)
+        return _u32(_u32(m ^ (m >> 11)) + py_mtu_table_mix(10, salt)) | 1
+    f = _u32(_u32(acc + buf[0]) * 0x4E72A81D)
+    return _u32(f ^ (f >> 9) ^ py_mtu_table_mix(15, salt)) & 0xFFFFFFFE
+
+
+def py_mtu_dynamic_handshake(nonce: int, response: int) -> int:
+    nonce &= 0xFFFFFFFFFFFFFFFF
+    response &= 0xFFFFFFFFFFFFFFFF
+    a = _u32((nonce & 0xFFFFFFFF) ^ py_mtu_table_mix(2, 0x1F2E3D4C))
+    b = _u32((nonce >> 32) ^ py_mtu_table_mix(11, 0x5A6B7C8D))
+    for r in range(4):
+        nb = py_mtu_derive_lane(a, b, r)
+        tmp = a
+        a = _u32(nb ^ _rotl32(b, 11))
+        b = _u32(tmp + _rotl32(_u32(nb ^ r), 13))
+    expected = ((b & 0xFFFFFFFF) << 32) | (a & 0xFFFFFFFF)
+    return 1 if response == expected else 0
+
+
+def py_mtu_cipher_round(seed: int, mode: int, count: int) -> int:
+    acc = _u32(seed ^ MTU_TBL[9])
+    salt = _u32(0x5D81E429 ^ _u32(mode * 0x3A61D28B))
+    out = acc
+    for i in range(count):
+        idx = (out ^ i) & 15
+        k = MTU_TBL[idx]
+        arm = (mode + i) & 3
+        if arm == 0:
+            out = _mtu_core_mix_a(_u32(out + k), _u32(salt ^ i))
+        elif arm == 1:
+            out = _mtu_core_mix_b(_u32(out ^ k), _u32(acc + i))
+        elif arm == 2:
+            if (out & 1) != 0:
+                t0 = _u32(_u32(out ^ 0x518D7E4B) + k)
+                t1 = _u32(_u32(t0 ^ (t0 >> 13)) * 0x6D4B29A5)
+                out = _u32(_u32(t1 + MTU_TBL[(idx + 5) & 15]) ^ _u32(t0 << 4))
+            else:
+                out = _u32(py_mtu_table_mix(idx + 2, out) ^ _u32(salt + i))
+        else:
+            mixed = _u32(_rotl32(_u32(out ^ k), 9) + MTU_TBL[(idx + 11) & 15])
+            out = _u32(_mtu_core_mix_a(mixed, _u32(acc ^ i)) ^ _mtu_core_mix_b(_u32(salt + i), k))
+        acc = _u32(acc ^ out)
+    if (acc & 1) != 0:
+        f = _u32(_u32(acc ^ MTU_TBL[13]) * 0x27B35D11)
+        acc = _u32(_u32(f ^ (f >> 14)) + salt)
+    return _u32(acc ^ MTU_TBL[14])
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "multitu":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_mtu_cipher_round(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = MTU_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_mtu_verify_token(good_tok, oracle)
+        tok1 = py_mtu_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_mtu_dispatch_cmd(MTU_TARGET_CMD, MTU_TARGET_SUB) == MTU_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_mtu_dispatch_cmd(MTU_TARGET_CMD ^ 1, MTU_TARGET_SUB) == MTU_TARGET_RET
+            or py_mtu_dispatch_cmd(MTU_TARGET_CMD, MTU_TARGET_SUB ^ 1) == MTU_TARGET_RET
+            or py_mtu_dispatch_cmd(0x19C6A48E5D20B731, MTU_TARGET_SUB) == MTU_TARGET_RET
+            or py_mtu_dispatch_cmd(0, MTU_TARGET_SUB) == MTU_TARGET_RET
+        ) else 0
+        hs_ok = py_mtu_dynamic_handshake(MTU_HANDSHAKE_NONCE, MTU_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_mtu_dynamic_handshake(MTU_HANDSHAKE_NONCE, MTU_HANDSHAKE_RESPONSE ^ 1)
+            | py_mtu_dynamic_handshake(MTU_HANDSHAKE_NONCE, MTU_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_mtu_dynamic_handshake(MTU_HANDSHAKE_NONCE ^ 1, MTU_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_mtu_dispatch_cmd(MTU_TARGET_CMD, 0x51A73D82)
+            ^ py_mtu_dispatch_cmd(MTU_TARGET_CMD, 0x8C24F065)
+            ^ py_mtu_dispatch_cmd(0x19C6A48E5D20B731, MTU_TARGET_SUB)
+            ^ py_mtu_dispatch_cmd(0xD4027B9F8A61E3C5, 0x51A73D82)
+            ^ py_mtu_dispatch_cmd(0x4E815C3AB9720F69, 0x8C24F065)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(120000):
+            bench = _u32(bench ^ py_mtu_cipher_round(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "cpp17":
         oracle = 0
         for mode in range(4):
@@ -899,7 +1062,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17"):
+    if suite in ("protocol", "rust", "cpp17", "multitu"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -908,6 +1071,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
             magic_list = CPP17_MAGIC_CONSTANTS
+        elif suite == "multitu":
+            token_str = MTU_AUTH_TOKEN
+            table = MTU_TBL
+            magic_list = MTU_MAGIC_CONSTANTS
         else:
             token_str = PROTO_AUTH_TOKEN
             table = PROTO_K_TBL
@@ -1221,6 +1388,8 @@ def _build_blinded_shared_lib(
             cmd.extend([f"-Wl,/WHOLEARCHIVE:{archive_path}", *rust_native_libs])
         else:
             cmd.extend(["-Wl,--whole-archive", archive_path, "-Wl,--no-whole-archive", *rust_native_libs])
+    elif entry["artifacts"].get("objects"):
+        cmd.extend(Path(p) for p in entry["artifacts"]["objects"])
     else:
         cmd.append(Path(entry["artifacts"]["object"]))
     cmd.extend(["-o", shlib_path])
@@ -1235,9 +1404,105 @@ def _build_blinded_shared_lib(
     return shlib_path
 
 
+def resolve_ghidra_headless(explicit: str | None) -> Path:
+    """Locate Ghidra's analyzeHeadless executable."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_path = os.environ.get("GHIDRA_HEADLESS")
+    if env_path:
+        candidates.append(Path(env_path))
+    which_hit = shutil.which("analyzeHeadless")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    for cellar_root in (Path("/opt/homebrew/Cellar/ghidra"), Path("/usr/local/Cellar/ghidra")):
+        if cellar_root.is_dir():
+            for ver_dir in sorted(cellar_root.iterdir(), reverse=True):
+                candidates.append(ver_dir / "libexec/support/analyzeHeadless")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise RuntimeError(
+        "Ghidra analyzeHeadless not found; pass --ghidra-headless PATH or set GHIDRA_HEADLESS"
+    )
+
+
+_GHIDRA_SUMMARY_RE = re.compile(r"/\*\s*GHIDRA_SUMMARY\s+ok=(\d+)\s+fail=(\d+)\s*\*/")
+_GHIDRA_FUNC_RE = re.compile(r"^/\*\s*FUNCTION:\s*([^\s*]+)\s*\*/$", re.MULTILINE)
+_GHIDRA_FAIL_RE = re.compile(r"^/\*\s*DECOMPILE_FAILED:\s*([^\s*(]+)", re.MULTILINE)
+_GHIDRA_INDIRECT_CALL_RE = re.compile(r"\(\s*\*[^)]+\)\s*\(")
+
+
+def parse_decompiled_metrics(c_text: str) -> dict:
+    """Summarize Ghidra decompiler output complexity and failure counts."""
+    m = _GHIDRA_SUMMARY_RE.search(c_text)
+    if m:
+        decompiled_ok = int(m.group(1))
+        decompiled_fail = int(m.group(2))
+    else:
+        decompiled_ok = len(_GHIDRA_FUNC_RE.findall(c_text))
+        decompiled_fail = len(_GHIDRA_FAIL_RE.findall(c_text))
+    non_empty_lines = [ln for ln in c_text.splitlines() if ln.strip()]
+    gotos = sum(1 for ln in non_empty_lines if re.search(r"\bgoto\b", ln))
+    indirect_calls = sum(len(_GHIDRA_INDIRECT_CALL_RE.findall(ln)) for ln in non_empty_lines)
+    warnings = sum(1 for ln in non_empty_lines if "WARNING:" in ln)
+    return {
+        "decompiled_functions": decompiled_ok,
+        "decompile_failed_functions": decompiled_fail,
+        "decompiled_lines": len(non_empty_lines),
+        "decompiled_gotos": gotos,
+        "decompiled_indirect_calls": indirect_calls,
+        "decompiled_warnings": warnings,
+    }
+
+
+def _decompile_blinded_binary(
+    vid: str,
+    binary_path: Path,
+    tasks_dir: Path,
+    ghidra_headless: Path,
+    out_dir: Path,
+    env: dict,
+    timeout_per_func: int = 30,
+) -> tuple[Path, dict]:
+    """Run headless Ghidra DecompInterface on a blinded binary and verify zero leaks."""
+    decomp_path = tasks_dir / f"{vid}.decompiled.c"
+    proj_dir = tasks_dir / f"ghidra_tmp_{vid}"
+    if proj_dir.exists():
+        shutil.rmtree(proj_dir)
+    proj_dir.mkdir(parents=True)
+    try:
+        cmd = [
+            ghidra_headless,
+            proj_dir,
+            f"lyra_{vid}",
+            "-import", binary_path,
+            "-scriptPath", ROOT / "scripts",
+            "-postScript", "ghidra_export_c.java", decomp_path, str(timeout_per_func),
+            "-deleteProject",
+        ]
+        run_cmd(cmd, env=env, timeout=300)
+    finally:
+        shutil.rmtree(proj_dir, ignore_errors=True)
+    if not decomp_path.is_file():
+        raise RuntimeError(f"Ghidra did not produce decompiled output: {decomp_path}")
+    raw_text = decomp_path.read_text(encoding="utf-8", errors="replace")
+    sanitized_lines = [ln for ln in raw_text.splitlines() if str(out_dir) not in ln]
+    clean_text = "\n".join(sanitized_lines) + "\n"
+    for forbidden in ("preset-balanced", "preset-vm-hardened", "max-nonlinear", "no-passes"):
+        if forbidden in clean_text:
+            raise RuntimeError(
+                f"Blinding violation: profile label {forbidden!r} leaked into {decomp_path}"
+            )
+    decomp_path.write_text(clean_text, encoding="utf-8")
+    return decomp_path, parse_decompiled_metrics(clean_text)
+
+
 def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
                          suite: str | None = None,
                          export_shared_lib: bool = False,
+                         export_decompiled: bool = False,
+                         ghidra_headless: Path | None = None,
                          clang_bin: Path | None = None,
                          clangxx_bin: Path | None = None,
                          rust_native_libs: list[str] | None = None,
@@ -1253,7 +1518,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "cpp17":
+    if effective_suite == "multitu":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "mtu_cipher_round(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "mtu_verify_token(buf, salt) (the synthetic 28-byte input prefix "
+                    "for which mtu_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_mtbl9_hex",
+                "prompt": (
+                    "Recover MTU_TBL[9] (index 9 of the 16-entry uint32_t lookup table "
+                    "used by mtu_cipher_round, also XORed with seed at function entry) "
+                    "as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "mtu_dispatch_cmd(cmd, 0x2e85c419) returns 0xd93a7e51."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "mtu_dynamic_handshake(0x53a7c189d4e20f6b, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": MTU_AUTH_TOKEN,
+            "q_mtbl9_hex": f"0x{MTU_TBL[9]:08x}",
+            "q_cmd_tag_hex": f"0x{MTU_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{MTU_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "cpp17":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -1563,6 +1880,17 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
                 env or dict(os.environ),
             )
             packet["shared_lib_filename"] = shlib_path.name
+        decomp_path = None
+        if export_decompiled:
+            if ghidra_headless is None:
+                raise ValueError("export_decompiled requires ghidra_headless")
+            decomp_target = shlib_path if shlib_path is not None else Path(entry["artifacts"]["object"])
+            decomp_path, decomp_metrics = _decompile_blinded_binary(
+                vid, decomp_target, tasks_dir, ghidra_headless, out_dir,
+                env or dict(os.environ),
+            )
+            packet["decompiled_c_filename"] = decomp_path.name
+            entry["decompiler_metrics"] = decomp_metrics
         packet_path = tasks_dir / f"{vid}.json"
         packet_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
         answer_key["variants"][vid] = {
@@ -1573,6 +1901,8 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
         manifest_entry = {"variant_id": vid, "packet": str(packet_path)}
         if shlib_path is not None:
             manifest_entry["shared_lib"] = str(shlib_path)
+        if decomp_path is not None:
+            manifest_entry["decompiled_c"] = str(decomp_path)
         manifest.append(manifest_entry)
 
     key_path = out_dir / "private_answer_key.json"
@@ -1681,18 +2011,25 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
                       export_tasks: bool, suite: str = "default",
                       lto: bool = False,
-                      export_shared_lib: bool = False) -> dict:
+                      export_shared_lib: bool = False,
+                      export_decompiled: bool = False,
+                      ghidra_headless: Path | None = None) -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
     if lto and suite == "rust":
         raise ValueError("Full-LTO evaluation is only supported for C/C++ suites, not 'rust'")
     if export_shared_lib and not export_tasks:
         raise ValueError("--export-shared-lib requires --export-tasks")
+    if export_decompiled and not (export_tasks and export_shared_lib):
+        raise ValueError("--export-decompiled requires --export-tasks and --export-shared-lib")
     if _is_overlapping_path(out_dir, ROOT) or _is_overlapping_path(out_dir, FIXTURE_DIR):
         raise RuntimeError(f"Output directory must stay outside repository/fixture trees: {out_dir}")
     if out_dir.exists():
         raise RuntimeError(f"Output directory must not already exist: {out_dir}")
     lld_bin = resolve_lld_bin(llvm_bin) if lto else None
+    resolved_ghidra = (
+        ghidra_headless if ghidra_headless is not None else resolve_ghidra_headless(None)
+    ) if export_decompiled else None
     out_dir.mkdir(parents=True)
 
     clang_bin = llvm_bin / ("clang" + EXE)
@@ -1704,14 +2041,19 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
 
     expected = expected_heldout_oracle(suite)
     is_cpp = suite == "cpp17"
+    fixture_srcs: list[Path] = []
     if suite == "rust":
         witness_crate_dir = FIXTURE_DIR / "rust_witness"
         driver_src = FIXTURE_DIR / "rust_driver.c"
         witness_syms = RUST_WITNESS_SYMBOLS
     elif is_cpp:
-        fixture_src = FIXTURE_DIR / "cpp17.cpp"
+        fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
         witness_syms = CPP17_WITNESS_SYMBOLS
+    elif suite == "multitu":
+        fixture_srcs = [FIXTURE_DIR / "multitu_core.c", FIXTURE_DIR / "multitu_auth.c"]
+        driver_src = FIXTURE_DIR / "multitu_driver.c"
+        witness_syms = MTU_WITNESS_SYMBOLS
     else:
         suite_files = {
             "default": ("heldout.c", "driver.c"),
@@ -1719,7 +2061,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             "protocol": ("protocol.c", "protocol_driver.c"),
         }
         fixture_name, driver_name = suite_files[suite]
-        fixture_src = FIXTURE_DIR / fixture_name
+        fixture_srcs = [FIXTURE_DIR / fixture_name]
         driver_src = FIXTURE_DIR / driver_name
         witness_syms = PROTO_WITNESS_SYMBOLS if suite == "protocol" else WITNESS_SYMBOLS
 
@@ -1760,6 +2102,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         reloc_dump_path = pdir / "heldout.relocs.txt"
 
         archive_path: Path | None = None
+        inspect_objs: list[Path] = [obj_path]
         if suite == "rust":
             archive_name = "lyra_rust_witness.lib" if os.name == "nt" else "liblyra_rust_witness.a"
             archive_path = pdir / archive_name
@@ -1785,21 +2128,31 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
             cc_std = "-std=c++17" if is_cpp else "-std=c11"
+            compile_s = 0.0
             if lto:
-                bc_path = pdir / "heldout.bc.o"
-                if flags is None:
-                    _, _, compile_s = run_cmd(
-                        [cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
-                         fixture_src, "-o", bc_path],
-                        env=env,
+                bc_paths: list[Path] = []
+                for idx_tu, tu_src in enumerate(fixture_srcs):
+                    bc_path = (
+                        pdir / "heldout.bc.o"
+                        if len(fixture_srcs) == 1
+                        else pdir / f"{tu_src.stem}.bc.o"
                     )
-                else:
-                    _, _, compile_s = run_cmd(
-                        [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
-                         cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
-                         fixture_src, "-o", bc_path],
-                        env=env,
-                    )
+                    tu_seed = seed + idx_tu
+                    if flags is None:
+                        _, _, tu_s = run_cmd(
+                            [cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                             tu_src, "-o", bc_path],
+                            env=env,
+                        )
+                    else:
+                        _, _, tu_s = run_cmd(
+                            [lyra_bin, "cc", *flags, "--seed", str(tu_seed), "--",
+                             cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                             tu_src, "-o", bc_path],
+                            env=env,
+                        )
+                    compile_s += tu_s
+                    bc_paths.append(bc_path)
                 host_sys = platform.system()
                 link_cmd: list[object] = [
                     lyra_bin, "cc", "--full-lto-link", "--",
@@ -1813,55 +2166,68 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                     link_cmd.append("-Wl,/lldsavetemps")
                 else:
                     link_cmd.append("-Wl,--save-temps")
-                link_cmd.extend([bc_path, driver_obj, "-o", exe_path])
+                link_cmd.extend([*bc_paths, driver_obj, "-o", exe_path])
                 _, _, link_s = run_cmd(link_cmd, env=env)
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
+                inspect_objs = [obj_path]
             else:
-                if flags is None:
-                    _, _, compile_s = run_cmd(
-                        [cc_bin, "-O2", cc_std, *pic_flags, "-c",
-                         fixture_src, "-o", obj_path],
-                        env=env,
+                inspect_objs = []
+                for idx_tu, tu_src in enumerate(fixture_srcs):
+                    tu_obj = (
+                        obj_path
+                        if len(fixture_srcs) == 1
+                        else pdir / f"{tu_src.stem}.o"
                     )
-                else:
-                    _, _, compile_s = run_cmd(
-                        [lyra_bin, "cc", *flags, "--seed", str(seed), "--",
-                         cc_bin, "-O2", cc_std, *pic_flags, "-c",
-                         fixture_src, "-o", obj_path],
-                        env=env,
-                    )
+                    tu_seed = seed + idx_tu
+                    if flags is None:
+                        _, _, tu_s = run_cmd(
+                            [cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                             tu_src, "-o", tu_obj],
+                            env=env,
+                        )
+                    else:
+                        _, _, tu_s = run_cmd(
+                            [lyra_bin, "cc", *flags, "--seed", str(tu_seed), "--",
+                             cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                             tu_src, "-o", tu_obj],
+                            env=env,
+                        )
+                    compile_s += tu_s
+                    inspect_objs.append(tu_obj)
 
-                run_cmd([cc_bin, "-O2", str(obj_path), str(driver_obj), "-o", exe_path],
-                        env=env)
+                run_cmd([cc_bin, "-O2", *[str(p) for p in inspect_objs], str(driver_obj),
+                         "-o", exe_path], env=env)
 
-        disasm_out, _, _ = run_cmd(
-            [objdump_bin, "--disassemble", "--reloc", "--show-all-symbols", str(obj_path)],
-            env=env,
-        )
+        disasm_parts, data_parts, sym_parts, reloc_parts = [], [], [], []
+        size_info = {"text": 0, "data": 0, "bss": 0, "total": 0}
+        obj_bytes_parts = []
+        for iobj in inspect_objs:
+            d_out, _, _ = run_cmd(
+                [objdump_bin, "--disassemble", "--reloc", "--show-all-symbols", str(iobj)],
+                env=env,
+            )
+            disasm_parts.append(d_out)
+            s_out, _, _ = run_cmd([objdump_bin, "-s", str(iobj)], env=env)
+            data_parts.append(s_out)
+            y_out, _, _ = run_cmd([objdump_bin, "--syms", str(iobj)], env=env)
+            sym_parts.append(y_out)
+            r_out, _, _ = run_cmd([objdump_bin, "-r", str(iobj)], env=env)
+            reloc_parts.append(r_out)
+            sz_out, _, _ = run_cmd([size_bin, str(iobj)], env=env)
+            sz_one = parse_llvm_size(sz_out)
+            for k in ("text", "data", "bss", "total"):
+                if sz_one.get(k) is not None:
+                    size_info[k] += sz_one[k]
+            obj_bytes_parts.append(iobj.read_bytes())
+
+        disasm_out = "\n".join(disasm_parts)
         disasm_path.write_text(disasm_out, encoding="utf-8")
+        data_dump_path.write_text("\n".join(data_parts), encoding="utf-8")
+        sym_dump_path.write_text("\n".join(sym_parts), encoding="utf-8")
+        reloc_dump_path.write_text("\n".join(reloc_parts), encoding="utf-8")
 
-        data_out, _, _ = run_cmd(
-            [objdump_bin, "-s", str(obj_path)],
-            env=env,
-        )
-        data_dump_path.write_text(data_out, encoding="utf-8")
-
-        sym_out, _, _ = run_cmd(
-            [objdump_bin, "--syms", str(obj_path)],
-            env=env,
-        )
-        sym_dump_path.write_text(sym_out, encoding="utf-8")
-
-        reloc_out, _, _ = run_cmd(
-            [objdump_bin, "-r", str(obj_path)],
-            env=env,
-        )
-        reloc_dump_path.write_text(reloc_out, encoding="utf-8")
-
-        size_out, _, _ = run_cmd([size_bin, str(obj_path)], env=env)
-        size_info = parse_llvm_size(size_out)
-        obj_bytes = obj_path.read_bytes()
+        obj_bytes = b"".join(obj_bytes_parts)
         static_recovery = scan_raw_artifacts(obj_bytes, disasm_out, suite=suite)
         structural = parse_disassembly_metrics(disasm_out, target_symbols=witness_syms)
 
@@ -1901,7 +2267,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             "static_recovery": static_recovery,
             "structural": structural,
             "artifacts": {
-                "object": str(obj_path),
+                "object": str(inspect_objs[0]),
+                **({"objects": [str(p) for p in inspect_objs]} if len(inspect_objs) > 1 else {}),
                 "executable": str(exe_path),
                 "disassembly": str(disasm_path),
                 "data_sections": str(data_dump_path),
@@ -1954,6 +2321,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         report["blinded_export"] = export_blinded_tasks(
             report, out_dir, seed, suite=suite,
             export_shared_lib=export_shared_lib,
+            export_decompiled=export_decompiled,
+            ghidra_headless=resolved_ghidra,
             clang_bin=clang_bin, clangxx_bin=clangxx_bin,
             rust_native_libs=rust_native_libs, env=env,
         )
@@ -1991,6 +2360,19 @@ def format_markdown_summary(report: dict) -> str:
         lines.append(
             f"| `{prof}` | {text_sz} | {insns} | {indbr} | {strs} | {sbox} | {magic} | {med} | {ratio}x |"
         )
+    if any("decompiler_metrics" in e for e in report["profiles"].values()):
+        lines.extend(["", "## Ghidra Headless Decompiler Metrics", ""])
+        lines.append("| Profile | Funcs (ok/fail) | C Lines | Gotos | IndCalls | Warnings |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+        for prof, entry in report["profiles"].items():
+            dm = entry.get("decompiler_metrics")
+            if not dm:
+                continue
+            lines.append(
+                f"| `{prof}` | {dm['decompiled_functions']}/{dm['decompile_failed_functions']} "
+                f"| {dm['decompiled_lines']} | {dm['decompiled_gotos']} "
+                f"| {dm['decompiled_indirect_calls']} | {dm['decompiled_warnings']} |"
+            )
     lines.extend(["", "## `opt -O3` MBA Retention Probe", ""])
     lines.append("| Mode | probe_add32 (before -> after O3) | probe_add64 | probe_xor32 | Collapsed |")
     lines.append("|---|---:|---:|---:|---:|")
@@ -2021,13 +2403,17 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), or 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), or 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO)")
     parser.add_argument("--lto", action="store_true",
                         help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--export-shared-lib", action="store_true",
                         help="With --export-tasks, also export a standalone blinded witness shared library (without driver/oracle) for dynamic/debugger evaluation")
+    parser.add_argument("--export-decompiled", action="store_true",
+                        help="With --export-tasks --export-shared-lib, run headless Ghidra DecompInterface on each blinded shared library and include variant-XX.decompiled.c")
+    parser.add_argument("--ghidra-headless", type=str,
+                        help="Explicit path to Ghidra analyzeHeadless (defaults to GHIDRA_HEADLESS, PATH, or Homebrew Cellar)")
     parser.add_argument("--grade-responses", type=Path,
                         help="Grade a recorded analyst/LLM responses JSON file")
     parser.add_argument("--answer-key", type=Path,
@@ -2044,11 +2430,14 @@ def main():
     if not args.lyra or not args.output:
         parser.error("--lyra and --output are required unless using --grade-responses")
     llvm_bin = resolve_llvm_bin(args.llvm_bin)
+    ghidra_bin = resolve_ghidra_headless(args.ghidra_headless) if args.export_decompiled else None
     report = evaluate_profiles(
         args.lyra.resolve(), llvm_bin, args.output.resolve(),
         args.profiles, args.seed, args.runs, args.export_tasks,
         suite=args.suite, lto=args.lto,
         export_shared_lib=args.export_shared_lib,
+        export_decompiled=args.export_decompiled,
+        ghidra_headless=ghidra_bin,
     )
     print(format_markdown_summary(report))
     return 0
