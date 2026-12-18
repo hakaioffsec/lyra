@@ -106,6 +106,11 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("balanced-vm", notes_v03)
         self.assertIn("lz4_flex", notes_v03)
         self.assertIn("SHA256SUMS.txt", notes_v03)
+        notes_v04 = pr.extract_release_notes("v0.4.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("lyra inspect", notes_v04)
+        self.assertIn("lyra doctor", notes_v04)
+        self.assertIn("sqlite3 3.49.2", notes_v04)
+        self.assertIn("SHA256SUMS.txt", notes_v04)
 
 
 if __name__ == "__main__":
