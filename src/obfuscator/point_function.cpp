@@ -482,23 +482,119 @@ static bool matchDynPack64(Value *V, BasicBlock *CmpBB, DynPack64Match &Out) {
 // Tier 21 non-VM branchless multi-limb nonlinear dynamic equality hardening.
 // Replaces loop-free dynamic `icmp eq/ne` on i32/i64 outside VM/runtime/startup
 // functions with pure register-only (`memory(none)`) evaluation:
+// Replaces a loop-free non-constant 32/64-bit `icmp eq/ne x, y` with
+// homomorphic 2-share 512-bit one-way trapdoor dynamic equality:
 //   1) Decomposes single-use 64-bit `(zext(hi32) << 32) | zext(lo32)` packers
-//      and absorbs single-use in-block `xor`/`add`/`sub` 32-bit limb producers
-//      (using 32-bit masked Kogge-Stone SecAdd for `add`/`sub`) so neither the
-//      packed 64-bit value nor its 32-bit limbs ever materialize in plaintext.
-//   2) 4-way cross-masks shares and cross-rotates 32-bit limbs via `fshl.i32`
-//      by a runtime-dynamic odd bit count derived from opaque barriers + A-shares.
-//   3) Evaluates non-Goubin `(a|b)+R` / `(a&b)+R` affine scaling + 2-round
-//      Klimov-Shamir + xorshift + odd-mul bijection with cross-limb `Sym0`
-//      entanglement and opaque-barriered branchless `((zext(D32)-1)>>63)`.
-static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
-                                      unsigned DynSiteId, MDNode *MarkerNode) {
+//      and absorbs single-use in-block `xor`/`add`/`sub`/`shift`/`rot`/`select`
+//      32-bit limb producers (using 32-bit masked Kogge-Stone SecAdd) so
+//      neither the packed 64-bit value nor its 32-bit limbs ever materialize.
+//   2) Mixes all four individual shares via distinct nonlinear hashes into a
+//      per-invocation bijection `x -> rotl(x ^ XorK, Rot) * MulK + AddK`
+//      computed directly in 2-share Goubin B2A form behind opaque barriers.
+//   3) Compares `g^((A' + B') mod 2^64) mod N == g^((C' + D') mod 2^64) mod N`
+//      inside `__lyra_pf_dyneq` where `ord_N(g) > 2^127` (compile-time trapdoor
+//      primes P, Q, R immediately discarded), eliminating 32-bit limb splits,
+//      linear `U - V` differences, and 2-adic valuation leaks.
+static bool hasNonlinearMixingOrigin(const Value *V, unsigned Depth = 4) {
+  if (!V || Depth == 0)
+    return false;
+  const auto *I = dyn_cast<Instruction>(V);
+  if (!I)
+    return false;
+  if (const auto *BO = dyn_cast<BinaryOperator>(I)) {
+    switch (BO->getOpcode()) {
+    case Instruction::Xor:
+    case Instruction::Mul:
+    case Instruction::UDiv:
+    case Instruction::SDiv:
+    case Instruction::URem:
+    case Instruction::SRem:
+      return true;
+    case Instruction::Or:
+      if (!isa<ConstantInt>(BO->getOperand(0)) &&
+          !isa<ConstantInt>(BO->getOperand(1)))
+        return true;
+      break;
+    default:
+      break;
+    }
+    return hasNonlinearMixingOrigin(BO->getOperand(0), Depth - 1) ||
+           hasNonlinearMixingOrigin(BO->getOperand(1), Depth - 1);
+  }
+  if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::fshl:
+    case Intrinsic::fshr:
+    case Intrinsic::bswap:
+    case Intrinsic::bitreverse:
+    case Intrinsic::ctpop:
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (const auto *CI = dyn_cast<CallInst>(I)) {
+    if (CI->isInlineAsm())
+      return CI->arg_size() == 1 &&
+             hasNonlinearMixingOrigin(CI->getArgOperand(0), Depth - 1);
+    return true;
+  }
+  if (isa<CastInst>(I) || isa<FreezeInst>(I))
+    return hasNonlinearMixingOrigin(I->getOperand(0), Depth - 1);
+  if (const auto *Sel = dyn_cast<SelectInst>(I))
+    return hasNonlinearMixingOrigin(Sel->getTrueValue(), Depth - 1) ||
+           hasNonlinearMixingOrigin(Sel->getFalseValue(), Depth - 1);
+  return false;
+}
+
+static bool isCalledFromAnyLoop(Function &Target) {
+  SmallPtrSet<Function *, 8> Callers;
+  for (User *U : Target.users()) {
+    auto *CB = dyn_cast<CallBase>(U);
+    if (!CB || CB->getCalledOperand()->stripPointerCasts() != &Target)
+      continue;
+    Function *Caller = CB->getFunction();
+    if (!Caller || Caller->isDeclaration())
+      continue;
+    if (!Callers.insert(Caller).second)
+      continue;
+    DominatorTree DT(*Caller);
+    LoopInfo LI(DT);
+    for (User *U2 : Target.users()) {
+      auto *CB2 = dyn_cast<CallBase>(U2);
+      if (CB2 && CB2->getFunction() == Caller &&
+          CB2->getCalledOperand()->stripPointerCasts() == &Target &&
+          LI.getLoopFor(CB2->getParent()) != nullptr)
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t &Seed,
+                                      unsigned DynSiteId, MDNode *MarkerNode,
+                                      bool UseHomTrapdoor) {
   LLVMContext &C = M.getContext();
-  IntegerType *I16 = Type::getInt16Ty(C);
   IntegerType *I32 = Type::getInt32Ty(C);
   IntegerType *I64 = Type::getInt64Ty(C);
   BasicBlock *CmpBB = Cmp->getParent();
+  Function *ParentFn = CmpBB->getParent();
   unsigned W = cast<IntegerType>(Cmp->getOperand(0)->getType())->getBitWidth();
+
+  Function *DynEqFn = nullptr;
+  GlobalVariable *DynParamGV = nullptr;
+  if (UseHomTrapdoor) {
+    bool CreatedDynEq = false;
+    DynEqFn = lyra::getOrCreatePointFunctionDynEqHelper(M, CreatedDynEq);
+    if (!DynEqFn)
+      return false;
+    std::array<uint64_t, lyra::kPfDynEqTableWords> DynTable{};
+    if (!lyra::pfBuildDynEqParams(Seed, DynTable))
+      return false;
+    DynParamGV = lyra::pfCreateDynEqParamGlobal(
+        M, ParentFn->getName() + ".lyra.pf.deq." + std::to_string(DynSiteId),
+        DynTable);
+  }
 
   Instruction *Anchor = Cmp->getPrevNode();
   IRBuilder<NoFolder> B(Cmp);
@@ -536,6 +632,22 @@ static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
 
   uint64_t RootConst0 = Rng.nextU64();
   Value *MaskState = MakeBar64(ConstantInt::get(I64, RootConst0), "pf.deq.r0");
+  // Entangle MaskState with all integer arguments of ParentFn so no split share
+  // in lhs remains constant when another argument (such as rhs) varies across
+  // differential dynamic traces.
+  for (Argument &Arg : ParentFn->args()) {
+    if (Arg.getType()->isIntegerTy()) {
+      Value *Frz = B.CreateFreeze(&Arg, "pf.deq.af");
+      Value *Ext = B.CreateZExtOrTrunc(Frz, I64, "pf.deq.ae");
+      Value *Mix = B.CreateXor(MaskState, Ext, "pf.deq.ax");
+      Value *Prd = B.CreateMul(Mix, ConstantInt::get(I64, RandOdd(64, 5)),
+                               "pf.deq.am");
+      MaskState = B.CreateXor(
+          Prd, B.CreateLShr(Prd, ConstantInt::get(I64, 27), "pf.deq.as"),
+          "pf.deq.ao");
+    }
+  }
+  MaskState = MakeBar64(MaskState, "pf.deq.r0b");
   auto NextMask32 = [&]() -> Value * {
     uint64_t StepMul = RandOdd(64, 3);
     uint64_t StepAdd = Rng.nextU64() | UINT64_C(1);
@@ -703,90 +815,7 @@ static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
             MakeBar32(Rm, "pf.deq.pbb")};
   };
 
-  auto EmitLimbDiff = [&](IntegerType *LimbTy, Value *La, Value *Lb, Value *Ra,
-                          Value *Rb, Value *Ent) -> std::pair<Value *, Value *> {
-    unsigned LW = LimbTy->getBitWidth();
-    uint64_t LMask = WidthMask(LW);
-    Value *RL = B.CreateAdd(
-        B.CreateMul(Ent, ConstantInt::get(LimbTy, RandOdd(LW, 3)),
-                    "pf.deq.rl0"),
-        ConstantInt::get(LimbTy, Rng.nextU64() & LMask), "pf.deq.rl");
-    Value *RR = B.CreateMul(
-        B.CreateXor(Ent, ConstantInt::get(LimbTy, Rng.nextU64() & LMask),
-                    "pf.deq.rr0"),
-        ConstantInt::get(LimbTy, RandOdd(LW, 5)), "pf.deq.rr");
-    Value *S0 =
-        B.CreateMul(Ent, ConstantInt::get(LimbTy, RandOdd(LW, 7)), "pf.deq.s0");
-    Value *S1 = B.CreateXor(
-        S0, B.CreateLShr(S0, ConstantInt::get(LimbTy, LW / 2 - 1), "pf.deq.s1"),
-        "pf.deq.s2");
-    Value *Scale = B.CreateOr(
-        B.CreateMul(S1, ConstantInt::get(LimbTy, RandOdd(LW, 11)), "pf.deq.s3"),
-        ConstantInt::get(LimbTy, 1), "pf.deq.s");
-    Value *MaskM = B.CreateMul(
-        B.CreateXor(Ent, ConstantInt::get(LimbTy, Rng.nextU64() & LMask),
-                    "pf.deq.m0"),
-        ConstantInt::get(LimbTy, RandOdd(LW, 13)), "pf.deq.m");
-    Value *AL = B.CreateAdd(B.CreateOr(La, Lb, "pf.deq.lo"), RL, "pf.deq.a");
-    Value *BL = B.CreateAdd(B.CreateAnd(La, Lb, "pf.deq.la"), RL, "pf.deq.b");
-    Value *CR = B.CreateAdd(B.CreateOr(Ra, Rb, "pf.deq.ro"), RR, "pf.deq.c");
-    Value *DR = B.CreateAdd(B.CreateAnd(Ra, Rb, "pf.deq.ra"), RR, "pf.deq.d");
-    Value *U = B.CreateAdd(
-        B.CreateMul(B.CreateAdd(AL, DR, "pf.deq.ad"), Scale, "pf.deq.us"),
-        MaskM, "pf.deq.u");
-    Value *V = B.CreateAdd(
-        B.CreateMul(B.CreateAdd(CR, BL, "pf.deq.cb"), Scale, "pf.deq.vs"),
-        MaskM, "pf.deq.v");
-    uint64_t C1O = RandOdd(LW, 3);
-    uint64_t C1A = Rng.nextU64() & LMask;
-    uint64_t C1K = (Rng.nextU64() | UINT64_C(5)) & LMask;
-    uint64_t C2O = RandOdd(LW, 5);
-    uint64_t C2A = Rng.nextU64() & LMask;
-    uint64_t C2K = (Rng.nextU64() | UINT64_C(5)) & LMask;
-    uint64_t C3O = RandOdd(LW, 7);
-    unsigned Sh1 = LW / 2 - 1;
-    unsigned Sh2 = LW / 3;
-    auto EvalPi = [&](Value *Z) -> Value * {
-      Value *T = B.CreateAdd(
-          B.CreateMul(Z, ConstantInt::get(LimbTy, C1O), "pf.deq.p1m"),
-          ConstantInt::get(LimbTy, C1A), "pf.deq.p1a");
-      T = B.CreateAdd(
-          T,
-          B.CreateOr(B.CreateMul(T, T, "pf.deq.p1q"),
-                     ConstantInt::get(LimbTy, C1K), "pf.deq.p1k"),
-          "pf.deq.p1t");
-      T = B.CreateXor(
-          T, B.CreateLShr(T, ConstantInt::get(LimbTy, Sh1), "pf.deq.p1s"),
-          "pf.deq.p1x");
-      T = B.CreateAdd(
-          B.CreateMul(T, ConstantInt::get(LimbTy, C2O), "pf.deq.p2m"),
-          ConstantInt::get(LimbTy, C2A), "pf.deq.p2a");
-      T = B.CreateAdd(
-          T,
-          B.CreateOr(B.CreateMul(T, T, "pf.deq.p2q"),
-                     ConstantInt::get(LimbTy, C2K), "pf.deq.p2k"),
-          "pf.deq.p2t");
-      T = B.CreateXor(
-          T, B.CreateLShr(T, ConstantInt::get(LimbTy, Sh2), "pf.deq.p2s"),
-          "pf.deq.p2x");
-      return B.CreateMul(T, ConstantInt::get(LimbTy, C3O), "pf.deq.p3");
-    };
-    Value *P = EvalPi(U);
-    Value *Q = EvalPi(V);
-    Value *Sym = B.CreateAdd(P, Q, "pf.deq.sym");
-    Value *KOut = B.CreateOr(
-        B.CreateMul(B.CreateXor(Sym, Ent, "pf.deq.ko0"),
-                    ConstantInt::get(LimbTy, RandOdd(LW, 17)), "pf.deq.ko1"),
-        ConstantInt::get(LimbTy, 1), "pf.deq.k");
-    Value *Diff =
-        B.CreateMul(B.CreateSub(P, Q, "pf.deq.pq"), KOut, "pf.deq.df");
-    return {Diff, Sym};
-  };
-
-  Function *Fshl32 =
-      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I32});
-  Value *D32 = nullptr;
-
+  DynBoolPair LLo{}, LHi{}, RLo{}, RHi{};
   if (W == 64) {
     auto SplitOp64 =
         [&](Value *Op) -> std::pair<DynBoolPair, DynBoolPair> {
@@ -805,271 +834,148 @@ static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
           "pf.deq.hi32");
       return {SplitLimb32(Lo32, /*Depth=*/0), SplitLimb32(Hi32, /*Depth=*/0)};
     };
-
-    auto [LLo, LHi] = SplitOp64(Cmp->getOperand(0));
-    auto [RLo, RHi] = SplitOp64(Cmp->getOperand(1));
-
-    // Mix opaque root with ONLY A-shares (never combining A and B of a limb)
-    // so rotation count and affine masks vary dynamically per invocation.
-    Value *Root1 =
-        MakeBar64(ConstantInt::get(I64, Rng.nextU64()), "pf.deq.r1");
-    Value *MixLo = B.CreateXor(LLo.A, RHi.A, "pf.deq.mlo");
-    Value *MixHi = B.CreateXor(LHi.A, RLo.A, "pf.deq.mhi");
-    Value *Mix64 = B.CreateOr(
-        B.CreateShl(B.CreateZExt(MixHi, I64, "pf.deq.mhz"),
-                    ConstantInt::get(I64, 32), "pf.deq.mhs"),
-        B.CreateZExt(MixLo, I64, "pf.deq.mlz"), "pf.deq.m64");
-    Value *DynEnt64 = B.CreateMul(
-        B.CreateXor(Root1, Mix64, "pf.deq.e0"),
-        ConstantInt::get(I64, RandOdd(64, 5)), "pf.deq.ent");
-    DynEnt64 = B.CreateXor(
-        DynEnt64,
-        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 23), "pf.deq.es"),
-        "pf.deq.ent2");
-
-    auto Derive32Masks = [&](Value *Ent64, Value *&M1, Value *&M2, Value *&M3) {
-      M1 = B.CreateTrunc(
-          B.CreateMul(Ent64, ConstantInt::get(I64, RandOdd(64, 7)),
-                      "pf.deq.m1p"),
-          I32, "pf.deq.m1");
-      M2 = B.CreateTrunc(
-          B.CreateXor(Ent64, ConstantInt::get(I64, Rng.nextU64()),
-                      "pf.deq.m2x"),
-          I32, "pf.deq.m2");
-      M3 = B.CreateMul(
-          B.CreateXor(M1, ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL),
-                      "pf.deq.m3x"),
-          ConstantInt::get(I32, RandOdd(32, 9)), "pf.deq.m3");
-    };
-    Value *M1Lo = nullptr, *M2Lo = nullptr, *M3Lo = nullptr;
-    Value *M1Hi = nullptr, *M2Hi = nullptr, *M3Hi = nullptr;
-    Derive32Masks(DynEnt64, M1Lo, M2Lo, M3Lo);
-    Value *EntHi64 = B.CreateXor(
-        B.CreateMul(DynEnt64, ConstantInt::get(I64, RandOdd(64, 11)),
-                    "pf.deq.eh0"),
-        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 19), "pf.deq.eh1"),
-        "pf.deq.eh");
-    Derive32Masks(EntHi64, M1Hi, M2Hi, M3Hi);
-
-    // 4-way cross-mask both 32-bit halves independently with zero-op barriers.
-    Value *PALo = MakeBar32(
-        B.CreateXor(B.CreateXor(LLo.A, M1Lo, "pf.deq.pal0"), M2Lo,
-                    "pf.deq.palo"),
-        "pf.deq.palb");
-    Value *PBLo = MakeBar32(
-        B.CreateXor(B.CreateXor(RLo.B, M1Lo, "pf.deq.pbl0"), M3Lo,
-                    "pf.deq.pblo"),
-        "pf.deq.pblb");
-    Value *QALo = MakeBar32(
-        B.CreateXor(B.CreateXor(RLo.A, M1Lo, "pf.deq.qal0"), M2Lo,
-                    "pf.deq.qalo"),
-        "pf.deq.qalb");
-    Value *QBLo = MakeBar32(
-        B.CreateXor(B.CreateXor(LLo.B, M1Lo, "pf.deq.qbl0"), M3Lo,
-                    "pf.deq.qblo"),
-        "pf.deq.qblb");
-    Value *PAHi = MakeBar32(
-        B.CreateXor(B.CreateXor(LHi.A, M1Hi, "pf.deq.pah0"), M2Hi,
-                    "pf.deq.pahi"),
-        "pf.deq.pahb");
-    Value *PBHi = MakeBar32(
-        B.CreateXor(B.CreateXor(RHi.B, M1Hi, "pf.deq.pbh0"), M3Hi,
-                    "pf.deq.pbhi"),
-        "pf.deq.pbhb");
-    Value *QAHi = MakeBar32(
-        B.CreateXor(B.CreateXor(RHi.A, M1Hi, "pf.deq.qah0"), M2Hi,
-                    "pf.deq.qahi"),
-        "pf.deq.qahb");
-    Value *QBHi = MakeBar32(
-        B.CreateXor(B.CreateXor(LHi.B, M1Hi, "pf.deq.qbh0"), M3Hi,
-                    "pf.deq.qbhi"),
-        "pf.deq.qbhb");
-
-    // Rotate each 32-bit half independently via single-operand fshl(x, x, r)
-    // (avoiding x86-64 shldl and ARM64/x86-64 `and #0x1e` beacons since fshl
-    // reduces r mod 32 implicitly, so `S | 1` is always an odd rotation)
-    // followed by 3-round cross-half GF(2)-linear Feistel diffusion under
-    // dynamic rotations and independent L/R re-masking keys.
-    auto DynRot32 = [&](Value *Src64, unsigned Shift, const char *Tag) {
-      Value *S = Shift == 0
-                     ? B.CreateTrunc(Src64, I32, "pf.deq.rt")
-                     : B.CreateTrunc(
-                           B.CreateLShr(Src64, ConstantInt::get(I64, Shift),
-                                        "pf.deq.frs"),
-                           I32, "pf.deq.frt");
-      return B.CreateOr(S, ConstantInt::get(I32, 1), Tag);
-    };
-    Value *RotLo = DynRot32(DynEnt64, 0, "pf.deq.rot");
-    Value *RotHi = DynRot32(EntHi64, 3, "pf.deq.roth");
-    Value *La0 = B.CreateCall(Fshl32, {PALo, PALo, RotLo}, "pf.deq.la0");
-    Value *La1 = B.CreateCall(Fshl32, {PAHi, PAHi, RotHi}, "pf.deq.la1");
-    Value *Lb0 = B.CreateCall(Fshl32, {PBLo, PBLo, RotLo}, "pf.deq.lb0");
-    Value *Lb1 = B.CreateCall(Fshl32, {PBHi, PBHi, RotHi}, "pf.deq.lb1");
-    Value *Ra0 = B.CreateCall(Fshl32, {QALo, QALo, RotLo}, "pf.deq.ra0");
-    Value *Ra1 = B.CreateCall(Fshl32, {QAHi, QAHi, RotHi}, "pf.deq.ra1");
-    Value *Rb0 = B.CreateCall(Fshl32, {QBLo, QBLo, RotLo}, "pf.deq.rb0");
-    Value *Rb1 = B.CreateCall(Fshl32, {QBHi, QBHi, RotHi}, "pf.deq.rb1");
-
-    Value *FSh1 = DynRot32(DynEnt64, 7, "pf.deq.fs1");
-    Value *FSh2 = DynRot32(DynEnt64, 15, "pf.deq.fs2");
-    Value *FSh3 = DynRot32(EntHi64, 11, "pf.deq.fs3");
-    auto DynMask32 = [&](Value *Src64) {
-      Value *T = B.CreateTrunc(
-          B.CreateMul(Src64, ConstantInt::get(I64, RandOdd(64, 7)),
-                      "pf.deq.fkm"),
-          I32, "pf.deq.fkt");
-      return B.CreateXor(
-          T, ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL), "pf.deq.fk");
-    };
-    Value *KL0 = DynMask32(DynEnt64);
-    Value *KL1 = DynMask32(EntHi64);
-    Value *KL2 = DynMask32(DynEnt64);
-    Value *KL3 = DynMask32(EntHi64);
-    Value *KR0 = DynMask32(EntHi64);
-    Value *KR1 = DynMask32(DynEnt64);
-    Value *KR2 = DynMask32(EntHi64);
-    Value *KR3 = DynMask32(DynEnt64);
-    auto FeistelMix = [&](Value *&H0, Value *&H1, Value *K0, Value *K1,
-                          Value *K2, Value *K3) {
-      H1 = MakeBar32(
-          B.CreateXor(
-              H1,
-              B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh1}, "pf.deq.fm1"),
-                          K0, "pf.deq.fx1"),
-              "pf.deq.fh1"),
-          "pf.deq.fb1");
-      H0 = MakeBar32(
-          B.CreateXor(
-              H0,
-              B.CreateXor(B.CreateCall(Fshl32, {H1, H1, FSh2}, "pf.deq.fm2"),
-                          K1, "pf.deq.fx2"),
-              "pf.deq.fh2"),
-          "pf.deq.fb2");
-      H1 = MakeBar32(
-          B.CreateXor(
-              H1,
-              B.CreateXor(B.CreateCall(Fshl32, {H0, H0, FSh3}, "pf.deq.fm3"),
-                          K2, "pf.deq.fx3"),
-              "pf.deq.fh3"),
-          "pf.deq.fb3");
-      H0 = MakeBar32(B.CreateXor(H0, K3, "pf.deq.fh4"), "pf.deq.fb4");
-    };
-    FeistelMix(La0, La1, KL0, KL1, KL2, KL3);
-    FeistelMix(Lb0, Lb1, KL0, KL1, KL2, KL3);
-    FeistelMix(Ra0, Ra1, KR0, KR1, KR2, KR3);
-    FeistelMix(Rb0, Rb1, KR0, KR1, KR2, KR3);
-
-    Value *Ent0 = B.CreateTrunc(DynEnt64, I32, "pf.deq.ent0");
-    auto [Diff0, Sym0] = EmitLimbDiff(I32, La0, Lb0, Ra0, Rb0, Ent0);
-    Value *Ent1 = B.CreateAdd(
-        B.CreateXor(
-            B.CreateMul(Sym0, ConstantInt::get(I32, RandOdd(32, 19)),
-                        "pf.deq.e1m"),
-            B.CreateTrunc(
-                B.CreateLShr(DynEnt64, ConstantInt::get(I64, 32), "pf.deq.ehs"),
-                I32, "pf.deq.e1h"),
-            "pf.deq.e1x"),
-        ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL), "pf.deq.ent1");
-    auto [Diff1, Sym1] = EmitLimbDiff(I32, La1, Lb1, Ra1, Rb1, Ent1);
-    (void)Sym1;
-    D32 = B.CreateOr(Diff0, Diff1, "pf.deq.dor");
+    std::tie(LLo, LHi) = SplitOp64(Cmp->getOperand(0));
+    std::tie(RLo, RHi) = SplitOp64(Cmp->getOperand(1));
   } else {
-    // W == 32
-    DynBoolPair L32 = SplitLimb32(Cmp->getOperand(0), /*Depth=*/2);
-    DynBoolPair R32 = SplitLimb32(Cmp->getOperand(1), /*Depth=*/2);
-
-    Value *Root1 =
-        MakeBar64(ConstantInt::get(I64, Rng.nextU64()), "pf.deq.r1");
-    Value *Mix64 = B.CreateOr(
-        B.CreateShl(B.CreateZExt(L32.A, I64, "pf.deq.mlz"),
-                    ConstantInt::get(I64, 32), "pf.deq.mls"),
-        B.CreateZExt(R32.A, I64, "pf.deq.mrz"), "pf.deq.m64");
-    Value *DynEnt64 = B.CreateMul(
-        B.CreateXor(Root1, Mix64, "pf.deq.e0"),
-        ConstantInt::get(I64, RandOdd(64, 5)), "pf.deq.ent");
-    DynEnt64 = B.CreateXor(
-        DynEnt64,
-        B.CreateLShr(DynEnt64, ConstantInt::get(I64, 23), "pf.deq.es"),
-        "pf.deq.ent2");
-
-    Value *M1 = B.CreateTrunc(
-        B.CreateMul(DynEnt64, ConstantInt::get(I64, RandOdd(64, 7)),
-                    "pf.deq.m1p"),
-        I32, "pf.deq.m1");
-    Value *M2 = B.CreateTrunc(
-        B.CreateXor(DynEnt64, ConstantInt::get(I64, Rng.nextU64()),
-                    "pf.deq.m2x"),
-        I32, "pf.deq.m2");
-    Value *M3 = B.CreateMul(
-        B.CreateXor(M1, ConstantInt::get(I32, Rng.nextU64() & 0xffffffffULL),
-                    "pf.deq.m3x"),
-        ConstantInt::get(I32, RandOdd(32, 9)), "pf.deq.m3");
-
-    Value *PA = MakeBar32(
-        B.CreateXor(B.CreateXor(L32.A, M1, "pf.deq.pa0"), M2, "pf.deq.pa"),
-        "pf.deq.pab");
-    Value *PB = MakeBar32(
-        B.CreateXor(B.CreateXor(R32.B, M1, "pf.deq.pb0"), M3, "pf.deq.pb"),
-        "pf.deq.pbb");
-    Value *QA = MakeBar32(
-        B.CreateXor(B.CreateXor(R32.A, M1, "pf.deq.qa0"), M2, "pf.deq.qa"),
-        "pf.deq.qab");
-    Value *QB = MakeBar32(
-        B.CreateXor(B.CreateXor(L32.B, M1, "pf.deq.qb0"), M3, "pf.deq.qb"),
-        "pf.deq.qbb");
-
-    // fshl.i32 reduces shift mod 32 implicitly, so `rt | 1` is always odd
-    // without emitting an `and #0x1e` beacon.
-    Value *Rot32 = B.CreateOr(B.CreateTrunc(DynEnt64, I32, "pf.deq.rt"),
-                              ConstantInt::get(I32, 1), "pf.deq.rot");
-    PA = B.CreateCall(Fshl32, {PA, PA, Rot32}, "pf.deq.rla");
-    PB = B.CreateCall(Fshl32, {PB, PB, Rot32}, "pf.deq.rlb");
-    QA = B.CreateCall(Fshl32, {QA, QA, Rot32}, "pf.deq.rra");
-    QB = B.CreateCall(Fshl32, {QB, QB, Rot32}, "pf.deq.rrb");
-
-    Value *Sh16 = ConstantInt::get(I32, 16);
-    Value *La0 = B.CreateTrunc(PA, I16, "pf.deq.la0");
-    Value *Lb0 = B.CreateTrunc(PB, I16, "pf.deq.lb0");
-    Value *Ra0 = B.CreateTrunc(QA, I16, "pf.deq.ra0");
-    Value *Rb0 = B.CreateTrunc(QB, I16, "pf.deq.rb0");
-    Value *La1 = B.CreateTrunc(B.CreateLShr(PA, Sh16, "pf.deq.las"), I16,
-                               "pf.deq.la1");
-    Value *Lb1 = B.CreateTrunc(B.CreateLShr(PB, Sh16, "pf.deq.lbs"), I16,
-                               "pf.deq.lb1");
-    Value *Ra1 = B.CreateTrunc(B.CreateLShr(QA, Sh16, "pf.deq.ras"), I16,
-                               "pf.deq.ra1");
-    Value *Rb1 = B.CreateTrunc(B.CreateLShr(QB, Sh16, "pf.deq.rbs"), I16,
-                               "pf.deq.rb1");
-
-    Value *Ent0 = B.CreateTrunc(DynEnt64, I16, "pf.deq.ent0");
-    auto [Diff0, Sym0] = EmitLimbDiff(I16, La0, Lb0, Ra0, Rb0, Ent0);
-    Value *Ent1 = B.CreateAdd(
-        B.CreateXor(
-            B.CreateMul(Sym0, ConstantInt::get(I16, RandOdd(16, 19)),
-                        "pf.deq.e1m"),
-            B.CreateTrunc(
-                B.CreateLShr(DynEnt64, ConstantInt::get(I64, 16), "pf.deq.ehs"),
-                I16, "pf.deq.e1h"),
-            "pf.deq.e1x"),
-        ConstantInt::get(I16, Rng.nextU64() & 0xffffULL), "pf.deq.ent1");
-    auto [Diff1, Sym1] = EmitLimbDiff(I16, La1, Lb1, Ra1, Rb1, Ent1);
-    (void)Sym1;
-    D32 = B.CreateOr(
-        B.CreateZExt(Diff0, I32, "pf.deq.d0z"),
-        B.CreateShl(B.CreateZExt(Diff1, I32, "pf.deq.d1z"),
-                    ConstantInt::get(I32, 16), "pf.deq.d1s"),
-        "pf.deq.dor");
+    // W == 32: keep 32-bit Boolean shares unpacked until XorK is folded in.
+    LLo = SplitLimb32(Cmp->getOperand(0), /*Depth=*/2);
+    RLo = SplitLimb32(Cmp->getOperand(1), /*Depth=*/2);
   }
 
-  // Opaque-barriered branchless zero-reduction: ((zext(D32) - 1) >> 63).
-  CallInst *D32Bar = MakeBar32(D32, "pf.deq.dbar");
-  Value *D64 = B.CreateZExt(D32Bar, I64, "pf.deq.d64");
-  Value *Sub =
-      B.CreateAdd(D64, ConstantInt::get(I64, ~UINT64_C(0)), "pf.deq.sub");
-  CallInst *SubBar = MakeBar64(Sub, "pf.deq.sbar");
-  Value *EqBit = B.CreateTrunc(
-      B.CreateLShr(SubBar, ConstantInt::get(I64, 63), "pf.deq.shr"),
-      B.getInt1Ty(), "pf.deq.bit");
+  // Mix MaskState and all individual 32-bit shares via distinct nonlinear
+  // hashes (never combining A ^ B and before packing 64-bit values) so
+  // modifying either operand randomizes (XorK, Rot, MulK, AddK) per invocation
+  // while applying the exact same bijection to both sides.
+  auto HashShareTo64 = [&](Value *Share) -> Value * {
+    Value *S64 =
+        Share->getType() == I64 ? Share : B.CreateZExt(Share, I64, "pf.deq.hsz");
+    Value *X = B.CreateXor(S64, ConstantInt::get(I64, Rng.nextU64()),
+                           "pf.deq.hsx");
+    Value *P = B.CreateMul(X, ConstantInt::get(I64, RandOdd(64, 5)),
+                           "pf.deq.hsm");
+    return B.CreateXor(P, B.CreateLShr(P, ConstantInt::get(I64, 29),
+                                       "pf.deq.hss"),
+                       "pf.deq.hso");
+  };
+  Value *Root1 = MakeBar64(ConstantInt::get(I64, Rng.nextU64()), "pf.deq.r1");
+  Value *EntMix = B.CreateXor(Root1, HashShareTo64(MaskState), "pf.deq.em0");
+  auto MixPair32 = [&](DynBoolPair Pr) {
+    EntMix = B.CreateXor(EntMix, HashShareTo64(Pr.A), "pf.deq.ema");
+    EntMix = B.CreateXor(EntMix, HashShareTo64(Pr.B), "pf.deq.emb");
+  };
+  MixPair32(LLo);
+  if (W == 64)
+    MixPair32(LHi);
+  MixPair32(RLo);
+  if (W == 64)
+    MixPair32(RHi);
+  Value *EntP = B.CreateMul(EntMix, ConstantInt::get(I64, RandOdd(64, 7)),
+                            "pf.deq.ep");
+  Value *DynEnt64 = B.CreateXor(
+      EntP, B.CreateLShr(EntP, ConstantInt::get(I64, 23), "pf.deq.es"),
+      "pf.deq.ent");
+
+  auto Derive64 = [&](uint64_t Fallback) -> Value * {
+    Value *T = B.CreateMul(DynEnt64, ConstantInt::get(I64, RandOdd(64, Fallback)),
+                           "pf.deq.dm");
+    return B.CreateXor(T, ConstantInt::get(I64, Rng.nextU64()), "pf.deq.dv");
+  };
+  Value *XorK = MakeBar64(Derive64(11), "pf.deq.xk");
+  Value *Rot64 = B.CreateOr(
+      B.CreateLShr(DynEnt64, ConstantInt::get(I64, 57), "pf.deq.rts"),
+      ConstantInt::get(I64, 1), "pf.deq.rot");
+  Value *MulK = MakeBar64(
+      B.CreateOr(Derive64(13), ConstantInt::get(I64, 1), "pf.deq.mko"),
+      "pf.deq.mk");
+  Value *AddK = Derive64(17);
+  Value *ReMaskL = MakeBar64(Derive64(19), "pf.deq.rml");
+  Value *ReMaskR = MakeBar64(Derive64(23), "pf.deq.rmr");
+  Value *AddL1 = MakeBar64(Derive64(29), "pf.deq.al1");
+  Value *AddL2 = MakeBar64(B.CreateSub(AddK, AddL1, "pf.deq.al2"), "pf.deq.al2b");
+  Value *AddR1 = MakeBar64(Derive64(31), "pf.deq.ar1");
+  Value *AddR2 = MakeBar64(B.CreateSub(AddK, AddR1, "pf.deq.ar2"), "pf.deq.ar2b");
+
+  Value *Sh32 = ConstantInt::get(I64, 32);
+  Value *XorKLo = MakeBar32(B.CreateTrunc(XorK, I32, "pf.deq.xkl"), "pf.deq.xklb");
+  Value *XorKHi = MakeBar32(
+      B.CreateTrunc(B.CreateLShr(XorK, Sh32, "pf.deq.xkhs"), I32, "pf.deq.xkh"),
+      "pf.deq.xkhb");
+  Function *Fshl64 =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I64});
+  // Fold (XorK ^ ReMask) directly at 32-bit half granularity BEFORE packing
+  // into 64-bit shares (T0, S0) so no unmasked 64-bit pair with LA ^ LB == x
+  // ever materializes, then apply `rotl(·, Rot64) * MulK + AddK` in 2-share
+  // Goubin B2A form: (OutA + OutB) mod 2^64 == rotl(x ^ XorK, Rot64) * MulK + AddK.
+  auto EmitSideToAdd2 = [&](DynBoolPair Lo, DynBoolPair Hi, Value *ReMask,
+                            Value *Add1,
+                            Value *Add2) -> std::pair<Value *, Value *> {
+    Value *ReLo = B.CreateTrunc(ReMask, I32, "pf.deq.rmlo");
+    Value *ReHi = B.CreateTrunc(B.CreateLShr(ReMask, Sh32, "pf.deq.rmhs"), I32,
+                                "pf.deq.rmhi");
+    Value *KLo = MakeBar32(B.CreateXor(XorKLo, ReLo, "pf.deq.klo"), "pf.deq.klob");
+    Value *KHi = MakeBar32(B.CreateXor(XorKHi, ReHi, "pf.deq.khi"), "pf.deq.khib");
+    Value *TLo = MakeBar32(B.CreateXor(Lo.A, KLo, "pf.deq.tlo0"), "pf.deq.tlo");
+    Value *SLo = MakeBar32(B.CreateXor(Lo.B, ReLo, "pf.deq.slo0"), "pf.deq.slo");
+    Value *THi = W == 64
+                     ? MakeBar32(B.CreateXor(Hi.A, KHi, "pf.deq.thi0"), "pf.deq.thi")
+                     : KHi;
+    Value *SHi = W == 64
+                     ? MakeBar32(B.CreateXor(Hi.B, ReHi, "pf.deq.shi0"), "pf.deq.shi")
+                     : MakeBar32(ReHi, "pf.deq.shi");
+    Value *T0 = MakeBar64(
+        B.CreateOr(B.CreateShl(B.CreateZExt(THi, I64, "pf.deq.thz"), Sh32,
+                               "pf.deq.ths"),
+                   B.CreateZExt(TLo, I64, "pf.deq.tlz"), "pf.deq.t0"),
+        "pf.deq.t0b");
+    Value *S0 = MakeBar64(
+        B.CreateOr(B.CreateShl(B.CreateZExt(SHi, I64, "pf.deq.shz"), Sh32,
+                               "pf.deq.shs"),
+                   B.CreateZExt(SLo, I64, "pf.deq.slz"), "pf.deq.s0"),
+        "pf.deq.s0b");
+    Value *TR = MakeBar64(B.CreateCall(Fshl64, {T0, T0, Rot64}, "pf.deq.tr"),
+                          "pf.deq.trb");
+    Value *SR = MakeBar64(B.CreateCall(Fshl64, {S0, S0, Rot64}, "pf.deq.sr"),
+                          "pf.deq.srb");
+    Value *Carry = B.CreateShl(B.CreateAnd(TR, SR, "pf.deq.ba"),
+                               ConstantInt::get(I64, 1), "pf.deq.bc");
+    Value *ArithA = MakeBar64(B.CreateSub(TR, Carry, "pf.deq.aa"), "pf.deq.aab");
+    Value *OutA = MakeBar64(
+        B.CreateAdd(B.CreateMul(ArithA, MulK, "pf.deq.ma"), Add1, "pf.deq.oa"),
+        "pf.deq.oab");
+    Value *OutB = MakeBar64(
+        B.CreateAdd(B.CreateMul(SR, MulK, "pf.deq.mb"), Add2, "pf.deq.ob"),
+        "pf.deq.obb");
+    return {OutA, OutB};
+  };
+
+  auto [OutLA, OutLB] = EmitSideToAdd2(LLo, LHi, ReMaskL, AddL1, AddL2);
+  auto [OutRA, OutRB] = EmitSideToAdd2(RLo, RHi, ReMaskR, AddR1, AddR2);
+  Value *EqBit = nullptr;
+  if (UseHomTrapdoor) {
+    CallInst *EqCall = B.CreateCall(
+        DynEqFn, {OutLA, OutLB, OutRA, OutRB, DynParamGV}, "pf.deq.eq");
+    EqCall->setCallingConv(DynEqFn->getCallingConv());
+    EqBit = EqCall;
+  } else {
+    // Fast branchless zero-test on the already-bijected 2-share additive pairs:
+    // avoids 512-bit Montgomery exponentiation on loop-hot helpers and plain
+    // counter/field comparisons while preserving full share blinding and
+    // branchless comparison.
+    Value *DL = MakeBar64(B.CreateSub(OutLA, OutRA, "pf.deq.fdl"), "pf.deq.fdlb");
+    Value *DR = MakeBar64(B.CreateSub(OutLB, OutRB, "pf.deq.fdr"), "pf.deq.fdrb");
+    Value *ScaleF = MakeBar64(
+        B.CreateOr(Derive64(37), ConstantInt::get(I64, 1), "pf.deq.fso"),
+        "pf.deq.fs");
+    Value *Diff = MakeBar64(
+        B.CreateMul(B.CreateAdd(DL, DR, "pf.deq.fd"), ScaleF, "pf.deq.fds"),
+        "pf.deq.fdb");
+    Value *NegDiff = B.CreateSub(ConstantInt::get(I64, 0), Diff, "pf.deq.fneg");
+    Value *Nz = B.CreateLShr(B.CreateOr(Diff, NegDiff, "pf.deq.for"),
+                             ConstantInt::get(I64, 63), "pf.deq.fnz");
+    EqBit = B.CreateXor(B.CreateTrunc(Nz, B.getInt1Ty(), "pf.deq.fnzb"),
+                        B.getInt1(true), "pf.deq.feq");
+  }
+
   Value *Res = Cmp->getPredicate() == ICmpInst::ICMP_NE
                    ? B.CreateXor(EqBit, B.getInt1(true), "pf.deq.ne")
                    : EqBit;
@@ -1096,6 +1002,7 @@ static void emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t Seed,
       }
     }
   }
+  return true;
 }
 
 } // namespace
@@ -1759,10 +1666,17 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     }
 
     unsigned FuncDynEqSites = 0;
+    const bool CalledFromLoop = !DynEqSites.empty() && isCalledFromAnyLoop(F);
     for (ICmpInst *DynCmp : DynEqSites) {
-      emitNativeBranchlessDynEq(M, DynCmp, Seed, ModuleDynEqSites, MarkerNode);
-      ++ModuleDynEqSites;
-      ++FuncDynEqSites;
+      bool UseHomTrapdoor =
+          !CalledFromLoop &&
+          (hasNonlinearMixingOrigin(DynCmp->getOperand(0)) ||
+           hasNonlinearMixingOrigin(DynCmp->getOperand(1)));
+      if (emitNativeBranchlessDynEq(M, DynCmp, Seed, ModuleDynEqSites,
+                                    MarkerNode, UseHomTrapdoor)) {
+        ++ModuleDynEqSites;
+        ++FuncDynEqSites;
+      }
     }
 
     if (verifyFunction(F, &errs()))

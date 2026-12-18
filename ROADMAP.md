@@ -2593,6 +2593,83 @@ establishes source-reuse clearance for external files.
     register hooking (`unicorn`) remain effective against un-hardened dynamic
     equalities and native loop bodies. Opus obfuscated results reflect 900s
     timeout exhaustion, and Gemini results reflect vendor refusal.
+- **Tier 28 — Homomorphic 512-bit trapdoor dynamic equality (`@__lyra_pf_dyneq`),
+  decoupled VM register masking, and cost-gated deployment:**
+  - *Targeted Tier 27 breakpoints (`src/obfuscator/point_function.h`,
+    `src/obfuscator/point_function.cpp`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/constant_blinding.rs`, `src/obfuscator/virtualization.rs`):*
+    1. **Homomorphic 512-bit trapdoor dynamic equality (`pfBuildDynEqParams` +
+       `@__lyra_pf_dyneq`):** Constructs a per-site 512-bit RSA modulus
+       `N = p * q` with `p = 2kr + 1` (128-bit prime `r`, so `ord_N(g) >= r >
+       2^127 > 2^64`) and `g_inv = g^(-2^64) mod N`, discarding `p, q, r, k`
+       immediately after emitting the read-only parameter struct. Evaluates
+       `a + b == c + d (mod 2^64)` via `g^(a + b) * g_inv^(carry(a, b)) ==
+       g^(c + d) * g_inv^(carry(c, d)) (mod N)` using zero-libcall 512-bit
+       Montgomery multiplication, hiding dynamic runtime-computed equalities
+       without materializing the plaintext difference in any register.
+    2. **Pre-pack `XorK` folding and cost-gating (`hasNonlinearMixingOrigin` +
+       `isCalledFromAnyLoop`):** Derives dynamic mask keys before limb packing
+       and folds `(XorK ^ ReMask)` directly into the dual-share barrier
+       (`BarrierMasked = true`) inside `EmitVmHomDynEq` and
+       `point_function.cpp` so unmasked `(LA64, LB64)` never materialize in
+       registers. Gates the 512-bit `@__lyra_pf_dyneq` path to loop-free,
+       non-loop-caller functions where at least one operand originates from
+       nonlinear mixing (`Xor`, `Mul`, `UDiv`/`SDiv`/`URem`/`SRem`,
+       `fshl`/`fshr`/`bswap`/`bitreverse`/`ctpop`, non-constant `Or`-pack, or
+       user `Call`), falling back to fast branchless Klimov-Shamir / masked
+       zero-testing on plain counter/field/shift comparisons (preventing a
+       `2.07x` Huffman-table `zlib` inflate regression observed in v1–v3
+       prototypes before removing shift ops from the mixing gate).
+    3. **Decoupled VM `XorM` and `InitDynMaskState` fix (`virtualization.cpp`):**
+       Replaces `CurStepVal ^ RegSaltVal` (which cancelled `RegSaltVal` on
+       entry) with `(CurStepVal * RegStepMulVal) ^ RegSaltShrVal`, decouples
+       `XorM` from `BNT` via a 1-round keyed nonlinear mix `(BNT ^ Salt) *
+       Mul1`, `XM0 ^ (XM0 >> shift) ^ SlotKey`, and precomputes `BiasedBNT` /
+       `Rot` in `BeginWriteB` so `BNT` is dead before `FinishWriteX`.
+    4. **Rejected prototype:** An experimental dual-table split-share encoding
+       in `array_encoding.cpp` was tested and reverted after empirical corpus
+       measurement showed it doubled table storage and pushed `zlib`'s
+       `compress_block` past the 512-instruction VM cap without improving
+       24-call resistance.
+  - *6-workload real-world corpus verification (macOS ARM64, seed 42, 3-run
+    medians, `436/436` Rust tests passing, zero warnings):*
+    - **`zlib 1.3.1` (`ctest PASS`):** `preset-balanced` deflate `64.42 ms`
+      (`1.12x`), inflate **`10.10 ms` (`1.01x`)**; `preset-balanced-vm`
+      (`62/91`) deflate `64.90 ms` (`1.13x`), inflate **`10.27 ms` (`1.03x`)**;
+      `preset-vm-hardened` (`72/0`) deflate `1,601.94 ms` (`27.96x`, with
+      decoupled `XorM` across all 72 virtualized functions), inflate
+      **`10.26 ms` (`1.03x`)**.
+    - **`fmt 12.2.1` (`PASS (4)` EH):** `1.05x–1.18x` (`12.88–14.47 ms`).
+    - **`lz4_flex 0.11.5` (100 MiB):** `1.00x–1.07x` compress, `0.98x–1.02x`
+      decompress.
+    - **`test_project`:** `preset-balanced` `3.51x` integer, `preset-balanced-vm`
+      `3.41x`, `preset-vm-hardened` `15.40x` integer / `1.00x` text / `1.01x`
+      fft.
+  - *Blinded 60-question 24-call adversarial-tooling re-evaluation
+    (`openai-codex/gpt-6.3-astra`, `unicorn` + `ctypes` + `z3` + `lldb`,
+    standalone `.dylib`, seed 42, `12/12 st=SUCCESS`):*
+    - **Aggregate: `27/60` (`45.0%`)** vs. Tier 27's `28/60` (`46.7%`).
+    - `protocol` native (`20q`): `9/20` (`preset-balanced 2/5`,
+      `preset-balanced-vm 2/5`, `preset-vm-hardened 3/5`, `max-nonlinear 2/5`;
+      tool calls pushed to `13, 21, 23, 23`).
+    - `protocol --lto` (`20q`): `10/20` (`preset-balanced 2/5`,
+      `preset-balanced-vm 3/5`, `preset-vm-hardened 3/5`, **`max-nonlinear 2/5`
+      holding `q_dynamic_hex`**).
+    - `cpp17` native (`20q`): **`8/20` (`40.0%`)** — **`preset-balanced 1/5`
+      (`0/4` semantic secrets solved, only `q_oracle_hex` via `ctypes`)**,
+      **`preset-balanced-vm 2/5` (holding `q_dynamic_hex`)**, `max-nonlinear
+      2/5`, `preset-vm-hardened 3/5`.
+    - Across all 12 obfuscated variants: RSA-512 static point functions held
+      **`0/24` (`0.0%`)**, and **`q_dynamic_hex` dropped from `12/12` (`100%`)
+      to `9/12` (`75%`)**, blocking concrete `unicorn` extraction on `cpp17
+      preset-balanced`, `cpp17 preset-balanced-vm`, and `protocol --lto
+      max-nonlinear`.
+  - *Evidence limits:* Dynamic equality still computes an expected runtime value
+    from the input `nonce` before the trapdoor check; an analyst who traces the
+    upstream derivation of `expected` in `unicorn` (rather than hooking the
+    final comparison) can still recover `q_dynamic_hex` on `9/12` variants at
+    24 calls. Concrete forward execution of `q_oracle_hex` via `ctypes` remains
+    outside static obfuscation scope.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

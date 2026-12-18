@@ -36,10 +36,13 @@ namespace lyra {
 
 constexpr unsigned kPfLimbs = 8;
 constexpr unsigned kPfTableWords = 33; // N[8], Ninv[1], R2[8], PadK[8], Target[8]
+constexpr unsigned kPfDynEqTableWords =
+    41; // N[8], Ninv[1], OneM[8], G1M[8], G2M[8], GInv64M[8]
 constexpr unsigned kPfMinMemEqBytes = 4;
 constexpr unsigned kPfMaxMemEqBytes = 56;
 constexpr const char *kPfHelperName = "__lyra_pf_check";
 constexpr const char *kPfMemEqHelperName = "__lyra_pf_memeq";
+constexpr const char *kPfDynEqHelperName = "__lyra_pf_dyneq";
 
 // Portable FIPS 180-4 SHA-256 for cryptographically one-way, domain-separated
 // RSA prime and pad-parameter derivation (no invertible PRNG state shared
@@ -1080,6 +1083,721 @@ inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
   B.SetInsertPoint(PadDoneBB);
   emitPfMontVerifyBody(B, C, Fn, Pad, Base, Acc, Tmp, Diff, PadDoneBB, NPtr,
                        Ninv, R2Ptr, TgtPtr);
+
+  if (llvm::verifyFunction(*Fn, &llvm::errs())) {
+    Fn->eraseFromParent();
+    CreatedNew = false;
+    return nullptr;
+  }
+  CreatedNew = true;
+  return Fn;
+}
+
+inline std::array<uint64_t, 4> pfMul2x2To4(const std::array<uint64_t, 2> &A,
+                                           const std::array<uint64_t, 2> &B) {
+  std::array<uint64_t, 4> Out{};
+  for (unsigned I = 0; I != 2; ++I) {
+    uint64_t Carry = 0;
+    for (unsigned J = 0; J != 2; ++J) {
+      uint64_t Hi = 0;
+      uint64_t Lo = 0;
+      pfMac64(Out[I + J], A[I], B[J], Carry, Hi, Lo);
+      Out[I + J] = Lo;
+      Carry = Hi;
+    }
+    Out[I + 2] += Carry;
+  }
+  return Out;
+}
+
+inline std::array<uint64_t, 4> pfMod8By4(const std::array<uint64_t, 8> &A,
+                                         const std::array<uint64_t, 4> &M) {
+  std::array<uint64_t, 4> Rem{};
+  for (int Bit = 511; Bit >= 0; --Bit) {
+    uint64_t Carry = (A[Bit / 64] >> (Bit % 64)) & UINT64_C(1);
+    for (unsigned J = 0; J != 4; ++J) {
+      uint64_t NextCarry = Rem[J] >> 63;
+      Rem[J] = (Rem[J] << 1) | Carry;
+      Carry = NextCarry;
+    }
+    if (Carry || pfGeq<4>(Rem, M))
+      pfSub<4>(Rem, Rem, M);
+  }
+  return Rem;
+}
+
+template <unsigned ExpLimbs>
+inline std::array<uint64_t, 4>
+pfMontExp4(const std::array<uint64_t, 4> &BaseM,
+           const std::array<uint64_t, ExpLimbs> &Exp,
+           const std::array<uint64_t, 4> &Mod, uint64_t Ninv,
+           const std::array<uint64_t, 4> &OneM) {
+  int HighBit = static_cast<int>(ExpLimbs * 64) - 1;
+  while (HighBit >= 0 &&
+         ((Exp[HighBit / 64] >> (HighBit % 64)) & UINT64_C(1)) == 0)
+    --HighBit;
+  auto Acc = OneM;
+  for (int Bit = HighBit; Bit >= 0; --Bit) {
+    Acc = pfMontMul<4>(Acc, Acc, Mod, Ninv);
+    if ((Exp[Bit / 64] >> (Bit % 64)) & UINT64_C(1))
+      Acc = pfMontMul<4>(Acc, BaseM, Mod, Ninv);
+  }
+  return Acc;
+}
+
+inline bool pfIsProbablePrime128(const std::array<uint64_t, 2> &R,
+                                 PfCsprng &Rng) {
+  if ((R[0] & UINT64_C(1)) == 0 || R[1] < (UINT64_C(7) << 61))
+    return false;
+  static constexpr uint16_t kSmallPrimes[] = {
+      3,   5,   7,   11,  13,  17,  19,  23,  29,  31,  37,  41,  43,  47,
+      53,  59,  61,  67,  71,  73,  79,  83,  89,  97,  101, 103, 107, 109,
+      113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191,
+      193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269,
+      271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353,
+      359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439,
+      443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523,
+  };
+  for (uint16_t Pr : kSmallPrimes) {
+    if (pfModSmall<2>(R, Pr) == 0)
+      return false;
+  }
+  std::array<uint64_t, 2> RMinus1 = R;
+  RMinus1[0] -= 1;
+  unsigned S = 0;
+  while (S < 128 && ((RMinus1[S / 64] >> (S % 64)) & UINT64_C(1)) == 0)
+    ++S;
+  std::array<uint64_t, 2> D{};
+  unsigned WordShift = S / 64;
+  unsigned BitShift = S % 64;
+  for (unsigned I = 0; I != 2; ++I) {
+    if (I + WordShift < 2) {
+      uint64_t Lo = RMinus1[I + WordShift] >> BitShift;
+      uint64_t Hi = (BitShift != 0 && I + WordShift + 1 < 2)
+                        ? (RMinus1[I + WordShift + 1] << (64 - BitShift))
+                        : UINT64_C(0);
+      D[I] = Lo | Hi;
+    }
+  }
+  int HighBit = 127;
+  while (HighBit > 0 &&
+         ((D[HighBit / 64] >> (HighBit % 64)) & UINT64_C(1)) == 0)
+    --HighBit;
+  uint64_t Ninv = pfMontInv(R[0]);
+  auto R2 = pfComputeR2<2>(R);
+  std::array<uint64_t, 2> One{1, 0};
+  auto OneM = pfMontMul<2>(One, R2, R, Ninv);
+  auto NegOneM = pfMontMul<2>(RMinus1, R2, R, Ninv);
+  static constexpr uint64_t kFixedBases[12] = {2,  3,  5,  7,  11, 13,
+                                               17, 19, 23, 29, 31, 37};
+  for (unsigned Round = 0; Round != 24; ++Round) {
+    uint64_t Base = Round < 12 ? kFixedBases[Round]
+                               : (Rng.nextU64() | UINT64_C(2));
+    std::array<uint64_t, 2> BaseArr{Base, 0};
+    auto BaseM = pfMontMul<2>(BaseArr, R2, R, Ninv);
+    auto X = OneM;
+    for (int Bit = HighBit; Bit >= 0; --Bit) {
+      X = pfMontMul<2>(X, X, R, Ninv);
+      if ((D[Bit / 64] >> (Bit % 64)) & UINT64_C(1))
+        X = pfMontMul<2>(X, BaseM, R, Ninv);
+    }
+    if (X == OneM || X == NegOneM)
+      continue;
+    bool Passed = false;
+    for (unsigned J = 1; J < S; ++J) {
+      X = pfMontMul<2>(X, X, R, Ninv);
+      if (X == NegOneM) {
+        Passed = true;
+        break;
+      }
+    }
+    if (!Passed)
+      return false;
+  }
+  return true;
+}
+
+inline std::array<uint64_t, 2> pfGeneratePrime128(PfCsprng &Rng) {
+  auto Draw = [&]() {
+    std::array<uint64_t, 2> R{Rng.nextU64(), Rng.nextU64()};
+    R[1] = (R[1] & UINT64_C(0x1fffffffffffffff)) | UINT64_C(0xe000000000000000);
+    R[0] |= UINT64_C(1);
+    return R;
+  };
+  auto R = Draw();
+  while (!pfIsProbablePrime128(R, Rng)) {
+    uint64_t S0 = R[0] + UINT64_C(2);
+    uint64_t Carry = S0 < R[0] ? UINT64_C(1) : UINT64_C(0);
+    R[0] = S0;
+    R[1] += Carry;
+    if (R[1] < UINT64_C(0xe000000000000000))
+      R = Draw();
+  }
+  return R;
+}
+
+// Generates a 256-bit prime P = 2 * K * R + 1 where R is a 128-bit prime
+// in [7/8 * 2^128, 2^128) and K in [7/16 * 2^128, 1/2 * 2^128), guaranteeing
+// 3 * 2^254 < P < 2^256 so N = P * Q >= 2^511 and R | (P - 1).
+inline std::array<uint64_t, 4>
+pfGenerateSpecialPrime256(const std::array<uint64_t, 2> &R, PfCsprng &Rng,
+                          std::array<uint64_t, 2> &OutTwoK) {
+  auto DrawK = [&]() {
+    std::array<uint64_t, 2> K{Rng.nextU64(), Rng.nextU64()};
+    K[1] = (K[1] & UINT64_C(0x0fffffffffffffff)) | UINT64_C(0x7000000000000000);
+    return K;
+  };
+  auto K = DrawK();
+  for (;;) {
+    std::array<uint64_t, 2> TwoK{K[0] << 1, (K[1] << 1) | (K[0] >> 63)};
+    auto P = pfMul2x2To4(TwoK, R);
+    // TwoK is even so P[0] is even; adding 1 cannot carry.
+    P[0] |= UINT64_C(1);
+    if (P[3] >= (UINT64_C(3) << 62) && pfIsProbablePrime256(P, Rng)) {
+      OutTwoK = TwoK;
+      return P;
+    }
+    uint64_t S0 = K[0] + UINT64_C(1);
+    uint64_t Carry = S0 < K[0] ? UINT64_C(1) : UINT64_C(0);
+    K[0] = S0;
+    K[1] += Carry;
+    if (K[1] >= UINT64_C(0x8000000000000000))
+      K = DrawK();
+  }
+}
+
+// Builds 512-bit homomorphic 2-share one-way dynamic equality parameters:
+//   N = P * Q (P = 2*K*R + 1 with 128-bit prime R > 2^127),
+//   g in Z_N^* with g^(2*K) != 1 (mod P) => R | ord_N(g) => ord_N(g) > 2^127.
+// Hence x -> g^x mod N is strictly injective on all of [0, 2^64) with
+// mathematically zero false positives and zero false negatives.
+// Immediately discards P, Q, R, K; emits only (N, Ninv, OneM, G1M, G2M, GInv64M).
+inline bool pfBuildDynEqParams(uint64_t &Seed,
+                               std::array<uint64_t, kPfDynEqTableWords> &OutTable) {
+  PfCsprng PrimeRng = PfCsprng::derive("lyra.pf.deq.p.v1", Seed, 0, 0);
+  PfCsprng GenRng = PfCsprng::derive("lyra.pf.deq.g.v1", Seed, 0, 0);
+  PfCsprng AdvRng = PfCsprng::derive("lyra.pf.deq.a.v1", Seed, 0, 0);
+  Seed = AdvRng.nextU64();
+
+  auto R = pfGeneratePrime128(PrimeRng);
+  std::array<uint64_t, 2> TwoK{};
+  auto P = pfGenerateSpecialPrime256(R, PrimeRng, TwoK);
+  auto Q = pfGeneratePrime256(PrimeRng);
+  while (Q == P ||
+         (P[3] > Q[3] ? (P[3] - Q[3]) : (Q[3] - P[3])) < (UINT64_C(1) << 32)) {
+    Q = pfGeneratePrime256(PrimeRng);
+  }
+  auto N = pfMul4x4To8(P, Q);
+  uint64_t Ninv = pfMontInv(N[0]);
+  auto R2 = pfComputeR2<kPfLimbs>(N);
+  std::array<uint64_t, kPfLimbs> One8{1, 0, 0, 0, 0, 0, 0, 0};
+  auto OneM = pfMontMul<kPfLimbs>(One8, R2, N, Ninv);
+
+  uint64_t NinvP = pfMontInv(P[0]);
+  auto R2P = pfComputeR2<4>(P);
+  std::array<uint64_t, 4> One4{1, 0, 0, 0};
+  auto OneMP = pfMontMul<4>(One4, R2P, P, NinvP);
+
+  uint64_t NinvQ = pfMontInv(Q[0]);
+  auto R2Q = pfComputeR2<4>(Q);
+  auto OneMQ = pfMontMul<4>(One4, R2Q, Q, NinvQ);
+
+  std::array<uint64_t, kPfLimbs> G{};
+  std::array<uint64_t, 4> Gp{};
+  std::array<uint64_t, 4> Gq{};
+  std::array<uint64_t, 4> GpM{};
+  std::array<uint64_t, 4> GqM{};
+  for (;;) {
+    for (unsigned I = 0; I != kPfLimbs; ++I)
+      G[I] = GenRng.nextU64();
+    // Guarantee 2 <= G < N cleanly.
+    G[kPfLimbs - 1] %= N[kPfLimbs - 1];
+    G[0] |= UINT64_C(2);
+    Gp = pfMod8By4(G, P);
+    Gq = pfMod8By4(G, Q);
+    std::array<uint64_t, 4> Zero4{};
+    if (Gp == Zero4 || Gp == One4 || Gq == Zero4 || Gq == One4)
+      continue;
+    GpM = pfMontMul<4>(Gp, R2P, P, NinvP);
+    GqM = pfMontMul<4>(Gq, R2Q, Q, NinvQ);
+    // Verify R | ord_P(Gp) by checking Gp^((P-1)/R) = Gp^(2*K) != 1 (mod P).
+    if (pfMontExp4<2>(GpM, TwoK, P, NinvP, OneMP) == OneMP)
+      continue;
+    // Also reject trivial +/-1 (mod Q).
+    if (pfMontMul<4>(GqM, GqM, Q, NinvQ) == OneMQ)
+      continue;
+    break;
+  }
+
+  // Compute SpInv = (Gp^(2^64))^(P - 2) mod P and SqInv = (Gq^(2^64))^(Q - 2) mod Q.
+  auto SpM = GpM;
+  for (unsigned I = 0; I != 64; ++I)
+    SpM = pfMontMul<4>(SpM, SpM, P, NinvP);
+  std::array<uint64_t, 4> Two4{2, 0, 0, 0};
+  std::array<uint64_t, 4> PMinus2{};
+  pfSub<4>(PMinus2, P, Two4);
+  auto SpInvM = pfMontExp4<4>(SpM, PMinus2, P, NinvP, OneMP);
+  auto SpInv = pfMontMul<4>(SpInvM, One4, P, NinvP);
+
+  auto SqM = GqM;
+  for (unsigned I = 0; I != 64; ++I)
+    SqM = pfMontMul<4>(SqM, SqM, Q, NinvQ);
+  std::array<uint64_t, 4> QMinus2{};
+  pfSub<4>(QMinus2, Q, Two4);
+  auto SqInvM = pfMontExp4<4>(SqM, QMinus2, Q, NinvQ, OneMQ);
+  auto SqInv = pfMontMul<4>(SqInvM, One4, Q, NinvQ);
+
+  // Combine via CRT:
+  //   H = ((SpInv - SqInv) mod P) * (Q^(-1) mod P) mod P
+  //   GInv64 = SqInv + Q * H  (guaranteed < Q*P = N).
+  std::array<uint64_t, 8> QExt{Q[0], Q[1], Q[2], Q[3], 0, 0, 0, 0};
+  auto QModP = pfMod8By4(QExt, P);
+  auto QModPM = pfMontMul<4>(QModP, R2P, P, NinvP);
+  auto QInvMP = pfMontExp4<4>(QModPM, PMinus2, P, NinvP, OneMP);
+
+  std::array<uint64_t, 8> SqExt{SqInv[0], SqInv[1], SqInv[2], SqInv[3],
+                                0,        0,        0,        0};
+  auto SqModP = pfMod8By4(SqExt, P);
+  std::array<uint64_t, 4> DiffP{};
+  if (pfGeq<4>(SpInv, SqModP)) {
+    pfSub<4>(DiffP, SpInv, SqModP);
+  } else {
+    std::array<uint64_t, 4> PMs{};
+    pfSub<4>(PMs, P, SqModP);
+    uint64_t Carry = 0;
+    for (unsigned I = 0; I != 4; ++I) {
+      uint64_t S1 = PMs[I] + SpInv[I];
+      uint64_t C1 = S1 < PMs[I] ? UINT64_C(1) : UINT64_C(0);
+      uint64_t S2 = S1 + Carry;
+      uint64_t C2 = S2 < S1 ? UINT64_C(1) : UINT64_C(0);
+      DiffP[I] = S2;
+      Carry = C1 + C2;
+    }
+  }
+  // DiffP is normal, QInvMP is Mont_P(Q^-1), so MontMul(DiffP, QInvMP) = DiffP * Q^-1 mod P.
+  auto H = pfMontMul<4>(DiffP, QInvMP, P, NinvP);
+  auto GInv64 = pfMul4x4To8(Q, H);
+  uint64_t AddCarry = 0;
+  for (unsigned I = 0; I != kPfLimbs; ++I) {
+    uint64_t AddTerm = I < 4 ? SqInv[I] : UINT64_C(0);
+    uint64_t S1 = GInv64[I] + AddTerm;
+    uint64_t C1 = S1 < GInv64[I] ? UINT64_C(1) : UINT64_C(0);
+    uint64_t S2 = S1 + AddCarry;
+    uint64_t C2 = S2 < S1 ? UINT64_C(1) : UINT64_C(0);
+    GInv64[I] = S2;
+    AddCarry = C1 + C2;
+  }
+
+  auto G1M = pfMontMul<kPfLimbs>(G, R2, N, Ninv);
+  auto G2M = pfMontMul<kPfLimbs>(G1M, G1M, N, Ninv);
+  auto GInv64M = pfMontMul<kPfLimbs>(GInv64, R2, N, Ninv);
+
+  // Compile-time algebraic self-check: g^(2^64) * g^(-2^64) == 1 (mod N).
+  auto Step64 = G1M;
+  for (unsigned I = 0; I != 64; ++I)
+    Step64 = pfMontMul<kPfLimbs>(Step64, Step64, N, Ninv);
+  if (pfMontMul<kPfLimbs>(Step64, GInv64M, N, Ninv) != OneM)
+    return false;
+
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[I] = N[I];
+  OutTable[8] = Ninv;
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[9 + I] = OneM[I];
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[17 + I] = G1M[I];
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[25 + I] = G2M[I];
+  for (unsigned I = 0; I != kPfLimbs; ++I)
+    OutTable[33 + I] = GInv64M[I];
+  return true;
+}
+
+inline llvm::GlobalVariable *
+pfCreateDynEqParamGlobal(llvm::Module &M, const llvm::Twine &Name,
+                         const std::array<uint64_t, kPfDynEqTableWords> &Table) {
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::ArrayType *ArrTy = llvm::ArrayType::get(I64, kPfDynEqTableWords);
+  llvm::SmallVector<llvm::Constant *, kPfDynEqTableWords> Elems;
+  Elems.reserve(kPfDynEqTableWords);
+  for (uint64_t W : Table)
+    Elems.push_back(llvm::ConstantInt::get(I64, W));
+  auto *GV = new llvm::GlobalVariable(
+      M, ArrTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+      llvm::ConstantArray::get(ArrTy, Elems), Name);
+  GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+  GV->setAlignment(llvm::Align(8));
+  GV->setMetadata("lyra.runtime", llvm::MDNode::get(C, {}));
+  return GV;
+}
+
+// Homomorphic 2-share 512-bit one-way dynamic equality helper:
+//   i1 @__lyra_pf_dyneq(i64 %a, i64 %b, i64 %c, i64 %d, ptr readonly noalias nonnull %params)
+// Computes C_L = Mont(g^((a + b) mod 2^64) mod N) and
+//          C_R = Mont(g^((c + d) mod 2^64) mod N)
+// via constant-time Shamir simultaneous 2-share Montgomery exponentiation
+// without ever materializing (a + b) or (c + d), then returns C_L == C_R.
+inline llvm::Function *getOrCreatePointFunctionDynEqHelper(llvm::Module &M,
+                                                           bool &CreatedNew) {
+  if (llvm::Function *Existing = M.getFunction(kPfDynEqHelperName)) {
+    CreatedNew = false;
+    return Existing;
+  }
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::IntegerType *I128 = llvm::Type::getInt128Ty(C);
+  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I1, {I64, I64, I64, I64, PtrTy}, false);
+  llvm::Function *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage, kPfDynEqHelperName, &M);
+  Fn->setCallingConv(llvm::CallingConv::C);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  Fn->addFnAttr(llvm::Attribute::WillReturn);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  Fn->addParamAttr(4, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(4, llvm::Attribute::NoAlias);
+  Fn->addParamAttr(4, llvm::Attribute::NonNull);
+
+  llvm::Argument *ArgA = Fn->getArg(0);
+  llvm::Argument *ArgB = Fn->getArg(1);
+  llvm::Argument *ArgC = Fn->getArg(2);
+  llvm::Argument *ArgD = Fn->getArg(3);
+  llvm::Argument *ParamsArg = Fn->getArg(4);
+  ArgA->setName("a");
+  ArgB->setName("b");
+  ArgC->setName("c");
+  ArgD->setName("d");
+  ParamsArg->setName("params");
+
+  llvm::ArrayType *Arr8 = llvm::ArrayType::get(I64, kPfLimbs);
+  llvm::ArrayType *Arr9 = llvm::ArrayType::get(I64, kPfLimbs + 1);
+
+  auto *EntryBB = llvm::BasicBlock::Create(C, "pfd.entry", Fn);
+  auto *SideHeadBB = llvm::BasicBlock::Create(C, "pfd.side", Fn);
+  auto *InitAccBB = llvm::BasicBlock::Create(C, "pfd.init", Fn);
+  auto *ExpHeadBB = llvm::BasicBlock::Create(C, "pfd.exp.head", Fn);
+  auto *ZeroLoopBB = llvm::BasicBlock::Create(C, "pfd.zero.loop", Fn);
+  auto *CiosHeadBB = llvm::BasicBlock::Create(C, "pfd.cios.i", Fn);
+  auto *MulLoopBB = llvm::BasicBlock::Create(C, "pfd.mul.j", Fn);
+  auto *RedPrepBB = llvm::BasicBlock::Create(C, "pfd.red.prep", Fn);
+  auto *RedLoopBB = llvm::BasicBlock::Create(C, "pfd.red.j", Fn);
+  auto *CiosLatchBB = llvm::BasicBlock::Create(C, "pfd.cios.latch", Fn);
+  auto *SubPrepBB = llvm::BasicBlock::Create(C, "pfd.sub.prep", Fn);
+  auto *SubLoopBB = llvm::BasicBlock::Create(C, "pfd.sub.j", Fn);
+  auto *WbPrepBB = llvm::BasicBlock::Create(C, "pfd.wb.prep", Fn);
+  auto *WbLoopBB = llvm::BasicBlock::Create(C, "pfd.wb.j", Fn);
+  auto *ExpLatchBB = llvm::BasicBlock::Create(C, "pfd.exp.latch", Fn);
+  auto *SideDoneBB = llvm::BasicBlock::Create(C, "pfd.side.done", Fn);
+  auto *SaveLBB = llvm::BasicBlock::Create(C, "pfd.savel", Fn);
+  auto *CmpPrepBB = llvm::BasicBlock::Create(C, "pfd.cmp.prep", Fn);
+  auto *CmpLoopBB = llvm::BasicBlock::Create(C, "pfd.cmp.j", Fn);
+  auto *RetBB = llvm::BasicBlock::Create(C, "pfd.ret", Fn);
+
+  llvm::IRBuilder<> B(EntryBB);
+  llvm::AllocaInst *Acc = B.CreateAlloca(Arr8, nullptr, "pfd.acc");
+  llvm::AllocaInst *SaveL = B.CreateAlloca(Arr8, nullptr, "pfd.savel");
+  llvm::AllocaInst *Tmp = B.CreateAlloca(Arr9, nullptr, "pfd.tmp");
+  llvm::AllocaInst *Diff = B.CreateAlloca(Arr8, nullptr, "pfd.diff");
+
+  auto Idx64Ptr = [&](llvm::Value *BasePtr, llvm::Value *Idx,
+                      const char *Name) {
+    return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
+  };
+
+  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *Ninv =
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pfd.ninv.p"),
+                   "pfd.ninv");
+  llvm::Value *OneMPtr = Idx64Ptr(ParamsArg, B.getInt32(9), "pfd.one.p");
+  llvm::Value *G1MPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pfd.g1.p");
+  llvm::Value *G2MPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pfd.g2.p");
+  llvm::Value *GInv64MPtr = Idx64Ptr(ParamsArg, B.getInt32(33), "pfd.ginv.p");
+  B.CreateBr(SideHeadBB);
+
+  // Outer 2-side loop: Side = 0 -> (A, B), Side = 1 -> (C, D).
+  B.SetInsertPoint(SideHeadBB);
+  llvm::PHINode *Side = B.CreatePHI(I32, 2, "pfd.side.v");
+  Side->addIncoming(B.getInt32(0), EntryBB);
+  llvm::Value *IsSide0 = B.CreateICmpEQ(Side, B.getInt32(0), "pfd.is0");
+  llvm::Value *CurX = B.CreateSelect(IsSide0, ArgA, ArgC, "pfd.x");
+  llvm::Value *CurY = B.CreateSelect(IsSide0, ArgB, ArgD, "pfd.y");
+  // Carry bit of (CurX + CurY >= 2^64) without computing (CurX + CurY):
+  //   carry = (CurY != 0) && (CurX >=u (0 - CurY)).
+  llvm::Value *NegY =
+      B.CreateSub(llvm::ConstantInt::get(I64, 0), CurY, "pfd.negy");
+  llvm::Value *HasCarry = B.CreateAnd(
+      B.CreateICmpNE(CurY, llvm::ConstantInt::get(I64, 0), "pfd.ynz"),
+      B.CreateICmpUGE(CurX, NegY, "pfd.cge"), "pfd.carry");
+  llvm::Value *CarryPtr =
+      B.CreateSelect(HasCarry, GInv64MPtr, OneMPtr, "pfd.cptr");
+  B.CreateBr(InitAccBB);
+
+  // Initialize Acc[0..7] = OneM[0..7].
+  B.SetInsertPoint(InitAccBB);
+  llvm::PHINode *InitI = B.CreatePHI(I32, 2, "pfd.ii");
+  InitI->addIncoming(B.getInt32(0), SideHeadBB);
+  llvm::Value *OneW =
+      B.CreateLoad(I64, Idx64Ptr(OneMPtr, InitI, "pfd.iw.p"), "pfd.iw");
+  B.CreateStore(OneW, Idx64Ptr(Acc, InitI, "pfd.ia.p"));
+  llvm::Value *InitNext = B.CreateAdd(InitI, B.getInt32(1), "pfd.ii.n");
+  InitI->addIncoming(InitNext, InitAccBB);
+  B.CreateCondBr(B.CreateICmpEQ(InitNext, B.getInt32(kPfLimbs), "pfd.idone"),
+                 ExpHeadBB, InitAccBB);
+
+  // Constant-time Shamir 2-share exponentiation steps 0..128:
+  //   Step in {0,2,...,126}: Acc = MontMul(Acc, Acc)
+  //   Step in {1,3,...,127}: Bit = 63 - (Step >> 1),
+  //                          Cnt = ((X >> Bit) & 1) + ((Y >> Bit) & 1),
+  //                          Acc = MontMul(Acc, Cnt==2 ? G2M : Cnt==1 ? G1M : OneM)
+  //   Step == 128:           Acc = MontMul(Acc, HasCarry ? GInv64M : OneM)
+  B.SetInsertPoint(ExpHeadBB);
+  llvm::PHINode *Step = B.CreatePHI(I32, 2, "pfd.step");
+  Step->addIncoming(B.getInt32(0), InitAccBB);
+  llvm::Value *IsCarryStep = B.CreateICmpEQ(Step, B.getInt32(128), "pfd.isc");
+  llvm::Value *IsOdd = B.CreateICmpNE(
+      B.CreateAnd(Step, B.getInt32(1), "pfd.s1"), B.getInt32(0), "pfd.isodd");
+  llvm::Value *BitIdx = B.CreateZExt(
+      B.CreateSub(B.getInt32(63),
+                  B.CreateLShr(Step, B.getInt32(1), "pfd.sh"), "pfd.bit32"),
+      I64, "pfd.bit");
+  llvm::Value *BitX = B.CreateAnd(
+      B.CreateLShr(CurX, BitIdx, "pfd.xs"), llvm::ConstantInt::get(I64, 1),
+      "pfd.bx");
+  llvm::Value *BitY = B.CreateAnd(
+      B.CreateLShr(CurY, BitIdx, "pfd.ys"), llvm::ConstantInt::get(I64, 1),
+      "pfd.by");
+  llvm::Value *Cnt = B.CreateAdd(BitX, BitY, "pfd.cnt");
+  llvm::Value *OddB1 = B.CreateSelect(
+      B.CreateICmpEQ(Cnt, llvm::ConstantInt::get(I64, 1), "pfd.c1"), G1MPtr,
+      OneMPtr, "pfd.ob1");
+  llvm::Value *OddB = B.CreateSelect(
+      B.CreateICmpEQ(Cnt, llvm::ConstantInt::get(I64, 2), "pfd.c2"), G2MPtr,
+      OddB1, "pfd.ob");
+  llvm::Value *NonCarryB = B.CreateSelect(IsOdd, OddB, Acc, "pfd.ncb");
+  llvm::Value *BPtr = B.CreateSelect(IsCarryStep, CarryPtr, NonCarryB, "pfd.bp");
+  llvm::Value *APtr = Acc;
+  B.CreateBr(ZeroLoopBB);
+
+  // Zero Tmp[0..8].
+  B.SetInsertPoint(ZeroLoopBB);
+  llvm::PHINode *ZeroI = B.CreatePHI(I32, 2, "pfd.zi");
+  ZeroI->addIncoming(B.getInt32(0), ExpHeadBB);
+  B.CreateStore(llvm::ConstantInt::get(I64, 0),
+                Idx64Ptr(Tmp, ZeroI, "pfd.zt"));
+  llvm::Value *ZeroNext = B.CreateAdd(ZeroI, B.getInt32(1), "pfd.zi.n");
+  ZeroI->addIncoming(ZeroNext, ZeroLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(ZeroNext, B.getInt32(kPfLimbs + 1), "pfd.zd"),
+                 CiosHeadBB, ZeroLoopBB);
+
+  // CIOS outer loop: i = 0..7.
+  B.SetInsertPoint(CiosHeadBB);
+  llvm::PHINode *CiosI = B.CreatePHI(I32, 2, "pfd.ci");
+  CiosI->addIncoming(B.getInt32(0), ZeroLoopBB);
+  llvm::Value *Ai64 =
+      B.CreateLoad(I64, Idx64Ptr(APtr, CiosI, "pfd.ai.p"), "pfd.ai");
+  llvm::Value *Ai128 = B.CreateZExt(Ai64, I128, "pfd.ai128");
+  B.CreateBr(MulLoopBB);
+
+  // Inner multiply-add loop: j = 0..7.
+  B.SetInsertPoint(MulLoopBB);
+  llvm::PHINode *MulJ = B.CreatePHI(I32, 2, "pfd.mj");
+  llvm::PHINode *MulC = B.CreatePHI(I64, 2, "pfd.mc");
+  MulJ->addIncoming(B.getInt32(0), CiosHeadBB);
+  MulC->addIncoming(llvm::ConstantInt::get(I64, 0), CiosHeadBB);
+  llvm::Value *TjP = Idx64Ptr(Tmp, MulJ, "pfd.tj.p");
+  llvm::Value *Tj = B.CreateLoad(I64, TjP, "pfd.tj");
+  llvm::Value *Bj =
+      B.CreateLoad(I64, Idx64Ptr(BPtr, MulJ, "pfd.bj.p"), "pfd.bj");
+  llvm::Value *Prod =
+      B.CreateMul(Ai128, B.CreateZExt(Bj, I128, "pfd.bj128"), "pfd.prod");
+  llvm::Value *MSum1 =
+      B.CreateAdd(Prod, B.CreateZExt(Tj, I128, "pfd.tj128"), "pfd.ms1");
+  llvm::Value *MSum =
+      B.CreateAdd(MSum1, B.CreateZExt(MulC, I128, "pfd.mc128"), "pfd.ms");
+  B.CreateStore(B.CreateTrunc(MSum, I64, "pfd.mlo"), TjP);
+  llvm::Value *MulCNext = B.CreateTrunc(
+      B.CreateLShr(MSum, llvm::ConstantInt::get(I128, 64), "pfd.mhi128"), I64,
+      "pfd.mhi");
+  llvm::Value *MulJNext = B.CreateAdd(MulJ, B.getInt32(1), "pfd.mj.n");
+  MulJ->addIncoming(MulJNext, MulLoopBB);
+  MulC->addIncoming(MulCNext, MulLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(MulJNext, B.getInt32(kPfLimbs), "pfd.md"),
+                 RedPrepBB, MulLoopBB);
+
+  // Add carry into Tmp[8] and prepare Montgomery reduction step.
+  B.SetInsertPoint(RedPrepBB);
+  llvm::Value *T8P = Idx64Ptr(Tmp, B.getInt32(kPfLimbs), "pfd.t8.p");
+  llvm::Value *T8Old = B.CreateLoad(I64, T8P, "pfd.t8.o");
+  llvm::Value *T8Sum = B.CreateAdd(B.CreateZExt(T8Old, I128, "pfd.t8.128"),
+                                   B.CreateZExt(MulCNext, I128, "pfd.mc.128"),
+                                   "pfd.t8.s");
+  llvm::Value *T8Mid = B.CreateTrunc(T8Sum, I64, "pfd.t8.m");
+  llvm::Value *Extra = B.CreateTrunc(
+      B.CreateLShr(T8Sum, llvm::ConstantInt::get(I128, 64), "pfd.ex128"), I64,
+      "pfd.extra");
+  B.CreateStore(T8Mid, T8P);
+
+  llvm::Value *T0 = B.CreateLoad(I64, Idx64Ptr(Tmp, B.getInt32(0), "pfd.t0.p"),
+                                 "pfd.t0");
+  llvm::Value *MVal = B.CreateMul(T0, Ninv, "pfd.m");
+  llvm::Value *M128 = B.CreateZExt(MVal, I128, "pfd.m128");
+  llvm::Value *N0 = B.CreateLoad(I64, Idx64Ptr(NPtr, B.getInt32(0), "pfd.n0.p"),
+                                 "pfd.n0");
+  llvm::Value *R0 = B.CreateAdd(
+      B.CreateZExt(T0, I128, "pfd.t0.128"),
+      B.CreateMul(M128, B.CreateZExt(N0, I128, "pfd.n0.128"), "pfd.mn0"),
+      "pfd.r0");
+  llvm::Value *RCarry0 = B.CreateTrunc(
+      B.CreateLShr(R0, llvm::ConstantInt::get(I128, 64), "pfd.rc0.128"), I64,
+      "pfd.rc0");
+  B.CreateBr(RedLoopBB);
+
+  // Inner reduction loop: j = 1..7.
+  B.SetInsertPoint(RedLoopBB);
+  llvm::PHINode *RedJ = B.CreatePHI(I32, 2, "pfd.rj");
+  llvm::PHINode *RedC = B.CreatePHI(I64, 2, "pfd.rc");
+  RedJ->addIncoming(B.getInt32(1), RedPrepBB);
+  RedC->addIncoming(RCarry0, RedPrepBB);
+  llvm::Value *RTj =
+      B.CreateLoad(I64, Idx64Ptr(Tmp, RedJ, "pfd.rtj.p"), "pfd.rtj");
+  llvm::Value *RNj =
+      B.CreateLoad(I64, Idx64Ptr(NPtr, RedJ, "pfd.rnj.p"), "pfd.rnj");
+  llvm::Value *RProd =
+      B.CreateMul(M128, B.CreateZExt(RNj, I128, "pfd.rnj128"), "pfd.rprod");
+  llvm::Value *RSum1 =
+      B.CreateAdd(RProd, B.CreateZExt(RTj, I128, "pfd.rtj128"), "pfd.rs1");
+  llvm::Value *RSum =
+      B.CreateAdd(RSum1, B.CreateZExt(RedC, I128, "pfd.rc128"), "pfd.rs");
+  llvm::Value *RedJm1 = B.CreateSub(RedJ, B.getInt32(1), "pfd.rjm1");
+  B.CreateStore(B.CreateTrunc(RSum, I64, "pfd.rlo"),
+                Idx64Ptr(Tmp, RedJm1, "pfd.rtm1.p"));
+  llvm::Value *RedCNext = B.CreateTrunc(
+      B.CreateLShr(RSum, llvm::ConstantInt::get(I128, 64), "pfd.rhi128"), I64,
+      "pfd.rhi");
+  llvm::Value *RedJNext = B.CreateAdd(RedJ, B.getInt32(1), "pfd.rj.n");
+  RedJ->addIncoming(RedJNext, RedLoopBB);
+  RedC->addIncoming(RedCNext, RedLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(RedJNext, B.getInt32(kPfLimbs), "pfd.rd"),
+                 CiosLatchBB, RedLoopBB);
+
+  // Store Tmp[7] and Tmp[8], advance CIOS i.
+  B.SetInsertPoint(CiosLatchBB);
+  llvm::Value *R8Sum = B.CreateAdd(B.CreateZExt(T8Mid, I128, "pfd.r8t.128"),
+                                   B.CreateZExt(RedCNext, I128, "pfd.r8c.128"),
+                                   "pfd.r8s");
+  B.CreateStore(B.CreateTrunc(R8Sum, I64, "pfd.t7.new"),
+                Idx64Ptr(Tmp, B.getInt32(kPfLimbs - 1), "pfd.t7.p"));
+  llvm::Value *RExtra = B.CreateTrunc(
+      B.CreateLShr(R8Sum, llvm::ConstantInt::get(I128, 64), "pfd.rex128"), I64,
+      "pfd.rex");
+  B.CreateStore(B.CreateAdd(Extra, RExtra, "pfd.t8.new"), T8P);
+  llvm::Value *CiosNext = B.CreateAdd(CiosI, B.getInt32(1), "pfd.ci.n");
+  CiosI->addIncoming(CiosNext, CiosLatchBB);
+  B.CreateCondBr(B.CreateICmpEQ(CiosNext, B.getInt32(kPfLimbs), "pfd.cd"),
+                 SubPrepBB, CiosHeadBB);
+
+  // Conditional subtraction Diff = Tmp[0..7] - N[0..7].
+  B.SetInsertPoint(SubPrepBB);
+  B.CreateBr(SubLoopBB);
+
+  B.SetInsertPoint(SubLoopBB);
+  llvm::PHINode *SubJ = B.CreatePHI(I32, 2, "pfd.sj");
+  llvm::PHINode *SubBw = B.CreatePHI(I64, 2, "pfd.sbw");
+  SubJ->addIncoming(B.getInt32(0), SubPrepBB);
+  SubBw->addIncoming(llvm::ConstantInt::get(I64, 0), SubPrepBB);
+  llvm::Value *STj =
+      B.CreateLoad(I64, Idx64Ptr(Tmp, SubJ, "pfd.stj.p"), "pfd.stj");
+  llvm::Value *SNj =
+      B.CreateLoad(I64, Idx64Ptr(NPtr, SubJ, "pfd.snj.p"), "pfd.snj");
+  llvm::Value *Sub1 = B.CreateSub(B.CreateZExt(STj, I128, "pfd.st128"),
+                                  B.CreateZExt(SNj, I128, "pfd.sn128"),
+                                  "pfd.s1");
+  llvm::Value *Sub2 =
+      B.CreateSub(Sub1, B.CreateZExt(SubBw, I128, "pfd.sb128"), "pfd.s2");
+  B.CreateStore(B.CreateTrunc(Sub2, I64, "pfd.dj"),
+                Idx64Ptr(Diff, SubJ, "pfd.dj.p"));
+  llvm::Value *SubBwNext = B.CreateTrunc(
+      B.CreateLShr(Sub2, llvm::ConstantInt::get(I128, 127), "pfd.sb127"), I64,
+      "pfd.sbn");
+  llvm::Value *SubJNext = B.CreateAdd(SubJ, B.getInt32(1), "pfd.sj.n");
+  SubJ->addIncoming(SubJNext, SubLoopBB);
+  SubBw->addIncoming(SubBwNext, SubLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(SubJNext, B.getInt32(kPfLimbs), "pfd.sd"),
+                 WbPrepBB, SubLoopBB);
+
+  B.SetInsertPoint(WbPrepBB);
+  llvm::Value *T8Fin = B.CreateLoad(I64, T8P, "pfd.t8.fin");
+  llvm::Value *TakeDiff = B.CreateICmpUGE(T8Fin, SubBwNext, "pfd.takediff");
+  B.CreateBr(WbLoopBB);
+
+  // Branchless canonical writeback into Acc[0..7].
+  B.SetInsertPoint(WbLoopBB);
+  llvm::PHINode *WbJ = B.CreatePHI(I32, 2, "pfd.wj");
+  WbJ->addIncoming(B.getInt32(0), WbPrepBB);
+  llvm::Value *WDj =
+      B.CreateLoad(I64, Idx64Ptr(Diff, WbJ, "pfd.wdj.p"), "pfd.wdj");
+  llvm::Value *WTj =
+      B.CreateLoad(I64, Idx64Ptr(Tmp, WbJ, "pfd.wtj.p"), "pfd.wtj");
+  llvm::Value *WVal = B.CreateSelect(TakeDiff, WDj, WTj, "pfd.wval");
+  B.CreateStore(WVal, Idx64Ptr(Acc, WbJ, "pfd.wacc.p"));
+  llvm::Value *WbJNext = B.CreateAdd(WbJ, B.getInt32(1), "pfd.wj.n");
+  WbJ->addIncoming(WbJNext, WbLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(WbJNext, B.getInt32(kPfLimbs), "pfd.wd"),
+                 ExpLatchBB, WbLoopBB);
+
+  B.SetInsertPoint(ExpLatchBB);
+  llvm::Value *StepNext = B.CreateAdd(Step, B.getInt32(1), "pfd.step.n");
+  Step->addIncoming(StepNext, ExpLatchBB);
+  B.CreateCondBr(B.CreateICmpEQ(StepNext, B.getInt32(129), "pfd.exp.done"),
+                 SideDoneBB, ExpHeadBB);
+
+  B.SetInsertPoint(SideDoneBB);
+  B.CreateCondBr(IsSide0, SaveLBB, CmpPrepBB);
+
+  // After Side == 0, snapshot Acc[0..7] -> SaveL[0..7] and run Side == 1.
+  B.SetInsertPoint(SaveLBB);
+  llvm::PHINode *SvJ = B.CreatePHI(I32, 2, "pfd.svj");
+  SvJ->addIncoming(B.getInt32(0), SideDoneBB);
+  llvm::Value *SvVal =
+      B.CreateLoad(I64, Idx64Ptr(Acc, SvJ, "pfd.sva.p"), "pfd.svv");
+  B.CreateStore(SvVal, Idx64Ptr(SaveL, SvJ, "pfd.svs.p"));
+  llvm::Value *SvNext = B.CreateAdd(SvJ, B.getInt32(1), "pfd.svj.n");
+  SvJ->addIncoming(SvNext, SaveLBB);
+  Side->addIncoming(B.getInt32(1), SaveLBB);
+  B.CreateCondBr(B.CreateICmpEQ(SvNext, B.getInt32(kPfLimbs), "pfd.svdone"),
+                 SideHeadBB, SaveLBB);
+
+  // Constant-time limb equality check SaveL[0..7] == Acc[0..7].
+  B.SetInsertPoint(CmpPrepBB);
+  B.CreateBr(CmpLoopBB);
+
+  B.SetInsertPoint(CmpLoopBB);
+  llvm::PHINode *CmpJ = B.CreatePHI(I32, 2, "pfd.qj");
+  llvm::PHINode *CmpDiff = B.CreatePHI(I64, 2, "pfd.qdiff");
+  CmpJ->addIncoming(B.getInt32(0), CmpPrepBB);
+  CmpDiff->addIncoming(llvm::ConstantInt::get(I64, 0), CmpPrepBB);
+  llvm::Value *QAcc =
+      B.CreateLoad(I64, Idx64Ptr(Acc, CmpJ, "pfd.qa.p"), "pfd.qa");
+  llvm::Value *QSave =
+      B.CreateLoad(I64, Idx64Ptr(SaveL, CmpJ, "pfd.qs.p"), "pfd.qs");
+  llvm::Value *QNextDiff = B.CreateOr(
+      CmpDiff, B.CreateXor(QAcc, QSave, "pfd.qx"), "pfd.qdn");
+  llvm::Value *CmpJNext = B.CreateAdd(CmpJ, B.getInt32(1), "pfd.qj.n");
+  CmpJ->addIncoming(CmpJNext, CmpLoopBB);
+  CmpDiff->addIncoming(QNextDiff, CmpLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(CmpJNext, B.getInt32(kPfLimbs), "pfd.qdone"),
+                 RetBB, CmpLoopBB);
+
+  B.SetInsertPoint(RetBB);
+  B.CreateRet(
+      B.CreateICmpEQ(QNextDiff, llvm::ConstantInt::get(I64, 0), "pfd.eq"));
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();

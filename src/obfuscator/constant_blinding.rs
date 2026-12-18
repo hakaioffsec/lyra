@@ -2012,8 +2012,10 @@ entry:
             "absorbed single-use xor/add 32-bit limbs must be erased:\n{hs_ir}"
         );
         assert!(
-            hs_ir.contains("pf.ka.sa") && hs_ir.contains("llvm.fshl.i32") && hs_ir.contains("pf.deq.dbar"),
-            "expected masked Kogge-Stone SecAdd, cross-limb fshl.i32, and branchless barrier:\n{hs_ir}"
+            hs_ir.contains("pf.ka.sa")
+                && hs_ir.contains("llvm.fshl.i64")
+                && hs_ir.contains("@__lyra_pf_dyneq"),
+            "expected masked Kogge-Stone SecAdd, 64-bit dynamic rotation, and homomorphic 512-bit trapdoor eq:\n{hs_ir}"
         );
 
         let sub_ir = obf_mod
@@ -2174,16 +2176,16 @@ entry:
                 .print_to_string()
                 .to_string();
             assert!(
-                !fn_ir.contains("pf.deq.rm") && !fn_ir.contains("and i32 %pf.deq.rt, 30"),
+                !fn_ir.contains("and i32 %pf.deq.rt, 30"),
                 "native dyneq must not emit and #0x1e beacon:\n{fn_ir}"
             );
             assert!(
-                fn_ir.contains("pf.deq.fb1")
-                    && fn_ir.contains("pf.deq.fb4")
+                fn_ir.contains("@__lyra_pf_dyneq")
+                    && fn_ir.contains("pf.deq.oab")
                     && fn_ir.contains("pf.deq.sab")
                     && fn_ir.contains("pf.deq.rtab")
                     && fn_ir.contains("pf.deq.shab"),
-                "expected depth-2 select/rotate/shift absorption and Feistel barriers:\n{fn_ir}"
+                "expected depth-2 select/rotate/shift absorption and homomorphic 512-bit dyneq barriers:\n{fn_ir}"
             );
             // Verify every fshl.i32 call uses identical first two operands (no shldl beacon).
             for line in fn_ir.lines() {
@@ -2227,6 +2229,147 @@ entry:
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier28_homomorphic_512bit_dyneq_carry_boundaries_and_msvc_x64_lowering() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        let ir = r#"
+            define i32 @eq64_raw(i64 %x, i64 %y) nounwind {
+                %eq = icmp eq i64 %x, %y
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            define i32 @eq64_mixed(i64 %x, i64 %y) nounwind {
+                %m0 = xor i64 %x, 11400714819323198485
+                %m1 = mul i64 %m0, -49064778989728563
+                %eq = icmp eq i64 %m1, %y
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            define i32 @ne32_raw(i32 %x, i32 %y) nounwind {
+                %m = xor i32 %x, 305419896
+                %ne = icmp ne i32 %m, %y
+                %out = zext i1 %ne to i32
+                ret i32 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(99)).unwrap();
+        assert_eq!(st.dyn_eq_sites_transformed, 3);
+        assert!(obf.verify().is_ok());
+
+        // Plain non-mixed comparison stays on fast branchless path (no 512-bit helper call),
+        // while mixed-origin eq64_mixed / ne32_raw use @__lyra_pf_dyneq.
+        let raw_ir = obf
+            .get_function("eq64_raw")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !raw_ir.contains("@__lyra_pf_dyneq") && raw_ir.contains("pf.deq.feq"),
+            "non-mixed comparison should use fast branchless path:\n{raw_ir}"
+        );
+        let mixed_ir = obf
+            .get_function("eq64_mixed")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            mixed_ir.contains("@__lyra_pf_dyneq"),
+            "mixed-origin comparison should call __lyra_pf_dyneq:\n{mixed_ir}"
+        );
+
+        let helper = obf
+            .get_function("__lyra_pf_dyneq")
+            .expect("expected __lyra_pf_dyneq helper")
+            .print_to_string()
+            .to_string();
+        assert!(
+            helper.contains("pfd.carry") && helper.contains("pfd.ginv.p"),
+            "expected carry-adjusted homomorphic 2-share exponentiation:\n{helper}"
+        );
+
+        let engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Eq64Fn = unsafe extern "C" fn(u64, u64) -> i32;
+            type Ne32Fn = unsafe extern "C" fn(u32, u32) -> i32;
+            let ref64 = plain_engine.get_function::<Eq64Fn>("eq64_raw").unwrap();
+            let obf64 = engine.get_function::<Eq64Fn>("eq64_raw").unwrap();
+            let ref64m = plain_engine.get_function::<Eq64Fn>("eq64_mixed").unwrap();
+            let obf64m = engine.get_function::<Eq64Fn>("eq64_mixed").unwrap();
+            for &v in &[
+                0u64,
+                1,
+                2,
+                u64::MAX - 1,
+                u64::MAX,
+                1u64 << 63,
+                (1u64 << 63) - 1,
+                0x1a72_c88f_d130_5ea9,
+            ] {
+                assert_eq!(obf64.call(v, v), ref64.call(v, v));
+                assert_eq!(obf64.call(v, v), 1);
+                let expected =
+                    (v ^ 11400714819323198485u64).wrapping_mul((-49064778989728563i64) as u64);
+                assert_eq!(obf64m.call(v, expected), ref64m.call(v, expected));
+                assert_eq!(obf64m.call(v, expected), 1);
+                for bit in [0u32, 1, 31, 32, 62, 63] {
+                    assert_eq!(
+                        obf64m.call(v, expected ^ (1u64 << bit)),
+                        ref64m.call(v, expected ^ (1u64 << bit))
+                    );
+                    assert_eq!(obf64.call(v, v ^ (1u64 << bit)), 0);
+                }
+            }
+            let ref32 = plain_engine.get_function::<Ne32Fn>("ne32_raw").unwrap();
+            let obf32 = engine.get_function::<Ne32Fn>("ne32_raw").unwrap();
+            for &v in &[0u32, 1, u32::MAX, 0x8000_0000, 0x6311_d060] {
+                let target = v ^ 305419896u32;
+                assert_eq!(obf32.call(v, target), ref32.call(v, target));
+                assert_eq!(obf32.call(v, target), 0);
+                assert_eq!(obf32.call(v, target ^ 1), 1);
+                assert_eq!(obf32.call(v, target ^ 0x8000_0000), 1);
+            }
+        }
+
+        // Verify zero-libcall object lowering on both Linux x86-64 and Windows MSVC.
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_icmp(&mut m, &mut StdRng::seed_from_u64(99)).unwrap();
+            assert_eq!(st_t.dyn_eq_sites_transformed, 3);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
         }
     }
 }
