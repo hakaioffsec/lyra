@@ -9102,4 +9102,156 @@ entry:
             assert_eq!(m.print_to_string(), before, "{src}");
         }
     }
+
+    #[test]
+    fn tier32_vm_quadratic_spn_dyneq_and_raw_slot_read() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i32 @vm_t32_dyneq64(i64 %nonce, i64 %resp) nounwind {
+entry:
+  %a0 = trunc i64 %nonce to i32
+  %b0_64 = lshr i64 %nonce, 32
+  %b0 = trunc i64 %b0_64 to i32
+  %m0 = xor i32 %a0, 1833642405
+  %m1 = mul i32 %m0, 666066193
+  %m2 = add i32 %b0, %m1
+  %m3 = xor i32 %m2, 2085165877
+  %hi = zext i32 %m3 to i64
+  %hi_sh = shl i64 %hi, 32
+  %lo = zext i32 %m1 to i64
+  %exp = or i64 %hi_sh, %lo
+  %eq = icmp eq i64 %resp, %exp
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+
+define i32 @vm_t32_dyneq32_ne(i32 %x, i32 %y) nounwind {
+entry:
+  %t0 = xor i32 %x, 1368227403
+  %t1 = mul i32 %t0, 666066193
+  %t2 = add i32 %t1, 305419896
+  %ne = icmp ne i32 %y, %t2
+  %r = zext i1 %ne to i32
+  ret i32 %r
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 2);
+        assert!(obf.verify().is_ok());
+
+        for name in ["vm_t32_dyneq64", "vm_t32_dyneq32_ne"] {
+            let fn_ir = obf
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("@__lyra_pf_dyneq(")
+                    && fn_ir.contains("vm.deq.q2")
+                    && fn_ir.contains("vm.deq.q32l2")
+                    && fn_ir.contains("vm.deq.qsum")
+                    && !fn_ir.contains("vm.deq.ba"),
+                "{name} must emit 2-round quadratic SPN dyneq without Goubin B2A:\n{fn_ir}"
+            );
+        }
+
+        let obf_engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Fn64 = unsafe extern "C" fn(u64, u64) -> i32;
+            type Fn32 = unsafe extern "C" fn(u32, u32) -> i32;
+            let ref64 = plain_engine.get_function::<Fn64>("vm_t32_dyneq64").unwrap();
+            let obf64 = obf_engine.get_function::<Fn64>("vm_t32_dyneq64").unwrap();
+            let ref32 = plain_engine
+                .get_function::<Fn32>("vm_t32_dyneq32_ne")
+                .unwrap();
+            let obf32 = obf_engine
+                .get_function::<Fn32>("vm_t32_dyneq32_ne")
+                .unwrap();
+
+            for &nonce in &[
+                0u64,
+                1,
+                0xffff_ffff,
+                1u64 << 32,
+                0x53a7_c189_d4e2_0f6b,
+                u64::MAX,
+            ] {
+                let a0 = nonce as u32;
+                let b0 = (nonce >> 32) as u32;
+                let m1 = (a0 ^ 1833642405u32).wrapping_mul(666066193u32);
+                let m3 = b0.wrapping_add(m1) ^ 2085165877u32;
+                let exp = ((m3 as u64) << 32) | (m1 as u64);
+                for &resp in &[0u64, exp, exp ^ 1, exp ^ (1u64 << 32), exp ^ (1u64 << 63)] {
+                    assert_eq!(obf64.call(nonce, resp), ref64.call(nonce, resp));
+                }
+                assert_eq!(obf64.call(nonce, exp), 1);
+            }
+            for &x in &[0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xdead_beef, u32::MAX] {
+                let exp = (x ^ 1368227403u32)
+                    .wrapping_mul(666066193u32)
+                    .wrapping_add(305419896u32);
+                for &y in &[0u32, exp, exp ^ 1, exp ^ 0x8000_0000] {
+                    assert_eq!(obf32.call(x, y), ref32.call(x, y));
+                }
+                assert_eq!(obf32.call(x, exp), 0);
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_all_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 2);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
 }

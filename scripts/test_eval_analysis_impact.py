@@ -632,6 +632,95 @@ entry:
         md = eai.format_markdown_summary(sample)
         self.assertIn("Mode: `full-LTO`", md)
 
+    def test_multitu_oracle_and_raw_artifact_scan(self):
+        oracle = eai.expected_heldout_oracle("multitu")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(len(oracle["oracle"]), 8)
+        self.assertEqual(len(oracle["bench"]), 8)
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+
+        raw = (
+            eai.MTU_AUTH_TOKEN.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.MTU_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.MTU_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="multitu")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="multitu")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
+    def test_parse_decompiled_metrics_and_markdown_table(self):
+        sample_c = (
+            "/* FUNCTION: _mtu_dispatch_cmd */\n"
+            "uint _mtu_dispatch_cmd(ulong a, uint b) {\n"
+            "  /* WARNING: Removing unreachable block */\n"
+            "  if (b == 1) goto LAB_1;\n"
+            "  (*fn_ptr)(a);\n"
+            "LAB_1:\n"
+            "  return 0;\n"
+            "}\n"
+            "/* DECOMPILE_FAILED: _vm_huge (timeout) */\n"
+            "/* GHIDRA_SUMMARY ok=1 fail=1 */\n"
+        )
+        m = eai.parse_decompiled_metrics(sample_c)
+        self.assertEqual(m["decompiled_functions"], 1)
+        self.assertEqual(m["decompile_failed_functions"], 1)
+        self.assertEqual(m["decompiled_gotos"], 1)
+        self.assertEqual(m["decompiled_indirect_calls"], 1)
+        self.assertEqual(m["decompiled_warnings"], 1)
+        self.assertGreater(m["decompiled_lines"], 5)
+
+        sample_report = {
+            "host": {"system": "Darwin", "machine": "arm64", "clang_version": "clang 23.1.6"},
+            "suite": "multitu",
+            "lto": True,
+            "seed": 42,
+            "runs": 1,
+            "profiles": {
+                "preset-vm-hardened": {
+                    "sections": {"text": 4096},
+                    "structural": {"total_instructions": 900, "total_indirect_branches": 4},
+                    "static_recovery": {
+                        "canary_strings_exposed": 0,
+                        "canary_strings_total": 1,
+                        "sbox_plaintext_exposed": False,
+                        "magic_constants_exposed": 0,
+                        "magic_constants_total": 4,
+                    },
+                    "runtime_ns_median": 5000,
+                    "runtime_ratio_vs_no_pass": 5.0,
+                    "decompiler_metrics": m,
+                }
+            },
+            "mba_o3_probe": {},
+            "limitations": [],
+        }
+        md = eai.format_markdown_summary(sample_report)
+        self.assertIn("Ghidra Headless Decompiler Metrics", md)
+        self.assertIn("| `preset-vm-hardened` | 1/1 |", md)
+
+    def test_export_decompiled_requires_shared_lib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                eai.evaluate_profiles(
+                    Path("/bin/true"),
+                    Path("/usr/bin"),
+                    Path(tmp) / "out",
+                    ["plain"],
+                    seed=42,
+                    runs=1,
+                    export_tasks=True,
+                    suite="multitu",
+                    export_shared_lib=False,
+                    export_decompiled=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

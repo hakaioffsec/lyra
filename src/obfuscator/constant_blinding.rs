@@ -2372,4 +2372,45 @@ entry:
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn tier32_native_quadratic_spn_dyneq_no_goubin() {
+        let ir = r#"
+define i32 @native_t32_dyneq(i64 %nonce, i64 %resp) nounwind {
+entry:
+  %a = trunc i64 %nonce to i32
+  %b64 = lshr i64 %nonce, 32
+  %b = trunc i64 %b64 to i32
+  %k0 = mul i32 %a, 666066193
+  %k1 = xor i32 %k0, 1833642405
+  %k2 = add i32 %b, %k1
+  %hi = zext i32 %k2 to i64
+  %hi_s = shl i64 %hi, 32
+  %lo = zext i32 %k1 to i64
+  %exp = or i64 %hi_s, %lo
+  %ok = icmp eq i64 %resp, %exp
+  %r = zext i1 %ok to i32
+  ret i32 %r
+}
+"#;
+        let context = Context::create();
+        let mut m = parse(&context, ir);
+        util::set_native_test_target(&m);
+        let st = transform_icmp(&mut m, &mut StdRng::seed_from_u64(77)).unwrap();
+        assert_eq!(st.dyn_eq_sites_transformed, 1);
+        assert!(m.verify().is_ok());
+        let fn_ir = m
+            .get_function("native_t32_dyneq")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.contains("@__lyra_pf_dyneq(")
+                && fn_ir.contains("pf.deq.q2")
+                && fn_ir.contains("pf.deq.q32l2")
+                && fn_ir.contains("pf.deq.qsum")
+                && !fn_ir.contains("pf.deq.ba"),
+            "expected 2-round quadratic SPN without Goubin B2A:\n{fn_ir}"
+        );
+    }
 }
