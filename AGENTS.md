@@ -170,9 +170,15 @@ NUL. Preserve whitespace, quotes, Unicode, leading hyphens and long common prefi
 
 Version-1 JSON profiles require `version`, `seed` and `passes`; optional arrays
 are `import-map`, `include-functions`, `exclude-functions` and
-`wide-string-globals`. Pass names omit the leading `--`. Limit profiles to 4 MiB
-and reject duplicate/unknown object keys, pass names and invalid types.
-CLI-enabled passes, selectors and mappings are additive; explicit CLI seeds win.
+`wide-string-globals`. Version-2 profiles additionally allow optional base
+`preset`, optional `passes`, bounded `vm-max-functions` (`1..=16`, default `4`),
+and up to 16 disjoint per-function `overrides` entries (`functions`, optional
+`preset`/`passes`/`vm-max-functions`; `import-obfuscate` stays top-level).
+Version-1 profiles must continue rejecting version-2-only keys. Pass names omit
+the leading `--`. Limit profiles to 4 MiB and reject duplicate/unknown object
+keys, pass names and invalid types.
+CLI-enabled passes, selectors and mappings are additive; explicit CLI seeds and
+`--vm-max-functions` win, and global exclusions win over includes and overrides.
 Validate the effective configuration, including MBA/import/VM and wide-string
 dependencies, before input mutation. Resolve profiles once and forward effective
 arguments with the shared quoting codec,

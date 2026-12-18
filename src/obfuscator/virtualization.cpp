@@ -9205,6 +9205,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableKeyedBytecode,
                                            uint32_t EnableHandlerNonlinear,
                                            uint32_t EnableOpaqueDispatch,
+                                           uint32_t MaxFunctions,
                                            VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
@@ -9212,6 +9213,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (!FunctionRef || EnableSuperinstructions > 1 ||
       EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
       EnableHandlerNonlinear > 1 || EnableOpaqueDispatch > 1 ||
+      MaxFunctions == 0 || MaxFunctions > 16 ||
       (EnableHandlerNonlinear && !EnableHandlerDiversify) ||
       (EnableOpaqueDispatch && !EnableKeyedBytecode))
     return -1;
@@ -9247,9 +9249,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   unsigned Transformed = 0;
   for (const Function &Other : *F->getParent())
     Transformed += Other.hasFnAttribute("lyra.vm");
-  // Four bounded functions also bound module bytecode to 128 KiB and net IR
-  // growth to 16,384 instructions, even for direct callers of this C ABI.
-  if (Transformed >= 4)
+  // Bound cumulative virtualized functions per module (default 4, max 16),
+  // even for direct callers of this C ABI.
+  if (Transformed >= MaxFunctions)
     return Skip(GrowthBudget);
 
   SmallPtrSet<BasicBlock *, 32> Reachable;

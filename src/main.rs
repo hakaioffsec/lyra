@@ -1153,13 +1153,14 @@ struct InternalPassArgs {
 }
 
 fn parse_obfuscate_flags(args: &[String]) -> Result<PassOptions> {
-    let parsed = InternalPassArgs::try_parse_from(
+    let mut parsed = InternalPassArgs::try_parse_from(
         std::iter::once("__obfuscate-ir").chain(args.iter().map(String::as_str)),
     )?;
     anyhow::ensure!(
         parsed.passes.profile.is_none(),
         "profiles must be resolved by the public frontend"
     );
+    parsed.passes.resolve_internal_overrides()?;
     parsed.passes.validate()?;
     Ok(parsed.passes)
 }
@@ -1183,7 +1184,7 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
     let flags = parse_obfuscate_flags(&options)?;
 
     eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, vm_skip_loops={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
+        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, vm_skip_loops={}, vm_max_functions={}, overrides={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
         input.display(),
         output.display(),
         flags.import_obfuscate,
@@ -1200,6 +1201,8 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.vm_keyed_bytecode,
         flags.vm_opaque_dispatch,
         flags.vm_skip_loops,
+        flags.vm_max_functions.unwrap_or(obfuscator::virtualization::DEFAULT_MAX_FUNCTIONS),
+        flags.resolved_overrides.len(),
         flags.function_clone,
         flags.function_merge,
         flags.function_merge_heterogeneous,

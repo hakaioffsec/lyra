@@ -74,6 +74,8 @@ struct GeneratedProfile {
     version: u64,
     seed: u64,
     passes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vm_max_functions: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     import_map: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -82,6 +84,8 @@ struct GeneratedProfile {
     exclude_functions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     wide_string_globals: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overrides: Vec<crate::profile::ProfileOverride>,
 }
 
 fn to_cmake_path(path: &Path) -> Result<String> {
@@ -175,14 +179,17 @@ fn build_launcher(
 }
 
 fn serialize_profile(passes: &PassOptions, seed: u64) -> Result<String> {
+    let overrides = passes.export_overrides();
+    let needs_v2 = passes.vm_max_functions.is_some() || !overrides.is_empty();
     let doc = GeneratedProfile {
-        version: 1,
+        version: if needs_v2 { 2 } else { 1 },
         seed,
         passes: passes
             .enabled_pass_names()
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        vm_max_functions: passes.vm_max_functions,
         import_map: passes
             .import_map
             .iter()
@@ -191,6 +198,7 @@ fn serialize_profile(passes: &PassOptions, seed: u64) -> Result<String> {
         include_functions: passes.include_function.clone(),
         exclude_functions: passes.exclude_function.clone(),
         wide_string_globals: passes.wide_string_global.clone(),
+        overrides,
     };
     let mut json = serde_json::to_string_pretty(&doc).context("serialize CMake pass profile")?;
     json.push('\n');
@@ -417,6 +425,35 @@ mod tests {
             assert_eq!(loaded.exclude_functions, vec!["keep_me"]);
             assert_eq!(loaded.passes.len(), preset.passes().len());
         }
+
+        // Layered version-2 profile + vm-max-functions round-trips as version 2.
+        let v2_in = work.path().join("in_v2.json");
+        fs::write(
+            &v2_in,
+            r#"{
+                "version": 2,
+                "seed": 7,
+                "preset": "balanced-vm",
+                "vm-max-functions": 8,
+                "overrides": [
+                    {"functions": ["critical_fn"], "preset": "vm-hardened", "vm-max-functions": 6}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut v2_passes = PassOptions::default();
+        v2_passes.profile = Some(v2_in);
+        let v2_seed = v2_passes.resolve_profile(None).unwrap().unwrap();
+        assert_eq!(v2_seed, 7);
+        let v2_json = serialize_profile(&v2_passes, v2_seed).unwrap();
+        let v2_out = work.path().join("out_v2.json");
+        fs::write(&v2_out, &v2_json).unwrap();
+        let loaded_v2 = crate::profile::load(&v2_out).unwrap();
+        assert_eq!(loaded_v2.version, 2);
+        assert_eq!(loaded_v2.vm_max_functions, Some(8));
+        assert_eq!(loaded_v2.overrides.len(), 1);
+        assert_eq!(loaded_v2.overrides[0].functions, vec!["critical_fn"]);
+        assert_eq!(loaded_v2.overrides[0].vm_max_functions, Some(6));
     }
 
     #[test]

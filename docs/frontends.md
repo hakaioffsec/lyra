@@ -4,7 +4,9 @@ All frontends (`lyra`, `lyra cc`, `lyra cmake`, `lyra ir`) share the same option
 
 ## Pass profiles and function selection
 
-`--profile profile.json` works with Cargo, `ir`, `cc`, and `cmake`:
+`--profile profile.json` works with Cargo, `ir`, `cc`, and `cmake`.
+
+Version-1 profile (single pass set):
 
 ```json
 {
@@ -15,9 +17,28 @@ All frontends (`lyra`, `lyra cc`, `lyra cmake`, `lyra ir`) share the same option
 }
 ```
 
+Version-2 layered profile (base tier plus up to 16 per-function overrides and bounded `vm-max-functions` `1..=16`):
+
+```json
+{
+  "version": 2,
+  "seed": 42,
+  "preset": "balanced",
+  "exclude-functions": ["hot_loop"],
+  "overrides": [
+    {
+      "functions": ["verify_license", "handshake_auth"],
+      "preset": "vm-hardened",
+      "vm-max-functions": 6
+    }
+  ]
+}
+```
+
 - Repeat `--include-function NAME` or `--exclude-function NAME` for exact UTF-8 LLVM linkage names (not wildcards or source-name patterns).
-- Missing names are no-matches, not errors. Exclusions take precedence over includes.
-- CLI-enabled passes and selectors add to the profile; an explicit `--seed` wins.
+- Missing names are no-matches, not errors. Global exclusions take precedence over includes and version-2 overrides.
+- Version-2 overrides target disjoint sets of exact function names; each override may specify `preset`, `passes`, and `vm-max-functions` (`import-obfuscate` stays top-level). Shared constant tables and strings across active layers are transformed once in canonical pipeline order.
+- CLI-enabled passes and selectors add to the profile's base tier; explicit `--seed` and `--vm-max-functions` win.
 - Excluded bodies and directly referenced storage remain untransformed. See [AGENTS.md](../AGENTS.md#function-policy-qualification) for exact limits.
 - `--seed <u64>` repeats transformation choices for fixed inputs, not necessarily identical final binary bytes.
 - `--keep-temps` retains intermediate files for inspection; review them before sharing.

@@ -16,7 +16,8 @@ use std::collections::HashSet;
 use super::coverage::{self, Counts};
 use super::{seed, util};
 
-const MAX_FUNCTIONS: usize = 4;
+pub(crate) const DEFAULT_MAX_FUNCTIONS: usize = 4;
+pub(crate) const MAX_VM_FUNCTIONS_LIMIT: usize = 16;
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
@@ -74,6 +75,7 @@ unsafe extern "C" {
         enable_keyed_bytecode: u32,
         enable_handler_nonlinear: u32,
         enable_opaque_dispatch: u32,
+        max_functions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
 
@@ -125,7 +127,12 @@ pub fn apply<'ctx>(
     handler_nonlinear: bool,
     opaque_dispatch: bool,
     skip_loops: bool,
+    max_functions: usize,
 ) -> Result<()> {
+    ensure!(
+        (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&max_functions),
+        "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT}"
+    );
     println!("[*] Applying VM Virtualization...");
     let mut rng = seed::for_pass(
         "virtualization",
@@ -133,7 +140,7 @@ pub fn apply<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with_all_options(
+    let result = transform_with_budget(
         module,
         &mut rng,
         counts.as_mut(),
@@ -143,6 +150,7 @@ pub fn apply<'ctx>(
         handler_nonlinear,
         opaque_dispatch,
         skip_loops,
+        max_functions,
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -451,8 +459,35 @@ fn transform_with_options(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transform_with_all_options(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+    superinstructions: bool,
+    handler_diversify: bool,
+    keyed_bytecode: bool,
+    handler_nonlinear: bool,
+    opaque_dispatch: bool,
+    skip_loops: bool,
+) -> Result<Stats> {
+    transform_with_budget(
+        module,
+        rng,
+        counts,
+        superinstructions,
+        handler_diversify,
+        keyed_bytecode,
+        handler_nonlinear,
+        opaque_dispatch,
+        skip_loops,
+        DEFAULT_MAX_FUNCTIONS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_with_budget(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
@@ -462,6 +497,7 @@ fn transform_with_all_options(
     handler_nonlinear: bool,
     opaque_dispatch: bool,
     skip_loops: bool,
+    max_functions: usize,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
@@ -506,7 +542,7 @@ fn transform_with_all_options(
     }
 
     for (_, _, function) in candidates {
-        let skip = if total.functions == MAX_FUNCTIONS {
+        let skip = if total.functions == max_functions {
             Some("module_budget")
         } else {
             let mut stats = VirtualizationStats::default();
@@ -519,6 +555,7 @@ fn transform_with_all_options(
                     u32::from(keyed_bytecode),
                     u32::from(handler_nonlinear),
                     u32::from(opaque_dispatch),
+                    max_functions as u32,
                     &mut stats,
                 )
             };
@@ -1057,6 +1094,7 @@ mod tests {
                         0,
                         0,
                         0,
+                        4,
                         &mut bridge,
                     )
                 },
@@ -1974,87 +2012,40 @@ mod tests {
     fn invalid_bridge_argument_is_an_error_not_a_successful_skip() {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
-            unsafe { lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, &mut stats) },
+            unsafe {
+                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 4, &mut stats)
+            },
             -1
         );
         let context = Context::create();
         let module = parse(&context, &candidate("candidate", "", ""));
         let before = module.print_to_string();
-        assert_eq!(
-            unsafe {
-                lyra_virtualize_function(
-                    module.get_function("candidate").unwrap().as_value_ref(),
-                    0,
-                    2,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &mut stats,
-                )
-            },
-            -1
-        );
-        assert_eq!(
-            unsafe {
-                lyra_virtualize_function(
-                    module.get_function("candidate").unwrap().as_value_ref(),
-                    0,
-                    0,
-                    2,
-                    0,
-                    0,
-                    0,
-                    &mut stats,
-                )
-            },
-            -1
-        );
-        assert_eq!(
-            unsafe {
-                lyra_virtualize_function(
-                    module.get_function("candidate").unwrap().as_value_ref(),
-                    0,
-                    0,
-                    0,
-                    2,
-                    0,
-                    0,
-                    &mut stats,
-                )
-            },
-            -1
-        );
-        assert_eq!(
-            unsafe {
-                lyra_virtualize_function(
-                    module.get_function("candidate").unwrap().as_value_ref(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    &mut stats,
-                )
-            },
-            -1
-        );
-        assert_eq!(
-            unsafe {
-                lyra_virtualize_function(
-                    module.get_function("candidate").unwrap().as_value_ref(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    1,
-                    &mut stats,
-                )
-            },
-            -1
-        );
+        for (si, hd, kb, nl, od, mf) in [
+            (2, 0, 0, 0, 0, 4),
+            (0, 2, 0, 0, 0, 4),
+            (0, 0, 2, 0, 0, 4),
+            (0, 0, 0, 1, 0, 4),
+            (0, 0, 0, 0, 1, 4),
+            (0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 17),
+        ] {
+            assert_eq!(
+                unsafe {
+                    lyra_virtualize_function(
+                        module.get_function("candidate").unwrap().as_value_ref(),
+                        0,
+                        si,
+                        hd,
+                        kb,
+                        nl,
+                        od,
+                        mf,
+                        &mut stats,
+                    )
+                },
+                -1
+            );
+        }
         assert_eq!(module.print_to_string(), before);
     }
 
@@ -2091,7 +2082,7 @@ mod tests {
                 superinstructions,
             )
             .unwrap();
-            assert_eq!(stats.functions, MAX_FUNCTIONS);
+            assert_eq!(stats.functions, DEFAULT_MAX_FUNCTIONS);
             assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
             assert_eq!([body(&module, "f4"), body(&module, "f5")], before_tail);
             assert_eq!(module.print_to_string(), repeat.print_to_string());
@@ -3102,6 +3093,7 @@ mod tests {
                         0,
                         0,
                         0,
+                        4,
                         &mut bridge,
                     )
                 };
@@ -5973,7 +5965,7 @@ exit:
             true,
         )
         .unwrap();
-        assert_eq!(stats.functions, MAX_FUNCTIONS);
+        assert_eq!(stats.functions, DEFAULT_MAX_FUNCTIONS);
         assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
         for name in [
             "core_switch",

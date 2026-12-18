@@ -210,25 +210,95 @@ mod tests {
             ("global", indirect_global::apply),
             ("opaque", opaque_predicates::apply),
             ("vm", |context, module| {
-                virtualization::apply(context, module, false, false, false, false, false, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-superinstructions", |context, module| {
-                virtualization::apply(context, module, true, false, false, false, false, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-handler-diversify", |context, module| {
-                virtualization::apply(context, module, false, true, false, false, false, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-handler-nonlinear", |context, module| {
-                virtualization::apply(context, module, false, true, false, true, false, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    true,
+                    false,
+                    true,
+                    false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-keyed-bytecode", |context, module| {
-                virtualization::apply(context, module, false, false, true, false, false, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-opaque-dispatch", |context, module| {
-                virtualization::apply(context, module, false, false, true, false, true, false)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
             ("vm-skip-loops", |context, module| {
-                virtualization::apply(context, module, false, false, true, false, true, true)
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                    true,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
             }),
         ];
         let mut ir = String::from(

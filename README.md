@@ -88,7 +88,7 @@ All 19 opt-in IR passes run in fixed order (off by default); see [docs/passes.md
 | `--import-obfuscate` | Resolve explicitly mapped C imports at runtime through an anchor provider (`--import-map`). |
 | `--array-encode` | Keep eligible constant integer tables encoded (`--array-encode-indexed` adds permutation and split-share fusion). |
 | `--string-enc` | Encrypt eligible byte and selected wide strings (startup, `--string-lazy`, or `--string-stack`). |
-| `--virtualize` | Compile bounded functions to private bytecode (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`). |
+| `--virtualize` | Compile bounded functions to private bytecode (`--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`, `--vm-keyed-bytecode`, `--vm-opaque-dispatch`, `--vm-skip-loops`, `--vm-max-functions`). |
 | `--function-clone` | Split local calls between an original function and an MBA-diversified clone. |
 | `--function-merge` | Merge compatible local functions behind a seeded dispatcher (`--function-merge-heterogeneous`). |
 | `--arg-encode` | Bijectively encode scalar arguments and returns across local calls (`--arg-pack`). |

@@ -196,12 +196,17 @@ class PolicySuite:
         output = directory / "sentinel.ll"
         sentinel = b"existing output must survive\x00\xff\n"
         bad = [
-            '{"version":2,"seed":0,"passes":[]}',
+            '{"version":3,"seed":0,"passes":[]}',
+            '{"version":1,"seed":0,"passes":[],"preset":"balanced"}',
+            '{"version":1,"seed":0,"passes":[],"overrides":[]}',
             '{"version":1,"seed":0,"passes":["mba","mba-advanced"]}',
             '{"version":1,"seed":0,"passes":["vm-superinstructions"]}',
             '{"version":1,"version":1,"seed":0,"passes":[]}',
             '{"version":1,"seed":0,"passes":[],"unknown":true}',
             '{"version":1,"seed":0,"passes":[],"include-functions":["bad\\u0000name"]}',
+            '{"version":2,"seed":0,"overrides":[{"functions":[]}]}',
+            '{"version":2,"seed":0,"overrides":[{"functions":["a"]},{"functions":["a"]}]}',
+            '{"version":2,"seed":0,"passes":["virtualize"],"vm-max-functions":17}',
         ]
         for index, body in enumerate(bad):
             configuration = directory / f"invalid-{index}.json"
@@ -293,6 +298,68 @@ class PolicySuite:
         require(stdout.replace(b"\r\n", b"\n") == b"function policy: ok\n" and not stderr,
                 "Cargo policy native oracle failed")
 
+    def layered_v2_ir(self, directory):
+        configuration = directory / "layered-v2.json"
+        configuration.write_text(json.dumps({
+            "version": 2,
+            "seed": 42,
+            "preset": "balanced",
+            "include-functions": ["selection_selected", "selection_arithmetic", "selection_excluded"],
+            "exclude-functions": ["selection_excluded"],
+            "overrides": [
+                {
+                    "functions": ["selection_arithmetic", "selection_excluded"],
+                    "preset": "vm-hardened",
+                    "vm-max-functions": 6,
+                }
+            ],
+        }))
+        output = directory / "output.ll"
+        self.run(directory, "transform", [self.runner.lyra, "ir", "--input", self.original,
+                 "--output", output, "--profile", configuration])
+        text = output.read_text()
+        self.assert_exclusions(text, policy=True)
+        after = functions(text)
+        before = functions(self.text)
+        require('"lyra.vm"' in text, "layered v2 override did not virtualize targeted function")
+        require("selection_arithmetic" in after and
+                normalized(after["selection_arithmetic"][1]) != normalized(before["selection_arithmetic"][1]),
+                "layered v2 override did not transform selection_arithmetic")
+        require("selection_selected" in after and
+                normalized(after["selection_selected"][1]) != normalized(before["selection_selected"][1]),
+                "layered v2 base tier did not transform selection_selected")
+        require('"lyra.vm"' not in after["selection_selected"][0],
+                "layered v2 base tier unexpectedly virtualized selection_selected")
+        self.execute(directory, output)
+
+    def layered_v2_cargo(self, directory):
+        project = directory / "layered cargo project"
+        shutil.copytree(ROOT / "tests/function_policy_project", project, ignore=shutil.ignore_patterns("target", ".git"))
+        configuration = directory / "layered-cargo-v2.json"
+        configuration.write_text(json.dumps({
+            "version": 2,
+            "seed": 42,
+            "preset": "balanced",
+            "exclude-functions": ["policy_excluded"],
+            "overrides": [
+                {
+                    "functions": ["policy_selected", QUOTED],
+                    "preset": "vm-hardened",
+                    "vm-max-functions": 6,
+                }
+            ],
+        }))
+        artifact = directory / ("layered-probe" + EXE)
+        self.run(directory, "build", [self.runner.lyra, "--project", project, "--target", self.runner.target,
+                 "--output", artifact, "--profile", configuration, "--keep-temps"], cwd=project)
+        originals = list((project / "target" / self.runner.target / "release").rglob("function_policy_probe*.ll"))
+        transformed = list((directory / "tmp").rglob("function_policy_probe.obf.ll"))
+        require(len(originals) == len(transformed) == 1, "missing unique Cargo layered-v2 intermediates")
+        self.frontend_evidence(originals[0].read_text(), transformed[0].read_text(), ["policy_selected", QUOTED])
+        stdout, stderr = self.run(directory, "runtime", [artifact], capture=True)
+        require(stdout.replace(b"\r\n", b"\n") == b"function policy: ok\n" and not stderr,
+                "Cargo layered-v2 native oracle failed")
+
 
 def run_suite(runner):
     from ci_smoke import ADVANCED_FLAGS
@@ -322,6 +389,8 @@ def run_suite(runner):
     runner.case("policy/cargo-default-cleanup", suite.cargo_cleanup)
     runner.case("policy/cargo-configured-cleanup", lambda directory: suite.cargo_cleanup(directory, configured=True))
     runner.case("policy/cargo-quoted-names", suite.cargo)
+    runner.case("policy/layered-v2-ir", suite.layered_v2_ir)
+    runner.case("policy/layered-v2-cargo", suite.layered_v2_cargo)
 
 
 def main():

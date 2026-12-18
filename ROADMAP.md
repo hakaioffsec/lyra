@@ -2670,6 +2670,56 @@ establishes source-reuse clearance for external files.
     final comparison) can still recover `q_dynamic_hex` on `9/12` variants at
     24 calls. Concrete forward execution of `q_oracle_hex` via `ctypes` remains
     outside static obfuscation scope.
+- **Version-2 layered per-function profiles and bounded `--vm-max-functions`
+  (Tier 29):**
+  - *Goal:* Let real-world programs combine low-overhead native hardening
+    (`--preset balanced`) on hot data-plane loops with hardened VM protection
+    (`--preset vm-hardened`) on specific secret-bearing or authentication
+    functions in a single build, while exposing a bounded `--vm-max-functions`
+    cap (`1..=16`, default `4`) across `ir`, `cc`, `cmake`, and Cargo frontends.
+  - *Implementation (`profile.rs`, `ir.rs`, `selection.rs`, `cmake.rs`,
+    `main.rs`, `virtualization.rs`, `virtualization.cpp`):*
+    1. **Version-2 JSON profile schema (`profile.rs`):** Extends the strict
+       4 MiB profile parser with `version: 2`, optional base `preset`, optional
+       `passes`, bounded `vm-max-functions` (`1..=16`, default `4`), and up to
+       16 disjoint per-function `overrides` entries (`functions`, optional
+       `preset`/`passes`/`vm-max-functions`; `import-obfuscate` stays
+       top-level). Version-1 profiles continue rejecting version-2-only keys,
+       global `exclude-functions` win over includes and overrides, and CLI
+       `--seed` and `--vm-max-functions` override profile values.
+    2. **Bounded `--vm-max-functions` (`virtualization.rs`,
+       `virtualization.cpp`):** Threads `MaxFunctions` (`1..=16`, default `4`)
+       through the C++ virtualization bridge and CLI/profile codec while keeping
+       all per-function IR, register, and bytecode growth caps unchanged.
+    3. **Staged layered execution (`ir.rs`, `selection.rs`, `util.rs`):** Runs
+       global module-level passes once and stages disjoint override tiers
+       followed by the base tier with temporary `lyra.no_obfuscate` protection
+       restored unconditionally on success and error, preserving persistent
+       source opt-outs, helper/VM exclusions, and exact function-policy
+       boundaries.
+  - *Qualification (macOS ARM64, seed 42, `438/438` Rust tests passing with
+    zero warnings, `162/162` Python tests, `24/24` `ci_smoke.py --suite policy`
+    including `policy/layered-v2-ir` and `policy/layered-v2-cargo`):*
+    - **`protocol.c` realistic session workload (`200` auth calls across
+      `proto_dispatch_tag`/`proto_verify_token`/`proto_dynamic_handshake` +
+      `50,000` hot-loop `proto_cipher_round` calls, 3-run medians, bit-for-bit
+      oracle parity `0x4d4cfc46`):**
+      - `no-passes` (`2,928 B` obj): `19.99 ms` (`1.00x`).
+      - `balanced` (`19,184 B` obj): `59.72 ms` (`2.99x`), `0` VM functions.
+      - `vm-hardened` (`115,488 B` obj): `1,598.98 ms` (`80.0x`), `4` VM
+        functions (including hot `proto_cipher_round`).
+      - **Layered v2 (`balanced` base + `vm-hardened` override on the 3 auth
+        functions, `78,488 B` obj, `-32%` vs `vm-hardened`):** **`61.96 ms`
+        (`3.10x` vs `no-passes`, `+3.7%` vs `balanced`, `25.8x` faster than
+        full `vm-hardened`)** with all 3 auth functions virtualized (`311`
+        bytecode records, `91` registers, `60` handlers, `4,976` keyed words,
+        affine PC/opcode dispatch) and `proto_cipher_round` kept native under
+        `balanced`.
+  - *Evidence limits:* Override matching uses exact UTF-8 LLVM linkage names
+    (not wildcards or demangled patterns), so C++/Rust names that change across
+    compilers or refactoring require updated linkage names; increasing
+    `--vm-max-functions` above `4` scales `.text`/bytecode size proportionally
+    to the number of virtualized functions.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
