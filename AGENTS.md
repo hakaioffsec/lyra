@@ -33,7 +33,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
 - `scripts/build_llvm.py`, `scripts/clang_sdk.py`, `scripts/clang_driver_regress.py`, `patches/`, `tests/llvm23_*`: private SDK preparation and compiler regressions.
-- `scripts/setup_ci.py`, `.github/workflows/ci.yml`: native CI environments and jobs.
+- `scripts/setup_ci.py`, `scripts/setup_mingw.py`, `scripts/musl_smoke.py`, `.github/workflows/ci.yml`: native CI environments, pinned LLVM-MinGW 23.1.6 UCRT/MSVCRT providers, static Linux musl smoke checks, and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
 - `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
 - `scripts/dylib_smoke.py`, `tests/rust_dylib_project/`: pinned Rust-dylib producer/consumer ABI and lifetime qualification.
@@ -144,13 +144,33 @@ review retained artifacts before publishing them for paths or private inputs.
 
 ### Windows GNU C/C++ qualification
 
-On native x86-64 Windows, run `--suite clang`, `--suite pch` and
-`--suite wide-strings` with `--clang-target x86_64-pc-windows-gnu`
-and `--mingw-prefix "<absolute-msvcrt-prefix>"`.
+On native x86-64 Windows, install pinned LLVM-MinGW 23.1.6 (`20261117`) via
+`python scripts/setup_mingw.py --crt both --root "<mingw-root>"` and run
+`--suite clang`, `--suite pch` and `--suite wide-strings` with
+`--clang-target x86_64-pc-windows-gnu` and `--mingw-prefix "<absolute-msvcrt-prefix>"`.
 Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. Both providers
 must be genuine LLVM-MinGW 23.1.6 installations; the prepared Lyra SDK still
-supplies Clang and patched code generation. Use a new absolute output directory
+supplies Clang and patched code generation. Native Windows CI enforces all six
+suites on every PR. Use a new absolute output directory
 for each invocation. `scripts/clang_smoke.py` accepts the same paired options.
+
+### Linux static musl qualification
+
+On native x86-64 Linux, install `rustup target add x86_64-unknown-linux-musl`
+and `musl-tools`, then run:
+
+```sh
+python3 scripts/musl_smoke.py --lyra "$PWD/target/release/lyra" \
+  --output "<new-absolute-musl-directory>" --require-c-musl
+```
+
+This verifies Rust (`tests/test_project` across `no-passes`, `balanced`,
+`balanced-vm`, and `vm-hardened`) and C (`lyra cc --preset balanced-vm` +
+`musl-gcc -static`), checking via `llvm-readobj` that every binary is an
+`elf64-x86-64` (`EM_X86_64`) static executable with zero `PT_INTERP` or
+`DT_NEEDED` dependencies and executes with identical oracle output natively.
+Native Linux x86-64 CI enforces this suite on every PR. Static musl does not
+qualify dynamic Rust `dylib`/`cdylib`, `musl` host Lyra builds, or ARM64 musl.
 
 The preflight executes a CRT parsing/sorting/formatting oracle and verifies its
 AMD64 PE header and actual MSVCRT/UCRT imports. Preserve the requested target
