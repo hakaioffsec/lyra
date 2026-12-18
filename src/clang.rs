@@ -28,10 +28,30 @@ mod sdk_receipt;
 #[path = "clang_modules.rs"]
 mod named_modules;
 
-const LLVM_VERSION: &str = "23.1.6";
-const SDK_SCHEMA: u64 = 4;
+pub(crate) const LLVM_VERSION: &str = "23.1.6";
+pub(crate) const SDK_SCHEMA: u64 = 4;
 const PATCH_SHA256: &str = "f583bab89c7b7be3c28b65473bb359798a46a69a7a1f1163392222508f8dbd8f";
 const CLANG_PATCH_SHA256: &str = "4b78cb988aaa55ff6d085ef0faae3e427c4666392f835320092684db942d2aa8";
+
+pub(crate) fn parse_sdk_receipt(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    sdk_receipt::parse(bytes)
+}
+
+pub(crate) fn validate_sdk_receipt(receipt: &serde_json::Value) -> Result<()> {
+    validate_receipt(receipt)
+}
+
+pub(crate) fn validate_full_lto_receipt(prefix: &Path, receipt: &serde_json::Value) -> Result<()> {
+    full_lto::Receipt::validate(prefix, receipt).map(|_| ())
+}
+
+pub(crate) fn check_clang_version(program: &Path) -> Result<()> {
+    require_clang_version(Command::new(program))
+}
+
+pub(crate) fn check_llc_version(program: &Path) -> Result<()> {
+    require_version(Command::new(program), "LLVM version ")
+}
 
 #[derive(Debug, Parser)]
 #[command(

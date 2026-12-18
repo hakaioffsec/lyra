@@ -2783,6 +2783,42 @@ establishes source-reuse clearance for external files.
     nested/`>4`-field/memory-loaded aggregates remain outside VM eligibility;
     COMDAT/`linkonce_odr`/`weak_odr` templates and padded or pointer-containing
     struct arrays remain excluded from `array_encoding`.
+- **`lyra doctor` diagnostics, native Linux ARM64 CI/release, and Windows
+  GNU/GNULLVM `cargo-binstall` overrides (Tier 31):**
+  - *Goal:* Give operators an authoritative, machine-readable environment check
+    before running builds, expand native CI and release qualification to Linux
+    ARM64 (`aarch64-unknown-linux-gnu`), and let Windows GNU/GNULLVM hosts
+    install prebuilt static-CRT Lyra binaries via `cargo-binstall`.
+  - *Implementation (`src/doctor.rs`, `src/clang.rs`, `src/main.rs`,
+    `Cargo.toml`, `scripts/setup_ci.py`, `scripts/package_release.py`,
+    `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`,
+    `docs/building.md`, `AGENTS.md`):*
+    1. **`lyra doctor` & `lyra --version` (`src/doctor.rs`, `src/clang.rs`,
+       `src/main.rs`):** Adds `lyra doctor [--llvm-bin DIR] [--json]
+       [--require-lto] [--require-rust]` and `lyra --version`, reusing
+       `clang`'s production schema-4 `.lyra-llvm-sdk.json` receipt, both
+       LLVM 23.1.6 patch digests, full-LTO static LLD validation, and clean
+       `llc`/`clang` version probes (`--no-default-config` with stripped
+       compiler-override env vars), alongside sibling binary (`lyra_wrapper`/
+       `lyra_linker`), pinned Rust `1.100.1`, `cmake`/`ninja`, and macOS
+       `SDKROOT` checks with actionable remediation lines and non-zero exit on
+       required failures.
+    2. **Native `aarch64-unknown-linux-gnu` CI & Release (`setup_ci.py`,
+       `package_release.py`, `ci.yml`, `release.yml`):** Adds `ubuntu-24.04-arm`
+       with pinned `LLVM-23.1.6-Linux-ARM64.tar.xz` (verified SHA-256) to both
+       the native CI and Release matrices, and runs `lyra doctor --require-rust
+       --require-lto` on every platform before executing test/smoke suites.
+    3. **Windows GNU/GNULLVM `cargo-binstall` overrides (`Cargo.toml`):** Maps
+       `x86_64-pc-windows-gnu` and `x86_64-pc-windows-gnullvm` hosts to the
+       static-CRT (`/MT`) `x86_64-pc-windows-msvc` archive (zero MSVC runtime
+       DLL dependency).
+  - *Evidence limits:* Native prebuilt host binaries are qualified on four
+    platforms (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+    `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`). Prebuilt Intel macOS
+    (`x86_64-apple-darwin`, retired GitHub runners) and static
+    `x86_64-unknown-linux-musl` host binaries (no upstream static musl LLVM
+    SDK) are not published; `docs/building.md` and `docs/cross-compiling.md`
+    document source builds and cross-compilation workflows honestly.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

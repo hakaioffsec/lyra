@@ -36,12 +36,18 @@ LINUX_LLVM_URL = (
     f"LLVM-{LLVM_VERSION}-Linux-X64.tar.xz"
 )
 LINUX_LLVM_SHA256 = "bd4d1c434ff69ef06d19e7934c04708da677e5f2eb51f5bcf052ab91818f0094"
+LINUX_ARM64_LLVM_URL = (
+    f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
+    f"LLVM-{LLVM_VERSION}-Linux-ARM64.tar.xz"
+)
+LINUX_ARM64_LLVM_SHA256 = "e9daa167da28b9e31d30046f05f98e3e7da3647cdbe1c1863e8b223c07ccf291"
 # Both LLVM and LLD are 23.1.6 in this Homebrew/core snapshot.
 # Keep formulae, bottle digests, and dependency recipes together.
 MACOS_CORE_REVISION = "ccea6598a2f2d81578b554139608a7b15e3047e7"
 MACOS_CORE_URL = "https://github.com/Homebrew/homebrew-core.git"
 TARGETS = {
     ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
     ("Darwin", "arm64"): "aarch64-apple-darwin",
     ("Windows", "amd64"): "x86_64-pc-windows-msvc",
 }
@@ -87,7 +93,7 @@ def download(url: str, destination: Path, digest: str | None = None) -> None:
         raise RuntimeError(f"SHA256 mismatch for {destination.name}: {sha256.hexdigest()}")
 
 
-def install_linux(temp: Path) -> Path:
+def install_linux(temp: Path, machine: str) -> Path:
     release = platform.freedesktop_os_release()
     if release.get("ID") != "ubuntu" or release.get("VERSION_CODENAME") != "noble":
         raise RuntimeError(f"Expected Ubuntu noble, got {release}")
@@ -99,6 +105,8 @@ def install_linux(temp: Path) -> Path:
         "ca-certificates", "build-essential", "pkg-config", "cmake", "ninja-build",
         "libffi-dev", "libzstd-dev", "zlib1g-dev", "libxml2-dev", "liblzma-dev", "libedit-dev", "libncurses-dev",
     )
+    if machine == "aarch64":
+        return install_archive(temp, LINUX_ARM64_LLVM_URL, LINUX_ARM64_LLVM_SHA256)
     return install_archive(temp, LINUX_LLVM_URL, LINUX_LLVM_SHA256)
 
 
@@ -242,7 +250,7 @@ def main() -> None:
     temp = Path(os.environ["RUNNER_TEMP"]) / "lyra-toolchain"
     temp.mkdir(parents=True, exist_ok=True)
     if host[0] == "Linux":
-        stock = install_linux(temp)
+        stock = install_linux(temp, host[1])
     elif host[0] == "Darwin":
         stock = install_macos()
     else:

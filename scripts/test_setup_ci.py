@@ -7,7 +7,13 @@ import tarfile
 import tempfile
 import unittest
 
-from setup_ci import install_archive, pin_homebrew_core
+from setup_ci import (
+    LINUX_ARM64_LLVM_SHA256,
+    LINUX_ARM64_LLVM_URL,
+    TARGETS,
+    install_archive,
+    pin_homebrew_core,
+)
 
 
 class HomebrewSnapshotTests(unittest.TestCase):
@@ -154,6 +160,11 @@ class SDKArchiveTests(unittest.TestCase):
                 ("unexpected/file", b"extra", None),
             ]))
         self.assertFalse((self.temp / "stock").exists())
+
+    def test_linux_arm64_target_and_pinned_archive_metadata(self):
+        self.assertEqual(TARGETS[("Linux", "aarch64")], "aarch64-unknown-linux-gnu")
+        self.assertIn("LLVM-23.1.6-Linux-ARM64.tar.xz", LINUX_ARM64_LLVM_URL)
+        self.assertEqual(len(LINUX_ARM64_LLVM_SHA256), 64)
 
 
 if __name__ == "__main__":
