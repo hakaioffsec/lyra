@@ -143,6 +143,31 @@ bool safeFlatAggregateType(Type *T) {
   return false;
 }
 
+bool safeSmallVectorElemType(Type *T) {
+  if (auto *I = dyn_cast<IntegerType>(T)) {
+    unsigned W = I->getBitWidth();
+    return W == 8 || W == 16 || W == 32 || W == 64;
+  }
+  if (auto *P = dyn_cast<PointerType>(T))
+    return P->getAddressSpace() == 0;
+  return false;
+}
+
+bool safeSmallFixedVectorType(Type *T, const DataLayout &DL) {
+  auto *VTy = dyn_cast<FixedVectorType>(T);
+  if (!VTy)
+    return false;
+  unsigned N = VTy->getNumElements();
+  if (N < 2 || N > 4)
+    return false;
+  Type *ElemTy = VTy->getElementType();
+  if (!safeSmallVectorElemType(ElemTy))
+    return false;
+  uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
+  return ElemSize > 0 && DL.getTypeAllocSize(ElemTy) == ElemSize &&
+         DL.getTypeStoreSize(VTy) == N * ElemSize;
+}
+
 unsigned aggNumElements(Type *T) {
   if (auto *S = dyn_cast<StructType>(T))
     return S->getNumElements();
@@ -9897,6 +9922,7 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
 }
 
 bool needsPreNormalization(const Function &F) {
+  const DataLayout &DL = F.getParent()->getDataLayout();
   if (safeFlatAggregateType(F.getReturnType()))
     return true;
   for (const Argument &A : F.args())
@@ -9910,10 +9936,12 @@ bool needsPreNormalization(const Function &F) {
           return true;
       }
       if (isa<ExtractValueInst, InsertValueInst>(&I) ||
-          safeFlatAggregateType(I.getType()))
+          safeFlatAggregateType(I.getType()) ||
+          safeSmallFixedVectorType(I.getType(), DL))
         return true;
       for (const Use &U : I.operands())
-        if (safeFlatAggregateType(U->getType()))
+        if (safeFlatAggregateType(U->getType()) ||
+            safeSmallFixedVectorType(U->getType(), DL))
           return true;
     }
   }
@@ -10044,6 +10072,276 @@ void stripHintsAndExpects(Function &WorkF) {
   }
   for (CallInst *C : Hints)
     C->eraseFromParent();
+}
+
+// Scalarize tiny fixed-width (2..=4 lane) byte-sized integer/pointer SLP
+// vectors (e.g. Clang -O2 `store <2 x i32>` / `load <2 x i64>` struct-field
+// copies) on a temporary clone before VM planning. Fails closed on ABI vectors,
+// scalable vectors, FP/i1 vectors, >4 lanes, >64 vector instructions, or any
+// unsupported vector operation.
+Reason scalarizeSmallFixedVectors(Function &WorkF) {
+  const DataLayout &DL = WorkF.getParent()->getDataLayout();
+  if (WorkF.getReturnType()->isVectorTy())
+    return UnsupportedType;
+  for (const Argument &A : WorkF.args())
+    if (A.getType()->isVectorTy())
+      return UnsupportedType;
+
+  auto IsSupportedVecConst = [&](const Value *V) -> bool {
+    const auto *C = dyn_cast<Constant>(V);
+    if (!C)
+      return false;
+    auto *VTy = dyn_cast<FixedVectorType>(C->getType());
+    if (!VTy || !safeSmallFixedVectorType(VTy, DL))
+      return false;
+    unsigned N = VTy->getNumElements();
+    for (unsigned I = 0; I != N; ++I)
+      if (!C->getAggregateElement(I))
+        return false;
+    return true;
+  };
+
+  SmallVector<Instruction *, 32> VecInsts;
+  SmallPtrSet<const Instruction *, 32> VecInstSet;
+  for (BasicBlock &BB : WorkF) {
+    for (Instruction &I : BB) {
+      bool TouchesVec = I.getType()->isVectorTy();
+      if (!TouchesVec) {
+        for (const Use &U : I.operands()) {
+          if (U->getType()->isVectorTy()) {
+            TouchesVec = true;
+            break;
+          }
+        }
+      }
+      if (!TouchesVec)
+        continue;
+      if (VecInsts.size() >= 64)
+        return UnsupportedType;
+      bool Supported = false;
+      if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        Supported = !SI->isVolatile() && !SI->isAtomic() &&
+                    SI->getPointerAddressSpace() == 0 &&
+                    safeSmallFixedVectorType(SI->getValueOperand()->getType(), DL);
+      } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        Supported = !LI->isVolatile() && !LI->isAtomic() &&
+                    LI->getPointerAddressSpace() == 0 &&
+                    safeSmallFixedVectorType(LI->getType(), DL);
+      } else if (auto *IE = dyn_cast<InsertElementInst>(&I)) {
+        auto *IdxCI = dyn_cast<ConstantInt>(IE->getOperand(2));
+        auto *VTy = dyn_cast<FixedVectorType>(IE->getType());
+        Supported = VTy && safeSmallFixedVectorType(VTy, DL) && IdxCI &&
+                    IdxCI->getValue().ult(VTy->getNumElements());
+      } else if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
+        auto *IdxCI = dyn_cast<ConstantInt>(EE->getIndexOperand());
+        auto *VTy = dyn_cast<FixedVectorType>(EE->getVectorOperandType());
+        Supported = VTy && safeSmallFixedVectorType(VTy, DL) && IdxCI &&
+                    IdxCI->getValue().ult(VTy->getNumElements());
+      } else if (auto *SV = dyn_cast<ShuffleVectorInst>(&I)) {
+        auto *OutTy = dyn_cast<FixedVectorType>(SV->getType());
+        auto *SrcTy = dyn_cast<FixedVectorType>(SV->getOperand(0)->getType());
+        Supported = OutTy && SrcTy && safeSmallFixedVectorType(OutTy, DL) &&
+                    safeSmallFixedVectorType(SrcTy, DL) &&
+                    OutTy->getElementType() == SrcTy->getElementType();
+      } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+        Supported = safeSmallFixedVectorType(Sel->getType(), DL) &&
+                    Sel->getCondition()->getType()->isIntegerTy(1);
+      } else if (auto *PN = dyn_cast<PHINode>(&I)) {
+        Supported = safeSmallFixedVectorType(PN->getType(), DL);
+      } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        Supported = safeSmallFixedVectorType(BO->getType(), DL) &&
+                    BO->getType()->getScalarType()->isIntegerTy() &&
+                    (BO->getOpcode() == Instruction::Add ||
+                     BO->getOpcode() == Instruction::Sub ||
+                     BO->getOpcode() == Instruction::Mul ||
+                     BO->getOpcode() == Instruction::And ||
+                     BO->getOpcode() == Instruction::Or ||
+                     BO->getOpcode() == Instruction::Xor ||
+                     BO->getOpcode() == Instruction::Shl ||
+                     BO->getOpcode() == Instruction::LShr ||
+                     BO->getOpcode() == Instruction::AShr);
+      } else if (auto *CI = dyn_cast<CastInst>(&I)) {
+        auto *DstTy = dyn_cast<FixedVectorType>(CI->getType());
+        auto *SrcTy = dyn_cast<FixedVectorType>(CI->getSrcTy());
+        Supported = DstTy && SrcTy && safeSmallFixedVectorType(DstTy, DL) &&
+                    safeSmallFixedVectorType(SrcTy, DL) &&
+                    DstTy->getNumElements() == SrcTy->getNumElements() &&
+                    (CI->getOpcode() == Instruction::ZExt ||
+                     CI->getOpcode() == Instruction::SExt ||
+                     CI->getOpcode() == Instruction::Trunc);
+      }
+      if (!Supported)
+        return UnsupportedType;
+      VecInsts.push_back(&I);
+      VecInstSet.insert(&I);
+    }
+  }
+  if (VecInsts.empty())
+    return Success;
+
+  for (Instruction *I : VecInsts) {
+    for (const Use &U : I->operands()) {
+      if (!U->getType()->isVectorTy())
+        continue;
+      if (auto *OpI = dyn_cast<Instruction>(U.get())) {
+        if (!VecInstSet.contains(OpI))
+          return UnsupportedType;
+      } else if (!IsSupportedVecConst(U.get())) {
+        return UnsupportedType;
+      }
+    }
+  }
+
+  DenseMap<const Value *, SmallVector<Value *, 4>> VecMap;
+  SmallVector<PHINode *, 8> VecPhis;
+  for (Instruction *I : VecInsts) {
+    if (auto *PN = dyn_cast<PHINode>(I)) {
+      auto *VTy = cast<FixedVectorType>(PN->getType());
+      unsigned N = VTy->getNumElements();
+      Type *ElemTy = VTy->getElementType();
+      IRBuilder<> PB(PN);
+      SmallVector<Value *, 4> Lanes;
+      Lanes.reserve(N);
+      for (unsigned K = 0; K != N; ++K)
+        Lanes.push_back(PB.CreatePHI(ElemTy, PN->getNumIncomingValues(),
+                                     "vm.vphi." + std::to_string(K)));
+      VecMap[PN] = std::move(Lanes);
+      VecPhis.push_back(PN);
+    }
+  }
+
+  auto GetLanes = [&](Value *V) -> SmallVector<Value *, 4> {
+    auto It = VecMap.find(V);
+    if (It != VecMap.end())
+      return It->second;
+    auto *C = cast<Constant>(V);
+    unsigned N = cast<FixedVectorType>(C->getType())->getNumElements();
+    SmallVector<Value *, 4> Lanes;
+    Lanes.reserve(N);
+    for (unsigned K = 0; K != N; ++K)
+      Lanes.push_back(C->getAggregateElement(K));
+    return Lanes;
+  };
+
+  Type *I8 = Type::getInt8Ty(WorkF.getContext());
+  Type *I64 = Type::getInt64Ty(WorkF.getContext());
+  auto LanePtr = [&](IRBuilder<> &B, Value *BasePtr, uint64_t Offset) -> Value * {
+    if (Offset == 0)
+      return BasePtr;
+    return B.CreateInBoundsGEP(I8, BasePtr, ConstantInt::get(I64, Offset),
+                               "vm.vgep");
+  };
+
+  ReversePostOrderTraversal<Function *> RPOT(&WorkF);
+  for (BasicBlock *BB : RPOT) {
+    for (Instruction &I : llvm::make_early_inc_range(*BB)) {
+      if (!VecInstSet.contains(&I) || isa<PHINode>(&I))
+        continue;
+      IRBuilder<> B(&I);
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        auto *VTy = cast<FixedVectorType>(LI->getType());
+        unsigned N = VTy->getNumElements();
+        Type *ElemTy = VTy->getElementType();
+        uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
+        SmallVector<Value *, 4> Lanes;
+        Lanes.reserve(N);
+        for (unsigned K = 0; K != N; ++K) {
+          uint64_t Off = K * ElemSize;
+          Value *Ptr = LanePtr(B, LI->getPointerOperand(), Off);
+          Lanes.push_back(B.CreateAlignedLoad(
+              ElemTy, Ptr, commonAlignment(LI->getAlign(), Off),
+              "vm.vld." + std::to_string(K)));
+        }
+        VecMap[LI] = std::move(Lanes);
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        auto *VTy = cast<FixedVectorType>(SI->getValueOperand()->getType());
+        unsigned N = VTy->getNumElements();
+        uint64_t ElemSize = DL.getTypeStoreSize(VTy->getElementType());
+        auto Lanes = GetLanes(SI->getValueOperand());
+        for (unsigned K = 0; K != N; ++K) {
+          uint64_t Off = K * ElemSize;
+          Value *Ptr = LanePtr(B, SI->getPointerOperand(), Off);
+          B.CreateAlignedStore(Lanes[K], Ptr,
+                               commonAlignment(SI->getAlign(), Off));
+        }
+      } else if (auto *IE = dyn_cast<InsertElementInst>(&I)) {
+        auto Lanes = GetLanes(IE->getOperand(0));
+        unsigned Idx =
+            static_cast<unsigned>(cast<ConstantInt>(IE->getOperand(2))->getZExtValue());
+        Lanes[Idx] = IE->getOperand(1);
+        VecMap[IE] = std::move(Lanes);
+      } else if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
+        auto Lanes = GetLanes(EE->getVectorOperand());
+        unsigned Idx = static_cast<unsigned>(
+            cast<ConstantInt>(EE->getIndexOperand())->getZExtValue());
+        EE->replaceAllUsesWith(Lanes[Idx]);
+      } else if (auto *SV = dyn_cast<ShuffleVectorInst>(&I)) {
+        auto *OutTy = cast<FixedVectorType>(SV->getType());
+        Type *ElemTy = OutTy->getElementType();
+        auto L0 = GetLanes(SV->getOperand(0));
+        auto L1 = GetLanes(SV->getOperand(1));
+        int SrcN = static_cast<int>(L0.size());
+        SmallVector<Value *, 4> Out;
+        Out.reserve(OutTy->getNumElements());
+        for (int MaskIdx : SV->getShuffleMask()) {
+          if (MaskIdx < 0)
+            Out.push_back(PoisonValue::get(ElemTy));
+          else if (MaskIdx < SrcN)
+            Out.push_back(L0[static_cast<size_t>(MaskIdx)]);
+          else
+            Out.push_back(L1[static_cast<size_t>(MaskIdx - SrcN)]);
+        }
+        VecMap[SV] = std::move(Out);
+      } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+        auto L = GetLanes(Sel->getTrueValue());
+        auto R = GetLanes(Sel->getFalseValue());
+        SmallVector<Value *, 4> Out;
+        Out.reserve(L.size());
+        for (size_t K = 0; K != L.size(); ++K)
+          Out.push_back(B.CreateSelect(Sel->getCondition(), L[K], R[K],
+                                       "vm.vsel." + std::to_string(K)));
+        VecMap[Sel] = std::move(Out);
+      } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        auto L = GetLanes(BO->getOperand(0));
+        auto R = GetLanes(BO->getOperand(1));
+        SmallVector<Value *, 4> Out;
+        Out.reserve(L.size());
+        for (size_t K = 0; K != L.size(); ++K) {
+          Value *V = B.CreateBinOp(BO->getOpcode(), L[K], R[K],
+                                   "vm.vbin." + std::to_string(K));
+          if (auto *NewI = dyn_cast<Instruction>(V))
+            NewI->copyIRFlags(BO);
+          Out.push_back(V);
+        }
+        VecMap[BO] = std::move(Out);
+      } else if (auto *CI = dyn_cast<CastInst>(&I)) {
+        auto Src = GetLanes(CI->getOperand(0));
+        Type *DstElemTy = cast<FixedVectorType>(CI->getType())->getElementType();
+        SmallVector<Value *, 4> Out;
+        Out.reserve(Src.size());
+        for (size_t K = 0; K != Src.size(); ++K)
+          Out.push_back(B.CreateCast(CI->getOpcode(), Src[K], DstElemTy,
+                                     "vm.vcast." + std::to_string(K)));
+        VecMap[CI] = std::move(Out);
+      }
+    }
+  }
+
+  for (PHINode *PN : VecPhis) {
+    auto &ScalarPhis = VecMap[PN];
+    for (unsigned In = 0, E = PN->getNumIncomingValues(); In != E; ++In) {
+      BasicBlock *InBB = PN->getIncomingBlock(In);
+      auto InLanes = GetLanes(PN->getIncomingValue(In));
+      for (size_t K = 0; K != ScalarPhis.size(); ++K)
+        cast<PHINode>(ScalarPhis[K])->addIncoming(InLanes[K], InBB);
+    }
+  }
+
+  for (Instruction *I : VecInsts)
+    I->dropAllReferences();
+  for (Instruction *I : VecInsts)
+    I->eraseFromParent();
+  return Success;
 }
 
 // Scalarize flat scalar aggregates (up to 4 integer/pointer fields) plus
@@ -10454,6 +10752,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
+      Reason VecR = scalarizeSmallFixedVectors(*WorkF);
+      if (VecR != Success)
+        return Skip(VecR);
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)
@@ -10971,6 +11272,9 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
+      Reason VecR = scalarizeSmallFixedVectors(*WorkF);
+      if (VecR != Success)
+        return VecR;
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)

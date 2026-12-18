@@ -40,7 +40,7 @@ Built-in presets compose additively with `--include-function`, `--exclude-functi
 
 ## Virtualization details and modifiers
 
-`--virtualize` supports bounded integer/pointer code, switches up to 16 cases, and direct scalar intrinsics (`bswap`, `bitreverse`, `ctpop`, `ctlz`/`cttz`, `fshl`/`fshr`, `smin`/`smax`/`umin`/`umax`, `sadd.sat`/`ssub.sat`/`uadd.sat`/`usub.sat`, `abs`). Floating-point, vector, and EH instructions stay native. Virtualized functions skip later passes.
+`--virtualize` supports bounded integer/pointer code, switches up to 16 cases, and direct scalar intrinsics (`bswap`, `bitreverse`, `ctpop`, `ctlz`/`cttz`, `fshl`/`fshr`, `smin`/`smax`/`umin`/`umax`, `sadd.sat`/`ssub.sat`/`uadd.sat`/`usub.sat`, `abs`). Under `--vm-opaque-dispatch`, flat 1–4-field scalar aggregates, checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`, and closed `2..=4`-lane byte-sized integer/AS0-pointer SLP vectors are pre-normalized transparently. Floating-point, wide/ABI/scalable SIMD vectors, and EH instructions stay native. Virtualized functions skip later passes.
 
 Modifiers (require `--virtualize`):
 - `--vm-superinstructions`: fuse adjacent integer ops, compare/select, compare/branch, memory/GEP chains, and pure-integer `SuperDag` expression graphs into shared handlers.
