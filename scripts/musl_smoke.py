@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hakai Offensive Security.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native x86_64-unknown-linux-musl static Rust and C smoke qualification."""
+"""Native static Linux musl (x86_64 and aarch64) Rust and C smoke qualification."""
 
 import argparse
 import json
@@ -15,6 +15,22 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+
+TARGET_SPECS: dict[str, dict] = {
+    "x86_64-unknown-linux-musl": {
+        "format": "elf64-x86-64",
+        "machine": "EM_X86_64",
+        "host_machines": ("x86_64", "amd64"),
+        "inc_triple": "x86_64-linux-musl",
+    },
+    "aarch64-unknown-linux-musl": {
+        "format": "elf64-littleaarch64",
+        "machine": "EM_AARCH64",
+        "host_machines": ("aarch64", "arm64"),
+        "inc_triple": "aarch64-linux-musl",
+    },
+}
+
 TARGET = "x86_64-unknown-linux-musl"
 
 PROFILES: dict[str, list[str]] = {
@@ -25,18 +41,34 @@ PROFILES: dict[str, list[str]] = {
 }
 
 
-def verify_static_musl_elf_readobj(text: str) -> dict:
-    """Validate llvm-readobj output proves a static x86-64 ELF binary."""
-    if not re.search(r"Format:\s+elf64-x86-64\b", text):
-        raise RuntimeError("ELF output is not elf64-x86-64")
-    if not re.search(r"Machine:\s+EM_X86_64\b", text):
-        raise RuntimeError("ELF output is not EM_X86_64")
+def default_host_musl_target(machine: str | None = None) -> str:
+    m = (machine if machine is not None else platform.machine()).lower()
+    for triple, spec in TARGET_SPECS.items():
+        if m in spec["host_machines"]:
+            return triple
+    raise RuntimeError(
+        f"Unsupported host architecture for static Linux musl smoke: {m!r} "
+        f"(supported: {', '.join(TARGET_SPECS)})"
+    )
+
+
+def verify_static_musl_elf_readobj(text: str, target: str = TARGET) -> dict:
+    """Validate llvm-readobj output proves a static ELF binary for `target`."""
+    spec = TARGET_SPECS.get(target)
+    if spec is None:
+        raise RuntimeError(f"Unsupported musl target: {target!r}")
+    fmt = spec["format"]
+    mach = spec["machine"]
+    if not re.search(rf"Format:\s+{re.escape(fmt)}\b", text):
+        raise RuntimeError(f"ELF output is not {fmt}")
+    if not re.search(rf"Machine:\s+{re.escape(mach)}\b", text):
+        raise RuntimeError(f"ELF output is not {mach}")
     if re.search(r"Type:\s+PT_INTERP\b", text):
         raise RuntimeError("ELF output has PT_INTERP (dynamically linked, not static musl)")
     needed = re.findall(r"\bNEEDED\b\s+Shared library:\s+\[([^\]]+)\]", text)
     if needed:
         raise RuntimeError(f"ELF output has dynamic DT_NEEDED dependencies: {needed}")
-    return {"format": "elf64-x86-64", "machine": "EM_X86_64", "static": True, "needed": []}
+    return {"format": fmt, "machine": mach, "static": True, "needed": []}
 
 
 def parse_coverage_rows(output: str) -> list[dict]:
@@ -71,30 +103,36 @@ def run_cmd(
     return proc
 
 
-def inspect_static_elf(llvm_readobj: Path, binary: Path, env: dict[str, str]) -> dict:
+def inspect_static_elf(
+    llvm_readobj: Path, binary: Path, env: dict[str, str], target: str = TARGET
+) -> dict:
     proc = run_cmd(
         [llvm_readobj, "--file-headers", "--program-headers", "--dynamic-table", binary],
         env=env,
         timeout=30,
     )
-    return verify_static_musl_elf_readobj(proc.stdout)
+    return verify_static_musl_elf_readobj(proc.stdout, target=target)
 
 
-def detect_musl_c_dirs(musl_gcc: Path, clang: Path, env: dict[str, str]) -> tuple[Path, Path]:
+def detect_musl_c_dirs(
+    musl_gcc: Path, clang: Path, env: dict[str, str], target: str = TARGET
+) -> tuple[Path, Path]:
     """Locate musl system headers and Clang resource headers without hardcoded distro paths."""
+    spec = TARGET_SPECS[target]
+    inc_triple = spec["inc_triple"]
     libc_out = run_cmd([musl_gcc, "-print-file-name=libc.a"], env=env, timeout=30).stdout.strip()
     libc_path = Path(libc_out)
     if not libc_path.is_file():
         raise RuntimeError(f"musl-gcc did not report a valid libc.a path: {libc_out!r}")
-    # Standard Debian/Ubuntu/Alpine layouts: /usr/include/x86_64-linux-musl or <prefix>/include.
+    # Standard Debian/Ubuntu/Alpine layouts: /usr/include/<arch>-linux-musl or <prefix>/include.
     candidates = [
-        Path("/usr/include/x86_64-linux-musl"),
+        Path(f"/usr/include/{inc_triple}"),
         libc_path.parent.parent / "include",
-        libc_path.parent.parent / "include" / "x86_64-linux-musl",
+        libc_path.parent.parent / "include" / inc_triple,
     ]
     musl_inc = next((c for c in candidates if (c / "stdlib.h").is_file()), None)
     if musl_inc is None:
-        raise RuntimeError(f"Could not locate musl stdlib.h near {libc_path}")
+        raise RuntimeError(f"Could not locate musl stdlib.h near {libc_path} (checked {candidates})")
     res_dir = Path(
         run_cmd([clang, "-print-resource-dir"], env=env, timeout=30).stdout.strip()
     )
@@ -112,10 +150,15 @@ def run_suite(
     seed: int,
     musl_gcc: Path | None,
     require_c_musl: bool,
+    target: str = TARGET,
 ) -> dict:
-    if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+    spec = TARGET_SPECS.get(target)
+    if spec is None:
+        raise RuntimeError(f"Unsupported musl target: {target!r}")
+    if platform.system() != "Linux" or platform.machine().lower() not in spec["host_machines"]:
         raise RuntimeError(
-            f"musl_smoke.py requires native Linux x86-64 execution (got {platform.system()} {platform.machine()})"
+            f"musl_smoke.py ({target}) requires native Linux {spec['host_machines']} execution "
+            f"(got {platform.system()} {platform.machine()})"
         )
     llvm_readobj = llvm_bin / "llvm-readobj"
     clang = llvm_bin / "clang"
@@ -128,7 +171,7 @@ def run_suite(
     env["LYRA_COVERAGE"] = "1"
 
     report: dict = {
-        "target": TARGET,
+        "target": target,
         "seed": seed,
         "host": {"system": platform.system(), "machine": platform.machine()},
         "results": [],
@@ -155,11 +198,11 @@ def run_suite(
     # 1. Verify Rust musl target std is installed.
     def check_rust_target():
         sysroot = Path(run_cmd(["rustc", "--print", "sysroot"], env=env, timeout=30).stdout.strip())
-        target_lib = sysroot / "lib" / "rustlib" / TARGET / "lib"
+        target_lib = sysroot / "lib" / "rustlib" / target / "lib"
         if not target_lib.is_dir():
             raise RuntimeError(
-                f"Rust std for {TARGET} not installed at {target_lib}; run "
-                f"`rustup target add {TARGET}`"
+                f"Rust std for {target} not installed at {target_lib}; run "
+                f"`rustup target add {target}`"
             )
         return {"sysroot": str(sysroot), "target_lib": str(target_lib)}
 
@@ -185,7 +228,7 @@ def run_suite(
                 "--project",
                 proj,
                 "--target",
-                TARGET,
+                target,
                 "--output",
                 artifact,
                 "--seed",
@@ -195,7 +238,7 @@ def run_suite(
             proc = run_cmd(cmd, cwd=proj, env=env, timeout=300)
             if not artifact.is_file():
                 raise RuntimeError(f"Expected output binary missing: {artifact}")
-            elf_info = inspect_static_elf(llvm_readobj, artifact, env)
+            elf_info = inspect_static_elf(llvm_readobj, artifact, env, target=target)
             cov = parse_coverage_rows(proc.stdout + "\n" + proc.stderr)
             total_xf = sum(int(r.get("transformed", 0)) for r in cov)
             if pname != "no-passes" and total_xf == 0:
@@ -241,7 +284,7 @@ def run_suite(
         def run_c_musl():
             cdir = output / "c-balanced-vm"
             cdir.mkdir(parents=True, exist_ok=True)
-            musl_inc, res_inc = detect_musl_c_dirs(resolved_musl_gcc, clang, env)
+            musl_inc, res_inc = detect_musl_c_dirs(resolved_musl_gcc, clang, env, target=target)
             obj = cdir / "oracle.o"
             exe = cdir / "oracle"
             proc = run_cmd(
@@ -254,7 +297,7 @@ def run_suite(
                     str(seed),
                     "--",
                     clang,
-                    f"--target={TARGET}",
+                    f"--target={target}",
                     "-nostdinc",
                     "-isystem",
                     musl_inc,
@@ -276,7 +319,7 @@ def run_suite(
             if total_xf == 0:
                 raise RuntimeError(f"musl/c: expected transformed > 0, got {cov}")
             run_cmd([resolved_musl_gcc, "-static", obj, "-o", exe], cwd=cdir, env=env, timeout=60)
-            elf_info = inspect_static_elf(llvm_readobj, exe, env)
+            elf_info = inspect_static_elf(llvm_readobj, exe, env, target=target)
             ok = run_cmd([exe, "9", "-2", "17"], cwd=cdir, env=env, timeout=30)
             if ok.stdout != "-2,9,17\n" or ok.stderr:
                 raise RuntimeError(f"musl C oracle wrong output: {ok.stdout!r} {ok.stderr!r}")
@@ -306,6 +349,12 @@ def main() -> int:
     parser.add_argument("--llvm-bin", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--target",
+        choices=tuple(TARGET_SPECS.keys()),
+        default=None,
+        help="Static Linux musl target triple (defaults to host-matched musl triple).",
+    )
+    parser.add_argument(
         "--profiles",
         nargs="+",
         choices=tuple(PROFILES.keys()),
@@ -331,6 +380,7 @@ def main() -> int:
         else:
             parser.error("provide --llvm-bin or set LYRA_LLVM_BIN / LLVM_SYS_231_PREFIX")
 
+    target = args.target or default_host_musl_target()
     report = run_suite(
         args.lyra.resolve(),
         llvm_bin.resolve(),
@@ -339,6 +389,7 @@ def main() -> int:
         args.seed,
         args.musl_gcc.resolve() if args.musl_gcc else None,
         args.require_c_musl,
+        target=target,
     )
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     failed = sum(1 for r in report["results"] if r["status"] != "passed")

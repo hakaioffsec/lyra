@@ -1,13 +1,13 @@
 # Roadmap
 
 Correctness comes before broader coverage, then compatibility and measured cost.
-The items below are backlog, not support guarantees. The eighteen opt-in passes,
+The items below are backlog, not support guarantees. The nineteen opt-in passes,
 including anchored import obfuscation, bounded instruction-bytecode virtualization,
 MBA-diversified function cloning, selective function merging, inter-procedural
 argument/return encoding, multi-block outlining, intra-function block duplication,
 opaque predicates, selective whole-function control-flow flattening, indirect global
-access, GEP-offset obfuscation, read-only array encoding, and integer/FP constant
-blinding, are implemented.
+access, GEP-offset obfuscation, read-only array encoding, integer/FP/point-function
+constant blinding, and opaque symbol naming, are implemented.
 The penultimate MBA stage offers mutually exclusive legacy `--mba`, seeded
 truth-table-generated linear `--mba-advanced`, and seeded quadratic/cubic
 permutation-polynomial `--mba-nonlinear` modes; constant blinding runs after
@@ -22,8 +22,15 @@ min-max/abs/saturating-arithmetic intrinsics, and bounded switches with up to
 16 explicit cases. It is not a sandbox
 and retains the original function ABI and uses private bytecode and per-invocation
 typed register storage, with bounded function selection and IR growth. Unsupported
-functions remain native and intact;
-floating/vector/aggregate operations and unsafe frame/ABI contracts are excluded.
+functions remain native and intact. Under `--vm-opaque-dispatch`, flat 1–4-field
+scalar aggregates, checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`,
+closed `2..=4`-lane byte-sized integer/AS0-pointer SLP vectors (including
+lane-wise integer intrinsics and horizontal reductions), closed internal
+little-endian scalar `i128` graphs, and call sites to non-intrinsic variadic
+callees with scalar integer/pointer arguments are supported transparently.
+Floating-point operations, wide/ABI/scalable SIMD vectors, variadic function
+definitions, `i128` ABI params/returns/mul/div/rem, EH instructions, and unsafe
+frame/ABI contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
 requires `--vm-handler-diversify`).
@@ -3247,6 +3254,44 @@ establishes source-reuse clearance for external files.
     native. Hot-loop throughput under `preset-vm-hardened` remains intentionally
     unbounded on loop-heavy libraries (use `preset-balanced-vm` or v2 profiles
     from `lyra inspect` for latency-sensitive workloads).
+- **CI-enforced static `aarch64-unknown-linux-musl` & Windows `gnullvm` Rust
+  qualification, `v0.4.0` full-matrix verification, and docs sync (Tier 39):**
+  - *Goal:* Expand automated PR CI coverage to native static
+    `aarch64-unknown-linux-musl` (Rust + C on `ubuntu-24.04-arm`) and native
+    Windows `x86_64-pc-windows-gnullvm` (UCRT Rust executables on
+    `windows-2022`), record the 4-platform `--suite full` qualification run on
+    `v0.4.0`, and synchronize top-of-file roadmap/maintainer summaries.
+  - *Implementation (`scripts/musl_smoke.py`, `scripts/test_musl_smoke.py`,
+    `scripts/gnullvm_rust_smoke.py`, `scripts/test_gnullvm_rust_smoke.py`,
+    `.github/workflows/ci.yml`, `docs/cross-compiling.md`, `AGENTS.md`,
+    `README.md`, `ROADMAP.md`):*
+    1. **Static `aarch64-unknown-linux-musl` CI (`musl_smoke.py`,
+       `test_musl_smoke.py`, `ci.yml`):** Generalized `musl_smoke.py` with
+       `--target` (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`,
+       host-defaulted) verifying `elf64-littleaarch64` / `EM_AARCH64` with zero
+       `PT_INTERP` or `DT_NEEDED`, and enforced static Rust (`tests/test_project`
+       across `no-passes`, `balanced`, `balanced-vm`, `vm-hardened`) and C
+       (`lyra cc --preset balanced-vm` + `musl-gcc -static`) execution on
+       `linux-arm64` alongside `linux-x86_64`.
+    2. **Windows `x86_64-pc-windows-gnullvm` UCRT Rust CI
+       (`gnullvm_rust_smoke.py`, `test_gnullvm_rust_smoke.py`, `ci.yml`):**
+       Uses the pinned LLVM-MinGW 23.1.6 UCRT prefix (`--mingw-prefix`) and
+       strips host MSVC `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS` to build and run
+       `tests/test_project` for `x86_64-pc-windows-gnullvm` across `no-passes`,
+       `balanced`, `balanced-vm`, and `vm-hardened`, verifying via
+       `llvm-readobj` that every binary is an `IMAGE_FILE_MACHINE_AMD64` PE
+       importing Windows UCRT (`api-ms-win-crt-*` / `ucrtbase.dll`, zero
+       `msvcrt.dll` or `VCRUNTIME*`).
+    3. **4-platform `v0.4.0` `--suite full` audit & docs sync:** Verified
+       manual workflow dispatch `CI_SUITE=full` on `v0.4.0` (`2540ebd`, GitHub
+       Actions run `#50452391198`) passed **`6/6`** across Linux x86-64, Linux
+       ARM64, macOS ARM64, and Windows x86-64 MSVC; synchronized pass count
+       (19 opt-in passes) and `--vm-opaque-dispatch` eligibility summaries in
+       `ROADMAP.md`, `AGENTS.md`, `README.md`, and `docs/cross-compiling.md`.
+  - *Evidence limits:* Static musl CI qualifies `x86_64` and `aarch64` static
+    executables and does not qualify dynamic musl `dylib`/`cdylib` or musl host
+    Lyra builds. Windows `gnullvm` Rust CI qualifies executables (not Rust
+    `dylib`/`cdylib`, selected-rlib `--import-obfuscate`, or ARM64 Windows).
 - **Tier 40 — Function-level source annotations (`crates/lyra-macros`, `include/lyra.h`, and zero-trace IR annotation engine):**
   - Added zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate
     `crates/lyra-macros` (`#[lyra::vm]`, `#[lyra::vm(hardened|balanced|basic, strict)]`,
