@@ -1,12 +1,76 @@
 # Changelog
 
 All notable changes to Lyra are documented here. Claims reflect measured
-behavior on qualified native Linux x86-64, macOS ARM64, and Windows x86-64 MSVC
-targets (plus Windows GNU MSVCRT/UCRT for Clang C/C++ where noted); see
-[AGENTS.md](AGENTS.md) and [ROADMAP.md](ROADMAP.md) for supported subsets and
-evidence limits.
+behavior on qualified native Linux x86-64 (including static Linux musl smoke),
+Linux ARM64, macOS ARM64, and Windows x86-64 MSVC targets (plus CI-enforced
+Windows GNU MSVCRT/UCRT for Clang C/C++); see [AGENTS.md](AGENTS.md) and
+[ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
 
 ## Unreleased
+
+## v0.4.0 (2026-12-18)
+
+### CLI, Layered Profiles & Diagnostics
+- **Version-2 layered per-function profiles & `--vm-max-functions`:** Adds schema-2
+  JSON profiles with optional base `preset`, bounded `vm-max-functions` (`1..=16`,
+  default `4`), and up to 16 disjoint per-function `overrides` groups across Cargo,
+  `lyra cc`, `lyra cmake`, and `lyra ir` while preserving strict schema-1 rejection of
+  v2-only keys and lossless CLI quoting.
+- **Read-only module inspection (`lyra inspect`):** Prints exact UTF-8 LLVM linkage
+  names, loop classification (`none`, `bounded(<=N)`, `unbounded`), EH/landingpad
+  markers, opaque-dispatch VM eligibility or exact skip reasons, and can emit a
+  validated starter v2 profile JSON (`--emit-profile`, `--json`) from textual IR or a
+  single Clang TU.
+- **Environment & toolchain diagnostics (`lyra doctor`):** Verifies sibling binaries,
+  schema-4 LLVM 23.1.6 SDK receipt hashes/patches, optional full-LTO LLD (`--require-lto`),
+  and Rust 1.100.1 toolchain presence (`--require-rust`) with JSON output (`--json`).
+- **Streamlined docs & `tests/` layout:** Reorganizes root test fixtures into `tests/`,
+  splits reference docs into `docs/{building,frontends,passes,cross-compiling}.md`, and
+  adds crates.io publishing and Windows `x86_64-pc-windows-{gnu,gnullvm}` `cargo-binstall`
+  static-CRT overrides.
+
+### Obfuscation Hardening & Coverage
+- **Homomorphic 512-bit dynamic equality & 2-round SPN hardening:** Replaces linear
+  dynamic equality with a zero-libcall 512-bit homomorphic trapdoor (`__lyra_pf_dyneq`)
+  coupled with decoupled per-invocation VM masks, a 2-round 2-share nonlinear quadratic
+  SPN bijection (`Q32_lo/hi -> Rot64 -> Q64`, non-Goubin B2A), and zero-co-residency
+  raw-slot affine-offset reading (`ReadAffToDyneqPair`).
+- **Bounded-loop `balanced-vm` heuristics:** Extends `--vm-skip-loops` (and therefore
+  `--preset balanced-vm`) with exact `APInt` trip-count analysis so cold functions
+  containing only small constant-bounded loops (`<= 16` trips per loop, nesting depth `1`,
+  `<= 32` total trips) are virtualized while unbounded/nested/hot loops stay native.
+- **Expanded opaque-dispatch VM & array-encoding coverage:** Adds opaque-dispatch
+  pre-normalization for optimization hints (`llvm.lifetime.*`, `llvm.assume`,
+  `llvm.expect*`), AS0 `llvm.memcpy`/`memmove`/`memset`, checked-overflow intrinsics
+  (`llvm.{u,s}{add,sub,mul}.with.overflow.*`), flat 1–4-field scalar aggregates
+  (`Kind::AggCall`), and small `2..=4`-lane byte-sized integer/AS0 pointer SLP fixed
+  vectors (`scalarizeSmallFixedVectors`, fail-closed on ABI/wide/scalable/FP/`i1`/
+  volatile/atomic/variable-index vectors), plus padding-free integer-struct arrays and
+  Itanium EH / MSVC SEH table readers in `--array-encode`. Together these cut
+  `zlib 1.3.1` `unsupported_type` skips from `8 -> 1` and expand `fmt 12.2.1`
+  virtualized functions (`2 -> 5`).
+
+### Platforms, CI & Evaluation
+- **Rust 1.100.1, Linux ARM64 & CI-enforced MinGW / static musl:** Bumps the pinned
+  Rust toolchain to `1.100.1`, adds native `linux-arm64` (`aarch64-unknown-linux-gnu`)
+  CI and release builds (4-platform releases alongside Linux x86-64, macOS ARM64, and
+  Windows x86-64 MSVC), and enforces static `x86_64-unknown-linux-musl` Rust+C smoke
+  (`scripts/musl_smoke.py`) on Linux x86-64 CI and pinned LLVM-MinGW 23.1.6 (`20261117`)
+  `gnullvm` (UCRT) and `gnu` (MSVCRT) `clang`/`pch`/`wide-strings` C/C++ suites
+  (`scripts/setup_mingw.py`) on Windows CI.
+- **Decompiler-assisted multi-TU evaluation & 6-library corpus:** Adds multi-TU native
+  and full-LTO evaluation (`--suite multitu`) with Ghidra 12.2 headless C decompilation
+  in `scripts/eval_analysis_impact.py` (60-question before-vs-after blinded evaluation
+  with `gpt-6.3-astra` + Ghidra 12.2 + Unicorn + Z3 + LLDB + live `.dylib`, recording
+  `0/12` cracks on `@__lyra_pf_dyneq` / `Q64`, `0/24` on static point functions, and
+  `+17.0%` tool calls / `+17.8%` solve time on VM variants at `+1.2%–2.6%` `.text` and
+  `~0%` runtime delta) and expands `scripts/corpus_benchmark.py` with SHA-256-verified
+  C `sqlite3 3.49.2`, Rust `sha2 0.10.9`, and Rust `serde_json 1.0.157` alongside
+  `zlib 1.3.1`, `fmt 12.2.1`, and `lz4_flex 0.11.5`.
+- **Evidence limits:** Windows MinGW CI qualifies native C/C++ only (not Rust GNU
+  selected-rlib imports or full LTO); Linux musl CI qualifies static `x86_64-unknown-linux-musl`
+  executables (not dynamic musl or `aarch64-unknown-linux-musl`); held-out blinded results
+  apply only to the recorded fixtures, tools, and 24-call budget.
 
 ## v0.3.0 (2026-12-17)
 
