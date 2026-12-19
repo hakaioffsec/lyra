@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Hakai Offensive Security.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency procedural attribute macros for per-function obfuscation
-//! control with the Lyra LLVM obfuscator.
+//! Zero-dependency procedural attribute macros for per-function and
+//! container-level `impl`-block obfuscation control with the Lyra LLVM
+//! obfuscator.
 //!
 //! Typical usage:
 //!
@@ -14,9 +15,12 @@
 //!     (x ^ 0x9e37_79b9_7f4a_7c15) == 0xdead_beef_cafe_babe
 //! }
 //!
-//! #[lyra::no_obfuscate]
-//! pub fn hot_loop(buf: &[u8]) -> u64 {
-//!     buf.iter().fold(0u64, |a, &b| a.wrapping_add(b as u64))
+//! #[lyra::vm]
+//! impl Vault {
+//!     pub fn verify(&self, x: u64) -> bool { x == self.0 }
+//!
+//!     #[lyra::no_obfuscate]
+//!     pub fn hot_len(&self) -> usize { 64 }
 //! }
 //! ```
 
@@ -695,6 +699,22 @@ fn parse_obfuscate_args(attr: TokenStream) -> Result<String, ParseErr> {
     Ok(payload)
 }
 
+const LYRA_OBF_ATTR_NAMES: &[&str] = &[
+    "vm",
+    "obfuscate",
+    "flatten",
+    "mba",
+    "mba_nonlinear",
+    "constant_blind",
+    "opaque_predicates",
+    "block_outline",
+    "block_duplicate",
+    "indirect_branch",
+    "indirect_call",
+    "shuffle_blocks",
+    "opaque_symbols",
+];
+
 // ============================================================================
 // Item inspection and zero-overhead marker injection
 // ============================================================================
@@ -704,13 +724,19 @@ fn inject_marker(item: TokenStream, payload: &str) -> TokenStream {
     if tokens.is_empty() {
         return compile_error_at(
             Span::call_site(),
-            "lyra attributes can only be applied to function definitions",
+            "lyra attributes can only be applied to function definitions or `impl` blocks",
         );
     }
 
-    // 1. Scan outer attributes `#[...]`, checking for conflicting `#[inline]`.
+    let after_outer_attrs = scan_outer_attrs_end(&tokens);
+    if is_impl_item(&tokens, after_outer_attrs) {
+        return inject_impl_marker(&tokens, after_outer_attrs, payload);
+    }
+    inject_fn_marker(&tokens, after_outer_attrs, payload)
+}
+
+fn scan_outer_attrs_end(tokens: &[TokenTree]) -> usize {
     let mut idx = 0;
-    let mut has_inline_never = false;
     while idx + 1 < tokens.len() {
         let is_hash = matches!(&tokens[idx], TokenTree::Punct(p) if p.as_char() == '#');
         if !is_hash {
@@ -722,14 +748,363 @@ fn inject_marker(item: TokenStream, payload: &str) -> TokenStream {
         if bracket.delimiter() != Delimiter::Bracket {
             break;
         }
-        match inspect_inline_attr(bracket) {
-            Ok(true) => has_inline_never = true,
-            Ok(false) => {}
-            Err((span, msg)) => return compile_error_at(span, &msg),
+        idx += 2;
+    }
+    idx
+}
+
+fn is_impl_item(tokens: &[TokenTree], start: usize) -> bool {
+    let mut scan = start;
+    while scan < tokens.len() {
+        match &tokens[scan] {
+            TokenTree::Ident(id) => match id.to_string().as_str() {
+                "default" | "unsafe" => scan += 1,
+                "impl" => return true,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodLyraAttr {
+    None,
+    NoObfuscate,
+    Obfuscate,
+}
+
+fn classify_lyra_attr_bracket(bracket: &Group) -> MethodLyraAttr {
+    let inner: Vec<TokenTree> = bracket.stream().into_iter().collect();
+    let mut segs: Vec<String> = Vec::new();
+    let mut i = 0;
+    // Skip optional leading `::`
+    if i + 1 < inner.len()
+        && matches!(&inner[i], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&inner[i + 1], TokenTree::Punct(p) if p.as_char() == ':')
+    {
+        i += 2;
+    }
+    while i < inner.len() {
+        match &inner[i] {
+            TokenTree::Ident(id) => {
+                segs.push(id.to_string());
+                i += 1;
+                if i + 1 < inner.len()
+                    && matches!(&inner[i], TokenTree::Punct(p) if p.as_char() == ':')
+                    && matches!(&inner[i + 1], TokenTree::Punct(p) if p.as_char() == ':')
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let Some(last) = segs.last().map(String::as_str) else {
+        return MethodLyraAttr::None;
+    };
+    if last == "no_obfuscate" {
+        return MethodLyraAttr::NoObfuscate;
+    }
+    if LYRA_OBF_ATTR_NAMES.contains(&last) {
+        if segs.len() == 1 || matches!(segs[segs.len() - 2].as_str(), "lyra" | "lyra_macros") {
+            return MethodLyraAttr::Obfuscate;
+        }
+    }
+    MethodLyraAttr::None
+}
+
+fn method_has_conflicting_lyra_attr(
+    item_tokens: &[TokenTree],
+    after_outer_attrs: usize,
+    payload: &str,
+) -> bool {
+    let want_no_obf = payload == "no_obfuscate";
+    let mut idx = 0;
+    while idx + 1 < after_outer_attrs {
+        if let TokenTree::Group(bracket) = &item_tokens[idx + 1] {
+            match classify_lyra_attr_bracket(bracket) {
+                MethodLyraAttr::NoObfuscate if !want_no_obf => return true,
+                MethodLyraAttr::Obfuscate if want_no_obf => return true,
+                _ => {}
+            }
         }
         idx += 2;
     }
-    let after_outer_attrs = idx;
+    false
+}
+
+enum ImplSubItemKind {
+    Fn,
+    NonFn,
+}
+
+fn classify_impl_subitem(tokens: &[TokenTree], start: usize) -> ImplSubItemKind {
+    let mut scan = start;
+    while scan < tokens.len() {
+        match &tokens[scan] {
+            TokenTree::Ident(id) => match id.to_string().as_str() {
+                "pub" => {
+                    scan += 1;
+                    if matches!(
+                        tokens.get(scan),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    ) {
+                        scan += 1;
+                    }
+                }
+                "default" | "unsafe" => {
+                    scan += 1;
+                }
+                "extern" => {
+                    scan += 1;
+                    if matches!(tokens.get(scan), Some(TokenTree::Literal(_))) {
+                        scan += 1;
+                    }
+                }
+                "const" => {
+                    // Distinguish `const fn` (method) from `const X: T = ...;` (assoc const).
+                    let next = scan + 1;
+                    if matches!(
+                        tokens.get(next),
+                        Some(TokenTree::Ident(nid))
+                            if matches!(nid.to_string().as_str(), "fn" | "unsafe" | "extern")
+                    ) {
+                        scan += 1;
+                    } else {
+                        return ImplSubItemKind::NonFn;
+                    }
+                }
+                "async" => {
+                    scan += 1;
+                }
+                "fn" => return ImplSubItemKind::Fn,
+                _ => return ImplSubItemKind::NonFn,
+            },
+            _ => return ImplSubItemKind::NonFn,
+        }
+    }
+    ImplSubItemKind::NonFn
+}
+
+fn split_impl_items(
+    tokens: &[TokenTree],
+) -> Result<Vec<(usize, usize, ImplSubItemKind)>, ParseErr> {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < tokens.len() {
+        let start = pos;
+        let attr_rel = scan_outer_attrs_end(&tokens[pos..]);
+        let item_kw_pos = pos + attr_rel;
+        if item_kw_pos >= tokens.len() {
+            return Err((
+                tokens[start].span(),
+                "dangling outer attribute inside `impl` block".into(),
+            ));
+        }
+        let kind = classify_impl_subitem(tokens, item_kw_pos);
+        let end = match kind {
+            ImplSubItemKind::Fn => {
+                // Scan past parameter list `(...)` at angle-bracket depth 0, then stop
+                // at the method body `{ ... }` (or `;` if bodyless).
+                let mut cur = item_kw_pos;
+                let mut angle_depth: usize = 0;
+                let mut saw_params = false;
+                let mut prev_arrow_lead = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) => {
+                            let ch = p.as_char();
+                            if ch == '<' {
+                                angle_depth += 1;
+                                prev_arrow_lead = false;
+                            } else if ch == '>' {
+                                if !prev_arrow_lead && angle_depth > 0 {
+                                    angle_depth -= 1;
+                                }
+                                prev_arrow_lead = false;
+                            } else if ch == ';' && angle_depth == 0 {
+                                found_end = Some(cur + 1);
+                                break;
+                            } else {
+                                prev_arrow_lead =
+                                    (ch == '-' || ch == '=') && p.spacing() == Spacing::Joint;
+                            }
+                        }
+                        TokenTree::Group(g) if angle_depth == 0 => {
+                            prev_arrow_lead = false;
+                            if !saw_params && g.delimiter() == Delimiter::Parenthesis {
+                                saw_params = true;
+                            } else if saw_params && g.delimiter() == Delimiter::Brace {
+                                found_end = Some(cur + 1);
+                                break;
+                            }
+                        }
+                        _ => {
+                            prev_arrow_lead = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                match found_end {
+                    Some(e) => e,
+                    None => {
+                        return Err((
+                            tokens[item_kw_pos].span(),
+                            "unterminated method inside `impl` block".into(),
+                        ));
+                    }
+                }
+            }
+            ImplSubItemKind::NonFn => {
+                // Associated `type`, associated `const`, or macro invocation.
+                let mut cur = item_kw_pos;
+                let mut saw_bang = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) if p.as_char() == ';' => {
+                            found_end = Some(cur + 1);
+                            break;
+                        }
+                        TokenTree::Punct(p) if p.as_char() == '!' => {
+                            saw_bang = true;
+                        }
+                        TokenTree::Group(g) if saw_bang && g.delimiter() == Delimiter::Brace => {
+                            found_end = Some(cur + 1);
+                            break;
+                        }
+                        _ => {
+                            saw_bang = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                match found_end {
+                    Some(e) => e,
+                    None => {
+                        return Err((
+                            tokens[item_kw_pos].span(),
+                            "unterminated item inside `impl` block".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        items.push((start, end, kind));
+        pos = end;
+    }
+    Ok(items)
+}
+
+fn inject_impl_marker(
+    tokens: &[TokenTree],
+    after_outer_attrs: usize,
+    payload: &str,
+) -> TokenStream {
+    // Reject `#[inline...]` on an `impl` block itself.
+    let mut attr_idx = 0;
+    while attr_idx + 1 < after_outer_attrs {
+        if let TokenTree::Group(bracket) = &tokens[attr_idx + 1] {
+            if let Err((span, msg)) = inspect_inline_attr(bracket) {
+                return compile_error_at(span, &msg);
+            }
+        }
+        attr_idx += 2;
+    }
+
+    let last_idx = tokens.len() - 1;
+    let TokenTree::Group(body_group) = &tokens[last_idx] else {
+        return compile_error_at(
+            tokens[last_idx].span(),
+            "lyra attributes require an `impl` block with a `{ ... }` body",
+        );
+    };
+    if body_group.delimiter() != Delimiter::Brace {
+        return compile_error_at(
+            body_group.span(),
+            "lyra attributes require an `impl` block with a `{ ... }` body",
+        );
+    }
+
+    let body_tokens: Vec<TokenTree> = body_group.stream().into_iter().collect();
+    let mut inner_end = 0;
+    while inner_end + 2 < body_tokens.len() {
+        let is_hash = matches!(&body_tokens[inner_end], TokenTree::Punct(p) if p.as_char() == '#');
+        let is_bang =
+            matches!(&body_tokens[inner_end + 1], TokenTree::Punct(p) if p.as_char() == '!');
+        let is_bracket = matches!(
+            &body_tokens[inner_end + 2],
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket
+        );
+        if is_hash && is_bang && is_bracket {
+            inner_end += 3;
+        } else {
+            break;
+        }
+    }
+
+    let sub_items = match split_impl_items(&body_tokens[inner_end..]) {
+        Ok(items) => items,
+        Err((span, msg)) => return compile_error_at(span, &msg),
+    };
+
+    let mut fn_count = 0usize;
+    let mut new_body = TokenStream::new();
+    new_body.extend(body_tokens[..inner_end].iter().cloned());
+    let rest = &body_tokens[inner_end..];
+    for (start, end, kind) in sub_items {
+        let slice = &rest[start..end];
+        match kind {
+            ImplSubItemKind::NonFn => {
+                new_body.extend(slice.iter().cloned());
+            }
+            ImplSubItemKind::Fn => {
+                fn_count += 1;
+                let fn_attrs_end = scan_outer_attrs_end(slice);
+                if method_has_conflicting_lyra_attr(slice, fn_attrs_end, payload) {
+                    new_body.extend(slice.iter().cloned());
+                } else {
+                    new_body.extend(inject_fn_marker(slice, fn_attrs_end, payload));
+                }
+            }
+        }
+    }
+
+    if fn_count == 0 {
+        return compile_error_at(
+            body_group.span(),
+            "lyra attributes on `impl` blocks require at least one method definition",
+        );
+    }
+
+    let mut rebuilt_body = Group::new(Delimiter::Brace, new_body);
+    rebuilt_body.set_span(body_group.span());
+
+    let mut output = TokenStream::new();
+    output.extend(tokens[..last_idx].iter().cloned());
+    output.extend(std::iter::once(TokenTree::Group(rebuilt_body)));
+    output
+}
+
+fn inject_fn_marker(tokens: &[TokenTree], after_outer_attrs: usize, payload: &str) -> TokenStream {
+    // 1. Inspect outer attributes `#[...]` for conflicting `#[inline]` / `#[inline(always)]`.
+    let mut idx = 0;
+    let mut has_inline_never = false;
+    while idx + 1 < after_outer_attrs {
+        if let TokenTree::Group(bracket) = &tokens[idx + 1] {
+            match inspect_inline_attr(bracket) {
+                Ok(true) => has_inline_never = true,
+                Ok(false) => {}
+                Err((span, msg)) => return compile_error_at(span, &msg),
+            }
+        }
+        idx += 2;
+    }
 
     // 2. Scan function qualifiers before the `fn` keyword.
     let mut found_fn = false;
@@ -774,14 +1149,14 @@ fn inject_marker(item: TokenStream, payload: &str) -> TokenStream {
                 _ => {
                     return compile_error_at(
                         id.span(),
-                        "lyra attributes can only be applied to function definitions",
+                        "lyra attributes can only be applied to function definitions or `impl` blocks",
                     );
                 }
             },
             other => {
                 return compile_error_at(
                     other.span(),
-                    "lyra attributes can only be applied to function definitions",
+                    "lyra attributes can only be applied to function definitions or `impl` blocks",
                 );
             }
         }
@@ -790,7 +1165,7 @@ fn inject_marker(item: TokenStream, payload: &str) -> TokenStream {
     if !found_fn {
         return compile_error_at(
             tokens[after_outer_attrs.min(tokens.len() - 1)].span(),
-            "lyra attributes can only be applied to function definitions",
+            "lyra attributes can only be applied to function definitions or `impl` blocks",
         );
     }
 

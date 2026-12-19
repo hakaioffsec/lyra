@@ -22,14 +22,18 @@ min-max/abs/saturating-arithmetic intrinsics, and bounded switches with up to
 16 explicit cases. It is not a sandbox
 and retains the original function ABI and uses private bytecode and per-invocation
 typed register storage, with bounded function selection and IR growth. Unsupported
-functions remain native and intact. Under `--vm-opaque-dispatch`, flat 1–4-field
-scalar aggregates, checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`,
-closed `2..=4`-lane byte-sized integer/AS0-pointer SLP vectors (including
-lane-wise integer intrinsics and horizontal reductions), closed internal
-little-endian scalar `i128` graphs, and call sites to non-intrinsic variadic
-callees with scalar integer/pointer arguments are supported transparently.
-Floating-point operations, wide/ABI/scalable SIMD vectors, variadic function
-definitions, `i128` ABI params/returns/mul/div/rem, EH instructions, and unsafe
+functions remain native and intact. Under `--vm-opaque-dispatch`, bit-exact
+IEEE-754 scalar `float`/`double` operations (arithmetic, `fneg`, `fcmp`, FP/int
+conversions, `bitcast`, scalar FP intrinsics, blinded `ConstantFP` initialization,
+and FP fields in flat aggregates), flat 1–4-field scalar aggregates,
+checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`, closed `2..=4`-lane
+byte-sized integer/AS0-pointer SLP vectors (including lane-wise integer
+intrinsics and horizontal reductions), little-endian scalar `i128` graphs
+(including split-`i64` `mul` and `i128` ABI parameters and returns), and call
+sites to non-intrinsic variadic callees with scalar integer/pointer arguments
+are supported transparently. Extended/quad/vector FP (`half`/`fp128`/`<N x float>`),
+variadic FP call arguments, wide/ABI/scalable SIMD vectors, variadic function
+definitions, `i128` external calls/div/rem, EH instructions, and unsafe
 frame/ABI contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
@@ -3323,10 +3327,71 @@ establishes source-reuse clearance for external files.
     tests, and native Cargo + Clang smoke tests (`policy/rust-function-macros`
     and `policy/clang-lyra-h-macros` in `scripts/function_policy_smoke.py`).
   - *Evidence limits:* Source annotations never override ABI, unwinding, or IR
-    safety contracts (EH, FP, variadic definitions, real inline asm, and >16 VM
-    functions still fail closed). Rust `const fn`, `async fn`, body-less
-    declarations, `#[inline(always)]`, and `#![forbid(unsafe_code)]` crates are
-    unsupported for `lyra-macros` (use v2 JSON profiles for `#![forbid(unsafe_code)]`).
+    safety contracts (EH, extended/vector FP, variadic definitions, real inline
+    asm, and >16 VM functions still fail closed). Rust `const fn`, `async fn`,
+    body-less declarations, `#[inline(always)]`, and `#![forbid(unsafe_code)]`
+    crates are unsupported for `lyra-macros` (use v2 JSON profiles for
+    `#![forbid(unsafe_code)]`).
+- **Tier 41 — Bit-exact IEEE-754 `f32`/`f64` VM, expanded `i128` (`mul` + ABI params/returns) VM, and container-level `impl`-block Rust macros:**
+  - *Goal:* Expand opaque-dispatch VM coverage across real-world floating-point
+    and 128-bit integer workloads while preserving exact IEEE-754 bit semantics
+    and adding ergonomic container-level `impl`-block annotation support to
+    `crates/lyra-macros`.
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `crates/lyra-macros/src/lib.rs`,
+    `crates/lyra-macros/tests/macros.rs`, `scripts/function_policy_smoke.py`,
+    `docs/passes.md`, `docs/annotations.md`, `crates/lyra-macros/README.md`):*
+    1. **Bit-exact IEEE-754 `float`/`double` VM (`--vm-opaque-dispatch`):**
+       Extended `safeType`, `safeFlatAggregateType`, `safeConstant`,
+       `safeMetadata`, `Plan::prepare`, `SuperLoad`/`SuperStore`/`SuperSelect`,
+       and `checkVirtualizePlanOnly` to support scalar `float`/`double`
+       arithmetic (`fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fneg`), all `fcmp`
+       predicates, FP/integer conversions (`fptrunc`/`fpext`/`fptoui`/`fptosi`/
+       `uitofp`/`sitofp`/`bitcast`), scalar FP intrinsics (`fabs`, `sqrt`,
+       `floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint`, `nearbyint`,
+       `copysign`, `minnum`, `maxnum`, `minimum`, `maximum`, `fma`, `fmuladd`),
+       and FP fields inside flat 1–4-field aggregates. Preserves exact
+       `FastMathFlags`, `-0.0` sign bits, subnormals, infinities, and NaN
+       payloads via typed permuted FP pools, and reconstructs `ConstantFP`
+       literals bit-exactly via `emitBlindedInt` + `bitcast` under keyed
+       bytecode. Legacy non-opaque `--virtualize`, `half`/`fp128`, FP vectors,
+       and variadic FP call arguments stay fail-closed.
+    2. **Expanded `i128` VM (`mul` + ABI params/returns):** Added exact
+       portable split-`i64` 128-bit `mul` lowering (32-bit half products +
+       carry propagation, zero `__multi3` runtime dependency across Linux,
+       macOS, and Windows MSVC) plus `NormalizedAggInfo` ABI entry-unpacking
+       and `Kind::Return` packing (`I128ArgParts`/`I128RetParts`) with
+       integrity tag folding on `Lo` and `EmitReturnCore` width-64 guard.
+       External `i128` call arguments/returns, `udiv`/`sdiv`/`urem`/`srem`,
+       non-constant shifts, and volatile/atomic `i128` memory ops remain
+       fail-closed.
+    3. **Container-level `impl`-block macros (`crates/lyra-macros`):** Extended
+       all `#[lyra::*]` proc-macro attributes to accept inherent and trait
+       `impl` blocks (including generics, `where` clauses, `unsafe impl`, inner
+       `#![...]` attributes, associated `type`/`const` items, and stacked
+       attributes), honoring per-method `#[lyra::no_obfuscate]` opt-outs inside
+       annotated `impl` blocks and per-method obfuscation overrides inside
+       `#[lyra::no_obfuscate] impl` blocks while rejecting empty/method-less
+       `impl` blocks and `const fn`/`async fn`/`#[inline(always)]` methods.
+  - *Qualification & corpus deltas (macOS ARM64, prepared LLVM 23.1.6 schema-4
+    SDK, Rust 1.100.1, seed 42, 3-run medians; `468/468` Rust tests including
+    MCJIT bit-exact `-0.0`/subnormal/NaN/i128-mul + Linux x86-64/ARM64/Windows
+    MSVC lowering, `lyra-macros` pass + 13 compile-fail tests, `180/180` Python
+    tests, `policy` + `dylib` + `smoke` PASS):*
+    - **`sqlite3 3.49.2` (1,527 functions):** `vm_hardened_eligible`
+      **`1,003 -> 1,051` (+48 functions, `68.8%`)**, `balanced_vm_eligible`
+      **`319 -> 347` (+28 functions)**, `unsupported_type` down to **`8`**;
+      4k-row SQL/rollback oracle PASS (`preset-vm-hardened` `3.27 ms`, `1.03x`).
+    - **`fmt 12.2.1` (`EH PASS (4)`):** `preset-vm-hardened` transformed VM
+      functions **`6 -> 7` (`+16.7%`)** at `10.85 ms` (`0.99x` vs `no-passes`).
+    - **`serde_json 1.0.157` (1,548 functions):** `635` `vm_hardened_eligible` /
+      `329` `balanced_vm_eligible` (`74` `unsupported_type`), 2k-record
+      round-trip PASS.
+  - *Evidence limits:* FP VM support applies only under `--vm-opaque-dispatch`
+    and covers IEEE-754 scalar `float`/`double` (not `half`, `bfloat`,
+    `x86_fp80`, `fp128`, FP SIMD vectors, or variadic FP call arguments). FP
+    register pools remain typed permuted storage without affine integer
+    masking; virtualization does not guarantee runtime secrecy.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

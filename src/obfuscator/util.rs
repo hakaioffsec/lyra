@@ -33,6 +33,7 @@ pub(crate) fn init_llvm_test_targets() {
     ONCE.call_once(|| {
         Target::initialize_native(&InitializationConfig::default()).expect("native LLVM target");
         Target::initialize_x86(&InitializationConfig::default());
+        Target::initialize_aarch64(&InitializationConfig::default());
     });
 }
 

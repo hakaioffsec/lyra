@@ -100,6 +100,65 @@ trait CustomOp {
 
 impl CustomOp for Vault {}
 
+struct ContainerEngine<T> {
+    seed: u64,
+    extra: T,
+}
+
+#[lyra::vm(hardened, strict)]
+impl<T: Copy> ContainerEngine<T>
+where
+    T: Into<u64>,
+{
+    #![allow(dead_code)]
+
+    const TAG: u64 = { 0x1000 + 0x234 };
+
+    pub fn mix_value(&self, x: u64) -> u64 {
+        (self.seed ^ Self::TAG)
+            .wrapping_add(x)
+            .wrapping_add(self.extra.into())
+    }
+
+    pub fn apply_cb<F: Fn(u64) -> u64>(&self, x: u64, f: F) -> u64 {
+        f(x ^ self.seed)
+    }
+
+    #[lyra::no_obfuscate]
+    pub fn fast_tag(&self) -> u64 {
+        Self::TAG
+    }
+}
+
+trait FoldTrait {
+    type Output;
+    fn fold_one(&self, x: u32) -> Self::Output;
+}
+
+#[lyra::mba_nonlinear]
+#[lyra::flatten]
+impl FoldTrait for Vault {
+    type Output = u64;
+
+    fn fold_one(&self, x: u32) -> Self::Output {
+        self.0 ^ (x as u64).wrapping_mul(0x9e37_79b9)
+    }
+}
+
+struct OptOutGroup(u32);
+
+#[lyra::no_obfuscate]
+impl OptOutGroup {
+    pub fn plain_add(&self, x: u32) -> u32 {
+        self.0.wrapping_add(x)
+    }
+
+    #[lyra::vm]
+    pub fn guarded_mix(&self, x: u32) -> u32 {
+        (self.0 ^ x).wrapping_mul(0x45d9_f3b)
+    }
+}
+
 #[test]
 fn all_macros_compile_without_warnings_and_preserve_semantics() {
     assert!(check_pin(0xdead_beef));
@@ -126,6 +185,17 @@ fn all_macros_compile_without_warnings_and_preserve_semantics() {
     let v = Vault(42);
     assert_eq!(v.mix(9), 42u64.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 9);
     assert_eq!(v.default_op(1), 1 ^ 0x4242_4242);
+    assert_eq!(v.fold_one(7), 42u64 ^ (7u64).wrapping_mul(0x9e37_79b9));
+    let eng = ContainerEngine {
+        seed: 0x55aa,
+        extra: 13u32,
+    };
+    assert_eq!(eng.mix_value(99), (0x55aa ^ 0x1234) + 99 + 13);
+    assert_eq!(eng.apply_cb(7, |z| z.wrapping_mul(3)), (7 ^ 0x55aa) * 3);
+    assert_eq!(eng.fast_tag(), 0x1234);
+    let grp = OptOutGroup(19);
+    assert_eq!(grp.plain_add(23), 42);
+    assert_eq!(grp.guarded_mix(5), (19u32 ^ 5).wrapping_mul(0x45d9_f3b));
 }
 
 #[test]
@@ -209,6 +279,26 @@ fn invalid_macro_usages_produce_clear_compile_errors() {
             "bad_vm_max_functions",
             "#[lyra_macros::obfuscate(preset = \"vm-hardened\", vm_max_functions = 99)]\nfn f(x: u32) -> u32 { x + 1 }",
             "between 1 and 16",
+        ),
+        (
+            "empty_impl_rejected",
+            "struct S;\n#[lyra_macros::vm]\nimpl S { const K: u32 = 1; }",
+            "at least one method",
+        ),
+        (
+            "impl_const_fn_rejected",
+            "struct S;\n#[lyra_macros::vm]\nimpl S { const fn f(x: u32) -> u32 { x + 1 } }",
+            "const fn",
+        ),
+        (
+            "impl_async_fn_rejected",
+            "struct S;\n#[lyra_macros::vm]\nimpl S { async fn f(x: u32) -> u32 { x + 1 } }",
+            "async fn",
+        ),
+        (
+            "impl_inline_always_method_rejected",
+            "struct S;\n#[lyra_macros::vm]\nimpl S { #[inline(always)] fn f(x: u32) -> u32 { x + 1 } }",
+            "inline",
         ),
     ];
 

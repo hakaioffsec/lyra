@@ -1,6 +1,6 @@
 # Function-Level Source Annotations (`lyra-macros` & `include/lyra.h`)
 
-Lyra supports source-level per-function obfuscation directives for both **Rust** (via the zero-dependency `lyra-macros` proc-macro crate) and **C / C++** (via the single-file `include/lyra.h` header). Both share one unified, zero-trace LLVM IR extractor (`src/annotations.rs` + `src/annotations.cpp`) across `lyra`, `lyra cc`, `lyra cmake`, `lyra ir`, and `lyra inspect`.
+Lyra supports source-level per-function and container-level `impl`-block obfuscation directives for **Rust** (via the zero-dependency `lyra-macros` proc-macro crate) and per-function directives for **C / C++** (via the single-file `include/lyra.h` header). Both share one unified, zero-trace LLVM IR extractor (`src/annotations.rs` + `src/annotations.cpp`) across `lyra`, `lyra cc`, `lyra cmake`, `lyra ir`, and `lyra inspect`.
 
 Both `crates/lyra-macros` and `include/lyra.h` are dual-licensed **`MIT OR Apache-2.0`** so non-GPL target projects can depend on or vendor them cleanly.
 
@@ -56,6 +56,21 @@ pub fn state_step(a: u32, b: u32) -> u32 {
 #[lyra::no_obfuscate]
 pub fn hot_checksum(buf: &[u8]) -> u64 {
     buf.iter().fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64))
+}
+
+/// Container-level `impl`-block annotation: applies to every method in the
+/// block while allowing per-method `#[lyra::no_obfuscate]` opt-outs (or
+/// per-method obfuscation overrides inside a `#[lyra::no_obfuscate] impl`).
+#[lyra::vm(strict)]
+impl Vault {
+    pub fn fold_key(&self, k: u64) -> u64 {
+        (self.0 ^ k).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[lyra::no_obfuscate]
+    pub fn fast_tag(&self) -> u64 {
+        self.0
+    }
 }
 ```
 
@@ -135,6 +150,6 @@ Under Clang (`lyra cc` / `lyra cmake`), each macro expands to `__attribute__((no
 
 ### Non-Negotiable Safety Contracts & Strict Mode
 
-- **Fail-closed by default:** Source annotations never override ABI, unwinding, or IR safety invariants. If an annotated `#[lyra::vm]` / `LYRA_VM` function contains exception-handling unwind pads, floating-point operations, a variadic function definition, real inline assembly, or exceeds VM block/instruction/register/16-function budgets, Lyra keeps it native and prints a clear `[lyra warning]` to stderr.
+- **Fail-closed by default:** Source annotations never override ABI, unwinding, or IR safety invariants. If an annotated `#[lyra::vm]` / `LYRA_VM` function contains exception-handling unwind pads, unsupported extended/vector FP (`half`/`fp128`/`<N x float>`), `i128` div/rem/external calls, a variadic function definition, real inline assembly, or exceeds VM block/instruction/register/16-function budgets, Lyra keeps it native and prints a clear `[lyra warning]` to stderr.
 - **Strict mode:** Pass `strict` in the annotation (`#[lyra::vm(strict)]`, `LYRA_VM_STRICT`) or pass `--strict-annotations` on the CLI (`lyra`, `lyra cc`, `lyra cmake`, `lyra ir`) to fail the build whenever an active source annotation is skipped.
-- **Rust item constraints:** `const fn`, `async fn`, body-less declarations, non-`fn` items, and conflicting `#[inline]` / `#[inline(always)]` are rejected at macro expansion time. Crates with `#![forbid(unsafe_code)]` cannot expand `unsafe { core::arch::asm!(...) }` (use v2 JSON profiles or `#[deny(unsafe_code)]` instead, which `lyra-macros` satisfies locally via `#[allow(unsafe_code)]`).
+- **Rust item constraints:** Standalone functions and inherent/trait `impl` blocks (with at least one synchronous method; per-method `#[lyra::no_obfuscate]` opts out of an annotated `impl`, and per-method obfuscation macros override `#[lyra::no_obfuscate] impl`) are supported. `const fn`, `async fn`, empty/method-less `impl` blocks, body-less declarations, non-`fn`/`impl` items, and conflicting `#[inline]` / `#[inline(always)]` are rejected at macro expansion time. Crates with `#![forbid(unsafe_code)]` cannot expand `unsafe { core::arch::asm!(...) }` (use v2 JSON profiles or `#[deny(unsafe_code)]` instead, which `lyra-macros` satisfies locally via `#[allow(unsafe_code)]`).
