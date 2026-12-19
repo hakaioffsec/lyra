@@ -3180,6 +3180,73 @@ establishes source-reuse clearance for external files.
     still read or update Cargo caches/lockfiles while keeping project `target/`
     untouched; `--compile-commands` caps databases at `16 MiB` / `256` C/C++
     units and requires the prepared LLVM 23.1.6 SDK.
+- **Opaque-dispatch `i128` split-`i64` lowering, small-vector intrinsics/
+  reductions, and scalar variadic call sites (Tier 38):**
+  - *Goal:* Close the top remaining non-budget VM eligibility skip reasons
+    empirically observed across the 6-library real-world corpus (`sqlite3`
+    `unsupported_instruction`, `lz4_flex` `unsupported_type`, `fmt`
+    `assert_fail`, and internal `i128` lowering in Rust/x86-64 `-Os` `memcmp`)
+    while preserving strict fail-closed ABI contracts and zero runtime
+    regressions.
+  - *Implementation (`src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `docs/passes.md`):*
+    1. **Bounded internal `i128` split-`i64` lowering
+       (`scalarizeInternalI128`):** On the temporary pre-normalization clone
+       under `--vm-opaque-dispatch`, lowers closed graphs of up to `64`
+       internal `i128` instructions (`load`/`store` on little-endian AS0
+       pointers with `commonAlignment`, `zext`/`sext`/`trunc`, `freeze`,
+       `select`, `phi`, `add`/`sub` with exact carry/borrow, `and`/`or`/`xor`,
+       constant shifts `0..127` for `shl`/`lshr`/`ashr`, all 10 `icmp`
+       predicates, and `llvm.abs.i128`) into exact `(i64 lo, i64 hi)` pairs.
+       Fails closed on ABI `i128` params/returns/calls, `mul`/`div`/`rem`,
+       non-constant shifts, volatile/atomic ops, big-endian memory ops, and
+       legacy non-opaque `--virtualize`.
+    2. **Small-vector intrinsics & horizontal reductions
+       (`scalarizeSmallFixedVectors`):** Extends `2..=4`-lane byte-sized
+       integer SLP vector scalarization to lane-wise `fshl`/`fshr`/`bswap`/
+       `bitreverse`/`ctpop`/`smin`/`smax`/`umin`/`umax`/`abs` intrinsics and
+       horizontal `vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}`
+       reductions.
+    3. **Safe scalar variadic call sites (`unsafeCall`):** Under
+       `--vm-opaque-dispatch` only (keeping variadic *definitions*
+       `F.isVarArg()` and legacy non-opaque `--virtualize` excluded), permits
+       direct/indirect call sites to non-intrinsic variadic callees (such as
+       `sqlite3_log`, `sqlite3_mprintf`, `fprintf`, `snprintf`, `open`) when
+       every argument and return value passes scalar int/ptr `safeType` and
+       fits within `MaxOperands`. Exact operand arity, types, `FunctionType`,
+       and attributes remain checked by `sameOperation` and preserved on
+       handler clone.
+  - *Qualification & 6-library corpus deltas (macOS ARM64, prepared LLVM 23.1.6
+    schema-4 SDK, Rust 1.100.1, seed 42, 3-run medians, `460/460` Rust tests
+    with `-D warnings` including live `snprintf` vararg JIT + Linux ELF/Windows
+    MSVC lowering, `180/180` Python tests, `ci_smoke --suite smoke` PASS):*
+    - **`sqlite3 3.49.2` (1,527 functions, 4k-row indexed SQL/rollback):**
+      `unsupported_instruction` skips **`165 -> 0` (`-100%`)**,
+      `vm_hardened_eligible` **`840 -> 1,003` (`+19.4%`)**,
+      `balanced_vm_eligible` **`283 -> 319` (`+12.7%`)**; exact SQL oracle
+      PASS (`preset-balanced-vm` `4 / 1071` VM/skip, `preset-vm-hardened`
+      `4 / 0`).
+    - **`lz4_flex 0.11.5` (100 MiB round-trip):** `unsupported_type` skips
+      **`3 -> 0` (`-100%`)**, `vm_hardened_eligible` **`21 -> 24` (`+14.3%`)**;
+      `preset-balanced-vm` `1.07x`/`0.97x` (`6 / 5`), `preset-vm-hardened`
+      `1.01x`/`0.99x` (`7 / 0`).
+    - **`fmt 12.2.1` (`EH PASS (4)`):** `unsupported_instruction` skips
+      **`1 -> 0`**, transformed VM functions **`5 -> 6` (`+20%`)** on both
+      `preset-balanced-vm` (`1.13x`) and `preset-vm-hardened` (`1.09x`).
+    - **`zlib 1.3.1` (`ctest PASS`, 2 MiB):** transformed VM functions
+      **`82 -> 83`** on `preset-vm-hardened`; `preset-balanced-vm`
+      `1.02x` deflate / `1.03x` inflate (`66 / 91`).
+    - **`sha2 0.10.9` (10 MiB SHA-256/512):** `preset-balanced-vm` `0.99x`
+      (`4 / 2`), `preset-vm-hardened` `0.96x` (`4 / 0`), NIST KAT PASS.
+    - **`serde_json 1.0.157` (2k-record round-trip):** `preset-balanced-vm`
+      `1.67 ms` (`1.86x` vs `plain`, `8 / 67` — `13.2x` faster than
+      `preset-vm-hardened` at `22.02 ms`, `8 / 0`).
+  - *Evidence limits:* Variadic function definitions, floating-point vararg
+    arguments, `i128` ABI params/returns/mul/div/rem, floating-point
+    arithmetic, wide/scalable SIMD (`>4` lanes), and EH instructions remain
+    native. Hot-loop throughput under `preset-vm-hardened` remains intentionally
+    unbounded on loop-heavy libraries (use `preset-balanced-vm` or v2 profiles
+    from `lyra inspect` for latency-sensitive workloads).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
