@@ -116,6 +116,91 @@ static uint64_t advanceKeyState(uint64_t St, uint64_t Mul, unsigned Shift) {
   return (St ^ (St >> Shift)) * Mul;
 }
 
+// Tier 36 pure register-only decompiler-opaque zero derived from a scalar
+// integer parameter: ((T * T) * M_odd + R0) & 7 == 0 for every 64-bit input
+// because odd^2 == 1 (mod 8) and R0 == -M_odd (mod 8). Zero globals, zero
+// memory accesses, and barriered against both LLVM opt -O3 and Ghidra 12.2
+// native constant propagation.
+static Value *emitDecompilerOpaqueZero(IRBuilder<NoFolder> &EB, Function &F,
+                                       uint64_t Seed, BarrierFn Barrier,
+                                       void *Opaque, Instruction *Anchor,
+                                       MDNode *ScalarMD,
+                                       int64_t &Instructions) {
+  Argument *IntArg = nullptr;
+  for (Argument &Arg : F.args()) {
+    if (auto *IT = dyn_cast<IntegerType>(Arg.getType())) {
+      if (IT->getBitWidth() >= 1 && IT->getBitWidth() <= 64) {
+        IntArg = &Arg;
+        break;
+      }
+    }
+  }
+  if (!IntArg)
+    return nullptr;
+  Type *I64 = EB.getInt64Ty();
+  auto Mark = [&](Value *V) {
+    if (auto *Inst = dyn_cast<Instruction>(V))
+      Inst->setMetadata(Marker, ScalarMD);
+  };
+  Value *Frz = EB.CreateFreeze(IntArg, "array.key.zaf");
+  Mark(Frz);
+  ++Instructions;
+  Value *A64 = Frz;
+  if (A64->getType() != I64) {
+    A64 = EB.CreateZExtOrTrunc(Frz, I64, "array.key.zae");
+    Mark(A64);
+    ++Instructions;
+  }
+  uint64_t OddC = splitMix64(Seed ^ UINT64_C(0x91e10da5c79e7b1d)) | UINT64_C(1);
+  if (OddC == 1)
+    OddC = 3;
+  uint64_t AddC = splitMix64(Seed ^ UINT64_C(0x517cc1b727220a95));
+  uint64_t MOdd = splitMix64(Seed ^ UINT64_C(0x6c62272e07bb0142)) | UINT64_C(1);
+  if (MOdd == 1)
+    MOdd = 5;
+  uint64_t R0 = (splitMix64(Seed ^ UINT64_C(0x94d049bb133111eb)) & ~UINT64_C(7)) |
+                ((UINT64_C(0) - MOdd) & UINT64_C(7));
+  Value *M1 = EB.CreateMul(A64, ConstantInt::get(I64, OddC), "array.key.zm1");
+  Value *S1 = EB.CreateAdd(M1, ConstantInt::get(I64, AddC), "array.key.zs1");
+  Value *T0 = EB.CreateOr(S1, ConstantInt::get(I64, 1), "array.key.zt0");
+  Mark(M1);
+  Mark(S1);
+  Mark(T0);
+  Instructions += 3;
+  LLVMValueRef RawT = Barrier(Opaque, wrap(Anchor), wrap(T0));
+  if (!RawT)
+    return nullptr;
+  auto *T = cast<Instruction>(unwrap(RawT));
+  T->setDebugLoc(Anchor->getDebugLoc());
+  Mark(T);
+  ++Instructions;
+  Value *Sq0 = EB.CreateMul(T, T, "array.key.zsq");
+  Mark(Sq0);
+  ++Instructions;
+  LLVMValueRef RawSq = Barrier(Opaque, wrap(Anchor), wrap(Sq0));
+  if (!RawSq)
+    return nullptr;
+  auto *Sq = cast<Instruction>(unwrap(RawSq));
+  Sq->setDebugLoc(Anchor->getDebugLoc());
+  Mark(Sq);
+  ++Instructions;
+  Value *Q1 = EB.CreateMul(Sq, ConstantInt::get(I64, MOdd), "array.key.zq1");
+  Value *Q2 = EB.CreateAdd(Q1, ConstantInt::get(I64, R0), "array.key.zq2");
+  Value *Z0 = EB.CreateAnd(Q2, ConstantInt::get(I64, 7), "array.key.zz0");
+  Mark(Q1);
+  Mark(Q2);
+  Mark(Z0);
+  Instructions += 3;
+  LLVMValueRef RawZ = Barrier(Opaque, wrap(Anchor), wrap(Z0));
+  if (!RawZ)
+    return nullptr;
+  auto *Z = cast<Instruction>(unwrap(RawZ));
+  Z->setDebugLoc(Anchor->getDebugLoc());
+  Mark(Z);
+  ++Instructions;
+  return Z;
+}
+
 struct IndexedPlan {
   IndexedKey Key;
   uint64_t ElemCount = 0;
@@ -2191,26 +2276,46 @@ struct Policy {
         if (auto *Inst = dyn_cast<Instruction>(V))
           Inst->setMetadata(Marker, Scalar);
       };
+      Value *EffRoot = OpaqueRoot;
+      Value *EffMul = OpaqueMul;
+      if (Value *Z = emitDecompilerOpaqueZero(
+              EB, *F, Plan.Root ^ Plan.KeyMul, Barrier, Opaque, Anchor, Scalar,
+              Instructions)) {
+        uint64_t MixR =
+            splitMix64(Plan.Root ^ UINT64_C(0x3c6ef372fe94f82b)) | UINT64_C(1);
+        uint64_t MixM =
+            splitMix64(Plan.KeyMul ^ UINT64_C(0xa54ff53a5f1d36f1)) | UINT64_C(1);
+        Value *PR = EB.CreateMul(Z, ConstantInt::get(I64, MixR), "array.key.zpr");
+        Value *PM = EB.CreateMul(Z, ConstantInt::get(I64, MixM), "array.key.zpm");
+        EffRoot = EB.CreateXor(OpaqueRoot, PR, "array.key.zr");
+        EffMul = EB.CreateXor(OpaqueMul, PM, "array.key.zm");
+        MarkArrayInst(PR);
+        MarkArrayInst(PM);
+        MarkArrayInst(EffRoot);
+        MarkArrayInst(EffMul);
+        Instructions += 4;
+      }
       auto StepState = [&](Value *St, unsigned Shift) -> Value * {
         Value *Sh =
             EB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
         Value *Xr = EB.CreateXor(St, Sh, "array.key.rx");
-        Value *Nx = EB.CreateMul(Xr, OpaqueMul, "array.key.rm");
+        Value *Nx = EB.CreateMul(Xr, EffMul, "array.key.rm");
         MarkArrayInst(Sh);
         MarkArrayInst(Xr);
         MarkArrayInst(Nx);
         Instructions += 3;
         return Nx;
       };
-      // Tier 21 nonlinear rolling key state: each hoisted key uses an
-      // independent xorshift+mul state derived from two opaque barriers so no
-      // linear XOR relation holds between blinded key immediates.
+      // Tier 21/36 nonlinear rolling key state: each hoisted key uses an
+      // independent xorshift+mul state derived from two opaque barriers
+      // perturbed by a pure decompiler-opaque zero so neither LLVM opt -O3
+      // nor native decompilers can fold the key schedule into plaintext.
       uint64_t S0 = Plan.Root;
       uint64_t S1 = advanceKeyState(S0, Plan.KeyMul, 19);
       uint64_t S2 = advanceKeyState(S1, Plan.KeyMul, 23);
       uint64_t S3 = advanceKeyState(S2, Plan.KeyMul, 17);
       uint64_t S4 = advanceKeyState(S3, Plan.KeyMul, 21);
-      Value *St0 = OpaqueRoot;
+      Value *St0 = EffRoot;
       Value *St1 = StepState(St0, 19);
       Value *St2 = StepState(St1, 23);
       Value *St3 = StepState(St2, 17);
@@ -2705,18 +2810,49 @@ struct Policy {
         if (auto *Inst = dyn_cast<Instruction>(V))
           Inst->setMetadata(Marker, Scalar);
       };
+      Value *EffRoot = OpaqueRoot;
+      Value *EffMul = OpaqueMul;
+      uint64_t RootU = UINT64_C(0x9e3779b97f4a7c15);
+      uint64_t MulU = UINT64_C(0xbf58476d1ce4e5b9);
+      if (auto *CR = dyn_cast<ConstantInt>(RK.Root))
+        RootU = CR->getZExtValue();
+      else {
+        for (unsigned char Ch : Anchor->getFunction()->getName())
+          RootU = (RootU ^ Ch) * UINT64_C(0x100000001b3);
+      }
+      if (auto *CM = dyn_cast<ConstantInt>(RK.KeyMul))
+        MulU = CM->getZExtValue();
+      else
+        MulU = splitMix64(RootU ^ UINT64_C(0x517cc1b727220a95));
+      if (Value *Z = emitDecompilerOpaqueZero(
+              UB, *Anchor->getFunction(), RootU ^ MulU, Barrier, Opaque, Anchor,
+              Scalar, Instructions)) {
+        uint64_t MixR =
+            splitMix64(RootU ^ UINT64_C(0x3c6ef372fe94f82b)) | UINT64_C(1);
+        uint64_t MixM =
+            splitMix64(MulU ^ UINT64_C(0xa54ff53a5f1d36f1)) | UINT64_C(1);
+        Value *PR = UB.CreateMul(Z, ConstantInt::get(I64, MixR), "array.key.zpr");
+        Value *PM = UB.CreateMul(Z, ConstantInt::get(I64, MixM), "array.key.zpm");
+        EffRoot = UB.CreateXor(OpaqueRoot, PR, "array.key.zr");
+        EffMul = UB.CreateXor(OpaqueMul, PM, "array.key.zm");
+        MarkArrayInst(PR);
+        MarkArrayInst(PM);
+        MarkArrayInst(EffRoot);
+        MarkArrayInst(EffMul);
+        Instructions += 4;
+      }
       auto StepState = [&](Value *St, unsigned Shift) -> Value * {
         Value *Sh =
             UB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
         Value *Xr = UB.CreateXor(St, Sh, "array.key.rx");
-        Value *Nx = UB.CreateMul(Xr, OpaqueMul, "array.key.rm");
+        Value *Nx = UB.CreateMul(Xr, EffMul, "array.key.rm");
         MarkArrayInst(Sh);
         MarkArrayInst(Xr);
         MarkArrayInst(Nx);
         Instructions += 3;
         return Nx;
       };
-      Value *St0 = OpaqueRoot;
+      Value *St0 = EffRoot;
       Value *St1 = StepState(St0, 19);
       Value *St2 = StepState(St1, 23);
       Value *St3 = StepState(St2, 17);

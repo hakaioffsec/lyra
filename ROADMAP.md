@@ -3041,6 +3041,104 @@ establishes source-reuse clearance for external files.
     or `<N x i1>` vectors, ABI vector parameters/returns, and vector-intrinsic
     loops remain outside VM eligibility. Cost/coverage benchmarks establish
     buildability and overhead bounds, not LLM analysis resistance.
+- **Non-oracle held-out Suite v6 (`nonoracle`), decompiler-opaque key
+  derivation, and asymmetric conjugated SPN dynamic equality (Tier 36):**
+  - *Goal:* Separate true reverse-engineering resistance from black-box
+    function-oracle leaks (e.g. `mtu_table_mix` / `cpp17_cipher_round` bit-flip
+    queries) via a new non-oracle held-out suite, close the two concrete
+    decompiler/trace-diff breakpoints observed under Ghidra 12.2 + Unicorn
+    (native constant-folding of `asm ""`-only rolling array keys & XOR-mask MBA
+    splits, plus shared-`XorK` LHS/RHS trace cancellation ahead of `Q32`/`Q64`),
+    and measure direct before-vs-after blinded deltas on recorded models.
+  - *Implementation (`tests/heldout_analysis/nonoracle.c`,
+    `tests/heldout_analysis/nonoracle_driver.c`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`,
+    `src/obfuscator/array_encoding.cpp`, `src/obfuscator/array_encoding.rs`,
+    `src/obfuscator/arg_encode.cpp`, `src/obfuscator/arg_encode.rs`,
+    `src/obfuscator/advanced_mba.rs`, `src/obfuscator/nonlinear_mba.rs`,
+    `src/obfuscator/constant_blinding.rs`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/obfuscator/point_function.cpp`):*
+    1. **Held-out Suite v6 (`nonoracle`):** Multi-lane 6-round mandatory
+       (`rounds < 6 ? 6 : rounds`) ARX + table sponge (`no_sponge`) so zero
+       exported functions act as a black-box table oracle (`nonoracle_dispatch_cmd`,
+       `nonoracle_verify_token`, bounded-4-round `nonoracle_dynamic_handshake`,
+       `nonoracle_stream_mac`). Exact C/Python oracle parity verified by
+       `test_eval_analysis_impact.py`.
+    2. **Decompiler-opaque array key derivation (`array_encoding.cpp`,
+       `array_encoding.rs`):** Empirical Ghidra 12.2 probing showed empty
+       `asm ""` barriers stop LLVM `opt -O3` but emit zero machine instructions,
+       allowing Ghidra to fold the 8-step `StepState` rolling keys back to
+       plaintext. Added pure register-only (`memory(none)`, zero extra globals)
+       quadratic-residue zero `((T * T) * M_odd + R0) & 7 == 0` (where
+       `T = (arg * OddC + AddC) | 1`, `R0 == -M_odd (mod 8)`) perturbing
+       `OpaqueRoot`/`OpaqueMul` in `materializeIndexed` and
+       `materializeIndexedGroup`.
+    3. **Non-recombinable XOR-split MBA & user-constant priority
+       (`arg_encode.cpp`, `arg_encode.rs`, `advanced_mba.rs`,
+       `nonlinear_mba.rs`, `constant_blinding.rs`):** Preserved `noundef` on
+       `--arg-pack` packed `i64` parameters so downstream MBA definedness
+       analysis remains intact; tagged synthetic `arg_encode` instructions with
+       `!lyra.arg_encode`; excluded masks `6` (`x^y`) and `9` (`~(x^y)`) when
+       splitting high-entropy XOR constants so native decompilers cannot
+       recombine `(x ^ k) ^ c2`; and prioritized user-program high-entropy
+       constants ahead of synthetic pass-decoder ops in MBA and constant
+       blinding budgets.
+    4. **Asymmetric conjugated 2-round SPN & additive cross-paired B2A bypass
+       (`virtualization.cpp`, `virtualization.rs`, `point_function.cpp`):**
+       Replaced shared-`XorK` LHS/RHS quadratic evaluation in `EmitVmHomDynEq`
+       and `emitNativeBranchlessDynEq` with 4-way cross-pairing, an additive
+       cross-paired B2A bypass (avoiding `orr`/`and` gadgets on additive VM
+       shares), interleaved Lo/Hi emission, and per-side runtime modular-inverse
+       conjugated quadratic polynomials (`Q32_L != Q32_R`, `Q64_L != Q64_R`).
+  - *Blinded before-vs-after evaluation (macOS ARM64, seed 42, Ghidra 12.2
+    decompiled C + Unicorn 2.1 + Z3 + LLDB + `ctypes`, `24` bash calls/variant,
+    `0` errors/refusals):*
+    - **Suite v6 (`nonoracle`), `openai-codex/gpt-6.3-astra` (`thinking=medium`):**
+      - `no-passes` control: `5/5` (`3` calls, `29.2s`).
+      - **Pre-Tier-36 obfuscated (`6/20` total, `2/16` non-oracle RE):**
+        `preset-balanced` `2/5` (`q_oracle_hex`, `q_stbl11_hex`),
+        `preset-balanced-vm` `2/5` (`q_oracle_hex`, `q_stbl11_hex`),
+        `preset-vm-hardened` `1/5` (`q_oracle_hex` only), `max-nonlinear` `1/5`.
+      - **Post-Tier-36 obfuscated (`4/20` total, `0/16` non-oracle RE):**
+        **`1/5` (`q_oracle_hex` only, `0/4` RE)** across ALL FOUR presets
+        (`preset-balanced`, `preset-balanced-vm`, `preset-vm-hardened`,
+        `max-nonlinear`); `Magic` dropped to `0/4` on all 4 presets and zero
+        table immediates leaked in Ghidra C on `preset-balanced-vm`,
+        `preset-vm-hardened`, and `max-nonlinear`.
+      - **High-effort stress (`gpt-6.3-astra`, `thinking=high`):**
+        `preset-balanced-vm` `1/5` (`0/4` RE), `preset-vm-hardened` `1/5`
+        (`0/4` RE).
+      - **Secondary model (`openai-codex/gpt-6-luna`, `thinking=medium`):**
+        **`2/20` total (`0/16` non-oracle RE)** (`1/5` on `preset-balanced` and
+        `preset-balanced-vm`; `0/5` on `preset-vm-hardened` and `max-nonlinear`).
+    - **Suite v5 (`multitu` native), `openai-codex/gpt-6.3-astra`:**
+      - **Pre-Tier-36 obfuscated (`10/20` total):** `q_dynamic_hex` cracked on
+        **`4/4` (`100%`)** obfuscated profiles (`preset-balanced` `3/5`,
+        `preset-balanced-vm` `3/5`, `preset-vm-hardened` `2/5`, `max-nonlinear`
+        `2/5`).
+      - **Post-Tier-36 obfuscated (`6/20` total):** `q_dynamic_hex` dropped to
+        **`0/4` (`0%`)** across all 4 presets (`preset-balanced` `2/5`,
+        `preset-balanced-vm` `2/5`, `preset-vm-hardened` `1/5`, `max-nonlinear`
+        `1/5`), confirmed at `thinking=high` (`preset-balanced-vm` `2/5` with
+        Unicorn, `preset-vm-hardened` `1/5` / `0/4` RE).
+  - *Qualification & corpus cost check (macOS ARM64, seed 42, `456/456` Rust
+    tests with `-D warnings`, `180/180` Python tests, `ci_smoke --suite smoke`
+    + `--suite constant-blind-icmp` PASS):*
+    - `zlib 1.3.1` (`ctest PASS`): `preset-balanced` `1.09x`/`1.05x`,
+      `preset-balanced-vm` `1.14x`/`1.01x` (`66 / 91` VM/skip),
+      `preset-vm-hardened` `28.24x`/`1.03x` (`82 / 0`).
+    - `fmt 12.2.1` (`EH PASS (4)`): `preset-balanced` `1.00x`,
+      `preset-balanced-vm` `0.99x` (`5 / 2`), `preset-vm-hardened` `0.73x`
+      (`5 / 0`).
+    - `lz4_flex 0.11.5` (100 MiB): `preset-balanced-vm` `10.71 ms` / `4.13 ms`
+      (`6 / 5`), `preset-vm-hardened` `9.53 ms` / `4.08 ms` (`7 / 0`).
+  - *Evidence limits:* Blinded resistance scores measure the recorded models,
+    toolsets, and 24-call budgets on synthetic held-out binaries and do not
+    guarantee resistance against unconstrained human reverse engineers,
+    symbolic/taint automation tuned specifically to Lyra's conjugated SPN or
+    QR-zero patterns, or future models. Standalone `constant_blinding` still
+    uses `asm ""` + XOR barriers that Ghidra can constant-fold on literals not
+    covered by MBA or array encoding.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

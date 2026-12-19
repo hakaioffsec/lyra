@@ -2792,4 +2792,76 @@ entry:
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn tier36_decompiler_opaque_qr_zero_hides_step_keys_without_extra_globals() {
+        let ir = r#"
+            @tbl = private constant [16 x i32] [
+                i32 1992598505, i32 1285425747, i32 1387696359, i32 -1707254159,
+                i32 797229497,  i32 -417635283, i32 -1251805129, i32 491235781,
+                i32 -2082073989, i32 1621708175, i32 -730057195, i32 998369703,
+                i32 -249197493, i32 240745315, i32 -1460460335, i32 -921811037
+            ], align 4
+
+            define i32 @read_tbl_loop(i32 noundef %seed, i32 noundef %n) memory(read) nounwind willreturn {
+            entry:
+                br label %loop
+            loop:
+                %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+                %acc = phi i32 [ %seed, %entry ], [ %acc2, %loop ]
+                %idx32 = and i32 %acc, 15
+                %idx = zext i32 %idx32 to i64
+                %p = getelementptr inbounds [16 x i32], ptr @tbl, i64 0, i64 %idx
+                %v = load i32, ptr %p, align 4
+                %acc1 = xor i32 %acc, %v
+                %acc2 = add i32 %acc1, %i
+                %next = add i32 %i, 1
+                %cond = icmp ult i32 %next, %n
+                br i1 %cond, label %loop, label %exit
+            exit:
+                ret i32 %acc2
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let globals_before = obf.get_globals().count();
+        let (counts, added) = run_mode(&context, &mut obf, 42, true);
+        assert_eq!(counts.transformed, 1);
+        assert_eq!(added.indexed_arrays, 1);
+        assert_eq!(
+            obf.get_globals().count(),
+            globals_before,
+            "register-only QR zero must not emit additional globals"
+        );
+        let text = obf.print_to_string().to_string();
+        assert!(
+            text.contains("array.key.zsq") && text.contains("array.key.zz0"),
+            "expected decompiler-opaque quadratic-residue zero in indexed key derivation"
+        );
+        assert!(
+            !text.contains("1992598505"),
+            "encoded table must not retain plaintext constant"
+        );
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type LoopFn = unsafe extern "C" fn(u32, u32) -> u32;
+            let r = plain_eng.get_function::<LoopFn>("read_tbl_loop").unwrap();
+            let o = obf_eng.get_function::<LoopFn>("read_tbl_loop").unwrap();
+            for seed in [0u32, 1, 0x1234_5678, 0xdead_beef, u32::MAX] {
+                for n in [1u32, 4, 16] {
+                    assert_eq!(o.call(seed, n), r.call(seed, n), "seed={seed:#x} n={n}");
+                }
+            }
+        }
+    }
 }

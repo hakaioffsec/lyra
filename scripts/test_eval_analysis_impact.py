@@ -655,6 +655,38 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_nonoracle_oracle_and_raw_artifact_scan(self):
+        oracle = eai.expected_heldout_oracle("nonoracle")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(len(oracle["oracle"]), 8)
+        self.assertEqual(len(oracle["bench"]), 8)
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        # Verify mandatory >= 6-round sponge clamp (0 rounds == 6 rounds, never leaks table entry).
+        self.assertEqual(
+            eai.py_nonoracle_stream_mac(0, 0, 0),
+            eai.py_nonoracle_stream_mac(0, 0, 6),
+        )
+        self.assertNotEqual(
+            eai.py_nonoracle_stream_mac(0, 0, 0),
+            eai.NONORACLE_TBL[11],
+        )
+
+        raw = (
+            eai.NONORACLE_AUTH_TOKEN.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.NONORACLE_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.NONORACLE_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="nonoracle")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="nonoracle")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
     def test_parse_decompiled_metrics_and_markdown_table(self):
         sample_c = (
             "/* FUNCTION: _mtu_dispatch_cmd */\n"

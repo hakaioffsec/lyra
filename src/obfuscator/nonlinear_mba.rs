@@ -60,6 +60,7 @@ const RESERVATION: usize = MAX_NEW - 1;
 // operand (up to 12) + 1 replacement icmp replacing 1 original => net +12.
 const ICMP_RESERVATION: usize = 12;
 const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
+const FREE_MASKS_NO_XOR: [u8; 8] = [3, 5, 7, 10, 11, 12, 13, 14];
 const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
 
 #[derive(Default)]
@@ -170,8 +171,29 @@ fn transform<'ctx>(
         // Collect eligible scalar equality comparisons before rewriting binary
         // ops so newly synthesized MBA instructions are never re-processed.
         let icmp_targets = collect_icmp_targets(context, &function);
-        let mut targets = mba::collect_targets(context, &function, counts.as_deref_mut());
-        targets.shuffle(rng);
+        let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
+        let mut user_hi_const = Vec::new();
+        let mut pass_hi_const = Vec::new();
+        let mut other = Vec::new();
+        for inst in targets {
+            if integer_operands(inst).is_ok_and(|(lhs, rhs)| {
+                super::advanced_mba::has_high_entropy_const_operand(lhs, rhs)
+            }) {
+                if super::advanced_mba::is_synthetic_pass_inst(context, inst) {
+                    pass_hi_const.push(inst);
+                } else {
+                    user_hi_const.push(inst);
+                }
+            } else {
+                other.push(inst);
+            }
+        }
+        user_hi_const.shuffle(rng);
+        pass_hi_const.shuffle(rng);
+        other.shuffle(rng);
+        user_hi_const.extend(pass_hi_const);
+        user_hi_const.extend(other);
+        let targets = user_hi_const;
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
@@ -500,7 +522,11 @@ fn substitute_icmp<'ctx>(
     Ok(Some(added))
 }
 
-fn synthesize_linear(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
+fn synthesize_linear(
+    opcode: InstructionOpcode,
+    avoid_xor_recombine: bool,
+    rng: &mut impl RngExt,
+) -> [i64; 16] {
     let mut residual = match opcode {
         InstructionOpcode::Add => [0, 1, 1, 2],
         InstructionOpcode::Sub => [0, -1, 1, 0],
@@ -509,11 +535,18 @@ fn synthesize_linear(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 
         InstructionOpcode::Or => [0, 1, 1, 1],
         _ => unreachable!("MBA eligibility restricts the opcode"),
     };
-    let mut masks = FREE_MASKS;
-    masks.shuffle(rng);
     let mut coefficients = [0; 16];
+    let chosen: [u8; 2] = if avoid_xor_recombine {
+        let mut masks = FREE_MASKS_NO_XOR;
+        masks.shuffle(rng);
+        [masks[0], masks[1]]
+    } else {
+        let mut masks = FREE_MASKS;
+        masks.shuffle(rng);
+        [masks[0], masks[1]]
+    };
     // Two free masks + four minterm basis rows => at most 6 nonzero terms.
-    for &mask in &masks[..2] {
+    for &mask in &chosen {
         let coefficient = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
         coefficients[mask as usize] = coefficient;
         for (row, value) in residual.iter_mut().enumerate() {
@@ -604,7 +637,9 @@ fn substitute<'ctx>(
     let ty = lhs.get_type();
     let width = ty.get_bit_width();
     let mask_bits = width_mask(width);
-    let coefficients = synthesize_linear(inst.get_opcode(), rng);
+    let avoid_xor_recombine = inst.get_opcode() == InstructionOpcode::Xor
+        && super::advanced_mba::has_high_entropy_const_operand(lhs, rhs);
+    let coefficients = synthesize_linear(inst.get_opcode(), avoid_xor_recombine, rng);
     let mut masks = [0u8; 6];
     let mut terms = 0;
     for (mask, &coefficient) in coefficients.iter().enumerate() {

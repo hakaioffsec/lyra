@@ -29,13 +29,16 @@ use super::coverage::{self, Counts};
 use super::{mba, seed, util};
 
 const MAX_REWRITES: usize = 8;
-const FUNCTION_GROWTH: usize = 128;
+const FUNCTION_GROWTH: usize = 160;
 const MODULE_GROWTH: usize = 1024;
 // At most 12 cached Boolean instructions + 7 coefficient multiplications + 6
 // additions are needed. Reserve 32 new instructions (31 net) conservatively.
 const MAX_NEW: usize = 32;
 const RESERVATION: usize = MAX_NEW - 1;
 const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
+// Basis masks excluding x^y (6) and ~(x^y) (9) so split high-entropy XOR
+// constants ((x ^ k) ^ c2) never recombine back to x ^ C in native decompilers.
+const FREE_MASKS_NO_XOR: [u8; 8] = [3, 5, 7, 10, 11, 12, 13, 14];
 const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
 
 #[derive(Default)]
@@ -112,8 +115,29 @@ fn transform<'ctx>(
             }
             continue;
         }
-        let mut targets = mba::collect_targets(context, &function, counts.as_deref_mut());
-        targets.shuffle(rng);
+        let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
+        let mut user_hi_const = Vec::new();
+        let mut pass_hi_const = Vec::new();
+        let mut other = Vec::new();
+        for inst in targets {
+            if integer_operands(inst)
+                .is_ok_and(|(lhs, rhs)| has_high_entropy_const_operand(lhs, rhs))
+            {
+                if is_synthetic_pass_inst(context, inst) {
+                    pass_hi_const.push(inst);
+                } else {
+                    user_hi_const.push(inst);
+                }
+            } else {
+                other.push(inst);
+            }
+        }
+        user_hi_const.shuffle(rng);
+        pass_hi_const.shuffle(rng);
+        other.shuffle(rng);
+        user_hi_const.extend(pass_hi_const);
+        user_hi_const.extend(other);
+        let targets = user_hi_const;
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
@@ -164,7 +188,43 @@ fn integer_operands(inst: InstructionValue<'_>) -> Result<(IntValue<'_>, IntValu
     }
 }
 
-fn synthesize(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
+pub(crate) fn has_high_entropy_const_operand(lhs: IntValue<'_>, rhs: IntValue<'_>) -> bool {
+    let width = lhs.get_type().get_bit_width();
+    if !matches!(width, 32 | 64) {
+        return false;
+    }
+    matches!(
+        (
+            lhs.get_zero_extended_constant(),
+            rhs.get_zero_extended_constant(),
+        ),
+        (None, Some(bits)) | (Some(bits), None)
+            if super::constant_blinding::is_high_entropy_literal(width, bits)
+    )
+}
+
+pub(super) fn is_synthetic_pass_inst(context: &Context, inst: InstructionValue<'_>) -> bool {
+    inst.get_metadata(context.get_kind_id(super::array_encoding::MARKER))
+        .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::gep_offset::MARKER))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::indirect_global::MARKER))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::opaque_predicates::COUPLED_MARKER))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::arg_encode::MARKER))
+            .is_some()
+}
+
+fn synthesize(
+    opcode: InstructionOpcode,
+    avoid_xor_recombine: bool,
+    rng: &mut impl RngExt,
+) -> [i64; 16] {
     let mut residual = match opcode {
         InstructionOpcode::Add => [0, 1, 1, 2],
         InstructionOpcode::Sub => [0, -1, 1, 0],
@@ -173,10 +233,17 @@ fn synthesize(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
         InstructionOpcode::Or => [0, 1, 1, 1],
         _ => unreachable!("MBA eligibility restricts the opcode"),
     };
-    let mut masks = FREE_MASKS;
-    masks.shuffle(rng);
     let mut coefficients = [0; 16];
-    for &mask in &masks[..3] {
+    let chosen: [u8; 3] = if avoid_xor_recombine {
+        let mut masks = FREE_MASKS_NO_XOR;
+        masks.shuffle(rng);
+        [masks[0], masks[1], masks[2]]
+    } else {
+        let mut masks = FREE_MASKS;
+        masks.shuffle(rng);
+        [masks[0], masks[1], masks[2]]
+    };
+    for &mask in &chosen {
         let coefficient = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
         coefficients[mask as usize] = coefficient;
         for (row, value) in residual.iter_mut().enumerate() {
@@ -319,9 +386,18 @@ fn substitute<'ctx>(
     rhs: IntValue<'ctx>,
     rng: &mut impl RngExt,
 ) -> Result<Option<usize>> {
-    let coefficients = synthesize(inst.get_opcode(), rng);
     let ty = lhs.get_type();
     let width = ty.get_bit_width();
+    let previous = inst.get_previous_instruction();
+    builder.position_before(&inst);
+    let (mba_lhs, mba_rhs, pre_mask_inst) =
+        match split_high_entropy_constant(builder, inst.get_opcode(), lhs, rhs, rng)? {
+            Some((nl, nr, pre)) => (nl, nr, Some(pre)),
+            None => (lhs, rhs, None),
+        };
+    let avoid_xor_recombine =
+        pre_mask_inst.is_some() && inst.get_opcode() == InstructionOpcode::Xor;
+    let coefficients = synthesize(inst.get_opcode(), avoid_xor_recombine, rng);
     let mut masks = [0u8; 7];
     let mut terms = 0;
     for (mask, &coefficient) in coefficients.iter().enumerate() {
@@ -334,13 +410,6 @@ fn substitute<'ctx>(
         }
     }
     masks[..terms].shuffle(rng);
-    let previous = inst.get_previous_instruction();
-    builder.position_before(&inst);
-    let (mba_lhs, mba_rhs, pre_mask_inst) =
-        match split_high_entropy_constant(builder, inst.get_opcode(), lhs, rhs, rng)? {
-            Some((nl, nr, pre)) => (nl, nr, Some(pre)),
-            None => (lhs, rhs, None),
-        };
     let mut cache = [None; 16];
     cache[10] = Some(mba_rhs);
     cache[12] = Some(mba_lhs);
@@ -444,21 +513,30 @@ mod tests {
         for seed in 0..128 {
             let mut rng = StdRng::seed_from_u64(seed);
             for (name, opcode) in OPERATIONS {
-                let coefficients = synthesize(opcode, &mut rng);
-                for x in 0..=1 {
-                    for y in 0..=1 {
-                        let row = 2 * x + y;
-                        let actual: i64 = coefficients
-                            .iter()
-                            .enumerate()
-                            .map(|(mask, coefficient)| coefficient * ((mask >> row) & 1) as i64)
-                            .sum();
-                        let oracle = if name == "sub" {
-                            x as i64 - y as i64
-                        } else {
-                            expected(name, x as u128, y as u128) as i64
-                        };
-                        assert_eq!(actual, oracle, "{name}, row {row}, seed {seed}");
+                for avoid_xor in [false, true] {
+                    let coefficients = synthesize(opcode, avoid_xor, &mut rng);
+                    if avoid_xor {
+                        assert_eq!(coefficients[6], 0, "{name} seed {seed}");
+                        assert_eq!(coefficients[9], 0, "{name} seed {seed}");
+                    }
+                    for x in 0..=1 {
+                        for y in 0..=1 {
+                            let row = 2 * x + y;
+                            let actual: i64 = coefficients
+                                .iter()
+                                .enumerate()
+                                .map(|(mask, coefficient)| coefficient * ((mask >> row) & 1) as i64)
+                                .sum();
+                            let oracle = if name == "sub" {
+                                x as i64 - y as i64
+                            } else {
+                                expected(name, x as u128, y as u128) as i64
+                            };
+                            assert_eq!(
+                                actual, oracle,
+                                "{name}, avoid_xor={avoid_xor}, row {row}, seed {seed}"
+                            );
+                        }
                     }
                 }
             }
@@ -844,6 +922,67 @@ mod tests {
                 }
                 for &x in &[0u64, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
                     assert_eq!(obf64.call(x), ref64.call(x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn user_high_entropy_constants_outrank_synthetic_pass_ops_and_avoid_xor_recombine() {
+        let ir = r#"
+            define i32 @packed_user_consts(i32 noundef %x, i32 noundef %y) {
+                %s0 = xor i32 %x, 305419896, !lyra.arg_encode !0
+                %s1 = xor i32 %y, 1985229328, !lyra.arg_encode !0
+                %s2 = xor i32 %s0, 2271560481, !lyra.array_encode !0
+                %s3 = add i32 %s1, 1432778632, !lyra.array_encode !0
+                %s4 = xor i32 %s2, 16909060, !lyra.opaque_coupled !0
+                %s5 = xor i32 %s3, 84281096, !lyra.gep_offset !0
+                %u0 = xor i32 %s4, 1992598505
+                %u1 = xor i32 %s5, 1285425747
+                %u2 = xor i32 %u0, 1387696359
+                %u3 = add i32 %u1, %u2
+                ret i32 %u3
+            }
+            !0 = !{}
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_eng = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for use_nonlinear in [false, true] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            if use_nonlinear {
+                super::super::nonlinear_mba::apply(&context, &mut obf_mod).unwrap();
+            } else {
+                transform(&context, &mut obf_mod, &mut StdRng::seed_from_u64(42), None).unwrap();
+            }
+            obf_mod.verify().unwrap();
+            let text = obf_mod.print_to_string().to_string();
+            for lit in ["1992598505", "1285425747", "1387696359"] {
+                assert!(
+                    !text.contains(lit),
+                    "user literal {lit} should outrank synthetic pass ops (nonlinear={use_nonlinear})"
+                );
+            }
+            let obf_eng = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type Fn32 = unsafe extern "C" fn(u32, u32) -> u32;
+                let r = plain_eng
+                    .get_function::<Fn32>("packed_user_consts")
+                    .unwrap();
+                let o = obf_eng.get_function::<Fn32>("packed_user_consts").unwrap();
+                for &(a, b) in &[
+                    (0u32, 0u32),
+                    (1, 2),
+                    (0xdead_beef, 0x1234_5678),
+                    (u32::MAX, 7),
+                ] {
+                    assert_eq!(o.call(a, b), r.call(a, b));
                 }
             }
         }
