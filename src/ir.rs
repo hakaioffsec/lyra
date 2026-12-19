@@ -1727,17 +1727,85 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // 8. Argument/return encoding.
-    run_grouped(
-        obfuscator,
-        &layers,
-        &order,
-        |p| p.arg_encode.then_some(p.arg_pack),
-        |obf, &pack| {
-            obf.apply_arg_encode(pack)
-                .context("Argument/return encoding failed")
-        },
-    )?;
+    // 8. Argument/return encoding (re-adopt functions replaced by --arg-pack
+    //    into their owning layer so downstream passes and --opaque-symbols still
+    //    see the packed replacement).
+    {
+        let mut groups: Vec<(bool, Vec<usize>)> = Vec::new();
+        for &idx in &order {
+            if layers[idx].0.arg_encode {
+                let key = layers[idx].0.arg_pack;
+                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                    indices.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
+        }
+        for (pack, indices) in groups {
+            let before_live = live_defined_functions(&obfuscator.module);
+            let mut active = HashSet::new();
+            let mut name_to_owner: std::collections::HashMap<Vec<u8>, (usize, LLVMValueRef)> =
+                std::collections::HashMap::new();
+            for &idx in &indices {
+                for &fn_ref in &layers[idx].1 {
+                    if before_live.contains(&fn_ref) {
+                        active.insert(fn_ref);
+                    }
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            if pack {
+                for function in obfuscator.module.get_functions() {
+                    if function.count_basic_blocks() == 0 {
+                        continue;
+                    }
+                    let fn_ref = function.as_value_ref();
+                    if !active.contains(&fn_ref) {
+                        continue;
+                    }
+                    if let Some(&owner) = indices.iter().find(|&&i| layers[i].1.contains(&fn_ref)) {
+                        name_to_owner
+                            .insert(function.get_name().to_bytes().to_vec(), (owner, fn_ref));
+                    }
+                }
+            }
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            obfuscator
+                .apply_arg_encode(pack)
+                .context("Argument/return encoding failed")?;
+            drop(guard);
+            if pack {
+                let after_live = live_defined_functions(&obfuscator.module);
+                for &idx in &indices {
+                    layers[idx].1.retain(|fn_ref| after_live.contains(fn_ref));
+                }
+                for function in obfuscator.module.get_functions() {
+                    if function.count_basic_blocks() == 0 {
+                        continue;
+                    }
+                    let new_ref = function.as_value_ref();
+                    if before_live.contains(&new_ref) || is_internal_synthesized(&function) {
+                        continue;
+                    }
+                    if let Some(&(owner, old_ref)) =
+                        name_to_owner.get(function.get_name().to_bytes())
+                    {
+                        layers[owner].1.insert(new_ref);
+                        for entry in &mut active_annotated {
+                            if entry.fn_ref == old_ref {
+                                entry.fn_ref = new_ref;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 9. Block outlining (per-layer so outlined helpers inherit their layer).
     run_per_layer(
@@ -1897,17 +1965,51 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // 20. Opaque symbols (runs once at the very end across all selected layers).
-    run_grouped(
-        obfuscator,
-        &layers,
-        &order,
-        |p| p.opaque_symbols.then_some(()),
-        |obf, _| {
-            obf.apply_opaque_symbols()
-                .context("Opaque symbol naming failed")
-        },
-    )?;
+    // 20. Opaque symbols (runs once at the very end across all selected layers
+    //     plus Lyra-synthesized runtime helpers so `__lyra_*` names never leak).
+    {
+        let live = live_defined_functions(&obfuscator.module);
+        let mut active = HashSet::new();
+        for &idx in &order {
+            if layers[idx].0.opaque_symbols {
+                for &fn_ref in &layers[idx].1 {
+                    if live.contains(&fn_ref) {
+                        active.insert(fn_ref);
+                    }
+                }
+            }
+        }
+        if !active.is_empty() {
+            for function in obfuscator.module.get_functions() {
+                if function.count_basic_blocks() == 0 {
+                    continue;
+                }
+                if function
+                    .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+                    .is_some()
+                {
+                    continue;
+                }
+                let is_runtime = function
+                    .get_string_attribute(AttributeLoc::Function, "lyra.runtime")
+                    .is_some()
+                    || function.get_name().to_str().is_ok_and(|name| {
+                        name.starts_with("__lyra_")
+                            || name.starts_with("lyra_decrypt_strings_stub_")
+                    });
+                if is_runtime {
+                    active.insert(function.as_value_ref());
+                }
+            }
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            obfuscator
+                .apply_opaque_symbols()
+                .context("Opaque symbol naming failed")?;
+            drop(guard);
+        }
+    }
 
     // 21. Source-annotation diagnostics & strict enforcement.
     for entry in &active_annotated {
@@ -2958,5 +3060,69 @@ entry:
         ])
         .unwrap();
         assert!(bad_args.passes.resolve_profile(None).is_err());
+    }
+
+    #[test]
+    fn tier42_layered_opaque_symbols_renames_lyra_runtime_helpers_without_touching_excluded() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("in.ll");
+        let output = dir.path().join("out.ll");
+        let source = r#"
+target triple = "x86_64-unknown-linux-gnu"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+@secret = private constant [20 x i8] c"LYRA_LAYERED_SECRET\00", align 1
+declare i32 @puts(ptr readonly captures(none)) nounwind
+
+define internal i32 @excluded_helper(i32 %x) "lyra.no_obfuscate" {
+entry:
+  %r = add i32 %x, 99
+  ret i32 %r
+}
+
+define internal i32 @pack_target(i32 noundef %a, i32 noundef %b) {
+entry:
+  call void asm sideeffect "/* lyra.attr:pass=arg-encode,pass=arg-pack,pass=opaque-symbols */", ""()
+  %m = mul i32 %a, 7
+  %s = add i32 %m, %b
+  ret i32 %s
+}
+
+define i32 @annotated_entry(i32 %x) {
+entry:
+  call void asm sideeffect "/* lyra.attr:pass=string-enc,pass=string-stack,pass=arg-encode,pass=arg-pack,pass=opaque-symbols */", ""()
+  %p = call i32 @puts(ptr @secret)
+  %k = call i32 @pack_target(i32 noundef %x, i32 noundef 13)
+  %h = call i32 @excluded_helper(i32 %x)
+  %t = add i32 %p, %k
+  %out = add i32 %t, %h
+  ret i32 %out
+}
+"#;
+        fs::write(&input, source).unwrap();
+        let args = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        process_file(&input, &output, &args.passes, false).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap();
+        assert!(
+            !out_ir.contains("__lyra_stack_dec_") && !out_ir.contains("__lyra_stack_zero_"),
+            "layered --opaque-symbols must rename synthesized __lyra_stack_* helpers:\n{out_ir}"
+        );
+        assert!(
+            !out_ir.contains("@pack_target("),
+            "layered --arg-pack replacement must be re-adopted and renamed by --opaque-symbols:\n{out_ir}"
+        );
+        assert!(
+            out_ir.contains("define internal i32 @excluded_helper("),
+            "user lyra.no_obfuscate helper name must remain preserved:\n{out_ir}"
+        );
     }
 }

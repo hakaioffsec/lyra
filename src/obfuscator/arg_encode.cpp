@@ -8,6 +8,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -130,11 +131,61 @@ bool hasBlockedRetAttr(const AttributeSet &Attrs) {
          Attrs.hasAttribute(Attribute::Range);
 }
 
+bool supportedBarrierTarget(const Module &M) {
+  StringRef Arch = M.getTargetTriple().getArchName();
+  return Arch == "x86_64" || Arch == "aarch64" || Arch == "arm64";
+}
+
+Value *emitVmAwareKey(IRBuilder<> &B, IntegerType *ITy, uint64_t Bits,
+                      uint64_t &Seed, const Function *ParentFn,
+                      bool CanBarrier, uint64_t &InstsAdded,
+                      const char *OpaqueName, const char *DecodeName) {
+  if (!CanBarrier || !ParentFn || !ParentFn->hasFnAttribute("lyra.vm"))
+    return ConstantInt::get(ITy, Bits);
+  unsigned Width = ITy->getBitWidth();
+  uint64_t Mask = widthMask(Width);
+  Bits &= Mask;
+  uint64_t XMask = nextRandom(Seed) & Mask;
+  if (XMask == 0 || XMask == Bits)
+    XMask = (XMask + 1) & Mask;
+  if (XMask == 0)
+    XMask = 1;
+  uint64_t AMask = nextRandom(Seed) & Mask;
+  if (AMask == 0)
+    AMask = 1;
+  uint64_t Enc = ((Bits ^ XMask) - AMask) & Mask;
+  FunctionType *BarrierTy = FunctionType::get(ITy, {ITy}, false);
+  InlineAsm *Barrier =
+      InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
+  CallInst *Opaque = B.CreateCall(BarrierTy, Barrier,
+                                  {ConstantInt::get(ITy, Enc)}, OpaqueName);
+  Opaque->setDoesNotAccessMemory();
+  Opaque->setDoesNotThrow();
+  Opaque->addFnAttr(Attribute::WillReturn);
+  Value *Added = B.CreateAdd(Opaque, ConstantInt::get(ITy, AMask), "lyra.arg.ka");
+  Value *Decoded = B.CreateXor(Added, ConstantInt::get(ITy, XMask), DecodeName);
+  InstsAdded += 3;
+  return Decoded;
+}
+
+bool hasExceptionHandling(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<InvokeInst>(I) || isa<LandingPadInst>(I) ||
+          isa<CleanupPadInst>(I) || isa<CatchPadInst>(I) ||
+          isa<CatchSwitchInst>(I) || isa<ResumeInst>(I) ||
+          isa<CatchReturnInst>(I) || isa<CleanupReturnInst>(I))
+        return true;
+    }
+  }
+  return false;
+}
+
 bool unsafeFunction(const Function &F) {
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
-      F.hasSection() || F.hasGC() || F.hasPersonalityFn() || F.isVarArg() ||
+      F.hasSection() || F.hasGC() || hasExceptionHandling(F) || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
-      F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.runtime") ||
+      F.hasFnAttribute("lyra.runtime") ||
       F.hasFnAttribute("lyra.arg_encode") || F.hasFnAttribute("thunk"))
     return true;
   if (F.getCallingConv() != CallingConv::C &&
@@ -243,7 +294,9 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     bool HasPack = false;
     unsigned PackIdxA = 0;
     unsigned PackIdxB = 0;
-    if (EnablePack != 0) {
+    // Never splice/clone a `lyra.vm` callee for parameter packing because its
+    // private handler table holds BlockAddress constants bound to `F`.
+    if (EnablePack != 0 && !F.hasFnAttribute("lyra.vm")) {
       SmallVector<unsigned, 4> PackCandidates;
       for (Argument &Arg : F.args()) {
         unsigned Idx = Arg.getArgNo();
@@ -344,6 +397,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
   }
 
   LLVMContext &ModCtx = M->getContext();
+  bool CanBarrier = supportedBarrierTarget(*M);
   unsigned ArgEncMDKind = ModCtx.getMDKindID("lyra.arg_encode");
   MDNode *ArgEncMD = MDNode::get(ModCtx, {});
   auto MarkArgEnc = [&](Value *V) -> Value * {
@@ -383,6 +437,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       NewF->setDLLStorageClass(OldF.getDLLStorageClass());
       NewF->setDSOLocal(OldF.isDSOLocal());
       NewF->setUnnamedAddr(OldF.getUnnamedAddr());
+      if (OldF.hasPersonalityFn())
+        NewF->setPersonalityFn(OldF.getPersonalityFn());
       NewF->setSubprogram(OldF.getSubprogram());
       OldF.setSubprogram(nullptr);
 
@@ -448,10 +504,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
             Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl"));
         Value *Combined =
             MarkArgEnc(CallB.CreateOr(Lo64, HiShl, "lyra.pack.or"));
-        Value *Mul = MarkArgEnc(CallB.CreateMul(
-            Combined, ConstantInt::get(I64Ty, PackKey.Mul), "lyra.pack.enc.mul"));
-        Value *Enc = MarkArgEnc(CallB.CreateXor(
-            Mul, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.enc"));
+        Value *PackMulK = emitVmAwareKey(
+            CallB, I64Ty, PackKey.Mul, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.pack.km.op", "lyra.pack.km");
+        Value *PackXorK = emitVmAwareKey(
+            CallB, I64Ty, PackKey.Xor, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.pack.kx.op", "lyra.pack.kx");
+        Value *Mul =
+            MarkArgEnc(CallB.CreateMul(Combined, PackMulK, "lyra.pack.enc.mul"));
+        Value *Enc =
+            MarkArgEnc(CallB.CreateXor(Mul, PackXorK, "lyra.pack.enc"));
 
         SmallVector<Value *, 8> NewArgs;
         const AttributeList &OldCallAL = CI->getAttributes();
@@ -511,10 +573,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       SmallVector<Use *, 16> OrigUses;
       for (Use &U : Arg->uses())
         OrigUses.push_back(&U);
-      Value *XorVal = MarkArgEnc(EntryB.CreateXor(
-          Arg, ConstantInt::get(ITy, Key.Xor), "lyra.arg.dec.xor"));
-      Value *DecVal = MarkArgEnc(EntryB.CreateMul(
-          XorVal, ConstantInt::get(ITy, Key.MulInv), "lyra.arg.dec"));
+      Value *DecXorK = emitVmAwareKey(
+          EntryB, ITy, Key.Xor, Seed, &F, CanBarrier, Stats->instructions_added,
+          "lyra.arg.dkx.op", "lyra.arg.dkx");
+      Value *DecMulK = emitVmAwareKey(
+          EntryB, ITy, Key.MulInv, Seed, &F, CanBarrier,
+          Stats->instructions_added, "lyra.arg.dkm.op", "lyra.arg.dkm");
+      Value *XorVal =
+          MarkArgEnc(EntryB.CreateXor(Arg, DecXorK, "lyra.arg.dec.xor"));
+      Value *DecVal =
+          MarkArgEnc(EntryB.CreateMul(XorVal, DecMulK, "lyra.arg.dec"));
       for (Use *U : OrigUses)
         U->set(DecVal);
       Stats->instructions_added += 2;
@@ -529,10 +597,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         const AffineKey &Key = Entry.second;
         Value *OrigArg = CI->getArgOperand(Idx);
         auto *ITy = cast<IntegerType>(OrigArg->getType());
-        Value *MulVal = MarkArgEnc(CallB.CreateMul(
-            OrigArg, ConstantInt::get(ITy, Key.Mul), "lyra.arg.enc.mul"));
-        Value *EncVal = MarkArgEnc(CallB.CreateXor(
-            MulVal, ConstantInt::get(ITy, Key.Xor), "lyra.arg.enc"));
+        Value *EncMulK = emitVmAwareKey(
+            CallB, ITy, Key.Mul, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.arg.ekm.op", "lyra.arg.ekm");
+        Value *EncXorK = emitVmAwareKey(
+            CallB, ITy, Key.Xor, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.arg.ekx.op", "lyra.arg.ekx");
+        Value *MulVal =
+            MarkArgEnc(CallB.CreateMul(OrigArg, EncMulK, "lyra.arg.enc.mul"));
+        Value *EncVal =
+            MarkArgEnc(CallB.CreateXor(MulVal, EncXorK, "lyra.arg.enc"));
         CI->setArgOperand(Idx, EncVal);
         Stats->instructions_added += 2;
       }
@@ -551,10 +625,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         for (Use &U : CI->uses())
           OrigUses.push_back(&U);
         IRBuilder<> AfterB(CI->getNextNode());
-        Value *XorVal = MarkArgEnc(AfterB.CreateXor(
-            CI, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.dec.xor"));
-        Value *DecVal = MarkArgEnc(AfterB.CreateMul(
-            XorVal, ConstantInt::get(RetTy, RetKey.MulInv), "lyra.ret.dec"));
+        Value *RetDecXorK = emitVmAwareKey(
+            AfterB, RetTy, RetKey.Xor, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.ret.dkx.op", "lyra.ret.dkx");
+        Value *RetDecMulK = emitVmAwareKey(
+            AfterB, RetTy, RetKey.MulInv, Seed, CI->getFunction(), CanBarrier,
+            Stats->instructions_added, "lyra.ret.dkm.op", "lyra.ret.dkm");
+        Value *XorVal =
+            MarkArgEnc(AfterB.CreateXor(CI, RetDecXorK, "lyra.ret.dec.xor"));
+        Value *DecVal =
+            MarkArgEnc(AfterB.CreateMul(XorVal, RetDecMulK, "lyra.ret.dec"));
         for (Use *U : OrigUses)
           U->set(DecVal);
         Stats->instructions_added += 2;
@@ -564,10 +644,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       for (ReturnInst *RI : P.Returns) {
         IRBuilder<> RetB(RI);
         Value *OrigRet = RI->getReturnValue();
-        Value *MulVal = MarkArgEnc(RetB.CreateMul(
-            OrigRet, ConstantInt::get(RetTy, RetKey.Mul), "lyra.ret.enc.mul"));
-        Value *EncVal = MarkArgEnc(RetB.CreateXor(
-            MulVal, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.enc"));
+        Value *RetEncMulK = emitVmAwareKey(
+            RetB, RetTy, RetKey.Mul, Seed, &F, CanBarrier,
+            Stats->instructions_added, "lyra.ret.ekm.op", "lyra.ret.ekm");
+        Value *RetEncXorK = emitVmAwareKey(
+            RetB, RetTy, RetKey.Xor, Seed, &F, CanBarrier,
+            Stats->instructions_added, "lyra.ret.ekx.op", "lyra.ret.ekx");
+        Value *MulVal =
+            MarkArgEnc(RetB.CreateMul(OrigRet, RetEncMulK, "lyra.ret.enc.mul"));
+        Value *EncVal =
+            MarkArgEnc(RetB.CreateXor(MulVal, RetEncXorK, "lyra.ret.enc"));
         RI->setOperand(0, EncVal);
         Stats->instructions_added += 2;
       }

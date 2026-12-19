@@ -11249,4 +11249,180 @@ entry:
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
+
+    #[test]
+    fn tier42_vm_code_size_shared_epilogue_and_additive_shl_select_parity() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @multi_ret_add_shl_sel(i64 %a, i64 %b, i32 %n) nounwind {
+entry:
+  %sum = add i64 %a, %b
+  %sh1 = shl i64 %sum, 5
+  %sh2 = add i64 %sh1, %a
+  %cond = icmp sgt i32 %n, 0
+  %sel = select i1 %cond, i64 %sh2, i64 %sum
+  %mix = xor i64 %sel, %b
+  %fast = icmp eq i32 %n, 0
+  br i1 %fast, label %ret_fast, label %loop.pre
+
+ret_fast:
+  %r0 = add i64 %mix, 1234567
+  ret i64 %r0
+
+loop.pre:
+  %lim = and i32 %n, 15
+  %zero = icmp eq i32 %lim, 0
+  br i1 %zero, label %ret_alt, label %loop
+
+ret_alt:
+  %r1 = xor i64 %mix, 987654321
+  ret i64 %r1
+
+loop:
+  %i = phi i32 [ 0, %loop.pre ], [ %ni, %loop ]
+  %acc = phi i64 [ %mix, %loop.pre ], [ %nacc, %loop ]
+  %p0 = add i64 %acc, %a
+  %p1 = shl i64 %p0, 3
+  %p2 = add i64 %p1, %b
+  %bit = and i64 %p2, 1
+  %is_odd = icmp ne i64 %bit, 0
+  %alt = xor i64 %p2, 7331
+  %nacc = select i1 %is_odd, i64 %p2, i64 %alt
+  %ni = add i32 %i, 1
+  %done = icmp eq i32 %ni, %lim
+  br i1 %done, label %ret_loop, label %loop
+
+ret_loop:
+  %r2 = sub i64 %nacc, %a
+  ret i64 %r2
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_budget(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            obf.verify().unwrap();
+
+            let fn_ir = obf
+                .get_function("multi_ret_add_shl_sel")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            // Shared return epilogue deduplicates tag verification and pool wipe across 3 returns.
+            assert!(
+                fn_ir.contains("vm.ret.epilogue:"),
+                "expected shared vm.ret.epilogue block:\n{fn_ir}"
+            );
+            assert_eq!(
+                fn_ir.matches("%vm.ret.tag = xor ").count(),
+                1,
+                "expected exactly one shared vm.ret.tag fold across multiple returns:\n{fn_ir}"
+            );
+            // Hoisted DispatchCommitMask64 is computed once in vm.dispatch instead of per handler.
+            assert_eq!(
+                fn_ir.matches("%vm.disp.cb64 = xor ").count(),
+                1,
+                "expected single hoisted vm.disp.cb64 in vm.dispatch:\n{fn_ir}"
+            );
+            // Additive select preserves additive shares (vm.aff.sel + vm.aff.sel.b).
+            assert!(
+                fn_ir.contains("vm.aff.sel") && fn_ir.contains("vm.aff.sel.b"),
+                "expected additive-domain select shares:\n{fn_ir}"
+            );
+            // Out-of-loop 64-bit A2B uses compact vm.a2b.loop instead of full 6-stage unroll.
+            assert!(
+                fn_ir.contains("vm.a2b.loop"),
+                "expected compact out-of-loop vm.a2b.loop:\n{fn_ir}"
+            );
+
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(i64, i64, i32) -> i64;
+                let rf = plain_eng
+                    .get_function::<FnTy>("multi_ret_add_shl_sel")
+                    .unwrap();
+                let of = obf_eng
+                    .get_function::<FnTy>("multi_ret_add_shl_sel")
+                    .unwrap();
+                for (a, b, n) in [
+                    (0, 0, 0),
+                    (1, 2, 0),
+                    (1, 2, 16),
+                    (-1, 0x1234_5678_9abc_def0, 1),
+                    (0x7fff_ffff_ffff_ffff, -42, 7),
+                    (i64::MIN, i64::MAX, -5),
+                    (0x55aa_55aa_55aa_55aa, 0x0f0f_0f0f_0f0f_0f0f, 15),
+                ] {
+                    assert_eq!(
+                        of.call(a, b, n),
+                        rf.call(a, b, n),
+                        "seed={seed} a={a:#x} b={b:#x} n={n}"
+                    );
+                }
+            }
+        }
+
+        // Cross-target object lowering across Linux x86-64, Linux ARM64, and Windows MSVC.
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 1, "{triple_str}");
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
 }

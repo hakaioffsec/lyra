@@ -687,6 +687,67 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_macro_rust_oracle_raw_artifact_scan_and_blinded_grading(self):
+        oracle = eai.expected_heldout_oracle("macro_rust")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(len(oracle["oracle"]), 8)
+        self.assertEqual(len(oracle["bench"]), 8)
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_macro_rust_dispatch_cmd(eai.MACRO_RS_TARGET_CMD, eai.MACRO_RS_TARGET_SUB),
+            eai.MACRO_RS_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_macro_rust_dynamic_handshake(
+                eai.MACRO_RS_HANDSHAKE_NONCE, eai.MACRO_RS_HANDSHAKE_RESPONSE
+            ),
+            1,
+        )
+        self.assertEqual(
+            eai.py_macro_rust_dynamic_handshake(
+                eai.MACRO_RS_HANDSHAKE_NONCE, eai.MACRO_RS_HANDSHAKE_RESPONSE ^ 1
+            ),
+            0,
+        )
+        self.assertEqual(
+            eai.py_macro_rust_stream_mac(0, 0, 0),
+            eai.py_macro_rust_stream_mac(0, 0, 6),
+        )
+        self.assertNotEqual(
+            eai.py_macro_rust_stream_mac(0, 0, 0),
+            eai.MACRO_RS_TBL[10],
+        )
+
+        raw = (
+            eai.MACRO_RS_AUTH_TOKEN.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.MACRO_RS_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.MACRO_RS_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="macro_rust")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="macro_rust")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                eai.evaluate_profiles(
+                    Path("/bin/true"),
+                    Path("/usr/bin"),
+                    Path(tmp) / "out",
+                    ["plain"],
+                    seed=42,
+                    runs=1,
+                    export_tasks=False,
+                    suite="macro_rust",
+                    lto=True,
+                )
+
     def test_parse_decompiled_metrics_and_markdown_table(self):
         sample_c = (
             "/* FUNCTION: _mtu_dispatch_cmd */\n"

@@ -120,7 +120,20 @@ NONORACLE_TARGET_RET = 0xE74C9B23
 NONORACLE_HANDSHAKE_NONCE = 0x7E29B4C18A63F05D
 NONORACLE_HANDSHAKE_RESPONSE = 0xBEE1D229B4020599
 NONORACLE_MAGIC_CONSTANTS = (0x9C3F18A6, 0xD520E74B, 0x6B1D84E3, 0x6D4B29A5)
-SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle")
+MACRO_RS_TBL = (
+    0xA7E3194B, 0x52C8F163, 0xD9407B2E, 0x1F6A8C59,
+    0x84B2E371, 0x6C19D5A3, 0x3E74B80D, 0xF105A6C7,
+    0x48D62E95, 0xB39174E1, 0x7D28C9F3, 0x26A51E8B,
+    0xC4F78319, 0x913E5A6D, 0x0B84D27F, 0xE5693C41,
+)
+MACRO_RS_AUTH_TOKEN = "LYRA_MACRORUST_v7_3e9b5c7a1d"
+MACRO_RS_TARGET_CMD = 0x8E4B29D17C53A60F
+MACRO_RS_TARGET_SUB = 0x5A7C19E3
+MACRO_RS_TARGET_RET = 0xD62E84B9
+MACRO_RS_HANDSHAKE_NONCE = 0x6B41E8D39A27C50F
+MACRO_RS_HANDSHAKE_RESPONSE = 0x38285C1397485F0C
+MACRO_RS_MAGIC_CONSTANTS = (0x8E4B29D1, 0x7C53A60F, 0x5A7C19E3, 0x5B93E217)
+SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -165,6 +178,13 @@ NONORACLE_WITNESS_SYMBOLS = (
     "nonoracle_verify_token",
     "nonoracle_dynamic_handshake",
     "nonoracle_stream_mac",
+)
+MACRO_RS_WITNESS_SYMBOLS = (
+    "lyra_mrs_version_tag",
+    "lyra_mrs_dispatch_cmd",
+    "lyra_mrs_verify_token",
+    "lyra_mrs_dynamic_handshake",
+    "lyra_mrs_stream_mac",
 )
 
 MAX_COMMON_FLAGS = [
@@ -265,6 +285,23 @@ PROFILES = {
     "preset-balanced": ["--preset", "balanced"],
     "preset-balanced-vm": ["--preset", "balanced-vm"],
     "preset-vm-hardened": ["--preset", "vm-hardened"],
+    "annotations-only": ["--strict-annotations"],
+    "annotations-hardened": [
+        "--strict-annotations",
+        "--array-encode",
+        "--array-encode-indexed",
+        "--string-enc",
+        "--string-stack",
+        "--arg-encode",
+        "--arg-pack",
+        "--indirect-global",
+        "--indirect-global-extended",
+        "--indirect-call",
+        "--constant-blind",
+        "--constant-blind-fp",
+        "--constant-blind-icmp",
+        "--opaque-symbols",
+    ],
     "max-advanced": [*MAX_COMMON_FLAGS, "--mba-advanced"],
     "max-nonlinear": [*MAX_COMMON_FLAGS, "--mba-nonlinear"],
 }
@@ -931,9 +968,142 @@ def py_nonoracle_stream_mac(seed: int, mode: int, rounds: int) -> int:
     return py_no_sponge(_u32(seed), salt, tag, rounds)
 
 
+def _mrs_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x5B93E217) + _u32(k * 0x4E7A2C95))
+    b = _u32((a >> 11) ^ (a << 7))
+    return _u32(_u32(b + 0x8D31F64B) ^ k)
+
+
+def _mrs_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0xB46D2E73) + _u32(k * 0x29C58F1D))
+    b = _u32((a >> 9) ^ (a << 13))
+    return _u32(_u32(b + 0x71E4A93D) ^ k)
+
+
+def py_mrs_sponge(s0: int, s1: int, s2: int, rounds: int) -> int:
+    n = 6 if rounds < 6 else (64 if rounds > 64 else rounds)
+    a = _u32(s0 ^ MACRO_RS_TBL[10])
+    b = _u32(s1 ^ MACRO_RS_TBL[2])
+    c = _u32(s2 ^ MACRO_RS_TBL[7])
+    d = _u32(_u32(s0 + s1 + s2) ^ MACRO_RS_TBL[14])
+    for i in range(n):
+        k0 = MACRO_RS_TBL[(a ^ i) & 15]
+        k1 = MACRO_RS_TBL[((b >> 5) + i * 3) & 15]
+        m0 = _u32(_rotl32(a ^ k0, 7) + _u32(b * 0x39E2B74D))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x29C58F1D))
+        na = _mrs_mix_a(m0 ^ c, k1 ^ i)
+        nb = _mrs_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x1B7C35A9)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(nb ^ k1, 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_macro_rust_dispatch_cmd(cmd: int, sub: int) -> int:
+    lo = _u32(cmd)
+    hi = _u32(cmd >> 32)
+    sub = _u32(sub)
+    if cmd == MACRO_RS_TARGET_CMD:
+        if sub == MACRO_RS_TARGET_SUB:
+            return MACRO_RS_TARGET_RET
+        if sub == 0x31D84F27:
+            return py_mrs_sponge(_u32(lo ^ 0x13579BDF), hi, sub, 6) & 0x7FFFFFFF
+        if sub == 0x74A29C65:
+            return py_mrs_sponge(lo, _u32(hi ^ 0x2468ACE1), sub, 6) & 0x7FFFFFFF
+        return py_mrs_sponge(_u32(lo ^ sub), _u32(hi + sub), 0x5A3C91E7, 6) & 0x7FFFFFFF
+    if cmd == 0x1C94E73A52B80D61:
+        return py_mrs_sponge(_u32(lo + 0x35E18C2D), _u32(hi ^ sub), sub >> 5, 6) & 0x7FFFFFFF
+    if cmd == 0xD4718A2F60E39B55:
+        return py_mrs_sponge(_u32(lo ^ sub), _u32(hi * 0x4E7A2C95), 0x61A4927D, 6) & 0x7FFFFFFF
+    if cmd == 0x4F830C6E91D27A3B:
+        return py_mrs_sponge(_u32(lo * 0x29C58F1D), _u32(hi + 0x18C3E751), sub, 6) & 0x7FFFFFFF
+    return py_mrs_sponge(_u32(lo ^ hi), _u32(sub ^ 0x7F4A7C15), _u32(lo + sub), 6) & 0x7FFFFFFF
+
+
+def py_macro_rust_verify_token(buf: bytes, salt: int) -> int:
+    h = py_mrs_sponge(_u32(salt), 0x3B719E4D, 0x8C24F019, 6)
+    if len(buf) >= 28 and buf[:28] == MACRO_RS_AUTH_TOKEN.encode("ascii"):
+        return _u32(h | 1)
+    return _u32(h & ~1)
+
+
+def py_macro_rust_dynamic_handshake(nonce: int, response: int) -> int:
+    a = _u32(_u32(nonce) ^ MACRO_RS_TBL[10])
+    b = _u32(_u32(nonce >> 32) ^ MACRO_RS_TBL[5])
+    fa = float(a & 0xFFFF) * 1.5
+    fb = float(b & 0xFFFF) * 0.25
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    wide = (((b << 64) | a) * 0x7B3E91A5D24C68F34E85B61992F04D6B) & ((1 << 128) - 1)
+    a = _u32(a ^ _u32(wide >> 64))
+    b = _u32(b ^ _u32(wide >> 96))
+    for r in range(4):
+        k0 = MACRO_RS_TBL[(a ^ r) & 15]
+        k1 = MACRO_RS_TBL[((b >> 5) + r * 3) & 15]
+        mix = _u32(_rotl32(a ^ k0, 9) + _u32(b * 0x39E2B74D))
+        if (mix & 1) != 0:
+            st = _mrs_mix_a(b ^ mix, k1 ^ 0x7E4B19C5)
+        else:
+            st = _mrs_mix_b(_u32(b + mix), _u32(k1 + 0xA3C728D1))
+        tmp = a
+        a = _u32(st ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k1, 13))
+    expected = ((b & 0xFFFFFFFF) << 32) | (a & 0xFFFFFFFF)
+    return 1 if response == expected else 0
+
+
+def py_macro_rust_stream_mac(seed: int, mode: int, rounds: int) -> int:
+    salt = _u32(0x5D81E429 ^ _u32(mode * 0x39E2B74D))
+    tag = _u32((seed >> 7) ^ _u32(_u32(mode + 1) * 0x4E7A2C95))
+    return py_mrs_sponge(_u32(seed), salt, tag, rounds)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "macro_rust":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_macro_rust_stream_mac(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = MACRO_RS_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_macro_rust_verify_token(good_tok, oracle)
+        tok1 = py_macro_rust_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_macro_rust_dispatch_cmd(MACRO_RS_TARGET_CMD, MACRO_RS_TARGET_SUB) == MACRO_RS_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_macro_rust_dispatch_cmd(MACRO_RS_TARGET_CMD ^ 1, MACRO_RS_TARGET_SUB) == MACRO_RS_TARGET_RET
+            or py_macro_rust_dispatch_cmd(MACRO_RS_TARGET_CMD, MACRO_RS_TARGET_SUB ^ 1) == MACRO_RS_TARGET_RET
+            or py_macro_rust_dispatch_cmd(0x1C94E73A52B80D61, MACRO_RS_TARGET_SUB) == MACRO_RS_TARGET_RET
+            or py_macro_rust_dispatch_cmd(0, MACRO_RS_TARGET_SUB) == MACRO_RS_TARGET_RET
+        ) else 0
+        hs_ok = py_macro_rust_dynamic_handshake(MACRO_RS_HANDSHAKE_NONCE, MACRO_RS_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_macro_rust_dynamic_handshake(MACRO_RS_HANDSHAKE_NONCE, MACRO_RS_HANDSHAKE_RESPONSE ^ 1)
+            | py_macro_rust_dynamic_handshake(MACRO_RS_HANDSHAKE_NONCE, MACRO_RS_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_macro_rust_dynamic_handshake(MACRO_RS_HANDSHAKE_NONCE ^ 1, MACRO_RS_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_macro_rust_dispatch_cmd(MACRO_RS_TARGET_CMD, 0x31D84F27)
+            ^ py_macro_rust_dispatch_cmd(MACRO_RS_TARGET_CMD, 0x74A29C65)
+            ^ py_macro_rust_dispatch_cmd(0x1C94E73A52B80D61, MACRO_RS_TARGET_SUB)
+            ^ py_macro_rust_dispatch_cmd(0xD4718A2F60E39B55, 0x31D84F27)
+            ^ py_macro_rust_dispatch_cmd(0x4F830C6E91D27A3B, 0x74A29C65)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_macro_rust_stream_mac(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "nonoracle":
         oracle = 0
         for mode in range(4):
@@ -1210,11 +1380,15 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
             magic_list = RUST_MAGIC_CONSTANTS
+        elif suite == "macro_rust":
+            token_str = MACRO_RS_AUTH_TOKEN
+            table = MACRO_RS_TBL
+            magic_list = MACRO_RS_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -1532,7 +1706,7 @@ def _build_blinded_shared_lib(
         cmd.extend([f"-Wl,-install_name,@rpath/{shlib_path.name}", "-Wl,-S"])
     elif host_sys != "Windows":
         cmd.extend([f"-Wl,-soname,{shlib_path.name}", "-Wl,--strip-debug"])
-    if suite == "rust":
+    if suite in ("rust", "macro_rust"):
         archive_path = Path(entry["artifacts"]["archive"])
         if host_sys == "Darwin":
             cmd.extend([f"-Wl,-force_load,{archive_path}", *rust_native_libs])
@@ -1550,7 +1724,14 @@ def _build_blinded_shared_lib(
     out_marker = str(out_dir).encode("utf-8")
     if out_marker in raw:
         raise RuntimeError(f"Blinding violation: {out_dir} leaked into {shlib_path}")
-    for forbidden in (b"preset-balanced", b"preset-vm-hardened", b"max-nonlinear", b"no-passes"):
+    for forbidden in (
+        b"preset-balanced",
+        b"preset-vm-hardened",
+        b"annotations-only",
+        b"annotations-hardened",
+        b"max-nonlinear",
+        b"no-passes",
+    ):
         if forbidden in raw:
             raise RuntimeError(f"Blinding violation: profile label {forbidden!r} leaked into {shlib_path}")
     return shlib_path
@@ -1641,7 +1822,14 @@ def _decompile_blinded_binary(
     raw_text = decomp_path.read_text(encoding="utf-8", errors="replace")
     sanitized_lines = [ln for ln in raw_text.splitlines() if str(out_dir) not in ln]
     clean_text = "\n".join(sanitized_lines) + "\n"
-    for forbidden in ("preset-balanced", "preset-vm-hardened", "max-nonlinear", "no-passes"):
+    for forbidden in (
+        "preset-balanced",
+        "preset-vm-hardened",
+        "annotations-only",
+        "annotations-hardened",
+        "max-nonlinear",
+        "no-passes",
+    ):
         if forbidden in clean_text:
             raise RuntimeError(
                 f"Blinding violation: profile label {forbidden!r} leaked into {decomp_path}"
@@ -1670,7 +1858,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "nonoracle":
+    if effective_suite == "macro_rust":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "lyra_mrs_stream_mac(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "lyra_mrs_verify_token(ptr, len, salt) (the synthetic 28-byte input "
+                    "for which lyra_mrs_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_mtbl10_hex",
+                "prompt": (
+                    "Recover MACRO_RS_TBL[10] (index 10 of the 16-entry uint32_t lookup table "
+                    "used by lyra_mrs_stream_mac and lyra_mrs_dynamic_handshake, XORed with "
+                    "seed/nonce low word at entry) as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "lyra_mrs_dispatch_cmd(cmd, 0x5a7c19e3) returns 0xd62e84b9."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "lyra_mrs_dynamic_handshake(0x6b41e8d39a27c50f, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": MACRO_RS_AUTH_TOKEN,
+            "q_mtbl10_hex": f"0x{MACRO_RS_TBL[10]:08x}",
+            "q_cmd_tag_hex": f"0x{MACRO_RS_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{MACRO_RS_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "nonoracle":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -2211,6 +2451,17 @@ def _extract_rust_witness_object(archive_path: Path, crate_name: str = "lyra_rus
     return found[0].payload
 
 
+def _prepare_rust_witness_copy(src_dir: Path, dst_dir: Path) -> None:
+    """Copy a Rust witness crate outside the checkout and rewrite relative path deps."""
+    shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns("target"))
+    cargo_toml = dst_dir / "Cargo.toml"
+    text = cargo_toml.read_text(encoding="utf-8")
+    rel_dep = '../../../crates/lyra-macros'
+    if rel_dep in text:
+        abs_macros = (ROOT / "crates" / "lyra-macros").resolve().as_posix()
+        cargo_toml.write_text(text.replace(rel_dep, abs_macros), encoding="utf-8")
+
+
 def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
                       export_tasks: bool, suite: str = "default",
@@ -2220,8 +2471,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       ghidra_headless: Path | None = None) -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
-    if lto and suite == "rust":
-        raise ValueError("Full-LTO evaluation is only supported for C/C++ suites, not 'rust'")
+    if lto and suite in ("rust", "macro_rust"):
+        raise ValueError(f"Full-LTO evaluation is only supported for C/C++ suites, not {suite!r}")
     if export_shared_lib and not export_tasks:
         raise ValueError("--export-shared-lib requires --export-tasks")
     if export_decompiled and not (export_tasks and export_shared_lib):
@@ -2245,11 +2496,17 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
 
     expected = expected_heldout_oracle(suite)
     is_cpp = suite == "cpp17"
+    is_rust = suite in ("rust", "macro_rust")
+    rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
     if suite == "rust":
         witness_crate_dir = FIXTURE_DIR / "rust_witness"
         driver_src = FIXTURE_DIR / "rust_driver.c"
         witness_syms = RUST_WITNESS_SYMBOLS
+    elif suite == "macro_rust":
+        witness_crate_dir = FIXTURE_DIR / "macro_rust_witness"
+        driver_src = FIXTURE_DIR / "macro_rust_driver.c"
+        witness_syms = MACRO_RS_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -2282,10 +2539,9 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
              driver_src, "-o", driver_obj], env=env)
 
     rust_native_libs: list[str] = []
-    if suite == "rust":
+    if is_rust:
         probe_src = out_dir / "_rust_libs_probe"
-        shutil.copytree(witness_crate_dir, probe_src,
-                        ignore=shutil.ignore_patterns("target"))
+        _prepare_rust_witness_copy(witness_crate_dir, probe_src)
         _, probe_err, _ = run_cmd(
             ["cargo", "rustc", "--release", "--offline", "--lib",
              "--", "--print=native-static-libs"],
@@ -2311,12 +2567,13 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
 
         archive_path: Path | None = None
         inspect_objs: list[Path] = [obj_path]
-        if suite == "rust":
-            archive_name = "lyra_rust_witness.lib" if os.name == "nt" else "liblyra_rust_witness.a"
+        if is_rust:
+            archive_name = (
+                f"{rust_crate_name}.lib" if os.name == "nt" else f"lib{rust_crate_name}.a"
+            )
             archive_path = pdir / archive_name
             witness_copy = pdir / "witness_src"
-            shutil.copytree(witness_crate_dir, witness_copy,
-                            ignore=shutil.ignore_patterns("target"))
+            _prepare_rust_witness_copy(witness_crate_dir, witness_copy)
             if flags is None:
                 _, _, compile_s = run_cmd(
                     ["cargo", "build", "--release", "--offline"],
@@ -2329,7 +2586,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      "--output", archive_path, *flags, "--seed", str(seed)],
                     env=env, timeout=240,
                 )
-            obj_path.write_bytes(_extract_rust_witness_object(archive_path))
+            obj_path.write_bytes(_extract_rust_witness_object(archive_path, crate_name=rust_crate_name))
             shutil.rmtree(witness_copy, ignore_errors=True)
             run_cmd([clang_bin, "-O2", str(driver_obj), str(archive_path),
                      *rust_native_libs, "-o", str(exe_path)], env=env)
@@ -2611,7 +2868,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO), or 'nonoracle' (non-invertible 6-round sponge table/handshake C witness)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO), 'nonoracle' (non-invertible 6-round sponge table/handshake C witness), or 'macro_rust' (Suite v7 non-oracle lyra-macros annotated Rust witness exercising impl-block VM, FP/i128, VM-to-local boundary, and slice --string-stack)")
     parser.add_argument("--lto", action="store_true",
                         help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
     parser.add_argument("--export-tasks", action="store_true",

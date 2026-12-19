@@ -20,11 +20,11 @@ Built-in presets compose additively with `--include-function`, `--exclude-functi
 |---|---|
 | `--import-obfuscate` + `--import-map SYMBOL=ANCHOR` | Resolve selected C imports at runtime through an explicitly named anchor provider. |
 | `--array-encode` (`--array-encode-indexed`) | Keep eligible constant local integer tables encoded; decode scalar reads and fixed-size copies, or apply physical permutation, barrier-blinded rolling keys, nonlinear 3-share keystreams, closed `select`-chosen groups, and consumer-coupled split-share fusion (`--array-encode-indexed`). |
-| `--string-enc` (`--string-lazy`, `--string-stack`, `--wide-string-global NAME`) | Encrypt eligible byte strings and explicitly selected UTF-16/UTF-32 globals; decrypt at startup, lazily with atomic caching (`--string-lazy`), or ephemerally onto the stack from permuted `.rodata` with normal and C++ EH unwind zero-on-exit (`--string-stack`). |
+| `--string-enc` (`--string-lazy`, `--string-stack`, `--wide-string-global NAME`) | Encrypt eligible byte strings and explicitly selected UTF-16/UTF-32 globals; decrypt at startup, lazily with atomic caching (`--string-lazy`), or ephemerally onto the stack from permuted `.rodata` with normal and C++ EH unwind zero-on-exit (`--string-stack`, including bounded non-escaping local readonly slice helpers, fixed integer vector loads, and same-base iterator bounds). |
 | `--virtualize` | Turn selected bounded functions into private per-function bytecode interpreted inside the original ABI. |
 | `--function-clone` | Split local calls between an original function and an MBA-diversified copy. |
 | `--function-merge` (`--function-merge-heterogeneous`) | Merge compatible non-address-taken local functions behind a seeded dispatcher (including heterogeneous parameter lists and `void`/non-`void` peers via typed union slots). |
-| `--arg-encode` (`--arg-pack`) | Bijectively encode scalar `i32`/`i64` parameters and returns across direct local calls (and pack narrow integer parameter pairs into encoded `i64` registers). |
+| `--arg-encode` (`--arg-pack`) | Bijectively encode scalar `i32`/`i64` parameters and returns across direct local calls — including calls across `lyra.vm` boundaries with barrier-blinded keys and non-throwing functions with unused EH personalities (packing narrow integer parameter pairs into encoded `i64` registers for non-VM callees). |
 | `--block-outline` | Outline eligible single-block or bounded acyclic multi-block regions into helper functions. |
 | `--block-duplicate` | Duplicate eligible multi-predecessor merge blocks across split incoming edges with bounded MBA diversification. |
 | `--opaque-predicates` (`--opaque-predicates-coupled`) | Guard branches with known-outcome arithmetic predicates (or live-parameter state-coupled guards through tied-register barriers). |
@@ -32,11 +32,11 @@ Built-in presets compose additively with `--include-function`, `--exclude-functi
 | `--shuffle-blocks` (`--shuffle-layout`) | Shuffle non-entry blocks (plus module function order and pure SSA DAG instruction scheduling). |
 | `--indirect-branch` | Route branches and bounded switches through block-address tables with encoded indices. |
 | `--indirect-global` (`--indirect-global-extended`) | Route local data references (plus PHI-edge and local-alias operands) through immutable pointer tables. |
-| `--indirect-call` | Load eligible local call targets from an encoded pointer table. |
+| `--indirect-call` | Load eligible local call targets from an encoded pointer table, including local calls made from `lyra.vm` functions while keeping Lyra runtime helpers direct. |
 | `--gep-offset` (`--gep-dynamic`) | Encode nonzero constant structure/array offsets (plus 1–2 dynamic scalar indices with decoded strides) while retaining the base pointer. |
 | `--mba` **or** `--mba-advanced` **or** `--mba-nonlinear` | Mutually exclusive penultimate MBA stage: fixed, seeded linear truth-table, or quadratic/cubic polynomial MBA. |
 | `--constant-blind` (`--constant-blind-fp`, `--constant-blind-icmp`) | Reconstruct selected integer literals via register barriers, scalar IEEE-754 `float`/`double` literals bit-exactly (`-fp`), and loop-free non-trivial constant equality checks, byte-slice checks up to 56 bytes, and switch cases via zero-libcall RSA-512 trapdoor point functions (`-icmp`). |
-| `--opaque-symbols` | Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers while preserving external/ABI exports. |
+| `--opaque-symbols` | Rename eligible internal/private functions, globals, aliases, Lyra-synthesized runtime helpers (including in layered v2/annotated pipelines), and Lyra block labels to neutral seeded identifiers while preserving external/ABI exports and `lyra.no_obfuscate` exclusions. |
 
 ## Virtualization details and modifiers
 

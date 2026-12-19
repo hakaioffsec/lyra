@@ -3368,7 +3368,7 @@ struct Plan {
 
         auto FindMatchingHandler = [&]() -> unsigned {
           for (unsigned H = 0; H != Handlers.size(); ++H) {
-            if (Handlers[H].K == DagKind &&
+            if (Handlers[H].K == DagKind && Handlers[H].InLoop == InLoopBB &&
                 sameSuperDag(Handlers[H].Dag, Desc, FoldConstICmp))
               return H;
           }
@@ -3403,6 +3403,7 @@ struct Plan {
             NewH.Ty = Root->getType();
             NewH.DiversifyFirst = OpsNeeded > 0;
             NewH.CheckIntegrity = DagHasIntegrity;
+            NewH.InLoop = InLoopBB;
             NewH.Dag = std::move(Desc);
             Handlers.push_back(std::move(NewH));
             ++SuperDagHandlerCount;
@@ -5878,6 +5879,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *DispatchCntVal = nullptr;
   Value *DispatchPcMix64 = nullptr;
   Value *DispatchPcMix32 = nullptr;
+  Value *DispatchCommitMask64 = nullptr;
   auto GetPcMix64 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey)
       return RegSaltShrVal;
@@ -5896,6 +5898,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto GetCommitMask64 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey || !DispatchCntVal)
       return nullptr;
+    if (DispatchCommitMask64)
+      return DispatchCommitMask64;
     Value *PcMix64 = GetPcMix64();
     Value *CntMix64 = B.CreateMul(
         B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.disp.c64"), PcMix64,
@@ -6018,7 +6022,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // per pool, invoked every 16 dispatches inside vm.dispatch so any mid-
   // execution forgery of either Storage or NonceStorage (or slot swapping)
   // corrupts dispatch.
-  auto EmitTagDelta = [&]() -> Value * {
+  auto EmitTagDelta = [&](bool Compact = true) -> Value * {
     Value *Acc = ConstantInt::get(I64, 0);
     for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
       if (!NonceStorage[PoolIdx])
@@ -6050,7 +6054,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *STerm = EmitTagTerm(X64, SlotIdx, TagStorSaltVals[PoolIdx]);
         return B.CreateAdd(NTerm, STerm, "vm.tag.sum");
       };
-      if (NSize >= 4) {
+      if (!Compact && NSize >= 4) {
         PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.tag.i");
         PHINode *Acc0Phi = B.CreatePHI(I64, 2, "vm.tag.a");
         PHINode *Acc1Phi = B.CreatePHI(I64, 2, "vm.tag.a1");
@@ -6062,9 +6066,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Acc2Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
         Acc3Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
         Value *Sum0 = EmitPoolSlotTag(IdxPhi);
-        Value *Sum1 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
-        Value *Sum2 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(2), "vm.tag.i2"));
-        Value *Sum3 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(3), "vm.tag.i3"));
+        Value *Sum1 =
+            EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
+        Value *Sum2 =
+            EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(2), "vm.tag.i2"));
+        Value *Sum3 =
+            EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(3), "vm.tag.i3"));
         Value *NextAcc0 = B.CreateAdd(Acc0Phi, Sum0, "vm.tag.an");
         Value *NextAcc1 = B.CreateAdd(Acc1Phi, Sum1, "vm.tag.an1");
         Value *NextAcc2 = B.CreateAdd(Acc2Phi, Sum2, "vm.tag.an2");
@@ -6082,7 +6089,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *Join01 = B.CreateAdd(NextAcc0, NextAcc1, "vm.tag.join01");
         Value *Join23 = B.CreateAdd(NextAcc2, NextAcc3, "vm.tag.join23");
         Acc = B.CreateAdd(Join01, Join23, "vm.tag.join4");
-      } else if (NSize >= 2) {
+      } else if (!Compact && NSize >= 2) {
         PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.tag.i");
         PHINode *Acc0Phi = B.CreatePHI(I64, 2, "vm.tag.a");
         PHINode *Acc1Phi = B.CreatePHI(I64, 2, "vm.tag.a1");
@@ -6090,7 +6097,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Acc0Phi->addIncoming(Acc, PreBB);
         Acc1Phi->addIncoming(ConstantInt::get(I64, 0), PreBB);
         Value *Sum0 = EmitPoolSlotTag(IdxPhi);
-        Value *Sum1 = EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
+        Value *Sum1 =
+            EmitPoolSlotTag(B.CreateOr(IdxPhi, B.getInt32(1), "vm.tag.i1"));
         Value *NextAcc0 = B.CreateAdd(Acc0Phi, Sum0, "vm.tag.an");
         Value *NextAcc1 = B.CreateAdd(Acc1Phi, Sum1, "vm.tag.an1");
         Value *NextI = B.CreateAdd(IdxPhi, B.getInt32(2), "vm.tag.in");
@@ -6468,7 +6476,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *P0 = B.CreateXor(UF, WF, "vm.a2b.p0");
     Value *G0 = B.CreateAnd(UF, WF, "vm.a2b.g0");
     Value *GFinal = nullptr;
-    if (Unroll || Bits <= 64) {
+    if (Unroll || Bits <= 16) {
       Value *G = G0;
       Value *P = P0;
       for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
@@ -6515,10 +6523,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *VOut = B.CreateXor(P0Masked, Carry, "vm.a2b.v");
     return {VOut, MOut, false};
   };
-  auto EnsureBool = [&](MaskedVal MV, Value *&MaskState) -> MaskedVal {
+  auto EnsureBool = [&](MaskedVal MV, Value *&MaskState,
+                        bool Unroll = false) -> MaskedVal {
     if (!MV.IsAdd)
       return MV;
-    return ToBoolWithMask(MV, NextDynMask(MaskState, MV.A->getType()));
+    return ToBoolWithMask(MV, NextDynMask(MaskState, MV.A->getType()), Unroll);
   };
   auto UnmaskShare = [&](MaskedVal MV) -> Value * {
     return MV.IsAdd ? B.CreateAdd(MV.A, MV.B, "vm.msk.unadd")
@@ -7226,8 +7235,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         L = B.CreateSub(LHS.A, RHS.A, "vm.aff.cmpl");
         R = B.CreateSub(RHS.B, LHS.B, "vm.aff.cmpr");
       } else {
-        MaskedVal X = EnsureBool(LHS, MaskState);
-        MaskedVal Y = EnsureBool(RHS, MaskState);
+        MaskedVal X = EnsureBool(LHS, MaskState, CompactLoop);
+        MaskedVal Y = EnsureBool(RHS, MaskState, CompactLoop);
         L = B.CreateXor(X.A, Y.A, "vm.aff.cmpl");
         R = B.CreateXor(X.B, Y.B, "vm.aff.cmpr");
       }
@@ -7316,9 +7325,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         return HomRes;
       }
     }
-    MaskedVal LM = LHS.IsAdd ? ToBoolWithMask(LHS, NextDynMask(LocalMask, ITy))
+    MaskedVal LM = LHS.IsAdd ? ToBoolWithMask(LHS, NextDynMask(LocalMask, ITy),
+                                              CompactLoop)
                              : LHS;
-    MaskedVal RM = RHS.IsAdd ? ToBoolWithMask(RHS, NextDynMask(LocalMask, ITy))
+    MaskedVal RM = RHS.IsAdd ? ToBoolWithMask(RHS, NextDynMask(LocalMask, ITy),
+                                              CompactLoop)
                              : RHS;
     Value *LA = B.CreateFreeze(LM.A, "vm.eq.laf");
     Value *LB = B.CreateFreeze(LM.B, "vm.eq.lbf");
@@ -8168,8 +8179,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned Opc = Inst->getOpcode();
     switch (Opc) {
     case Instruction::Xor: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
-      MaskedVal Y = EnsureBool(Ops[1], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
+      MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
       Value *V = Diversify
                      ? emitDiversifiedBinary(B, Instruction::Xor, X.A, Y.A,
                                              DivSeedRef, Avoid, OutCoeffs,
@@ -8181,14 +8192,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {V, M, false};
     }
     case Instruction::And: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
-      MaskedVal Y = EnsureBool(Ops[1], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
+      MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
       return EmitMaskedAnd(X, Y, NextDynMask(MaskState, DstTy), Diversify,
                            DivSeedRef, Avoid, OutCoeffs);
     }
     case Instruction::Or: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
-      MaskedVal Y = EnsureBool(Ops[1], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
+      MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
       if (LLVMGetIsDisjoint(wrap(Inst)) != 0) {
         Value *V = Diversify
                        ? emitDiversifiedBinary(B, Instruction::Xor, X.A, Y.A,
@@ -8245,14 +8256,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           R, "vm.mmul.w");
       return {U, W, true};
     }
-    case Instruction::Shl:
+    case Instruction::Shl: {
+      Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
+      // (A + B) << s == (A << s) + (B << s) (mod 2^W), so Shl stays in the
+      // additive domain without a Kogge-Stone A2B conversion.
+      return {B.CreateShl(Ops[0].A, Amt, "vm.mshl.v"),
+              B.CreateShl(Ops[0].B, Amt, "vm.mshl.m"), Ops[0].IsAdd};
+    }
     case Instruction::LShr:
     case Instruction::AShr: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
       Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
-      if (Opc == Instruction::Shl)
-        return {B.CreateShl(X.A, Amt, "vm.mshl.v"),
-                B.CreateShl(X.B, Amt, "vm.mshl.m"), false};
       if (Opc == Instruction::LShr)
         return {B.CreateLShr(X.A, Amt, "vm.mlshr.v"),
                 B.CreateLShr(X.B, Amt, "vm.mlshr.m"), false};
@@ -8266,12 +8280,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {B.CreateFreeze(Ops[0].A, "vm.mfrz.a"),
               B.CreateFreeze(Ops[0].B, "vm.mfrz.b"), Ops[0].IsAdd};
     case Instruction::ZExt: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
       return {B.CreateZExt(X.A, DstTy, "vm.mzext.v"),
               B.CreateZExt(X.B, DstTy, "vm.mzext.m"), false};
     }
     case Instruction::SExt: {
-      MaskedVal X = EnsureBool(Ops[0], MaskState);
+      MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
       return {B.CreateSExt(X.A, DstTy, "vm.msext.v"),
               B.CreateSExt(X.B, DstTy, "vm.msext.m"), false};
     }
@@ -8308,9 +8322,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     case Instruction::Select: {
       Value *CondPlain = UnmaskShare(Ops[0]);
+      if (Ops[1].IsAdd || Ops[2].IsAdd) {
+        MaskedVal TV = Ops[1].IsAdd ? Ops[1] : ToAdd(Ops[1], MaskState);
+        MaskedVal FV = Ops[2].IsAdd ? Ops[2] : ToAdd(Ops[2], MaskState);
+        return {B.CreateSelect(CondPlain, TV.A, FV.A, "vm.aff.sel"),
+                B.CreateSelect(CondPlain, TV.B, FV.B, "vm.aff.sel.b"), true};
+      }
       Value *MOut = NextDynMask(MaskState, DstTy);
-      MaskedVal TV = ToBoolWithMask(Ops[1], MOut);
-      MaskedVal FV = ToBoolWithMask(Ops[2], MOut);
+      MaskedVal TV = ToBoolWithMask(Ops[1], MOut, CompactLoop);
+      MaskedVal FV = ToBoolWithMask(Ops[2], MOut, CompactLoop);
       return {B.CreateSelect(CondPlain, TV.A, FV.A, "vm.aff.sel"), MOut, false};
     }
     case Instruction::Call: {
@@ -8328,8 +8348,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       Intrinsic::ID ID = scalarIntegerIntrinsic(*Call);
       if (ID == Intrinsic::fshl || ID == Intrinsic::fshr) {
-        MaskedVal X = EnsureBool(Ops[0], MaskState);
-        MaskedVal Y = EnsureBool(Ops[1], MaskState);
+        MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
+        MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
         Value *Amt =
             Ops.size() > 2 ? UnmaskShare(Ops[2]) : Call->getArgOperand(2);
         Function *IntrFn = Intrinsic::getOrInsertDeclaration(&M, ID, {DstTy});
@@ -8337,7 +8357,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 B.CreateCall(IntrFn, {X.B, Y.B, Amt}, "vm.mfsh.m"), false};
       }
       if (ID == Intrinsic::bswap || ID == Intrinsic::bitreverse) {
-        MaskedVal X = EnsureBool(Ops[0], MaskState);
+        MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
         Function *IntrFn = Intrinsic::getOrInsertDeclaration(&M, ID, {DstTy});
         return {B.CreateCall(IntrFn, {X.A}, "vm.mbit.v"),
                 B.CreateCall(IntrFn, {X.B}, "vm.mbit.m"), false};
@@ -8454,7 +8474,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(LoopBB);
       PHINode *IdxPhi = B.CreatePHI(I32, 2, "vm.zinit.i");
       IdxPhi->addIncoming(B.getInt32(0), PreBB);
-      unsigned Step = NSize >= 8 ? 8u : (NSize >= 4 ? 4u : (NSize >= 2 ? 2u : 1u));
+      unsigned Step = NSize >= 4 ? 4u : (NSize >= 2 ? 2u : 1u);
       for (unsigned U = 0; U != Step; ++U) {
         Value *SlotIdx = U == 0 ? static_cast<Value *>(IdxPhi)
                                 : B.CreateOr(IdxPhi, B.getInt32(U), "vm.zinit.u");
@@ -8728,6 +8748,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     DispatchPcMix64 = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
                                   RegSaltShrVal, "vm.disp.pm64");
     DispatchPcMix32 = B.CreateTrunc(DispatchPcMix64, I32, "vm.disp.pm32");
+    if (DispatchCntVal) {
+      Value *CntMix64 = B.CreateMul(
+          B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.disp.c64"),
+                      DispatchPcMix64, "vm.disp.cx"),
+          RegStepMulVal, "vm.disp.cm");
+      DispatchCommitMask64 = B.CreateXor(
+          CntMix64,
+          B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
+          "vm.disp.cb64");
+    }
   }
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
@@ -8767,6 +8797,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return B.CreateXor(FalsePC, Masked, "vm.next");
   };
   Value *DispatchTagMask = nullptr;
+  bool RetNeedsTag = UseRegMask && !F.getReturnType()->isVoidTy() &&
+                     F.getReturnType()->isIntegerTy() &&
+                     cast<IntegerType>(F.getReturnType())->getBitWidth() <= 64;
   if (DispCnt) {
     BasicBlock *PreBB = B.GetInsertBlock();
     BasicBlock *CheckBB = BasicBlock::Create(C, "vm.tag.chk", &T);
@@ -8777,7 +8810,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.CreateICmpEQ(PhaseVal, B.getInt32(TagCheckPhase), "vm.tag.go"),
         CheckBB, JoinBB);
     B.SetInsertPoint(CheckBB);
-    Value *Delta = EmitTagDelta();
+    Value *Delta = EmitTagDelta(/*Compact=*/false);
     Value *MaskVal = FoldDelta(Delta, I32);
     BasicBlock *CheckEndBB = B.GetInsertBlock();
     B.CreateBr(JoinBB);
@@ -8842,42 +8875,50 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   std::vector<std::array<int64_t, 16>> HandlerCoeffs(P.Handlers.size());
   std::vector<bool> HasCoeffs(P.Handlers.size(), false);
 
+  BasicBlock *SharedRetTagBB = nullptr;
+  PHINode *SharedRetTagValPhi = nullptr;
+  PHINode *SharedRetTagCurPhi = nullptr;
+  BasicBlock *SharedRetFoldBB = nullptr;
+  PHINode *SharedRetValPhi = nullptr;
+  PHINode *SharedRetDeltaPhi = nullptr;
+
+  auto EnsureSharedRetFoldBB = [&]() {
+    if (SharedRetFoldBB)
+      return;
+    SharedRetFoldBB = BasicBlock::Create(C, "vm.ret.epilogue", &T);
+    IRBuilder<> EB(SharedRetFoldBB);
+    if (!F.getReturnType()->isVoidTy())
+      SharedRetValPhi = EB.CreatePHI(F.getReturnType(), 2, "vm.ret.v");
+    if (RetNeedsTag)
+      SharedRetDeltaPhi = EB.CreatePHI(I64, 2, "vm.ret.td");
+  };
+  auto EnsureSharedRetTagBB = [&]() {
+    if (SharedRetTagBB)
+      return;
+    EnsureSharedRetFoldBB();
+    SharedRetTagBB = BasicBlock::Create(C, "vm.ret.tagchk", &T);
+    IRBuilder<> TB(SharedRetTagBB);
+    SharedRetTagValPhi = TB.CreatePHI(F.getReturnType(), 2, "vm.ret.tv");
+    SharedRetTagCurPhi = TB.CreatePHI(I64, 2, "vm.ret.tcur");
+  };
+
   auto EmitReturnCore = [&](Value *RetVal, Type *RetTy,
                             Value *PreTagDelta64 = nullptr) {
-    if (UseRegMask && RetVal && RetTy->isIntegerTy() &&
-        cast<IntegerType>(RetTy)->getBitWidth() <= 64) {
-      Value *RetDelta = PreTagDelta64 ? PreTagDelta64 : EmitTagDelta();
-      RetVal = B.CreateXor(RetVal, FoldDelta(RetDelta, RetTy), "vm.ret.tag");
+    (void)RetTy;
+    BasicBlock *FromBB = B.GetInsertBlock();
+    if (RetNeedsTag && !PreTagDelta64) {
+      EnsureSharedRetTagBB();
+      SharedRetTagValPhi->addIncoming(RetVal, FromBB);
+      SharedRetTagCurPhi->addIncoming(CurTagVal, FromBB);
+      B.CreateBr(SharedRetTagBB);
+    } else {
+      EnsureSharedRetFoldBB();
+      if (SharedRetValPhi)
+        SharedRetValPhi->addIncoming(RetVal, FromBB);
+      if (SharedRetDeltaPhi)
+        SharedRetDeltaPhi->addIncoming(PreTagDelta64, FromBB);
+      B.CreateBr(SharedRetFoldBB);
     }
-    if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
-        !F.hasFnAttribute(Attribute::Speculatable)) {
-      const DataLayout &DL = M.getDataLayout();
-      for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
-        if (!P.Pools[PoolIdx].Ty->isIntegerTy())
-          continue;
-        uint64_t Bytes =
-            DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
-        if (Bytes != 0) {
-          B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
-                               B.getInt8(0), ConstantInt::get(I64, Bytes),
-                               /*IsVolatile=*/true);
-        }
-        if (NonceStorage[PoolIdx]) {
-          uint64_t NBytes =
-              DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
-          if (NBytes != 0) {
-            B.CreateMemSetInline(NonceStorage[PoolIdx],
-                                 NonceStorage[PoolIdx]->getAlign(),
-                                 B.getInt8(0), ConstantInt::get(I64, NBytes),
-                                 /*IsVolatile=*/true);
-          }
-        }
-      }
-    }
-    if (RetVal)
-      B.CreateRet(RetVal);
-    else
-      B.CreateRetVoid();
   };
 
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
@@ -9083,8 +9124,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               Opc == Instruction::Or || Opc == Instruction::ZExt ||
               Opc == Instruction::SExt)
             return true;
-          if (Opc == Instruction::Shl || Opc == Instruction::LShr ||
-              Opc == Instruction::AShr)
+          if (Opc == Instruction::LShr || Opc == Instruction::AShr)
             return ArgIdx == 0;
           if (auto *C = dyn_cast<CallInst>(Inst)) {
             Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
@@ -9100,7 +9140,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                           : IntVals[static_cast<size_t>(-1 - Ref)];
         };
         auto ResolveFor = [&](int32_t Ref, const Instruction *Consumer,
-                              unsigned ArgIdx) -> MaskedVal {
+                              unsigned ArgIdx, bool InLoop) -> MaskedVal {
           if (Ref >= 0) {
             size_t Idx = static_cast<size_t>(Ref);
             if (NeedsAddInput(Consumer, ArgIdx)) {
@@ -9119,7 +9159,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           if (NeedsBoolInput(Consumer, ArgIdx) && Base.IsAdd) {
             if (!IntBoolCache[Idx].A)
-              IntBoolCache[Idx] = EnsureBool(Base, MaskState);
+              IntBoolCache[Idx] = EnsureBool(Base, MaskState, InLoop);
             return IntBoolCache[Idx];
           }
           return Base;
@@ -9168,11 +9208,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           SmallVector<MaskedVal, 4> OpArgs;
           OpArgs.reserve(Op.OperandRef.size());
+          bool OpCompact = Op.InLoop || H.InLoop;
           for (unsigned K = 0; K != Op.OperandRef.size(); ++K)
-            OpArgs.push_back(ResolveFor(Op.OperandRef[K], Op.Inst, K));
+            OpArgs.push_back(ResolveFor(Op.OperandRef[K], Op.Inst, K, OpCompact));
           IntVals.push_back(EmitMaskedInst(
               Op.Inst, OpArgs, Op.Diversify, Op.CubicICmp, MaskState, DivSeed,
-              nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, Op.InLoop));
+              nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, OpCompact));
         }
         if (H.K == Kind::SuperDagBranch) {
           Value *Cond = UnmaskShare(IntVals.back());
@@ -10106,6 +10147,53 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       StepPhi->addIncoming(CurStepVal, HdlEnd);
       TagPhi->addIncoming(CurTagVal, HdlEnd);
     }
+  }
+  if (SharedRetTagBB) {
+    B.SetInsertPoint(SharedRetTagBB);
+    CurTagVal = SharedRetTagCurPhi;
+    Value *ComputedDelta = EmitTagDelta(/*Compact=*/true);
+    BasicBlock *TagExitBB = B.GetInsertBlock();
+    SharedRetValPhi->addIncoming(SharedRetTagValPhi, TagExitBB);
+    SharedRetDeltaPhi->addIncoming(ComputedDelta, TagExitBB);
+    B.CreateBr(SharedRetFoldBB);
+  }
+  if (SharedRetFoldBB) {
+    B.SetInsertPoint(SharedRetFoldBB);
+    Value *OutRet = SharedRetValPhi;
+    if (RetNeedsTag && OutRet) {
+      OutRet = B.CreateXor(
+          OutRet, FoldDelta(SharedRetDeltaPhi, F.getReturnType()),
+          "vm.ret.tag");
+    }
+    if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
+        !F.hasFnAttribute(Attribute::Speculatable)) {
+      const DataLayout &DL = M.getDataLayout();
+      for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+        if (!P.Pools[PoolIdx].Ty->isIntegerTy())
+          continue;
+        uint64_t Bytes =
+            DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
+        if (Bytes != 0) {
+          B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
+                               B.getInt8(0), ConstantInt::get(I64, Bytes),
+                               /*IsVolatile=*/true);
+        }
+        if (NonceStorage[PoolIdx]) {
+          uint64_t NBytes =
+              DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
+          if (NBytes != 0) {
+            B.CreateMemSetInline(NonceStorage[PoolIdx],
+                                 NonceStorage[PoolIdx]->getAlign(),
+                                 B.getInt8(0), ConstantInt::get(I64, NBytes),
+                                 /*IsVolatile=*/true);
+          }
+        }
+      }
+    }
+    if (OutRet)
+      B.CreateRet(OutRet);
+    else
+      B.CreateRetVoid();
   }
   for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
     CommitTarget &CT = CommitTargets[PoolIdx];

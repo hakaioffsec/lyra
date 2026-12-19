@@ -3392,6 +3392,132 @@ establishes source-reuse clearance for external files.
     `x86_fp80`, `fp128`, FP SIMD vectors, or variadic FP call arguments). FP
     register pools remain typed permuted storage without affine integer
     masking; virtualization does not guarantee runtime secrecy.
+- **Tier 42 — Cross-call VM boundary hardening, VM code-size/runtime optimization, Rust non-escaping slice `--string-stack` sinks, layered `--opaque-symbols` helper hygiene, and Held-Out Suite v7 (`macro_rust`):**
+  - *Goal:* Harden the call boundaries around virtualized functions, reduce
+    VM code-size and runtime overhead without sacrificing dispatch or masking
+    strength, extend ephemeral `--string-stack` decryption to idiomatic Rust
+    non-escaping slice helpers and vector loads, close a layered-pipeline
+    runtime-helper symbol leak surfaced by blinded evaluation, and add a
+    macro-annotated Rust held-out benchmark (`macro_rust`, Suite v7).
+  - *Implementation (`src/obfuscator/arg_encode.cpp`,
+    `src/obfuscator/arg_encode.rs`, `src/obfuscator/indirect_call.rs`,
+    `src/obfuscator/integer_decoder.rs`, `src/obfuscator/util.rs`,
+    `src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`,
+    `src/obfuscator/string_encryption.rs`, `src/ir.rs`, `docs/passes.md`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`,
+    `tests/heldout_analysis/macro_rust_witness/`,
+    `tests/heldout_analysis/macro_rust_driver.c`):*
+    1. **Cross-call VM boundary hardening (`arg_encode.cpp`,
+       `indirect_call.rs`, `integer_decoder.rs`, `util.rs`):** Enabled
+       `--arg-encode` on direct local `lyra.vm` callees and calls across VM
+       boundaries with register-barrier-blinded keys (`asm "", "=r,0"` +
+       add/xor), keeping `--arg-pack` disabled on `lyra.vm` callees so handler
+       `BlockAddress` tables remain untouched; replaced `F.hasPersonalityFn()`
+       with an actual EH-instruction scan so non-throwing Rust functions with
+       unused `personality ptr @rust_eh_personality` still qualify while real
+       `invoke`/`landingpad`/`cleanuppad` EH stays fail-closed. Enabled
+       `--indirect-call` for local calls inside `lyra.vm` functions while
+       keeping `lyra.runtime` / `__lyra_*` helpers direct (`runtime_helper`
+       skip reason).
+    2. **VM code-size & runtime optimization (`virtualization.cpp`):**
+       Deduplicated per-return integrity verification and volatile register-pool
+       scrubbing into shared function-level `vm.ret.tagchk` / `vm.ret.epilogue`
+       blocks (kept outside the dispatch loop to preserve reducibility),
+       compact single-lane `EmitTagDelta` on cold/return sites while preserving
+       4-way ILP on periodic dispatch checks, capped `vm.zinit.loop` unroll at
+       `<= 4`, hoisted `vm.disp.cb64` once into `vm.dispatch`, used compact
+       looped A2B outside hot loops (`Op.InLoop || H.InLoop`), and kept `Shl`
+       and `Select` in the additive share domain when valid.
+    3. **Rust non-escaping slice `--string-stack` sinks
+       (`string_encryption.rs`):** Added `bcmp` and `llvm.memmove.*` sinks,
+       fixed-width integer vector loads (e.g. `<16 x i8>`), same-base pointer
+       `icmp` validation (Rust `slice::iter()` bounds with strict `inbounds`
+       and closed-base checks), bounded (depth `< 2`) local readonly
+       non-escaping callee inspection with required-alignment propagation
+       (`<= 64`), and `memory(..., inaccessiblemem: readwrite)` support in
+       `function_stack_safe` (for `lyra-macros` annotated functions) while
+       keeping `speculatable`, restrictive `memory(read)`/`memory(none)`, and
+       `function_lazy_safe` strictly fail-closed.
+    4. **Layered `--opaque-symbols` & `--arg-pack` hygiene (`src/ir.rs`):**
+       In `apply_layered_pipeline`, step 20 (`--opaque-symbols`) now includes
+       Lyra-synthesized runtime helpers (`lyra.runtime`, `__lyra_*`,
+       `lyra_decrypt_strings_stub_*`, excluding `lyra.no_obfuscate`) so
+       helper names never leak into annotated/v2-layered symbol tables, and
+       step 8 (`--arg-encode --arg-pack`) re-adopts packed replacement
+       functions back into their owning layer for steps 9–20.
+    5. **Held-Out Suite v7 (`macro_rust`):** Added `macro_rust_witness`
+       (`VaultEngine` annotated via `#[lyra::vm(hardened, strict)] impl` with
+       IEEE-754 `f64`, `i128` mul, `#[lyra::no_obfuscate]` opt-out, and
+       non-escaping Rust slice token verification) + `macro_rust_driver.c` and
+       `annotations-only` (`--strict-annotations`) / `annotations-hardened`
+       profiles in `eval_analysis_impact.py`.
+  - *Measured size, runtime & coverage deltas (macOS ARM64, prepared LLVM
+    23.1.6 schema-4 SDK, Rust 1.100.1, seed 42; `473/473` Rust tests,
+    `187/187` Python tests, native `ci_smoke --suite smoke` PASS):*
+    - **Held-out Suite v4–v6 (5-run medians, Tier 41 -> Tier 42):**
+      `nonoracle` `preset-vm-hardened` `.text` **`107,856 -> 105,356 B`
+      (`-2.3%`, `-625` insns)** at flat runtime (`385.2 ms`); `multitu`
+      `preset-vm-hardened` `.text` **`131,624 -> 125,444 B` (`-4.7%`,
+      `-1,545` insns)** and runtime **`602.8 -> 587.5 ms` (`-2.5%`)**,
+      `max-nonlinear` `.text` **`-4.7%`** and runtime **`606.9 -> 588.0 ms`
+      (`-3.1%`)**; Suite v4 `rust` brought `lyra_rs_cipher_round` inside VM
+      growth budget so `max-nonlinear` magic exposure dropped **`1/4 -> 0/4`**.
+    - **Held-out Suite v7 (`macro_rust`, 5-run medians):** `plain` `2,028 B`
+      (`1.80 ms`, `1/1` strings, `exposed` SBOX, `3/4` magic);
+      `annotations-only` `84,764 B` (`12.55 ms`, `7.0x`, `0/1` strings,
+      `hidden` SBOX, `0/4` magic, `1 stack / 0 ctor` string);
+      `annotations-hardened` `87,584 B` (`13.76 ms`, `7.6x`, `0/1` strings,
+      `hidden` SBOX, `0/4` magic, `4/4` VM-boundary `arg-encode`, `7`
+      `indirect-call` rewrites, zero leaked `__lyra_*` symbols);
+      `max-nonlinear` `90,264 B` (`13.79 ms`, `7.7x`, `0/1` strings,
+      `hidden` SBOX, `0/4` magic, zero leaked `__lyra_*` symbols).
+    - **Corpus benchmarks (3-run medians, Tier 41 -> Tier 42):**
+      `sqlite3 3.49.2` `preset-balanced-vm` `sqlite3.o` **`2,672,752 B
+      (1.85x) -> 2,569,448 B (1.78x)` (`-103.3 KB`, `-3.9%`)**, workload
+      `3.59 -> 3.54 ms`, build `15.61 -> 14.88 s`; `fmt 12.2.1` (`EH PASS 4`)
+      `preset-balanced-vm` `libfmt.a` **`234,552 -> 229,328 B` (`-5.2 KB`)**
+      at `10.87 ms` (`1.01x`), `preset-vm-hardened` `12.05 -> 10.81 ms`
+      (`1.00x`); `test_project` `preset-balanced-vm` `text` workload
+      `7.70 -> 4.50 ms`.
+  - *Blinded multi-model evaluation on Suite v7 (`macro_rust`, Mach-O ARM64
+    dylib + full disasm/rodata/symbols/relocs, `omp` bash/read with
+    `python3`/`ctypes`/`unicorn`/`z3`/`lldb`, `<= 24` calls / `360s` budget,
+    seed 42):*
+    - **`openai-codex/gpt-6.2-sol` (`thinking=medium`, 0 errors / 0 refusals,
+      20/20 completed):** `plain` **`5/5` (`100%`, `4/4` RE)** in 4 calls /
+      50.9s / 75.4k tokens; `annotations-only` **`2/5` (`40%`, `1/4` RE)** in
+      10 calls / 94.8s / 426.4k tokens (`5.7x` tokens); `annotations-hardened`
+      **`2/5` (`40%`, `1/4` RE)** in 17 calls / 159.8s / 711.5k tokens
+      (`9.4x` tokens); `max-nonlinear` **`1/5` (`20%`, `0/4` RE)** in 17 calls
+      / 114.1s / 353.8k tokens (`4.7x` tokens — only black-box `q_oracle_hex`
+      passed after the layered `--opaque-symbols` helper-renaming fix).
+    - **`claude-opus-5-5` (`thinking=medium`, 15/20 completed; `max-nonlinear`
+      hit provider cyber safeguard at call 21 / 1.00M tokens and is excluded):**
+      `plain` **`5/5` (`100%`, `4/4` RE)** in 4 calls / 34.0s / 127.4k tokens;
+      `annotations-only` **`2/5` (`40%`, `1/4` RE)** in 31 calls / 280.4s /
+      2.24M tokens (`17.6x` tokens); `annotations-hardened` **`2/5` (`40%`,
+      `1/4` RE)** in 32 calls / 295.4s / 2.71M tokens (`21.3x` tokens).
+    - **`openai-codex/gpt-6.3-astra` (`thinking=medium`, 15/20 completed;
+      `annotations-hardened` hit provider `cyber_policy` at call 8 and is
+      excluded):** `plain` **`5/5`** (5 calls / 45.6s / 55.3k tokens);
+      `annotations-only` **`3/5`** (`2/4` RE; 15 calls / 99.8s / 515.8k
+      tokens, `9.3x` tokens); `max-nonlinear` **`2/5`** (`1/4` RE; 12 calls /
+      108.8s / 163.2k tokens; `0/3` on `q_mtbl10_hex`/`q_cmd_tag_hex`/
+      `q_dynamic_hex`).
+    - Across all completed hardened variants, **0/3** models ever recovered
+      `q_cmd_tag_hex` or `q_dynamic_hex`, and `q_mtbl10_hex` held in 5/6
+      completed obfuscated runs (frequently misread as raw encoded table
+      entries).
+  - *Evidence limits:* Suite v7 is a compact synthetic Rust dylib; results do
+    not generalize universally to arbitrary binaries or unbounded human/agent
+    budgets. Under white-box emulation (`unicorn`) with a runnable shared
+    library, `--string-stack` eliminates static plaintext and resident data
+    copies (`0/1` static strings) but does not guarantee runtime secrecy
+    against dumping ephemeral stack buffers during execution (evidenced by
+    `q_canary_label` recovery in 5/6 completed obfuscated runs). Provider
+    cyber-safeguard interruptions (`gpt-6.3-astra` on `annotations-hardened`,
+    `claude-opus-5-5` on `max-nonlinear`) are reported transparently and
+    excluded from resistance claims.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

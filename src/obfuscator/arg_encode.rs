@@ -343,4 +343,137 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn tier42_vm_boundary_encodes_vm_caller_and_vm_callee_with_blinded_keys() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let context = Context::create();
+        let ir = r#"
+            @vm_tbl = private constant [1 x ptr] [ptr blockaddress(@vm_callee, %body)]
+
+            declare i32 @rust_eh_personality(...)
+            declare void @may_throw()
+
+            ; Unused personality (common in rustc IR) must remain eligible for arg-encode + pack.
+            define internal i64 @local_helper(i32 noundef %a, i32 noundef %b) personality ptr @rust_eh_personality {
+            entry:
+                %a64 = zext i32 %a to i64
+                %b64 = zext i32 %b to i64
+                %m = mul i64 %a64, 65537
+                %x = xor i64 %m, %b64
+                %out = add i64 %x, 991
+                ret i64 %out
+            }
+
+            ; Actual EH instructions (invoke/landingpad) must stay fail-closed.
+            define internal i64 @eh_blocked(i32 noundef %a) personality ptr @rust_eh_personality {
+            entry:
+                invoke void @may_throw() to label %ok unwind label %lpad
+            ok:
+                %z = zext i32 %a to i64
+                ret i64 %z
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+
+            define internal i64 @vm_callee(i32 noundef %a, i32 noundef %b) "lyra.vm" {
+            entry:
+                %dst = load ptr, ptr @vm_tbl, align 8
+                indirectbr ptr %dst, [label %body]
+            body:
+                %r = call i64 @local_helper(i32 noundef %a, i32 noundef %b)
+                %out = xor i64 %r, 31337
+                ret i64 %out
+            }
+
+            define i64 @driver(i32 noundef %a, i32 noundef %b) {
+            entry:
+                %r = call i64 @vm_callee(i32 noundef %a, i32 noundef %b)
+                ret i64 %r
+            }
+
+            define i64 @eh_caller(i32 noundef %a) {
+            entry:
+                %r = call i64 @eh_blocked(i32 noundef %a)
+                ret i64 %r
+            }
+        "#;
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&obf);
+            let mut stats = ArgEncodeStats::default();
+            let status = unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), seed, 1, &mut stats) };
+            assert_eq!(status, 0);
+            // Both local_helper (called by lyra.vm) and vm_callee (a lyra.vm callee) are encoded.
+            assert_eq!(stats.functions_encoded, 2);
+            // Only local_helper is packed; vm_callee must NOT be spliced/packed because of blockaddress.
+            assert_eq!(stats.param_pairs_packed, 1);
+            assert_eq!(obf.get_function("local_helper").unwrap().count_params(), 1);
+            assert_eq!(obf.get_function("vm_callee").unwrap().count_params(), 2);
+
+            let ir_text = obf.print_to_string().to_string();
+            // Keys inside lyra.vm (both caller and callee sites) are blinded via inline-asm barriers.
+            assert!(
+                ir_text.contains("lyra.pack.km.op") && ir_text.contains("lyra.ret.dkx.op"),
+                "expected blinded pack/return keys inside lyra.vm caller:\n{ir_text}"
+            );
+            assert!(
+                ir_text.contains("lyra.arg.dkx.op") && ir_text.contains("lyra.ret.ekm.op"),
+                "expected blinded arg/return keys inside lyra.vm callee:\n{ir_text}"
+            );
+            obf.verify().unwrap();
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type DriverFn = unsafe extern "C" fn(u32, u32) -> i64;
+                let p = plain_eng.get_function::<DriverFn>("driver").unwrap();
+                let o = obf_eng.get_function::<DriverFn>("driver").unwrap();
+                for (a, b) in [(0, 0), (1, 2), (0xdead_beef, 0xcafe_babe), (u32::MAX, 17)] {
+                    assert_eq!(o.call(a, b), p.call(a, b), "seed={seed} a={a} b={b}");
+                }
+            }
+        }
+
+        // Cross-target object lowering across Linux x86-64, Linux ARM64, and Windows MSVC.
+        super::super::util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let obf = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            obf.set_triple(&triple);
+            obf.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut stats = ArgEncodeStats::default();
+            assert_eq!(
+                unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 42, 1, &mut stats) },
+                0,
+                "{triple_str}"
+            );
+            assert_eq!(stats.functions_encoded, 2, "{triple_str}");
+            assert!(obf.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&obf, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
 }

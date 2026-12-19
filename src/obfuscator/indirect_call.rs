@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use super::coverage::{self, Counts};
 use super::integer_decoder::{self, AffineU32, Decoder, Exclusions};
 use super::seed;
-use super::util::should_skip_function;
+use super::util::should_skip_function_allowing_vm;
 
 struct Site<'ctx> {
     caller: FunctionValue<'ctx>,
@@ -103,7 +103,7 @@ fn transform<'ctx>(
     let mut target_ids = HashMap::new();
 
     for function in module.get_functions() {
-        let excluded = should_skip_function(&function);
+        let excluded = should_skip_function_allowing_vm(&function);
         if excluded && counts.is_none() {
             continue;
         }
@@ -213,7 +213,8 @@ fn transform<'ctx>(
         let builder = context.create_builder();
         for site in sites {
             let target = &targets[site.target];
-            let use_barrier = target_barrier_ok && exclusions.reason(site.caller).is_none();
+            let use_barrier =
+                target_barrier_ok && exclusions.reason_allowing_vm(site.caller).is_none();
             builder.position_before(&site.call);
             let (slot_ptr, key_val) = if use_barrier {
                 let dec = decoder.as_mut().context("missing indirect-call decoder")?;
@@ -292,6 +293,16 @@ fn eligible_target<'ctx>(
         }
         if function.count_basic_blocks() == 0 {
             return Err("declaration");
+        }
+        if function
+            .get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.runtime")
+            .is_some()
+            || function
+                .get_name()
+                .to_str()
+                .is_ok_and(|name| name.starts_with("__lyra_"))
+        {
+            return Err("runtime_helper");
         }
         if !matches!(function.get_linkage(), Linkage::Internal | Linkage::Private) {
             return Err("nonlocal_linkage");
@@ -828,6 +839,73 @@ mod tests {
             };
             for x in [0u64, 1, 42, 0xdead_beef, u64::MAX] {
                 assert_eq!(unsafe { f.call(x) }, x.wrapping_mul(3) ^ 1_234_567);
+            }
+        }
+    }
+
+    #[test]
+    fn tier42_vm_caller_rewrites_local_callees_and_skips_runtime_helpers() {
+        let ir = r#"
+            target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
+            define internal i64 @local_mix(i64 %x) noinline {
+                %m = mul i64 %x, 11400714819323198485
+                %r = xor i64 %m, 3735928559
+                ret i64 %r
+            }
+            define internal i64 @__lyra_pf_helper(i64 %x) noinline "lyra.runtime" {
+                %r = add i64 %x, 7
+                ret i64 %r
+            }
+            define i64 @vm_caller(i64 %x) "lyra.vm" {
+                %a = call i64 @local_mix(i64 %x)
+                %b = call i64 @__lyra_pf_helper(i64 %a)
+                ret i64 %b
+            }
+        "#;
+        for seed in [0u64, 1, 42] {
+            let context = Context::create();
+            let mut module = parse(&context, ir);
+            super::super::util::set_native_test_target(&module);
+            let mut counts = Counts::default();
+            let transformed = transform(
+                &context,
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(transformed, 1);
+            assert_eq!(counts.considered, 2);
+            assert_eq!(counts.transformed, 1);
+            assert_eq!(counts.skip_reasons.get("runtime_helper"), Some(&1));
+
+            let text = module.print_to_string().to_string();
+            assert!(
+                text.contains("ic_opaque"),
+                "expected barriered slot/key decode inside lyra.vm caller:\n{text}"
+            );
+            assert!(
+                text.contains("call i64 @__lyra_pf_helper("),
+                "runtime helper call inside lyra.vm must remain direct:\n{text}"
+            );
+            assert!(
+                !text.contains("call i64 @local_mix("),
+                "local helper call inside lyra.vm must be rewritten indirectly:\n{text}"
+            );
+            module.verify().unwrap();
+
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(u64) -> u64>("vm_caller")
+                    .unwrap()
+            };
+            for x in [0u64, 1, 42, 0xdead_beef, u64::MAX] {
+                let expected =
+                    (x.wrapping_mul(11_400_714_819_323_198_485) ^ 0xdead_beef).wrapping_add(7);
+                assert_eq!(unsafe { f.call(x) }, expected);
             }
         }
     }
