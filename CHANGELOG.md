@@ -1,12 +1,89 @@
 # Changelog
 
 All notable changes to Lyra are documented here. Claims reflect measured
-behavior on qualified native Linux x86-64 (including static Linux musl smoke),
-Linux ARM64, macOS ARM64, and Windows x86-64 MSVC targets (plus CI-enforced
-Windows GNU MSVCRT/UCRT for Clang C/C++); see [AGENTS.md](AGENTS.md) and
-[ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
+behavior on qualified native Linux x86-64 (including static `x86_64` musl smoke),
+Linux ARM64 (including static `aarch64` musl smoke), macOS ARM64, and Windows
+x86-64 MSVC targets (plus CI-enforced Windows `gnullvm` UCRT Rust executable
+smoke and Windows GNU MSVCRT/UCRT Clang C/C++ suites); see [AGENTS.md](AGENTS.md)
+and [ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
 
 ## Unreleased
+
+## v0.5.0 (2026-12-19)
+
+### Source-Level Annotations & Project Inspection
+- **Function- and `impl`-block source annotations (`lyra-macros` & `include/lyra.h`):**
+  Adds the zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate
+  `crates/lyra-macros` (`#[lyra::vm]`, `#[lyra::vm(hardened|balanced|basic, strict)]`,
+  `#[lyra::no_obfuscate]`, `#[lyra::obfuscate(...)]`, and stackable pass
+  shorthands across standalone functions and inherent/trait `impl` blocks with
+  per-method opt-outs/overrides) alongside the single-file C/C++ companion header
+  `include/lyra.h` (`LYRA_VM*`, `LYRA_NO_OBFUSCATE`, `LYRA_OBFUSCATE(...)`),
+  backed by a unified zero-trace IR extractor/scrubber (`src/annotations.rs`,
+  `src/annotations.cpp`), forced-VM prioritization, and `--strict-annotations`.
+- **Project-wide `lyra inspect` (`--project` & `--compile-commands`):** Extends
+  `lyra inspect` to inspect whole Cargo projects and Clang `compile_commands.json`
+  databases in read-only mode, report stripped source annotations and exact skip
+  reasons, and emit unified validated starter v2 JSON profiles.
+
+### VM Coverage, Cross-Call Hardening & Optimization
+- **Bit-exact IEEE-754 `f32`/`f64`, expanded `i128`, vector reductions & vararg VM (`--vm-opaque-dispatch`):**
+  Adds bit-exact IEEE-754 scalar `float`/`double` operations, `fcmp`, FP/int
+  conversions, scalar FP intrinsics, blinded `ConstantFP` init, and FP fields in
+  flat aggregates; portable split-`i64` `i128` arithmetic including `mul` and
+  `i128` ABI parameters/returns (zero `__multi3` dependency); small-vector
+  horizontal reductions; and scalar non-intrinsic variadic call sites. Cuts
+  `sqlite3 3.49.2` `unsupported_type` skips to `8` (`1,051 / 1,527` functions
+  `vm_hardened_eligible`).
+- **Decompiler-opaque keys, asymmetric conjugated SPN & VM boundary hardening:**
+  Hardens VM keys and nonlinear SPN dispatch against static/decompiler lifting,
+  enables `--arg-encode` across direct local `lyra.vm` boundaries with
+  barrier-blinded keys (and non-throwing Rust functions carrying unused
+  `personality ptr @rust_eh_personality`, keeping `--arg-pack` off `lyra.vm`
+  callees), and enables `--indirect-call` inside `lyra.vm` callers while keeping
+  Lyra runtime helpers direct.
+- **VM code-size & runtime optimization:** Deduplicates per-return integrity
+  checks and volatile pool wipes into shared out-of-loop epilogue blocks, uses
+  compact single-lane `EmitTagDelta` on cold/return paths (retaining 4-way ILP
+  on dispatch checks), hoists `vm.disp.cb64`, uses looped A2B outside hot loops,
+  and preserves additive-domain `Shl` and `Select`. Reduces `sqlite3.o` under
+  `preset-balanced-vm` by `-103.3 KB` (`-3.9%`) and `multitu` `preset-vm-hardened`
+  `.text` by `-4.7%` with `-2.5%` runtime.
+- **Rust non-escaping slice `--string-stack` & layered `--opaque-symbols` hygiene:**
+  Extends `--string-stack` to `bcmp`, `llvm.memmove.*`, fixed integer vector
+  loads, strict same-base iterator `icmp` bounds, bounded local readonly
+  non-escaping helpers with alignment propagation, and `memory(..., inaccessiblemem: readwrite)`
+  callers. Fixes layered-pipeline `--opaque-symbols` to also rename synthesized
+  `lyra.runtime` / `__lyra_*` helpers and re-adopt `--arg-pack` replacements.
+
+### Platforms, Packaging, Qualification & Evaluation
+- **Expanded CI platform coverage & Cargo ThinLTO qualification:** Enforces
+  static `aarch64-unknown-linux-musl` Rust+C smoke on Linux ARM64 CI, enforces
+  Windows `x86_64-pc-windows-gnullvm` UCRT Rust executable smoke
+  (`scripts/gnullvm_rust_smoke.py`) on Windows CI, qualifies Cargo
+  `[profile.release] lto = "thin"` + `codegen-units = 16` override and fail-closed
+  `RUSTFLAGS` `-C lto` / `-C linker-plugin-lto` / `-C codegen-units != 1`
+  rejection in `lyra_wrapper` alongside 9-triple cross-target `llc` ELF64/Mach-O/COFF
+  object-header verification.
+- **Release packaging & Windows SDK reliability:** Bundles `include/lyra.h`
+  directly in all four native release archives (`.tar.gz` and `.zip`) and adds
+  bounded exponential-backoff retry (`replace_path`) for transient Windows
+  `WinError 5`/`WinError 32` file locks in `scripts/build_llvm.py` and
+  `scripts/clang_sdk.py`.
+- **Held-out Suites v6 (`nonoracle`) & v7 (`macro_rust`):** Adds the non-oracle
+  C sponge suite and macro-annotated Rust dylib suite (`macro_rust`) with
+  multi-model blinded evaluation (`openai-codex/gpt-6.2-sol`, `claude-opus-5-5`,
+  `openai-codex/gpt-6.3-astra` using `python3`/`ctypes`/`unicorn`/`z3`/`lldb`):
+  on Suite v7 (`gpt-6.2-sol`, zero errors/refusals), `plain` `5/5` (`4/4` RE)
+  dropped to `2/5` (`1/4` RE) for `annotations-only` (`5.7x` tokens) and
+  `annotations-hardened` (`9.4x` tokens), and `1/5` (`0/4` RE) for
+  `max-nonlinear` (`4.7x` tokens).
+- **Evidence limits:** FP VM support applies only under `--vm-opaque-dispatch`
+  to scalar `float`/`double` without affine masking; under white-box emulation
+  with a runnable binary, `--string-stack` eliminates static plaintext (`0/1`)
+  but does not guarantee runtime secrecy against stack-buffer inspection; Cargo
+  ThinLTO overrides `[profile.release] lto = "thin"` to per-crate non-LTO IR
+  transformation rather than performing cross-crate Rust LTO.
 
 ## v0.4.0 (2026-12-18)
 

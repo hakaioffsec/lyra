@@ -24,7 +24,7 @@ cargo binstall lyra-ir
 
 Windows `x86_64-pc-windows-gnu` and `x86_64-pc-windows-gnullvm` hosts automatically receive the static-CRT (`/MT`) Windows x64 archive through `cargo-binstall` (with no MSVC runtime DLL dependency). Prebuilt Intel macOS (`x86_64-apple-darwin`) and static musl Linux host binaries are not published because GitHub retired Intel macOS runners and upstream LLVM does not ship static musl SDKs; see [docs/building.md](docs/building.md) to build from source or [docs/cross-compiling.md](docs/cross-compiling.md) to target musl or Windows GNU via cross-compilation.
 
-Each archive bundles `lyra`, `lyra_linker`, and `lyra_wrapper` together in `bin/` alongside `scripts/build_llvm.py` and `patches/` so you can prepare your local LLVM 23.1.6 SDK without cloning the repository.
+Each archive bundles `lyra`, `lyra_linker`, and `lyra_wrapper` together in `bin/` alongside `include/lyra.h`, `scripts/build_llvm.py`, and `patches/` so you can use C/C++ annotations and prepare your local LLVM 23.1.6 SDK without cloning the repository.
 
 ### From crates.io or source
 
@@ -74,7 +74,7 @@ lyra inspect --compile-commands ./build/compile_commands.json --emit-profile sta
 
 ### Function-level source annotations (`lyra-macros` & `include/lyra.h`)
 
-Force VM virtualization, opt out hot loops, or assign per-function passes directly in Rust or C/C++ with zero runtime overhead when building without Lyra (both `crates/lyra-macros` and `include/lyra.h` are dual-licensed `MIT OR Apache-2.0`):
+Force VM virtualization, opt out hot loops, or assign per-function or `impl`-block passes directly in Rust or C/C++ with zero runtime overhead when building without Lyra (both `crates/lyra-macros` and `include/lyra.h` are dual-licensed `MIT OR Apache-2.0`):
 
 ```rust
 use lyra_macros as lyra;
