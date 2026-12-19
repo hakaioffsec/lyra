@@ -14,8 +14,8 @@ from unittest import mock
 from build_llvm import (VERSION, _extract_source, _filesystem_path, claim, clone_sdk,
                         lld_dependencies, lld_link_evidence, lld_options,
                         lld_targets, lto_paths, lto_receipt, private_lld_cmake,
-                        planned_linker_path, publish_lld, replacement_flags, validate_cached_lto,
-                        validate_lto_plan, write_msvc_response)
+                        planned_linker_path, publish_lld, replace_path, replacement_flags,
+                        validate_cached_lto, validate_lto_plan, write_msvc_response)
 
 
 class SdkConfigurationTests(unittest.TestCase):
@@ -636,6 +636,89 @@ class SourceExtractionTests(unittest.TestCase):
                 ("\\\\?\\UNC\\server\\share\\tree", "\\\\?\\UNC\\server\\share\\tree")):
             with self.subTest(path=original):
                 self.assertEqual(_filesystem_path(original), expected)
+
+
+class WindowsReplaceRetryTests(unittest.TestCase):
+    def test_retries_transient_windows_permission_and_sharing_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "new.bin"
+            dst = root / "dst.bin"
+            src.write_bytes(b"new-payload")
+            dst.write_bytes(b"old-payload")
+
+            sharing_err = OSError("sharing violation")
+            sharing_err.winerror = 32
+            access_err = PermissionError("access denied")
+            access_err.winerror = 5
+            failures = [access_err, sharing_err]
+            delays = []
+            real_replace = Path.replace
+
+            def flaky_replace(self_path, target):
+                if failures:
+                    raise failures.pop(0)
+                return real_replace(self_path, target)
+
+            with mock.patch.object(Path, "replace", flaky_replace):
+                replace_path(
+                    src,
+                    dst,
+                    attempts=5,
+                    initial_delay=0.05,
+                    max_delay=0.2,
+                    is_windows=True,
+                    sleep=delays.append,
+                )
+
+            self.assertEqual(delays, [0.05, 0.1])
+            self.assertFalse(src.exists())
+            self.assertEqual(dst.read_bytes(), b"new-payload")
+
+    def test_stops_after_bounded_attempts_and_does_not_retry_non_transient_or_posix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "new.bin"
+            dst = root / "dst.bin"
+            src.write_bytes(b"payload")
+
+            delays = []
+            with mock.patch.object(Path, "replace", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    replace_path(
+                        src,
+                        dst,
+                        attempts=4,
+                        initial_delay=0.05,
+                        max_delay=0.12,
+                        is_windows=True,
+                        sleep=delays.append,
+                    )
+            self.assertEqual(delays, [0.05, 0.1, 0.12])
+
+            posix_delays = []
+            with mock.patch.object(Path, "replace", side_effect=PermissionError("eacces")):
+                with self.assertRaises(PermissionError):
+                    replace_path(
+                        src,
+                        dst,
+                        attempts=4,
+                        is_windows=False,
+                        sleep=posix_delays.append,
+                    )
+            self.assertEqual(posix_delays, [])
+
+            non_transient_delays = []
+            with mock.patch.object(Path, "replace", side_effect=FileNotFoundError("missing")):
+                with self.assertRaises(FileNotFoundError):
+                    replace_path(
+                        src,
+                        dst,
+                        attempts=4,
+                        is_windows=True,
+                        sleep=non_transient_delays.append,
+                    )
+            self.assertEqual(non_transient_delays, [])
 
 
 if __name__ == "__main__":

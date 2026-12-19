@@ -97,7 +97,7 @@ impl Vault {
 
 ## C / C++ Usage (`include/lyra.h`)
 
-Add `-I <path/to/lyra/include>` (or vendor `include/lyra.h`) and annotate functions:
+Add `-I <path/to/lyra/include>` (or vendor `include/lyra.h`, which is also bundled inside prebuilt native release archives at `include/lyra.h`) and annotate functions:
 
 ```c
 #include "lyra.h"

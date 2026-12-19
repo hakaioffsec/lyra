@@ -71,6 +71,12 @@ class PackageReleaseTests(unittest.TestCase):
                     self.assertEqual(tf.getmember(f"{prefix}/bin/{name}").mode, 0o755)
                 self.assertIn(f"{prefix}/LICENSE", names)
                 self.assertIn(f"{prefix}/LICENSE-EXCEPTION.md", names)
+                self.assertIn(f"{prefix}/include/lyra.h", names)
+                self.assertEqual(tf.getmember(f"{prefix}/include/lyra.h").mode, 0o644)
+                self.assertEqual(
+                    tf.extractfile(f"{prefix}/include/lyra.h").read(),
+                    (pr.ROOT / "include/lyra.h").read_bytes(),
+                )
                 self.assertIn(f"{prefix}/scripts/build_llvm.py", names)
                 self.assertIn(f"{prefix}/patches/llvm23-static-alloca-unmerge.patch", names)
                 manifest = json.loads(tf.extractfile(f"{prefix}/MANIFEST.json").read().decode("utf-8"))
@@ -84,6 +90,11 @@ class PackageReleaseTests(unittest.TestCase):
                 for name in pr.BINARIES:
                     self.assertIn(f"{prefix}/bin/{name}.exe", names)
                 self.assertIn(f"{prefix}/MANIFEST.json", names)
+                self.assertIn(f"{prefix}/include/lyra.h", names)
+                self.assertEqual(
+                    zf.read(f"{prefix}/include/lyra.h"),
+                    (pr.ROOT / "include/lyra.h").read_bytes(),
+                )
                 self.assertIn(f"{prefix}/scripts/windows_llvm_sdk.py", names)
 
             sums = out_dir / "SHA256SUMS.txt"

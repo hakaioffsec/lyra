@@ -63,10 +63,13 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+replace_path = clang_sdk.replace_path
+
+
 def save(path, value):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    replace_path(temporary, path)
 
 
 def claim(path, identity):
@@ -358,7 +361,7 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
             or Path(replaced[member_index].replace("\\", "/")).name != member):
         raise RuntimeError("Archive replacement changed members other than CodeGenPrepare")
     destination = prefix / codegen.relative_to(base)
-    private_archive.replace(destination)
+    replace_path(private_archive, destination)
     system = arguments(private_configuration["system_libs"])
     link = [*compiler, *objects[1:]]
     ldflags = arguments(private_configuration["ldflags"])
@@ -384,7 +387,7 @@ def targeted(base, prefix, work, source, logs, metadata, libraries, codegen):
     else:
         run(link, logs / "link.log")
     built_llc = work / ("llc.exe" if os.name == "nt" else "llc")
-    built_llc.replace(sdk_tool(prefix, "llc"))
+    replace_path(built_llc, sdk_tool(prefix, "llc"))
     if platform.system() == "Darwin":
         dependencies = capture(["otool", "-L", sdk_tool(prefix, "llc")])
     else:
@@ -480,7 +483,7 @@ def private_lld_cmake(prefix):
         directory.unlink()
     else:
         shutil.rmtree(directory)
-    temporary.replace(directory)
+    replace_path(temporary, directory)
     return directory / "llvm"
 
 
@@ -655,7 +658,7 @@ def publish_lld(prefix, linker):
         temporary.unlink(missing_ok=True)
         shutil.copyfile(linker, temporary)
         shutil.copymode(linker, temporary)
-        temporary.replace(destination)
+        replace_path(temporary, destination)
 
 
 def planned_linker_path(program, *, windows=None):
@@ -920,7 +923,7 @@ def main():
             shutil.copyfileobj(response, out)
         if temporary.stat().st_size != SIZE or digest(temporary) != SHA256:
             raise RuntimeError(f"Source checksum mismatch: {temporary}")
-        temporary.replace(archive)
+        replace_path(temporary, archive)
     if archive.stat().st_size != SIZE or digest(archive) != SHA256:
         raise RuntimeError(f"Source checksum mismatch: {archive}")
     source = work / f"llvm-project-{VERSION}.src"

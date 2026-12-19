@@ -23,6 +23,7 @@ SUPPORT_FILES = (
     "CHANGELOG.md",
     "LICENSE",
     "LICENSE-EXCEPTION.md",
+    "include/lyra.h",
     "scripts/build_llvm.py",
     "scripts/clang_sdk.py",
     "scripts/clang_driver_regress.py",

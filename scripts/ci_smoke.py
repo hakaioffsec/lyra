@@ -1092,6 +1092,86 @@ class Runner:
                     remove_tree(directory / "tmp")
                     artifact.unlink()
                 self.case(f"hyphenated-workspace/{profile}/seed-0", transformed)
+
+            def cargo_thinlto_profile(directory):
+                manifest = project / "Cargo.toml"
+                original = manifest.read_text(encoding="utf-8")
+                manifest.write_text(
+                    original.rstrip() + "\n\n[profile.release]\nlto = \"thin\"\ncodegen-units = 16\n",
+                    encoding="utf-8",
+                )
+                artifact = directory / artifact_name
+                command = [
+                    self.lyra, "--project", project, "--output", artifact,
+                    "--target", self.target, "--bin", "hyphen-app",
+                    "--obfuscate-crate", "hyphen-app", "--obfuscate-crate", "hyphen-lib",
+                    "--preset", "balanced-vm", "--seed", "0", "--keep-temps",
+                ]
+                previous = self.env.get("LYRA_COVERAGE")
+                self.env["LYRA_COVERAGE"] = "1"
+                try:
+                    self.run(directory, "lyra", command, cwd=project)
+                finally:
+                    manifest.write_text(original, encoding="utf-8")
+                    if previous is None:
+                        self.env.pop("LYRA_COVERAGE")
+                    else:
+                        self.env["LYRA_COVERAGE"] = previous
+                records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                           for line in (directory / "lyra.stdout.log").read_text(encoding="utf-8").splitlines()
+                           if line.startswith("LYRA_COVERAGE ")]
+                require(any(row["pass"] == "string-enc" and row["transformed"] > 0 for row in records),
+                        "Cargo [profile.release] lto='thin' build must still encrypt strings across selected crates")
+                check_artifact(directory, artifact, {"hyphen_app", "hyphen_lib"})
+                for index, ir in enumerate(sorted((directory / "tmp").rglob("*.obf.ll"))):
+                    self.run(directory, f"opt-verify-{index}", [self.llvm_bin / ("opt" + EXE),
+                             "--non-global-value-max-name-size=-1", "-passes=verify", "-disable-output", ir], timeout=60)
+                remove_tree(directory / "tmp")
+                artifact.unlink()
+
+            self.case("hyphenated-workspace/cargo-thinlto-profile/seed-0", cargo_thinlto_profile)
+
+            def reject_rustflags_thinlto(directory):
+                for tag, flag, needle in (
+                    ("thinlto", "-C lto=thin", "unsupported rustc codegen option -C lto=thin"),
+                    ("multi-cgu", "-C codegen-units=4", "unsupported rustc codegen option -C codegen-units=4"),
+                ):
+                    artifact = directory / f"{tag}-{artifact_name}"
+                    command = [
+                        self.lyra, "--project", project, "--output", artifact,
+                        "--target", self.target, "--bin", "hyphen-app",
+                        "--obfuscate-crate", "hyphen-app", "--string-enc", "--seed", "0",
+                    ]
+                    previous = self.env.get("RUSTFLAGS")
+                    previous_encoded = self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                    self.env["RUSTFLAGS"] = flag
+                    try:
+                        proc = subprocess.run(
+                            command,
+                            cwd=project,
+                            env=self.env,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=180,
+                        )
+                    finally:
+                        if previous is None:
+                            self.env.pop("RUSTFLAGS", None)
+                        else:
+                            self.env["RUSTFLAGS"] = previous
+                        if previous_encoded is not None:
+                            self.env["CARGO_ENCODED_RUSTFLAGS"] = previous_encoded
+                    (directory / f"lyra-{tag}.stdout.log").write_text(proc.stdout, encoding="utf-8")
+                    (directory / f"lyra-{tag}.stderr.log").write_text(proc.stderr, encoding="utf-8")
+                    combined = proc.stdout + "\n" + proc.stderr
+                    require(proc.returncode != 0, f"expected non-zero exit for RUSTFLAGS={flag!r}")
+                    require(needle in combined,
+                            f"expected {needle!r} in output for RUSTFLAGS={flag!r}; got:\n{combined[-1200:]}")
+                    require(not artifact.exists(), f"rejected RUSTFLAGS={flag!r} must not produce output artifact")
+
+            self.case("hyphenated-workspace/reject-rustflags-thinlto/seed-0", reject_rustflags_thinlto)
         finally:
             target = project / "target"
             if target.exists():

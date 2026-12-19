@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import shlex
 import tempfile
+import time
 
 
 DRIVER_SOURCES = ("driver.cpp", "cc1_main.cpp", "cc1as_main.cpp",
@@ -224,6 +225,29 @@ def aliases(prefix):
     return sorted(names)
 
 
+def replace_path(source, destination, *, attempts=12, initial_delay=0.05,
+                 max_delay=0.5, is_windows=None, sleep=time.sleep):
+    """Replace destination with source, retrying transient Windows lock errors."""
+    source = Path(source)
+    destination = Path(destination)
+    windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    total = max(1, int(attempts))
+    for attempt in range(total):
+        try:
+            source.replace(destination)
+            return
+        except OSError as error:
+            winerror = getattr(error, "winerror", None)
+            transient = (
+                isinstance(error, PermissionError)
+                or winerror in (5, 32)
+                or error.errno in (errno.EACCES, errno.EPERM)
+            )
+            if not windows or not transient or attempt + 1 >= total:
+                raise
+            sleep(min(max_delay, initial_delay * (2 ** attempt)))
+
+
 def _copy_replace(source, destination):
     descriptor, name = tempfile.mkstemp(prefix=".lyra-clang-", dir=destination.parent)
     os.close(descriptor)
@@ -231,7 +255,7 @@ def _copy_replace(source, destination):
     try:
         shutil.copyfile(source, temporary)
         shutil.copymode(source, temporary)
-        temporary.replace(destination)
+        replace_path(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -251,7 +275,7 @@ def _link_replace(source, destination):
             # with a real copy there, rather than a link into the build or stock.
             shutil.copyfile(source, temporary)
             shutil.copymode(source, temporary)
-        temporary.replace(destination)
+        replace_path(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -319,7 +343,7 @@ def materialize_cmake(prefix):
             directory.unlink()
         else:
             shutil.rmtree(directory)
-        temporary.replace(directory)
+        replace_path(temporary, directory)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
