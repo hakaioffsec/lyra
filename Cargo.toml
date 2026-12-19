@@ -95,7 +95,7 @@ cc = "1"
 shlex = "2"
 
 [workspace]
-members = [".", "crates/lyra-macros"]
+members = ["crates/lyra-macros"]
 default-members = ["."]
 exclude = [
     "tests/test_project",
