@@ -1,0 +1,16 @@
+[package]
+name = "lyra_macro_rust_witness"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+lyra-macros = { path = "../../../crates/lyra-macros" }
+
+[profile.release]
+opt-level = 2
+codegen-units = 1
+panic = "abort"
+strip = "none"

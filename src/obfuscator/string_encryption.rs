@@ -1358,11 +1358,323 @@ struct StackSite<'ctx> {
 fn is_known_readonly_nocapture_sink(callee_name: &str, arg_index: u32) -> bool {
     match callee_name {
         "puts" | "strlen" | "strnlen" | "fputs" | "fwrite" => arg_index == 0,
-        "strcmp" | "strncmp" | "memcmp" => arg_index == 0 || arg_index == 1,
+        "strcmp" | "strncmp" | "memcmp" | "bcmp" => arg_index == 0 || arg_index == 1,
         "printf" | "fprintf" | "snprintf" => true,
-        other if other.starts_with("llvm.memcpy.") => arg_index == 1,
+        other if other.starts_with("llvm.memcpy.") || other.starts_with("llvm.memmove.") => {
+            arg_index == 1
+        }
         _ => false,
     }
+}
+
+fn is_supported_stack_load_type(ty: llvm_sys::prelude::LLVMTypeRef) -> bool {
+    use llvm_sys::core::{LLVMGetElementType, LLVMGetTypeKind};
+    use llvm_sys::LLVMTypeKind;
+    let kind = unsafe { LLVMGetTypeKind(ty) };
+    if kind == LLVMTypeKind::LLVMIntegerTypeKind {
+        return true;
+    }
+    if kind == LLVMTypeKind::LLVMVectorTypeKind {
+        let elem = unsafe { LLVMGetElementType(ty) };
+        return !elem.is_null()
+            && unsafe { LLVMGetTypeKind(elem) } == LLVMTypeKind::LLVMIntegerTypeKind;
+    }
+    false
+}
+
+fn is_same_base_ptr_icmp(inst: llvm_sys::prelude::LLVMValueRef) -> bool {
+    use llvm_sys::core::{LLVMGetICmpPredicate, LLVMIsAICmpInst};
+    use llvm_sys::LLVMIntPredicate;
+    if unsafe { LLVMIsAICmpInst(inst).is_null() } {
+        return false;
+    }
+    matches!(
+        unsafe { LLVMGetICmpPredicate(inst) },
+        LLVMIntPredicate::LLVMIntEQ
+            | LLVMIntPredicate::LLVMIntNE
+            | LLVMIntPredicate::LLVMIntULT
+            | LLVMIntPredicate::LLVMIntULE
+            | LLVMIntPredicate::LLVMIntUGT
+            | LLVMIntPredicate::LLVMIntUGE
+    )
+}
+
+fn verify_same_base_icmps(
+    visited_vals: &HashSet<usize>,
+    phi_selects: &[llvm_sys::prelude::LLVMValueRef],
+    pending_icmps: &[llvm_sys::prelude::LLVMValueRef],
+    has_non_inbounds_gep: bool,
+) -> bool {
+    use llvm_sys::core::{
+        LLVMCountIncoming, LLVMGetICmpPredicate, LLVMGetIncomingValue, LLVMGetOperand,
+        LLVMIsAPHINode,
+    };
+    use llvm_sys::LLVMIntPredicate;
+    if pending_icmps.is_empty() {
+        return true;
+    }
+    if has_non_inbounds_gep
+        && pending_icmps.iter().any(|&cmp| {
+            !matches!(
+                unsafe { LLVMGetICmpPredicate(cmp) },
+                LLVMIntPredicate::LLVMIntEQ | LLVMIntPredicate::LLVMIntNE
+            )
+        })
+    {
+        return false;
+    }
+    for &ps in phi_selects {
+        if unsafe { !LLVMIsAPHINode(ps).is_null() } {
+            let count = unsafe { LLVMCountIncoming(ps) };
+            for i in 0..count {
+                let incoming = unsafe { LLVMGetIncomingValue(ps, i) };
+                if !visited_vals.contains(&(incoming as usize)) {
+                    return false;
+                }
+            }
+        } else {
+            let t_val = unsafe { LLVMGetOperand(ps, 1) };
+            let f_val = unsafe { LLVMGetOperand(ps, 2) };
+            if !visited_vals.contains(&(t_val as usize))
+                || !visited_vals.contains(&(f_val as usize))
+            {
+                return false;
+            }
+        }
+    }
+    for &cmp in pending_icmps {
+        let lhs = unsafe { LLVMGetOperand(cmp, 0) };
+        let rhs = unsafe { LLVMGetOperand(cmp, 1) };
+        if !visited_vals.contains(&(lhs as usize)) || !visited_vals.contains(&(rhs as usize)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bounded read-only non-escaping analysis for module-local defined callees
+/// (for example Rust `&[u8]`/`&str` helpers whose `slice::iter()` pointer-end
+/// `icmp` causes LLVM to infer `captures(address)` instead of `captures(none)`).
+/// Returns the maximum required alignment (<= 64) observed on loads/sub-calls.
+fn defined_callee_param_readonly_non_escaping(
+    callee: llvm_sys::prelude::LLVMValueRef,
+    arg_index: u32,
+    depth: u8,
+) -> Option<u32> {
+    use llvm_sys::core::{
+        LLVMCountBasicBlocks, LLVMCountParams, LLVMGetAlignment, LLVMGetCallSiteEnumAttribute,
+        LLVMGetCalledValue, LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeValue,
+        LLVMGetFirstUse, LLVMGetLinkage, LLVMGetNextUse, LLVMGetNumArgOperands,
+        LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetOrdering,
+        LLVMGetParam, LLVMGetPointerAddressSpace, LLVMGetTailCallKind, LLVMGetTypeKind,
+        LLVMGetUser, LLVMGetValueName2, LLVMGetVisibility, LLVMGetVolatile, LLVMGlobalGetValueType,
+        LLVMIsAAddrSpaceCastInst, LLVMIsABitCastInst, LLVMIsACallInst, LLVMIsAFunction,
+        LLVMIsAGetElementPtrInst, LLVMIsAInstruction, LLVMIsAInvokeInst, LLVMIsALoadInst,
+        LLVMIsAPHINode, LLVMIsASelectInst, LLVMIsFunctionVarArg, LLVMIsInBounds, LLVMTypeOf,
+    };
+    use llvm_sys::{
+        LLVMAtomicOrdering, LLVMLinkage, LLVMTailCallKind, LLVMTypeKind, LLVMVisibility,
+    };
+
+    const MAX_VISITED: usize = 256;
+    if depth >= 2 || callee.is_null() || unsafe { LLVMIsAFunction(callee).is_null() } {
+        return None;
+    }
+    if unsafe { LLVMCountBasicBlocks(callee) } == 0 {
+        return None;
+    }
+    let linkage = unsafe { LLVMGetLinkage(callee) };
+    let exact_local = matches!(
+        linkage,
+        LLVMLinkage::LLVMInternalLinkage | LLVMLinkage::LLVMPrivateLinkage
+    ) || (linkage == LLVMLinkage::LLVMExternalLinkage
+        && matches!(
+            unsafe { LLVMGetVisibility(callee) },
+            LLVMVisibility::LLVMHiddenVisibility | LLVMVisibility::LLVMProtectedVisibility
+        ));
+    if !exact_local {
+        return None;
+    }
+    let fn_ty = unsafe { LLVMGlobalGetValueType(callee) };
+    if fn_ty.is_null() || unsafe { LLVMIsFunctionVarArg(fn_ty) != 0 } {
+        return None;
+    }
+    if arg_index >= unsafe { LLVMCountParams(callee) } {
+        return None;
+    }
+    let param = unsafe { LLVMGetParam(callee, arg_index) };
+    let param_ty = unsafe { LLVMTypeOf(param) };
+    if unsafe { LLVMGetTypeKind(param_ty) } != LLVMTypeKind::LLVMPointerTypeKind
+        || unsafe { LLVMGetPointerAddressSpace(param_ty) } != 0
+    {
+        return None;
+    }
+
+    let align_id = Attribute::get_named_enum_kind_id("align");
+    let mut min_align = 1u32;
+    let mut has_non_inbounds_gep = false;
+    let mut visited_vals: HashSet<usize> = HashSet::new();
+    let mut worklist: Vec<llvm_sys::prelude::LLVMValueRef> = vec![param];
+    let mut phi_selects: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    let mut pending_icmps: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+    visited_vals.insert(param as usize);
+
+    while let Some(val) = worklist.pop() {
+        let mut u = unsafe { LLVMGetFirstUse(val) };
+        while !u.is_null() {
+            let user = unsafe { LLVMGetUser(u) };
+            u = unsafe { LLVMGetNextUse(u) };
+            if user.is_null() || unsafe { LLVMIsAInstruction(user).is_null() } {
+                return None;
+            }
+            let num_ops = unsafe { LLVMGetNumOperands(user) } as u32;
+            let mut matched_ops: Vec<u32> = Vec::new();
+            for op_idx in 0..num_ops {
+                if unsafe { LLVMGetOperand(user, op_idx) } == val {
+                    matched_ops.push(op_idx);
+                }
+            }
+            if matched_ops.is_empty() {
+                return None;
+            }
+
+            if unsafe { !LLVMIsAGetElementPtrInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx != 0) {
+                    return None;
+                }
+                if unsafe { LLVMIsInBounds(user) == 0 } {
+                    has_non_inbounds_gep = true;
+                }
+                if visited_vals.insert(user as usize) {
+                    if visited_vals.len() > MAX_VISITED {
+                        return None;
+                    }
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsABitCastInst(user).is_null() } {
+                if visited_vals.insert(user as usize) {
+                    if visited_vals.len() > MAX_VISITED {
+                        return None;
+                    }
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsAAddrSpaceCastInst(user).is_null() } {
+                let res_ty = unsafe { LLVMTypeOf(user) };
+                if unsafe { LLVMGetTypeKind(res_ty) } != LLVMTypeKind::LLVMPointerTypeKind
+                    || unsafe { LLVMGetPointerAddressSpace(res_ty) } != 0
+                {
+                    return None;
+                }
+                if visited_vals.insert(user as usize) {
+                    if visited_vals.len() > MAX_VISITED {
+                        return None;
+                    }
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsASelectInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx == 0) {
+                    return None;
+                }
+                if visited_vals.insert(user as usize) {
+                    if visited_vals.len() > MAX_VISITED {
+                        return None;
+                    }
+                    phi_selects.push(user);
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsAPHINode(user).is_null() } {
+                if visited_vals.insert(user as usize) {
+                    if visited_vals.len() > MAX_VISITED {
+                        return None;
+                    }
+                    phi_selects.push(user);
+                    worklist.push(user);
+                }
+            } else if unsafe { !LLVMIsALoadInst(user).is_null() } {
+                if matched_ops.iter().any(|&idx| idx != 0) {
+                    return None;
+                }
+                let is_vol = unsafe { LLVMGetVolatile(user) != 0 };
+                let ord = unsafe { LLVMGetOrdering(user) };
+                if is_vol
+                    || ord != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
+                    || !is_supported_stack_load_type(unsafe { LLVMTypeOf(user) })
+                {
+                    return None;
+                }
+                let load_align = unsafe { LLVMGetAlignment(user) };
+                if load_align > 64 {
+                    return None;
+                }
+                min_align = min_align.max(load_align);
+            } else if is_same_base_ptr_icmp(user) {
+                pending_icmps.push(user);
+            } else if unsafe {
+                !LLVMIsACallInst(user).is_null() || !LLVMIsAInvokeInst(user).is_null()
+            } {
+                if unsafe {
+                    (!LLVMIsACallInst(user).is_null()
+                        && LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail)
+                        || LLVMGetNumOperandBundles(user) != 0
+                } {
+                    return None;
+                }
+                let sub_callee = unsafe { LLVMGetCalledValue(user) };
+                if sub_callee.is_null() || unsafe { LLVMIsAFunction(sub_callee).is_null() } {
+                    return None;
+                }
+                let mut name_len = 0usize;
+                let name_ptr = unsafe { LLVMGetValueName2(sub_callee, &mut name_len) };
+                if name_ptr.is_null() || name_len == 0 {
+                    return None;
+                }
+                let Ok(sub_name) = std::str::from_utf8(unsafe {
+                    std::slice::from_raw_parts(name_ptr.cast(), name_len)
+                }) else {
+                    return None;
+                };
+                let num_args = unsafe { LLVMGetNumArgOperands(user) };
+                for &op_idx in &matched_ops {
+                    if op_idx >= num_args {
+                        return None;
+                    }
+                    if !is_known_readonly_nocapture_sink(sub_name, op_idx)
+                        && !param_has_readonly_nocapture(user, sub_callee, op_idx)
+                    {
+                        let sub_align = defined_callee_param_readonly_non_escaping(
+                            sub_callee,
+                            op_idx,
+                            depth + 1,
+                        )?;
+                        min_align = min_align.max(sub_align);
+                    }
+                    for align_attr in [
+                        unsafe { LLVMGetCallSiteEnumAttribute(user, op_idx + 1, align_id) },
+                        unsafe { LLVMGetEnumAttributeAtIndex(sub_callee, op_idx + 1, align_id) },
+                    ] {
+                        if !align_attr.is_null() {
+                            let param_align =
+                                unsafe { LLVMGetEnumAttributeValue(align_attr) } as u32;
+                            if param_align > 64 {
+                                return None;
+                            }
+                            min_align = min_align.max(param_align);
+                        }
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    verify_same_base_icmps(
+        &visited_vals,
+        &phi_selects,
+        &pending_icmps,
+        has_non_inbounds_gep,
+    )
+    .then_some(min_align)
 }
 
 fn param_has_readonly_nocapture(
@@ -1471,7 +1783,7 @@ fn function_stack_safe(function: FunctionValue<'_>) -> bool {
             "convergent",
             "presplitcoroutine",
             "optnone",
-            "memory",
+            "speculatable",
             "readnone",
             "readonly",
             "argmemonly",
@@ -1484,6 +1796,22 @@ fn function_stack_safe(function: FunctionValue<'_>) -> bool {
                     .is_null()
             {
                 return false;
+            }
+        }
+        let mem_kind = Attribute::get_named_enum_kind_id("memory");
+        if mem_kind != 0 {
+            let mem_attr =
+                LLVMGetEnumAttributeAtIndex(raw, llvm_sys::LLVMAttributeFunctionIndex, mem_kind);
+            if !mem_attr.is_null() {
+                // LLVM 23 MemoryEffects (IRMemLocation::InaccessibleMem = 1, 2 bits/loc):
+                // stack decryption only reads immutable constant globals and reads/writes
+                // a private stack alloca plus a volatile stack wipe (inaccessiblemem:
+                // readwrite). Reject restrictive memory(...) without inaccessiblemem: rw.
+                let effects = llvm_sys::core::LLVMGetEnumAttributeValue(mem_attr);
+                let inacc_mr = (effects >> 2) & 0x3;
+                if inacc_mr != 0x3 {
+                    return false;
+                }
             }
         }
         let thunk = LLVMGetStringAttributeAtIndex(
@@ -1602,20 +1930,26 @@ fn collect_direct_call_stack_sites<'ctx>(
                 .ok()?;
         let num_args = unsafe { LLVMGetNumArgOperands(user) };
         let mut matched_indices = Vec::new();
+        let mut min_align = global_align.max(1);
         for idx in 0..num_args {
             if unsafe { LLVMGetOperand(user, idx) } == global_ref {
                 if !is_known_readonly_nocapture_sink(callee_name, idx)
                     && !param_has_readonly_nocapture(user, callee, idx)
                 {
-                    return None;
+                    let callee_align = defined_callee_param_readonly_non_escaping(callee, idx, 0)?;
+                    min_align = min_align.max(callee_align);
                 }
-                let param_align_attr =
-                    unsafe { LLVMGetCallSiteEnumAttribute(user, idx + 1, align_id) };
-                if !param_align_attr.is_null() {
-                    let param_align =
-                        unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(param_align_attr) };
-                    if param_align > 64 {
-                        return None;
+                for align_attr in [
+                    unsafe { LLVMGetCallSiteEnumAttribute(user, idx + 1, align_id) },
+                    unsafe { LLVMGetEnumAttributeAtIndex(callee, idx + 1, align_id) },
+                ] {
+                    if !align_attr.is_null() {
+                        let param_align =
+                            unsafe { llvm_sys::core::LLVMGetEnumAttributeValue(align_attr) } as u32;
+                        if param_align > 64 {
+                            return None;
+                        }
+                        min_align = min_align.max(param_align);
                     }
                 }
                 matched_indices.push(idx);
@@ -1633,7 +1967,7 @@ fn collect_direct_call_stack_sites<'ctx>(
                     func,
                     call: Some(unsafe { InstructionValue::new(user) }),
                     arg_indices: matched_indices,
-                    min_align: global_align.max(1),
+                    min_align,
                     clear_tail_calls: Vec::new(),
                     kind: site_kind,
                 },
@@ -1778,9 +2112,12 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
         }
 
         let mut min_align = global_align.max(1);
+        let mut has_non_inbounds_gep = false;
         let mut clear_tail_calls: Vec<InstructionValue<'ctx>> = Vec::new();
         let mut clear_tail_seen: HashSet<usize> = HashSet::new();
         let mut visited_vals: HashSet<usize> = HashSet::new();
+        let mut phi_selects: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
+        let mut pending_icmps: Vec<llvm_sys::prelude::LLVMValueRef> = Vec::new();
         let mut worklist: Vec<llvm_sys::prelude::LLVMValueRef> = vec![global_ref];
         visited_vals.insert(global_ref as usize);
 
@@ -1819,6 +2156,9 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
                     if matched_ops.iter().any(|&idx| idx != 0) {
                         return None;
                     }
+                    if unsafe { llvm_sys::core::LLVMIsInBounds(user) == 0 } {
+                        has_non_inbounds_gep = true;
+                    }
                     if visited_vals.insert(user as usize) {
                         worklist.push(user);
                     }
@@ -1841,10 +2181,12 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
                         return None;
                     }
                     if visited_vals.insert(user as usize) {
+                        phi_selects.push(user);
                         worklist.push(user);
                     }
                 } else if unsafe { !LLVMIsAPHINode(user).is_null() } {
                     if visited_vals.insert(user as usize) {
+                        phi_selects.push(user);
                         worklist.push(user);
                     }
                 } else if unsafe { !LLVMIsALoadInst(user).is_null() } {
@@ -1853,13 +2195,19 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
                     }
                     let is_vol = unsafe { LLVMGetVolatile(user) != 0 };
                     let ord = unsafe { LLVMGetOrdering(user) };
-                    let res_kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(user)) };
                     if is_vol
                         || ord != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
-                        || res_kind != LLVMTypeKind::LLVMIntegerTypeKind
+                        || !is_supported_stack_load_type(unsafe { LLVMTypeOf(user) })
                     {
                         return None;
                     }
+                    let load_align = unsafe { llvm_sys::core::LLVMGetAlignment(user) };
+                    if load_align > 64 {
+                        return None;
+                    }
+                    min_align = min_align.max(load_align);
+                } else if is_same_base_ptr_icmp(user) {
+                    pending_icmps.push(user);
                 } else if unsafe { !LLVMIsACallInst(user).is_null() } {
                     if unsafe {
                         LLVMGetTailCallKind(user) == LLVMTailCallKind::LLVMTailCallKindMustTail
@@ -1901,27 +2249,41 @@ fn collect_local_read_stack_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec
                         if !is_known_readonly_nocapture_sink(callee_name, op_idx)
                             && !param_has_readonly_nocapture(user, callee, op_idx)
                         {
-                            return None;
+                            let callee_align =
+                                defined_callee_param_readonly_non_escaping(callee, op_idx, 0)?;
+                            min_align = min_align.max(callee_align);
                         }
-                        let param_align_attr =
-                            unsafe { LLVMGetCallSiteEnumAttribute(user, op_idx + 1, align_id) };
-                        if !param_align_attr.is_null() {
-                            let param_align =
-                                unsafe { LLVMGetEnumAttributeValue(param_align_attr) } as u32;
-                            if param_align > 64 {
-                                return None;
+                        for align_attr in [
+                            unsafe { LLVMGetCallSiteEnumAttribute(user, op_idx + 1, align_id) },
+                            unsafe { LLVMGetEnumAttributeAtIndex(callee, op_idx + 1, align_id) },
+                        ] {
+                            if !align_attr.is_null() {
+                                let param_align =
+                                    unsafe { LLVMGetEnumAttributeValue(align_attr) } as u32;
+                                if param_align > 64 {
+                                    return None;
+                                }
+                                min_align = min_align.max(param_align);
                             }
-                            min_align = min_align.max(param_align);
                         }
                     }
                     if clear_tail_seen.insert(user as usize) {
                         clear_tail_calls.push(unsafe { InstructionValue::new(user) });
                     }
                 } else {
-                    // Reject Store, ICmp (pointer identity), PtrToInt, Return, Atomics, etc.
+                    // Reject Store, external/mismatched-base ICmp, PtrToInt, Return, Atomics, etc.
                     return None;
                 }
             }
+        }
+
+        if !verify_same_base_icmps(
+            &visited_vals,
+            &phi_selects,
+            &pending_icmps,
+            has_non_inbounds_gep,
+        ) {
+            return None;
         }
 
         sites.push(StackSite {
@@ -5975,6 +6337,206 @@ mod tests {
                     });
                 assert!(!obj.as_slice().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn tier42_rust_non_escaping_slice_and_vector_loads_stack_decrypt_and_fail_closed() {
+        let ir = r#"
+            @slice_tok = private unnamed_addr constant [32 x i8] c"LYRA_RUST_SLICE_ITER_SECRET_0123", align 1
+            @vec_tok = private unnamed_addr constant [32 x i8] c"LYRA_RUST_VEC16_LOAD_SECRET_4567", align 1
+            @bcmp_tok = private unnamed_addr constant [16 x i8] c"LYRA_BCMP_SINK!\00", align 1
+            @ext_vis_tok = private unnamed_addr constant [20 x i8] c"LYRA_EXT_VIS_BLOCK!\00", align 1
+            @ext_cmp_tok = private unnamed_addr constant [20 x i8] c"LYRA_EXT_CMP_BLOCK!\00", align 1
+            @oob_gep_tok = private unnamed_addr constant [20 x i8] c"LYRA_OOB_GEP_BLOCK!\00", align 1
+
+            declare i32 @bcmp(ptr, ptr, i64) nounwind
+
+            ; Simulates Rust slice::iter() helper with captures(address) due to ptr-end icmp.
+            define internal i64 @rust_slice_hash(ptr readonly %p, i64 %len) nounwind noinline {
+            entry:
+              %end = getelementptr inbounds i8, ptr %p, i64 %len
+              %empty = icmp eq ptr %p, %end
+              br i1 %empty, label %exit, label %loop
+            loop:
+              %cur = phi ptr [ %p, %entry ], [ %next, %loop ]
+              %acc = phi i64 [ 14695981039346656037, %entry ], [ %nacc, %loop ]
+              %b = load i8, ptr %cur, align 1
+              %z = zext i8 %b to i64
+              %x = xor i64 %acc, %z
+              %nacc = mul i64 %x, 1099511628211
+              %next = getelementptr inbounds i8, ptr %cur, i64 1
+              %done = icmp eq ptr %next, %end
+              br i1 %done, label %exit, label %loop
+            exit:
+              %res = phi i64 [ 14695981039346656037, %entry ], [ %nacc, %loop ]
+              ret i64 %res
+            }
+
+            ; Simulates auto-vectorized <16 x i8> align 16 slice load in a local helper.
+            define internal i32 @rust_vec16_sum(ptr readonly %p) nounwind noinline {
+            entry:
+              %v0 = load <16 x i8>, ptr %p, align 16
+              %p1 = getelementptr inbounds i8, ptr %p, i64 16
+              %v1 = load <16 x i8>, ptr %p1, align 16
+              %vx = xor <16 x i8> %v0, %v1
+              %e0 = extractelement <16 x i8> %vx, i32 0
+              %e15 = extractelement <16 x i8> %vx, i32 15
+              %z0 = zext i8 %e0 to i32
+              %z15 = zext i8 %e15 to i32
+              %s = add i32 %z0, %z15
+              ret i32 %s
+            }
+
+            ; External default-visibility helper without captures(none) must fail closed.
+            define i64 @external_default_vis_reader(ptr readonly %p) nounwind noinline {
+            entry:
+              %b = load i8, ptr %p, align 1
+              %z = zext i8 %b to i64
+              ret i64 %z
+            }
+
+            ; External pointer-identity comparison must fail closed.
+            define internal i1 @cmp_against_other(ptr %p, ptr %other) nounwind noinline {
+            entry:
+              %eq = icmp eq ptr %p, %other
+              ret i1 %eq
+            }
+
+            ; Ordered pointer comparison with non-inbounds GEP must fail closed.
+            define internal i1 @ordered_non_inbounds(ptr %p) nounwind noinline {
+            entry:
+              %end = getelementptr i8, ptr %p, i64 8
+              %lt = icmp ult ptr %p, %end
+              ret i1 %lt
+            }
+
+            define i64 @use_slice_helper() memory(argmem: read, inaccessiblemem: readwrite) {
+            entry:
+              %h = call i64 @rust_slice_hash(ptr @slice_tok, i64 32)
+              ret i64 %h
+            }
+
+            define i32 @use_vec16_helper() {
+            entry:
+              %s = call i32 @rust_vec16_sum(ptr @vec_tok)
+              ret i32 %s
+            }
+
+            define i32 @use_bcmp_sink(ptr %buf) {
+            entry:
+              %c = call i32 @bcmp(ptr @bcmp_tok, ptr %buf, i64 16)
+              ret i32 %c
+            }
+
+            define i64 @use_blocked_cases(ptr %other) {
+            entry:
+              %a = call i64 @external_default_vis_reader(ptr @ext_vis_tok)
+              %b = call i1 @cmp_against_other(ptr @ext_cmp_tok, ptr %other)
+              %c = call i1 @ordered_non_inbounds(ptr @oob_gep_tok)
+              %bz = zext i1 %b to i64
+              %cz = zext i1 %c to i64
+              %s0 = add i64 %a, %bz
+              %s1 = add i64 %s0, %cz
+              ret i64 %s1
+            }
+        "#;
+
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        apply_with_mode(&context, &mut obf, &[], false, true).unwrap();
+        obf.verify().unwrap();
+
+        // Eligible Rust slice, vec16, and bcmp globals stay constant (stack-decrypted, never ctor-decrypted).
+        for eligible in ["slice_tok", "vec_tok", "bcmp_tok"] {
+            let g = obf.get_global(eligible).unwrap();
+            assert!(
+                g.is_constant(),
+                "{eligible} should remain constant under --string-stack"
+            );
+            let g_ir = g.print_to_string().to_string();
+            assert!(
+                !g_ir.contains("LYRA_"),
+                "{eligible} plaintext should be encrypted: {g_ir}"
+            );
+        }
+        // Stack alloca for vec_tok must propagate align 16 from inside rust_vec16_sum!
+        let vec_caller_ir = obf
+            .get_function("use_vec16_helper")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            vec_caller_ir.contains("alloca [32 x i8], align 16")
+                && vec_caller_ir.contains("__lyra_stack_dec_")
+                && vec_caller_ir.contains("__lyra_stack_zero_"),
+            "expected align-16 stack decrypt+wipe in use_vec16_helper:\n{vec_caller_ir}"
+        );
+        let slice_caller_ir = obf
+            .get_function("use_slice_helper")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            slice_caller_ir.contains("__lyra_stack_dec_")
+                && slice_caller_ir.contains("__lyra_stack_zero_"),
+            "expected stack decrypt+wipe in use_slice_helper:\n{slice_caller_ir}"
+        );
+        let bcmp_caller_ir = obf
+            .get_function("use_bcmp_sink")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            bcmp_caller_ir.contains("__lyra_stack_dec_")
+                && bcmp_caller_ir.contains("__lyra_stack_zero_"),
+            "expected stack decrypt+wipe in use_bcmp_sink:\n{bcmp_caller_ir}"
+        );
+        // Blocked cases must fail closed to startup decryption (non-constant globals, no stack dec in use_blocked_cases).
+        for blocked in ["ext_vis_tok", "ext_cmp_tok", "oob_gep_tok"] {
+            let g = obf.get_global(blocked).unwrap();
+            assert!(
+                !g.is_constant(),
+                "{blocked} must fail closed out of --string-stack"
+            );
+        }
+        let blocked_caller_ir = obf
+            .get_function("use_blocked_cases")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !blocked_caller_ir.contains("__lyra_stack_dec_"),
+            "blocked cases must not stack-decrypt:\n{blocked_caller_ir}"
+        );
+
+        // Execute stack-decrypted slice/vec16 functions via MCJIT and verify exact parity.
+        let obf_eng = obf
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let r_slice = plain_eng
+                .get_function::<unsafe extern "C" fn() -> u64>("use_slice_helper")
+                .unwrap();
+            let o_slice = obf_eng
+                .get_function::<unsafe extern "C" fn() -> u64>("use_slice_helper")
+                .unwrap();
+            assert_eq!(o_slice.call(), r_slice.call());
+
+            let r_vec = plain_eng
+                .get_function::<unsafe extern "C" fn() -> i32>("use_vec16_helper")
+                .unwrap();
+            let o_vec = obf_eng
+                .get_function::<unsafe extern "C" fn() -> i32>("use_vec16_helper")
+                .unwrap();
+            assert_eq!(o_vec.call(), r_vec.call());
         }
     }
 }

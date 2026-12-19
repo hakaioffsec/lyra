@@ -90,7 +90,7 @@ pub(super) fn is_protected_global(global: GlobalValue<'_>) -> bool {
 ///   runs much later in the pipeline and expects the IR in a very
 ///   specific shape.
 pub fn should_skip_function(function: &FunctionValue) -> bool {
-    should_skip_function_inner(function, false)
+    should_skip_function_inner(function, false, false)
 }
 
 /// Like `should_skip_function`, but permits functions containing exception-
@@ -98,10 +98,17 @@ pub fn should_skip_function(function: &FunctionValue) -> bool {
 /// Only safe for local non-CFG, non-unwinding rewrites such as `array_encoding`,
 /// which never split basic blocks or alter unwind edges.
 pub fn should_skip_function_allowing_eh(function: &FunctionValue) -> bool {
-    should_skip_function_inner(function, true)
+    should_skip_function_inner(function, true, false)
 }
 
-fn should_skip_function_inner(function: &FunctionValue, allow_eh: bool) -> bool {
+/// Like `should_skip_function`, but permits virtualized functions (`lyra.vm`).
+/// Only safe for call-site boundary passes such as `indirect_call` that rewrite
+/// direct callee operands without altering VM dispatch blocks or blockaddresses.
+pub fn should_skip_function_allowing_vm(function: &FunctionValue) -> bool {
+    should_skip_function_inner(function, false, true)
+}
+
+fn should_skip_function_inner(function: &FunctionValue, allow_eh: bool, allow_vm: bool) -> bool {
     if function.get_first_basic_block().is_none()
         || !matches!(
             function.get_linkage(),
@@ -111,9 +118,10 @@ fn should_skip_function_inner(function: &FunctionValue, allow_eh: bool) -> bool 
         || function
             .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
             .is_some()
-        || function
-            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
-            .is_some()
+        || (!allow_vm
+            && function
+                .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                .is_some())
         || function
             .get_string_attribute(AttributeLoc::Function, "lyra.runtime")
             .is_some()
