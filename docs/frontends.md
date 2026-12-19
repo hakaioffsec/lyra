@@ -70,6 +70,10 @@ Options:
 - `--obfuscate-crate <name>`: explicitly select target crates (replaces default application-crate selection; host build dependencies stay untouched).
 - `--target <triple>`: cross-target triple (requires matching Rust `std`, linker, and SDK).
 
+Cargo LTO & codegen-unit contract:
+- Lyra automatically overrides `[profile.release]` `lto` (including `lto = "thin"` and `lto = "fat"`) and `codegen-units` via `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` so per-crate IR can be transformed cleanly without editing `Cargo.toml`.
+- Explicit `RUSTFLAGS` / `.cargo/config.toml` `-C lto=...` (anything other than `off`/`no`/`false`/`n`), `-C linker-plugin-lto`, and `-C codegen-units=N` (`N != 1`) cannot be combined with per-crate native-object replacement and fail closed with an actionable diagnostic.
+
 ## C and C++ (`lyra cc`)
 
 Compile one translation unit at a time with the prepared SDK's Clang, then link normally:

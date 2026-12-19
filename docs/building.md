@@ -133,7 +133,7 @@ cargo test --release --locked --bins
 cargo install --path . --locked
 ```
 
-Restore `RUSTUP_TOOLCHAIN`, `LLVM_SYS_231_PREFIX`, `LYRA_LLVM_BIN`, and `CARGO_ENCODED_RUSTFLAGS` in new developer shells. Keep all three `.exe` binaries together.
+Restore `RUSTUP_TOOLCHAIN`, `LLVM_SYS_231_PREFIX`, `LYRA_LLVM_BIN`, and `CARGO_ENCODED_RUSTFLAGS` in new developer shells. Keep all three `.exe` binaries together. `scripts/build_llvm.py` and `scripts/clang_sdk.py` automatically retry transient Windows file-lock errors (`WinError 5` / `WinError 32`) with bounded exponential backoff when publishing SDK files.
 
 ## Faster alternative: reuse an exact stock LLVM 23.1.6 SDK
 

@@ -27,13 +27,13 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
-- `src/bin/lyra_wrapper.rs`: target-crate interception and archive replacement.
+- `src/bin/lyra_wrapper.rs`: target-crate interception, fail-closed LTO/CGU validation, cross-target `llc` lowering, and archive replacement.
 - `src/bin/lyra_linker.rs`: transformation at the real linker boundary.
 - `src/obfuscator/`: nineteen opt-in passes (three alternative penultimate MBA modes), eligibility helpers, seeds, and native unit tests.
 - `src/obfuscator/block_outline.cpp`, `src/obfuscator/function_clone.cpp`, `src/obfuscator/function_merge.cpp`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/import_obfuscation.cpp`, `src/obfuscator/array_encoding.cpp`, `src/obfuscator/gep_offset.cpp`, `src/obfuscator/indirect_global.cpp`, `build.rs`: LLVM C++ bridges; `startup_analysis.h` shares startup reachability.
 - `src/import_link_options.rs`: shared visible delay-load option detection, without response-file I/O.
 - `src/pe.rs`: shared bounded PE validation, Rich cleanup, section naming/size jitter and transactional output.
-- `scripts/build_llvm.py`, `scripts/clang_sdk.py`, `scripts/clang_driver_regress.py`, `patches/`, `tests/llvm23_*`: private SDK preparation and compiler regressions.
+- `scripts/build_llvm.py`, `scripts/clang_sdk.py`, `scripts/clang_driver_regress.py`, `scripts/package_release.py`, `patches/`, `tests/llvm23_*`: private SDK preparation (with bounded Windows file-lock replace retry), compiler regressions, and release packaging (bundling `include/lyra.h`).
 - `scripts/setup_ci.py`, `scripts/setup_mingw.py`, `scripts/musl_smoke.py`, `scripts/gnullvm_rust_smoke.py`, `.github/workflows/ci.yml`: native CI environments, pinned LLVM-MinGW 23.1.6 UCRT/MSVCRT providers, static Linux musl (`x86_64` and `aarch64`) and Windows `gnullvm` Rust smoke checks, and jobs.
 - `scripts/ci_smoke.py`: executable, shared-library, workspace, and ABI regressions.
 - `scripts/clang_smoke.py`, `tests/clang_project/`: Clang/CMake C/C++ semantic and build-system regressions.
@@ -398,7 +398,11 @@ environment; it is not a general local installer.
 - Explicit C/C++ full LTO serializes verified pre-link IR through the unchanged
   pipeline, without eager native code generation or another optimization pass.
   Preserve debug, target/ABI contracts and dependency targets. Native object and
-  public textual-IR behavior remain unchanged; Cargo keeps LTO off.
+  public textual-IR behavior remain unchanged; Cargo overrides `[profile.release]`
+  `lto` (`thin`/`fat`) and `codegen-units` via `CARGO_PROFILE_RELEASE_LTO=off` /
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` and fails closed inside `lyra_wrapper`
+  on explicit `RUSTFLAGS` `-C lto` (non-`off`), `-C linker-plugin-lto`, or
+  `-C codegen-units != 1`.
 - Full-LTO SDKs require `scripts/build_llvm.py --with-lld` in fresh owned paths.
   Build genuine LLD from the same pinned source and patched static LLVMCodeGen,
   preserve assertions/RTTI/native compiler ABI and static MSVC CRT, and verify no

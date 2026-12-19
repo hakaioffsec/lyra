@@ -3518,6 +3518,54 @@ establishes source-reuse clearance for external files.
     cyber-safeguard interruptions (`gpt-6.3-astra` on `annotations-hardened`,
     `claude-opus-5-5` on `max-nonlinear`) are reported transparently and
     excluded from resistance claims.
+- **Tier 43 — Release packaging (`include/lyra.h`), Windows SDK `os.replace` retry, and Cargo ThinLTO & cross-target qualification:**
+  - *Goal:* Eliminate transient Windows file-lock failures during private LLVM
+    23.1.6 SDK publication, ship `include/lyra.h` directly inside prebuilt
+    native release archives, and add explicit fail-closed Cargo ThinLTO/CGU
+    validation plus cross-target object-format regressions.
+  - *Implementation (`scripts/clang_sdk.py`, `scripts/build_llvm.py`,
+    `scripts/test_build_llvm.py`, `scripts/package_release.py`,
+    `scripts/test_package_release.py`, `src/bin/lyra_wrapper.rs`,
+    `scripts/ci_smoke.py`, `AGENTS.md`, `docs/building.md`,
+    `docs/annotations.md`, `docs/frontends.md`):*
+    1. **Bounded Windows SDK path-replace retry (`clang_sdk.py`,
+       `build_llvm.py`, `test_build_llvm.py`):** Added `replace_path(...)`
+       with bounded exponential backoff (`12` attempts, `0.05s..0.5s`) retrying
+       transient Windows `PermissionError` / `WinError 5` / `WinError 32`
+       sharing-violation errors while failing fast on POSIX and non-transient
+       errors, wired into every SDK publication `.replace(...)` call across
+       both scripts.
+    2. **Release archive header bundling (`package_release.py`,
+       `test_package_release.py`):** Added `include/lyra.h` (`0o644`) to
+       `SUPPORT_FILES` so every native `.tar.gz` and `.zip` release bundle
+       ships the C/C++ annotation header directly alongside `bin/`,
+       `scripts/`, and `patches/`.
+    3. **Cargo ThinLTO & cross-target wrapper qualification
+       (`src/bin/lyra_wrapper.rs`, `scripts/ci_smoke.py`):** Added
+       `validate_target_lto_options` (failing closed with an actionable
+       diagnostic on explicit `RUSTFLAGS`/config `-C lto` non-`off` or
+       `-C linker-plugin-lto` for target builds) and
+       `validate_selected_cgu_options` (rejecting `-C codegen-units != 1` on
+       selected crates), extended `llc_target_triple` symmetrically to map
+       `aarch64-pc-windows-gnullvm` -> `aarch64-pc-windows-gnu`, added a
+       9-triple cross-target `llc` ELF64/Mach-O/COFF header verification test,
+       and added native `hyphenated-workspace/cargo-thinlto-profile/seed-0`
+       (`[profile.release] lto = "thin"` + `codegen-units = 16` seamlessly
+       overridden via `CARGO_PROFILE_RELEASE_LTO=off`) and
+       `hyphenated-workspace/reject-rustflags-thinlto/seed-0` (`RUSTFLAGS`
+       `-C lto=thin` and `-C codegen-units=4` fail-closed checks) to
+       `scripts/ci_smoke.py`.
+  - *Verification (macOS ARM64, LLVM 23.1.6 schema-4 SDK, Rust 1.100.1):*
+    `cargo fmt --all -- --check`, `475/475` Rust release tests (including
+    `lyra_wrapper` 9-triple cross-target ELF64/Mach-O/COFF and LTO/CGU unit
+    tests), `189/189` Python tests (including `WindowsReplaceRetryTests` and
+    `include/lyra.h` tarball/zip checks), and native `hyphenated-workspace`
+    ThinLTO smoke checks PASS.
+  - *Evidence limits:* Cross-target `llc` header verification confirms object
+    emission and machine headers for all 9 triples, not cross-OS runtime
+    execution; Cargo ThinLTO support overrides `[profile.release] lto = "thin"`
+    to per-crate non-LTO IR transformation and does not perform cross-crate
+    Rust LTO.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

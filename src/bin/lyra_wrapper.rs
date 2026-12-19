@@ -109,6 +109,15 @@ fn main() {
     );
     let rustc_args = rustc_args.as_ref();
 
+    let is_target_build =
+        find_opt_value(rustc_args, "--target").is_some_and(|actual| actual == target);
+    if is_target_build {
+        if let Err(error) = validate_target_lto_options(rustc_args) {
+            eprintln!("lyra_wrapper: {error}");
+            exit(1);
+        }
+    }
+
     let should_obfuscate = is_selected_target(rustc_args, &crate_name, &targets, &target);
     // Cargo compiles build dependencies for the host without --target. Never
     // lower those with the deployment target, even when the package is selected.
@@ -122,6 +131,11 @@ fn main() {
                 1
             }
         });
+    }
+
+    if let Err(error) = validate_selected_cgu_options(rustc_args) {
+        eprintln!("lyra_wrapper: {error}");
+        exit(1);
     }
 
     // Read-only IR capture mode used by `lyra inspect --project`:
@@ -704,6 +718,16 @@ fn run_obfuscate_subprocess(
     }
 }
 
+fn llc_target_triple(target: &str) -> &str {
+    // Rust's gnullvm suffix selects the MinGW linker toolchain, not a distinct
+    // LLVM ABI. Match the GNU triple that rustc writes into its IR.
+    match target {
+        "x86_64-pc-windows-gnullvm" => "x86_64-pc-windows-gnu",
+        "aarch64-pc-windows-gnullvm" => "aarch64-pc-windows-gnu",
+        other => other,
+    }
+}
+
 fn compile_ir_to_obj(
     llc: &str,
     target: &str,
@@ -712,12 +736,7 @@ fn compile_ir_to_obj(
     out_o: &Path,
     debug: bool,
 ) -> bool {
-    // Rust's gnullvm suffix selects the MinGW linker toolchain, not a distinct
-    // LLVM ABI. Match the GNU triple that rustc writes into its IR.
-    let target = match target {
-        "x86_64-pc-windows-gnullvm" => "x86_64-pc-windows-gnu",
-        other => other,
-    };
+    let target = llc_target_triple(target);
     // Emit objects directly. The assembly round trip loses COFF imported-global
     // section spelling (LLVM's \\01 symbol prefix can escape into a directive).
     // Relocation and section granularity belong to this code-generation step.
@@ -881,6 +900,76 @@ fn find_c_value(args: &[String], key: &str) -> Option<String> {
             .strip_prefix('=')
             .map(str::to_owned)
     })
+}
+
+/// Find a codegen option that may appear either bare (`-C lto`) or with a
+/// value (`-C lto=thin`), preserving rustc's last-option precedence.
+fn find_c_flag_or_value<'a>(args: &'a [String], key: &str) -> Option<Option<&'a str>> {
+    codegen_options(args).rev().find_map(|option| {
+        let rest = option.strip_prefix(key)?;
+        if rest.is_empty() {
+            Some(None)
+        } else {
+            rest.strip_prefix('=').map(Some)
+        }
+    })
+}
+
+/// Reject explicit rustc LTO flags (typically from RUSTFLAGS or
+/// `.cargo/config.toml`) on target builds. Cargo `[profile.release]` `lto`
+/// settings (`thin`/`fat`) are already overridden via `CARGO_PROFILE_RELEASE_LTO=off`,
+/// whereas explicit `-C lto` / `-C linker-plugin-lto` conflict with Cargo's
+/// `-C embed-bitcode=no` and Lyra's native-object replacement.
+fn validate_target_lto_options(args: &[String]) -> Result<(), String> {
+    if let Some(lto) = find_c_flag_or_value(args, "lto") {
+        let disabled = matches!(lto, Some("off" | "no" | "false" | "n"));
+        if !disabled {
+            let rendered = match lto {
+                Some(val) => format!("-C lto={val}"),
+                None => "-C lto".to_owned(),
+            };
+            return Err(format!(
+                "unsupported rustc codegen option {rendered}: Lyra overrides \
+                 [profile.release] lto automatically via CARGO_PROFILE_RELEASE_LTO=off, \
+                 but explicit RUSTFLAGS/config LTO flags cannot be combined with per-crate \
+                 IR transformation; remove {rendered} from RUSTFLAGS or pass -C lto=off"
+            ));
+        }
+    }
+    if let Some(plugin_lto) = find_c_flag_or_value(args, "linker-plugin-lto") {
+        let disabled = matches!(plugin_lto, Some("no" | "false" | "n" | "off"));
+        if !disabled {
+            let rendered = match plugin_lto {
+                Some(val) => format!("-C linker-plugin-lto={val}"),
+                None => "-C linker-plugin-lto".to_owned(),
+            };
+            return Err(format!(
+                "unsupported rustc codegen option {rendered}: Lyra emits native objects \
+                 without embedded LLVM bitcode; remove {rendered} from RUSTFLAGS"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject explicit multi-CGU settings on selected obfuscated crates.
+fn validate_selected_cgu_options(args: &[String]) -> Result<(), String> {
+    if let Some(cgu) = find_c_value(args, "codegen-units") {
+        if cgu != "1" {
+            return Err(format!(
+                "unsupported rustc codegen option -C codegen-units={cgu}: Lyra requires \
+                 a single codegen unit (-C codegen-units=1) per selected crate; remove \
+                 -C codegen-units={cgu} from RUSTFLAGS"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_codegen_options(args: &[String]) -> Result<(), String> {
+    validate_target_lto_options(args)?;
+    validate_selected_cgu_options(args)
 }
 
 fn find_crate_types(args: &[String]) -> Vec<String> {
@@ -1329,5 +1418,126 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn codegen_validation_rejects_explicit_thinlto_plugin_lto_and_multi_cgu() {
+        for bad in [
+            vec!["-C", "lto"],
+            vec!["-Clto=thin"],
+            vec!["-C", "lto=fat"],
+            vec!["--codegen=lto=yes"],
+            vec!["-Clto=off", "-Clto=thin"],
+            vec!["-C", "linker-plugin-lto"],
+            vec!["-Clinker-plugin-lto=yes"],
+            vec!["-C", "codegen-units=4"],
+            vec!["-Ccodegen-units=1", "-Ccodegen-units=16"],
+        ] {
+            let args: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+            assert!(
+                validate_codegen_options(&args).is_err(),
+                "expected rejection for {args:?}"
+            );
+        }
+
+        for good in [
+            vec![],
+            vec!["-C", "embed-bitcode=no", "-C", "codegen-units=1"],
+            vec!["-Clto=thin", "-Clto=off"],
+            vec!["-C", "lto=no"],
+            vec!["-Clto=false"],
+            vec!["-Clinker-plugin-lto=yes", "-Clinker-plugin-lto=no"],
+            vec!["-Ccodegen-units=16", "-Ccodegen-units=1"],
+        ] {
+            let args: Vec<String> = good.into_iter().map(str::to_owned).collect();
+            assert!(
+                validate_codegen_options(&args).is_ok(),
+                "expected acceptance for {args:?}: {:?}",
+                validate_codegen_options(&args)
+            );
+        }
+    }
+
+    #[test]
+    fn cross_target_llc_emits_valid_object_headers_for_all_supported_triples() {
+        let llvm_bin = env::var_os("LYRA_LLVM_BIN")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("LLVM_SYS_231_PREFIX").map(|p| PathBuf::from(p).join("bin")))
+            .unwrap_or_default();
+        let llc = llvm_bin.join(format!("llc{}", env::consts::EXE_SUFFIX));
+        let dir = workdir::WorkDir::create(&env::temp_dir(), false).unwrap();
+        let ir = dir.path().join("cross.ll");
+        fs::write(
+            &ir,
+            concat!(
+                "define i32 @cross_probe(i32 %a, i32 %b) {\n",
+                "entry:\n",
+                "  %x = xor i32 %a, %b\n",
+                "  %y = add i32 %x, 7\n",
+                "  ret i32 %y\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        #[derive(Clone, Copy)]
+        enum ObjKind {
+            Elf(u16),
+            MachO(u32),
+            Coff(u16),
+        }
+
+        let matrix = [
+            ("x86_64-unknown-linux-gnu", ObjKind::Elf(0x003e)),
+            ("aarch64-unknown-linux-gnu", ObjKind::Elf(0x00b7)),
+            ("x86_64-unknown-linux-musl", ObjKind::Elf(0x003e)),
+            ("aarch64-unknown-linux-musl", ObjKind::Elf(0x00b7)),
+            ("x86_64-apple-darwin", ObjKind::MachO(0x0100_0007)),
+            ("aarch64-apple-darwin", ObjKind::MachO(0x0100_000c)),
+            ("x86_64-pc-windows-msvc", ObjKind::Coff(0x8664)),
+            ("x86_64-pc-windows-gnullvm", ObjKind::Coff(0x8664)),
+            ("aarch64-pc-windows-gnullvm", ObjKind::Coff(0xaa64)),
+        ];
+
+        for (target, expected) in matrix {
+            let obj = dir.path().join(format!("{target}.o"));
+            assert!(
+                compile_ir_to_obj(llc.to_str().unwrap(), target, "pic", &ir, &obj, false),
+                "llc failed for cross-target {target}"
+            );
+            let bytes = fs::read(&obj).unwrap();
+            assert!(bytes.len() >= 24, "truncated object for {target}");
+            match expected {
+                ObjKind::Elf(machine) => {
+                    assert_eq!(&bytes[0..4], b"\x7fELF", "not ELF for {target}");
+                    assert_eq!(bytes[4], 2, "not ELF64 for {target}");
+                    assert_eq!(bytes[5], 1, "not little-endian ELF for {target}");
+                    assert_eq!(
+                        u16::from_le_bytes([bytes[18], bytes[19]]),
+                        machine,
+                        "wrong ELF e_machine for {target}"
+                    );
+                }
+                ObjKind::MachO(cputype) => {
+                    assert_eq!(
+                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                        0xfeed_facf,
+                        "not 64-bit Mach-O for {target}"
+                    );
+                    assert_eq!(
+                        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                        cputype,
+                        "wrong Mach-O cputype for {target}"
+                    );
+                }
+                ObjKind::Coff(machine) => {
+                    assert_eq!(
+                        u16::from_le_bytes([bytes[0], bytes[1]]),
+                        machine,
+                        "wrong COFF Machine header for {target}"
+                    );
+                }
+            }
+        }
     }
 }
