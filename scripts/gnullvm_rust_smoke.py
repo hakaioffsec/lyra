@@ -69,6 +69,8 @@ def run_cmd(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
     if proc.returncode != 0:
@@ -182,7 +184,7 @@ def run_suite(
                 timeout=30,
             )
             pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout)
-            cov = parse_coverage_rows(proc.stdout + "\n" + proc.stderr)
+            cov = parse_coverage_rows((proc.stdout or "") + "\n" + (proc.stderr or ""))
             total_xf = sum(int(r.get("transformed", 0)) for r in cov)
             if pname != "no-passes" and total_xf == 0:
                 raise RuntimeError(f"{pname}: expected transformed > 0 in coverage: {cov}")
