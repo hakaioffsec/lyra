@@ -3139,6 +3139,47 @@ establishes source-reuse clearance for external files.
     QR-zero patterns, or future models. Standalone `constant_blinding` still
     uses `asm ""` + XOR barriers that Ghidra can constant-fold on literals not
     covered by MBA or array encoding.
+- **Project-wide `lyra inspect` for Cargo workspaces and CMake/Ninja
+  `compile_commands.json` (Tier 37):**
+  - *Goal:* Extend `lyra inspect` from single `.ll` files and single Clang TUs
+    to full Cargo projects/workspaces (`--project DIR`) and multi-TU C/C++
+    compilation databases (`--compile-commands FILE`), emitting one unified
+    validated starter v2 profile alongside per-function cost tiers and
+    aggregated skip-reason signals without mutating user build outputs.
+  - *Implementation (`src/inspect.rs`, `src/bin/lyra_wrapper.rs`,
+    `src/clang.rs`, `src/main.rs`, `scripts/function_policy_smoke.py`,
+    `README.md`, `docs/frontends.md`, `AGENTS.md`):*
+    1. **Cargo project inspection (`--project DIR`, `lyra_wrapper.rs`):**
+       Reuses `cargo metadata` target resolution and runs `cargo build` inside
+       a private temporary `CARGO_TARGET_DIR` with `LYRA_INSPECT_IR_DIR`,
+       capturing single-CGU `.ll` modules and race-free per-crate `.meta.json`
+       manifests for workspace crates without running passes, linker shims, or
+       touching the project's own `target/` directory. Supports `--target`,
+       `--bin`, `--lib`, `--crate-type`, `--obfuscate-crate`, and `--features`.
+    2. **Compilation database inspection (`--compile-commands FILE`,
+       `clang.rs`):** Bounded (`16 MiB` / `256` C/C++ TUs) parser supporting
+       both `arguments` arrays and platform-aware `command` strings (POSIX and
+       Windows quoting, zero shell execution), automatically unwrapping
+       `lyra cc --` launcher prefixes, skipping non-C/C++ entries (`.S`/`.rc`/
+       etc.), mapping compiler basenames to the prepared schema-4 LLVM 23.1.6
+       SDK (`clang`/`clang++`/`clang-cl`), stripping side-output and
+       stdout-chatter flags (`-dependency-file`, `-header-include-file`,
+       `/showIncludes`), and running `-cc1` read-only in each entry's
+       `directory`.
+    3. **Unified multi-module ranking, cost tiers & skip signals
+       (`inspect.rs`):** Adds additive `mode`, `modules`, `skipped_units`,
+       `skip_reason_counts`, per-row `module`, and `estimated_vm_cost_tier`
+       (`low`, `medium`, `high`, `excluded`) fields to `schema_version: 1`
+       JSON and text output; globally ranks and deduplicates linkage names
+       across all modules to emit one self-validated starter v2 profile JSON.
+  - *Qualification (macOS ARM64, prepared LLVM 23.1.6 schema-4 SDK, Rust
+    1.100.1):*
+    - `cargo fmt --all -- --check`, `RUSTFLAGS="-D warnings" cargo test --release --locked --bins` (`458/458` PASS), `180/180` Python tests, and `ci_smoke.py --suite policy` (`26/26` PASS including `policy/inspect-cargo-project` workspace round-trip and `policy/inspect-compile-commands` multi-TU `arguments` + `lyra cc` `command` + skipped `.S` unit).
+    - Dogfooded live across real-world repos: `zlib 1.3.1` (`32` TUs via `--compile-commands`), `fmt 12.2.1` (`3` C++17 TUs via `--compile-commands`), `lz4_flex 0.11.5` (`--project --lib`), and `serde_json 1.0.157` (`--project`).
+  - *Evidence limits:* `--project` invokes Cargo metadata/build, which may
+    still read or update Cargo caches/lockfiles while keeping project `target/`
+    untouched; `--compile-commands` caps databases at `16 MiB` / `256` C/C++
+    units and requires the prepared LLVM 23.1.6 SDK.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

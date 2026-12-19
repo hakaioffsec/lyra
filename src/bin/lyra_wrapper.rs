@@ -124,6 +124,23 @@ fn main() {
         });
     }
 
+    // Read-only IR capture mode used by `lyra inspect --project`:
+    // runs real rustc with `--emit` extended to `llvm-ir` inside a private
+    // temporary CARGO_TARGET_DIR and copies the emitted `.ll` + metadata
+    // into LYRA_INSPECT_IR_DIR without running any obfuscation passes, linker
+    // shims, or archive mutations.
+    if let Ok(inspect_dir) = env::var("LYRA_INSPECT_IR_DIR") {
+        let rc = handle_inspect_crate(
+            rustc,
+            rustc_args,
+            &crate_name,
+            &crate_types,
+            Path::new(&inspect_dir),
+            debug,
+        );
+        exit(rc);
+    }
+
     // Determine crate types.
     //
     // Routing:
@@ -198,6 +215,106 @@ fn main() {
             .unwrap_or(1)
     };
     exit(rc);
+}
+
+// ---------------------------------------------------------------------------
+// Read-only inspect IR capture (`lyra inspect --project`)
+// ---------------------------------------------------------------------------
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn handle_inspect_crate(
+    rustc: &str,
+    rustc_args: &[String],
+    crate_name: &str,
+    crate_types: &[String],
+    inspect_dir: &Path,
+    debug: bool,
+) -> i32 {
+    let out_dir = find_opt_value(rustc_args, "--out-dir").unwrap_or_default();
+    let extra = find_c_value(rustc_args, "extra-filename").unwrap_or_default();
+    let modified = ensure_emit_has_llvm_ir(rustc_args);
+    if debug {
+        eprintln!(
+            "[lyra_wrapper] inspect crate='{crate_name}' types={crate_types:?}: rustc {}",
+            modified.join(" ")
+        );
+    }
+    let status = match Command::new(rustc).args(&modified).status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[lyra_wrapper] failed to exec rustc for inspect: {e}");
+            return 1;
+        }
+    };
+    if !status.success() {
+        return status.code().unwrap_or(1);
+    }
+    if out_dir.is_empty() {
+        return 0;
+    }
+    let Some(ll_path) = find_emitted_ll(Path::new(&out_dir), crate_name, &extra) else {
+        // Proc-macros or metadata-only crates might not emit a codegen unit;
+        // if this is an ordinary bin/lib target, report clearly.
+        eprintln!(
+            "[lyra_wrapper] inspect: could not find emitted .ll for crate '{crate_name}' in '{out_dir}'"
+        );
+        return 1;
+    };
+    if let Err(e) = fs::create_dir_all(inspect_dir) {
+        eprintln!("[lyra_wrapper] inspect: create dir failed: {e}");
+        return 1;
+    }
+    let pid = std::process::id();
+    let safe_crate: String = crate_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let kind_tag = crate_types.first().map(|s| s.as_str()).unwrap_or("crate");
+    let stem = format!("{safe_crate}__{kind_tag}__{pid}");
+    let dest_ll_name = format!("{stem}.ll");
+    let dest_ll = inspect_dir.join(&dest_ll_name);
+    if let Err(e) = fs::copy(&ll_path, &dest_ll) {
+        eprintln!("[lyra_wrapper] inspect: failed to copy IR: {e}");
+        return 1;
+    }
+    let types_json: Vec<String> = crate_types.iter().map(|t| json_escape_str(t)).collect();
+    let meta_json = format!(
+        "{{\"crate\":{},\"crate_types\":[{}],\"ll\":{}}}\n",
+        json_escape_str(crate_name),
+        types_json.join(","),
+        json_escape_str(&dest_ll_name)
+    );
+    let meta_tmp = inspect_dir.join(format!("{stem}.meta.tmp"));
+    let meta_dst = inspect_dir.join(format!("{stem}.meta.json"));
+    if let Err(e) = fs::write(&meta_tmp, meta_json).and_then(|()| fs::rename(&meta_tmp, &meta_dst))
+    {
+        eprintln!("[lyra_wrapper] inspect: failed to publish metadata: {e}");
+        return 1;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------

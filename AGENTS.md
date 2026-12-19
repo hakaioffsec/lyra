@@ -21,7 +21,7 @@ programs against LLM-led analysis while preserving practical performance.
 
 - `src/main.rs`: public mode dispatch and Cargo orchestration.
 - `src/doctor.rs`: `lyra doctor` environment, sibling-binary, schema-4 SDK receipt, full-LTO LLD, and Rust toolchain diagnostics.
-- `src/inspect.rs`: `lyra inspect` read-only IR and single-TU Clang linkage-name, loop/EH/VM eligibility inspection, and validated starter v2 profile generation.
+- `src/inspect.rs`: `lyra inspect` IR, single-TU Clang, project-wide Cargo (`--project`), and `compile_commands.json` (`--compile-commands`) linkage-name, loop/EH/VM eligibility, cost/skip-reason inspection, and unified validated starter v2 profile generation.
 - `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
 - `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.

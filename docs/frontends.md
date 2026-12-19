@@ -194,7 +194,7 @@ lyra cc --full-lto-link -- \
 
 ## Function inspection and starter v2 profiles (`lyra inspect`)
 
-Inspect exact UTF-8 LLVM linkage names, loop classification (`none`, `bounded(<=N)`, `unbounded`, `in-hot-loop`), EH presence, `lyra.no_obfuscate` opt-outs, and VM eligibility (`vm-hardened` vs `balanced-vm`) without modifying any inputs or compiler outputs:
+Inspect exact UTF-8 LLVM linkage names, loop classification (`none`, `bounded(<=N)`, `unbounded`, `in-hot-loop`), EH presence, `lyra.no_obfuscate` opt-outs, per-function cost tiers (`low`, `medium`, `high`, `excluded`), aggregated skip reasons, and VM eligibility (`vm-hardened` vs `balanced-vm`) across single IR files, single Clang TUs, Cargo projects/workspaces, or CMake/Ninja compilation databases:
 
 ```sh
 # Inspect textual LLVM 23 IR and write a validated starter v2 profile:
@@ -203,9 +203,16 @@ lyra inspect --input input.ll --emit-profile starter-v2.json --seed 42
 # Inspect a single C/C++ translation unit via the prepared Clang SDK (JSON):
 lyra inspect --json --emit-profile starter-v2.json -- \
   "$LYRA_LLVM_BIN/clang++" -std=c++17 -O2 -c auth.cpp
+
+# Inspect all workspace crates in a Cargo project without mutating project target/:
+lyra inspect --project ./my-workspace --emit-profile starter-v2.json --seed 42
+
+# Inspect all C/C++ translation units in a CMake/Ninja compile_commands.json:
+lyra inspect --compile-commands ./build/compile_commands.json \
+  --json --emit-profile starter-v2.json --seed 42
 ```
 
-`--emit-profile` writes a version-2 profile (`balanced` base + `vm-hardened` override targeting the top cold/bounded-loop VM-eligible functions, bounded by `--vm-max-functions`). Eligibility shares `virtualization`'s planning checks (`growth_budget` is only enforced during full transformation).
+`--emit-profile` writes a unified, validated version-2 profile (`balanced` base + `vm-hardened` override targeting the top deduplicated cold/bounded-loop VM-eligible functions across inspected modules, bounded by `--vm-max-functions`). `--project` builds into a private temporary `CARGO_TARGET_DIR` (Cargo metadata/build may still touch Cargo caches/lockfiles, while leaving the project's own `target/` untouched); `--compile-commands` supports both `arguments` and `command` entries (unwrapping `lyra cc --` launchers, skipping non-C/C++ sources, and always invoking the prepared LLVM 23.1.6 SDK read-only without creating `.o`/dependency outputs). Eligibility shares `virtualization`'s planning checks (`growth_budget` is only enforced during full transformation).
 
 ## Textual LLVM IR (`lyra ir`)
 

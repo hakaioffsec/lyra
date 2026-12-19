@@ -53,18 +53,76 @@ pub(crate) fn check_llc_version(program: &Path) -> Result<()> {
     require_version(Command::new(program), "LLVM version ")
 }
 
+/// Resolve a compiler program token from `compile_commands.json` (such as
+/// `clang`, `clang++`, `clang-cl`, `cc`, `c++`, `gcc`, `g++`, `cl`, or an
+/// absolute path to one) to the matching Clang driver inside the prepared
+/// schema-4 LLVM 23.1.6 SDK (`LYRA_LLVM_BIN`). Never runs an unqualified
+/// external compiler.
+pub(crate) fn resolve_inspect_driver_from_command(requested: &OsStr) -> Result<PathBuf> {
+    if let Ok(sdk) = Sdk::resolve(requested) {
+        return Ok(sdk.driver);
+    }
+    let raw_name = Path::new(requested)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("compiler executable name in compile_commands.json must be UTF-8")?;
+    let lower = raw_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let mapped = if stem == "clang-cl" || stem == "cl" {
+        "clang-cl"
+    } else if stem.ends_with("++") {
+        "clang++"
+    } else if stem == "cc"
+        || stem == "gcc"
+        || stem == "clang"
+        || stem.ends_with("-cc")
+        || stem.ends_with("-gcc")
+        || stem.ends_with("-clang")
+        || stem.starts_with("clang-")
+        || stem.starts_with("gcc-")
+    {
+        "clang"
+    } else {
+        anyhow::bail!(
+            "unsupported compiler {raw_name:?} in compile_commands.json; expected a C/C++ compiler (clang, clang++, clang-cl, cc, c++, gcc, g++, cl)"
+        );
+    };
+    let bin = PathBuf::from(std::env::var_os("LYRA_LLVM_BIN").context(
+        "lyra inspect --compile-commands requires LYRA_LLVM_BIN pointing to the prepared LLVM 23.1.6 SDK's bin directory",
+    )?);
+    let candidate = if cfg!(windows) {
+        bin.join(format!("{mapped}.exe"))
+    } else {
+        bin.join(mapped)
+    };
+    let sdk = Sdk::resolve(candidate.as_os_str())?;
+    Ok(sdk.driver)
+}
+
 /// Emit textual LLVM IR for a single C/C++ translation unit into `dest_ll`
 /// without mutating or creating any user compiler/dependency outputs. Used by
 /// `lyra inspect -- <clang|clang++|clang-cl> ...`.
 pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Result<PathBuf> {
+    emit_ir_for_inspect_in_dir(compiler, dest_ll, None)
+}
+
+/// Emit textual LLVM IR for a single C/C++ translation unit into `dest_ll`
+/// executing driver planning and `-cc1` in `cwd` (when provided, e.g. from a
+/// `compile_commands.json` entry's `directory`) without mutating any user build
+/// outputs or process working directory.
+pub(crate) fn emit_ir_for_inspect_in_dir(
+    compiler: &[OsString],
+    dest_ll: &Path,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
     ensure!(
         !compiler.is_empty(),
         "expected a compiler command after `--`"
     );
     let sdk = Sdk::resolve(&compiler[0])?;
-    let driver_args = &compiler[1..];
+    let raw_driver_args = &compiler[1..];
     ensure!(
-        !driver_args.iter().any(|arg| {
+        !raw_driver_args.iter().any(|arg| {
             matches!(
                 arg.to_str(),
                 Some("-###" | "--version" | "--help" | "-help" | "/?")
@@ -72,9 +130,36 @@ pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Resu
         }),
         "lyra inspect expects a single-TU compile invocation (with -c or /c), not a driver probe"
     );
-    let prepared = crate::clang_args::prepare(&sdk.driver, driver_args, false)?;
-    let output = prepared
-        .command(&sdk.driver, driver_args, true)
+    // When inspecting from a compile_commands.json directory, resolve relative
+    // `@response` paths against that directory so Clang option planning reads
+    // the right response file without mutating the process working directory.
+    let driver_args: Vec<OsString> = if let Some(dir) = cwd {
+        raw_driver_args
+            .iter()
+            .map(|arg| {
+                if let Some(text) = arg.to_str() {
+                    if let Some(rsp) = text.strip_prefix('@') {
+                        let rsp_path = Path::new(rsp);
+                        if !rsp.is_empty() && rsp_path.is_relative() {
+                            let joined = dir.join(rsp_path);
+                            let mut prefixed = OsString::from("@");
+                            prefixed.push(joined.as_os_str());
+                            return prefixed;
+                        }
+                    }
+                }
+                arg.clone()
+            })
+            .collect()
+    } else {
+        raw_driver_args.to_vec()
+    };
+    let prepared = crate::clang_args::prepare(&sdk.driver, &driver_args, false)?;
+    let mut plan_cmd = prepared.command(&sdk.driver, &driver_args, true);
+    if let Some(dir) = cwd {
+        plan_cmd.current_dir(dir);
+    }
+    let output = plan_cmd
         .output()
         .context("start pinned Clang driver planning (-###)")?;
     let text = std::str::from_utf8(&output.stderr)
@@ -106,19 +191,31 @@ pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Resu
             == fs::canonicalize(&sdk.driver)?,
         "driver selected a frontend outside the prepared LLVM SDK"
     );
-    let source = PathBuf::from(job.last().context("missing Clang source input")?);
+    let raw_source = PathBuf::from(job.last().context("missing Clang source input")?);
     ensure!(
-        source != Path::new("-") && !source.as_os_str().is_empty(),
+        raw_source != Path::new("-") && !raw_source.as_os_str().is_empty(),
         "stdin sources are unsupported; pass an explicit source file path"
     );
+    let resolved_source = if let Some(dir) = cwd {
+        if raw_source.is_relative() {
+            dir.join(&raw_source)
+        } else {
+            raw_source.clone()
+        }
+    } else {
+        raw_source.clone()
+    };
     ensure!(
-        fs::metadata(&source)
-            .with_context(|| format!("inspect source {}", source.display()))?
+        fs::metadata(&resolved_source)
+            .with_context(|| format!("inspect source {}", resolved_source.display()))?
             .is_file(),
         "source input must be a regular file"
     );
 
     let mut frontend = Command::new(&job[0]);
+    if let Some(dir) = cwd {
+        frontend.current_dir(dir);
+    }
     for (arg, value) in frontend_options(job) {
         match arg {
             "-emit-obj" | "-emit-llvm-bc" => {
@@ -127,12 +224,18 @@ pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Resu
             "-o" => {
                 frontend.arg("-o").arg(dest_ll);
             }
-            // Strip side-output flags so `lyra inspect` stays strictly read-only.
+            // Strip side-output and stdout-chatter flags so `lyra inspect` stays
+            // strictly read-only and never corrupts `--json` output (e.g. CMake
+            // Ninja `/showIncludes` on Windows `clang-cl`).
             "-dependency-file"
             | "-MT"
             | "-MQ"
             | "-sys-header-deps"
-            | "-serialize-diagnostic-file" => {}
+            | "-serialize-diagnostic-file"
+            | "-header-include-file"
+            | "--show-includes"
+            | "-show-includes"
+            | "-H" => {}
             other => {
                 frontend.arg(other);
                 if let Some(value) = value {
@@ -141,13 +244,23 @@ pub(crate) fn emit_ir_for_inspect(compiler: &[OsString], dest_ll: &Path) -> Resu
             }
         }
     }
-    frontend.arg(&source);
-    execute(&mut frontend, "Clang LLVM frontend (inspect)")?;
+    frontend.arg(&raw_source);
+    let fe_out = frontend
+        .output()
+        .context("start Clang LLVM frontend (inspect)")?;
+    if !fe_out.status.success() {
+        let stderr = String::from_utf8_lossy(&fe_out.stderr);
+        anyhow::bail!(
+            "Clang LLVM frontend (inspect) failed ({}):\n{}",
+            fe_out.status,
+            stderr.trim()
+        );
+    }
     ensure!(
         dest_ll.is_file(),
         "Clang frontend did not emit textual IR for inspection"
     );
-    Ok(source)
+    Ok(resolved_source)
 }
 
 #[derive(Debug, Parser)]
@@ -1384,6 +1497,7 @@ fn takes_frontend_value(arg: &str) -> bool {
             | "-MT"
             | "-MQ"
             | "-serialize-diagnostic-file"
+            | "-header-include-file"
             | "-ferror-limit"
             | "-fmacro-backtrace-limit"
             | "-fmessage-length"
