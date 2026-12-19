@@ -38,7 +38,7 @@ use std::process::Command;
 /// step). Its main `.o` lives inside that archive and is patched the
 /// same way rlibs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum CrateKind {
+pub(crate) enum CrateKind {
     /// Executable binary (`.exe`). Default.
     Bin,
     /// C-ABI dynamic library (`.dll` / `.so` / `.dylib`). Exports
@@ -53,7 +53,7 @@ enum CrateKind {
 }
 
 impl CrateKind {
-    fn cargo_build_arg(self, name: &str) -> Vec<String> {
+    pub(crate) fn cargo_build_arg(self, name: &str) -> Vec<String> {
         match self {
             CrateKind::Bin => vec!["--bin".into(), name.into()],
             // cargo `--lib` builds whichever crate-types are listed in
@@ -65,7 +65,7 @@ impl CrateKind {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             CrateKind::Bin => "bin",
             CrateKind::Cdylib => "cdylib",
@@ -81,7 +81,7 @@ impl CrateKind {
     version,
     about = "LLVM-based code obfuscator for Rust, C and C++",
     long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates, C/C++ compiler jobs and textual LLVM IR, with optional post-link processing for Cargo Windows PE outputs.",
-    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | -- <clang|clang++|clang-cl> ARGS] [--json] [--emit-profile OUT.json]\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
+    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | --project DIR | --compile-commands FILE | -- <clang|clang++|clang-cl> ARGS] [--json] [--emit-profile OUT.json]\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -702,7 +702,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
 // Path / tool resolution helpers
 // ===========================================================================
 
-fn detect_host_triple() -> Result<String> {
+pub(crate) fn detect_host_triple() -> Result<String> {
     let out = Command::new("rustc")
         .args(["-vV"])
         .output()
@@ -872,7 +872,7 @@ fn cargo_target_output_path(
     release_dir.join(filename)
 }
 
-fn read_cargo_metadata(project_dir: &Path) -> Result<serde_json::Value> {
+pub(crate) fn read_cargo_metadata(project_dir: &Path) -> Result<serde_json::Value> {
     let out = Command::new("cargo")
         .current_dir(project_dir)
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -938,7 +938,7 @@ fn protect_profile_from_cargo_cleanup(
 
 /// Resolve the same package scope as `cargo build`: the current package, or a
 /// virtual workspace's default members. Dependencies never select the output.
-fn detect_default_target(
+pub(crate) fn detect_default_target(
     project_dir: &Path,
     metadata: &serde_json::Value,
     kind: CrateKind,
@@ -1086,7 +1086,7 @@ fn probe_tool(name: &str) -> bool {
 
 /// Path to a sibling executable (e.g. `lyra_linker`) in the same directory
 /// as the currently running lyra binary.
-fn find_self_bin(name: &str) -> Result<PathBuf> {
+pub(crate) fn find_self_bin(name: &str) -> Result<PathBuf> {
     let me = std::env::current_exe().context("current_exe")?;
     let dir = me
         .parent()

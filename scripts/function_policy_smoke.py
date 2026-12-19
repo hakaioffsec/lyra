@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -424,6 +426,105 @@ class PolicySuite:
                 f"expected proto_verify_token in inspect report: {list(c_by_name)}")
         require(clang_starter.is_file(), "lyra inspect -- clang did not create starter profile")
 
+    def inspect_cargo_project(self, directory):
+        ws = directory / "ws"
+        shutil.copytree(
+            ROOT / "tests" / "test_workspace_project",
+            ws,
+            ignore=shutil.ignore_patterns("target", ".git"),
+        )
+        require(not (ws / "target").exists(), "workspace fixture unexpectedly had target/")
+        starter = directory / "starter-cargo.json"
+        stdout, stderr = self.run(
+            directory, "inspect-cargo",
+            [self.runner.lyra, "inspect", "--project", ws,
+             "--json", "--seed", "42", "--emit-profile", starter],
+            capture=True,
+        )
+        require(not stderr, f"unexpected stderr from lyra inspect --project: {stderr!r}")
+        require(not (ws / "target").exists(),
+                "lyra inspect --project unexpectedly mutated project target/ directory")
+        report = json.loads(stdout.decode("utf-8"))
+        require(report["schema_version"] == 1 and report["mode"] == "cargo-project",
+                f"unexpected Cargo inspect report metadata: {report.get('mode')}")
+        mod_labels = {m["label"] for m in report["modules"]}
+        require({"hyphen_app", "hyphen_lib"}.issubset(mod_labels),
+                f"expected both workspace crates in inspect modules: {mod_labels}")
+        require(report["summary"]["total_defined_functions"] > 0,
+                "expected defined functions from workspace inspect")
+        require(isinstance(report["skip_reason_counts"], dict),
+                "expected skip_reason_counts map in inspect JSON")
+        for row in report["functions"]:
+            require(row["estimated_vm_cost_tier"] in ("low", "medium", "high", "excluded"),
+                    f"invalid cost tier in row: {row}")
+        require(starter.is_file(), "lyra inspect --project did not emit starter v2 profile")
+
+        # Round-trip the emitted starter v2 profile into a real Cargo build + native execution.
+        artifact = directory / ("ws-roundtrip" + EXE)
+        self.run(
+            directory, "inspect-cargo-roundtrip",
+            [self.runner.lyra, "--project", ws, "--bin", "hyphen-app",
+             "--obfuscate-crate", "hyphen-app", "--obfuscate-crate", "hyphen-lib",
+             "--profile", starter, "--output", artifact],
+        )
+        run_out, run_err = self.run(directory, "inspect-cargo-run", [artifact], capture=True)
+        require(run_out and not run_err,
+                f"workspace round-trip execution failed: stdout={run_out!r} stderr={run_err!r}")
+
+    def inspect_compile_commands(self, directory):
+        driver = self.runner.llvm_bin / ("clang" + EXE)
+        toolchain = [str(a) for a in self.runner.import_toolchain(directory)]
+        heldout_dir = ROOT / "tests" / "heldout_analysis"
+        ghost1 = directory / "must-not-exist-1.o"
+        ghost2 = directory / "must-not-exist-2.o"
+        cmd2_argv = [
+            str(self.runner.lyra), "cc", "--preset", "balanced", "--",
+            str(driver), *toolchain, "-Os", "-c", "coupled.c", "-o", str(ghost2),
+        ]
+        cmd2_str = subprocess.list2cmdline(cmd2_argv) if os.name == "nt" else shlex.join(cmd2_argv)
+        db_path = directory / "compile_commands.json"
+        db_entries = [
+            {
+                "directory": str(heldout_dir),
+                "file": "protocol.c",
+                "arguments": [str(driver), *toolchain, "-Os", "-c", "protocol.c", "-o", str(ghost1)],
+            },
+            {
+                "directory": str(heldout_dir),
+                "file": "coupled.c",
+                "command": cmd2_str,
+            },
+            {
+                "directory": str(heldout_dir),
+                "file": "boot.S",
+                "command": "cc -c boot.S -o boot.o",
+            },
+        ]
+        db_path.write_text(json.dumps(db_entries, indent=2), encoding="utf-8")
+        starter = directory / "starter-cdb.json"
+        stdout, stderr = self.run(
+            directory, "inspect-cdb",
+            [self.runner.lyra, "inspect", "--compile-commands", db_path,
+             "--json", "--seed", "42", "--emit-profile", starter],
+            capture=True,
+        )
+        require(not stderr, f"unexpected stderr from lyra inspect --compile-commands: {stderr!r}")
+        require(not ghost1.exists() and not ghost2.exists(),
+                "lyra inspect --compile-commands unexpectedly created user object outputs")
+        report = json.loads(stdout.decode("utf-8"))
+        require(report["schema_version"] == 1 and report["mode"] == "compile-commands",
+                f"unexpected compile-commands report mode: {report.get('mode')}")
+        require(len(report["modules"]) == 2,
+                f"expected 2 C modules inspected, got: {report['modules']}")
+        require(len(report["skipped_units"]) == 1
+                and report["skipped_units"][0]["reason"] == "non_c_cxx_source",
+                f"expected 1 skipped assembly unit, got: {report.get('skipped_units')}")
+        recs = set(report["recommended_vm_override_functions"])
+        require({"proto_dispatch_tag", "proto_dynamic_handshake", "heldout_coupled_check"}.issubset(recs)
+                and "proto_cipher_round" not in recs,
+                f"unexpected compile-commands recommendations: {recs}")
+        require(starter.is_file(), "lyra inspect --compile-commands did not emit starter v2 profile")
+
 
 def run_suite(runner):
     from ci_smoke import ADVANCED_FLAGS
@@ -456,6 +557,8 @@ def run_suite(runner):
     runner.case("policy/layered-v2-ir", suite.layered_v2_ir)
     runner.case("policy/layered-v2-cargo", suite.layered_v2_cargo)
     runner.case("policy/inspect-ir-and-clang", suite.inspect_ir_and_clang)
+    runner.case("policy/inspect-cargo-project", suite.inspect_cargo_project)
+    runner.case("policy/inspect-compile-commands", suite.inspect_compile_commands)
 
 
 def main():

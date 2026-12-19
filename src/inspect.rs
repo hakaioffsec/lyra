@@ -1,18 +1,21 @@
 // Copyright (c) 2026 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Read-only LLVM IR / C / C++ function inspection and starter v2 profile
-//! generation for `lyra inspect`.
+//! Read-only LLVM IR, single-TU Clang, project-wide Cargo (`--project`), and
+//! CMake/Ninja `compile_commands.json` (`--compile-commands`) function
+//! inspection and starter v2 profile generation for `lyra inspect`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
 use inkwell::context::Context as LLVMContext;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::clang;
 use crate::ir::{self, Preset};
@@ -21,18 +24,54 @@ use crate::obfuscator::virtualization::{
 };
 use crate::profile;
 use crate::workdir::WorkDir;
+use crate::CrateKind;
 
 const MAX_PROFILE_NAME_BYTES: usize = 4096;
+const MAX_COMPILE_DB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_INSPECT_UNITS: usize = 256;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "lyra inspect",
-    about = "Inspect exact LLVM linkage names, loop/EH/VM eligibility, and generate a starter v2 profile"
+    about = "Inspect exact LLVM linkage names, loop/EH/VM eligibility, cost/skip signals, and generate a starter v2 profile",
+    long_about = "Inspect LLVM linkage names, loop/EH/VM eligibility, and cost/skip signals across:\n  - a single textual LLVM 23 IR file (`--input FILE.ll`)\n  - a single C/C++ Clang compile command (`-- clang -O2 -c file.c`)\n  - a Cargo project/workspace (`--project DIR`, built into a private temporary target directory without modifying project `target/`)\n  - a CMake/Ninja compilation database (`--compile-commands compile_commands.json`, strictly read-only against user build outputs)\n\nNote: `--project` invokes Cargo metadata/build, which may read or update Cargo caches/lockfiles while keeping the project's own `target/` directory untouched."
 )]
 struct InspectArgs {
-    /// Textual LLVM 23 IR file (.ll) to inspect (mutually exclusive with `-- <clang> ...`).
+    /// Textual LLVM 23 IR file (.ll) to inspect.
     #[arg(long, value_name = "FILE")]
     input: Option<PathBuf>,
+
+    /// Cargo project or workspace directory to inspect across target crates.
+    #[arg(long, value_name = "DIR")]
+    project: Option<PathBuf>,
+
+    /// CMake/Ninja compile_commands.json database to inspect across all C/C++ TUs.
+    #[arg(long, value_name = "FILE")]
+    compile_commands: Option<PathBuf>,
+
+    /// Target triple for `--project` (defaults to host triple).
+    #[arg(long, value_name = "TRIPLE")]
+    target: Option<String>,
+
+    /// Binary target name for `--project`.
+    #[arg(long, value_name = "NAME")]
+    bin: Option<String>,
+
+    /// Inspect library target (`--lib`) for `--project`.
+    #[arg(long)]
+    lib: bool,
+
+    /// Explicit crate type (`bin`, `cdylib`, `dylib`, `staticlib`) for `--project`.
+    #[arg(long = "crate-type", value_enum)]
+    crate_type: Option<CrateKind>,
+
+    /// Restrict `--project` inspection to specific crate name(s) (repeatable).
+    #[arg(long = "obfuscate-crate", value_name = "CRATE")]
+    obfuscate_crate: Vec<String>,
+
+    /// Cargo features forwarded when inspecting `--project` (repeatable).
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -83,9 +122,27 @@ struct StarterProfile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ModuleSummary {
+    label: String,
+    source: String,
+    target_triple: String,
+    total_defined_functions: usize,
+    vm_hardened_eligible: usize,
+    balanced_vm_eligible: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SkippedUnit {
+    file: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct FunctionRow {
+    module: String,
     #[serde(flatten)]
     info: InspectedFunction,
+    estimated_vm_cost_tier: &'static str,
     recommended_for_vm_override: bool,
 }
 
@@ -104,20 +161,46 @@ struct InspectSummary {
 struct InspectReport {
     schema_version: u32,
     version: &'static str,
+    mode: &'static str,
     input: String,
     target_triple: String,
     data_layout: String,
     vm_max_functions: usize,
+    modules: Vec<ModuleSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_units: Vec<SkippedUnit>,
     summary: InspectSummary,
+    skip_reason_counts: BTreeMap<String, usize>,
     recommended_vm_override_functions: Vec<String>,
     functions: Vec<FunctionRow>,
     starter_profile: StarterProfile,
 }
 
+struct ModuleInput {
+    label: String,
+    source: String,
+    ir_path: PathBuf,
+}
+
+fn estimated_vm_cost_tier(info: &InspectedFunction) -> &'static str {
+    if !info.vm_hardened_eligible {
+        "excluded"
+    } else if info.loop_kind.is_hot() {
+        "high"
+    } else if info.loop_kind == LoopKind::BoundedSmall {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
 impl InspectReport {
     fn render_text(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("lyra inspect (lyra-ir {})\n", self.version));
+        out.push_str(&format!(
+            "lyra inspect (lyra-ir {}, mode={})\n",
+            self.version, self.mode
+        ));
         out.push_str(&format!("Input  : {}\n", self.input));
         out.push_str(&format!(
             "Target : {}\n",
@@ -127,6 +210,22 @@ impl InspectReport {
                 &self.target_triple
             }
         ));
+        if self.modules.len() > 1 {
+            out.push_str(&format!(
+                "Modules: {} inspected{}\n",
+                self.modules.len(),
+                if self.skipped_units.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} non-C/C++ skipped)", self.skipped_units.len())
+                }
+            ));
+        } else if !self.skipped_units.is_empty() {
+            out.push_str(&format!(
+                "Skipped: {} non-C/C++ unit(s)\n",
+                self.skipped_units.len()
+            ));
+        }
         out.push_str(&format!(
             "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH, {} no_obfuscate)\n",
             self.summary.total_defined_functions,
@@ -137,10 +236,30 @@ impl InspectReport {
             self.summary.eh_functions,
             self.summary.no_obfuscate_functions,
         ));
+        if !self.skip_reason_counts.is_empty() {
+            let mut by_count: Vec<(&String, &usize)> = self.skip_reason_counts.iter().collect();
+            by_count.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let formatted: Vec<String> = by_count
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            out.push_str(&format!("Skips  : {}\n", formatted.join(", ")));
+        }
         if self.functions.is_empty() {
-            out.push_str("\n(no defined functions in module)\n");
+            out.push_str("\n(no defined functions in inspected module(s))\n");
             return out;
         }
+        let show_module = self.modules.len() > 1;
+        let mod_width = if show_module {
+            self.functions
+                .iter()
+                .map(|row| row.module.len())
+                .max()
+                .unwrap_or(6)
+                .clamp(6, 28)
+        } else {
+            0
+        };
         let name_width = self
             .functions
             .iter()
@@ -149,19 +268,39 @@ impl InspectReport {
             .unwrap_or(8)
             .clamp(8, 56);
         out.push('\n');
-        out.push_str(&format!(
-            "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:>5}  {:<22}  {:<22}  Rec\n",
-            "Function",
-            "BBs",
-            "Insts",
-            "Loop",
-            "EH",
-            "Score",
-            "vm-hardened",
-            "balanced-vm",
-            width = name_width,
-        ));
-        out.push_str(&"-".repeat(name_width + 87));
+        if show_module {
+            out.push_str(&format!(
+                "{:<mwidth$}  {:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  Rec\n",
+                "Module",
+                "Function",
+                "BBs",
+                "Insts",
+                "Loop",
+                "EH",
+                "Cost",
+                "Score",
+                "vm-hardened",
+                "balanced-vm",
+                mwidth = mod_width,
+                width = name_width,
+            ));
+            out.push_str(&"-".repeat(mod_width + 2 + name_width + 97));
+        } else {
+            out.push_str(&format!(
+                "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  Rec\n",
+                "Function",
+                "BBs",
+                "Insts",
+                "Loop",
+                "EH",
+                "Cost",
+                "Score",
+                "vm-hardened",
+                "balanced-vm",
+                width = name_width,
+            ));
+            out.push_str(&"-".repeat(name_width + 97));
+        }
         out.push('\n');
         for row in &self.functions {
             let loop_str = match row.info.loop_kind {
@@ -195,19 +334,39 @@ impl InspectReport {
             } else {
                 ""
             };
-            out.push_str(&format!(
-                "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:>5}  {:<22}  {:<22}  {}\n",
-                row.info.name,
-                row.info.basic_blocks,
-                row.info.instructions,
-                loop_str,
-                eh_str,
-                row.info.vm_priority_score,
-                vmh_str,
-                bvm_str,
-                rec_str,
-                width = name_width,
-            ));
+            if show_module {
+                out.push_str(&format!(
+                    "{:<mwidth$}  {:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}\n",
+                    row.module,
+                    row.info.name,
+                    row.info.basic_blocks,
+                    row.info.instructions,
+                    loop_str,
+                    eh_str,
+                    row.estimated_vm_cost_tier,
+                    row.info.vm_priority_score,
+                    vmh_str,
+                    bvm_str,
+                    rec_str,
+                    mwidth = mod_width,
+                    width = name_width,
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}\n",
+                    row.info.name,
+                    row.info.basic_blocks,
+                    row.info.instructions,
+                    loop_str,
+                    eh_str,
+                    row.estimated_vm_cost_tier,
+                    row.info.vm_priority_score,
+                    vmh_str,
+                    bvm_str,
+                    rec_str,
+                    width = name_width,
+                ));
+            }
         }
         if !self.recommended_vm_override_functions.is_empty() {
             out.push_str(&format!(
@@ -229,40 +388,78 @@ fn is_valid_profile_function_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_PROFILE_NAME_BYTES && !name.as_bytes().contains(&0)
 }
 
-fn build_report(
+fn build_multi_module_report(
+    mode: &'static str,
     input_label: String,
-    ir_path: &Path,
+    module_inputs: &[ModuleInput],
+    skipped_units: Vec<SkippedUnit>,
     seed: u64,
     vm_max_functions: usize,
     base_preset: &str,
     override_preset: &str,
 ) -> Result<InspectReport> {
-    let context = LLVMContext::create();
-    let module = ir::load_verified_ir_module(&context, ir_path)?;
-    let target_triple = module.get_triple().as_str().to_string_lossy().into_owned();
-    let data_layout = module
-        .get_data_layout()
-        .as_str()
-        .to_string_lossy()
-        .into_owned();
+    ensure!(
+        !module_inputs.is_empty(),
+        "no LLVM IR modules were collected for inspection"
+    );
 
-    let inspected = virtualization::inspect_module_functions(&module)?;
+    let mut module_summaries = Vec::with_capacity(module_inputs.len());
+    let mut all_entries: Vec<(usize, String, InspectedFunction)> = Vec::new();
+    let mut primary_triple = String::new();
+    let mut primary_layout = String::new();
 
-    // Rank balanced-vm eligible functions identically to `virtualization::apply`
-    // (priority score descending, breaking ties by original module order).
-    let mut ranked: Vec<&InspectedFunction> = inspected
+    for (mod_order, item) in module_inputs.iter().enumerate() {
+        let context = LLVMContext::create();
+        let module = ir::load_verified_ir_module(&context, &item.ir_path)
+            .with_context(|| format!("load verified IR for module {}", item.label))?;
+        let triple = module.get_triple().as_str().to_string_lossy().into_owned();
+        let layout = module
+            .get_data_layout()
+            .as_str()
+            .to_string_lossy()
+            .into_owned();
+        if primary_triple.is_empty() && !triple.is_empty() {
+            primary_triple = triple.clone();
+        }
+        if primary_layout.is_empty() && !layout.is_empty() {
+            primary_layout = layout;
+        }
+        let inspected = virtualization::inspect_module_functions(&module)
+            .with_context(|| format!("inspect functions in module {}", item.label))?;
+        let vmh_ok = inspected.iter().filter(|f| f.vm_hardened_eligible).count();
+        let bvm_ok = inspected.iter().filter(|f| f.balanced_vm_eligible).count();
+        module_summaries.push(ModuleSummary {
+            label: item.label.clone(),
+            source: item.source.clone(),
+            target_triple: triple,
+            total_defined_functions: inspected.len(),
+            vm_hardened_eligible: vmh_ok,
+            balanced_vm_eligible: bvm_ok,
+        });
+        for info in inspected {
+            all_entries.push((mod_order, item.label.clone(), info));
+        }
+    }
+
+    // Rank balanced-vm eligible functions across all modules identically to
+    // `virtualization::apply` (priority score descending, breaking ties by
+    // deterministic module order and original module function index).
+    let mut ranked: Vec<(usize, &InspectedFunction)> = all_entries
         .iter()
-        .filter(|f| f.balanced_vm_eligible && is_valid_profile_function_name(&f.name))
+        .filter(|(_, _, f)| f.balanced_vm_eligible && is_valid_profile_function_name(&f.name))
+        .map(|(mod_order, _, f)| (*mod_order, f))
         .collect();
-    ranked.sort_by(|a, b| {
+    ranked.sort_by(|(ma, a), (mb, b)| {
         b.vm_priority_score
             .cmp(&a.vm_priority_score)
+            .then_with(|| ma.cmp(mb))
             .then_with(|| a.module_index.cmp(&b.module_index))
+            .then_with(|| a.name.cmp(&b.name))
     });
 
     let mut recommended: Vec<String> = Vec::new();
     let mut rec_set: HashSet<String> = HashSet::new();
-    for cand in ranked {
+    for (_, cand) in ranked {
         if recommended.len() >= vm_max_functions {
             break;
         }
@@ -271,25 +468,47 @@ fn build_report(
         }
     }
 
+    let mut skip_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, f) in &all_entries {
+        if let Some(reason) = &f.balanced_vm_skip_reason {
+            *skip_reason_counts.entry(reason.clone()).or_insert(0) += 1;
+        }
+    }
+
     let summary = InspectSummary {
-        total_defined_functions: inspected.len(),
-        vm_hardened_eligible: inspected.iter().filter(|f| f.vm_hardened_eligible).count(),
-        balanced_vm_eligible: inspected.iter().filter(|f| f.balanced_vm_eligible).count(),
-        loop_hot_functions: inspected.iter().filter(|f| f.loop_kind.is_hot()).count(),
-        bounded_small_loop_functions: inspected
+        total_defined_functions: all_entries.len(),
+        vm_hardened_eligible: all_entries
             .iter()
-            .filter(|f| f.loop_kind == LoopKind::BoundedSmall)
+            .filter(|(_, _, f)| f.vm_hardened_eligible)
             .count(),
-        eh_functions: inspected.iter().filter(|f| f.has_eh).count(),
-        no_obfuscate_functions: inspected.iter().filter(|f| f.has_no_obfuscate).count(),
+        balanced_vm_eligible: all_entries
+            .iter()
+            .filter(|(_, _, f)| f.balanced_vm_eligible)
+            .count(),
+        loop_hot_functions: all_entries
+            .iter()
+            .filter(|(_, _, f)| f.loop_kind.is_hot())
+            .count(),
+        bounded_small_loop_functions: all_entries
+            .iter()
+            .filter(|(_, _, f)| f.loop_kind == LoopKind::BoundedSmall)
+            .count(),
+        eh_functions: all_entries.iter().filter(|(_, _, f)| f.has_eh).count(),
+        no_obfuscate_functions: all_entries
+            .iter()
+            .filter(|(_, _, f)| f.has_no_obfuscate)
+            .count(),
     };
 
-    let functions: Vec<FunctionRow> = inspected
+    let functions: Vec<FunctionRow> = all_entries
         .into_iter()
-        .map(|info| {
+        .map(|(_, module_label, info)| {
+            let cost_tier = estimated_vm_cost_tier(&info);
             let rec = rec_set.contains(&info.name);
             FunctionRow {
+                module: module_label,
                 info,
+                estimated_vm_cost_tier: cost_tier,
                 recommended_for_vm_override: rec,
             }
         })
@@ -321,11 +540,15 @@ fn build_report(
     Ok(InspectReport {
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION"),
+        mode,
         input: input_label,
-        target_triple,
-        data_layout,
+        target_triple: primary_triple,
+        data_layout: primary_layout,
         vm_max_functions,
+        modules: module_summaries,
+        skipped_units,
         summary,
+        skip_reason_counts,
         recommended_vm_override_functions: recommended,
         functions,
         starter_profile,
@@ -334,10 +557,12 @@ fn build_report(
 
 fn write_profile_atomic(
     output: &Path,
-    input_source: &Path,
+    alias_sources: &[PathBuf],
     profile_obj: &StarterProfile,
 ) -> Result<()> {
-    ir::reject_alias(input_source, output)?;
+    for src in alias_sources {
+        ir::reject_alias(src, output)?;
+    }
     let mut json =
         serde_json::to_string_pretty(profile_obj).context("serialize starter v2 profile")?;
     json.push('\n');
@@ -348,12 +573,505 @@ fn write_profile_atomic(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).context("create starter profile output directory")?;
-    ir::reject_alias(input_source, output)?;
+    for src in alias_sources {
+        ir::reject_alias(src, output)?;
+    }
     let staging = WorkDir::create(parent, false)?;
     let staged = staging.path().join("profile.json");
     fs::write(&staged, json.as_bytes()).context("write staged starter profile")?;
     fs::rename(&staged, output).context("atomically publish starter profile")?;
     Ok(())
+}
+
+// ===========================================================================
+// Cargo project-wide IR collection (`lyra inspect --project DIR`)
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+struct WrapperInspectMeta {
+    #[serde(rename = "crate")]
+    crate_name: String,
+    crate_types: Vec<String>,
+    ll: String,
+}
+
+fn workspace_member_crate_names(metadata: &serde_json::Value) -> Result<Vec<String>> {
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata has no packages")?;
+    let members: HashSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .context("cargo metadata has no workspace_members")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let mut names = BTreeSet::new();
+    for pkg in packages {
+        let Some(id) = pkg["id"].as_str() else {
+            continue;
+        };
+        if !members.contains(id) {
+            continue;
+        }
+        if let Some(targets) = pkg["targets"].as_array() {
+            for target in targets {
+                let is_relevant = target["kind"].as_array().is_some_and(|kinds| {
+                    kinds.iter().any(|k| {
+                        matches!(
+                            k.as_str(),
+                            Some("bin" | "lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
+                        )
+                    })
+                });
+                if is_relevant {
+                    if let Some(name) = target["name"].as_str() {
+                        names.insert(name.replace('-', "_"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn selected_package_has_lib(project_dir: &Path, metadata: &serde_json::Value) -> Result<bool> {
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata has no packages")?;
+    let manifest = project_dir
+        .join("Cargo.toml")
+        .canonicalize()
+        .context("resolve project Cargo.toml")?;
+    for pkg in packages {
+        if let Some(pm) = pkg["manifest_path"].as_str() {
+            if Path::new(pm).canonicalize().ok().as_deref() == Some(manifest.as_path()) {
+                return Ok(pkg["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|t| {
+                        t["kind"].as_array().is_some_and(|kinds| {
+                            kinds.iter().any(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    Some("lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
+                                )
+                            })
+                        })
+                    })
+                }));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn collect_cargo_project_ir(
+    args: &InspectArgs,
+    project_dir: &Path,
+    staging: &Path,
+) -> Result<(Vec<ModuleInput>, Vec<PathBuf>)> {
+    let manifest = project_dir.join("Cargo.toml");
+    ensure!(
+        project_dir.is_dir() && manifest.is_file(),
+        "--project expects a Cargo project directory containing Cargo.toml: {}",
+        project_dir.display()
+    );
+    if let Some(profile_out) = &args.emit_profile {
+        ir::reject_alias(&manifest, profile_out)?;
+    }
+
+    let target = match &args.target {
+        Some(t) => t.clone(),
+        None => crate::detect_host_triple()?,
+    };
+    let metadata = crate::read_cargo_metadata(project_dir)?;
+
+    let build_target_args: Vec<String> = if let Some(bin_name) = &args.bin {
+        vec!["--bin".into(), bin_name.clone()]
+    } else if args.lib {
+        vec!["--lib".into()]
+    } else if let Some(kind) = args.crate_type {
+        let name = crate::detect_default_target(project_dir, &metadata, kind)?;
+        kind.cargo_build_arg(&name)
+    } else if let Ok(bin_name) =
+        crate::detect_default_target(project_dir, &metadata, CrateKind::Bin)
+    {
+        vec!["--bin".into(), bin_name]
+    } else if selected_package_has_lib(project_dir, &metadata)? {
+        vec!["--lib".into()]
+    } else {
+        vec!["--workspace".into()]
+    };
+
+    let mut crates: Vec<String> = args
+        .obfuscate_crate
+        .iter()
+        .map(|name| name.replace('-', "_"))
+        .collect();
+    if crates.is_empty() {
+        crates = workspace_member_crate_names(&metadata)?;
+    }
+    ensure!(
+        !crates.is_empty(),
+        "no inspectable workspace crates found in {}",
+        project_dir.display()
+    );
+
+    let wrapper = crate::find_self_bin("lyra_wrapper")?;
+    let cargo_target_dir = staging.join("cargo-target");
+    let inspect_ir_dir = staging.join("ir");
+    fs::create_dir_all(&cargo_target_dir).context("create private Cargo staging target dir")?;
+    fs::create_dir_all(&inspect_ir_dir).context("create private inspect IR dir")?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(project_dir);
+    cmd.env("CARGO_TARGET_DIR", &cargo_target_dir);
+    cmd.env("CARGO_PROFILE_RELEASE_LTO", "off");
+    cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
+    cmd.env("RUSTC_WRAPPER", &wrapper);
+    cmd.env("LYRA_INSPECT_IR_DIR", &inspect_ir_dir);
+    cmd.env("LYRA_OBFUSCATE_CRATES", crates.join(","));
+    cmd.env("LYRA_TARGET", &target);
+    cmd.args(["build", "--release", "--target", &target]);
+    cmd.args(&build_target_args);
+    for feat in &args.features {
+        cmd.arg("--features").arg(feat);
+    }
+
+    let output = cmd
+        .output()
+        .context("run cargo build for `lyra inspect --project`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "cargo inspect build failed ({}):\n{}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let mut meta_files: Vec<PathBuf> = fs::read_dir(&inspect_ir_dir)
+        .context("read captured inspect IR directory")?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .collect();
+    meta_files.sort();
+
+    let mut collected: Vec<(String, String, PathBuf)> = Vec::new();
+    for meta_path in meta_files {
+        let bytes = fs::read(&meta_path)
+            .with_context(|| format!("read inspect metadata {}", meta_path.display()))?;
+        let meta: WrapperInspectMeta = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse inspect metadata {}", meta_path.display()))?;
+        let ll_path = inspect_ir_dir.join(&meta.ll);
+        ensure!(
+            ll_path.is_file(),
+            "captured inspect IR missing for crate {}: {}",
+            meta.crate_name,
+            ll_path.display()
+        );
+        let kind_suffix = if meta.crate_types.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta.crate_types.join(","))
+        };
+        let label = format!("{}{kind_suffix}", meta.crate_name);
+        collected.push((meta.crate_name, label, ll_path));
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ensure!(
+        !collected.is_empty(),
+        "cargo build completed without capturing LLVM IR for requested crate(s) {:?}; check --bin / --lib / --obfuscate-crate",
+        crates
+    );
+
+    let modules = collected
+        .into_iter()
+        .map(|(crate_name, label, ir_path)| ModuleInput {
+            label: crate_name,
+            source: label,
+            ir_path,
+        })
+        .collect();
+    Ok((modules, vec![manifest]))
+}
+
+// ===========================================================================
+// CMake/Ninja compile_commands.json IR collection (`--compile-commands FILE`)
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+struct CompileCommandEntry {
+    directory: String,
+    file: String,
+    #[serde(default)]
+    arguments: Option<Vec<String>>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+fn is_c_or_cxx_source_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "c" | "cc" | "cpp" | "cxx" | "c++" | "cp" | "m" | "mm" | "i" | "ii"
+    )
+}
+
+/// Tokenize a `compile_commands.json` `command` string without invoking a shell.
+///
+/// On POSIX, honors single quotes, double quotes, and backslash escapes.
+/// On Windows, treats `\` as a literal path separator outside quotes and honors
+/// `\"` / `\\` escapes preceding quotes per MSVC/CMake quoting conventions.
+fn split_compile_command_for_platform(command: &str, windows_mode: bool) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"'
+                        || next == '\\'
+                        || (!windows_mode && (next == '$' || next == '`'))
+                    {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\'' if !windows_mode => {
+                in_single = true;
+                in_token = true;
+            }
+            '\\' if !windows_mode => {
+                in_token = true;
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                } else {
+                    bail!("unterminated trailing backslash in compile command");
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    ensure!(
+        !in_single && !in_double,
+        "unterminated quote in compile_commands.json command string"
+    );
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn split_compile_command(command: &str) -> Result<Vec<String>> {
+    split_compile_command_for_platform(command, cfg!(windows))
+}
+
+/// If a compilation database was generated with `lyra cmake` (`lyra cc ... -- <driver> ...`),
+/// unwrap the `lyra cc` launcher prefix to expose the underlying compiler command.
+fn unwrap_lyra_cc_launcher(tokens: &[String]) -> Vec<String> {
+    if tokens.len() >= 4 {
+        let prog_stem = Path::new(&tokens[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if prog_stem == "lyra" && tokens[1] == "cc" {
+            if let Some(sep) = tokens.iter().position(|t| t == "--") {
+                if sep + 1 < tokens.len() {
+                    return tokens[sep + 1..].to_vec();
+                }
+            }
+        }
+    }
+    tokens.to_vec()
+}
+
+fn read_compile_database(db_path: &Path) -> Result<Vec<CompileCommandEntry>> {
+    let meta = fs::metadata(db_path)
+        .with_context(|| format!("stat compile database {}", db_path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "--compile-commands must point to a regular JSON file: {}",
+        db_path.display()
+    );
+    let file = File::open(db_path)
+        .with_context(|| format!("open compile database {}", db_path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_COMPILE_DB_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read compile database {}", db_path.display()))?;
+    ensure!(
+        (buf.len() as u64) <= MAX_COMPILE_DB_BYTES,
+        "compile database {} exceeds maximum supported size ({} MiB)",
+        db_path.display(),
+        MAX_COMPILE_DB_BYTES / (1024 * 1024)
+    );
+    let entries: Vec<CompileCommandEntry> = serde_json::from_slice(&buf)
+        .with_context(|| format!("parse JSON compilation database {}", db_path.display()))?;
+    ensure!(
+        !entries.is_empty(),
+        "compile database {} contains no entries",
+        db_path.display()
+    );
+    Ok(entries)
+}
+
+fn collect_compile_commands_ir(
+    args: &InspectArgs,
+    db_path: &Path,
+    staging: &Path,
+) -> Result<(Vec<ModuleInput>, Vec<SkippedUnit>, Vec<PathBuf>)> {
+    if let Some(profile_out) = &args.emit_profile {
+        ir::reject_alias(db_path, profile_out)?;
+    }
+    let entries = read_compile_database(db_path)?;
+    let ir_dir = staging.join("ir");
+    fs::create_dir_all(&ir_dir).context("create staging IR directory for compile_commands")?;
+
+    let mut modules = Vec::new();
+    let mut skipped_units = Vec::new();
+    let mut alias_sources = vec![db_path.to_path_buf()];
+
+    for (idx, entry) in entries.iter().enumerate() {
+        ensure!(
+            !entry.directory.is_empty() && !entry.file.is_empty(),
+            "compile_commands.json entry {idx} has empty directory or file"
+        );
+        let file_path = Path::new(&entry.file);
+        if !is_c_or_cxx_source_file(file_path) {
+            skipped_units.push(SkippedUnit {
+                file: entry.file.clone(),
+                reason: "non_c_cxx_source".to_string(),
+            });
+            continue;
+        }
+        ensure!(
+            modules.len() < MAX_INSPECT_UNITS,
+            "compile_commands.json exceeds maximum inspectable C/C++ translation units ({MAX_INSPECT_UNITS})"
+        );
+
+        let raw_tokens: Vec<String> = if let Some(argv) = &entry.arguments {
+            ensure!(
+                !argv.is_empty(),
+                "compile_commands.json entry {idx} ({}) has empty arguments array",
+                entry.file
+            );
+            argv.clone()
+        } else if let Some(cmd) = &entry.command {
+            let parsed = split_compile_command(cmd).with_context(|| {
+                format!(
+                    "parse compile_commands.json entry {idx} ({}) command string",
+                    entry.file
+                )
+            })?;
+            ensure!(
+                !parsed.is_empty(),
+                "compile_commands.json entry {idx} ({}) has empty command string",
+                entry.file
+            );
+            parsed
+        } else {
+            bail!(
+                "compile_commands.json entry {idx} ({}) must specify either `arguments` or `command`",
+                entry.file
+            );
+        };
+
+        let unwrapped = unwrap_lyra_cc_launcher(&raw_tokens);
+        ensure!(
+            !unwrapped.is_empty(),
+            "compile_commands.json entry {idx} ({}) has no compiler command",
+            entry.file
+        );
+        let driver = clang::resolve_inspect_driver_from_command(unwrapped[0].as_ref())
+            .with_context(|| {
+                format!(
+                    "resolve Clang SDK driver for compile_commands.json entry {idx} ({})",
+                    entry.file
+                )
+            })?;
+        let mut compiler_cmd: Vec<OsString> = Vec::with_capacity(unwrapped.len());
+        compiler_cmd.push(driver.into_os_string());
+        compiler_cmd.extend(unwrapped[1..].iter().map(OsString::from));
+
+        let entry_dir = PathBuf::from(&entry.directory);
+        ensure!(
+            entry_dir.is_dir(),
+            "compile_commands.json entry {idx} directory does not exist: {}",
+            entry_dir.display()
+        );
+        let staged_ll = ir_dir.join(format!("unit_{idx:04}.ll"));
+        let source = clang::emit_ir_for_inspect_in_dir(&compiler_cmd, &staged_ll, Some(&entry_dir))
+            .with_context(|| {
+                format!(
+                    "emit read-only IR for compile_commands.json entry {idx} ({})",
+                    entry.file
+                )
+            })?;
+        if let Some(profile_out) = &args.emit_profile {
+            ir::reject_alias(&source, profile_out)?;
+        }
+        let label = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&entry.file)
+            .to_string();
+        alias_sources.push(source.clone());
+        modules.push(ModuleInput {
+            label,
+            source: source.display().to_string(),
+            ir_path: staged_ll,
+        });
+    }
+
+    ensure!(
+        !modules.is_empty(),
+        "compile database {} contained no inspectable C/C++ translation units",
+        db_path.display()
+    );
+    Ok((modules, skipped_units, alias_sources))
 }
 
 pub(crate) fn run(raw: &[OsString]) -> Result<()> {
@@ -383,35 +1101,115 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     Preset::from_name(&args.override_preset)
         .with_context(|| format!("invalid --override-preset {:?}", args.override_preset))?;
 
-    let has_input = args.input.is_some();
-    let has_compiler = !args.compiler.is_empty();
+    let mode_count = usize::from(args.input.is_some())
+        + usize::from(args.project.is_some())
+        + usize::from(args.compile_commands.is_some())
+        + usize::from(!args.compiler.is_empty());
     ensure!(
-        has_input ^ has_compiler,
-        "provide either `--input FILE.ll` or `-- <clang|clang++|clang-cl> <ARGS>` (not both)"
+        mode_count == 1,
+        "provide exactly one of `--input FILE.ll`, `--project CARGO_DIR`, `--compile-commands FILE`, or `-- <clang|clang++|clang-cl> <ARGS>`"
     );
 
-    // Keep temporary Clang IR staging directory alive until inspection finishes.
-    let _staging_guard: Option<WorkDir>;
-    let (input_label, ir_path, alias_source) = if let Some(input) = &args.input {
-        if let Some(profile_out) = &args.emit_profile {
-            ir::reject_alias(input, profile_out)?;
-        }
-        _staging_guard = None;
-        (input.display().to_string(), input.clone(), input.clone())
-    } else {
-        let staging = WorkDir::create(&std::env::temp_dir(), false)?;
-        let staged_ll = staging.path().join("inspect.ll");
-        let source = clang::emit_ir_for_inspect(&args.compiler, &staged_ll)?;
-        if let Some(profile_out) = &args.emit_profile {
-            ir::reject_alias(&source, profile_out)?;
-        }
-        _staging_guard = Some(staging);
-        (source.display().to_string(), staged_ll, source)
-    };
+    let has_cargo_opts = args.target.is_some()
+        || args.bin.is_some()
+        || args.lib
+        || args.crate_type.is_some()
+        || !args.obfuscate_crate.is_empty()
+        || !args.features.is_empty();
+    ensure!(
+        args.project.is_some() || !has_cargo_opts,
+        "--target, --bin, --lib, --crate-type, --obfuscate-crate, and --features are only valid with --project"
+    );
+    if args.bin.is_some() {
+        ensure!(
+            !args.lib && !matches!(args.crate_type, Some(k) if k != CrateKind::Bin),
+            "--bin cannot be combined with --lib or a non-bin --crate-type"
+        );
+    }
+    ensure!(
+        !(args.lib && args.crate_type.is_some()),
+        "--lib cannot be combined with --crate-type"
+    );
 
-    let report = build_report(
+    // Keep temporary IR/Cargo staging alive until inspection completes.
+    let _staging_guard: Option<WorkDir>;
+    let (mode, input_label, modules, skipped_units, alias_sources) =
+        if let Some(input) = &args.input {
+            if let Some(profile_out) = &args.emit_profile {
+                ir::reject_alias(input, profile_out)?;
+            }
+            _staging_guard = None;
+            let label = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("module")
+                .to_string();
+            (
+                "ir",
+                input.display().to_string(),
+                vec![ModuleInput {
+                    label,
+                    source: input.display().to_string(),
+                    ir_path: input.clone(),
+                }],
+                Vec::new(),
+                vec![input.clone()],
+            )
+        } else if let Some(project_dir) = &args.project {
+            let staging = WorkDir::create(&std::env::temp_dir(), false)?;
+            let (modules, alias_sources) =
+                collect_cargo_project_ir(&args, project_dir, staging.path())?;
+            _staging_guard = Some(staging);
+            (
+                "cargo-project",
+                project_dir.display().to_string(),
+                modules,
+                Vec::new(),
+                alias_sources,
+            )
+        } else if let Some(db_path) = &args.compile_commands {
+            let staging = WorkDir::create(&std::env::temp_dir(), false)?;
+            let (modules, skipped_units, alias_sources) =
+                collect_compile_commands_ir(&args, db_path, staging.path())?;
+            _staging_guard = Some(staging);
+            (
+                "compile-commands",
+                db_path.display().to_string(),
+                modules,
+                skipped_units,
+                alias_sources,
+            )
+        } else {
+            let staging = WorkDir::create(&std::env::temp_dir(), false)?;
+            let staged_ll = staging.path().join("inspect.ll");
+            let source = clang::emit_ir_for_inspect(&args.compiler, &staged_ll)?;
+            if let Some(profile_out) = &args.emit_profile {
+                ir::reject_alias(&source, profile_out)?;
+            }
+            let label = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("module")
+                .to_string();
+            _staging_guard = Some(staging);
+            (
+                "clang",
+                source.display().to_string(),
+                vec![ModuleInput {
+                    label,
+                    source: source.display().to_string(),
+                    ir_path: staged_ll,
+                }],
+                Vec::new(),
+                vec![source],
+            )
+        };
+
+    let report = build_multi_module_report(
+        mode,
         input_label,
-        &ir_path,
+        &modules,
+        skipped_units,
         args.seed,
         args.vm_max_functions,
         &args.base_preset,
@@ -419,7 +1217,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     )?;
 
     if let Some(profile_out) = &args.emit_profile {
-        write_profile_atomic(profile_out, &alias_source, &report.starter_profile)?;
+        write_profile_atomic(profile_out, &alias_sources, &report.starter_profile)?;
     }
 
     if args.json {
@@ -513,6 +1311,34 @@ entry:
 attributes #0 = { nounwind "lyra.no_obfuscate" }
 "#;
 
+    const SECOND_TU_IR: &str = r#"
+define i32 @cold_auth_gate(i64 %k) nounwind {
+entry:
+  %a = xor i64 %k, 11400714819323198485
+  %b = mul i64 %a, 7046029254386353131
+  %eq = icmp eq i64 %b, 11190917226401535503
+  %res = select i1 %eq, i32 1, i32 0
+  ret i32 %res
+}
+
+define i32 @second_tu_switch_dispatch(i64 %cmd) nounwind {
+entry:
+  switch i64 %cmd, label %def [
+    i64 11400714819323198485, label %c1
+    i64 7046029254386353131, label %c2
+    i64 11190917226401535503, label %c3
+  ]
+c1:
+  ret i32 11
+c2:
+  ret i32 22
+c3:
+  ret i32 33
+def:
+  ret i32 0
+}
+"#;
+
     #[test]
     fn inspect_classifies_functions_emits_valid_v2_profile_and_roundtrips() {
         let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
@@ -521,9 +1347,15 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
         let out_ll = work.path().join("out.ll");
         fs::write(&in_ll, SAMPLE_IR).unwrap();
 
-        let report = build_report(
+        let report = build_multi_module_report(
+            "ir",
             in_ll.display().to_string(),
-            &in_ll,
+            &[ModuleInput {
+                label: "sample.ll".to_string(),
+                source: in_ll.display().to_string(),
+                ir_path: in_ll.clone(),
+            }],
+            Vec::new(),
             77,
             4,
             "balanced",
@@ -532,6 +1364,8 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
         .unwrap();
 
         assert_eq!(report.schema_version, 1);
+        assert_eq!(report.mode, "ir");
+        assert_eq!(report.modules.len(), 1);
         assert_eq!(report.summary.total_defined_functions, 6);
         assert_eq!(report.summary.vm_hardened_eligible, 4);
         assert_eq!(report.summary.balanced_vm_eligible, 2);
@@ -539,6 +1373,11 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
         assert_eq!(report.summary.bounded_small_loop_functions, 1);
         assert_eq!(report.summary.eh_functions, 1);
         assert_eq!(report.summary.no_obfuscate_functions, 1);
+        assert_eq!(report.skip_reason_counts.get("loop_function"), Some(&2));
+        assert_eq!(
+            report.skip_reason_counts.get("function_exclusion"),
+            Some(&2)
+        );
         assert_eq!(report.recommended_vm_override_functions.len(), 2);
         assert!(report
             .recommended_vm_override_functions
@@ -547,6 +1386,20 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
             .recommended_vm_override_functions
             .contains(&"bounded_handshake".to_string()));
 
+        let by_name: BTreeMap<&str, &FunctionRow> = report
+            .functions
+            .iter()
+            .map(|r| (r.info.name.as_str(), r))
+            .collect();
+        assert_eq!(by_name["cold_auth_gate"].estimated_vm_cost_tier, "low");
+        assert_eq!(
+            by_name["bounded_handshake"].estimated_vm_cost_tier,
+            "medium"
+        );
+        assert_eq!(by_name["hot_cipher_loop"].estimated_vm_cost_tier, "high");
+        assert_eq!(by_name["eh_func"].estimated_vm_cost_tier, "excluded");
+        assert_eq!(by_name["opted_out"].estimated_vm_cost_tier, "excluded");
+
         let text = report.render_text();
         assert!(text.contains("cold_auth_gate"));
         assert!(text.contains("bounded(<=4)"));
@@ -554,9 +1407,10 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
         assert!(text.contains("in-hot-loop"));
         assert!(text.contains("eh_func"));
         assert!(text.contains("function_exclusion"));
+        assert!(text.contains("Skips  :"));
 
         // Write starter profile and round-trip through PassOptions + ir::process_file!
-        write_profile_atomic(&prof_json, &in_ll, &report.starter_profile).unwrap();
+        write_profile_atomic(&prof_json, &[in_ll.clone()], &report.starter_profile).unwrap();
         let parsed = profile::load(&prof_json).unwrap();
         assert_eq!(parsed.version, 2);
         assert_eq!(parsed.seed, 77);
@@ -572,7 +1426,6 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
         std::env::set_var("LYRA_SEED", "77");
         ir::process_file(&in_ll, &out_ll, &passes, false).unwrap();
         let transformed = fs::read_to_string(&out_ll).unwrap();
-        // Recommended functions got virtualized; hot_cipher_loop stayed native.
         assert!(transformed.contains("lyra.vm.opaque_dispatch"));
         let ctx = LLVMContext::create();
         let out_mod = ir::load_verified_ir_module(&ctx, &out_ll).unwrap();
@@ -594,6 +1447,126 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
                 .is_none(),
             "hot_cipher_loop must remain native under generated starter v2 profile"
         );
+    }
+
+    #[test]
+    fn multi_module_report_ranks_deduplicates_and_aggregates_skips_across_units() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let tu1 = work.path().join("tu_a.ll");
+        let tu2 = work.path().join("tu_b.ll");
+        fs::write(&tu1, SAMPLE_IR).unwrap();
+        fs::write(&tu2, SECOND_TU_IR).unwrap();
+
+        let report = build_multi_module_report(
+            "compile-commands",
+            "compile_commands.json".to_string(),
+            &[
+                ModuleInput {
+                    label: "tu_a.c".to_string(),
+                    source: tu1.display().to_string(),
+                    ir_path: tu1.clone(),
+                },
+                ModuleInput {
+                    label: "tu_b.c".to_string(),
+                    source: tu2.display().to_string(),
+                    ir_path: tu2.clone(),
+                },
+            ],
+            vec![SkippedUnit {
+                file: "boot.S".to_string(),
+                reason: "non_c_cxx_source".to_string(),
+            }],
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+
+        assert_eq!(report.modules.len(), 2);
+        assert_eq!(report.skipped_units.len(), 1);
+        assert_eq!(report.summary.total_defined_functions, 8);
+        // Duplicate linkage name `cold_auth_gate` across two TUs must appear
+        // only once in recommended_vm_override_functions so v2 profile stays valid.
+        let recs = &report.recommended_vm_override_functions;
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs.iter().filter(|n| *n == "cold_auth_gate").count(), 1);
+        assert!(recs.contains(&"second_tu_switch_dispatch".to_string()));
+        assert!(recs.contains(&"bounded_handshake".to_string()));
+
+        let text = report.render_text();
+        assert!(text.contains("Modules: 2 inspected (1 non-C/C++ skipped)"));
+        assert!(text.contains("tu_a.c"));
+        assert!(text.contains("tu_b.c"));
+    }
+
+    #[test]
+    fn compile_command_tokenizer_unwrapper_and_extension_filter_handle_posix_and_windows() {
+        // POSIX quoting, spaces, escaped spaces, and single quotes.
+        let posix = split_compile_command_for_platform(
+            r#"/usr/bin/clang++ -O2 -DMSG="hello \"world\"" -I'/tmp/my dir' -Ipath\ with\ space -c foo.cpp"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            posix,
+            vec![
+                "/usr/bin/clang++",
+                "-O2",
+                "-DMSG=hello \"world\"",
+                "-I/tmp/my dir",
+                "-Ipath with space",
+                "-c",
+                "foo.cpp",
+            ]
+        );
+
+        // Windows paths with backslashes and quoted executable with spaces.
+        let win = split_compile_command_for_platform(
+            r#""C:\Program Files\LLVM\bin\clang-cl.exe" /O2 /I"C:\my proj\inc" /c C:\src\auth.cpp"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            win,
+            vec![
+                r"C:\Program Files\LLVM\bin\clang-cl.exe",
+                "/O2",
+                r"/IC:\my proj\inc",
+                "/c",
+                r"C:\src\auth.cpp",
+            ]
+        );
+
+        // Unterminated quotes must fail clearly.
+        assert!(split_compile_command_for_platform("clang -D\"unterminated", false).is_err());
+        assert!(split_compile_command_for_platform("clang -D'unterminated", false).is_err());
+
+        // Unwrap `lyra cc ... -- <driver> ...` launcher prefix.
+        let wrapped = vec![
+            "/opt/bin/lyra".to_string(),
+            "cc".to_string(),
+            "--preset".to_string(),
+            "balanced".to_string(),
+            "--".to_string(),
+            "/opt/llvm/bin/clang".to_string(),
+            "-O2".to_string(),
+            "-c".to_string(),
+            "a.c".to_string(),
+        ];
+        assert_eq!(
+            unwrap_lyra_cc_launcher(&wrapped),
+            vec!["/opt/llvm/bin/clang", "-O2", "-c", "a.c"]
+        );
+
+        // Extension classification.
+        assert!(is_c_or_cxx_source_file(Path::new("src/auth.c")));
+        assert!(is_c_or_cxx_source_file(Path::new("src/auth.CPP")));
+        assert!(is_c_or_cxx_source_file(Path::new("src/auth.cc")));
+        assert!(is_c_or_cxx_source_file(Path::new("src/auth.mm")));
+        assert!(!is_c_or_cxx_source_file(Path::new("src/boot.S")));
+        assert!(!is_c_or_cxx_source_file(Path::new("src/res.rc")));
+        assert!(!is_c_or_cxx_source_file(Path::new("src/kernel.cu")));
     }
 
     #[test]
@@ -620,9 +1593,15 @@ done:
         )
         .unwrap();
 
-        let report = build_report(
+        let report = build_multi_module_report(
+            "ir",
             only_hot.display().to_string(),
-            &only_hot,
+            &[ModuleInput {
+                label: "only_hot.ll".to_string(),
+                source: only_hot.display().to_string(),
+                ir_path: only_hot.clone(),
+            }],
+            Vec::new(),
             42,
             4,
             "balanced",
@@ -633,13 +1612,15 @@ done:
         assert!(report.starter_profile.overrides.is_empty());
 
         let prof = work.path().join("empty_ov.json");
-        write_profile_atomic(&prof, &only_hot, &report.starter_profile).unwrap();
+        write_profile_atomic(&prof, &[only_hot.clone()], &report.starter_profile).unwrap();
         let parsed = profile::load(&prof).unwrap();
         assert_eq!(parsed.version, 2);
         assert!(parsed.overrides.is_empty());
 
         // Reject alias between --emit-profile and --input.
-        assert!(write_profile_atomic(&only_hot, &only_hot, &report.starter_profile).is_err());
+        assert!(
+            write_profile_atomic(&only_hot, &[only_hot.clone()], &report.starter_profile).is_err()
+        );
 
         // Reject invalid CLI combinations.
         assert!(run(&[]).is_err());
@@ -671,5 +1652,32 @@ done:
             only_hot.as_os_str().to_os_string(),
         ])
         .is_err());
+        // Reject mutually exclusive input modes and Cargo-only flags without --project.
+        assert!(run(&[
+            OsString::from("--input"),
+            only_hot.as_os_str().to_os_string(),
+            OsString::from("--project"),
+            work.path().as_os_str().to_os_string(),
+        ])
+        .is_err());
+        assert!(run(&[
+            OsString::from("--input"),
+            only_hot.as_os_str().to_os_string(),
+            OsString::from("--bin"),
+            OsString::from("foo"),
+        ])
+        .is_err());
+        assert!(run(&[
+            OsString::from("--project"),
+            work.path().as_os_str().to_os_string(),
+            OsString::from("--bin"),
+            OsString::from("foo"),
+            OsString::from("--lib"),
+        ])
+        .is_err());
+        // Reject empty/malformed compile_commands.json.
+        let empty_db = work.path().join("empty_compile_commands.json");
+        fs::write(&empty_db, "[]").unwrap();
+        assert!(read_compile_database(&empty_db).is_err());
     }
 }

@@ -64,10 +64,12 @@ lyra cc --preset balanced --seed 42 -- \
 lyra ir --input input.ll --output output.ll --preset vm-hardened --seed 42
 ```
 
-### Inspect IR or a C/C++ TU and emit a starter v2 profile
+### Inspect IR, C/C++ databases, or Cargo projects and emit a starter v2 profile
 
 ```sh
 lyra inspect --input input.ll --emit-profile starter.json
+lyra inspect --project ./my-crate --emit-profile starter.json
+lyra inspect --compile-commands ./build/compile_commands.json --emit-profile starter.json
 ```
 
 ### Windows PE post-link cleanup
