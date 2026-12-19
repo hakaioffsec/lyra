@@ -9908,4 +9908,147 @@ entry:
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn tier36_asymmetric_conjugated_spn_and_additive_cross_pair_dyneq() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        // Exercises both 64-bit and 32-bit dynamic equalities inside opaque-dispatch
+        // VM (loop-free -> homomorphic 512-bit RSA dynamic equality with Tier 36
+        // per-side conjugated quadratic polynomials Q32_L != Q32_R, Q64_L != Q64_R,
+        // 4-way cross-pairing, and additive cross-paired B2A bypass).
+        let ir = r#"
+define i32 @vm_dyneq64(i64 noundef %nonce, i64 noundef %resp) nounwind {
+entry:
+  %a = xor i64 %nonce, 829937481122334455
+  %b = mul i64 %a, 6364136223846793005
+  %c = add i64 %b, 1442695040888963407
+  %eq = icmp eq i64 %resp, %c
+  %out = zext i1 %eq to i32
+  ret i32 %out
+}
+
+define i32 @vm_dynne32(i32 noundef %x, i32 noundef %y) nounwind {
+entry:
+  %a = add i32 %x, 1992598505
+  %b = xor i32 %a, 1285425747
+  %ne = icmp ne i32 %y, %b
+  %out = zext i1 %ne to i32
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_engine = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let st = transform_with_budget(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2, "seed={seed}");
+            assert!(obf.verify().is_ok());
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("__lyra_pf_dyneq"),
+                "expected homomorphic dynamic equality helper call"
+            );
+            assert!(
+                text.contains("vm.deq.inv2") && text.contains("vm.deq.c2c"),
+                "expected Tier 36 runtime modular-inverse quadratic conjugation in IR"
+            );
+
+            let obf_engine = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type Fn64 = unsafe extern "C" fn(u64, u64) -> u32;
+                type Fn32 = unsafe extern "C" fn(u32, u32) -> u32;
+                let r64 = plain_engine.get_function::<Fn64>("vm_dyneq64").unwrap();
+                let o64 = obf_engine.get_function::<Fn64>("vm_dyneq64").unwrap();
+                let r32 = plain_engine.get_function::<Fn32>("vm_dynne32").unwrap();
+                let o32 = obf_engine.get_function::<Fn32>("vm_dynne32").unwrap();
+
+                for nonce in [0u64, 1, u64::MAX, 0x7e29_b4c1_8a63_f05d] {
+                    let expected = (nonce ^ 829937481122334455u64)
+                        .wrapping_mul(6364136223846793005u64)
+                        .wrapping_add(1442695040888963407u64);
+                    for resp in [
+                        expected,
+                        0u64,
+                        expected ^ 1,
+                        expected ^ (1u64 << 32),
+                        expected ^ (1u64 << 63),
+                        expected.wrapping_add(1),
+                        expected.wrapping_sub(1),
+                    ] {
+                        assert_eq!(
+                            o64.call(nonce, resp),
+                            r64.call(nonce, resp),
+                            "seed={seed} nonce={nonce:#x} resp={resp:#x}"
+                        );
+                    }
+                }
+                for x in [0u32, 1, u32::MAX, 0xdead_beef] {
+                    let expected = x.wrapping_add(1992598505u32) ^ 1285425747u32;
+                    for y in [expected, 0u32, expected ^ 1, expected ^ 0x8000_0000] {
+                        assert_eq!(
+                            o32.call(x, y),
+                            r32.call(x, y),
+                            "seed={seed} x={x:#x} y={y:#x}"
+                        );
+                    }
+                }
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 2);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
 }

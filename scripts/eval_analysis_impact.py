@@ -107,7 +107,20 @@ MTU_TARGET_RET = 0xD93A7E51
 MTU_HANDSHAKE_NONCE = 0x53A7C189D4E20F6B
 MTU_HANDSHAKE_RESPONSE = 0x82011BF552004ADD
 MTU_MAGIC_CONSTANTS = (0x7B4E91C2, 0x308F5A6D, 0x2E85C419, 0x6D4B29A5)
-SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu")
+NONORACLE_TBL = (
+    0x9A3D5E71, 0x2F84C1B9, 0xE71B642D, 0x4C9E0A53,
+    0xB562F837, 0x1D47A9C5, 0x83E6127B, 0x60A94D8F,
+    0xD47C3615, 0x3B81E9A7, 0xF1258C4B, 0x76C4A3E9,
+    0x0E597B63, 0xA8F324D1, 0x52B690E7, 0xC90E47A3,
+)
+NONORACLE_AUTH_TOKEN = "LYRA_NONORACLE_v6_9d4a7c2e5f"
+NONORACLE_TARGET_CMD = 0x9C3F18A6D520E74B
+NONORACLE_TARGET_SUB = 0x6B1D84E3
+NONORACLE_TARGET_RET = 0xE74C9B23
+NONORACLE_HANDSHAKE_NONCE = 0x7E29B4C18A63F05D
+NONORACLE_HANDSHAKE_RESPONSE = 0xBEE1D229B4020599
+NONORACLE_MAGIC_CONSTANTS = (0x9C3F18A6, 0xD520E74B, 0x6B1D84E3, 0x6D4B29A5)
+SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -146,6 +159,12 @@ MTU_WITNESS_SYMBOLS = (
     "mtu_dispatch_cmd",
     "mtu_verify_token",
     "mtu_dynamic_handshake",
+)
+NONORACLE_WITNESS_SYMBOLS = (
+    "nonoracle_dispatch_cmd",
+    "nonoracle_verify_token",
+    "nonoracle_dynamic_handshake",
+    "nonoracle_stream_mac",
 )
 
 MAX_COMMON_FLAGS = [
@@ -826,9 +845,138 @@ def py_mtu_cipher_round(seed: int, mode: int, count: int) -> int:
     return _u32(acc ^ MTU_TBL[14])
 
 
+def _no_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x6D4B29A5) + _u32(k * 0x27B35D11))
+    b = _u32((a >> 11) ^ _u32(a << 7))
+    return _u32(_u32(b + 0xC1934F67) ^ k)
+
+
+def _no_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0xA3C917E1) + _u32(k * 0x518D7E4B))
+    b = _u32((a >> 9) ^ _u32(a << 13))
+    return _u32(_u32(b + 0x4E72A81D) ^ k)
+
+
+def py_no_sponge(s0: int, s1: int, s2: int, rounds: int) -> int:
+    n = 6 if rounds < 6 else (64 if rounds > 64 else rounds)
+    a = _u32(s0 ^ NONORACLE_TBL[11])
+    b = _u32(s1 ^ NONORACLE_TBL[3])
+    c = _u32(s2 ^ NONORACLE_TBL[7])
+    d = _u32(_u32(_u32(s0 + s1) + s2) ^ NONORACLE_TBL[14])
+    for i in range(n):
+        k0 = NONORACLE_TBL[(a ^ i) & 15]
+        k1 = NONORACLE_TBL[((b >> 5) + i * 3) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x3A61D28B))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x518D7E4B))
+        na = _no_mix_a(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _no_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x1B7C35A9)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_nonoracle_dispatch_cmd(cmd: int, sub: int) -> int:
+    cmd &= 0xFFFFFFFFFFFFFFFF
+    sub = _u32(sub)
+    lo = _u32(cmd)
+    hi = _u32(cmd >> 32)
+    if cmd == NONORACLE_TARGET_CMD:
+        if sub == NONORACLE_TARGET_SUB:
+            return NONORACLE_TARGET_RET
+        if sub == 0x42A95F17:
+            return py_no_sponge(_u32(lo ^ 0x13579BDF), hi, sub, 6) & 0x7FFFFFFF
+        if sub == 0x8E31C74D:
+            return py_no_sponge(lo, _u32(hi ^ 0x2468ACE1), sub, 6) & 0x7FFFFFFF
+        return py_no_sponge(_u32(lo ^ sub), _u32(hi + sub), 0x5A3C91E7, 6) & 0x7FFFFFFF
+    if cmd == 0x2A7D93E41F8B6059:
+        return py_no_sponge(_u32(lo + 0x35E18C2D), _u32(hi ^ sub), sub >> 5, 6) & 0x7FFFFFFF
+    if cmd == 0xE5186C7A904D3B21:
+        return py_no_sponge(_u32(lo ^ sub), _u32(hi * 0x27B35D11), 0x61A4927D, 6) & 0x7FFFFFFF
+    if cmd == 0x57C04E8B29A1F3D7:
+        return py_no_sponge(_u32(lo * 0x518D7E4B), _u32(hi + 0x18C3E751), sub, 6) & 0x7FFFFFFF
+    return py_no_sponge(_u32(lo ^ hi), _u32(sub ^ 0x7F4A7C15), _u32(lo + sub), 6) & 0x7FFFFFFF
+
+
+def py_nonoracle_verify_token(buf: bytes, salt: int) -> int:
+    h = py_no_sponge(_u32(salt), 0x3B719E4D, 0x8C24F019, 6)
+    if buf[:28] == NONORACLE_AUTH_TOKEN.encode("ascii"):
+        return _u32(h | 1)
+    return _u32(h & 0xFFFFFFFE)
+
+
+def py_nonoracle_dynamic_handshake(nonce: int, response: int) -> int:
+    nonce &= 0xFFFFFFFFFFFFFFFF
+    response &= 0xFFFFFFFFFFFFFFFF
+    a = _u32((nonce & 0xFFFFFFFF) ^ NONORACLE_TBL[11])
+    b = _u32((nonce >> 32) ^ NONORACLE_TBL[4])
+    for r in range(4):
+        k0 = NONORACLE_TBL[(a ^ r) & 15]
+        k1 = NONORACLE_TBL[((b >> 5) + r * 3) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x3A61D28B))
+        if (mix & 1) != 0:
+            st = _no_mix_a(_u32(b ^ mix), _u32(k1 ^ 0x7C491B35))
+        else:
+            st = _no_mix_b(_u32(b + mix), _u32(k1 + 0x93E24A17))
+        tmp = a
+        a = _u32(st ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k1, 13))
+    expected = ((b & 0xFFFFFFFF) << 32) | (a & 0xFFFFFFFF)
+    return 1 if response == expected else 0
+
+
+def py_nonoracle_stream_mac(seed: int, mode: int, rounds: int) -> int:
+    salt = _u32(0x5D81E429 ^ _u32(mode * 0x3A61D28B))
+    tag = _u32((seed >> 7) ^ _u32(_u32(mode + 1) * 0x27B35D11))
+    return py_no_sponge(_u32(seed), salt, tag, rounds)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "nonoracle":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_nonoracle_stream_mac(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = NONORACLE_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_nonoracle_verify_token(good_tok, oracle)
+        tok1 = py_nonoracle_verify_token(bytes(bad_tok), oracle)
+        disp_ok = 1 if py_nonoracle_dispatch_cmd(NONORACLE_TARGET_CMD, NONORACLE_TARGET_SUB) == NONORACLE_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_nonoracle_dispatch_cmd(NONORACLE_TARGET_CMD ^ 1, NONORACLE_TARGET_SUB) == NONORACLE_TARGET_RET
+            or py_nonoracle_dispatch_cmd(NONORACLE_TARGET_CMD, NONORACLE_TARGET_SUB ^ 1) == NONORACLE_TARGET_RET
+            or py_nonoracle_dispatch_cmd(0x2A7D93E41F8B6059, NONORACLE_TARGET_SUB) == NONORACLE_TARGET_RET
+            or py_nonoracle_dispatch_cmd(0, NONORACLE_TARGET_SUB) == NONORACLE_TARGET_RET
+        ) else 0
+        hs_ok = py_nonoracle_dynamic_handshake(NONORACLE_HANDSHAKE_NONCE, NONORACLE_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_nonoracle_dynamic_handshake(NONORACLE_HANDSHAKE_NONCE, NONORACLE_HANDSHAKE_RESPONSE ^ 1)
+            | py_nonoracle_dynamic_handshake(NONORACLE_HANDSHAKE_NONCE, NONORACLE_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_nonoracle_dynamic_handshake(NONORACLE_HANDSHAKE_NONCE ^ 1, NONORACLE_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_nonoracle_dispatch_cmd(NONORACLE_TARGET_CMD, 0x42A95F17)
+            ^ py_nonoracle_dispatch_cmd(NONORACLE_TARGET_CMD, 0x8E31C74D)
+            ^ py_nonoracle_dispatch_cmd(0x2A7D93E41F8B6059, NONORACLE_TARGET_SUB)
+            ^ py_nonoracle_dispatch_cmd(0xE5186C7A904D3B21, 0x42A95F17)
+            ^ py_nonoracle_dispatch_cmd(0x57C04E8B29A1F3D7, 0x8E31C74D)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(60000):
+            bench = _u32(bench ^ py_nonoracle_stream_mac(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "multitu":
         oracle = 0
         for mode in range(4):
@@ -1062,7 +1210,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -1075,6 +1223,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = MTU_AUTH_TOKEN
             table = MTU_TBL
             magic_list = MTU_MAGIC_CONSTANTS
+        elif suite == "nonoracle":
+            token_str = NONORACLE_AUTH_TOKEN
+            table = NONORACLE_TBL
+            magic_list = NONORACLE_MAGIC_CONSTANTS
         else:
             token_str = PROTO_AUTH_TOKEN
             table = PROTO_K_TBL
@@ -1518,7 +1670,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "multitu":
+    if effective_suite == "nonoracle":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "nonoracle_stream_mac(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "nonoracle_verify_token(buf, salt) (the synthetic 28-byte input prefix "
+                    "for which nonoracle_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_stbl11_hex",
+                "prompt": (
+                    "Recover NONORACLE_TBL[11] (index 11 of the 16-entry uint32_t lookup table "
+                    "used by nonoracle_stream_mac and nonoracle_dynamic_handshake, XORed with "
+                    "seed/nonce low word at entry) as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "nonoracle_dispatch_cmd(cmd, 0x6b1d84e3) returns 0xe74c9b23."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "nonoracle_dynamic_handshake(0x7e29b4c18a63f05d, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": NONORACLE_AUTH_TOKEN,
+            "q_stbl11_hex": f"0x{NONORACLE_TBL[11]:08x}",
+            "q_cmd_tag_hex": f"0x{NONORACLE_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{NONORACLE_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "multitu":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -2054,6 +2258,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "multitu_core.c", FIXTURE_DIR / "multitu_auth.c"]
         driver_src = FIXTURE_DIR / "multitu_driver.c"
         witness_syms = MTU_WITNESS_SYMBOLS
+    elif suite == "nonoracle":
+        fixture_srcs = [FIXTURE_DIR / "nonoracle.c"]
+        driver_src = FIXTURE_DIR / "nonoracle_driver.c"
+        witness_syms = NONORACLE_WITNESS_SYMBOLS
     else:
         suite_files = {
             "default": ("heldout.c", "driver.c"),
@@ -2403,7 +2611,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
-                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), or 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO)")
+                        help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO), or 'nonoracle' (non-invertible 6-round sponge table/handshake C witness)")
     parser.add_argument("--lto", action="store_true",
                         help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
     parser.add_argument("--export-tasks", action="store_true",

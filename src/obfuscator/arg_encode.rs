@@ -18,6 +18,8 @@ use rand::RngExt;
 use super::coverage::{self, Counts};
 use super::seed;
 
+pub const MARKER: &str = "lyra.arg_encode";
+
 const REASONS: [&str; 8] = [
     "policy_excluded",
     "nonlocal_linkage",
@@ -304,6 +306,29 @@ mod tests {
             assert_eq!(obf.get_function("mix_narrow").unwrap().count_params(), 2);
             // rec_pair reduced from 2 params (i32, i32) -> 1 param (i64)
             assert_eq!(obf.get_function("rec_pair").unwrap().count_params(), 1);
+            // Packed i64 parameter must preserve noundef so downstream MBA passes
+            // can prove definedness across unpacked parameters.
+            let noundef_attr = inkwell::attributes::Attribute::get_named_enum_kind_id("noundef");
+            assert!(
+                obf.get_function("mix_narrow")
+                    .unwrap()
+                    .get_enum_attribute(inkwell::attributes::AttributeLoc::Param(0), noundef_attr)
+                    .is_some(),
+                "packed i64 param on mix_narrow must retain noundef"
+            );
+            assert!(
+                obf.get_function("rec_pair")
+                    .unwrap()
+                    .get_enum_attribute(inkwell::attributes::AttributeLoc::Param(0), noundef_attr)
+                    .is_some(),
+                "packed i64 param on rec_pair must retain noundef"
+            );
+            assert!(
+                obf.print_to_string()
+                    .to_string()
+                    .contains("!lyra.arg_encode"),
+                "synthetic arg_encode decoder/encoder ops must be tagged with !lyra.arg_encode"
+            );
             obf.verify().unwrap();
             let obf_eng = obf
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)

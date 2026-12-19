@@ -343,6 +343,15 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     Plans.push_back(std::move(P));
   }
 
+  LLVMContext &ModCtx = M->getContext();
+  unsigned ArgEncMDKind = ModCtx.getMDKindID("lyra.arg_encode");
+  MDNode *ArgEncMD = MDNode::get(ModCtx, {});
+  auto MarkArgEnc = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
+
   for (Plan &P : Plans) {
     Function *FPtr = P.Fn;
     // 0. If packing two narrow scalar parameters into one bijectively encoded
@@ -384,6 +393,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
           continue;
         NewParamAttrs[OldToNew[I]] = OldAL.getParamAttrs(I);
       }
+      // Both IdxA and IdxB are verified noundef on OldF and packed via
+      // poison-free zext/shl/or/mul/xor, so the packed i64 param is noundef.
+      NewParamAttrs[NewIdxA] =
+          AttributeSet::get(C, {Attribute::get(C, Attribute::NoUndef)});
       NewF->setAttributes(AttributeList::get(C, OldAL.getFnAttrs(),
                                              OldAL.getRetAttrs(),
                                              NewParamAttrs));
@@ -410,14 +423,15 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
                          NewF->getEntryBlock().getFirstInsertionPt());
       Argument *PackedArg = NewF->getArg(NewIdxA);
       PackedArg->setName("lyra.arg.packed");
-      Value *Unx = EntryB.CreateXor(
-          PackedArg, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.dec.xor");
-      Value *Dec = EntryB.CreateMul(
-          Unx, ConstantInt::get(I64Ty, PackKey.MulInv), "lyra.pack.dec");
-      Value *LoVal = EntryB.CreateTrunc(Dec, LoTy, "lyra.pack.lo");
-      Value *HiShift = EntryB.CreateLShr(
-          Dec, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shr");
-      Value *HiVal = EntryB.CreateTrunc(HiShift, HiTy, "lyra.pack.hi");
+      Value *Unx = MarkArgEnc(EntryB.CreateXor(
+          PackedArg, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.dec.xor"));
+      Value *Dec = MarkArgEnc(EntryB.CreateMul(
+          Unx, ConstantInt::get(I64Ty, PackKey.MulInv), "lyra.pack.dec"));
+      Value *LoVal = MarkArgEnc(EntryB.CreateTrunc(Dec, LoTy, "lyra.pack.lo"));
+      Value *HiShift = MarkArgEnc(EntryB.CreateLShr(
+          Dec, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shr"));
+      Value *HiVal =
+          MarkArgEnc(EntryB.CreateTrunc(HiShift, HiTy, "lyra.pack.hi"));
       OldF.getArg(LoIdx)->replaceAllUsesWith(LoVal);
       OldF.getArg(HiIdx)->replaceAllUsesWith(HiVal);
       Stats->instructions_added += 5;
@@ -426,17 +440,18 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
 
       for (CallInst *&CI : P.Calls) {
         IRBuilder<> CallB(CI);
-        Value *Lo64 = CallB.CreateZExt(CI->getArgOperand(LoIdx), I64Ty,
-                                       "lyra.pack.lo64");
-        Value *Hi64 = CallB.CreateZExt(CI->getArgOperand(HiIdx), I64Ty,
-                                       "lyra.pack.hi64");
-        Value *HiShl = CallB.CreateShl(
-            Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl");
-        Value *Combined = CallB.CreateOr(Lo64, HiShl, "lyra.pack.or");
-        Value *Mul = CallB.CreateMul(
-            Combined, ConstantInt::get(I64Ty, PackKey.Mul), "lyra.pack.enc.mul");
-        Value *Enc = CallB.CreateXor(
-            Mul, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.enc");
+        Value *Lo64 = MarkArgEnc(CallB.CreateZExt(CI->getArgOperand(LoIdx),
+                                                  I64Ty, "lyra.pack.lo64"));
+        Value *Hi64 = MarkArgEnc(CallB.CreateZExt(CI->getArgOperand(HiIdx),
+                                                  I64Ty, "lyra.pack.hi64"));
+        Value *HiShl = MarkArgEnc(CallB.CreateShl(
+            Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl"));
+        Value *Combined =
+            MarkArgEnc(CallB.CreateOr(Lo64, HiShl, "lyra.pack.or"));
+        Value *Mul = MarkArgEnc(CallB.CreateMul(
+            Combined, ConstantInt::get(I64Ty, PackKey.Mul), "lyra.pack.enc.mul"));
+        Value *Enc = MarkArgEnc(CallB.CreateXor(
+            Mul, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.enc"));
 
         SmallVector<Value *, 8> NewArgs;
         const AttributeList &OldCallAL = CI->getAttributes();
@@ -446,7 +461,14 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
             continue;
           if (I == IdxA) {
             NewArgs.push_back(Enc);
-            NewCallParamAttrs.push_back(AttributeSet());
+            bool BothCallNoUndef =
+                OldCallAL.getParamAttrs(IdxA).hasAttribute(Attribute::NoUndef) &&
+                OldCallAL.getParamAttrs(IdxB).hasAttribute(Attribute::NoUndef);
+            NewCallParamAttrs.push_back(
+                BothCallNoUndef
+                    ? AttributeSet::get(C,
+                                        {Attribute::get(C, Attribute::NoUndef)})
+                    : AttributeSet());
           } else {
             NewArgs.push_back(CI->getArgOperand(I));
             NewCallParamAttrs.push_back(OldCallAL.getParamAttrs(I));
@@ -489,10 +511,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       SmallVector<Use *, 16> OrigUses;
       for (Use &U : Arg->uses())
         OrigUses.push_back(&U);
-      Value *XorVal = EntryB.CreateXor(
-          Arg, ConstantInt::get(ITy, Key.Xor), "lyra.arg.dec.xor");
-      Value *DecVal = EntryB.CreateMul(
-          XorVal, ConstantInt::get(ITy, Key.MulInv), "lyra.arg.dec");
+      Value *XorVal = MarkArgEnc(EntryB.CreateXor(
+          Arg, ConstantInt::get(ITy, Key.Xor), "lyra.arg.dec.xor"));
+      Value *DecVal = MarkArgEnc(EntryB.CreateMul(
+          XorVal, ConstantInt::get(ITy, Key.MulInv), "lyra.arg.dec"));
       for (Use *U : OrigUses)
         U->set(DecVal);
       Stats->instructions_added += 2;
@@ -507,10 +529,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         const AffineKey &Key = Entry.second;
         Value *OrigArg = CI->getArgOperand(Idx);
         auto *ITy = cast<IntegerType>(OrigArg->getType());
-        Value *MulVal = CallB.CreateMul(
-            OrigArg, ConstantInt::get(ITy, Key.Mul), "lyra.arg.enc.mul");
-        Value *EncVal = CallB.CreateXor(
-            MulVal, ConstantInt::get(ITy, Key.Xor), "lyra.arg.enc");
+        Value *MulVal = MarkArgEnc(CallB.CreateMul(
+            OrigArg, ConstantInt::get(ITy, Key.Mul), "lyra.arg.enc.mul"));
+        Value *EncVal = MarkArgEnc(CallB.CreateXor(
+            MulVal, ConstantInt::get(ITy, Key.Xor), "lyra.arg.enc"));
         CI->setArgOperand(Idx, EncVal);
         Stats->instructions_added += 2;
       }
@@ -529,10 +551,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         for (Use &U : CI->uses())
           OrigUses.push_back(&U);
         IRBuilder<> AfterB(CI->getNextNode());
-        Value *XorVal = AfterB.CreateXor(
-            CI, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.dec.xor");
-        Value *DecVal = AfterB.CreateMul(
-            XorVal, ConstantInt::get(RetTy, RetKey.MulInv), "lyra.ret.dec");
+        Value *XorVal = MarkArgEnc(AfterB.CreateXor(
+            CI, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.dec.xor"));
+        Value *DecVal = MarkArgEnc(AfterB.CreateMul(
+            XorVal, ConstantInt::get(RetTy, RetKey.MulInv), "lyra.ret.dec"));
         for (Use *U : OrigUses)
           U->set(DecVal);
         Stats->instructions_added += 2;
@@ -542,10 +564,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       for (ReturnInst *RI : P.Returns) {
         IRBuilder<> RetB(RI);
         Value *OrigRet = RI->getReturnValue();
-        Value *MulVal = RetB.CreateMul(
-            OrigRet, ConstantInt::get(RetTy, RetKey.Mul), "lyra.ret.enc.mul");
-        Value *EncVal = RetB.CreateXor(
-            MulVal, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.enc");
+        Value *MulVal = MarkArgEnc(RetB.CreateMul(
+            OrigRet, ConstantInt::get(RetTy, RetKey.Mul), "lyra.ret.enc.mul"));
+        Value *EncVal = MarkArgEnc(RetB.CreateXor(
+            MulVal, ConstantInt::get(RetTy, RetKey.Xor), "lyra.ret.enc"));
         RI->setOperand(0, EncVal);
         Stats->instructions_added += 2;
       }

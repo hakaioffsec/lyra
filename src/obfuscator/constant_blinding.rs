@@ -320,6 +320,7 @@ fn transform<'ctx>(
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
     let opaque_coupled_marker = context.get_kind_id(super::opaque_predicates::COUPLED_MARKER);
+    let arg_encode_marker = context.get_kind_id(super::arg_encode::MARKER);
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
@@ -388,7 +389,9 @@ fn transform<'ctx>(
                         .expect("supported ConstantInt width");
                     if remaining > 0 {
                         let bucket = if is_high_entropy_literal(width, bits) {
-                            if instruction.get_metadata(mba_coeff_marker).is_none() {
+                            if instruction.get_metadata(mba_coeff_marker).is_none()
+                                && instruction.get_metadata(arg_encode_marker).is_none()
+                            {
                                 &mut high_sites
                             } else {
                                 &mut mid_sites
