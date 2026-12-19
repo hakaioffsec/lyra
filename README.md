@@ -72,6 +72,28 @@ lyra inspect --project ./my-crate --emit-profile starter.json
 lyra inspect --compile-commands ./build/compile_commands.json --emit-profile starter.json
 ```
 
+### Function-level source annotations (`lyra-macros` & `include/lyra.h`)
+
+Force VM virtualization, opt out hot loops, or assign per-function passes directly in Rust or C/C++ with zero runtime overhead when building without Lyra (both `crates/lyra-macros` and `include/lyra.h` are dual-licensed `MIT OR Apache-2.0`):
+
+```rust
+use lyra_macros as lyra;
+
+#[lyra::vm(strict)]
+pub fn verify_key(x: u64) -> bool {
+    (x ^ 0x9e37_79b9_7f4a_7c15) == 0xdead_beef_cafe_babe
+}
+
+#[lyra::flatten]
+#[lyra::mba(nonlinear)]
+pub fn mix_state(a: u32, b: u32) -> u32 { ... }
+
+#[lyra::no_obfuscate]
+pub fn hot_checksum(buf: &[u8]) -> u64 { ... }
+```
+
+See [docs/annotations.md](docs/annotations.md) for all Rust attributes, `include/lyra.h` C/C++ macros, precedence, and `--strict-annotations`.
+
 ### Windows PE post-link cleanup
 
 ```powershell
@@ -124,6 +146,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 ## Documentation
 
 - [docs/building.md](docs/building.md): Preparing the patched LLVM 23.1.6 SDK (`--base-prefix`, full source, `--with-lld` for full LTO) and building Lyra on Linux, macOS, and Windows.
+- [docs/annotations.md](docs/annotations.md): Function-level Rust macros (`crates/lyra-macros`: `#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, etc.), C/C++ `include/lyra.h`, precedence, and `--strict-annotations`.
 - [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cc`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
 - [docs/cross-compiling.md](docs/cross-compiling.md): Cross-compiling Rust, C, and C++ targets (`linux-musl`, `linux-gnu`, `windows-gnullvm`) using Zig or `cross` containers.
 - [docs/passes.md](docs/passes.md): All 19 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.

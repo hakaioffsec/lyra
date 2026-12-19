@@ -57,6 +57,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-changed={}", config.display());
+    println!("cargo:rerun-if-changed=src/annotations.cpp");
     println!("cargo:rerun-if-changed=src/clang_args.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/block_outline.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/block_duplicate.cpp");
@@ -79,6 +80,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .include(&include)
+        .file("src/annotations.cpp")
         .file("src/clang_args.cpp")
         .file("src/obfuscator/block_outline.cpp")
         .file("src/obfuscator/block_duplicate.cpp")

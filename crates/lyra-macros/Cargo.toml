@@ -1,0 +1,21 @@
+[package]
+name = "lyra-macros"
+version = "0.4.0"
+authors = ["Lyra Contributors"]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-overhead function attribute macros (#[lyra::vm], #[lyra::obfuscate], #[lyra::no_obfuscate]) for the Lyra LLVM obfuscator"
+readme = "README.md"
+repository = "https://github.com/hakaioffsec/lyra"
+documentation = "https://github.com/hakaioffsec/lyra#readme"
+keywords = [
+    "obfuscation",
+    "llvm",
+    "macros",
+    "security",
+    "lyra",
+]
+categories = ["development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true

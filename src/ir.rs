@@ -361,6 +361,9 @@ pub(crate) struct PassOptions {
     /// Rename eligible internal/private functions, globals, aliases, and Lyra block labels to neutral seeded identifiers.
     #[arg(long)]
     pub(crate) opaque_symbols: bool,
+    /// Fail the build if any source-annotated function (`#[lyra::vm]`, `LYRA_VM`, etc.) cannot be transformed as requested.
+    #[arg(long)]
+    pub(crate) strict_annotations: bool,
 }
 
 impl PassOptions {
@@ -752,12 +755,125 @@ impl PassOptions {
             .collect()
     }
 
+    pub(crate) fn valid_override_pass_names() -> HashSet<&'static str> {
+        Self::default()
+            .switches()
+            .into_iter()
+            .filter_map(|(_, flag)| {
+                let name = &flag[2..];
+                (name != "import-obfuscate").then_some(name)
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_preset_for_layer(preset: Preset) -> Result<Self> {
+        let flags = preset.passes().iter().map(|pass| format!("--{pass}"));
+        #[derive(Parser)]
+        #[command(args_override_self = true)]
+        struct ResolvedLayer {
+            #[command(flatten)]
+            passes: PassOptions,
+        }
+        let parsed = ResolvedLayer::try_parse_from(
+            std::iter::once("annotation-preset".to_owned()).chain(flags),
+        )?
+        .passes;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub(crate) fn clone_for_annotation_layer(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.profile = None;
+        cloned.profile_resolved = false;
+        cloned.preset = None;
+        cloned.preset_resolved = false;
+        cloned.internal_overrides_json = None;
+        cloned.resolved_overrides.clear();
+        cloned.include_function.clear();
+        cloned.exclude_function.clear();
+        cloned.import_obfuscate = false;
+        cloned.import_map.clear();
+        cloned.wide_string_global.clear();
+        cloned
+    }
+
+    pub(crate) fn enable_layer_pass_with_upgrade(&mut self, pass: &str) -> Result<()> {
+        match pass {
+            "array-encode" => self.array_encode = true,
+            "array-encode-indexed" => self.array_encode_indexed = true,
+            "string-enc" => self.string_enc = true,
+            "string-lazy" => {
+                self.string_stack = false;
+                self.string_lazy = true;
+            }
+            "string-stack" => {
+                self.string_lazy = false;
+                self.string_stack = true;
+            }
+            "virtualize" => self.virtualize = true,
+            "vm-superinstructions" => self.vm_superinstructions = true,
+            "vm-handler-diversify" => self.vm_handler_diversify = true,
+            "vm-handler-nonlinear" => self.vm_handler_nonlinear = true,
+            "vm-keyed-bytecode" => self.vm_keyed_bytecode = true,
+            "vm-opaque-dispatch" => self.vm_opaque_dispatch = true,
+            "vm-skip-loops" => self.vm_skip_loops = true,
+            "function-clone" => self.function_clone = true,
+            "function-merge" => self.function_merge = true,
+            "function-merge-heterogeneous" => self.function_merge_heterogeneous = true,
+            "arg-encode" => self.arg_encode = true,
+            "arg-pack" => self.arg_pack = true,
+            "block-outline" => self.block_outline = true,
+            "block-duplicate" => self.block_duplicate = true,
+            "opaque-predicates" => self.opaque_predicates = true,
+            "opaque-predicates-coupled" => self.opaque_predicates_coupled = true,
+            "control-flow-flatten" => self.control_flow_flatten = true,
+            "flatten-keyed" => self.flatten_keyed = true,
+            "flatten-distributed" => self.flatten_distributed = true,
+            "shuffle-blocks" => self.shuffle_blocks = true,
+            "shuffle-layout" => self.shuffle_layout = true,
+            "indirect-branch" => self.indirect_branch = true,
+            "indirect-global" => self.indirect_global = true,
+            "indirect-global-extended" => self.indirect_global_extended = true,
+            "indirect-call" => self.indirect_call = true,
+            "gep-offset" => self.gep_offset = true,
+            "gep-dynamic" => self.gep_dynamic = true,
+            "mba" => {
+                self.mba_advanced = false;
+                self.mba_nonlinear = false;
+                self.mba = true;
+            }
+            "mba-advanced" => {
+                self.mba = false;
+                self.mba_nonlinear = false;
+                self.mba_advanced = true;
+            }
+            "mba-nonlinear" => {
+                self.mba = false;
+                self.mba_advanced = false;
+                self.mba_nonlinear = true;
+            }
+            "constant-blind" => self.constant_blind = true,
+            "constant-blind-fp" => self.constant_blind_fp = true,
+            "constant-blind-icmp" => self.constant_blind_icmp = true,
+            "opaque-symbols" => self.opaque_symbols = true,
+            "import-obfuscate" => {
+                anyhow::bail!("`import-obfuscate` must be configured at the CLI/profile top level")
+            }
+            other => anyhow::bail!("unknown pass `{other}`"),
+        }
+        Ok(())
+    }
+
     pub(crate) fn internal_args(&self) -> Vec<String> {
         let mut args: Vec<_> = self
             .switches()
             .into_iter()
             .filter_map(|(enabled, flag)| enabled.then(|| flag.to_owned()))
             .collect();
+        if self.strict_annotations {
+            args.push("--strict-annotations".to_owned());
+        }
         args.extend(
             self.import_map
                 .iter()
@@ -1019,7 +1135,8 @@ fn process_file_as(
         context: &context,
         module,
     };
-    if passes.resolved_overrides.is_empty() {
+    let annotations = crate::annotations::extract_and_strip(&mut obfuscator.module)?;
+    if passes.resolved_overrides.is_empty() && !annotations.has_pass_overrides() {
         // SAFETY: the module outlives this guard; every pass preserves marked
         // definitions/storage. Error returns drop the guard before the obfuscator.
         let selection = unsafe {
@@ -1032,7 +1149,7 @@ fn process_file_as(
         apply_single_layer_pipeline(&mut obfuscator, passes)?;
         drop(selection);
     } else {
-        apply_layered_pipeline(&mut obfuscator, passes)?;
+        apply_layered_pipeline(&mut obfuscator, passes, &annotations)?;
     }
     obfuscator
         .module
@@ -1229,14 +1346,17 @@ fn is_internal_synthesized(function: &inkwell::values::FunctionValue<'_>) -> boo
 }
 
 /// Execute Lyra's fixed canonical pass pipeline once across disjoint
-/// per-function layer assignments (version-2 layered profiles). Layers sharing
+/// per-function layer assignments (version-2 layered profiles and/or source
+/// function annotations from `lyra-macros` / `include/lyra.h`). Layers sharing
 /// identical options for a stage run together under a single `SelectionGuard`
 /// so shared constant tables and strings are transformed once, while function-
-/// synthesizing and virtualization stages run per-layer (overrides first) so
-/// distinct tiers never mix or cross-merge.
+/// synthesizing, virtualization, and flattening stages run per-layer (explicit
+/// overrides and source annotations first) so distinct tiers never mix or
+/// cross-merge.
 fn apply_layered_pipeline(
     obfuscator: &mut obfuscator::Obfuscator<'_>,
     passes: &PassOptions,
+    annotations: &crate::annotations::ModuleAnnotations,
 ) -> Result<()> {
     let included: HashSet<&[u8]> = passes
         .include_function
@@ -1255,11 +1375,90 @@ fn apply_layered_pipeline(
             override_lookup.insert(name.as_bytes(), idx + 1);
         }
     }
-    let mut layers: Vec<(&PassOptions, HashSet<LLVMValueRef>)> =
-        Vec::with_capacity(1 + passes.resolved_overrides.len());
-    layers.push((passes, HashSet::new()));
+
+    // Build owned PassOptions for annotation-synthesized layers (deduplicated
+    // by effective enabled passes + vm_max_functions so identically annotated
+    // functions share a single layer).
+    let mut owned_annotation_layers: Vec<(PassOptions, bool /*explicit_max*/)> = Vec::new();
+    let mut ann_key_to_idx: std::collections::HashMap<
+        (Vec<&'static str>, Option<usize>, bool),
+        usize,
+    > = std::collections::HashMap::new();
+    let mut ann_fn_to_layer: std::collections::HashMap<LLVMValueRef, usize> =
+        std::collections::HashMap::new();
+    struct ActiveAnnotated {
+        fn_ref: LLVMValueRef,
+        name: String,
+        requested_vm: bool,
+        requested_flatten: bool,
+        strict: bool,
+        ineligible_before_passes: bool,
+    }
+    let mut active_annotated: Vec<ActiveAnnotated> = Vec::new();
+    let forced_vm_all = annotations.forced_vm_set();
+
+    let mut fn_by_ref: std::collections::HashMap<LLVMValueRef, inkwell::values::FunctionValue<'_>> =
+        std::collections::HashMap::new();
+    for function in obfuscator.module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            fn_by_ref.insert(function.as_value_ref(), function);
+        }
+    }
+
+    let first_ann_layer = 1 + passes.resolved_overrides.len();
+    for &fn_ref in &annotations.order {
+        let ann = &annotations.by_fn[&fn_ref];
+        if !ann.has_pass_directives() {
+            continue;
+        }
+        let Some(&function) = fn_by_ref.get(&fn_ref) else {
+            continue;
+        };
+        if function
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
+            .is_some()
+        {
+            continue;
+        }
+        let name = function.get_name().to_bytes();
+        let is_excluded =
+            (!included.is_empty() && !included.contains(name)) || excluded.contains(name);
+        if is_excluded || override_lookup.contains_key(name) {
+            continue;
+        }
+        let resolved = ann.resolve_pass_options(passes)?;
+        let key = (
+            resolved.enabled_pass_names(),
+            resolved.vm_max_functions,
+            ann.vm_max_functions.is_some(),
+        );
+        let ann_idx = if let Some(&existing) = ann_key_to_idx.get(&key) {
+            existing
+        } else {
+            let idx = owned_annotation_layers.len();
+            owned_annotation_layers.push((resolved.clone(), ann.vm_max_functions.is_some()));
+            ann_key_to_idx.insert(key, idx);
+            idx
+        };
+        ann_fn_to_layer.insert(fn_ref, first_ann_layer + ann_idx);
+        active_annotated.push(ActiveAnnotated {
+            fn_ref,
+            name: ann.name.clone(),
+            requested_vm: resolved.virtualize,
+            requested_flatten: resolved.control_flow_flatten,
+            strict: ann.strict || passes.strict_annotations,
+            ineligible_before_passes: obfuscator::util::should_skip_function(&function),
+        });
+    }
+
+    let mut layers: Vec<(&PassOptions, HashSet<LLVMValueRef>, bool, bool)> =
+        Vec::with_capacity(1 + passes.resolved_overrides.len() + owned_annotation_layers.len());
+    layers.push((passes, HashSet::new(), false, false));
     for ov in &passes.resolved_overrides {
-        layers.push((&ov.passes, HashSet::new()));
+        layers.push((&ov.passes, HashSet::new(), false, false));
+    }
+    for (ann_opts, explicit_max) in &owned_annotation_layers {
+        layers.push((ann_opts, HashSet::new(), true, *explicit_max));
     }
     for function in obfuscator.module.get_functions() {
         if function.count_basic_blocks() == 0 {
@@ -1277,15 +1476,20 @@ fn apply_layered_pipeline(
         if is_excluded {
             continue;
         }
-        let target_layer = override_lookup.get(name).copied().unwrap_or(0);
-        layers[target_layer].1.insert(function.as_value_ref());
+        let fn_ref = function.as_value_ref();
+        let target_layer = override_lookup
+            .get(name)
+            .copied()
+            .or_else(|| ann_fn_to_layer.get(&fn_ref).copied())
+            .unwrap_or(0);
+        layers[target_layer].1.insert(fn_ref);
     }
 
     let layer_order = |len: usize| -> Vec<usize> { (1..len).chain(std::iter::once(0)).collect() };
 
     fn run_grouped<K, KeyFn, RunFn>(
         obfuscator: &mut obfuscator::Obfuscator<'_>,
-        layers: &[(&PassOptions, HashSet<LLVMValueRef>)],
+        layers: &[(&PassOptions, HashSet<LLVMValueRef>, bool, bool)],
         order: &[usize],
         mut key_fn: KeyFn,
         mut run_fn: RunFn,
@@ -1329,7 +1533,7 @@ fn apply_layered_pipeline(
 
     fn run_per_layer<EnFn, RunFn>(
         obfuscator: &mut obfuscator::Obfuscator<'_>,
-        layers: &mut [(&PassOptions, HashSet<LLVMValueRef>)],
+        layers: &mut [(&PassOptions, HashSet<LLVMValueRef>, bool, bool)],
         order: &[usize],
         adopt_new: bool,
         mut enabled_fn: EnFn,
@@ -1337,10 +1541,16 @@ fn apply_layered_pipeline(
     ) -> Result<()>
     where
         EnFn: FnMut(&PassOptions) -> bool,
-        RunFn: FnMut(&mut obfuscator::Obfuscator<'_>, &PassOptions) -> Result<()>,
+        RunFn: FnMut(
+            &mut obfuscator::Obfuscator<'_>,
+            &PassOptions,
+            &HashSet<LLVMValueRef>,
+            bool,
+            bool,
+        ) -> Result<()>,
     {
         for &idx in order {
-            let cfg = layers[idx].0;
+            let (cfg, is_ann_layer, explicit_max) = (layers[idx].0, layers[idx].2, layers[idx].3);
             if !enabled_fn(cfg) {
                 continue;
             }
@@ -1357,7 +1567,7 @@ fn apply_layered_pipeline(
             let guard = unsafe {
                 crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
             };
-            run_fn(obfuscator, cfg)?;
+            run_fn(obfuscator, cfg, &active, is_ann_layer, explicit_max)?;
             drop(guard);
             let after_live = live_defined_functions(&obfuscator.module);
             layers[idx].1.retain(|fn_ref| after_live.contains(fn_ref));
@@ -1383,7 +1593,7 @@ fn apply_layered_pipeline(
         let live = live_defined_functions(&obfuscator.module);
         let active: HashSet<LLVMValueRef> = layers
             .iter()
-            .flat_map(|(_, fns)| fns.iter().copied())
+            .flat_map(|(_, fns, _, _)| fns.iter().copied())
             .filter(|fn_ref| live.contains(fn_ref))
             .collect();
         if !active.is_empty() {
@@ -1436,25 +1646,58 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // 5. VM virtualization (per-layer, overrides before base so explicit targeted
-    //    critical functions receive their declared VM budget first).
+    // 5. VM virtualization (per-layer, explicit overrides and source annotations
+    //    before base so explicitly targeted functions receive priority).
+    let mut vm_outcomes: std::collections::HashMap<LLVMValueRef, Option<&'static str>> =
+        std::collections::HashMap::new();
     run_per_layer(
         obfuscator,
         &mut layers,
         &order,
         /*adopt_new=*/ false,
         |p| p.virtualize,
-        |obf, p| {
-            obf.apply_virtualization(
-                p.vm_superinstructions,
-                p.vm_handler_diversify,
-                p.vm_keyed_bytecode,
-                p.vm_handler_nonlinear,
-                p.vm_opaque_dispatch,
-                p.vm_skip_loops,
-                p.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
-            )
-            .context("VM virtualization failed")
+        |obf, p, active, is_ann_layer, explicit_max| {
+            let layer_forced: HashSet<LLVMValueRef> = if is_ann_layer {
+                active
+                    .iter()
+                    .copied()
+                    .filter(|fn_ref| forced_vm_all.contains(fn_ref))
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let base_max = p.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS);
+            let effective_max = if is_ann_layer && !explicit_max && !layer_forced.is_empty() {
+                let already_vm = obf
+                    .module
+                    .get_functions()
+                    .filter(|f| {
+                        f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                            .is_some()
+                    })
+                    .count();
+                (already_vm + layer_forced.len()).clamp(base_max, MAX_VM_FUNCTIONS_LIMIT)
+            } else {
+                base_max
+            };
+            let report = obf
+                .apply_virtualization_with_forced(
+                    p.vm_superinstructions,
+                    p.vm_handler_diversify,
+                    p.vm_keyed_bytecode,
+                    p.vm_handler_nonlinear,
+                    p.vm_opaque_dispatch,
+                    p.vm_skip_loops,
+                    effective_max,
+                    &layer_forced,
+                )
+                .context("VM virtualization failed")?;
+            for &fn_ref in active {
+                if let Some(&outcome) = report.get(&fn_ref) {
+                    vm_outcomes.insert(fn_ref, outcome);
+                }
+            }
+            Ok(())
         },
     )?;
 
@@ -1465,7 +1708,7 @@ fn apply_layered_pipeline(
         &order,
         /*adopt_new=*/ true,
         |p| p.function_clone,
-        |obf, _| {
+        |obf, _, _, _, _| {
             obf.apply_function_clone()
                 .context("Function cloning failed")
         },
@@ -1478,7 +1721,7 @@ fn apply_layered_pipeline(
         &order,
         /*adopt_new=*/ true,
         |p| p.function_merge,
-        |obf, p| {
+        |obf, p, _, _, _| {
             obf.apply_function_merge(p.function_merge_heterogeneous)
                 .context("Selective function merging failed")
         },
@@ -1503,7 +1746,7 @@ fn apply_layered_pipeline(
         &order,
         /*adopt_new=*/ true,
         |p| p.block_outline,
-        |obf, _| obf.apply_block_outline().context("Block outlining failed"),
+        |obf, _, _, _, _| obf.apply_block_outline().context("Block outlining failed"),
     )?;
 
     // 10. Block duplication.
@@ -1530,18 +1773,26 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // 12. Control flow flattening.
-    run_grouped(
+    // 12. Control flow flattening (per-layer so explicit overrides and
+    //     source-annotated functions receive priority ahead of base layer 0).
+    let mut flatten_outcomes: std::collections::HashMap<LLVMValueRef, Option<&'static str>> =
+        std::collections::HashMap::new();
+    run_per_layer(
         obfuscator,
-        &layers,
+        &mut layers,
         &order,
-        |p| {
-            p.control_flow_flatten
-                .then_some((p.flatten_keyed, p.flatten_distributed))
-        },
-        |obf, &(keyed, distributed)| {
-            obf.apply_control_flow_flatten(keyed, distributed)
-                .context("Control flow flattening failed")
+        /*adopt_new=*/ false,
+        |p| p.control_flow_flatten,
+        |obf, p, active, _, _| {
+            let report = obf
+                .apply_control_flow_flatten_with_report(p.flatten_keyed, p.flatten_distributed)
+                .context("Control flow flattening failed")?;
+            for &fn_ref in active {
+                if let Some(&outcome) = report.get(&fn_ref) {
+                    flatten_outcomes.insert(fn_ref, outcome);
+                }
+            }
+            Ok(())
         },
     )?;
 
@@ -1657,6 +1908,56 @@ fn apply_layered_pipeline(
                 .context("Opaque symbol naming failed")
         },
     )?;
+
+    // 21. Source-annotation diagnostics & strict enforcement.
+    for entry in &active_annotated {
+        if entry.requested_vm {
+            if let Some(reason) = vm_outcomes
+                .get(&entry.fn_ref)
+                .copied()
+                .unwrap_or(Some("function_exclusion"))
+            {
+                if entry.strict {
+                    anyhow::bail!(
+                        "strict annotation on function `{}` failed: virtualize skipped ({reason})",
+                        entry.name
+                    );
+                }
+                eprintln!(
+                    "[lyra warning] source annotation on function `{}` could not virtualize ({reason}); kept native",
+                    entry.name
+                );
+            }
+        } else if entry.requested_flatten {
+            if let Some(reason) = flatten_outcomes
+                .get(&entry.fn_ref)
+                .copied()
+                .unwrap_or(Some("function_exclusion"))
+            {
+                if entry.strict {
+                    anyhow::bail!(
+                        "strict annotation on function `{}` failed: control-flow-flatten skipped ({reason})",
+                        entry.name
+                    );
+                }
+                eprintln!(
+                    "[lyra warning] source annotation on function `{}` could not flatten ({reason}); kept native",
+                    entry.name
+                );
+            }
+        } else if entry.ineligible_before_passes {
+            if entry.strict {
+                anyhow::bail!(
+                    "strict annotation on function `{}` failed: function is ineligible for obfuscation (EH, COMDAT, or non-unique linkage)",
+                    entry.name
+                );
+            }
+            eprintln!(
+                "[lyra warning] source annotation on function `{}` skipped: function is ineligible for obfuscation (EH, COMDAT, or non-unique linkage)",
+                entry.name
+            );
+        }
+    }
 
     Ok(())
 }

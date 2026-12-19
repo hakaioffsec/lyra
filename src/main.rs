@@ -5,6 +5,7 @@
 // Free Software Foundation, either version 3 or (at your option) any later
 // version. See LICENSE and the generated-output permission in LICENSE-EXCEPTION.md.
 
+mod annotations;
 mod argument_codec;
 mod clang;
 mod clang_args;
@@ -1236,6 +1237,9 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         flags.constant_blind_icmp,
         flags.opaque_symbols,
     );
+    if flags.strict_annotations {
+        eprintln!("[lyra __obfuscate-ir] strict_annotations=true");
+    }
     ir::process_file(&input, &output, &flags, true)
 }
 

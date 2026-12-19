@@ -144,6 +144,8 @@ struct FunctionRow {
     info: InspectedFunction,
     estimated_vm_cost_tier: &'static str,
     recommended_for_vm_override: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    annotations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +157,7 @@ struct InspectSummary {
     bounded_small_loop_functions: usize,
     eh_functions: usize,
     no_obfuscate_functions: usize,
+    annotated_functions: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,8 +229,13 @@ impl InspectReport {
                 self.skipped_units.len()
             ));
         }
+        let ann_suffix = if self.summary.annotated_functions > 0 {
+            format!(", {} annotated", self.summary.annotated_functions)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH, {} no_obfuscate)\n",
+            "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH, {} no_obfuscate{ann_suffix})\n",
             self.summary.total_defined_functions,
             self.summary.vm_hardened_eligible,
             self.summary.balanced_vm_eligible,
@@ -334,9 +342,14 @@ impl InspectReport {
             } else {
                 ""
             };
+            let attr_note = if row.annotations.is_empty() {
+                String::new()
+            } else {
+                format!("  [attr: {}]", row.annotations.join("; "))
+            };
             if show_module {
                 out.push_str(&format!(
-                    "{:<mwidth$}  {:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}\n",
+                    "{:<mwidth$}  {:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}{attr_note}\n",
                     row.module,
                     row.info.name,
                     row.info.basic_blocks,
@@ -353,7 +366,7 @@ impl InspectReport {
                 ));
             } else {
                 out.push_str(&format!(
-                    "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}\n",
+                    "{:<width$}  {:>3}  {:>5}  {:<13}  {:<3}  {:<8}  {:>5}  {:<22}  {:<22}  {}{attr_note}\n",
                     row.info.name,
                     row.info.basic_blocks,
                     row.info.instructions,
@@ -404,14 +417,33 @@ fn build_multi_module_report(
     );
 
     let mut module_summaries = Vec::with_capacity(module_inputs.len());
-    let mut all_entries: Vec<(usize, String, InspectedFunction)> = Vec::new();
+    struct EntryRecord {
+        mod_order: usize,
+        module_label: String,
+        info: InspectedFunction,
+        annotations: Vec<String>,
+        forced_vm: bool,
+    }
+    let mut all_entries: Vec<EntryRecord> = Vec::new();
     let mut primary_triple = String::new();
     let mut primary_layout = String::new();
 
     for (mod_order, item) in module_inputs.iter().enumerate() {
         let context = LLVMContext::create();
-        let module = ir::load_verified_ir_module(&context, &item.ir_path)
+        let mut module = ir::load_verified_ir_module(&context, &item.ir_path)
             .with_context(|| format!("load verified IR for module {}", item.label))?;
+        let extracted = crate::annotations::extract_and_strip(&mut module)
+            .with_context(|| format!("parse source annotations in module {}", item.label))?;
+        let ann_by_name: BTreeMap<String, (Vec<String>, bool)> = extracted
+            .by_fn
+            .values()
+            .map(|ann| {
+                (
+                    ann.name.clone(),
+                    (ann.raw_specs.clone(), ann.forced_vm && !ann.no_obfuscate),
+                )
+            })
+            .collect();
         let triple = module.get_triple().as_str().to_string_lossy().into_owned();
         let layout = module
             .get_data_layout()
@@ -424,8 +456,11 @@ fn build_multi_module_report(
         if primary_layout.is_empty() && !layout.is_empty() {
             primary_layout = layout;
         }
+        let _force_guard =
+            crate::annotations::ForceVmGuard::apply(&module, &extracted.forced_vm_set());
         let inspected = virtualization::inspect_module_functions(&module)
             .with_context(|| format!("inspect functions in module {}", item.label))?;
+        drop(_force_guard);
         let vmh_ok = inspected.iter().filter(|f| f.vm_hardened_eligible).count();
         let bvm_ok = inspected.iter().filter(|f| f.balanced_vm_eligible).count();
         module_summaries.push(ModuleSummary {
@@ -437,21 +472,31 @@ fn build_multi_module_report(
             balanced_vm_eligible: bvm_ok,
         });
         for info in inspected {
-            all_entries.push((mod_order, item.label.clone(), info));
+            let (annotations, forced_vm) = ann_by_name.get(&info.name).cloned().unwrap_or_default();
+            all_entries.push(EntryRecord {
+                mod_order,
+                module_label: item.label.clone(),
+                info,
+                annotations,
+                forced_vm,
+            });
         }
     }
 
-    // Rank balanced-vm eligible functions across all modules identically to
-    // `virtualization::apply` (priority score descending, breaking ties by
-    // deterministic module order and original module function index).
-    let mut ranked: Vec<(usize, &InspectedFunction)> = all_entries
+    // Rank eligible functions across all modules: explicitly forced-VM
+    // source-annotated functions first, then balanced-vm eligible functions
+    // sorted identically to `virtualization::apply`.
+    let mut ranked: Vec<(bool, usize, &InspectedFunction)> = all_entries
         .iter()
-        .filter(|(_, _, f)| f.balanced_vm_eligible && is_valid_profile_function_name(&f.name))
-        .map(|(mod_order, _, f)| (*mod_order, f))
+        .filter(|e| {
+            ((e.forced_vm && e.info.vm_hardened_eligible) || e.info.balanced_vm_eligible)
+                && is_valid_profile_function_name(&e.info.name)
+        })
+        .map(|e| (e.forced_vm, e.mod_order, &e.info))
         .collect();
-    ranked.sort_by(|(ma, a), (mb, b)| {
-        b.vm_priority_score
-            .cmp(&a.vm_priority_score)
+    ranked.sort_by(|(fa, ma, a), (fb, mb, b)| {
+        fb.cmp(fa)
+            .then_with(|| b.vm_priority_score.cmp(&a.vm_priority_score))
             .then_with(|| ma.cmp(mb))
             .then_with(|| a.module_index.cmp(&b.module_index))
             .then_with(|| a.name.cmp(&b.name))
@@ -459,7 +504,7 @@ fn build_multi_module_report(
 
     let mut recommended: Vec<String> = Vec::new();
     let mut rec_set: HashSet<String> = HashSet::new();
-    for (_, cand) in ranked {
+    for (_, _, cand) in ranked {
         if recommended.len() >= vm_max_functions {
             break;
         }
@@ -469,8 +514,8 @@ fn build_multi_module_report(
     }
 
     let mut skip_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, _, f) in &all_entries {
-        if let Some(reason) = &f.balanced_vm_skip_reason {
+    for entry in &all_entries {
+        if let Some(reason) = &entry.info.balanced_vm_skip_reason {
             *skip_reason_counts.entry(reason.clone()).or_insert(0) += 1;
         }
     }
@@ -479,37 +524,42 @@ fn build_multi_module_report(
         total_defined_functions: all_entries.len(),
         vm_hardened_eligible: all_entries
             .iter()
-            .filter(|(_, _, f)| f.vm_hardened_eligible)
+            .filter(|e| e.info.vm_hardened_eligible)
             .count(),
         balanced_vm_eligible: all_entries
             .iter()
-            .filter(|(_, _, f)| f.balanced_vm_eligible)
+            .filter(|e| e.info.balanced_vm_eligible)
             .count(),
         loop_hot_functions: all_entries
             .iter()
-            .filter(|(_, _, f)| f.loop_kind.is_hot())
+            .filter(|e| e.info.loop_kind.is_hot())
             .count(),
         bounded_small_loop_functions: all_entries
             .iter()
-            .filter(|(_, _, f)| f.loop_kind == LoopKind::BoundedSmall)
+            .filter(|e| e.info.loop_kind == LoopKind::BoundedSmall)
             .count(),
-        eh_functions: all_entries.iter().filter(|(_, _, f)| f.has_eh).count(),
+        eh_functions: all_entries.iter().filter(|e| e.info.has_eh).count(),
         no_obfuscate_functions: all_entries
             .iter()
-            .filter(|(_, _, f)| f.has_no_obfuscate)
+            .filter(|e| e.info.has_no_obfuscate)
+            .count(),
+        annotated_functions: all_entries
+            .iter()
+            .filter(|e| !e.annotations.is_empty())
             .count(),
     };
 
     let functions: Vec<FunctionRow> = all_entries
         .into_iter()
-        .map(|(_, module_label, info)| {
-            let cost_tier = estimated_vm_cost_tier(&info);
-            let rec = rec_set.contains(&info.name);
+        .map(|entry| {
+            let cost_tier = estimated_vm_cost_tier(&entry.info);
+            let rec = rec_set.contains(&entry.info.name);
             FunctionRow {
-                module: module_label,
-                info,
+                module: entry.module_label,
+                info: entry.info,
                 estimated_vm_cost_tier: cost_tier,
                 recommended_for_vm_override: rec,
+                annotations: entry.annotations,
             }
         })
         .collect();
@@ -1679,5 +1729,87 @@ done:
         let empty_db = work.path().join("empty_compile_commands.json");
         fs::write(&empty_db, "[]").unwrap();
         assert!(read_compile_database(&empty_db).is_err());
+    }
+
+    #[test]
+    fn inspect_reports_source_annotations_and_strips_markers_in_memory() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ir_path = work.path().join("annotated.ll");
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i1 @small_forced_vm(i32 %x) noinline {
+entry:
+  tail call void asm sideeffect "/* lyra.attr:vm,strict */", ""()
+  %c = icmp eq i32 %x, 305419896
+  ret i1 %c
+}
+
+define i32 @opted_out_fn(i32 %x) noinline {
+entry:
+  tail call void asm sideeffect "/* lyra.attr:no_obfuscate */", ""()
+  %a = xor i32 %x, 305419896
+  %b = add i32 %a, 17
+  %c = mul i32 %b, 3
+  ret i32 %c
+}
+
+define i32 @bigger_auto(i32 %x, i32 %y) noinline {
+entry:
+  %a = xor i32 %x, 305419896
+  %b = add i32 %a, %y
+  %c = mul i32 %b, 19
+  %d = xor i32 %c, 19088743
+  %e = add i32 %d, %x
+  ret i32 %e
+}
+"#;
+        fs::write(&ir_path, ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ir_path.display().to_string(),
+            &[ModuleInput {
+                label: "annotated.ll".to_string(),
+                source: ir_path.display().to_string(),
+                ir_path: ir_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            2,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+        assert_eq!(report.summary.annotated_functions, 2);
+        assert_eq!(report.summary.no_obfuscate_functions, 1);
+
+        let by_name: BTreeMap<&str, &FunctionRow> = report
+            .functions
+            .iter()
+            .map(|r| (r.info.name.as_str(), r))
+            .collect();
+        let small = by_name["small_forced_vm"];
+        assert!(
+            small.info.vm_hardened_eligible,
+            "2-instruction #[lyra::vm] function must be reported eligible after in-memory marker strip: {:?}",
+            small.info.vm_hardened_skip_reason
+        );
+        assert_eq!(small.annotations, vec!["vm,strict".to_owned()]);
+        assert_eq!(
+            report
+                .recommended_vm_override_functions
+                .first()
+                .map(String::as_str),
+            Some("small_forced_vm"),
+            "forced-VM annotated function must sort first in recommendations"
+        );
+        assert!(by_name["opted_out_fn"].info.has_no_obfuscate);
+        assert!(!by_name["opted_out_fn"].info.vm_hardened_eligible);
+        // Verify original IR file on disk was NOT mutated.
+        assert_eq!(fs::read_to_string(&ir_path).unwrap(), ir);
+        let rendered = report.render_text();
+        assert!(rendered.contains("2 annotated"));
+        assert!(rendered.contains("[attr: vm,strict]"));
     }
 }

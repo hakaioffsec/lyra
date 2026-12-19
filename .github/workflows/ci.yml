@@ -132,7 +132,10 @@ jobs:
       - name: Test all native binaries
         id: native_tests
         timeout-minutes: 15
-        run: cargo test --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test.log"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p lyra-macros 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-macros.log"
+          cargo test --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test.log"
 
       - name: Diagnose failed Windows tests serially
         if: failure() && matrix.platform == 'windows-x86_64-msvc' && steps.native_tests.outcome == 'failure'

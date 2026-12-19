@@ -27,6 +27,7 @@ include = [
     "/docs/**",
     "/LICENSE",
     "/LICENSE-EXCEPTION.md",
+    "/include/**",
     "/patches/**",
     "/scripts/build_llvm.py",
     "/scripts/clang_sdk.py",
@@ -94,6 +95,8 @@ cc = "1"
 shlex = "2"
 
 [workspace]
+members = ["crates/lyra-macros"]
+default-members = ["."]
 exclude = [
     "tests/test_project",
     "tests/test_dll_project",

@@ -12,6 +12,7 @@ use inkwell::module::Module;
 use inkwell::values::AsValueRef;
 use llvm_sys::prelude::LLVMValueRef;
 use rand::RngExt;
+use std::collections::HashMap;
 
 use super::coverage::{self, Counts};
 use super::{seed, util};
@@ -76,11 +77,21 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 }
 
 pub fn apply_with_options<'ctx>(
-    _context: &'ctx Context,
+    context: &'ctx Context,
     module: &mut Module<'ctx>,
     keyed: bool,
     distributed: bool,
 ) -> Result<()> {
+    let _ = apply_with_report(context, module, keyed, distributed)?;
+    Ok(())
+}
+
+pub(crate) fn apply_with_report<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    keyed: bool,
+    distributed: bool,
+) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
     println!("[*] Applying Control-Flow Flattening...");
     let mut rng = seed::for_pass(
         "control_flow_flatten",
@@ -88,7 +99,15 @@ pub fn apply_with_options<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with_all_options(module, &mut rng, keyed, distributed, counts.as_mut());
+    let mut outcomes = HashMap::new();
+    let result = transform_with_all_options(
+        module,
+        &mut rng,
+        keyed,
+        distributed,
+        counts.as_mut(),
+        Some(&mut outcomes),
+    );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
             counts.skip(
@@ -122,7 +141,7 @@ pub fn apply_with_options<'ctx>(
         "        Flattened {} function(s), dispatched {} blocks across {} dispatcher(s), added {} spill slots and {} IR instructions",
         stats.functions, stats.blocks, stats.dispatchers, stats.spill_slots, stats.instructions_added
     );
-    Ok(())
+    Ok(outcomes)
 }
 
 #[cfg(test)]
@@ -131,7 +150,7 @@ fn transform(
     rng: &mut impl RngExt,
     counts: Option<&mut Counts>,
 ) -> Result<Stats> {
-    transform_with_all_options(module, rng, false, false, counts)
+    transform_with_all_options(module, rng, false, false, counts, None)
 }
 
 #[cfg(test)]
@@ -141,7 +160,7 @@ fn transform_with_options(
     keyed: bool,
     counts: Option<&mut Counts>,
 ) -> Result<Stats> {
-    transform_with_all_options(module, rng, keyed, false, counts)
+    transform_with_all_options(module, rng, keyed, false, counts, None)
 }
 
 fn transform_with_all_options(
@@ -150,6 +169,7 @@ fn transform_with_all_options(
     keyed: bool,
     distributed: bool,
     mut counts: Option<&mut Counts>,
+    mut outcomes: Option<&mut HashMap<LLVMValueRef, Option<&'static str>>>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     let max_growth = if keyed { 1024 } else { 512 };
@@ -223,6 +243,9 @@ fn transform_with_all_options(
                 None
             }
         };
+        if let Some(out) = outcomes.as_deref_mut() {
+            out.insert(function.as_value_ref(), skip);
+        }
         if let (Some(reason), Some(counts)) = (skip, counts.as_deref_mut()) {
             counts.skip(reason, 1);
         }
@@ -1159,6 +1182,7 @@ mod tests {
                 &mut StdRng::seed_from_u64(seed),
                 true,
                 true,
+                None,
                 None,
             )
             .unwrap();
