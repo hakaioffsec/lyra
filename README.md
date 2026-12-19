@@ -156,7 +156,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 ## Platform support and verification
 
-Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64**, **macOS ARM64**, and **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT and `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, and `lyra cmake` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
+Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64** (including static `aarch64-unknown-linux-musl` Rust/C smoke), **macOS ARM64**, and **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT Rust executable smoke and `gnullvm` UCRT / `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, and `lyra cmake` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
 
 Run the test and smoke suite locally from a checkout:
 
