@@ -122,6 +122,11 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("lyra doctor", notes_v04)
         self.assertIn("sqlite3 3.49.2", notes_v04)
         self.assertIn("SHA256SUMS.txt", notes_v04)
+        notes_v05 = pr.extract_release_notes("v0.5.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("lyra-macros", notes_v05)
+        self.assertIn("IEEE-754", notes_v05)
+        self.assertIn("include/lyra.h", notes_v05)
+        self.assertIn("SHA256SUMS.txt", notes_v05)
 
 
 if __name__ == "__main__":
