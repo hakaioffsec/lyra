@@ -10051,4 +10051,500 @@ entry:
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn tier38_internal_i128_split_lowering_and_fail_closed() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+declare i128 @llvm.abs.i128(i128, i1 immarg)
+
+define i64 @i128_ops(ptr nocapture readonly %pa, ptr nocapture readonly %pb, ptr nocapture writeonly %pout, i32 %iters) nounwind {
+entry:
+  %a0 = load i128, ptr %pa, align 8
+  %b0 = load i128, ptr %pb, align 8
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i128 [ %a0, %entry ], [ %acc4, %loop ]
+  %sum = add i128 %acc, %b0
+  %dif = sub i128 %sum, %a0
+  %sh1 = shl i128 %dif, 17
+  %sh2 = lshr i128 %sum, 64
+  %sh3 = ashr i128 %dif, 71
+  %mix = xor i128 %sh1, %sh2
+  %acc2 = or i128 %mix, %sh3
+  %ab = call i128 @llvm.abs.i128(i128 %acc2, i1 false)
+  %lt = icmp slt i128 %acc2, %b0
+  %acc3 = select i1 %lt, i128 %ab, i128 %acc2
+  %acc4 = add i128 %acc3, 1
+  %ni = add i32 %i, 1
+  %more = icmp ult i32 %ni, %iters
+  br i1 %more, label %loop, label %done
+done:
+  store i128 %acc4, ptr %pout, align 8
+  %c_eq = icmp eq i128 %a0, %b0
+  %c_ne = icmp ne i128 %a0, %b0
+  %c_ult = icmp ult i128 %a0, %b0
+  %c_ule = icmp ule i128 %a0, %b0
+  %c_ugt = icmp ugt i128 %a0, %b0
+  %c_uge = icmp uge i128 %a0, %b0
+  %c_slt = icmp slt i128 %a0, %b0
+  %c_sle = icmp sle i128 %a0, %b0
+  %c_sgt = icmp sgt i128 %a0, %b0
+  %c_sge = icmp sge i128 %a0, %b0
+  %m0 = zext i1 %c_eq to i64
+  %m1 = shl i64 (zext i1 %c_ne to i64), 1
+  %m2 = shl i64 (zext i1 %c_ult to i64), 2
+  %m3 = shl i64 (zext i1 %c_ule to i64), 3
+  %m4 = shl i64 (zext i1 %c_ugt to i64), 4
+  %m5 = shl i64 (zext i1 %c_uge to i64), 5
+  %m6 = shl i64 (zext i1 %c_slt to i64), 6
+  %m7 = shl i64 (zext i1 %c_sle to i64), 7
+  %m8 = shl i64 (zext i1 %c_sgt to i64), 8
+  %m9 = shl i64 (zext i1 %c_sge to i64), 9
+  %o1 = or i64 %m0, %m1
+  %o2 = or i64 %o1, %m2
+  %o3 = or i64 %o2, %m3
+  %o4 = or i64 %o3, %m4
+  %o5 = or i64 %o4, %m5
+  %o6 = or i64 %o5, %m6
+  %o7 = or i64 %o6, %m7
+  %o8 = or i64 %o7, %m8
+  %o9 = or i64 %o8, %m9
+  %lo = trunc i128 %acc4 to i64
+  %hi128 = lshr i128 %acc4, 64
+  %hi = trunc i128 %hi128 to i64
+  %out0 = xor i64 %lo, %hi
+  %out = xor i64 %out0, %o9
+  ret i64 %out
+}
+
+define i128 @reject_i128_abi(i128 %x) nounwind {
+entry:
+  %a = add i128 %x, 1
+  %b = xor i128 %a, 7
+  %c = sub i128 %b, 3
+  %d = or i128 %c, 5
+  ret i128 %d
+}
+
+define i64 @reject_i128_mul(ptr %p) nounwind {
+entry:
+  %a = load i128, ptr %p, align 8
+  %b = mul i128 %a, 3
+  %c = add i128 %b, 1
+  %d = trunc i128 %c to i64
+  ret i64 %d
+}
+
+define i64 @reject_i128_var_shift(ptr %p, i64 %sh) nounwind {
+entry:
+  %a = load i128, ptr %p, align 8
+  %s = zext i64 %sh to i128
+  %b = shl i128 %a, %s
+  %c = trunc i128 %b to i64
+  ret i64 %c
+}
+
+define i64 @reject_i128_volatile(ptr %p) nounwind {
+entry:
+  %a = load volatile i128, ptr %p, align 8
+  %b = add i128 %a, 1
+  %c = xor i128 %b, 9
+  %d = trunc i128 %c to i64
+  ret i64 %d
+}
+"#;
+        // NOTE: LLVM textual IR doesn't permit inline `shl i64 (zext i1 ... to i64), 1`;
+        // expand the zext temps cleanly below.
+        let ir = ir
+            .replace(
+                "%m1 = shl i64 (zext i1 %c_ne to i64), 1",
+                "%z1 = zext i1 %c_ne to i64\n  %m1 = shl i64 %z1, 1",
+            )
+            .replace(
+                "%m2 = shl i64 (zext i1 %c_ult to i64), 2",
+                "%z2 = zext i1 %c_ult to i64\n  %m2 = shl i64 %z2, 2",
+            )
+            .replace(
+                "%m3 = shl i64 (zext i1 %c_ule to i64), 3",
+                "%z3 = zext i1 %c_ule to i64\n  %m3 = shl i64 %z3, 3",
+            )
+            .replace(
+                "%m4 = shl i64 (zext i1 %c_ugt to i64), 4",
+                "%z4 = zext i1 %c_ugt to i64\n  %m4 = shl i64 %z4, 4",
+            )
+            .replace(
+                "%m5 = shl i64 (zext i1 %c_uge to i64), 5",
+                "%z5 = zext i1 %c_uge to i64\n  %m5 = shl i64 %z5, 5",
+            )
+            .replace(
+                "%m6 = shl i64 (zext i1 %c_slt to i64), 6",
+                "%z6 = zext i1 %c_slt to i64\n  %m6 = shl i64 %z6, 6",
+            )
+            .replace(
+                "%m7 = shl i64 (zext i1 %c_sle to i64), 7",
+                "%z7 = zext i1 %c_sle to i64\n  %m7 = shl i64 %z7, 7",
+            )
+            .replace(
+                "%m8 = shl i64 (zext i1 %c_sgt to i64), 8",
+                "%z8 = zext i1 %c_sgt to i64\n  %m8 = shl i64 %z8, 8",
+            )
+            .replace(
+                "%m9 = shl i64 (zext i1 %c_sge to i64), 9",
+                "%z9 = zext i1 %c_sge to i64\n  %m9 = shl i64 %z9, 9",
+            );
+
+        let context = Context::create();
+        let plain = parse(&context, &ir);
+        util::set_native_test_target(&plain);
+
+        // Legacy non-opaque --virtualize must keep i128 untouched.
+        let mut legacy = parse(&context, &ir);
+        util::set_native_test_target(&legacy);
+        let legacy_st = transform_with_budget(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy_st.functions, 0);
+
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(obf.verify().is_ok());
+        assert!(obf
+            .get_function("i128_ops")
+            .unwrap()
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some());
+        for rejected in [
+            "reject_i128_abi",
+            "reject_i128_mul",
+            "reject_i128_var_shift",
+            "reject_i128_volatile",
+        ] {
+            assert!(
+                obf.get_function(rejected)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{rejected} must fail closed"
+            );
+        }
+
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type I128Fn =
+                unsafe extern "C" fn(*const [u64; 2], *const [u64; 2], *mut [u64; 2], u32) -> u64;
+            let rf = plain_eng.get_function::<I128Fn>("i128_ops").unwrap();
+            let of = obf_eng.get_function::<I128Fn>("i128_ops").unwrap();
+            let cases: [([u64; 2], [u64; 2], u32); 7] = [
+                ([0, 0], [0, 0], 1),
+                ([u64::MAX, 0], [1, 0], 2), // carry bit 63 -> 64
+                ([0, 1], [1, 0], 3),        // borrow bit 64 -> 63
+                ([0, 0x8000_0000_0000_0000], [1, 0], 2), // i128::MIN
+                ([u64::MAX, 0x7fff_ffff_ffff_ffff], [u64::MAX, u64::MAX], 3), // i128::MAX vs -1
+                (
+                    [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210],
+                    [0xdead_beef_cafe_babe, 0x0123_4567_89ab_cdef],
+                    4,
+                ),
+                ([42, 7], [42, 7], 2), // exact equality
+            ];
+            for (a, b, iters) in cases {
+                let mut ref_out = [0u64; 2];
+                let mut obf_out = [0u64; 2];
+                let r_ret = rf.call(&a, &b, &mut ref_out, iters);
+                let o_ret = of.call(&a, &b, &mut obf_out, iters);
+                assert_eq!(o_ret, r_ret, "ret mismatch for a={a:?} b={b:?}");
+                assert_eq!(obf_out, ref_out, "store mismatch for a={a:?} b={b:?}");
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, &ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                8,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 1);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn tier38_small_vector_intrinsics_reductions_and_scalar_vararg_calls() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+declare <4 x i32> @llvm.fshl.v4i32(<4 x i32>, <4 x i32>, <4 x i32>)
+declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)
+declare i32 @llvm.vector.reduce.xor.v4i32(<4 x i32>)
+declare i32 @ext_vararg(i32, ...)
+
+define i32 @vec4_xxhash_style(ptr nocapture readonly %p) nounwind {
+entry:
+  %v = load <4 x i32>, ptr %p, align 4
+  %rot = call <4 x i32> @llvm.fshl.v4i32(<4 x i32> %v, <4 x i32> %v, <4 x i32> <i32 1, i32 7, i32 12, i32 18>)
+  %s = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %rot)
+  %x = call i32 @llvm.vector.reduce.xor.v4i32(<4 x i32> %rot)
+  %out = xor i32 %s, %x
+  ret i32 %out
+}
+
+define i32 @call_scalar_varargs(i32 %a, i32 %b, i32 %c) nounwind {
+entry:
+  %r1 = call i32 (i32, ...) @ext_vararg(i32 2, i32 %a, i32 %b)
+  %r2 = call i32 (i32, ...) @ext_vararg(i32 3, i32 %a, i32 %b, i32 %c)
+  %sum = add i32 %r1, %r2
+  %out = xor i32 %sum, 305419896
+  ret i32 %out
+}
+
+define i32 @reject_vararg_def(i32 %x, ...) nounwind {
+entry:
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 7
+  %c = mul i32 %b, 3
+  %d = sub i32 %c, 5
+  ret i32 %d
+}
+
+define i32 @reject_vararg_fp_call(i32 %x, double %d) nounwind {
+entry:
+  %r = call i32 (i32, ...) @ext_vararg(i32 %x, double %d)
+  %a = add i32 %r, 1
+  %b = xor i32 %a, 7
+  ret i32 %b
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+
+        // Legacy non-opaque --virtualize must keep both functions native.
+        let mut legacy = parse(&context, ir);
+        util::set_native_test_target(&legacy);
+        let legacy_st = transform_with_budget(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy_st.functions, 0);
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 2);
+        assert!(obf.verify().is_ok());
+        for ok_name in ["vec4_xxhash_style", "call_scalar_varargs"] {
+            assert!(
+                obf.get_function(ok_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{ok_name} should be virtualized under --vm-opaque-dispatch"
+            );
+        }
+        for bad_name in ["reject_vararg_def", "reject_vararg_fp_call"] {
+            assert!(
+                obf.get_function(bad_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{bad_name} must remain native"
+            );
+        }
+
+        // JIT-verify vec4_xxhash_style natively (ext_vararg is external; cross-target
+        // object lowering + native sqlite3/fmt/zlib corpus verify vararg ABI execution).
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type VecFn = unsafe extern "C" fn(*const [u32; 4]) -> u32;
+            let rv = plain_eng
+                .get_function::<VecFn>("vec4_xxhash_style")
+                .unwrap();
+            let ov = obf_eng.get_function::<VecFn>("vec4_xxhash_style").unwrap();
+            for data in [
+                [0u32, 0, 0, 0],
+                [1, 2, 3, 4],
+                [0x1234_5678, 0x9abc_def0, 0xdead_beef, 0xcafe_babe],
+                [u32::MAX, 0x8000_0000, 0x7fff_ffff, 42],
+            ] {
+                assert_eq!(ov.call(&data), rv.call(&data), "data={data:?}");
+            }
+        }
+
+        // Native Unix JIT check for real libc variadic `snprintf` calls across two
+        // distinct argument arities (verifies ARM64 stack-vararg and x86-64 SysV ABI).
+        #[cfg(unix)]
+        {
+            let vararg_jit_ir = r#"
+@fmt2 = private unnamed_addr constant [9 x i8] c"%d:%u\00\00\00\00", align 1
+@fmt3 = private unnamed_addr constant [12 x i8] c"%d:%u:%lld\00\00", align 1
+declare i32 @snprintf(ptr, i64, ptr, ...)
+
+define i32 @fmt_pair_and_triple(ptr %b1, ptr %b2, i32 %a, i32 %b, i64 %c) nounwind {
+entry:
+  %n1 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b1, i64 64, ptr @fmt2, i32 %a, i32 %b)
+  %n2 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b2, i64 64, ptr @fmt3, i32 %a, i32 %b, i64 %c)
+  %sum = add i32 %n1, %n2
+  %out = xor i32 %sum, 17
+  ret i32 %out
+}
+"#;
+            let v_plain = parse(&context, vararg_jit_ir);
+            util::set_native_test_target(&v_plain);
+            let mut v_obf = parse(&context, vararg_jit_ir);
+            util::set_native_test_target(&v_obf);
+            let v_st = transform_with_budget(
+                &mut v_obf,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(v_st.functions, 1);
+            assert!(v_obf.verify().is_ok());
+            let vp_eng = v_plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let vo_eng = v_obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type FmtFn = unsafe extern "C" fn(*mut u8, *mut u8, i32, u32, i64) -> i32;
+                let rf = vp_eng.get_function::<FmtFn>("fmt_pair_and_triple").unwrap();
+                let of = vo_eng.get_function::<FmtFn>("fmt_pair_and_triple").unwrap();
+                for (a, b, c) in [(-42i32, 99u32, 1_234_567_890_123i64), (0, u32::MAX, -1)] {
+                    let (mut rb1, mut rb2) = ([0u8; 64], [0u8; 64]);
+                    let (mut ob1, mut ob2) = ([0u8; 64], [0u8; 64]);
+                    let rr = rf.call(rb1.as_mut_ptr(), rb2.as_mut_ptr(), a, b, c);
+                    let or = of.call(ob1.as_mut_ptr(), ob2.as_mut_ptr(), a, b, c);
+                    assert_eq!(or, rr);
+                    assert_eq!(ob1, rb1);
+                    assert_eq!(ob2, rb2);
+                }
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                8,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 2);
+            assert!(m.verify().is_ok());
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
 }

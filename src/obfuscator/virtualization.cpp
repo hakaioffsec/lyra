@@ -422,19 +422,21 @@ bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
           Operand == 1);
 }
 
-bool unsafeCall(const CallInst &C, bool AllowPureBarrier) {
-  if (AllowPureBarrier && lyraPureScalarBarrier(C))
+bool unsafeCall(const CallInst &C, bool AllowOpaqueDispatch) {
+  if (AllowOpaqueDispatch && lyraPureScalarBarrier(C))
     return false;
-  if (unsafeCC(C.getCallingConv()) || C.getFunctionType()->isVarArg() ||
+  if (unsafeCC(C.getCallingConv()) ||
+      (!AllowOpaqueDispatch && C.getFunctionType()->isVarArg()) ||
       C.isInlineAsm() || C.hasOperandBundles() || C.isMustTailCall() ||
       unsafeAttributes(C.getAttributes()))
     return true;
   const Function *F = directCallee(C);
   if (F && ((F->isIntrinsic() &&
              scalarIntegerIntrinsic(C) == Intrinsic::not_intrinsic &&
-             (!AllowPureBarrier ||
+             (!AllowOpaqueDispatch ||
               memoryTransferIntrinsic(C) == Intrinsic::not_intrinsic)) ||
-            F->isVarArg() || F->getFunctionType() != C.getFunctionType() ||
+            (!AllowOpaqueDispatch && F->isVarArg()) ||
+            F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
     return true;
   for (unsigned I = 0; I != C.arg_size(); ++I)
@@ -10143,11 +10145,13 @@ bool needsPreNormalization(const Function &F) {
       }
       if (isa<ExtractValueInst, InsertValueInst>(&I) ||
           safeFlatAggregateType(I.getType()) ||
-          safeSmallFixedVectorType(I.getType(), DL))
+          safeSmallFixedVectorType(I.getType(), DL) ||
+          I.getType()->isIntegerTy(128))
         return true;
       for (const Use &U : I.operands())
         if (safeFlatAggregateType(U->getType()) ||
-            safeSmallFixedVectorType(U->getType(), DL))
+            safeSmallFixedVectorType(U->getType(), DL) ||
+            U->getType()->isIntegerTy(128))
           return true;
     }
   }
@@ -10375,6 +10379,75 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
                     (CI->getOpcode() == Instruction::ZExt ||
                      CI->getOpcode() == Instruction::SExt ||
                      CI->getOpcode() == Instruction::Trunc);
+      } else if (auto *Call = dyn_cast<CallInst>(&I)) {
+        const auto *Callee = dyn_cast<Function>(Call->getCalledOperand());
+        if (Callee && Callee->isIntrinsic() && !Call->hasOperandBundles() &&
+            !Call->isMustTailCall() &&
+            Callee->getFunctionType() == Call->getFunctionType()) {
+          Intrinsic::ID ID = Callee->getIntrinsicID();
+          if (auto *VTy = dyn_cast<FixedVectorType>(Call->getType());
+              VTy && safeSmallFixedVectorType(VTy, DL) &&
+              VTy->getElementType()->isIntegerTy()) {
+            unsigned ElemBits =
+                cast<IntegerType>(VTy->getElementType())->getBitWidth();
+            switch (ID) {
+            case Intrinsic::fshl:
+            case Intrinsic::fshr:
+              Supported = Call->arg_size() == 3 &&
+                          Call->getArgOperand(0)->getType() == VTy &&
+                          Call->getArgOperand(1)->getType() == VTy &&
+                          Call->getArgOperand(2)->getType() == VTy;
+              break;
+            case Intrinsic::bswap:
+              Supported = Call->arg_size() == 1 && (ElemBits % 16 == 0) &&
+                          Call->getArgOperand(0)->getType() == VTy;
+              break;
+            case Intrinsic::bitreverse:
+            case Intrinsic::ctpop:
+              Supported = Call->arg_size() == 1 &&
+                          Call->getArgOperand(0)->getType() == VTy;
+              break;
+            case Intrinsic::smin:
+            case Intrinsic::smax:
+            case Intrinsic::umin:
+            case Intrinsic::umax:
+              Supported = Call->arg_size() == 2 &&
+                          Call->getArgOperand(0)->getType() == VTy &&
+                          Call->getArgOperand(1)->getType() == VTy;
+              break;
+            case Intrinsic::abs:
+              Supported = Call->arg_size() == 2 &&
+                          Call->getArgOperand(0)->getType() == VTy &&
+                          Call->getArgOperand(1)->getType()->isIntegerTy(1) &&
+                          isa<ConstantInt>(Call->getArgOperand(1));
+              break;
+            default:
+              break;
+            }
+          } else if (Call->arg_size() == 1) {
+            auto *SrcTy =
+                dyn_cast<FixedVectorType>(Call->getArgOperand(0)->getType());
+            if (SrcTy && safeSmallFixedVectorType(SrcTy, DL) &&
+                SrcTy->getElementType()->isIntegerTy() &&
+                Call->getType() == SrcTy->getElementType()) {
+              switch (ID) {
+              case Intrinsic::vector_reduce_add:
+              case Intrinsic::vector_reduce_mul:
+              case Intrinsic::vector_reduce_and:
+              case Intrinsic::vector_reduce_or:
+              case Intrinsic::vector_reduce_xor:
+              case Intrinsic::vector_reduce_smin:
+              case Intrinsic::vector_reduce_smax:
+              case Intrinsic::vector_reduce_umin:
+              case Intrinsic::vector_reduce_umax:
+                Supported = true;
+                break;
+              default:
+                break;
+              }
+            }
+          }
+        }
       }
       if (!Supported)
         return UnsupportedType;
@@ -10529,6 +10602,94 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
           Out.push_back(B.CreateCast(CI->getOpcode(), Src[K], DstElemTy,
                                      "vm.vcast." + std::to_string(K)));
         VecMap[CI] = std::move(Out);
+      } else if (auto *Call = dyn_cast<CallInst>(&I)) {
+        Module *M = WorkF.getParent();
+        Intrinsic::ID ID =
+            cast<Function>(Call->getCalledOperand())->getIntrinsicID();
+        if (auto *VTy = dyn_cast<FixedVectorType>(Call->getType())) {
+          Type *ElemTy = VTy->getElementType();
+          Function *ScalarDecl =
+              Intrinsic::getOrInsertDeclaration(M, ID, {ElemTy});
+          SmallVector<Value *, 4> Out;
+          Out.reserve(VTy->getNumElements());
+          if (ID == Intrinsic::fshl || ID == Intrinsic::fshr) {
+            auto L0 = GetLanes(Call->getArgOperand(0));
+            auto L1 = GetLanes(Call->getArgOperand(1));
+            auto L2 = GetLanes(Call->getArgOperand(2));
+            for (size_t K = 0; K != L0.size(); ++K)
+              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], L1[K], L2[K]},
+                                         "vm.vint." + std::to_string(K)));
+          } else if (ID == Intrinsic::bswap || ID == Intrinsic::bitreverse ||
+                     ID == Intrinsic::ctpop) {
+            auto L0 = GetLanes(Call->getArgOperand(0));
+            for (size_t K = 0; K != L0.size(); ++K)
+              Out.push_back(B.CreateCall(ScalarDecl, {L0[K]},
+                                         "vm.vint." + std::to_string(K)));
+          } else if (ID == Intrinsic::abs) {
+            auto L0 = GetLanes(Call->getArgOperand(0));
+            Value *PoisonFlag = Call->getArgOperand(1);
+            for (size_t K = 0; K != L0.size(); ++K)
+              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], PoisonFlag},
+                                         "vm.vint." + std::to_string(K)));
+          } else {
+            auto L0 = GetLanes(Call->getArgOperand(0));
+            auto L1 = GetLanes(Call->getArgOperand(1));
+            for (size_t K = 0; K != L0.size(); ++K)
+              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], L1[K]},
+                                         "vm.vint." + std::to_string(K)));
+          }
+          VecMap[Call] = std::move(Out);
+        } else {
+          auto Lanes = GetLanes(Call->getArgOperand(0));
+          Type *ElemTy = Call->getType();
+          Value *Acc = Lanes[0];
+          for (size_t K = 1; K != Lanes.size(); ++K) {
+            switch (ID) {
+            case Intrinsic::vector_reduce_add:
+              Acc = B.CreateAdd(Acc, Lanes[K], "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_mul:
+              Acc = B.CreateMul(Acc, Lanes[K], "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_and:
+              Acc = B.CreateAnd(Acc, Lanes[K], "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_or:
+              Acc = B.CreateOr(Acc, Lanes[K], "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_xor:
+              Acc = B.CreateXor(Acc, Lanes[K], "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_smin:
+              Acc = B.CreateCall(
+                  Intrinsic::getOrInsertDeclaration(M, Intrinsic::smin,
+                                                    {ElemTy}),
+                  {Acc, Lanes[K]}, "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_smax:
+              Acc = B.CreateCall(
+                  Intrinsic::getOrInsertDeclaration(M, Intrinsic::smax,
+                                                    {ElemTy}),
+                  {Acc, Lanes[K]}, "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_umin:
+              Acc = B.CreateCall(
+                  Intrinsic::getOrInsertDeclaration(M, Intrinsic::umin,
+                                                    {ElemTy}),
+                  {Acc, Lanes[K]}, "vm.vred");
+              break;
+            case Intrinsic::vector_reduce_umax:
+              Acc = B.CreateCall(
+                  Intrinsic::getOrInsertDeclaration(M, Intrinsic::umax,
+                                                    {ElemTy}),
+                  {Acc, Lanes[K]}, "vm.vred");
+              break;
+            default:
+              llvm_unreachable("unexpected vector reduction intrinsic");
+            }
+          }
+          Call->replaceAllUsesWith(Acc);
+        }
       }
     }
   }
@@ -10546,6 +10707,402 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
   for (Instruction *I : VecInsts)
     I->dropAllReferences();
   for (Instruction *I : VecInsts)
+    I->eraseFromParent();
+  return Success;
+}
+
+// Lower closed graphs of up to 64 internal scalar `i128` instructions into
+// exact `(i64 lo, i64 hi)` pairs on a temporary clone under
+// `--vm-opaque-dispatch`. Fails closed on ABI `i128` parameters/returns/calls,
+// big-endian memory ops, volatile/atomic loads/stores, non-constant shifts,
+// mul/div/rem, switches on `i128`, or graphs exceeding 64 instructions.
+Reason scalarizeInternalI128(Function &WorkF) {
+  const DataLayout &DL = WorkF.getParent()->getDataLayout();
+  if (WorkF.getReturnType()->isIntegerTy(128))
+    return UnsupportedType;
+  for (const Argument &A : WorkF.args())
+    if (A.getType()->isIntegerTy(128))
+      return UnsupportedType;
+
+  auto IsSupportedI128Const = [](const Value *V) -> bool {
+    return V->getType()->isIntegerTy(128) &&
+           (isa<ConstantInt, PoisonValue, UndefValue>(V));
+  };
+
+  SmallVector<Instruction *, 32> I128Insts;
+  SmallPtrSet<const Instruction *, 32> I128Set;
+  for (BasicBlock &BB : WorkF) {
+    for (Instruction &I : BB) {
+      bool Touches = I.getType()->isIntegerTy(128);
+      if (!Touches) {
+        for (const Use &U : I.operands()) {
+          if (U->getType()->isIntegerTy(128)) {
+            Touches = true;
+            break;
+          }
+        }
+      }
+      if (!Touches)
+        continue;
+      if (I128Insts.size() >= 64)
+        return UnsupportedType;
+      bool Supported = false;
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        Supported = DL.isLittleEndian() && !LI->isVolatile() &&
+                    !LI->isAtomic() && LI->getPointerAddressSpace() == 0 &&
+                    LI->getType()->isIntegerTy(128);
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        Supported = DL.isLittleEndian() && !SI->isVolatile() &&
+                    !SI->isAtomic() && SI->getPointerAddressSpace() == 0 &&
+                    SI->getValueOperand()->getType()->isIntegerTy(128);
+      } else if (auto *ZE = dyn_cast<ZExtInst>(&I)) {
+        auto *SrcTy = dyn_cast<IntegerType>(ZE->getSrcTy());
+        Supported = ZE->getType()->isIntegerTy(128) && SrcTy &&
+                    SrcTy->getBitWidth() >= 1 && SrcTy->getBitWidth() <= 64;
+      } else if (auto *SE = dyn_cast<SExtInst>(&I)) {
+        auto *SrcTy = dyn_cast<IntegerType>(SE->getSrcTy());
+        Supported = SE->getType()->isIntegerTy(128) && SrcTy &&
+                    SrcTy->getBitWidth() >= 1 && SrcTy->getBitWidth() <= 64;
+      } else if (auto *TR = dyn_cast<TruncInst>(&I)) {
+        auto *DstTy = dyn_cast<IntegerType>(TR->getType());
+        Supported = TR->getSrcTy()->isIntegerTy(128) && DstTy &&
+                    DstTy->getBitWidth() >= 1 && DstTy->getBitWidth() <= 64;
+      } else if (auto *FI = dyn_cast<FreezeInst>(&I)) {
+        Supported = FI->getType()->isIntegerTy(128);
+      } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+        Supported = Sel->getType()->isIntegerTy(128) &&
+                    Sel->getCondition()->getType()->isIntegerTy(1);
+      } else if (auto *PN = dyn_cast<PHINode>(&I)) {
+        Supported = PN->getType()->isIntegerTy(128);
+      } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        if (BO->getType()->isIntegerTy(128)) {
+          switch (BO->getOpcode()) {
+          case Instruction::Add:
+          case Instruction::Sub:
+          case Instruction::And:
+          case Instruction::Or:
+          case Instruction::Xor:
+            Supported = true;
+            break;
+          case Instruction::Shl:
+          case Instruction::LShr:
+          case Instruction::AShr:
+            if (auto *ShCI = dyn_cast<ConstantInt>(BO->getOperand(1)))
+              Supported = ShCI->getValue().ult(128);
+            break;
+          default:
+            break;
+          }
+        }
+      } else if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+        Supported = Cmp->getOperand(0)->getType()->isIntegerTy(128) &&
+                    Cmp->getType()->isIntegerTy(1);
+      } else if (auto *Call = dyn_cast<CallInst>(&I)) {
+        const auto *Callee = dyn_cast<Function>(Call->getCalledOperand());
+        Supported = Callee && Callee->getIntrinsicID() == Intrinsic::abs &&
+                    Call->getType()->isIntegerTy(128) && Call->arg_size() == 2 &&
+                    Call->getArgOperand(0)->getType()->isIntegerTy(128) &&
+                    Call->getArgOperand(1)->getType()->isIntegerTy(1) &&
+                    isa<ConstantInt>(Call->getArgOperand(1));
+      }
+      if (!Supported)
+        return UnsupportedType;
+      I128Insts.push_back(&I);
+      I128Set.insert(&I);
+    }
+  }
+  if (I128Insts.empty())
+    return Success;
+
+  for (Instruction *I : I128Insts) {
+    for (const Use &U : I->operands()) {
+      if (!U->getType()->isIntegerTy(128))
+        continue;
+      if (auto *OpI = dyn_cast<Instruction>(U.get())) {
+        if (!I128Set.contains(OpI))
+          return UnsupportedType;
+      } else if (!IsSupportedI128Const(U.get())) {
+        return UnsupportedType;
+      }
+    }
+  }
+
+  Type *I8 = Type::getInt8Ty(WorkF.getContext());
+  Type *I64 = Type::getInt64Ty(WorkF.getContext());
+  Value *Zero64 = ConstantInt::get(I64, 0);
+
+  DenseMap<const Value *, std::pair<Value *, Value *>> PairMap;
+  SmallVector<PHINode *, 8> I128Phis;
+  for (Instruction *I : I128Insts) {
+    if (auto *PN = dyn_cast<PHINode>(I)) {
+      IRBuilder<> PB(PN);
+      PHINode *Lo =
+          PB.CreatePHI(I64, PN->getNumIncomingValues(), "vm.i128.phi.lo");
+      PHINode *Hi =
+          PB.CreatePHI(I64, PN->getNumIncomingValues(), "vm.i128.phi.hi");
+      PairMap[PN] = {Lo, Hi};
+      I128Phis.push_back(PN);
+    }
+  }
+
+  auto GetPair = [&](Value *V) -> std::pair<Value *, Value *> {
+    auto It = PairMap.find(V);
+    if (It != PairMap.end())
+      return It->second;
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      const APInt &Val = CI->getValue();
+      uint64_t Lo = Val.extractBitsAsZExtValue(64, 0);
+      uint64_t Hi = Val.extractBitsAsZExtValue(64, 64);
+      return {ConstantInt::get(I64, Lo), ConstantInt::get(I64, Hi)};
+    }
+    if (isa<PoisonValue>(V))
+      return {PoisonValue::get(I64), PoisonValue::get(I64)};
+    return {UndefValue::get(I64), UndefValue::get(I64)};
+  };
+
+  ReversePostOrderTraversal<Function *> RPOT(&WorkF);
+  for (BasicBlock *BB : RPOT) {
+    for (Instruction &I : llvm::make_early_inc_range(*BB)) {
+      if (!I128Set.contains(&I) || isa<PHINode>(&I))
+        continue;
+      IRBuilder<> B(&I);
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        Value *Base = LI->getPointerOperand();
+        Value *Lo = B.CreateAlignedLoad(I64, Base, LI->getAlign(),
+                                        "vm.i128.ld.lo");
+        Value *HiPtr = B.CreateInBoundsGEP(I8, Base, ConstantInt::get(I64, 8),
+                                           "vm.i128.ld.gep");
+        Value *Hi = B.CreateAlignedLoad(
+            I64, HiPtr, commonAlignment(LI->getAlign(), 8), "vm.i128.ld.hi");
+        PairMap[LI] = {Lo, Hi};
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        auto [Lo, Hi] = GetPair(SI->getValueOperand());
+        Value *Base = SI->getPointerOperand();
+        B.CreateAlignedStore(Lo, Base, SI->getAlign());
+        Value *HiPtr = B.CreateInBoundsGEP(I8, Base, ConstantInt::get(I64, 8),
+                                           "vm.i128.st.gep");
+        B.CreateAlignedStore(Hi, HiPtr, commonAlignment(SI->getAlign(), 8));
+      } else if (auto *ZE = dyn_cast<ZExtInst>(&I)) {
+        Value *Src = ZE->getOperand(0);
+        Value *Lo = Src->getType()->isIntegerTy(64)
+                        ? Src
+                        : B.CreateZExt(Src, I64, "vm.i128.zext");
+        PairMap[ZE] = {Lo, Zero64};
+      } else if (auto *SE = dyn_cast<SExtInst>(&I)) {
+        Value *Src = SE->getOperand(0);
+        Value *Lo = Src->getType()->isIntegerTy(64)
+                        ? Src
+                        : B.CreateSExt(Src, I64, "vm.i128.sext");
+        Value *Hi = B.CreateAShr(Lo, ConstantInt::get(I64, 63), "vm.i128.sgn");
+        PairMap[SE] = {Lo, Hi};
+      } else if (auto *TR = dyn_cast<TruncInst>(&I)) {
+        auto [Lo, Hi] = GetPair(TR->getOperand(0));
+        (void)Hi;
+        Value *Out = TR->getType()->isIntegerTy(64)
+                         ? Lo
+                         : B.CreateTrunc(Lo, TR->getType(), "vm.i128.trunc");
+        TR->replaceAllUsesWith(Out);
+      } else if (auto *FI = dyn_cast<FreezeInst>(&I)) {
+        auto [Lo, Hi] = GetPair(FI->getOperand(0));
+        PairMap[FI] = {B.CreateFreeze(Lo, "vm.i128.frz.lo"),
+                       B.CreateFreeze(Hi, "vm.i128.frz.hi")};
+      } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+        auto [TLo, THi] = GetPair(Sel->getTrueValue());
+        auto [FLo, FHi] = GetPair(Sel->getFalseValue());
+        Value *C = Sel->getCondition();
+        PairMap[Sel] = {B.CreateSelect(C, TLo, FLo, "vm.i128.sel.lo"),
+                        B.CreateSelect(C, THi, FHi, "vm.i128.sel.hi")};
+      } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        auto [ALo, AHi] = GetPair(BO->getOperand(0));
+        switch (BO->getOpcode()) {
+        case Instruction::And:
+        case Instruction::Or:
+        case Instruction::Xor: {
+          auto [BLo, BHi] = GetPair(BO->getOperand(1));
+          PairMap[BO] = {B.CreateBinOp(BO->getOpcode(), ALo, BLo, "vm.i128.lo"),
+                         B.CreateBinOp(BO->getOpcode(), AHi, BHi, "vm.i128.hi")};
+          break;
+        }
+        case Instruction::Add: {
+          auto [BLo, BHi] = GetPair(BO->getOperand(1));
+          Value *Lo = B.CreateAdd(ALo, BLo, "vm.i128.add.lo");
+          Value *Carry = B.CreateZExt(B.CreateICmpULT(Lo, ALo, "vm.i128.cy"),
+                                      I64, "vm.i128.cy64");
+          Value *Hi = B.CreateAdd(B.CreateAdd(AHi, BHi, "vm.i128.add.hi0"),
+                                  Carry, "vm.i128.add.hi");
+          PairMap[BO] = {Lo, Hi};
+          break;
+        }
+        case Instruction::Sub: {
+          auto [BLo, BHi] = GetPair(BO->getOperand(1));
+          Value *Lo = B.CreateSub(ALo, BLo, "vm.i128.sub.lo");
+          Value *Borrow = B.CreateZExt(B.CreateICmpULT(ALo, BLo, "vm.i128.bw"),
+                                       I64, "vm.i128.bw64");
+          Value *Hi = B.CreateSub(B.CreateSub(AHi, BHi, "vm.i128.sub.hi0"),
+                                  Borrow, "vm.i128.sub.hi");
+          PairMap[BO] = {Lo, Hi};
+          break;
+        }
+        case Instruction::Shl: {
+          unsigned S = static_cast<unsigned>(
+              cast<ConstantInt>(BO->getOperand(1))->getZExtValue());
+          if (S == 0) {
+            PairMap[BO] = {ALo, AHi};
+          } else if (S < 64) {
+            Value *Lo = B.CreateShl(ALo, ConstantInt::get(I64, S), "vm.i128.shl.lo");
+            Value *Hi = B.CreateOr(
+                B.CreateShl(AHi, ConstantInt::get(I64, S), "vm.i128.shl.hi0"),
+                B.CreateLShr(ALo, ConstantInt::get(I64, 64 - S), "vm.i128.shl.c"),
+                "vm.i128.shl.hi");
+            PairMap[BO] = {Lo, Hi};
+          } else if (S == 64) {
+            PairMap[BO] = {Zero64, ALo};
+          } else {
+            PairMap[BO] = {Zero64,
+                           B.CreateShl(ALo, ConstantInt::get(I64, S - 64),
+                                       "vm.i128.shl.hi")};
+          }
+          break;
+        }
+        case Instruction::LShr: {
+          unsigned S = static_cast<unsigned>(
+              cast<ConstantInt>(BO->getOperand(1))->getZExtValue());
+          if (S == 0) {
+            PairMap[BO] = {ALo, AHi};
+          } else if (S < 64) {
+            Value *Lo = B.CreateOr(
+                B.CreateLShr(ALo, ConstantInt::get(I64, S), "vm.i128.lshr.lo0"),
+                B.CreateShl(AHi, ConstantInt::get(I64, 64 - S), "vm.i128.lshr.c"),
+                "vm.i128.lshr.lo");
+            Value *Hi =
+                B.CreateLShr(AHi, ConstantInt::get(I64, S), "vm.i128.lshr.hi");
+            PairMap[BO] = {Lo, Hi};
+          } else if (S == 64) {
+            PairMap[BO] = {AHi, Zero64};
+          } else {
+            PairMap[BO] = {B.CreateLShr(AHi, ConstantInt::get(I64, S - 64),
+                                        "vm.i128.lshr.lo"),
+                           Zero64};
+          }
+          break;
+        }
+        case Instruction::AShr: {
+          unsigned S = static_cast<unsigned>(
+              cast<ConstantInt>(BO->getOperand(1))->getZExtValue());
+          if (S == 0) {
+            PairMap[BO] = {ALo, AHi};
+          } else if (S < 64) {
+            Value *Lo = B.CreateOr(
+                B.CreateLShr(ALo, ConstantInt::get(I64, S), "vm.i128.ashr.lo0"),
+                B.CreateShl(AHi, ConstantInt::get(I64, 64 - S), "vm.i128.ashr.c"),
+                "vm.i128.ashr.lo");
+            Value *Hi =
+                B.CreateAShr(AHi, ConstantInt::get(I64, S), "vm.i128.ashr.hi");
+            PairMap[BO] = {Lo, Hi};
+          } else if (S == 64) {
+            PairMap[BO] = {AHi, B.CreateAShr(AHi, ConstantInt::get(I64, 63),
+                                             "vm.i128.ashr.sgn")};
+          } else {
+            PairMap[BO] = {B.CreateAShr(AHi, ConstantInt::get(I64, S - 64),
+                                        "vm.i128.ashr.lo"),
+                           B.CreateAShr(AHi, ConstantInt::get(I64, 63),
+                                        "vm.i128.ashr.sgn")};
+          }
+          break;
+        }
+        default:
+          llvm_unreachable("unexpected i128 binary op");
+        }
+      } else if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+        auto [ALo, AHi] = GetPair(Cmp->getOperand(0));
+        auto [BLo, BHi] = GetPair(Cmp->getOperand(1));
+        Value *Res = nullptr;
+        switch (Cmp->getPredicate()) {
+        case ICmpInst::ICMP_EQ:
+          Res = B.CreateAnd(B.CreateICmpEQ(ALo, BLo, "vm.i128.eq.lo"),
+                            B.CreateICmpEQ(AHi, BHi, "vm.i128.eq.hi"),
+                            "vm.i128.eq");
+          break;
+        case ICmpInst::ICMP_NE:
+          Res = B.CreateOr(B.CreateICmpNE(ALo, BLo, "vm.i128.ne.lo"),
+                           B.CreateICmpNE(AHi, BHi, "vm.i128.ne.hi"),
+                           "vm.i128.ne");
+          break;
+        default: {
+          ICmpInst::Predicate HiPred;
+          ICmpInst::Predicate LoPred;
+          switch (Cmp->getPredicate()) {
+          case ICmpInst::ICMP_ULT:
+            HiPred = ICmpInst::ICMP_ULT;
+            LoPred = ICmpInst::ICMP_ULT;
+            break;
+          case ICmpInst::ICMP_ULE:
+            HiPred = ICmpInst::ICMP_ULT;
+            LoPred = ICmpInst::ICMP_ULE;
+            break;
+          case ICmpInst::ICMP_UGT:
+            HiPred = ICmpInst::ICMP_UGT;
+            LoPred = ICmpInst::ICMP_UGT;
+            break;
+          case ICmpInst::ICMP_UGE:
+            HiPred = ICmpInst::ICMP_UGT;
+            LoPred = ICmpInst::ICMP_UGE;
+            break;
+          case ICmpInst::ICMP_SLT:
+            HiPred = ICmpInst::ICMP_SLT;
+            LoPred = ICmpInst::ICMP_ULT;
+            break;
+          case ICmpInst::ICMP_SLE:
+            HiPred = ICmpInst::ICMP_SLT;
+            LoPred = ICmpInst::ICMP_ULE;
+            break;
+          case ICmpInst::ICMP_SGT:
+            HiPred = ICmpInst::ICMP_SGT;
+            LoPred = ICmpInst::ICMP_UGT;
+            break;
+          case ICmpInst::ICMP_SGE:
+            HiPred = ICmpInst::ICMP_SGT;
+            LoPred = ICmpInst::ICMP_UGE;
+            break;
+          default:
+            llvm_unreachable("unexpected i128 icmp predicate");
+          }
+          Value *HiEq = B.CreateICmpEQ(AHi, BHi, "vm.i128.cmp.heq");
+          Value *LoCmp = B.CreateICmp(LoPred, ALo, BLo, "vm.i128.cmp.lo");
+          Value *HiCmp = B.CreateICmp(HiPred, AHi, BHi, "vm.i128.cmp.hi");
+          Res = B.CreateSelect(HiEq, LoCmp, HiCmp, "vm.i128.cmp");
+          break;
+        }
+        }
+        Cmp->replaceAllUsesWith(Res);
+      } else if (auto *Call = dyn_cast<CallInst>(&I)) {
+        auto [ALo, AHi] = GetPair(Call->getArgOperand(0));
+        Value *IsNeg = B.CreateICmpSLT(AHi, Zero64, "vm.i128.abs.neg");
+        Value *NegLo = B.CreateSub(Zero64, ALo, "vm.i128.abs.nlo");
+        Value *Borrow = B.CreateZExt(
+            B.CreateICmpNE(ALo, Zero64, "vm.i128.abs.nz"), I64,
+            "vm.i128.abs.bw");
+        Value *NegHi = B.CreateSub(B.CreateSub(Zero64, AHi, "vm.i128.abs.nh0"),
+                                   Borrow, "vm.i128.abs.nhi");
+        PairMap[Call] = {B.CreateSelect(IsNeg, NegLo, ALo, "vm.i128.abs.lo"),
+                         B.CreateSelect(IsNeg, NegHi, AHi, "vm.i128.abs.hi")};
+      }
+    }
+  }
+
+  for (PHINode *PN : I128Phis) {
+    auto [PhiLo, PhiHi] = PairMap[PN];
+    for (unsigned In = 0, E = PN->getNumIncomingValues(); In != E; ++In) {
+      BasicBlock *InBB = PN->getIncomingBlock(In);
+      auto [InLo, InHi] = GetPair(PN->getIncomingValue(In));
+      cast<PHINode>(PhiLo)->addIncoming(InLo, InBB);
+      cast<PHINode>(PhiHi)->addIncoming(InHi, InBB);
+    }
+  }
+
+  for (Instruction *I : I128Insts)
+    I->dropAllReferences();
+  for (Instruction *I : I128Insts)
     I->eraseFromParent();
   return Success;
 }
@@ -10961,6 +11518,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return Skip(VecR);
+      Reason I128R = scalarizeInternalI128(*WorkF);
+      if (I128R != Success)
+        return Skip(I128R);
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)
@@ -11481,6 +12041,9 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return VecR;
+      Reason I128R = scalarizeInternalI128(*WorkF);
+      if (I128R != Success)
+        return I128R;
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)
