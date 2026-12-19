@@ -9342,9 +9342,9 @@ entry:
                 %y = xor i32 %x, 3
                 ret i32 %y
             }"#,
-            // Floating-point aggregate element
-            r#"define i64 @fp_agg({ double, i64 } %a) {
-                %v = extractvalue { double, i64 } %a, 1
+            // Unsupported 128-bit floating-point aggregate element
+            r#"define i64 @fp_agg({ fp128, i64 } %a) {
+                %v = extractvalue { fp128, i64 } %a, 1
                 %x = add i64 %v, 1
                 %y = xor i64 %x, 3
                 ret i64 %y
@@ -10332,19 +10332,18 @@ entry:
             8,
         )
         .unwrap();
-        assert_eq!(st.functions, 1);
+        assert_eq!(st.functions, 3);
         assert!(obf.verify().is_ok());
-        assert!(obf
-            .get_function("i128_ops")
-            .unwrap()
-            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
-            .is_some());
-        for rejected in [
-            "reject_i128_abi",
-            "reject_i128_mul",
-            "reject_i128_var_shift",
-            "reject_i128_volatile",
-        ] {
+        for supported in ["i128_ops", "reject_i128_abi", "reject_i128_mul"] {
+            assert!(
+                obf.get_function(supported)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{supported} should be virtualized"
+            );
+        }
+        for rejected in ["reject_i128_var_shift", "reject_i128_volatile"] {
             assert!(
                 obf.get_function(rejected)
                     .unwrap()
@@ -10418,7 +10417,7 @@ entry:
                 8,
             )
             .unwrap();
-            assert_eq!(st_t.functions, 1);
+            assert_eq!(st_t.functions, 3);
             assert!(m.verify().is_ok());
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty());
@@ -10645,6 +10644,609 @@ entry:
             assert!(m.verify().is_ok());
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn tier41_ieee754_fp_vm_bit_exact_and_fail_closed() {
+        let ir = r#"
+declare double @llvm.fabs.f64(double) nounwind readnone
+declare double @llvm.copysign.f64(double, double) nounwind readnone
+declare double @llvm.minnum.f64(double, double) nounwind readnone
+declare double @llvm.sqrt.f64(double) nounwind readnone
+declare float @llvm.fabs.f32(float) nounwind readnone
+
+define double @fp_arith_and_cmp(double %a, double %b, i32 %mode) nounwind {
+entry:
+  %prod = fmul double %a, 1.375000e+00
+  %sum = fadd double %prod, %b
+  %neg = fneg double %sum
+  %diff = fsub double %sum, %neg
+  %abs_b = call double @llvm.fabs.f64(double %b)
+  %den = fadd double %abs_b, 2.500000e+00
+  %quot = fdiv double %diff, %den
+  %ord = fcmp ord double %a, %b
+  %lt = fcmp olt double %a, %b
+  %sel0 = select i1 %lt, double %quot, double %sum
+  %cs = call double @llvm.copysign.f64(double %sel0, double %a)
+  %is_z = icmp eq i32 %mode, 0
+  %out0 = select i1 %is_z, double %cs, double %neg
+  %minv = call double @llvm.minnum.f64(double %out0, double 1.000000e+03)
+  %final = select i1 %ord, double %minv, double %a
+  ret double %final
+}
+
+define float @fp32_casts_and_bitcast(float %x, i32 %n) nounwind {
+entry:
+  %fn = sitofp i32 %n to float
+  %d = fpext float %x to double
+  %dn = fpext float %fn to double
+  %mix = fadd double %d, %dn
+  %t = fptrunc double %mix to float
+  %bits = bitcast float %t to i32
+  %tweaked = xor i32 %bits, 0
+  %back = bitcast i32 %tweaked to float
+  %abs_x = call float @llvm.fabs.f32(float %x)
+  %is_un = fcmp uno float %x, %fn
+  %res = select i1 %is_un, float %x, float %back
+  %nz = icmp eq i32 %n, 0
+  %retv = select i1 %nz, float %abs_x, float %res
+  ret float %retv
+}
+
+define double @fp_loop_and_sqrt(ptr %arr, i32 %len) nounwind {
+entry:
+  %empty = icmp sle i32 %len, 0
+  br i1 %empty, label %done, label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi double [ 0.000000e+00, %entry ], [ %nacc, %loop ]
+  %idx = zext i32 %i to i64
+  %p = getelementptr inbounds double, ptr %arr, i64 %idx
+  %v = load double, ptr %p, align 8
+  %av = call double @llvm.fabs.f64(double %v)
+  %sq = call double @llvm.sqrt.f64(double %av)
+  %nacc = fadd double %acc, %sq
+  %ni = add nuw nsw i32 %i, 1
+  %more = icmp slt i32 %ni, %len
+  br i1 %more, label %loop, label %done
+done:
+  %res = phi double [ 0.000000e+00, %entry ], [ %nacc, %loop ]
+  ret double %res
+}
+
+define { double, i64 } @fp_flat_agg({ double, i64 } %in) nounwind {
+entry:
+  %d = extractvalue { double, i64 } %in, 0
+  %k = extractvalue { double, i64 } %in, 1
+  %d2 = fmul double %d, 2.250000e+00
+  %k2 = add i64 %k, 7
+  %r0 = insertvalue { double, i64 } poison, double %d2, 0
+  %r1 = insertvalue { double, i64 } %r0, i64 %k2, 1
+  ret { double, i64 } %r1
+}
+
+define i64 @call_fp_flat_agg(double %d, i64 %k, ptr %out_d) nounwind "lyra.no_obfuscate" {
+entry:
+  %s0 = insertvalue { double, i64 } poison, double %d, 0
+  %s1 = insertvalue { double, i64 } %s0, i64 %k, 1
+  %r = call { double, i64 } @fp_flat_agg({ double, i64 } %s1)
+  %rd = extractvalue { double, i64 } %r, 0
+  %rk = extractvalue { double, i64 } %r, 1
+  store double %rd, ptr %out_d, align 8
+  ret i64 %rk
+}
+
+define half @reject_half_fp(half %x, half %y) nounwind {
+entry:
+  %a = fadd half %x, %y
+  %b = fmul half %a, %x
+  %c = fsub half %b, %y
+  ret half %c
+}
+
+define fp128 @reject_fp128(fp128 %x, fp128 %y) nounwind {
+entry:
+  %a = fadd fp128 %x, %y
+  %b = fmul fp128 %a, %x
+  %c = fsub fp128 %b, %y
+  ret fp128 %c
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+
+        // Legacy non-opaque --virtualize must keep all FP functions untouched.
+        let mut legacy = parse(&context, ir);
+        util::set_native_test_target(&legacy);
+        let legacy_st = transform_with_budget(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy_st.functions, 0);
+
+        // Opaque-dispatch VM virtualizes all 4 IEEE-754 f32/f64 functions
+        // (including flat FP aggregate) and fails closed on half/fp128.
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 4);
+        assert!(st.blinded_vm_constants > 0);
+        assert!(obf.verify().is_ok());
+        for ok_name in [
+            "fp_arith_and_cmp",
+            "fp32_casts_and_bitcast",
+            "fp_loop_and_sqrt",
+            "fp_flat_agg",
+        ] {
+            assert!(
+                obf.get_function(ok_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{ok_name} should be virtualized"
+            );
+        }
+        for bad_name in ["reject_half_fp", "reject_fp128"] {
+            assert!(
+                obf.get_function(bad_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{bad_name} must fail closed"
+            );
+        }
+
+        // Verify ConstantFP blinding hid the literal `1.375` / `2.25` constants in IR.
+        let obf_ir = obf.print_to_string().to_string();
+        assert!(
+            !obf_ir.contains("1.375000e+00") && !obf_ir.contains("2.250000e+00"),
+            "FP constants should be blinded via bitcast-int path in keyed VM"
+        );
+        assert!(obf_ir.contains("vm.fconst.fp"));
+
+        // Verify `lyra inspect` reports exact matching eligibility.
+        let insp_mod = parse(&context, ir);
+        util::set_native_test_target(&insp_mod);
+        let inspected = inspect_module_functions(&insp_mod).unwrap();
+        let by_name: std::collections::HashMap<_, _> = inspected
+            .iter()
+            .map(|r| (r.name.as_str(), r.vm_hardened_eligible))
+            .collect();
+        assert_eq!(by_name.get("fp_arith_and_cmp"), Some(&true));
+        assert_eq!(by_name.get("fp32_casts_and_bitcast"), Some(&true));
+        assert_eq!(by_name.get("fp_loop_and_sqrt"), Some(&true));
+        assert_eq!(by_name.get("fp_flat_agg"), Some(&true));
+        assert_eq!(by_name.get("reject_half_fp"), Some(&false));
+        assert_eq!(by_name.get("reject_fp128"), Some(&false));
+
+        // MCJIT bit-exact parity across edge values: -0.0, +0.0, subnormals, inf, NaN payloads.
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Fp64Fn = unsafe extern "C" fn(f64, f64, i32) -> f64;
+            let ref_f = plain_eng
+                .get_function::<Fp64Fn>("fp_arith_and_cmp")
+                .unwrap();
+            let obf_f = obf_eng.get_function::<Fp64Fn>("fp_arith_and_cmp").unwrap();
+            let edge_f64s = [
+                0.0_f64,
+                -0.0_f64,
+                1.0_f64,
+                -3.25_f64,
+                f64::from_bits(1), // smallest positive subnormal
+                f64::from_bits(0x8000_0000_0000_0001), // smallest negative subnormal
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_1234), // quiet NaN with payload
+            ];
+            for &a in &edge_f64s {
+                for &b in &[
+                    0.0_f64,
+                    -0.0_f64,
+                    2.5_f64,
+                    -7.0_f64,
+                    f64::from_bits(0x7ff8_0000_0000_00ab),
+                ] {
+                    for mode in [0i32, 1i32] {
+                        let r = ref_f.call(a, b, mode);
+                        let o = obf_f.call(a, b, mode);
+                        if r.is_nan() {
+                            assert!(o.is_nan(), "NaN mismatch for ({a:?}, {b:?}, {mode})");
+                        } else {
+                            assert_eq!(
+                                o.to_bits(),
+                                r.to_bits(),
+                                "bit-exact mismatch for ({a:?}, {b:?}, {mode}): got {o:?} ({:#x}) vs {r:?} ({:#x})",
+                                o.to_bits(),
+                                r.to_bits()
+                            );
+                        }
+                    }
+                }
+            }
+
+            type Fp32Fn = unsafe extern "C" fn(f32, i32) -> f32;
+            let ref_f32 = plain_eng
+                .get_function::<Fp32Fn>("fp32_casts_and_bitcast")
+                .unwrap();
+            let obf_f32 = obf_eng
+                .get_function::<Fp32Fn>("fp32_casts_and_bitcast")
+                .unwrap();
+            for x in [
+                0.0_f32,
+                -0.0_f32,
+                -42.5_f32,
+                f32::from_bits(1),
+                f32::INFINITY,
+                f32::from_bits(0x7fc0_0421),
+            ] {
+                for n in [-13i32, 0, 17] {
+                    let r = ref_f32.call(x, n);
+                    let o = obf_f32.call(x, n);
+                    assert_eq!(
+                        o.to_bits(),
+                        r.to_bits(),
+                        "f32 bit-exact mismatch for ({x:?}, {n})"
+                    );
+                }
+            }
+
+            type LoopFn = unsafe extern "C" fn(*const f64, i32) -> f64;
+            let ref_loop = plain_eng
+                .get_function::<LoopFn>("fp_loop_and_sqrt")
+                .unwrap();
+            let obf_loop = obf_eng.get_function::<LoopFn>("fp_loop_and_sqrt").unwrap();
+            let vals = [4.0_f64, -9.0, 16.0, -0.25, 0.0];
+            assert_eq!(
+                obf_loop.call(vals.as_ptr(), vals.len() as i32).to_bits(),
+                ref_loop.call(vals.as_ptr(), vals.len() as i32).to_bits()
+            );
+            assert_eq!(
+                obf_loop.call(vals.as_ptr(), 0).to_bits(),
+                ref_loop.call(vals.as_ptr(), 0).to_bits()
+            );
+
+            type AggFn = unsafe extern "C" fn(f64, i64, *mut f64) -> i64;
+            let ref_agg = plain_eng.get_function::<AggFn>("call_fp_flat_agg").unwrap();
+            let obf_agg = obf_eng.get_function::<AggFn>("call_fp_flat_agg").unwrap();
+            for (d, k) in [(-0.0_f64, 10i64), (3.5, -5), (f64::from_bits(1), 99)] {
+                let (mut rd, mut od) = (0.0_f64, 0.0_f64);
+                let rk = ref_agg.call(d, k, &mut rd);
+                let ok = obf_agg.call(d, k, &mut od);
+                assert_eq!(ok, rk);
+                assert_eq!(od.to_bits(), rd.to_bits());
+            }
+        }
+
+        // Cross-target object lowering across Linux x86_64, Linux ARM64, and Windows MSVC.
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                8,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 4, "{triple_str}");
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier41_i128_mul_and_abi_params_returns_vm_parity() {
+        let ir = r#"
+declare i128 @ext_i128(i128) nounwind
+
+define i128 @vm_mul128_abi(i128 %a, i128 %b) nounwind {
+entry:
+  %prod = mul i128 %a, %b
+  %sum = add i128 %prod, %a
+  %rot = xor i128 %sum, 12345678901234567890123456789
+  ret i128 %rot
+}
+
+define i128 @vm_widen_mul_loop(i64 %x, i64 %y, i32 %n) nounwind {
+entry:
+  %ax = zext i64 %x to i128
+  %by = zext i64 %y to i128
+  %init = mul i128 %ax, %by
+  %empty = icmp sle i32 %n, 0
+  br i1 %empty, label %done, label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i128 [ %init, %entry ], [ %next, %loop ]
+  %step = mul i128 %acc, 6364136223846793005
+  %next = add i128 %step, 1442695040888963407
+  %ni = add nuw nsw i32 %i, 1
+  %more = icmp slt i32 %ni, %n
+  br i1 %more, label %loop, label %done
+done:
+  %res = phi i128 [ %init, %entry ], [ %next, %loop ]
+  ret i128 %res
+}
+
+define i64 @call_mul128(i64 %alo, i64 %ahi, i64 %blo, i64 %bhi, ptr %out_hi) nounwind "lyra.no_obfuscate" {
+entry:
+  %az0 = zext i64 %alo to i128
+  %az1 = zext i64 %ahi to i128
+  %as1 = shl i128 %az1, 64
+  %a = or i128 %az0, %as1
+  %bz0 = zext i64 %blo to i128
+  %bz1 = zext i64 %bhi to i128
+  %bs1 = shl i128 %bz1, 64
+  %b = or i128 %bz0, %bs1
+  %r = call i128 @vm_mul128_abi(i128 %a, i128 %b)
+  %rlo = trunc i128 %r to i64
+  %rsh = lshr i128 %r, 64
+  %rhi = trunc i128 %rsh to i64
+  store i64 %rhi, ptr %out_hi, align 8
+  ret i64 %rlo
+}
+
+define i64 @call_widen_loop(i64 %x, i64 %y, i32 %n, ptr %out_hi) nounwind "lyra.no_obfuscate" {
+entry:
+  %r = call i128 @vm_widen_mul_loop(i64 %x, i64 %y, i32 %n)
+  %rlo = trunc i128 %r to i64
+  %rsh = lshr i128 %r, 64
+  %rhi = trunc i128 %rsh to i64
+  store i64 %rhi, ptr %out_hi, align 8
+  ret i64 %rlo
+}
+
+define i128 @reject_i128_div(i128 %a, i128 %b) nounwind {
+entry:
+  %nz = or i128 %b, 1
+  %q = udiv i128 %a, %nz
+  %r = add i128 %q, %a
+  ret i128 %r
+}
+
+define i128 @reject_i128_call(i128 %a) nounwind {
+entry:
+  %r = call i128 @ext_i128(i128 %a)
+  %s = add i128 %r, 1
+  %t = xor i128 %s, 7
+  ret i128 %t
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+
+        // Legacy non-opaque --virtualize must keep i128 functions untouched.
+        let mut legacy = parse(&context, ir);
+        util::set_native_test_target(&legacy);
+        let legacy_st = transform_with_budget(
+            &mut legacy,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy_st.functions, 0);
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 2);
+        assert!(obf.verify().is_ok());
+        for ok_name in ["vm_mul128_abi", "vm_widen_mul_loop"] {
+            assert!(
+                obf.get_function(ok_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{ok_name} should be virtualized"
+            );
+        }
+        for bad_name in ["reject_i128_div", "reject_i128_call"] {
+            assert!(
+                obf.get_function(bad_name)
+                    .unwrap()
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_none(),
+                "{bad_name} must fail closed"
+            );
+        }
+
+        // Verify `lyra inspect` mirrors i128 mul + ABI eligibility.
+        let insp_mod = parse(&context, ir);
+        util::set_native_test_target(&insp_mod);
+        let inspected = inspect_module_functions(&insp_mod).unwrap();
+        let by_name: std::collections::HashMap<_, _> = inspected
+            .iter()
+            .map(|r| (r.name.as_str(), r.vm_hardened_eligible))
+            .collect();
+        assert_eq!(by_name.get("vm_mul128_abi"), Some(&true));
+        assert_eq!(by_name.get("vm_widen_mul_loop"), Some(&true));
+        assert_eq!(by_name.get("reject_i128_div"), Some(&false));
+        assert_eq!(by_name.get("reject_i128_call"), Some(&false));
+
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type Mul128Fn = unsafe extern "C" fn(u64, u64, u64, u64, *mut u64) -> u64;
+            let ref_m = plain_eng.get_function::<Mul128Fn>("call_mul128").unwrap();
+            let obf_m = obf_eng.get_function::<Mul128Fn>("call_mul128").unwrap();
+            let cases: [(u128, u128); 8] = [
+                (0, 0),
+                (1, u128::MAX),
+                (u128::MAX, u128::MAX),
+                (0xffff_ffff_ffff_ffffu128, 0xffff_ffff_ffff_ffffu128),
+                (1u128 << 64, 1u128 << 63),
+                (
+                    0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128,
+                    0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0101u128,
+                ),
+                ((-1i128) as u128, (-42i128) as u128),
+                (
+                    0x8000_0000_0000_0000_8000_0000_0000_0001u128,
+                    0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffffu128,
+                ),
+            ];
+            for (a, b) in cases {
+                let (mut rhi, mut ohi) = (0u64, 0u64);
+                let rlo = ref_m.call(
+                    a as u64,
+                    (a >> 64) as u64,
+                    b as u64,
+                    (b >> 64) as u64,
+                    &mut rhi,
+                );
+                let olo = obf_m.call(
+                    a as u64,
+                    (a >> 64) as u64,
+                    b as u64,
+                    (b >> 64) as u64,
+                    &mut ohi,
+                );
+                let expected =
+                    a.wrapping_mul(b).wrapping_add(a) ^ 12345678901234567890123456789u128;
+                let got = (u128::from(ohi) << 64) | u128::from(olo);
+                let ref_got = (u128::from(rhi) << 64) | u128::from(rlo);
+                assert_eq!(ref_got, expected);
+                assert_eq!(got, expected, "i128 mul ABI mismatch for ({a:#x}, {b:#x})");
+            }
+
+            type WidenFn = unsafe extern "C" fn(u64, u64, i32, *mut u64) -> u64;
+            let ref_w = plain_eng
+                .get_function::<WidenFn>("call_widen_loop")
+                .unwrap();
+            let obf_w = obf_eng.get_function::<WidenFn>("call_widen_loop").unwrap();
+            for (x, y, n) in [
+                (u64::MAX, u64::MAX, 0i32),
+                (u64::MAX, u64::MAX, 4),
+                (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 7),
+            ] {
+                let (mut rhi, mut ohi) = (0u64, 0u64);
+                let rlo = ref_w.call(x, y, n, &mut rhi);
+                let olo = obf_w.call(x, y, n, &mut ohi);
+                assert_eq!(
+                    (olo, ohi),
+                    (rlo, rhi),
+                    "i128 widen loop mismatch for ({x:#x}, {y:#x}, {n})"
+                );
+            }
+        }
+
+        // Cross-target object lowering across Linux x86_64, Linux ARM64, and Windows MSVC.
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                8,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 2, "{triple_str}");
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
 }
