@@ -11439,7 +11439,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
             ++Barriers;
     Before = RawBefore - Barriers;
   }
-  if (Before < 4 || Before > MaxInsts)
+  const uint64_t MinInsts = F->hasFnAttribute("lyra.vm.force") ? 1u : 4u;
+  if (Before < MinInsts || Before > MaxInsts)
     return Skip(InstructionBudget);
   unsigned Transformed = 0;
   for (const Function &Other : *F->getParent())
@@ -11969,7 +11970,8 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
             ++Barriers;
     Before = RawBefore - Barriers;
   }
-  if (Before < 4 || Before > MaxInsts)
+  const uint64_t MinInsts = F.hasFnAttribute("lyra.vm.force") ? 1u : 4u;
+  if (Before < MinInsts || Before > MaxInsts)
     return InstructionBudget;
 
   SmallPtrSet<BasicBlock *, 32> Reachable;

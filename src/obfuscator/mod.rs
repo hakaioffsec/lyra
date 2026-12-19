@@ -45,6 +45,8 @@ pub mod virtualization;
 use anyhow::Result;
 use inkwell::context::Context;
 use inkwell::module::Module;
+use llvm_sys::prelude::LLVMValueRef;
+use std::collections::{HashMap, HashSet};
 
 pub struct Obfuscator<'ctx> {
     pub context: &'ctx Context,
@@ -104,6 +106,32 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_virtualization_with_forced(
+        &mut self,
+        superinstructions: bool,
+        handler_diversify: bool,
+        keyed_bytecode: bool,
+        handler_nonlinear: bool,
+        opaque_dispatch: bool,
+        skip_loops: bool,
+        max_functions: usize,
+        forced_vm: &HashSet<LLVMValueRef>,
+    ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
+        virtualization::apply_with_forced(
+            self.context,
+            &mut self.module,
+            superinstructions,
+            handler_diversify,
+            keyed_bytecode,
+            handler_nonlinear,
+            opaque_dispatch,
+            skip_loops,
+            max_functions,
+            forced_vm,
+        )
+    }
+
     pub fn apply_function_clone(&mut self) -> Result<()> {
         function_clone::apply(self.context, &mut self.module)?;
         Ok(())
@@ -142,6 +170,14 @@ impl<'ctx> Obfuscator<'ctx> {
             distributed,
         )?;
         Ok(())
+    }
+
+    pub(crate) fn apply_control_flow_flatten_with_report(
+        &mut self,
+        keyed: bool,
+        distributed: bool,
+    ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
+        control_flow_flatten::apply_with_report(self.context, &mut self.module, keyed, distributed)
     }
 
     pub fn apply_shuffle_blocks(&mut self, layout: bool) -> Result<()> {

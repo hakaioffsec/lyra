@@ -304,7 +304,7 @@ struct Stats {
 
 #[allow(clippy::too_many_arguments)]
 pub fn apply<'ctx>(
-    _context: &'ctx Context,
+    context: &'ctx Context,
     module: &mut Module<'ctx>,
     superinstructions: bool,
     handler_diversify: bool,
@@ -314,6 +314,38 @@ pub fn apply<'ctx>(
     skip_loops: bool,
     max_functions: usize,
 ) -> Result<()> {
+    let _ = apply_with_forced(
+        context,
+        module,
+        superinstructions,
+        handler_diversify,
+        keyed_bytecode,
+        handler_nonlinear,
+        opaque_dispatch,
+        skip_loops,
+        max_functions,
+        &HashSet::new(),
+    )?;
+    Ok(())
+}
+
+/// Apply VM virtualization, prioritizing any functions in `forced_vm` ahead of
+/// auto-selected candidates (and permitting 1–3 instruction forced functions
+/// via a temporary `lyra.vm.force` attribute stripped on drop). Returns the
+/// per-function outcome (`None` = virtualized, `Some(reason)` = skipped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_with_forced<'ctx>(
+    _context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    superinstructions: bool,
+    handler_diversify: bool,
+    keyed_bytecode: bool,
+    handler_nonlinear: bool,
+    opaque_dispatch: bool,
+    skip_loops: bool,
+    max_functions: usize,
+    forced_vm: &HashSet<LLVMValueRef>,
+) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
     ensure!(
         (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&max_functions),
         "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT}"
@@ -325,7 +357,8 @@ pub fn apply<'ctx>(
         module.get_source_file_name().to_str().unwrap_or(""),
     );
     let mut counts = coverage::enabled().then(Counts::default);
-    let result = transform_with_budget(
+    let mut outcomes = HashMap::new();
+    let result = transform_with_budget_and_forced(
         module,
         &mut rng,
         counts.as_mut(),
@@ -336,6 +369,8 @@ pub fn apply<'ctx>(
         opaque_dispatch,
         skip_loops,
         max_functions,
+        forced_vm,
+        Some(&mut outcomes),
     );
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -406,7 +441,7 @@ pub fn apply<'ctx>(
             stats.skipped_loop_functions
         );
     }
-    Ok(())
+    Ok(outcomes)
 }
 
 #[cfg(test)]
@@ -581,9 +616,17 @@ fn function_priority_score(function: &FunctionValue<'_>, max_insts: u64) -> u64 
         }
     }
 
+    let min_insts = if function
+        .get_string_attribute(AttributeLoc::Function, crate::annotations::FORCE_VM_ATTR)
+        .is_some()
+    {
+        1
+    } else {
+        4
+    };
     if bb_count == 0
         || bb_count > 32
-        || !(4..=max_insts).contains(&inst_count)
+        || !(min_insts..=max_insts).contains(&inst_count)
         || (ignore_inline_asm_barriers && raw_inst_count > max_insts * 2)
     {
         return 0;
@@ -671,8 +714,38 @@ fn transform_with_all_options(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transform_with_budget(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+    superinstructions: bool,
+    handler_diversify: bool,
+    keyed_bytecode: bool,
+    handler_nonlinear: bool,
+    opaque_dispatch: bool,
+    skip_loops: bool,
+    max_functions: usize,
+) -> Result<Stats> {
+    transform_with_budget_and_forced(
+        module,
+        rng,
+        counts,
+        superinstructions,
+        handler_diversify,
+        keyed_bytecode,
+        handler_nonlinear,
+        opaque_dispatch,
+        skip_loops,
+        max_functions,
+        &HashSet::new(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_with_budget_and_forced(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
@@ -683,23 +756,28 @@ fn transform_with_budget(
     opaque_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
+    forced_vm: &HashSet<LLVMValueRef>,
+    mut outcomes: Option<&mut HashMap<LLVMValueRef, Option<&'static str>>>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
+    let _force_guard = crate::annotations::ForceVmGuard::apply(module, forced_vm);
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
     let loop_hot_fns = if skip_loops {
         collect_loop_hot_functions(module)?
     } else {
         HashSet::new()
     };
-    // Prioritize eligible defined functions by deterministic structural
-    // complexity (breaking ties by original module order) before applying the
-    // bounded MAX_FUNCTIONS = 4 cap. Excluded functions are recorded first so
-    // exclusion statistics stay independent of priority ordering.
-    let mut candidates: Vec<(u64, usize, FunctionValue<'_>)> = Vec::new();
+    // Prioritize eligible defined functions: explicitly forced-VM functions
+    // always run ahead of auto-selected candidates, then by deterministic
+    // structural complexity (breaking ties by original module order) before
+    // applying the bounded per-module cap. Excluded functions are recorded
+    // first so exclusion statistics stay independent of priority ordering.
+    let mut candidates: Vec<(bool, u64, usize, FunctionValue<'_>)> = Vec::new();
     for (orig_idx, function) in module.get_functions().enumerate() {
         if function.count_basic_blocks() == 0 {
             continue;
         }
+        let fn_ref = function.as_value_ref();
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
@@ -709,24 +787,42 @@ fn transform_with_budget(
             if let Some(counts) = counts.as_deref_mut() {
                 counts.skip("function_exclusion", 1);
             }
+            if let Some(out) = outcomes.as_deref_mut() {
+                out.insert(fn_ref, Some("function_exclusion"));
+            }
             continue;
         }
-        if skip_loops && loop_hot_fns.contains(&function.as_value_ref()) {
+        if skip_loops && loop_hot_fns.contains(&fn_ref) {
             total.skipped_loop_functions += 1;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.skip("loop_function", 1);
             }
+            if let Some(out) = outcomes.as_deref_mut() {
+                out.insert(fn_ref, Some("loop_function"));
+            }
             continue;
         }
         let max_insts = if opaque_dispatch { 512 } else { 128 };
+        let is_forced = forced_vm.contains(&fn_ref);
         let score = function_priority_score(&function, max_insts);
-        candidates.push((score, orig_idx, function));
+        candidates.push((is_forced, score, orig_idx, function));
     }
-    if opaque_dispatch {
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if opaque_dispatch || !forced_vm.is_empty() {
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| {
+                    if opaque_dispatch {
+                        b.1.cmp(&a.1)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.2.cmp(&b.2))
+        });
     }
 
-    for (_, _, function) in candidates {
+    for (_, _, _, function) in candidates {
+        let fn_ref = function.as_value_ref();
         let skip = if total.functions == max_functions {
             Some("module_budget")
         } else {
@@ -889,10 +985,14 @@ fn transform_with_budget(
                 None
             }
         };
+        if let Some(out) = outcomes.as_deref_mut() {
+            out.insert(fn_ref, skip);
+        }
         if let (Some(reason), Some(counts)) = (skip, counts.as_deref_mut()) {
             counts.skip(reason, 1);
         }
     }
+    drop(_force_guard);
     module
         .verify()
         .map_err(|error| anyhow::anyhow!("virtualize verification failed: {error}"))?;

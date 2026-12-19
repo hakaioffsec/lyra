@@ -3247,6 +3247,41 @@ establishes source-reuse clearance for external files.
     native. Hot-loop throughput under `preset-vm-hardened` remains intentionally
     unbounded on loop-heavy libraries (use `preset-balanced-vm` or v2 profiles
     from `lyra inspect` for latency-sensitive workloads).
+- **Tier 40 — Function-level source annotations (`crates/lyra-macros`, `include/lyra.h`, and zero-trace IR annotation engine):**
+  - Added zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate
+    `crates/lyra-macros` (`#[lyra::vm]`, `#[lyra::vm(hardened|balanced|basic, strict)]`,
+    `#[lyra::no_obfuscate]`, `#[lyra::obfuscate(preset = "...", passes = [...], vm_max_functions = N, strict)]`,
+    and composable pass shorthands `#[lyra::flatten]`, `#[lyra::mba]`,
+    `#[lyra::mba_nonlinear]`, `#[lyra::constant_blind]`,
+    `#[lyra::opaque_predicates]`, `#[lyra::block_outline]`,
+    `#[lyra::block_duplicate]`, `#[lyra::indirect_branch]`,
+    `#[lyra::indirect_call]`, `#[lyra::shuffle_blocks]`,
+    `#[lyra::opaque_symbols]`) plus single-file C/C++ companion header
+    `include/lyra.h` (`LYRA_VM*`, `LYRA_NO_OBFUSCATE`, `LYRA_OBFUSCATE(...)`,
+    and pass shorthands).
+  - Implemented unified zero-trace IR extractor and scrubber
+    (`src/annotations.rs` + `src/annotations.cpp`): parses and erases Rust
+    comment-only `core::arch::asm!("/* lyra.attr:... */", options(nomem, nostack, preserves_flags))`
+    markers (0 machine bytes in plain `cargo build`/`cargo test`) and Clang
+    `@llvm.global.annotations` `"lyra:..."` entries (preserving unrelated user
+    annotations and removing dead `llvm.metadata` globals) before any pass runs.
+  - Integrated forced-VM prioritization into `src/ir.rs`, `src/inspect.rs`,
+    `src/obfuscator/virtualization.rs`, and `src/obfuscator/virtualization.cpp`
+    (bypasses `--vm-skip-loops`, allows 1–3 instruction explicitly annotated
+    functions via RAII-guarded temporary `lyra.vm.force`, auto-scales module VM
+    budget up to the hard cap of 16, fails closed with stderr warning by
+    default, and hard-errors under per-function `strict` or CLI
+    `--strict-annotations`).
+  - Documented full API, precedence, and limits in
+    [docs/annotations.md](docs/annotations.md) and verified with `lyra-macros`
+    compile-pass + 9 compile-fail tests, 6 `lyra-ir` annotation/inspect unit
+    tests, and native Cargo + Clang smoke tests (`policy/rust-function-macros`
+    and `policy/clang-lyra-h-macros` in `scripts/function_policy_smoke.py`).
+  - *Evidence limits:* Source annotations never override ABI, unwinding, or IR
+    safety contracts (EH, FP, variadic definitions, real inline asm, and >16 VM
+    functions still fail closed). Rust `const fn`, `async fn`, body-less
+    declarations, `#[inline(always)]`, and `#![forbid(unsafe_code)]` crates are
+    unsupported for `lyra-macros` (use v2 JSON profiles for `#![forbid(unsafe_code)]`).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

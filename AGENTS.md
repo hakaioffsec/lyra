@@ -23,6 +23,7 @@ programs against LLM-led analysis while preserving practical performance.
 - `src/doctor.rs`: `lyra doctor` environment, sibling-binary, schema-4 SDK receipt, full-LTO LLD, and Rust toolchain diagnostics.
 - `src/inspect.rs`: `lyra inspect` IR, single-TU Clang, project-wide Cargo (`--project`), and `compile_commands.json` (`--compile-commands`) linkage-name, loop/EH/VM eligibility, cost/skip-reason inspection, and unified validated starter v2 profile generation.
 - `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
+- `src/annotations.rs`, `src/annotations.cpp`, `crates/lyra-macros/`, `include/lyra.h`: zero-trace source-level function annotation extraction/scrubbing, zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate (`#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, pass shorthands), C/C++ `lyra.h` macros, forced VM prioritization, and `--strict-annotations`.
 - `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.

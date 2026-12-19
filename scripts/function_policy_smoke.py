@@ -525,6 +525,289 @@ class PolicySuite:
                 f"unexpected compile-commands recommendations: {recs}")
         require(starter.is_file(), "lyra inspect --compile-commands did not emit starter v2 profile")
 
+    def rust_function_macros(self, directory):
+        macros_path = (ROOT / "crates" / "lyra-macros").resolve().as_posix()
+        proj = directory / "macro-app"
+        (proj / "src").mkdir(parents=True)
+        (proj / "Cargo.toml").write_text(
+            f'[package]\nname = "macro_probe"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            f'[workspace]\n\n[dependencies]\nlyra-macros = {{ path = "{macros_path}" }}\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "main.rs").write_text(
+            """use lyra_macros as lyra;
+use std::hint::black_box;
+
+#[lyra::vm(strict)]
+#[no_mangle]
+pub extern "C" fn macro_forced_small(x: u32) -> bool {
+    x == 0x1234_5678
+}
+
+#[lyra::vm(strict)]
+#[no_mangle]
+pub extern "C" fn macro_forced_loop(n: u32, seed: u32) -> u32 {
+    let mut acc = seed;
+    let mut i = 0u32;
+    while i < n {
+        acc = (acc ^ 0x1234_5678).wrapping_add(i.wrapping_mul(17));
+        i += 1;
+    }
+    acc
+}
+
+#[lyra::no_obfuscate]
+#[no_mangle]
+pub extern "C" fn macro_opted_out(x: u32) -> u32 {
+    (x ^ 0x55aa_1234).wrapping_add(9)
+}
+
+#[lyra::flatten]
+#[lyra::mba(nonlinear)]
+#[no_mangle]
+pub extern "C" fn macro_stacked(a: u32, b: u32) -> u32 {
+    if (a ^ b) & 1 != 0 {
+        a.wrapping_add(b ^ 0x1357_9bdf)
+    } else {
+        a.wrapping_sub(b ^ 0x2468_ace0)
+    }
+}
+
+fn main() {
+    let r0 = u32::from(macro_forced_small(black_box(0x1234_5678)))
+        ^ (u32::from(macro_forced_small(black_box(0x1234_5679))) << 1);
+    let r1 = macro_forced_loop(black_box(16), black_box(0x9e37_79b9));
+    let r2 = macro_opted_out(black_box(0x2244_6688));
+    let r3 = macro_stacked(black_box(0x1111_2223), black_box(0x3333_4444))
+        ^ macro_stacked(black_box(0x1111_2222), black_box(0x3333_4444));
+    println!("macros: ok {:08x} {:08x} {:08x} {:08x}", r0, r1, r2, r3);
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Plain cargo build + oracle execution (zero runtime overhead without Lyra).
+        plain_target = directory / "plain-target"
+        self.run(
+            directory, "plain-cargo-build",
+            ["cargo", "build", "--release", "--target", self.runner.target,
+             "--target-dir", plain_target],
+            cwd=proj,
+        )
+        plain_bin = plain_target / self.runner.target / "release" / ("macro_probe" + EXE)
+        expected_out, plain_err = self.run(directory, "plain-run", [plain_bin], capture=True)
+        expected_out = expected_out.replace(b"\r\n", b"\n")
+        require(expected_out.startswith(b"macros: ok ") and not plain_err,
+                f"plain macro oracle failed: out={expected_out!r} err={plain_err!r}")
+
+        # 2. `lyra inspect --project` reports annotations and eligibility cleanly.
+        insp_out, insp_err = self.run(
+            directory, "inspect-macros",
+            [self.runner.lyra, "inspect", "--project", proj, "--target", self.runner.target, "--json"],
+            capture=True,
+        )
+        require(not insp_err, f"unexpected stderr from lyra inspect on macro crate: {insp_err!r}")
+        report = json.loads(insp_out.decode("utf-8"))
+        require(report["summary"]["annotated_functions"] >= 4,
+                f"expected >=4 annotated functions in inspect summary: {report['summary']}")
+        by_name = {row["name"]: row for row in report["functions"]}
+        require("macro_forced_small" in by_name and by_name["macro_forced_small"]["vm_hardened_eligible"],
+                f"expected macro_forced_small eligible in inspect: {by_name.get('macro_forced_small')}")
+        require(by_name["macro_forced_small"].get("annotations") == ["vm,strict"],
+                f"unexpected annotations on macro_forced_small: {by_name['macro_forced_small']}")
+        require(by_name["macro_opted_out"]["has_no_obfuscate"],
+                f"expected macro_opted_out marked no_obfuscate: {by_name['macro_opted_out']}")
+
+        # 3. `lyra --preset balanced-vm`: forced small + loop functions BOTH virtualize,
+        #    markers are stripped, and opted-out body stays untouched.
+        art_bvm = directory / ("macro-bvm" + EXE)
+        self.run(
+            directory, "lyra-balanced-vm",
+            [self.runner.lyra, "--project", proj, "--target", self.runner.target,
+             "--preset", "balanced-vm", "--seed", "42", "--keep-temps", "--output", art_bvm],
+            cwd=proj,
+        )
+        obf_irs = list((directory / "tmp").rglob("macro_probe.obf.ll"))
+        require(len(obf_irs) == 1, f"expected unique macro_probe.obf.ll, got {obf_irs}")
+        obf_ir = obf_irs[0].read_text(encoding="utf-8", errors="replace")
+        require("lyra.attr:" not in obf_ir and "lyra.vm.force" not in obf_ir,
+                "annotation or temporary VM force markers leaked into transformed IR")
+        after_fns = functions(obf_ir)
+        for vm_fn in ("macro_forced_small", "macro_forced_loop"):
+            require(vm_fn in after_fns, f"missing {vm_fn} in transformed IR")
+            # Check function attribute group carries "lyra.vm".
+            header = after_fns[vm_fn][0]
+            attr_ref = re.search(r'#(\d+)\b', header)
+            require(attr_ref is not None, f"missing attribute ref on {vm_fn}: {header}")
+            attr_def = re.search(r'^attributes #' + attr_ref.group(1) + r' = \{[^\n]*\}', obf_ir, re.M)
+            require(attr_def is not None and '"lyra.vm"' in attr_def.group(0),
+                    f"{vm_fn} was not virtualized: {attr_def.group(0) if attr_def else None}")
+        require(b"lyra.attr:" not in art_bvm.read_bytes(),
+                "annotation marker string leaked into final Rust binary")
+        bvm_out, bvm_err = self.run(directory, "run-bvm", [art_bvm], capture=True)
+        require(bvm_out.replace(b"\r\n", b"\n") == expected_out and not bvm_err,
+                f"macro balanced-vm oracle mismatch: {bvm_out!r} != {expected_out!r}")
+
+        # 4. No-CLI-pass run: source macros alone drive obfuscation.
+        art_only = directory / ("macro-only" + EXE)
+        self.run(
+            directory, "lyra-annotations-only",
+            [self.runner.lyra, "--project", proj, "--target", self.runner.target,
+             "--seed", "42", "--output", art_only],
+            cwd=proj,
+        )
+        only_out, only_err = self.run(directory, "run-only", [art_only], capture=True)
+        require(only_out.replace(b"\r\n", b"\n") == expected_out and not only_err,
+                f"annotations-only oracle mismatch: {only_out!r} != {expected_out!r}")
+
+        # 5. Strict failure check on unsupported floating-point #[lyra::vm(strict)].
+        fail_proj = directory / "macro-strict-fail"
+        (fail_proj / "src").mkdir(parents=True)
+        (fail_proj / "Cargo.toml").write_text(
+            f'[package]\nname = "macro_strict_fail"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            f'[workspace]\n\n[dependencies]\nlyra-macros = {{ path = "{macros_path}" }}\n',
+            encoding="utf-8",
+        )
+        (fail_proj / "src" / "main.rs").write_text(
+            """use lyra_macros as lyra;
+use std::hint::black_box;
+
+#[lyra::vm(strict)]
+#[no_mangle]
+pub extern "C" fn unsupported_fp_vm(x: f64) -> f64 {
+    x * 1.5 + 2.25
+}
+
+fn main() {
+    println!("{}", unsupported_fp_vm(black_box(3.0)));
+}
+""",
+            encoding="utf-8",
+        )
+        fail_out = directory / ("macro-strict-fail" + EXE)
+        _, fail_err = self.run(
+            directory, "strict-fail",
+            [self.runner.lyra, "--project", fail_proj, "--target", self.runner.target,
+             "--seed", "42", "--output", fail_out],
+            cwd=fail_proj, expected_codes=(1, 101), capture=True,
+        )
+        require(b"strict annotation" in fail_err and b"unsupported_fp_vm" in fail_err,
+                f"expected strict annotation failure diagnostic, got: {fail_err!r}")
+
+    def clang_lyra_h_macros(self, directory):
+        driver = self.runner.llvm_bin / ("clang" + EXE)
+        toolchain = self.runner.import_toolchain(directory)
+        inc_dir = ROOT / "include"
+        src = directory / "lyra_h_probe.c"
+        src.write_text(
+            """#include <stdint.h>
+#include <stdio.h>
+#include "lyra.h"
+
+LYRA_VM_STRICT
+uint32_t c_small_vm(uint32_t x) {
+    return (x == 0x12345678u) ? 1u : 0u;
+}
+
+LYRA_VM_HARDENED_STRICT
+uint32_t c_loop_vm(uint32_t n, uint32_t seed) {
+    uint32_t acc = seed;
+    for (uint32_t i = 0; i < n; ++i) {
+        acc = (acc ^ 0x12345678u) + i * 17u;
+    }
+    return acc;
+}
+
+LYRA_NO_OBFUSCATE
+uint32_t c_opted_out(uint32_t x) {
+    return (x ^ 0x55aa1234u) + 9u;
+}
+
+LYRA_FLATTEN
+LYRA_MBA_NONLINEAR
+uint32_t c_stacked(uint32_t a, uint32_t b) {
+    if ((a ^ b) & 1u) {
+        return a + (b ^ 0x13579bdfu);
+    }
+    return a - (b ^ 0x2468ace0u);
+}
+
+int main(void) {
+    volatile uint32_t k0 = 0x12345678u, k1 = 0x12345679u, n = 16u, s = 0x9e3779b9u;
+    volatile uint32_t o = 0x22446688u, a = 0x11112223u, b = 0x33334444u;
+    uint32_t r0 = c_small_vm(k0) ^ (c_small_vm(k1) << 1);
+    uint32_t r1 = c_loop_vm(n, s);
+    uint32_t r2 = c_opted_out(o);
+    uint32_t r3 = c_stacked(a, b) ^ c_stacked(a - 1u, b);
+    printf("lyra.h: ok %08x %08x %08x %08x\\n", r0, r1, r2, r3);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Inspect C file with lyra.h annotations cleanly.
+        ghost_obj = directory / "ghost.o"
+        insp_out, insp_err = self.run(
+            directory, "inspect-c-macros",
+            [self.runner.lyra, "inspect", "--json", "--",
+             driver, *toolchain, f"-I{inc_dir}", "-O2", "-c", src, "-o", ghost_obj],
+            capture=True,
+        )
+        require(not insp_err and not ghost_obj.exists(),
+                f"lyra inspect -- clang failed or created ghost.o: {insp_err!r}")
+        report = json.loads(insp_out.decode("utf-8"))
+        require(report["summary"]["annotated_functions"] == 4,
+                f"expected 4 annotated C functions, got: {report['summary']}")
+        by_name = {row["name"]: row for row in report["functions"]}
+        require(by_name["c_small_vm"]["vm_hardened_eligible"]
+                and by_name["c_opted_out"]["has_no_obfuscate"],
+                f"unexpected C inspect rows: {by_name}")
+
+        # 2. Plain build + oracle run.
+        plain_obj = directory / "plain.o"
+        plain_bin = directory / ("plain" + EXE)
+        self.run(directory, "plain-compile", [driver, *toolchain, f"-I{inc_dir}", "-O2", "-c", src, "-o", plain_obj])
+        self.run(directory, "plain-link", [driver, *toolchain, plain_obj, "-o", plain_bin])
+        expected_out, plain_err = self.run(directory, "plain-run", [plain_bin], capture=True)
+        expected_out = expected_out.replace(b"\r\n", b"\n")
+        require(expected_out.startswith(b"lyra.h: ok ") and not plain_err,
+                f"plain C lyra.h oracle failed: {expected_out!r} {plain_err!r}")
+
+        # 3. `lyra cc` with NO CLI pass flags: lyra.h annotations drive VM/flatten/MBA.
+        obf_obj = directory / "obf.o"
+        obf_bin = directory / ("obf" + EXE)
+        self.run(
+            directory, "lyra-cc-compile",
+            [self.runner.lyra, "cc", "--seed", "42", "--",
+             driver, *toolchain, f"-I{inc_dir}", "-O2", "-c", src, "-o", obf_obj],
+        )
+        obf_bytes = obf_obj.read_bytes()
+        require(b"lyra:vm" not in obf_bytes and b"lyra:no_obfuscate" not in obf_bytes,
+                "lyra.h annotation strings leaked into compiled object")
+        require(len(obf_bytes) > len(plain_obj.read_bytes()) + 512,
+                "expected VM/flattening code growth in lyra.h annotated object")
+        self.run(directory, "lyra-cc-link", [driver, *toolchain, obf_obj, "-o", obf_bin])
+        obf_out, obf_err = self.run(directory, "obf-run", [obf_bin], capture=True)
+        require(obf_out.replace(b"\r\n", b"\n") == expected_out and not obf_err,
+                f"lyra.h native oracle mismatch: {obf_out!r} != {expected_out!r}")
+
+        # 4. Strict failure check on unsupported floating-point LYRA_VM function.
+        bad_src = directory / "bad_fp.c"
+        bad_src.write_text(
+            '#include "lyra.h"\nLYRA_VM double bad_fp(double x) { return x * 1.5 + 2.0; }\n',
+            encoding="utf-8",
+        )
+        bad_obj = directory / "bad_fp.o"
+        _, bad_err = self.run(
+            directory, "lyra-cc-strict-fail",
+            [self.runner.lyra, "cc", "--strict-annotations", "--seed", "42", "--",
+             driver, *toolchain, f"-I{inc_dir}", "-O2", "-c", bad_src, "-o", bad_obj],
+            expected_codes=(1, 2), capture=True,
+        )
+        require(b"strict annotation" in bad_err and b"bad_fp" in bad_err,
+                f"expected strict annotation failure on bad_fp, got: {bad_err!r}")
+
 
 def run_suite(runner):
     from ci_smoke import ADVANCED_FLAGS
@@ -559,6 +842,8 @@ def run_suite(runner):
     runner.case("policy/inspect-ir-and-clang", suite.inspect_ir_and_clang)
     runner.case("policy/inspect-cargo-project", suite.inspect_cargo_project)
     runner.case("policy/inspect-compile-commands", suite.inspect_compile_commands)
+    runner.case("policy/rust-function-macros", suite.rust_function_macros)
+    runner.case("policy/clang-lyra-h-macros", suite.clang_lyra_h_macros)
 
 
 def main():
