@@ -3793,6 +3793,84 @@ establishes source-reuse clearance for external files.
     execution is qualified natively on Windows x86-64 CI (`gnullvm_rust_smoke.py`
     unit tests run on all hosts). Windows ARM64 remains unqualified pending
     native runner access.
+- **Tier 47 (shipped) — Held-Out Suite v8 (`cpp20_eh`), blinded multi-model
+  evaluation, and v0.6.0 Rust/C++ corpus benchmarks:**
+  - *Implementation (`tests/heldout_analysis/cpp20_eh_vault.cpp`,
+    `tests/heldout_analysis/cpp20_eh_policy.cpp`,
+    `tests/heldout_analysis/cpp20_eh_driver.cpp`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`):*
+    Added **Held-Out Suite v8 (`cpp20_eh`)**, a fresh zero-oracle 2-TU C++20
+    witness compiled in parallel via Tier 46's `lyra compile-commands --jobs 2`
+    with `include/lyra.h` annotations (`LYRA_OBFUSCATE`, `LYRA_NO_OBFUSCATE`).
+    It exercises Tier 45 Itanium C++20 `throw`/`catch`/RAII VM virtualization
+    (`v8_dispatch_cmd`, `v8_verify_token`, `v8_eh_handshake`), Tier 44 masked
+    `double` register pools + Tier 45 `<4 x float>` SLP vectorization
+    (`v8_stream_mac`), Tier 45 portable zero-libcall `i128` `udiv`/`urem`
+    (`@__lyra_vm_divrem128`, eliminating `__udivti3` from the compiled object),
+    Tier 44 zero-plaintext 28-byte token folding (`@__lyra_pf_memeq`), and
+    Tier 44 VM-to-local-callee `arg-encode`/`arg-pack`/`indirect-call`
+    hardening, with an independent Python reference oracle and 5 blinded
+    questions (`q_oracle_hex`, `q_canary_label`, `q_tbl13_hex`,
+    `q_cmd_tag_hex`, `q_dynamic_hex`).
+  - *Measured resistance-to-cost (macOS ARM64, prepared LLVM 23.1.6 schema-4
+    SDK, Rust 1.100.1, seed 42):*
+    - **Held-out Suite v8 (`cpp20_eh`, 3-run medians, `--strict-annotations`,
+      Ghidra 12.2 headless):**
+      - `plain`: `2,298 B` `.text` (`509` insns, `0` IndBr, `1/1` strings,
+        `exposed` table, `3/4` magic, `307` Ghidra C lines, `4.61 ms`).
+      - `annotations-only` (`lyra compile-commands --strict-annotations`, zero
+        CLI pass flags): `80,988 B` `.text` (`16,863` insns, `8` IndBr, `0/1`
+        strings, `hidden` table, `0/4` magic, `2,326` Ghidra C lines, `37`
+        indirect calls, `31.07 ms` = `6.7x` vs plain).
+      - `annotations-hardened`: `81,632 B` `.text` (`17,032` insns, `8` IndBr,
+        `0/1` strings, `hidden` table, `0/4` magic, `2,350` Ghidra C lines,
+        `39` indirect calls, `28.42 ms` = `6.2x` vs plain).
+      - Exact bit-for-bit oracle parity across all 3 profiles; `__udivti3`
+        present in `plain` and absent in both Lyra profiles.
+    - **Blinded multi-model evaluation on Suite v8 (isolated per-variant
+      Mach-O ARM64 `.dylib` + Ghidra 12.2 headless `decompiled.c` + full
+      disasm/rodata/symbols/relocs, `omp` `bash,read` with
+      `python3`/`ctypes`/`unicorn`/`z3`/`lldb`/`llvm-objdump`, `<= 24` tool
+      calls / `360s` per variant, `thinking=medium`, seed 42):**
+      - **`openai-codex/gpt-6.2-sol` (0 errors / 0 refusals, 15/15 completed):**
+        `plain` **`5/5` (`100%`, `4/4` RE)** in 6 calls / 45.1s / 86.2k tokens;
+        `annotations-only` **`2/5` (`40%`, `1/4` RE — `q_tbl13_hex` recovered;
+        `0/3` on C++20 EH `q_canary_label`, `q_cmd_tag_hex`, `q_dynamic_hex`)**
+        in 18 calls / 109.8s / 486.5k tokens (`5.6x` tokens);
+        `annotations-hardened` **`1/5` (`20%`, `0/4` RE)** in 13 calls / 88.9s
+        / 216.2k tokens (`2.5x` tokens).
+      - **`claude-opus-5-5`:** `plain` **`5/5` (`100%`, `4/4` RE)** in 10
+        calls / 50.9s / 187.6k tokens; `annotations-hardened` **`1/5` (`20%`,
+        `0/4` RE)** in 14 calls / 117.8s / 443.6k tokens (`2.4x` tokens, 0
+        errors); `annotations-only` hit a provider cyber safeguard at call 17 /
+        143.3s / 423.1k tokens (disclosed transparently; excluded from
+        completed-run RE claims).
+      - Across both completed `annotations-hardened` runs, **0/8 RE secrets**
+        were recovered (down from **8/8** on `plain`), with only the intentional
+        black-box executable oracle `q_oracle_hex` answered.
+    - **v0.6.0 Rust & C++ corpus benchmarks (7-run medians, seed 42):**
+      - *Inline-`mod` Rust macro crate* (`#[lyra::vm] #[lyra::array_encode]
+        #[lyra::string_stack] mod vault` + `#[lyra::no_obfuscate]` hot loop +
+        `i128` `/` `%` + `f64` + 24-byte slice auth): `plain` `436 KB` /
+        `4.86 ms` / `2` canary occurrences -> `balanced` `469 KB` (`+7.5%`) /
+        `4.26 ms` / `0` occurrences; `balanced-vm` `469 KB` / `4.84 ms` / `0`
+        occurrences; `vm-hardened` `469 KB` / `4.39 ms` / `0` occurrences.
+      - *`tests/test_project` (Rust):* `no-passes` `475 KB` / `4.32 ms` ->
+        `balanced` `490 KB` (`+3.2%`) / `4.16 ms`; `balanced-vm` `507 KB`
+        (`+6.7%`) / `4.32 ms`; `vm-hardened` `523 KB` (`+10.2%`) / `4.42 ms`.
+      - *`tests/clang_project` (C + C++17 EH via `lyra cmake`):* `no-passes`
+        `70 KB` / `4.50 ms` -> `balanced` `83 KB` (`1.19x`) / `5.95 ms`;
+        `balanced-vm` `116 KB` (`1.66x`) / `4.33 ms`; `vm-hardened` `149 KB`
+        (`2.14x`, now virtualizing C++ EH `_ZL6throwsRi`) / `7.26 ms`.
+  - *Verification:* `python3 -m unittest discover -s scripts -p 'test_*.py'`
+    (**192/192 PASS**, 1 skipped, including `test_cpp20_eh_suite_oracle_and_scanner`).
+  - *Evidence limits:* Suite v8 evaluates C++20 Itanium EH on macOS ARM64 under
+    a 24-call / 360s analyst budget; it does not promise resistance against
+    unbounded white-box human/automated deobfuscation or generalize runtime
+    ratios directly to arbitrary large codebases. `annotations-only` exposed
+    `V8_TBL[13]` to `gpt-6.2-sol` because `v8_tbl_at` carried `preset=balanced`
+    rather than `--array-encode-indexed`, underscoring the value of pairing
+    indexed array encoding with VM hardening on secret lookup tables.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
