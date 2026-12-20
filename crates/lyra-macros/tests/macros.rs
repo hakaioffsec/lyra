@@ -159,6 +159,90 @@ impl OptOutGroup {
     }
 }
 
+#[lyra::string_stack]
+fn stack_secret_len(idx: usize) -> u8 {
+    let bytes = b"LYRA_MACRO_STACK_SECRET_01234567";
+    bytes[idx % bytes.len()]
+}
+
+#[lyra::array_encode]
+#[lyra::string_stack(strict)]
+fn encoded_table_lookup(idx: usize) -> u32 {
+    static TBL: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+    TBL[idx & 3] ^ u32::from(b"LYRA_ARR_SECRET"[idx & 7])
+}
+
+#[lyra::array_encode(basic, strict)]
+fn basic_array_lookup(idx: usize) -> u32 {
+    static TBL: [u32; 4] = [10, 20, 30, 40];
+    TBL[idx & 3]
+}
+
+#[lyra::vm(hardened)]
+#[lyra::array_encode]
+mod inline_vault_mod {
+    #![allow(dead_code)]
+
+    use super::lyra;
+
+    pub const BIAS: u64 = 0x100 + 0x23;
+
+    pub struct Token(pub u64);
+
+    pub struct UnitMarker;
+
+    pub enum Mode {
+        Fast,
+        Strict,
+    }
+
+    pub trait Marker {}
+    impl Marker for UnitMarker {}
+
+    pub fn free_mix(x: u64, mode: Mode) -> u64 {
+        match mode {
+            Mode::Fast => x.wrapping_add(BIAS),
+            Mode::Strict => (x ^ BIAS).wrapping_mul(3),
+        }
+    }
+
+    #[lyra::no_obfuscate]
+    pub fn hot_passthrough(x: u64) -> u64 {
+        x.wrapping_add(1)
+    }
+
+    impl Token {
+        pub fn fold(&self, k: u64) -> u64 {
+            (self.0 ^ k).wrapping_add(BIAS)
+        }
+
+        #[lyra::no_obfuscate]
+        pub fn raw(&self) -> u64 {
+            self.0
+        }
+    }
+
+    pub mod nested {
+        pub fn leaf(v: u32) -> u32 {
+            v.wrapping_mul(7) ^ 0x5a5a
+        }
+    }
+}
+
+#[lyra::no_obfuscate]
+mod opt_out_mod {
+    use super::lyra;
+
+    pub fn plain_fn(x: u32) -> u32 {
+        x.wrapping_add(9)
+    }
+
+    #[lyra::vm]
+    pub fn opted_in_fn(x: u32) -> u32 {
+        (x ^ 0x1234).wrapping_mul(5)
+    }
+}
+
 #[test]
 fn all_macros_compile_without_warnings_and_preserve_semantics() {
     assert!(check_pin(0xdead_beef));
@@ -196,6 +280,24 @@ fn all_macros_compile_without_warnings_and_preserve_semantics() {
     let grp = OptOutGroup(19);
     assert_eq!(grp.plain_add(23), 42);
     assert_eq!(grp.guarded_mix(5), (19u32 ^ 5).wrapping_mul(0x45d9_f3b));
+    assert_eq!(stack_secret_len(0), b'L');
+    assert_eq!(encoded_table_lookup(1), 0x5566_7788u32 ^ u32::from(b'Y'));
+    assert_eq!(basic_array_lookup(2), 30);
+    assert_eq!(
+        inline_vault_mod::free_mix(10, inline_vault_mod::Mode::Fast),
+        10 + 0x123
+    );
+    assert_eq!(
+        inline_vault_mod::free_mix(10, inline_vault_mod::Mode::Strict),
+        (10 ^ 0x123) * 3
+    );
+    assert_eq!(inline_vault_mod::hot_passthrough(41), 42);
+    let tok = inline_vault_mod::Token(0x77);
+    assert_eq!(tok.fold(0x11), (0x77 ^ 0x11) + 0x123);
+    assert_eq!(tok.raw(), 0x77);
+    assert_eq!(inline_vault_mod::nested::leaf(3), 21 ^ 0x5a5a);
+    assert_eq!(opt_out_mod::plain_fn(1), 10);
+    assert_eq!(opt_out_mod::opted_in_fn(2), (2u32 ^ 0x1234).wrapping_mul(5));
 }
 
 #[test]
@@ -299,6 +401,31 @@ fn invalid_macro_usages_produce_clear_compile_errors() {
             "impl_inline_always_method_rejected",
             "struct S;\n#[lyra_macros::vm]\nimpl S { #[inline(always)] fn f(x: u32) -> u32 { x + 1 } }",
             "inline",
+        ),
+        (
+            "out_of_line_mod_rejected",
+            "#[lyra_macros::vm]\nmod external_mod;",
+            "out-of-line module",
+        ),
+        (
+            "nested_out_of_line_mod_rejected",
+            "#[lyra_macros::vm]\nmod outer { fn ok() -> u32 { 1 } mod missing_sub; }",
+            "out-of-line module",
+        ),
+        (
+            "empty_inline_mod_rejected",
+            "#[lyra_macros::vm]\nmod empty_mod { const K: u32 = 1; struct S; }",
+            "at least one function",
+        ),
+        (
+            "unknown_array_encode_mode",
+            "#[lyra_macros::array_encode(bogus)]\nfn f(x: u32) -> u32 { x + 1 }",
+            "unknown `#[lyra::array_encode]` option",
+        ),
+        (
+            "unknown_string_stack_arg",
+            "#[lyra_macros::string_stack(bogus)]\nfn f(x: u32) -> u32 { x + 1 }",
+            "unknown `#[lyra::string_stack]` option",
         ),
     ];
 

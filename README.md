@@ -1,6 +1,6 @@
 # Lyra
 
-Lyra is an LLVM IR obfuscator for Rust, C, and C++ that transforms compiled code without modifying application source. It supports Cargo, Clang, CMake, textual LLVM IR, and optional Windows PE post-link cleanup.
+Lyra is an LLVM IR obfuscator for Rust, C, and C++ that transforms compiled code without modifying application source. It supports Cargo, Clang, CMake, `compile_commands.json` replay, textual LLVM IR, and optional Windows PE post-link cleanup.
 
 Obfuscation raises analysis cost; it does not guarantee secrecy, universal analysis resistance, or detection evasion.
 
@@ -50,6 +50,13 @@ lyra --project ./my-app --output ./my-app-obf --preset balanced-vm --seed 42
 lyra cmake --source . --build build --preset balanced-vm --seed 42
 ```
 
+### C / C++ (`compile_commands.json` replay — Meson, Bazel, Bear, Ninja, CMake)
+
+```sh
+lyra compile-commands --database ./build/compile_commands.json \
+  --output-dir ./build-obf --preset balanced-vm --seed 42
+```
+
 ### C / C++ (single translation unit)
 
 ```sh
@@ -74,7 +81,7 @@ lyra inspect --compile-commands ./build/compile_commands.json --emit-profile sta
 
 ### Function-level source annotations (`lyra-macros` & `include/lyra.h`)
 
-Force VM virtualization, opt out hot loops, or assign per-function or `impl`-block passes directly in Rust or C/C++ with zero runtime overhead when building without Lyra (both `crates/lyra-macros` and `include/lyra.h` are dual-licensed `MIT OR Apache-2.0`):
+Force VM virtualization, opt out hot loops, or assign per-function, `impl`-block, or inline `mod` passes directly in Rust or C/C++ with zero runtime overhead when building without Lyra (both `crates/lyra-macros` and `include/lyra.h` are dual-licensed `MIT OR Apache-2.0`):
 
 ```rust
 use lyra_macros as lyra;
@@ -101,7 +108,7 @@ lyra pe --input .\app.exe --output .\app-clean.exe `
   --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
 ```
 
-All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect --help`, `lyra cc --help`, `lyra cmake --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
+All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect --help`, `lyra cc --help`, `lyra cmake --help`, `lyra compile-commands --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
 
 ## Presets
 
@@ -113,7 +120,7 @@ All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect
 | `max-advanced` | Full 18-pass non-import stack with linear `--mba-advanced`. |
 | `max-nonlinear` | Full 18-pass non-import stack with nonlinear polynomial `--mba-nonlinear`. |
 
-Presets work across Cargo, `lyra cc`, `lyra cmake`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`.
+Presets work across Cargo, `lyra cc`, `lyra cmake`, `lyra compile-commands`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`.
 
 ## Passes
 
@@ -156,7 +163,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 ## Platform support and verification
 
-Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64** (including static `aarch64-unknown-linux-musl` Rust/C smoke), **macOS ARM64**, and **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT Rust executable smoke and `gnullvm` UCRT / `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, and `lyra cmake` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
+Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64** (including static `aarch64-unknown-linux-musl` Rust/C smoke), **macOS ARM64**, and **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT Rust executable & `cdylib` smoke and `gnullvm` UCRT / `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, `lyra cmake`, and `lyra compile-commands` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
 
 Run the test and smoke suite locally from a checkout:
 

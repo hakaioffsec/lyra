@@ -7,6 +7,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 
 import package_release as pr
@@ -127,6 +128,44 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("IEEE-754", notes_v05)
         self.assertIn("include/lyra.h", notes_v05)
         self.assertIn("SHA256SUMS.txt", notes_v05)
+
+    def test_macros_version_parity_and_idempotent_publish_probe(self):
+        root_meta, macros_meta = pr.validate_version_parity()
+        self.assertEqual(root_meta["package_name"], "lyra-ir")
+        self.assertEqual(macros_meta["package_name"], "lyra-macros")
+        self.assertEqual(root_meta["version"], macros_meta["version"])
+        self.assertEqual(macros_meta["license"], "MIT OR Apache-2.0")
+
+        class FakeResp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body.encode("utf-8")
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.assertTrue(
+            pr.is_crate_version_published(
+                "lyra-macros",
+                "0.5.0",
+                opener=lambda req, timeout=30: FakeResp(200, '{"version":{"num":"0.5.0"}}'),
+            )
+        )
+        self.assertFalse(
+            pr.is_crate_version_published(
+                "lyra-macros",
+                "0.6.0",
+                opener=lambda req, timeout=30: (_ for _ in ()).throw(
+                    urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+                ),
+            )
+        )
 
 
 if __name__ == "__main__":

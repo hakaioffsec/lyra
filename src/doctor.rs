@@ -197,7 +197,10 @@ fn diagnose(
     // 7. CMake/Ninja availability (informational for `lyra cmake`)
     checks.push(check_cmake_ninja());
 
-    // 8. macOS SDKROOT check
+    // 8. C/C++ annotation header discovery (informational for `lyra cc`/`cmake`/`compile-commands`)
+    checks.push(check_c_header(current_exe));
+
+    // 9. macOS SDKROOT check
     #[cfg(target_os = "macos")]
     checks.push(check_macos_sdkroot());
 
@@ -652,6 +655,50 @@ fn check_cmake_ninja() -> CheckItem {
     }
 }
 
+fn locate_c_header(current_exe: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(bin_dir) = exe.parent() {
+            // Release bundle: <root>/lyra + <root>/include/lyra.h
+            candidates.push(bin_dir.join("include").join("lyra.h"));
+            if let Some(parent) = bin_dir.parent() {
+                // Installed prefix: <prefix>/bin/lyra + <prefix>/include/lyra.h
+                candidates.push(parent.join("include").join("lyra.h"));
+                if let Some(grandparent) = parent.parent() {
+                    // Cargo target dir: <repo>/target/<profile>/lyra + <repo>/include/lyra.h
+                    candidates.push(grandparent.join("include").join("lyra.h"));
+                }
+            }
+        }
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("include").join("lyra.h"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn check_c_header(current_exe: Option<&Path>) -> CheckItem {
+    let cwd = std::env::current_dir().ok();
+    match locate_c_header(current_exe, cwd.as_deref()) {
+        Some(path) => CheckItem {
+            id: "c_annotation_header",
+            status: CheckStatus::Pass,
+            required: false,
+            detail: format!("include/lyra.h found at {}", path.display()),
+            remediation: None,
+        },
+        None => CheckItem {
+            id: "c_annotation_header",
+            status: CheckStatus::Warn,
+            required: false,
+            detail: "include/lyra.h not found near binary or working directory (optional C/C++ annotation macros)".into(),
+            remediation: Some(
+                "Keep the bundled include/lyra.h directory beside the Lyra binaries or pass -I<lyra-root>/include when compiling C/C++ with LYRA_* macros.".into(),
+            ),
+        },
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn check_macos_sdkroot() -> CheckItem {
     if let Some(sdkroot) = std::env::var_os("SDKROOT").filter(|v| !v.is_empty()) {
@@ -876,5 +923,45 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(json_val["schema_version"], 1);
         assert_eq!(json_val["ok"], true);
+    }
+
+    #[test]
+    fn check_c_header_discovers_release_bundle_and_checkout_layouts() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let root = work.path().canonicalize().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+
+        // Missing everywhere -> None.
+        let bare_dir = root.join("bare");
+        fs::create_dir_all(&bare_dir).unwrap();
+        let bare_lyra = bare_dir.join(format!("lyra{suffix}"));
+        write_stub_exe(&bare_lyra, "");
+        assert!(locate_c_header(Some(&bare_lyra), Some(&bare_dir)).is_none());
+
+        // Release archive layout: <bundle>/lyra + <bundle>/include/lyra.h
+        let bundle = root.join("bundle");
+        fs::create_dir_all(bundle.join("include")).unwrap();
+        let bundle_lyra = bundle.join(format!("lyra{suffix}"));
+        write_stub_exe(&bundle_lyra, "");
+        let bundle_hdr = bundle.join("include/lyra.h");
+        fs::write(&bundle_hdr, "#pragma once\n").unwrap();
+        assert_eq!(
+            locate_c_header(Some(&bundle_lyra), Some(&bare_dir)),
+            Some(bundle_hdr)
+        );
+
+        // Cargo checkout layout: <repo>/target/release/lyra + <repo>/include/lyra.h
+        let repo = root.join("repo");
+        let target_release = repo.join("target/release");
+        fs::create_dir_all(&target_release).unwrap();
+        fs::create_dir_all(repo.join("include")).unwrap();
+        let repo_lyra = target_release.join(format!("lyra{suffix}"));
+        write_stub_exe(&repo_lyra, "");
+        let repo_hdr = repo.join("include/lyra.h");
+        fs::write(&repo_hdr, "#pragma once\n").unwrap();
+        assert_eq!(
+            locate_c_header(Some(&repo_lyra), Some(&bare_dir)),
+            Some(repo_hdr)
+        );
     }
 }

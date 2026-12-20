@@ -74,4 +74,13 @@
 #define LYRA_SHUFFLE_BLOCKS LYRA_ANNOTATE("pass=shuffle-blocks,pass=shuffle-layout")
 #define LYRA_OPAQUE_SYMBOLS LYRA_ANNOTATE("pass=opaque-symbols")
 
+#define LYRA_STRING_STACK LYRA_ANNOTATE("pass=string-enc,pass=string-stack")
+#define LYRA_STRING_STACK_STRICT LYRA_ANNOTATE("pass=string-enc,pass=string-stack,strict")
+
+#define LYRA_ARRAY_ENCODE LYRA_ANNOTATE("pass=array-encode,pass=array-encode-indexed")
+#define LYRA_ARRAY_ENCODE_BASIC LYRA_ANNOTATE("pass=array-encode")
+#define LYRA_ARRAY_ENCODE_INDEXED LYRA_ANNOTATE("pass=array-encode,pass=array-encode-indexed")
+#define LYRA_ARRAY_ENCODE_STRICT \
+    LYRA_ANNOTATE("pass=array-encode,pass=array-encode-indexed,strict")
+
 #endif /* LYRA_H */

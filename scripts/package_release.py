@@ -13,6 +13,8 @@ import stat
 import sys
 import tarfile
 import tomllib
+import urllib.error
+import urllib.request
 import zipfile
 
 
@@ -62,6 +64,60 @@ def read_cargo_metadata(root: Path = ROOT) -> dict:
         "rust_toolchain": toolchain["toolchain"]["channel"],
         "llvm_version": build_llvm.VERSION,
     }
+
+
+def read_macros_metadata(root: Path = ROOT) -> dict:
+    cargo = tomllib.loads(
+        (root / "crates" / "lyra-macros" / "Cargo.toml").read_text(encoding="utf-8")
+    )
+    pkg = cargo["package"]
+    return {
+        "package_name": pkg["name"],
+        "version": pkg["version"],
+        "license": pkg.get("license", ""),
+    }
+
+
+def validate_version_parity(root: Path = ROOT) -> tuple[dict, dict]:
+    root_meta = read_cargo_metadata(root)
+    macros_meta = read_macros_metadata(root)
+    if root_meta["version"] != macros_meta["version"]:
+        raise ValueError(
+            f"Version mismatch between {root_meta['package_name']} ({root_meta['version']}) "
+            f"and {macros_meta['package_name']} ({macros_meta['version']})"
+        )
+    return root_meta, macros_meta
+
+
+def is_crate_version_published(
+    crate_name: str,
+    version: str,
+    *,
+    opener=urllib.request.urlopen,
+    timeout: int = 30,
+) -> bool:
+    """Return True if crates.io already hosts `crate_name` at `version`."""
+    url = f"https://crates.io/api/v1/crates/{crate_name}/{version}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"lyra-release-publisher/{version} (https://github.com/hakaioffsec/lyra)",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with opener(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload.get("version", {}).get("num") == version
+            return False
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code == 404:
+            return False
+        raise
 
 
 def validate_tag(tag: str, version: str, *, allow_mismatch: bool = False) -> None:
