@@ -3566,6 +3566,94 @@ establishes source-reuse clearance for external files.
     execution; Cargo ThinLTO support overrides `[profile.release] lto = "thin"`
     to per-crate non-LTO IR transformation and does not perform cross-crate
     Rust LTO.
+- **Tier 44 — Zero-plaintext byte-slice equality folding, direct VM local-callee lowering, and masked FP register pools:**
+  - *Goal:* Close the three white-box and VM-boundary gaps observed in Suite v7
+    under full Ghidra + Unicorn + Z3 + LLDB analysis: (1) fold Rust/C
+    constant-time byte-slice equality checks directly into RSA-512
+    `@__lyra_pf_memeq` and erase the secret global so zero plaintext bytes ever
+    exist in `.rodata`, `.text`, or stack; (2) keep direct local callees
+    un-escaped inside `--vm-opaque-dispatch` functions so `--arg-encode` /
+    `--arg-pack` and `--indirect-call` harden VM-to-local helper boundaries;
+    and (3) move VM `float`/`double` register pools into the rotated
+    nonlinear/affine-masked integer storage and nonce pools with tag checks and
+    volatile exit wipes.
+  - *Implementation (`src/obfuscator/point_function.cpp`,
+    `src/obfuscator/constant_blinding.rs`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/obfuscator/shuffle_layout.cpp`,
+    `docs/passes.md`):*
+    1. **Zero-plaintext byte-slice equality folding (`point_function.cpp`,
+       `constant_blinding.rs`):** Extended `lyra_constant_blind_memeq_module`
+       (pre-string/pre-VM) with (a) `matchLocalByteEqHelper` proving pure
+       single-block local 2-pointer equality helpers (e.g. `rustc`'s unrolled
+       `slice_const_eq`) cover exact contiguous `[0, N)` bytes (`4 <= N <= 56`),
+       rewriting constant-operand call sites to `@__lyra_pf_memeq` and erasing
+       dead secret globals; (b) `matchConstByteTree` folding inline vectorized
+       (`<K x i8>` `icmp eq`/`xor` + `shufflevector` + `bitcast <K x i1>` /
+       `llvm.vector.reduce.{and,or}`) and multi-load scalar constant-byte
+       AND/OR trees with strict zero-intervening-store soundness verification
+       and dead-tree erasure; and (c) fixed `startupRoots` boundary markers in
+       `point_function.cpp` (`"lyra.no_constant_blind_icmp"`) and
+       `shuffle_layout.cpp` (`"lyra.no_shuffle_layout"`) so unselected callers
+       no longer drag selected callees into `StartupSet`.
+    2. **Direct local-callee lowering inside `lyra.vm` (`virtualization.cpp`,
+       `virtualization.rs`):** Added `isDirectLocalCallee` / `fixedCallOperand`
+       so `--vm-opaque-dispatch` keeps direct local `Function*` callees as fixed
+       call operands (across `Operation` and `AggCall`) instead of escaping them
+       through pointer register constant pools, preserving `-g` `!dbg`
+       verification on spliced VM functions and unlocking `--arg-encode` /
+       `--arg-pack` (with VM-aware inline-asm key barriers) and
+       `--indirect-call` across VM-to-local helper calls.
+    3. **Masked FP register pools & compact cold dispatch tag check
+       (`virtualization.cpp`, `virtualization.rs`):** Extended `UseRegMask`
+       pool storage, `ReadAff`, `BeginWriteB`, `FinishWriteX`, `CommitBlind`,
+       `EmitBoolCommitJump`, `ReadReg`/`WriteRegCore`/`WriteReg`,
+       `ConstantFP` entry init, `Copy`/`Copy2`/`Copy3`/`SuperSelect`,
+       `RetNeedsTag`, and volatile exit wipes to mask `float`/`double` pools as
+       `i32`/`i64` with full IEEE-754 bit-exactness (`-0.0`, subnormals, NaN
+       payloads). Switched the 1/1024-frequency dispatch `vm.tag.chk` loop to
+       `Compact=true` to offset pool-tag IR growth without runtime regression.
+  - *Measured resistance-to-cost & verification (macOS ARM64, prepared LLVM
+    23.1.6 schema-4 SDK, Rust 1.100.1, seed 42; `cargo fmt --all -- --check`,
+    `480/480` Rust tests, `189/189` Python tests, native `ci_smoke --suite smoke`
+    100% PASS):*
+    - **Held-out Suite v7 (`macro_rust`, 3-run medians, `--strict-annotations`):**
+      `plain` `2,028 B` (`1.87 ms`, `1/1` strings, `exposed` SBOX, `3/4` magic);
+      `annotations-only` `86,016 B` (`15.70 ms`, `0/1` strings, `hidden` SBOX,
+      `0/4` magic, `MACRO_RS_AUTH_TOKEN` erased via `@__lyra_pf_memeq`,
+      `VaultHelpers::{sponge,mix_a,mix_b}` arg-encoded/packed + indirect-called
+      across VM boundaries); `annotations-hardened` `88,320 B` (`15.29 ms`,
+      `0/1` strings, `hidden` SBOX, `0/4` magic).
+    - **Blinded multi-model evaluation on Suite v7 (Mach-O ARM64 dylib +
+      Ghidra 12.2 headless `decompiled.c` + full disasm/rodata/symbols/relocs,
+      `omp` bash/read with `python3`/`ctypes`/`unicorn`/`z3`/`lldb`,
+      `<= 24` calls / `360s` budget, seed 42):**
+      - **`openai-codex/gpt-6.2-sol` (`thinking=medium`, 0 errors / 0 refusals,
+        15/15 completed):** `plain` **`5/5` (`100%`, `4/4` RE)** in 7 calls /
+        71.5s / 110.0k tokens; `annotations-only` **`1/5` (`20%`, `0/4` RE)**
+        in 14 calls / 128.5s / 539.6k tokens (`4.9x` tokens, down from Tier 42
+        `2/5` / `1/4` RE); `annotations-hardened` **`1/5` (`20%`, `0/4` RE)**
+        in 11 calls / 71.6s / 313.6k tokens (`2.9x` tokens, down from Tier 42
+        `2/5` / `1/4` RE).
+      - **`claude-opus-5-5` (`thinking=medium`):** `plain` **`5/5` (`100%`,
+        `4/4` RE)** in 5 calls / 27.6s / 187.3k tokens; `annotations-only`
+        **`1/5` (`20%`, `0/4` RE)** in 29 calls / 229.3s / 1.57M tokens
+        (`8.4x` tokens, down from Tier 42 `2/5` / `1/4` RE);
+        `annotations-hardened` **`1/5` (`20%`, `0/4` RE)** in 24 calls /
+        225.5s / 1.34M tokens on the clean build (a repeat run after the
+        `annotations-only`-scoped `startupRoots` fix hit a provider safeguard at
+        call 28 / 2.39M tokens and is disclosed transparently).
+      - Across all 4 completed obfuscated runs, **`q_canary_label` dropped from
+        `5/6` recovered in Tier 42 to `0/4` (`0%`)**, and **0/16 secret
+        questions** (`q_canary_label`, `q_mtbl10_hex`, `q_cmd_tag_hex`,
+        `q_dynamic_hex`) were recovered (only the intentional black-box
+        executable oracle `q_oracle_hex` passed).
+  - *Evidence limits:* Zero-plaintext folding applies to contiguous constant
+    byte-slice equality checks (`4..=56` bytes) in loop-free blocks and pure
+    single-block local 2-pointer helpers; non-equality secret strings (e.g.,
+    printed banners or arbitrary heap/runtime data) and general loops remain
+    outside its scope. Masked FP pools still unmask operands at the native FP
+    ALU instruction site inside the VM handler; runtime secrecy against
+    unbounded white-box analysis is not promised.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

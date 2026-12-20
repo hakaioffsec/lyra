@@ -10819,13 +10819,18 @@ entry:
             );
         }
 
-        // Verify ConstantFP blinding hid the literal `1.375` / `2.25` constants in IR.
+        // Verify ConstantFP blinding hid the literal `1.375` / `2.25` constants
+        // in IR and stored FP registers directly in masked integer storage.
         let obf_ir = obf.print_to_string().to_string();
         assert!(
             !obf_ir.contains("1.375000e+00") && !obf_ir.contains("2.250000e+00"),
             "FP constants should be blinded via bitcast-int path in keyed VM"
         );
-        assert!(obf_ir.contains("vm.fconst.fp"));
+        assert!(obf_ir.contains("vm.fconst.opaque") && obf_ir.contains("vm.fconst.dec"));
+        assert!(
+            !obf_ir.contains("x double]") && !obf_ir.contains("x float]"),
+            "masked FP pools should allocate integer storage rather than plaintext FP arrays"
+        );
 
         // Verify `lyra inspect` reports exact matching eligibility.
         let insp_mod = parse(&context, ir);
@@ -11424,5 +11429,445 @@ ret_loop:
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
+    }
+
+    #[test]
+    fn tier44_vm_direct_local_callee_unlocks_arg_encode_and_indirect_call() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define internal i32 @local_mix(i32 noundef %a, i32 noundef %b) noinline nounwind {
+entry:
+  %t0 = xor i32 %a, 1536418327
+  %t1 = mul i32 %b, 1316629653
+  %t2 = add i32 %t0, %t1
+  %r = xor i32 %t2, %b
+  ret i32 %r
+}
+
+define internal { i32, i32 } @local_pair(i32 noundef %x, i32 noundef %y) noinline nounwind {
+entry:
+  %s0 = add i32 %x, %y
+  %s1 = xor i32 %x, %y
+  %p0 = insertvalue { i32, i32 } poison, i32 %s0, 0
+  %p1 = insertvalue { i32, i32 } %p0, i32 %s1, 1
+  ret { i32, i32 } %p1
+}
+
+define i32 @vm_caller(i32 noundef %x, i32 noundef %y) nounwind {
+entry:
+  %a = xor i32 %x, 305419896
+  %m = call i32 @local_mix(i32 noundef %a, i32 noundef %y)
+  %pair = call { i32, i32 } @local_pair(i32 noundef %m, i32 noundef %x)
+  %p0 = extractvalue { i32, i32 } %pair, 0
+  %p1 = extractvalue { i32, i32 } %pair, 1
+  %sum = add i32 %p0, %p1
+  %out = xor i32 %sum, %y
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        // Only virtualize @vm_caller so @local_mix and @local_pair stay native local helpers.
+        let mark_skip = |m: &Module<'_>| {
+            for name in ["local_mix", "local_pair"] {
+                let f = m.get_function(name).unwrap();
+                let attr = context.create_string_attribute("lyra.no_obfuscate", "");
+                f.add_attribute(AttributeLoc::Function, attr);
+            }
+        };
+        let clear_skip = |m: &Module<'_>| {
+            for name in ["local_mix", "local_pair"] {
+                let f = m.get_function(name).unwrap();
+                f.remove_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate");
+            }
+        };
+        mark_skip(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(44),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        clear_skip(&obf);
+
+        // Before arg_encode/indirect_call, @vm_caller must keep direct calls to local helpers.
+        let vm_only_ir = obf
+            .get_function("vm_caller")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            vm_only_ir.contains("call i32 @local_mix(")
+                && vm_only_ir.contains("call { i32, i32 } @local_pair("),
+            "expected direct local callees inside opaque-dispatch VM:\n{vm_only_ir}"
+        );
+
+        // Compose with arg_encode (with pack=true) and indirect_call.
+        crate::obfuscator::arg_encode::apply_with_options(&context, &mut obf, true).unwrap();
+        crate::obfuscator::indirect_call::apply(&context, &mut obf).unwrap();
+        assert!(obf.verify().is_ok());
+
+        let mix_fn = obf.get_function("local_mix").unwrap();
+        assert!(
+            mix_fn
+                .get_string_attribute(AttributeLoc::Function, "lyra.arg_encode")
+                .is_some(),
+            "VM-called local helper should receive arg_encode + arg_pack"
+        );
+        let mix_ir = mix_fn.print_to_string().to_string();
+        assert!(
+            mix_ir.contains("lyra.arg.packed") && mix_ir.contains("lyra.ret.enc"),
+            "expected packed i64 arg + return encoding on @local_mix:\n{mix_ir}"
+        );
+        let caller_ir = obf
+            .get_function("vm_caller")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            caller_ir.contains("lyra.pack.km.op") && caller_ir.contains("load volatile i64"),
+            "expected VM-aware blinded arg-pack keys and indirect_call dispatch inside @vm_caller:\n{caller_ir}"
+        );
+        assert!(
+            !caller_ir.contains("@local_mix(") && !caller_ir.contains("@local_pair("),
+            "expected indirect_call to eliminate direct local call symbols in @vm_caller:\n{caller_ir}"
+        );
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i32, i32) -> i32;
+            let rf = plain_eng.get_function::<FnTy>("vm_caller").unwrap();
+            let of = obf_eng.get_function::<FnTy>("vm_caller").unwrap();
+            for (x, y) in [
+                (0, 0),
+                (1, 2),
+                (-1, 0x1234_5678),
+                (i32::MIN, i32::MAX),
+                (0x55aa_55aa, -98765),
+            ] {
+                assert_eq!(of.call(x, y), rf.call(x, y), "x={x:#x} y={y:#x}");
+            }
+        }
+
+        // Cross-target object lowering.
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            mark_skip(&m);
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(44),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 1, "{triple_str}");
+            clear_skip(&m);
+            crate::obfuscator::arg_encode::apply_with_options(&context, &mut m, true).unwrap();
+            crate::obfuscator::indirect_call::apply(&context, &mut m).unwrap();
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier44_vm_masked_fp_register_pools_copy_select_tag_and_wipe() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define double @fp64_masked_select_loop(double %a, double %b, i32 %n) nounwind {
+entry:
+  %c0 = icmp sgt i32 %n, 0
+  %init = select i1 %c0, double %a, double %b
+  %lim = and i32 %n, 7
+  %skip = icmp eq i32 %lim, 0
+  br i1 %skip, label %done, label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi double [ %init, %entry ], [ %nacc, %loop ]
+  %mul = fmul double %acc, 1.5
+  %add = fadd double %mul, %b
+  %odd = and i32 %i, 1
+  %take = icmp ne i32 %odd, 0
+  %nacc = select i1 %take, double %add, double %acc
+  %ni = add i32 %i, 1
+  %end = icmp eq i32 %ni, %lim
+  br i1 %end, label %done, label %loop
+
+done:
+  %res = phi double [ %init, %entry ], [ %nacc, %loop ]
+  ret double %res
+}
+
+define float @fp32_masked_copy_select(float %x, float %y, i32 %sel) nounwind {
+entry:
+  %c = icmp eq i32 %sel, 0
+  %pick = select i1 %c, float %x, float %y
+  %c2 = icmp eq i32 %sel, 1
+  br i1 %c2, label %b1, label %b2
+
+b1:
+  %v1 = fadd float %pick, 2.25
+  br label %join
+
+b2:
+  %v2 = fsub float %pick, 0.5
+  br label %join
+
+join:
+  %out = phi float [ %v1, %b1 ], [ %v2, %b2 ]
+  ret float %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let st = transform_with_budget(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2);
+            assert!(obf.verify().is_ok());
+
+            for name in ["fp64_masked_select_loop", "fp32_masked_copy_select"] {
+                let fn_ir = obf
+                    .get_function(name)
+                    .unwrap()
+                    .print_to_string()
+                    .to_string();
+                assert!(
+                    !fn_ir.contains("x double]") && !fn_ir.contains("x float]"),
+                    "{name} must store FP slots in masked integer pools:\n{fn_ir}"
+                );
+                assert!(
+                    fn_ir.contains("vm.freg.dec")
+                        && fn_ir.contains("vm.freg.bits")
+                        && fn_ir.contains("vm.ret.fbits")
+                        && fn_ir.contains("vm.ret.tag")
+                        && fn_ir.contains("llvm.memset.inline"),
+                    "{name} must mask FP pools, fold return tag, and volatile-wipe on exit:\n{fn_ir}"
+                );
+            }
+
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type F64Fn = unsafe extern "C" fn(f64, f64, i32) -> f64;
+                type F32Fn = unsafe extern "C" fn(f32, f32, i32) -> f32;
+                let rf64 = plain_eng
+                    .get_function::<F64Fn>("fp64_masked_select_loop")
+                    .unwrap();
+                let of64 = obf_eng
+                    .get_function::<F64Fn>("fp64_masked_select_loop")
+                    .unwrap();
+                let qnan64 = f64::from_bits(0x7ff8_0000_0000_1234);
+                let sub64 = f64::from_bits(1);
+                for (a, b, n) in [
+                    (-0.0_f64, 0.0_f64, 0),
+                    (-0.0_f64, 0.0_f64, 1),
+                    (sub64, -sub64, 0),
+                    (qnan64, 1.0_f64, 0),
+                    (1.5_f64, -2.25_f64, 5),
+                    (f64::INFINITY, 1.0_f64, 0),
+                ] {
+                    assert_eq!(
+                        of64.call(a, b, n).to_bits(),
+                        rf64.call(a, b, n).to_bits(),
+                        "f64 bit mismatch seed={seed} a={:#x} b={:#x} n={n}",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                }
+
+                let rf32 = plain_eng
+                    .get_function::<F32Fn>("fp32_masked_copy_select")
+                    .unwrap();
+                let of32 = obf_eng
+                    .get_function::<F32Fn>("fp32_masked_copy_select")
+                    .unwrap();
+                let qnan32 = f32::from_bits(0x7fc0_1234);
+                let sub32 = f32::from_bits(1);
+                for (x, y, sel) in [
+                    (-0.0_f32, 0.0_f32, 0),
+                    (-0.0_f32, 0.0_f32, 1),
+                    (sub32, -sub32, 2),
+                    (qnan32, 3.0_f32, 0),
+                    (-1.25_f32, 4.5_f32, 1),
+                ] {
+                    assert_eq!(
+                        of32.call(x, y, sel).to_bits(),
+                        rf32.call(x, y, sel).to_bits(),
+                        "f32 bit mismatch seed={seed} x={:#x} y={:#x} sel={sel}",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+        }
+
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_with_budget(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st_t.functions, 2, "{triple_str}");
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier44_vm_direct_local_callee_preserves_debug_info_verification() {
+        let context = Context::create();
+        let dbg_ir = r#"
+define internal i32 @dbg_local_mix(i32 noundef %a, i32 noundef %b) noinline nounwind !dbg !4 {
+entry:
+  %t0 = xor i32 %a, 1536418327, !dbg !7
+  %t1 = add i32 %t0, %b, !dbg !7
+  ret i32 %t1, !dbg !7
+}
+
+define i32 @dbg_vm_caller(i32 noundef %x, i32 noundef %y) nounwind !dbg !8 {
+entry:
+  %a = xor i32 %x, 305419896, !dbg !9
+  %m = call i32 @dbg_local_mix(i32 noundef %a, i32 noundef %y), !dbg !9
+  %out = add i32 %m, %y, !dbg !9
+  ret i32 %out, !dbg !9
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "dbg_vm.c", directory: ".")
+!2 = !{i32 7, !"Dwarf Version", i32 4}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "dbg_local_mix", scope: !1, file: !1, line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0)
+!5 = !DISubroutineType(types: !6)
+!6 = !{null}
+!7 = !DILocation(line: 2, column: 3, scope: !4)
+!8 = distinct !DISubprogram(name: "dbg_vm_caller", scope: !1, file: !1, line: 6, type: !5, scopeLine: 6, spFlags: DISPFlagDefinition, unit: !0)
+!9 = !DILocation(line: 7, column: 3, scope: !8)
+"#;
+        let mut dbg_mod = parse(&context, dbg_ir);
+        util::set_native_test_target(&dbg_mod);
+        let skip_attr = context.create_string_attribute("lyra.no_obfuscate", "");
+        dbg_mod
+            .get_function("dbg_local_mix")
+            .unwrap()
+            .add_attribute(AttributeLoc::Function, skip_attr);
+        let dbg_st = transform_with_budget(
+            &mut dbg_mod,
+            &mut StdRng::seed_from_u64(44),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(dbg_st.functions, 1);
+        dbg_mod
+            .get_function("dbg_local_mix")
+            .unwrap()
+            .remove_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate");
+        assert!(dbg_mod.verify().is_ok(), "debug-info VM caller must verify");
+        crate::obfuscator::arg_encode::apply_with_options(&context, &mut dbg_mod, true).unwrap();
+        crate::obfuscator::indirect_call::apply(&context, &mut dbg_mod).unwrap();
+        assert!(
+            dbg_mod.verify().is_ok(),
+            "debug-info VM caller must verify after arg_encode + indirect_call"
+        );
     }
 }

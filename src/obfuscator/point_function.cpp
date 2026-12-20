@@ -433,6 +433,907 @@ static void rewriteMultiWordOrTree(Module &M, Function *MemEqFn,
   }
 }
 
+static bool extractConstPtrOffset(Value *Ptr, const DataLayout &DL,
+                                  Value *&OutBase, uint64_t &OutOff) {
+  if (!Ptr || !Ptr->getType()->isPointerTy())
+    return false;
+  APInt Off(DL.getIndexSizeInBits(0), 0);
+  Value *Base =
+      Ptr->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/false);
+  if (!Base || Off.isNegative())
+    return false;
+  OutBase = Base;
+  OutOff = Off.getZExtValue();
+  return true;
+}
+
+static void eraseDeadTree(ArrayRef<Instruction *> Insts) {
+  bool Progress = true;
+  SmallPtrSet<Instruction *, 32> Erased;
+  while (Progress) {
+    Progress = false;
+    for (Instruction *TI : Insts) {
+      if (!TI || Erased.contains(TI))
+        continue;
+      if (TI->use_empty()) {
+        TI->eraseFromParent();
+        Erased.insert(TI);
+        Progress = true;
+      }
+    }
+  }
+}
+
+// Proves that a single-block, side-effect-free, module-local 2-pointer helper
+// `define internal i1 @fn(ptr %a, ptr %b)` returns true (or false when
+// `OutInverted` is set) iff `a[0..N) == b[0..N)` for an exact contiguous byte
+// span `N` in `[kPfMinMemEqBytes, kPfMaxMemEqBytes]`.
+// Matches `rustc`'s unrolled constant-time `slice_const_eq` and equivalent C/C++
+// helpers without mutating the callee.
+static bool matchLocalByteEqHelper(Function &Callee, const DataLayout &DL,
+                                   uint64_t &OutFixedLen, bool &OutInverted) {
+  if (Callee.isDeclaration() || !Callee.hasLocalLinkage() || Callee.isVarArg() ||
+      Callee.hasFnAttribute("lyra.runtime") ||
+      Callee.hasFnAttribute("lyra.vm") || Callee.arg_size() != 2 ||
+      !Callee.getReturnType()->isIntegerTy(1) || Callee.size() != 1)
+    return false;
+  Argument *Arg0 = Callee.getArg(0);
+  Argument *Arg1 = Callee.getArg(1);
+  auto *P0Ty = dyn_cast<PointerType>(Arg0->getType());
+  auto *P1Ty = dyn_cast<PointerType>(Arg1->getType());
+  if (!P0Ty || !P1Ty || P0Ty->getAddressSpace() != 0 ||
+      P1Ty->getAddressSpace() != 0)
+    return false;
+
+  BasicBlock &BB = Callee.getEntryBlock();
+  auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+  if (!RI || !RI->getReturnValue())
+    return false;
+
+  for (const Instruction &I : BB) {
+    if (I.mayWriteToMemory())
+      return false;
+    if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+      if (LI->isVolatile() || LI->isAtomic())
+        return false;
+    } else if (const auto *CI = dyn_cast<CallBase>(&I)) {
+      const auto *II = dyn_cast<IntrinsicInst>(CI);
+      if (!II)
+        return false;
+      Intrinsic::ID ID = II->getIntrinsicID();
+      if (ID != Intrinsic::vector_reduce_or &&
+          ID != Intrinsic::vector_reduce_and)
+        return false;
+    }
+  }
+
+  auto tryMatch = [&](bool WantTrue, uint64_t &OutLen) -> bool {
+    uint64_t CoveredMask = 0;
+    uint64_t MaxEnd = 0;
+
+    auto markByteSpan = [&](uint64_t Off, uint64_t Size) -> bool {
+      if (Size == 0 || Off > lyra::kPfMaxMemEqBytes ||
+          Size > lyra::kPfMaxMemEqBytes - Off)
+        return false;
+      for (uint64_t I = 0; I != Size; ++I)
+        CoveredMask |= (UINT64_C(1) << (Off + I));
+      MaxEnd = std::max(MaxEnd, Off + Size);
+      return true;
+    };
+
+    auto matchPairLoads = [&](Value *A, Value *B) -> bool {
+      auto unwrapExt = [](Value *V) -> Value * {
+        while (auto *CI = dyn_cast<CastInst>(V)) {
+          if (isa<ZExtInst>(CI) || isa<SExtInst>(CI))
+            V = CI->getOperand(0);
+          else
+            break;
+        }
+        return V;
+      };
+      auto *LA = dyn_cast<LoadInst>(unwrapExt(A));
+      auto *LB = dyn_cast<LoadInst>(unwrapExt(B));
+      if (!LA || !LB || LA->getType() != LB->getType() ||
+          LA->isVolatile() || LB->isVolatile() || LA->isAtomic() ||
+          LB->isAtomic())
+        return false;
+      Type *Ty = LA->getType();
+      uint64_t Size = 0;
+      if (auto *ITy = dyn_cast<IntegerType>(Ty)) {
+        unsigned Bits = ITy->getBitWidth();
+        if (Bits < 8 || (Bits % 8) != 0 || Bits > 128)
+          return false;
+        Size = Bits / 8;
+      } else if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
+        if (!VT->getElementType()->isIntegerTy(8))
+          return false;
+        Size = VT->getNumElements();
+        if (Size < 2 || Size > 32)
+          return false;
+      } else {
+        return false;
+      }
+      if (DL.getTypeStoreSize(Ty) != Size || DL.getTypeAllocSize(Ty) != Size)
+        return false;
+      Value *BaseA = nullptr, *BaseB = nullptr;
+      uint64_t OffA = 0, OffB = 0;
+      if (!extractConstPtrOffset(LA->getPointerOperand(), DL, BaseA, OffA) ||
+          !extractConstPtrOffset(LB->getPointerOperand(), DL, BaseB, OffB))
+        return false;
+      if (OffA != OffB)
+        return false;
+      if (!((BaseA == Arg0 && BaseB == Arg1) ||
+            (BaseA == Arg1 && BaseB == Arg0)))
+        return false;
+      return markByteSpan(OffA, Size);
+    };
+
+    std::function<bool(Value *, unsigned)> collectDiffZero =
+        [&](Value *V, unsigned Depth) -> bool {
+      if (!V || Depth > 64)
+        return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V))
+        return collectDiffZero(Frz->getOperand(0), Depth + 1);
+      if (auto *Z = dyn_cast<ZExtInst>(V))
+        return collectDiffZero(Z->getOperand(0), Depth + 1);
+      if (auto *S = dyn_cast<SExtInst>(V))
+        return collectDiffZero(S->getOperand(0), Depth + 1);
+      if (auto *BC = dyn_cast<BitCastInst>(V)) {
+        Type *SrcTy = BC->getSrcTy();
+        Type *DstTy = BC->getDestTy();
+        if (auto *VT = dyn_cast<FixedVectorType>(SrcTy)) {
+          if (VT->getElementType()->isIntegerTy(8) && DstTy->isIntegerTy() &&
+              DL.getTypeSizeInBits(SrcTy) == DL.getTypeSizeInBits(DstTy))
+            return collectDiffZero(BC->getOperand(0), Depth + 1);
+        }
+        return false;
+      }
+      if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+        if (II->getIntrinsicID() == Intrinsic::vector_reduce_or)
+          return collectDiffZero(II->getArgOperand(0), Depth + 1);
+        return false;
+      }
+      auto *BO = dyn_cast<BinaryOperator>(V);
+      if (!BO)
+        return false;
+      unsigned Opc = BO->getOpcode();
+      if (Opc == Instruction::Or)
+        return collectDiffZero(BO->getOperand(0), Depth + 1) &&
+               collectDiffZero(BO->getOperand(1), Depth + 1);
+      if (Opc == Instruction::Xor || Opc == Instruction::Sub)
+        return matchPairLoads(BO->getOperand(0), BO->getOperand(1));
+      return false;
+    };
+
+    std::function<bool(Value *, bool, unsigned)> collectVecPairMask =
+        [&](Value *V, bool VecWantEq, unsigned Depth) -> bool {
+      if (!V || Depth > 32)
+        return false;
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if ((VecWantEq && BO->getOpcode() == Instruction::And) ||
+            (!VecWantEq && BO->getOpcode() == Instruction::Or))
+          return collectVecPairMask(BO->getOperand(0), VecWantEq, Depth + 1) &&
+                 collectVecPairMask(BO->getOperand(1), VecWantEq, Depth + 1);
+        return false;
+      }
+      auto *Cmp = dyn_cast<ICmpInst>(V);
+      if (!Cmp)
+        return false;
+      ICmpInst::Predicate Pred = Cmp->getPredicate();
+      if ((VecWantEq && Pred != ICmpInst::ICMP_EQ) ||
+          (!VecWantEq && Pred != ICmpInst::ICMP_NE))
+        return false;
+      return matchPairLoads(Cmp->getOperand(0), Cmp->getOperand(1));
+    };
+
+    std::function<bool(Value *, bool, unsigned)> collectEq =
+        [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
+      if (!V || Depth > 64)
+        return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V))
+        return collectEq(Frz->getOperand(0), CurWantTrue, Depth + 1);
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        unsigned Opc = BO->getOpcode();
+        if (CurWantTrue && Opc == Instruction::And)
+          return collectEq(BO->getOperand(0), true, Depth + 1) &&
+                 collectEq(BO->getOperand(1), true, Depth + 1);
+        if (!CurWantTrue && Opc == Instruction::Or)
+          return collectEq(BO->getOperand(0), false, Depth + 1) &&
+                 collectEq(BO->getOperand(1), false, Depth + 1);
+        if (Opc == Instruction::Xor) {
+          auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
+          auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+          if (C0 && C0->isOne())
+            return collectEq(BO->getOperand(1), !CurWantTrue, Depth + 1);
+          if (C1 && C1->isOne())
+            return collectEq(BO->getOperand(0), !CurWantTrue, Depth + 1);
+        }
+        return false;
+      }
+      if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+        if (CurWantTrue &&
+            II->getIntrinsicID() == Intrinsic::vector_reduce_and)
+          return collectVecPairMask(II->getArgOperand(0), true, Depth + 1);
+        if (!CurWantTrue &&
+            II->getIntrinsicID() == Intrinsic::vector_reduce_or)
+          return collectVecPairMask(II->getArgOperand(0), false, Depth + 1);
+        return false;
+      }
+      auto *Cmp = dyn_cast<ICmpInst>(V);
+      if (!Cmp)
+        return false;
+      ICmpInst::Predicate Pred = Cmp->getPredicate();
+      if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+        return false;
+      bool CmpIsEq = (Pred == ICmpInst::ICMP_EQ);
+      Value *Op0 = Cmp->getOperand(0);
+      Value *Op1 = Cmp->getOperand(1);
+      auto *C0 = dyn_cast<ConstantInt>(Op0);
+      auto *C1 = dyn_cast<ConstantInt>(Op1);
+      if ((C0 != nullptr) != (C1 != nullptr)) {
+        ConstantInt *CI = C0 ? C0 : C1;
+        Value *Var = C0 ? Op1 : Op0;
+        if (CmpIsEq == CurWantTrue && CI->isZero())
+          return collectDiffZero(Var, Depth + 1);
+        if (auto *BC = dyn_cast<BitCastInst>(Var)) {
+          auto *VT = dyn_cast<FixedVectorType>(BC->getSrcTy());
+          if (VT && VT->getElementType()->isIntegerTy(1) &&
+              CI->getBitWidth() == VT->getNumElements()) {
+            if (CmpIsEq == CurWantTrue && CI->isAllOnesValue())
+              return collectVecPairMask(BC->getOperand(0), true, Depth + 1);
+            if (CmpIsEq == CurWantTrue && CI->isZero())
+              return collectVecPairMask(BC->getOperand(0), false, Depth + 1);
+          }
+        }
+        return false;
+      }
+      if (CmpIsEq == CurWantTrue)
+        return matchPairLoads(Op0, Op1);
+      return false;
+    };
+
+    if (!collectEq(RI->getReturnValue(), WantTrue, 0))
+      return false;
+    if (MaxEnd < lyra::kPfMinMemEqBytes || MaxEnd > lyra::kPfMaxMemEqBytes)
+      return false;
+    uint64_t FullMask = (UINT64_C(1) << MaxEnd) - 1;
+    if (CoveredMask != FullMask)
+      return false;
+    OutLen = MaxEnd;
+    return true;
+  };
+
+  uint64_t Len = 0;
+  if (tryMatch(/*WantTrue=*/true, Len)) {
+    OutFixedLen = Len;
+    OutInverted = false;
+    return true;
+  }
+  if (tryMatch(/*WantTrue=*/false, Len)) {
+    OutFixedLen = Len;
+    OutInverted = true;
+    return true;
+  }
+  return false;
+}
+
+struct ConstByteTreeSite {
+  Instruction *Root = nullptr;
+  Value *BasePtr = nullptr;
+  bool Inverted = false;
+  SmallVector<uint8_t, 56> Bytes;
+  SmallVector<Instruction *, 64> TreeInsts;
+};
+
+// Matches an inline constant-byte slice equality tree within a single basic
+// block (scalar `and`/`or` trees, `icmp eq i8/i16/i32/i64`, `or`-of-`xor == 0`,
+// and vectorized `<K x i8>` `icmp eq`/`xor` + `shufflevector` + `bitcast <K x i1>`
+// or `llvm.vector.reduce.{and,or}` lowering from Rust/C loops).
+// Requires exact contiguous coverage `[0, N)` (`4 <= N <= 56`) from one base
+// pointer with zero intervening memory writes between the earliest load and
+// `Root`.
+static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
+                               ConstByteTreeSite &Out) {
+  if (!Root || !Root->getType()->isIntegerTy(1) || hasSkipMetadata(*Root))
+    return false;
+  BasicBlock *BB = Root->getParent();
+
+  // Only fold at the maximal boolean root inside `BB` so partial subtrees are
+  // never split out from a larger contiguous comparison.
+  if (Root->hasOneUse()) {
+    if (auto *U = dyn_cast<BinaryOperator>(*Root->user_begin())) {
+      if (U->getParent() == BB && U->getType()->isIntegerTy(1) &&
+          (U->getOpcode() == Instruction::And ||
+           U->getOpcode() == Instruction::Or) &&
+          !hasSkipMetadata(*U))
+        return false;
+    }
+  }
+
+  struct ByteCheck {
+    Value *Base = nullptr;
+    uint64_t Off = 0;
+    uint8_t Val = 0;
+  };
+  struct LaneSrc {
+    Value *Base = nullptr;
+    uint64_t Off = 0;
+    bool Valid = false;
+  };
+  struct LaneChecks {
+    SmallVector<ByteCheck, 2> Checks;
+    bool Valid = false;
+  };
+
+  auto tryMatch = [&](bool WantTrue) -> bool {
+    SmallVector<ByteCheck, 64> Checks;
+    SmallVector<LoadInst *, 32> Loads;
+    SmallVector<Instruction *, 64> TreeInsts;
+    SmallPtrSet<Instruction *, 32> SeenInsts;
+
+    auto recordInst = [&](Instruction *I) -> bool {
+      if (!I || I->getParent() != BB || hasSkipMetadata(*I))
+        return false;
+      if (SeenInsts.insert(I).second)
+        TreeInsts.push_back(I);
+      return true;
+    };
+
+    auto recordPtrChain = [&](Value *Ptr) {
+      Value *Cur = Ptr;
+      for (unsigned Steps = 0; Steps != 8; ++Steps) {
+        auto *I = dyn_cast<Instruction>(Cur);
+        if (!I || I->getParent() != BB ||
+            (!isa<GetElementPtrInst>(I) && !isa<CastInst>(I)))
+          break;
+        if (SeenInsts.insert(I).second)
+          TreeInsts.push_back(I);
+        Cur = I->getOperand(0);
+      }
+    };
+
+    auto recordLoad = [&](LoadInst *LI, Value *&OutBase,
+                          uint64_t &OutOff) -> bool {
+      if (!LI || LI->getParent() != BB || LI->isVolatile() || LI->isAtomic() ||
+          hasSkipMetadata(*LI))
+        return false;
+      if (!extractConstPtrOffset(LI->getPointerOperand(), DL, OutBase, OutOff))
+        return false;
+      recordInst(LI);
+      recordPtrChain(LI->getPointerOperand());
+      Loads.push_back(LI);
+      return true;
+    };
+
+    auto addScalarIntChecks = [&](LoadInst *LI, const APInt &ConstVal) -> bool {
+      auto *ITy = dyn_cast<IntegerType>(LI->getType());
+      if (!ITy)
+        return false;
+      unsigned Bits = ITy->getBitWidth();
+      if (Bits < 8 || (Bits % 8) != 0 || Bits > 128)
+        return false;
+      uint64_t Size = Bits / 8;
+      if (DL.getTypeStoreSize(ITy) != Size || DL.getTypeAllocSize(ITy) != Size)
+        return false;
+      Value *Base = nullptr;
+      uint64_t Off = 0;
+      if (!recordLoad(LI, Base, Off))
+        return false;
+      if (Off > lyra::kPfMaxMemEqBytes || Size > lyra::kPfMaxMemEqBytes - Off)
+        return false;
+      for (uint64_t B = 0; B != Size; ++B) {
+        uint8_t ByteVal = static_cast<uint8_t>(
+            ConstVal.extractBitsAsZExtValue(8, static_cast<unsigned>(8 * B)));
+        Checks.push_back({Base, Off + B, ByteVal});
+      }
+      return true;
+    };
+
+    std::function<bool(Value *, SmallVectorImpl<LaneSrc> &, unsigned)>
+        extractByteVecSrc = [&](Value *V, SmallVectorImpl<LaneSrc> &OutLanes,
+                                unsigned Depth) -> bool {
+      if (!V || Depth > 16)
+        return false;
+      auto *VT = dyn_cast<FixedVectorType>(V->getType());
+      if (!VT || !VT->getElementType()->isIntegerTy(8) ||
+          VT->getNumElements() > 32)
+        return false;
+      unsigned K = VT->getNumElements();
+      if (isa<UndefValue>(V)) {
+        OutLanes.assign(K, LaneSrc{});
+        return true;
+      }
+      if (auto *LI = dyn_cast<LoadInst>(V)) {
+        Value *Base = nullptr;
+        uint64_t Off = 0;
+        if (!recordLoad(LI, Base, Off))
+          return false;
+        if (DL.getTypeStoreSize(VT) != K || DL.getTypeAllocSize(VT) != K)
+          return false;
+        OutLanes.clear();
+        OutLanes.reserve(K);
+        for (unsigned I = 0; I != K; ++I)
+          OutLanes.push_back({Base, Off + I, true});
+        return true;
+      }
+      if (auto *SV = dyn_cast<ShuffleVectorInst>(V)) {
+        if (!recordInst(SV))
+          return false;
+        SmallVector<LaneSrc, 16> L0, L1;
+        if (!extractByteVecSrc(SV->getOperand(0), L0, Depth + 1) ||
+            !extractByteVecSrc(SV->getOperand(1), L1, Depth + 1))
+          return false;
+        unsigned SrcLen = static_cast<unsigned>(L0.size());
+        OutLanes.clear();
+        OutLanes.reserve(K);
+        for (int MaskIdx : SV->getShuffleMask()) {
+          if (MaskIdx < 0 || static_cast<unsigned>(MaskIdx) >= SrcLen * 2)
+            OutLanes.push_back(LaneSrc{});
+          else if (static_cast<unsigned>(MaskIdx) < SrcLen)
+            OutLanes.push_back(L0[MaskIdx]);
+          else
+            OutLanes.push_back(L1[MaskIdx - SrcLen]);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    auto extractConstByteLane = [](Constant *C, unsigned Idx,
+                                   uint8_t &OutByte) -> bool {
+      Constant *Elem = C->getAggregateElement(Idx);
+      if (!Elem)
+        return false;
+      auto *CI = dyn_cast<ConstantInt>(Elem);
+      if (!CI || !CI->getType()->isIntegerTy(8))
+        return false;
+      OutByte = static_cast<uint8_t>(CI->getZExtValue());
+      return true;
+    };
+
+    std::function<bool(Value *, bool, SmallVectorImpl<LaneChecks> &, unsigned)>
+        collectVecBoolLanes = [&](Value *V, bool VecWantEq,
+                                  SmallVectorImpl<LaneChecks> &OutLanes,
+                                  unsigned Depth) -> bool {
+      if (!V || Depth > 24)
+        return false;
+      auto *VT = dyn_cast<FixedVectorType>(V->getType());
+      if (!VT || !VT->getElementType()->isIntegerTy(1) ||
+          VT->getNumElements() > 32)
+        return false;
+      unsigned K = VT->getNumElements();
+      if (isa<UndefValue>(V)) {
+        OutLanes.assign(K, LaneChecks{});
+        return true;
+      }
+      if (auto *CV = dyn_cast<Constant>(V)) {
+        OutLanes.resize(K);
+        for (unsigned I = 0; I != K; ++I) {
+          Constant *Elem = CV->getAggregateElement(I);
+          auto *CI = dyn_cast_or_null<ConstantInt>(Elem);
+          if (CI && ((VecWantEq && CI->isOne()) || (!VecWantEq && CI->isZero())))
+            OutLanes[I].Valid = true;
+          else
+            OutLanes[I] = LaneChecks{};
+        }
+        return true;
+      }
+      if (auto *SV = dyn_cast<ShuffleVectorInst>(V)) {
+        if (!recordInst(SV))
+          return false;
+        SmallVector<LaneChecks, 16> L0, L1;
+        if (!collectVecBoolLanes(SV->getOperand(0), VecWantEq, L0, Depth + 1) ||
+            !collectVecBoolLanes(SV->getOperand(1), VecWantEq, L1, Depth + 1))
+          return false;
+        unsigned SrcLen = static_cast<unsigned>(L0.size());
+        OutLanes.clear();
+        OutLanes.reserve(K);
+        for (int MaskIdx : SV->getShuffleMask()) {
+          if (MaskIdx < 0 || static_cast<unsigned>(MaskIdx) >= SrcLen * 2)
+            OutLanes.push_back(LaneChecks{});
+          else if (static_cast<unsigned>(MaskIdx) < SrcLen)
+            OutLanes.push_back(L0[MaskIdx]);
+          else
+            OutLanes.push_back(L1[MaskIdx - SrcLen]);
+        }
+        return true;
+      }
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if ((VecWantEq && BO->getOpcode() == Instruction::And) ||
+            (!VecWantEq && BO->getOpcode() == Instruction::Or)) {
+          if (!recordInst(BO))
+            return false;
+          SmallVector<LaneChecks, 16> L0, L1;
+          if (!collectVecBoolLanes(BO->getOperand(0), VecWantEq, L0,
+                                   Depth + 1) ||
+              !collectVecBoolLanes(BO->getOperand(1), VecWantEq, L1,
+                                   Depth + 1))
+            return false;
+          OutLanes.resize(K);
+          for (unsigned I = 0; I != K; ++I) {
+            if (!L0[I].Valid || !L1[I].Valid) {
+              OutLanes[I] = LaneChecks{};
+              continue;
+            }
+            OutLanes[I].Valid = true;
+            OutLanes[I].Checks = L0[I].Checks;
+            OutLanes[I].Checks.append(L1[I].Checks.begin(), L1[I].Checks.end());
+          }
+          return true;
+        }
+        return false;
+      }
+      if (auto *Cmp = dyn_cast<ICmpInst>(V)) {
+        if (!recordInst(Cmp))
+          return false;
+        ICmpInst::Predicate Pred = Cmp->getPredicate();
+        if ((VecWantEq && Pred != ICmpInst::ICMP_EQ) ||
+            (!VecWantEq && Pred != ICmpInst::ICMP_NE))
+          return false;
+        Value *Op0 = Cmp->getOperand(0);
+        Value *Op1 = Cmp->getOperand(1);
+        auto *C0 = dyn_cast<Constant>(Op0);
+        auto *C1 = dyn_cast<Constant>(Op1);
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        Constant *ConstVec = C0 ? C0 : C1;
+        Value *VarVec = C0 ? Op1 : Op0;
+        SmallVector<LaneSrc, 16> Srcs;
+        if (!extractByteVecSrc(VarVec, Srcs, Depth + 1) || Srcs.size() != K)
+          return false;
+        OutLanes.resize(K);
+        for (unsigned I = 0; I != K; ++I) {
+          uint8_t ByteVal = 0;
+          if (Srcs[I].Valid && extractConstByteLane(ConstVec, I, ByteVal)) {
+            OutLanes[I].Valid = true;
+            OutLanes[I].Checks.push_back({Srcs[I].Base, Srcs[I].Off, ByteVal});
+          } else {
+            OutLanes[I] = LaneChecks{};
+          }
+        }
+        return true;
+      }
+      return false;
+    };
+
+    std::function<bool(Value *, SmallVectorImpl<LaneChecks> &, unsigned)>
+        collectVecDiffLanes = [&](Value *V,
+                                  SmallVectorImpl<LaneChecks> &OutLanes,
+                                  unsigned Depth) -> bool {
+      if (!V || Depth > 24)
+        return false;
+      auto *VT = dyn_cast<FixedVectorType>(V->getType());
+      if (!VT || !VT->getElementType()->isIntegerTy(8) ||
+          VT->getNumElements() > 32)
+        return false;
+      unsigned K = VT->getNumElements();
+      if (isa<UndefValue>(V)) {
+        OutLanes.assign(K, LaneChecks{});
+        return true;
+      }
+      if (auto *CV = dyn_cast<Constant>(V)) {
+        OutLanes.resize(K);
+        for (unsigned I = 0; I != K; ++I) {
+          Constant *Elem = CV->getAggregateElement(I);
+          auto *CI = dyn_cast_or_null<ConstantInt>(Elem);
+          if (CI && CI->isZero())
+            OutLanes[I].Valid = true;
+          else
+            OutLanes[I] = LaneChecks{};
+        }
+        return true;
+      }
+      if (auto *SV = dyn_cast<ShuffleVectorInst>(V)) {
+        if (!recordInst(SV))
+          return false;
+        SmallVector<LaneChecks, 16> L0, L1;
+        if (!collectVecDiffLanes(SV->getOperand(0), L0, Depth + 1) ||
+            !collectVecDiffLanes(SV->getOperand(1), L1, Depth + 1))
+          return false;
+        unsigned SrcLen = static_cast<unsigned>(L0.size());
+        OutLanes.clear();
+        OutLanes.reserve(K);
+        for (int MaskIdx : SV->getShuffleMask()) {
+          if (MaskIdx < 0 || static_cast<unsigned>(MaskIdx) >= SrcLen * 2)
+            OutLanes.push_back(LaneChecks{});
+          else if (static_cast<unsigned>(MaskIdx) < SrcLen)
+            OutLanes.push_back(L0[MaskIdx]);
+          else
+            OutLanes.push_back(L1[MaskIdx - SrcLen]);
+        }
+        return true;
+      }
+      auto *BO = dyn_cast<BinaryOperator>(V);
+      if (!BO || !recordInst(BO))
+        return false;
+      if (BO->getOpcode() == Instruction::Or) {
+        SmallVector<LaneChecks, 16> L0, L1;
+        if (!collectVecDiffLanes(BO->getOperand(0), L0, Depth + 1) ||
+            !collectVecDiffLanes(BO->getOperand(1), L1, Depth + 1))
+          return false;
+        OutLanes.resize(K);
+        for (unsigned I = 0; I != K; ++I) {
+          if (!L0[I].Valid || !L1[I].Valid) {
+            OutLanes[I] = LaneChecks{};
+            continue;
+          }
+          OutLanes[I].Valid = true;
+          OutLanes[I].Checks = L0[I].Checks;
+          OutLanes[I].Checks.append(L1[I].Checks.begin(), L1[I].Checks.end());
+        }
+        return true;
+      }
+      if (BO->getOpcode() == Instruction::Xor) {
+        Value *Op0 = BO->getOperand(0);
+        Value *Op1 = BO->getOperand(1);
+        auto *C0 = dyn_cast<Constant>(Op0);
+        auto *C1 = dyn_cast<Constant>(Op1);
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        Constant *ConstVec = C0 ? C0 : C1;
+        Value *VarVec = C0 ? Op1 : Op0;
+        SmallVector<LaneSrc, 16> Srcs;
+        if (!extractByteVecSrc(VarVec, Srcs, Depth + 1) || Srcs.size() != K)
+          return false;
+        OutLanes.resize(K);
+        for (unsigned I = 0; I != K; ++I) {
+          uint8_t ByteVal = 0;
+          if (Srcs[I].Valid && extractConstByteLane(ConstVec, I, ByteVal)) {
+            OutLanes[I].Valid = true;
+            OutLanes[I].Checks.push_back({Srcs[I].Base, Srcs[I].Off, ByteVal});
+          } else {
+            OutLanes[I] = LaneChecks{};
+          }
+        }
+        return true;
+      }
+      return false;
+    };
+
+    auto commitAllLanes = [&](ArrayRef<LaneChecks> Lanes) -> bool {
+      if (Lanes.empty())
+        return false;
+      bool AnyCheck = false;
+      for (const LaneChecks &L : Lanes) {
+        if (!L.Valid)
+          return false;
+        if (!L.Checks.empty()) {
+          AnyCheck = true;
+          Checks.append(L.Checks.begin(), L.Checks.end());
+        }
+      }
+      return AnyCheck;
+    };
+
+    std::function<bool(Value *, unsigned)> collectScalarDiffZero =
+        [&](Value *V, unsigned Depth) -> bool {
+      if (!V || Depth > 64)
+        return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V)) {
+        if (!recordInst(Frz))
+          return false;
+        return collectScalarDiffZero(Frz->getOperand(0), Depth + 1);
+      }
+      if (auto *Z = dyn_cast<ZExtInst>(V)) {
+        if (!recordInst(Z))
+          return false;
+        return collectScalarDiffZero(Z->getOperand(0), Depth + 1);
+      }
+      if (auto *S = dyn_cast<SExtInst>(V)) {
+        if (!recordInst(S))
+          return false;
+        return collectScalarDiffZero(S->getOperand(0), Depth + 1);
+      }
+      if (auto *BC = dyn_cast<BitCastInst>(V)) {
+        auto *VT = dyn_cast<FixedVectorType>(BC->getSrcTy());
+        if (VT && VT->getElementType()->isIntegerTy(8) &&
+            BC->getDestTy()->isIntegerTy() &&
+            DL.getTypeSizeInBits(VT) == DL.getTypeSizeInBits(BC->getDestTy())) {
+          if (!recordInst(BC))
+            return false;
+          SmallVector<LaneChecks, 16> Lanes;
+          return collectVecDiffLanes(BC->getOperand(0), Lanes, Depth + 1) &&
+                 commitAllLanes(Lanes);
+        }
+        return false;
+      }
+      if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+        if (II->getIntrinsicID() == Intrinsic::vector_reduce_or) {
+          if (!recordInst(II))
+            return false;
+          SmallVector<LaneChecks, 16> Lanes;
+          return collectVecDiffLanes(II->getArgOperand(0), Lanes, Depth + 1) &&
+                 commitAllLanes(Lanes);
+        }
+        return false;
+      }
+      if (auto *LI = dyn_cast<LoadInst>(V)) {
+        auto *ITy = dyn_cast<IntegerType>(LI->getType());
+        if (!ITy)
+          return false;
+        return addScalarIntChecks(LI, APInt(ITy->getBitWidth(), 0));
+      }
+      auto *BO = dyn_cast<BinaryOperator>(V);
+      if (!BO || !recordInst(BO))
+        return false;
+      unsigned Opc = BO->getOpcode();
+      if (Opc == Instruction::Or)
+        return collectScalarDiffZero(BO->getOperand(0), Depth + 1) &&
+               collectScalarDiffZero(BO->getOperand(1), Depth + 1);
+      if (Opc == Instruction::Xor || Opc == Instruction::Sub ||
+          Opc == Instruction::Add) {
+        auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        ConstantInt *CI = C0 ? C0 : C1;
+        Value *Other = C0 ? BO->getOperand(1) : BO->getOperand(0);
+        auto *LI = dyn_cast<LoadInst>(Other);
+        if (!LI)
+          return false;
+        APInt Target =
+            Opc == Instruction::Add ? (-CI->getValue()) : CI->getValue();
+        return addScalarIntChecks(LI, Target);
+      }
+      return false;
+    };
+
+    std::function<bool(Value *, bool, unsigned)> collectBool =
+        [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
+      if (!V || Depth > 64)
+        return false;
+      auto *Inst = dyn_cast<Instruction>(V);
+      if (!Inst || !recordInst(Inst))
+        return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(Inst))
+        return collectBool(Frz->getOperand(0), CurWantTrue, Depth + 1);
+      if (auto *BO = dyn_cast<BinaryOperator>(Inst)) {
+        unsigned Opc = BO->getOpcode();
+        if (CurWantTrue && Opc == Instruction::And)
+          return collectBool(BO->getOperand(0), true, Depth + 1) &&
+                 collectBool(BO->getOperand(1), true, Depth + 1);
+        if (!CurWantTrue && Opc == Instruction::Or)
+          return collectBool(BO->getOperand(0), false, Depth + 1) &&
+                 collectBool(BO->getOperand(1), false, Depth + 1);
+        if (Opc == Instruction::Xor) {
+          auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
+          auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+          if (C0 && C0->isOne())
+            return collectBool(BO->getOperand(1), !CurWantTrue, Depth + 1);
+          if (C1 && C1->isOne())
+            return collectBool(BO->getOperand(0), !CurWantTrue, Depth + 1);
+        }
+        return false;
+      }
+      if (auto *II = dyn_cast<IntrinsicInst>(Inst)) {
+        if (CurWantTrue &&
+            II->getIntrinsicID() == Intrinsic::vector_reduce_and) {
+          SmallVector<LaneChecks, 16> Lanes;
+          return collectVecBoolLanes(II->getArgOperand(0), true, Lanes,
+                                     Depth + 1) &&
+                 commitAllLanes(Lanes);
+        }
+        if (!CurWantTrue &&
+            II->getIntrinsicID() == Intrinsic::vector_reduce_or) {
+          SmallVector<LaneChecks, 16> Lanes;
+          return collectVecBoolLanes(II->getArgOperand(0), false, Lanes,
+                                     Depth + 1) &&
+                 commitAllLanes(Lanes);
+        }
+        return false;
+      }
+      auto *Cmp = dyn_cast<ICmpInst>(Inst);
+      if (!Cmp)
+        return false;
+      ICmpInst::Predicate Pred = Cmp->getPredicate();
+      if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+        return false;
+      bool CmpIsEq = (Pred == ICmpInst::ICMP_EQ);
+      Value *Op0 = Cmp->getOperand(0);
+      Value *Op1 = Cmp->getOperand(1);
+      auto *C0 = dyn_cast<ConstantInt>(Op0);
+      auto *C1 = dyn_cast<ConstantInt>(Op1);
+      if ((C0 != nullptr) == (C1 != nullptr))
+        return false;
+      ConstantInt *CI = C0 ? C0 : C1;
+      Value *Var = C0 ? Op1 : Op0;
+      if (auto *BC = dyn_cast<BitCastInst>(Var)) {
+        auto *VT = dyn_cast<FixedVectorType>(BC->getSrcTy());
+        if (VT && VT->getElementType()->isIntegerTy(1) &&
+            CI->getBitWidth() == VT->getNumElements()) {
+          if (!recordInst(BC))
+            return false;
+          SmallVector<LaneChecks, 16> Lanes;
+          if (CmpIsEq == CurWantTrue && CI->isAllOnesValue())
+            return collectVecBoolLanes(BC->getOperand(0), true, Lanes,
+                                       Depth + 1) &&
+                   commitAllLanes(Lanes);
+          if (CmpIsEq == CurWantTrue && CI->isZero())
+            return collectVecBoolLanes(BC->getOperand(0), false, Lanes,
+                                       Depth + 1) &&
+                   commitAllLanes(Lanes);
+          return false;
+        }
+      }
+      if (CmpIsEq != CurWantTrue)
+        return false;
+      if (auto *LI = dyn_cast<LoadInst>(Var))
+        return addScalarIntChecks(LI, CI->getValue());
+      if (CI->isZero())
+        return collectScalarDiffZero(Var, Depth + 1);
+      return false;
+    };
+
+    if (!collectBool(Root, WantTrue, 0) || Checks.empty() || Loads.empty())
+      return false;
+    // Leave single scalar i32/i64/i128 constant compares for the scalar
+    // `__lyra_pf_check` pass; fold vector or multi-load byte-slice checks here.
+    if (Loads.size() == 1 && !isa<VectorType>(Loads[0]->getType()))
+      return false;
+
+    // Require a single common base pointer and contiguous offsets [0, N) with
+    // consistent expected bytes.
+    Value *CommonBase = Checks[0].Base;
+    if (!CommonBase || isa<Constant>(CommonBase))
+      return false;
+    std::array<bool, lyra::kPfMaxMemEqBytes> Seen{};
+    std::array<uint8_t, lyra::kPfMaxMemEqBytes> Expected{};
+    uint64_t MaxOff = 0;
+    for (const ByteCheck &BC : Checks) {
+      if (BC.Base != CommonBase || BC.Off >= lyra::kPfMaxMemEqBytes)
+        return false;
+      if (Seen[BC.Off] && Expected[BC.Off] != BC.Val)
+        return false;
+      Seen[BC.Off] = true;
+      Expected[BC.Off] = BC.Val;
+      MaxOff = std::max(MaxOff, BC.Off);
+    }
+    uint64_t Len = MaxOff + 1;
+    if (Len < lyra::kPfMinMemEqBytes || Len > lyra::kPfMaxMemEqBytes)
+      return false;
+    for (uint64_t I = 0; I != Len; ++I) {
+      if (!Seen[I])
+        return false;
+    }
+
+    SmallVector<uint8_t, 56> Bytes(Expected.begin(), Expected.begin() + Len);
+    if (!nonTrivialBytes(Bytes))
+      return false;
+
+    // Soundness: ensure no instruction between the earliest load and Root in
+    // `BB` may write to memory (otherwise re-reading `CommonBase` at `Root`
+    // could observe mutated bytes).
+    SmallPtrSet<const Instruction *, 32> LoadSet(Loads.begin(), Loads.end());
+    bool SawLoad = false;
+    bool SawRoot = false;
+    for (const Instruction &I : *BB) {
+      if (&I == Root) {
+        SawRoot = true;
+        break;
+      }
+      if (LoadSet.contains(&I))
+        SawLoad = true;
+      if (SawLoad && I.mayWriteToMemory())
+        return false;
+    }
+    if (!SawLoad || !SawRoot)
+      return false;
+
+    Out.Root = Root;
+    Out.BasePtr = CommonBase;
+    Out.Inverted = !WantTrue;
+    Out.Bytes = std::move(Bytes);
+    Out.TreeInsts = std::move(TreeInsts);
+    return true;
+  };
+
+  if (tryMatch(/*WantTrue=*/true))
+    return true;
+  if (tryMatch(/*WantTrue=*/false))
+    return true;
+  return false;
+}
+
 struct DynBoolPair {
   Value *A;
   Value *B;
@@ -1334,7 +2235,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
 
   SmallVector<const Value *, 16> Roots;
   SmallPtrSet<const Value *, 32> StartupSet;
-  lyra::startupRoots(M, "lyra.no_obfuscate", Roots);
+  lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
   SmallVector<Function *, 32> Functions;
@@ -1362,9 +2263,13 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       GlobalVariable *ConstGV;
       SmallVector<uint8_t, 56> Bytes;
       SmallVector<ICmpInst *, 4> Users;
+      bool DirectBoolCall = false;
+      bool InvertResult = false;
     };
     SmallVector<MemEqSite, kMaxSitesPerFunc> Sites;
     SmallVector<OrTreeSite, kMaxSitesPerFunc> MultiWordOrSites;
+    SmallVector<ConstByteTreeSite, kMaxSitesPerFunc> ConstByteTreeSites;
+    SmallPtrSet<Instruction *, 32> ClaimedTreeInsts;
     unsigned PlannedFuncSites = 0;
 
     for (BasicBlock &BB : F) {
@@ -1374,7 +2279,10 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         if (PlannedFuncSites >= kMaxSitesPerFunc ||
             ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
           break;
+        if (ClaimedTreeInsts.contains(&I))
+          continue;
         if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+          bool MatchedOrTree = false;
           ICmpInst::Predicate Pred = Cmp->getPredicate();
           if ((Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
               !hasSkipMetadata(*Cmp)) {
@@ -1393,11 +2301,56 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
                   if (!isa<Constant>(Var) && !VolatileLoad && CI->isZero()) {
                     OrTreeSite OS;
                     if (matchOrTree(Cmp, Var, OS) && OS.TotalWords >= 2) {
+                      for (Instruction *TI : OS.TreeInsts)
+                        ClaimedTreeInsts.insert(TI);
+                      ClaimedTreeInsts.insert(Cmp);
                       MultiWordOrSites.push_back(std::move(OS));
                       ++PlannedFuncSites;
+                      MatchedOrTree = true;
                     }
                   }
                 }
+              }
+            }
+          }
+          if (!MatchedOrTree) {
+            ConstByteTreeSite BTS;
+            if (matchConstByteTree(Cmp, DL, BTS)) {
+              bool Overlap = false;
+              for (Instruction *TI : BTS.TreeInsts) {
+                if (ClaimedTreeInsts.contains(TI)) {
+                  Overlap = true;
+                  break;
+                }
+              }
+              if (!Overlap) {
+                for (Instruction *TI : BTS.TreeInsts)
+                  ClaimedTreeInsts.insert(TI);
+                ConstByteTreeSites.push_back(std::move(BTS));
+                ++PlannedFuncSites;
+              }
+            }
+          }
+          continue;
+        }
+        if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+          if (BO->getType()->isIntegerTy(1) &&
+              (BO->getOpcode() == Instruction::And ||
+               BO->getOpcode() == Instruction::Or)) {
+            ConstByteTreeSite BTS;
+            if (matchConstByteTree(BO, DL, BTS)) {
+              bool Overlap = false;
+              for (Instruction *TI : BTS.TreeInsts) {
+                if (ClaimedTreeInsts.contains(TI)) {
+                  Overlap = true;
+                  break;
+                }
+              }
+              if (!Overlap) {
+                for (Instruction *TI : BTS.TreeInsts)
+                  ClaimedTreeInsts.insert(TI);
+                ConstByteTreeSites.push_back(std::move(BTS));
+                ++PlannedFuncSites;
               }
             }
           }
@@ -1406,9 +2359,43 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         auto *CI = dyn_cast<CallInst>(&I);
         if (!CI || CI->isMustTailCall() || hasSkipMetadata(*CI))
           continue;
-        Function *Callee = CI->getCalledFunction();
-        if (!Callee || !Callee->isDeclaration())
+        if (CI->use_empty())
           continue;
+        Function *Callee = CI->getCalledFunction();
+        if (!Callee)
+          continue;
+
+        if (!Callee->isDeclaration()) {
+          uint64_t FixedLen = 0;
+          bool Inverted = false;
+          if (CI->arg_size() == 2 &&
+              matchLocalByteEqHelper(*Callee, DL, FixedLen, Inverted)) {
+            Value *A0 = CI->getArgOperand(0);
+            Value *A1 = CI->getArgOperand(1);
+            SmallVector<uint8_t, 56> B0, B1;
+            GlobalVariable *GV0 = nullptr;
+            GlobalVariable *GV1 = nullptr;
+            bool IsC0 = extractConstantBytes(A0, DL, FixedLen, B0, GV0);
+            bool IsC1 = extractConstantBytes(A1, DL, FixedLen, B1, GV1);
+            if (IsC0 != IsC1) {
+              MemEqSite Site;
+              Site.Call = CI;
+              Site.VarBuf = IsC0 ? A1 : A0;
+              Site.ConstArg = IsC0 ? A0 : A1;
+              Site.Len = FixedLen;
+              Site.ConstGV = IsC0 ? GV0 : GV1;
+              Site.Bytes = IsC0 ? std::move(B0) : std::move(B1);
+              Site.DirectBoolCall = true;
+              Site.InvertResult = Inverted;
+              if (nonTrivialBytes(Site.Bytes)) {
+                Sites.push_back(std::move(Site));
+                ++PlannedFuncSites;
+              }
+            }
+          }
+          continue;
+        }
+
         StringRef CName = Callee->getName();
         if (CName != "memcmp" && CName != "bcmp")
           continue;
@@ -1422,8 +2409,6 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
           continue;
         uint64_t Len = LenCI->getZExtValue();
         if (Len < lyra::kPfMinMemEqBytes || Len > lyra::kPfMaxMemEqBytes)
-          continue;
-        if (CI->use_empty())
           continue;
 
         SmallVector<ICmpInst *, 4> CmpUsers;
@@ -1477,7 +2462,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         break;
     }
 
-    if (Sites.empty() && MultiWordOrSites.empty())
+    if (Sites.empty() && MultiWordOrSites.empty() && ConstByteTreeSites.empty())
       continue;
 
     bool CreatedNew = false;
@@ -1508,17 +2493,28 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       Eq->setCallingConv(MemEqFn->getCallingConv());
       Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
 
-      for (ICmpInst *Cmp : S.Users) {
-        if (Cmp->getPredicate() == ICmpInst::ICMP_EQ) {
-          Cmp->replaceAllUsesWith(Eq);
-        } else {
-          IRBuilder<> CB(Cmp);
+      if (S.DirectBoolCall) {
+        Value *Rep = Eq;
+        if (S.InvertResult) {
           auto *Ne = cast<Instruction>(
-              CB.CreateXor(Eq, CB.getInt1(true), "pf.mem.ne"));
+              B.CreateXor(Eq, B.getInt1(true), "pf.mem.ne"));
           Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-          Cmp->replaceAllUsesWith(Ne);
+          Rep = Ne;
         }
-        Cmp->eraseFromParent();
+        S.Call->replaceAllUsesWith(Rep);
+      } else {
+        for (ICmpInst *Cmp : S.Users) {
+          if (Cmp->getPredicate() == ICmpInst::ICMP_EQ) {
+            Cmp->replaceAllUsesWith(Eq);
+          } else {
+            IRBuilder<> CB(Cmp);
+            auto *Ne = cast<Instruction>(
+                CB.CreateXor(Eq, CB.getInt1(true), "pf.mem.ne"));
+            Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+            Cmp->replaceAllUsesWith(Ne);
+          }
+          Cmp->eraseFromParent();
+        }
       }
       S.Call->eraseFromParent();
       Value *DeadPtr = S.ConstArg;
@@ -1540,6 +2536,33 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
           M, MemEqFn, WordsAlloca, OS, Seed,
           (F.getName() + ".lyra.pf.memmw." + std::to_string(ModuleSites)).str(),
           MarkerNode);
+      ++ModuleSites;
+      ++FuncSites;
+    }
+    for (const ConstByteTreeSite &BTS : ConstByteTreeSites) {
+      std::array<uint64_t, lyra::kPfTableWords> Table{};
+      lyra::pfBuildMemEqParams(BTS.Bytes.data(), BTS.Bytes.size(), Seed, Table);
+      GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
+          M, F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites),
+          Table);
+
+      IRBuilder<> B(BTS.Root);
+      CallInst *Eq = B.CreateCall(
+          MemEqFn, {BTS.BasePtr, ConstantInt::get(I64, BTS.Bytes.size()),
+                    ParamGV},
+          "pf.bt.eq");
+      Eq->setCallingConv(MemEqFn->getCallingConv());
+      Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+
+      Value *Rep = Eq;
+      if (BTS.Inverted) {
+        auto *Ne = cast<Instruction>(
+            B.CreateXor(Eq, B.getInt1(true), "pf.bt.ne"));
+        Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        Rep = Ne;
+      }
+      BTS.Root->replaceAllUsesWith(Rep);
+      eraseDeadTree(BTS.TreeInsts);
       ++ModuleSites;
       ++FuncSites;
     }
@@ -1579,7 +2602,7 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
 
   SmallVector<const Value *, 16> Roots;
   SmallPtrSet<const Value *, 32> StartupSet;
-  lyra::startupRoots(M, "lyra.no_obfuscate", Roots);
+  lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
   SmallVector<Function *, 32> Functions;
