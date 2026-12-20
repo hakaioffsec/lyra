@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use super::coverage::{self, Counts};
 use super::integer_decoder::{self, AffineU32, Decoder, Exclusions};
 use super::seed;
-use super::util::should_skip_function_allowing_vm;
+use super::util::{should_skip_function_allowing_eh_and_vm, windows_eh_entry_blocks};
 
 struct Site<'ctx> {
     caller: FunctionValue<'ctx>,
@@ -103,11 +103,19 @@ fn transform<'ctx>(
     let mut target_ids = HashMap::new();
 
     for function in module.get_functions() {
-        let excluded = should_skip_function_allowing_vm(&function);
+        let excluded = should_skip_function_allowing_eh_and_vm(&function);
         if excluded && counts.is_none() {
             continue;
         }
+        let win_entry_blocks = if !excluded {
+            windows_eh_entry_blocks(&function)
+        } else {
+            None
+        };
         for block in function.get_basic_block_iter() {
+            let win_block_excluded = win_entry_blocks
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for call in block.get_instructions() {
                 if call.get_opcode() != InstructionOpcode::Call {
                     continue;
@@ -117,6 +125,8 @@ fn transform<'ctx>(
                 }
                 let target = if excluded {
                     Err("function_exclusion")
+                } else if win_block_excluded {
+                    Err("eh_funclet")
                 } else if let Err(reason) = width {
                     Err(reason)
                 } else {
@@ -214,7 +224,7 @@ fn transform<'ctx>(
         for site in sites {
             let target = &targets[site.target];
             let use_barrier =
-                target_barrier_ok && exclusions.reason_allowing_vm(site.caller).is_none();
+                target_barrier_ok && exclusions.reason_allowing_eh_and_vm(site.caller).is_none();
             builder.position_before(&site.call);
             let (slot_ptr, key_val) = if use_barrier {
                 let dec = decoder.as_mut().context("missing indirect-call decoder")?;
@@ -908,5 +918,76 @@ mod tests {
                 assert_eq!(unsafe { f.call(x) }, expected);
             }
         }
+    }
+
+    #[test]
+    fn rewrites_local_calls_in_eh_entry_blocks_while_preserving_invoke_and_funclets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        super::super::util::init_llvm_test_targets();
+        let msvc_ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw(i32)
+            define internal i32 @local_step(i32 %x) nounwind {
+                %r = xor i32 %x, 99
+                ret i32 %r
+            }
+            define i32 @win_ic_eh(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke i32 @may_throw(i32 %x) to label %ok unwind label %dispatch
+            ok:
+                %a = call i32 @local_step(i32 %v)
+                br label %exit
+            dispatch:
+                %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+                %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+                %b = call i32 @local_step(i32 %x) [ "funclet"(token %cp) ]
+                catchret from %cp to label %exit
+            exit:
+                %ans = phi i32 [ %a, %ok ], [ %b, %catch ]
+                ret i32 %ans
+            }
+        "#;
+        let context = Context::create();
+        let mut m = parse(&context, msvc_ir);
+        let mut counts = Counts::default();
+        let transformed = transform(
+            &context,
+            &mut m,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(transformed, 1);
+        assert_eq!(counts.skip_reasons.get("eh_funclet"), Some(&1));
+        let text = m.print_to_string().to_string();
+        assert!(text.contains("ic_opaque"), "{text}");
+        assert!(
+            text.contains("call i32 @local_step(i32 %x) [ \"funclet\"(token %cp) ]"),
+            "funclet-bundled call must stay direct:\n{text}"
+        );
+        m.verify().unwrap();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        assert!(
+            tm.write_to_memory_buffer(&m, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
     }
 }

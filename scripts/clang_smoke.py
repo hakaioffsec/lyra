@@ -535,6 +535,7 @@ class ClangSuite:
         cpp_src = src_dir / "driver_cpp.cpp"
         asm_src = src_dir / "ignored.S"
         canary = "LYRA_COMPDB_STACK_CANARY_8F3A1C9E"
+        canary_lit = "LYRA_MSVC_BARE_LIT_CANARY_9A7C5E31"
         c_src.write_text(
             '#include <stdint.h>\n'
             '#include <string.h>\n'
@@ -548,7 +549,9 @@ class ClangSuite:
             '}\n\n'
             'LYRA_STRING_STACK_STRICT\n'
             'int compdb_canary_match(const char *probe) {\n'
-            '    return strcmp(probe, kCanary) == 0 ? 1 : 0;\n'
+            '    if (strcmp(probe, kCanary) == 0) return 1;\n'
+            f'    if (strcmp(probe, "{canary_lit}") == 0) return 2;\n'
+            '    return 0;\n'
             '}\n',
             encoding="utf-8",
         )
@@ -586,9 +589,12 @@ class ClangSuite:
             '    char buf[40] = "LYRA_COMPDB_STACK_CANARY_8F3A1C9E";\n'
             '    buf[0] = static_cast<char>(buf[0] + (argc - 1));\n'
             '    int m1 = compdb_canary_match(buf);\n'
+            f'    char buf2[40] = "{canary_lit}";\n'
+            '    buf2[0] = static_cast<char>(buf2[0] + (argc - 1));\n'
+            '    int m2 = compdb_canary_match(buf2);\n'
             '    buf[0] = \'X\';\n'
             '    int m0 = compdb_canary_match(buf);\n'
-            '    std::printf("%u:%u:%d:%d:%d\\n", a, caught, m1, m0, g_dtor_sum);\n'
+            '    std::printf("%u:%u:%d:%d:%d:%d\\n", a, caught, m1, m2, m0, g_dtor_sum);\n'
             '    return 0;\n'
             '}\n',
             encoding="utf-8",
@@ -627,6 +633,8 @@ class ClangSuite:
         plain_c_bytes = plain_c_obj.read_bytes()
         require(canary.encode("ascii") in plain_c_bytes,
                 "plain C object control missing expected stack-string canary")
+        require(canary_lit.encode("ascii") in plain_c_bytes,
+                "plain C object control missing expected bare-literal stack-string canary")
         plain_exe = directory / ("plain" + EXE)
         if self.msvc:
             self.run(directory, "plain-link", [*link_base, str(plain_c_obj), str(plain_cpp_obj), f"/Fe:{plain_exe}"])
@@ -673,6 +681,8 @@ class ClangSuite:
                 "annotation marker leaked into obfuscated object")
         require(canary.encode("ascii") not in obf_c_bytes,
                 "stack-encrypted string canary leaked in obfuscated object")
+        require(canary_lit.encode("ascii") not in obf_c_bytes,
+                "bare-literal stack-encrypted string canary leaked in obfuscated object")
 
         obf_exe = directory / ("obf" + EXE)
         if self.msvc:

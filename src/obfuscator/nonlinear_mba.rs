@@ -148,7 +148,7 @@ fn transform<'ctx>(
     let builder = context.create_builder();
     let mut stats = Stats::default();
     for function in module.get_functions() {
-        let exclusion = if util::should_skip_function(&function) {
+        let exclusion = if util::should_skip_function_allowing_eh(&function) {
             Some("function_exclusion")
         } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
             Some("module_budget")
@@ -1184,5 +1184,60 @@ mod tests {
                 assert_eq!(ne_fn.call(a, b), u32::from(a != b));
             }
         }
+    }
+
+    #[test]
+    fn transforms_itanium_and_windows_msvc_eh_functions() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw(i32)
+            define i32 @win_nl(i32 noundef %a, i32 noundef %b) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke noundef i32 @may_throw(i32 %a) to label %ok unwind label %dispatch
+            ok:
+                %r = xor i32 %v, %b
+                %eq = icmp eq i32 %r, 2083629541
+                %z = zext i1 %eq to i32
+                br label %exit
+            dispatch:
+                %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+                %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+                %c = add i32 %a, %b
+                catchret from %cp to label %exit
+            exit:
+                %ans = phi i32 [ %z, %ok ], [ %c, %catch ]
+                ret i32 %ans
+            }
+        "#;
+        let context = Context::create();
+        let mut win = parse(&context, ir);
+        let stats = transform(&context, &mut win, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert!(stats.rewritten > 0 && stats.icmp_cubic_encoded == 1);
+        win.verify().unwrap();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        assert!(
+            tm.write_to_memory_buffer(&win, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
     }
 }

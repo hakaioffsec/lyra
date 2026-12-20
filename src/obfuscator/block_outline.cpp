@@ -172,7 +172,8 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
   if (F->hasPersonalityFn()) {
     bool HasFuncletPad = false;
     for (const BasicBlock &BB : *F) {
-      if (BB.isEHPad() && isa<FuncletPadInst>(BB.getFirstNonPHIIt())) {
+      if (BB.isEHPad() &&
+          isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt())) {
         HasFuncletPad = true;
         break;
       }
@@ -433,4 +434,42 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
     Stats->multi_block_regions = 1;
   }
   return static_cast<int32_t>(SelectedRegion.size());
+}
+
+// Collects basic blocks of F that are safe for un-bundled calls under
+// Windows MSVC EH: non-EHPad blocks whose sole funclet color is F's entry
+// block. Returns 0 when F has no Windows EH pads (no funclet filtering
+// required), the count of entry-only-colored blocks otherwise, or -1 on
+// invalid/un-personalitied Windows EH functions (fail-closed).
+extern "C" int32_t lyra_collect_windows_entry_blocks(
+    LLVMValueRef FRef, LLVMBasicBlockRef *OutBlocks, uint32_t Capacity) {
+  auto *F = dyn_cast_or_null<Function>(unwrap(FRef));
+  if (!F || F->isDeclaration())
+    return -1;
+  bool HasWinEH = false;
+  for (const BasicBlock &BB : *F) {
+    if (BB.isEHPad() &&
+        isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt())) {
+      HasWinEH = true;
+      break;
+    }
+  }
+  if (!HasWinEH)
+    return 0;
+  if (!F->hasPersonalityFn())
+    return -1;
+  DenseMap<BasicBlock *, ColorVector> Colors = colorEHFunclets(*F);
+  uint32_t Written = 0;
+  BasicBlock *Entry = &F->getEntryBlock();
+  for (BasicBlock &BB : *F) {
+    if (BB.isEHPad())
+      continue;
+    auto It = Colors.find(&BB);
+    if (It == Colors.end() || It->second.size() != 1 || It->second[0] != Entry)
+      continue;
+    if (OutBlocks && Written < Capacity)
+      OutBlocks[Written] = wrap(&BB);
+    ++Written;
+  }
+  return static_cast<int32_t>(Written);
 }

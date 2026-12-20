@@ -12,6 +12,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -92,9 +93,6 @@ static bool shouldSkipFunction(const Function &F,
     return true;
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
-      if (isa<LandingPadInst>(I) || isa<CatchPadInst>(I) ||
-          isa<CleanupPadInst>(I) || isa<CatchSwitchInst>(I))
-        return true;
       if (const auto *CI = dyn_cast<CallInst>(&I)) {
         if (const Function *Callee = CI->getCalledFunction()) {
           if (Callee->getName().starts_with("llvm.coro."))
@@ -104,6 +102,37 @@ static bool shouldSkipFunction(const Function &F,
     }
   }
   return false;
+}
+
+// Collects Windows MSVC EH entry-only-colored non-EHPad blocks via LLVM's
+// colorEHFunclets. When F contains no Windows EH pads (including Itanium
+// landingpad EH), sets HasWinEH = false and returns true (no block filtering).
+// Returns false fail-closed if Windows EH pads exist without a personality.
+static bool collectWindowsEntryBlocks(Function &F,
+                                      SmallPtrSetImpl<BasicBlock *> &Allowed,
+                                      bool &HasWinEH) {
+  HasWinEH = false;
+  for (const BasicBlock &BB : F) {
+    if (BB.isEHPad() &&
+        isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt())) {
+      HasWinEH = true;
+      break;
+    }
+  }
+  if (!HasWinEH)
+    return true;
+  if (!F.hasPersonalityFn())
+    return false;
+  DenseMap<BasicBlock *, ColorVector> Colors = colorEHFunclets(F);
+  BasicBlock *Entry = &F.getEntryBlock();
+  for (BasicBlock &BB : F) {
+    if (BB.isEHPad())
+      continue;
+    auto It = Colors.find(&BB);
+    if (It != Colors.end() && It->second.size() == 1 && It->second[0] == Entry)
+      Allowed.insert(&BB);
+  }
+  return !Allowed.empty();
 }
 
 static bool flattenConstantBytes(const Constant *C, const DataLayout &DL,
@@ -2251,6 +2280,10 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     Function &F = *FPtr;
     if (shouldSkipFunction(F, StartupSet))
       continue;
+    SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
+    bool HasWinEH = false;
+    if (!collectWindowsEntryBlocks(F, WinEntryBlocks, HasWinEH))
+      continue;
 
     DominatorTree DT(F);
     LoopInfo LI(DT);
@@ -2274,6 +2307,8 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
 
     for (BasicBlock &BB : F) {
       if (LI.getLoopFor(&BB) != nullptr)
+        continue;
+      if (HasWinEH && !WinEntryBlocks.contains(&BB))
         continue;
       for (Instruction &I : BB) {
         if (PlannedFuncSites >= kMaxSitesPerFunc ||
@@ -2357,7 +2392,8 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
           continue;
         }
         auto *CI = dyn_cast<CallInst>(&I);
-        if (!CI || CI->isMustTailCall() || hasSkipMetadata(*CI))
+        if (!CI || CI->isMustTailCall() || CI->hasOperandBundles() ||
+            hasSkipMetadata(*CI))
           continue;
         if (CI->use_empty())
           continue;
@@ -2618,6 +2654,10 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     Function &F = *FPtr;
     if (shouldSkipFunction(F, StartupSet))
       continue;
+    SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
+    bool HasWinEH = false;
+    if (!collectWindowsEntryBlocks(F, WinEntryBlocks, HasWinEH))
+      continue;
 
     DominatorTree DT(F);
     LoopInfo LI(DT);
@@ -2701,6 +2741,8 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       // Keep RSA-512 checks and dynamic equality hardening out of loops to
       // preserve bounded O(1) cost per call.
       if (LI.getLoopFor(&BB) != nullptr)
+        continue;
+      if (HasWinEH && !WinEntryBlocks.contains(&BB))
         continue;
       for (Instruction &I : BB) {
         bool ConstBudget = PlannedFuncSites < kMaxSitesPerFunc &&
@@ -2812,7 +2854,8 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       // protected.
       if (PlannedFuncSites < kMaxSitesPerFunc &&
           ModuleSites + PlannedFuncSites < kMaxSitesPerModule) {
-        if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
+        if (!BB.isEHPad())
+          if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
           Value *Cond = SI->getCondition();
           if (isSyntheticMergeDispatch(BB, Cond))
             continue;

@@ -18,9 +18,20 @@
 // passes. The `#![allow(dead_code)]` is intentional.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
+
 use inkwell::attributes::AttributeLoc;
 use inkwell::module::{Linkage, Module};
 use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionOpcode};
+use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
+
+unsafe extern "C" {
+    fn lyra_collect_windows_entry_blocks(
+        function: LLVMValueRef,
+        out_blocks: *mut LLVMBasicBlockRef,
+        capacity: u32,
+    ) -> i32;
+}
 
 /// Native execution fixtures need the host ABI and symbol mangling, not only
 /// a pointer width. In particular, Mach-O JIT symbols require its `m:o` layout.
@@ -106,6 +117,57 @@ pub fn should_skip_function_allowing_eh(function: &FunctionValue) -> bool {
 /// direct callee operands without altering VM dispatch blocks or blockaddresses.
 pub fn should_skip_function_allowing_vm(function: &FunctionValue) -> bool {
     should_skip_function_inner(function, false, true)
+}
+
+/// Like `should_skip_function`, but permits both exception-handling pads and
+/// virtualized functions (`lyra.vm`). Used by call-site boundary passes that
+/// respect Windows MSVC funclet coloring via `windows_eh_entry_blocks`.
+pub fn should_skip_function_allowing_eh_and_vm(function: &FunctionValue) -> bool {
+    should_skip_function_inner(function, true, true)
+}
+
+/// Returns true if `function` contains any Windows MSVC EH pad instruction
+/// (`catchpad`, `cleanuppad`, `catchswitch`).
+pub fn has_windows_eh_pads(function: &FunctionValue) -> bool {
+    for bb in function.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            if matches!(
+                inst.get_opcode(),
+                InstructionOpcode::CatchPad
+                    | InstructionOpcode::CleanupPad
+                    | InstructionOpcode::CatchSwitch
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// For functions containing Windows MSVC EH pads (`catchswitch`, `catchpad`,
+/// `cleanuppad`), computes LLVM's exact `colorEHFunclets` set of non-EHPad
+/// basic blocks whose sole funclet color is the function entry block (safe for
+/// un-bundled calls and inline asm). Returns `None` when the function has no
+/// Windows EH pads (including Itanium `landingpad` EH), meaning no funclet
+/// block filtering is required. Fails closed to `Some(empty)` on error.
+pub fn windows_eh_entry_blocks(function: &FunctionValue) -> Option<HashSet<usize>> {
+    if !has_windows_eh_pads(function) {
+        return None;
+    }
+    let cap = function.count_basic_blocks() as usize;
+    let mut buf: Vec<LLVMBasicBlockRef> = vec![std::ptr::null_mut(); cap];
+    let rc = unsafe {
+        lyra_collect_windows_entry_blocks(function.as_value_ref(), buf.as_mut_ptr(), cap as u32)
+    };
+    if rc <= 0 || (rc as usize) > cap {
+        return Some(HashSet::new());
+    }
+    Some(
+        buf.into_iter()
+            .take(rc as usize)
+            .map(|bb| bb as usize)
+            .collect(),
+    )
 }
 
 fn should_skip_function_inner(function: &FunctionValue, allow_eh: bool, allow_vm: bool) -> bool {

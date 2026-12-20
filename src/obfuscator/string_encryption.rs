@@ -205,11 +205,14 @@ pub fn apply_with_mode<'ctx>(
     let mut wide16_count = 0usize;
     let mut wide32_count = 0usize;
     let mut wide_bytes = 0u32;
+    let mut privatized_count = 0usize;
 
     // Snapshot globals up front - we will be adding new ones (key/state arrays)
     // and don't want them re-entered into the iteration.
     let all_globals: Vec<GlobalValue<'ctx>> = module.get_globals().collect();
     let preinit = preinit_dependencies(module);
+    let priv_blocked = privatization_blocked_globals(module);
+    let comdat_counts = comdat_member_counts(module);
     let protected_ctors = module
         .get_global("llvm.global_ctors")
         .is_some_and(super::util::is_protected_global);
@@ -231,9 +234,18 @@ pub fn apply_with_mode<'ctx>(
         if let Some(counts) = counts.as_mut() {
             counts.considered += 1;
         }
+        let privatizable = (!protected_ctors || lazy || stack)
+            && is_privatizable_msvc_string_literal(
+                &global,
+                &preinit,
+                &priv_blocked,
+                &comdat_counts,
+            );
         let exclusion = if protected_ctors && !lazy && !stack {
             // Encryption cannot proceed without extending the constructor table.
             Some("protected_constructor_table")
+        } else if privatizable {
+            None
         } else {
             global_exclusion(&global).or_else(|| {
                 preinit
@@ -259,6 +271,15 @@ pub fn apply_with_mode<'ctx>(
             }
             continue;
         }
+
+        let global = if privatizable {
+            let priv_global =
+                privatize_unnamed_addr_string_literal(module, global, privatized_count)?;
+            privatized_count += 1;
+            priv_global
+        } else {
+            global
+        };
 
         let Some(init) = global.get_initializer() else {
             if let Some(counts) = counts.as_mut() {
@@ -472,13 +493,14 @@ pub fn apply_with_mode<'ctx>(
             .chain(ctor_records.iter().map(|r| u64::from(r.len)))
             .sum();
         let extra = format!(
-            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},\"lazy_strings\":{},\"lazy_call_sites\":{},\"stack_strings\":{},\"stack_call_sites\":{},\"ctor_strings\":{},",
+            "\"initialization_policy\":1,\"encrypted_arrays\":{},\"encrypted_fields\":{},\"encrypted_bytes\":{},\"encrypted_wide16_arrays\":{},\"encrypted_wide32_arrays\":{},\"encrypted_wide_bytes\":{},\"privatized_unnamed_addr\":{},\"lazy_strings\":{},\"lazy_call_sites\":{},\"stack_strings\":{},\"stack_call_sites\":{},\"ctor_strings\":{},",
             array_count,
             struct_count,
             bytes,
             wide16_count,
             wide32_count,
             wide_bytes,
+            privatized_count,
             lazy_records.len(),
             lazy_call_sites,
             stack_records.len(),
@@ -635,6 +657,166 @@ fn preinit_dependencies(module: &Module<'_>) -> HashSet<usize> {
         }
     }
     globals
+}
+
+/// Collects globals that must never be privatized out of `linkonce_odr` COMDAT
+/// storage: anything reachable from `@llvm.used`, `@llvm.compiler.used`,
+/// `@llvm.global_dtors`, or any `GlobalAlias` in the module.
+fn privatization_blocked_globals(module: &Module<'_>) -> HashSet<usize> {
+    use llvm_sys::core::{
+        LLVMAliasGetAliasee, LLVMGetFirstGlobalAlias, LLVMGetInitializer, LLVMGetNextGlobalAlias,
+        LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstant, LLVMIsAGlobalVariable,
+    };
+    let mut pending = Vec::new();
+    for special in ["llvm.used", "llvm.compiler.used", "llvm.global_dtors"] {
+        if let Some(gv) = module.get_global(special) {
+            let init = unsafe { LLVMGetInitializer(gv.as_value_ref()) };
+            if !init.is_null() {
+                pending.push(init);
+            }
+        }
+    }
+    unsafe {
+        let mut alias = LLVMGetFirstGlobalAlias(module.as_mut_ptr());
+        while !alias.is_null() {
+            let aliasee = LLVMAliasGetAliasee(alias);
+            if !aliasee.is_null() {
+                pending.push(aliasee);
+            }
+            alias = LLVMGetNextGlobalAlias(alias);
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut blocked = HashSet::new();
+    while let Some(value) = pending.pop() {
+        if value.is_null() || !visited.insert(value as usize) {
+            continue;
+        }
+        unsafe {
+            if !LLVMIsAGlobalVariable(value).is_null() {
+                blocked.insert(value as usize);
+                let init = LLVMGetInitializer(value);
+                if !init.is_null() {
+                    pending.push(init);
+                }
+            } else if !LLVMIsAConstant(value).is_null() {
+                for index in 0..LLVMGetNumOperands(value) {
+                    pending.push(LLVMGetOperand(value, index as u32));
+                }
+            }
+        }
+    }
+    blocked
+}
+
+fn comdat_member_counts(module: &Module<'_>) -> HashMap<usize, usize> {
+    let mut counts = HashMap::new();
+    for gv in module.get_globals() {
+        let comdat = unsafe { llvm_sys::comdat::LLVMGetComdat(gv.as_value_ref()) };
+        if !comdat.is_null() {
+            *counts.entry(comdat as usize).or_insert(0) += 1;
+        }
+    }
+    for f in module.get_functions() {
+        let comdat = unsafe { llvm_sys::comdat::LLVMGetComdat(f.as_value_ref()) };
+        if !comdat.is_null() {
+            *counts.entry(comdat as usize).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Safe privatization check for Windows MSVC `/GF` bare byte-string literals
+/// (`linkonce_odr unnamed_addr constant [N x i8] c"...", comdat`).
+///
+/// LLVM LangRef specifies that `unnamed_addr` globals have insignificant
+/// cross-TU address identity. Ordinary `linkonce_odr` inline variables without
+/// `unnamed_addr`, multi-member or non-`any` COMDAT groups, TLS, custom
+/// sections, wide strings, structs, and `@llvm.used`/alias/preinit/policy-
+/// protected globals stay untouched.
+fn is_privatizable_msvc_string_literal(
+    g: &GlobalValue<'_>,
+    preinit: &HashSet<usize>,
+    priv_blocked: &HashSet<usize>,
+    comdat_counts: &HashMap<usize, usize>,
+) -> bool {
+    use llvm_sys::comdat::{LLVMComdatSelectionKind, LLVMGetComdat, LLVMGetComdatSelectionKind};
+    use llvm_sys::core::{
+        LLVMGetFirstUse, LLVMGetPointerAddressSpace, LLVMIsThreadLocal, LLVMTypeOf,
+    };
+
+    if g.get_linkage() != Linkage::LinkOnceODR
+        || g.get_unnamed_address() != UnnamedAddress::Global
+        || !g.is_constant()
+        || g.get_section().is_some()
+    {
+        return false;
+    }
+    let raw = g.as_value_ref();
+    if super::util::is_protected_global(*g)
+        || super::array_encoding::is_encoded(*g)
+        || preinit.contains(&(raw as usize))
+        || priv_blocked.contains(&(raw as usize))
+    {
+        return false;
+    }
+    unsafe {
+        if LLVMIsThreadLocal(raw) != 0
+            || LLVMGetPointerAddressSpace(LLVMTypeOf(raw)) != 0
+            || LLVMGetFirstUse(raw).is_null()
+        {
+            return false;
+        }
+        let comdat = LLVMGetComdat(raw);
+        if !comdat.is_null()
+            && (LLVMGetComdatSelectionKind(comdat)
+                != LLVMComdatSelectionKind::LLVMAnyComdatSelectionKind
+                || comdat_counts.get(&(comdat as usize)).copied().unwrap_or(0) != 1)
+        {
+            return false;
+        }
+    }
+    if let Ok(name) = g.get_name().to_str() {
+        if name.starts_with("llvm.")
+            || name.starts_with("__llvm_")
+            || name.starts_with("lyra_str_key")
+            || name.starts_with("lyra_str_state")
+            || name.starts_with("__lyra_")
+            || name.starts_with("lyra_decrypt_")
+        {
+            return false;
+        }
+    }
+    let Some(BasicValueEnum::ArrayValue(arr)) = g.get_initializer() else {
+        return false;
+    };
+    string_bytes(&arr).is_some_and(|bytes| bytes.len() > 1)
+}
+
+fn privatize_unnamed_addr_string_literal<'ctx>(
+    module: &Module<'ctx>,
+    old_global: GlobalValue<'ctx>,
+    index: usize,
+) -> Result<GlobalValue<'ctx>> {
+    let Some(BasicValueEnum::ArrayValue(arr)) = old_global.get_initializer() else {
+        anyhow::bail!("privatizable string literal missing byte-array initializer");
+    };
+    let name = format!(".str.lyra.priv.{index}");
+    let new_global = module.add_global(arr.get_type(), Some(AddressSpace::default()), &name);
+    new_global.set_linkage(Linkage::Private);
+    new_global.set_constant(true);
+    new_global.set_initializer(&arr);
+    new_global.set_alignment(old_global.get_alignment());
+    new_global.set_unnamed_address(UnnamedAddress::None);
+    unsafe {
+        llvm_sys::core::LLVMReplaceAllUsesWith(
+            old_global.as_value_ref(),
+            new_global.as_value_ref(),
+        );
+        llvm_sys::comdat::LLVMSetComdat(old_global.as_value_ref(), std::ptr::null_mut());
+        llvm_sys::core::LLVMDeleteGlobal(old_global.as_value_ref());
+    }
+    Ok(new_global)
 }
 
 fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
@@ -6537,6 +6719,116 @@ mod tests {
                 .get_function::<unsafe extern "C" fn() -> i32>("use_vec16_helper")
                 .unwrap();
             assert_eq!(o_vec.call(), r_vec.call());
+        }
+    }
+
+    #[test]
+    fn msvc_linkonce_odr_unnamed_addr_comdat_literals_privatize_and_encrypt_safely() {
+        let ir = r#"
+            $"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@" = comdat any
+            $"??_C@_0BK@ctor@LYRA_MSVC_GF_CTOR_RET_999?$AA@" = comdat any
+            $odr_no_unnamed = comdat any
+            $used_odr = comdat any
+            $aliased_odr = comdat any
+            $shared_multi = comdat any
+
+            @"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@" = linkonce_odr dso_local unnamed_addr constant [32 x i8] c"LYRA_MSVC_GF_STACK_SECRET_12345\00", comdat, align 1
+            @"??_C@_0BK@ctor@LYRA_MSVC_GF_CTOR_RET_999?$AA@" = linkonce_odr dso_local unnamed_addr constant [26 x i8] c"LYRA_MSVC_GF_CTOR_RET_999\00", comdat, align 1
+            @odr_no_unnamed = linkonce_odr constant [16 x i8] c"KEEP_ODR_ADDR_1\00", comdat, align 1
+            @used_odr = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_USED_LIT_1\00", comdat, align 1
+            @aliased_odr = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_ALIAS_LIT1\00", comdat, align 1
+            @alias_ref = alias [16 x i8], ptr @aliased_odr
+            @multi_a = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMA\00", comdat($shared_multi), align 1
+            @multi_b = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMB\00", comdat($shared_multi), align 1
+            @llvm.used = appending global [1 x ptr] [ptr @used_odr], section "llvm.metadata"
+
+            declare i32 @strcmp(ptr, ptr) nounwind
+
+            define i32 @check_msvc_lit(ptr %probe) {
+            entry:
+                %c = call i32 @strcmp(ptr %probe, ptr @"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@")
+                %eq = icmp eq i32 %c, 0
+                %r = zext i1 %eq to i32
+                ret i32 %r
+            }
+
+            define ptr @ret_msvc_lit() {
+                ret ptr @"??_C@_0BK@ctor@LYRA_MSVC_GF_CTOR_RET_999?$AA@"
+            }
+
+            define ptr @ret_controls(i32 %k) {
+            entry:
+                %c0 = icmp eq i32 %k, 0
+                br i1 %c0, label %b0, label %b1
+            b0:
+                ret ptr @odr_no_unnamed
+            b1:
+                %c1 = icmp eq i32 %k, 1
+                br i1 %c1, label %b2, label %b3
+            b2:
+                ret ptr @multi_a
+            b3:
+                ret ptr @multi_b
+            }
+        "#;
+        let context = Context::create();
+        for (lazy, stack) in [(false, false), (true, false), (false, true)] {
+            let mut module = parse(&context, ir);
+            super::super::util::set_native_test_target(&module);
+            apply_with_mode(&context, &mut module, &[], lazy, stack).unwrap();
+            module.verify().unwrap();
+            let text = module.print_to_string().to_string();
+            assert!(
+                !text.contains("LYRA_MSVC_GF_STACK_SECRET_12345")
+                    && !text.contains("LYRA_MSVC_GF_CTOR_RET_999")
+                    && !text.contains("??_C@"),
+                "MSVC /GF unnamed_addr literals and mangled symbol names must be privatized & encrypted (lazy={lazy}, stack={stack}):\n{text}"
+            );
+            for keep in [
+                "KEEP_ODR_ADDR_1",
+                "KEEP_USED_LIT_1",
+                "KEEP_ALIAS_LIT1",
+                "KEEP_MULTI_COMA",
+                "KEEP_MULTI_COMB",
+            ] {
+                assert!(
+                    text.contains(keep),
+                    "negative control {keep} must remain intact (lazy={lazy}, stack={stack}):\n{text}"
+                );
+            }
+            for name in [
+                "odr_no_unnamed",
+                "used_odr",
+                "aliased_odr",
+                "multi_a",
+                "multi_b",
+            ] {
+                assert_eq!(
+                    module.get_global(name).unwrap().get_linkage(),
+                    Linkage::LinkOnceODR,
+                    "{name} must keep linkonce_odr linkage"
+                );
+            }
+            if stack {
+                let fn_ir = module
+                    .get_function("check_msvc_lit")
+                    .unwrap()
+                    .print_to_string()
+                    .to_string();
+                assert!(
+                    fn_ir.contains("__lyra_stack_dec_") && fn_ir.contains("__lyra_stack_zero_"),
+                    "privatized MSVC literal in strcmp must use --string-stack:\n{fn_ir}"
+                );
+                let eng = module
+                    .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+                    .unwrap();
+                unsafe {
+                    type F = unsafe extern "C" fn(*const u8) -> i32;
+                    let f = eng.get_function::<F>("check_msvc_lit").unwrap();
+                    assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12345\0".as_ptr()), 1);
+                    assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12346\0".as_ptr()), 0);
+                }
+            }
         }
     }
 }

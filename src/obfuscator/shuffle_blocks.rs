@@ -37,7 +37,7 @@ use rand::{Rng, RngExt};
 
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::seed;
-use crate::obfuscator::util::should_skip_function;
+use crate::obfuscator::util::should_skip_function_allowing_eh;
 
 /// Functions with fewer than this many basic blocks are left alone.
 /// Shuffle only has meaning when there are at least two non-entry blocks
@@ -121,7 +121,7 @@ fn transform(
                 counts.considered += 1;
             }
         }
-        if should_skip_function(&function) {
+        if should_skip_function_allowing_eh(&function) {
             if let Some(counts) = counts.as_deref_mut() {
                 if function.count_basic_blocks() != 0 {
                     counts.skip("function_exclusion", 1);
@@ -395,5 +395,47 @@ define i32 @fn_b(i32 %x) {
                 "seed {seed} kept fn_a first"
             );
         }
+    }
+
+    #[test]
+    fn shuffles_non_entry_blocks_in_eh_functions_preserving_entry() {
+        let ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            declare void @may_throw()
+            define i32 @eh_blocks(i32 %x) personality ptr @__gxx_personality_v0 {
+            entry:
+                invoke void @may_throw() to label %ok unwind label %lpad
+            ok:
+                %c = icmp ult i32 %x, 10
+                br i1 %c, label %a, label %b
+            a:
+                ret i32 1
+            b:
+                ret i32 2
+            lpad:
+                %ex = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %ex
+            }
+        "#;
+        let context = Context::create();
+        let module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "eh-shuffle",
+            ))
+            .unwrap();
+        let (fns, moved) = transform(&module, &mut StdRng::seed_from_u64(42), None);
+        assert_eq!(fns, 1);
+        assert!(moved > 0);
+        let f = module.get_function("eh_blocks").unwrap();
+        assert_eq!(
+            f.get_first_basic_block()
+                .unwrap()
+                .get_name()
+                .to_str()
+                .unwrap(),
+            "entry"
+        );
+        module.verify().unwrap();
     }
 }
