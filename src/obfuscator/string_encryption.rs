@@ -6724,13 +6724,18 @@ mod tests {
 
     #[test]
     fn msvc_linkonce_odr_unnamed_addr_comdat_literals_privatize_and_encrypt_safely() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        super::super::util::init_llvm_test_targets();
         let ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
             $"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@" = comdat any
             $"??_C@_0BK@ctor@LYRA_MSVC_GF_CTOR_RET_999?$AA@" = comdat any
             $odr_no_unnamed = comdat any
             $used_odr = comdat any
             $aliased_odr = comdat any
-            $shared_multi = comdat any
+            $multi_a = comdat any
 
             @"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@" = linkonce_odr dso_local unnamed_addr constant [32 x i8] c"LYRA_MSVC_GF_STACK_SECRET_12345\00", comdat, align 1
             @"??_C@_0BK@ctor@LYRA_MSVC_GF_CTOR_RET_999?$AA@" = linkonce_odr dso_local unnamed_addr constant [26 x i8] c"LYRA_MSVC_GF_CTOR_RET_999\00", comdat, align 1
@@ -6738,8 +6743,8 @@ mod tests {
             @used_odr = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_USED_LIT_1\00", comdat, align 1
             @aliased_odr = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_ALIAS_LIT1\00", comdat, align 1
             @alias_ref = alias [16 x i8], ptr @aliased_odr
-            @multi_a = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMA\00", comdat($shared_multi), align 1
-            @multi_b = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMB\00", comdat($shared_multi), align 1
+            @multi_a = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMA\00", comdat($multi_a), align 1
+            @multi_b = linkonce_odr unnamed_addr constant [16 x i8] c"KEEP_MULTI_COMB\00", comdat($multi_a), align 1
             @llvm.used = appending global [1 x ptr] [ptr @used_odr], section "llvm.metadata"
 
             declare i32 @strcmp(ptr, ptr) nounwind
@@ -6774,7 +6779,6 @@ mod tests {
         let context = Context::create();
         for (lazy, stack) in [(false, false), (true, false), (false, true)] {
             let mut module = parse(&context, ir);
-            super::super::util::set_native_test_target(&module);
             apply_with_mode(&context, &mut module, &[], lazy, stack).unwrap();
             module.verify().unwrap();
             let text = module.print_to_string().to_string();
@@ -6819,16 +6823,51 @@ mod tests {
                     fn_ir.contains("__lyra_stack_dec_") && fn_ir.contains("__lyra_stack_zero_"),
                     "privatized MSVC literal in strcmp must use --string-stack:\n{fn_ir}"
                 );
-                let eng = module
-                    .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
-                    .unwrap();
-                unsafe {
-                    type F = unsafe extern "C" fn(*const u8) -> i32;
-                    let f = eng.get_function::<F>("check_msvc_lit").unwrap();
-                    assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12345\0".as_ptr()), 1);
-                    assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12346\0".as_ptr()), 0);
-                }
             }
+            let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    inkwell::OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            assert!(tm
+                .write_to_memory_buffer(&module, FileType::Object)
+                .expect("Windows MSVC module with privatized and retained COMDAT globals must lower to COFF")
+                .as_slice()
+                .len()
+                > 64);
+        }
+
+        // Native MCJIT execution check (without retained COMDATs so Mach-O MCJIT lowers cleanly).
+        let jit_ir = r#"
+            @"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@" = linkonce_odr dso_local unnamed_addr constant [32 x i8] c"LYRA_MSVC_GF_STACK_SECRET_12345\00", align 1
+            declare i32 @strcmp(ptr, ptr) nounwind
+            define i32 @check_msvc_lit_jit(ptr %probe) {
+            entry:
+                %c = call i32 @strcmp(ptr %probe, ptr @"??_C@_0CA@stack@LYRA_MSVC_GF_STACK_SECRET_12345?$AA@")
+                %eq = icmp eq i32 %c, 0
+                %r = zext i1 %eq to i32
+                ret i32 %r
+            }
+        "#;
+        let mut jit_mod = parse(&context, jit_ir);
+        super::super::util::set_native_test_target(&jit_mod);
+        apply_with_mode(&context, &mut jit_mod, &[], false, true).unwrap();
+        jit_mod.verify().unwrap();
+        let eng = jit_mod
+            .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(*const u8) -> i32;
+            let f = eng.get_function::<F>("check_msvc_lit_jit").unwrap();
+            assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12345\0".as_ptr()), 1);
+            assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12346\0".as_ptr()), 0);
         }
     }
 }
