@@ -8,6 +8,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -45,7 +46,7 @@ bool unsafeFunction(const Function &F) {
       F.getCallingConv() != CallingConv::Fast &&
       F.getCallingConv() != CallingConv::Cold)
     return true;
-  if (F.isVarArg() || F.hasGC() || F.hasPersonalityFn() ||
+  if (F.isVarArg() || F.hasGC() ||
       F.getAddressSpace() != 0 || F.hasFnAttribute(Attribute::Naked) ||
       F.hasFnAttribute(Attribute::ReturnsTwice) ||
       F.hasFnAttribute(Attribute::Convergent) ||
@@ -61,11 +62,10 @@ bool unsafeFunction(const Function &F) {
         A.hasAttribute(Attribute::Nest))
       return true;
   for (const BasicBlock &BB : F) {
-    if (BB.hasAddressTaken() || BB.isEHPad())
+    if (BB.hasAddressTaken())
       return true;
     for (const Instruction &I : BB) {
-      if (isa<IndirectBrInst, InvokeInst, CallBrInst, ResumeInst,
-              CatchReturnInst, CleanupReturnInst, CatchSwitchInst>(I))
+      if (isa<IndirectBrInst, CallBrInst>(I))
         return true;
       if (const auto *A = dyn_cast<AllocaInst>(&I))
         if (A->isUsedWithInAlloca() || A->isSwiftError())
@@ -74,8 +74,16 @@ bool unsafeFunction(const Function &F) {
       if (!CB)
         continue;
       if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
-          CB->isConvergent() || CB->hasOperandBundles())
+          CB->isConvergent())
         return true;
+      if (CB->hasOperandBundles()) {
+        for (unsigned BIdx = 0, BE = CB->getNumOperandBundles(); BIdx != BE;
+             ++BIdx) {
+          if (CB->getOperandBundleAt(BIdx).getTagID() !=
+              LLVMContext::OB_funclet)
+            return true;
+        }
+      }
       if (const auto *CI = dyn_cast<CallInst>(CB))
         if (CI->isMustTailCall())
           return true;
@@ -85,7 +93,10 @@ bool unsafeFunction(const Function &F) {
         StringRef N = Callee->getName();
         // Frame identity, nonlocal control flow, stack lifetime and statepoint
         // conventions are function-wide constraints, not just region checks.
-        if (N.starts_with("llvm.coro.") || N.starts_with("llvm.eh.") ||
+        // Allow pure `llvm.eh.typeid.for` in EH-bearing functions while keeping
+        // SJLJ / other EH runtime intrinsics excluded.
+        if (N.starts_with("llvm.coro.") ||
+            (N.starts_with("llvm.eh.") && !N.starts_with("llvm.eh.typeid.for")) ||
             N.starts_with("llvm.gc") || N.starts_with("llvm.experimental.gc.") ||
             N.starts_with("llvm.experimental.deoptimize") ||
             N.starts_with("llvm.experimental.guard") ||
@@ -157,6 +168,27 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
     return 0;
   }
   DominatorTree DT(*F);
+  DenseMap<BasicBlock *, ColorVector> BlockColors;
+  if (F->hasPersonalityFn()) {
+    bool HasFuncletPad = false;
+    for (const BasicBlock &BB : *F) {
+      if (BB.isEHPad() && isa<FuncletPadInst>(BB.getFirstNonPHIIt())) {
+        HasFuncletPad = true;
+        break;
+      }
+    }
+    if (HasFuncletPad)
+      BlockColors = colorEHFunclets(*F);
+  }
+  auto isInsideEhFunclet = [&](BasicBlock *BB) -> bool {
+    if (BB->isEHPad())
+      return true;
+    if (BlockColors.empty())
+      return false;
+    auto It = BlockColors.find(BB);
+    return It == BlockColors.end() || It->second.size() != 1 ||
+           It->second[0] != &F->getEntryBlock();
+  };
   SmallPtrSet<BasicBlock *, 32> Cycles;
   // SCC iteration covers irreducible multi-entry cycles as well as natural
   // loops. Unreachable blocks are separately rejected using dominance.
@@ -187,6 +219,10 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
     }
     if (Cycles.contains(&BB)) {
       RecordSkip(&BB, Cyclic);
+      continue;
+    }
+    if (isInsideEhFunclet(&BB)) {
+      RecordSkip(&BB, RegionInstruction);
       continue;
     }
     if (!isa<BranchInst>(BB.getTerminator())) {
@@ -266,6 +302,7 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
     if (!Helper)
       return -1;
     Helper->setLinkage(GlobalValue::InternalLinkage);
+    Helper->setPersonalityFn(nullptr);
     Helper->removeFnAttr(Attribute::AlwaysInline);
     Helper->removeFnAttr(Attribute::InlineHint);
     Helper->addFnAttr(Attribute::NoInline);
@@ -380,6 +417,7 @@ extern "C" int32_t lyra_outline_function(LLVMValueRef FRef, uint64_t Seed,
   if (!Helper)
     return -1;
   Helper->setLinkage(GlobalValue::InternalLinkage);
+  Helper->setPersonalityFn(nullptr);
   Helper->removeFnAttr(Attribute::AlwaysInline);
   Helper->removeFnAttr(Attribute::InlineHint);
   Helper->addFnAttr(Attribute::NoInline);

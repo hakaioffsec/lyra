@@ -1,7 +1,7 @@
 ; Copyright (c) 2025 Hakai Offensive Security.
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Self-checking: main returns zero only for the explicit values below.
-; Exactly four helpers: phi_memory, wide, floating, recursive.
+; Exactly five helpers: phi_memory, wide, floating, recursive, eh_function (pure non-EH block).
 ; All native CI hosts use integral 64-bit pointers. Supplying the layout also
 ; makes indirect-call composition exercise the generated helper calls.
 target datalayout = "e-p:64:64-i64:64-n8:16:32:64-S128"
@@ -204,8 +204,8 @@ done:
   ret i32 %v
 }
 
-; Keep an EH pad to test exclusion, without depending on an Itanium unwinder.
-; The leaf cannot throw; an unexpected exceptional path must fail main's oracle.
+; Pure non-EH blocks inside an EH-bearing function are outlined while the
+; landingpad remains intact; the leaf cannot throw and main checks the oracle.
 define i32 @personality(...) {
   ret i32 0
 }

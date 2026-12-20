@@ -1350,6 +1350,21 @@ lpad:
   resume { ptr, i32 } %lp
 }
 
+define i32 @unsupported_eh_func(i32 %x) personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @ext_throw() to label %ok unwind label %catch.dispatch
+ok:
+  %r = add i32 %x, 1
+  ret i32 %r
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %caught
+caught:
+  ret i32 -1
+}
+
 define i32 @opted_out(i32 %x) #0 {
 entry:
   %a = xor i32 %x, 12345
@@ -1416,25 +1431,29 @@ def:
         assert_eq!(report.schema_version, 1);
         assert_eq!(report.mode, "ir");
         assert_eq!(report.modules.len(), 1);
-        assert_eq!(report.summary.total_defined_functions, 6);
-        assert_eq!(report.summary.vm_hardened_eligible, 4);
-        assert_eq!(report.summary.balanced_vm_eligible, 2);
+        assert_eq!(report.summary.total_defined_functions, 7);
+        assert_eq!(report.summary.vm_hardened_eligible, 5);
+        assert_eq!(report.summary.balanced_vm_eligible, 3);
         assert_eq!(report.summary.loop_hot_functions, 2);
         assert_eq!(report.summary.bounded_small_loop_functions, 1);
-        assert_eq!(report.summary.eh_functions, 1);
+        assert_eq!(report.summary.eh_functions, 2);
         assert_eq!(report.summary.no_obfuscate_functions, 1);
         assert_eq!(report.skip_reason_counts.get("loop_function"), Some(&2));
         assert_eq!(
             report.skip_reason_counts.get("function_exclusion"),
-            Some(&2)
+            Some(&1)
         );
-        assert_eq!(report.recommended_vm_override_functions.len(), 2);
+        assert_eq!(report.skip_reason_counts.get("unsafe_function"), Some(&1));
+        assert_eq!(report.recommended_vm_override_functions.len(), 3);
         assert!(report
             .recommended_vm_override_functions
             .contains(&"cold_auth_gate".to_string()));
         assert!(report
             .recommended_vm_override_functions
             .contains(&"bounded_handshake".to_string()));
+        assert!(report
+            .recommended_vm_override_functions
+            .contains(&"eh_func".to_string()));
 
         let by_name: BTreeMap<&str, &FunctionRow> = report
             .functions
@@ -1447,7 +1466,12 @@ def:
             "medium"
         );
         assert_eq!(by_name["hot_cipher_loop"].estimated_vm_cost_tier, "high");
-        assert_eq!(by_name["eh_func"].estimated_vm_cost_tier, "excluded");
+        assert_eq!(by_name["eh_func"].estimated_vm_cost_tier, "low");
+        assert!(by_name["eh_func"].info.has_eh);
+        assert_eq!(
+            by_name["unsupported_eh_func"].estimated_vm_cost_tier,
+            "excluded"
+        );
         assert_eq!(by_name["opted_out"].estimated_vm_cost_tier, "excluded");
 
         let text = report.render_text();
@@ -1535,14 +1559,15 @@ def:
 
         assert_eq!(report.modules.len(), 2);
         assert_eq!(report.skipped_units.len(), 1);
-        assert_eq!(report.summary.total_defined_functions, 8);
+        assert_eq!(report.summary.total_defined_functions, 9);
         // Duplicate linkage name `cold_auth_gate` across two TUs must appear
         // only once in recommended_vm_override_functions so v2 profile stays valid.
         let recs = &report.recommended_vm_override_functions;
-        assert_eq!(recs.len(), 3);
+        assert_eq!(recs.len(), 4);
         assert_eq!(recs.iter().filter(|n| *n == "cold_auth_gate").count(), 1);
         assert!(recs.contains(&"second_tu_switch_dispatch".to_string()));
         assert!(recs.contains(&"bounded_handshake".to_string()));
+        assert!(recs.contains(&"eh_func".to_string()));
 
         let text = report.render_text();
         assert!(text.contains("Modules: 2 inspected (1 non-C/C++ skipped)"));

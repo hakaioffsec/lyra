@@ -31,10 +31,17 @@ byte-sized integer/AS0-pointer SLP vectors (including lane-wise integer
 intrinsics and horizontal reductions), little-endian scalar `i128` graphs
 (including split-`i64` `mul` and `i128` ABI parameters and returns), and call
 sites to non-intrinsic variadic callees with scalar integer/pointer arguments
-are supported transparently. Extended/quad/vector FP (`half`/`fp128`/`<N x float>`),
-variadic FP call arguments, wide/ABI/scalable SIMD vectors, variadic function
-definitions, `i128` external calls/div/rem, EH instructions, and unsafe
-frame/ABI contracts remain excluded.
+are supported transparently, alongside closed `2..=4`-lane `float`/`double` and
+`2..=8`-lane `i8`/`i16` SLP vectors, portable zero-libcall `i128`
+`udiv`/`sdiv`/`urem`/`srem` via internal `@__lyra_vm_divrem128`, Itanium
+exception handling (`invoke`, `landingpad` with `cleanup`/`catch`/`filter`,
+`llvm.eh.typeid.for`, and `resume` with volatile pool wipe), and Windows MSVC
+SEH terminal RAII cleanup (`invoke` unwinding to a terminal
+`cleanuppad`/`cleanupret` using only entry static allocas/arguments/constants).
+Extended/quad FP (`half`/`fp128`), variadic FP call arguments, wide/ABI/scalable
+SIMD vectors, variadic function definitions, `i128` external calls, MSVC
+`catchswitch`/`catchpad`/non-terminal `cleanupret`, and unsafe frame/ABI
+contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
 requires `--vm-handler-diversify`).
@@ -3654,6 +3661,72 @@ establishes source-reuse clearance for external files.
     outside its scope. Masked FP pools still unmask operands at the native FP
     ALU instruction site inside the VM handler; runtime secrecy against
     unbounded white-box analysis is not promised.
+- **Tier 45 (shipped) — EH-aware outlining & VM (Itanium + Windows MSVC terminal
+  RAII), FP/`i8`/`i16` SLP vectors, and portable zero-libcall `i128` div/rem:**
+  - *Implementation (`src/obfuscator/block_outline.cpp`,
+    `src/obfuscator/block_outline.rs`, `src/obfuscator/virtualization.cpp`,
+    `src/obfuscator/virtualization.rs`, `src/annotations.rs`, `src/inspect.rs`,
+    `tests/block_outlining.ir`, `scripts/ci_smoke.py`, `docs/passes.md`):*
+    1. **EH-aware block outlining (`block_outline.cpp`, `block_outline.rs`):**
+       Permitted EH-bearing Itanium and Windows MSVC functions via
+       `util::should_skip_function_allowing_eh` and LLVM `colorEHFunclets`
+       analysis, outlining pure entry-color non-EH blocks while strictly
+       skipping `EHPad` / non-entry funclet blocks and clearing any inherited
+       personality function on extracted call-free helpers.
+    2. **EH-aware opaque-dispatch VM (`virtualization.cpp`,
+       `virtualization.rs`, `inspect.rs`, `annotations.rs`):** Added
+       `classifyEhMode`, `Kind::Invoke`, `Kind::Resume`, `InvokeLayout`,
+       split-path backward liveness for `Kind::Invoke` inside
+       `compactRegisters`, `LandingPadInst`/`InvokeInst`/`ResumeInst`
+       flat-aggregate scalarization, fixed-`GlobalValue` operand preservation on
+       `llvm.eh.typeid.for`, widened `-g` `!dbg` attachment to `CallBase`, and
+       full `lyra inspect` / `--strict-annotations` parity. Supports both full
+       Itanium EH (`invoke` + `landingpad` cleanup/catch/filter +
+       `llvm.eh.typeid.for` + `resume` with volatile masked-pool wipe) and
+       Windows MSVC SEH terminal RAII cleanup (`invoke` unwinding to a terminal
+       `cleanuppad`/`cleanupret` referencing only entry static allocas,
+       arguments, or constants), while failing closed on legacy non-opaque
+       `--virtualize`, MSVC `catchswitch`/`catchpad`, non-terminal `cleanupret`,
+       and non-alloca funclet SSA captures.
+    3. **Broader SLP vectors & portable zero-libcall `i128` div/rem
+       (`virtualization.cpp`, `virtualization.rs`):** Extended
+       `scalarizeSmallFixedVectors` to `2..=4`-lane `float`/`double` vectors
+       (`fneg`, FP binary ops preserving FMF, FP/int casts, equal-width
+       `bitcast`, lane-wise FP intrinsics) and `2..=8`-lane `i8`/`i16` vectors.
+       Added internal zero-libcall `@__lyra_vm_divrem128` (`udiv`/`urem`/
+       `sdiv`/`srem` in pure 64-bit integer arithmetic with `Out.I128RetParts`
+       synchronization across `scalarizeFlatAggregates`) so Linux, macOS, and
+       Windows MSVC never emit `__udivti3`/`__divti3` libcalls.
+  - *Verification (macOS ARM64, prepared LLVM 23.1.6 schema-4 SDK, Rust
+    1.100.1):*
+    - `cargo fmt --all -- --check`: PASS.
+    - `cargo test --release --locked --bins`: **484/484 PASS** (458 + 7 + 19),
+      including new MCJIT + cross-target ELF/COFF tests for Itanium & MSVC EH
+      outlining, Itanium catch/cleanup & Windows MSVC SEH terminal RAII VM
+      lowering (plus fail-closed controls), `<4 x float>`/`<2 x double>`/
+      `<8 x i8>`/`<8 x i16>` bit-exact MCJIT parity, and 40-case `i128`
+      `udiv`/`urem`/`sdiv`/`srem` parity with zero libcall symbols across
+      `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, and
+      `aarch64-unknown-linux-gnu`.
+    - `python3 -m unittest discover -s scripts -p 'test_*.py'`: **189/189 PASS**
+      (1 skipped).
+    - `python3 scripts/ci_smoke.py --suite smoke`: **100% PASS** (11m34s),
+      including 5/5 outlined blocks on `tests/block_outlining.ir` (`@eh_function`
+      pure block outlined natively), `tests/clang_project/effects.cpp` (`lyra
+      inspect` eligible functions `2 -> 3`, newly admitting `_ZL6throwsRi`), and
+      a native C++20 throw/catch/rethrow/RAII oracle (`4/4` EH functions
+      virtualized, bit-exact return values and destructor counts `d=115` across
+      normal, `catch(int)`, `catch(const std::runtime_error&)`, and rethrow
+      `catch(long)` paths under both `--preset vm-hardened` and
+      `--preset max-advanced`).
+  - *Evidence limits:* Windows MSVC `catchswitch`/`catchpad`, chained
+    non-terminal `cleanupret`, and funclets capturing non-alloca SSA values stay
+    native; MSVC terminal `cleanuppad` execution requires native Windows CI
+    validation (COFF lowering is unit-tested on all hosts, and native Windows CI
+    qualifies `tests/clang_project` C++ EH). Legacy non-opaque `--virtualize`
+    keeps EH functions native. `@__lyra_vm_divrem128` uses a 128-iteration
+    bit-by-bit loop optimized for portability and zero libcalls rather than
+    high-throughput division.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
