@@ -26,6 +26,7 @@
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "point_function.h"
 #include <algorithm>
 #include <array>
@@ -151,6 +152,8 @@ bool safeSmallVectorElemType(Type *T) {
     unsigned W = I->getBitWidth();
     return W == 8 || W == 16 || W == 32 || W == 64;
   }
+  if (T->isFloatTy() || T->isDoubleTy())
+    return true;
   if (auto *P = dyn_cast<PointerType>(T))
     return P->getAddressSpace() == 0;
   return false;
@@ -160,11 +163,13 @@ bool safeSmallFixedVectorType(Type *T, const DataLayout &DL) {
   auto *VTy = dyn_cast<FixedVectorType>(T);
   if (!VTy)
     return false;
-  unsigned N = VTy->getNumElements();
-  if (N < 2 || N > 4)
-    return false;
   Type *ElemTy = VTy->getElementType();
   if (!safeSmallVectorElemType(ElemTy))
+    return false;
+  unsigned N = VTy->getNumElements();
+  unsigned MaxLanes =
+      (ElemTy->isIntegerTy(8) || ElemTy->isIntegerTy(16)) ? 8u : 4u;
+  if (N < 2 || N > MaxLanes)
     return false;
   uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
   return ElemSize > 0 && DL.getTypeAllocSize(ElemTy) == ElemSize &&
@@ -222,26 +227,180 @@ bool hasExceptionHandling(const Function &F) {
   return false;
 }
 
-bool unsafeFunction(const Function &F) {
+enum class EhMode : uint8_t {
+  None = 0,
+  Itanium,
+  MsvcTerminalCleanup,
+  Unsupported,
+};
+
+bool isSupportedLandingPadType(Type *T) {
+  if (auto *PT = dyn_cast<PointerType>(T))
+    return PT->getAddressSpace() == 0;
+  if (auto *ST = dyn_cast<StructType>(T)) {
+    return !ST->isOpaque() && ST->getNumElements() == 2 &&
+           ST->getElementType(0)->isPointerTy() &&
+           cast<PointerType>(ST->getElementType(0))->getAddressSpace() == 0 &&
+           ST->getElementType(1)->isIntegerTy(32);
+  }
+  return false;
+}
+
+const Function *directCallee(const CallBase &C) {
+  return dyn_cast<Function>(
+      C.getCalledOperand()->stripPointerCastsAndAliases());
+}
+
+bool unsafeInvokeBase(const InvokeInst &Inv) {
+  const Function *Callee = directCallee(Inv);
+  bool IsVarArg =
+      Inv.getFunctionType()->isVarArg() || (Callee && Callee->isVarArg());
+  if (IsVarArg) {
+    for (unsigned I = 0; I != Inv.arg_size(); ++I)
+      if (Inv.getArgOperand(I)->getType()->isFloatingPointTy())
+        return true;
+  }
+  if (unsafeCC(Inv.getCallingConv()) || Inv.isInlineAsm() ||
+      Inv.hasOperandBundles() || unsafeAttributes(Inv.getAttributes()))
+    return true;
+  if (Callee &&
+      (Callee->isIntrinsic() ||
+       Callee->getFunctionType() != Inv.getFunctionType() ||
+       unsafeCC(Callee->getCallingConv()) ||
+       unsafeAttributes(Callee->getAttributes())))
+    return true;
+  for (unsigned I = 0; I != Inv.arg_size(); ++I) {
+    if (unsafeParameter(Inv.getAttributes().getParamAttrs(I)) ||
+        (Callee && I < Callee->arg_size() &&
+         unsafeParameter(Callee->getAttributes().getParamAttrs(I))))
+      return true;
+  }
+  return Inv.getNormalDest() == Inv.getUnwindDest() ||
+         !Inv.getUnwindDest()->isEHPad();
+}
+
+bool isValidMsvcTerminalCleanupBlock(const BasicBlock &BB, const Function &F) {
+  if (&BB == &F.getEntryBlock() || !BB.phis().empty() || !BB.isEHPad())
+    return false;
+  const auto *CP = dyn_cast<CleanupPadInst>(&*BB.getFirstNonPHIIt());
+  if (!CP || !isa<ConstantTokenNone>(CP->getParentPad()))
+    return false;
+  const auto *CR = dyn_cast<CleanupReturnInst>(BB.getTerminator());
+  if (!CR || CR->getCleanupPad() != CP || !CR->unwindsToCaller())
+    return false;
+  for (const BasicBlock *Pred : predecessors(&BB)) {
+    const auto *Inv = dyn_cast<InvokeInst>(Pred->getTerminator());
+    if (!Inv || Inv->getUnwindDest() != &BB)
+      return false;
+  }
+  SmallPtrSet<const Value *, 16> LocalDefs;
+  LocalDefs.insert(CP);
+  for (const Instruction &I : BB) {
+    if (&I == CP || &I == CR)
+      continue;
+    if (I.isTerminator() || isa<AllocaInst, PHINode, InvokeInst>(I) ||
+        I.isEHPad())
+      return false;
+    if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isInlineAsm() || CB->isMustTailCall())
+        return false;
+      for (unsigned BIdx = 0, BE = CB->getNumOperandBundles(); BIdx != BE;
+           ++BIdx) {
+        auto Bundle = CB->getOperandBundleAt(BIdx);
+        if (Bundle.getTagID() != LLVMContext::OB_funclet ||
+            Bundle.Inputs.size() != 1 || Bundle.Inputs[0].get() != CP)
+          return false;
+      }
+    }
+    for (const Use &U : I.operands()) {
+      const Value *V = U.get();
+      if (isa<Constant>(V) || LocalDefs.contains(V))
+        continue;
+      if (const auto *Arg = dyn_cast<Argument>(V)) {
+        if (Arg->getParent() == &F)
+          continue;
+      }
+      if (const auto *AI = dyn_cast<AllocaInst>(V)) {
+        if (AI->isStaticAlloca() && AI->getParent() == &F.getEntryBlock())
+          continue;
+      }
+      return false;
+    }
+    LocalDefs.insert(&I);
+  }
+  return true;
+}
+
+EhMode classifyEhMode(const Function &F, bool AllowOpaqueDispatch) {
+  if (!hasExceptionHandling(F))
+    return EhMode::None;
+  if (!AllowOpaqueDispatch || !F.hasPersonalityFn())
+    return EhMode::Unsupported;
+  bool HasItanium = false;
+  bool HasMsvcCleanup = false;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<CatchSwitchInst, CatchPadInst, CatchReturnInst>(&I))
+        return EhMode::Unsupported;
+      if (const auto *LP = dyn_cast<LandingPadInst>(&I)) {
+        HasItanium = true;
+        if (&BB == &F.getEntryBlock() ||
+            !isSupportedLandingPadType(LP->getType()) ||
+            &*BB.getFirstNonPHIIt() != LP)
+          return EhMode::Unsupported;
+      } else if (const auto *Res = dyn_cast<ResumeInst>(&I)) {
+        HasItanium = true;
+        if (!isSupportedLandingPadType(Res->getValue()->getType()))
+          return EhMode::Unsupported;
+      } else if (isa<CleanupPadInst, CleanupReturnInst>(&I)) {
+        HasMsvcCleanup = true;
+      } else if (const auto *Inv = dyn_cast<InvokeInst>(&I)) {
+        if (unsafeInvokeBase(*Inv))
+          return EhMode::Unsupported;
+      }
+    }
+  }
+  if (HasItanium && HasMsvcCleanup)
+    return EhMode::Unsupported;
+  if (HasItanium) {
+    for (const BasicBlock &BB : F) {
+      if (const auto *Inv = dyn_cast<InvokeInst>(BB.getTerminator())) {
+        if (!isa<LandingPadInst>(&*Inv->getUnwindDest()->getFirstNonPHIIt()))
+          return EhMode::Unsupported;
+      }
+    }
+    return EhMode::Itanium;
+  }
+  if (HasMsvcCleanup) {
+    for (const BasicBlock &BB : F) {
+      if (BB.isEHPad() && !isValidMsvcTerminalCleanupBlock(BB, F))
+        return EhMode::Unsupported;
+      if (const auto *Inv = dyn_cast<InvokeInst>(BB.getTerminator())) {
+        if (!isValidMsvcTerminalCleanupBlock(*Inv->getUnwindDest(), F))
+          return EhMode::Unsupported;
+      }
+    }
+    return EhMode::MsvcTerminalCleanup;
+  }
+  return EhMode::Unsupported;
+}
+
+bool unsafeFunction(const Function &F, bool AllowOpaqueDispatch = false) {
   StringRef Name = F.getName();
   if (F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.runtime") ||
       Name.starts_with("__lyra_") ||
       Name.starts_with("lyra_decrypt_strings_stub_") ||
-      unsafeCC(F.getCallingConv()) ||
-      F.isVarArg() || hasExceptionHandling(F) || F.hasGC() ||
-      F.getAddressSpace() != 0 || F.hasSection() || F.hasPrefixData() ||
-      F.hasPrologueData() || unsafeAttributes(F.getAttributes()) ||
+      unsafeCC(F.getCallingConv()) || F.isVarArg() ||
+      classifyEhMode(F, AllowOpaqueDispatch) == EhMode::Unsupported ||
+      F.hasGC() || F.getAddressSpace() != 0 || F.hasSection() ||
+      F.hasPrefixData() || F.hasPrologueData() ||
+      unsafeAttributes(F.getAttributes()) ||
       F.getDataLayout().getAllocaAddrSpace() != 0)
     return true;
   for (unsigned I = 0; I != F.arg_size(); ++I)
     if (unsafeParameter(F.getAttributes().getParamAttrs(I)))
       return true;
   return false;
-}
-
-const Function *directCallee(const CallInst &C) {
-  return dyn_cast<Function>(
-      C.getCalledOperand()->stripPointerCastsAndAliases());
 }
 
 // Intrinsic addresses are not ordinary callable values. Only these exact,
@@ -452,6 +611,19 @@ Intrinsic::ID overflowIntrinsic(const CallInst &C) {
   }
 }
 
+bool ehTypeIdIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  if (!F || F->getIntrinsicID() != Intrinsic::eh_typeid_for ||
+      F->getAddressSpace() != 0 ||
+      F->getFunctionType() != C.getFunctionType() || C.arg_size() != 1 ||
+      !C.getType()->isIntegerTy(32))
+    return false;
+  auto *ArgPtr = dyn_cast<PointerType>(C.getArgOperand(0)->getType());
+  if (!ArgPtr || ArgPtr->getAddressSpace() != 0)
+    return false;
+  return isa<GlobalValue>(C.getArgOperand(0)->stripPointerCasts());
+}
+
 bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
   const auto *C = dyn_cast<CallInst>(&I);
   if (!C)
@@ -460,6 +632,8 @@ bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
     return Operand == C->getCalledOperandUse().getOperandNo();
   if (memoryTransferIntrinsic(*C) != Intrinsic::not_intrinsic)
     return Operand == C->getCalledOperandUse().getOperandNo() || Operand == 3;
+  if (ehTypeIdIntrinsic(*C))
+    return Operand == C->getCalledOperandUse().getOperandNo() || Operand == 0;
   if (scalarFpIntrinsic(*C) != Intrinsic::not_intrinsic)
     return Operand == C->getCalledOperandUse().getOperandNo();
   Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
@@ -493,7 +667,8 @@ bool unsafeCall(const CallInst &C, bool AllowOpaqueDispatch) {
              scalarIntegerIntrinsic(C) == Intrinsic::not_intrinsic &&
              (!AllowOpaqueDispatch ||
               (memoryTransferIntrinsic(C) == Intrinsic::not_intrinsic &&
-               scalarFpIntrinsic(C) == Intrinsic::not_intrinsic))) ||
+               scalarFpIntrinsic(C) == Intrinsic::not_intrinsic &&
+               !ehTypeIdIntrinsic(C)))) ||
             F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
     return true;
@@ -508,7 +683,7 @@ bool unsafeCall(const CallInst &C, bool AllowOpaqueDispatch) {
 // An indirect handler must not lose ABI attributes previously discoverable on
 // the direct declaration. Call-site attributes take precedence, just as LLVM's
 // CallBase attribute queries do. Do not import definition-only function attrs.
-AttributeList callAttributes(const CallInst &C) {
+AttributeList callAttributes(const CallBase &C) {
   AttributeList A = C.getAttributes();
   const Function *F = directCallee(C);
   if (!F || F->isIntrinsic())
@@ -811,7 +986,7 @@ bool superBranchMetadata(const Instruction &I, bool AllowLoopMD = false) {
   return true;
 }
 
-bool isDirectLocalCallee(const CallInst &C) {
+bool isDirectLocalCallee(const CallBase &C) {
   const auto *Callee = dyn_cast<Function>(C.getCalledOperand());
   if (!Callee || Callee->isDeclaration() || !Callee->hasLocalLinkage() ||
       Callee->isIntrinsic() || Callee->getAddressSpace() != 0)
@@ -969,10 +1144,10 @@ struct Pool {
   unsigned Count = 0;
 };
 enum class Kind {
-  Operation, AggCall, Copy, CopyJump, Copy2, Copy2Jump, Copy3, Copy3Jump, Jump,
-  Branch, SwitchCase, SwitchCasePf, SwitchDense, Return, Unreachable,
-  SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore, SuperLoadImm,
-  SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
+  Operation, AggCall, Invoke, Resume, Copy, CopyJump, Copy2, Copy2Jump, Copy3,
+  Copy3Jump, Jump, Branch, SwitchCase, SwitchCasePf, SwitchDense, Return,
+  Unreachable, SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore,
+  SuperLoadImm, SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
   SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet
 };
 struct DagOp {
@@ -1078,6 +1253,7 @@ struct Handler {
   bool InLoop = false;
   unsigned Variant = 0;
   unsigned PrimaryHandler = 0;
+  BasicBlock *UnwindCleanupBB = nullptr;
   SuperDagDesc Dag;
 };
 struct Record {
@@ -1107,15 +1283,88 @@ struct NormalizedAggInfo {
   DenseMap<const Instruction *, I128ArgPart> I128ArgParts;
   DenseMap<const ReturnInst *, std::pair<Value *, Value *>> I128RetParts;
   DenseMap<const ReturnInst *, SmallVector<Value *, 4>> RetFields;
+  DenseMap<const ResumeInst *, SmallVector<Value *, 4>> ResumeFields;
+  DenseMap<const LandingPadInst *, SmallVector<Value *, 4>> LandingPadSlots;
   DenseMap<const CallInst *, SmallVector<Value *, 4>> AggCallRetSlots;
   DenseMap<const CallInst *, SmallVector<SmallVector<Value *, 4>, 8>>
       AggCallArgSlots;
+  DenseMap<const InvokeInst *, SmallVector<Value *, 4>> InvokeRetSlots;
+  DenseMap<const InvokeInst *, SmallVector<SmallVector<Value *, 4>, 8>>
+      InvokeArgSlots;
 };
+
+struct InvokeLayout {
+  unsigned RetStart = 3;
+  unsigned RetCount = 0;
+  unsigned LpStart = 3;
+  unsigned LpCount = 0;
+  unsigned CalleeWord = 0;
+  unsigned ArgsStart = 3;
+  unsigned TotalWords = 3;
+  SmallVector<Type *, 4> RetTypes;
+  SmallVector<Type *, 2> LpTypes;
+  SmallVector<Type *, 12> ArgTypes;
+  bool Valid = false;
+};
+
+InvokeLayout computeInvokeLayout(const InvokeInst &Inv,
+                                 const LandingPadInst *LP,
+                                 bool AllowOpaque) {
+  InvokeLayout L;
+  unsigned Pos = 3; // 0=op, 1=NormalPC, 2=UnwindPC (0 for MsvcTerminalCleanup)
+  L.RetStart = Pos;
+  if (!Inv.getType()->isVoidTy()) {
+    if (safeFlatAggregateType(Inv.getType(), AllowOpaque)) {
+      unsigned N = aggNumElements(Inv.getType());
+      for (unsigned K = 0; K != N; ++K)
+        L.RetTypes.push_back(aggElementType(Inv.getType(), K));
+    } else if (safeType(Inv.getType(), AllowOpaque)) {
+      L.RetTypes.push_back(Inv.getType());
+    } else {
+      return L;
+    }
+  }
+  L.RetCount = static_cast<unsigned>(L.RetTypes.size());
+  Pos += L.RetCount;
+  L.LpStart = Pos;
+  if (LP) {
+    if (auto *ST = dyn_cast<StructType>(LP->getType())) {
+      for (unsigned K = 0; K != ST->getNumElements(); ++K)
+        L.LpTypes.push_back(ST->getElementType(K));
+    } else if (safeType(LP->getType(), AllowOpaque)) {
+      L.LpTypes.push_back(LP->getType());
+    } else {
+      return L;
+    }
+  }
+  L.LpCount = static_cast<unsigned>(L.LpTypes.size());
+  Pos += L.LpCount;
+  if (!isDirectLocalCallee(Inv))
+    L.CalleeWord = Pos++;
+  L.ArgsStart = Pos;
+  for (unsigned A = 0; A != Inv.arg_size(); ++A) {
+    Type *ArgTy = Inv.getArgOperand(A)->getType();
+    if (safeFlatAggregateType(ArgTy, AllowOpaque)) {
+      unsigned N = aggNumElements(ArgTy);
+      for (unsigned K = 0; K != N; ++K)
+        L.ArgTypes.push_back(aggElementType(ArgTy, K));
+    } else if (safeType(ArgTy, AllowOpaque)) {
+      L.ArgTypes.push_back(ArgTy);
+    } else {
+      return L;
+    }
+  }
+  Pos += static_cast<unsigned>(L.ArgTypes.size());
+  L.TotalWords = Pos;
+  L.Valid = Pos <= RecordWords;
+  return L;
+}
 
 struct Plan {
   Function &F;
   StringRef Name;
   const NormalizedAggInfo *AggInfo = nullptr;
+  EhMode Mode = EhMode::None;
   bool EnableHandlerDiversify = false;
   SmallPtrSet<const Value *, 32> Defined;
   SmallPtrSet<const BasicBlock *, 32> LoopBlocks;
@@ -1213,6 +1462,7 @@ struct Plan {
                 StringRef Name = StringRef(),
                 const NormalizedAggInfo *AggInfo = nullptr)
       : F(F), Name(Name.empty() ? F.getName() : Name), AggInfo(AggInfo),
+        Mode(classifyEhMode(F, EnableOpaqueDispatch)),
         EnableHandlerDiversify(EnableHandlerDiversify),
         EnableKeyedBytecode(EnableKeyedBytecode),
         EnableHandlerNonlinear(EnableHandlerNonlinear),
@@ -1239,10 +1489,12 @@ struct Plan {
     while (Changed) {
       Changed = false;
       for (const BasicBlock &BB : F) {
+        if (Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad())
+          continue;
         for (const Instruction &I : BB) {
           if (DeadSkipped.contains(&I) || I.isTerminator() ||
               I.mayHaveSideEffects() || I.mayReadOrWriteMemory() ||
-              isa<AllocaInst, PHINode, CallInst>(&I) ||
+              isa<AllocaInst, PHINode, CallBase, LandingPadInst>(&I) ||
               (AggInfo && AggInfo->GlueSkipped.contains(&I)))
             continue;
           bool AllUsersDead = true;
@@ -1339,24 +1591,29 @@ struct Plan {
   unsigned handler(Kind K, Instruction *I = nullptr, Type *T = nullptr,
                    bool CubicICmp = false, bool CheckIntegrity = false,
                    Type *T2 = nullptr, Type *T3 = nullptr,
-                   bool InLoop = false) {
-    for (unsigned H = 0; H != Handlers.size(); ++H) {
-      const Handler &Old = Handlers[H];
-      if (Old.K == K && Old.Ty == T && Old.Ty2 == T2 && Old.Ty3 == T3 &&
-          Old.CubicICmp == CubicICmp &&
-          Old.CheckIntegrity == CheckIntegrity && Old.InLoop == InLoop &&
-          ((K != Kind::Operation && K != Kind::AggCall) ||
-           (!Old.DiversifyFirst &&
-            sameOperation(*Old.Source, *I, FoldConstICmp))))
-        return H;
+                   bool InLoop = false, Instruction *SecondI = nullptr,
+                   BasicBlock *UnwindCleanupBB = nullptr) {
+    if (K != Kind::Invoke) {
+      for (unsigned H = 0; H != Handlers.size(); ++H) {
+        const Handler &Old = Handlers[H];
+        if (Old.K == K && Old.Ty == T && Old.Ty2 == T2 && Old.Ty3 == T3 &&
+            Old.CubicICmp == CubicICmp &&
+            Old.CheckIntegrity == CheckIntegrity && Old.InLoop == InLoop &&
+            ((K != Kind::Operation && K != Kind::AggCall) ||
+             (!Old.DiversifyFirst &&
+              sameOperation(*Old.Source, *I, FoldConstICmp))))
+          return H;
+      }
     }
     if (CheckIntegrity && IntegrityCheckHandlers >= MaxIntegrityCheckHandlers) {
       return handler(K, I, T, CubicICmp, /*CheckIntegrity=*/false, T2, T3,
-                     InLoop);
+                     InLoop, SecondI, UnwindCleanupBB);
     }
     Handler NewH{};
     NewH.K = K;
     NewH.Source = I;
+    NewH.Second = SecondI;
+    NewH.UnwindCleanupBB = UnwindCleanupBB;
     NewH.Ty = T;
     NewH.Ty2 = T2;
     NewH.Ty3 = T3;
@@ -1752,6 +2009,31 @@ struct Plan {
           AddUse(H.Ty, R.Words[2]);
         }
         break;
+      case Kind::Invoke: {
+        const auto *Inv = cast<InvokeInst>(H.Source);
+        const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
+        InvokeLayout L = computeInvokeLayout(*Inv, LP, EnableOpaqueDispatch);
+        for (unsigned K = 0; K != L.RetCount; ++K)
+          SetDef(L.RetTypes[K], R.Words[L.RetStart + K]);
+        for (unsigned K = 0; K != L.LpCount; ++K)
+          SetDef(L.LpTypes[K], R.Words[L.LpStart + K]);
+        if (L.CalleeWord != 0)
+          AddUse(Inv->getCalledOperand()->getType(), R.Words[L.CalleeWord]);
+        for (unsigned K = 0; K != L.ArgTypes.size(); ++K)
+          AddUse(L.ArgTypes[K], R.Words[L.ArgsStart + K]);
+        Succs[RIdx].push_back(R.Words[1]);
+        if (LP)
+          Succs[RIdx].push_back(R.Words[2]);
+        break;
+      }
+      case Kind::Resume:
+        if (safeFlatAggregateType(H.Ty, EnableOpaqueDispatch)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            AddUse(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else {
+          AddUse(H.Ty, R.Words[2]);
+        }
+        break;
       case Kind::Unreachable:
         break;
       }
@@ -1807,15 +2089,41 @@ struct Plan {
         for (size_t RI = NumRecs; RI != 0; --RI) {
           size_t RIdx = RI - 1;
           BitSet512 OutSet{};
-          for (unsigned S : Succs[RIdx])
-            OutSet.orWith(LiveIn[S]);
-          BitSet512 InSet = OutSet;
-          for (auto [DP, DS] : Defs[RIdx])
-            if (DP == PoolIdx)
-              InSet.clear(DS);
-          for (auto [UP, US] : Uses[RIdx])
-            if (UP == PoolIdx)
-              InSet.set(US);
+          BitSet512 InSet{};
+          const Handler &H = Handlers[Records[RIdx].HandlerIndex];
+          if (H.K == Kind::Invoke) {
+            const auto *Inv = cast<InvokeInst>(H.Source);
+            const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
+            InvokeLayout L =
+                computeInvokeLayout(*Inv, LP, EnableOpaqueDispatch);
+            BitSet512 NormalOut = LiveIn[Succs[RIdx][0]];
+            OutSet.orWith(NormalOut);
+            for (unsigned K = 0; K != L.RetCount; ++K)
+              if (PoolOf(L.RetTypes[K]) == PoolIdx)
+                NormalOut.clear(Records[RIdx].Words[L.RetStart + K]);
+            InSet = NormalOut;
+            if (LP && Succs[RIdx].size() > 1) {
+              BitSet512 UnwindOut = LiveIn[Succs[RIdx][1]];
+              OutSet.orWith(UnwindOut);
+              for (unsigned K = 0; K != L.LpCount; ++K)
+                if (PoolOf(L.LpTypes[K]) == PoolIdx)
+                  UnwindOut.clear(Records[RIdx].Words[L.LpStart + K]);
+              InSet.orWith(UnwindOut);
+            }
+            for (auto [UP, US] : Uses[RIdx])
+              if (UP == PoolIdx)
+                InSet.set(US);
+          } else {
+            for (unsigned S : Succs[RIdx])
+              OutSet.orWith(LiveIn[S]);
+            InSet = OutSet;
+            for (auto [DP, DS] : Defs[RIdx])
+              if (DP == PoolIdx)
+                InSet.clear(DS);
+            for (auto [UP, US] : Uses[RIdx])
+              if (UP == PoolIdx)
+                InSet.set(US);
+          }
           if (OutSet != LiveOut[RIdx] || InSet != LiveIn[RIdx]) {
             LiveOut[RIdx] = OutSet;
             LiveIn[RIdx] = InSet;
@@ -2137,6 +2445,32 @@ struct Plan {
         R.Words[5] = MapSlot(H.Ty3, R.Words[5]);
         R.Words[6] = MapSlot(H.Ty3, R.Words[6]);
         break;
+      case Kind::Invoke: {
+        const auto *Inv = cast<InvokeInst>(H.Source);
+        const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
+        InvokeLayout L = computeInvokeLayout(*Inv, LP, EnableOpaqueDispatch);
+        for (unsigned K = 0; K != L.RetCount; ++K)
+          R.Words[L.RetStart + K] =
+              MapSlot(L.RetTypes[K], R.Words[L.RetStart + K]);
+        for (unsigned K = 0; K != L.LpCount; ++K)
+          R.Words[L.LpStart + K] =
+              MapSlot(L.LpTypes[K], R.Words[L.LpStart + K]);
+        if (L.CalleeWord != 0)
+          R.Words[L.CalleeWord] =
+              MapSlot(Inv->getCalledOperand()->getType(), R.Words[L.CalleeWord]);
+        for (unsigned K = 0; K != L.ArgTypes.size(); ++K)
+          R.Words[L.ArgsStart + K] =
+              MapSlot(L.ArgTypes[K], R.Words[L.ArgsStart + K]);
+        break;
+      }
+      case Kind::Resume:
+        if (safeFlatAggregateType(H.Ty, EnableOpaqueDispatch)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            R.Words[2 + K] = MapSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else {
+          R.Words[2] = MapSlot(H.Ty, R.Words[2]);
+        }
+        break;
       case Kind::Jump:
       case Kind::Unreachable:
         break;
@@ -2371,6 +2705,11 @@ struct Plan {
           for (uint32_t K = 0; K != R.Words[3]; ++K)
             R.Words[5 + K] = MapTarget(R.Words[5 + K]);
           break;
+        case Kind::Invoke:
+          R.Words[1] = MapTarget(R.Words[1]);
+          if (H.Second)
+            R.Words[2] = MapTarget(R.Words[2]);
+          break;
         default:
           break;
         }
@@ -2536,7 +2875,8 @@ struct Plan {
     unsigned MaxSuperHdl = MaxSuperinstructionHandlersOpaque;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      OrderedBBs.push_back(&BB);
+      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+        OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
                        return BlockLoopDepth.lookup(A) >
@@ -2760,7 +3100,8 @@ struct Plan {
     unsigned MaxSuperHdl = MaxSuperinstructionHandlersOpaque;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      OrderedBBs.push_back(&BB);
+      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+        OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
                        return BlockLoopDepth.lookup(A) >
@@ -3122,7 +3463,8 @@ struct Plan {
     };
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      OrderedBBs.push_back(&BB);
+      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+        OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
                        return BlockLoopDepth.lookup(A) >
@@ -3478,7 +3820,8 @@ struct Plan {
                                : MaxSuperinstructionHandlers;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      OrderedBBs.push_back(&BB);
+      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+        OrderedBBs.push_back(&BB);
     if (EnableOpaqueDispatch) {
       std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                        [&](const BasicBlock *A, const BasicBlock *B) {
@@ -3662,15 +4005,168 @@ struct Plan {
     // Allocate all definitions first, so backedges and forward references have
     // slots without depending on hash-table iteration or traversal order.
     for (BasicBlock &BB : F) {
-      if (BB.hasAddressTaken() || BB.isEHPad())
+      if (BB.hasAddressTaken())
         return UnsafeFunction;
+      if (BB.isEHPad()) {
+        if (Mode == EhMode::MsvcTerminalCleanup)
+          continue;
+        if (Mode != EhMode::Itanium ||
+            !isa<LandingPadInst>(&*BB.getFirstNonPHIIt()))
+          return UnsafeFunction;
+      }
       if (!BB.getTerminator() ||
-          !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst, UnreachableInst>(
-              BB.getTerminator()))
+          !(isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst,
+                UnreachableInst>(BB.getTerminator()) ||
+            (EnableOpaqueDispatch &&
+             isa<InvokeInst, ResumeInst>(BB.getTerminator()))))
         return UnsupportedInstruction;
       for (Instruction &I : BB) {
         if (DeadSkipped.contains(&I))
           continue;
+        if (auto *LP = dyn_cast<LandingPadInst>(&I)) {
+          if (Mode != EhMode::Itanium ||
+              !isSupportedLandingPadType(LP->getType()))
+            return UnsupportedInstruction;
+          MetadataList MD;
+          I.getAllMetadataOtherThanDebugLoc(MD);
+          for (const auto &M : MD)
+            if (!safeMetadata(M.second, DL, MetadataSeen, AllowFP))
+              return UnsupportedInstruction;
+          if (safeFlatAggregateType(LP->getType(), AllowFP)) {
+            if (!AggInfo || !AggInfo->LandingPadSlots.count(LP))
+              return UnsupportedType;
+          } else {
+            reg(LP);
+            if (Failure != Success)
+              return Failure;
+          }
+          continue;
+        }
+        if (auto *Res = dyn_cast<ResumeInst>(&I)) {
+          if (Mode != EhMode::Itanium ||
+              !isSupportedLandingPadType(Res->getValue()->getType()))
+            return UnsupportedInstruction;
+          MetadataList MD;
+          I.getAllMetadataOtherThanDebugLoc(MD);
+          for (const auto &M : MD)
+            if (!safeMetadata(M.second, DL, MetadataSeen, AllowFP))
+              return UnsupportedInstruction;
+          if (safeFlatAggregateType(Res->getValue()->getType(), AllowFP)) {
+            if (!AggInfo)
+              return UnsupportedType;
+            auto ResIt = AggInfo->ResumeFields.find(Res);
+            if (ResIt == AggInfo->ResumeFields.end() ||
+                ResIt->second.size() !=
+                    aggNumElements(Res->getValue()->getType()))
+              return UnsupportedType;
+            for (Value *V : ResIt->second) {
+              if (!safeType(V->getType(), AllowFP))
+                return UnsupportedType;
+              if (auto *KC = dyn_cast<Constant>(V)) {
+                SmallPtrSet<const Constant *, 16> Seen;
+                if (!safeConstant(KC, DL, Seen, AllowFP))
+                  return UnsupportedInstruction;
+              } else if (!isa<Argument, Instruction>(V)) {
+                return UnsupportedInstruction;
+              }
+            }
+          } else {
+            Value *V = Res->getValue();
+            if (!safeType(V->getType(), AllowFP))
+              return UnsupportedType;
+            if (auto *KC = dyn_cast<Constant>(V)) {
+              SmallPtrSet<const Constant *, 16> Seen;
+              if (!safeConstant(KC, DL, Seen, AllowFP))
+                return UnsupportedInstruction;
+            } else if (!isa<Argument, Instruction>(V)) {
+              return UnsupportedInstruction;
+            }
+          }
+          continue;
+        }
+        if (auto *Inv = dyn_cast<InvokeInst>(&I)) {
+          if (!EnableOpaqueDispatch ||
+              (Mode != EhMode::Itanium &&
+               Mode != EhMode::MsvcTerminalCleanup) ||
+              unsafeInvokeBase(*Inv))
+            return UnsupportedInstruction;
+          MetadataList MD;
+          I.getAllMetadataOtherThanDebugLoc(MD);
+          for (const auto &M : MD)
+            if (!safeMetadata(M.second, DL, MetadataSeen, AllowFP))
+              return UnsupportedInstruction;
+          const LandingPadInst *LP =
+              Mode == EhMode::Itanium
+                  ? dyn_cast<LandingPadInst>(
+                        &*Inv->getUnwindDest()->getFirstNonPHIIt())
+                  : nullptr;
+          if (Mode == EhMode::Itanium && !LP)
+            return UnsupportedInstruction;
+          InvokeLayout L = computeInvokeLayout(*Inv, LP, AllowFP);
+          if (!L.Valid)
+            return UnsupportedInstruction;
+          if (!Inv->getType()->isVoidTy()) {
+            if (safeFlatAggregateType(Inv->getType(), AllowFP)) {
+              if (!AggInfo || !AggInfo->InvokeRetSlots.count(Inv))
+                return UnsupportedType;
+            } else {
+              reg(Inv);
+              if (Failure != Success)
+                return Failure;
+            }
+          }
+          if (L.CalleeWord != 0) {
+            Value *CalleeV = Inv->getCalledOperand();
+            if (!safeType(CalleeV->getType(), AllowFP))
+              return UnsupportedType;
+            if (auto *KC = dyn_cast<Constant>(CalleeV)) {
+              SmallPtrSet<const Constant *, 16> Seen;
+              if (!safeConstant(KC, DL, Seen, AllowFP))
+                return UnsupportedInstruction;
+            } else if (!isa<Argument, Instruction>(CalleeV)) {
+              return UnsupportedInstruction;
+            }
+          }
+          bool HasAggArgs = false;
+          for (unsigned A = 0; A != Inv->arg_size(); ++A)
+            HasAggArgs |= safeFlatAggregateType(
+                Inv->getArgOperand(A)->getType(), AllowFP);
+          if (HasAggArgs) {
+            if (!AggInfo)
+              return UnsupportedType;
+            auto ArgIt = AggInfo->InvokeArgSlots.find(Inv);
+            if (ArgIt == AggInfo->InvokeArgSlots.end() ||
+                ArgIt->second.size() != Inv->arg_size())
+              return UnsupportedType;
+            for (unsigned A = 0; A != Inv->arg_size(); ++A) {
+              for (Value *V : ArgIt->second[A]) {
+                if (!safeType(V->getType(), AllowFP))
+                  return UnsupportedType;
+                if (auto *KC = dyn_cast<Constant>(V)) {
+                  SmallPtrSet<const Constant *, 16> Seen;
+                  if (!safeConstant(KC, DL, Seen, AllowFP))
+                    return UnsupportedInstruction;
+                } else if (!isa<Argument, Instruction>(V)) {
+                  return UnsupportedInstruction;
+                }
+              }
+            }
+          } else {
+            for (unsigned A = 0; A != Inv->arg_size(); ++A) {
+              Value *V = Inv->getArgOperand(A);
+              if (!safeType(V->getType(), AllowFP))
+                return UnsupportedType;
+              if (auto *KC = dyn_cast<Constant>(V)) {
+                SmallPtrSet<const Constant *, 16> Seen;
+                if (!safeConstant(KC, DL, Seen, AllowFP))
+                  return UnsupportedInstruction;
+              } else if (!isa<Argument, Instruction>(V)) {
+                return UnsupportedInstruction;
+              }
+            }
+          }
+          continue;
+        }
         if (AggInfo && AggInfo->GlueSkipped.contains(&I)) {
           if (isa<ExtractValueInst>(&I)) {
             if (!safeType(I.getType(), AllowFP))
@@ -4037,11 +4533,14 @@ struct Plan {
     };
 
     for (BasicBlock &BB : F) {
+      if (Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad())
+        continue;
       CurrentLoopDepth =
           static_cast<uint8_t>(std::min(BlockLoopDepth.lookup(&BB), 15u));
       BlockPC[&BB] = Records.size();
       for (Instruction &I : BB) {
-        if (isa<PHINode, AllocaInst>(I) || DeadSkipped.contains(&I) ||
+        if (isa<PHINode, AllocaInst, LandingPadInst>(I) ||
+            DeadSkipped.contains(&I) ||
             (AggInfo && (AggInfo->ArgExtractSet.contains(&I) ||
                          AggInfo->GlueSkipped.contains(&I) ||
                          AggInfo->I128ArgParts.count(&I))) ||
@@ -4331,6 +4830,71 @@ struct Plan {
               continue;
             for (Value *SV : ArgSlots[O])
               Records[R].Words[WordPos++] = reg(SV).Index;
+          }
+        } else if (auto *Inv = dyn_cast<InvokeInst>(&I)) {
+          LandingPadInst *LP =
+              Mode == EhMode::Itanium
+                  ? cast<LandingPadInst>(
+                        &*Inv->getUnwindDest()->getFirstNonPHIIt())
+                  : nullptr;
+          BasicBlock *CleanupBB =
+              Mode == EhMode::MsvcTerminalCleanup ? Inv->getUnwindDest()
+                                                  : nullptr;
+          InvokeLayout L = computeInvokeLayout(*Inv, LP, AllowFP);
+          unsigned HIdx = handler(Kind::Invoke, Inv, nullptr, false, false,
+                                  nullptr, nullptr, false, LP, CleanupBB);
+          unsigned R = append(HIdx);
+          Edges.push_back({&BB, Inv->getNormalDest(), R, 1});
+          if (LP) {
+            Edges.push_back({&BB, Inv->getUnwindDest(), R, 2});
+          } else {
+            Records[R].Words[2] = 0;
+          }
+          if (!Inv->getType()->isVoidTy()) {
+            if (safeFlatAggregateType(Inv->getType(), AllowFP)) {
+              const auto &Slots = AggInfo->InvokeRetSlots.find(Inv)->second;
+              for (unsigned K = 0; K != L.RetCount; ++K)
+                Records[R].Words[L.RetStart + K] = reg(Slots[K]).Index;
+            } else {
+              Records[R].Words[L.RetStart] = reg(Inv).Index;
+            }
+          }
+          if (LP) {
+            if (safeFlatAggregateType(LP->getType(), AllowFP)) {
+              const auto &Slots = AggInfo->LandingPadSlots.find(LP)->second;
+              for (unsigned K = 0; K != L.LpCount; ++K)
+                Records[R].Words[L.LpStart + K] = reg(Slots[K]).Index;
+            } else {
+              Records[R].Words[L.LpStart] = reg(LP).Index;
+            }
+          }
+          if (L.CalleeWord != 0)
+            Records[R].Words[L.CalleeWord] =
+                reg(Inv->getCalledOperand()).Index;
+          unsigned ArgWord = L.ArgsStart;
+          if (AggInfo) {
+            auto ArgIt = AggInfo->InvokeArgSlots.find(Inv);
+            if (ArgIt != AggInfo->InvokeArgSlots.end()) {
+              for (unsigned A = 0; A != Inv->arg_size(); ++A)
+                for (Value *SV : ArgIt->second[A])
+                  Records[R].Words[ArgWord++] = reg(SV).Index;
+            } else {
+              for (unsigned A = 0; A != Inv->arg_size(); ++A)
+                Records[R].Words[ArgWord++] = reg(Inv->getArgOperand(A)).Index;
+            }
+          } else {
+            for (unsigned A = 0; A != Inv->arg_size(); ++A)
+              Records[R].Words[ArgWord++] = reg(Inv->getArgOperand(A)).Index;
+          }
+        } else if (auto *Res = dyn_cast<ResumeInst>(&I)) {
+          Type *ResTy = Res->getValue()->getType();
+          unsigned R = append(handler(Kind::Resume, nullptr, ResTy));
+          if (safeFlatAggregateType(ResTy, AllowFP)) {
+            const auto &Fields = AggInfo->ResumeFields.find(Res)->second;
+            for (unsigned K = 0; K != Fields.size(); ++K)
+              Records[R].Words[2 + K] = reg(Fields[K]).Index;
+          } else {
+            Records[R].Words[2] = reg(Res->getValue()).Index;
           }
         } else if (isa<UnreachableInst>(I)) {
           append(handler(Kind::Unreachable));
@@ -4683,6 +5247,41 @@ struct Plan {
           if (!ValidReg(I64Ty, R.Words[2]) || !ValidReg(I64Ty, R.Words[3]))
             return false;
         } else if (!H.Ty->isVoidTy() && !ValidReg(H.Ty, R.Words[2])) {
+          return false;
+        }
+        break;
+      case Kind::Invoke: {
+        const auto *Inv = dyn_cast_or_null<InvokeInst>(H.Source);
+        const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
+        if (!Inv || (!LP && !H.UnwindCleanupBB) || (LP && H.UnwindCleanupBB))
+          return false;
+        InvokeLayout L = computeInvokeLayout(*Inv, LP, EnableOpaqueDispatch);
+        if (!L.Valid || R.Words[1] >= Records.size() ||
+            (LP && R.Words[2] >= Records.size()))
+          return false;
+        for (unsigned K = 0; K != L.RetCount; ++K)
+          if (!ValidReg(L.RetTypes[K], R.Words[L.RetStart + K]))
+            return false;
+        for (unsigned K = 0; K != L.LpCount; ++K)
+          if (!ValidReg(L.LpTypes[K], R.Words[L.LpStart + K]))
+            return false;
+        if (L.CalleeWord != 0 &&
+            !ValidReg(Inv->getCalledOperand()->getType(),
+                      R.Words[L.CalleeWord]))
+          return false;
+        for (unsigned K = 0; K != L.ArgTypes.size(); ++K)
+          if (!ValidReg(L.ArgTypes[K], R.Words[L.ArgsStart + K]))
+            return false;
+        break;
+      }
+      case Kind::Resume:
+        if (!H.Ty || !isSupportedLandingPadType(H.Ty))
+          return false;
+        if (safeFlatAggregateType(H.Ty, EnableOpaqueDispatch)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            if (!ValidReg(aggElementType(H.Ty, K), R.Words[2 + K]))
+              return false;
+        } else if (!ValidReg(H.Ty, R.Words[2])) {
           return false;
         }
         break;
@@ -5536,6 +6135,36 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
         }
         break;
+      case Kind::Invoke: {
+        const auto *Inv = cast<InvokeInst>(H.Source);
+        const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
+        InvokeLayout L = computeInvokeLayout(*Inv, LP, P.EnableOpaqueDispatch);
+        R.Words[1] = EncodePhysPc(LogToPhys[R.Words[1]]);
+        if (LP)
+          R.Words[2] = EncodePhysPc(LogToPhys[R.Words[2]]);
+        for (unsigned K = 0; K != L.RetCount; ++K)
+          R.Words[L.RetStart + K] =
+              PermuteSlot(L.RetTypes[K], R.Words[L.RetStart + K]);
+        for (unsigned K = 0; K != L.LpCount; ++K)
+          R.Words[L.LpStart + K] =
+              PermuteSlot(L.LpTypes[K], R.Words[L.LpStart + K]);
+        if (L.CalleeWord != 0)
+          R.Words[L.CalleeWord] = PermuteSlot(
+              Inv->getCalledOperand()->getType(), R.Words[L.CalleeWord]);
+        for (unsigned K = 0; K != L.ArgTypes.size(); ++K)
+          R.Words[L.ArgsStart + K] =
+              PermuteSlot(L.ArgTypes[K], R.Words[L.ArgsStart + K]);
+        break;
+      }
+      case Kind::Resume:
+        if (safeFlatAggregateType(H.Ty, P.EnableOpaqueDispatch)) {
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+            R.Words[2 + K] =
+                PermuteSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+        } else {
+          R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        }
+        break;
       case Kind::Unreachable:
         break;
       }
@@ -5620,6 +6249,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Function &T = *Out.Body;
   T.setCallingConv(F.getCallingConv());
   T.setAttributes(F.getAttributes());
+  if (F.hasPersonalityFn())
+    T.setPersonalityFn(F.getPersonalityFn());
   BasicBlock *Entry = BasicBlock::Create(C, "vm.entry", &T);
   BasicBlock *Dispatch = BasicBlock::Create(C, "vm.dispatch", &T);
   BasicBlock *Invalid = BasicBlock::Create(C, "vm.invalid", &T);
@@ -9014,6 +9645,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                        H.K == Kind::SuperLoadBranch ? "vm.super.lbr" :
                        H.K == Kind::SuperLoad2Branch ? "vm.super.l2br" :
                        H.K == Kind::SwitchDense ? "vm.sw.dense" :
+                       H.K == Kind::Invoke ? "vm.invoke" :
+                       H.K == Kind::Resume ? "vm.resume" :
                        (H.K == Kind::Operation && H.DiversifyFirst)
                            ? "vm.handler.div"
                            : "vm.handler";
@@ -10215,6 +10848,162 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       EmitReturnCore(RetVal, H.Ty);
       continue;
     }
+    case Kind::Invoke: {
+      const auto *OrigInv = cast<InvokeInst>(H.Source);
+      const auto *OrigLP = dyn_cast_or_null<LandingPadInst>(H.Second);
+      InvokeLayout L =
+          computeInvokeLayout(*OrigInv, OrigLP, P.EnableOpaqueDispatch);
+      Value *NormalPC = Field(1);
+      Value *UnwindPC = OrigLP ? Field(2) : nullptr;
+      SmallVector<Value *, 4> RetSlotVals;
+      for (unsigned K = 0; K != L.RetCount; ++K)
+        RetSlotVals.push_back(Field(L.RetStart + K));
+      SmallVector<Value *, 2> LpSlotVals;
+      for (unsigned K = 0; K != L.LpCount; ++K)
+        LpSlotVals.push_back(Field(L.LpStart + K));
+      Value *CalleeVal = L.CalleeWord != 0
+                             ? ReadReg(OrigInv->getCalledOperand()->getType(),
+                                       Field(L.CalleeWord))
+                             : OrigInv->getCalledOperand();
+      SmallVector<Value *, 8> CallArgs;
+      CallArgs.reserve(OrigInv->arg_size());
+      unsigned ArgWord = L.ArgsStart;
+      for (unsigned A = 0; A != OrigInv->arg_size(); ++A) {
+        Type *ArgTy = OrigInv->getArgOperand(A)->getType();
+        if (safeFlatAggregateType(ArgTy, P.EnableOpaqueDispatch)) {
+          Value *Agg = PoisonValue::get(ArgTy);
+          for (unsigned K = 0; K != aggNumElements(ArgTy); ++K) {
+            Value *FV = ReadReg(aggElementType(ArgTy, K), Field(ArgWord++));
+            Agg = B.CreateInsertValue(Agg, FV, {K}, "vm.inv.arg");
+          }
+          CallArgs.push_back(Agg);
+        } else {
+          CallArgs.push_back(ReadReg(ArgTy, Field(ArgWord++)));
+        }
+      }
+      BasicBlock *OkBB = BasicBlock::Create(C, "vm.inv.ok", &T);
+      BasicBlock *UnwBB = BasicBlock::Create(
+          C, OrigLP ? "vm.inv.lpad" : "vm.inv.cpad", &T);
+      Value *PreStep = CurStepVal;
+      Value *PreTag = CurTagVal;
+      InvokeInst *NewInv = B.CreateInvoke(OrigInv->getFunctionType(), CalleeVal,
+                                          OkBB, UnwBB, CallArgs);
+      NewInv->setCallingConv(OrigInv->getCallingConv());
+      NewInv->setAttributes(callAttributes(*OrigInv));
+
+      // Normal continuation: commit invoke result(s) and jump to NormalPC.
+      B.SetInsertPoint(OkBB);
+      CurStepVal = PreStep;
+      CurTagVal = PreTag;
+      if (!OrigInv->getType()->isVoidTy()) {
+        if (safeFlatAggregateType(OrigInv->getType(), P.EnableOpaqueDispatch)) {
+          unsigned N = aggNumElements(OrigInv->getType());
+          for (unsigned K = 0; K != N; ++K) {
+            Value *FV = B.CreateExtractValue(NewInv, {K}, "vm.inv.ret");
+            WriteRegCore(aggElementType(OrigInv->getType(), K), RetSlotVals[K],
+                         FV, /*IsInit=*/false);
+          }
+        } else {
+          WriteRegCore(OrigInv->getType(), RetSlotVals[0], NewInv,
+                       /*IsInit=*/false);
+        }
+      }
+      BasicBlock *OkEnd = B.GetInsertBlock();
+      B.CreateBr(Dispatch);
+      PC->addIncoming(NormalPC, OkEnd);
+      if (DispCnt)
+        DispCnt->addIncoming(NextDisp, OkEnd);
+      if (UseRegMask) {
+        StepPhi->addIncoming(CurStepVal, OkEnd);
+        TagPhi->addIncoming(CurTagVal, OkEnd);
+      }
+
+      // Unwind continuation: Itanium landingpad or MSVC terminal cleanuppad.
+      B.SetInsertPoint(UnwBB);
+      CurStepVal = PreStep;
+      CurTagVal = PreTag;
+      if (OrigLP) {
+        auto *ClonedLP = cast<LandingPadInst>(OrigLP->clone());
+        ClonedLP->setDebugLoc(DebugLoc());
+        ClonedLP->dropDbgRecords();
+        B.Insert(ClonedLP);
+        if (safeFlatAggregateType(OrigLP->getType(), P.EnableOpaqueDispatch)) {
+          unsigned N = aggNumElements(OrigLP->getType());
+          for (unsigned K = 0; K != N; ++K) {
+            Value *FV = B.CreateExtractValue(ClonedLP, {K}, "vm.inv.lp");
+            WriteRegCore(aggElementType(OrigLP->getType(), K), LpSlotVals[K],
+                         FV, /*IsInit=*/false);
+          }
+        } else {
+          WriteRegCore(OrigLP->getType(), LpSlotVals[0], ClonedLP,
+                       /*IsInit=*/false);
+        }
+        BasicBlock *UnwEnd = B.GetInsertBlock();
+        B.CreateBr(Dispatch);
+        PC->addIncoming(UnwindPC, UnwEnd);
+        if (DispCnt)
+          DispCnt->addIncoming(NextDisp, UnwEnd);
+        if (UseRegMask) {
+          StepPhi->addIncoming(CurStepVal, UnwEnd);
+          TagPhi->addIncoming(CurTagVal, UnwEnd);
+        }
+      } else {
+        ValueToValueMapTy CMap;
+        for (unsigned A = 0; A != P.F.arg_size(); ++A)
+          CMap[P.F.getArg(A)] = T.getArg(A);
+        for (unsigned I = 0; I != P.Allocas.size(); ++I)
+          CMap[P.Allocas[I]] = ClonedAllocas[I];
+        for (const Instruction &OrigI : *H.UnwindCleanupBB) {
+          Instruction *CI = OrigI.clone();
+          CI->setDebugLoc(DebugLoc());
+          CI->dropDbgRecords();
+          CMap[&OrigI] = CI;
+          B.Insert(CI);
+        }
+        for (Instruction &CI : *UnwBB)
+          RemapInstruction(&CI, CMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+      }
+      continue;
+    }
+    case Kind::Resume: {
+      Value *ResVal = nullptr;
+      if (safeFlatAggregateType(H.Ty, P.EnableOpaqueDispatch)) {
+        ResVal = PoisonValue::get(H.Ty);
+        for (unsigned I = 0; I != aggNumElements(H.Ty); ++I) {
+          Type *FTy = aggElementType(H.Ty, I);
+          Value *FV = ReadReg(FTy, Field(2 + I));
+          ResVal = B.CreateInsertValue(ResVal, FV, {I}, "vm.res.agg");
+        }
+      } else {
+        ResVal = ReadReg(H.Ty, Field(2));
+      }
+      if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
+          !F.hasFnAttribute(Attribute::Speculatable)) {
+        const DataLayout &DL = M.getDataLayout();
+        for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+          if (!IsMaskedPoolType(P.Pools[PoolIdx].Ty))
+            continue;
+          uint64_t Bytes =
+              DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
+          if (Bytes != 0)
+            B.CreateMemSetInline(Storage[PoolIdx], Storage[PoolIdx]->getAlign(),
+                                 B.getInt8(0), ConstantInt::get(I64, Bytes),
+                                 /*IsVolatile=*/true);
+          if (NonceStorage[PoolIdx]) {
+            uint64_t NBytes =
+                DL.getTypeAllocSize(NonceStorage[PoolIdx]->getAllocatedType());
+            if (NBytes != 0)
+              B.CreateMemSetInline(NonceStorage[PoolIdx],
+                                   NonceStorage[PoolIdx]->getAlign(),
+                                   B.getInt8(0), ConstantInt::get(I64, NBytes),
+                                   /*IsVolatile=*/true);
+          }
+        }
+      }
+      B.CreateResume(ResVal);
+      continue;
+    }
     case Kind::Unreachable:
       B.CreateUnreachable();
       continue;
@@ -10414,7 +11203,8 @@ bool matchPureDiamond(BasicBlock *Pred, BasicBlock *&ThenBB,
     return false;
   ThenBB = Br->getSuccessor(0);
   ElseBB = Br->getSuccessor(1);
-  if (ThenBB == ElseBB || ThenBB == Pred || ElseBB == Pred)
+  if (ThenBB == ElseBB || ThenBB == Pred || ElseBB == Pred ||
+      Pred->isEHPad() || ThenBB->isEHPad() || ElseBB->isEHPad())
     return false;
   if (ThenBB->hasAddressTaken() || ElseBB->hasAddressTaken())
     return false;
@@ -10550,6 +11340,8 @@ bool needsPreNormalization(const Function &F) {
         A.getType()->isIntegerTy(128))
       return true;
   for (const BasicBlock &BB : F) {
+    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+      continue;
     for (const Instruction &I : BB) {
       if (auto *C = dyn_cast<CallInst>(&I)) {
         if (isIgnorableHintIntrinsic(*C) || isTransparentExpectIntrinsic(*C) ||
@@ -10727,6 +11519,8 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
   SmallVector<Instruction *, 32> VecInsts;
   SmallPtrSet<const Instruction *, 32> VecInstSet;
   for (BasicBlock &BB : WorkF) {
+    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+      continue;
     for (Instruction &I : BB) {
       bool TouchesVec = I.getType()->isVectorTy();
       if (!TouchesVec) {
@@ -10771,27 +11565,51 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
                     Sel->getCondition()->getType()->isIntegerTy(1);
       } else if (auto *PN = dyn_cast<PHINode>(&I)) {
         Supported = safeSmallFixedVectorType(PN->getType(), DL);
+      } else if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
+        Supported = UO->getOpcode() == Instruction::FNeg &&
+                    safeSmallFixedVectorType(UO->getType(), DL) &&
+                    (UO->getType()->getScalarType()->isFloatTy() ||
+                     UO->getType()->getScalarType()->isDoubleTy());
       } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        bool IntVec = BO->getType()->getScalarType()->isIntegerTy() &&
+                      (BO->getOpcode() == Instruction::Add ||
+                       BO->getOpcode() == Instruction::Sub ||
+                       BO->getOpcode() == Instruction::Mul ||
+                       BO->getOpcode() == Instruction::And ||
+                       BO->getOpcode() == Instruction::Or ||
+                       BO->getOpcode() == Instruction::Xor ||
+                       BO->getOpcode() == Instruction::Shl ||
+                       BO->getOpcode() == Instruction::LShr ||
+                       BO->getOpcode() == Instruction::AShr);
+        bool FpVec = (BO->getType()->getScalarType()->isFloatTy() ||
+                      BO->getType()->getScalarType()->isDoubleTy()) &&
+                     (BO->getOpcode() == Instruction::FAdd ||
+                      BO->getOpcode() == Instruction::FSub ||
+                      BO->getOpcode() == Instruction::FMul ||
+                      BO->getOpcode() == Instruction::FDiv ||
+                      BO->getOpcode() == Instruction::FRem);
         Supported = safeSmallFixedVectorType(BO->getType(), DL) &&
-                    BO->getType()->getScalarType()->isIntegerTy() &&
-                    (BO->getOpcode() == Instruction::Add ||
-                     BO->getOpcode() == Instruction::Sub ||
-                     BO->getOpcode() == Instruction::Mul ||
-                     BO->getOpcode() == Instruction::And ||
-                     BO->getOpcode() == Instruction::Or ||
-                     BO->getOpcode() == Instruction::Xor ||
-                     BO->getOpcode() == Instruction::Shl ||
-                     BO->getOpcode() == Instruction::LShr ||
-                     BO->getOpcode() == Instruction::AShr);
+                    (IntVec || FpVec);
       } else if (auto *CI = dyn_cast<CastInst>(&I)) {
         auto *DstTy = dyn_cast<FixedVectorType>(CI->getType());
         auto *SrcTy = dyn_cast<FixedVectorType>(CI->getSrcTy());
-        Supported = DstTy && SrcTy && safeSmallFixedVectorType(DstTy, DL) &&
-                    safeSmallFixedVectorType(SrcTy, DL) &&
-                    DstTy->getNumElements() == SrcTy->getNumElements() &&
-                    (CI->getOpcode() == Instruction::ZExt ||
-                     CI->getOpcode() == Instruction::SExt ||
-                     CI->getOpcode() == Instruction::Trunc);
+        if (DstTy && SrcTy && safeSmallFixedVectorType(DstTy, DL) &&
+            safeSmallFixedVectorType(SrcTy, DL) &&
+            DstTy->getNumElements() == SrcTy->getNumElements()) {
+          unsigned Opc = CI->getOpcode();
+          bool SameElemWidth =
+              DL.getTypeSizeInBits(DstTy->getElementType()) ==
+              DL.getTypeSizeInBits(SrcTy->getElementType());
+          Supported =
+              Opc == Instruction::ZExt || Opc == Instruction::SExt ||
+              Opc == Instruction::Trunc || Opc == Instruction::FPTrunc ||
+              Opc == Instruction::FPExt || Opc == Instruction::SIToFP ||
+              Opc == Instruction::UIToFP || Opc == Instruction::FPToSI ||
+              Opc == Instruction::FPToUI ||
+              (Opc == Instruction::BitCast && SameElemWidth &&
+               !DstTy->getElementType()->isPointerTy() &&
+               !SrcTy->getElementType()->isPointerTy());
+        }
       } else if (auto *Call = dyn_cast<CallInst>(&I)) {
         const auto *Callee = dyn_cast<Function>(Call->getCalledOperand());
         if (Callee && Callee->isIntrinsic() && !Call->hasOperandBundles() &&
@@ -10833,6 +11651,42 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
                           Call->getArgOperand(0)->getType() == VTy &&
                           Call->getArgOperand(1)->getType()->isIntegerTy(1) &&
                           isa<ConstantInt>(Call->getArgOperand(1));
+              break;
+            default:
+              break;
+            }
+          } else if (auto *VTy = dyn_cast<FixedVectorType>(Call->getType());
+                     VTy && safeSmallFixedVectorType(VTy, DL) &&
+                     (VTy->getElementType()->isFloatTy() ||
+                      VTy->getElementType()->isDoubleTy())) {
+            switch (ID) {
+            case Intrinsic::fabs:
+            case Intrinsic::sqrt:
+            case Intrinsic::floor:
+            case Intrinsic::ceil:
+            case Intrinsic::trunc:
+            case Intrinsic::round:
+            case Intrinsic::roundeven:
+            case Intrinsic::rint:
+            case Intrinsic::nearbyint:
+              Supported = Call->arg_size() == 1 &&
+                          Call->getArgOperand(0)->getType() == VTy;
+              break;
+            case Intrinsic::copysign:
+            case Intrinsic::minnum:
+            case Intrinsic::maxnum:
+            case Intrinsic::minimum:
+            case Intrinsic::maximum:
+              Supported = Call->arg_size() == 2 &&
+                          Call->getArgOperand(0)->getType() == VTy &&
+                          Call->getArgOperand(1)->getType() == VTy;
+              break;
+            case Intrinsic::fma:
+            case Intrinsic::fmuladd:
+              Supported = Call->arg_size() == 3 &&
+                          Call->getArgOperand(0)->getType() == VTy &&
+                          Call->getArgOperand(1)->getType() == VTy &&
+                          Call->getArgOperand(2)->getType() == VTy;
               break;
             default:
               break;
@@ -10884,7 +11738,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
     }
   }
 
-  DenseMap<const Value *, SmallVector<Value *, 4>> VecMap;
+  DenseMap<const Value *, SmallVector<Value *, 8>> VecMap;
   SmallVector<PHINode *, 8> VecPhis;
   for (Instruction *I : VecInsts) {
     if (auto *PN = dyn_cast<PHINode>(I)) {
@@ -10892,7 +11746,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
       unsigned N = VTy->getNumElements();
       Type *ElemTy = VTy->getElementType();
       IRBuilder<> PB(PN);
-      SmallVector<Value *, 4> Lanes;
+      SmallVector<Value *, 8> Lanes;
       Lanes.reserve(N);
       for (unsigned K = 0; K != N; ++K)
         Lanes.push_back(PB.CreatePHI(ElemTy, PN->getNumIncomingValues(),
@@ -10902,13 +11756,13 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
     }
   }
 
-  auto GetLanes = [&](Value *V) -> SmallVector<Value *, 4> {
+  auto GetLanes = [&](Value *V) -> SmallVector<Value *, 8> {
     auto It = VecMap.find(V);
     if (It != VecMap.end())
       return It->second;
     auto *C = cast<Constant>(V);
     unsigned N = cast<FixedVectorType>(C->getType())->getNumElements();
-    SmallVector<Value *, 4> Lanes;
+    SmallVector<Value *, 8> Lanes;
     Lanes.reserve(N);
     for (unsigned K = 0; K != N; ++K)
       Lanes.push_back(C->getAggregateElement(K));
@@ -10935,7 +11789,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
         unsigned N = VTy->getNumElements();
         Type *ElemTy = VTy->getElementType();
         uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
-        SmallVector<Value *, 4> Lanes;
+        SmallVector<Value *, 8> Lanes;
         Lanes.reserve(N);
         for (unsigned K = 0; K != N; ++K) {
           uint64_t Off = K * ElemSize;
@@ -10973,7 +11827,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
         auto L0 = GetLanes(SV->getOperand(0));
         auto L1 = GetLanes(SV->getOperand(1));
         int SrcN = static_cast<int>(L0.size());
-        SmallVector<Value *, 4> Out;
+        SmallVector<Value *, 8> Out;
         Out.reserve(OutTy->getNumElements());
         for (int MaskIdx : SV->getShuffleMask()) {
           if (MaskIdx < 0)
@@ -10987,16 +11841,28 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
       } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
         auto L = GetLanes(Sel->getTrueValue());
         auto R = GetLanes(Sel->getFalseValue());
-        SmallVector<Value *, 4> Out;
+        SmallVector<Value *, 8> Out;
         Out.reserve(L.size());
         for (size_t K = 0; K != L.size(); ++K)
           Out.push_back(B.CreateSelect(Sel->getCondition(), L[K], R[K],
                                        "vm.vsel." + std::to_string(K)));
         VecMap[Sel] = std::move(Out);
+      } else if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
+        auto Src = GetLanes(UO->getOperand(0));
+        SmallVector<Value *, 8> Out;
+        Out.reserve(Src.size());
+        for (size_t K = 0; K != Src.size(); ++K) {
+          Value *V = B.CreateUnOp(UO->getOpcode(), Src[K],
+                                  "vm.vun." + std::to_string(K));
+          if (auto *NewI = dyn_cast<Instruction>(V))
+            NewI->copyIRFlags(UO);
+          Out.push_back(V);
+        }
+        VecMap[UO] = std::move(Out);
       } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
         auto L = GetLanes(BO->getOperand(0));
         auto R = GetLanes(BO->getOperand(1));
-        SmallVector<Value *, 4> Out;
+        SmallVector<Value *, 8> Out;
         Out.reserve(L.size());
         for (size_t K = 0; K != L.size(); ++K) {
           Value *V = B.CreateBinOp(BO->getOpcode(), L[K], R[K],
@@ -11009,7 +11875,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
       } else if (auto *CI = dyn_cast<CastInst>(&I)) {
         auto Src = GetLanes(CI->getOperand(0));
         Type *DstElemTy = cast<FixedVectorType>(CI->getType())->getElementType();
-        SmallVector<Value *, 4> Out;
+        SmallVector<Value *, 8> Out;
         Out.reserve(Src.size());
         for (size_t K = 0; K != Src.size(); ++K)
           Out.push_back(B.CreateCast(CI->getOpcode(), Src[K], DstElemTy,
@@ -11023,33 +11889,35 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
           Type *ElemTy = VTy->getElementType();
           Function *ScalarDecl =
               Intrinsic::getOrInsertDeclaration(M, ID, {ElemTy});
-          SmallVector<Value *, 4> Out;
+          SmallVector<Value *, 8> Out;
           Out.reserve(VTy->getNumElements());
-          if (ID == Intrinsic::fshl || ID == Intrinsic::fshr) {
+          auto EmitLaneCall = [&](ArrayRef<Value *> Args, size_t K) {
+            CallInst *CI2 =
+                B.CreateCall(ScalarDecl, Args, "vm.vint." + std::to_string(K));
+            CI2->copyIRFlags(Call);
+            Out.push_back(CI2);
+          };
+          if (ID == Intrinsic::fshl || ID == Intrinsic::fshr ||
+              ID == Intrinsic::fma || ID == Intrinsic::fmuladd) {
             auto L0 = GetLanes(Call->getArgOperand(0));
             auto L1 = GetLanes(Call->getArgOperand(1));
             auto L2 = GetLanes(Call->getArgOperand(2));
             for (size_t K = 0; K != L0.size(); ++K)
-              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], L1[K], L2[K]},
-                                         "vm.vint." + std::to_string(K)));
-          } else if (ID == Intrinsic::bswap || ID == Intrinsic::bitreverse ||
-                     ID == Intrinsic::ctpop) {
+              EmitLaneCall({L0[K], L1[K], L2[K]}, K);
+          } else if (Call->arg_size() == 1) {
             auto L0 = GetLanes(Call->getArgOperand(0));
             for (size_t K = 0; K != L0.size(); ++K)
-              Out.push_back(B.CreateCall(ScalarDecl, {L0[K]},
-                                         "vm.vint." + std::to_string(K)));
+              EmitLaneCall({L0[K]}, K);
           } else if (ID == Intrinsic::abs) {
             auto L0 = GetLanes(Call->getArgOperand(0));
             Value *PoisonFlag = Call->getArgOperand(1);
             for (size_t K = 0; K != L0.size(); ++K)
-              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], PoisonFlag},
-                                         "vm.vint." + std::to_string(K)));
+              EmitLaneCall({L0[K], PoisonFlag}, K);
           } else {
             auto L0 = GetLanes(Call->getArgOperand(0));
             auto L1 = GetLanes(Call->getArgOperand(1));
             for (size_t K = 0; K != L0.size(); ++K)
-              Out.push_back(B.CreateCall(ScalarDecl, {L0[K], L1[K]},
-                                         "vm.vint." + std::to_string(K)));
+              EmitLaneCall({L0[K], L1[K]}, K);
           }
           VecMap[Call] = std::move(Out);
         } else {
@@ -11124,14 +11992,141 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
   return Success;
 }
 
-// Lower closed graphs of up to 64 internal scalar `i128` instructions into
-// Scalarize `i128` arithmetic, memory, ABI parameters, and `ret i128` into
-// exact `(i64 lo, i64 hi)` pairs on a temporary clone under
-// `--vm-opaque-dispatch`. Fails closed on `i128` call arguments/returns
-// (other than `llvm.abs.i128`), big-endian memory ops, volatile/atomic loads
-// or stores, non-constant shifts, div/rem, switches on `i128`, or graphs
-// exceeding 64 instructions.
-Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out) {
+// Portable zero-libcall 128-bit division/remainder helper (`__lyra_vm_divrem128`)
+// implemented purely in 64-bit integer arithmetic so Linux, macOS, and Windows
+// MSVC never emit `__udivti3` / `__divti3` / `__umodti3` / `__modti3` calls.
+// `Op`: 0 = udiv, 1 = urem, 2 = sdiv, 3 = srem.
+static Function *getOrCreateI128DivRemHelper(Module &M, bool &CreatedNew) {
+  CreatedNew = false;
+  if (Function *Existing = M.getFunction("__lyra_vm_divrem128"))
+    return Existing;
+
+  LLVMContext &C = M.getContext();
+  IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
+  StructType *RetTy = StructType::get(C, {I64, I64});
+  FunctionType *FT =
+      FunctionType::get(RetTy, {I64, I64, I64, I64, I32}, /*isVarArg=*/false);
+  Function *Fn = Function::Create(FT, GlobalValue::InternalLinkage,
+                                  "__lyra_vm_divrem128", &M);
+  Fn->setCallingConv(CallingConv::Fast);
+  Fn->addFnAttr(Attribute::NoInline);
+  Fn->addFnAttr(Attribute::NoUnwind);
+  Fn->addFnAttr(Attribute::WillReturn);
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::none()));
+  Fn->addFnAttr("lyra.runtime");
+
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
+  BasicBlock *LoopBB = BasicBlock::Create(C, "div.loop", Fn);
+  BasicBlock *ExitBB = BasicBlock::Create(C, "div.exit", Fn);
+
+  Value *Zero64 = ConstantInt::get(I64, 0);
+  Value *One64 = ConstantInt::get(I64, 1);
+  Value *C63 = ConstantInt::get(I64, 63);
+
+  IRBuilder<> B(Entry);
+  Value *ALo = Fn->getArg(0);
+  Value *AHi = Fn->getArg(1);
+  Value *BLo = Fn->getArg(2);
+  Value *BHi = Fn->getArg(3);
+  Value *Op = Fn->getArg(4);
+
+  auto EmitNeg128 = [&](Value *Lo, Value *Hi,
+                        const char *Tag) -> std::pair<Value *, Value *> {
+    Value *NLo = B.CreateSub(Zero64, Lo, Twine(Tag) + ".lo");
+    Value *Bw = B.CreateZExt(B.CreateICmpNE(Lo, Zero64, Twine(Tag) + ".nz"),
+                             I64, Twine(Tag) + ".bw");
+    Value *NHi = B.CreateSub(B.CreateSub(Zero64, Hi, Twine(Tag) + ".hi0"), Bw,
+                             Twine(Tag) + ".hi");
+    return {NLo, NHi};
+  };
+
+  Value *IsSigned =
+      B.CreateICmpUGE(Op, ConstantInt::get(I32, 2), "div.signed");
+  Value *ANeg =
+      B.CreateAnd(IsSigned, B.CreateICmpSLT(AHi, Zero64, "div.asgn"), "div.an");
+  Value *BNeg =
+      B.CreateAnd(IsSigned, B.CreateICmpSLT(BHi, Zero64, "div.bsgn"), "div.bn");
+  auto [NegALo, NegAHi] = EmitNeg128(ALo, AHi, "div.na");
+  auto [NegBLo, NegBHi] = EmitNeg128(BLo, BHi, "div.nb");
+  Value *UALo = B.CreateSelect(ANeg, NegALo, ALo, "div.ualo");
+  Value *UAHi = B.CreateSelect(ANeg, NegAHi, AHi, "div.uahi");
+  Value *UBLo = B.CreateSelect(BNeg, NegBLo, BLo, "div.ublo");
+  Value *UBHi = B.CreateSelect(BNeg, NegBHi, BHi, "div.ubhi");
+  B.CreateBr(LoopBB);
+
+  B.SetInsertPoint(LoopBB);
+  PHINode *Idx = B.CreatePHI(I32, 2, "div.i");
+  PHINode *QLo = B.CreatePHI(I64, 2, "div.qlo");
+  PHINode *QHi = B.CreatePHI(I64, 2, "div.qhi");
+  PHINode *RLo = B.CreatePHI(I64, 2, "div.rlo");
+  PHINode *RHi = B.CreatePHI(I64, 2, "div.rhi");
+  Idx->addIncoming(ConstantInt::get(I32, 0), Entry);
+  QLo->addIncoming(UALo, Entry);
+  QHi->addIncoming(UAHi, Entry);
+  RLo->addIncoming(Zero64, Entry);
+  RHi->addIncoming(Zero64, Entry);
+
+  Value *TopQ = B.CreateLShr(QHi, C63, "div.tq");
+  Value *RHi1 = B.CreateOr(B.CreateShl(RHi, One64, "div.rh1"),
+                           B.CreateLShr(RLo, C63, "div.rlc"), "div.rhi1");
+  Value *RLo1 = B.CreateOr(B.CreateShl(RLo, One64, "div.rl1"), TopQ, "div.rlo1");
+  Value *QHi1 = B.CreateOr(B.CreateShl(QHi, One64, "div.qh1"),
+                           B.CreateLShr(QLo, C63, "div.qlc"), "div.qhi1");
+  Value *QLo1 = B.CreateShl(QLo, One64, "div.qlo1");
+
+  Value *HiGt = B.CreateICmpUGT(RHi1, UBHi, "div.hgt");
+  Value *HiEq = B.CreateICmpEQ(RHi1, UBHi, "div.heq");
+  Value *LoGe = B.CreateICmpUGE(RLo1, UBLo, "div.lge");
+  Value *Ge = B.CreateOr(HiGt, B.CreateAnd(HiEq, LoGe, "div.el"), "div.ge");
+
+  Value *SubLo = B.CreateSub(RLo1, UBLo, "div.slo");
+  Value *SubBw =
+      B.CreateZExt(B.CreateICmpULT(RLo1, UBLo, "div.sbw1"), I64, "div.sbw");
+  Value *SubHi =
+      B.CreateSub(B.CreateSub(RHi1, UBHi, "div.shi0"), SubBw, "div.shi");
+
+  Value *NextRLo = B.CreateSelect(Ge, SubLo, RLo1, "div.nrlo");
+  Value *NextRHi = B.CreateSelect(Ge, SubHi, RHi1, "div.nrhi");
+  Value *NextQLo =
+      B.CreateSelect(Ge, B.CreateOr(QLo1, One64, "div.qlset"), QLo1, "div.nqlo");
+  Value *NextIdx = B.CreateAdd(Idx, ConstantInt::get(I32, 1), "div.ni");
+  Idx->addIncoming(NextIdx, LoopBB);
+  QLo->addIncoming(NextQLo, LoopBB);
+  QHi->addIncoming(QHi1, LoopBB);
+  RLo->addIncoming(NextRLo, LoopBB);
+  RHi->addIncoming(NextRHi, LoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(NextIdx, ConstantInt::get(I32, 128), "div.done"),
+                 ExitBB, LoopBB);
+
+  B.SetInsertPoint(ExitBB);
+  Value *WantRem = B.CreateICmpNE(
+      B.CreateAnd(Op, ConstantInt::get(I32, 1), "div.rembit"),
+      ConstantInt::get(I32, 0), "div.wantrem");
+  Value *RawLo = B.CreateSelect(WantRem, NextRLo, NextQLo, "div.rawlo");
+  Value *RawHi = B.CreateSelect(WantRem, NextRHi, QHi1, "div.rawhi");
+  Value *NegRes =
+      B.CreateSelect(WantRem, ANeg, B.CreateXor(ANeg, BNeg, "div.qneg"),
+                     "div.negres");
+  auto [NegOutLo, NegOutHi] = EmitNeg128(RawLo, RawHi, "div.nout");
+  Value *OutLo = B.CreateSelect(NegRes, NegOutLo, RawLo, "div.outlo");
+  Value *OutHi = B.CreateSelect(NegRes, NegOutHi, RawHi, "div.outhi");
+  Value *Agg0 = B.CreateInsertValue(PoisonValue::get(RetTy), OutLo, {0}, "div.r0");
+  Value *Agg1 = B.CreateInsertValue(Agg0, OutHi, {1}, "div.r1");
+  B.CreateRet(Agg1);
+
+  CreatedNew = true;
+  return Fn;
+}
+
+// Scalarize `i128` arithmetic (including portable zero-libcall div/rem via
+// `@__lyra_vm_divrem128`), memory, ABI parameters, and `ret i128` into exact
+// `(i64 lo, i64 hi)` pairs on a temporary clone under `--vm-opaque-dispatch`.
+// Fails closed on `i128` external calls (other than `llvm.abs.i128`),
+// big-endian memory ops, volatile/atomic loads or stores, non-constant shifts,
+// switches on `i128`, or graphs exceeding 64 instructions.
+Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out,
+                             Function *&OutCreatedDivRem) {
   const DataLayout &DL = WorkF.getParent()->getDataLayout();
 
   auto IsSupportedI128Const = [](const Value *V) -> bool {
@@ -11142,6 +12137,8 @@ Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out) {
   SmallVector<Instruction *, 32> I128Insts;
   SmallPtrSet<const Instruction *, 32> I128Set;
   for (BasicBlock &BB : WorkF) {
+    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+      continue;
     for (Instruction &I : BB) {
       bool Touches = I.getType()->isIntegerTy(128);
       if (!Touches) {
@@ -11194,6 +12191,10 @@ Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out) {
           case Instruction::Add:
           case Instruction::Sub:
           case Instruction::Mul:
+          case Instruction::UDiv:
+          case Instruction::SDiv:
+          case Instruction::URem:
+          case Instruction::SRem:
           case Instruction::And:
           case Instruction::Or:
           case Instruction::Xor:
@@ -11409,6 +12410,31 @@ Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out) {
           PairMap[BO] = {Lo, Hi};
           break;
         }
+        case Instruction::UDiv:
+        case Instruction::URem:
+        case Instruction::SDiv:
+        case Instruction::SRem: {
+          auto [BLo, BHi] = GetPair(BO->getOperand(1));
+          bool CreatedNow = false;
+          Function *DivFn =
+              getOrCreateI128DivRemHelper(*WorkF.getParent(), CreatedNow);
+          if (CreatedNow && !OutCreatedDivRem)
+            OutCreatedDivRem = DivFn;
+          uint32_t OpCode =
+              BO->getOpcode() == Instruction::UDiv   ? 0u
+              : BO->getOpcode() == Instruction::URem ? 1u
+              : BO->getOpcode() == Instruction::SDiv ? 2u
+                                                     : 3u;
+          CallInst *ResAgg = B.CreateCall(
+              DivFn,
+              {ALo, AHi, BLo, BHi, ConstantInt::get(B.getInt32Ty(), OpCode)},
+              "vm.i128.div");
+          ResAgg->setCallingConv(DivFn->getCallingConv());
+          Value *Lo = B.CreateExtractValue(ResAgg, {0}, "vm.i128.div.lo");
+          Value *Hi = B.CreateExtractValue(ResAgg, {1}, "vm.i128.div.hi");
+          PairMap[BO] = {Lo, Hi};
+          break;
+        }
         case Instruction::Shl: {
           unsigned S = static_cast<unsigned>(
               cast<ConstantInt>(BO->getOperand(1))->getZExtValue());
@@ -11599,6 +12625,8 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
     HasAggregates |= safeFlatAggregateType(A.getType(), AllowFP);
   if (!HasAggregates) {
     for (BasicBlock &BB : WorkF) {
+      if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+        continue;
       for (Instruction &I : BB) {
         if (isa<ExtractValueInst, InsertValueInst>(&I) ||
             safeFlatAggregateType(I.getType(), AllowFP)) {
@@ -11724,11 +12752,81 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
 
   ReversePostOrderTraversal<Function *> RPOT(&WorkF);
   for (BasicBlock *BB : RPOT) {
+    if (BB->isEHPad() && isa<CleanupPadInst>(&*BB->getFirstNonPHIIt()))
+      continue;
     for (auto It = BB->begin(); It != BB->end();) {
       Instruction &I = *It++;
       if (isa<PHINode>(&I) || Out.ArgExtractSet.contains(&I) ||
           Out.GlueSkipped.contains(&I) || Out.I128ArgParts.count(&I))
         continue;
+      if (auto *LP = dyn_cast<LandingPadInst>(&I)) {
+        if (safeFlatAggregateType(LP->getType(), AllowFP)) {
+          IRBuilder<> AfterB(LP->getNextNode());
+          unsigned N = aggNumElements(LP->getType());
+          SmallVector<Value *, 4> LpComps;
+          LpComps.reserve(N);
+          for (unsigned K = 0; K != N; ++K) {
+            auto *EV = cast<ExtractValueInst>(
+                AfterB.CreateExtractValue(LP, {K}, "vm.lpad.f"));
+            Out.GlueSkipped.insert(EV);
+            LpComps.push_back(EV);
+          }
+          Out.LandingPadSlots[LP] = LpComps;
+          ScalarMap[LP] = std::move(LpComps);
+        }
+        continue;
+      }
+      if (auto *Inv = dyn_cast<InvokeInst>(&I)) {
+        bool RetAgg = safeFlatAggregateType(Inv->getType(), AllowFP);
+        bool ArgAgg = false;
+        for (unsigned A = 0; A != Inv->arg_size(); ++A)
+          ArgAgg |=
+              safeFlatAggregateType(Inv->getArgOperand(A)->getType(), AllowFP);
+        if (RetAgg || ArgAgg) {
+          if (unsafeInvokeBase(*Inv))
+            return UnsupportedInstruction;
+          if (!Inv->getType()->isVoidTy() && !safeType(Inv->getType(), AllowFP) &&
+              !RetAgg)
+            return UnsupportedType;
+          SmallVector<SmallVector<Value *, 4>, 8> ArgSlots(Inv->arg_size());
+          IRBuilder<> CallB(Inv);
+          for (unsigned A = 0; A != Inv->arg_size(); ++A) {
+            Value *Op = Inv->getArgOperand(A);
+            if (safeFlatAggregateType(Op->getType(), AllowFP)) {
+              SmallVector<Value *, 4> Comps;
+              if (!getComponents(Op, Op->getType(), Comps))
+                return UnsupportedType;
+              if (!isa<Argument, Constant>(Op))
+                Inv->setArgOperand(A, emitCanonicalPack(CallB, Op->getType(), Comps));
+              ArgSlots[A] = std::move(Comps);
+            } else if (safeType(Op->getType(), AllowFP)) {
+              ArgSlots[A].push_back(Op);
+            } else {
+              return UnsupportedType;
+            }
+          }
+          Out.InvokeArgSlots[Inv] = std::move(ArgSlots);
+          if (RetAgg) {
+            BasicBlock *NormBB = Inv->getNormalDest();
+            if (NormBB->getSinglePredecessor() != Inv->getParent() ||
+                !NormBB->phis().empty())
+              return UnsupportedInstruction;
+            IRBuilder<> AfterB(&*NormBB->getFirstInsertionPt());
+            unsigned N = aggNumElements(Inv->getType());
+            SmallVector<Value *, 4> RetComps;
+            RetComps.reserve(N);
+            for (unsigned K = 0; K != N; ++K) {
+              auto *EV = cast<ExtractValueInst>(
+                  AfterB.CreateExtractValue(Inv, {K}, "vm.inv.r"));
+              Out.GlueSkipped.insert(EV);
+              RetComps.push_back(EV);
+            }
+            Out.InvokeRetSlots[Inv] = RetComps;
+            ScalarMap[Inv] = std::move(RetComps);
+          }
+          continue;
+        }
+      }
       if (auto *C = dyn_cast<CallInst>(&I)) {
         Intrinsic::ID OvID = overflowIntrinsic(*C);
         if (OvID != Intrinsic::not_intrinsic) {
@@ -11812,6 +12910,12 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
         if (Idx >= Comps.size())
           return UnsupportedType;
         EV->replaceAllUsesWith(Comps[Idx]);
+        for (auto &RetEntry : Out.I128RetParts) {
+          if (RetEntry.second.first == EV)
+            RetEntry.second.first = Comps[Idx];
+          if (RetEntry.second.second == EV)
+            RetEntry.second.second = Comps[Idx];
+        }
         ToErase.push_back(EV);
         continue;
       }
@@ -11843,6 +12947,17 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
         Out.RetFields[Ret] = Comps;
         IRBuilder<> RB(Ret);
         Ret->setOperand(0, emitCanonicalPack(RB, WorkF.getReturnType(), Comps));
+        continue;
+      }
+      if (auto *Res = dyn_cast<ResumeInst>(&I);
+          Res && safeFlatAggregateType(Res->getValue()->getType(), AllowFP)) {
+        SmallVector<Value *, 4> Comps;
+        if (!getComponents(Res->getValue(), Res->getValue()->getType(), Comps))
+          return UnsupportedType;
+        Out.ResumeFields[Res] = Comps;
+        IRBuilder<> RB(Res);
+        Res->setOperand(0,
+                        emitCanonicalPack(RB, Res->getValue()->getType(), Comps));
         continue;
       }
       if (isa<StructType, ArrayType>(I.getType()))
@@ -11907,8 +13022,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     Stats->reason = R;
     return int32_t{0};
   };
-  if (unsafeFunction(*F) || !pred_empty(&F->getEntryBlock()) ||
-      !F->getEntryBlock().phis().empty())
+  if (unsafeFunction(*F, EnableOpaqueDispatch != 0) ||
+      !pred_empty(&F->getEntryBlock()) || !F->getEntryBlock().phis().empty())
     return Skip(UnsafeFunction);
   if (F->size() > 32)
     return Skip(BlockBudget);
@@ -11960,10 +13075,15 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
 
   struct TempWorkFunction {
     Function *Fn = nullptr;
+    Function *CreatedDivRem = nullptr;
     ~TempWorkFunction() {
       if (Fn) {
         Fn->removeDeadConstantUsers();
         Fn->eraseFromParent();
+      }
+      if (CreatedDivRem && CreatedDivRem->use_empty()) {
+        CreatedDivRem->removeDeadConstantUsers();
+        CreatedDivRem->eraseFromParent();
       }
     }
   } WorkGuard;
@@ -11979,6 +13099,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     WorkGuard.Fn = WorkF;
     WorkF->setCallingConv(F->getCallingConv());
     WorkF->setAttributes(F->getAttributes());
+    if (F->hasPersonalityFn())
+      WorkF->setPersonalityFn(F->getPersonalityFn());
     ValueToValueMapTy VMap;
     for (auto OldIt = F->arg_begin(), NewIt = WorkF->arg_begin();
          OldIt != F->arg_end(); ++OldIt, ++NewIt) {
@@ -12007,7 +13129,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return Skip(VecR);
-      Reason I128R = scalarizeInternalI128(*WorkF, AggInfo);
+      Reason I128R =
+          scalarizeInternalI128(*WorkF, AggInfo, WorkGuard.CreatedDivRem);
       if (I128R != Success)
         return Skip(I128R);
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
@@ -12019,8 +13142,12 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                     !AggInfo.I128ArgParts.empty() ||
                     !AggInfo.I128RetParts.empty() ||
                     !AggInfo.RetFields.empty() ||
+                    !AggInfo.ResumeFields.empty() ||
+                    !AggInfo.LandingPadSlots.empty() ||
                     !AggInfo.AggCallRetSlots.empty() ||
-                    !AggInfo.AggCallArgSlots.empty();
+                    !AggInfo.AggCallArgSlots.empty() ||
+                    !AggInfo.InvokeRetSlots.empty() ||
+                    !AggInfo.InvokeArgSlots.empty();
     }
     if (verifyFunction(*WorkF, &errs()))
       return -1;
@@ -12070,7 +13197,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     DILocation *SynthLoc = DILocation::get(F->getContext(), 0, 0, SP);
     for (BasicBlock &BB : *F) {
       for (Instruction &I : BB) {
-        if (auto *Call = dyn_cast<CallInst>(&I)) {
+        if (auto *Call = dyn_cast<CallBase>(&I)) {
           if (Function *Callee = Call->getCalledFunction()) {
             if (!Call->getDebugLoc() &&
                 (Callee->getSubprogram() != nullptr || Callee->isIntrinsic()))
@@ -12093,6 +13220,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Body = nullptr;
   C.CreatedPfHelper = nullptr;
   C.CreatedDynEqHelper = nullptr;
+  WorkGuard.CreatedDivRem = nullptr;
   C.Code = nullptr;
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
@@ -12454,8 +13582,8 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
                                       uint32_t EnableKeyedBytecode,
                                       uint32_t EnableHandlerNonlinear,
                                       uint32_t EnableOpaqueDispatch) {
-  if (unsafeFunction(F) || !pred_empty(&F.getEntryBlock()) ||
-      !F.getEntryBlock().phis().empty())
+  if (unsafeFunction(F, EnableOpaqueDispatch != 0) ||
+      !pred_empty(&F.getEntryBlock()) || !F.getEntryBlock().phis().empty())
     return UnsafeFunction;
   if (F.size() > 32)
     return BlockBudget;
@@ -12500,10 +13628,15 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
 
   struct TempWorkFunction {
     Function *Fn = nullptr;
+    Function *CreatedDivRem = nullptr;
     ~TempWorkFunction() {
       if (Fn) {
         Fn->removeDeadConstantUsers();
         Fn->eraseFromParent();
+      }
+      if (CreatedDivRem && CreatedDivRem->use_empty()) {
+        CreatedDivRem->removeDeadConstantUsers();
+        CreatedDivRem->eraseFromParent();
       }
     }
   } WorkGuard;
@@ -12519,6 +13652,8 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
     WorkGuard.Fn = WorkF;
     WorkF->setCallingConv(F.getCallingConv());
     WorkF->setAttributes(F.getAttributes());
+    if (F.hasPersonalityFn())
+      WorkF->setPersonalityFn(F.getPersonalityFn());
     ValueToValueMapTy VMap;
     for (auto OldIt = F.arg_begin(), NewIt = WorkF->arg_begin();
          OldIt != F.arg_end(); ++OldIt, ++NewIt) {
@@ -12547,7 +13682,8 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return VecR;
-      Reason I128R = scalarizeInternalI128(*WorkF, AggInfo);
+      Reason I128R =
+          scalarizeInternalI128(*WorkF, AggInfo, WorkGuard.CreatedDivRem);
       if (I128R != Success)
         return I128R;
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
@@ -12559,8 +13695,12 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
                     !AggInfo.I128ArgParts.empty() ||
                     !AggInfo.I128RetParts.empty() ||
                     !AggInfo.RetFields.empty() ||
+                    !AggInfo.ResumeFields.empty() ||
+                    !AggInfo.LandingPadSlots.empty() ||
                     !AggInfo.AggCallRetSlots.empty() ||
-                    !AggInfo.AggCallArgSlots.empty();
+                    !AggInfo.AggCallArgSlots.empty() ||
+                    !AggInfo.InvokeRetSlots.empty() ||
+                    !AggInfo.InvokeArgSlots.empty();
     }
     if (verifyFunction(*WorkF, &errs()))
       return UnsafeFunction;

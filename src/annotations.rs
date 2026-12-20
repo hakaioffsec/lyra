@@ -635,7 +635,7 @@ entry:
 
     #[test]
     fn strict_mode_enforces_unsupported_vm_and_cli_exclude_wins() {
-        let make_ir = |payload: &str| {
+        let make_supported_eh_ir = |payload: &str| {
             format!(
                 r#"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -658,25 +658,60 @@ lpad:
 "#
             )
         };
+        let make_unsupported_eh_ir = |payload: &str| {
+            format!(
+                r#"
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
 
-        // Default non-strict mode warns and leaves EH function native.
-        let out = run_ir(&make_ir("vm"), PassOptions::default())
-            .expect("non-strict annotation on EH function must fail closed without error");
+declare i32 @__CxxFrameHandler3(...)
+declare void @may_throw()
+
+define i32 @unsupported_eh_fn(i32 %x) noinline personality ptr @__CxxFrameHandler3 {{
+entry:
+  tail call void asm sideeffect "/* lyra.attr:{payload} */", ""()
+  invoke void @may_throw() to label %ok unwind label %catch.dispatch
+ok:
+  %r = xor i32 %x, 305419896
+  ret i32 %r
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %caught
+caught:
+  ret i32 -1
+}}
+"#
+            )
+        };
+
+        // Clean Itanium EH is now virtualizable under strict mode.
+        let out_ita = run_ir(&make_supported_eh_ir("vm,strict"), PassOptions::default())
+            .expect("strict VM annotation on supported Itanium EH function must succeed");
+        assert!(!out_ita.contains("lyra.attr:"));
+        assert!(out_ita.contains("\"lyra.vm\""));
+
+        // Default non-strict mode warns and leaves unsupported catchswitch EH native.
+        let out = run_ir(&make_unsupported_eh_ir("vm"), PassOptions::default()).expect(
+            "non-strict annotation on unsupported EH function must fail closed without error",
+        );
         assert!(!out.contains("lyra.attr:"));
         assert!(!out.contains("\"lyra.vm\""));
 
-        // Per-function `strict` fails loudly.
-        let err = run_ir(&make_ir("vm,strict"), PassOptions::default())
-            .expect_err("strict annotation on EH function must fail the build");
+        // Per-function `strict` fails loudly on unsupported EH.
+        let err = run_ir(&make_unsupported_eh_ir("vm,strict"), PassOptions::default())
+            .expect_err("strict annotation on unsupported EH function must fail the build");
         assert!(
-            err.to_string().contains("strict annotation") && err.to_string().contains("eh_fn"),
+            err.to_string().contains("strict annotation")
+                && err.to_string().contains("unsupported_eh_fn"),
             "unexpected error: {err}"
         );
 
         // CLI `--strict-annotations` enforces strictness on non-strict annotations.
         let mut strict_cli = PassOptions::default();
         strict_cli.strict_annotations = true;
-        let err = run_ir(&make_ir("vm"), strict_cli)
+        let err = run_ir(&make_unsupported_eh_ir("vm"), strict_cli)
             .expect_err("CLI --strict-annotations must fail on skipped annotated function");
         assert!(
             err.to_string().contains("strict annotation"),
@@ -685,8 +720,10 @@ lpad:
 
         // CLI `--exclude-function` overrides source `strict` annotation cleanly.
         let mut excluded_cli = PassOptions::default();
-        excluded_cli.exclude_function.push("eh_fn".to_owned());
-        let out_excl = run_ir(&make_ir("vm,strict"), excluded_cli)
+        excluded_cli
+            .exclude_function
+            .push("unsupported_eh_fn".to_owned());
+        let out_excl = run_ir(&make_unsupported_eh_ir("vm,strict"), excluded_cli)
             .expect("CLI --exclude-function must override source strict annotation");
         assert!(!out_excl.contains("lyra.attr:"));
     }

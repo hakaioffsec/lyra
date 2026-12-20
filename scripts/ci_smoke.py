@@ -1680,7 +1680,7 @@ class Runner:
                     ("outline-call", ["--block-outline", "--indirect-call"]), ("all-native", NATIVE_FLAGS)]
         for profile, flags in profiles:
             for seed in ([0, 1, 42] if flags else [0]):
-                expected = {"block-outline": 4} if flags else {}
+                expected = {"block-outline": 5} if flags else {}
                 if "--indirect-call" in flags:
                     expected["indirect-call"] = 4
                 self.case(f"block-outlining/{profile}/seed-{seed}",

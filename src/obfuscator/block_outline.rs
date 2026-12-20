@@ -16,7 +16,7 @@ use rand::RngExt;
 
 use super::coverage::{self, Counts};
 use super::seed;
-use super::util::should_skip_function;
+use super::util::should_skip_function_allowing_eh;
 
 const REASONS: [&str; 11] = [
     "unsafe_function",
@@ -118,7 +118,7 @@ fn transform_with_summary(
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += blocks;
         }
-        if should_skip_function(&function) {
+        if should_skip_function_allowing_eh(&function) {
             if let Some(counts) = counts.as_deref_mut() {
                 counts.skip("function_exclusion", blocks);
             }
@@ -218,13 +218,13 @@ mod tests {
                         Some(&mut counts),
                     )
                     .unwrap(),
-                    4
+                    5
                 );
                 // Bounds apply to originals, including cyclic/unreachable and
                 // excluded-function blocks, never the helper's new CFG.
                 assert_eq!(counts.considered, original_blocks);
                 assert_eq!(counts.considered, counts.transformed + counts.skipped);
-                assert_eq!(counts.eligible, 4);
+                assert_eq!(counts.eligible, 5);
                 assert_eq!(counts.skip_reasons.get("cyclic_block"), Some(&3));
                 let engine = module.create_jit_execution_engine(level).unwrap();
                 unsafe {
@@ -766,5 +766,137 @@ mod tests {
         assert_eq!(summary.regions_outlined, 1);
         assert_eq!(summary.multi_block_regions, 0);
         assert_eq!(counts.considered, counts.transformed + counts.skipped);
+    }
+
+    #[test]
+    fn tier45_outlines_pure_blocks_in_itanium_and_msvc_eh_while_skipping_ehpads() {
+        let ita_ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+declare i32 @__gxx_personality_v0(...)
+declare i32 @may_throw(i32)
+
+define i32 @itanium_eh_outline(i32 %x) noinline personality ptr @__gxx_personality_v0 {
+entry:
+  %v = invoke i32 @may_throw(i32 %x) to label %pure_work unwind label %lpad
+pure_work:
+  %a = add i32 %v, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 5
+  %e = xor i32 %d, 11
+  %f = sub i32 %e, 2
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  br label %done
+done:
+  ret i32 %h
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  %p0 = add i32 %x, 1
+  %p1 = mul i32 %p0, 3
+  %p2 = xor i32 %p1, 7
+  %p3 = add i32 %p2, 5
+  %p4 = xor i32 %p3, 11
+  %p5 = sub i32 %p4, 2
+  %p6 = add i32 %p5, 13
+  %p7 = mul i32 %p6, 17
+  resume { ptr, i32 } %lp
+}
+"#;
+        let msvc_ir = r#"
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+declare i32 @__CxxFrameHandler3(...)
+declare i32 @may_throw(i32)
+declare void @dtor(ptr)
+
+define i32 @msvc_seh_outline(i32 %x) noinline personality ptr @__CxxFrameHandler3 {
+entry:
+  %slot = alloca i32, align 4
+  store i32 %x, ptr %slot, align 4
+  %v = invoke i32 @may_throw(i32 %x) to label %pure_work unwind label %ehcleanup
+pure_work:
+  %a = add i32 %v, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 5
+  %e = xor i32 %d, 11
+  %f = sub i32 %e, 2
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  br label %done
+done:
+  call void @dtor(ptr %slot)
+  ret i32 %h
+ehcleanup:
+  %cp = cleanuppad within none []
+  %k0 = load i32, ptr %slot, align 4
+  %k1 = add i32 %k0, 1
+  %k2 = mul i32 %k1, 3
+  %k3 = xor i32 %k2, 7
+  %k4 = add i32 %k3, 5
+  %k5 = xor i32 %k4, 11
+  %k6 = sub i32 %k5, 2
+  %k7 = add i32 %k6, 13
+  store i32 %k7, ptr %slot, align 4
+  call void @dtor(ptr %slot) [ "funclet"(token %cp) ]
+  cleanupret from %cp unwind to caller
+}
+"#;
+        let context = Context::create();
+        for (label, ir, triple) in [
+            ("itanium", ita_ir, "x86_64-unknown-linux-gnu"),
+            ("msvc", msvc_ir, "x86_64-pc-windows-msvc"),
+        ] {
+            let mut module = parse(&context, ir);
+            let mut counts = Counts::default();
+            let outlined = transform(
+                &mut module,
+                &mut StdRng::seed_from_u64(45),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert_eq!(outlined, 1, "{label} should outline pure_work only");
+            assert_eq!(
+                counts.skip_reasons.get("unsupported_region_instruction"),
+                Some(&1),
+                "{label} must skip the EHPad block: {:?}",
+                counts.skip_reasons
+            );
+            let helpers: Vec<_> = module
+                .get_functions()
+                .filter(|f| f.get_name().to_string_lossy().contains("lyra_outline"))
+                .collect();
+            assert_eq!(helpers.len(), 1, "{label} must emit 1 helper");
+            assert!(
+                helpers[0].get_personality_function().is_none(),
+                "{label} outlined pure helper must not inherit personality"
+            );
+            assert!(module.verify().is_ok(), "{label} module must verify");
+
+            super::super::util::init_llvm_test_targets();
+            let tt = inkwell::targets::TargetTriple::create(triple);
+            let target = inkwell::targets::Target::from_triple(&tt).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &tt,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(
+                !obj.as_slice().is_empty(),
+                "{label} object must be non-empty"
+            );
+        }
     }
 }
