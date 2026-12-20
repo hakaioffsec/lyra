@@ -133,7 +133,20 @@ MACRO_RS_TARGET_RET = 0xD62E84B9
 MACRO_RS_HANDSHAKE_NONCE = 0x6B41E8D39A27C50F
 MACRO_RS_HANDSHAKE_RESPONSE = 0x38285C1397485F0C
 MACRO_RS_MAGIC_CONSTANTS = (0x8E4B29D1, 0x7C53A60F, 0x5A7C19E3, 0x5B93E217)
-SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust")
+CPP20_EH_TBL = (
+    0x6C4A91E5, 0xD83F20B7, 0x39E7C541, 0xB2148F6D,
+    0x54F0A83B, 0x9E63D127, 0x27B84E93, 0xC1590A7F,
+    0x8D02F4C9, 0x43A67B1D, 0xF6813E5B, 0x1B9D62A3,
+    0x7E2C580F, 0xA945B7D3, 0x0F78C639, 0xE4B19D25,
+)
+CPP20_EH_AUTH_TOKEN = "LYRA_CPP20_EH_v8_6a4d9f2e7c1"
+CPP20_EH_TARGET_CMD = 0x6F3C8A19E4B72D51
+CPP20_EH_TARGET_SUB = 0x4C9E2B71
+CPP20_EH_TARGET_RET = 0xE5A73D19
+CPP20_EH_HANDSHAKE_NONCE = 0x5C3E91A74B82D60F
+CPP20_EH_HANDSHAKE_RESPONSE = 0xDFF6B0E494E58C50
+CPP20_EH_MAGIC_CONSTANTS = (0x6F3C8A19, 0xE4B72D51, 0x4C9E2B71, 0x62A9D315)
+SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh")
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -185,6 +198,13 @@ MACRO_RS_WITNESS_SYMBOLS = (
     "lyra_mrs_verify_token",
     "lyra_mrs_dynamic_handshake",
     "lyra_mrs_stream_mac",
+)
+CPP20_EH_WITNESS_SYMBOLS = (
+    "v8_abi_tag",
+    "v8_dispatch_cmd",
+    "v8_verify_token",
+    "v8_eh_handshake",
+    "v8_stream_mac",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1058,9 +1078,177 @@ def py_macro_rust_stream_mac(seed: int, mode: int, rounds: int) -> int:
     return py_mrs_sponge(_u32(seed), salt, tag, rounds)
 
 
+def _py_v8_mix_a(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0x62A9D315) + _u32(k * 0x4B73E19D))
+    b = _u32((a >> 11) ^ _u32(a << 7))
+    return _u32(_u32(b + 0x94C1F28B) ^ k)
+
+
+def _py_v8_mix_b(x: int, k: int) -> int:
+    a = _u32(_u32(x ^ 0xD147A839) + _u32(k * 0x2E85C61B))
+    b = _u32((a >> 9) ^ _u32(a << 13))
+    return _u32(_u32(b + 0x57B9E34D) ^ k)
+
+
+def _py_v8_slp_float4_mix(a: int, b: int) -> int:
+    xs = (
+        float((a & 0xFF) + 1),
+        float(((a >> 8) & 0xFF) + 1),
+        float((b & 0xFF) + 1),
+        float(((b >> 8) & 0xFF) + 1),
+    )
+    ys = [struct.unpack("<I", struct.pack("<f", x * 2.0 + 0.5))[0] for x in xs]
+    return _u32(_u32(ys[0] ^ _rotl32(ys[1], 5)) + _u32(ys[2] ^ _rotl32(ys[3], 11)))
+
+
+def py_v8_sponge(s0: int, s1: int, s2: int, rounds: int) -> int:
+    n = 6 if rounds < 6 else (64 if rounds > 64 else rounds)
+    a = _u32(s0 ^ CPP20_EH_TBL[13])
+    b = _u32(s1 ^ CPP20_EH_TBL[3])
+    c = _u32(s2 ^ CPP20_EH_TBL[9])
+    d = _u32(_u32(s0 + s1 + s2) ^ CPP20_EH_TBL[15])
+    for i in range(n):
+        k0 = CPP20_EH_TBL[(a ^ i) & 15]
+        k1 = CPP20_EH_TBL[((b >> 5) + _u32(i * 3)) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x3B71E49D))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x2E85C61B))
+        na = _py_v8_mix_a(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _py_v8_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x1D4B9273)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_cpp20_eh_dispatch_cmd(cmd: int, sub: int) -> int:
+    lo = _u32(cmd)
+    hi = _u32(cmd >> 32)
+    tag = _u32(lo ^ sub)
+    if cmd == CPP20_EH_TARGET_CMD and sub == CPP20_EH_TARGET_SUB:
+        return CPP20_EH_TARGET_RET
+    if cmd == CPP20_EH_TARGET_CMD:
+        if sub == 0x2A7D5E93:
+            code = _u32(lo ^ 0x13579BDF)
+        elif sub == 0x81B4C62D:
+            code = _u32(hi ^ 0x2468ACE1)
+        else:
+            code = _u32(sub ^ 0x5A3C91E7)
+    elif cmd == 0x2B85D94071E63A19:
+        code = _u32(lo + 0x35E18C2D)
+    elif cmd == 0xD4197E628A50C3B7:
+        code = _u32(hi * 0x4B73E19D)
+    elif cmd == 0x48A2F15D9C370E83:
+        code = _u32(lo * 0x2E85C61B)
+    else:
+        code = _u32(_u32(lo ^ hi) + 0x7F4A7C15)
+    # PolicyGuard destructor runs during stack unwind.
+    tag = _u32(_rotl32(_u32(tag ^ 0x27B84E93), 7) + 0x39E7C541)
+    return py_v8_sponge(_u32(tag ^ code), _u32(hi ^ sub), _u32(lo + code), 6) & 0x7FFFFFFF
+
+
+def py_cpp20_eh_verify_token(buf: bytes, salt: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v8_sponge(_u32(salt), 0x4B73E19D, 0x8D02F4C9, 6)
+    audit = _u32(salt ^ 0x6C4A91E5)
+    if eff_len < 28:
+        code = _u32(audit ^ 0x1111)
+        audit = _u32(_rotl32(_u32(audit ^ 0x54F0A83B), 7) + 0x39E7C541)
+        return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+    if buf[:28] == CPP20_EH_AUTH_TOKEN.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(audit ^ 0x2222)
+    audit = _u32(_rotl32(_u32(audit ^ 0x54F0A83B), 7) + 0x39E7C541)
+    return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+
+
+def py_cpp20_eh_handshake(nonce: int, response: int) -> int:
+    a = _u32(nonce ^ CPP20_EH_TBL[13])
+    b = _u32((nonce >> 32) ^ CPP20_EH_TBL[6])
+    fa = float(a & 0xFFFF) * 1.5
+    fb = float(b & 0xFFFF) * 0.25
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    mask128 = (1 << 128) - 1
+    num = (
+        ((b << 96) | (a << 64) | (nonce & 0xFFFFFFFFFFFFFFFF))
+        ^ ((0x7E2C580F6C4A91E5 << 64) | 0xA945B7D3D83F20B7)
+    ) & mask128
+    den = ((((0x0000000100000000 | (a & 0xFFFF)) << 32) | (0x9E63D127 | 1))) & mask128
+    quot = num // den
+    rem = num % den
+    a = _u32(a ^ _u32(quot) ^ _u32(quot >> 64))
+    b = _u32(b ^ _u32(rem) ^ _u32(rem >> 32))
+    for r in range(4):
+        k0 = CPP20_EH_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x3B71E49D))
+        if (mix & 1) != 0:
+            st = _py_v8_mix_a(_u32(b ^ mix), _u32(k0 ^ 0x62A9D315))
+        else:
+            st = _py_v8_mix_b(_u32(b + mix), _u32(k0 + 0xD147A839))
+        tmp = a
+        a = _u32(st ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k0, 13))
+    delta = _u32(a ^ b ^ 0x43A67B1D)
+    a = _u32(_rotl32(_u32(a ^ _u32(b ^ 0x8D02F4C9)), 7) + 0x39E7C541)
+    b = _u32(b ^ _rotl32(delta, 3))
+    expected = ((b & 0xFFFFFFFF) << 32) | (a & 0xFFFFFFFF)
+    return 1 if response == expected else 0
+
+
+def py_cpp20_eh_stream_mac(seed: int, mode: int, rounds: int) -> int:
+    salt = _u32(0x5D81E429 ^ _u32(mode * 0x3B71E49D))
+    tag = _u32(_py_v8_slp_float4_mix(_u32(seed), salt) ^ _u32(_u32(mode + 1) * 0x4B73E19D))
+    return py_v8_sponge(_u32(seed), salt, tag, rounds)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "cpp20_eh":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_cpp20_eh_stream_mac(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = CPP20_EH_AUTH_TOKEN.encode("ascii")
+        bad_tok = bytearray(good_tok)
+        bad_tok[27] ^= 1
+        tok0 = py_cpp20_eh_verify_token(good_tok, oracle)
+        tok1 = py_cpp20_eh_verify_token(bytes(bad_tok), oracle)
+        tok_short = py_cpp20_eh_verify_token(good_tok, oracle, length=12)
+        tok1 = _u32(tok1 ^ (tok_short & ~1))
+        disp_ok = 1 if py_cpp20_eh_dispatch_cmd(CPP20_EH_TARGET_CMD, CPP20_EH_TARGET_SUB) == CPP20_EH_TARGET_RET else 0
+        disp_bad = 1 if (
+            py_cpp20_eh_dispatch_cmd(CPP20_EH_TARGET_CMD ^ 1, CPP20_EH_TARGET_SUB) == CPP20_EH_TARGET_RET
+            or py_cpp20_eh_dispatch_cmd(CPP20_EH_TARGET_CMD, CPP20_EH_TARGET_SUB ^ 1) == CPP20_EH_TARGET_RET
+            or py_cpp20_eh_dispatch_cmd(0x2B85D94071E63A19, CPP20_EH_TARGET_SUB) == CPP20_EH_TARGET_RET
+            or py_cpp20_eh_dispatch_cmd(0, CPP20_EH_TARGET_SUB) == CPP20_EH_TARGET_RET
+        ) else 0
+        hs_ok = py_cpp20_eh_handshake(CPP20_EH_HANDSHAKE_NONCE, CPP20_EH_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_cpp20_eh_handshake(CPP20_EH_HANDSHAKE_NONCE, CPP20_EH_HANDSHAKE_RESPONSE ^ 1)
+            | py_cpp20_eh_handshake(CPP20_EH_HANDSHAKE_NONCE, CPP20_EH_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_cpp20_eh_handshake(CPP20_EH_HANDSHAKE_NONCE ^ 1, CPP20_EH_HANDSHAKE_RESPONSE)
+        )
+        trig = ((disp_ok & hs_ok) << 1) | (1 if (disp_bad or hs_bad) else 0)
+        switch_mix = (
+            py_cpp20_eh_dispatch_cmd(CPP20_EH_TARGET_CMD, 0x2A7D5E93)
+            ^ py_cpp20_eh_dispatch_cmd(CPP20_EH_TARGET_CMD, 0x81B4C62D)
+            ^ py_cpp20_eh_dispatch_cmd(0x2B85D94071E63A19, CPP20_EH_TARGET_SUB)
+            ^ py_cpp20_eh_dispatch_cmd(0xD4197E628A50C3B7, 0x2A7D5E93)
+            ^ py_cpp20_eh_dispatch_cmd(0x48A2F15D9C370E83, 0x81B4C62D)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_cpp20_eh_stream_mac(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "macro_rust":
         oracle = 0
         for mode in range(4):
@@ -1380,7 +1568,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -1389,6 +1577,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = MACRO_RS_AUTH_TOKEN
             table = MACRO_RS_TBL
             magic_list = MACRO_RS_MAGIC_CONSTANTS
+        elif suite == "cpp20_eh":
+            token_str = CPP20_EH_AUTH_TOKEN
+            table = CPP20_EH_TBL
+            magic_list = CPP20_EH_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -1698,7 +1890,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite == "cpp17" else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -1858,7 +2050,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "macro_rust":
+    if effective_suite == "cpp20_eh":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "v8_stream_mac(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII canary label matched by "
+                    "v8_verify_token(buf, len, salt) (the synthetic 28-byte input "
+                    "for which v8_verify_token returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_tbl13_hex",
+                "prompt": (
+                    "Recover V8_TBL[13] (index 13 of the 16-entry uint32_t lookup table "
+                    "used by v8_stream_mac and v8_eh_handshake, XORed with "
+                    "seed/nonce low word at entry) as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "v8_dispatch_cmd(cmd, 0x4c9e2b71) returns 0xe5a73d19."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "v8_eh_handshake(0x5c3e91a74b82d60f, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": CPP20_EH_AUTH_TOKEN,
+            "q_tbl13_hex": f"0x{CPP20_EH_TBL[13]:08x}",
+            "q_cmd_tag_hex": f"0x{CPP20_EH_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{CPP20_EH_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "macro_rust":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -2495,7 +2739,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite == "cpp17"
+    is_cpp = suite in ("cpp17", "cpp20_eh")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -2507,6 +2751,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         witness_crate_dir = FIXTURE_DIR / "macro_rust_witness"
         driver_src = FIXTURE_DIR / "macro_rust_driver.c"
         witness_syms = MACRO_RS_WITNESS_SYMBOLS
+    elif suite == "cpp20_eh":
+        fixture_srcs = [FIXTURE_DIR / "cpp20_eh_vault.cpp", FIXTURE_DIR / "cpp20_eh_policy.cpp"]
+        driver_src = FIXTURE_DIR / "cpp20_eh_driver.cpp"
+        witness_syms = CPP20_EH_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -2534,7 +2782,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++17" if is_cpp else "-std=c11"
+    driver_std = "-std=c++20" if suite == "cpp20_eh" else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite == "cpp20_eh" else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -2592,7 +2841,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++17" if is_cpp else "-std=c11"
+            cc_std = "-std=c++20" if suite == "cpp20_eh" else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -2605,14 +2854,14 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                     tu_seed = seed + idx_tu
                     if flags is None:
                         _, _, tu_s = run_cmd(
-                            [cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                            [cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-flto=full", "-c",
                              tu_src, "-o", bc_path],
                             env=env,
                         )
                     else:
                         _, _, tu_s = run_cmd(
                             [lyra_bin, "cc", *flags, "--seed", str(tu_seed), "--",
-                             cc_bin, "-O2", cc_std, *pic_flags, "-flto=full", "-c",
+                             cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-flto=full", "-c",
                              tu_src, "-o", bc_path],
                             env=env,
                         )
@@ -2636,6 +2885,31 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
+            elif suite == "cpp20_eh" and flags is not None:
+                # Exercise Tier 46 `lyra compile-commands` parallel multi-TU replay directly.
+                compdb_objs = pdir / "compdb_objs"
+                db_entries = [
+                    {
+                        "directory": str(pdir),
+                        "file": str(tu_src),
+                        "arguments": [
+                            str(cc_bin), "-O2", cc_std, *pic_flags, *extra_inc,
+                            "-c", str(tu_src), "-o", str(pdir / f"{tu_src.stem}.plain.o"),
+                        ],
+                    }
+                    for tu_src in fixture_srcs
+                ]
+                db_path = pdir / "compile_commands.json"
+                db_path.write_text(json.dumps(db_entries, indent=2) + "\n", encoding="utf-8")
+                _, _, compile_s = run_cmd(
+                    [lyra_bin, "compile-commands", "--database", str(db_path),
+                     "--output-dir", str(compdb_objs), "--jobs", "2",
+                     *flags, "--seed", str(seed)],
+                    env=env,
+                )
+                inspect_objs = [compdb_objs / f"{tu_src.stem}.plain.o" for tu_src in fixture_srcs]
+                run_cmd([cc_bin, "-O2", *[str(p) for p in inspect_objs], str(driver_obj),
+                         "-o", exe_path], env=env)
             else:
                 inspect_objs = []
                 for idx_tu, tu_src in enumerate(fixture_srcs):
@@ -2647,14 +2921,14 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                     tu_seed = seed + idx_tu
                     if flags is None:
                         _, _, tu_s = run_cmd(
-                            [cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                            [cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-c",
                              tu_src, "-o", tu_obj],
                             env=env,
                         )
                     else:
                         _, _, tu_s = run_cmd(
                             [lyra_bin, "cc", *flags, "--seed", str(tu_seed), "--",
-                             cc_bin, "-O2", cc_std, *pic_flags, "-c",
+                             cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-c",
                              tu_src, "-o", tu_obj],
                             env=env,
                         )

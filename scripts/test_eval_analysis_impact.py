@@ -814,6 +814,54 @@ entry:
                     export_decompiled=True,
                 )
 
+    def test_cpp20_eh_suite_oracle_and_scanner(self):
+        self.assertIn("cpp20_eh", eai.SUITES)
+        oracle = eai.expected_heldout_oracle("cpp20_eh")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_cpp20_eh_dispatch_cmd(eai.CPP20_EH_TARGET_CMD, eai.CPP20_EH_TARGET_SUB),
+            eai.CPP20_EH_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_cpp20_eh_dispatch_cmd(eai.CPP20_EH_TARGET_CMD ^ 1, eai.CPP20_EH_TARGET_SUB),
+            eai.CPP20_EH_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_cpp20_eh_handshake(eai.CPP20_EH_HANDSHAKE_NONCE, eai.CPP20_EH_HANDSHAKE_RESPONSE),
+            1,
+        )
+        self.assertEqual(
+            eai.py_cpp20_eh_handshake(eai.CPP20_EH_HANDSHAKE_NONCE, eai.CPP20_EH_HANDSHAKE_RESPONSE ^ 1),
+            0,
+        )
+        self.assertEqual(
+            eai.py_cpp20_eh_stream_mac(0, 0, 0),
+            eai.py_cpp20_eh_stream_mac(0, 0, 6),
+        )
+        self.assertNotEqual(
+            eai.py_cpp20_eh_stream_mac(0, 0, 0),
+            eai.CPP20_EH_TBL[13],
+        )
+
+        raw = (
+            eai.CPP20_EH_AUTH_TOKEN.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.CPP20_EH_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.CPP20_EH_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="cpp20_eh")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="cpp20_eh")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
