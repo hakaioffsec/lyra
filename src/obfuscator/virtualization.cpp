@@ -10,6 +10,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
@@ -810,11 +811,32 @@ bool superBranchMetadata(const Instruction &I, bool AllowLoopMD = false) {
   return true;
 }
 
-// Struct member indices and validated intrinsic callees are part of the
+bool isDirectLocalCallee(const CallInst &C) {
+  const auto *Callee = dyn_cast<Function>(C.getCalledOperand());
+  if (!Callee || Callee->isDeclaration() || !Callee->hasLocalLinkage() ||
+      Callee->isIntrinsic() || Callee->getAddressSpace() != 0)
+    return false;
+  return Callee->getFunctionType() == C.getFunctionType();
+}
+
+bool fixedCallOperand(const Instruction &I, unsigned Operand,
+                      bool AllowDirectLocalCallee) {
+  if (fixedIntrinsicOperand(I, Operand))
+    return true;
+  if (!AllowDirectLocalCallee)
+    return false;
+  const auto *C = dyn_cast<CallInst>(&I);
+  if (!C || Operand != C->getCalledOperandUse().getOperandNo())
+    return false;
+  return isDirectLocalCallee(*C);
+}
+
+// Struct member indices and validated intrinsic/local callees are part of the
 // handler's contract, not dynamic operands. GEP register allocation remains
 // unchanged, including its fixed indices, to preserve legacy bytecode.
-bool fixedOperand(const Instruction &I, unsigned Operand) {
-  if (fixedIntrinsicOperand(I, Operand))
+bool fixedOperand(const Instruction &I, unsigned Operand,
+                  bool AllowDirectLocalCallee = false) {
+  if (fixedCallOperand(I, Operand, AllowDirectLocalCallee))
     return true;
   const auto *G = dyn_cast<GetElementPtrInst>(&I);
   if (!G || Operand == 0)
@@ -1627,7 +1649,7 @@ struct Plan {
         if (!H.Source->getType()->isVoidTy())
           SetDef(H.Source->getType(), R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedIntrinsicOperand(*H.Source, O) &&
+          if (!fixedCallOperand(*H.Source, O, EnableOpaqueDispatch) &&
               !foldedConstICmpOperand(*H.Source, O, FoldConstICmp))
             AddUse(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
         Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
@@ -1643,7 +1665,7 @@ struct Plan {
         }
         unsigned WordPos = 1 + DstCount;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
-          if (fixedIntrinsicOperand(*H.Source, O))
+          if (fixedCallOperand(*H.Source, O, EnableOpaqueDispatch))
             continue;
           Type *OpTy = H.Source->getOperand(O)->getType();
           if (safeFlatAggregateType(OpTy, EnableOpaqueDispatch)) {
@@ -2061,7 +2083,7 @@ struct Plan {
         if (!H.Source->getType()->isVoidTy())
           R.Words[1] = MapSlot(H.Source->getType(), R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedIntrinsicOperand(*H.Source, O) &&
+          if (!fixedCallOperand(*H.Source, O, EnableOpaqueDispatch) &&
               !foldedConstICmpOperand(*H.Source, O, FoldConstICmp))
             R.Words[2 + O] =
                 MapSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
@@ -2078,7 +2100,7 @@ struct Plan {
         }
         unsigned WordPos = 1 + DstCount;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
-          if (fixedIntrinsicOperand(*H.Source, O))
+          if (fixedCallOperand(*H.Source, O, EnableOpaqueDispatch))
             continue;
           Type *OpTy = H.Source->getOperand(O)->getType();
           if (safeFlatAggregateType(OpTy, EnableOpaqueDispatch)) {
@@ -3702,7 +3724,7 @@ struct Plan {
               ArgIt->second.size() != C->getNumOperands())
             return UnsupportedType;
           for (unsigned O = 0; O != C->getNumOperands(); ++O) {
-            if (fixedIntrinsicOperand(*C, O))
+            if (fixedCallOperand(*C, O, AllowFP))
               continue;
             const auto &Comps = ArgIt->second[O];
             if (Comps.empty() || FlatWords + Comps.size() > RecordWords)
@@ -3866,7 +3888,8 @@ struct Plan {
           return UnsupportedInstruction;
         for (const Use &U : I.operands()) {
           Value *V = U.get();
-          if (isa<BasicBlock>(V) || fixedIntrinsicOperand(I, U.getOperandNo()))
+          if (isa<BasicBlock>(V) ||
+              fixedCallOperand(I, U.getOperandNo(), AllowFP))
             continue;
           if (!safeType(V->getType(), AllowFP))
             return UnsupportedType;
@@ -4304,7 +4327,7 @@ struct Plan {
           unsigned WordPos = 1 + DstCount;
           const auto &ArgSlots = AggInfo->AggCallArgSlots.find(AC)->second;
           for (unsigned O = 0; O != AC->getNumOperands(); ++O) {
-            if (fixedIntrinsicOperand(*AC, O))
+            if (fixedCallOperand(*AC, O, EnableOpaqueDispatch))
               continue;
             for (Value *SV : ArgSlots[O])
               Records[R].Words[WordPos++] = reg(SV).Index;
@@ -4328,7 +4351,7 @@ struct Plan {
           if (!I.getType()->isVoidTy())
             Records[R].Words[1] = reg(&I).Index;
           for (unsigned O = 0; O != I.getNumOperands(); ++O)
-            if (!fixedIntrinsicOperand(I, O) &&
+            if (!fixedCallOperand(I, O, EnableOpaqueDispatch) &&
                 !foldedConstICmpOperand(I, O, FoldConstICmp))
               Records[R].Words[2 + O] = reg(I.getOperand(O)).Index;
         }
@@ -4534,7 +4557,7 @@ struct Plan {
             !ValidReg(H.Source->getType(), R.Words[1]))
           return false;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedIntrinsicOperand(*H.Source, O) &&
+          if (!fixedCallOperand(*H.Source, O, EnableOpaqueDispatch) &&
               !foldedConstICmpOperand(*H.Source, O, FoldConstICmp) &&
               !ValidReg(H.Source->getOperand(O)->getType(), R.Words[2 + O]))
             return false;
@@ -4557,7 +4580,7 @@ struct Plan {
         }
         unsigned WordPos = 1 + DstCount;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
-          if (fixedIntrinsicOperand(*H.Source, O))
+          if (fixedCallOperand(*H.Source, O, EnableOpaqueDispatch))
             continue;
           Type *OpTy = H.Source->getOperand(O)->getType();
           if (safeFlatAggregateType(OpTy, EnableOpaqueDispatch)) {
@@ -5132,6 +5155,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return UseRegMask && Ty->isIntegerTy() &&
            cast<IntegerType>(Ty)->getBitWidth() >= 2;
   };
+  auto IsMaskedFpType = [&](Type *Ty) -> bool {
+    return UseRegMask && (Ty->isFloatTy() || Ty->isDoubleTy());
+  };
+  auto IsMaskedPoolType = [&](Type *Ty) -> bool {
+    return UseRegMask &&
+           (Ty->isIntegerTy() || Ty->isFloatTy() || Ty->isDoubleTy());
+  };
+  auto MaskIntTy = [&](Type *Ty) -> IntegerType * {
+    if (auto *ITy = dyn_cast<IntegerType>(Ty))
+      return ITy;
+    if (Ty->isFloatTy())
+      return Type::getInt32Ty(C);
+    if (Ty->isDoubleTy())
+      return Type::getInt64Ty(C);
+    llvm_unreachable("unexpected non-masked pool type");
+  };
   auto IsAffEqCmp = [&](const Instruction *I) -> bool {
     const auto *Cmp = dyn_cast_or_null<ICmpInst>(I);
     if (!Cmp)
@@ -5378,7 +5417,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (!H.Source->getType()->isVoidTy())
           R.Words[1] = PermuteSlot(H.Source->getType(), R.Words[1]);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
-          if (!fixedIntrinsicOperand(*H.Source, O) &&
+          if (!fixedCallOperand(*H.Source, O, P.EnableOpaqueDispatch) &&
               !foldedConstICmpOperand(*H.Source, O, P.FoldConstICmp))
             R.Words[2 + O] =
                 PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
@@ -5396,7 +5435,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         unsigned WordPos = 1 + DstCount;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
-          if (fixedIntrinsicOperand(*H.Source, O))
+          if (fixedCallOperand(*H.Source, O, P.EnableOpaqueDispatch))
             continue;
           Type *OpTy = H.Source->getOperand(O)->getType();
           if (safeFlatAggregateType(OpTy, P.EnableOpaqueDispatch)) {
@@ -5590,15 +5629,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   SmallVector<AllocaInst *, 16> NonceStorage;
   SmallVector<uint32_t, 16> NoncePoolMask;
   for (const Pool &Pool : P.Pools) {
-    if (UseRegMask && Pool.Ty->isIntegerTy()) {
+    if (IsMaskedPoolType(Pool.Ty)) {
+      IntegerType *STy = MaskIntTy(Pool.Ty);
       IntegerType *NTy =
-          cast<IntegerType>(Pool.Ty)->getBitWidth() > 32
-              ? I64
-              : cast<IntegerType>(I32);
+          STy->getBitWidth() > 32 ? I64 : cast<IntegerType>(I32);
       uint32_t NSize = 1;
       while (NSize < Pool.Count)
         NSize <<= 1;
-      Storage.push_back(B.CreateAlloca(ArrayType::get(Pool.Ty, NSize),
+      Storage.push_back(B.CreateAlloca(ArrayType::get(STy, NSize),
                                        nullptr, "vm.registers"));
       NonceStorage.push_back(B.CreateAlloca(ArrayType::get(NTy, NSize),
                                             nullptr, "vm.nonces"));
@@ -5950,26 +5988,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto ReadAff = [&](Type *Ty,
                      Value *Index) -> std::pair<Value *, Value *> {
     unsigned N = PoolIndex(Ty);
-    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *SIdx = StorageIndexFromIndex32(N, Index);
-    Value *X = B.CreateLoad(Ty, Address(Ty, SIdx), "vm.value");
+    Value *X = B.CreateLoad(MTy, Address(Ty, SIdx), "vm.value");
     Value *SlotKey = ComputeSlotKey(Wide, Index);
     Value *Key32 = TruncOrSame(SlotKey, I32, "vm.perm.k32");
     Value *RawB = B.CreateLoad(
         NTy, NonceAddressAt(N, NonceIndexFromKey32(N, Key32)), "vm.rm.rb");
-    Value *Unmul = W > 1 ? B.CreateMul(X, AffAInv(Ty), "vm.rm.unmul") : X;
+    Value *Unmul = W > 1 ? B.CreateMul(X, AffAInv(MTy), "vm.rm.unmul") : X;
     Value *H = ComputeFeistelHash(X, Wide);
     Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
     Value *BNT = B.CreateSub(Unh, SlotKey, "vm.rm.bnt");
-    auto [XorM, AddM] = DeriveSlotMasks(Ty, BNT, SlotKey);
+    auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
     Value *V = W > 1 ? B.CreateSub(Unmul, AddM, "vm.rm.unadd") : Unmul;
     if (W == 8 || W == 16 || W == 32 || W == 64) {
-      Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), Ty,
+      Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy,
                                "vm.rm.rot");
       Function *FshrFn =
-          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {Ty});
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
       V = B.CreateCall(FshrFn, {V, V, Rot}, "vm.rm.rdec");
     }
     return {V, XorM};
@@ -5978,7 +6017,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // per-slot SlotKey, and current dispatch PcKey; NonceStorage is committed in
   // FinishWriteX after X is known so H(X) nonlinearly couples Storage and Nonce.
   auto BeginWriteB = [&](Type *Ty, Value *Index, bool IsInit) -> AffWrite {
-    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *IdxMul = nullptr;
@@ -5997,12 +6037,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *PcMix = Wide ? GetPcMix64() : GetPcMix32();
       BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
-    auto [XorM, AddM] = DeriveSlotMasks(Ty, BNT, SlotKey);
+    auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
     // Precompute BiasedBNT = BNT + SlotKey and Rot = trunc(BNT ^ SlotKey) here
     // so BNT itself is dead before EncV = (APhi ^ XorM) ^ BPhi and FinishWriteX.
     Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
     Value *Rot = (W == 8 || W == 16 || W == 32 || W == 64)
-                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), Ty,
+                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy,
                                    "vm.rm.rot")
                      : nullptr;
     return {XorM, AddM, BiasedBNT, Rot, CurStep, SlotKey, IdxMul};
@@ -6155,12 +6195,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                           Value **TagAccInOut = nullptr,
                           Value *PreRot = nullptr) {
     unsigned N = PoolIndex(Ty);
-    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *SIdx = StorageIndexFromIndex32(N, Index);
     Value *SlotAddr = Address(Ty, SIdx);
-    Value *OldX = AdvanceStep ? B.CreateLoad(Ty, SlotAddr, "vm.tag.ox")
+    Value *OldX = AdvanceStep ? B.CreateLoad(MTy, SlotAddr, "vm.tag.ox")
                               : nullptr;
     Value *SlotKey = PreSlotKey ? PreSlotKey : ComputeSlotKey(Wide, Index);
     Value *Key32 = TruncOrSame(SlotKey, I32, "vm.perm.k32");
@@ -6198,13 +6239,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Rot = PreRot
                        ? PreRot
                        : TruncOrSame(B.CreateXor(BiasedBNT, SlotKey, "vm.rm.rk"),
-                                     Ty, "vm.rm.rot");
+                                     MTy, "vm.rm.rot");
       Function *FshlFn =
-          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {Ty});
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
       VRot = B.CreateCall(FshlFn, {V, V, Rot}, "vm.rm.renc");
     }
     Value *VAdd = (W > 1 && AddM) ? B.CreateAdd(VRot, AddM, "vm.rm.add") : VRot;
-    Value *X = W > 1 ? B.CreateMul(VAdd, AffA(Ty), "vm.rm.mul") : VAdd;
+    Value *X = W > 1 ? B.CreateMul(VAdd, AffA(MTy), "vm.rm.mul") : VAdd;
     Value *FrzX = B.CreateFreeze(X, "vm.rm.x.frz");
     B.CreateStore(FrzX, SlotAddr);
     Value *H = ComputeFeistelHash(FrzX, Wide);
@@ -6289,33 +6330,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *CM64 = PreCM64 ? PreCM64 : GetCommitMask64();
     if (!CM64)
       return nullptr;
-    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
     if (W > 32) {
       Value *IdxMix =
           PreIdxMul ? PreIdxMul
                     : B.CreateMul(B.CreateZExt(Idx, I64, "vm.cb.i"), RegMulVal,
                                   "vm.cb.im");
       Value *M = B.CreateXor(CM64, IdxMix, "vm.cb.m");
-      return TruncOrSame(M, Ty, "vm.cb.t");
+      return TruncOrSame(M, MTy, "vm.cb.t");
     }
     Value *CM32 = B.CreateTrunc(CM64, I32, "vm.disp.cb32");
     Value *IdxMix =
         PreIdxMul ? PreIdxMul : B.CreateMul(Idx, RegMul32, "vm.cb.im");
     Value *M = B.CreateXor(CM32, IdxMix, "vm.cb.m");
-    return TruncOrSame(M, Ty, "vm.cb.t");
+    return TruncOrSame(M, MTy, "vm.cb.t");
   };
   auto EmitBoolCommitJump = [&](Type *Ty, Value *Index, Value *ShareA,
                                 Value *ShareB, Value *UsePc = nullptr,
                                 Value *OverridePc = nullptr,
                                 Value *PreCB = nullptr) {
     unsigned N = PoolIndex(Ty);
+    IntegerType *MTy = MaskIntTy(Ty);
     CommitTarget &CT = CommitTargets[N];
     if (!CT.BB) {
       CT.BB = BasicBlock::Create(C, "vm.commit." + std::to_string(N), &T);
       IRBuilder<> CB(CT.BB);
       CT.IdxPhi = CB.CreatePHI(I32, 8, "vm.cm.idx");
-      CT.APhi = CB.CreatePHI(Ty, 8, "vm.cm.a");
-      CT.BPhi = CB.CreatePHI(Ty, 8, "vm.cm.b");
+      CT.APhi = CB.CreatePHI(MTy, 8, "vm.cm.a");
+      CT.BPhi = CB.CreatePHI(MTy, 8, "vm.cm.b");
       CT.StepPhi = CB.CreatePHI(I64, 8, "vm.cm.step");
       CT.TagPhi = CB.CreatePHI(I64, 8, "vm.cm.tag");
     }
@@ -6391,28 +6434,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.CreateBr(CT.AddBB);
   };
   auto ReadReg = [&](Type *Ty, Value *Index) -> Value * {
-    if (!UseRegMask || !Ty->isIntegerTy())
+    if (!IsMaskedPoolType(Ty))
       return B.CreateLoad(Ty, Address(Ty, Index), "vm.value");
     auto [V, BW] = ReadAff(Ty, Index);
-    return B.CreateXor(V, BW, "vm.reg.dec");
+    Value *Bits = B.CreateXor(V, BW, "vm.reg.dec");
+    return IsMaskedFpType(Ty) ? B.CreateBitCast(Bits, Ty, "vm.freg.dec") : Bits;
   };
   auto WriteRegCore = [&](Type *Ty, Value *Index, Value *Val, bool IsInit) {
-    if (!UseRegMask || !Ty->isIntegerTy()) {
+    if (!IsMaskedPoolType(Ty)) {
       B.CreateStore(Val, Address(Ty, Index));
       return;
     }
+    Value *Bits =
+        IsMaskedFpType(Ty) ? B.CreateBitCast(Val, MaskIntTy(Ty), "vm.freg.bits")
+                           : Val;
     AffWrite W = BeginWriteB(Ty, Index, IsInit);
-    Value *V = B.CreateXor(Val, W.BW, "vm.reg.enc");
+    Value *V = B.CreateXor(Bits, W.BW, "vm.reg.enc");
     FinishWriteX(Ty, Index, V, W.BiasedBNT, W.CurStep, !IsInit, W.SlotKey,
                  W.AddM, nullptr, W.Rot);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) -> bool {
-    if (!UseRegMask || !Ty->isIntegerTy()) {
+    if (!IsMaskedPoolType(Ty)) {
       B.CreateStore(Val, Address(Ty, Index));
       return false;
     }
-    Value *PreMask = TruncOrSame(GetPcMix64(), Ty, "vm.reg.pm");
-    Value *Masked = B.CreateXor(Val, PreMask, "vm.reg.pre");
+    IntegerType *MTy = MaskIntTy(Ty);
+    Value *Bits =
+        IsMaskedFpType(Ty) ? B.CreateBitCast(Val, MTy, "vm.freg.bits") : Val;
+    Value *PreMask = TruncOrSame(GetPcMix64(), MTy, "vm.reg.pm");
+    Value *Masked = B.CreateXor(Bits, PreMask, "vm.reg.pre");
     EmitBoolCommitJump(Ty, Index, Masked, PreMask);
     return true;
   };
@@ -8571,6 +8621,30 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                    /*AdvanceStep=*/false, W.SlotKey, W.AddM, nullptr, W.Rot);
       continue;
     }
+    if (auto *CFP = dyn_cast<ConstantFP>(K);
+        CFP && IsMaskedFpType(CFP->getType())) {
+      APInt Bits = CFP->getValueAPF().bitcastToAPInt();
+      IntegerType *MTy = MaskIntTy(CFP->getType());
+      unsigned Width = MTy->getBitWidth();
+      uint64_t Mask =
+          Width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Width) - 1);
+      uint64_t Scaled = (Bits.getZExtValue() ^ AffA64) & Mask;
+      Value *ScaledVal = ConstantInt::get(MTy, Scaled);
+      if (P.EnableKeyedBytecode && CanBarrier) {
+        ScaledVal = emitBlindedInt(B, MTy, Scaled, KeySeed, "vm.fconst.opaque",
+                                   "vm.fconst.dec");
+        ++P.BlindedVmConstants;
+      }
+      Register R = P.Registers.lookup(K);
+      uint32_t PhysIdx = RegLogToPhys[R.Pool][R.Index];
+      Value *IdxVal = B.getInt32(PhysIdx);
+      AffWrite W = BeginWriteB(CFP->getType(), IdxVal, /*IsInit=*/true);
+      Value *EncConst = B.CreateXor(B.CreateXor(ScaledVal, W.BW, "vm.msk.c1"),
+                                    AffA(MTy), "vm.aff.const");
+      FinishWriteX(CFP->getType(), IdxVal, EncConst, W.BiasedBNT, W.CurStep,
+                   /*AdvanceStep=*/false, W.SlotKey, W.AddM, nullptr, W.Rot);
+      continue;
+    }
     Value *InitVal = K;
     if (P.EnableKeyedBytecode && CanBarrier) {
       if (auto *CI = dyn_cast<ConstantInt>(K)) {
@@ -8797,9 +8871,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return B.CreateXor(FalsePC, Masked, "vm.next");
   };
   Value *DispatchTagMask = nullptr;
-  bool RetNeedsTag = UseRegMask && !F.getReturnType()->isVoidTy() &&
-                     F.getReturnType()->isIntegerTy() &&
-                     cast<IntegerType>(F.getReturnType())->getBitWidth() <= 64;
+  bool RetNeedsTag =
+      UseRegMask && !F.getReturnType()->isVoidTy() &&
+      ((F.getReturnType()->isIntegerTy() &&
+        cast<IntegerType>(F.getReturnType())->getBitWidth() <= 64) ||
+       IsMaskedFpType(F.getReturnType()));
   if (DispCnt) {
     BasicBlock *PreBB = B.GetInsertBlock();
     BasicBlock *CheckBB = BasicBlock::Create(C, "vm.tag.chk", &T);
@@ -8810,7 +8886,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.CreateICmpEQ(PhaseVal, B.getInt32(TagCheckPhase), "vm.tag.go"),
         CheckBB, JoinBB);
     B.SetInsertPoint(CheckBB);
-    Value *Delta = EmitTagDelta(/*Compact=*/false);
+    Value *Delta = EmitTagDelta(/*Compact=*/true);
     Value *MaskVal = FoldDelta(Delta, I32);
     BasicBlock *CheckEndBB = B.GetInsertBlock();
     B.CreateBr(JoinBB);
@@ -9449,7 +9525,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Next = FallthroughNext();
       } else if (H.K == Kind::SuperSelect) {
         Type *SelTy = H.Second->getType();
-        if (IsAffType(SelTy)) {
+        if (IsAffType(SelTy) || IsMaskedFpType(SelTy)) {
           auto [TV, TB] = ReadAff(SelTy, Field(4));
           auto [FV, FB] = ReadAff(SelTy, Field(5));
           Value *SelA = B.CreateSelect(FirstVal, TV, FV, "vm.aff.sel");
@@ -9833,7 +9909,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Clone->setDebugLoc(DebugLoc());
       Clone->dropDbgRecords();
       for (unsigned O = 0; O != Clone->getNumOperands(); ++O)
-        if (!fixedOperand(*H.Source, O))
+        if (!fixedOperand(*H.Source, O, P.EnableOpaqueDispatch))
           Clone->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(), Field(2 + O)));
       if (auto *Call = dyn_cast<CallInst>(Clone)) {
         Call->setAttributes(callAttributes(cast<CallInst>(*H.Source)));
@@ -9854,7 +9930,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       unsigned DstCount = aggFlatCount(Call->getType(), P.EnableOpaqueDispatch);
       unsigned WordPos = 1 + DstCount;
       for (unsigned O = 0; O != Call->getNumOperands(); ++O) {
-        if (fixedOperand(*H.Source, O))
+        if (fixedOperand(*H.Source, O, P.EnableOpaqueDispatch))
           continue;
         Type *OpTy = H.Source->getOperand(O)->getType();
         if (safeFlatAggregateType(OpTy, P.EnableOpaqueDispatch)) {
@@ -9893,7 +9969,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::Copy: {
-      if (IsAffType(H.Ty)) {
+      if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty)) {
         auto [SV, SB] = ReadAff(H.Ty, Field(2));
         EmitBoolCommitJump(H.Ty, Field(1), SV, SB);
       } else {
@@ -9904,7 +9980,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::CopyJump: {
-      if (IsAffType(H.Ty)) {
+      if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty)) {
         auto [SV, SB] = ReadAff(H.Ty, Field(2));
         EmitBoolCommitJump(H.Ty, Field(1), SV, SB);
       } else {
@@ -9920,11 +9996,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Dst1 = Field(3);
       Value *S0A = nullptr, *S0B = nullptr, *V0 = nullptr;
       Value *S1A = nullptr, *S1B = nullptr, *V1 = nullptr;
-      if (IsAffType(H.Ty))
+      if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty))
         std::tie(S0A, S0B) = ReadAff(H.Ty, Field(2));
       else
         V0 = ReadReg(H.Ty, Field(2));
-      if (IsAffType(H.Ty2))
+      if (IsAffType(H.Ty2) || IsMaskedFpType(H.Ty2))
         std::tie(S1A, S1B) = ReadAff(H.Ty2, Field(4));
       else
         V1 = ReadReg(H.Ty2, Field(4));
@@ -9954,15 +10030,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *S0A = nullptr, *S0B = nullptr, *V0 = nullptr;
       Value *S1A = nullptr, *S1B = nullptr, *V1 = nullptr;
       Value *S2A = nullptr, *S2B = nullptr, *V2 = nullptr;
-      if (IsAffType(H.Ty))
+      if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty))
         std::tie(S0A, S0B) = ReadAff(H.Ty, Field(2));
       else
         V0 = ReadReg(H.Ty, Field(2));
-      if (IsAffType(H.Ty2))
+      if (IsAffType(H.Ty2) || IsMaskedFpType(H.Ty2))
         std::tie(S1A, S1B) = ReadAff(H.Ty2, Field(4));
       else
         V1 = ReadReg(H.Ty2, Field(4));
-      if (IsAffType(H.Ty3))
+      if (IsAffType(H.Ty3) || IsMaskedFpType(H.Ty3))
         std::tie(S2A, S2B) = ReadAff(H.Ty3, Field(6));
       else
         V2 = ReadReg(H.Ty3, Field(6));
@@ -10107,6 +10183,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           if (RetDelta && !AppliedTag && FTy->isIntegerTy()) {
             FV = B.CreateXor(FV, FoldDelta(RetDelta, FTy), "vm.ret.tag");
             AppliedTag = true;
+          } else if (RetDelta && !AppliedTag && IsMaskedFpType(FTy)) {
+            IntegerType *MTy = MaskIntTy(FTy);
+            Value *FBits = B.CreateBitCast(FV, MTy, "vm.ret.fbits");
+            Value *FTag =
+                B.CreateXor(FBits, FoldDelta(RetDelta, MTy), "vm.ret.tag");
+            FV = B.CreateBitCast(FTag, FTy, "vm.ret.fp");
+            AppliedTag = true;
           }
           Agg = B.CreateInsertValue(Agg, FV, {I}, "vm.ret.agg");
         }
@@ -10161,15 +10244,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.SetInsertPoint(SharedRetFoldBB);
     Value *OutRet = SharedRetValPhi;
     if (RetNeedsTag && OutRet) {
-      OutRet = B.CreateXor(
-          OutRet, FoldDelta(SharedRetDeltaPhi, F.getReturnType()),
-          "vm.ret.tag");
+      if (IsMaskedFpType(F.getReturnType())) {
+        IntegerType *MTy = MaskIntTy(F.getReturnType());
+        Value *RetBits = B.CreateBitCast(OutRet, MTy, "vm.ret.fbits");
+        Value *Tagged = B.CreateXor(
+            RetBits, FoldDelta(SharedRetDeltaPhi, MTy), "vm.ret.tag");
+        OutRet = B.CreateBitCast(Tagged, F.getReturnType(), "vm.ret.fp");
+      } else {
+        OutRet = B.CreateXor(
+            OutRet, FoldDelta(SharedRetDeltaPhi, F.getReturnType()),
+            "vm.ret.tag");
+      }
     }
     if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
         !F.hasFnAttribute(Attribute::Speculatable)) {
       const DataLayout &DL = M.getDataLayout();
       for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
-        if (!P.Pools[PoolIdx].Ty->isIntegerTy())
+        if (!IsMaskedPoolType(P.Pools[PoolIdx].Ty))
           continue;
         uint64_t Bytes =
             DL.getTypeAllocSize(Storage[PoolIdx]->getAllocatedType());
@@ -11659,7 +11750,7 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
           SmallVector<SmallVector<Value *, 4>, 8> ArgSlots(C->getNumOperands());
           IRBuilder<> CallB(C);
           for (unsigned O = 0; O != C->getNumOperands(); ++O) {
-            if (fixedIntrinsicOperand(*C, O))
+            if (fixedCallOperand(*C, O, AllowFP))
               continue;
             Value *Op = C->getOperand(O);
             if (safeFlatAggregateType(Op->getType(), AllowFP)) {
@@ -11975,6 +12066,20 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   while (!F->empty())
     F->begin()->eraseFromParent();
   F->splice(F->end(), C.Body);
+  if (DISubprogram *SP = F->getSubprogram()) {
+    DILocation *SynthLoc = DILocation::get(F->getContext(), 0, 0, SP);
+    for (BasicBlock &BB : *F) {
+      for (Instruction &I : BB) {
+        if (auto *Call = dyn_cast<CallInst>(&I)) {
+          if (Function *Callee = Call->getCalledFunction()) {
+            if (!Call->getDebugLoc() &&
+                (Callee->getSubprogram() != nullptr || Callee->isIntrinsic()))
+              Call->setDebugLoc(SynthLoc);
+          }
+        }
+      }
+    }
+  }
   if (C.HandlerTable) {
     SmallVector<Constant *, 64> FinalAddrs;
     FinalAddrs.reserve(C.HandlerSlots.size());

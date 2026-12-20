@@ -2416,4 +2416,387 @@ entry:
             "expected 2-round quadratic SPN without Goubin B2A:\n{fn_ir}"
         );
     }
+
+    #[test]
+    fn tier44_local_slice_const_eq_helper_folds_to_pf_memeq_and_erases_global() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let mut slice_body = String::new();
+        for i in 0..28 {
+            if i == 0 {
+                slice_body.push_str("  %x0 = load i8, ptr %a, align 1\n");
+                slice_body.push_str("  %y0 = load i8, ptr %b, align 1\n");
+                slice_body.push_str("  %d0 = xor i8 %x0, %y0\n");
+            } else {
+                slice_body.push_str(&format!(
+                    "  %pa{i} = getelementptr inbounds nuw i8, ptr %a, i64 {i}\n"
+                ));
+                slice_body.push_str(&format!(
+                    "  %pb{i} = getelementptr inbounds nuw i8, ptr %b, i64 {i}\n"
+                ));
+                slice_body.push_str(&format!("  %x{i} = load i8, ptr %pa{i}, align 1\n"));
+                slice_body.push_str(&format!("  %y{i} = load i8, ptr %pb{i}, align 1\n"));
+                slice_body.push_str(&format!("  %t{i} = xor i8 %x{i}, %y{i}\n"));
+                let prev = i - 1;
+                slice_body.push_str(&format!("  %d{i} = or i8 %d{prev}, %t{i}\n"));
+            }
+        }
+        let ir = format!(
+            r#"
+@SECRET_TOKEN = internal constant [28 x i8] c"LYRA_TIER44_ZERO_PLAIN_TOKEN", align 1
+@ALT_TOKEN = internal constant [28 x i8] c"ALT_TIER44_INV_SLICE_SECRET!", align 1
+
+define internal fastcc noundef zeroext i1 @slice_const_eq(ptr readonly captures(none) %a, ptr readonly captures(none) %b) nounwind {{
+start:
+{slice_body}  %ok = icmp eq i8 %d27, 0
+  ret i1 %ok
+}}
+
+define internal fastcc noundef zeroext i1 @slice_const_ne(ptr readonly captures(none) %a, ptr readonly captures(none) %b) nounwind {{
+start:
+{slice_body}  %ne = icmp ne i8 %d27, 0
+  ret i1 %ne
+}}
+
+define i32 @excluded_wrapper(ptr %buf, i32 %mode) "lyra.no_obfuscate" nounwind {{
+entry:
+  %r = call i32 @check_tokens(ptr %buf, i32 %mode)
+  ret i32 %r
+}}
+
+define i32 @check_tokens(ptr %buf, i32 %mode) nounwind {{
+entry:
+  %is_self = icmp eq i32 %mode, 2
+  br i1 %is_self, label %self_cmp, label %const_cmp
+
+self_cmp:
+  %self_ok = tail call fastcc zeroext i1 @slice_const_eq(ptr %buf, ptr %buf)
+  %sr = zext i1 %self_ok to i32
+  ret i32 %sr
+
+const_cmp:
+  %is_alt = icmp eq i32 %mode, 1
+  br i1 %is_alt, label %alt_bb, label %main_bb
+
+main_bb:
+  %ok = tail call fastcc zeroext i1 @slice_const_eq(ptr %buf, ptr @SECRET_TOKEN)
+  %r0 = zext i1 %ok to i32
+  ret i32 %r0
+
+alt_bb:
+  %ne = tail call fastcc zeroext i1 @slice_const_ne(ptr @ALT_TOKEN, ptr %buf)
+  %r1 = zext i1 %ne to i32
+  ret i32 %r1
+}}
+"#
+        );
+
+        let context = Context::create();
+        let plain = parse(&context, &ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+        let st = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(44)).unwrap();
+        assert_eq!(
+            st.sites_transformed, 2,
+            "expected both const slice helper calls folded"
+        );
+        assert!(obf.verify().is_ok());
+
+        // Both secret token globals must be completely erased from the module!
+        assert!(obf.get_global("SECRET_TOKEN").is_none());
+        assert!(obf.get_global("ALT_TOKEN").is_none());
+        let mod_ir = obf.print_to_string().to_string();
+        assert!(!mod_ir.contains("LYRA_TIER44_ZERO_PLAIN_TOKEN"));
+        assert!(!mod_ir.contains("ALT_TIER44_INV_SLICE_SECRET!"));
+        let check_ir = obf
+            .get_function("check_tokens")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert_eq!(check_ir.matches("@__lyra_pf_memeq(").count(), 2);
+        // Dynamic-vs-dynamic call site remains intact.
+        assert!(check_ir.contains("@slice_const_eq(ptr %buf, ptr %buf)"));
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type CheckFn = unsafe extern "C" fn(*const u8, i32) -> i32;
+            let rf = plain_eng.get_function::<CheckFn>("check_tokens").unwrap();
+            let of = obf_eng.get_function::<CheckFn>("check_tokens").unwrap();
+            let good_main = *b"LYRA_TIER44_ZERO_PLAIN_TOKEN";
+            let good_alt = *b"ALT_TIER44_INV_SLICE_SECRET!";
+            let zeros = [0u8; 28];
+            for mode in [0i32, 1, 2] {
+                for cand in [&good_main, &good_alt, &zeros] {
+                    assert_eq!(
+                        of.call(cand.as_ptr(), mode),
+                        rf.call(cand.as_ptr(), mode),
+                        "mode={mode}"
+                    );
+                }
+            }
+            assert_eq!(of.call(good_main.as_ptr(), 0), 1);
+            assert_eq!(of.call(good_alt.as_ptr(), 1), 0);
+            assert_eq!(of.call(good_main.as_ptr(), 1), 1);
+            for pos in [0usize, 1, 13, 27] {
+                let mut mutated = good_main;
+                mutated[pos] ^= 1;
+                assert_eq!(of.call(mutated.as_ptr(), 0), 0, "main flip at {pos}");
+                let mut mutated_alt = good_alt;
+                mutated_alt[pos] ^= 1;
+                assert_eq!(of.call(mutated_alt.as_ptr(), 1), 1, "alt flip at {pos}");
+            }
+        }
+
+        // Cross-target zero-libcall object lowering.
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, &ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st_t = transform_memeq(&mut m, &mut StdRng::seed_from_u64(44)).unwrap();
+            assert_eq!(st_t.sites_transformed, 2, "{triple_str}");
+            assert!(m.verify().is_ok(), "{triple_str}");
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier44_inline_vector_and_scalar_const_byte_trees_fold_and_fail_closed() {
+        let ir = r#"
+declare i8 @llvm.vector.reduce.or.v16i8(<16 x i8>)
+
+; 1. Rust-style vectorized 26-byte AND-tree (<16 x i8> + <8 x i8> shuffle + 2 scalar i8)
+define i32 @vec_and_eq26(ptr %p) nounwind {
+entry:
+  %v0 = load <16 x i8>, ptr %p, align 1
+  %c0 = icmp eq <16 x i8> %v0, <i8 76, i8 89, i8 82, i8 65, i8 95, i8 86, i8 69, i8 67, i8 95, i8 84, i8 79, i8 75, i8 69, i8 78, i8 95, i8 48>
+  %p16 = getelementptr inbounds nuw i8, ptr %p, i64 16
+  %v1 = load <8 x i8>, ptr %p16, align 1
+  %v1_16 = shufflevector <8 x i8> %v1, <8 x i8> poison, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %c1 = icmp eq <16 x i8> %v1_16, <i8 49, i8 50, i8 51, i8 52, i8 53, i8 54, i8 55, i8 56, i8 49, i8 50, i8 51, i8 52, i8 53, i8 54, i8 55, i8 56>
+  %m = and <16 x i1> %c0, %c1
+  %bits = bitcast <16 x i1> %m to i16
+  %vec_ok = icmp eq i16 %bits, -1
+  %p24 = getelementptr inbounds nuw i8, ptr %p, i64 24
+  %b24 = load i8, ptr %p24, align 1
+  %ok24 = icmp eq i8 %b24, 57
+  %p25 = getelementptr inbounds nuw i8, ptr %p, i64 25
+  %b25 = load i8, ptr %p25, align 1
+  %ok25 = icmp eq i8 %b25, 33
+  %and0 = and i1 %vec_ok, %ok24
+  %all = and i1 %and0, %ok25
+  %r = zext i1 %all to i32
+  ret i32 %r
+}
+
+; 2. Vectorized 16-byte XOR + llvm.vector.reduce.or == 0
+define i32 @vec_xor_reduce16(ptr %p) nounwind {
+entry:
+  %v = load <16 x i8>, ptr %p, align 1
+  %x = xor <16 x i8> %v, <i8 82, i8 69, i8 68, i8 85, i8 67, i8 69, i8 95, i8 49, i8 54, i8 95, i8 83, i8 69, i8 67, i8 82, i8 69, i8 84>
+  %red = call i8 @llvm.vector.reduce.or.v16i8(<16 x i8> %x)
+  %eq = icmp eq i8 %red, 0
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+
+; 3. Inline scalar i8 XOR+OR tree (8 bytes)
+define i32 @scalar_i8_or_tree(ptr %p) nounwind {
+entry:
+  %b0 = load i8, ptr %p, align 1
+  %d0 = xor i8 %b0, 65
+  %p1 = getelementptr inbounds i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %t1 = xor i8 %b1, 66
+  %d1 = or i8 %d0, %t1
+  %p2 = getelementptr inbounds i8, ptr %p, i64 2
+  %b2 = load i8, ptr %p2, align 1
+  %t2 = xor i8 %b2, 67
+  %d2 = or i8 %d1, %t2
+  %p3 = getelementptr inbounds i8, ptr %p, i64 3
+  %b3 = load i8, ptr %p3, align 1
+  %t3 = xor i8 %b3, 68
+  %d3 = or i8 %d2, %t3
+  %p4 = getelementptr inbounds i8, ptr %p, i64 4
+  %b4 = load i8, ptr %p4, align 1
+  %t4 = xor i8 %b4, 69
+  %d4 = or i8 %d3, %t4
+  %p5 = getelementptr inbounds i8, ptr %p, i64 5
+  %b5 = load i8, ptr %p5, align 1
+  %t5 = xor i8 %b5, 70
+  %d5 = or i8 %d4, %t5
+  %p6 = getelementptr inbounds i8, ptr %p, i64 6
+  %b6 = load i8, ptr %p6, align 1
+  %t6 = xor i8 %b6, 71
+  %d6 = or i8 %d5, %t6
+  %p7 = getelementptr inbounds i8, ptr %p, i64 7
+  %b7 = load i8, ptr %p7, align 1
+  %t7 = xor i8 %b7, 72
+  %d7 = or i8 %d6, %t7
+  %eq = icmp eq i8 %d7, 0
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+
+; Fail-closed 1: intervening store between loads must NOT fold.
+define i32 @reject_intervening_store(ptr %p, ptr %other) nounwind {
+entry:
+  %b0 = load i8, ptr %p, align 1
+  %c0 = icmp eq i8 %b0, 65
+  store i8 0, ptr %other, align 1
+  %p1 = getelementptr inbounds i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %c1 = icmp eq i8 %b1, 66
+  %p2 = getelementptr inbounds i8, ptr %p, i64 2
+  %b2 = load i8, ptr %p2, align 1
+  %c2 = icmp eq i8 %b2, 67
+  %p3 = getelementptr inbounds i8, ptr %p, i64 3
+  %b3 = load i8, ptr %p3, align 1
+  %c3 = icmp eq i8 %b3, 68
+  %a0 = and i1 %c0, %c1
+  %a1 = and i1 %c2, %c3
+  %all = and i1 %a0, %a1
+  %r = zext i1 %all to i32
+  ret i32 %r
+}
+
+; Fail-closed 2: non-contiguous gap (missing offset 2) must NOT fold.
+define i32 @reject_gap(ptr %p) nounwind {
+entry:
+  %b0 = load i8, ptr %p, align 1
+  %c0 = icmp eq i8 %b0, 65
+  %p1 = getelementptr inbounds i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %c1 = icmp eq i8 %b1, 66
+  %p3 = getelementptr inbounds i8, ptr %p, i64 3
+  %b3 = load i8, ptr %p3, align 1
+  %c3 = icmp eq i8 %b3, 68
+  %p4 = getelementptr inbounds i8, ptr %p, i64 4
+  %b4 = load i8, ptr %p4, align 1
+  %c4 = icmp eq i8 %b4, 69
+  %a0 = and i1 %c0, %c1
+  %a1 = and i1 %c3, %c4
+  %all = and i1 %a0, %a1
+  %r = zext i1 %all to i32
+  ret i32 %r
+}
+
+; Fail-closed 3: single scalar i64 load stays for scalar __lyra_pf_check.
+define i32 @reject_single_scalar64(ptr %p) nounwind {
+entry:
+  %w = load i64, ptr %p, align 8
+  %eq = icmp eq i64 %w, 1311768467294899695
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(44)).unwrap();
+        assert_eq!(st.sites_transformed, 3);
+        assert!(obf.verify().is_ok());
+
+        for name in ["vec_and_eq26", "vec_xor_reduce16", "scalar_i8_or_tree"] {
+            let fn_ir = obf
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("@__lyra_pf_memeq("),
+                "{name} must fold to @__lyra_pf_memeq:\n{fn_ir}"
+            );
+            assert!(
+                !fn_ir.contains("load <16 x i8>") && !fn_ir.contains("load i8,"),
+                "{name} must erase dead comparison loads/constants:\n{fn_ir}"
+            );
+        }
+        for name in [
+            "reject_intervening_store",
+            "reject_gap",
+            "reject_single_scalar64",
+        ] {
+            let fn_ir = obf
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !fn_ir.contains("@__lyra_pf_memeq("),
+                "{name} must stay untouched:\n{fn_ir}"
+            );
+        }
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type PtrFn = unsafe extern "C" fn(*const u8) -> i32;
+            let good26 = *b"LYRA_VEC_TOKEN_0123456789!";
+            let good16 = *b"REDUCE_16_SECRET";
+            let good8 = *b"ABCDEFGH";
+
+            let rf26 = plain_eng.get_function::<PtrFn>("vec_and_eq26").unwrap();
+            let of26 = obf_eng.get_function::<PtrFn>("vec_and_eq26").unwrap();
+            assert_eq!(of26.call(good26.as_ptr()), 1);
+            assert_eq!(of26.call(good26.as_ptr()), rf26.call(good26.as_ptr()));
+            for pos in [0usize, 15, 16, 23, 24, 25] {
+                let mut bad = good26;
+                bad[pos] ^= 1;
+                assert_eq!(of26.call(bad.as_ptr()), 0, "vec26 flip at {pos}");
+            }
+
+            let rf16 = plain_eng.get_function::<PtrFn>("vec_xor_reduce16").unwrap();
+            let of16 = obf_eng.get_function::<PtrFn>("vec_xor_reduce16").unwrap();
+            assert_eq!(of16.call(good16.as_ptr()), 1);
+            assert_eq!(of16.call(good16.as_ptr()), rf16.call(good16.as_ptr()));
+            for pos in [0usize, 7, 15] {
+                let mut bad = good16;
+                bad[pos] ^= 1;
+                assert_eq!(of16.call(bad.as_ptr()), 0, "vec16 flip at {pos}");
+            }
+
+            let rf8 = plain_eng
+                .get_function::<PtrFn>("scalar_i8_or_tree")
+                .unwrap();
+            let of8 = obf_eng.get_function::<PtrFn>("scalar_i8_or_tree").unwrap();
+            assert_eq!(of8.call(good8.as_ptr()), 1);
+            assert_eq!(of8.call(good8.as_ptr()), rf8.call(good8.as_ptr()));
+            for pos in 0..8 {
+                let mut bad = good8;
+                bad[pos] ^= 1;
+                assert_eq!(of8.call(bad.as_ptr()), 0, "i8 flip at {pos}");
+            }
+        }
+    }
 }

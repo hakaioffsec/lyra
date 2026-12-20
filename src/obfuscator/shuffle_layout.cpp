@@ -181,7 +181,7 @@ extern "C" int32_t lyra_shuffle_layout(LLVMModuleRef MRef, uint64_t Seed,
   // 1. Seeded module-level function-order permutation (preserving startup,
   // COMDAT, explicit-section, weak/ODR, runtime, and excluded functions).
   SmallVector<const Value *, 32> Roots;
-  lyra::startupRoots(M, "lyra.no_obfuscate", Roots);
+  lyra::startupRoots(M, "lyra.no_shuffle_layout", Roots);
   SmallPtrSet<const Value *, 32> Startup;
   lyra::reachable(Roots, Startup);
 
