@@ -1,6 +1,6 @@
 # lyra-macros
 
-Zero-dependency procedural attribute macros for per-function and container-level `impl`-block obfuscation control with [Lyra](https://github.com/hakaioffsec/lyra).
+Zero-dependency procedural attribute macros for per-function and container-level (`impl` block and inline `mod { ... }`) obfuscation control with [Lyra](https://github.com/hakaioffsec/lyra).
 
 ## Usage
 
@@ -71,12 +71,14 @@ impl Vault {
 | `#[lyra::indirect_branch]`, `#[lyra::indirect_call]` | Indirect branch / indirect call rewriting. |
 | `#[lyra::shuffle_blocks]` (`basic` / `layout`) | Block/DAG layout shuffling (default: `layout`). |
 | `#[lyra::opaque_symbols]` | Neutral seeded symbol/label renaming. |
+| `#[lyra::string_stack]` (`strict`) | Stack-ephemeral string decryption with zero-on-exit wiping (`--string-enc --string-stack`). |
+| `#[lyra::array_encode]` (`basic` / `indexed`, `strict`) | Read-only local integer array encoding (default: `indexed`). |
 
 ## Contracts & Limits
 
 - **Zero overhead without Lyra:** Expands to `#[inline(never)]` plus a comment-only `core::arch::asm!("/* lyra.attr:... */", options(nomem, nostack, preserves_flags))` statement that assembles to 0 bytes in plain `cargo build`/`cargo test` and is stripped completely by Lyra before any pass runs.
-- **Safety remains fail-closed:** `#[lyra::vm]` bypasses `--vm-skip-loops`, permits small (1–3 instruction) functions, and prioritizes the function ahead of auto-selection, up to Lyra's hard per-module cap of 16 virtualized functions. Functions with unsupported IR constructs (exception-handling unwind pads, extended/vector FP such as `half`/`fp128`, `i128` div/rem/external calls, variadic function definitions, real inline assembly, or exceeding block/instruction/register budgets) remain unchanged and emit a warning — or fail the build under `strict` / `--strict-annotations`.
-- **Supported & unsupported Rust item forms:** Supports standalone functions and inherent/trait `impl` blocks (preserving associated `type`/`const` items and honoring per-method `#[lyra::no_obfuscate]` opt-outs or per-method overrides inside `#[lyra::no_obfuscate] impl`). Rejects `const fn`, `async fn`, empty/method-less `impl` blocks, body-less declarations, non-`fn`/`impl` items, `#[inline]` / `#[inline(always)]`, and crates with `#![forbid(unsafe_code)]` (crate-level `forbid` cannot be overridden by `#[allow(unsafe_code)]`).
+- **Safety remains fail-closed:** `#[lyra::vm]` bypasses `--vm-skip-loops`, permits small (1–3 instruction) functions, and prioritizes the function ahead of auto-selection, up to Lyra's hard per-module cap of 16 virtualized functions. Functions with unsupported IR constructs (MSVC `catchswitch`/`catchpad`, extended/quad FP such as `half`/`fp128`, `i128` external calls, variadic function definitions, real inline assembly, or exceeding block/instruction/register budgets) remain unchanged and emit a warning — or fail the build under `strict` / `--strict-annotations`.
+- **Supported & unsupported Rust item forms:** Supports standalone functions, inherent/trait `impl` blocks, and inline `mod name { ... }` blocks (recursing into inner functions, `impl` blocks, and nested inline `mod` blocks while preserving non-function items and honoring per-item `#[lyra::no_obfuscate]` opt-outs or per-item overrides inside `#[lyra::no_obfuscate]` containers). Rejects out-of-line `mod name;` declarations, `const fn`, `async fn`, empty/function-less `impl` or `mod` blocks, body-less declarations, non-`fn`/`impl`/`mod` items, `#[inline]` / `#[inline(always)]`, and crates with `#![forbid(unsafe_code)]` (crate-level `forbid` cannot be overridden by `#[allow(unsafe_code)]`).
 
 ## License
 

@@ -87,9 +87,12 @@ pub(crate) fn resolve_inspect_driver_from_command(requested: &OsStr) -> Result<P
             "unsupported compiler {raw_name:?} in compile_commands.json; expected a C/C++ compiler (clang, clang++, clang-cl, cc, c++, gcc, g++, cl)"
         );
     };
-    let bin = PathBuf::from(std::env::var_os("LYRA_LLVM_BIN").context(
-        "lyra inspect --compile-commands requires LYRA_LLVM_BIN pointing to the prepared LLVM 23.1.6 SDK's bin directory",
-    )?);
+    let bin = std::env::var_os("LYRA_LLVM_BIN")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LLVM_SYS_231_PREFIX").map(|p| PathBuf::from(p).join("bin")))
+        .context(
+            "compile_commands.json driver resolution requires LYRA_LLVM_BIN or LLVM_SYS_231_PREFIX pointing to the prepared LLVM 23.1.6 SDK",
+        )?;
     let candidate = if cfg!(windows) {
         bin.join(format!("{mapped}.exe"))
     } else {

@@ -1,6 +1,6 @@
 # Function-Level Source Annotations (`lyra-macros` & `include/lyra.h`)
 
-Lyra supports source-level per-function and container-level `impl`-block obfuscation directives for **Rust** (via the zero-dependency `lyra-macros` proc-macro crate) and per-function directives for **C / C++** (via the single-file `include/lyra.h` header). Both share one unified, zero-trace LLVM IR extractor (`src/annotations.rs` + `src/annotations.cpp`) across `lyra`, `lyra cc`, `lyra cmake`, `lyra ir`, and `lyra inspect`.
+Lyra supports source-level per-function and container-level (`impl`-block and inline `mod name { ... }`) obfuscation directives for **Rust** (via the zero-dependency `lyra-macros` proc-macro crate) and per-function directives for **C / C++** (via the single-file `include/lyra.h` header). Both share one unified, zero-trace LLVM IR extractor (`src/annotations.rs` + `src/annotations.cpp`) across `lyra`, `lyra cc`, `lyra cmake`, `lyra compile-commands`, `lyra ir`, and `lyra inspect`.
 
 Both `crates/lyra-macros` and `include/lyra.h` are dual-licensed **`MIT OR Apache-2.0`** so non-GPL target projects can depend on or vendor them cleanly.
 
@@ -72,6 +72,24 @@ impl Vault {
         self.0
     }
 }
+
+/// Container-level inline `mod` annotation: applies recursively to inner
+/// synchronous functions, `impl` blocks, and nested inline modules while
+/// honoring per-item `#[lyra::no_obfuscate]` opt-outs.
+#[lyra::vm]
+#[lyra::string_stack]
+mod protocol {
+    use super::lyra;
+
+    pub fn verify_banner(input: &[u8]) -> bool {
+        input == b"LYRA_SECRET_HANDSHAKE"
+    }
+
+    #[lyra::no_obfuscate]
+    pub fn fast_len(input: &[u8]) -> usize {
+        input.len()
+    }
+}
 ```
 
 ### Complete Rust Attribute Reference
@@ -84,6 +102,8 @@ impl Vault {
 | `#[lyra::flatten]` | `basic` / `keyed` / `distributed` (default), `strict` | Control-flow flattening (per-layer priority ahead of base layer 0). |
 | `#[lyra::mba]` | `legacy` / `advanced` (default) / `nonlinear`, `strict` | Mixed Boolean-Arithmetic substitution (cleanly upgrades base MBA mode). |
 | `#[lyra::mba_nonlinear]` | `strict` | Shorthand for `#[lyra::mba(nonlinear)]`. |
+| `#[lyra::string_stack]` | `strict` | Per-call stack-decrypted and wiped string literals (`--string-enc --string-stack`). |
+| `#[lyra::array_encode]` | `basic` / `indexed` (default), `strict` | Constant integer table encoding (`indexed` enables `--array-encode-indexed` permutation + split-share fusion). |
 | `#[lyra::constant_blind]` | `int`, `fp`, `icmp` (default: all three), `strict` | Constant blinding. |
 | `#[lyra::opaque_predicates]` | `basic` / `coupled` (default), `strict` | Opaque predicate branch guards. |
 | `#[lyra::block_outline]` | `strict` | Acyclic block outlining. |
@@ -116,6 +136,8 @@ uint32_t verify_loop(uint32_t n, uint32_t seed) {
 
 LYRA_FLATTEN
 LYRA_MBA_NONLINEAR
+LYRA_ARRAY_ENCODE
+LYRA_STRING_STACK_STRICT
 uint32_t step(uint32_t a, uint32_t b) {
     return ((a ^ b) & 1u) ? (a + b) : (a - b);
 }
@@ -127,7 +149,7 @@ LYRA_NO_OBFUSCATE
 uint32_t hot_helper(uint32_t x) { return x + 1u; }
 ```
 
-Under Clang (`lyra cc` / `lyra cmake`), each macro expands to `__attribute__((noinline, annotate("lyra:...")))`. Under non-Clang compilers (GCC / plain MSVC), all macros expand to nothing so regular builds remain unaffected.
+Under Clang (`lyra cc` / `lyra cmake` / `lyra compile-commands`), each macro expands to `__attribute__((noinline, annotate("lyra:...")))`. Available C/C++ shorthands also include `LYRA_STRING_STACK`, `LYRA_STRING_STACK_STRICT`, `LYRA_ARRAY_ENCODE`, `LYRA_ARRAY_ENCODE_BASIC`, `LYRA_ARRAY_ENCODE_INDEXED`, and `LYRA_ARRAY_ENCODE_STRICT`. Under non-Clang compilers (GCC / plain MSVC), all macros expand to nothing so regular builds remain unaffected.
 
 ---
 
@@ -150,6 +172,6 @@ Under Clang (`lyra cc` / `lyra cmake`), each macro expands to `__attribute__((no
 
 ### Non-Negotiable Safety Contracts & Strict Mode
 
-- **Fail-closed by default:** Source annotations never override ABI, unwinding, or IR safety invariants. If an annotated `#[lyra::vm]` / `LYRA_VM` function contains exception-handling unwind pads, unsupported extended/vector FP (`half`/`fp128`/`<N x float>`), `i128` div/rem/external calls, a variadic function definition, real inline assembly, or exceeds VM block/instruction/register/16-function budgets, Lyra keeps it native and prints a clear `[lyra warning]` to stderr.
-- **Strict mode:** Pass `strict` in the annotation (`#[lyra::vm(strict)]`, `LYRA_VM_STRICT`) or pass `--strict-annotations` on the CLI (`lyra`, `lyra cc`, `lyra cmake`, `lyra ir`) to fail the build whenever an active source annotation is skipped.
-- **Rust item constraints:** Standalone functions and inherent/trait `impl` blocks (with at least one synchronous method; per-method `#[lyra::no_obfuscate]` opts out of an annotated `impl`, and per-method obfuscation macros override `#[lyra::no_obfuscate] impl`) are supported. `const fn`, `async fn`, empty/method-less `impl` blocks, body-less declarations, non-`fn`/`impl` items, and conflicting `#[inline]` / `#[inline(always)]` are rejected at macro expansion time. Crates with `#![forbid(unsafe_code)]` cannot expand `unsafe { core::arch::asm!(...) }` (use v2 JSON profiles or `#[deny(unsafe_code)]` instead, which `lyra-macros` satisfies locally via `#[allow(unsafe_code)]`).
+- **Fail-closed by default:** Source annotations never override ABI, unwinding, or IR safety invariants. If an annotated `#[lyra::vm]` / `LYRA_VM` function contains unsupported Windows MSVC `catchswitch`/`catchpad`, extended/quad FP (`half`/`fp128`), wide/ABI/scalable SIMD vectors, `i128` external calls, a variadic function definition, real inline assembly, or exceeds VM block/instruction/register/16-function budgets, Lyra keeps it native and prints a clear `[lyra warning]` to stderr.
+- **Strict mode:** Pass `strict` in the annotation (`#[lyra::vm(strict)]`, `LYRA_VM_STRICT`) or pass `--strict-annotations` on the CLI (`lyra`, `lyra cc`, `lyra cmake`, `lyra compile-commands`, `lyra ir`) to fail the build whenever an active source annotation is skipped.
+- **Rust item constraints:** Standalone functions, inherent/trait `impl` blocks (with at least one synchronous method), and inline `mod name { ... }` blocks (with at least one synchronous function or eligible `impl`/nested inline `mod`; per-item `#[lyra::no_obfuscate]` opts out of an annotated container, and per-item obfuscation macros override `#[lyra::no_obfuscate] impl` or `#[lyra::no_obfuscate] mod`) are supported. Out-of-line `mod name;` declarations, empty inline `mod name {}` blocks, `const fn`, `async fn`, empty/method-less `impl` blocks, body-less declarations, non-`fn`/`impl`/`mod` items, and conflicting `#[inline]` / `#[inline(always)]` are rejected at macro expansion time. Crates with `#![forbid(unsafe_code)]` cannot expand `unsafe { core::arch::asm!(...) }` (use v2 JSON profiles or `#[deny(unsafe_code)]` instead, which `lyra-macros` satisfies locally via `#[allow(unsafe_code)]`).

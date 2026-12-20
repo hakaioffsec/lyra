@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Zero-dependency procedural attribute macros for per-function and
-//! container-level `impl`-block obfuscation control with the Lyra LLVM
-//! obfuscator.
+//! container-level (`impl` block and inline `mod { ... }`) obfuscation control
+//! with the Lyra LLVM obfuscator.
 //!
 //! Typical usage:
 //!
@@ -270,6 +270,36 @@ pub fn shuffle_blocks(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn opaque_symbols(attr: TokenStream, item: TokenStream) -> TokenStream {
     match parse_strict_only_args(attr, "opaque_symbols", "pass=opaque-symbols") {
+        Ok(payload) => inject_marker(item, &payload),
+        Err((span, msg)) => compile_error_at(span, &msg),
+    }
+}
+
+/// Apply stack-ephemeral string encryption with zero-on-exit wiping (`--string-enc --string-stack`).
+///
+/// Optional argument: `strict`.
+#[proc_macro_attribute]
+pub fn string_stack(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match parse_strict_only_args(attr, "string_stack", "pass=string-enc,pass=string-stack") {
+        Ok(payload) => inject_marker(item, &payload),
+        Err((span, msg)) => compile_error_at(span, &msg),
+    }
+}
+
+/// Apply read-only local integer array encoding (default: `indexed`).
+///
+/// Optional mode: `basic`, `indexed`, plus optional `strict`.
+#[proc_macro_attribute]
+pub fn array_encode(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match parse_mode_args(
+        attr,
+        "array_encode",
+        &[
+            ("basic", "pass=array-encode"),
+            ("indexed", "pass=array-encode,pass=array-encode-indexed"),
+        ],
+        "pass=array-encode,pass=array-encode-indexed",
+    ) {
         Ok(payload) => inject_marker(item, &payload),
         Err((span, msg)) => compile_error_at(span, &msg),
     }
@@ -713,6 +743,8 @@ const LYRA_OBF_ATTR_NAMES: &[&str] = &[
     "indirect_call",
     "shuffle_blocks",
     "opaque_symbols",
+    "string_stack",
+    "array_encode",
 ];
 
 // ============================================================================
@@ -724,13 +756,16 @@ fn inject_marker(item: TokenStream, payload: &str) -> TokenStream {
     if tokens.is_empty() {
         return compile_error_at(
             Span::call_site(),
-            "lyra attributes can only be applied to function definitions or `impl` blocks",
+            "lyra attributes can only be applied to function definitions, `impl` blocks, or inline `mod { ... }` blocks",
         );
     }
 
     let after_outer_attrs = scan_outer_attrs_end(&tokens);
     if is_impl_item(&tokens, after_outer_attrs) {
-        return inject_impl_marker(&tokens, after_outer_attrs, payload);
+        return inject_impl_marker(&tokens, after_outer_attrs, payload, false).0;
+    }
+    if is_mod_item(&tokens, after_outer_attrs) {
+        return inject_mod_marker(&tokens, after_outer_attrs, payload, false).0;
     }
     inject_fn_marker(&tokens, after_outer_attrs, payload)
 }
@@ -760,6 +795,30 @@ fn is_impl_item(tokens: &[TokenTree], start: usize) -> bool {
             TokenTree::Ident(id) => match id.to_string().as_str() {
                 "default" | "unsafe" => scan += 1,
                 "impl" => return true,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_mod_item(tokens: &[TokenTree], start: usize) -> bool {
+    let mut scan = start;
+    while scan < tokens.len() {
+        match &tokens[scan] {
+            TokenTree::Ident(id) => match id.to_string().as_str() {
+                "pub" => {
+                    scan += 1;
+                    if matches!(
+                        tokens.get(scan),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    ) {
+                        scan += 1;
+                    }
+                }
+                "unsafe" => scan += 1,
+                "mod" => return true,
                 _ => return false,
             },
             _ => return false,
@@ -1005,13 +1064,14 @@ fn inject_impl_marker(
     tokens: &[TokenTree],
     after_outer_attrs: usize,
     payload: &str,
-) -> TokenStream {
+    allow_empty: bool,
+) -> (TokenStream, usize) {
     // Reject `#[inline...]` on an `impl` block itself.
     let mut attr_idx = 0;
     while attr_idx + 1 < after_outer_attrs {
         if let TokenTree::Group(bracket) = &tokens[attr_idx + 1] {
             if let Err((span, msg)) = inspect_inline_attr(bracket) {
-                return compile_error_at(span, &msg);
+                return (compile_error_at(span, &msg), 0);
             }
         }
         attr_idx += 2;
@@ -1019,15 +1079,21 @@ fn inject_impl_marker(
 
     let last_idx = tokens.len() - 1;
     let TokenTree::Group(body_group) = &tokens[last_idx] else {
-        return compile_error_at(
-            tokens[last_idx].span(),
-            "lyra attributes require an `impl` block with a `{ ... }` body",
+        return (
+            compile_error_at(
+                tokens[last_idx].span(),
+                "lyra attributes require an `impl` block with a `{ ... }` body",
+            ),
+            0,
         );
     };
     if body_group.delimiter() != Delimiter::Brace {
-        return compile_error_at(
-            body_group.span(),
-            "lyra attributes require an `impl` block with a `{ ... }` body",
+        return (
+            compile_error_at(
+                body_group.span(),
+                "lyra attributes require an `impl` block with a `{ ... }` body",
+            ),
+            0,
         );
     }
 
@@ -1050,7 +1116,7 @@ fn inject_impl_marker(
 
     let sub_items = match split_impl_items(&body_tokens[inner_end..]) {
         Ok(items) => items,
-        Err((span, msg)) => return compile_error_at(span, &msg),
+        Err((span, msg)) => return (compile_error_at(span, &msg), 0),
     };
 
     let mut fn_count = 0usize;
@@ -1075,10 +1141,13 @@ fn inject_impl_marker(
         }
     }
 
-    if fn_count == 0 {
-        return compile_error_at(
-            body_group.span(),
-            "lyra attributes on `impl` blocks require at least one method definition",
+    if fn_count == 0 && !allow_empty {
+        return (
+            compile_error_at(
+                body_group.span(),
+                "lyra attributes on `impl` blocks require at least one method definition",
+            ),
+            0,
         );
     }
 
@@ -1088,7 +1157,434 @@ fn inject_impl_marker(
     let mut output = TokenStream::new();
     output.extend(tokens[..last_idx].iter().cloned());
     output.extend(std::iter::once(TokenTree::Group(rebuilt_body)));
-    output
+    (output, fn_count)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModSubItemKind {
+    Fn,
+    Impl,
+    Mod,
+    StructOrUnion,
+    BracedNonFn,
+    SemicolonItem,
+    MacroCall,
+}
+
+fn classify_mod_subitem(tokens: &[TokenTree], start: usize) -> ModSubItemKind {
+    let mut scan = start;
+    while scan < tokens.len() {
+        match &tokens[scan] {
+            TokenTree::Ident(id) => match id.to_string().as_str() {
+                "pub" => {
+                    scan += 1;
+                    if matches!(
+                        tokens.get(scan),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    ) {
+                        scan += 1;
+                    }
+                }
+                "default" | "unsafe" | "auto" => {
+                    scan += 1;
+                }
+                "extern" => {
+                    scan += 1;
+                    if matches!(
+                        tokens.get(scan),
+                        Some(TokenTree::Ident(nid)) if nid.to_string() == "crate"
+                    ) {
+                        return ModSubItemKind::SemicolonItem;
+                    }
+                    if matches!(tokens.get(scan), Some(TokenTree::Literal(_))) {
+                        scan += 1;
+                    }
+                    if matches!(
+                        tokens.get(scan),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace
+                    ) {
+                        return ModSubItemKind::BracedNonFn;
+                    }
+                }
+                "const" => {
+                    let next = scan + 1;
+                    if matches!(
+                        tokens.get(next),
+                        Some(TokenTree::Ident(nid))
+                            if matches!(nid.to_string().as_str(), "fn" | "unsafe" | "extern")
+                    ) {
+                        scan += 1;
+                    } else {
+                        return ModSubItemKind::SemicolonItem;
+                    }
+                }
+                "async" => {
+                    scan += 1;
+                }
+                "fn" => return ModSubItemKind::Fn,
+                "impl" => return ModSubItemKind::Impl,
+                "mod" => return ModSubItemKind::Mod,
+                "struct" | "union" => return ModSubItemKind::StructOrUnion,
+                "enum" | "trait" => return ModSubItemKind::BracedNonFn,
+                "use" | "type" | "static" => return ModSubItemKind::SemicolonItem,
+                _ => return ModSubItemKind::MacroCall,
+            },
+            _ => return ModSubItemKind::MacroCall,
+        }
+    }
+    ModSubItemKind::MacroCall
+}
+
+fn split_mod_items(tokens: &[TokenTree]) -> Result<Vec<(usize, usize, ModSubItemKind)>, ParseErr> {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < tokens.len() {
+        let start = pos;
+        let attr_rel = scan_outer_attrs_end(&tokens[pos..]);
+        let item_kw_pos = pos + attr_rel;
+        if item_kw_pos >= tokens.len() {
+            return Err((
+                tokens[start].span(),
+                "dangling outer attribute inside inline `mod` block".into(),
+            ));
+        }
+        let kind = classify_mod_subitem(tokens, item_kw_pos);
+        let end = match kind {
+            ModSubItemKind::Fn => {
+                let mut cur = item_kw_pos;
+                let mut angle_depth: usize = 0;
+                let mut saw_params = false;
+                let mut prev_arrow_lead = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) => {
+                            let ch = p.as_char();
+                            if ch == '<' {
+                                angle_depth += 1;
+                                prev_arrow_lead = false;
+                            } else if ch == '>' {
+                                if !prev_arrow_lead && angle_depth > 0 {
+                                    angle_depth -= 1;
+                                }
+                                prev_arrow_lead = false;
+                            } else if ch == ';' && angle_depth == 0 {
+                                found_end = Some(cur + 1);
+                                break;
+                            } else {
+                                prev_arrow_lead =
+                                    (ch == '-' || ch == '=') && p.spacing() == Spacing::Joint;
+                            }
+                        }
+                        TokenTree::Group(g) if angle_depth == 0 => {
+                            prev_arrow_lead = false;
+                            if !saw_params && g.delimiter() == Delimiter::Parenthesis {
+                                saw_params = true;
+                            } else if saw_params && g.delimiter() == Delimiter::Brace {
+                                found_end = Some(cur + 1);
+                                break;
+                            }
+                        }
+                        _ => {
+                            prev_arrow_lead = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                found_end.ok_or_else(|| {
+                    (
+                        tokens[item_kw_pos].span(),
+                        "unterminated function inside inline `mod` block".into(),
+                    )
+                })?
+            }
+            ModSubItemKind::Impl | ModSubItemKind::BracedNonFn => {
+                let mut cur = item_kw_pos;
+                let mut angle_depth: usize = 0;
+                let mut prev_arrow_lead = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) => {
+                            let ch = p.as_char();
+                            if ch == '<' {
+                                angle_depth += 1;
+                                prev_arrow_lead = false;
+                            } else if ch == '>' {
+                                if !prev_arrow_lead && angle_depth > 0 {
+                                    angle_depth -= 1;
+                                }
+                                prev_arrow_lead = false;
+                            } else {
+                                prev_arrow_lead =
+                                    (ch == '-' || ch == '=') && p.spacing() == Spacing::Joint;
+                            }
+                        }
+                        TokenTree::Group(g)
+                            if angle_depth == 0 && g.delimiter() == Delimiter::Brace =>
+                        {
+                            found_end = Some(cur + 1);
+                            break;
+                        }
+                        _ => {
+                            prev_arrow_lead = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                found_end.ok_or_else(|| {
+                    (
+                        tokens[item_kw_pos].span(),
+                        "unterminated braced item inside inline `mod` block".into(),
+                    )
+                })?
+            }
+            ModSubItemKind::Mod | ModSubItemKind::StructOrUnion => {
+                let mut cur = item_kw_pos;
+                let mut angle_depth: usize = 0;
+                let mut prev_arrow_lead = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) => {
+                            let ch = p.as_char();
+                            if ch == '<' {
+                                angle_depth += 1;
+                                prev_arrow_lead = false;
+                            } else if ch == '>' {
+                                if !prev_arrow_lead && angle_depth > 0 {
+                                    angle_depth -= 1;
+                                }
+                                prev_arrow_lead = false;
+                            } else if ch == ';' && angle_depth == 0 {
+                                found_end = Some(cur + 1);
+                                break;
+                            } else {
+                                prev_arrow_lead =
+                                    (ch == '-' || ch == '=') && p.spacing() == Spacing::Joint;
+                            }
+                        }
+                        TokenTree::Group(g)
+                            if angle_depth == 0 && g.delimiter() == Delimiter::Brace =>
+                        {
+                            found_end = Some(cur + 1);
+                            break;
+                        }
+                        _ => {
+                            prev_arrow_lead = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                found_end.ok_or_else(|| {
+                    (
+                        tokens[item_kw_pos].span(),
+                        "unterminated item inside inline `mod` block".into(),
+                    )
+                })?
+            }
+            ModSubItemKind::SemicolonItem => {
+                let mut cur = item_kw_pos;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    if matches!(&tokens[cur], TokenTree::Punct(p) if p.as_char() == ';') {
+                        found_end = Some(cur + 1);
+                        break;
+                    }
+                    cur += 1;
+                }
+                found_end.ok_or_else(|| {
+                    (
+                        tokens[item_kw_pos].span(),
+                        "unterminated item inside inline `mod` block".into(),
+                    )
+                })?
+            }
+            ModSubItemKind::MacroCall => {
+                let mut cur = item_kw_pos;
+                let mut saw_bang = false;
+                let mut found_end = None;
+                while cur < tokens.len() {
+                    match &tokens[cur] {
+                        TokenTree::Punct(p) if p.as_char() == '!' => {
+                            saw_bang = true;
+                        }
+                        TokenTree::Ident(_) if saw_bang => {
+                            // `macro_rules! name { ... }`
+                        }
+                        TokenTree::Group(g) if saw_bang => {
+                            if g.delimiter() == Delimiter::Brace {
+                                found_end = Some(cur + 1);
+                                break;
+                            }
+                            if matches!(
+                                tokens.get(cur + 1),
+                                Some(TokenTree::Punct(p)) if p.as_char() == ';'
+                            ) {
+                                found_end = Some(cur + 2);
+                                break;
+                            }
+                            saw_bang = false;
+                        }
+                        TokenTree::Punct(p) if p.as_char() == ';' => {
+                            found_end = Some(cur + 1);
+                            break;
+                        }
+                        _ => {
+                            saw_bang = false;
+                        }
+                    }
+                    cur += 1;
+                }
+                found_end.ok_or_else(|| {
+                    (
+                        tokens[item_kw_pos].span(),
+                        "unterminated macro item inside inline `mod` block".into(),
+                    )
+                })?
+            }
+        };
+        items.push((start, end, kind));
+        pos = end;
+    }
+    Ok(items)
+}
+
+fn inject_mod_marker(
+    tokens: &[TokenTree],
+    after_outer_attrs: usize,
+    payload: &str,
+    allow_empty: bool,
+) -> (TokenStream, usize) {
+    let mut attr_idx = 0;
+    while attr_idx + 1 < after_outer_attrs {
+        if let TokenTree::Group(bracket) = &tokens[attr_idx + 1] {
+            if let Err((span, msg)) = inspect_inline_attr(bracket) {
+                return (compile_error_at(span, &msg), 0);
+            }
+        }
+        attr_idx += 2;
+    }
+
+    let last_idx = tokens.len() - 1;
+    let body_group = match &tokens[last_idx] {
+        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => g,
+        TokenTree::Punct(p) if p.as_char() == ';' => {
+            return (
+                compile_error_at(
+                    p.span(),
+                    "lyra attributes cannot be applied to out-of-line module declarations (`mod name;`); annotate an inline `mod name { ... }` block or individual items inside the module file",
+                ),
+                0,
+            );
+        }
+        other => {
+            return (
+                compile_error_at(
+                    other.span(),
+                    "lyra attributes require an inline `mod name { ... }` block",
+                ),
+                0,
+            );
+        }
+    };
+
+    let body_tokens: Vec<TokenTree> = body_group.stream().into_iter().collect();
+    let mut inner_end = 0;
+    while inner_end + 2 < body_tokens.len() {
+        let is_hash = matches!(&body_tokens[inner_end], TokenTree::Punct(p) if p.as_char() == '#');
+        let is_bang =
+            matches!(&body_tokens[inner_end + 1], TokenTree::Punct(p) if p.as_char() == '!');
+        let is_bracket = matches!(
+            &body_tokens[inner_end + 2],
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket
+        );
+        if is_hash && is_bang && is_bracket {
+            inner_end += 3;
+        } else {
+            break;
+        }
+    }
+
+    let sub_items = match split_mod_items(&body_tokens[inner_end..]) {
+        Ok(items) => items,
+        Err((span, msg)) => return (compile_error_at(span, &msg), 0),
+    };
+
+    let mut fn_count = 0usize;
+    let mut new_body = TokenStream::new();
+    new_body.extend(body_tokens[..inner_end].iter().cloned());
+    let rest = &body_tokens[inner_end..];
+    for (start, end, kind) in sub_items {
+        let slice = &rest[start..end];
+        match kind {
+            ModSubItemKind::Fn => {
+                fn_count += 1;
+                let item_attrs_end = scan_outer_attrs_end(slice);
+                if method_has_conflicting_lyra_attr(slice, item_attrs_end, payload) {
+                    new_body.extend(slice.iter().cloned());
+                } else {
+                    new_body.extend(inject_fn_marker(slice, item_attrs_end, payload));
+                }
+            }
+            ModSubItemKind::Impl => {
+                let item_attrs_end = scan_outer_attrs_end(slice);
+                if method_has_conflicting_lyra_attr(slice, item_attrs_end, payload) {
+                    new_body.extend(slice.iter().cloned());
+                } else {
+                    let (ts, count) = inject_impl_marker(slice, item_attrs_end, payload, true);
+                    fn_count += count;
+                    new_body.extend(ts);
+                }
+            }
+            ModSubItemKind::Mod => {
+                let item_attrs_end = scan_outer_attrs_end(slice);
+                if matches!(
+                    slice.last(),
+                    Some(TokenTree::Punct(p)) if p.as_char() == ';'
+                ) {
+                    return (
+                        compile_error_at(
+                            slice.last().unwrap().span(),
+                            "lyra attributes cannot propagate into out-of-line module declarations (`mod name;`); annotate an inline `mod name { ... }` block or individual items inside the module file",
+                        ),
+                        0,
+                    );
+                }
+                if method_has_conflicting_lyra_attr(slice, item_attrs_end, payload) {
+                    new_body.extend(slice.iter().cloned());
+                } else {
+                    let (ts, count) = inject_mod_marker(slice, item_attrs_end, payload, true);
+                    fn_count += count;
+                    new_body.extend(ts);
+                }
+            }
+            ModSubItemKind::StructOrUnion
+            | ModSubItemKind::BracedNonFn
+            | ModSubItemKind::SemicolonItem
+            | ModSubItemKind::MacroCall => {
+                new_body.extend(slice.iter().cloned());
+            }
+        }
+    }
+
+    if fn_count == 0 && !allow_empty {
+        return (
+            compile_error_at(
+                body_group.span(),
+                "lyra attributes on inline `mod` blocks require at least one function or method definition",
+            ),
+            0,
+        );
+    }
+
+    let mut rebuilt_body = Group::new(Delimiter::Brace, new_body);
+    rebuilt_body.set_span(body_group.span());
+
+    let mut output = TokenStream::new();
+    output.extend(tokens[..last_idx].iter().cloned());
+    output.extend(std::iter::once(TokenTree::Group(rebuilt_body)));
+    (output, fn_count)
 }
 
 fn inject_fn_marker(tokens: &[TokenTree], after_outer_attrs: usize, payload: &str) -> TokenStream {
@@ -1149,14 +1645,14 @@ fn inject_fn_marker(tokens: &[TokenTree], after_outer_attrs: usize, payload: &st
                 _ => {
                     return compile_error_at(
                         id.span(),
-                        "lyra attributes can only be applied to function definitions or `impl` blocks",
+                        "lyra attributes can only be applied to function definitions, `impl` blocks, or inline `mod { ... }` blocks",
                     );
                 }
             },
             other => {
                 return compile_error_at(
                     other.span(),
-                    "lyra attributes can only be applied to function definitions or `impl` blocks",
+                    "lyra attributes can only be applied to function definitions, `impl` blocks, or inline `mod { ... }` blocks",
                 );
             }
         }
@@ -1165,7 +1661,7 @@ fn inject_fn_marker(tokens: &[TokenTree], after_outer_attrs: usize, payload: &st
     if !found_fn {
         return compile_error_at(
             tokens[after_outer_attrs.min(tokens.len() - 1)].span(),
-            "lyra attributes can only be applied to function definitions or `impl` blocks",
+            "lyra attributes can only be applied to function definitions, `impl` blocks, or inline `mod { ... }` blocks",
         );
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hakai Offensive Security.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native Windows x86_64-pc-windows-gnullvm (UCRT) Rust executable smoke qualification."""
+"""Native Windows x86_64-pc-windows-gnullvm (UCRT) Rust executable & cdylib smoke qualification."""
 
 import argparse
 import json
@@ -25,12 +25,15 @@ PROFILES: dict[str, list[str]] = {
 }
 
 
-def verify_gnullvm_ucrt_pe_readobj(text: str) -> dict:
-    """Validate llvm-readobj output proves an AMD64 PE importing Windows UCRT."""
+def verify_gnullvm_ucrt_pe_readobj(text: str, *, expect_dll: bool = False) -> dict:
+    """Validate llvm-readobj output proves an AMD64 PE (EXE or DLL) importing Windows UCRT."""
     if not re.search(r"Format:\s+COFF-x86-64\b", text):
         raise RuntimeError("PE output is not COFF-x86-64")
     if not re.search(r"Machine:\s+IMAGE_FILE_MACHINE_AMD64\b", text):
         raise RuntimeError("PE output is not IMAGE_FILE_MACHINE_AMD64")
+    is_dll = bool(re.search(r"IMAGE_FILE_DLL\b", text))
+    if expect_dll and not is_dll:
+        raise RuntimeError("Expected IMAGE_FILE_DLL characteristic on cdylib PE output")
     imports = sorted(set(re.findall(r"^\s*Name:\s+([^\s]+)$", text, re.MULTILINE)))
     lower = [dll.lower() for dll in imports]
     if not any(d == "kernel32.dll" for d in lower):
@@ -45,7 +48,58 @@ def verify_gnullvm_ucrt_pe_readobj(text: str) -> dict:
         raise RuntimeError(
             f"x86_64-pc-windows-gnullvm binary unexpectedly imports MSVCRT/VCRUNTIME: {forbidden}"
         )
-    return {"format": "COFF-x86-64", "machine": "IMAGE_FILE_MACHINE_AMD64", "imports": imports}
+    return {
+        "format": "COFF-x86-64",
+        "machine": "IMAGE_FILE_MACHINE_AMD64",
+        "is_dll": is_dll,
+        "imports": imports,
+    }
+
+
+DLL_GREETING_CANARY = b"lyra-dll: secret message that must be decrypted at DLL_PROCESS_ATTACH time"
+
+
+def probe_gnullvm_cdylib(dll_path: Path, *, cwd: Path, env: dict[str, str]) -> dict:
+    """Load and exercise tests/test_dll_project exports in an isolated subprocess."""
+    probe_code = (
+        "import ctypes, json, sys\n"
+        "dll = ctypes.CDLL(sys.argv[1])\n"
+        "dll.add.argtypes = [ctypes.c_int32, ctypes.c_int32]\n"
+        "dll.add.restype = ctypes.c_int32\n"
+        "dll.magic.restype = ctypes.c_uint32\n"
+        "dll.greeting.restype = ctypes.c_char_p\n"
+        "dll.greeting_len.restype = ctypes.c_size_t\n"
+        "dll.global_store.argtypes = [ctypes.c_uint64]\n"
+        "dll.global_load.restype = ctypes.c_uint64\n"
+        "dll.float_add_f64.argtypes = [ctypes.c_double, ctypes.c_double]\n"
+        "dll.float_add_f64.restype = ctypes.c_double\n"
+        "dll.global_store(0x1122334455667788)\n"
+        "res = {\n"
+        "  'add_mid': dll.add(40, 2),\n"
+        "  'add_hi': dll.add(90, 50),\n"
+        "  'add_lo': dll.add(-90, -50),\n"
+        "  'magic': dll.magic(),\n"
+        "  'greeting': dll.greeting().decode('utf-8'),\n"
+        "  'greeting_len': dll.greeting_len(),\n"
+        "  'global': dll.global_load(),\n"
+        "  'fadd': dll.float_add_f64(1.25, 2.5),\n"
+        "}\n"
+        "print(json.dumps(res))\n"
+    )
+    proc = run_cmd([sys.executable, "-c", probe_code, str(dll_path)], cwd=cwd, env=env, timeout=60)
+    data = json.loads(proc.stdout.strip())
+    if (
+        data["add_mid"] != 42
+        or data["add_hi"] != 40
+        or data["add_lo"] != -40
+        or data["magic"] != 0xDEADBEEF
+        or data["greeting"] != DLL_GREETING_CANARY.decode("ascii")
+        or data["greeting_len"] != 75
+        or data["global"] != 0x1122334455667788
+        or data["fadd"] != 3.75
+    ):
+        raise RuntimeError(f"gnullvm cdylib oracle mismatch: {data}")
+    return data
 
 
 def parse_coverage_rows(output: str) -> list[dict]:
@@ -212,6 +266,57 @@ def run_suite(
             }
 
         record(f"gnullvm-rust/{profile_name}", run_profile)
+
+    dll_src = ROOT / "tests" / "test_dll_project"
+    for profile_name in profiles:
+        flags = PROFILES[profile_name]
+
+        def run_cdylib_profile(pname=profile_name, pflags=flags):
+            pdir = output / f"rust-cdylib-{pname}"
+            proj = pdir / "project"
+            shutil.copytree(
+                dll_src, proj, ignore=shutil.ignore_patterns("target", ".git")
+            )
+            artifact = pdir / f"test_dll_project-{pname}.dll"
+            cmd: list[str | Path] = [
+                lyra,
+                "--project",
+                proj,
+                "--crate-type",
+                "cdylib",
+                "--target",
+                TARGET,
+                "--output",
+                artifact,
+                "--seed",
+                str(seed),
+                *pflags,
+            ]
+            proc = run_cmd(cmd, cwd=proj, env=env, timeout=300)
+            if not artifact.is_file():
+                raise RuntimeError(f"Expected cdylib output missing: {artifact}")
+            ro = run_cmd(
+                [llvm_readobj, "--file-headers", "--coff-imports", artifact],
+                env=env,
+                timeout=30,
+            )
+            pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout, expect_dll=True)
+            cov = parse_coverage_rows((proc.stdout or "") + "\n" + (proc.stderr or ""))
+            total_xf = sum(int(r.get("transformed", 0)) for r in cov)
+            if pname != "no-passes" and total_xf == 0:
+                raise RuntimeError(f"cdylib/{pname}: expected transformed > 0: {cov}")
+            if pname != "no-passes" and DLL_GREETING_CANARY in artifact.read_bytes():
+                raise RuntimeError(f"cdylib/{pname}: greeting canary remained plaintext in DLL bytes")
+            oracle = probe_gnullvm_cdylib(artifact, cwd=pdir, env=env)
+            shutil.rmtree(proj / "target", ignore_errors=True)
+            return {
+                "pe": pe_info,
+                "size_bytes": artifact.stat().st_size,
+                "coverage_transformed_total": total_xf,
+                "oracle": oracle,
+            }
+
+        record(f"gnullvm-rust-cdylib/{profile_name}", run_cdylib_profile)
 
     return report
 

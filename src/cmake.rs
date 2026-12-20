@@ -178,7 +178,7 @@ fn build_launcher(
     Ok(parts.join(";"))
 }
 
-fn serialize_profile(passes: &PassOptions, seed: u64) -> Result<String> {
+pub(crate) fn serialize_profile(passes: &PassOptions, seed: u64) -> Result<String> {
     let overrides = passes.export_overrides();
     let needs_v2 = passes.vm_max_functions.is_some() || !overrides.is_empty();
     let doc = GeneratedProfile {

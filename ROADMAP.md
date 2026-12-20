@@ -3727,6 +3727,72 @@ establishes source-reuse clearance for external files.
     keeps EH functions native. `@__lyra_vm_divrem128` uses a 128-iteration
     bit-by-bit loop optimized for portability and zero libcalls rather than
     high-throughput division.
+- **Tier 46 (shipped) — `lyra compile-commands` driver, expanded `lyra-macros` /
+  `include/lyra.h`, idempotent dual-crate publish, `lyra doctor` header check,
+  and Windows `gnullvm` `cdylib` smoke:**
+  - *Implementation (`src/compile_commands.rs`, `src/main.rs`, `src/inspect.rs`,
+    `src/cmake.rs`, `src/clang.rs`, `src/annotations.rs`, `src/ir.rs`,
+    `src/doctor.rs`, `crates/lyra-macros/`, `include/lyra.h`,
+    `scripts/package_release.py`, `scripts/test_package_release.py`,
+    `.github/workflows/release.yml`, `scripts/clang_smoke.py`,
+    `scripts/gnullvm_rust_smoke.py`, `scripts/test_gnullvm_rust_smoke.py`,
+    `README.md`, `AGENTS.md`, `docs/annotations.md`, `docs/frontends.md`,
+    `docs/cross-compiling.md`):*
+    1. **Dual-crate crates.io publish & expanded Rust/C/C++ source annotations:**
+       Added `read_macros_metadata`, `validate_version_parity`, and
+       `is_crate_version_published` in `scripts/package_release.py` and wired
+       idempotent `lyra-macros` + `lyra-ir` publishing into
+       `.github/workflows/release.yml` (skips cleanly when
+       `CARGO_REGISTRY_TOKEN` is unset or a version is already published).
+       Expanded `crates/lyra-macros` with `#[lyra::string_stack]`,
+       `#[lyra::array_encode]` (`basic`/`indexed`, `strict`), and container-level
+       inline `mod name { ... }` propagation (recursing into inner functions,
+       `impl` blocks, and nested inline modules while honoring per-item
+       `#[lyra::no_obfuscate]` and rejecting out-of-line `mod name;` / empty
+       inline modules). Added matching `LYRA_STRING_STACK*` and
+       `LYRA_ARRAY_ENCODE*` macros in `include/lyra.h`. Fixed strict-annotation
+       enforcement in `src/annotations.rs` + `src/ir.rs` so non-VM strict
+       annotations layered on top of `--preset balanced-vm` only enforce VM or
+       flattening when explicitly requested by the annotation itself.
+    2. **Build-system `compile_commands.json` execution driver (`lyra compile-commands`):**
+       Added `src/compile_commands.rs` replaying multi-TU C/C++ compilation
+       databases (Meson, Bazel, Bear, Ninja, CMake) through `lyra cc` with
+       `--output-dir` / `--in-place`, `--filter`, bounded parallel `--jobs`
+       (`1..=32`), `--dry-run`, `--json`, POSIX `-o` and MSVC `clang-cl` `/Fo`
+       rewriting, duplicate basename disambiguation, alias/collision protection,
+       and explicit skipping of non-C/C++ entries (e.g. `.S`). Added an
+       end-to-end multi-TU C + C++ RAII/EH + `.S` case (`clang/compile-commands`)
+       to `scripts/clang_smoke.py`.
+    3. **Platform audit, `gnullvm` `cdylib` smoke, and `lyra doctor` header check:**
+       Extended `scripts/gnullvm_rust_smoke.py` to build and load
+       `tests/test_dll_project` as a `x86_64-pc-windows-gnullvm` UCRT `cdylib`
+       across `no-passes`, `balanced`, `balanced-vm`, and `vm-hardened`,
+       verifying `IMAGE_FILE_MACHINE_AMD64` + `IMAGE_FILE_DLL` headers, UCRT
+       imports without `msvcrt.dll`/`VCRUNTIME*`, plaintext canary absence, and
+       isolated `ctypes` export parity. Added `c_annotation_header` discovery
+       for `include/lyra.h` in `src/doctor.rs`. Audited upstream LLVM 23.1.6
+       Windows ARM64 availability (`clang+llvm-23.1.6-aarch64-pc-windows-msvc.tar.xz`
+       is published upstream, while native `windows-11-arm` CI qualification
+       remains deferred honestly pending runner availability).
+  - *Verification (macOS ARM64, prepared LLVM 23.1.6 schema-4 SDK, Rust
+    1.100.1):*
+    - `cargo fmt --all -- --check` and `crates/lyra-macros` fmt: PASS.
+    - `cargo test --manifest-path crates/lyra-macros/Cargo.toml`: **2/2 PASS**
+      (compile-pass + compile-fail for `string_stack`, `array_encode`, inline
+      `mod`, and out-of-line `mod name;` rejection).
+    - `cargo test --release --locked --bins`: **490/490 PASS** (`464 + 7 + 19`).
+    - `python3 -m unittest discover -s scripts -p 'test_*.py'`: **191/191 PASS**
+      (1 skipped).
+    - `lyra doctor --require-rust --require-lto`: `Status: ready (9 passed, 0 warnings, 0 failed)`.
+    - `python3 scripts/clang_smoke.py --smoke`: **25/25 PASS**, including
+      `clang/compile-commands` (multi-TU C + C++ RAII/EH + `.S` skip +
+      plain-object canary control + zero canary leak + exact native oracle).
+  - *Evidence limits:* `lyra compile-commands` replays compilation units only
+    (linking remains a separate step) and uses Lyra's prepared Clang 23.1.6
+    driver rather than GCC or MSVC `cl.exe`. Windows `gnullvm` `cdylib`
+    execution is qualified natively on Windows x86-64 CI (`gnullvm_rust_smoke.py`
+    unit tests run on all hosts). Windows ARM64 remains unqualified pending
+    native runner access.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

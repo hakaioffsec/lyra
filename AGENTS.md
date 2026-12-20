@@ -20,10 +20,11 @@ programs against LLM-led analysis while preserving practical performance.
 ## Project map
 
 - `src/main.rs`: public mode dispatch and Cargo orchestration.
-- `src/doctor.rs`: `lyra doctor` environment, sibling-binary, schema-4 SDK receipt, full-LTO LLD, and Rust toolchain diagnostics.
+- `src/doctor.rs`: `lyra doctor` environment, sibling-binary, schema-4 SDK receipt, full-LTO LLD, `include/lyra.h` discovery, and Rust toolchain diagnostics.
 - `src/inspect.rs`: `lyra inspect` IR, single-TU Clang, project-wide Cargo (`--project`), and `compile_commands.json` (`--compile-commands`) linkage-name, loop/EH/VM eligibility, cost/skip-reason inspection, and unified validated starter v2 profile generation.
+- `src/compile_commands.rs`: `lyra compile-commands` bounded parallel multi-TU `compile_commands.json` replay driver (`--output-dir` / `--in-place`, `--filter`, `--jobs`, `--dry-run`, `--json`) routing C/C++ entries through `lyra cc`.
 - `src/ir.rs`: shared pass options/pipeline and verified public textual-IR processing.
-- `src/annotations.rs`, `src/annotations.cpp`, `crates/lyra-macros/`, `include/lyra.h`: zero-trace source-level function annotation extraction/scrubbing, zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate (`#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, pass shorthands), C/C++ `lyra.h` macros, forced VM prioritization, and `--strict-annotations`.
+- `src/annotations.rs`, `src/annotations.cpp`, `crates/lyra-macros/`, `include/lyra.h`: zero-trace source-level function, `impl`-block, and inline-`mod` annotation extraction/scrubbing, zero-dependency `MIT OR Apache-2.0` Rust proc-macro crate (`#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, `#[lyra::string_stack]`, `#[lyra::array_encode]`, pass shorthands), C/C++ `lyra.h` macros, forced VM prioritization, and `--strict-annotations`.
 - `src/profile.rs`, `src/selection.rs`, `src/argument_codec.rs`: bounded pass profiles, temporary function/data exclusions and lossless internal option transport.
 - `src/clang.rs`: pinned Clang compiler/linker launcher and backend-option translation.
 - `src/workdir.rs`: private, owned staging directories for IR and compiler outputs.
@@ -152,11 +153,12 @@ On native x86-64 Windows, install pinned LLVM-MinGW 23.1.6 (`20261117`) via
 Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. Both providers
 must be genuine LLVM-MinGW 23.1.6 installations; the prepared Lyra SDK still
 supplies Clang and patched code generation. Native Windows CI enforces all six
-C/C++ suites plus Rust `x86_64-pc-windows-gnullvm` UCRT executable smoke
+C/C++ suites plus Rust `x86_64-pc-windows-gnullvm` UCRT executable and `cdylib` smoke
 (`python scripts/gnullvm_rust_smoke.py --lyra <lyra.exe> --mingw-prefix <ucrt-prefix> --output <new-dir>`,
-verifying `COFF-x86-64` / `IMAGE_FILE_MACHINE_AMD64` PE headers, UCRT imports
-without `msvcrt.dll`/`VCRUNTIME*`, and native oracle parity across `no-passes`,
-`balanced`, `balanced-vm`, and `vm-hardened`) on every PR. Use a new absolute
+verifying `COFF-x86-64` / `IMAGE_FILE_MACHINE_AMD64` PE headers, `IMAGE_FILE_DLL`
+on `cdylib`, UCRT imports without `msvcrt.dll`/`VCRUNTIME*`, and native oracle
+and `ctypes` export parity across `no-passes`, `balanced`, `balanced-vm`, and
+`vm-hardened`) on every PR. Use a new absolute
 output directory for each invocation. `scripts/clang_smoke.py` accepts the same
 paired options.
 

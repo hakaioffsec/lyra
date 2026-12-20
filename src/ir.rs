@@ -1444,8 +1444,8 @@ fn apply_layered_pipeline(
         active_annotated.push(ActiveAnnotated {
             fn_ref,
             name: ann.name.clone(),
-            requested_vm: resolved.virtualize,
-            requested_flatten: resolved.control_flow_flatten,
+            requested_vm: ann.explicitly_requests_virtualize(),
+            requested_flatten: ann.explicitly_requests_flatten(),
             strict: ann.strict || passes.strict_annotations,
             ineligible_before_passes: obfuscator::util::should_skip_function(&function),
         });

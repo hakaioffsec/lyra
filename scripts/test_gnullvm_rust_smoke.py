@@ -35,7 +35,18 @@ class GnullvmRustSmokeTests(unittest.TestCase):
         info = grs.verify_gnullvm_ucrt_pe_readobj(UCRT_PE_SAMPLE)
         self.assertEqual(info["format"], "COFF-x86-64")
         self.assertEqual(info["machine"], "IMAGE_FILE_MACHINE_AMD64")
+        self.assertFalse(info["is_dll"])
         self.assertIn("KERNEL32.dll", info["imports"])
+
+    def test_enforces_dll_characteristic_for_cdylib(self):
+        with self.assertRaisesRegex(RuntimeError, "IMAGE_FILE_DLL"):
+            grs.verify_gnullvm_ucrt_pe_readobj(UCRT_PE_SAMPLE, expect_dll=True)
+        dll_sample = UCRT_PE_SAMPLE.replace(
+            "ImageFileHeader {\n",
+            "ImageFileHeader {\n  Characteristics [\n    IMAGE_FILE_DLL (0x2000)\n  ]\n",
+        )
+        info = grs.verify_gnullvm_ucrt_pe_readobj(dll_sample, expect_dll=True)
+        self.assertTrue(info["is_dll"])
 
     def test_accepts_ucrtbase_dll(self):
         alt = UCRT_PE_SAMPLE.replace("api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll")

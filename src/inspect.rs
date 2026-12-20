@@ -853,16 +853,18 @@ fn collect_cargo_project_ir(
 // ===========================================================================
 
 #[derive(Debug, Deserialize)]
-struct CompileCommandEntry {
-    directory: String,
-    file: String,
+pub(crate) struct CompileCommandEntry {
+    pub(crate) directory: String,
+    pub(crate) file: String,
     #[serde(default)]
-    arguments: Option<Vec<String>>,
+    pub(crate) output: Option<String>,
     #[serde(default)]
-    command: Option<String>,
+    pub(crate) arguments: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) command: Option<String>,
 }
 
-fn is_c_or_cxx_source_file(path: &Path) -> bool {
+pub(crate) fn is_c_or_cxx_source_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -954,13 +956,13 @@ fn split_compile_command_for_platform(command: &str, windows_mode: bool) -> Resu
     Ok(tokens)
 }
 
-fn split_compile_command(command: &str) -> Result<Vec<String>> {
+pub(crate) fn split_compile_command(command: &str) -> Result<Vec<String>> {
     split_compile_command_for_platform(command, cfg!(windows))
 }
 
 /// If a compilation database was generated with `lyra cmake` (`lyra cc ... -- <driver> ...`),
 /// unwrap the `lyra cc` launcher prefix to expose the underlying compiler command.
-fn unwrap_lyra_cc_launcher(tokens: &[String]) -> Vec<String> {
+pub(crate) fn unwrap_lyra_cc_launcher(tokens: &[String]) -> Vec<String> {
     if tokens.len() >= 4 {
         let prog_stem = Path::new(&tokens[0])
             .file_stem()
@@ -978,7 +980,7 @@ fn unwrap_lyra_cc_launcher(tokens: &[String]) -> Vec<String> {
     tokens.to_vec()
 }
 
-fn read_compile_database(db_path: &Path) -> Result<Vec<CompileCommandEntry>> {
+pub(crate) fn read_compile_database(db_path: &Path) -> Result<Vec<CompileCommandEntry>> {
     let meta = fs::metadata(db_path)
         .with_context(|| format!("stat compile database {}", db_path.display()))?;
     ensure!(

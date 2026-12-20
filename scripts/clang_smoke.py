@@ -524,6 +524,165 @@ class ClangSuite:
                     "hidden response rejection failed outside the import policy")
             require(output.read_bytes() == sentinel, "hidden response rejection changed output")
 
+    def compile_commands(self, directory):
+        src_dir = directory / "src"
+        plain_dir = directory / "plain_objs"
+        obf_dir = directory / "obf_objs"
+        src_dir.mkdir(parents=True)
+        plain_dir.mkdir(parents=True)
+
+        c_src = src_dir / "vault_c.c"
+        cpp_src = src_dir / "driver_cpp.cpp"
+        asm_src = src_dir / "ignored.S"
+        canary = "LYRA_COMPDB_STACK_CANARY_8F3A1C9E"
+        c_src.write_text(
+            '#include <stdint.h>\n'
+            '#include <string.h>\n'
+            '#include "lyra.h"\n\n'
+            'static const uint32_t kTable[4] = {0x13579bdfu, 0x2468ace0u, 0x55aa33ccu, 0xf0e1d2c3u};\n'
+            f'static const char kCanary[] = "{canary}";\n\n'
+            'LYRA_ARRAY_ENCODE LYRA_VM_STRICT\n'
+            'uint32_t compdb_mix(uint32_t x, uint32_t idx) {\n'
+            '    uint32_t v = kTable[idx & 3u];\n'
+            '    return ((x ^ v) * 0x45d9f3bu) + (v >> 3);\n'
+            '}\n\n'
+            'LYRA_STRING_STACK_STRICT\n'
+            'int compdb_canary_match(const char *probe) {\n'
+            '    return strcmp(probe, kCanary) == 0 ? 1 : 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        cpp_src.write_text(
+            '#include <cstdint>\n'
+            '#include <cstdio>\n'
+            '#include "lyra.h"\n\n'
+            'extern "C" uint32_t compdb_mix(uint32_t x, uint32_t idx);\n'
+            'extern "C" int compdb_canary_match(const char *probe);\n\n'
+            'static int g_dtor_sum = 0;\n'
+            'struct Guard {\n'
+            '    int tag;\n'
+            '    explicit Guard(int t) : tag(t) {}\n'
+            '    ~Guard() { g_dtor_sum += tag; }\n'
+            '};\n\n'
+            '__attribute__((noinline))\n'
+            'static uint32_t maybe_throw(uint32_t x) {\n'
+            '    if (x == 99u) throw 77;\n'
+            '    return compdb_mix(x, x & 3u);\n'
+            '}\n\n'
+            'LYRA_VM\n'
+            'static uint32_t raii_wrapper(uint32_t x) {\n'
+            '    Guard g(13);\n'
+            '    return maybe_throw(x) ^ 0x5a5au;\n'
+            '}\n\n'
+            'int main(int argc, char **argv) {\n'
+            '    (void)argv;\n'
+            '    uint32_t a = raii_wrapper(7u);\n'
+            '    uint32_t caught = 0u;\n'
+            '    try {\n'
+            '        caught = raii_wrapper(99u);\n'
+            '    } catch (int code) {\n'
+            '        caught = static_cast<uint32_t>(code + 1000);\n'
+            '    }\n'
+            '    char buf[40] = "LYRA_COMPDB_STACK_CANARY_8F3A1C9E";\n'
+            '    buf[0] = static_cast<char>(buf[0] + (argc - 1));\n'
+            '    int m1 = compdb_canary_match(buf);\n'
+            '    buf[0] = \'X\';\n'
+            '    int m0 = compdb_canary_match(buf);\n'
+            '    std::printf("%u:%u:%d:%d:%d\\n", a, caught, m1, m0, g_dtor_sum);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        asm_src.write_text(".text\n", encoding="utf-8")
+
+        inc_dir = ROOT / "include"
+        obj_ext = ".obj" if self.msvc else ".o"
+        plain_c_obj = plain_dir / ("vault_c" + obj_ext)
+        plain_cpp_obj = plain_dir / ("driver_cpp" + obj_ext)
+        if self.msvc:
+            c_cmd = [str(self.driver), "/O2", "/MD", "/c", f"/I{inc_dir}", str(c_src), f"/Fo{plain_c_obj}"]
+            cpp_cmd = [str(self.cxx), "/O2", "/MD", "/EHsc", "/c", f"/I{inc_dir}", str(cpp_src), f"/Fo{plain_cpp_obj}"]
+            link_base = [self.cxx, "/MD"]
+        else:
+            extra = (list(self.runner.clang_toolchain.flags)
+                     if self.runner.clang_toolchain is not None
+                     else (["--target=" + self.compiler_target] if self.compiler_target else []))
+            if self.sdk:
+                extra = [*extra, "-isysroot", self.sdk]
+            c_cmd = [str(self.driver), *extra, "-O2", "-c", f"-I{inc_dir}", str(c_src), "-o", str(plain_c_obj)]
+            cpp_cmd = [str(self.cxx), *extra, "-O2", "-std=c++17", "-c", f"-I{inc_dir}", str(cpp_src), "-o", str(plain_cpp_obj)]
+            link_base = [self.cxx, *extra]
+
+        db_path = directory / "compile_commands.json"
+        db_entries = [
+            {"directory": str(directory), "file": str(c_src), "arguments": c_cmd},
+            {"directory": str(directory), "file": str(cpp_src), "arguments": cpp_cmd},
+            {"directory": str(directory), "file": str(asm_src), "arguments": [str(self.driver), "-c", str(asm_src), "-o", str(plain_dir / ("ignored" + obj_ext))]},
+        ]
+        db_path.write_text(json.dumps(db_entries, indent=2) + "\n", encoding="utf-8")
+
+        # 1. Build plain baseline directly.
+        self.run(directory, "plain-c", c_cmd)
+        self.run(directory, "plain-cpp", cpp_cmd)
+        plain_c_bytes = plain_c_obj.read_bytes()
+        require(canary.encode("ascii") in plain_c_bytes,
+                "plain C object control missing expected stack-string canary")
+        plain_exe = directory / ("plain" + EXE)
+        if self.msvc:
+            self.run(directory, "plain-link", [*link_base, str(plain_c_obj), str(plain_cpp_obj), f"/Fe:{plain_exe}"])
+        else:
+            self.run(directory, "plain-link", [*link_base, str(plain_c_obj), str(plain_cpp_obj), "-o", str(plain_exe)])
+        plain_out, _ = self.run(directory, "plain-run", [plain_exe], capture=True)
+
+        # 2. Replay through `lyra compile-commands` into a separate --output-dir with --jobs 2.
+        stdout, _ = self.run(
+            directory,
+            "lyra-compile-commands",
+            [
+                self.runner.lyra,
+                "compile-commands",
+                "--database",
+                str(db_path),
+                "--output-dir",
+                str(obf_dir),
+                "--preset",
+                "balanced-vm",
+                "--seed",
+                "46",
+                "--jobs",
+                "2",
+                "--strict-annotations",
+                "--json",
+            ],
+            capture=True,
+        )
+        report = json.loads(stdout.decode("utf-8"))
+        require(report["planned_units"] == 2 and report["succeeded_units"] == 2 and report["failed_units"] == 0,
+                f"unexpected compile-commands report: {report}")
+        require(any(s["reason"] == "non_c_cxx_source" for s in report["skipped_units"]),
+                f"expected non_c_cxx_source skip for .S entry: {report}")
+        require(plain_c_obj.read_bytes() == plain_c_bytes,
+                "lyra compile-commands --output-dir mutated original build objects")
+
+        obf_c_obj = obf_dir / ("vault_c" + obj_ext)
+        obf_cpp_obj = obf_dir / ("driver_cpp" + obj_ext)
+        require(obf_c_obj.is_file() and obf_cpp_obj.is_file(),
+                f"missing obfuscated objects in {obf_dir}")
+        obf_c_bytes = obf_c_obj.read_bytes()
+        require(b"lyra:" not in obf_c_bytes and b"lyra.attr:" not in obf_c_bytes,
+                "annotation marker leaked into obfuscated object")
+        require(canary.encode("ascii") not in obf_c_bytes,
+                "stack-encrypted string canary leaked in obfuscated object")
+
+        obf_exe = directory / ("obf" + EXE)
+        if self.msvc:
+            self.run(directory, "obf-link", [*link_base, str(obf_c_obj), str(obf_cpp_obj), f"/Fe:{obf_exe}"])
+        else:
+            self.run(directory, "obf-link", [*link_base, str(obf_c_obj), str(obf_cpp_obj), "-o", str(obf_exe)])
+        obf_out, _ = self.run(directory, "obf-run", [obf_exe], capture=True)
+        require(obf_out == plain_out,
+                f"compile-commands oracle mismatch: expected {plain_out!r}, got {obf_out!r}")
+
 
 def run_suite(runner, *, full=True):
     # Import here so ci_smoke can call this module without a circular module import.
@@ -568,6 +727,7 @@ def run_suite(runner, *, full=True):
         runner.case("clang/driver-contract", suite.manual)
         runner.case("clang/constructor-modes", suite.constructor_modes)
         runner.case("clang/mapped-import", suite.imports)
+        runner.case("clang/compile-commands", suite.compile_commands)
     finally:
         if old_error_mode is not None:
             set_error_mode(old_error_mode)

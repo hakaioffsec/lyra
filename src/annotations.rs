@@ -92,6 +92,30 @@ impl FunctionAnnotation {
                 || self.vm_max_functions.is_some())
     }
 
+    /// True only when this source annotation itself requests VM virtualization
+    /// (via `vm`, `pass=virtualize`, or an explicit VM-bearing preset), not
+    /// merely because an ambient CLI/profile base preset happens to enable VM.
+    pub(crate) fn explicitly_requests_virtualize(&self) -> bool {
+        self.forced_vm
+            || self.added_passes.iter().any(|p| p == "virtualize")
+            || self.replace_base_preset.is_some_and(|preset| {
+                PassOptions::from_preset_for_layer(preset).is_ok_and(|opts| opts.virtualize)
+            })
+    }
+
+    /// True only when this source annotation itself requests control-flow
+    /// flattening (via `flatten`, `pass=control-flow-flatten`, or an explicit
+    /// flattening preset).
+    pub(crate) fn explicitly_requests_flatten(&self) -> bool {
+        self.added_passes
+            .iter()
+            .any(|p| p == "control-flow-flatten")
+            || self.replace_base_preset.is_some_and(|preset| {
+                PassOptions::from_preset_for_layer(preset)
+                    .is_ok_and(|opts| opts.control_flow_flatten)
+            })
+    }
+
     /// Resolve effective per-function pass options relative to `base`.
     ///
     /// - Preset-replacing annotations (`preset=...`, `vm=hardened`, `vm=balanced`)
@@ -828,5 +852,55 @@ entry:
                 "forced_{i} must be virtualized"
             );
         }
+    }
+
+    #[test]
+    fn non_vm_strict_annotation_layered_on_balanced_vm_does_not_fail_on_ambient_vm_skip() {
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+@.str = private unnamed_addr constant [25 x i8] c"LYRA_STRICT_STACK_SECRET\00", align 1
+
+declare i32 @strcmp(ptr nocapture readonly, ptr nocapture readonly) nounwind
+
+define i32 @check_secret(ptr %p) noinline {
+entry:
+  tail call void asm sideeffect "/* lyra.attr:pass=string-enc,pass=string-stack,strict */", ""()
+  %c = call i32 @strcmp(ptr %p, ptr @.str)
+  ret i32 %c
+}
+
+define i32 @tiny_mba(i32 %x, i32 %y) noinline {
+entry:
+  tail call void asm sideeffect "/* lyra.attr:pass=mba-nonlinear,strict */", ""()
+  %a = add i32 %x, %y
+  ret i32 %a
+}
+"#;
+        let mut opts = PassOptions::default();
+        opts.preset = Some(Preset::BalancedVm);
+        opts.strict_annotations = true;
+        let out = run_ir(ir, opts)
+            .expect("strict non-VM annotations must not fail when ambient balanced-vm skips VM");
+        assert!(
+            !out.contains("LYRA_STRICT_STACK_SECRET"),
+            "plaintext secret must be stack-encrypted:\n{out}"
+        );
+        assert!(
+            out.contains("store volatile i8 0"),
+            "expected volatile stack wipe from string-stack:\n{out}"
+        );
+        let ctx = Context::create();
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let out_path = dir.path().join("layered.ll");
+        fs::write(&out_path, &out).unwrap();
+        let module = ir::load_verified_ir_module(&ctx, &out_path).unwrap();
+        let tiny = module.get_function("tiny_mba").unwrap();
+        assert!(
+            tiny.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                .is_none(),
+            "2-instruction tiny_mba should be skipped by ambient auto-VM without failing strict mba=nonlinear"
+        );
     }
 }
