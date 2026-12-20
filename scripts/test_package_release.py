@@ -128,6 +128,12 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("IEEE-754", notes_v05)
         self.assertIn("include/lyra.h", notes_v05)
         self.assertIn("SHA256SUMS.txt", notes_v05)
+        notes_v06 = pr.extract_release_notes("v0.6.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("lyra compile-commands", notes_v06)
+        self.assertIn("@__lyra_pf_memeq", notes_v06)
+        self.assertIn("@__lyra_vm_divrem128", notes_v06)
+        self.assertIn("cpp20_eh", notes_v06)
+        self.assertIn("SHA256SUMS.txt", notes_v06)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
