@@ -4,10 +4,90 @@ All notable changes to Lyra are documented here. Claims reflect measured
 behavior on qualified native Linux x86-64 (including static `x86_64` musl smoke),
 Linux ARM64 (including static `aarch64` musl smoke), macOS ARM64, and Windows
 x86-64 MSVC targets (plus CI-enforced Windows `gnullvm` UCRT Rust executable
-smoke and Windows GNU MSVCRT/UCRT Clang C/C++ suites); see [AGENTS.md](AGENTS.md)
+and `cdylib` smoke and Windows GNU MSVCRT/UCRT Clang C/C++ suites); see [AGENTS.md](AGENTS.md)
 and [ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
 
 ## Unreleased
+
+## v0.6.0 (2026-12-20)
+
+### White-Box & VM Boundary Hardening
+- **Zero-plaintext byte-slice equality folding (`@__lyra_pf_memeq`):** Extends
+  pre-string/pre-VM `lyra_constant_blind_memeq_module` to fold pure single-block
+  local 2-pointer constant-byte equality helpers (such as `rustc`'s unrolled
+  `slice_const_eq`) and inline vectorized/multi-load scalar constant-byte
+  AND/OR trees (`4..=56` contiguous bytes) directly into RSA-512
+  `@__lyra_pf_memeq` and erase the dead secret global, leaving zero plaintext
+  bytes in `.rodata`, `.text`, or stack. Also fixes `startupRoots` boundary
+  markers in `point_function.cpp` and `shuffle_layout.cpp`.
+- **Direct VM-to-local-callee lowering & masked FP register pools:** Keeps
+  direct local `Function*` callees un-escaped inside `--vm-opaque-dispatch`
+  so `--arg-encode` / `--arg-pack` and `--indirect-call` harden VM-to-local
+  helper boundaries while preserving `-g` `!dbg` verification. Moves VM
+  `float`/`double` register pools into rotated nonlinear/affine-masked integer
+  storage and nonce pools with tag checks and volatile exit wipes (preserving
+  bit-exact IEEE-754 `-0.0`, subnormals, and NaN payloads).
+
+### Real-World Corpus Coverage (EH, FP/8-Lane SLP Vectors & `i128` Div/Rem)
+- **EH-aware block outlining & opaque-dispatch VM:** Enables `--block-outline`
+  on pure entry-color blocks inside Itanium and Windows MSVC EH functions (via
+  LLVM `colorEHFunclets`, keeping EH pads native and clearing personality
+  functions on call-free helpers). Extends `--vm-opaque-dispatch`,
+  `lyra inspect`, and `--strict-annotations` to full Itanium C++ EH (`invoke`,
+  `landingpad` with `cleanup`/`catch`/`filter`, `llvm.eh.typeid.for`, and
+  `resume` with volatile pool wipe) plus Windows MSVC SEH terminal RAII cleanup
+  (`cleanuppad`/`cleanupret` using only entry static allocas/arguments/constants),
+  failing closed on legacy non-opaque `--virtualize`, MSVC `catchswitch`/`catchpad`,
+  and non-terminal `cleanupret`.
+- **FP & 8-lane integer SLP vectors plus zero-libcall `i128` div/rem:** Extends
+  closed small-vector VM scalarization to `2..=4`-lane `float`/`double` vectors
+  (including lane-wise FP intrinsics) and `2..=8`-lane `i8`/`i16` vectors. Adds
+  portable zero-libcall `@__lyra_vm_divrem128` (`udiv`/`sdiv`/`urem`/`srem` in
+  pure 64-bit arithmetic) so Linux, macOS, and Windows MSVC never emit
+  `__udivti3`/`__divti3` libcalls.
+
+### Ecosystem, Build Integration & Qualification
+- **`lyra compile-commands` multi-TU replay driver (`src/compile_commands.rs`):**
+  Replays C/C++ `compile_commands.json` databases (Meson, Bazel, Bear, Ninja,
+  CMake) through `lyra cc` with `--output-dir` / `--in-place`, `--filter`,
+  bounded parallel `--jobs` (`1..=32`), `--dry-run`, `--json`, POSIX `-o` and
+  MSVC `clang-cl` `/Fo` rewriting, duplicate basename disambiguation, and
+  explicit non-C/C++ skipping, qualified by a new multi-TU C + C++ RAII/EH
+  `clang/compile-commands` smoke test on all 4 platforms.
+- **Expanded `lyra-macros`, `include/lyra.h` & strict annotation scoping:**
+  Adds `#[lyra::string_stack]`, `#[lyra::array_encode]` (`basic`/`indexed`,
+  `strict`), and container-level inline `mod name { ... }` propagation (with
+  per-item `#[lyra::no_obfuscate]` opt-outs and compile-fail rejection of
+  out-of-line `mod name;` and empty inline modules) alongside `LYRA_STRING_STACK*`
+  and `LYRA_ARRAY_ENCODE*` in `include/lyra.h`. Scopes `--strict-annotations`
+  VM/flattening enforcement to annotations that explicitly request those passes.
+- **Idempotent dual-crate publish, `lyra doctor` header check & Windows `gnullvm` `cdylib` smoke:**
+  Wires idempotent `lyra-macros` + `lyra-ir` crates.io publishing with version
+  parity validation into `.github/workflows/release.yml`, adds `c_annotation_header`
+  (`include/lyra.h`) discovery to `lyra doctor`, and extends
+  `scripts/gnullvm_rust_smoke.py` (enforced on Windows CI) to qualify
+  `x86_64-pc-windows-gnullvm` UCRT `cdylib` builds (`IMAGE_FILE_DLL`, UCRT
+  imports without `msvcrt.dll`/`VCRUNTIME*`, plaintext canary absence, and
+  isolated `ctypes` export parity across all 4 production presets).
+
+### Held-Out Evaluations & Evidence Limits
+- **Suite v7 (`macro_rust`) & Suite v8 (`cpp20_eh`) blinded multi-model evaluations:**
+  On Suite v7 (`macro_rust`, Mach-O ARM64 `.dylib` + Ghidra 12.2 headless +
+  `python3`/`ctypes`/`unicorn`/`z3`/`lldb`, `<= 24` calls / `360s`, seed 42),
+  Tier 44 reduced `q_canary_label` recovery from `5/6` to `0/4` (`0/16` RE
+  secrets recovered across `openai-codex/gpt-6.2-sol` and `claude-opus-5-5`,
+  leaving only `q_oracle_hex`). On Suite v8 (`cpp20_eh`, 2-TU C++20 EH + masked
+  `double` + `<4 x float>` SLP + zero-libcall `i128` `/` `%` + `@__lyra_pf_memeq`,
+  compiled via `lyra compile-commands`), `plain` `5/5` (`4/4` RE) dropped under
+  `annotations-hardened` to **`1/5` (`0/4` RE)** across both `gpt-6.2-sol`
+  (`2.5x` tokens) and `claude-opus-5-5` (`2.4x` tokens, zero errors; `0/8` RE
+  secrets combined).
+- **Evidence limits:** Zero-plaintext folding targets contiguous constant
+  byte-slice equality checks (`4..=56` bytes), not arbitrary printed/heap
+  strings. Masked FP pools still unmask operands at native FP ALU sites inside
+  VM handlers. Windows MSVC `catchswitch`/`catchpad`, chained non-terminal
+  `cleanupret`, and Windows ARM64 (`aarch64-pc-windows-msvc`, pending native
+  runner access) remain outside qualified support.
 
 ## v0.5.0 (2026-12-19)
 
