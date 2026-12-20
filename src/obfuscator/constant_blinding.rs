@@ -57,9 +57,41 @@ struct Site<'ctx> {
     index: u32,
     literal: IntValue<'ctx>,
     bits: u64,
+    fn_order: usize,
     order: usize,
+    fn_rank: u8,
     tier: u8,
     entropy_score: u16,
+}
+
+/// Module-wide ranking for bounded constant-blinding selection (`MODULE_LIMIT`):
+/// - Genuine high-entropy user constants (tier 3) always beat structural masks,
+///   synthetic pass constants, and small/narrow literals anywhere in the module,
+///   distributing round-robin across functions if tier-3 sites themselves exceed
+///   `MODULE_LIMIT`.
+/// - Remaining budget across tiers 0..=2 is distributed round-robin across every
+///   eligible function (every function's rank-0 site before any function's
+///   rank-1 site, etc.), preferring higher tier/entropy within each round so
+///   early boilerplate or EH functions never starve later user functions.
+fn module_rank_key(s: &Site<'_>) -> (u8, u8, u16, Reverse<usize>, Reverse<usize>) {
+    if s.tier >= 3 {
+        (
+            3,
+            u8::MAX - s.fn_rank,
+            s.entropy_score,
+            Reverse(s.fn_order),
+            Reverse(s.order),
+        )
+    } else {
+        let tier_score = u16::from(s.tier) * 512 + s.entropy_score;
+        (
+            2,
+            u8::MAX - s.fn_rank,
+            tier_score,
+            Reverse(s.fn_order),
+            Reverse(s.order),
+        )
+    }
 }
 
 fn is_contiguous_ones(x: u64) -> bool {
@@ -388,8 +420,10 @@ fn transform<'ctx>(
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
-    let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
-    for function in module.get_functions() {
+    let module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
+    let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
+    let mut module_selected: Vec<Site<'ctx>> = Vec::new();
+    for (fn_order, function) in module.get_functions().enumerate() {
         let function_used = retained(function, marker);
         let exclusion = exclusions.reason_allowing_eh(function);
         let win_entry_blocks = if exclusion.is_none() {
@@ -400,10 +434,9 @@ fn transform<'ctx>(
         // Snapshot source-order operands before insertion, never the new decoder.
         // Capacity and length stay bounded even for enormous input functions,
         // prioritizing genuine high-entropy user constants over structural masks,
-        // synthetic pass coefficients, and small/narrow literals.
+        // synthetic pass coefficients, and small/narrow literals, then merging
+        // module-wide so early boilerplate functions cannot starve later ones.
         let func_cap = FUNCTION_LIMIT.saturating_sub(function_used);
-        let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
-        let remaining = func_cap.min(mod_cap);
         let mut selected: Vec<Site<'ctx>> = Vec::new();
         let mut eligible_count = 0usize;
         for block in function.get_basic_block_iter() {
@@ -460,7 +493,7 @@ fn transform<'ctx>(
                     let bits = literal
                         .get_zero_extended_constant()
                         .expect("supported ConstantInt width");
-                    if remaining > 0 {
+                    if func_cap > 0 && mod_cap > 0 {
                         let synthetic = instruction.get_metadata(mba_coeff_marker).is_some()
                             || instruction.get_metadata(arg_encode_marker).is_some();
                         let (tier, entropy_score) = literal_priority(width, bits, synthetic);
@@ -469,13 +502,15 @@ fn transform<'ctx>(
                             index,
                             literal,
                             bits,
+                            fn_order,
                             order,
+                            fn_rank: 0,
                             tier,
                             entropy_score,
                         };
-                        if selected.len() < remaining {
+                        if selected.len() < func_cap {
                             if selected.capacity() == 0 {
-                                selected.reserve_exact(remaining);
+                                selected.reserve_exact(func_cap);
                             }
                             selected.push(candidate);
                         } else if let Some((worst_idx, worst)) = selected
@@ -496,27 +531,53 @@ fn transform<'ctx>(
                 }
             }
         }
-        let mut sites = selected;
-        sites.sort_by_key(|site| site.order);
-        let skipped = eligible_count.saturating_sub(sites.len());
-        if skipped > 0 {
+        let fn_skipped = eligible_count.saturating_sub(selected.len());
+        if fn_skipped > 0 {
             if let Some(counts) = counts.as_deref_mut() {
-                if mod_cap <= func_cap {
-                    counts.skip("module_budget", skipped);
+                if mod_cap == 0 {
+                    counts.skip("module_budget", fn_skipped);
                 } else {
-                    counts.skip("function_budget", skipped);
+                    counts.skip("function_budget", fn_skipped);
                 }
             }
         }
-        for site in sites {
-            let decoded =
-                decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
-            assert!(site.instruction.set_operand(site.index, decoded));
-            transformed += 1;
-            if let Some(counts) = counts.as_deref_mut() {
-                counts.transformed += 1;
+        selected.sort_by(|a, b| {
+            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
+                a.tier,
+                a.entropy_score,
+                Reverse(a.order),
+            ))
+        });
+        for (rank, mut site) in selected.into_iter().enumerate() {
+            site.fn_rank = rank as u8;
+            if module_selected.len() < mod_cap {
+                if module_selected.capacity() == 0 {
+                    module_selected.reserve_exact(mod_cap);
+                }
+                module_selected.push(site);
+            } else {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.skip("module_budget", 1);
+                }
+                if let Some((worst_idx, worst)) = module_selected
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| module_rank_key(s))
+                {
+                    if module_rank_key(&site) > module_rank_key(worst) {
+                        module_selected[worst_idx] = site;
+                    }
+                }
             }
-            module_used += 1;
+        }
+    }
+    module_selected.sort_by_key(|site| (site.fn_order, site.order));
+    for site in module_selected {
+        let decoded = decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
+        assert!(site.instruction.set_operand(site.index, decoded));
+        transformed += 1;
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.transformed += 1;
         }
     }
     util::verify_module(module)?;
@@ -3105,5 +3166,56 @@ entry:
             .write_to_memory_buffer(&win_mod, FileType::Object)
             .expect("Windows MSVC EH module must lower to COFF x86-64 object");
         assert!(obj.as_slice().len() > 64);
+    }
+
+    #[test]
+    fn module_wide_selection_prevents_early_boilerplate_from_starving_late_functions() {
+        let context = Context::create();
+        let mut ir = String::new();
+        // 24 early functions with 8 small/synthetic constants each (192 > MODULE_LIMIT=128).
+        for f in 0..24 {
+            ir.push_str(&format!("define i32 @early_{f}(i32 %x) {{\n"));
+            let mut prev = "%x".to_string();
+            for n in 0..8 {
+                let next = format!("%v{n}");
+                let lit = 10 + n;
+                ir.push_str(&format!("  {next} = xor i32 {prev}, {lit}\n"));
+                prev = next;
+            }
+            ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        }
+        // Late user function with a genuine high-entropy constant (Tier 3).
+        ir.push_str(
+            "define i32 @late_secret(i32 %x) {\n\
+             %a = xor i32 %x, -1455048749\n\
+             %b = add i32 %a, 1513922161\n\
+             ret i32 %b\n\
+             }\n",
+        );
+        // Late witness function with only small constants (Tier 0), like lyra_dylib_witness.
+        ir.push_str(
+            "define i32 @late_witness(i32 %x) {\n\
+             %a = add i32 %x, 17\n\
+             %b = xor i32 %a, 90\n\
+             ret i32 %b\n\
+             }\n",
+        );
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let counts = run(&context, &mut module, 42);
+        assert_eq!(counts.transformed, MODULE_LIMIT);
+        let marker = context.get_kind_id(MARKER);
+        // Both late Tier-3 constants must be blinded.
+        let late_secret = module.get_function("late_secret").unwrap();
+        assert_eq!(retained(late_secret, marker), 2);
+        let secret_ir = late_secret.print_to_string().to_string();
+        assert!(!secret_ir.contains("-1455048749"), "{secret_ir}");
+        assert!(!secret_ir.contains("1513922161"), "{secret_ir}");
+        // Late Tier-0 witness must also receive fair round-robin budget (not starved to 0).
+        let late_witness = module.get_function("late_witness").unwrap();
+        assert_eq!(retained(late_witness, marker), 2);
+        // Budget accounting must remain exact: transformed + skips == eligible.
+        let skipped_total: usize = counts.skip_reasons.values().sum();
+        assert_eq!(counts.transformed + skipped_total, counts.eligible);
     }
 }

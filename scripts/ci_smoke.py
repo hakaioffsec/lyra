@@ -1682,7 +1682,7 @@ class Runner:
             for seed in ([0, 1, 42] if flags else [0]):
                 expected = {"block-outline": 5} if flags else {}
                 if "--indirect-call" in flags:
-                    expected["indirect-call"] = 4
+                    expected["indirect-call"] = 5
                 self.case(f"block-outlining/{profile}/seed-{seed}",
                           lambda directory: self.native_ir(directory, source, flags, seed,
                                                            expected))
