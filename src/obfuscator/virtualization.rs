@@ -5518,7 +5518,7 @@ attributes #0 = { nounwind memory(none) willreturn }
             "missing Boolean->Additive conversion"
         );
         assert!(
-            func_ir.contains("vm.a2b.c") && func_ir.contains("vm.a2b.gn"),
+            mod_ir.contains("vm.a2b.c") && mod_ir.contains("vm.a2b.gn"),
             "missing Kogge-Stone Additive->Boolean conversion"
         );
         assert!(
@@ -7039,7 +7039,7 @@ target triple = "x86_64-pc-windows-msvc"
 declare i32 @__CxxFrameHandler3(...)
 declare i32 @may_throw(i32)
 
-define i32 @unsupported_catchswitch_eh(i32 %x) personality ptr @__CxxFrameHandler3 {
+define i32 @unsupported_multiblock_catchpad_eh(i32 %x) personality ptr @__CxxFrameHandler3 {
 entry:
   %v = invoke i32 @may_throw(i32 %x)
        to label %ok unwind label %catch.dispatch
@@ -7050,6 +7050,11 @@ catch.dispatch:
   %cs = catchswitch within none [label %catch] unwind to caller
 catch:
   %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %c1, label %c2
+c1:
+  catchret from %cp to label %caught
+c2:
   catchret from %cp to label %caught
 caught:
   ret i32 -1
@@ -7132,7 +7137,9 @@ caught:
         )
         .unwrap();
         assert_eq!(bad_stats.functions, 0);
-        let bad_eh = bad_mod.get_function("unsupported_catchswitch_eh").unwrap();
+        let bad_eh = bad_mod
+            .get_function("unsupported_multiblock_catchpad_eh")
+            .unwrap();
         assert!(bad_eh
             .get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
             .is_none());
@@ -11426,10 +11433,13 @@ ret_loop:
                 fn_ir.contains("vm.aff.sel") && fn_ir.contains("vm.aff.sel.b"),
                 "expected additive-domain select shares:\n{fn_ir}"
             );
-            // Out-of-loop 64-bit A2B uses compact vm.a2b.loop instead of full 6-stage unroll.
+            // 64-bit A2B routes through shared fastcc `@__lyra_vm_a2b_64` (never duplicated inline).
+            let mod_ir = obf.print_to_string().to_string();
             assert!(
-                fn_ir.contains("vm.a2b.loop"),
-                "expected compact out-of-loop vm.a2b.loop:\n{fn_ir}"
+                fn_ir.contains("@__lyra_vm_a2b_64(")
+                    && mod_ir.contains("define internal fastcc i64 @__lyra_vm_a2b_64(")
+                    && fn_ir.contains("@__lyra_vm_read_"),
+                "expected shared fastcc @__lyra_vm_a2b_64 and @__lyra_vm_read_* helpers:\n{fn_ir}"
             );
 
             let obf_eng = obf
@@ -12169,9 +12179,11 @@ lpad:
             }
         }
 
-        // Windows x86_64 MSVC SEH: terminal RAII cleanuppad virtualizes and
-        // lowers to COFF x86-64 object code, while catchswitch / non-terminal
-        // cleanupret / non-alloca SSA capture all fail closed.
+        // Windows x86_64 MSVC SEH: terminal RAII cleanuppad, single-block
+        // catchswitch/catchpad/catchret (including typed catch, escaping catch
+        // defs, destination PHIs, and catchswitch unwinding to terminal cleanup)
+        // virtualize and lower cleanly to COFF x86-64 object code, while
+        // non-terminal cleanupret / non-alloca SSA capture fail closed.
         let msvc_ir = r#"
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -12180,6 +12192,7 @@ declare i32 @__CxxFrameHandler3(...)
 declare i32 @may_throw_win(i32)
 declare void @guard_init(ptr, i32)
 declare void @guard_drop(ptr)
+@rtti_int = external global i8
 
 define i32 @msvc_raii_cleanup(i32 %x, i32 %y) personality ptr @__CxxFrameHandler3 {
 entry:
@@ -12198,7 +12211,7 @@ ehcleanup:
   cleanupret from %cp unwind to caller
 }
 
-define i32 @reject_msvc_catchswitch(i32 %x) personality ptr @__CxxFrameHandler3 {
+define i32 @msvc_catchswitch_catch_all(i32 %x) personality ptr @__CxxFrameHandler3 {
 entry:
   %r = invoke i32 @may_throw_win(i32 %x)
        to label %ok unwind label %catch.dispatch
@@ -12212,6 +12225,55 @@ catch:
   catchret from %cp to label %caught
 caught:
   ret i32 -1
+}
+
+define i32 @msvc_typed_catch_phi_and_escape(i32 %x, i32 %y) personality ptr @__CxxFrameHandler3 {
+entry:
+  %code_slot = alloca i32, align 4
+  store i32 0, ptr %code_slot, align 4
+  %r = invoke i32 @may_throw_win(i32 %x)
+       to label %ok unwind label %catch.dispatch
+ok:
+  %ok_v = xor i32 %r, %y
+  br label %exit
+catch.dispatch:
+  %cs = catchswitch within none [label %catch_int] unwind to caller
+catch_int:
+  %cp = catchpad within %cs [ptr @rtti_int, i32 0, ptr %code_slot]
+  %code = load i32, ptr %code_slot, align 4
+  %tag = add i32 %code, 1000
+  catchret from %cp to label %caught_cont
+caught_cont:
+  %adj = xor i32 %tag, %y
+  br label %exit
+exit:
+  %ans = phi i32 [ %ok_v, %ok ], [ %adj, %caught_cont ]
+  %fin = add i32 %ans, 7
+  ret i32 %fin
+}
+
+define i32 @msvc_catchswitch_with_raii_cleanup(i32 %x) personality ptr @__CxxFrameHandler3 {
+entry:
+  %guard = alloca i64, align 8
+  call void @guard_init(ptr %guard, i32 %x)
+  %r = invoke i32 @may_throw_win(i32 %x)
+       to label %ok unwind label %catch.dispatch
+ok:
+  call void @guard_drop(ptr %guard)
+  br label %exit
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind label %ehcleanup
+catch:
+  %cp = catchpad within %cs [ptr @rtti_int, i32 0, ptr null]
+  call void @guard_drop(ptr %guard) [ "funclet"(token %cp) ]
+  catchret from %cp to label %exit
+ehcleanup:
+  %cl = cleanuppad within none []
+  call void @guard_drop(ptr %guard) [ "funclet"(token %cl) ]
+  cleanupret from %cl unwind to caller
+exit:
+  %ans = phi i32 [ %r, %ok ], [ 777, %catch ]
+  ret i32 %ans
 }
 
 define i32 @reject_msvc_nonterminal_cleanup(i32 %x) personality ptr @__CxxFrameHandler3 {
@@ -12260,7 +12322,7 @@ ehcleanup:
             8,
         )
         .unwrap();
-        assert_eq!(mst.functions, 1);
+        assert_eq!(mst.functions, 4);
         assert!(msvc.verify().is_ok());
         let raii_fn = msvc.get_function("msvc_raii_cleanup").unwrap();
         assert!(raii_fn
@@ -12271,11 +12333,24 @@ ehcleanup:
         assert!(raii_text.contains("vm.inv.cpad"));
         assert!(raii_text.contains("cleanuppad within none []"));
         assert!(raii_text.contains("cleanupret from"));
-        for bad in [
-            "reject_msvc_catchswitch",
-            "reject_msvc_nonterminal_cleanup",
-            "reject_msvc_ssa_capture",
+        for good in [
+            "msvc_catchswitch_catch_all",
+            "msvc_typed_catch_phi_and_escape",
+            "msvc_catchswitch_with_raii_cleanup",
         ] {
+            let f = msvc.get_function(good).unwrap();
+            assert!(
+                f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{good} must virtualize under MsvcEH"
+            );
+            let txt = f.print_to_string().to_string();
+            assert!(
+                txt.contains("vm.inv.csw") && txt.contains("vm.inv.cret"),
+                "{good} missing cloned catchswitch/catchret bridge:\n{txt}"
+            );
+        }
+        for bad in ["reject_msvc_nonterminal_cleanup", "reject_msvc_ssa_capture"] {
             assert!(
                 msvc.get_function(bad)
                     .unwrap()
@@ -12678,5 +12753,191 @@ do_srem:
                 "{triple} object must be non-empty"
             );
         }
+    }
+
+    #[test]
+    fn tier49_ctlz_divrem128_edge_cases_and_shared_vm_helpers_with_opaque_symbols() {
+        let ir = r#"
+define i128 @vm_divrem_edge(i128 %a, i128 %b, i32 %mode) nounwind {
+entry:
+  switch i32 %mode, label %srem_bb [
+    i32 0, label %udiv_bb
+    i32 1, label %urem_bb
+    i32 2, label %sdiv_bb
+  ]
+udiv_bb:
+  %q0 = udiv i128 %a, %b
+  ret i128 %q0
+urem_bb:
+  %r0 = urem i128 %a, %b
+  ret i128 %r0
+sdiv_bb:
+  %q1 = sdiv i128 %a, %b
+  ret i128 %q1
+srem_bb:
+  %r1 = srem i128 %a, %b
+  ret i128 %r1
+}
+
+define i64 @call_divrem_edge(i64 %alo, i64 %ahi, i64 %blo, i64 %bhi, i32 %mode, ptr %out_hi) nounwind "lyra.no_obfuscate" {
+entry:
+  %az = zext i64 %alo to i128
+  %ah = zext i64 %ahi to i128
+  %as = shl i128 %ah, 64
+  %a = or i128 %az, %as
+  %bz = zext i64 %blo to i128
+  %bh = zext i64 %bhi to i128
+  %bs = shl i128 %bh, 64
+  %b = or i128 %bz, %bs
+  %r = call i128 @vm_divrem_edge(i128 %a, i128 %b, i32 %mode)
+  %rlo = trunc i128 %r to i64
+  %rsh = lshr i128 %r, 64
+  %rhi = trunc i128 %rsh to i64
+  store i64 %rhi, ptr %out_hi, align 8
+  ret i64 %rlo
+}
+
+define i64 @vm_shared_a(i64 %x, i64 %y) nounwind {
+entry:
+  %a = add i64 %x, %y
+  %b = xor i64 %a, 305419896
+  %c = mul i64 %b, 2654435761
+  %d = add i64 %c, %x
+  %e = xor i64 %d, %y
+  ret i64 %e
+}
+
+define i64 @vm_shared_b(i64 %x, i64 %y) nounwind {
+entry:
+  %a = sub i64 %x, %y
+  %b = xor i64 %a, 19088743
+  %c = add i64 %b, %y
+  %d = mul i64 %c, 2246822519
+  %e = xor i64 %d, %x
+  ret i64 %e
+}
+"#;
+        let context = Context::create();
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(49),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 3);
+        obf.verify().unwrap();
+        let text = obf.print_to_string().to_string();
+        assert!(
+            text.contains("@llvm.ctlz.i64("),
+            "divrem128 must use hardware ctlz:\n{text}"
+        );
+        assert!(
+            !text.contains("__udivti3") && !text.contains("__divti3"),
+            "must emit zero libcalls"
+        );
+        // Shared helpers defined once per module and called across multiple VM functions.
+        assert_eq!(
+            text.matches("define internal fastcc { i64, i64 } @__lyra_vm_read_64(")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("define internal fastcc i64 @__lyra_vm_a2b_64(")
+                .count(),
+            1
+        );
+
+        // Execute exhaustive i128 division/remainder edge cases via MCJIT.
+        let eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type DivTrampoline = unsafe extern "C" fn(u64, u64, u64, u64, i32, *mut u64) -> u64;
+            let f = eng
+                .get_function::<DivTrampoline>("call_divrem_edge")
+                .unwrap();
+            let run_u = |a: u128, b: u128, mode: i32| -> u128 {
+                let mut hi = 0u64;
+                let lo = f.call(
+                    a as u64,
+                    (a >> 64) as u64,
+                    b as u64,
+                    (b >> 64) as u64,
+                    mode,
+                    &mut hi,
+                );
+                (u128::from(hi) << 64) | u128::from(lo)
+            };
+            let u_cases: &[(u128, u128)] = &[
+                (0, 1),
+                (0, u128::MAX),
+                (1, 1),
+                (42, 7),
+                (u64::MAX as u128, 3),
+                (u64::MAX as u128, u64::MAX as u128),
+                (1u128 << 64, 1),
+                (1u128 << 64, 1u128 << 64),
+                ((1u128 << 64) + 1, 3),
+                ((1u128 << 100) + 12345, (1u128 << 40) + 7),
+                (u128::MAX, 1),
+                (u128::MAX, 2),
+                (u128::MAX, u64::MAX as u128),
+                (u128::MAX, u128::MAX),
+                (u128::MAX - 1, u128::MAX),
+                (
+                    0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128,
+                    0x1_0000_0000_0000_0007u128,
+                ),
+            ];
+            for &(a, b) in u_cases {
+                assert_eq!(run_u(a, b, 0), a / b, "udiv({a:#x}, {b:#x})");
+                assert_eq!(run_u(a, b, 1), a % b, "urem({a:#x}, {b:#x})");
+            }
+            let s_cases: &[(i128, i128)] = &[
+                (0, -1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+                (i128::MIN, 1),
+                (i128::MIN, 2),
+                (i128::MIN, -3),
+                (i128::MAX, -7),
+                (i128::MIN, i128::MAX),
+                (i128::MAX, i128::MIN),
+                (-(1i128 << 90) - 99, (1i128 << 35) + 13),
+            ];
+            for &(a, b) in s_cases {
+                assert_eq!(
+                    run_u(a as u128, b as u128, 2) as i128,
+                    a / b,
+                    "sdiv({a:#x}, {b:#x})"
+                );
+                assert_eq!(
+                    run_u(a as u128, b as u128, 3) as i128,
+                    a % b,
+                    "srem({a:#x}, {b:#x})"
+                );
+            }
+        }
+
+        // Verify --opaque-symbols renames all newly shared VM runtime helpers cleanly.
+        super::super::opaque_symbols::apply(&context, &mut obf).unwrap();
+        obf.verify().unwrap();
+        let renamed = obf.print_to_string().to_string();
+        assert!(
+            !renamed.contains("__lyra_vm_read_")
+                && !renamed.contains("__lyra_vm_a2b_")
+                && !renamed.contains("__lyra_vm_divrem128"),
+            "opaque-symbols must rename shared VM helpers"
+        );
     }
 }

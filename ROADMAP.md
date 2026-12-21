@@ -3902,6 +3902,53 @@ establishes source-reuse clearance for external files.
   - *Verification:* Added unit, MCJIT, and cross-target `x86_64-pc-windows-msvc`
     COFF lowering regressions for all three pillars plus a bare string-literal
     canary in `scripts/clang_smoke.py::compile_commands`.
+- **Shipped Tier 49 (VM IR/code-size optimization, `ctlz`-accelerated
+  zero-libcall `i128` divrem, and Windows MSVC `catchswitch`/`catchpad` VM
+  parity):**
+  - *Shared cold-path VM helpers (`src/obfuscator/virtualization.cpp`):*
+    Outlined non-loop 32/64-bit Kogge-Stone Additive-to-Boolean conversions to
+    per-module `internal fastcc` `@__lyra_vm_a2b_{32,64}` and subsequent
+    non-loop 8/16/32/64-bit bijective register reads to per-module `internal
+    fastcc` `@__lyra_vm_read_{8,16,32,64}` (receiving a lazily-initialized
+    per-invocation key context alloca, zeroed via volatile inline memset on
+    normal return and `resume` paths), while keeping hot-loop handlers inline
+    and unrolled (`CurrentHandlerInLoop`) so hot-loop throughput stays flat.
+    All new helpers carry `lyra.runtime` and are cleanly renamed by
+    `--opaque-symbols`.
+  - *`ctlz`-accelerated zero-libcall `@__lyra_vm_divrem128`
+    (`src/obfuscator/virtualization.cpp`):* Added a division-by-zero guard,
+    native 64-bit hardware `udiv`/`urem` fast path when both unsigned operands
+    fit in 64 bits, `A < B` early exit, and hardware `llvm.ctlz.i64`
+    MSB alignment so general 128-bit restoring division runs only
+    `(lz(UB) - lz(UA)) + 1` iterations (`1..=128`) instead of always iterating
+    128 times, with zero `__udivti3`/`__divti3` libcalls.
+  - *Windows MSVC `catchswitch`/`catchpad`/`catchret` VM support
+    (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`,
+    `src/annotations.rs`, `src/inspect.rs`, `scripts/clang_smoke.py`,
+    `docs/passes.md`):* Extended `EhMode::MsvcEH` beyond terminal RAII
+    `cleanuppad` to single-block `catchswitch`/`catchpad`/`catchret` funclets
+    (catch-all, typed catch via entry-alloca RTTI object slots, escaping
+    catchpad local defs, destination PHIs, and `catchswitch` unwinding to a
+    terminal `cleanuppad`), spilling escaping catch defs to entry allocas and
+    resuming VM dispatch via an entry-color `catchret` bridge block while
+    failing closed on multi-block catchpads, non-terminal cleanup chains, and
+    non-alloca SSA capture.
+  - *Measured A/B impact vs Tier 48 (macOS ARM64, seed 42, 5-run medians):*
+    - Held-out suites (`preset-balanced-vm` / `preset-vm-hardened`):
+      `multitu` `.text` **`-10.1%` / `-10.3%`** (`-12.3%` / `-12.5%` insns,
+      runtime `-1.5%` / `+0.5%`); `cpp20_eh` `.text` **`-8.5%` / `-8.7%`**
+      (`-10.2%` / `-10.4%` insns, `1.07x` / `1.01x` vs no-pass); `coupled`
+      `.text` **`-9.6%` / `-11.1%`** (`-11.5%` / `-13.3%` insns); `protocol`
+      `.text` **`-9.0%` / `-8.3%`** (`-13.6%` / `-11.8%` insns, `-2.1%`
+      balanced-vm runtime).
+    - Virtualized `i128` divrem microbenchmark (`preset-vm-hardened`, 200k
+      calls, `-36.9%` added IR insns): 64-bit-fit `162.46 -> 94.14 ms`
+      (**`-42.1%`**, `1.73x`), mid-width 96/40-bit `162.20 -> 122.54 ms`
+      (**`-24.5%`**), wide 128/80-bit `162.93 -> 119.57 ms` (**`-26.6%`**),
+      zero libcalls and exact oracle parity.
+  - *Evidence limits:* Multi-block MSVC catchpads, `cleanupret` chaining into
+    `catchswitch` or another `cleanuppad`, and non-alloca SSA capture across
+    MSVC funclets remain outside the supported subset and fail closed.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

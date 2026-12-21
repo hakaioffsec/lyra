@@ -1362,6 +1362,11 @@ catch.dispatch:
   %cs = catchswitch within none [label %catch] unwind to caller
 catch:
   %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %c1, label %c2
+c1:
+  catchret from %cp to label %caught
+c2:
   catchret from %cp to label %caught
 caught:
   ret i32 -1
