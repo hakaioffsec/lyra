@@ -7039,7 +7039,7 @@ target triple = "x86_64-pc-windows-msvc"
 declare i32 @__CxxFrameHandler3(...)
 declare i32 @may_throw(i32)
 
-define i32 @unsupported_multiblock_catchpad_eh(i32 %x) personality ptr @__CxxFrameHandler3 {
+define i32 @unsupported_nested_msvc_eh(i32 %x) personality ptr @__CxxFrameHandler3 {
 entry:
   %v = invoke i32 @may_throw(i32 %x)
        to label %ok unwind label %catch.dispatch
@@ -7050,12 +7050,13 @@ catch.dispatch:
   %cs = catchswitch within none [label %catch] unwind to caller
 catch:
   %cp = catchpad within %cs [ptr null, i32 64, ptr null]
-  %c = icmp eq i32 %x, 0
-  br i1 %c, label %c1, label %c2
+  %v2 = invoke i32 @may_throw(i32 %x) [ "funclet"(token %cp) ]
+        to label %c1 unwind label %nested.cleanup
 c1:
   catchret from %cp to label %caught
-c2:
-  catchret from %cp to label %caught
+nested.cleanup:
+  %ncl = cleanuppad within %cp []
+  cleanupret from %ncl unwind to caller
 caught:
   ret i32 -1
 }
@@ -7137,9 +7138,7 @@ caught:
         )
         .unwrap();
         assert_eq!(bad_stats.functions, 0);
-        let bad_eh = bad_mod
-            .get_function("unsupported_multiblock_catchpad_eh")
-            .unwrap();
+        let bad_eh = bad_mod.get_function("unsupported_nested_msvc_eh").unwrap();
         assert!(bad_eh
             .get_string_attribute(inkwell::attributes::AttributeLoc::Function, "lyra.vm")
             .is_none());
@@ -12276,22 +12275,88 @@ exit:
   ret i32 %ans
 }
 
-define i32 @reject_msvc_nonterminal_cleanup(i32 %x) personality ptr @__CxxFrameHandler3 {
+define i32 @msvc_chained_cleanup(i32 %x) personality ptr @__CxxFrameHandler3 {
 entry:
-  %guard = alloca i64, align 8
+  %guard1 = alloca i64, align 8
+  %guard2 = alloca i64, align 8
+  call void @guard_init(ptr %guard1, i32 %x)
+  call void @guard_init(ptr %guard2, i32 %x)
   %r = invoke i32 @may_throw_win(i32 %x)
        to label %ok unwind label %eh1
 ok:
+  call void @guard_drop(ptr %guard2)
+  call void @guard_drop(ptr %guard1)
   %out = add i32 %r, 1
   ret i32 %out
 eh1:
   %cp1 = cleanuppad within none []
-  call void @guard_drop(ptr %guard) [ "funclet"(token %cp1) ]
+  call void @guard_drop(ptr %guard2) [ "funclet"(token %cp1) ]
   cleanupret from %cp1 unwind label %eh2
 eh2:
   %cp2 = cleanuppad within none []
-  call void @guard_drop(ptr %guard) [ "funclet"(token %cp2) ]
+  call void @guard_drop(ptr %guard1) [ "funclet"(token %cp2) ]
   cleanupret from %cp2 unwind to caller
+}
+
+define i32 @msvc_multiblock_catch_and_chained_cleanup_to_catch(i32 %x, i32 %y) personality ptr @__CxxFrameHandler3 {
+entry:
+  %guard = alloca i64, align 8
+  %code_slot = alloca i32, align 4
+  store i32 0, ptr %code_slot, align 4
+  call void @guard_init(ptr %guard, i32 %x)
+  %r = invoke i32 @may_throw_win(i32 %x)
+       to label %ok unwind label %ehcleanup
+ok:
+  call void @guard_drop(ptr %guard)
+  %okv = xor i32 %r, %y
+  br label %exit
+ehcleanup:
+  %cl = cleanuppad within none []
+  call void @guard_drop(ptr %guard) [ "funclet"(token %cl) ]
+  cleanupret from %cl unwind label %catch.dispatch
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr @rtti_int, i32 0, ptr %code_slot]
+  %code = load i32, ptr %code_slot, align 4
+  %is_odd = and i32 %code, 1
+  %cmp = icmp ne i32 %is_odd, 0
+  br i1 %cmp, label %catch_odd, label %catch_even
+catch_odd:
+  %odd_v = add i32 %code, 111
+  catchret from %cp to label %exit
+catch_even:
+  %even_v = xor i32 %code, 222
+  catchret from %cp to label %caught_even
+caught_even:
+  %adj = add i32 %even_v, %y
+  br label %exit
+exit:
+  %ans = phi i32 [ %okv, %ok ], [ %odd_v, %catch_odd ], [ %adj, %caught_even ]
+  %fin = add i32 %ans, 9
+  ret i32 %fin
+}
+
+define i32 @reject_msvc_nested_funclet(i32 %x) personality ptr @__CxxFrameHandler3 {
+entry:
+  %r = invoke i32 @may_throw_win(i32 %x)
+       to label %ok unwind label %catch.dispatch
+ok:
+  %out = add i32 %r, 1
+  ret i32 %out
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  %r2 = invoke i32 @may_throw_win(i32 %x) [ "funclet"(token %cp) ]
+        to label %c_ok unwind label %nested_cl
+c_ok:
+  catchret from %cp to label %exit
+nested_cl:
+  %ncl = cleanuppad within %cp []
+  cleanupret from %ncl unwind to caller
+exit:
+  ret i32 -1
 }
 
 define i32 @reject_msvc_ssa_capture(i32 %x) personality ptr @__CxxFrameHandler3 {
@@ -12322,21 +12387,27 @@ ehcleanup:
             8,
         )
         .unwrap();
-        assert_eq!(mst.functions, 4);
+        assert_eq!(mst.functions, 6);
         assert!(msvc.verify().is_ok());
-        let raii_fn = msvc.get_function("msvc_raii_cleanup").unwrap();
-        assert!(raii_fn
-            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
-            .is_some());
-        let raii_text = raii_fn.print_to_string().to_string();
-        assert!(raii_text.contains("vm.invoke"));
-        assert!(raii_text.contains("vm.inv.cpad"));
-        assert!(raii_text.contains("cleanuppad within none []"));
-        assert!(raii_text.contains("cleanupret from"));
+        for raii_name in ["msvc_raii_cleanup", "msvc_chained_cleanup"] {
+            let raii_fn = msvc.get_function(raii_name).unwrap();
+            assert!(
+                raii_fn
+                    .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                    .is_some(),
+                "{raii_name} must virtualize under MsvcEH"
+            );
+            let raii_text = raii_fn.print_to_string().to_string();
+            assert!(raii_text.contains("vm.invoke"));
+            assert!(raii_text.contains("vm.inv.cpad"));
+            assert!(raii_text.contains("cleanuppad within none []"));
+            assert!(raii_text.contains("cleanupret from"));
+        }
         for good in [
             "msvc_catchswitch_catch_all",
             "msvc_typed_catch_phi_and_escape",
             "msvc_catchswitch_with_raii_cleanup",
+            "msvc_multiblock_catch_and_chained_cleanup_to_catch",
         ] {
             let f = msvc.get_function(good).unwrap();
             assert!(
@@ -12350,7 +12421,16 @@ ehcleanup:
                 "{good} missing cloned catchswitch/catchret bridge:\n{txt}"
             );
         }
-        for bad in ["reject_msvc_nonterminal_cleanup", "reject_msvc_ssa_capture"] {
+        let mb_txt = msvc
+            .get_function("msvc_multiblock_catch_and_chained_cleanup_to_catch")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            mb_txt.contains("vm.inv.cblk") && mb_txt.contains("cleanupret from"),
+            "multi-block catchpad + chained cleanupret missing cloned blocks:\n{mb_txt}"
+        );
+        for bad in ["reject_msvc_nested_funclet", "reject_msvc_ssa_capture"] {
             assert!(
                 msvc.get_function(bad)
                     .unwrap()
@@ -12855,6 +12935,21 @@ entry:
                 .count(),
             1
         );
+        assert!(
+            text.matches("define internal fastcc { i64, i64 } @__lyra_vm_write_64(")
+                .count()
+                == 1
+                || text
+                    .matches("define internal fastcc { i64, i64 } @__lyra_vm_write_32(")
+                    .count()
+                    == 1,
+            "expected unified shared cold @__lyra_vm_write_* helper"
+        );
+        assert!(
+            text.contains("define internal fastcc i64 @__lyra_vm_tag_64(")
+                || text.contains("define internal fastcc i64 @__lyra_vm_tag_32("),
+            "expected shared @__lyra_vm_tag_* helper"
+        );
 
         // Execute exhaustive i128 division/remainder edge cases via MCJIT.
         let eng = obf
@@ -12936,6 +13031,8 @@ entry:
         assert!(
             !renamed.contains("__lyra_vm_read_")
                 && !renamed.contains("__lyra_vm_a2b_")
+                && !renamed.contains("__lyra_vm_write_")
+                && !renamed.contains("__lyra_vm_tag_")
                 && !renamed.contains("__lyra_vm_divrem128"),
             "opaque-symbols must rename shared VM helpers"
         );

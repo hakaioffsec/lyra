@@ -36,9 +36,10 @@ are supported transparently, alongside closed `2..=4`-lane `float`/`double` and
 `udiv`/`sdiv`/`urem`/`srem` via internal `@__lyra_vm_divrem128`, Itanium
 exception handling (`invoke`, `landingpad` with `cleanup`/`catch`/`filter`,
 `llvm.eh.typeid.for`, and `resume` with volatile pool wipe), and Windows MSVC
-SEH (`invoke` unwinding to terminal RAII `cleanuppad`/`cleanupret` or
-single-block `catchswitch`/`catchpad`/`catchret` handlers using only entry
-static allocas/arguments/constants).
+SEH (`invoke` unwinding to single- or multi-block terminal or acyclic chained
+`cleanuppad`/`cleanupret` regions and single- or multi-block
+`catchswitch`/`catchpad`/`catchret` handlers using only entry static
+allocas/arguments/constants).
 Extended/quad FP (`half`/`fp128`), variadic FP call arguments, wide/ABI/scalable
 SIMD vectors, variadic function definitions, `i128` external calls,
 multi-block/nested MSVC `catchpad`s, non-terminal `cleanupret`, and unsafe
@@ -4069,6 +4070,61 @@ establishes source-reuse clearance for external files.
     do not promise universal resistance against unbounded white-box human or
     automated deobfuscation, nor do synthetic corpus timings generalize
     directly to arbitrary multi-crate applications.
+- **Shipped Tier 52 (VM resistance-to-cost round 2 — unified cold write & tag
+  helpers, `ConstantFP` pooling, loop `SuperDag` 3-output fusion, and multi-block
+  Windows MSVC `catchpad` / chained `cleanupret` VM parity):**
+  - *Shared cold-path write/init, tag, and A2B outlining
+    (`src/obfuscator/virtualization.cpp`):*
+    - Added unified per-module `internal fastcc` `argMemOnly` cold register
+      write/init helpers (`@__lyra_vm_write_{8,16,32,64}`, renamed by
+      `--opaque-symbols`) backed by lazily-allocated per-pool stack descriptors
+      `WriteCtx` (volatile-wiped on normal return and `resume` paths), routing
+      cold init/write sites (`Initialize`, `InlineConstants`, cold
+      `InlineMaskedStore`, cold `Copy2`/`Copy3`, `CatchRet` bridges, and
+      non-first cold-only `CommitTarget`s) through the shared helper while
+      keeping hot-loop writers (`CommitTarget::HasLoopWriter`) and `vm.cinit.loop`
+      inline for zero loop-call overhead.
+    - Pooled masked `ConstantFP` (`float`/`double`) constants into
+      `PooledConstInits` alongside `ConstantInt` (cutting `v9_slp_float4_mix`
+      `.text` by `-29.0%`).
+    - Added compact per-module `internal fastcc` `argMemOnly`
+      `@__lyra_vm_tag_{8,16,32,64}` helpers for cold periodic `vm.tag.chk` and
+      secondary integrity scans while keeping `SharedRetTagBB` inline; reused
+      `@__lyra_vm_a2b_{32,64}` inside cold-only `vm.commit.add.*` blocks.
+    - Raised loop-block `SuperDag` output cap (`MaxOutputs`) from `2` to `3`
+      within the existing 8-word bytecode record budget (`MaxWordsAvail = 7`).
+  - *Multi-block Windows MSVC `catchpad` & chained `cleanupret` VM parity
+    (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`,
+    `src/annotations.rs`, `src/inspect.rs`, `scripts/clang_smoke.py`,
+    `docs/passes.md`, `docs/annotations.md`):*
+    - Extended `EhMode::MsvcEH` (`MsvcEhLayout`) from single-block catchpads and
+      terminal cleanups to bounded multi-block `catchpad` funclets (`<= 16`
+      blocks, internal branches/switches/PHIs, `DominatorTree`-validated
+      escaping-def spilling across multiple `catchret` bridges) and bounded
+      acyclic chained `cleanuppad`/`cleanupret` regions (`<= 8` blocks, depth
+      `<= 8`, chaining into outer `cleanuppad` or `catchswitch`).
+    - Pre-VM normalization passes (`ifConvertPureDiamonds`, `needsPreNormalization`,
+      `scalarizeSmallFixedVectors`, `scalarizeInternalI128`,
+      `scalarizeFlatAggregates`) and `Plan` skip all MSVC non-entry funclet
+      blocks cleanly; nested funclets (`within %parent_pad`) and non-alloca SSA
+      capture remain fail-closed.
+  - *Measured A/B impact vs v0.7.0 (macOS ARM64, seed 42, 5-run medians):*
+    - `v9_hybrid` (`annotations-only` / `annotations-hardened`): `.text`
+      **`-5.1%` / `-5.0%`** (`-6.3%` / `-6.2%` insns), runtime `+1.0%` / `+0.9%`.
+    - `cpp20_eh` (`annotations-only` / `annotations-hardened`): `.text`
+      **`-3.3%` / `-3.2%`** (`-4.1%` / `-4.0%` insns), runtime `-0.3%` / `+1.3%`.
+    - `multitu` (`preset-balanced-vm` / `preset-vm-hardened`): `.text`
+      **`-3.2%` / `-5.0%`** (`-4.0%` / `-6.2%` insns), runtime **`-1.0%` / `-1.8%`**.
+    - `coupled` (`preset-balanced-vm` / `preset-vm-hardened`): `.text`
+      **`-5.1%` / `-5.7%`** (`-6.2%` / `-6.8%` insns), runtime `+2.9%` / `-0.1%`.
+    - `protocol` (`preset-balanced-vm` / `preset-vm-hardened`): `.text`
+      **`-2.7%` / `-4.2%`** (`-4.2%` / `-6.2%` insns), runtime `-0.6%` / `+0.6%`.
+  - *Evidence limits:* Nested MSVC funclets (`cleanuppad`/`catchswitch` within a
+    parent funclet pad) and non-alloca SSA capture from entry-color blocks into
+    MSVC funclets remain unsupported and fail closed. Native Windows MSVC
+    execution of multi-block `catch` + chained RAII destructors is qualified on
+    Windows x86-64 CI via `scripts/clang_smoke.py::compile_commands` alongside
+    cross-target COFF x86-64 lowering unit tests.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

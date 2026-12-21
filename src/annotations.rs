@@ -702,12 +702,12 @@ catch.dispatch:
   %cs = catchswitch within none [label %catch] unwind to caller
 catch:
   %cp = catchpad within %cs [ptr null, i32 64, ptr null]
-  %c = icmp eq i32 %x, 0
-  br i1 %c, label %c1, label %c2
+  invoke void @may_throw() [ "funclet"(token %cp) ] to label %c1 unwind label %nested.cleanup
 c1:
   catchret from %cp to label %caught
-c2:
-  catchret from %cp to label %caught
+nested.cleanup:
+  %ncl = cleanuppad within %cp []
+  cleanupret from %ncl unwind to caller
 caught:
   ret i32 -1
 }}
