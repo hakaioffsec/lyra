@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use super::coverage::{self, Counts};
 use super::{seed, util};
 
+pub(crate) const MARKER: &str = "lyra.flatten";
+
 const MAX_FUNCTIONS: usize = 4;
 const REASONS: [&str; 13] = [
     "unsafe_function",
@@ -181,7 +183,7 @@ fn transform_with_all_options(
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
         }
-        let skip = if util::should_skip_function(&function) {
+        let skip = if util::should_skip_function_allowing_eh(&function) {
             Some("function_exclusion")
         } else if total.functions == MAX_FUNCTIONS {
             Some("module_budget")
@@ -1203,6 +1205,224 @@ mod tests {
                     assert_eq!(o.call(n, s), p.call(n, s));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier53_flattens_unused_personality_and_itanium_eh_while_keeping_msvc_eh_fail_closed() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @llvm.eh.typeid.for.p0(ptr)
+            @ti_int = external constant ptr
+
+            define i32 @safe_step(i32 %x) noinline {
+                %r = mul i32 %x, 3
+                ret i32 %r
+            }
+
+            define i32 @unused_personality(i32 %x) personality ptr @__gxx_personality_v0 {
+            entry:
+                %c = icmp sgt i32 %x, 0
+                br i1 %c, label %yes, label %no
+            yes:
+                %a = add i32 %x, 5
+                br label %join
+            no:
+                %b = xor i32 %x, 9
+                br label %join
+            join:
+                %r = phi i32 [ %a, %yes ], [ %b, %no ]
+                ret i32 %r
+            }
+
+            define i32 @itanium_eh_flat(i32 %x, i1 %flag) personality ptr @__gxx_personality_v0 {
+            entry:
+                %e = invoke i32 @safe_step(i32 %x) to label %branch unwind label %lpad
+            branch:
+                br i1 %flag, label %yes, label %no
+            yes:
+                %y = invoke i32 @safe_step(i32 %e) to label %join unwind label %lpad
+            no:
+                %n = add i32 %e, 7
+                br label %join
+            join:
+                %r = phi i32 [ %y, %yes ], [ %n, %no ]
+                ret i32 %r
+            lpad:
+                %lp = landingpad { ptr, i32 }
+                        cleanup
+                        catch ptr @ti_int
+                %sel = extractvalue { ptr, i32 } %lp, 1
+                %tid = call i32 @llvm.eh.typeid.for.p0(ptr @ti_int)
+                %hit = icmp eq i32 %sel, %tid
+                br i1 %hit, label %caught, label %rethrow
+            caught:
+                ret i32 -1
+            rethrow:
+                resume { ptr, i32 } %lp
+            }
+
+            define i32 @msvc_eh_fail_closed(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke i32 @safe_step(i32 %x) to label %ok unwind label %cs
+            ok:
+                %c = icmp sgt i32 %v, 0
+                br i1 %c, label %p, label %q
+            p:
+                br label %end
+            q:
+                br label %end
+            end:
+                %r = phi i32 [ %v, %p ], [ 1, %q ], [ -1, %cp ]
+                ret i32 %r
+            cs:
+                %sw = catchswitch within none [label %cp] unwind to caller
+            cp:
+                %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+                catchret from %pad to label %end
+            }
+        "#;
+        let context = Context::create();
+        for (keyed, distributed) in [(false, false), (true, false), (true, true)] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let msvc_before = module
+                .get_function("msvc_eh_fail_closed")
+                .unwrap()
+                .print_to_string();
+            let mut counts = Counts::default();
+            let stats = transform_with_all_options(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                keyed,
+                distributed,
+                Some(&mut counts),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                stats.functions, 2,
+                "keyed={keyed} distributed={distributed}"
+            );
+            assert_eq!(
+                module
+                    .get_function("msvc_eh_fail_closed")
+                    .unwrap()
+                    .print_to_string(),
+                msvc_before,
+                "Windows MSVC EH must stay fail-closed in control-flow-flatten"
+            );
+            module.verify().unwrap();
+            let itanium_ir = module
+                .get_function("itanium_eh_flat")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(itanium_ir.contains("lyra.flatten.invoke.cont"));
+            assert!(itanium_ir.contains("landingpad"));
+
+            // Remove Windows MSVC EH stub before Mach-O/ELF MCJIT execution.
+            unsafe {
+                llvm_sys::core::LLVMDeleteFunction(
+                    module
+                        .get_function("msvc_eh_fail_closed")
+                        .unwrap()
+                        .as_value_ref(),
+                );
+            }
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                let u = engine
+                    .get_function::<unsafe extern "C" fn(i32) -> i32>("unused_personality")
+                    .unwrap();
+                assert_eq!(u.call(4), 9);
+                assert_eq!(u.call(-2), -2 ^ 9);
+
+                let f = engine
+                    .get_function::<unsafe extern "C" fn(i32, bool) -> i32>("itanium_eh_flat")
+                    .unwrap();
+                for x in [-5, 0, 1, 7, 19] {
+                    assert_eq!(f.call(x, true), x * 9);
+                    assert_eq!(f.call(x, false), x * 3 + 7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tier53_flattens_with_lyra_value_barriers_while_rejecting_real_inline_asm() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i32 @with_barrier(i32 noundef %x, i1 %flag) {
+            entry:
+                %bar = call i32 asm "", "=r,0"(i32 %x) nounwind willreturn memory(none)
+                br i1 %flag, label %yes, label %no
+            yes:
+                %a = add i32 %bar, 13
+                br label %join
+            no:
+                %b = xor i32 %bar, 29
+                br label %join
+            join:
+                %r = phi i32 [ %a, %yes ], [ %b, %no ]
+                ret i32 %r
+            }
+
+            define i32 @with_real_asm(i32 noundef %x, i1 %flag) {
+            entry:
+                call void asm sideeffect "nop", ""()
+                br i1 %flag, label %yes, label %no
+            yes:
+                %a = add i32 %x, 13
+                br label %join
+            no:
+                %b = xor i32 %x, 29
+                br label %join
+            join:
+                %r = phi i32 [ %a, %yes ], [ %b, %no ]
+                ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let real_before = module
+            .get_function("with_real_asm")
+            .unwrap()
+            .print_to_string();
+        let mut counts = Counts::default();
+        let stats = transform_with_all_options(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            true,
+            true,
+            Some(&mut counts),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        assert_eq!(counts.skip_reasons.get("unsafe_function"), Some(&1));
+        assert_eq!(
+            module
+                .get_function("with_real_asm")
+                .unwrap()
+                .print_to_string(),
+            real_before
+        );
+        module.verify().unwrap();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(i32, bool) -> i32>("with_barrier")
+                .unwrap();
+            assert_eq!(f.call(100, true), 113);
+            assert_eq!(f.call(100, false), 100 ^ 29);
         }
     }
 }

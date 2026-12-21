@@ -40,6 +40,7 @@ constexpr unsigned kPfDynEqTableWords =
     41; // N[8], Ninv[1], OneM[8], G1M[8], G2M[8], GInv64M[8]
 constexpr unsigned kPfMinMemEqBytes = 4;
 constexpr unsigned kPfMaxMemEqBytes = 56;
+constexpr unsigned kPfMaxChainedMemEqBytes = 128;
 constexpr const char *kPfHelperName = "__lyra_pf_check";
 constexpr const char *kPfMemEqHelperName = "__lyra_pf_memeq";
 constexpr const char *kPfDynEqHelperName = "__lyra_pf_dyneq";

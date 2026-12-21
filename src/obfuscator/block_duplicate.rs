@@ -187,7 +187,7 @@ fn transform<'ctx>(
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += blocks;
         }
-        if util::should_skip_function(&function) {
+        if util::should_skip_function_allowing_eh(&function) {
             if let Some(counts) = counts.as_deref_mut() {
                 counts.skip("function_exclusion", blocks);
             }
@@ -493,6 +493,201 @@ mod tests {
                 assert_eq!(f.call(11, 6, true), exp_t);
                 assert_eq!(f.call(11, 6, false), exp_f);
             }
+        }
+    }
+
+    #[test]
+    fn tier53_duplicates_entry_color_merges_in_itanium_and_msvc_eh_functions() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let itanium_ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            define i64 @safe_op(i64 %x) noinline {
+                %r = add i64 %x, 9
+                ret i64 %r
+            }
+            define i64 @itanium_eh_dup(i64 noundef %x, i64 noundef %y, i1 %flag) personality ptr @__gxx_personality_v0 {
+            entry:
+                %base = invoke i64 @safe_op(i64 %x) to label %branch unwind label %lpad
+            branch:
+                br i1 %flag, label %left, label %right
+            left:
+                %lv = add i64 %base, 11
+                br label %merge
+            right:
+                %rv = xor i64 %y, 29
+                br label %merge
+            merge:
+                %p = phi i64 [ %lv, %left ], [ %rv, %right ]
+                %a = add i64 %p, %base
+                %b = xor i64 %a, %y
+                %c = mul i64 %b, 3
+                %d = add i64 %c, 17
+                ret i64 %d
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let context = Context::create();
+        let mut imod = parse(&context, itanium_ir);
+        util::set_native_test_target(&imod);
+        let summary = transform(&context, &mut imod, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(summary.blocks_duplicated, 1);
+        imod.verify().unwrap();
+        let eng = imod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = eng
+                .get_function::<unsafe extern "C" fn(i64, i64, bool) -> i64>("itanium_eh_dup")
+                .unwrap();
+            let base = 10_i64 + 9;
+            assert_eq!(f.call(10, 4, true), ((((base + 11) + base) ^ 4) * 3) + 17);
+            assert_eq!(f.call(10, 4, false), ((((4_i64 ^ 29) + base) ^ 4) * 3) + 17);
+        }
+
+        // Windows MSVC EH: entry-color merge duplicates; funclet merge stays untouched.
+        let msvc_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+            declare void @dtor(i64) nounwind
+            define i64 @msvc_eh_dup(i64 noundef %x, i64 noundef %y, i1 %flag) personality ptr @__CxxFrameHandler3 {
+            entry:
+                invoke void @may_throw() to label %branch unwind label %cs
+            branch:
+                br i1 %flag, label %left, label %right
+            left:
+                %lv = add i64 %x, 11
+                br label %merge
+            right:
+                %rv = xor i64 %y, 29
+                br label %merge
+            merge:
+                %p = phi i64 [ %lv, %left ], [ %rv, %right ]
+                %a = add i64 %p, %x
+                %b = xor i64 %a, %y
+                %c = mul i64 %b, 3
+                %d = add i64 %c, 17
+                ret i64 %d
+            cs:
+                %sw = catchswitch within none [label %cp] unwind to caller
+            cp:
+                %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+                br i1 %flag, label %fa, label %fb
+            fa:
+                br label %fmerge
+            fb:
+                br label %fmerge
+            fmerge:
+                %fp = phi i64 [ %x, %fa ], [ %y, %fb ]
+                %f0 = add i64 %fp, 1
+                %f1 = xor i64 %f0, 2
+                %f2 = mul i64 %f1, 5
+                call void @dtor(i64 %f2) [ "funclet"(token %pad) ]
+                catchret from %pad to label %after
+            after:
+                ret i64 0
+            }
+        "#;
+        util::init_llvm_test_targets();
+        let mut mmod = parse(&context, msvc_ir);
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        mmod.set_triple(&triple);
+        mmod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let summary = transform(&context, &mut mmod, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(summary.blocks_duplicated, 1);
+        mmod.verify().unwrap();
+        let mtext = mmod.print_to_string().to_string();
+        assert!(mtext.contains("merge.lyra.dup"), "{mtext}");
+        assert!(!mtext.contains("fmerge.lyra.dup"), "{mtext}");
+        assert!(
+            tm.write_to_memory_buffer(&mmod, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
+    }
+
+    #[test]
+    fn tier53_duplicates_with_lyra_value_barriers_while_rejecting_real_inline_asm() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i64 @dup_with_barrier(i64 noundef %x, i64 noundef %y, i1 %flag) {
+            entry:
+                %bx = call i64 asm "", "=r,0"(i64 %x) nounwind willreturn memory(none)
+                br i1 %flag, label %a, label %b
+            a:
+                %va = add i64 %bx, 31
+                br label %merge
+            b:
+                %vb = sub i64 %y, 19
+                br label %merge
+            merge:
+                %m = phi i64 [ %va, %a ], [ %vb, %b ]
+                %mb = call i64 asm "", "=r,0"(i64 %m) nounwind willreturn memory(none)
+                %r0 = add i64 %mb, %bx
+                %r1 = xor i64 %r0, %y
+                %r2 = mul i64 %r1, 5
+                ret i64 %r2
+            }
+
+            define i64 @dup_with_real_asm(i64 noundef %x, i64 noundef %y, i1 %flag) {
+            entry:
+                call void asm sideeffect "nop", ""()
+                br i1 %flag, label %a, label %b
+            a:
+                %va = add i64 %x, 31
+                br label %merge
+            b:
+                %vb = sub i64 %y, 19
+                br label %merge
+            merge:
+                %m = phi i64 [ %va, %a ], [ %vb, %b ]
+                %r0 = add i64 %m, %x
+                %r1 = xor i64 %r0, %y
+                %r2 = mul i64 %r1, 5
+                ret i64 %r2
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let real_before = module
+            .get_function("dup_with_real_asm")
+            .unwrap()
+            .print_to_string();
+        let summary =
+            transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(summary.blocks_duplicated, 1);
+        assert_eq!(
+            module
+                .get_function("dup_with_real_asm")
+                .unwrap()
+                .print_to_string(),
+            real_before
+        );
+        module.verify().unwrap();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(i64, i64, bool) -> i64>("dup_with_barrier")
+                .unwrap();
+            assert_eq!(f.call(11, 6, true), (((11 + 31) + 11) ^ 6) * 5);
+            assert_eq!(f.call(11, 6, false), (((6 - 19) + 11) ^ 6) * 5);
         }
     }
 }

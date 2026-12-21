@@ -417,6 +417,8 @@ fn transform<'ctx>(
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
     let opaque_coupled_marker = context.get_kind_id(super::opaque_predicates::COUPLED_MARKER);
     let arg_encode_marker = context.get_kind_id(super::arg_encode::MARKER);
+    let flatten_marker = context.get_kind_id(super::control_flow_flatten::MARKER);
+    let ib_marker = context.get_kind_id(super::indirect_branch::MARKER);
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
@@ -495,7 +497,9 @@ fn transform<'ctx>(
                         .expect("supported ConstantInt width");
                     if func_cap > 0 && mod_cap > 0 {
                         let synthetic = instruction.get_metadata(mba_coeff_marker).is_some()
-                            || instruction.get_metadata(arg_encode_marker).is_some();
+                            || instruction.get_metadata(arg_encode_marker).is_some()
+                            || instruction.get_metadata(flatten_marker).is_some()
+                            || instruction.get_metadata(ib_marker).is_some();
                         let (tier, entropy_score) = literal_priority(width, bits, synthetic);
                         let candidate = Site {
                             instruction,
@@ -1548,7 +1552,7 @@ entry:
 @sec_zeros = private unnamed_addr constant [16 x i8] zeroinitializer
 @sec_order = private unnamed_addr constant [8 x i8] c"ORDER_8B"
 @sec_short = private unnamed_addr constant [3 x i8] c"ABC"
-@sec_long = private unnamed_addr constant [57 x i8] c"0123456789abcdef_LYRA_OVER_56_BYTE_SECRET_SHOULD_SKIP_57!"
+@sec_long = private unnamed_addr constant [129 x i8] c"0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_LYRA_OVER_128_BYTE_SKIP_129"
 @sec_noobf = private unnamed_addr constant [8 x i8] c"NOOBF_8B", !lyra.no_obfuscate !0
 @mut_buf = internal global [16 x i8] zeroinitializer
 
@@ -1591,7 +1595,7 @@ entry:
   %zq = icmp eq i32 %z, 0
   %sh = call i32 @memcmp(ptr %p, ptr @sec_short, i64 3)
   %shq = icmp eq i32 %sh, 0
-  %lg = call i32 @memcmp(ptr %p, ptr @sec_long, i64 57)
+  %lg = call i32 @memcmp(ptr %p, ptr @sec_long, i64 129)
   %lgq = icmp eq i32 %lg, 0
   %no = call i32 @memcmp(ptr %p, ptr @sec_noobf, i64 8)
   %noq = icmp eq i32 %no, 0
@@ -3217,5 +3221,193 @@ entry:
         // Budget accounting must remain exact: transformed + skips == eligible.
         let skipped_total: usize = counts.skip_reasons.values().sum();
         assert_eq!(counts.transformed + skipped_total, counts.eligible);
+    }
+
+    #[test]
+    fn tier53_chained_memeq_handles_57_to_128_bytes_and_msvc_wrapped_memcmp() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let sec57 = *b"0123456789abcdef_LYRA_CHAINED_57_BYTE_TWO_CHUNK_TOKEN_57!";
+        let sec80 =
+            *b"LYRA_80_BYTE_SECRET_TOKEN_PART_ALPHA_0123456789abcdef_PART_BETA_9876543210fedcba";
+        let sec128 = *b"LYRA_128_BYTE_THREE_CHUNK_SECRET_A_0123456789abcdef_B_fedcba9876543210_C_112233445566778899aabbccddeeff00_TAIL_END_TOKEN_128_XYZ";
+        let ir = r#"
+@sec57 = private unnamed_addr constant [57 x i8] c"0123456789abcdef_LYRA_CHAINED_57_BYTE_TWO_CHUNK_TOKEN_57!"
+@sec80 = private unnamed_addr constant [80 x i8] c"LYRA_80_BYTE_SECRET_TOKEN_PART_ALPHA_0123456789abcdef_PART_BETA_9876543210fedcba"
+@sec128 = private unnamed_addr constant [128 x i8] c"LYRA_128_BYTE_THREE_CHUNK_SECRET_A_0123456789abcdef_B_fedcba9876543210_C_112233445566778899aabbccddeeff00_TAIL_END_TOKEN_128_XYZ"
+@sec129 = private unnamed_addr constant [129 x i8] c"0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_LYRA_OVER_128_BYTE_SKIP_129"
+
+declare i32 @memcmp(ptr, ptr, i64)
+
+define i32 @check_chained(ptr %a, ptr %b, ptr %c, ptr %d) {
+entry:
+  %c1 = call i32 @memcmp(ptr %a, ptr @sec57, i64 57)
+  %f1 = freeze i32 %c1
+  %s1 = sext i32 %f1 to i64
+  %eq1 = icmp eq i64 %s1, 0
+  %c2 = call i32 @memcmp(ptr @sec80, ptr %b, i64 80)
+  %ne2 = icmp ne i32 %c2, 0
+  %c3 = call i32 @memcmp(ptr %c, ptr @sec128, i64 128)
+  %eq3 = icmp eq i32 %c3, 0
+  %c4 = call i32 @memcmp(ptr %d, ptr @sec129, i64 129)
+  %eq4 = icmp eq i32 %c4, 0
+  %r1 = select i1 %eq1, i32 1, i32 0
+  %r2 = select i1 %ne2, i32 0, i32 2
+  %r3 = select i1 %eq3, i32 4, i32 0
+  %r4 = select i1 %eq4, i32 8, i32 0
+  %m1 = or i32 %r1, %r2
+  %m2 = or i32 %r3, %r4
+  %out = or i32 %m1, %m2
+  ret i32 %out
+}
+"#;
+        let context = Context::create();
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.functions_transformed, 1);
+        assert_eq!(stats.sites_transformed, 3);
+        obf.verify().unwrap();
+
+        let text = obf.print_to_string().to_string();
+        assert!(!text.contains("LYRA_CHAINED_57_BYTE"), "{text}");
+        assert!(!text.contains("LYRA_80_BYTE_SECRET"), "{text}");
+        assert!(!text.contains("LYRA_128_BYTE_THREE_CHUNK"), "{text}");
+        // 129-byte oversize stays intact.
+        assert!(text.contains("LYRA_OVER_128_BYTE_SKIP_129"), "{text}");
+        // Multi-chunk parameter globals (.c0/.c1/.c2) emitted.
+        assert!(text.contains(".c0") && text.contains(".c1") && text.contains(".c2"));
+
+        let engine = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let mut sec129 = [0u8; 129];
+        sec129.copy_from_slice(b"0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_LYRA_OVER_128_BYTE_SKIP_129");
+        unsafe {
+            type CheckFn = unsafe extern "C" fn(*const u8, *const u8, *const u8, *const u8) -> i32;
+            let f = engine.get_function::<CheckFn>("check_chained").unwrap();
+            assert_eq!(
+                f.call(
+                    sec57.as_ptr(),
+                    sec80.as_ptr(),
+                    sec128.as_ptr(),
+                    sec129.as_ptr()
+                ),
+                15
+            );
+            // Flip first, mid-boundary, and last byte of each chained token.
+            for idx in [0usize, 27, 28, 56] {
+                let mut bad57 = sec57;
+                bad57[idx] ^= 0x01;
+                assert_eq!(
+                    f.call(
+                        bad57.as_ptr(),
+                        sec80.as_ptr(),
+                        sec128.as_ptr(),
+                        sec129.as_ptr()
+                    ),
+                    14,
+                    "sec57 flip at {idx}"
+                );
+            }
+            for idx in [0usize, 39, 40, 79] {
+                let mut bad80 = sec80;
+                bad80[idx] ^= 0x80;
+                assert_eq!(
+                    f.call(
+                        sec57.as_ptr(),
+                        bad80.as_ptr(),
+                        sec128.as_ptr(),
+                        sec129.as_ptr()
+                    ),
+                    13,
+                    "sec80 flip at {idx}"
+                );
+            }
+            for idx in [0usize, 41, 42, 84, 85, 127] {
+                let mut bad128 = sec128;
+                bad128[idx] ^= 0x40;
+                assert_eq!(
+                    f.call(
+                        sec57.as_ptr(),
+                        sec80.as_ptr(),
+                        bad128.as_ptr(),
+                        sec129.as_ptr()
+                    ),
+                    11,
+                    "sec128 flip at {idx}"
+                );
+            }
+        }
+
+        // Cross-target COFF x86-64 lowering check.
+        util::init_llvm_test_targets();
+        let mut coff_mod = parse(&context, ir);
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        coff_mod.set_triple(&triple);
+        coff_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let stats = transform_memeq(&mut coff_mod, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(stats.sites_transformed, 3);
+        coff_mod.verify().unwrap();
+        assert!(
+            tm.write_to_memory_buffer(&coff_mod, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
+    }
+
+    #[test]
+    fn tier53_user_secrets_outrank_flatten_and_indbr_synthetic_constants() {
+        let context = Context::create();
+        let mut ir =
+            String::from("define i32 @flattened_gate(i32 %x, i1 %c, ptr %slot) {\nentry:\n");
+        // 12 synthetic high-entropy flattening/indirect-branch constants exceeding
+        // the 8-site/function cap, followed by a real high-entropy user secret.
+        let mut prev = "%x".to_owned();
+        for idx in 0..6u32 {
+            let k = 0x51a9_2731u32.wrapping_add(idx.wrapping_mul(0x1357_2469));
+            let name = format!("%f{idx}");
+            ir.push_str(&format!(
+                "  {name} = xor i32 {prev}, {}, !lyra.flatten !0\n",
+                k as i32
+            ));
+            prev = name;
+        }
+        for idx in 0..6u32 {
+            let k = 0x9b3e_4c71u32.wrapping_add(idx.wrapping_mul(0x2468_1357));
+            let name = format!("%i{idx}");
+            ir.push_str(&format!(
+                "  {name} = select i1 %c, i32 {prev}, i32 {}, !lyra.ib.index !0\n",
+                k as i32
+            ));
+            prev = name;
+        }
+        // User secret stored at the end of the function (matching flattened return spill).
+        ir.push_str("  store i32 -380935211, ptr %slot, align 4\n");
+        ir.push_str(&format!("  ret i32 {prev}\n}}\n!0 = !{{}}\n"));
+
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        let transformed = transform(&context, &mut module, &mut rng, None).unwrap();
+        assert_eq!(transformed, FUNCTION_LIMIT);
+        let printed = module.print_to_string().to_string();
+        assert!(
+            !printed.contains("store i32 -380935211"),
+            "user secret store must be blinded ahead of synthetic flatten/indbr constants:\n{printed}"
+        );
+        module.verify().unwrap();
     }
 }

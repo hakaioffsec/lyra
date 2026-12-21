@@ -4125,6 +4125,64 @@ establishes source-reuse clearance for external files.
     execution of multi-block `catch` + chained RAII destructors is qualified on
     Windows x86-64 CI via `scripts/clang_smoke.py::compile_commands` alongside
     cross-target COFF x86-64 lowering unit tests.
+- **Shipped Tier 53 (Adversarial `--arg-encode` hardening, remaining EH-aware
+  non-VM passes, and chained `>56`-byte `@__lyra_pf_memeq`):**
+  - *Adversarial `--arg-encode` hardening (`src/obfuscator/arg_encode.cpp`,
+    `src/obfuscator/arg_encode.rs`):*
+    - Directly addresses the high-budget v0.7.0 adversarial stress-test crack of
+      `v9_tbl_at` (`q_tbl11_hex`), where a non-VM caller emitted bare 1-round
+      linear affine constants rendered verbatim by Ghidra.
+    - Upgrades `--arg-encode` (including `--arg-pack` 64-bit packed arguments)
+      from 1-round linear affine to a lean rotated shift-quadratic bijection
+      (`t1 = (x * M1) ^ K1 -> t2 = t1 ^ ((t1^2 * C1) << (W/2)) -> rotl(t2, R) ^ K2`,
+      exact self-inverse middle round + full cross-half bit diffusion) and
+      applies shared per-site/per-entry runtime-entangled opaque-zero
+      (`(((freeze(v) | 1)^2 ^ 1) & 7) * odd_mul == 0`) key blinding
+      (`(Enc + Zero) ^ XMask`, zero per-key extra barriers) on ALL callers and
+      callees on `x86_64`/`aarch64`/`arm64`, using `colorEHFunclets`
+      entry-color filtering when a caller contains Windows MSVC EH funclets.
+    - Marks synthetic flattening (`!lyra.flatten`) and indirect-branch
+      (`!lyra.ib.index`) state/key/index instructions so Tier 48 entropy-tiered
+      constant blinding and MBA always prioritize genuine Tier-3 user secrets
+      ahead of synthetic control-flow constants.
+  - *EH-aware non-VM passes (`src/obfuscator/indirect_branch.rs`,
+    `src/obfuscator/indirect_switch.rs`, `src/obfuscator/block_duplicate.{rs,cpp}`,
+    `src/obfuscator/control_flow_flatten.{rs,cpp}`,
+    `src/obfuscator/string_encryption.rs`, `src/ir.rs`):*
+    - `--indirect-branch` (branches and bounded switches) now transforms Itanium
+      EH functions and Windows MSVC EH entry-color blocks/targets while
+      excluding EH pads from `blockaddress` tables and keeping Windows funclet
+      branches direct.
+    - `--block-duplicate` now duplicates eligible multi-predecessor merge blocks
+      in Itanium EH functions and Windows MSVC EH entry-color blocks while
+      keeping EH pads, `invoke` predecessors, and Windows funclets intact, and
+      recognizes Lyra's pure scalar tied-register barriers (`asm "", "=r,0"`)
+      from earlier stages while keeping real user inline assembly excluded.
+    - `--control-flow-flatten` (`--flatten-keyed`, `--flatten-distributed`) now
+      supports functions with unused EH personalities and bounded Itanium EH
+      (`invoke`, PHI-free `landingpad`, `llvm.eh.typeid.for`, `resume`) via
+      dedicated normal-edge continuation trampolines (`lyra.flatten.invoke.cont`)
+      and composes cleanly with Lyra's pure scalar tied-register barriers
+      (e.g. `--opaque-predicates-coupled`, `--array-encode-indexed`,
+      `--arg-encode`) while keeping real user inline assembly and Windows MSVC
+      funclets fail-closed.
+    - `--string-lazy` now supports Itanium EH functions and Windows MSVC EH
+      entry-color blocks while falling back cleanly to eager constructor
+      decryption whenever a string is referenced inside a Windows MSVC funclet.
+    - Updated `src/ir.rs` strict-annotation eligibility checks to match.
+  - *Broadened `@__lyra_pf_memeq` (`src/obfuscator/point_function.{h,cpp}`,
+    `src/obfuscator/constant_blinding.rs`):*
+    - Extends constant-byte slice equality folding from `4..=56` bytes up to
+      `128` bytes by chaining 2–3 balanced `28..=56`-byte RSA-512 checks
+      (independent moduli/targets, branchlessly ANDed) across `memcmp`/`bcmp`
+      (including `freeze`/`sext`/`zext`-wrapped MSVC shapes), single-block local
+      byte-equality helpers, and inline constant-byte trees, erasing dead
+      `57..=128`-byte secret globals while keeping `>128`-byte slices intact.
+  - *Evidence limits:* Hardening `--arg-encode` increases static/Ghidra recovery
+    cost on non-VM helper boundaries, but a standalone `noinline` table-getter
+    callee remains a direct callable oracle under dynamic tracing/emulation;
+    prefer allowing `--array-encode-indexed` consumer fusion or virtualizing the
+    table consumer. Windows MSVC EH flattening remains fail-closed.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

@@ -476,4 +476,140 @@ mod tests {
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
+
+    #[test]
+    fn tier53_non_vm_nonlinear_permutation_and_blinded_keys_with_msvc_eh_caller() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        use inkwell::values::AnyValue;
+        let context = Context::create();
+        let ir = r#"
+            @tbl = private constant [16 x i32] [
+                i32 305419896, i32 -1455048749, i32 1513922161, i32 -559038737,
+                i32 2271560481, i32 19088743, i32 -1985229329, i32 4275878552,
+                i32 1029384756, i32 2048392011, i32 3098765432, i32 -1201478343,
+                i32 765432109, i32 1987654321, i32 2999888777, i32 3999777666
+            ]
+
+            define internal i32 @tbl_at(i32 noundef %idx) noinline {
+            entry:
+                %m = and i32 %idx, 15
+                %p = getelementptr inbounds [16 x i32], ptr @tbl, i64 0, i32 %m
+                %v = load i32, ptr %p, align 4
+                ret i32 %v
+            }
+
+            define i32 @plain_caller(i32 noundef %x) {
+            entry:
+                %v = call i32 @tbl_at(i32 noundef %x)
+                %r = xor i32 %v, %x
+                ret i32 %r
+            }
+        "#;
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for seed in [0u64, 1, 42] {
+            let obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&obf);
+            let mut stats = ArgEncodeStats::default();
+            assert_eq!(
+                unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), seed, 1, &mut stats) },
+                0
+            );
+            assert_eq!(stats.functions_encoded, 1);
+            let caller_ir = obf
+                .get_function("plain_caller")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            // Non-VM caller must emit runtime-entangled opaque zero, shift-quadratic
+            // round, and inline-asm blinded keys (never bare linear affine keys).
+            assert!(
+                caller_ir.contains("lyra.arg.zsq")
+                    && caller_ir.contains("lyra.arg.e.sq")
+                    && caller_ir.contains("lyra.arg.ekm.op")
+                    && caller_ir.contains("lyra.ret.dkx.op"),
+                "expected nonlinear blinded keys in non-VM caller:\n{caller_ir}"
+            );
+            let callee_ir = obf
+                .get_function("tbl_at")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                callee_ir.contains("lyra.arg.d.sq")
+                    && callee_ir.contains("lyra.arg.dkx.op")
+                    && callee_ir.contains("lyra.ret.ekm.op"),
+                "expected nonlinear blinded keys in non-VM callee:\n{callee_ir}"
+            );
+            obf.verify().unwrap();
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type CallerFn = unsafe extern "C" fn(u32) -> u32;
+                let p = plain_eng.get_function::<CallerFn>("plain_caller").unwrap();
+                let o = obf_eng.get_function::<CallerFn>("plain_caller").unwrap();
+                for x in [0u32, 1, 11, 15, 16, 0x1234_5678, u32::MAX] {
+                    assert_eq!(o.call(x), p.call(x), "seed={seed} x={x}");
+                }
+            }
+        }
+
+        // Windows MSVC EH caller: entry-color call site gets blinded keys and lowers to COFF.
+        let msvc_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+            declare void @dtor(ptr) nounwind
+
+            define internal i64 @local_mix(i64 noundef %a) noinline {
+            entry:
+                %r = xor i64 %a, 123456789012345
+                ret i64 %r
+            }
+
+            define i64 @msvc_eh_caller(i64 noundef %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %slot = alloca i64, align 8
+                %v = call i64 @local_mix(i64 noundef %x)
+                store i64 %v, ptr %slot, align 8
+                invoke void @may_throw() to label %ok unwind label %ehcleanup
+            ok:
+                ret i64 %v
+            ehcleanup:
+                %cp = cleanuppad within none []
+                call void @dtor(ptr %slot) [ "funclet"(token %cp) ]
+                cleanupret from %cp unwind to caller
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        let msvc_mod = parse(&context, msvc_ir);
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        msvc_mod.set_triple(&triple);
+        msvc_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+        let mut stats = ArgEncodeStats::default();
+        assert_eq!(
+            unsafe { lyra_arg_encode_module(msvc_mod.as_mut_ptr(), 42, 1, &mut stats) },
+            0
+        );
+        assert_eq!(stats.functions_encoded, 1);
+        msvc_mod.verify().unwrap();
+        let obj = tm
+            .write_to_memory_buffer(&msvc_mod, FileType::Object)
+            .unwrap();
+        assert!(obj.as_slice().len() > 64);
+    }
 }

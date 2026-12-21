@@ -88,7 +88,7 @@ bool unsupportedParameter(AttributeSet Attrs) {
 
 bool unsafeFunction(const Function &F) {
   if (unsupportedCallingConvention(F.getCallingConv()) || F.isVarArg() ||
-      F.hasPersonalityFn() || F.hasGC() || F.getAddressSpace() != 0 ||
+      F.hasGC() || F.getAddressSpace() != 0 ||
       F.hasSection() || F.hasPrefixData() || F.hasPrologueData() ||
       unsupportedAttributes(F.getAttributes()) ||
       F.getDataLayout().getAllocaAddrSpace() != 0)
@@ -173,14 +173,39 @@ bool safeFlattenIntrinsic(const CallBase &CB, const Function &Callee) {
            CI->getArgOperand(3)->getType()->isIntegerTy(1) &&
            isa<ConstantInt>(CI->getArgOperand(3));
   }
+  case Intrinsic::eh_typeid_for: {
+    return CI->getType()->isIntegerTy(32) && CI->arg_size() == 1 &&
+           CI->getArgOperand(0)->getType()->isPointerTy();
+  }
   default:
     return false;
   }
 }
 
+bool isLyraPureScalarBarrier(const CallBase &CB) {
+  const auto *CI = dyn_cast<CallInst>(&CB);
+  if (!CI || !CI->isInlineAsm() || CI->arg_size() != 1 ||
+      CI->hasOperandBundles() || CI->isMustTailCall() ||
+      unsupportedCallingConvention(CI->getCallingConv()) ||
+      unsupportedAttributes(CI->getAttributes()))
+    return false;
+  const auto *IA = dyn_cast<InlineAsm>(CI->getCalledOperand());
+  if (!IA || !IA->getAsmString().empty() ||
+      IA->getConstraintString() != "=r,0" || IA->hasSideEffects() ||
+      IA->isAlignStack() || IA->canThrow())
+    return false;
+  Type *T = CI->getType();
+  if (!T->isIntegerTy() || CI->getArgOperand(0)->getType() != T)
+    return false;
+  const unsigned W = T->getIntegerBitWidth();
+  return W >= 8 && W <= 64 && CI->doesNotAccessMemory() && CI->doesNotThrow();
+}
+
 bool unsafeCall(const CallBase &CB) {
+  if (CB.isInlineAsm())
+    return !isLyraPureScalarBarrier(CB);
   if (unsupportedCallingConvention(CB.getCallingConv()) ||
-      CB.getFunctionType()->isVarArg() || CB.isInlineAsm() ||
+      CB.getFunctionType()->isVarArg() ||
       CB.hasOperandBundles() || unsupportedAttributes(CB.getAttributes()))
     return true;
   if (const auto *CI = dyn_cast<CallInst>(&CB))
@@ -308,6 +333,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   const DataLayout &DL = F->getDataLayout();
   SmallVector<Instruction *, 32> Registers;
   SmallVector<PHINode *, 32> Phis;
+  SmallVector<InvokeInst *, 16> Invokes;
+  SmallPtrSet<BasicBlock *, 16> LandingPads;
   uint64_t Transfers = 0;
   uint64_t SourceSwitches = 0;
   uint64_t SourceSwitchCases = 0;
@@ -317,13 +344,30 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   bool HasNonEntryTransfer = false;
 
   for (BasicBlock &BB : *F) {
-    if (BB.hasAddressTaken() || BB.isEHPad())
+    if (BB.hasAddressTaken())
       return Skip(UnsafeFunction);
+    if (BB.isEHPad()) {
+      // Support bounded Itanium EH (landingpad without PHIs); keep Windows MSVC
+      // funclets (catchswitch/catchpad/cleanuppad) fail-closed.
+      if (&BB == &Entry || !isa<LandingPadInst>(BB.getFirstNonPHIIt()) ||
+          !BB.phis().empty())
+        return Skip(UnsafeFunction);
+      LandingPads.insert(&BB);
+    }
     Instruction *Term = BB.getTerminator();
     if (!Term ||
-        !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst, UnreachableInst>(
-            Term))
+        !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst, UnreachableInst,
+             InvokeInst, ResumeInst>(Term))
       return Skip(UnsupportedTerminator);
+    if (auto *Inv = dyn_cast<InvokeInst>(Term)) {
+      if (Inv->getNormalDest()->isEHPad() || !Inv->getUnwindDest()->isEHPad() ||
+          !isa<LandingPadInst>(Inv->getUnwindDest()->getFirstNonPHIIt()))
+        return Skip(UnsafeFunction);
+      Invokes.push_back(Inv);
+      ++Transfers;
+      HasNonEntryTransfer |= &BB != &Entry;
+      HasConditional = true;
+    }
     if (const auto *SI = dyn_cast<SwitchInst>(Term)) {
       if (++SourceSwitches > 8 || SI->getNumCases() > 16)
         return Skip(SwitchBudget);
@@ -333,12 +377,17 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       HasConditional |= SI->getNumCases() != 0;
     }
     if (isa<UncondBrInst, CondBrInst, SwitchInst>(Term)) {
+      for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I) {
+        if (Term->getSuccessor(I)->isEHPad())
+          return Skip(UnsafeFunction);
+      }
       ++Transfers;
       HasNonEntryTransfer |= &BB != &Entry;
       HasConditional |= isa<CondBrInst>(Term);
-      // Match SplitAllCriticalEdges' defaults, counting successor indices,
-      // including duplicate destinations, rather than distinct destinations.
-      // There are no EH pads or analysis objects requiring special handling.
+      // Match SplitAllCriticalEdges' defaults for non-EH edges. Invoke normal
+      // edges are split into dedicated continuation trampolines before
+      // SplitAllCriticalEdges runs, and unwind edges target EH pads which
+      // SplitAllCriticalEdges never splits.
       if (Term->getNumSuccessors() > 1)
         for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I)
           CriticalEdges += isCriticalEdge(Term, I, false);
@@ -350,7 +399,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
             A->isSwiftError() || !A->getAllocatedType()->isSized() ||
             DL.getTypeAllocSize(A->getAllocatedType()).isScalable())
           return Skip(UnsafeFunction);
-      if (isa<VAArgInst>(I))
+      if (isa<VAArgInst, FuncletPadInst, CatchSwitchInst, CatchReturnInst,
+              CleanupReturnInst>(I))
         return Skip(UnsafeFunction);
       if (const auto *CB = dyn_cast<CallBase>(&I))
         if (unsafeCall(*CB))
@@ -367,9 +417,11 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       auto *Phi = dyn_cast<PHINode>(&I);
       if ((Escapes || Phi) && !spillType(I.getType(), DL))
         return Skip(UnsupportedValue);
-      // Entry executes exactly once and still dominates the dispatcher. Its
-      // definitions need no spill, including values used by non-entry PHIs.
-      const bool DemoteRegister = &BB != &Entry && Escapes;
+      // Entry executes exactly once and still dominates the dispatcher, except
+      // an InvokeInst in Entry whose result is defined only on its normal edge
+      // (and must be demoted once the dispatcher is also reachable from unwind).
+      const bool DemoteRegister =
+          (&BB != &Entry || isa<InvokeInst>(I)) && Escapes;
       // An escaping PHI deliberately counts twice: Reg2Mem first demotes its
       // users, then demotes the PHI itself to preserve parallel/cyclic copies.
       if (Registers.size() + Phis.size() + DemoteRegister + (Phi != nullptr) > 32)
@@ -397,14 +449,17 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         Pending.push_back(Successor);
   if (Reachable.size() != OriginalBlocks)
     return Skip(UnreachableBlock);
-  if (OriginalBlocks - 1 + CriticalEdges > 64)
+  const uint64_t PlannedCases =
+      OriginalBlocks - 1 - LandingPads.size() + CriticalEdges;
+  if (PlannedCases < 3 || PlannedCases > 64)
     return Skip(BlockBudget);
   // Each source case needs at most one equality comparison and one select.
-  // The transfer allowance also covers the store for a default-only switch.
-  GrowthBound += CriticalEdges + 2 * (Transfers + CriticalEdges) +
-                 2 * SourceSwitchCases + 4;
+  // The transfer allowance also covers the store for a default-only switch and
+  // each invoke normal-continuation trampoline.
+  GrowthBound += Invokes.size() + CriticalEdges +
+                 2 * (Transfers + CriticalEdges) + 2 * SourceSwitchCases + 4;
   const unsigned PlannedDispatchers =
-      Distributed ? ((OriginalBlocks - 1 + CriticalEdges) < 6 ? 2u : 3u) : 1u;
+      Distributed ? (PlannedCases < 6 ? 2u : 3u) : 1u;
   if (Keyed)
     GrowthBound += 6 + 5 * (Transfers + CriticalEdges);
   if (Distributed)
@@ -413,11 +468,22 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   if (GrowthBound > MaxGrowth)
     return Skip(GrowthBudget);
 
-  // No IR mutation occurs above this boundary. With only br/switch/ret/
-  // unreachable, no EH pads and no analysis objects, every counted critical
-  // edge splits into one helper block and one unconditional branch, without
-  // adding PHIs. In particular, duplicate switch edges stay distinct so PHI
-  // demotion can place each incoming copy on its own edge.
+  // No IR mutation occurs above this boundary. First split every invoke's
+  // normal edge into a single-predecessor continuation trampoline so
+  // DemoteRegToStack / DemotePHIToStack can spill invoke results and incoming
+  // PHI values cleanly without putting invoke targets directly into the switch.
+  LLVMContext &Context = F->getContext();
+  SmallPtrSet<BasicBlock *, 16> InvokeConts;
+  for (InvokeInst *Inv : Invokes) {
+    BasicBlock *InvBB = Inv->getParent();
+    BasicBlock *OrigNormal = Inv->getNormalDest();
+    BasicBlock *ContBB =
+        BasicBlock::Create(Context, "lyra.flatten.invoke.cont", F, OrigNormal);
+    IRBuilder<>(ContBB).CreateBr(OrigNormal);
+    Inv->setNormalDest(ContBB);
+    OrigNormal->replacePhiUsesWith(InvBB, ContBB);
+    InvokeConts.insert(ContBB);
+  }
   if (SplitAllCriticalEdges(*F) != CriticalEdges)
     report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
   auto AllocaPoint = Entry.begin();
@@ -431,10 +497,10 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   for (auto I = Phis.rbegin(), E = Phis.rend(); I != E; ++I)
     Spills += DemotePHIToStack(*I, AllocaPoint) != nullptr;
 
-  const uint64_t Cases = F->size() - 1;
-  if (Cases != OriginalBlocks - 1 + CriticalEdges || Spills > 32)
+  const uint64_t Cases =
+      F->size() - 1 - LandingPads.size() - InvokeConts.size();
+  if (Cases != PlannedCases || Spills > 32)
     report_fatal_error("control-flow-flatten: demotion plan mismatch");
-  LLVMContext &Context = F->getContext();
   IntegerType *StateType = Type::getInt32Ty(Context);
   IRBuilder<> EntryBuilder(&*AllocaPoint);
   AllocaInst *State =
@@ -444,11 +510,19 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   InlineAsm *Barrier = nullptr;
   uint32_t KeyMul = 0;
   uint32_t KeyAdd = 0;
+  unsigned FlattenMDKind = Context.getMDKindID("lyra.flatten");
+  MDNode *FlattenMD = MDNode::get(Context, {});
+  auto MarkFlatten = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(FlattenMDKind, FlattenMD);
+    return V;
+  };
   auto MakeBarrier = [&](IRBuilder<> &B, Value *V, const Twine &Name) -> CallInst * {
     CallInst *Call = B.CreateCall(BarrierTy, Barrier, {V}, Name);
     Call->setMemoryEffects(MemoryEffects::none());
     Call->addFnAttr(Attribute::NoUnwind);
     Call->addFnAttr(Attribute::WillReturn);
+    Call->setMetadata(FlattenMDKind, FlattenMD);
     return Call;
   };
   if (Keyed) {
@@ -463,7 +537,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Value *InitKeyVal =
         MakeBarrier(EntryBuilder, ConstantInt::get(StateType, InitKey),
                     "lyra.flatten.key.init");
-    EntryBuilder.CreateStore(InitKeyVal, Key);
+    MarkFlatten(EntryBuilder.CreateStore(InitKeyVal, Key));
   }
   const unsigned DispatchCount = Distributed ? (Cases < 6 ? 2u : 3u) : 1u;
   SmallVector<BasicBlock *, 3> Dispatches;
@@ -483,7 +557,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Value *Opaque = MakeBarrier(DispatchBuilder, Current, "lyra.flatten.opaque");
       Value *CurKey =
           DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
-      Current = DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current");
+      Current = MarkFlatten(
+          DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current"));
     }
     BasicBlock *DefaultDest =
         (D + 1 < DispatchCount) ? Dispatches[D + 1] : Invalid;
@@ -508,7 +583,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   SmallDenseMap<BasicBlock *, ConstantInt *, 128> IDs;
   SmallDenseMap<BasicBlock *, unsigned, 128> Buckets;
   for (BasicBlock &BB : *F) {
-    if (&BB == &Entry || Synthetic.contains(&BB))
+    if (&BB == &Entry || Synthetic.contains(&BB) || LandingPads.contains(&BB) ||
+        InvokeConts.contains(&BB))
       continue;
     unsigned Bucket = Distributed ? ((Index + BucketOffset) % DispatchCount) : 0u;
     ConstantInt *ID = ConstantInt::get(StateType, Base + Index++ * Stride);
@@ -532,9 +608,9 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     IRBuilder<> Builder(Term);
     Value *Next = IDs.lookup(Term->getSuccessor(0));
     if (const auto *Conditional = dyn_cast<CondBrInst>(Term))
-      Next = Builder.CreateSelect(Conditional->getCondition(), Next,
-                                  IDs.lookup(Term->getSuccessor(1)),
-                                  "lyra.flatten.next");
+      Next = MarkFlatten(Builder.CreateSelect(
+          Conditional->getCondition(), Next, IDs.lookup(Term->getSuccessor(1)),
+          "lyra.flatten.next"));
     else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
       // Reuse the selector SSA value: do not reevaluate, freeze or spill it
       // per case. Successors already include any critical-edge helper blocks.
@@ -544,22 +620,24 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
             Selector, Case.getCaseValue(), "lyra.flatten.match");
         if (auto *MI = dyn_cast<Instruction>(Matches))
           MI->setMetadata("lyra.synthetic_icmp", MDNode::get(F->getContext(), {}));
-        Next = Builder.CreateSelect(Matches, IDs.lookup(Case.getCaseSuccessor()),
-                                    Next, "lyra.flatten.next");
+        Next = MarkFlatten(Builder.CreateSelect(
+            Matches, IDs.lookup(Case.getCaseSuccessor()), Next,
+            "lyra.flatten.next"));
       }
     }
     if (Keyed) {
       Value *PrevKey =
           Builder.CreateLoad(StateType, Key, "lyra.flatten.k.prev");
-      Value *MulKey = Builder.CreateMul(
-          PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul");
-      Value *NextKey = Builder.CreateXor(
-          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next");
-      Builder.CreateStore(NextKey, Key);
-      Next = Builder.CreateXor(Next, NextKey, "lyra.flatten.next.enc");
+      Value *MulKey = MarkFlatten(Builder.CreateMul(
+          PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul"));
+      Value *NextKey = MarkFlatten(Builder.CreateXor(
+          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next"));
+      MarkFlatten(Builder.CreateStore(NextKey, Key));
+      Next = MarkFlatten(
+          Builder.CreateXor(Next, NextKey, "lyra.flatten.next.enc"));
       ++KeyedTransitions;
     }
-    Builder.CreateStore(Next, State);
+    MarkFlatten(Builder.CreateStore(Next, State));
     // IRBuilder retains the old terminator's debug location, but none of its
     // loop, profile or edge metadata is valid on the new dispatcher edge.
     Builder.CreateBr(Dispatches[TargetDispatch]);

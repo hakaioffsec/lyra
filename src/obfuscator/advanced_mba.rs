@@ -218,6 +218,12 @@ pub(super) fn is_synthetic_pass_inst(context: &Context, inst: InstructionValue<'
         || inst
             .get_metadata(context.get_kind_id(super::arg_encode::MARKER))
             .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::control_flow_flatten::MARKER))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::indirect_branch::MARKER))
+            .is_some()
 }
 
 fn synthesize(

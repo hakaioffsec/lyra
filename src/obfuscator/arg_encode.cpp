@@ -3,9 +3,11 @@
 
 #include "startup_analysis.h"
 #include "llvm-c/Core.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
@@ -68,21 +70,43 @@ uint64_t modInverseOdd(uint64_t A, unsigned Width) {
   return Inv & Mask;
 }
 
-struct AffineKey {
-  uint64_t Mul;
-  uint64_t MulInv;
-  uint64_t Xor;
+struct PermKey {
+  uint64_t Mul1;
+  uint64_t Mul1Inv;
+  uint64_t Xor1;
+  uint64_t QuadC1;
+  unsigned Rot;
+  uint64_t Xor2;
 };
 
-AffineKey pickKey(unsigned Width, uint64_t &Seed) {
+uint64_t pickOddNonOne(unsigned Width, uint64_t &Seed) {
   uint64_t Mask = widthMask(Width);
-  uint64_t Mul = (nextRandom(Seed) | 1u) & Mask;
-  if (Mul == 1)
-    Mul = 3;
-  uint64_t Xor = nextRandom(Seed) & Mask;
-  if (Xor == 0)
-    Xor = 1;
-  return {Mul, modInverseOdd(Mul, Width), Xor};
+  uint64_t V = (nextRandom(Seed) | 1u) & Mask;
+  return V == 1 ? 3 : V;
+}
+
+uint64_t pickNonZero(unsigned Width, uint64_t &Seed) {
+  uint64_t Mask = widthMask(Width);
+  uint64_t V = nextRandom(Seed) & Mask;
+  return V == 0 ? 1 : V;
+}
+
+PermKey pickKey(unsigned Width, uint64_t &Seed) {
+  unsigned Half = Width / 2;
+  uint64_t HalfMask = widthMask(Half);
+  uint64_t Mul1 = pickOddNonOne(Width, Seed);
+  uint64_t Xor1 = pickNonZero(Width, Seed);
+  uint64_t QuadC1 = pickOddNonOne(Width, Seed);
+  if ((QuadC1 & HalfMask) == 0)
+    QuadC1 |= 3u;
+  // Pick a cross-half rotation in [5, Width - 5] excluding Half so the
+  // quadratic upper half diffuses cleanly across both halves.
+  unsigned Span = Width - 9;
+  unsigned Rot = 5u + static_cast<unsigned>(nextRandom(Seed) % Span);
+  if (Rot == Half)
+    Rot = Half + 3u;
+  uint64_t Xor2 = pickNonZero(Width, Seed);
+  return {Mul1, modInverseOdd(Mul1, Width), Xor1, QuadC1, Rot, Xor2};
 }
 
 bool supportedScalarInt(Type *T) {
@@ -136,12 +160,98 @@ bool supportedBarrierTarget(const Module &M) {
   return Arch == "x86_64" || Arch == "aarch64" || Arch == "arm64";
 }
 
-Value *emitVmAwareKey(IRBuilder<> &B, IntegerType *ITy, uint64_t Bits,
-                      uint64_t &Seed, const Function *ParentFn,
-                      bool CanBarrier, uint64_t &InstsAdded,
-                      const char *OpaqueName, const char *DecodeName) {
-  if (!CanBarrier || !ParentFn || !ParentFn->hasFnAttribute("lyra.vm"))
+bool hasWindowsEhPads(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    if (BB.isEHPad() &&
+        isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt()))
+      return true;
+  }
+  return false;
+}
+
+bool canBarrierAt(const Function *ParentFn, const BasicBlock *InsertBB,
+                  bool CanBarrier,
+                  DenseMap<const Function *, SmallPtrSet<const BasicBlock *, 16>>
+                      &WinEntryCache) {
+  if (!CanBarrier || !ParentFn || !InsertBB ||
+      ParentFn->hasFnAttribute(Attribute::OptimizeNone))
+    return false;
+  auto It = WinEntryCache.find(ParentFn);
+  if (It == WinEntryCache.end()) {
+    SmallPtrSet<const BasicBlock *, 16> Allowed;
+    if (hasWindowsEhPads(*ParentFn)) {
+      if (ParentFn->hasPersonalityFn()) {
+        // colorEHFunclets is read-only on CFG structure.
+        auto &MutF = const_cast<Function &>(*ParentFn);
+        DenseMap<BasicBlock *, ColorVector> Colors = colorEHFunclets(MutF);
+        BasicBlock *Entry = &MutF.getEntryBlock();
+        for (BasicBlock &BB : MutF) {
+          if (BB.isEHPad())
+            continue;
+          auto CIt = Colors.find(&BB);
+          if (CIt != Colors.end() && CIt->second.size() == 1 &&
+              CIt->second[0] == Entry)
+            Allowed.insert(&BB);
+        }
+      }
+      // Sentinel nullptr distinguishes "has Windows EH (check Allowed)" from
+      // "no Windows EH pads (all blocks allowed)" without a separate map.
+      Allowed.insert(nullptr);
+    }
+    It = WinEntryCache.insert({ParentFn, std::move(Allowed)}).first;
+  }
+  if (!It->second.contains(nullptr))
+    return true;
+  return It->second.contains(InsertBB);
+}
+
+// Runtime-entangled opaque zero: for every concrete integer `v`,
+// `(v | 1)^2 == 1 (mod 8)`, so `(((v | 1)^2 ^ 1) & 7) * odd_mul == 0`.
+// Placing an inline-asm barrier on `(v | 1)` prevents LLVM and decompilers
+// from constant-folding downstream blinded keys into bare immediates.
+Value *emitOpaqueZero(IRBuilder<> &B, IntegerType *ITy, Value *AnchorVal,
+                      uint64_t &Seed, bool CanSiteBarrier,
+                      unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                      uint64_t &InstsAdded) {
+  if (!CanSiteBarrier || !AnchorVal)
+    return nullptr;
+  auto Mark = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
+  unsigned Width = ITy->getBitWidth();
+  Value *Frz = Mark(B.CreateFreeze(AnchorVal, "lyra.arg.zf"));
+  Value *Odd = Mark(B.CreateOr(Frz, ConstantInt::get(ITy, 1), "lyra.arg.zo"));
+  FunctionType *BarTy = FunctionType::get(ITy, {ITy}, false);
+  InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
+  CallInst *OddBar = B.CreateCall(BarTy, Bar, {Odd}, "lyra.arg.zb");
+  OddBar->setDoesNotAccessMemory();
+  OddBar->setDoesNotThrow();
+  OddBar->addFnAttr(Attribute::WillReturn);
+  Mark(OddBar);
+  Value *Sq = Mark(B.CreateMul(OddBar, OddBar, "lyra.arg.zsq"));
+  Value *Diff = Mark(B.CreateXor(Sq, ConstantInt::get(ITy, 1), "lyra.arg.zx"));
+  Value *ZLow = Mark(B.CreateAnd(Diff, ConstantInt::get(ITy, 7), "lyra.arg.z"));
+  uint64_t ZMul = pickOddNonOne(Width, Seed);
+  Value *ZSpread =
+      Mark(B.CreateMul(ZLow, ConstantInt::get(ITy, ZMul), "lyra.arg.zs"));
+  InstsAdded += 7;
+  return ZSpread;
+}
+
+Value *emitBlindedKey(IRBuilder<> &B, IntegerType *ITy, uint64_t Bits,
+                      uint64_t &Seed, bool CanSiteBarrier, Value *OpaqueZero,
+                      unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                      uint64_t &InstsAdded, const char *OpaqueName,
+                      const char *DecodeName) {
+  if (!CanSiteBarrier)
     return ConstantInt::get(ITy, Bits);
+  auto Mark = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
   unsigned Width = ITy->getBitWidth();
   uint64_t Mask = widthMask(Width);
   Bits &= Mask;
@@ -150,22 +260,161 @@ Value *emitVmAwareKey(IRBuilder<> &B, IntegerType *ITy, uint64_t Bits,
     XMask = (XMask + 1) & Mask;
   if (XMask == 0)
     XMask = 1;
+  if (OpaqueZero) {
+    // OpaqueZero already passes through a tied-register asm barrier, so
+    // `(Enc + OpaqueZero) ^ XMask` defeats LLVM and decompiler constant
+    // folding (+ does not distribute over ^) with 2 ALU ops and 0 extra
+    // barriers per key instead of a per-key inline-asm barrier + 3rd constant.
+    uint64_t Enc = (Bits ^ XMask) & Mask;
+    Value *Added =
+        Mark(B.CreateAdd(ConstantInt::get(ITy, Enc), OpaqueZero, OpaqueName));
+    Value *Decoded =
+        Mark(B.CreateXor(Added, ConstantInt::get(ITy, XMask), DecodeName));
+    InstsAdded += 2;
+    return Decoded;
+  }
   uint64_t AMask = nextRandom(Seed) & Mask;
   if (AMask == 0)
     AMask = 1;
   uint64_t Enc = ((Bits ^ XMask) - AMask) & Mask;
+  Value *EncVal = ConstantInt::get(ITy, Enc);
   FunctionType *BarrierTy = FunctionType::get(ITy, {ITy}, false);
   InlineAsm *Barrier =
       InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
-  CallInst *Opaque = B.CreateCall(BarrierTy, Barrier,
-                                  {ConstantInt::get(ITy, Enc)}, OpaqueName);
+  CallInst *Opaque = B.CreateCall(BarrierTy, Barrier, {EncVal}, OpaqueName);
   Opaque->setDoesNotAccessMemory();
   Opaque->setDoesNotThrow();
   Opaque->addFnAttr(Attribute::WillReturn);
-  Value *Added = B.CreateAdd(Opaque, ConstantInt::get(ITy, AMask), "lyra.arg.ka");
-  Value *Decoded = B.CreateXor(Added, ConstantInt::get(ITy, XMask), DecodeName);
+  Mark(Opaque);
+  Value *Added =
+      Mark(B.CreateAdd(Opaque, ConstantInt::get(ITy, AMask), "lyra.arg.ka"));
+  Value *Decoded =
+      Mark(B.CreateXor(Added, ConstantInt::get(ITy, XMask), DecodeName));
   InstsAdded += 3;
   return Decoded;
+}
+
+// Adapt an existing runtime-entangled opaque zero (i32 or i64) to `ITy` via
+// single-op ZExt/Trunc so one barrier is shared across all arguments at a call
+// site or parameters at callee entry.
+Value *adaptOpaqueZero(IRBuilder<> &B, Value *Zero, IntegerType *ITy,
+                       unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                       uint64_t &InstsAdded) {
+  if (!Zero)
+    return nullptr;
+  if (Zero->getType() == ITy)
+    return Zero;
+  Value *Cast = B.CreateZExtOrTrunc(Zero, ITy, "lyra.arg.zc");
+  if (auto *I = dyn_cast<Instruction>(Cast))
+    I->setMetadata(ArgEncMDKind, ArgEncMD);
+  ++InstsAdded;
+  return Cast;
+}
+
+// Lean nonlinear rotated shift-quadratic bijection on Z_{2^W} (W in {32, 64}):
+//   t1  = (x * Mul1) ^ Xor1
+//   t2  = t1 ^ ((t1 * t1 * C1) << (W/2))                [exact self-inverse]
+//   out = rotl_W(t2, Rot) ^ Xor2                        [cross-half diffusion]
+Value *emitPermEncode(IRBuilder<> &B, Value *Val, const PermKey &Key,
+                      uint64_t &Seed, bool CanSiteBarrier, Value *SharedZero,
+                      unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                      uint64_t &InstsAdded, const char *Mul1OpName,
+                      const char *Mul1Name, const char *Xor1OpName,
+                      const char *Xor1Name, const char *OutName) {
+  auto *ITy = cast<IntegerType>(Val->getType());
+  unsigned Width = ITy->getBitWidth();
+  unsigned Half = Width / 2;
+  auto Mark = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
+  Value *Zero =
+      SharedZero ? adaptOpaqueZero(B, SharedZero, ITy, ArgEncMDKind, ArgEncMD,
+                                   InstsAdded)
+                 : emitOpaqueZero(B, ITy, Val, Seed, CanSiteBarrier,
+                                  ArgEncMDKind, ArgEncMD, InstsAdded);
+  Value *KMul1 =
+      emitBlindedKey(B, ITy, Key.Mul1, Seed, CanSiteBarrier, Zero, ArgEncMDKind,
+                     ArgEncMD, InstsAdded, Mul1OpName, Mul1Name);
+  Value *KXor1 =
+      emitBlindedKey(B, ITy, Key.Xor1, Seed, CanSiteBarrier, Zero, ArgEncMDKind,
+                     ArgEncMD, InstsAdded, Xor1OpName, Xor1Name);
+  Value *M1 = Mark(B.CreateMul(Val, KMul1, "lyra.arg.e.m1"));
+  Value *T1 = Mark(B.CreateXor(M1, KXor1, "lyra.arg.e.t1"));
+
+  Value *KC1 =
+      emitBlindedKey(B, ITy, Key.QuadC1, Seed, CanSiteBarrier, Zero,
+                     ArgEncMDKind, ArgEncMD, InstsAdded, "lyra.arg.ec1.op",
+                     "lyra.arg.ec1");
+  Value *Sq = Mark(B.CreateMul(T1, T1, "lyra.arg.e.sq"));
+  Value *Q0 = Mark(B.CreateMul(Sq, KC1, "lyra.arg.e.q0"));
+  Value *QSh =
+      Mark(B.CreateShl(Q0, ConstantInt::get(ITy, Half), "lyra.arg.e.qsh"));
+  Value *T2 = Mark(B.CreateXor(T1, QSh, "lyra.arg.e.t2"));
+
+  Value *RotL =
+      Mark(B.CreateShl(T2, ConstantInt::get(ITy, Key.Rot), "lyra.arg.e.rl"));
+  Value *RotR = Mark(
+      B.CreateLShr(T2, ConstantInt::get(ITy, Width - Key.Rot), "lyra.arg.e.rr"));
+  Value *Rot = Mark(B.CreateOr(RotL, RotR, "lyra.arg.e.rot"));
+  Value *KXor2 =
+      emitBlindedKey(B, ITy, Key.Xor2, Seed, CanSiteBarrier, Zero, ArgEncMDKind,
+                     ArgEncMD, InstsAdded, "lyra.arg.ex2.op", "lyra.arg.ex2");
+  Value *Out = Mark(B.CreateXor(Rot, KXor2, OutName));
+  InstsAdded += 10;
+  return Out;
+}
+
+Value *emitPermDecode(IRBuilder<> &B, Value *Enc, const PermKey &Key,
+                      uint64_t &Seed, bool CanSiteBarrier, Value *SharedZero,
+                      unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                      uint64_t &InstsAdded, const char *Xor2OpName,
+                      const char *Xor2Name, const char *Mul1OpName,
+                      const char *Mul1Name, const char *OutName) {
+  auto *ITy = cast<IntegerType>(Enc->getType());
+  unsigned Width = ITy->getBitWidth();
+  unsigned Half = Width / 2;
+  auto Mark = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
+  Value *Zero =
+      SharedZero ? adaptOpaqueZero(B, SharedZero, ITy, ArgEncMDKind, ArgEncMD,
+                                   InstsAdded)
+                 : emitOpaqueZero(B, ITy, Enc, Seed, CanSiteBarrier,
+                                  ArgEncMDKind, ArgEncMD, InstsAdded);
+  Value *KXor2 =
+      emitBlindedKey(B, ITy, Key.Xor2, Seed, CanSiteBarrier, Zero, ArgEncMDKind,
+                     ArgEncMD, InstsAdded, Xor2OpName, Xor2Name);
+  Value *U0 = Mark(B.CreateXor(Enc, KXor2, "lyra.arg.d.x2"));
+  Value *RotR =
+      Mark(B.CreateLShr(U0, ConstantInt::get(ITy, Key.Rot), "lyra.arg.d.rr"));
+  Value *RotL = Mark(
+      B.CreateShl(U0, ConstantInt::get(ITy, Width - Key.Rot), "lyra.arg.d.rl"));
+  Value *U1 = Mark(B.CreateOr(RotR, RotL, "lyra.arg.d.u1"));
+
+  Value *KC1 =
+      emitBlindedKey(B, ITy, Key.QuadC1, Seed, CanSiteBarrier, Zero,
+                     ArgEncMDKind, ArgEncMD, InstsAdded, "lyra.arg.dc1.op",
+                     "lyra.arg.dc1");
+  Value *Sq = Mark(B.CreateMul(U1, U1, "lyra.arg.d.sq"));
+  Value *Q0 = Mark(B.CreateMul(Sq, KC1, "lyra.arg.d.q0"));
+  Value *QSh =
+      Mark(B.CreateShl(Q0, ConstantInt::get(ITy, Half), "lyra.arg.d.qsh"));
+  Value *U2 = Mark(B.CreateXor(U1, QSh, "lyra.arg.d.u2"));
+
+  Value *KXor1 =
+      emitBlindedKey(B, ITy, Key.Xor1, Seed, CanSiteBarrier, Zero, ArgEncMDKind,
+                     ArgEncMD, InstsAdded, "lyra.arg.dx1.op", "lyra.arg.dx1");
+  Value *KMul1Inv =
+      emitBlindedKey(B, ITy, Key.Mul1Inv, Seed, CanSiteBarrier, Zero,
+                     ArgEncMDKind, ArgEncMD, InstsAdded, Mul1OpName, Mul1Name);
+  Value *U3 = Mark(B.CreateXor(U2, KXor1, "lyra.arg.d.x1"));
+  Value *Out = Mark(B.CreateMul(U3, KMul1Inv, OutName));
+  InstsAdded += 10;
+  return Out;
 }
 
 bool hasExceptionHandling(const Function &F) {
@@ -398,6 +647,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
 
   LLVMContext &ModCtx = M->getContext();
   bool CanBarrier = supportedBarrierTarget(*M);
+  DenseMap<const Function *, SmallPtrSet<const BasicBlock *, 16>> WinEntryCache;
   unsigned ArgEncMDKind = ModCtx.getMDKindID("lyra.arg_encode");
   MDNode *ArgEncMD = MDNode::get(ModCtx, {});
   auto MarkArgEnc = [&](Value *V) -> Value * {
@@ -473,16 +723,19 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       auto *LoTy = cast<IntegerType>(OldF.getArg(LoIdx)->getType());
       auto *HiTy = cast<IntegerType>(OldF.getArg(HiIdx)->getType());
       unsigned Shift = LoTy->getBitWidth();
-      AffineKey PackKey = pickKey(64, Seed);
+      PermKey PackKey = pickKey(64, Seed);
 
       IRBuilder<> EntryB(&NewF->getEntryBlock(),
                          NewF->getEntryBlock().getFirstInsertionPt());
       Argument *PackedArg = NewF->getArg(NewIdxA);
       PackedArg->setName("lyra.arg.packed");
-      Value *Unx = MarkArgEnc(EntryB.CreateXor(
-          PackedArg, ConstantInt::get(I64Ty, PackKey.Xor), "lyra.pack.dec.xor"));
-      Value *Dec = MarkArgEnc(EntryB.CreateMul(
-          Unx, ConstantInt::get(I64Ty, PackKey.MulInv), "lyra.pack.dec"));
+      bool CanBarEntry = canBarrierAt(NewF, &NewF->getEntryBlock(), CanBarrier,
+                                      WinEntryCache);
+      Value *Dec = emitPermDecode(
+          EntryB, PackedArg, PackKey, Seed, CanBarEntry, nullptr, ArgEncMDKind,
+          ArgEncMD, Stats->instructions_added, "lyra.pack.dkx.op",
+          "lyra.pack.dkx", "lyra.pack.dkm.op", "lyra.pack.dkm",
+          "lyra.pack.dec");
       Value *LoVal = MarkArgEnc(EntryB.CreateTrunc(Dec, LoTy, "lyra.pack.lo"));
       Value *HiShift = MarkArgEnc(EntryB.CreateLShr(
           Dec, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shr"));
@@ -490,7 +743,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
           MarkArgEnc(EntryB.CreateTrunc(HiShift, HiTy, "lyra.pack.hi"));
       OldF.getArg(LoIdx)->replaceAllUsesWith(LoVal);
       OldF.getArg(HiIdx)->replaceAllUsesWith(HiVal);
-      Stats->instructions_added += 5;
+      Stats->instructions_added += 3;
       Stats->params_encoded += 2;
       ++Stats->param_pairs_packed;
 
@@ -504,16 +757,13 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
             Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl"));
         Value *Combined =
             MarkArgEnc(CallB.CreateOr(Lo64, HiShl, "lyra.pack.or"));
-        Value *PackMulK = emitVmAwareKey(
-            CallB, I64Ty, PackKey.Mul, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.pack.km.op", "lyra.pack.km");
-        Value *PackXorK = emitVmAwareKey(
-            CallB, I64Ty, PackKey.Xor, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.pack.kx.op", "lyra.pack.kx");
-        Value *Mul =
-            MarkArgEnc(CallB.CreateMul(Combined, PackMulK, "lyra.pack.enc.mul"));
-        Value *Enc =
-            MarkArgEnc(CallB.CreateXor(Mul, PackXorK, "lyra.pack.enc"));
+        bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
+                                       CanBarrier, WinEntryCache);
+        Value *Enc = emitPermEncode(
+            CallB, Combined, PackKey, Seed, CanBarCall, nullptr, ArgEncMDKind,
+            ArgEncMD, Stats->instructions_added, "lyra.pack.km.op",
+            "lyra.pack.km", "lyra.pack.kx.op", "lyra.pack.kx",
+            "lyra.pack.enc");
 
         SmallVector<Value *, 8> NewArgs;
         const AttributeList &OldCallAL = CI->getAttributes();
@@ -547,13 +797,14 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         CI->replaceAllUsesWith(NewCI);
         CI->eraseFromParent();
         CI = NewCI;
-        Stats->instructions_added += 6;
+        Stats->instructions_added += 4;
       }
 
       // Remap remaining non-packed parameter indices to NewF's parameter numbering.
       for (unsigned &ParamIdx : P.Params)
         ParamIdx = static_cast<unsigned>(OldToNew[ParamIdx]);
 
+      WinEntryCache.erase(&OldF);
       OldF.eraseFromParent();
       P.Fn = NewF;
       FPtr = NewF;
@@ -561,54 +812,54 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
 
     Function &F = *FPtr;
     // 1. Decode parameters at function entry and replace all existing uses.
-    SmallVector<std::pair<unsigned, AffineKey>, kMaxParamsPerFunction>
-        ParamKeys;
+    SmallVector<std::pair<unsigned, PermKey>, kMaxParamsPerFunction> ParamKeys;
     IRBuilder<> EntryB(&F.getEntryBlock(),
                        F.getEntryBlock().getFirstInsertionPt());
+    bool CanBarFnEntry =
+        canBarrierAt(&F, &F.getEntryBlock(), CanBarrier, WinEntryCache);
+    Value *EntrySharedZero = nullptr;
     for (unsigned Idx : P.Params) {
       Argument *Arg = F.getArg(Idx);
       auto *ITy = cast<IntegerType>(Arg->getType());
-      AffineKey Key = pickKey(ITy->getBitWidth(), Seed);
-      ParamKeys.push_back({Idx, Key});
       SmallVector<Use *, 16> OrigUses;
       for (Use &U : Arg->uses())
         OrigUses.push_back(&U);
-      Value *DecXorK = emitVmAwareKey(
-          EntryB, ITy, Key.Xor, Seed, &F, CanBarrier, Stats->instructions_added,
-          "lyra.arg.dkx.op", "lyra.arg.dkx");
-      Value *DecMulK = emitVmAwareKey(
-          EntryB, ITy, Key.MulInv, Seed, &F, CanBarrier,
-          Stats->instructions_added, "lyra.arg.dkm.op", "lyra.arg.dkm");
-      Value *XorVal =
-          MarkArgEnc(EntryB.CreateXor(Arg, DecXorK, "lyra.arg.dec.xor"));
-      Value *DecVal =
-          MarkArgEnc(EntryB.CreateMul(XorVal, DecMulK, "lyra.arg.dec"));
+      if (CanBarFnEntry && !EntrySharedZero) {
+        EntrySharedZero =
+            emitOpaqueZero(EntryB, ITy, Arg, Seed, true, ArgEncMDKind, ArgEncMD,
+                           Stats->instructions_added);
+      }
+      PermKey Key = pickKey(ITy->getBitWidth(), Seed);
+      ParamKeys.push_back({Idx, Key});
+      Value *DecVal = emitPermDecode(
+          EntryB, Arg, Key, Seed, CanBarFnEntry, EntrySharedZero, ArgEncMDKind,
+          ArgEncMD, Stats->instructions_added, "lyra.arg.dkx.op",
+          "lyra.arg.dkx", "lyra.arg.dkm.op", "lyra.arg.dkm", "lyra.arg.dec");
       for (Use *U : OrigUses)
         U->set(DecVal);
-      Stats->instructions_added += 2;
       ++Stats->params_encoded;
     }
 
     // 2. Encode arguments at every direct call site.
     for (CallInst *CI : P.Calls) {
       IRBuilder<> CallB(CI);
+      bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
+                                     CanBarrier, WinEntryCache);
+      Value *CallSharedZero = nullptr;
       for (const auto &Entry : ParamKeys) {
         unsigned Idx = Entry.first;
-        const AffineKey &Key = Entry.second;
+        const PermKey &Key = Entry.second;
         Value *OrigArg = CI->getArgOperand(Idx);
-        auto *ITy = cast<IntegerType>(OrigArg->getType());
-        Value *EncMulK = emitVmAwareKey(
-            CallB, ITy, Key.Mul, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.arg.ekm.op", "lyra.arg.ekm");
-        Value *EncXorK = emitVmAwareKey(
-            CallB, ITy, Key.Xor, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.arg.ekx.op", "lyra.arg.ekx");
-        Value *MulVal =
-            MarkArgEnc(CallB.CreateMul(OrigArg, EncMulK, "lyra.arg.enc.mul"));
-        Value *EncVal =
-            MarkArgEnc(CallB.CreateXor(MulVal, EncXorK, "lyra.arg.enc"));
+        if (CanBarCall && !CallSharedZero) {
+          CallSharedZero = emitOpaqueZero(
+              CallB, cast<IntegerType>(OrigArg->getType()), OrigArg, Seed, true,
+              ArgEncMDKind, ArgEncMD, Stats->instructions_added);
+        }
+        Value *EncVal = emitPermEncode(
+            CallB, OrigArg, Key, Seed, CanBarCall, CallSharedZero, ArgEncMDKind,
+            ArgEncMD, Stats->instructions_added, "lyra.arg.ekm.op",
+            "lyra.arg.ekm", "lyra.arg.ekx.op", "lyra.arg.ekx", "lyra.arg.enc");
         CI->setArgOperand(Idx, EncVal);
-        Stats->instructions_added += 2;
       }
     }
 
@@ -616,7 +867,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     // so a direct `ret call` encodes the decoded result cleanly).
     if (P.EncodeReturn) {
       auto *RetTy = cast<IntegerType>(F.getReturnType());
-      AffineKey RetKey = pickKey(RetTy->getBitWidth(), Seed);
+      PermKey RetKey = pickKey(RetTy->getBitWidth(), Seed);
       for (CallInst *CI : P.Calls) {
         if (CI->use_empty())
           continue;
@@ -625,37 +876,27 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         for (Use &U : CI->uses())
           OrigUses.push_back(&U);
         IRBuilder<> AfterB(CI->getNextNode());
-        Value *RetDecXorK = emitVmAwareKey(
-            AfterB, RetTy, RetKey.Xor, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.ret.dkx.op", "lyra.ret.dkx");
-        Value *RetDecMulK = emitVmAwareKey(
-            AfterB, RetTy, RetKey.MulInv, Seed, CI->getFunction(), CanBarrier,
-            Stats->instructions_added, "lyra.ret.dkm.op", "lyra.ret.dkm");
-        Value *XorVal =
-            MarkArgEnc(AfterB.CreateXor(CI, RetDecXorK, "lyra.ret.dec.xor"));
-        Value *DecVal =
-            MarkArgEnc(AfterB.CreateMul(XorVal, RetDecMulK, "lyra.ret.dec"));
+        bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
+                                       CanBarrier, WinEntryCache);
+        Value *DecVal = emitPermDecode(
+            AfterB, CI, RetKey, Seed, CanBarCall, nullptr, ArgEncMDKind,
+            ArgEncMD, Stats->instructions_added, "lyra.ret.dkx.op",
+            "lyra.ret.dkx", "lyra.ret.dkm.op", "lyra.ret.dkm", "lyra.ret.dec");
         for (Use *U : OrigUses)
           U->set(DecVal);
-        Stats->instructions_added += 2;
       }
 
       // 4. Encode every return value inside F.
       for (ReturnInst *RI : P.Returns) {
         IRBuilder<> RetB(RI);
         Value *OrigRet = RI->getReturnValue();
-        Value *RetEncMulK = emitVmAwareKey(
-            RetB, RetTy, RetKey.Mul, Seed, &F, CanBarrier,
-            Stats->instructions_added, "lyra.ret.ekm.op", "lyra.ret.ekm");
-        Value *RetEncXorK = emitVmAwareKey(
-            RetB, RetTy, RetKey.Xor, Seed, &F, CanBarrier,
-            Stats->instructions_added, "lyra.ret.ekx.op", "lyra.ret.ekx");
-        Value *MulVal =
-            MarkArgEnc(RetB.CreateMul(OrigRet, RetEncMulK, "lyra.ret.enc.mul"));
-        Value *EncVal =
-            MarkArgEnc(RetB.CreateXor(MulVal, RetEncXorK, "lyra.ret.enc"));
+        bool CanBarRet =
+            canBarrierAt(&F, RI->getParent(), CanBarrier, WinEntryCache);
+        Value *EncVal = emitPermEncode(
+            RetB, OrigRet, RetKey, Seed, CanBarRet, nullptr, ArgEncMDKind,
+            ArgEncMD, Stats->instructions_added, "lyra.ret.ekm.op",
+            "lyra.ret.ekm", "lyra.ret.ekx.op", "lyra.ret.ekx", "lyra.ret.enc");
         RI->setOperand(0, EncVal);
-        Stats->instructions_added += 2;
       }
       ++Stats->returns_encoded;
     }

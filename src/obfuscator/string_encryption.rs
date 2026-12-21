@@ -1366,7 +1366,7 @@ fn function_lazy_safe(function: FunctionValue<'_>) -> bool {
     use llvm_sys::core::{
         LLVMGetEnumAttributeAtIndex, LLVMGetSection, LLVMGetStringAttributeAtIndex,
     };
-    if super::util::should_skip_function(&function) {
+    if super::util::should_skip_function_allowing_eh(&function) {
         return false;
     }
     let raw = function.as_value_ref();
@@ -1429,6 +1429,16 @@ fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<Instruction
     let mut per_block: HashMap<usize, (llvm_sys::prelude::LLVMBasicBlockRef, HashSet<usize>)> =
         HashMap::new();
     let mut block_order: Vec<usize> = Vec::new();
+    let mut win_entry_cache: HashMap<usize, Option<HashSet<usize>>> = HashMap::new();
+    let mut block_lazy_allowed =
+        |func: FunctionValue<'ctx>, target_bb: llvm_sys::prelude::LLVMBasicBlockRef| -> bool {
+            let entry = win_entry_cache
+                .entry(func.as_value_ref() as usize)
+                .or_insert_with(|| super::util::windows_eh_entry_blocks(&func));
+            entry
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&(target_bb as usize)))
+        };
 
     while let Some(cur) = worklist.pop() {
         let mut use_ref = unsafe { LLVMGetFirstUse(cur) };
@@ -1456,6 +1466,7 @@ fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<Instruction
                             let pred_term = unsafe { LLVMGetBasicBlockTerminator(pred_bb) };
                             if pred_term.is_null()
                                 || unsafe { !LLVMIsACatchSwitchInst(pred_term).is_null() }
+                                || !block_lazy_allowed(func, pred_bb)
                             {
                                 return None;
                             }
@@ -1478,7 +1489,8 @@ fn collect_lazy_sites<'ctx>(global: GlobalValue<'ctx>) -> Option<Vec<Instruction
                         || !LLVMIsALandingPadInst(user).is_null()
                         || !LLVMIsACatchPadInst(user).is_null()
                         || !LLVMIsACleanupPadInst(user).is_null()
-                } {
+                } || !block_lazy_allowed(func, bb)
+                {
                     return None;
                 } else {
                     let key = bb as usize;
@@ -6869,5 +6881,134 @@ mod tests {
             assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12345\0".as_ptr()), 1);
             assert_eq!(f.call(b"LYRA_MSVC_GF_STACK_SECRET_12346\0".as_ptr()), 0);
         }
+    }
+
+    #[test]
+    fn tier53_string_lazy_works_in_itanium_eh_and_entry_color_msvc_eh() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let context = Context::create();
+        let itanium_ir = r#"
+            @eh_str = private unnamed_addr constant [21 x i8] c"LYRA_EH_LAZY_SECRET!\00", align 1
+            declare i32 @__gxx_personality_v0(...)
+            declare i32 @strcmp(ptr, ptr) nounwind
+            define i32 @noop_check() noinline {
+                ret i32 0
+            }
+            define i32 @check_eh_lazy(ptr %probe) personality ptr @__gxx_personality_v0 {
+            entry:
+                %ok = invoke i32 @noop_check() to label %cont unwind label %lpad
+            cont:
+                %c = call i32 @strcmp(ptr %probe, ptr @eh_str)
+                %eq = icmp eq i32 %c, 0
+                %r = zext i1 %eq to i32
+                %out = add i32 %ok, %r
+                ret i32 %out
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let mut imod = parse(&context, itanium_ir);
+        super::super::util::set_native_test_target(&imod);
+        apply_with_mode(&context, &mut imod, &[], true, false).unwrap();
+        imod.verify().unwrap();
+        let itext = imod.print_to_string().to_string();
+        assert!(!itext.contains("LYRA_EH_LAZY_SECRET!"), "{itext}");
+        assert!(itext.contains("__lyra_lazy_dec_"), "{itext}");
+        // Native MCJIT on Linux/macOS executes the Itanium EH lazy path directly;
+        // on Windows MSVC, legacy MCJIT RuntimeDyldCOFF cannot resolve
+        // IMAGE_REL_AMD64_REL32 against COFF .bss state globals (ordinary COFF
+        // linking in clang_smoke/ci_smoke handles .bss natively), so verify
+        // ELF lowering on all hosts instead.
+        #[cfg(not(windows))]
+        {
+            let eng = imod
+                .create_jit_execution_engine(inkwell::OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type F = unsafe extern "C" fn(*const u8) -> i32;
+                let f = eng.get_function::<F>("check_eh_lazy").unwrap();
+                assert_eq!(f.call(b"LYRA_EH_LAZY_SECRET!\0".as_ptr()), 1);
+                assert_eq!(f.call(b"LYRA_EH_LAZY_WRONG!!\0".as_ptr()), 0);
+            }
+        }
+        #[cfg(windows)]
+        {
+            super::super::util::init_llvm_test_targets();
+            let elf_triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+            let elf_tm = Target::from_triple(&elf_triple)
+                .unwrap()
+                .create_target_machine(
+                    &elf_triple,
+                    "x86-64",
+                    "",
+                    inkwell::OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            imod.set_triple(&elf_triple);
+            imod.set_data_layout(&elf_tm.get_target_data().get_data_layout());
+            assert!(
+                elf_tm
+                    .write_to_memory_buffer(&imod, FileType::Object)
+                    .unwrap()
+                    .as_slice()
+                    .len()
+                    > 64
+            );
+        }
+
+        // Windows MSVC EH: entry-color string uses lazy decoding, while funclet-used
+        // string falls back cleanly to eager constructor decryption (no un-bundled call in funclet).
+        let msvc_ir = r#"
+            @entry_str = private unnamed_addr constant [22 x i8] c"LYRA_MSVC_ENTRY_LAZY!\00", align 1
+            @funclet_str = private unnamed_addr constant [24 x i8] c"LYRA_MSVC_FUNCLET_ONLY!\00", align 1
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+            declare void @sink(ptr) nounwind
+            define void @msvc_eh_lazy() personality ptr @__CxxFrameHandler3 {
+            entry:
+                call void @sink(ptr @entry_str)
+                invoke void @may_throw() to label %ok unwind label %ehcleanup
+            ok:
+                ret void
+            ehcleanup:
+                %cp = cleanuppad within none []
+                call void @sink(ptr @funclet_str) [ "funclet"(token %cp) ]
+                cleanupret from %cp unwind to caller
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        let mut mmod = parse(&context, msvc_ir);
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                inkwell::OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        mmod.set_triple(&triple);
+        mmod.set_data_layout(&tm.get_target_data().get_data_layout());
+        apply_with_mode(&context, &mut mmod, &[], true, false).unwrap();
+        mmod.verify().unwrap();
+        let mtext = mmod.print_to_string().to_string();
+        assert!(!mtext.contains("LYRA_MSVC_ENTRY_LAZY!"), "{mtext}");
+        assert!(!mtext.contains("LYRA_MSVC_FUNCLET_ONLY!"), "{mtext}");
+        assert!(mtext.contains("__lyra_lazy_dec_"), "{mtext}");
+        // Verify no lazy-decode call was inserted inside ehcleanup without funclet bundle,
+        // and module lowers cleanly to COFF x86-64.
+        assert!(
+            tm.write_to_memory_buffer(&mmod, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
     }
 }

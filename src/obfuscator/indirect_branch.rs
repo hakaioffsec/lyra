@@ -74,7 +74,9 @@ use std::collections::HashMap;
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::integer_decoder::{self, AffineU32, Decoder, Exclusions};
 use crate::obfuscator::seed;
-use crate::obfuscator::util::should_skip_function;
+use crate::obfuscator::util::{should_skip_function_allowing_eh, windows_eh_entry_blocks};
+
+pub(crate) const MARKER: &str = "lyra.ib.index";
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
     println!("[*] Applying Indirect Branch...");
@@ -92,7 +94,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
     for function in &functions {
-        if should_skip_function(function) {
+        if should_skip_function_allowing_eh(function) {
             if let Some(counts) = counts.as_mut() {
                 for block in function.get_basic_blocks() {
                     if block
@@ -176,6 +178,12 @@ fn transform_function<'ctx>(
         BasicBlock<'ctx>,
     )> = Vec::new();
 
+    // For Windows MSVC EH functions, restrict both rewritten terminators and
+    // indexable targets to entry-only-colored non-EHPad blocks so WinEHPrepare
+    // never sees cross-funclet indirectbr/blockaddress edges. For Itanium EH,
+    // `win_entry_blocks` is `None` and only EH pads are excluded as targets.
+    let win_entry_blocks = windows_eh_entry_blocks(function);
+
     for bb in function.get_basic_blocks() {
         let Some(term) = bb.get_terminator() else {
             continue;
@@ -185,6 +193,14 @@ fn transform_function<'ctx>(
         }
         if let Some(counts) = counts.as_deref_mut() {
             counts.considered += 1;
+        }
+        if let Some(allowed) = &win_entry_blocks {
+            if !allowed.contains(&bb_key(bb)) {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.skip("eh_funclet", 1);
+                }
+                continue;
+            }
         }
         let num = term.get_num_operands();
         match num {
@@ -196,6 +212,16 @@ fn transform_function<'ctx>(
                     }
                     continue;
                 };
+                if is_eh_pad(dest)
+                    || win_entry_blocks
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&bb_key(dest)))
+                {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.skip("destination_not_indexable", 1);
+                    }
+                    continue;
+                }
                 uncond_brs.push((bb, term, dest));
             }
             3 => {
@@ -219,6 +245,18 @@ fn transform_function<'ctx>(
                     }
                     continue;
                 };
+                if is_eh_pad(true_dest)
+                    || is_eh_pad(false_dest)
+                    || win_entry_blocks.as_ref().is_some_and(|allowed| {
+                        !allowed.contains(&bb_key(true_dest))
+                            || !allowed.contains(&bb_key(false_dest))
+                    })
+                {
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.skip("destination_not_indexable", 1);
+                    }
+                    continue;
+                }
                 cond_brs.push((bb, term, cond_iv, true_dest, false_dest));
             }
             _ => {
@@ -233,14 +271,20 @@ fn transform_function<'ctx>(
         return Ok(None);
     }
 
-    // Collect all non-entry blocks (blockaddress is illegal on entry).
-    // These are the only blocks that can appear in the table or as a
-    // destination of any `br` in well-formed IR.
+    // Collect all non-entry, non-EHPad blocks (and entry-color-only blocks for
+    // Windows MSVC EH). `blockaddress` is illegal on entry blocks and never
+    // valid as an indirectbr target for EH pads.
     let entry = function.get_first_basic_block();
     let mut indexable: Vec<BasicBlock<'ctx>> = function
         .get_basic_blocks()
         .into_iter()
-        .filter(|b| Some(*b) != entry)
+        .filter(|b| {
+            Some(*b) != entry
+                && !is_eh_pad(*b)
+                && win_entry_blocks
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&bb_key(*b)))
+        })
         .collect();
     if indexable.is_empty() {
         if let Some(counts) = counts.as_deref_mut() {
@@ -250,8 +294,8 @@ fn transform_function<'ctx>(
     }
 
     let exclusions = Exclusions::new();
-    let can_barrier =
-        integer_decoder::supported_target(module) && exclusions.reason(*function).is_none();
+    let can_barrier = integer_decoder::supported_target(module)
+        && exclusions.reason_allowing_eh(*function).is_none();
 
     let decoy_bb = if can_barrier && !uncond_brs.is_empty() {
         let bb = context.append_basic_block(*function, "ib_decoy");
@@ -322,14 +366,14 @@ fn transform_function<'ctx>(
     table_gv.set_initializer(&table_init);
     table_gv.set_constant(true);
 
-    let mut decoder = can_barrier.then(|| {
-        Decoder::new(
-            context,
-            context.get_kind_id("lyra.ib.index"),
-            c"ib_opaque",
-            "ib_idx",
-        )
-    });
+    let ib_kind = context.get_kind_id(MARKER);
+    let ib_md = context.metadata_node(&[]);
+    let mark_ib = |val: IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction() {
+            let _ = inst.set_metadata(ib_md, ib_kind);
+        }
+    };
+    let mut decoder = can_barrier.then(|| Decoder::new(context, ib_kind, c"ib_opaque", "ib_idx"));
 
     // Fallback per-function volatile key global when register barriers are
     // unavailable (unsupported target triple or excluded function attributes).
@@ -408,10 +452,13 @@ fn transform_function<'ctx>(
             let offset_val = i32_ty.const_int(offset as u64, false);
             let selected = builder
                 .build_select(cond, real_biased, decoy_biased, "ib_sel")
-                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+                .into_int_value();
+            mark_ib(selected);
             let idx_val = builder
-                .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
+                .build_int_add(selected, offset_val, "ib_idx")
                 .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+            mark_ib(idx_val);
 
             let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
             let addr = builder
@@ -445,8 +492,10 @@ fn transform_function<'ctx>(
             let f_enc = i32_ty.const_int(u64::from(affine.encode(f_idx)), false);
             let selected = builder
                 .build_select(cond_iv, t_enc, f_enc, "ib_sel")
-                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
-            dec.emit_affine_u32_decode_at(&builder, selected.into_int_value(), affine)?
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+                .into_int_value();
+            mark_ib(selected);
+            dec.emit_affine_u32_decode_at(&builder, selected, affine)?
         } else {
             let offset = (rng.random::<u32>() % 200).wrapping_add(1);
             let t_biased = i32_ty.const_int(t_idx.wrapping_sub(offset) as u64, false);
@@ -454,10 +503,14 @@ fn transform_function<'ctx>(
             let offset_val = i32_ty.const_int(offset as u64, false);
             let selected = builder
                 .build_select(cond_iv, t_biased, f_biased, "ib_sel")
-                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?;
-            builder
-                .build_int_add(selected.into_int_value(), offset_val, "ib_idx")
-                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+                .into_int_value();
+            mark_ib(selected);
+            let idx = builder
+                .build_int_add(selected, offset_val, "ib_idx")
+                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+            mark_ib(idx);
+            idx
         };
 
         let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
@@ -544,6 +597,26 @@ fn drop_gep_nuw_flags(function: &FunctionValue<'_>) {
             LLVMGEPSetNoWrapFlags(raw, LLVMGEPGetNoWrapFlags(raw) & !LLVMGEPFlagNUW);
         }
     }
+}
+
+/// True when `bb` begins with an exception-handling pad (`landingpad`,
+/// `catchpad`, `cleanuppad`, or `catchswitch`). EH pads cannot be targets of
+/// `indirectbr` and must never appear in a `blockaddress` table.
+pub(super) fn is_eh_pad(bb: BasicBlock<'_>) -> bool {
+    for inst in bb.get_instructions() {
+        let opc = inst.get_opcode();
+        if opc == InstructionOpcode::Phi {
+            continue;
+        }
+        return matches!(
+            opc,
+            InstructionOpcode::LandingPad
+                | InstructionOpcode::CatchPad
+                | InstructionOpcode::CleanupPad
+                | InstructionOpcode::CatchSwitch
+        );
+    }
+    false
 }
 
 /// A direct `br`, conditional or unconditional; LLVM 23 splits the opcode.
@@ -984,5 +1057,157 @@ mod tests {
             })
             .map(|(mnemonic, operand)| format!("{mnemonic} {operand}"))
             .collect()
+    }
+
+    #[test]
+    fn tier53_eh_aware_indirect_branch_and_switch_preserve_itanium_and_msvc_funclets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let itanium_ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            define i32 @no_throw_helper(i32 %x) noinline {
+                %r = add i32 %x, 5
+                ret i32 %r
+            }
+            define i32 @itanium_eh_ib(i32 %x, i32 %sel) personality ptr @__gxx_personality_v0 {
+            entry:
+                %v = invoke i32 @no_throw_helper(i32 %x) to label %cont unwind label %lpad
+            cont:
+                switch i32 %sel, label %def [
+                    i32 0, label %c0
+                    i32 1, label %c1
+                ]
+            c0:
+                %a = add i32 %v, 11
+                br label %join
+            c1:
+                %b = xor i32 %v, 29
+                br label %join
+            def:
+                %d = sub i32 %v, 3
+                br label %join
+            join:
+                %out = phi i32 [ %a, %c0 ], [ %b, %c1 ], [ %d, %def ]
+                ret i32 %out
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                br label %lpad_resume
+            lpad_resume:
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let context = Context::create();
+        let mut bytes = itanium_ir.as_bytes().to_vec();
+        bytes.push(0);
+        let mut module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "ib-eh-itanium",
+            ))
+            .unwrap();
+        crate::obfuscator::util::set_native_test_target(&module);
+        apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        let ir_text = module.print_to_string().to_string();
+        assert!(ir_text.contains("indirectbr"), "{ir_text}");
+        assert!(ir_text.contains("lyra_ib_switch"), "{ir_text}");
+        assert!(
+            !ir_text.contains("blockaddress(@itanium_eh_ib, %lpad)"),
+            "landingpad must never enter blockaddress table:\n{ir_text}"
+        );
+        let eng = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i32, i32) -> i32;
+            let f = eng.get_function::<FnTy>("itanium_eh_ib").unwrap();
+            assert_eq!(f.call(10, 0), 26);
+            assert_eq!(f.call(10, 1), 15 ^ 29);
+            assert_eq!(f.call(10, 9), 12);
+        }
+
+        // Windows MSVC EH: entry-color branches/switches rewrite while funclet
+        // branches stay direct, and module lowers cleanly to COFF x86-64.
+        let msvc_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+            declare void @dtor(i32) nounwind
+            define i32 @msvc_eh_ib(i32 %x, i32 %sel) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %c = icmp sgt i32 %x, 0
+                br i1 %c, label %pos, label %neg
+            pos:
+                invoke void @may_throw() to label %after unwind label %cs
+            neg:
+                br label %after
+            after:
+                %v = phi i32 [ %x, %pos ], [ 7, %neg ]
+                switch i32 %sel, label %sdef [
+                    i32 0, label %s0
+                    i32 1, label %s1
+                ]
+            s0:
+                ret i32 %v
+            s1:
+                %r1 = add i32 %v, 19
+                ret i32 %r1
+            sdef:
+                %rd = xor i32 %v, 3
+                ret i32 %rd
+            cs:
+                %sw = catchswitch within none [label %cp] unwind to caller
+            cp:
+                %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+                %fc = icmp eq i32 %sel, 0
+                br i1 %fc, label %cp_a, label %cp_b
+            cp_a:
+                call void @dtor(i32 1) [ "funclet"(token %pad) ]
+                catchret from %pad to label %caught_exit
+            cp_b:
+                call void @dtor(i32 2) [ "funclet"(token %pad) ]
+                catchret from %pad to label %caught_exit
+            caught_exit:
+                ret i32 -1
+            }
+        "#;
+        crate::obfuscator::util::init_llvm_test_targets();
+        let mut mbytes = msvc_ir.as_bytes().to_vec();
+        mbytes.push(0);
+        let mut mmod = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &mbytes,
+                "ib-eh-msvc",
+            ))
+            .unwrap();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        mmod.set_triple(&triple);
+        mmod.set_data_layout(&tm.get_target_data().get_data_layout());
+        apply(&context, &mut mmod).unwrap();
+        mmod.verify().unwrap();
+        let mtext = mmod.print_to_string().to_string();
+        assert!(mtext.contains("indirectbr"), "{mtext}");
+        assert!(mtext.contains("lyra_ib_switch"), "{mtext}");
+        assert!(!mtext.contains("blockaddress(@msvc_eh_ib, %cp"), "{mtext}");
+        assert!(
+            mtext.contains("br i1 %fc, label %cp_a, label %cp_b"),
+            "funclet internal branch must remain direct:\n{mtext}"
+        );
+        assert!(
+            tm.write_to_memory_buffer(&mmod, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
     }
 }

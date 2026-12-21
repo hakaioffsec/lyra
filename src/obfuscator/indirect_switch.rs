@@ -15,11 +15,13 @@ use inkwell::{AddressSpace, IntPredicate};
 use llvm_sys::core::*;
 use rand::{seq::SliceRandom, RngExt};
 
+use std::collections::HashSet;
+
 use crate::obfuscator::{
     coverage::Counts,
     integer_decoder::{self, AffineU32, Decoder, Exclusions},
     seed,
-    util::should_skip_function,
+    util::{should_skip_function_allowing_eh, windows_eh_entry_blocks},
 };
 
 const MAX_CASES: usize = 16;
@@ -89,8 +91,15 @@ fn branch_weights(metadata: MetadataValue<'_>, successors: usize) -> bool {
 fn plan<'ctx>(
     context: &'ctx Context,
     function: FunctionValue<'ctx>,
+    block: BasicBlock<'ctx>,
     term: InstructionValue<'ctx>,
+    win_entry_blocks: Option<&HashSet<usize>>,
 ) -> std::result::Result<Plan<'ctx>, &'static str> {
+    if let Some(allowed) = win_entry_blocks {
+        if !allowed.contains(&(block.as_mut_ptr() as usize)) {
+            return Err("switch_eh_funclet");
+        }
+    }
     let operands = term.get_num_operands() as usize;
     if operands < 2 {
         return Err("switch_shape");
@@ -146,6 +155,9 @@ fn plan<'ctx>(
         };
         if Some(destination) == function.get_first_basic_block()
             || destination.get_parent() != Some(function)
+            || super::is_eh_pad(destination)
+            || win_entry_blocks
+                .is_some_and(|allowed| !allowed.contains(&(destination.as_mut_ptr() as usize)))
         {
             return Err("switch_destination");
         }
@@ -207,6 +219,13 @@ fn rewrite<'ctx>(
     let previous = old.get_previous_instruction();
     let builder = context.create_builder();
     builder.position_before(&old);
+    let ib_kind = context.get_kind_id(super::MARKER);
+    let ib_md = context.metadata_node(&[]);
+    let mark_ib = |val: inkwell::values::IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction() {
+            let _ = inst.set_metadata(ib_md, ib_kind);
+        }
+    };
     let constructed = (|| -> Result<()> {
         let index = if let Some(dec) = decoder.as_deref_mut() {
             let affine = AffineU32::random(rng);
@@ -222,6 +241,7 @@ fn rewrite<'ctx>(
                 selected = builder
                     .build_select(matches, encoded(slots[index + 1]), selected, "ibs_select")?
                     .into_int_value();
+                mark_ib(selected);
             }
             dec.emit_affine_u32_decode_at(&builder, selected, affine)?
         } else {
@@ -239,12 +259,15 @@ fn rewrite<'ctx>(
                 selected = builder
                     .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
                     .into_int_value();
+                mark_ib(selected);
             }
-            builder.build_int_add(
+            let idx = builder.build_int_add(
                 selected,
                 i32_type.const_int(u64::from(offset), false),
                 "ibs_index",
-            )?
+            )?;
+            mark_ib(idx);
+            idx
         };
         let address =
             super::build_table_gep(&builder, table_type, table.as_pointer_value(), index)?;
@@ -326,14 +349,19 @@ pub(super) fn apply<'ctx>(
     });
     for &function in functions {
         let mut function_used = retained(&function);
-        let excluded = should_skip_function(&function)
+        let excluded = should_skip_function_allowing_eh(&function)
             || unsafe_attributes.iter().any(|&kind| {
                 function
                     .get_enum_attribute(AttributeLoc::Function, kind)
                     .is_some()
             })
             || unsafe { LLVMGetPointerAddressSpace(LLVMTypeOf(function.as_value_ref())) != 0 };
-        let fn_can_barrier = target_barrier_ok && exclusions.reason(function).is_none();
+        let win_entry_blocks = if excluded {
+            None
+        } else {
+            windows_eh_entry_blocks(&function)
+        };
+        let fn_can_barrier = target_barrier_ok && exclusions.reason_allowing_eh(function).is_none();
         let mut changed = false;
         // No blocks are added or removed, so this traversal cannot revisit new
         // instructions or invalidate the block iterator.
@@ -351,7 +379,7 @@ pub(super) fn apply<'ctx>(
             let planned = if excluded {
                 Err("switch_function_exclusion")
             } else {
-                plan(context, function, term)
+                plan(context, function, block, term, win_entry_blocks.as_ref())
             };
             let plan = match planned {
                 Ok(plan) => plan,

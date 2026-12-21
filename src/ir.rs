@@ -1445,6 +1445,9 @@ fn apply_layered_pipeline(
             || resolved.mba_advanced
             || resolved.mba_nonlinear
             || resolved.shuffle_blocks
+            || resolved.block_duplicate
+            || resolved.control_flow_flatten
+            || resolved.indirect_branch
             || resolved.opaque_predicates
             || resolved.indirect_call
             || resolved.constant_blind
