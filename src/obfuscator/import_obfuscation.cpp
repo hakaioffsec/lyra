@@ -150,7 +150,7 @@ Platform platform(const Module &M) {
       T.getSubArch() == Triple::AArch64SubArch_arm64e_x1 ||
       T.getSubArch() == Triple::AArch64SubArch_arm64ec)
     return Platform::Unsupported;
-  if (T.isOSWindows() && T.getArch() == Triple::x86_64 &&
+  if (T.isOSWindows() &&
       (T.isWindowsMSVCEnvironment() || T.isWindowsGNUEnvironment()))
     return Platform::Windows;
   if (M.getPICLevel() == PICLevel::NotPIC)

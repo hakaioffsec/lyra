@@ -1023,6 +1023,66 @@ mod tests {
         transform_with(module, rng, counts, superinstructions, false)
     }
 
+    fn bridge_external_decl_for_jit<'ctx>(
+        context: &'ctx Context,
+        module: &Module<'ctx>,
+        name: &str,
+    ) -> inkwell::values::FunctionValue<'ctx> {
+        // LLVM 23's RuntimeDyldCOFFAArch64 generates 64-bit trampolines for
+        // IMAGE_REL_ARM64_BRANCH26 (`bl`) to external symbols, but silently
+        // truncates IMAGE_REL_ARM64_PAGEBASE_REL21 (`adrp`) to 21 bits when an
+        // external host symbol lives >4 GiB from MCJIT's `.text` page. Giving
+        // the already-transformed module's declaration a local `noinline`
+        // forwarding body keeps VM `store ptr @name` in-section while routing
+        // the cross-4GiB call through `bl @<name>.jit_host`.
+        let orig = module.get_function(name).unwrap();
+        let host_name = format!("{name}.jit_host");
+        let host = module
+            .get_function(&host_name)
+            .unwrap_or_else(|| module.add_function(&host_name, orig.get_type(), None));
+        if orig.count_basic_blocks() == 0 {
+            orig.set_linkage(inkwell::module::Linkage::Internal);
+            let noinline = context.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
+                0,
+            );
+            orig.add_attribute(AttributeLoc::Function, noinline);
+            let bb = context.append_basic_block(orig, "entry");
+            let builder = context.create_builder();
+            builder.position_at_end(bb);
+            let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                orig.get_param_iter().map(Into::into).collect();
+            let call = builder.build_call(host, &args, "").unwrap();
+            match call.try_as_basic_value().basic() {
+                Some(ret_val) => {
+                    builder.build_return(Some(&ret_val)).unwrap();
+                }
+                None => {
+                    builder.build_return(None).unwrap();
+                }
+            }
+            assert!(module.verify().is_ok());
+        }
+        host
+    }
+
+    fn jit_with_external_function<'ctx>(
+        context: &'ctx Context,
+        module: &Module<'ctx>,
+        opt: OptimizationLevel,
+        name: &str,
+        addr: usize,
+    ) -> inkwell::execution_engine::ExecutionEngine<'ctx> {
+        let mapped = if cfg!(all(windows, target_arch = "aarch64")) {
+            bridge_external_decl_for_jit(context, module, name)
+        } else {
+            module.get_function(name).unwrap()
+        };
+        let engine = module.create_jit_execution_engine(opt).unwrap();
+        engine.add_global_mapping(&mapped, addr);
+        engine
+    }
+
     #[test]
     fn native_switch_source_widths_and_sparse_high_bits() {
         for width in [1, 7, 8, 16, 31, 32, 33, 63, 64] {
@@ -1255,11 +1315,11 @@ mod tests {
             .unwrap();
             assert_eq!(stats.functions, 1);
             assert_eq!((stats.switches, stats.switch_cases), (2, 5));
-            let engine = module
-                .create_jit_execution_engine(OptimizationLevel::Aggressive)
-                .unwrap();
-            engine.add_global_mapping(
-                &module.get_function("selector").unwrap(),
+            let engine = jit_with_external_function(
+                &context,
+                &module,
+                OptimizationLevel::Aggressive,
+                "selector",
                 selector as *const () as usize,
             );
             unsafe {
@@ -2077,11 +2137,11 @@ mod tests {
                 1
             );
             for executable in [&baseline, &module] {
-                let engine = executable
-                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
-                    .unwrap();
-                engine.add_global_mapping(
-                    &executable.get_function("external").unwrap(),
+                let engine = jit_with_external_function(
+                    &context,
+                    executable,
+                    OptimizationLevel::Aggressive,
+                    "external",
                     external as *const () as usize,
                 );
                 unsafe {
@@ -3083,11 +3143,11 @@ mod tests {
                 stats.superinstructions,
                 if superinstructions { 4 } else { 0 }
             );
-            let engine = module
-                .create_jit_execution_engine(OptimizationLevel::Aggressive)
-                .unwrap();
-            engine.add_global_mapping(
-                &module.get_function("observe").unwrap(),
+            let engine = jit_with_external_function(
+                &context,
+                &module,
+                OptimizationLevel::Aggressive,
+                "observe",
                 observe as *const () as usize,
             );
             unsafe {
