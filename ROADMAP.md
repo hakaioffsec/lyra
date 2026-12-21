@@ -3983,6 +3983,91 @@ establishes source-reuse clearance for external files.
   - *Evidence limits:* Native Windows ARM64 runtime qualification remains
     pending GitHub `windows-11-arm` runner availability; prebuilt release
     qualification continues to cover the four active native CI runners.
+- **Shipped Tier 51 (Held-Out Suite v9 `v9_hybrid`, blinded 3-model
+  evaluation, EH-aware strict annotations fix, and v0.7.0 corpus benchmarks):**
+  - *Held-Out Suite v9 (`tests/heldout_analysis/v9_hybrid_{vault,policy,driver}.cpp`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`):*
+    Fresh zero-oracle 2-TU C++20 witness compiled through Tier 50's
+    `lyra shim --compile-and-link` (`lyra-clang++`) with `include/lyra.h`
+    annotations (`LYRA_OBFUSCATE`, `LYRA_NO_OBFUSCATE`). Exercises Tier 48
+    EH-aware non-VM passes + entropy-tiered constant blinding on
+    `v9_eh_entropy_gate` (competing structural masks `0x7fffffff`, `0x00010000`,
+    `0x01010101`, `0x0000ffff` vs high-entropy command keys inside a C++20
+    `try`/`catch`/RAII function), Tier 49 shared per-module cold VM helpers
+    (`@__lyra_vm_read_*`, `@__lyra_vm_a2b_*`) and `ctlz`-accelerated
+    zero-libcall `i128` `udiv`/`urem` (both 64-bit-fit fast path and wide
+    128-bit path in `v9_eh_handshake`), masked FP + `<4 x float>` SLP vectors
+    (`v9_stream_mac`), indexed array encoding (`v9_tbl_at`), and 28-byte
+    zero-plaintext seal verification (`@__lyra_pf_memeq` in `v9_verify_seal`).
+  - *EH-aware strict annotation check (`src/ir.rs`, `src/annotations.rs`):*
+    Updated `ActiveAnnotated::ineligible_before_passes` so `strict` source
+    annotations requesting Tier 48 EH-aware passes (`preset=balanced`, MBA,
+    opaque predicates, block shuffling, constant blinding, indirect calls,
+    array/string encoding, opaque symbols) use
+    `should_skip_function_allowing_eh` instead of rejecting EH-bearing
+    functions that were transformed, while non-EH-only annotations (e.g.
+    `pass=function-clone,strict`) continue failing closed.
+  - *Suite v9 static/Ghidra/runtime results (macOS ARM64, seed 42, 5-run
+    medians):*
+    - `plain`: `2,434 B` `.text` (`550` insns, `0` IndBr, `1/1` strings,
+      `exposed` SBOX, `3/4` magic, `270` Ghidra C lines, `3` indirect calls,
+      `1.98 ms`, `___udivti3` present).
+    - `annotations-only` (`lyra shim --strict-annotations`, zero CLI pass
+      flags): `74,368 B` `.text` (`15,255` insns, `8` IndBr, **`0/1` strings**,
+      **`hidden` SBOX**, **`0/4` magic**, `2,659` Ghidra C lines, `43` indirect
+      calls, `66.63 ms`, zero `i128` libcalls, exact oracle parity).
+    - `annotations-hardened`: `75,328 B` `.text` (`15,503` insns, `8` IndBr,
+      **`0/1` strings**, **`hidden` SBOX**, **`0/4` magic**, `2,693` Ghidra C
+      lines, `45` indirect calls, `66.49 ms`, zero `i128` libcalls, exact
+      oracle parity).
+  - *Blinded multi-model evaluation on Suite v9 (isolated per-variant Mach-O
+    ARM64 `.dylib` + Ghidra 12.2 headless `decompiled.c` + full
+    disasm/rodata/symbols/relocs, `omp` `bash,read` with
+    `python3`/`ctypes`/`unicorn`/`z3`/`lldb`/`llvm-objdump`, `<= 24` tool
+    calls / `360s` per variant, `thinking=medium`, seed 42, 0 errors / 0
+    refusals across all 9 completed runs):*
+    - **`openai-codex/gpt-6.3-astra`:** `plain` **`5/5` (`100%`, `4/4` RE)**
+      in 6 calls / 43.1s / 138.5k tokens; `annotations-only` **`1/5` (`20%`,
+      `0/4` RE)** in 3 calls / 30.7s / 68.7k tokens; `annotations-hardened`
+      **`1/5` (`20%`, `0/4` RE)** in 9 calls / 68.9s / 265.2k tokens (`1.9x`
+      tokens).
+    - **`openai-codex/gpt-6.2-sol`:** `plain` **`4/5` (`80%`, `3/4` RE)** in
+      5 calls / 52.2s / 119.0k tokens; `annotations-only` **`1/5` (`20%`, `0/4`
+      RE)** in 14 calls / 57.0s / 481.5k tokens (`4.0x` tokens);
+      `annotations-hardened` **`1/5` (`20%`, `0/4` RE)** in 15 calls / 151.1s /
+      682.4k tokens (`5.7x` tokens).
+    - **`openai-codex/gpt-6-luna`:** `plain` **`2/5` (`40%`, `2/4` RE)** in
+      7 calls / 39.0s / 174.6k tokens; `annotations-only` **`1/5` (`20%`, `0/4`
+      RE)** in 9 calls / 44.1s / 244.2k tokens (`1.4x` tokens);
+      `annotations-hardened` **`1/5` (`20%`, `0/4` RE)** in 9 calls / 56.5s /
+      392.7k tokens (`2.2x` tokens).
+    - Across all 3 models, RE secret recovery dropped from **`9/12` (`75.0%`)**
+      on `plain` (`4/4` for `gpt-6.3-astra`) to **`0/24` (`0.0%`)** across both
+      `annotations-only` (`0/12`, including `0/3` on non-VM Tier 48 EH-aware
+      `v9_eh_entropy_gate`) and `annotations-hardened` (`0/12`), with only the
+      intentional black-box executable oracle `q_oracle_hex` (`6/6`) answered.
+  - *v0.7.0 Rust & C++ corpus benchmarks (macOS ARM64, 7-run medians, seed 42):*
+    - *`tests/test_project` (Rust):* `no-passes` `463.7 KB` / `3.38 ms` ->
+      `balanced` `478.7 KB` (`+3.2%`) / `3.29 ms`; `balanced-vm` `495.0 KB`
+      (`+6.7%`) / `3.62 ms`; `vm-hardened` `511.2 KB` (`+10.2%`) / `3.64 ms`.
+    - *`tests/clang_project` (`consumer_static`, C + C++17 EH via `lyra cmake`):*
+      `no-passes` `68.0 KB` / `3.67 ms` -> `balanced` `80.7 KB` (`1.19x`) /
+      `3.60 ms`; `balanced-vm` `113.7 KB` (`1.67x`) / `3.27 ms`; `vm-hardened`
+      `146.4 KB` (`2.15x`) / `4.78 ms`.
+    - *Inline-`mod` Rust macro crate via `lyra cargo` (`#[lyra::vm]
+      #[lyra::array_encode] #[lyra::string_stack] mod vault` + `i128` `/` `%`
+      + `f64` + `#[lyra::no_obfuscate]` hot loop):* `plain` `426.0 KB` /
+      `3.92 ms` / `1` canary -> `balanced` `458.0 KB` (`+7.5%`) / `3.84 ms` /
+      `0` canary; `balanced-vm` `458.0 KB` / `3.84 ms` / `0` canary;
+      `vm-hardened` `458.0 KB` / `4.06 ms` / `0` canary.
+  - *Evidence limits:* Suite v9 evaluates C++20 Itanium EH on macOS ARM64 under
+    a 24-call / 360s analyst budget; Anthropic's `claude-opus-5-5` triggered a
+    provider cyber safeguard refusal even on a trivial `"Reply with OK"` probe
+    in this environment, so all 9 completed blinded runs come from the three
+    OpenAI Codex tiers (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna`). Results
+    do not promise universal resistance against unbounded white-box human or
+    automated deobfuscation, nor do synthetic corpus timings generalize
+    directly to arbitrary multi-crate applications.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

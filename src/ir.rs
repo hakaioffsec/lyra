@@ -1441,13 +1441,28 @@ fn apply_layered_pipeline(
             idx
         };
         ann_fn_to_layer.insert(fn_ref, first_ann_layer + ann_idx);
+        let has_eh_aware_pass = resolved.mba
+            || resolved.mba_advanced
+            || resolved.mba_nonlinear
+            || resolved.shuffle_blocks
+            || resolved.opaque_predicates
+            || resolved.indirect_call
+            || resolved.constant_blind
+            || resolved.array_encode
+            || resolved.string_enc
+            || resolved.opaque_symbols;
+        let ineligible_before_passes = if has_eh_aware_pass {
+            obfuscator::util::should_skip_function_allowing_eh(&function)
+        } else {
+            obfuscator::util::should_skip_function(&function)
+        };
         active_annotated.push(ActiveAnnotated {
             fn_ref,
             name: ann.name.clone(),
             requested_vm: ann.explicitly_requests_virtualize(),
             requested_flatten: ann.explicitly_requests_flatten(),
             strict: ann.strict || passes.strict_annotations,
-            ineligible_before_passes: obfuscator::util::should_skip_function(&function),
+            ineligible_before_passes,
         });
     }
 

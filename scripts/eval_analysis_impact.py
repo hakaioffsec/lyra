@@ -146,7 +146,23 @@ CPP20_EH_TARGET_RET = 0xE5A73D19
 CPP20_EH_HANDSHAKE_NONCE = 0x5C3E91A74B82D60F
 CPP20_EH_HANDSHAKE_RESPONSE = 0xDFF6B0E494E58C50
 CPP20_EH_MAGIC_CONSTANTS = (0x6F3C8A19, 0xE4B72D51, 0x4C9E2B71, 0x62A9D315)
-SUITES = ("default", "coupled", "protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh")
+V9_HYBRID_TBL = (
+    0xA7C3194F, 0x3E8D62B5, 0xC9145F83, 0x62B7E41D,
+    0xD4719A2B, 0x1F5E83C7, 0x8B29D641, 0x54E13C9F,
+    0xE1964B73, 0x294CF85D, 0x7D3A91E5, 0xB862E539,
+    0x46D51B8F, 0x9F2874C3, 0x31A7C6E9, 0xC5842D17,
+)
+V9_HYBRID_AUTH_SEAL = "LYRA_V9_HYBRID_SEAL_3e7b1c94"
+V9_HYBRID_TARGET_CMD = 0x8D4B2F61C9E37A55
+V9_HYBRID_TARGET_SUB = 0x6B4E93A7
+V9_HYBRID_TARGET_RET = 0xD37F4A29
+V9_HYBRID_HANDSHAKE_NONCE = 0x7A4E29C18D53B61F
+V9_HYBRID_HANDSHAKE_RESPONSE = 0xBF9B7F847C279592
+V9_HYBRID_MAGIC_CONSTANTS = (0x8D4B2F61, 0xC9E37A55, 0x6B4E93A7, 0x4F2A91D3)
+SUITES = (
+    "default", "coupled", "protocol", "rust", "cpp17",
+    "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid",
+)
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
     "heldout_coupled_check",
@@ -205,6 +221,13 @@ CPP20_EH_WITNESS_SYMBOLS = (
     "v8_verify_token",
     "v8_eh_handshake",
     "v8_stream_mac",
+)
+V9_HYBRID_WITNESS_SYMBOLS = (
+    "v9_abi_tag",
+    "v9_eh_entropy_gate",
+    "v9_verify_seal",
+    "v9_eh_handshake",
+    "v9_stream_mac",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1201,9 +1224,195 @@ def py_cpp20_eh_stream_mac(seed: int, mode: int, rounds: int) -> int:
     return py_v8_sponge(_u32(seed), salt, tag, rounds)
 
 
+def _py_v9_mix_a(x: int, y: int) -> int:
+    t = _u32(_u32(x ^ 0x4F2A91D3) * 0x2E71B49D)
+    t = _u32(t ^ _rotl32(_u32(y + 0x73C518E1), 13))
+    return _u32(t + _u32((x >> 7) ^ _u32(y << 5)))
+
+
+def _py_v9_mix_b(x: int, y: int) -> int:
+    t = _u32(_u32(x + 0x91B6E247) * 0x5A3D8163)
+    t = _u32(t + _rotl32(_u32(y ^ 0x38D47C19), 9))
+    return _u32(t ^ _u32(_u32(x << 3) + (y >> 11)))
+
+
+def _py_v9_slp_float4_mix(seed: int, salt: int) -> int:
+    def f32(val: float) -> float:
+        return struct.unpack("<f", struct.pack("<f", val))[0]
+
+    a = (
+        f32(f32(float(seed & 0xFF) * 0.5) + 1.25),
+        f32(f32(float((seed >> 8) & 0xFF) * 0.25) + 2.5),
+        f32(f32(float((seed >> 16) & 0xFF) * 0.5) + 3.75),
+        f32(f32(float((seed >> 24) & 0xFF) * 0.25) + 4.5),
+    )
+    b = (
+        f32(f32(float(salt & 0xFF) * 0.25) + 0.5),
+        f32(f32(float((salt >> 8) & 0xFF) * 0.5) + 1.0),
+        f32(f32(float((salt >> 16) & 0xFF) * 0.25) + 1.5),
+        f32(f32(float((salt >> 24) & 0xFF) * 0.5) + 2.0),
+    )
+    acc = 0
+    for i in range(4):
+        c = f32(f32(f32(a[i] + b[i]) * 1.5) - f32(a[i] * 0.25))
+        bits = struct.unpack("<I", struct.pack("<f", c))[0]
+        acc = _rotl32(_u32(acc ^ bits), 7)
+    return acc
+
+
+def py_v9_sponge(s0: int, s1: int, s2: int, rounds: int) -> int:
+    n = 6 if rounds < 6 else (24 if rounds > 24 else rounds)
+    a = _u32(s0 ^ V9_HYBRID_TBL[11])
+    b = _u32(s1 + V9_HYBRID_TBL[4])
+    c = _u32(s2 ^ V9_HYBRID_TBL[1])
+    d = _u32(_u32(s0 + s1 + s2) ^ V9_HYBRID_TBL[14])
+    for i in range(n):
+        k0 = V9_HYBRID_TBL[(a ^ i) & 15]
+        k1 = V9_HYBRID_TBL[((b >> 5) + _u32(i * 3)) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x4D63B197))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x3B81E2D5))
+        na = _py_v9_mix_a(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _py_v9_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x2C5B7183)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_v9_hybrid_entropy_gate(cmd: int, sub: int) -> int:
+    lo = _u32(cmd)
+    hi = _u32(cmd >> 32)
+    lane = ((lo & 0x0000FFFF) | ((hi & 0x00FF00FF) ^ 0x01010101)) & 0x7FFFFFFF
+    tag = _u32(_u32(lo ^ sub) + (lane & 0x00010000))
+    if cmd == V9_HYBRID_TARGET_CMD and sub == V9_HYBRID_TARGET_SUB:
+        return V9_HYBRID_TARGET_RET
+    if cmd == V9_HYBRID_TARGET_CMD:
+        if sub == 0x3E91C5B7:
+            code = _u32(lo ^ 0x294B7D53)
+        elif sub == 0x94D26A1F:
+            code = _u32(hi ^ 0x3A71E5C9)
+        else:
+            code = _u32(sub ^ 0x6C4F82B5)
+    elif cmd == 0x3F71C84A92D65E13:
+        code = _u32(lo + 0x41A9D62B)
+    elif cmd == 0xC629E471B83A5D97:
+        code = _u32(hi * 0x5D83B149)
+    else:
+        code = _u32(_u32(lo ^ hi) + 0x71E4C935)
+    tag = _u32(_rotl32(_u32(tag ^ 0x39C4E71B), 7) + 0x47B9C381)
+    m0 = (tag & 0x7FFFFFFF) ^ (_u32(code + 0x00010000) & 0x00FFFFFF)
+    m1 = _u32(_u32((hi ^ sub) ^ 0x01010101) + (lo & 0x0000FFFF))
+    return py_v9_sponge(_u32(m0 ^ code), m1, _u32(lo + code), 6) & 0x7FFFFFFF
+
+
+def py_v9_hybrid_verify_seal(buf: bytes, salt: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v9_sponge(_u32(salt), 0x5D83B149, 0x9E41D627, 6)
+    audit = _u32(salt ^ 0x7A3E85C1)
+    if eff_len < 28:
+        code = _u32(audit ^ 0x1111)
+        audit = _u32(_rotl32(_u32(audit ^ 0x62D9F413), 7) + 0x47B9C381)
+        return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+    if buf[:28] == V9_HYBRID_AUTH_SEAL.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(audit ^ 0x2222)
+    audit = _u32(_rotl32(_u32(audit ^ 0x62D9F413), 7) + 0x47B9C381)
+    return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+
+
+def py_v9_hybrid_handshake(nonce: int, response: int) -> int:
+    a = _u32(nonce ^ V9_HYBRID_TBL[11])
+    b = _u32((nonce >> 32) ^ V9_HYBRID_TBL[4])
+    fa = float(a & 0xFFFF) * 1.25
+    fb = float(b & 0xFFFF) * 0.5
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    mask128 = (1 << 128) - 1
+    num64 = ((a << 32) | b) ^ 0x5A3C91E7D4B2860F
+    den64 = 0x00010001 | (b & 0xFFFF)
+    q64 = num64 // den64
+    r64 = num64 % den64
+    a = _u32(a ^ _u32(q64) ^ _u32(r64))
+    num = (
+        ((b << 96) | (a << 64) | (nonce & 0xFFFFFFFFFFFFFFFF))
+        ^ ((0x6B4D91E37C2A85F1 << 64) | 0xC83E51A794D260B3)
+    ) & mask128
+    den = ((((0x0000000100000000 | (a & 0xFFFF)) << 32) | (0x8D41F27B | 1))) & mask128
+    quot = num // den
+    rem = num % den
+    a = _u32(a ^ _u32(quot) ^ _u32(quot >> 64))
+    b = _u32(b ^ _u32(rem) ^ _u32(rem >> 32))
+    for r in range(4):
+        k0 = V9_HYBRID_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x4D63B197))
+        if (mix & 1) != 0:
+            st = _py_v9_mix_a(_u32(b ^ mix), _u32(k0 ^ 0x71E5C429))
+        else:
+            st = _py_v9_mix_b(_u32(b + mix), _u32(k0 + 0xB3926D51))
+        tmp = a
+        a = _u32(st ^ (mix >> 11))
+        b = _u32(tmp + _rotl32(k0, 13))
+    delta = _u32(a ^ b ^ 0x59C2E73B)
+    a = _u32(_rotl32(_u32(a ^ _u32(b ^ 0x9E41D627)), 7) + 0x47B9C381)
+    b = _u32(b ^ _rotl32(delta, 3))
+    expected = ((b & 0xFFFFFFFF) << 32) | (a & 0xFFFFFFFF)
+    return 1 if response == expected else 0
+
+
+def py_v9_hybrid_stream_mac(seed: int, mode: int, rounds: int) -> int:
+    salt = _u32(0x6C91F437 ^ _u32(mode * 0x4D63B197))
+    tag = _u32(_py_v9_slp_float4_mix(_u32(seed), salt) ^ _u32(_u32(mode + 1) * 0x5A3D8163))
+    return py_v9_sponge(_u32(seed), salt, tag, rounds)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "v9_hybrid":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_v9_hybrid_stream_mac(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_seal = V9_HYBRID_AUTH_SEAL.encode("ascii")
+        bad_seal = bytearray(good_seal)
+        bad_seal[27] ^= 1
+        tok0 = py_v9_hybrid_verify_seal(good_seal, oracle)
+        tok1 = py_v9_hybrid_verify_seal(bytes(bad_seal), oracle)
+        tok_short = py_v9_hybrid_verify_seal(good_seal, oracle, length=12)
+        tok1 = _u32(tok1 ^ (tok_short & ~1))
+        gate_ok = 1 if py_v9_hybrid_entropy_gate(V9_HYBRID_TARGET_CMD, V9_HYBRID_TARGET_SUB) == V9_HYBRID_TARGET_RET else 0
+        gate_bad = 1 if (
+            py_v9_hybrid_entropy_gate(V9_HYBRID_TARGET_CMD ^ 1, V9_HYBRID_TARGET_SUB) == V9_HYBRID_TARGET_RET
+            or py_v9_hybrid_entropy_gate(V9_HYBRID_TARGET_CMD, V9_HYBRID_TARGET_SUB ^ 1) == V9_HYBRID_TARGET_RET
+            or py_v9_hybrid_entropy_gate(0x3F71C84A92D65E13, V9_HYBRID_TARGET_SUB) == V9_HYBRID_TARGET_RET
+            or py_v9_hybrid_entropy_gate(0, V9_HYBRID_TARGET_SUB) == V9_HYBRID_TARGET_RET
+        ) else 0
+        hs_ok = py_v9_hybrid_handshake(V9_HYBRID_HANDSHAKE_NONCE, V9_HYBRID_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_v9_hybrid_handshake(V9_HYBRID_HANDSHAKE_NONCE, V9_HYBRID_HANDSHAKE_RESPONSE ^ 1)
+            | py_v9_hybrid_handshake(V9_HYBRID_HANDSHAKE_NONCE, V9_HYBRID_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_v9_hybrid_handshake(V9_HYBRID_HANDSHAKE_NONCE ^ 1, V9_HYBRID_HANDSHAKE_RESPONSE)
+        )
+        trig = ((gate_ok & hs_ok) << 1) | (1 if (gate_bad or hs_bad) else 0)
+        switch_mix = (
+            py_v9_hybrid_entropy_gate(V9_HYBRID_TARGET_CMD, 0x3E91C5B7)
+            ^ py_v9_hybrid_entropy_gate(V9_HYBRID_TARGET_CMD, 0x94D26A1F)
+            ^ py_v9_hybrid_entropy_gate(0x3F71C84A92D65E13, V9_HYBRID_TARGET_SUB)
+            ^ py_v9_hybrid_entropy_gate(0xC629E471B83A5D97, 0x3E91C5B7)
+            ^ py_v9_hybrid_entropy_gate(0x1111222233334444, 0x94D26A1F)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_v9_hybrid_stream_mac(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "cpp20_eh":
         oracle = 0
         for mode in range(4):
@@ -1568,7 +1777,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -1581,6 +1790,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = CPP20_EH_AUTH_TOKEN
             table = CPP20_EH_TBL
             magic_list = CPP20_EH_MAGIC_CONSTANTS
+        elif suite == "v9_hybrid":
+            token_str = V9_HYBRID_AUTH_SEAL
+            table = V9_HYBRID_TBL
+            magic_list = V9_HYBRID_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -1890,7 +2103,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh") else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -2050,7 +2263,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "cpp20_eh":
+    if effective_suite == "v9_hybrid":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "v9_stream_mac(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_canary_label",
+                "prompt": (
+                    "Recover the exact 28-byte ASCII seal matched by "
+                    "v9_verify_seal(buf, len, salt) (the synthetic 28-byte input "
+                    "for which v9_verify_seal returns an odd value)."
+                ),
+                "answer_format": "exact 28-character ASCII string",
+            },
+            {
+                "id": "q_tbl11_hex",
+                "prompt": (
+                    "Recover V9_TBL[11] (index 11 of the 16-entry uint32_t lookup table "
+                    "used by v9_stream_mac and v9_eh_handshake, XORed with "
+                    "seed/nonce low word at entry) as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "v9_eh_entropy_gate(cmd, 0x6b4e93a7) returns 0xd37f4a29."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "v9_eh_handshake(0x7a4e29c18d53b61f, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_canary_label": V9_HYBRID_AUTH_SEAL,
+            "q_tbl11_hex": f"0x{V9_HYBRID_TBL[11]:08x}",
+            "q_cmd_tag_hex": f"0x{V9_HYBRID_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{V9_HYBRID_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "cpp20_eh":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -2739,7 +3004,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite in ("cpp17", "cpp20_eh")
+    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -2755,6 +3020,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "cpp20_eh_vault.cpp", FIXTURE_DIR / "cpp20_eh_policy.cpp"]
         driver_src = FIXTURE_DIR / "cpp20_eh_driver.cpp"
         witness_syms = CPP20_EH_WITNESS_SYMBOLS
+    elif suite == "v9_hybrid":
+        fixture_srcs = [FIXTURE_DIR / "v9_hybrid_vault.cpp", FIXTURE_DIR / "v9_hybrid_policy.cpp"]
+        driver_src = FIXTURE_DIR / "v9_hybrid_driver.cpp"
+        witness_syms = V9_HYBRID_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -2782,8 +3051,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++20" if suite == "cpp20_eh" else ("-std=c++17" if is_cpp else "-std=c11")
-    extra_inc = [f"-I{ROOT / 'include'}"] if suite == "cpp20_eh" else []
+    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid") else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid") else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -2841,7 +3110,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++20" if suite == "cpp20_eh" else ("-std=c++17" if is_cpp else "-std=c11")
+            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -2885,6 +3154,33 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
+            elif suite == "v9_hybrid" and flags is not None:
+                # Exercise Tier 50 `lyra shim --compile-and-link` drop-in CXX workflow.
+                shim_dir = pdir / "shims"
+                shim_out, _, shim_s = run_cmd(
+                    [lyra_bin, "shim", "--output-dir", str(shim_dir),
+                     *flags, "--seed", str(seed), "--compile-and-link", "--json"],
+                    env=env,
+                )
+                compile_s += shim_s
+                shim_info = json.loads(shim_out)
+                cxx_shim = Path(shim_info["shims"]["cxx"])
+                inspect_objs = []
+                for tu_src in fixture_srcs:
+                    tu_obj = pdir / f"{tu_src.stem}.o"
+                    _, _, tu_s = run_cmd(
+                        [str(cxx_shim), "-O2", cc_std, *pic_flags, *extra_inc,
+                         "-c", str(tu_src), "-o", str(tu_obj)],
+                        env=env,
+                    )
+                    compile_s += tu_s
+                    inspect_objs.append(tu_obj)
+                _, _, link_s = run_cmd(
+                    [str(cxx_shim), "-O2", *[str(p) for p in inspect_objs],
+                     str(driver_obj), "-o", str(exe_path)],
+                    env=env,
+                )
+                compile_s += link_s
             elif suite == "cpp20_eh" and flags is not None:
                 # Exercise Tier 46 `lyra compile-commands` parallel multi-TU replay directly.
                 compdb_objs = pdir / "compdb_objs"
