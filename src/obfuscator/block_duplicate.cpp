@@ -6,7 +6,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -53,30 +55,47 @@ uint64_t nextRandom(uint64_t &State) {
   return Z ^ (Z >> 31);
 }
 
+bool isLyraPureScalarBarrier(const CallBase &CB) {
+  const auto *CI = dyn_cast<CallInst>(&CB);
+  if (!CI || !CI->isInlineAsm() || CI->arg_size() != 1 ||
+      CI->hasOperandBundles() || CI->isMustTailCall() ||
+      CI->hasFnAttr(Attribute::ReturnsTwice) || CI->isConvergent())
+    return false;
+  const auto *IA = dyn_cast<InlineAsm>(CI->getCalledOperand());
+  if (!IA || !IA->getAsmString().empty() ||
+      IA->getConstraintString() != "=r,0" || IA->hasSideEffects() ||
+      IA->isAlignStack() || IA->canThrow())
+    return false;
+  Type *T = CI->getType();
+  if (!T->isIntegerTy() || CI->getArgOperand(0)->getType() != T)
+    return false;
+  const unsigned W = T->getIntegerBitWidth();
+  return W >= 8 && W <= 64 && CI->doesNotAccessMemory() && CI->doesNotThrow();
+}
+
 bool unsafeFunction(const Function &F) {
   if (F.getCallingConv() != CallingConv::C &&
       F.getCallingConv() != CallingConv::Fast &&
       F.getCallingConv() != CallingConv::Cold)
     return true;
-  if (F.isVarArg() || F.hasGC() || F.hasPersonalityFn() ||
-      F.getAddressSpace() != 0 || F.hasFnAttribute(Attribute::Naked) ||
+  if (F.isVarArg() || F.hasGC() || F.getAddressSpace() != 0 ||
+      F.hasFnAttribute(Attribute::Naked) ||
       F.hasFnAttribute(Attribute::ReturnsTwice) ||
       F.hasFnAttribute(Attribute::Convergent) ||
       F.hasFnAttribute(Attribute::PresplitCoroutine) ||
       F.hasFnAttribute("thunk"))
     return true;
   for (const BasicBlock &BB : F) {
-    if (BB.hasAddressTaken() || BB.isEHPad())
+    if (BB.hasAddressTaken())
       return true;
     for (const Instruction &I : BB) {
-      if (isa<IndirectBrInst, InvokeInst, CallBrInst, ResumeInst,
-              CatchReturnInst, CleanupReturnInst, CatchSwitchInst, VAArgInst>(I))
+      if (isa<IndirectBrInst, CallBrInst, VAArgInst>(I))
         return true;
       const auto *CB = dyn_cast<CallBase>(&I);
       if (!CB)
         continue;
-      if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
-          CB->isConvergent() || CB->hasOperandBundles())
+      if ((CB->isInlineAsm() && !isLyraPureScalarBarrier(*CB)) ||
+          CB->hasFnAttr(Attribute::ReturnsTwice) || CB->isConvergent())
         return true;
       if (const auto *CI = dyn_cast<CallInst>(CB))
         if (CI->isMustTailCall())
@@ -85,7 +104,7 @@ bool unsafeFunction(const Function &F) {
         if (Callee->hasFnAttribute(Attribute::ReturnsTwice))
           return true;
         StringRef N = Callee->getName();
-        if (N.starts_with("llvm.coro.") || N.starts_with("llvm.eh.") ||
+        if (N.starts_with("llvm.coro.") ||
             N.starts_with("llvm.gc") || N.starts_with("llvm.experimental.gc.") ||
             N.starts_with("llvm.experimental.deoptimize") ||
             N.starts_with("llvm.experimental.guard") ||
@@ -110,13 +129,45 @@ bool unsafeFunction(const Function &F) {
   return false;
 }
 
-bool collectUniquePredecessors(BasicBlock *BB,
+bool collectWindowsEntryBlocks(Function &F,
+                               SmallPtrSetImpl<BasicBlock *> &Allowed,
+                               bool &HasWinEH) {
+  HasWinEH = false;
+  for (const BasicBlock &BB : F) {
+    if (BB.isEHPad() &&
+        isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt())) {
+      HasWinEH = true;
+      break;
+    }
+  }
+  if (!HasWinEH)
+    return true;
+  if (!F.hasPersonalityFn())
+    return false;
+  DenseMap<BasicBlock *, ColorVector> Colors = colorEHFunclets(F);
+  BasicBlock *Entry = &F.getEntryBlock();
+  for (BasicBlock &BB : F) {
+    if (BB.isEHPad())
+      continue;
+    auto It = Colors.find(&BB);
+    if (It != Colors.end() && It->second.size() == 1 && It->second[0] == Entry)
+      Allowed.insert(&BB);
+  }
+  return !Allowed.empty();
+}
+
+bool collectUniquePredecessors(BasicBlock *BB, bool HasWinEH,
+                               const SmallPtrSetImpl<BasicBlock *> &WinEntry,
                                SmallVectorImpl<BasicBlock *> &Preds,
                                Reason &RejectReason) {
   Preds.clear();
   SmallPtrSet<BasicBlock *, 8> Seen;
   for (BasicBlock *Pred : predecessors(BB)) {
     if (Pred == BB) {
+      RejectReason = UnsupportedPredecessor;
+      return false;
+    }
+    if (HasWinEH && !WinEntry.contains(Pred)) {
       RejectReason = UnsupportedPredecessor;
       return false;
     }
@@ -152,9 +203,15 @@ bool preservesStrictSsaDominance(const BasicBlock *BB) {
 
 bool validateCandidateBlock(BasicBlock *BB, const BasicBlock *EntryBB,
                             const DominatorTree &DT, unsigned MDKind,
+                            bool HasWinEH,
+                            const SmallPtrSetImpl<BasicBlock *> &WinEntry,
                             unsigned &TotalInsns, Reason &RejectReason) {
   if (BB == EntryBB) {
     RejectReason = Entry;
+    return false;
+  }
+  if (BB->isEHPad() || (HasWinEH && !WinEntry.contains(BB))) {
+    RejectReason = UnsupportedInstruction;
     return false;
   }
   if (BB->getTerminator()->getMetadata(MDKind) != nullptr) {
@@ -169,21 +226,36 @@ bool validateCandidateBlock(BasicBlock *BB, const BasicBlock *EntryBB,
     RejectReason = UnsupportedTerminator;
     return false;
   }
+  for (const BasicBlock *Succ : successors(BB)) {
+    if (Succ->isEHPad() ||
+        (HasWinEH && !WinEntry.contains(const_cast<BasicBlock *>(Succ)))) {
+      RejectReason = UnsupportedTerminator;
+      return false;
+    }
+  }
   unsigned NonPhiInsns = 0;
   TotalInsns = 0;
   for (const Instruction &I : *BB) {
     ++TotalInsns;
     if (isa<AllocaInst, VAArgInst, InvokeInst, CallBrInst, IndirectBrInst,
-            ResumeInst, CatchReturnInst, CleanupReturnInst, CatchSwitchInst>(I) ||
+            ResumeInst, CatchReturnInst, CleanupReturnInst, CatchSwitchInst,
+            LandingPadInst, CatchPadInst, CleanupPadInst>(I) ||
         I.getType()->isTokenTy() || isa<ScalableVectorType>(I.getType())) {
       RejectReason = UnsupportedInstruction;
       return false;
     }
     if (const auto *CB = dyn_cast<CallBase>(&I)) {
-      if (CB->isInlineAsm() || CB->isConvergent() ||
-          CB->hasFnAttr(Attribute::ReturnsTwice) || CB->hasOperandBundles()) {
+      if ((CB->isInlineAsm() && !isLyraPureScalarBarrier(*CB)) ||
+          CB->isConvergent() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
+          CB->hasOperandBundles()) {
         RejectReason = UnsupportedInstruction;
         return false;
+      }
+      if (const Function *Callee = CB->getCalledFunction()) {
+        if (Callee->getName().starts_with("llvm.eh.")) {
+          RejectReason = UnsupportedInstruction;
+          return false;
+        }
       }
       if (const auto *CI = dyn_cast<CallInst>(CB))
         if (CI->isMustTailCall()) {
@@ -199,7 +271,7 @@ bool validateCandidateBlock(BasicBlock *BB, const BasicBlock *EntryBB,
     return false;
   }
   SmallVector<BasicBlock *, 8> Preds;
-  if (!collectUniquePredecessors(BB, Preds, RejectReason))
+  if (!collectUniquePredecessors(BB, HasWinEH, WinEntry, Preds, RejectReason))
     return false;
   if (!preservesStrictSsaDominance(BB)) {
     RejectReason = EscapeDominance;
@@ -233,6 +305,13 @@ extern "C" int32_t lyra_duplicate_blocks(
     return 0;
   }
 
+  SmallPtrSet<BasicBlock *, 16> WinEntry;
+  bool HasWinEH = false;
+  if (!collectWindowsEntryBlocks(*F, WinEntry, HasWinEH)) {
+    Skip(UnsafeFunction, F->size());
+    return 0;
+  }
+
   // Snapshot original blocks before any mutation so newly duplicated blocks
   // are never revisited in the same invocation.
   SmallVector<BasicBlock *, 32> OriginalBlocks;
@@ -253,7 +332,8 @@ extern "C" int32_t lyra_duplicate_blocks(
   for (BasicBlock *BB : OriginalBlocks) {
     unsigned TotalInsns = 0;
     Reason Reject = BlockSize;
-    if (!validateCandidateBlock(BB, EntryBB, DT, MDKind, TotalInsns, Reject)) {
+    if (!validateCandidateBlock(BB, EntryBB, DT, MDKind, HasWinEH, WinEntry,
+                                TotalInsns, Reject)) {
       Skip(Reject);
       continue;
     }
@@ -287,7 +367,7 @@ extern "C" int32_t lyra_duplicate_blocks(
     // duplication in this function altered edges incident to BB.
     SmallVector<BasicBlock *, 8> Preds;
     Reason LiveReject = BlockSize;
-    if (!collectUniquePredecessors(BB, Preds, LiveReject)) {
+    if (!collectUniquePredecessors(BB, HasWinEH, WinEntry, Preds, LiveReject)) {
       Skip(LiveReject);
       continue;
     }
@@ -318,6 +398,8 @@ extern "C" int32_t lyra_duplicate_blocks(
 
     ValueToValueMapTy VMap;
     BasicBlock *DupBB = CloneBasicBlock(BB, VMap, ".lyra.dup", F);
+    if (HasWinEH)
+      WinEntry.insert(DupBB);
     // Keep DupBB adjacent to BB in function block list; later shuffle/layout
     // passes can reorder freely.
     DupBB->moveAfter(BB);

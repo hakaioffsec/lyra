@@ -210,7 +210,7 @@ static bool extractConstantBytes(Value *V, const DataLayout &DL, uint64_t Len,
 
 static bool nonTrivialBytes(ArrayRef<uint8_t> Bytes) {
   if (Bytes.size() < lyra::kPfMinMemEqBytes ||
-      Bytes.size() > lyra::kPfMaxMemEqBytes)
+      Bytes.size() > lyra::kPfMaxChainedMemEqBytes)
     return false;
   uint8_t First = Bytes[0];
   for (uint8_t B : Bytes) {
@@ -218,6 +218,67 @@ static bool nonTrivialBytes(ArrayRef<uint8_t> Bytes) {
       return true;
   }
   return false;
+}
+
+// Emits 1 to 3 branchlessly ANDed RSA-512 `@__lyra_pf_memeq` checks covering
+// `Bytes` (`4..=128` bytes). Lengths > 56 are split into balanced chunks of
+// `28..=56` bytes each, with independent RSA-512 moduli and padding tables.
+static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
+                               Value *VarBuf, ArrayRef<uint8_t> Bytes,
+                               uint64_t &Seed, const std::string &BaseParamName,
+                               MDNode *MarkerNode) {
+  LLVMContext &C = M.getContext();
+  IntegerType *I8 = Type::getInt8Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
+  const size_t Total = Bytes.size();
+  SmallVector<std::pair<size_t, size_t>, 3> Chunks;
+  if (Total <= lyra::kPfMaxMemEqBytes) {
+    Chunks.push_back({0, Total});
+  } else if (Total <= 2 * lyra::kPfMaxMemEqBytes) {
+    size_t C0 = Total / 2;
+    Chunks.push_back({0, C0});
+    Chunks.push_back({C0, Total - C0});
+  } else {
+    size_t C0 = Total / 3;
+    size_t C1 = (Total - C0) / 2;
+    Chunks.push_back({0, C0});
+    Chunks.push_back({C0, C1});
+    Chunks.push_back({C0 + C1, Total - C0 - C1});
+  }
+
+  Value *Acc = nullptr;
+  for (size_t Idx = 0; Idx != Chunks.size(); ++Idx) {
+    const size_t Off = Chunks[Idx].first;
+    const size_t Len = Chunks[Idx].second;
+    std::array<uint64_t, lyra::kPfTableWords> Table{};
+    lyra::pfBuildMemEqParams(Bytes.data() + Off, Len, Seed, Table);
+    std::string Name =
+        Chunks.size() == 1 ? BaseParamName
+                           : (BaseParamName + ".c" + std::to_string(Idx));
+    GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(M, Name, Table);
+
+    Value *Ptr = VarBuf;
+    if (Off != 0) {
+      Value *Gep = B.CreateInBoundsGEP(I8, VarBuf, ConstantInt::get(I64, Off),
+                                       "pf.mem.off");
+      if (auto *GI = dyn_cast<Instruction>(Gep))
+        GI->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Ptr = Gep;
+    }
+    CallInst *Eq = B.CreateCall(
+        MemEqFn, {Ptr, ConstantInt::get(I64, Len), ParamGV}, "pf.mem.eq");
+    Eq->setCallingConv(MemEqFn->getCallingConv());
+    Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+    if (!Acc) {
+      Acc = Eq;
+    } else {
+      Value *Combined = B.CreateAnd(Acc, Eq, "pf.mem.and");
+      if (auto *AI = dyn_cast<Instruction>(Combined))
+        AI->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Acc = Combined;
+    }
+  }
+  return Acc;
 }
 
 static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
@@ -537,15 +598,15 @@ static bool matchLocalByteEqHelper(Function &Callee, const DataLayout &DL,
   }
 
   auto tryMatch = [&](bool WantTrue, uint64_t &OutLen) -> bool {
-    uint64_t CoveredMask = 0;
+    std::array<bool, lyra::kPfMaxChainedMemEqBytes> Covered{};
     uint64_t MaxEnd = 0;
 
     auto markByteSpan = [&](uint64_t Off, uint64_t Size) -> bool {
-      if (Size == 0 || Off > lyra::kPfMaxMemEqBytes ||
-          Size > lyra::kPfMaxMemEqBytes - Off)
+      if (Size == 0 || Off > lyra::kPfMaxChainedMemEqBytes ||
+          Size > lyra::kPfMaxChainedMemEqBytes - Off)
         return false;
       for (uint64_t I = 0; I != Size; ++I)
-        CoveredMask |= (UINT64_C(1) << (Off + I));
+        Covered[Off + I] = true;
       MaxEnd = std::max(MaxEnd, Off + Size);
       return true;
     };
@@ -599,7 +660,7 @@ static bool matchLocalByteEqHelper(Function &Callee, const DataLayout &DL,
 
     std::function<bool(Value *, unsigned)> collectDiffZero =
         [&](Value *V, unsigned Depth) -> bool {
-      if (!V || Depth > 64)
+      if (!V || Depth > 160)
         return false;
       if (auto *Frz = dyn_cast<FreezeInst>(V))
         return collectDiffZero(Frz->getOperand(0), Depth + 1);
@@ -657,7 +718,7 @@ static bool matchLocalByteEqHelper(Function &Callee, const DataLayout &DL,
 
     std::function<bool(Value *, bool, unsigned)> collectEq =
         [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
-      if (!V || Depth > 64)
+      if (!V || Depth > 160)
         return false;
       if (auto *Frz = dyn_cast<FreezeInst>(V))
         return collectEq(Frz->getOperand(0), CurWantTrue, Depth + 1);
@@ -723,11 +784,13 @@ static bool matchLocalByteEqHelper(Function &Callee, const DataLayout &DL,
 
     if (!collectEq(RI->getReturnValue(), WantTrue, 0))
       return false;
-    if (MaxEnd < lyra::kPfMinMemEqBytes || MaxEnd > lyra::kPfMaxMemEqBytes)
+    if (MaxEnd < lyra::kPfMinMemEqBytes ||
+        MaxEnd > lyra::kPfMaxChainedMemEqBytes)
       return false;
-    uint64_t FullMask = (UINT64_C(1) << MaxEnd) - 1;
-    if (CoveredMask != FullMask)
-      return false;
+    for (uint64_t I = 0; I != MaxEnd; ++I) {
+      if (!Covered[I])
+        return false;
+    }
     OutLen = MaxEnd;
     return true;
   };
@@ -750,7 +813,7 @@ struct ConstByteTreeSite {
   Instruction *Root = nullptr;
   Value *BasePtr = nullptr;
   bool Inverted = false;
-  SmallVector<uint8_t, 56> Bytes;
+  SmallVector<uint8_t, 64> Bytes;
   SmallVector<Instruction *, 64> TreeInsts;
 };
 
@@ -848,7 +911,8 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       uint64_t Off = 0;
       if (!recordLoad(LI, Base, Off))
         return false;
-      if (Off > lyra::kPfMaxMemEqBytes || Size > lyra::kPfMaxMemEqBytes - Off)
+      if (Off > lyra::kPfMaxChainedMemEqBytes ||
+          Size > lyra::kPfMaxChainedMemEqBytes - Off)
         return false;
       for (uint64_t B = 0; B != Size; ++B) {
         uint8_t ByteVal = static_cast<uint8_t>(
@@ -1136,7 +1200,7 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
 
     std::function<bool(Value *, unsigned)> collectScalarDiffZero =
         [&](Value *V, unsigned Depth) -> bool {
-      if (!V || Depth > 64)
+      if (!V || Depth > 160)
         return false;
       if (auto *Frz = dyn_cast<FreezeInst>(V)) {
         if (!recordInst(Frz))
@@ -1209,7 +1273,7 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
 
     std::function<bool(Value *, bool, unsigned)> collectBool =
         [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
-      if (!V || Depth > 64)
+      if (!V || Depth > 160)
         return false;
       auto *Inst = dyn_cast<Instruction>(V);
       if (!Inst || !recordInst(Inst))
@@ -1305,11 +1369,11 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
     Value *CommonBase = Checks[0].Base;
     if (!CommonBase || isa<Constant>(CommonBase))
       return false;
-    std::array<bool, lyra::kPfMaxMemEqBytes> Seen{};
-    std::array<uint8_t, lyra::kPfMaxMemEqBytes> Expected{};
+    std::array<bool, lyra::kPfMaxChainedMemEqBytes> Seen{};
+    std::array<uint8_t, lyra::kPfMaxChainedMemEqBytes> Expected{};
     uint64_t MaxOff = 0;
     for (const ByteCheck &BC : Checks) {
-      if (BC.Base != CommonBase || BC.Off >= lyra::kPfMaxMemEqBytes)
+      if (BC.Base != CommonBase || BC.Off >= lyra::kPfMaxChainedMemEqBytes)
         return false;
       if (Seen[BC.Off] && Expected[BC.Off] != BC.Val)
         return false;
@@ -1318,14 +1382,14 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       MaxOff = std::max(MaxOff, BC.Off);
     }
     uint64_t Len = MaxOff + 1;
-    if (Len < lyra::kPfMinMemEqBytes || Len > lyra::kPfMaxMemEqBytes)
+    if (Len < lyra::kPfMinMemEqBytes || Len > lyra::kPfMaxChainedMemEqBytes)
       return false;
     for (uint64_t I = 0; I != Len; ++I) {
       if (!Seen[I])
         return false;
     }
 
-    SmallVector<uint8_t, 56> Bytes(Expected.begin(), Expected.begin() + Len);
+    SmallVector<uint8_t, 64> Bytes(Expected.begin(), Expected.begin() + Len);
     if (!nonTrivialBytes(Bytes))
       return false;
 
@@ -2294,8 +2358,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       Value *ConstArg;
       uint64_t Len;
       GlobalVariable *ConstGV;
-      SmallVector<uint8_t, 56> Bytes;
+      SmallVector<uint8_t, 64> Bytes;
       SmallVector<ICmpInst *, 4> Users;
+      SmallVector<Instruction *, 4> DeadWrappers;
       bool DirectBoolCall = false;
       bool InvertResult = false;
     };
@@ -2444,35 +2509,51 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
             !LenCI)
           continue;
         uint64_t Len = LenCI->getZExtValue();
-        if (Len < lyra::kPfMinMemEqBytes || Len > lyra::kPfMaxMemEqBytes)
+        if (Len < lyra::kPfMinMemEqBytes ||
+            Len > lyra::kPfMaxChainedMemEqBytes)
           continue;
 
         SmallVector<ICmpInst *, 4> CmpUsers;
+        SmallVector<Instruction *, 4> WrapperUsers;
         bool AllEqZero = true;
-        for (User *U : CI->users()) {
-          auto *Cmp = dyn_cast<ICmpInst>(U);
-          if (!Cmp || hasSkipMetadata(*Cmp)) {
-            AllEqZero = false;
-            break;
+        std::function<bool(Instruction *, unsigned)> collectMemCmpUsers =
+            [&](Instruction *Val, unsigned Depth) -> bool {
+          if (Depth > 3 || Val->use_empty())
+            return false;
+          for (User *U : Val->users()) {
+            if (auto *Cmp = dyn_cast<ICmpInst>(U)) {
+              if (hasSkipMetadata(*Cmp))
+                return false;
+              ICmpInst::Predicate Pred = Cmp->getPredicate();
+              if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+                return false;
+              Value *Other = Cmp->getOperand(0) == Val ? Cmp->getOperand(1)
+                                                       : Cmp->getOperand(0);
+              auto *Zero = dyn_cast<ConstantInt>(Other);
+              if (!Zero || !Zero->isZero())
+                return false;
+              CmpUsers.push_back(Cmp);
+              continue;
+            }
+            if (auto *Wrap = dyn_cast<Instruction>(U)) {
+              if (!hasSkipMetadata(*Wrap) &&
+                  (isa<FreezeInst>(Wrap) || isa<ZExtInst>(Wrap) ||
+                   isa<SExtInst>(Wrap))) {
+                WrapperUsers.push_back(Wrap);
+                if (!collectMemCmpUsers(Wrap, Depth + 1))
+                  return false;
+                continue;
+              }
+            }
+            return false;
           }
-          ICmpInst::Predicate Pred = Cmp->getPredicate();
-          if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE) {
-            AllEqZero = false;
-            break;
-          }
-          Value *Other = Cmp->getOperand(0) == CI ? Cmp->getOperand(1)
-                                                  : Cmp->getOperand(0);
-          auto *Zero = dyn_cast<ConstantInt>(Other);
-          if (!Zero || !Zero->isZero()) {
-            AllEqZero = false;
-            break;
-          }
-          CmpUsers.push_back(Cmp);
-        }
+          return true;
+        };
+        AllEqZero = collectMemCmpUsers(CI, 0);
         if (!AllEqZero || CmpUsers.empty())
           continue;
 
-        SmallVector<uint8_t, 56> B0, B1;
+        SmallVector<uint8_t, 64> B0, B1;
         GlobalVariable *GV0 = nullptr;
         GlobalVariable *GV1 = nullptr;
         bool IsC0 = extractConstantBytes(A0, DL, Len, B0, GV0);
@@ -2490,6 +2571,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         if (!nonTrivialBytes(Site.Bytes))
           continue;
         Site.Users = std::move(CmpUsers);
+        Site.DeadWrappers = std::move(WrapperUsers);
         Sites.push_back(std::move(Site));
         ++PlannedFuncSites;
       }
@@ -2516,18 +2598,11 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     uint64_t BeforeInsts = F.getInstructionCount();
     unsigned FuncSites = 0;
     for (const MemEqSite &S : Sites) {
-      std::array<uint64_t, lyra::kPfTableWords> Table{};
-      lyra::pfBuildMemEqParams(S.Bytes.data(), S.Bytes.size(), Seed, Table);
-      GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
-          M, F.getName() + ".lyra.pf.mem." + std::to_string(ModuleSites),
-          Table);
-
       IRBuilder<> B(S.Call);
-      CallInst *Eq = B.CreateCall(
-          MemEqFn, {S.VarBuf, ConstantInt::get(I64, S.Len), ParamGV},
-          "pf.mem.eq");
-      Eq->setCallingConv(MemEqFn->getCallingConv());
-      Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Value *Eq = emitChainedMemEq(
+          M, MemEqFn, B, S.VarBuf, S.Bytes, Seed,
+          (F.getName() + ".lyra.pf.mem." + std::to_string(ModuleSites)).str(),
+          MarkerNode);
 
       if (S.DirectBoolCall) {
         Value *Rep = Eq;
@@ -2551,6 +2626,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
           }
           Cmp->eraseFromParent();
         }
+        eraseDeadTree(S.DeadWrappers);
       }
       S.Call->eraseFromParent();
       Value *DeadPtr = S.ConstArg;
@@ -2576,19 +2652,11 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       ++FuncSites;
     }
     for (const ConstByteTreeSite &BTS : ConstByteTreeSites) {
-      std::array<uint64_t, lyra::kPfTableWords> Table{};
-      lyra::pfBuildMemEqParams(BTS.Bytes.data(), BTS.Bytes.size(), Seed, Table);
-      GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
-          M, F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites),
-          Table);
-
       IRBuilder<> B(BTS.Root);
-      CallInst *Eq = B.CreateCall(
-          MemEqFn, {BTS.BasePtr, ConstantInt::get(I64, BTS.Bytes.size()),
-                    ParamGV},
-          "pf.bt.eq");
-      Eq->setCallingConv(MemEqFn->getCallingConv());
-      Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Value *Eq = emitChainedMemEq(
+          M, MemEqFn, B, BTS.BasePtr, BTS.Bytes, Seed,
+          (F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites)).str(),
+          MarkerNode);
 
       Value *Rep = Eq;
       if (BTS.Inverted) {
