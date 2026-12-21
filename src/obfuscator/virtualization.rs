@@ -12779,6 +12779,24 @@ srem_bb:
   ret i128 %r1
 }
 
+define i64 @call_divrem_edge(i64 %alo, i64 %ahi, i64 %blo, i64 %bhi, i32 %mode, ptr %out_hi) nounwind "lyra.no_obfuscate" {
+entry:
+  %az = zext i64 %alo to i128
+  %ah = zext i64 %ahi to i128
+  %as = shl i128 %ah, 64
+  %a = or i128 %az, %as
+  %bz = zext i64 %blo to i128
+  %bh = zext i64 %bhi to i128
+  %bs = shl i128 %bh, 64
+  %b = or i128 %bz, %bs
+  %r = call i128 @vm_divrem_edge(i128 %a, i128 %b, i32 %mode)
+  %rlo = trunc i128 %r to i64
+  %rsh = lshr i128 %r, 64
+  %rhi = trunc i128 %rsh to i64
+  store i64 %rhi, ptr %out_hi, align 8
+  ret i64 %rlo
+}
+
 define i64 @vm_shared_a(i64 %x, i64 %y) nounwind {
 entry:
   %a = add i64 %x, %y
@@ -12843,10 +12861,22 @@ entry:
             .create_jit_execution_engine(OptimizationLevel::Aggressive)
             .unwrap();
         unsafe {
-            type DivU = unsafe extern "C" fn(u128, u128, i32) -> u128;
-            type DivS = unsafe extern "C" fn(i128, i128, i32) -> i128;
-            let fu = eng.get_function::<DivU>("vm_divrem_edge").unwrap();
-            let fs = eng.get_function::<DivS>("vm_divrem_edge").unwrap();
+            type DivTrampoline = unsafe extern "C" fn(u64, u64, u64, u64, i32, *mut u64) -> u64;
+            let f = eng
+                .get_function::<DivTrampoline>("call_divrem_edge")
+                .unwrap();
+            let run_u = |a: u128, b: u128, mode: i32| -> u128 {
+                let mut hi = 0u64;
+                let lo = f.call(
+                    a as u64,
+                    (a >> 64) as u64,
+                    b as u64,
+                    (b >> 64) as u64,
+                    mode,
+                    &mut hi,
+                );
+                (u128::from(hi) << 64) | u128::from(lo)
+            };
             let u_cases: &[(u128, u128)] = &[
                 (0, 1),
                 (0, u128::MAX),
@@ -12869,8 +12899,8 @@ entry:
                 ),
             ];
             for &(a, b) in u_cases {
-                assert_eq!(fu.call(a, b, 0), a / b, "udiv({a:#x}, {b:#x})");
-                assert_eq!(fu.call(a, b, 1), a % b, "urem({a:#x}, {b:#x})");
+                assert_eq!(run_u(a, b, 0), a / b, "udiv({a:#x}, {b:#x})");
+                assert_eq!(run_u(a, b, 1), a % b, "urem({a:#x}, {b:#x})");
             }
             let s_cases: &[(i128, i128)] = &[
                 (0, -1),
@@ -12886,8 +12916,16 @@ entry:
                 (-(1i128 << 90) - 99, (1i128 << 35) + 13),
             ];
             for &(a, b) in s_cases {
-                assert_eq!(fs.call(a, b, 2), a / b, "sdiv({a:#x}, {b:#x})");
-                assert_eq!(fs.call(a, b, 3), a % b, "srem({a:#x}, {b:#x})");
+                assert_eq!(
+                    run_u(a as u128, b as u128, 2) as i128,
+                    a / b,
+                    "sdiv({a:#x}, {b:#x})"
+                );
+                assert_eq!(
+                    run_u(a as u128, b as u128, 3) as i128,
+                    a % b,
+                    "srem({a:#x}, {b:#x})"
+                );
             }
         }
 
