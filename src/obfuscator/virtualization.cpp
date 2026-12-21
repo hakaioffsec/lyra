@@ -230,7 +230,7 @@ bool hasExceptionHandling(const Function &F) {
 enum class EhMode : uint8_t {
   None = 0,
   Itanium,
-  MsvcTerminalCleanup,
+  MsvcEH,
   Unsupported,
 };
 
@@ -279,6 +279,11 @@ bool unsafeInvokeBase(const InvokeInst &Inv) {
          !Inv.getUnwindDest()->isEHPad();
 }
 
+bool isMsvcEhPadBlock(const BasicBlock &BB) {
+  return BB.isEHPad() &&
+         isa<FuncletPadInst, CatchSwitchInst>(&*BB.getFirstNonPHIIt());
+}
+
 bool isValidMsvcTerminalCleanupBlock(const BasicBlock &BB, const Function &F) {
   if (&BB == &F.getEntryBlock() || !BB.phis().empty() || !BB.isEHPad())
     return false;
@@ -289,9 +294,16 @@ bool isValidMsvcTerminalCleanupBlock(const BasicBlock &BB, const Function &F) {
   if (!CR || CR->getCleanupPad() != CP || !CR->unwindsToCaller())
     return false;
   for (const BasicBlock *Pred : predecessors(&BB)) {
-    const auto *Inv = dyn_cast<InvokeInst>(Pred->getTerminator());
-    if (!Inv || Inv->getUnwindDest() != &BB)
+    const Instruction *Term = Pred->getTerminator();
+    if (const auto *Inv = dyn_cast<InvokeInst>(Term)) {
+      if (Inv->getUnwindDest() != &BB)
+        return false;
+    } else if (const auto *CS = dyn_cast<CatchSwitchInst>(Term)) {
+      if (!CS->hasUnwindDest() || CS->getUnwindDest() != &BB)
+        return false;
+    } else {
       return false;
+    }
   }
   SmallPtrSet<const Value *, 16> LocalDefs;
   LocalDefs.insert(CP);
@@ -331,17 +343,120 @@ bool isValidMsvcTerminalCleanupBlock(const BasicBlock &BB, const Function &F) {
   return true;
 }
 
+bool isValidMsvcCatchPadBlock(const BasicBlock &BB, const CatchSwitchInst *CS,
+                              const Function &F, bool AllowFP) {
+  if (&BB == &F.getEntryBlock() || !BB.phis().empty() || !BB.isEHPad())
+    return false;
+  const auto *CP = dyn_cast<CatchPadInst>(&*BB.getFirstNonPHIIt());
+  if (!CP || CP->getCatchSwitch() != CS)
+    return false;
+  const auto *CR = dyn_cast<CatchReturnInst>(BB.getTerminator());
+  if (!CR || CR->getCatchPad() != CP)
+    return false;
+  const BasicBlock *Dest = CR->getSuccessor();
+  if (!Dest || Dest == &F.getEntryBlock() || Dest->isEHPad())
+    return false;
+  for (const BasicBlock *Pred : predecessors(&BB)) {
+    if (Pred != CS->getParent())
+      return false;
+  }
+  auto IsAllowedOuterVal = [&](const Value *V) -> bool {
+    if (isa<Constant>(V))
+      return true;
+    if (const auto *Arg = dyn_cast<Argument>(V))
+      return Arg->getParent() == &F;
+    if (const auto *AI = dyn_cast<AllocaInst>(V))
+      return AI->isStaticAlloca() && AI->getParent() == &F.getEntryBlock();
+    return false;
+  };
+  for (const Value *Arg : CP->arg_operands()) {
+    if (!IsAllowedOuterVal(Arg))
+      return false;
+  }
+  SmallPtrSet<const Value *, 16> LocalDefs;
+  LocalDefs.insert(CP);
+  for (const Instruction &I : BB) {
+    if (&I == CP || &I == CR)
+      continue;
+    if (I.isTerminator() || isa<AllocaInst, PHINode, InvokeInst>(I) ||
+        I.isEHPad())
+      return false;
+    if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isInlineAsm() || CB->isMustTailCall())
+        return false;
+      for (unsigned BIdx = 0, BE = CB->getNumOperandBundles(); BIdx != BE;
+           ++BIdx) {
+        auto Bundle = CB->getOperandBundleAt(BIdx);
+        if (Bundle.getTagID() != LLVMContext::OB_funclet ||
+            Bundle.Inputs.size() != 1 || Bundle.Inputs[0].get() != CP)
+          return false;
+      }
+    }
+    for (const Use &U : I.operands()) {
+      const Value *V = U.get();
+      if (LocalDefs.contains(V) || IsAllowedOuterVal(V))
+        continue;
+      return false;
+    }
+    for (const User *Usr : I.users()) {
+      const auto *UI = dyn_cast<Instruction>(Usr);
+      if (!UI)
+        return false;
+      if (UI->getParent() == &BB)
+        continue;
+      if (UI->getParent()->isEHPad() || I.getType()->isTokenTy() ||
+          !safeType(I.getType(), AllowFP))
+        return false;
+    }
+    LocalDefs.insert(&I);
+  }
+  for (const PHINode &PN : Dest->phis()) {
+    if (!safeType(PN.getType(), AllowFP))
+      return false;
+    const Value *InV = PN.getIncomingValueForBlock(&BB);
+    if (!InV || InV == CP)
+      return false;
+    if (!LocalDefs.contains(InV) && !IsAllowedOuterVal(InV))
+      return false;
+  }
+  return true;
+}
+
+bool isValidMsvcCatchSwitchBlock(const BasicBlock &BB, const Function &F,
+                                 bool AllowFP) {
+  if (&BB == &F.getEntryBlock() || !BB.phis().empty() || !BB.isEHPad())
+    return false;
+  const auto *CS = dyn_cast<CatchSwitchInst>(&*BB.getFirstNonPHIIt());
+  if (!CS || CS != BB.getTerminator() ||
+      !isa<ConstantTokenNone>(CS->getParentPad()))
+    return false;
+  if (CS->getNumHandlers() == 0 || CS->getNumHandlers() > 8)
+    return false;
+  for (const BasicBlock *Pred : predecessors(&BB)) {
+    const auto *Inv = dyn_cast<InvokeInst>(Pred->getTerminator());
+    if (!Inv || Inv->getUnwindDest() != &BB)
+      return false;
+  }
+  for (const BasicBlock *HBB : CS->handlers()) {
+    if (!HBB || !isValidMsvcCatchPadBlock(*HBB, CS, F, AllowFP))
+      return false;
+  }
+  if (CS->hasUnwindDest()) {
+    if (!isValidMsvcTerminalCleanupBlock(*CS->getUnwindDest(), F))
+      return false;
+  }
+  return true;
+}
+
 EhMode classifyEhMode(const Function &F, bool AllowOpaqueDispatch) {
   if (!hasExceptionHandling(F))
     return EhMode::None;
   if (!AllowOpaqueDispatch || !F.hasPersonalityFn())
     return EhMode::Unsupported;
   bool HasItanium = false;
-  bool HasMsvcCleanup = false;
+  bool HasMsvc = false;
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
-      if (isa<CatchSwitchInst, CatchPadInst, CatchReturnInst>(&I))
-        return EhMode::Unsupported;
       if (const auto *LP = dyn_cast<LandingPadInst>(&I)) {
         HasItanium = true;
         if (&BB == &F.getEntryBlock() ||
@@ -352,15 +467,16 @@ EhMode classifyEhMode(const Function &F, bool AllowOpaqueDispatch) {
         HasItanium = true;
         if (!isSupportedLandingPadType(Res->getValue()->getType()))
           return EhMode::Unsupported;
-      } else if (isa<CleanupPadInst, CleanupReturnInst>(&I)) {
-        HasMsvcCleanup = true;
+      } else if (isa<CleanupPadInst, CleanupReturnInst, CatchSwitchInst,
+                     CatchPadInst, CatchReturnInst>(&I)) {
+        HasMsvc = true;
       } else if (const auto *Inv = dyn_cast<InvokeInst>(&I)) {
         if (unsafeInvokeBase(*Inv))
           return EhMode::Unsupported;
       }
     }
   }
-  if (HasItanium && HasMsvcCleanup)
+  if (HasItanium && HasMsvc)
     return EhMode::Unsupported;
   if (HasItanium) {
     for (const BasicBlock &BB : F) {
@@ -371,16 +487,31 @@ EhMode classifyEhMode(const Function &F, bool AllowOpaqueDispatch) {
     }
     return EhMode::Itanium;
   }
-  if (HasMsvcCleanup) {
+  if (HasMsvc) {
+    SmallPtrSet<const BasicBlock *, 16> ValidCatchPads;
+    SmallPtrSet<const BasicBlock *, 16> ValidUnwindDests;
     for (const BasicBlock &BB : F) {
-      if (BB.isEHPad() && !isValidMsvcTerminalCleanupBlock(BB, F))
+      if (!BB.isEHPad())
+        continue;
+      if (isValidMsvcTerminalCleanupBlock(BB, F)) {
+        ValidUnwindDests.insert(&BB);
+      } else if (isValidMsvcCatchSwitchBlock(BB, F, AllowOpaqueDispatch)) {
+        ValidUnwindDests.insert(&BB);
+        const auto *CS = cast<CatchSwitchInst>(&*BB.getFirstNonPHIIt());
+        for (const BasicBlock *HBB : CS->handlers())
+          ValidCatchPads.insert(HBB);
+      }
+    }
+    for (const BasicBlock &BB : F) {
+      if (BB.isEHPad() && !ValidUnwindDests.contains(&BB) &&
+          !ValidCatchPads.contains(&BB))
         return EhMode::Unsupported;
       if (const auto *Inv = dyn_cast<InvokeInst>(BB.getTerminator())) {
-        if (!isValidMsvcTerminalCleanupBlock(*Inv->getUnwindDest(), F))
+        if (!ValidUnwindDests.contains(Inv->getUnwindDest()))
           return EhMode::Unsupported;
       }
     }
-    return EhMode::MsvcTerminalCleanup;
+    return EhMode::MsvcEH;
   }
   return EhMode::Unsupported;
 }
@@ -1489,7 +1620,7 @@ struct Plan {
     while (Changed) {
       Changed = false;
       for (const BasicBlock &BB : F) {
-        if (Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad())
+        if (Mode == EhMode::MsvcEH && BB.isEHPad())
           continue;
         for (const Instruction &I : BB) {
           if (DeadSkipped.contains(&I) || I.isTerminator() ||
@@ -2024,6 +2155,27 @@ struct Plan {
         Succs[RIdx].push_back(R.Words[1]);
         if (LP)
           Succs[RIdx].push_back(R.Words[2]);
+        if (H.UnwindCleanupBB) {
+          if (auto *CS = dyn_cast<CatchSwitchInst>(
+                  &*H.UnwindCleanupBB->getFirstNonPHIIt())) {
+            for (BasicBlock *CatchBB : CS->handlers()) {
+              BasicBlock *DestBB =
+                  cast<CatchReturnInst>(CatchBB->getTerminator())
+                      ->getSuccessor();
+              Succs[RIdx].push_back(BlockPC.lookup(DestBB));
+              for (Instruction &CI : *CatchBB) {
+                auto RegIt = Registers.find(&CI);
+                if (RegIt != Registers.end())
+                  SetDef(CI.getType(), RegIt->second.Index);
+              }
+              for (PHINode &PN : DestBB->phis()) {
+                auto RegIt = Registers.find(&PN);
+                if (RegIt != Registers.end())
+                  SetDef(PN.getType(), RegIt->second.Index);
+              }
+            }
+          }
+        }
         break;
       }
       case Kind::Resume:
@@ -2109,6 +2261,31 @@ struct Plan {
                 if (PoolOf(L.LpTypes[K]) == PoolIdx)
                   UnwindOut.clear(Records[RIdx].Words[L.LpStart + K]);
               InSet.orWith(UnwindOut);
+            }
+            if (H.UnwindCleanupBB) {
+              if (auto *CS = dyn_cast<CatchSwitchInst>(
+                      &*H.UnwindCleanupBB->getFirstNonPHIIt())) {
+                for (BasicBlock *CatchBB : CS->handlers()) {
+                  BasicBlock *DestBB =
+                      cast<CatchReturnInst>(CatchBB->getTerminator())
+                          ->getSuccessor();
+                  BitSet512 CatchOut = LiveIn[BlockPC.lookup(DestBB)];
+                  OutSet.orWith(CatchOut);
+                  for (Instruction &CI : *CatchBB) {
+                    auto RegIt = Registers.find(&CI);
+                    if (RegIt != Registers.end() &&
+                        RegIt->second.Pool == PoolIdx)
+                      CatchOut.clear(RegIt->second.Index);
+                  }
+                  for (PHINode &PN : DestBB->phis()) {
+                    auto RegIt = Registers.find(&PN);
+                    if (RegIt != Registers.end() &&
+                        RegIt->second.Pool == PoolIdx)
+                      CatchOut.clear(RegIt->second.Index);
+                  }
+                  InSet.orWith(CatchOut);
+                }
+              }
             }
             for (auto [UP, US] : Uses[RIdx])
               if (UP == PoolIdx)
@@ -2715,6 +2892,8 @@ struct Plan {
         }
         Compacted.push_back(R);
       }
+      for (auto &Entry : BlockPC)
+        Entry.second = MapTarget(Entry.second);
       Records = std::move(Compacted);
     }
 
@@ -2875,7 +3054,7 @@ struct Plan {
     unsigned MaxSuperHdl = MaxSuperinstructionHandlersOpaque;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+      if (!(Mode == EhMode::MsvcEH && BB.isEHPad()))
         OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
@@ -3100,7 +3279,7 @@ struct Plan {
     unsigned MaxSuperHdl = MaxSuperinstructionHandlersOpaque;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+      if (!(Mode == EhMode::MsvcEH && BB.isEHPad()))
         OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
@@ -3463,7 +3642,7 @@ struct Plan {
     };
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+      if (!(Mode == EhMode::MsvcEH && BB.isEHPad()))
         OrderedBBs.push_back(&BB);
     std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
                      [&](const BasicBlock *A, const BasicBlock *B) {
@@ -3820,7 +3999,7 @@ struct Plan {
                                : MaxSuperinstructionHandlers;
     SmallVector<BasicBlock *, 32> OrderedBBs;
     for (BasicBlock &BB : F)
-      if (!(Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad()))
+      if (!(Mode == EhMode::MsvcEH && BB.isEHPad()))
         OrderedBBs.push_back(&BB);
     if (EnableOpaqueDispatch) {
       std::stable_sort(OrderedBBs.begin(), OrderedBBs.end(),
@@ -4008,8 +4187,45 @@ struct Plan {
       if (BB.hasAddressTaken())
         return UnsafeFunction;
       if (BB.isEHPad()) {
-        if (Mode == EhMode::MsvcTerminalCleanup)
+        if (Mode == EhMode::MsvcEH) {
+          // Allocate VM registers for any safe-type catchpad local defs used
+          // directly by non-EHPad blocks after catchret, and validate constant
+          // PHI incoming values on the catchret edge.
+          if (auto *CR = dyn_cast<CatchReturnInst>(BB.getTerminator())) {
+            BasicBlock *DestBB = CR->getSuccessor();
+            for (Instruction &CI : BB) {
+              if (isa<CatchPadInst>(&CI) || CI.isTerminator())
+                continue;
+              bool EscapesDirect = false;
+              for (User *Usr : CI.users()) {
+                if (auto *UI = dyn_cast<Instruction>(Usr)) {
+                  if (UI->getParent() != &BB &&
+                      !(UI->getParent() == DestBB && isa<PHINode>(UI))) {
+                    EscapesDirect = true;
+                    break;
+                  }
+                }
+              }
+              if (EscapesDirect) {
+                if (!safeType(CI.getType(), AllowFP))
+                  return UnsupportedType;
+                reg(&CI);
+                if (Failure != Success)
+                  return Failure;
+              }
+            }
+            for (PHINode &PN : DestBB->phis()) {
+              Value *InV = PN.getIncomingValueForBlock(&BB);
+              if (auto *KC = dyn_cast<Constant>(InV);
+                  KC && !isa<PoisonValue, UndefValue>(KC)) {
+                SmallPtrSet<const Constant *, 16> Seen;
+                if (!safeConstant(KC, DL, Seen, AllowFP))
+                  return UnsupportedInstruction;
+              }
+            }
+          }
           continue;
+        }
         if (Mode != EhMode::Itanium ||
             !isa<LandingPadInst>(&*BB.getFirstNonPHIIt()))
           return UnsafeFunction;
@@ -4087,7 +4303,7 @@ struct Plan {
         if (auto *Inv = dyn_cast<InvokeInst>(&I)) {
           if (!EnableOpaqueDispatch ||
               (Mode != EhMode::Itanium &&
-               Mode != EhMode::MsvcTerminalCleanup) ||
+               Mode != EhMode::MsvcEH) ||
               unsafeInvokeBase(*Inv))
             return UnsupportedInstruction;
           MetadataList MD;
@@ -4533,7 +4749,7 @@ struct Plan {
     };
 
     for (BasicBlock &BB : F) {
-      if (Mode == EhMode::MsvcTerminalCleanup && BB.isEHPad())
+      if (Mode == EhMode::MsvcEH && BB.isEHPad())
         continue;
       CurrentLoopDepth =
           static_cast<uint8_t>(std::min(BlockLoopDepth.lookup(&BB), 15u));
@@ -4838,8 +5054,7 @@ struct Plan {
                         &*Inv->getUnwindDest()->getFirstNonPHIIt())
                   : nullptr;
           BasicBlock *CleanupBB =
-              Mode == EhMode::MsvcTerminalCleanup ? Inv->getUnwindDest()
-                                                  : nullptr;
+              Mode == EhMode::MsvcEH ? Inv->getUnwindDest() : nullptr;
           InvokeLayout L = computeInvokeLayout(*Inv, LP, AllowFP);
           unsigned HIdx = handler(Kind::Invoke, Inv, nullptr, false, false,
                                   nullptr, nullptr, false, LP, CleanupBB);
@@ -5559,6 +5774,7 @@ struct Candidate {
   Function *Body = nullptr;
   Function *CreatedPfHelper = nullptr;
   Function *CreatedDynEqHelper = nullptr;
+  SmallVector<Function *, 8> CreatedVmHelpers;
   unsigned TrapdoorSites = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
@@ -5604,11 +5820,196 @@ struct Candidate {
       CreatedDynEqHelper->eraseFromParent();
       CreatedDynEqHelper = nullptr;
     }
+    for (Function *Helper : CreatedVmHelpers) {
+      if (Helper && Helper->use_empty())
+        Helper->eraseFromParent();
+    }
+    CreatedVmHelpers.clear();
     HandlerSlots.clear();
     TrapdoorSites = 0;
   }
   ~Candidate() { reset(); }
 };
+
+// Shared per-module fastcc Kogge-Stone Additive-to-Boolean helper:
+// computes `(u + w) ^ mout` in masked Boolean form without ever materializing
+// `u + w` in a register. Outlining 32/64-bit A2B conversions collapses ~28-inst
+// duplicated Kogge-Stone networks inside handlers down to a single register call
+// while preserving branchless speed and L1 instruction-cache locality.
+static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
+                                        bool CanBarrier, bool &CreatedNew) {
+  CreatedNew = false;
+  std::string Name = "__lyra_vm_a2b_" + std::to_string(Bits);
+  if (Function *Existing = M.getFunction(Name))
+    return Existing;
+
+  LLVMContext &C = M.getContext();
+  IntegerType *ITy = Type::getIntNTy(C, Bits);
+  FunctionType *FT =
+      FunctionType::get(ITy, {ITy, ITy, ITy}, /*isVarArg=*/false);
+  Function *Fn =
+      Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
+  Fn->setCallingConv(CallingConv::Fast);
+  Fn->addFnAttr(Attribute::NoInline);
+  Fn->addFnAttr(Attribute::NoUnwind);
+  Fn->addFnAttr(Attribute::WillReturn);
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::none()));
+  Fn->addFnAttr("lyra.runtime");
+
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
+  IRBuilder<> B(Entry);
+  Value *UF = B.CreateFreeze(Fn->getArg(0), "vm.a2b.uf");
+  Value *WF = B.CreateFreeze(Fn->getArg(1), "vm.a2b.wf");
+  Value *MOut = Fn->getArg(2);
+  Value *P0 = B.CreateXor(UF, WF, "vm.a2b.p0");
+  Value *G = B.CreateAnd(UF, WF, "vm.a2b.g0");
+  Value *P = P0;
+  for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
+    Value *SAmt = ConstantInt::get(ITy, Shift);
+    Value *GS = B.CreateShl(G, SAmt, "vm.a2b.gs");
+    G = B.CreateOr(G, B.CreateAnd(P, GS, "vm.a2b.pg"), "vm.a2b.gn");
+    if (Shift * 2 < Bits) {
+      Value *PS = B.CreateShl(P, SAmt, "vm.a2b.ps");
+      P = B.CreateAnd(P, PS, "vm.a2b.pn");
+    }
+  }
+  Value *Carry = B.CreateShl(G, ConstantInt::get(ITy, 1), "vm.a2b.c");
+  Value *P0Masked = B.CreateXor(P0, MOut, "vm.a2b.pm");
+  if (CanBarrier) {
+    FunctionType *BarTy = FunctionType::get(ITy, {ITy}, false);
+    InlineAsm *Bar =
+        InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
+    CallInst *CI = B.CreateCall(BarTy, Bar, {P0Masked}, "vm.a2b.pmb");
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(Attribute::WillReturn);
+    P0Masked = CI;
+  }
+  B.CreateRet(B.CreateXor(P0Masked, Carry, "vm.a2b.v"));
+  CreatedNew = true;
+  return Fn;
+}
+
+// Shared per-module fastcc bijective-storage register read helper:
+// performs permuted Storage/Nonce loads, Feistel un-blinding, nonlinear mask
+// derivation, un-affine decode, and inverse rotation for a `{V, XorM}` Boolean
+// share using the caller's per-invocation stack key context `%rctx`.
+// 6 register arguments + 2-word register return on x86-64 and AArch64.
+static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
+                                         bool &CreatedNew) {
+  CreatedNew = false;
+  std::string Name = "__lyra_vm_read_" + std::to_string(Bits);
+  if (Function *Existing = M.getFunction(Name))
+    return Existing;
+
+  LLVMContext &C = M.getContext();
+  const bool Wide = Bits > 32;
+  IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
+  IntegerType *MTy = Type::getIntNTy(C, Bits);
+  IntegerType *NTy = Wide ? I64 : I32;
+  PointerType *PtrTy = PointerType::getUnqual(C);
+  StructType *RetTy = StructType::get(C, {MTy, MTy});
+  FunctionType *FT = FunctionType::get(
+      RetTy, {PtrTy, PtrTy, PtrTy, I32, MTy, I32}, /*isVarArg=*/false);
+  Function *Fn =
+      Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
+  Fn->setCallingConv(CallingConv::Fast);
+  Fn->addFnAttr(Attribute::NoInline);
+  Fn->addFnAttr(Attribute::NoUnwind);
+  Fn->addFnAttr(Attribute::WillReturn);
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(
+      C, MemoryEffects::argMemOnly(ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  for (unsigned ArgIdx : {0u, 1u, 2u}) {
+    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
+    Fn->addParamAttr(ArgIdx,
+                     Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
+  }
+
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
+  IRBuilder<> B(Entry);
+  Value *StorPtr = Fn->getArg(0);
+  Value *NoncePtr = Fn->getArg(1);
+  Value *RCtxPtr = Fn->getArg(2);
+  Value *Index = Fn->getArg(3);
+  Value *AffInv = Fn->getArg(4);
+  Value *Mask = Fn->getArg(5);
+
+  auto LoadKey = [&](unsigned Slot, const char *KName) -> Value * {
+    Value *Ptr =
+        B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, Slot)});
+    return B.CreateLoad(NTy, Ptr, KName);
+  };
+  auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
+    return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
+  };
+
+  Value *StorMulN = LoadKey(0, "vm.rm.k.stm");
+  Value *SaltShrN = LoadKey(1, "vm.rm.k.s13");
+  Value *RegAddN = LoadKey(2, "vm.rm.k.add");
+  Value *RegMulN = LoadKey(3, "vm.rm.k.mul");
+  Value *RegSaltN = LoadKey(4, "vm.rm.k.salt");
+  Value *FeistelMulN = LoadKey(5, "vm.rm.k.fm");
+  Value *XorSaltN = LoadKey(6, "vm.rm.k.xms");
+  Value *XorMul1N = LoadKey(7, "vm.rm.k.xm1");
+
+  Value *StorMul32 = TruncTo(StorMulN, I32, "vm.rm.stm32");
+  Value *SaltShr32 = TruncTo(SaltShrN, I32, "vm.rm.s13.32");
+  Value *RegAdd32 = TruncTo(RegAddN, I32, "vm.rm.a32");
+  Value *SIdx = B.CreateAnd(
+      B.CreateXor(
+          B.CreateAdd(B.CreateMul(Index, StorMul32, "vm.sperm.m"), SaltShr32,
+                      "vm.sperm.a"),
+          RegAdd32, "vm.sperm.x"),
+      Mask, "vm.sperm");
+  Value *X = B.CreateLoad(
+      MTy, B.CreateInBoundsGEP(MTy, StorPtr, {SIdx}, "vm.slot"), "vm.value");
+
+  Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.rm.idx") : Index;
+  Value *SlotKey = B.CreateXor(
+      B.CreateAdd(B.CreateMul(IdxN, RegMulN, "vm.rm.term"), RegAddN,
+                  "vm.rm.bias"),
+      RegSaltN, "vm.rm.sk");
+  Value *NIdx = B.CreateAnd(TruncTo(SlotKey, I32, "vm.perm.k32"), Mask,
+                            "vm.nperm");
+  Value *RawB = B.CreateLoad(
+      NTy, B.CreateInBoundsGEP(NTy, NoncePtr, {NIdx}, "vm.nslot"), "vm.rm.rb");
+
+  Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
+  Value *XExt = MTy == NTy ? X : B.CreateZExt(X, NTy, "vm.rm.fx");
+  Value *FM = B.CreateMul(XExt, FeistelMulN, "vm.rm.fm");
+  Value *H = B.CreateXor(
+      FM, B.CreateLShr(FM, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.rm.fs"),
+      "vm.rm.fh");
+  Value *BNT = B.CreateSub(B.CreateXor(RawB, H, "vm.rm.bunh"), SlotKey,
+                           "vm.rm.bnt");
+
+  Value *XM0 = B.CreateMul(B.CreateXor(BNT, XorSaltN, "vm.rm.xmsx"), XorMul1N,
+                           "vm.rm.xm0");
+  Value *XM1 = B.CreateXor(
+      B.CreateXor(
+          XM0,
+          B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15),
+                       "vm.rm.xm1s"),
+          "vm.rm.xm1"),
+      SlotKey, "vm.rm.xm3");
+  Value *XorM = TruncTo(XM1, MTy, "vm.aff.b");
+  Value *AddM = TruncTo(
+      B.CreateMul(B.CreateAdd(BNT, XorSaltN, "vm.rm.am0"), SlotKey, "vm.rm.mm"),
+      MTy, "vm.rm.addm");
+  Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
+  Value *Rot = TruncTo(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy, "vm.rm.rot");
+  Function *FshrFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+  Value *V = B.CreateCall(FshrFn, {V0, V0, Rot}, "vm.rm.rdec");
+
+  Value *R0 = B.CreateInsertValue(PoisonValue::get(RetTy), V, {0}, "vm.rd.r0");
+  Value *R1 = B.CreateInsertValue(R0, XorM, {1}, "vm.rd.r1");
+  B.CreateRet(R1);
+  CreatedNew = true;
+  return Fn;
+}
 
 static Value *emitCubicPerm(IRBuilder<> &B, Value *X, uint64_t A0, uint64_t A1,
                             uint64_t A2, uint64_t A3) {
@@ -6467,6 +6868,56 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     CurStepVal = B.CreateXor(RegSaltVal, ConstantInt::get(I64, InitStepXor64),
                              "vm.rm.step.init");
   }
+  // Anchor right after per-invocation key setup in vm.entry so outlined
+  // `@__lyra_vm_read_*` context allocas and key stores are emitted lazily
+  // only when a function actually uses outlined register reads.
+  Instruction *ReadCtxInitAnchor =
+      UseRegMask ? dyn_cast<Instruction>(CurStepVal) : nullptr;
+  AllocaInst *ReadCtx32 = nullptr;
+  AllocaInst *ReadCtx64 = nullptr;
+  auto GetReadCtx = [&](bool Wide) -> AllocaInst * {
+    if (!Wide) {
+      if (ReadCtx32)
+        return ReadCtx32;
+      IRBuilder<> AB(&T.getEntryBlock(), T.getEntryBlock().begin());
+      ReadCtx32 =
+          AB.CreateAlloca(ArrayType::get(I32, 8), nullptr, "vm.rctx32");
+      ReadCtx32->setAlignment(Align(4));
+      IRBuilder<> SB(ReadCtxInitAnchor->getParent(),
+                     std::next(ReadCtxInitAnchor->getIterator()));
+      Value *Keys[8] = {StorMul32,    RegSaltShr32,   RegAdd32,
+                        RegMul32,     RegSalt32,      FeistelMul32,
+                        XorMaskSalt32, XorMaskMul1_32};
+      for (unsigned K = 0; K != 8; ++K) {
+        Value *Slot = SB.CreateInBoundsGEP(
+            ReadCtx32->getAllocatedType(), ReadCtx32,
+            {SB.getInt32(0), SB.getInt32(K)});
+        SB.CreateStore(Keys[K], Slot);
+      }
+      return ReadCtx32;
+    }
+    if (ReadCtx64)
+      return ReadCtx64;
+    IRBuilder<> AB(&T.getEntryBlock(), T.getEntryBlock().begin());
+    ReadCtx64 = AB.CreateAlloca(ArrayType::get(I64, 8), nullptr, "vm.rctx64");
+    ReadCtx64->setAlignment(Align(8));
+    IRBuilder<> SB(ReadCtxInitAnchor->getParent(),
+                   std::next(ReadCtxInitAnchor->getIterator()));
+    Value *Keys[8] = {
+        SB.CreateZExt(StorMul32, I64), SB.CreateZExt(RegSaltShr32, I64),
+        RegAddVal,                     RegMulVal,
+        RegSaltVal,                    FeistelMulVal,
+        XorMaskSaltVal,                XorMaskMul1Val};
+    for (unsigned K = 0; K != 8; ++K) {
+      Value *Slot = SB.CreateInBoundsGEP(
+          ReadCtx64->getAllocatedType(), ReadCtx64,
+          {SB.getInt32(0), SB.getInt32(K)});
+      SB.CreateStore(Keys[K], Slot);
+    }
+    return ReadCtx64;
+  };
+  bool EmittedInlineRead = false;
+  bool CurrentHandlerInLoop = false;
   auto TruncOrSame = [&](Value *V, Type *DstTy, const char *Name) -> Value * {
     return V->getType() == DstTy ? V : B.CreateTrunc(V, DstTy, Name);
   };
@@ -6622,6 +7073,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
+    // Keep the first masked read inline so every virtualized function retains
+    // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
+    // through the shared per-module `@__lyra_vm_read_{W}` helper to cut IR
+    // growth and `.text` duplication without weakening per-invocation keys.
+    if (EmittedInlineRead && ReadCtxInitAnchor && !CurrentHandlerInLoop &&
+        (W == 8 || W == 16 || W == 32 || W == 64)) {
+      bool CreatedNew = false;
+      Function *ReadFn = getOrCreateVmReadHelper(M, W, CreatedNew);
+      if (CreatedNew)
+        Out.CreatedVmHelpers.push_back(ReadFn);
+      AllocaInst *Ctx = GetReadCtx(Wide);
+      Value *MaskVal = B.getInt32(NoncePoolMask[N]);
+      CallInst *Res = B.CreateCall(
+          ReadFn,
+          {Storage[N], NonceStorage[N], Ctx, Index, AffAInv(MTy), MaskVal},
+          "vm.rd");
+      Res->setCallingConv(CallingConv::Fast);
+      return {B.CreateExtractValue(Res, {0}, "vm.rm.rdec"),
+              B.CreateExtractValue(Res, {1}, "vm.aff.b")};
+    }
+    EmittedInlineRead = true;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *SIdx = StorageIndexFromIndex32(N, Index);
     Value *X = B.CreateLoad(MTy, Address(Ty, SIdx), "vm.value");
@@ -7140,7 +7612,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return {U, W, true};
   };
   auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut, bool Unroll = false,
-                            bool BarrierMasked = false) -> MaskedVal {
+                            bool BarrierMasked = false,
+                            bool ForceInline = false) -> MaskedVal {
     if (!MV.IsAdd) {
       Value *Re = B.CreateXor(B.CreateXor(MV.A, MOut, "vm.msk.re1"), MV.B,
                               "vm.msk.re");
@@ -7148,6 +7621,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     auto *ITy = cast<IntegerType>(MV.A->getType());
     unsigned Bits = ITy->getBitWidth();
+    if (!ForceInline && !CurrentHandlerInLoop && (Bits == 32 || Bits == 64)) {
+      bool CreatedNew = false;
+      Function *A2BFn =
+          getOrCreateVmA2BHelper(M, Bits, CanBarrier, CreatedNew);
+      if (CreatedNew)
+        Out.CreatedVmHelpers.push_back(A2BFn);
+      CallInst *VOut =
+          B.CreateCall(A2BFn, {MV.A, MV.B, MOut}, "vm.a2b.v");
+      VOut->setCallingConv(CallingConv::Fast);
+      return {VOut, MOut, false};
+    }
     Value *UF = B.CreateFreeze(MV.A, "vm.a2b.uf");
     Value *WF = B.CreateFreeze(MV.B, "vm.a2b.wf");
     if (Bits == 1) {
@@ -7157,7 +7641,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *P0 = B.CreateXor(UF, WF, "vm.a2b.p0");
     Value *G0 = B.CreateAnd(UF, WF, "vm.a2b.g0");
     Value *GFinal = nullptr;
-    if (Unroll || Bits <= 16) {
+    if (Unroll || CurrentHandlerInLoop || Bits <= 16) {
       Value *G = G0;
       Value *P = P0;
       for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
@@ -9630,6 +10114,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
     const Handler &H = P.Handlers[HIdx];
+    CurrentHandlerInLoop = H.InLoop;
     const char *Name = H.K == Kind::SuperDag ? "vm.super.dag" :
                        H.K == Kind::SuperDagBranch ? "vm.super.dagbr" :
                        H.K == Kind::SuperDagRet ? "vm.super.dagret" :
@@ -10947,6 +11432,162 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           StepPhi->addIncoming(CurStepVal, UnwEnd);
           TagPhi->addIncoming(CurTagVal, UnwEnd);
         }
+      } else if (auto *OrigCS = dyn_cast<CatchSwitchInst>(
+                     &*H.UnwindCleanupBB->getFirstNonPHIIt())) {
+        // Windows MSVC SEH catchswitch / catchpad / catchret: clone the native
+        // catchswitch, optional terminal cleanuppad, and catchpad funclet(s)
+        // while routing each catchret through an entry-color bridge block back
+        // into the VM dispatcher with any escaping local defs & destination
+        // PHIs committed to VM registers.
+        UnwBB->setName("vm.inv.csw");
+        BasicBlock *ClonedTermCleanupBB = nullptr;
+        if (OrigCS->hasUnwindDest()) {
+          ClonedTermCleanupBB = BasicBlock::Create(C, "vm.inv.clpad", &T);
+          ValueToValueMapTy ClMap;
+          for (unsigned A = 0; A != P.F.arg_size(); ++A)
+            ClMap[P.F.getArg(A)] = T.getArg(A);
+          for (unsigned I = 0; I != P.Allocas.size(); ++I)
+            ClMap[P.Allocas[I]] = ClonedAllocas[I];
+          IRBuilder<> ClB(ClonedTermCleanupBB);
+          for (const Instruction &OrigI : *OrigCS->getUnwindDest()) {
+            Instruction *CI = OrigI.clone();
+            CI->setDebugLoc(DebugLoc());
+            CI->dropDbgRecords();
+            ClMap[&OrigI] = CI;
+            ClB.Insert(CI);
+          }
+          for (Instruction &CI : *ClonedTermCleanupBB)
+            RemapInstruction(&CI, ClMap,
+                             RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+        }
+        CatchSwitchInst *NewCS = CatchSwitchInst::Create(
+            ConstantTokenNone::get(C), ClonedTermCleanupBB,
+            OrigCS->getNumHandlers(), "vm.inv.cs", UnwBB);
+        for (BasicBlock *OrigCatchBB : OrigCS->handlers()) {
+          BasicBlock *ClonedCatchBB = BasicBlock::Create(C, "vm.inv.cpad", &T);
+          BasicBlock *BridgeBB = BasicBlock::Create(C, "vm.inv.cret", &T);
+          NewCS->addHandler(ClonedCatchBB);
+          auto *OrigCP = cast<CatchPadInst>(&*OrigCatchBB->getFirstNonPHIIt());
+          auto *OrigCR = cast<CatchReturnInst>(OrigCatchBB->getTerminator());
+          BasicBlock *DestBB = OrigCR->getSuccessor();
+
+          ValueToValueMapTy CMap;
+          CMap[OrigCS] = NewCS;
+          for (unsigned A = 0; A != P.F.arg_size(); ++A)
+            CMap[P.F.getArg(A)] = T.getArg(A);
+          for (unsigned I = 0; I != P.Allocas.size(); ++I)
+            CMap[P.Allocas[I]] = ClonedAllocas[I];
+
+          IRBuilder<> CB(ClonedCatchBB);
+          for (const Instruction &OrigI : *OrigCatchBB) {
+            if (&OrigI == OrigCR)
+              continue;
+            Instruction *CI = OrigI.clone();
+            CI->setDebugLoc(DebugLoc());
+            CI->dropDbgRecords();
+            CMap[&OrigI] = CI;
+            CB.Insert(CI);
+          }
+          for (Instruction &CI : *ClonedCatchBB)
+            RemapInstruction(&CI, CMap,
+                             RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+
+          // Spill any catchpad local def needed in BridgeBB (escaping direct
+          // uses or DestBB PHIs) to a 1-slot entry alloca before catchret.
+          SmallVector<std::pair<Instruction *, AllocaInst *>, 4> Spills;
+          DenseMap<const Value *, AllocaInst *> SpillMap;
+          auto EnsureSpill = [&](Instruction *OrigDef) -> AllocaInst * {
+            if (auto It = SpillMap.find(OrigDef); It != SpillMap.end())
+              return It->second;
+            IRBuilder<> EB(&T.getEntryBlock(), T.getEntryBlock().begin());
+            AllocaInst *Slot =
+                EB.CreateAlloca(OrigDef->getType(), nullptr, "vm.eh.spill");
+            CB.CreateStore(CMap[OrigDef], Slot);
+            SpillMap[OrigDef] = Slot;
+            Spills.push_back({OrigDef, Slot});
+            return Slot;
+          };
+          for (Instruction &OrigI : *OrigCatchBB) {
+            if (&OrigI == OrigCP || &OrigI == OrigCR)
+              continue;
+            if (P.Registers.count(&OrigI))
+              EnsureSpill(&OrigI);
+          }
+          for (PHINode &PN : DestBB->phis()) {
+            if (!P.Registers.count(&PN))
+              continue;
+            Value *InV = PN.getIncomingValueForBlock(OrigCatchBB);
+            if (auto *InI = dyn_cast<Instruction>(InV);
+                InI && InI->getParent() == OrigCatchBB)
+              EnsureSpill(InI);
+          }
+          CatchReturnInst::Create(cast<CatchPadInst>(CMap[OrigCP]), BridgeBB,
+                                  ClonedCatchBB);
+
+          // Entry-color bridge: reload spills, commit escaping defs & DestBB
+          // PHIs into VM registers, and resume VM dispatch at BlockPC[DestBB].
+          B.SetInsertPoint(BridgeBB);
+          CurStepVal = PreStep;
+          CurTagVal = PreTag;
+          DenseMap<const Value *, Value *> LoadedSpills;
+          for (auto &[OrigDef, Slot] : Spills) {
+            LoadedSpills[OrigDef] =
+                B.CreateLoad(OrigDef->getType(), Slot, "vm.eh.reload");
+          }
+          SmallVector<std::pair<PHINode *, Value *>, 4> PhiMoves;
+          for (PHINode &PN : DestBB->phis()) {
+            if (!P.Registers.count(&PN))
+              continue;
+            Value *InV = PN.getIncomingValueForBlock(OrigCatchBB);
+            Value *Resolved = nullptr;
+            if (auto It = LoadedSpills.find(InV); It != LoadedSpills.end()) {
+              Resolved = It->second;
+            } else if (auto *Arg = dyn_cast<Argument>(InV)) {
+              Resolved = T.getArg(Arg->getArgNo());
+            } else if (auto *AI = dyn_cast<AllocaInst>(InV)) {
+              for (unsigned I = 0; I != P.Allocas.size(); ++I) {
+                if (P.Allocas[I] == AI) {
+                  Resolved = ClonedAllocas[I];
+                  break;
+                }
+              }
+            } else if (auto *KC = dyn_cast<Constant>(InV)) {
+              Resolved = isa<PoisonValue, UndefValue>(KC)
+                             ? Constant::getNullValue(PN.getType())
+                             : KC;
+            }
+            if (Resolved)
+              PhiMoves.push_back({&PN, Resolved});
+          }
+          for (auto &[OrigDef, Slot] : Spills) {
+            auto RegIt = P.Registers.find(OrigDef);
+            if (RegIt == P.Registers.end())
+              continue;
+            uint32_t PhysSlot =
+                PermuteSlot(OrigDef->getType(), RegIt->second.Index);
+            WriteRegCore(OrigDef->getType(), B.getInt32(PhysSlot),
+                         LoadedSpills[OrigDef], /*IsInit=*/false);
+          }
+          for (auto &[PN, Val] : PhiMoves) {
+            uint32_t PhysSlot =
+                PermuteSlot(PN->getType(), P.Registers.lookup(PN).Index);
+            WriteRegCore(PN->getType(), B.getInt32(PhysSlot), Val,
+                         /*IsInit=*/false);
+          }
+          uint32_t LogDestPC = P.BlockPC.lookup(DestBB);
+          uint32_t EncDestPC = P.EnableOpaqueDispatch
+                                   ? EncodePhysPc(LogToPhys[LogDestPC])
+                                   : LogDestPC;
+          BasicBlock *BridgeEnd = B.GetInsertBlock();
+          B.CreateBr(Dispatch);
+          PC->addIncoming(B.getInt32(EncDestPC), BridgeEnd);
+          if (DispCnt)
+            DispCnt->addIncoming(NextDisp, BridgeEnd);
+          if (UseRegMask) {
+            StepPhi->addIncoming(CurStepVal, BridgeEnd);
+            TagPhi->addIncoming(CurTagVal, BridgeEnd);
+          }
+        }
       } else {
         ValueToValueMapTy CMap;
         for (unsigned A = 0; A != P.F.arg_size(); ++A)
@@ -11000,6 +11641,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                    /*IsVolatile=*/true);
           }
         }
+        if (ReadCtx32)
+          B.CreateMemSetInline(ReadCtx32, ReadCtx32->getAlign(), B.getInt8(0),
+                               ConstantInt::get(I64, 32), /*IsVolatile=*/true);
+        if (ReadCtx64)
+          B.CreateMemSetInline(ReadCtx64, ReadCtx64->getAlign(), B.getInt8(0),
+                               ConstantInt::get(I64, 64), /*IsVolatile=*/true);
       }
       B.CreateResume(ResVal);
       continue;
@@ -11069,6 +11716,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
         }
       }
+      if (ReadCtx32)
+        B.CreateMemSetInline(ReadCtx32, ReadCtx32->getAlign(), B.getInt8(0),
+                             ConstantInt::get(I64, 32), /*IsVolatile=*/true);
+      if (ReadCtx64)
+        B.CreateMemSetInline(ReadCtx64, ReadCtx64->getAlign(), B.getInt8(0),
+                             ConstantInt::get(I64, 64), /*IsVolatile=*/true);
     }
     if (OutRet)
       B.CreateRet(OutRet);
@@ -11093,7 +11746,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       Value *MOut = B.CreateXor(WIn, Mix, "vm.cma.m");
       MaskedVal BoolOut =
-          ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/true);
+          ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/true,
+                         /*BarrierMasked=*/false, /*ForceInline=*/true);
       EmitBoolCommitJump(Ty, CT.AddIdxPhi, BoolOut.A, BoolOut.B,
                          CT.AddUsePcPhi, CT.AddOverridePcPhi, CB);
     }
@@ -11340,7 +11994,7 @@ bool needsPreNormalization(const Function &F) {
         A.getType()->isIntegerTy(128))
       return true;
   for (const BasicBlock &BB : F) {
-    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+    if (isMsvcEhPadBlock(BB))
       continue;
     for (const Instruction &I : BB) {
       if (auto *C = dyn_cast<CallInst>(&I)) {
@@ -11519,7 +12173,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
   SmallVector<Instruction *, 32> VecInsts;
   SmallPtrSet<const Instruction *, 32> VecInstSet;
   for (BasicBlock &BB : WorkF) {
-    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+    if (isMsvcEhPadBlock(BB))
       continue;
     for (Instruction &I : BB) {
       bool TouchesVec = I.getType()->isVectorTy();
@@ -12017,12 +12671,19 @@ static Function *getOrCreateI128DivRemHelper(Module &M, bool &CreatedNew) {
   Fn->addFnAttr("lyra.runtime");
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
+  BasicBlock *Fast64BB = BasicBlock::Create(C, "div.fast64", Fn);
+  BasicBlock *SlowChkBB = BasicBlock::Create(C, "div.slowchk", Fn);
+  BasicBlock *PrepLoopBB = BasicBlock::Create(C, "div.preploop", Fn);
   BasicBlock *LoopBB = BasicBlock::Create(C, "div.loop", Fn);
   BasicBlock *ExitBB = BasicBlock::Create(C, "div.exit", Fn);
 
   Value *Zero64 = ConstantInt::get(I64, 0);
   Value *One64 = ConstantInt::get(I64, 1);
   Value *C63 = ConstantInt::get(I64, 63);
+  Value *C64 = ConstantInt::get(I64, 64);
+  Value *C127 = ConstantInt::get(I64, 127);
+  Function *Ctlz64 =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::ctlz, {I64});
 
   IRBuilder<> B(Entry);
   Value *ALo = Fn->getArg(0);
@@ -12053,6 +12714,92 @@ static Function *getOrCreateI128DivRemHelper(Module &M, bool &CreatedNew) {
   Value *UAHi = B.CreateSelect(ANeg, NegAHi, AHi, "div.uahi");
   Value *UBLo = B.CreateSelect(BNeg, NegBLo, BLo, "div.ublo");
   Value *UBHi = B.CreateSelect(BNeg, NegBHi, BHi, "div.ubhi");
+
+  // Guard division by zero and take hardware 64-bit udiv/urem when both
+  // unsigned operands fit in 64 bits.
+  Value *BIsZero = B.CreateICmpEQ(B.CreateOr(UBLo, UBHi, "div.bor"), Zero64,
+                                  "div.bzero");
+  Value *Both64 = B.CreateAnd(
+      B.CreateNot(BIsZero, "div.bnz"),
+      B.CreateICmpEQ(B.CreateOr(UAHi, UBHi, "div.hior"), Zero64, "div.hi0"),
+      "div.both64");
+  B.CreateCondBr(Both64, Fast64BB, SlowChkBB);
+
+  B.SetInsertPoint(Fast64BB);
+  Value *FastQ64 = B.CreateUDiv(UALo, UBLo, "div.f64.q");
+  Value *FastR64 = B.CreateURem(UALo, UBLo, "div.f64.r");
+  B.CreateBr(ExitBB);
+
+  B.SetInsertPoint(SlowChkBB);
+  Value *HiLt = B.CreateICmpULT(UAHi, UBHi, "div.hlt");
+  Value *HiEq0 = B.CreateICmpEQ(UAHi, UBHi, "div.heq0");
+  Value *LoLt = B.CreateICmpULT(UALo, UBLo, "div.llt");
+  Value *ALtB = B.CreateOr(HiLt, B.CreateAnd(HiEq0, LoLt, "div.eqlt"),
+                           "div.altb");
+  Value *SkipLoop = B.CreateOr(BIsZero, ALtB, "div.skiploop");
+  Value *SkipRLo = B.CreateSelect(BIsZero, Zero64, UALo, "div.skiprlo");
+  Value *SkipRHi = B.CreateSelect(BIsZero, Zero64, UAHi, "div.skiprhi");
+  B.CreateCondBr(SkipLoop, ExitBB, PrepLoopBB);
+
+  // General 128-bit restoring division aligned via hardware `llvm.ctlz.i64`:
+  // only `K + 1 = (lz(UB) - lz(UA)) + 1` iterations run (1..=128) instead of
+  // unconditionally iterating 128 times, with UB-free 128-bit pre-shifts.
+  B.SetInsertPoint(PrepLoopBB);
+  Value *LzAHi =
+      B.CreateCall(Ctlz64, {UAHi, B.getInt1(false)}, "div.lz.ahi");
+  Value *LzALo =
+      B.CreateCall(Ctlz64, {UALo, B.getInt1(false)}, "div.lz.alo");
+  Value *LzA = B.CreateSelect(B.CreateICmpEQ(UAHi, Zero64, "div.ahiz"),
+                              B.CreateAdd(LzALo, C64, "div.lza.lo"), LzAHi,
+                              "div.lza");
+  Value *LzBHi =
+      B.CreateCall(Ctlz64, {UBHi, B.getInt1(false)}, "div.lz.bhi");
+  Value *LzBLo =
+      B.CreateCall(Ctlz64, {UBLo, B.getInt1(false)}, "div.lz.blo");
+  Value *LzB = B.CreateSelect(B.CreateICmpEQ(UBHi, Zero64, "div.bhiz"),
+                              B.CreateAdd(LzBLo, C64, "div.lzb.lo"), LzBHi,
+                              "div.lzb");
+  Value *K64 = B.CreateSub(LzB, LzA, "div.k");
+  Value *TotalIters =
+      B.CreateTrunc(B.CreateAdd(K64, One64, "div.iters64"), I32, "div.iters");
+  Value *Skip64 = B.CreateSub(C127, K64, "div.skip");
+  Value *SkipZero = B.CreateICmpEQ(Skip64, Zero64, "div.skipz");
+
+  // InitQ = UA << Skip64 (Skip64 in 0..=127, UB-free).
+  Value *ShlMod = B.CreateAnd(Skip64, C63, "div.sl.mod");
+  Value *ShlGe64 = B.CreateICmpUGE(Skip64, C64, "div.sl.ge64");
+  Value *ShlModZ = B.CreateICmpEQ(ShlMod, Zero64, "div.sl.mz");
+  Value *ShlInv = B.CreateAnd(B.CreateSub(C64, ShlMod, "div.sl.inv0"), C63,
+                              "div.sl.inv");
+  Value *ShlCarry = B.CreateSelect(
+      ShlModZ, Zero64, B.CreateLShr(UALo, ShlInv, "div.sl.c0"), "div.sl.c");
+  Value *InitQLo = B.CreateSelect(
+      ShlGe64, Zero64, B.CreateShl(UALo, ShlMod, "div.sl.lo"), "div.iqlo");
+  Value *InitQHi = B.CreateSelect(
+      ShlGe64, B.CreateShl(UALo, ShlMod, "div.sl.hige"),
+      B.CreateOr(B.CreateShl(UAHi, ShlMod, "div.sl.hi0"), ShlCarry,
+                 "div.sl.hilt"),
+      "div.iqhi");
+
+  // InitR = (Skip64 == 0) ? 0 : (UA >> (K64 + 1)), with shift clamped to 1..=127.
+  Value *RShiftRaw = B.CreateSelect(
+      SkipZero, One64, B.CreateAdd(K64, One64, "div.rs.raw"), "div.rs");
+  Value *ShrMod = B.CreateAnd(RShiftRaw, C63, "div.sr.mod");
+  Value *ShrGe64 = B.CreateICmpUGE(RShiftRaw, C64, "div.sr.ge64");
+  Value *ShrModZ = B.CreateICmpEQ(ShrMod, Zero64, "div.sr.mz");
+  Value *ShrInv = B.CreateAnd(B.CreateSub(C64, ShrMod, "div.sr.inv0"), C63,
+                              "div.sr.inv");
+  Value *ShrCarry = B.CreateSelect(
+      ShrModZ, Zero64, B.CreateShl(UAHi, ShrInv, "div.sr.c0"), "div.sr.c");
+  Value *RawInitRLo = B.CreateSelect(
+      ShrGe64, B.CreateLShr(UAHi, ShrMod, "div.sr.loge"),
+      B.CreateOr(B.CreateLShr(UALo, ShrMod, "div.sr.lo0"), ShrCarry,
+                 "div.sr.lolt"),
+      "div.sr.rlo");
+  Value *RawInitRHi = B.CreateSelect(
+      ShrGe64, Zero64, B.CreateLShr(UAHi, ShrMod, "div.sr.hi"), "div.sr.rhi");
+  Value *InitRLo = B.CreateSelect(SkipZero, Zero64, RawInitRLo, "div.irlo");
+  Value *InitRHi = B.CreateSelect(SkipZero, Zero64, RawInitRHi, "div.irhi");
   B.CreateBr(LoopBB);
 
   B.SetInsertPoint(LoopBB);
@@ -12061,11 +12808,11 @@ static Function *getOrCreateI128DivRemHelper(Module &M, bool &CreatedNew) {
   PHINode *QHi = B.CreatePHI(I64, 2, "div.qhi");
   PHINode *RLo = B.CreatePHI(I64, 2, "div.rlo");
   PHINode *RHi = B.CreatePHI(I64, 2, "div.rhi");
-  Idx->addIncoming(ConstantInt::get(I32, 0), Entry);
-  QLo->addIncoming(UALo, Entry);
-  QHi->addIncoming(UAHi, Entry);
-  RLo->addIncoming(Zero64, Entry);
-  RHi->addIncoming(Zero64, Entry);
+  Idx->addIncoming(ConstantInt::get(I32, 0), PrepLoopBB);
+  QLo->addIncoming(InitQLo, PrepLoopBB);
+  QHi->addIncoming(InitQHi, PrepLoopBB);
+  RLo->addIncoming(InitRLo, PrepLoopBB);
+  RHi->addIncoming(InitRHi, PrepLoopBB);
 
   Value *TopQ = B.CreateLShr(QHi, C63, "div.tq");
   Value *RHi1 = B.CreateOr(B.CreateShl(RHi, One64, "div.rh1"),
@@ -12096,15 +12843,31 @@ static Function *getOrCreateI128DivRemHelper(Module &M, bool &CreatedNew) {
   QHi->addIncoming(QHi1, LoopBB);
   RLo->addIncoming(NextRLo, LoopBB);
   RHi->addIncoming(NextRHi, LoopBB);
-  B.CreateCondBr(B.CreateICmpEQ(NextIdx, ConstantInt::get(I32, 128), "div.done"),
+  B.CreateCondBr(B.CreateICmpEQ(NextIdx, TotalIters, "div.done"),
                  ExitBB, LoopBB);
 
   B.SetInsertPoint(ExitBB);
+  PHINode *FinQLo = B.CreatePHI(I64, 3, "div.fqlo");
+  PHINode *FinQHi = B.CreatePHI(I64, 3, "div.fqhi");
+  PHINode *FinRLo = B.CreatePHI(I64, 3, "div.frlo");
+  PHINode *FinRHi = B.CreatePHI(I64, 3, "div.frhi");
+  FinQLo->addIncoming(FastQ64, Fast64BB);
+  FinQHi->addIncoming(Zero64, Fast64BB);
+  FinRLo->addIncoming(FastR64, Fast64BB);
+  FinRHi->addIncoming(Zero64, Fast64BB);
+  FinQLo->addIncoming(Zero64, SlowChkBB);
+  FinQHi->addIncoming(Zero64, SlowChkBB);
+  FinRLo->addIncoming(SkipRLo, SlowChkBB);
+  FinRHi->addIncoming(SkipRHi, SlowChkBB);
+  FinQLo->addIncoming(NextQLo, LoopBB);
+  FinQHi->addIncoming(QHi1, LoopBB);
+  FinRLo->addIncoming(NextRLo, LoopBB);
+  FinRHi->addIncoming(NextRHi, LoopBB);
   Value *WantRem = B.CreateICmpNE(
       B.CreateAnd(Op, ConstantInt::get(I32, 1), "div.rembit"),
       ConstantInt::get(I32, 0), "div.wantrem");
-  Value *RawLo = B.CreateSelect(WantRem, NextRLo, NextQLo, "div.rawlo");
-  Value *RawHi = B.CreateSelect(WantRem, NextRHi, QHi1, "div.rawhi");
+  Value *RawLo = B.CreateSelect(WantRem, FinRLo, FinQLo, "div.rawlo");
+  Value *RawHi = B.CreateSelect(WantRem, FinRHi, FinQHi, "div.rawhi");
   Value *NegRes =
       B.CreateSelect(WantRem, ANeg, B.CreateXor(ANeg, BNeg, "div.qneg"),
                      "div.negres");
@@ -12137,7 +12900,7 @@ Reason scalarizeInternalI128(Function &WorkF, NormalizedAggInfo &Out,
   SmallVector<Instruction *, 32> I128Insts;
   SmallPtrSet<const Instruction *, 32> I128Set;
   for (BasicBlock &BB : WorkF) {
-    if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+    if (isMsvcEhPadBlock(BB))
       continue;
     for (Instruction &I : BB) {
       bool Touches = I.getType()->isIntegerTy(128);
@@ -12625,7 +13388,7 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
     HasAggregates |= safeFlatAggregateType(A.getType(), AllowFP);
   if (!HasAggregates) {
     for (BasicBlock &BB : WorkF) {
-      if (BB.isEHPad() && isa<CleanupPadInst>(&*BB.getFirstNonPHIIt()))
+      if (isMsvcEhPadBlock(BB))
         continue;
       for (Instruction &I : BB) {
         if (isa<ExtractValueInst, InsertValueInst>(&I) ||
@@ -12752,7 +13515,7 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
 
   ReversePostOrderTraversal<Function *> RPOT(&WorkF);
   for (BasicBlock *BB : RPOT) {
-    if (BB->isEHPad() && isa<CleanupPadInst>(&*BB->getFirstNonPHIIt()))
+    if (isMsvcEhPadBlock(*BB))
       continue;
     for (auto It = BB->begin(); It != BB->end();) {
       Instruction &I = *It++;
@@ -13220,6 +13983,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   C.Body = nullptr;
   C.CreatedPfHelper = nullptr;
   C.CreatedDynEqHelper = nullptr;
+  C.CreatedVmHelpers.clear();
   WorkGuard.CreatedDivRem = nullptr;
   C.Code = nullptr;
   C.NextTable = nullptr;
