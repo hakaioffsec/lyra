@@ -54,7 +54,7 @@ use rand::RngExt;
 
 use crate::obfuscator::coverage::{self, Counts};
 use crate::obfuscator::seed;
-use crate::obfuscator::util::should_skip_function;
+use crate::obfuscator::util::should_skip_function_allowing_eh;
 
 const ROUNDS: usize = 2;
 const PROBABILITY: f64 = 0.6;
@@ -75,7 +75,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
     for function in functions {
-        if should_skip_function(&function) {
+        if should_skip_function_allowing_eh(&function) {
             // Excluded originals belong only to round zero; later rounds never visit them.
             if let Some(rounds) = rounds.as_mut() {
                 for block in function.get_basic_blocks() {
@@ -198,7 +198,7 @@ pub(super) fn compute_defined_ints<'ctx>(
     let mut worklist = Vec::new();
     for block in function.get_basic_block_iter() {
         for inst in block.get_instructions() {
-            if result_is_defined(inst, &defined, noundef_metadata) {
+            if result_is_defined(inst, &defined, noundef_attr, noundef_metadata) {
                 let value = unsafe { IntValue::new(inst.as_value_ref()) };
                 defined.insert(value);
                 worklist.push(inst);
@@ -222,7 +222,9 @@ pub(super) fn compute_defined_ints<'ctx>(
             }
             let user = unsafe { InstructionValue::new(raw_user) };
             let value = unsafe { IntValue::new(raw_user) };
-            if !defined.contains(&value) && result_is_defined(user, &defined, noundef_metadata) {
+            if !defined.contains(&value)
+                && result_is_defined(user, &defined, noundef_attr, noundef_metadata)
+            {
                 defined.insert(value);
                 worklist.push(user);
             }
@@ -301,6 +303,7 @@ pub(super) fn value_is_defined<'ctx>(
 fn result_is_defined<'ctx>(
     inst: InstructionValue<'ctx>,
     defined: &HashSet<IntValue<'ctx>>,
+    noundef_attr: u32,
     noundef_metadata: u32,
 ) -> bool {
     let raw = inst.as_value_ref();
@@ -311,6 +314,16 @@ fn result_is_defined<'ctx>(
     }
     let cannot_introduce_poison = match inst.get_opcode() {
         InstructionOpcode::Load => return inst.get_metadata(noundef_metadata).is_some(),
+        InstructionOpcode::Call | InstructionOpcode::Invoke => {
+            return unsafe {
+                !llvm_sys::core::LLVMGetCallSiteEnumAttribute(
+                    raw,
+                    llvm_sys::LLVMAttributeReturnIndex,
+                    noundef_attr,
+                )
+                .is_null()
+            };
+        }
         InstructionOpcode::Add
         | InstructionOpcode::Sub
         | InstructionOpcode::Mul

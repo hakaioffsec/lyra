@@ -95,7 +95,7 @@ fn transform<'ctx>(
     let builder = context.create_builder();
     let mut stats = Stats::default();
     for function in module.get_functions() {
-        let exclusion = if util::should_skip_function(&function) {
+        let exclusion = if util::should_skip_function_allowing_eh(&function) {
             Some("function_exclusion")
         } else if stats.instructions_added + RESERVATION > MODULE_GROWTH {
             Some("module_budget")
@@ -986,5 +986,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transforms_itanium_and_windows_msvc_eh_functions() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let itanium_ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            define internal i32 @id(i32 noundef %x) nounwind { ret i32 %x }
+            define i32 @eh_mix(i32 noundef %a, i32 noundef %b) personality ptr @__gxx_personality_v0 {
+            entry:
+                %v = invoke noundef i32 @id(i32 noundef %a) to label %ok unwind label %lpad
+            ok:
+                %r = xor i32 %v, %b
+                %s = add i32 %r, 123456789
+                ret i32 %s
+            lpad:
+                %ex = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %ex
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, itanium_ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&context, itanium_ir);
+        util::set_native_test_target(&obf);
+        let stats = transform(&context, &mut obf, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert!(
+            stats.rewritten > 0,
+            "expected MBA rewrites in Itanium EH fn"
+        );
+        obf.verify().unwrap();
+        let pe = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let oe = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(u32, u32) -> u32;
+            let rf = pe.get_function::<F>("eh_mix").unwrap();
+            let of = oe.get_function::<F>("eh_mix").unwrap();
+            for (a, b) in [(0u32, 0u32), (17, 99), (0xdead_beef, 0x1234_5678)] {
+                assert_eq!(of.call(a, b), rf.call(a, b));
+            }
+        }
+
+        let msvc_ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw(i32)
+            define i32 @win_eh_mix(i32 noundef %a, i32 noundef %b) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke noundef i32 @may_throw(i32 %a) to label %ok unwind label %dispatch
+            ok:
+                %r = xor i32 %v, %b
+                %s = add i32 %r, 123456789
+                br label %exit
+            dispatch:
+                %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+                %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+                %c = add i32 %a, %b
+                catchret from %cp to label %exit
+            exit:
+                %ans = phi i32 [ %s, %ok ], [ %c, %catch ]
+                ret i32 %ans
+            }
+        "#;
+        let mut win = parse(&context, msvc_ir);
+        let wstats = transform(&context, &mut win, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert!(wstats.rewritten > 0, "expected MBA rewrites in MSVC EH fn");
+        win.verify().unwrap();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        assert!(
+            tm.write_to_memory_buffer(&win, FileType::Object)
+                .unwrap()
+                .as_slice()
+                .len()
+                > 64
+        );
     }
 }

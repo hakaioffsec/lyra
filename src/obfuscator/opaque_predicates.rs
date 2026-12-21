@@ -284,8 +284,8 @@ fn transform_with_options<'ctx>(
         let exclusion_reason = if !supported {
             Some("unsupported_target")
         } else if coupled {
-            coupled_exclusions.reason(function)
-        } else if util::should_skip_function(&function)
+            coupled_exclusions.reason_allowing_eh(function)
+        } else if util::should_skip_function_allowing_eh(&function)
             || exclusions.iter().any(|&kind| {
                 function
                     .get_enum_attribute(AttributeLoc::Function, kind)
@@ -299,8 +299,16 @@ fn transform_with_options<'ctx>(
         } else {
             None
         };
+        let win_entry_blocks = if exclusion_reason.is_none() {
+            util::windows_eh_entry_blocks(&function)
+        } else {
+            None
+        };
         let mut sites = Vec::new();
         for block in function.get_basic_block_iter() {
+            let win_block_excluded = win_entry_blocks
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             let Some(branch) = block.get_terminator() else {
                 continue;
             };
@@ -312,6 +320,8 @@ fn transform_with_options<'ctx>(
             }
             let reason = if let Some(reason) = exclusion_reason {
                 Some(reason)
+            } else if win_block_excluded {
+                Some("eh_funclet")
             } else if stats.guards == MODULE_LIMIT {
                 Some("module_budget")
             } else {
@@ -1307,6 +1317,78 @@ mod tests {
         unsafe {
             type Main = unsafe extern "C" fn() -> i32;
             assert_eq!(engine.get_function::<Main>("main").unwrap().call(), 0);
+        }
+    }
+
+    #[test]
+    fn guards_itanium_and_windows_msvc_entry_color_branches_while_skipping_funclets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+        let msvc_ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw(i32)
+            define i32 @win_op(i32 noundef %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke i32 @may_throw(i32 %x) to label %ok unwind label %dispatch
+            ok:
+                %c0 = icmp ult i32 %v, 10
+                br i1 %c0, label %hi, label %lo
+            hi:
+                br label %exit
+            lo:
+                br label %exit
+            dispatch:
+                %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+                %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+                %fc = icmp eq i32 %x, 5
+                br i1 %fc, label %cf1, label %cf2
+            cf1:
+                catchret from %cp to label %exit
+            cf2:
+                catchret from %cp to label %exit
+            exit:
+                %res = phi i32 [ 1, %hi ], [ 2, %lo ], [ 3, %cf1 ], [ 4, %cf2 ]
+                ret i32 %res
+            }
+        "#;
+        let context = Context::create();
+        for coupled in [false, true] {
+            let mut m = parse(&context, msvc_ir);
+            let mut counts = Counts::default();
+            let stats = transform_with_options(
+                &context,
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                Some(&mut counts),
+                coupled,
+            )
+            .unwrap();
+            assert_eq!(stats.guards, 1, "coupled={coupled}");
+            assert_eq!(counts.skip_reasons.get("eh_funclet"), Some(&1));
+            m.verify().unwrap();
+            let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            assert!(
+                tm.write_to_memory_buffer(&m, FileType::Object)
+                    .unwrap()
+                    .as_slice()
+                    .len()
+                    > 64
+            );
         }
     }
 }

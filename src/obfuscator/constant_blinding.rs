@@ -8,6 +8,8 @@
 //! effect is introduced. Replacing just the operand preserves flags, metadata,
 //! and poison behavior (including exact/nsw/nuw and unknown other operands).
 
+use std::cmp::Reverse;
+
 use anyhow::Result;
 use inkwell::context::Context;
 use inkwell::module::Module;
@@ -55,7 +57,50 @@ struct Site<'ctx> {
     index: u32,
     literal: IntValue<'ctx>,
     bits: u64,
+    fn_order: usize,
     order: usize,
+    fn_rank: u8,
+    tier: u8,
+    entropy_score: u16,
+}
+
+/// Module-wide ranking for bounded constant-blinding selection (`MODULE_LIMIT`):
+/// - Genuine high-entropy user constants (tier 3) always beat structural masks,
+///   synthetic pass constants, and small/narrow literals anywhere in the module,
+///   distributing round-robin across functions if tier-3 sites themselves exceed
+///   `MODULE_LIMIT`.
+/// - Remaining budget across tiers 0..=2 is distributed round-robin across every
+///   eligible function (every function's rank-0 site before any function's
+///   rank-1 site, etc.), preferring higher tier/entropy within each round so
+///   early boilerplate or EH functions never starve later user functions.
+fn module_rank_key(s: &Site<'_>) -> (u8, u8, u16, Reverse<usize>, Reverse<usize>) {
+    if s.tier >= 3 {
+        (
+            3,
+            u8::MAX - s.fn_rank,
+            s.entropy_score,
+            Reverse(s.fn_order),
+            Reverse(s.order),
+        )
+    } else {
+        let tier_score = u16::from(s.tier) * 512 + s.entropy_score;
+        (
+            2,
+            u8::MAX - s.fn_rank,
+            tier_score,
+            Reverse(s.fn_order),
+            Reverse(s.order),
+        )
+    }
+}
+
+fn is_contiguous_ones(x: u64) -> bool {
+    if x == 0 {
+        return false;
+    }
+    let low = x & x.wrapping_neg();
+    let shifted = x.wrapping_add(low);
+    (shifted & shifted.wrapping_sub(1)) == 0
 }
 
 pub(crate) fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
@@ -70,6 +115,57 @@ pub(crate) fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
     let value = bits & mask;
     let inverted = (!value) & mask;
     value > 0xff && inverted > 0xff
+}
+
+/// Ranks an integer literal for bounded constant-blinding selection within the
+/// per-function 8-site cap:
+/// - Tier 3: genuine high-entropy user constants (magic/crypto/table literals),
+///   sub-ranked by non-trivial/distinct byte diversity and bit transitions.
+/// - Tier 2: user structural masks / powers-of-two / single-byte broadcasts
+///   (e.g. `0x7fffffff`, `0x00010000`, `0x01010101`, `0x00ff00ff`).
+/// - Tier 1: synthetic MBA/arg-encode constants (`width >= 32`, non-small).
+/// - Tier 0: small or narrow (`i8`/`i16`) literals.
+fn literal_priority(width: u32, bits: u64, synthetic: bool) -> (u8, u16) {
+    if !is_high_entropy_literal(width, bits) {
+        return (0, 0);
+    }
+    if synthetic {
+        return (1, 0);
+    }
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let value = bits & mask;
+    let inverted = (!value) & mask;
+    let byte_count = (width / 8) as usize;
+    let mut seen = [0u64; 4];
+    let mut distinct_bytes = 0u16;
+    let mut non_trivial_bytes = 0u16;
+    for b_idx in 0..byte_count {
+        let byte = ((value >> (b_idx * 8)) & 0xff) as usize;
+        let slot = byte >> 6;
+        let bit = 1u64 << (byte & 63);
+        if (seen[slot] & bit) == 0 {
+            seen[slot] |= bit;
+            distinct_bytes += 1;
+        }
+        if byte != 0x00 && byte != 0xff {
+            non_trivial_bytes += 1;
+        }
+    }
+    let transitions = ((value ^ (value >> 1)) & (mask >> 1)).count_ones() as u16;
+    let is_structural = is_contiguous_ones(value)
+        || is_contiguous_ones(inverted)
+        || distinct_bytes <= 1
+        || (distinct_bytes <= 2 && transitions <= 8);
+    if is_structural {
+        return (2, distinct_bytes * 16 + transitions);
+    }
+    let width_bonus = if width == 64 { 8 } else { 0 };
+    let score = non_trivial_bytes * 32 + distinct_bytes * 16 + transitions + width_bonus;
+    (3, score)
 }
 
 #[derive(Clone, Copy)]
@@ -324,21 +420,29 @@ fn transform<'ctx>(
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
-    let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
-    for function in module.get_functions() {
+    let module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
+    let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
+    let mut module_selected: Vec<Site<'ctx>> = Vec::new();
+    for (fn_order, function) in module.get_functions().enumerate() {
         let function_used = retained(function, marker);
-        let exclusion = exclusions.reason(function);
+        let exclusion = exclusions.reason_allowing_eh(function);
+        let win_entry_blocks = if exclusion.is_none() {
+            util::windows_eh_entry_blocks(&function)
+        } else {
+            None
+        };
         // Snapshot source-order operands before insertion, never the new decoder.
         // Capacity and length stay bounded even for enormous input functions,
-        // prioritizing non-trivial 32/64-bit literals over small coefficients.
+        // prioritizing genuine high-entropy user constants over structural masks,
+        // synthetic pass coefficients, and small/narrow literals, then merging
+        // module-wide so early boilerplate functions cannot starve later ones.
         let func_cap = FUNCTION_LIMIT.saturating_sub(function_used);
-        let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
-        let remaining = func_cap.min(mod_cap);
-        let mut high_sites = Vec::new();
-        let mut mid_sites = Vec::new();
-        let mut low_sites = Vec::new();
+        let mut selected: Vec<Site<'ctx>> = Vec::new();
         let mut eligible_count = 0usize;
         for block in function.get_basic_block_iter() {
+            let win_block_excluded = win_entry_blocks
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
@@ -366,6 +470,8 @@ fn transform<'ctx>(
                         Some("unsupported_target")
                     } else if let Some(reason) = exclusion {
                         Some(reason)
+                    } else if win_block_excluded {
+                        Some("eh_funclet")
                     } else if !allowed(instruction.get_opcode(), index) {
                         Some("unsupported_context")
                     } else if !matches!(width, 8 | 16 | 32 | 64) {
@@ -387,59 +493,91 @@ fn transform<'ctx>(
                     let bits = literal
                         .get_zero_extended_constant()
                         .expect("supported ConstantInt width");
-                    if remaining > 0 {
-                        let bucket = if is_high_entropy_literal(width, bits) {
-                            if instruction.get_metadata(mba_coeff_marker).is_none()
-                                && instruction.get_metadata(arg_encode_marker).is_none()
-                            {
-                                &mut high_sites
-                            } else {
-                                &mut mid_sites
-                            }
-                        } else {
-                            &mut low_sites
+                    if func_cap > 0 && mod_cap > 0 {
+                        let synthetic = instruction.get_metadata(mba_coeff_marker).is_some()
+                            || instruction.get_metadata(arg_encode_marker).is_some();
+                        let (tier, entropy_score) = literal_priority(width, bits, synthetic);
+                        let candidate = Site {
+                            instruction,
+                            index,
+                            literal,
+                            bits,
+                            fn_order,
+                            order,
+                            fn_rank: 0,
+                            tier,
+                            entropy_score,
                         };
-                        if bucket.len() < remaining {
-                            if bucket.capacity() == 0 {
-                                bucket.reserve_exact(remaining);
+                        if selected.len() < func_cap {
+                            if selected.capacity() == 0 {
+                                selected.reserve_exact(func_cap);
                             }
-                            bucket.push(Site {
-                                instruction,
-                                index,
-                                literal,
-                                bits,
-                                order,
-                            });
+                            selected.push(candidate);
+                        } else if let Some((worst_idx, worst)) = selected
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, s)| (s.tier, s.entropy_score, Reverse(s.order)))
+                        {
+                            if (
+                                candidate.tier,
+                                candidate.entropy_score,
+                                Reverse(candidate.order),
+                            ) > (worst.tier, worst.entropy_score, Reverse(worst.order))
+                            {
+                                selected[worst_idx] = candidate;
+                            }
                         }
                     }
                 }
             }
         }
-        let mut sites = high_sites;
-        let mid_take = remaining.saturating_sub(sites.len());
-        sites.extend(mid_sites.into_iter().take(mid_take));
-        let low_take = remaining.saturating_sub(sites.len());
-        sites.extend(low_sites.into_iter().take(low_take));
-        sites.sort_by_key(|site| site.order);
-        let skipped = eligible_count.saturating_sub(sites.len());
-        if skipped > 0 {
+        let fn_skipped = eligible_count.saturating_sub(selected.len());
+        if fn_skipped > 0 {
             if let Some(counts) = counts.as_deref_mut() {
-                if mod_cap <= func_cap {
-                    counts.skip("module_budget", skipped);
+                if mod_cap == 0 {
+                    counts.skip("module_budget", fn_skipped);
                 } else {
-                    counts.skip("function_budget", skipped);
+                    counts.skip("function_budget", fn_skipped);
                 }
             }
         }
-        for site in sites {
-            let decoded =
-                decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
-            assert!(site.instruction.set_operand(site.index, decoded));
-            transformed += 1;
-            if let Some(counts) = counts.as_deref_mut() {
-                counts.transformed += 1;
+        selected.sort_by(|a, b| {
+            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
+                a.tier,
+                a.entropy_score,
+                Reverse(a.order),
+            ))
+        });
+        for (rank, mut site) in selected.into_iter().enumerate() {
+            site.fn_rank = rank as u8;
+            if module_selected.len() < mod_cap {
+                if module_selected.capacity() == 0 {
+                    module_selected.reserve_exact(mod_cap);
+                }
+                module_selected.push(site);
+            } else {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.skip("module_budget", 1);
+                }
+                if let Some((worst_idx, worst)) = module_selected
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| module_rank_key(s))
+                {
+                    if module_rank_key(&site) > module_rank_key(worst) {
+                        module_selected[worst_idx] = site;
+                    }
+                }
             }
-            module_used += 1;
+        }
+    }
+    module_selected.sort_by_key(|site| (site.fn_order, site.order));
+    for site in module_selected {
+        let decoded = decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
+        assert!(site.instruction.set_operand(site.index, decoded));
+        transformed += 1;
+        if let Some(counts) = counts.as_deref_mut() {
+            counts.transformed += 1;
         }
     }
     util::verify_module(module)?;
@@ -473,9 +611,17 @@ fn transform_fp<'ctx>(
         .sum();
     for function in module.get_functions() {
         let function_used = retained_fp(function, fp_marker);
-        let exclusion = exclusions.reason(function);
+        let exclusion = exclusions.reason_allowing_eh(function);
+        let win_entry_blocks = if exclusion.is_none() {
+            util::windows_eh_entry_blocks(&function)
+        } else {
+            None
+        };
         let mut sites = Vec::new();
         for block in function.get_basic_block_iter() {
+            let win_block_excluded = win_entry_blocks
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
@@ -508,6 +654,8 @@ fn transform_fp<'ctx>(
                         Some("unsupported_target")
                     } else if let Some(reason) = exclusion {
                         Some(reason)
+                    } else if win_block_excluded {
+                        Some("eh_funclet")
                     } else if !allowed_fp(instruction.get_opcode(), index) {
                         Some("unsupported_context")
                     } else if types.is_none() {
@@ -2798,5 +2946,276 @@ entry:
                 assert_eq!(of8.call(bad.as_ptr()), 0, "i8 flip at {pos}");
             }
         }
+    }
+
+    #[test]
+    fn entropy_tiering_prioritizes_magic_constants_over_structural_masks_and_powers_of_two() {
+        // Ten structural masks/powers-of-two/byte-broadcasts appear BEFORE three
+        // genuine high-entropy constants (0xa945b7d3, 0x9e3779b9, 0x6a09e667bb67ae85).
+        // Within the 8-site/function budget, all three magic constants must win.
+        let ir = r#"
+            define i64 @mask_heavy(i32 noundef %x, i64 noundef %y) nounwind {
+            entry:
+                %m0 = and i32 %x, 2147483647
+                %m1 = add i32 %m0, 65536
+                %m2 = and i32 %m1, 16777215
+                %m3 = xor i32 %m2, -65536
+                %m4 = xor i32 %m3, -2147483648
+                %m5 = add i32 %m4, 16843009
+                %m6 = xor i32 %m5, 1431655765
+                %m7 = and i32 %m6, 16711935
+                %m8 = and i32 %m7, 65535
+                %m9 = and i32 %m8, 16776960
+                %k0 = xor i32 %m9, -1455048749
+                %k1 = add i32 %k0, -1640531527
+                %k1_64 = zext i32 %k1 to i64
+                %k2 = xor i64 %y, 7640891576956012805
+                %out = add i64 %k1_64, %k2
+                ret i64 %out
+            }
+        "#;
+        let context = Context::create();
+        let mut m = parse(&context, ir);
+        util::set_native_test_target(&m);
+        let plain_mod = m.clone();
+
+        let counts = run(&context, &mut m, 7);
+        assert_eq!(counts.transformed, FUNCTION_LIMIT);
+        m.verify().unwrap();
+        let after = m.print_to_string().to_string();
+        for secret in ["-1455048749", "-1640531527", "7640891576956012805"] {
+            assert!(
+                !after.contains(secret),
+                "genuine high-entropy constant {secret} must not be starved by structural masks:\n{after}"
+            );
+        }
+
+        let plain_eng = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = m
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(u32, u64) -> u64;
+            let rf = plain_eng.get_function::<F>("mask_heavy").unwrap();
+            let of = obf_eng.get_function::<F>("mask_heavy").unwrap();
+            for (x, y) in [
+                (0u32, 0u64),
+                (1, 2),
+                (0xdead_beef, 0x0123_4567_89ab_cdef),
+                (u32::MAX, u64::MAX),
+            ] {
+                assert_eq!(of.call(x, y), rf.call(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn eh_itanium_and_windows_msvc_support_constant_blind_fp_and_point_functions() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        util::init_llvm_test_targets();
+
+        // 1. Itanium EH (`landingpad`): memeq + icmp + integer blind + fp blind all work & JIT.
+        let itanium_ir = r#"
+            @secret16 = private unnamed_addr constant [16 x i8] c"EH_ITA_TOK_98765", align 1
+            declare i32 @__gxx_personality_v0(...)
+            declare i32 @memcmp(ptr, ptr, i64)
+            define internal i32 @no_throw_helper(i32 %x) nounwind {
+                %r = xor i32 %x, 11
+                ret i32 %r
+            }
+            define i32 @ita_eh_check(ptr %buf, i32 noundef %x, float noundef %f) personality ptr @__gxx_personality_v0 {
+            entry:
+                %v = invoke i32 @no_throw_helper(i32 %x) to label %cont unwind label %lpad
+            cont:
+                %mc = call i32 @memcmp(ptr %buf, ptr @secret16, i64 16)
+                %eq_tok = icmp eq i32 %mc, 0
+                %mix = xor i32 %v, -1455048749
+                %eq_magic = icmp eq i32 %mix, 1513922161
+                %fp = fadd float %f, 0x400921FB60000000
+                %fp_i = fptosi float %fp to i32
+                %b0 = zext i1 %eq_tok to i32
+                %b1 = zext i1 %eq_magic to i32
+                %s0 = shl i32 %b0, 8
+                %s1 = shl i32 %b1, 4
+                %s2 = or i32 %s0, %s1
+                %res = add i32 %s2, %fp_i
+                ret i32 %res
+            lpad:
+                %ex = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %ex
+            }
+        "#;
+        let context = Context::create();
+        let plain_ita = parse(&context, itanium_ir);
+        util::set_native_test_target(&plain_ita);
+        let plain_eng = plain_ita
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf_ita = parse(&context, itanium_ir);
+        util::set_native_test_target(&obf_ita);
+        let pre = apply_memeq(&mut obf_ita).unwrap();
+        assert_eq!(pre.sites_transformed, 1);
+        apply_with_options_and_pre_memeq(&context, &mut obf_ita, true, true, pre).unwrap();
+        obf_ita.verify().unwrap();
+        let ita_ir = obf_ita
+            .get_function("ita_eh_check")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(ita_ir.contains("@__lyra_pf_memeq("), "{ita_ir}");
+        assert!(ita_ir.contains("@__lyra_pf_check("), "{ita_ir}");
+        assert!(ita_ir.contains("blind.opaque"), "{ita_ir}");
+        assert!(ita_ir.contains("blind.fp.opaque"), "{ita_ir}");
+        assert!(!ita_ir.contains("-1455048749"), "{ita_ir}");
+        assert!(!ita_ir.contains("1513922161"), "{ita_ir}");
+
+        let obf_eng = obf_ita
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(*const u8, u32, f32) -> i32;
+            let rf = plain_eng.get_function::<F>("ita_eh_check").unwrap();
+            let of = obf_eng.get_function::<F>("ita_eh_check").unwrap();
+            let good = *b"EH_ITA_TOK_98765";
+            let bad = *b"EH_ITA_TOK_98764";
+            let target_x = (1513922161u32 ^ 0xa945b7d3u32) ^ 11u32;
+            for (buf, x, f) in [
+                (good.as_ptr(), target_x, 1.5f32),
+                (bad.as_ptr(), target_x, 1.5f32),
+                (good.as_ptr(), 42u32, -2.25f32),
+            ] {
+                assert_eq!(of.call(buf, x, f), rf.call(buf, x, f));
+            }
+        }
+
+        // 2. Windows MSVC SEH (`__CxxFrameHandler3`, `catchswitch`/`catchpad`):
+        // entry-color blocks transform and lower cleanly to COFF x86-64; funclet
+        // catchpad block stays untouched (no un-bundled calls inside funclet).
+        let msvc_ir = r#"
+            target triple = "x86_64-pc-windows-msvc"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            @win_secret16 = private unnamed_addr constant [16 x i8] c"EH_WIN_TOK_54321", align 1
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @memcmp(ptr, ptr, i64)
+            declare i32 @may_throw(i32)
+            define i32 @win_eh_check(ptr %buf, i32 noundef %x, float noundef %f) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %v = invoke i32 @may_throw(i32 %x) to label %cont unwind label %catch.dispatch
+            cont:
+                %mc = call i32 @memcmp(ptr %buf, ptr @win_secret16, i64 16)
+                %eq_tok = icmp eq i32 %mc, 0
+                %mix = xor i32 %v, -1455048749
+                %eq_magic = icmp eq i32 %mix, 1513922161
+                %fp = fadd float %f, 0x4005BF0A80000000
+                %fp_i = fptosi float %fp to i32
+                %b0 = zext i1 %eq_tok to i32
+                %b1 = zext i1 %eq_magic to i32
+                %r = add i32 %b0, %b1
+                %r2 = add i32 %r, %fp_i
+                br label %exit
+            catch.dispatch:
+                %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+                %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+                %c_mix = xor i32 %x, -559038737
+                %c_eq = icmp eq i32 %c_mix, -889275714
+                %c_res = zext i1 %c_eq to i32
+                catchret from %cp to label %exit
+            exit:
+                %ans = phi i32 [ %r2, %cont ], [ %c_res, %catch ]
+                ret i32 %ans
+            }
+        "#;
+        let mut win_mod = parse(&context, msvc_ir);
+        let pre_w = apply_memeq(&mut win_mod).unwrap();
+        assert_eq!(pre_w.sites_transformed, 1);
+        apply_with_options_and_pre_memeq(&context, &mut win_mod, true, true, pre_w).unwrap();
+        win_mod.verify().unwrap();
+        let win_ir = win_mod
+            .get_function("win_eh_check")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(win_ir.contains("@__lyra_pf_memeq("), "{win_ir}");
+        assert!(win_ir.contains("@__lyra_pf_check("), "{win_ir}");
+        assert!(win_ir.contains("blind.opaque"), "{win_ir}");
+        assert!(win_ir.contains("blind.fp.opaque"), "{win_ir}");
+        assert!(!win_ir.contains("-1455048749"), "{win_ir}");
+        assert!(!win_ir.contains("1513922161"), "{win_ir}");
+        // Catchpad funclet constants must remain untouched (no un-bundled calls in funclet).
+        assert!(win_ir.contains("-559038737"), "{win_ir}");
+        assert!(win_ir.contains("-889275714"), "{win_ir}");
+
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let target = Target::from_triple(&triple).unwrap();
+        let tm = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        let obj = tm
+            .write_to_memory_buffer(&win_mod, FileType::Object)
+            .expect("Windows MSVC EH module must lower to COFF x86-64 object");
+        assert!(obj.as_slice().len() > 64);
+    }
+
+    #[test]
+    fn module_wide_selection_prevents_early_boilerplate_from_starving_late_functions() {
+        let context = Context::create();
+        let mut ir = String::new();
+        // 24 early functions with 8 small/synthetic constants each (192 > MODULE_LIMIT=128).
+        for f in 0..24 {
+            ir.push_str(&format!("define i32 @early_{f}(i32 %x) {{\n"));
+            let mut prev = "%x".to_string();
+            for n in 0..8 {
+                let next = format!("%v{n}");
+                let lit = 10 + n;
+                ir.push_str(&format!("  {next} = xor i32 {prev}, {lit}\n"));
+                prev = next;
+            }
+            ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        }
+        // Late user function with a genuine high-entropy constant (Tier 3).
+        ir.push_str(
+            "define i32 @late_secret(i32 %x) {\n\
+             %a = xor i32 %x, -1455048749\n\
+             %b = add i32 %a, 1513922161\n\
+             ret i32 %b\n\
+             }\n",
+        );
+        // Late witness function with only small constants (Tier 0), like lyra_dylib_witness.
+        ir.push_str(
+            "define i32 @late_witness(i32 %x) {\n\
+             %a = add i32 %x, 17\n\
+             %b = xor i32 %a, 90\n\
+             ret i32 %b\n\
+             }\n",
+        );
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let counts = run(&context, &mut module, 42);
+        assert_eq!(counts.transformed, MODULE_LIMIT);
+        let marker = context.get_kind_id(MARKER);
+        // Both late Tier-3 constants must be blinded.
+        let late_secret = module.get_function("late_secret").unwrap();
+        assert_eq!(retained(late_secret, marker), 2);
+        let secret_ir = late_secret.print_to_string().to_string();
+        assert!(!secret_ir.contains("-1455048749"), "{secret_ir}");
+        assert!(!secret_ir.contains("1513922161"), "{secret_ir}");
+        // Late Tier-0 witness must also receive fair round-robin budget (not starved to 0).
+        let late_witness = module.get_function("late_witness").unwrap();
+        assert_eq!(retained(late_witness, marker), 2);
+        // Budget accounting must remain exact: transformed + skips == eligible.
+        let skipped_total: usize = counts.skip_reasons.values().sum();
+        assert_eq!(counts.transformed + skipped_total, counts.eligible);
     }
 }

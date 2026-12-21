@@ -3871,6 +3871,37 @@ establishes source-reuse clearance for external files.
     `V8_TBL[13]` to `gpt-6.2-sol` because `v8_tbl_at` carried `preset=balanced`
     rather than `--array-encode-indexed`, underscoring the value of pairing
     indexed array encoding with VM hardening on secret lookup tables.
+- **Shipped Tier 48 (constant blinding entropy tiering, Windows MSVC `/GF`
+  string-literal privatization, and EH-aware non-VM passes):**
+  - *Entropy-tiered constant blinding (`src/obfuscator/constant_blinding.rs`):*
+    Replaced the flat 3-bucket FIFO cap with a bounded top-`remaining` (`<= 8`
+    per function) ranker separating genuine high-entropy user literals (tier 3,
+    ranked by distinct/non-trivial byte diversity and bit transitions) above
+    structural bitmasks / powers of two / single-byte broadcasts (tier 2, e.g.
+    `0x7fffffff`, `0x00010000`, `0x01010101`), synthetic MBA/arg-encode
+    constants (tier 1), and small/narrow literals (tier 0) with zero additional
+    site budget or code-size overhead.
+  - *Windows MSVC `/GF` string-literal privatization
+    (`src/obfuscator/string_encryption.rs`):* Safely privatizes `linkonce_odr
+    unnamed_addr constant [N x i8]` literals in single-member `comdat any`
+    groups (eliminating both plaintext bytes and MSVC's `??_C@...` mangled
+    symbol-name hints) across startup, `--string-lazy`, and `--string-stack`,
+    while leaving non-`unnamed_addr` ODR variables, `@llvm.used` /
+    `@llvm.compiler.used` / `@llvm.global_dtors` / `GlobalAlias` targets,
+    multi-member or non-`any` COMDAT groups, structs, and wide strings intact.
+  - *EH-aware non-VM passes (`src/obfuscator/block_outline.cpp`, `util.rs`,
+    `integer_decoder.rs`, `constant_blinding.rs`, `point_function.cpp`,
+    `mba.rs`, `advanced_mba.rs`, `nonlinear_mba.rs`, `opaque_predicates.rs`,
+    `shuffle_blocks.rs`, `indirect_call.rs`):* Enabled Itanium EH
+    (`landingpad`) and Windows MSVC EH (`catchswitch`/`catchpad`/`cleanuppad`)
+    support across MBA, block shuffling, constant blinding (`-fp` / `-icmp`
+    point functions), opaque predicates (`--coupled`), and indirect calls.
+    Call/barrier-inserting passes share LLVM's exact `colorEHFunclets(F)`
+    entry-color filtering (`lyra_collect_windows_entry_blocks`) so Windows
+    MSVC funclets never receive un-bundled calls or inline asm.
+  - *Verification:* Added unit, MCJIT, and cross-target `x86_64-pc-windows-msvc`
+    COFF lowering regressions for all three pillars plus a bare string-literal
+    canary in `scripts/clang_smoke.py::compile_commands`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
