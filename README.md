@@ -1,6 +1,6 @@
 # Lyra
 
-Lyra is an LLVM IR obfuscator for Rust, C, and C++ that transforms compiled code without modifying application source. It supports Cargo, Clang, CMake, `compile_commands.json` replay, textual LLVM IR, and optional Windows PE post-link cleanup.
+Lyra is an LLVM IR obfuscator for Rust, C, and C++ that transforms compiled code without modifying application source. It supports Cargo (`lyra` and `lyra cargo` pass-through), Clang (`lyra cc` and drop-in `lyra shim` wrappers), CMake, `compile_commands.json` replay, textual LLVM IR, and optional Windows PE post-link cleanup.
 
 Obfuscation raises analysis cost; it does not guarantee secrecy, universal analysis resistance, or detection evasion.
 
@@ -44,10 +44,23 @@ lyra doctor
 lyra --project ./my-app --output ./my-app-obf --preset balanced-vm --seed 42
 ```
 
+Or pass arbitrary Cargo subcommands and flags directly (`build`, `test`, `run`, `bench`, `rustc`):
+
+```sh
+lyra cargo --preset balanced-vm --seed 42 -- build --release --features custom
+```
+
 ### CMake (no `CMakeLists.txt` edits)
 
 ```sh
 lyra cmake --source . --build build --preset balanced-vm --seed 42
+```
+
+### Compiler shims (Make / Meson / Autotools / Ninja / `cc-rs`)
+
+```sh
+lyra shim --output-dir ./lyra-shims --preset balanced-vm --seed 42 --compile-and-link
+CC=./lyra-shims/lyra-clang CXX=./lyra-shims/lyra-clang++ make
 ```
 
 ### C / C++ (`compile_commands.json` replay — Meson, Bazel, Bear, Ninja, CMake)
@@ -108,7 +121,7 @@ lyra pe --input .\app.exe --output .\app-clean.exe `
   --strip-rich-header --randomize-section-names --jitter-section-sizes --seed 42
 ```
 
-All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect --help`, `lyra cc --help`, `lyra cmake --help`, `lyra compile-commands --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
+All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect --help`, `lyra cargo --help`, `lyra cc --help`, `lyra shim --help`, `lyra cmake --help`, `lyra compile-commands --help`, `lyra ir --help`, or `lyra pe --help` for full CLI flags.
 
 ## Presets
 
@@ -120,7 +133,7 @@ All passes are off by default. Use `--help`, `lyra doctor --help`, `lyra inspect
 | `max-advanced` | Full 18-pass non-import stack with linear `--mba-advanced`. |
 | `max-nonlinear` | Full 18-pass non-import stack with nonlinear polynomial `--mba-nonlinear`. |
 
-Presets work across Cargo, `lyra cc`, `lyra cmake`, `lyra compile-commands`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`.
+Presets work across Cargo (`lyra`, `lyra cargo`), `lyra cc`, `lyra shim`, `lyra cmake`, `lyra compile-commands`, and `lyra ir`, and combine with `--profile`, `--include-function`, `--exclude-function`, and `--import-obfuscate`.
 
 ## Passes
 
@@ -154,7 +167,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 - [docs/building.md](docs/building.md): Preparing the patched LLVM 23.1.6 SDK (`--base-prefix`, full source, `--with-lld` for full LTO) and building Lyra on Linux, macOS, and Windows.
 - [docs/annotations.md](docs/annotations.md): Function-level Rust macros (`crates/lyra-macros`: `#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, etc.), C/C++ `include/lyra.h`, precedence, and `--strict-annotations`.
-- [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cc`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
+- [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cargo`, `lyra cc`, `lyra shim`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
 - [docs/cross-compiling.md](docs/cross-compiling.md): Cross-compiling Rust, C, and C++ targets (`linux-musl`, `linux-gnu`, `windows-gnullvm`) using Zig or `cross` containers.
 - [docs/passes.md](docs/passes.md): All 19 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.
 - [AGENTS.md](AGENTS.md): Maintainer invariants, budgets, and qualification matrices.
