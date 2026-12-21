@@ -721,6 +721,26 @@ caught:
         assert!(!out_ita.contains("lyra.attr:"));
         assert!(out_ita.contains("\"lyra.vm\""));
 
+        // Tier 48 EH-aware non-VM passes succeed under strict annotations on EH functions,
+        // while non-EH-only passes (e.g. function-clone alone) still fail closed.
+        let out_eh_bal = run_ir(
+            &make_supported_eh_ir("preset=balanced,strict"),
+            PassOptions::default(),
+        )
+        .expect(
+            "strict balanced annotation on EH function must succeed via Tier 48 EH-aware passes",
+        );
+        assert!(!out_eh_bal.contains("lyra.attr:"));
+        let err_eh_clone = run_ir(
+            &make_supported_eh_ir("pass=function-clone,strict"),
+            PassOptions::default(),
+        )
+        .expect_err("strict non-EH-only annotation on EH function must still fail closed");
+        assert!(
+            err_eh_clone.to_string().contains("strict annotation"),
+            "unexpected error: {err_eh_clone}"
+        );
+
         // Default non-strict mode warns and leaves unsupported catchswitch EH native.
         let out = run_ir(&make_unsupported_eh_ir("vm"), PassOptions::default()).expect(
             "non-strict annotation on unsupported EH function must fail closed without error",

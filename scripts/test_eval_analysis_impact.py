@@ -862,6 +862,49 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_v9_hybrid_suite_oracle_and_scanner(self):
+        self.assertIn("v9_hybrid", eai.SUITES)
+        oracle = eai.expected_heldout_oracle("v9_hybrid")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_v9_hybrid_entropy_gate(eai.V9_HYBRID_TARGET_CMD, eai.V9_HYBRID_TARGET_SUB),
+            eai.V9_HYBRID_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_v9_hybrid_entropy_gate(eai.V9_HYBRID_TARGET_CMD ^ 1, eai.V9_HYBRID_TARGET_SUB),
+            eai.V9_HYBRID_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_v9_hybrid_handshake(eai.V9_HYBRID_HANDSHAKE_NONCE, eai.V9_HYBRID_HANDSHAKE_RESPONSE),
+            1,
+        )
+        self.assertEqual(
+            eai.py_v9_hybrid_handshake(eai.V9_HYBRID_HANDSHAKE_NONCE, eai.V9_HYBRID_HANDSHAKE_RESPONSE ^ 1),
+            0,
+        )
+        self.assertEqual(
+            eai.py_v9_hybrid_stream_mac(0, 0, 0),
+            eai.py_v9_hybrid_stream_mac(0, 0, 6),
+        )
+        raw = (
+            eai.V9_HYBRID_AUTH_SEAL.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.V9_HYBRID_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.V9_HYBRID_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="v9_hybrid")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="v9_hybrid")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
