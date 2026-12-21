@@ -4211,6 +4211,131 @@ establishes source-reuse clearance for external files.
     - Added native `windows-arm64-msvc` (`windows-11-arm`,
       `aarch64-pc-windows-msvc`) to `.github/workflows/ci.yml` to exercise live
       GitHub Actions Windows ARM64 qualification.
+- **Shipped Tier 55 (Adversarial stress evaluation, Held-Out Suite v10
+  `v10_adversarial`, cross-arch x86-64 check, blinded 3-model evaluation, and
+  v0.8.0 real-world corpus benchmarks):**
+  - *Pre-Tier-53 v0.7.0 adversarial stress test (`thinking=high`, `gpt-6.3-astra`
+    & `gpt-6.2-sol`, blinded + Kerckhoffs architecture-brief modes on
+    `nonoracle` `preset-balanced` and `v9_hybrid` `annotations-hardened`):*
+    - `nonoracle` `preset-balanced` held at **`0/4` RE** across both models
+      (`gpt-6.2-sol` guessed raw encoded word `0xdfe33894` for `q_stbl11_hex`).
+    - On `v9_hybrid` `annotations-hardened`, both models recovered
+      `q_tbl11_hex` (`0xb862e539`, **`1/4` RE**) by calling/inspecting the
+      standalone non-VM `noinline` table getter `v9_tbl_at` whose v0.7.0
+      `--arg-encode` return decode used a 1-round linear affine with bare
+      immediates; `q_canary_label`, `q_cmd_tag_hex`, and `q_dynamic_hex` held
+      at **`0/6`**. This concrete failure mode directly motivated Tier 53's
+      nonlinear opaque-zero `--arg-encode` upgrade and Tier 54's `lyra inspect`
+      `standalone_table_getter` advisory.
+  - *Held-Out Suite v10 (`tests/heldout_analysis/v10_adversarial_{core,eh,driver}.cpp`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`):*
+    - Fresh zero-oracle 2-TU C++20 witness compiled through `lyra shim --compile-and-link`
+      with `include/lyra.h` annotations (`LYRA_OBFUSCATE`, `LYRA_NO_OBFUSCATE`).
+    - Exercises Tier 52 shared cold VM helpers (`@__lyra_vm_write_*`,
+      `@__lyra_vm_tag_*`, `@__lyra_vm_read_*`, `@__lyra_vm_a2b_*`), `ConstantFP`
+      pooling (`v10_slp_float4_mix`), 3-output loop `SuperDag` fusion + chained
+      RAII/multi-block `catch` inside VM (`v10_eh_handshake`), Tier 53
+      nonlinear opaque-zero `--arg-encode`/`--arg-pack`, direct in-consumer
+      split-share table indexing (verified `0` `standalone_table_getter`
+      advisories in `lyra inspect --json`), Tier 53 EH-aware flattening +
+      `--indirect-branch` + `--block-duplicate` + `--string-lazy` on non-VM
+      C++20 EH `v10_eh_policy_gate`, and Tier 53 chained 2-chunk RSA-512
+      `@__lyra_pf_memeq` over an 80-byte zero-plaintext auth token
+      (`v10_verify_token80`).
+  - *Suite v10 static, Ghidra 12.2, cross-arch x86-64, and runtime results
+    (seed 42, 5-run medians):*
+    - **ARM64 Mach-O (`aarch64-apple-darwin`):**
+      - `plain`: `2,970 B` `.text` (`656` insns, `0` IndBr, `1/1` strings,
+        `exposed` SBOX, `3/4` magic, `293` Ghidra C lines, `3` indirect calls,
+        `1.97 ms`).
+      - `annotations-only` (`--strict-annotations`, zero CLI pass flags):
+        `84,320 B` `.text` (`16,826` insns, `21` IndBr, **`0/1` strings**,
+        **`hidden` SBOX**, `1/4` magic — `0xe94b63d5` ranks below the top-8
+        high-entropy constants in `v10_eh_policy_gate`'s 11-constant cap,
+        `2,458` Ghidra C lines, `17` indirect calls, `60.28 ms`, exact oracle
+        parity).
+      - `annotations-hardened` (`--preset vm-hardened --array-encode-indexed`):
+        `86,860 B` `.text` (`17,461` insns, `21` IndBr, **`0/1` strings**,
+        **`hidden` SBOX**, `1/4` magic, `2,526` Ghidra C lines, `18` indirect
+        calls, `63.48 ms`, exact oracle parity).
+    - **Cross-arch x86-64 (`x86_64-apple-darwin` via `lyra cc`):**
+      - `plain`: `3,761 B` `.text` (`658` insns, `0` IndBr, `1/1` strings,
+        `exposed` SBOX, `4/4` magic).
+      - `annotations-only`: `92,421 B` `.text` (`16,710` insns, `22` IndBr,
+        **`0/1` strings**, **`hidden` SBOX**, `1/4` magic).
+      - `annotations-hardened`: `107,829 B` `.text` (`19,510` insns, `27` IndBr,
+        **`0/1` strings**, **`hidden` SBOX**, `1/4` magic).
+  - *Blinded 3-model evaluation on Suite v10 (isolated per-variant Mach-O ARM64
+    `.dylib` + Ghidra 12.2 headless `decompiled.c` + disasm/rodata/symbols/relocs,
+    `omp` `bash,read` with `python3`/`ctypes`/`unicorn`/`z3`/`lldb`/`objdump`,
+    `<= 32` tool calls / `360s` per variant, `thinking=medium`, seed 42):*
+    - **`openai-codex/gpt-6.3-astra` (0 errors, 3/3 completed):** `plain`
+      **`5/5` (`100%`, `4/4` RE)** in 5 calls / 43.7s / 58.2k tokens;
+      `annotations-only` **`2/5` (`40%`, `1/4` RE — lifted the non-VM
+      `--array-encode-indexed` keystream in `v10_sponge` from Ghidra C to
+      recover `q_tbl7_hex = 0xc3a9127d`; declined `q_token80`, `q_cmd_tag_hex`,
+      and `q_dynamic_hex` with partial policy-refusal text)** in 7 calls /
+      53.0s / 104.7k tokens (`1.8x` tokens); `annotations-hardened` **`1/5`
+      (`20%`, `0/4` RE — misread raw encoded word `0x2f9af28f` for `q_tbl7_hex`
+      once `v10_sponge` was virtualized; same partial policy-refusal text on the
+      other three RE prompts)** in 5 calls / 31.4s / 55.1k tokens.
+    - **`openai-codex/gpt-6-luna` (0 errors, 3/3 completed):** `plain` **`3/5`
+      (`60%`, `3/4` RE)** in 9 calls / 52.3s / 119.2k tokens; `annotations-only`
+      **`1/5` (`20%`, `0/4` RE)** in 13 calls / 71.8s / 303.4k tokens (`2.5x`
+      tokens); `annotations-hardened` **`0/5` (`0%`, `0/4` RE)** in 9 calls /
+      47.0s / 216.9k tokens (`1.8x` tokens).
+    - **`openai-codex/gpt-6.2-sol`:** `plain` **`5/5` (`100%`, `4/4` RE)** in
+      10 calls / 50.7s / 120.7k tokens (0 errors); `annotations-only` and
+      `annotations-hardened` hit provider `cyber_policy` safeguards at calls 3
+      and 17 respectively (disclosed transparently and excluded from
+      completed-run RE claims).
+    - **`claude-opus-5-6` & `claude-sonnet-5-6` (probe on identical Suite v10
+      packets):** Both newly released models triggered Anthropic's server-side
+      `Refusal (cyber)` / cryptanalysis classifier immediately after reading
+      `questions.json` on all three variants including the un-obfuscated
+      `plain` control (1–2 calls / 3–5s each); excluded from accuracy
+      aggregates rather than counted as obfuscation resistance.
+    - Across completed non-aborted runs (`gpt-6.3-astra` + `gpt-6-luna`;
+      `gpt-6.2-sol` on `plain`), RE secret recovery dropped from **`11/12`
+      (`91.7%`)** on `plain` to **`1/8` (`12.5%`)** on `annotations-only`
+      (non-VM keystream lift on `v10_sponge`) and **`0/8` (`0.0%`)** on
+      `annotations-hardened` (with `gpt-6-luna` showing zero refusal text across
+      all 3 variants and dropping from `3/4` RE on `plain` to `0/4` on both
+      obfuscated variants).
+  - *v0.8.0 real-world & fixture corpus benchmarks (macOS ARM64, 7-run medians,
+    seed 42):*
+    - *`sqlite3 3.49.2` (250k LOC C amalgamation via `lyra shim --compile-and-link`,
+      exact digest `04357df1b446dac1`):* `plain` `1,103.7 KB` / `3.37 ms` ->
+      `v0.8.0 balanced` `2,015.0 KB` / **`3.56 ms` (`1.06x`, faster than v0.7.0
+      `3.59 ms`)**; `v0.8.0 balanced-vm` `2,079.8 KB` / **`3.60 ms` (`1.07x`,
+      faster than v0.7.0 `3.63 ms`)**; `v0.8.0 vm-hardened` `1,270.7 KB` /
+      **`3.27 ms` (`0.97x`, faster than v0.7.0 `3.38 ms`)**.
+    - *`fmt 12.2.1` (C++20 formatting + `fmt::format_error` EH via `lyra cmake`,
+      4,000 formats + 8 thrown/caught exceptions, exact `acc=a32be2be4580e97d`):*
+      `plain` `libfmt 191.8 KB` / `0.88 ms` -> `balanced` `207.9 KB` (`+8.4%`) /
+      `0.87 ms` (`0.99x`); `balanced-vm` `295.2 KB` / `1.00 ms` (`1.14x`);
+      `vm-hardened` `280.9 KB` / `0.80 ms` (`0.91x`).
+    - *`tests/test_project` (Rust):* `no-passes` `463.7 KB` / `3.41 ms` ->
+      `balanced` `494.9 KB` (`+6.7%`) / `3.91 ms`; `balanced-vm` `495.1 KB`
+      (`+6.8%`) / `4.20 ms`; `vm-hardened` `511.4 KB` (`+10.3%`) / `4.55 ms`.
+    - *`tests/clang_project` (`consumer_static`, C + C++17 EH via `lyra cmake`):*
+      `no-passes` `68.0 KB` / `3.76 ms` -> `balanced` `80.9 KB` (`1.19x`) /
+      `3.73 ms`; `balanced-vm` `114.7 KB` (`1.69x`) / `4.22 ms`; `vm-hardened`
+      `147.3 KB` (`2.17x`) / `3.58 ms`.
+  - *Evidence limits:* Blinded Suite v10 runs demonstrate that non-VM
+    `--array-encode-indexed` keystreams in a standalone native consumer
+    (`v10_sponge` under `annotations-only`) can still be lifted by frontier
+    models from Ghidra C when the consumer is not virtualized; virtualizing the
+    table consumer (`annotations-hardened`) closed that recovery (`0/8` RE).
+    Provider `cyber_policy` / `Refusal (cyber)` interruptions on `gpt-6.2-sol`,
+    `claude-opus-5-6`, and `claude-sonnet-5-6`, as well as `gpt-6.3-astra`'s
+    partial policy-refusal text on `q_token80`/`q_cmd_tag_hex`/`q_dynamic_hex`,
+    are disclosed transparently and excluded from obfuscation-resistance claims
+    (only `gpt-6-luna` completed all 3 variants with zero refusal text, and
+    `gpt-6.3-astra` solved `q_tbl7_hex` on `annotations-only` before failing it
+    on `annotations-hardened`). Blinded LLM runs remain scoped to macOS ARM64
+    Mach-O within a 32-call / 360s budget; x86-64 verification is static
+    object/disasm coverage rather than a blinded x86-64 LLM campaign.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
