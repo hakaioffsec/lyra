@@ -143,6 +143,13 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("@__lyra_vm_divrem128", notes_v06)
         self.assertIn("cpp20_eh", notes_v06)
         self.assertIn("SHA256SUMS.txt", notes_v06)
+        notes_v07 = pr.extract_release_notes("v0.7.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("lyra cargo", notes_v07)
+        self.assertIn("lyra shim", notes_v07)
+        self.assertIn("@__lyra_vm_read_", notes_v07)
+        self.assertIn("catchswitch", notes_v07)
+        self.assertIn("v9_hybrid", notes_v07)
+        self.assertIn("SHA256SUMS.txt", notes_v07)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()

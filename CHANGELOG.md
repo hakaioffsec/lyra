@@ -9,6 +9,119 @@ and [ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
 
 ## Unreleased
 
+## v0.7.0 (2026-12-21)
+
+### Resistance-to-Cost, Constant Prioritization & MSVC String Hardening
+- **Entropy-tiered module-wide constant blinding (`src/obfuscator/constant_blinding.rs`):**
+  Replaces the flat FIFO constant-blinding cap with a bounded entropy-tiered
+  ranker and round-robin module distribution (`<= 8` sites/function, `<= 128`
+  sites/module). Genuine high-entropy user literals (tier 3, scored by
+  distinct/non-trivial byte diversity and bit transitions) always win ahead of
+  structural masks/powers of two/single-byte broadcasts (tier 2, e.g.
+  `0x7fffffff`, `0x00010000`, `0x01010101`), synthetic pass constants (tier 1),
+  and narrow literals (tier 0) with zero additional budget or code growth.
+- **Windows MSVC `/GF` string-literal privatization (`src/obfuscator/string_encryption.rs`):**
+  Safely privatizes `linkonce_odr unnamed_addr constant [N x i8]` string
+  literals in single-member `comdat any` groups across startup, `--string-lazy`,
+  and `--string-stack`, removing both plaintext bytes and MSVC's `??_C@...`
+  symbol-name hints while keeping non-`unnamed_addr` ODR globals, root tables,
+  aliases, multi-member/non-`any` COMDATs, structs, and wide strings intact.
+- **EH-aware non-VM passes & strict annotation alignment (`src/obfuscator/*`, `src/ir.rs`):**
+  Enables Itanium (`landingpad`) and Windows MSVC (`catchswitch`/`catchpad`/`cleanuppad`)
+  EH support across MBA (`--mba*`), `--shuffle-blocks`, `--constant-blind`
+  (including `-fp` and `-icmp` point functions), `--opaque-predicates`
+  (`--coupled`), and `--indirect-call`, using LLVM's exact `colorEHFunclets(F)`
+  entry-color filter so Windows MSVC funclets never receive un-bundled calls or
+  inline asm. Aligns `--strict-annotations` (`ActiveAnnotated::ineligible_before_passes`)
+  with Tier 48 EH-aware passes while keeping non-EH-only annotations fail-closed.
+
+### VM Code-Size Optimization, `ctlz` `i128` Div/Rem & Windows MSVC Catch EH
+- **Shared cold-path VM helpers (`src/obfuscator/virtualization.cpp`):**
+  Outlines non-loop 32/64-bit Kogge-Stone A2B conversions to per-module
+  `internal fastcc` `@__lyra_vm_a2b_{32,64}` and subsequent non-loop
+  8/16/32/64-bit bijective register reads to `@__lyra_vm_read_{8,16,32,64}`
+  (with lazily initialized per-invocation stack key contexts wiped via volatile
+  inline memset on return and `resume`, and renamed by `--opaque-symbols`),
+  while keeping hot-loop handlers inline and unrolled. Cuts VM `.text` size by
+  **`-8.3%` to `-11.1%`** (`-10.2%` to `-13.6%` instructions) across held-out
+  suites (`multitu`, `cpp20_eh`, `coupled`, `protocol`) with flat hot-loop
+  runtime.
+- **`ctlz`-accelerated zero-libcall `@__lyra_vm_divrem128`:** Adds a
+  division-by-zero guard, native 64-bit hardware `udiv`/`urem` fast path when
+  both unsigned operands fit in 64 bits, `A < B` early exit, and `llvm.ctlz.i64`
+  MSB alignment (`1..=128` iterations instead of always 128) with zero
+  `__udivti3`/`__divti3` libcalls. Cuts virtualized `i128` divrem runtime by
+  **`-42.1%`** (64-bit-fit, `1.73x`), **`-24.5%`** (96/40-bit), and
+  **`-26.6%`** (128/80-bit) with `-36.9%` fewer added IR instructions.
+- **Windows MSVC `catchswitch`/`catchpad`/`catchret` VM support:** Extends
+  `EhMode::MsvcEH` under `--vm-opaque-dispatch` from terminal RAII `cleanuppad`
+  to single-block `catchswitch`/`catchpad`/`catchret` funclets (catch-all,
+  typed catch via entry-alloca RTTI slots, escaping catchpad defs spilled to
+  entry allocas, destination PHIs, and `catchswitch` unwinding to terminal
+  cleanup), failing closed on multi-block/nested catchpads and non-terminal
+  cleanup chains.
+
+### Build UX (`lyra cargo`, `lyra shim`), Compile-and-Link & Packaging Hygiene
+- **`lyra cargo` pass-through (`src/cargo_cmd.rs`):** Runs `cargo` directly
+  (never through a shell) for `build`/`test`/`run`/`bench`/`rustc` with
+  `RUSTC_WRAPPER` wired to `lyra_wrapper`, preserving arbitrary Cargo flags
+  (`--features`, `--no-default-features`, `--package`, `--workspace`,
+  `--example`, `--profile`, `--locked`, `--offline`, inner `--` args),
+  auto-injecting `--target` to keep host build scripts/proc-macros untouched,
+  overriding LTO/CGU on built-in and custom profiles, and supporting `--clean`
+  with profile-path safety checks.
+- **Drop-in compiler shims & opt-in `--compile-and-link` (`src/shim.rs`, `src/clang.rs`):**
+  Adds `lyra shim --output-dir DIR [--compile-and-link] [--full-lto-link] [--json]`
+  generating schema-4-validated executable `lyra-clang`/`lyra-clang++`/`lyra-clang-cl`
+  (and Windows `lyra-lld-link.cmd`) wrappers backed by `.lyra-shim-profile.json`
+  for Make, Meson, Autotools, Ninja, and `cc-rs`. Adds strictly opt-in
+  `lyra cc --compile-and-link` (default off so accidental multi-job invocations
+  remain fail-closed) transforming 1..=N C/C++ object TUs through patched `llc`,
+  substituting staged objects into the planned link step, injecting native
+  loader libraries under `--import-obfuscate`, and staging outputs atomically.
+- **Lockfile refresh & Windows ARM64 SDK/packaging plumbing:** Updates yanked
+  `serde`/`serde_core`/`serde_derive` (`1.0.229 -> 1.0.230`) in `Cargo.lock`,
+  pins upstream `clang+llvm-23.1.6-aarch64-pc-windows-msvc.tar.xz` with verified
+  SHA-256 and ARM64 `VsDevCmd.bat` setup in `scripts/setup_ci.py`, enables
+  `aarch64-pc-windows-msvc` release `.zip` packaging in
+  `scripts/package_release.py`, and adds COFF `0xaa64` cross-target `llc`
+  lowering coverage.
+
+### Held-Out Suite v9 Evaluation, Corpus Benchmarks & Evidence Limits
+- **Held-Out Suite v9 (`v9_hybrid`) blinded 3-model evaluation:** Fresh 2-TU
+  C++20 hybrid workload compiled via `lyra shim --compile-and-link`, combining
+  Tier 48 non-VM EH-aware passes & entropy-tiered constant blinding, Tier 49
+  shared cold VM helpers & `ctlz`-accelerated `i128` divrem, masked `double`,
+  `<4 x float>` SLP vectors, indexed array encoding, and 28-byte zero-plaintext
+  `@__lyra_pf_memeq` seal folding (`0/1` strings, `hidden` SBOX, `0/4` magic,
+  zero `i128` libcalls). On isolated Mach-O ARM64 `.dylib` + Ghidra 12.2
+  `decompiled.c` (`<= 24` calls / `360s`, `thinking=medium`, seed 42, 0 errors
+  across all 9 runs), RE secret recovery dropped from **`9/12` (`75.0%`)** on
+  `plain` (`4/4` `openai-codex/gpt-6.3-astra`, `3/4` `gpt-6.2-sol`, `2/4`
+  `gpt-6-luna`) to **`0/24` (`0.0%`)** across both `annotations-only` (`0/12`,
+  including `0/3` on non-VM EH-aware `v9_eh_entropy_gate`) and
+  `annotations-hardened` (`0/12`, `1.9x`–`5.7x` tokens), leaving only the
+  intentional black-box oracle `q_oracle_hex` (`6/6`).
+- **v0.7.0 Rust & C++ corpus benchmarks (macOS ARM64, 7-run medians, seed 42):**
+  `tests/test_project` (`no-passes` `463.7 KB` / `3.38 ms` -> `balanced`
+  `478.7 KB` / `3.29 ms`, `balanced-vm` `495.0 KB` / `3.62 ms`, `vm-hardened`
+  `511.2 KB` / `3.64 ms`); `tests/clang_project` (`no-passes` `68.0 KB` /
+  `3.67 ms` -> `balanced` `80.7 KB` / `3.60 ms`, `balanced-vm` `113.7 KB` /
+  `3.27 ms`, `vm-hardened` `146.4 KB` / `4.78 ms`); inline-`mod` Rust macro
+  crate via `lyra cargo` (`plain` `426.0 KB` / `3.92 ms` / `1` canary ->
+  `balanced`/`balanced-vm`/`vm-hardened` `458.0 KB` / `3.84`–`4.06 ms` / `0`
+  canary).
+- **Evidence limits:** Multi-block/nested Windows MSVC `catchpad`s, non-terminal
+  `cleanupret` chains, and non-alloca funclet SSA captures remain excluded and
+  fail closed. Native Windows ARM64 (`aarch64-pc-windows-msvc`) runtime
+  qualification remains pending GitHub `windows-11-arm` runner availability;
+  prebuilt release qualification continues to cover the four active native CI
+  runners. In Suite v9, Anthropic's `claude-opus-5-5` triggered a provider cyber
+  safeguard refusal even on a trivial `"Reply with OK"` probe in that
+  environment, so all 9 completed blinded runs come from OpenAI Codex tiers.
+  Results do not promise universal resistance against unbounded analysis or
+  runtime secrecy.
+
 ## v0.6.0 (2026-12-20)
 
 ### White-Box & VM Boundary Hardening

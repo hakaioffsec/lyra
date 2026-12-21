@@ -36,12 +36,13 @@ are supported transparently, alongside closed `2..=4`-lane `float`/`double` and
 `udiv`/`sdiv`/`urem`/`srem` via internal `@__lyra_vm_divrem128`, Itanium
 exception handling (`invoke`, `landingpad` with `cleanup`/`catch`/`filter`,
 `llvm.eh.typeid.for`, and `resume` with volatile pool wipe), and Windows MSVC
-SEH terminal RAII cleanup (`invoke` unwinding to a terminal
-`cleanuppad`/`cleanupret` using only entry static allocas/arguments/constants).
+SEH (`invoke` unwinding to terminal RAII `cleanuppad`/`cleanupret` or
+single-block `catchswitch`/`catchpad`/`catchret` handlers using only entry
+static allocas/arguments/constants).
 Extended/quad FP (`half`/`fp128`), variadic FP call arguments, wide/ABI/scalable
-SIMD vectors, variadic function definitions, `i128` external calls, MSVC
-`catchswitch`/`catchpad`/non-terminal `cleanupret`, and unsafe frame/ABI
-contracts remain excluded.
+SIMD vectors, variadic function definitions, `i128` external calls,
+multi-block/nested MSVC `catchpad`s, non-terminal `cleanupret`, and unsafe
+frame/ABI contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
 requires `--vm-handler-diversify`).
