@@ -75,8 +75,15 @@ struct ParsedCargoInvocation {
     packages: Vec<String>,
     bins: Vec<String>,
     examples: Vec<String>,
+    tests: Vec<String>,
+    benches: Vec<String>,
     workspace: bool,
     lib_only: bool,
+    all_bins: bool,
+    all_examples: bool,
+    all_tests: bool,
+    all_benches: bool,
+    all_targets: bool,
 }
 
 fn parse_cargo_invocation(args: &[OsString]) -> Result<ParsedCargoInvocation> {
@@ -255,10 +262,50 @@ fn parse_cargo_invocation(args: &[OsString]) -> Result<ParsedCargoInvocation> {
             j += 1;
             continue;
         }
+        if token == "--test" {
+            let val = args
+                .get(j + 1)
+                .and_then(|v| v.to_str())
+                .context("--test requires an integration test target name")?;
+            out.tests.push(val.to_owned());
+            j += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--test=") {
+            ensure!(!val.is_empty(), "--test= requires a non-empty test name");
+            out.tests.push(val.to_owned());
+            j += 1;
+            continue;
+        }
+        if token == "--bench" {
+            let val = args
+                .get(j + 1)
+                .and_then(|v| v.to_str())
+                .context("--bench requires a benchmark target name")?;
+            out.benches.push(val.to_owned());
+            j += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--bench=") {
+            ensure!(!val.is_empty(), "--bench= requires a non-empty bench name");
+            out.benches.push(val.to_owned());
+            j += 1;
+            continue;
+        }
         if matches!(token, "--workspace" | "--all") {
             out.workspace = true;
         } else if token == "--lib" {
             out.lib_only = true;
+        } else if token == "--bins" {
+            out.all_bins = true;
+        } else if token == "--examples" {
+            out.all_examples = true;
+        } else if token == "--tests" {
+            out.all_tests = true;
+        } else if token == "--benches" {
+            out.all_benches = true;
+        } else if token == "--all-targets" {
+            out.all_targets = true;
         }
         j += 1;
     }
@@ -311,14 +358,42 @@ fn resolve_default_crates(
 ) -> Result<Vec<String>> {
     let mut selected = BTreeSet::new();
 
-    if !parsed.bins.is_empty() || !parsed.examples.is_empty() {
-        for name in parsed.bins.iter().chain(parsed.examples.iter()) {
-            selected.insert(normalize_crate_name(name));
-        }
-        if !parsed.lib_only && parsed.packages.is_empty() {
-            return Ok(selected.into_iter().collect());
-        }
+    for name in parsed
+        .bins
+        .iter()
+        .chain(parsed.examples.iter())
+        .chain(parsed.tests.iter())
+        .chain(parsed.benches.iter())
+    {
+        selected.insert(normalize_crate_name(name));
     }
+
+    let has_explicit_target_filter = parsed.lib_only
+        || parsed.all_bins
+        || parsed.all_examples
+        || parsed.all_tests
+        || parsed.all_benches
+        || parsed.all_targets
+        || !parsed.bins.is_empty()
+        || !parsed.examples.is_empty()
+        || !parsed.tests.is_empty()
+        || !parsed.benches.is_empty();
+    let is_test_subcmd = matches!(parsed.subcommand.as_str(), "test" | "t");
+    let is_bench_subcmd = parsed.subcommand == "bench";
+    let want_all_bins = parsed.all_targets
+        || parsed.all_bins
+        || (!has_explicit_target_filter)
+        || (parsed.all_tests && parsed.bins.is_empty());
+    let want_all_examples = parsed.all_targets || parsed.all_examples;
+    let want_all_tests =
+        parsed.all_targets || parsed.all_tests || (is_test_subcmd && !has_explicit_target_filter);
+    let want_all_benches = parsed.all_targets
+        || parsed.all_benches
+        || (is_bench_subcmd && !has_explicit_target_filter);
+    // Always include in-scope library targets so named binaries, integration
+    // tests, examples, and benchmarks that depend on their package's `lib.rs`
+    // also get obfuscated library code.
+    let want_libs = true;
 
     let packages = metadata["packages"]
         .as_array()
@@ -366,23 +441,22 @@ fn resolve_default_crates(
                 let Some(kinds) = target["kind"].as_array() else {
                     continue;
                 };
-                let is_obfuscatable = kinds.iter().any(|k| {
+                let is_lib = kinds.iter().any(|k| {
                     matches!(
                         k.as_str(),
-                        Some("bin" | "lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
+                        Some("lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
                     )
                 });
-                if parsed.lib_only
-                    && !kinds.iter().any(|k| {
-                        matches!(
-                            k.as_str(),
-                            Some("lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
-                        )
-                    })
-                {
-                    continue;
-                }
-                if is_obfuscatable {
+                let is_bin = kinds.iter().any(|k| k.as_str() == Some("bin"));
+                let is_example = kinds.iter().any(|k| k.as_str() == Some("example"));
+                let is_test = kinds.iter().any(|k| k.as_str() == Some("test"));
+                let is_bench = kinds.iter().any(|k| k.as_str() == Some("bench"));
+                let include = (want_libs && is_lib)
+                    || (want_all_bins && is_bin)
+                    || (want_all_examples && is_example)
+                    || (want_all_tests && is_test)
+                    || (want_all_benches && is_bench);
+                if include {
                     if let Some(name) = target["name"].as_str() {
                         selected.insert(normalize_crate_name(name));
                     }
@@ -513,6 +587,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     cmd.env("RUSTC_WRAPPER", &wrapper_path);
     cmd.env("LYRA_OBFUSCATE_CRATES", crates_to_obfuscate.join(","));
     cmd.env("LYRA_OBF_DIR", &obf_dir);
+    cmd.env("LYRA_MULTI_UNIT", "1");
     cmd.env("LYRA_LYRA_EXE", &lyra_exe);
     cmd.env("LYRA_LLC", &llc_abs);
     cmd.env("LYRA_LLVM_AR", &llvm_ar_abs);
@@ -634,5 +709,68 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("single --target"));
         assert!(profile_env_prefix("bad;name").is_err());
+    }
+
+    #[test]
+    fn resolves_multi_target_bins_tests_examples_and_all_targets() {
+        let metadata = serde_json::json!({
+            "packages": [{
+                "id": "demo 0.1.0",
+                "name": "demo",
+                "manifest_path": "/nonexistent/Cargo.toml",
+                "targets": [
+                    { "name": "demo-core", "kind": ["lib"] },
+                    { "name": "demo-cli", "kind": ["bin"] },
+                    { "name": "demo-tool", "kind": ["bin"] },
+                    { "name": "integration-suite", "kind": ["test"] },
+                    { "name": "sample-ex", "kind": ["example"] },
+                    { "name": "perf-bench", "kind": ["bench"] },
+                    { "name": "build-script-build", "kind": ["custom-build"] }
+                ]
+            }],
+            "workspace_default_members": ["demo 0.1.0"]
+        });
+        let dummy = Path::new("/nonexistent");
+
+        let p_test = parse_cargo_invocation(&os(&["test", "--release"])).unwrap();
+        assert_eq!(
+            resolve_default_crates(dummy, None, &metadata, &p_test).unwrap(),
+            vec!["demo_cli", "demo_core", "demo_tool", "integration_suite"]
+        );
+
+        let p_one_test =
+            parse_cargo_invocation(&os(&["test", "--release", "--test", "integration-suite"]))
+                .unwrap();
+        assert_eq!(p_one_test.tests, vec!["integration-suite"]);
+        assert_eq!(
+            resolve_default_crates(dummy, None, &metadata, &p_one_test).unwrap(),
+            vec!["demo_core", "integration_suite"]
+        );
+
+        let p_all = parse_cargo_invocation(&os(&["build", "--all-targets"])).unwrap();
+        assert!(p_all.all_targets);
+        assert_eq!(
+            resolve_default_crates(dummy, None, &metadata, &p_all).unwrap(),
+            vec![
+                "demo_cli",
+                "demo_core",
+                "demo_tool",
+                "integration_suite",
+                "perf_bench",
+                "sample_ex"
+            ]
+        );
+
+        let p_ex = parse_cargo_invocation(&os(&["build", "--examples"])).unwrap();
+        assert_eq!(
+            resolve_default_crates(dummy, None, &metadata, &p_ex).unwrap(),
+            vec!["demo_core", "sample_ex"]
+        );
+
+        let p_lib = parse_cargo_invocation(&os(&["test", "--lib"])).unwrap();
+        assert_eq!(
+            resolve_default_crates(dummy, None, &metadata, &p_lib).unwrap(),
+            vec!["demo_core"]
+        );
     }
 }

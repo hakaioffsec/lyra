@@ -62,6 +62,9 @@ jobs:
           - platform: windows-x86_64-msvc
             runner: windows-2022
             target: x86_64-pc-windows-msvc
+          - platform: windows-arm64-msvc
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     env:
       LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
     defaults:
@@ -138,7 +141,7 @@ jobs:
           cargo test --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test.log"
 
       - name: Diagnose failed Windows tests serially
-        if: failure() && matrix.platform == 'windows-x86_64-msvc' && steps.native_tests.outcome == 'failure'
+        if: failure() && (matrix.platform == 'windows-x86_64-msvc' || matrix.platform == 'windows-arm64-msvc') && steps.native_tests.outcome == 'failure'
         timeout-minutes: 15
         run: cargo test --locked --bins -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-serial-diagnostic.log"
 
@@ -309,4 +312,4 @@ jobs:
             echo "Native matrix did not fully succeed: $NATIVE_RESULT"
             exit 1
           fi
-          echo 'Contribution policy and all four native platforms passed.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Contribution policy and all native platforms passed.' >> "$GITHUB_STEP_SUMMARY"

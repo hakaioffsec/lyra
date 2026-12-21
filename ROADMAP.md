@@ -4183,6 +4183,34 @@ establishes source-reuse clearance for external files.
     callee remains a direct callable oracle under dynamic tracing/emulation;
     prefer allowing `--array-encode-indexed` consumer fusion or virtualizing the
     table consumer. Windows MSVC EH flattening remains fail-closed.
+- **Shipped Tier 54 (`lyra cargo` multi-target & `--test` harness support,
+  `lyra inspect` EH/constant/table-getter diagnostics, upstream LLVM patch
+  audit, and Windows ARM64 CI evaluation):**
+  - *Multi-target & test-harness `lyra cargo` (`src/cargo_cmd.rs`,
+    `src/bin/lyra_wrapper.rs`, `src/bin/lyra_linker.rs`,
+    `scripts/function_policy_smoke.py`):*
+    - Parses `--bins`, `--examples`, `--tests`, `--test NAME`, `--benches`,
+      `--bench NAME`, and `--all-targets`, selecting matching package libraries
+      alongside binaries/tests/examples/benchmarks automatically.
+    - Fixes `lyra_wrapper` `--test` harness interception (`rustc --test` omits
+      `--crate-type bin`) and keys per-compilation-unit staging files
+      (`.obf.ll`, `.obf.o`, `.link-codegen.stdout`, and Windows `.rsp` files)
+      by `{crate}{extra}` so parallel `lib` + `bin` / `lib` + `--test` builds
+      never race or overwrite each other.
+  - *Enhanced `lyra inspect` (`src/inspect.rs`,
+    `src/obfuscator/constant_blinding.rs`):*
+    - Adds per-function `eh_kind` (`none` / `itanium` / `windows-msvc` /
+      `unsupported`), Tier-3 `high_entropy_constants` counts (reusing
+      `constant_blinding::literal_priority`), coarse `estimated_vm_text_kb`,
+      and `standalone_table_getter` advisories flagging small `noinline`
+      constant-array getter helpers that block `--array-encode-indexed`
+      consumer fusion and act as callable oracles.
+  - *Upstream LLVM patch status & Windows ARM64 CI:*
+    - Re-verified upstream LLVM PRs `llvm/llvm-project#246408` and `#250885`
+      remain open; both schema-4 SDK patches remain mandatory on LLVM 23.1.6.
+    - Added native `windows-arm64-msvc` (`windows-11-arm`,
+      `aarch64-pc-windows-msvc`) to `.github/workflows/ci.yml` to exercise live
+      GitHub Actions Windows ARM64 qualification.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
