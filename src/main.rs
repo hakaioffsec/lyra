@@ -7,6 +7,7 @@
 
 mod annotations;
 mod argument_codec;
+mod cargo_cmd;
 mod clang;
 mod clang_args;
 mod cmake;
@@ -18,6 +19,7 @@ mod obfuscator;
 mod pe;
 mod profile;
 mod selection;
+mod shim;
 mod workdir;
 
 use ir::PassOptions;
@@ -83,7 +85,7 @@ impl CrateKind {
     version,
     about = "LLVM-based code obfuscator for Rust, C and C++",
     long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates, C/C++ compiler jobs and textual LLVM IR, with optional post-link processing for Cargo Windows PE outputs.",
-    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | --project DIR | --compile-commands FILE | -- <clang|clang++|clang-cl> ARGS] [--json] [--emit-profile OUT.json]\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra compile-commands --database compile_commands.json (--output-dir DIR | --in-place) [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
+    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | --project DIR | --compile-commands FILE | -- <clang|clang++|clang-cl> ARGS] [--json] [--emit-profile OUT.json]\n  lyra cargo [PASS FLAGS | --preset NAME] [--clean] [--obfuscate-crate CRATE] -- <CARGO SUBCOMMAND & ARGS>\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] [--compile-and-link] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra shim --output-dir DIR [PASS FLAGS | --preset NAME] [--compile-and-link] [--json]\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra compile-commands --database compile_commands.json (--output-dir DIR | --in-place) [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -98,8 +100,8 @@ struct Args {
     /// Target triple. Defaults to the host triple if not specified.
     ///
     /// Supported targets:
-    ///   Windows:  x86_64-pc-windows-msvc, x86_64-pc-windows-gnu,
-    ///             x86_64-pc-windows-gnullvm
+    ///   Windows:  x86_64-pc-windows-msvc, aarch64-pc-windows-msvc,
+    ///             x86_64-pc-windows-gnu, x86_64-pc-windows-gnullvm
     ///   macOS:    aarch64-apple-darwin, x86_64-apple-darwin
     ///   Linux:    x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
     #[arg(long)]
@@ -205,6 +207,7 @@ fn validate_post_link_options(args: &Args) -> Result<()> {
 fn main() -> Result<()> {
     let raw: Vec<_> = std::env::args_os().collect();
     match raw.get(1).and_then(|arg| arg.to_str()) {
+        Some("cargo") => return cargo_cmd::run(&raw[2..]),
         Some("cc") => return clang::run(&raw[2..]),
         Some("cmake") => return cmake::run(&raw[2..]),
         Some("compile-commands") => return compile_commands::run(&raw[2..]),
@@ -212,6 +215,7 @@ fn main() -> Result<()> {
         Some("inspect") => return inspect::run(&raw[2..]),
         Some("ir") => return ir::run(&raw[2..]),
         Some("pe") => return pe::run(&raw[2..]),
+        Some("shim") => return shim::run(&raw[2..]),
         Some("__obfuscate-ir") => return run_internal_obfuscate(&raw[2..]),
         _ => {}
     }
@@ -722,7 +726,7 @@ pub(crate) fn detect_host_triple() -> Result<String> {
     anyhow::bail!("`rustc -vV` output did not contain a `host:` line")
 }
 
-fn exe_name(stem: &str) -> String {
+pub(crate) fn exe_name(stem: &str) -> String {
     if cfg!(windows) {
         format!("{stem}.exe")
     } else {
@@ -730,7 +734,7 @@ fn exe_name(stem: &str) -> String {
     }
 }
 
-fn absolutize(p: &Path) -> Result<PathBuf> {
+pub(crate) fn absolutize(p: &Path) -> Result<PathBuf> {
     if p.is_absolute() {
         Ok(p.to_path_buf())
     } else {
@@ -745,7 +749,7 @@ fn absolutize(p: &Path) -> Result<PathBuf> {
 ///   2. `$LLVM_SYS_231_PREFIX/bin` (the SDK used by llvm-sys)
 ///   3. In-tree build layouts relative to the lyra binary
 ///   4. System-installed LLVM 23
-fn find_llvm_project_bin() -> Result<PathBuf> {
+pub(crate) fn find_llvm_project_bin() -> Result<PathBuf> {
     if let Ok(v) = std::env::var("LYRA_LLVM_BIN") {
         let p = PathBuf::from(v);
         anyhow::ensure!(has_llc(&p), "LYRA_LLVM_BIN must contain LLVM 23 llc");
@@ -900,7 +904,7 @@ fn cargo_target_directory(metadata: &serde_json::Value) -> Result<&Path> {
     Ok(directory)
 }
 
-fn protect_profile_from_cargo_cleanup(
+pub(crate) fn protect_profile_from_cargo_cleanup(
     passes: &PassOptions,
     metadata: &serde_json::Value,
 ) -> Result<()> {
@@ -1039,7 +1043,7 @@ fn select_metadata_target(
 ///   4. windows-gnu (MinGW): arch-specific cross-gcc, then plain `gcc`.
 ///   5. macOS/darwin: `cc`.
 ///   6. Everything else (linux-gnu, linux-musl, etc.): `cc`.
-fn find_real_linker(target: &str) -> Result<PathBuf> {
+pub(crate) fn find_real_linker(target: &str) -> Result<PathBuf> {
     if let Ok(v) = std::env::var("LYRA_REAL_LINKER") {
         return Ok(PathBuf::from(v));
     }
