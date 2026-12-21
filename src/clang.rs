@@ -290,6 +290,11 @@ struct CcArgs {
     /// Required for qualified full-LTO archive/manual links whose inputs are hidden.
     #[arg(long)]
     full_lto_link: bool,
+    /// Opt-in support for single-command C/C++ compile-and-link invocations
+    /// (1..=N object frontends followed by one linker job). Off by default so
+    /// accidental multi-job commands remain fail-closed.
+    #[arg(long)]
+    compile_and_link: bool,
     /// Compiler (or MSVC linker with --linker), followed by its arguments.
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM ARG...")]
     compiler: Vec<OsString>,
@@ -392,8 +397,15 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         !args.full_lto_link,
         "--full-lto-link is a link-only guard, not a compilation option"
     );
+    if args.compile_and_link
+        && plan.jobs.len() >= 2
+        && frontends.len() == plan.jobs.len() - 1
+        && plan.jobs.last().is_some_and(|job| is_linker(&job[0]))
+    {
+        return run_compile_and_link(&sdk, &args, &plan, text);
+    }
     ensure!(plan.jobs.len() == 1 && frontends.len() == 1,
-        "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver");
+        "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver (or pass --compile-and-link for compile+link workflows)");
     let job = frontends[0];
     let output_kind = compile_output(job)?;
     let pch_output = output_kind == CompileOutput::Pch;
@@ -582,6 +594,342 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     );
     fs::rename(&object, &output_path)
         .with_context(|| format!("atomically publish object {}", output_path.display()))?;
+    Ok(())
+}
+
+fn link_job_output_path(args: &[String]) -> Option<PathBuf> {
+    let mut out = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-o" {
+            if let Some(val) = iter.next() {
+                out = Some(PathBuf::from(val));
+            }
+        } else if let Some((key, val)) = arg.split_once(':') {
+            if key.eq_ignore_ascii_case("/out") || key.eq_ignore_ascii_case("-out") {
+                out = Some(PathBuf::from(val));
+            }
+        }
+    }
+    out
+}
+
+fn should_stage_link_output(link_args: &[String], msvc_linker: bool) -> bool {
+    if !msvc_linker {
+        return true;
+    }
+    !link_args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "/dll"
+            || lower == "-dll"
+            || lower.starts_with("/implib:")
+            || lower.starts_with("-implib:")
+            || lower.starts_with("/pdb:")
+            || lower.starts_with("-pdb:")
+    })
+}
+
+fn rewrite_compile_and_link_args(
+    link_args: &[String],
+    replacements: &[(String, PathBuf)],
+    staged_output: Option<&Path>,
+) -> Result<Vec<String>> {
+    let mut matched = vec![false; replacements.len()];
+    let mut rewritten = Vec::with_capacity(link_args.len() + 2);
+    let mut i = 0;
+    while i < link_args.len() {
+        let arg = &link_args[i];
+        if arg == "-o" && i + 1 < link_args.len() {
+            rewritten.push(arg.clone());
+            if let Some(staged) = staged_output {
+                rewritten.push(staged.to_string_lossy().into_owned());
+            } else {
+                rewritten.push(link_args[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((key, _)) = arg.split_once(':') {
+            if (key.eq_ignore_ascii_case("/out") || key.eq_ignore_ascii_case("-out"))
+                && staged_output.is_some()
+            {
+                rewritten.push(format!("{key}:{}", staged_output.unwrap().display()));
+                i += 1;
+                continue;
+            }
+        }
+        if let Some((idx, (_, staged_obj))) = replacements
+            .iter()
+            .enumerate()
+            .find(|(_, (planned, _))| planned == arg)
+        {
+            matched[idx] = true;
+            rewritten.push(staged_obj.to_string_lossy().into_owned());
+        } else {
+            rewritten.push(arg.clone());
+        }
+        i += 1;
+    }
+    for (idx, hit) in matched.iter().enumerate() {
+        ensure!(
+            *hit,
+            "planned temporary object {} was not referenced by the linker job; refusing partial substitution",
+            replacements[idx].0
+        );
+    }
+    Ok(rewritten)
+}
+
+fn run_compile_and_link(sdk: &Sdk, args: &CcArgs, plan: &Plan, driver_text: &str) -> Result<()> {
+    let frontend_jobs = &plan.jobs[..plan.jobs.len() - 1];
+    let link_job = plan.jobs.last().context("missing linker job")?;
+    ensure!(
+        frontend_jobs
+            .iter()
+            .all(|job| job.iter().any(|a| a == "-cc1")),
+        "unsupported multi-job compilation: every pre-link job must be a C/C++ frontend"
+    );
+    ensure!(
+        !full_lto::link_requested(&link_job[1..])?,
+        "--compile-and-link does not support full-LTO linking; compile with -flto=full -c and link with --full-lto-link"
+    );
+    let final_output = link_job_output_path(&link_job[1..])
+        .context("cannot determine final output path for --compile-and-link")?;
+    ensure!(
+        final_output != Path::new("-") && !final_output.as_os_str().is_empty(),
+        "stdout or empty output paths are unsupported for --compile-and-link"
+    );
+    ensure!(
+        !final_output.exists() || fs::metadata(&final_output)?.is_file(),
+        "linker output must be a regular file path, not stdout, a device or a directory"
+    );
+    args.passes.protect_profile(&final_output)?;
+
+    if args.passes.import_obfuscate {
+        let target = plan
+            .target
+            .as_deref()
+            .context("cannot identify link target for --import-obfuscate")?;
+        validate_import_link_options(target, &link_job[1..])?;
+        if target.contains("windows") {
+            validate_msvc_link_environment()?;
+        }
+    }
+
+    let sdk_driver_canon = fs::canonicalize(&sdk.driver)?;
+    struct ValidatedTu<'a> {
+        job: &'a [String],
+        backend: Backend,
+        source: PathBuf,
+        planned_obj: String,
+        pch: Option<&'a Path>,
+        modules: named_modules::Inputs<'a>,
+    }
+    let mut tus = Vec::with_capacity(frontend_jobs.len());
+    for job in frontend_jobs {
+        let output_kind = compile_output(job)?;
+        ensure!(
+            output_kind == CompileOutput::Object,
+            "--compile-and-link only supports object compilation frontends (PCH/module/full-LTO jobs require separate -c)"
+        );
+        ensure!(
+            fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
+                == sdk_driver_canon,
+            "driver selected a frontend outside the prepared LLVM SDK"
+        );
+        let modules = named_modules::Inputs::from_job(job)?;
+        let pch = pch_input(job)?;
+        modules.validate_context(job, &output_kind, pch)?;
+        let backend = Backend::from_job(job)?;
+        if args.passes.import_obfuscate {
+            require_import_pic(&backend)?;
+        }
+        if let Some(pch) = pch {
+            ensure!(
+                fs::metadata(pch)
+                    .with_context(|| format!("inspect PCH input {}", pch.display()))?
+                    .is_file(),
+                "PCH input must be a regular file"
+            );
+        }
+        let planned_obj = required_value(job, "-o")?.to_owned();
+        let source = PathBuf::from(job.last().context("missing Clang source input")?);
+        ensure!(
+            source != Path::new("-") && !source.as_os_str().is_empty(),
+            "stdin or empty source paths are unsupported"
+        );
+        ensure!(
+            fs::metadata(&source)
+                .with_context(|| format!("inspect source {}", source.display()))?
+                .is_file(),
+            "source input must be a regular file, not stdin, a device or a pipe"
+        );
+        reject_compile_aliases(&source, pch, &final_output)?;
+        modules.reject_aliases(&final_output)?;
+        for flag in ["-dependency-file", "-serialize-diagnostic-file"] {
+            if let Some(side_output) = value(job, flag) {
+                let side_output = Path::new(side_output);
+                reject_compile_aliases(&source, pch, side_output)?;
+                modules.reject_aliases(side_output)?;
+                args.passes.protect_profile(side_output)?;
+                ensure!(
+                    destination_identity(&final_output)? != destination_identity(side_output)?,
+                    "{flag} aliases the primary output"
+                );
+            }
+        }
+        modules.validate_files(
+            &sdk.driver,
+            (required_value(job, "-x")? == "pcm").then_some(source.as_path()),
+        )?;
+        tus.push(ValidatedTu {
+            job,
+            backend,
+            source,
+            planned_obj,
+            pch,
+            modules,
+        });
+    }
+
+    emit_driver_diagnostics(driver_text);
+
+    let parent = final_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    for tu in &tus {
+        reject_compile_aliases(&tu.source, tu.pch, &final_output)?;
+        tu.modules.reject_aliases(&final_output)?;
+    }
+    args.passes.protect_profile(&final_output)?;
+
+    if let Some(seed) = args.seed {
+        std::env::set_var("LYRA_SEED", seed.to_string());
+    }
+
+    let mut replacements: Vec<(String, PathBuf)> = Vec::with_capacity(tus.len());
+    for (idx, tu) in tus.iter().enumerate() {
+        let tu_dir = work.path().join(format!("tu-{idx}"));
+        fs::create_dir_all(&tu_dir).context("creating compile-and-link TU staging dir")?;
+        let original = tu_dir.join("original.ll");
+        let transformed = tu_dir.join("transformed.ll");
+        let ext = if tu.planned_obj.ends_with(".obj") {
+            "obj"
+        } else {
+            "o"
+        };
+        let object = tu_dir.join(format!("output.{ext}"));
+
+        let mut frontend = Command::new(&tu.job[0]);
+        for (arg, val) in frontend_options(tu.job) {
+            match arg {
+                "-emit-obj" | "-emit-llvm-bc" => {
+                    frontend.arg("-emit-llvm");
+                }
+                "-o" => {
+                    frontend.arg("-o").arg(&original);
+                }
+                other => {
+                    frontend.arg(other);
+                    if let Some(val) = val {
+                        frontend.arg(val);
+                    }
+                }
+            }
+        }
+        frontend.arg(&tu.source);
+        execute(&mut frontend, "Clang LLVM frontend")?;
+        ir::process_file(&original, &transformed, &args.passes, args.strip_debug)
+            .context("transform Clang LLVM IR")?;
+        execute(
+            Command::new(&sdk.llc)
+                .args(&tu.backend.args)
+                .arg(&transformed)
+                .arg("-o")
+                .arg(&object),
+            "patched LLVM llc",
+        )?;
+        ensure!(
+            object.is_file(),
+            "patched llc did not produce an object file"
+        );
+        replacements.push((tu.planned_obj.clone(), object));
+    }
+
+    let linker_stem = Path::new(&link_job[0])
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+    let is_msvc_linker =
+        linker_stem.eq_ignore_ascii_case("link") || linker_stem.eq_ignore_ascii_case("lld-link");
+    let stage_out = should_stage_link_output(&link_job[1..], is_msvc_linker);
+    let staged_out = stage_out.then(|| {
+        let ext = final_output
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        work.path().join(format!("linked{ext}"))
+    });
+
+    let mut rewritten =
+        rewrite_compile_and_link_args(&link_job[1..], &replacements, staged_out.as_deref())?;
+    if args.passes.import_obfuscate {
+        let target = plan.target.as_deref().unwrap_or("");
+        if target.contains("windows") {
+            if is_msvc_linker {
+                if !rewritten.iter().any(|arg| {
+                    arg.rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("kernel32.lib"))
+                }) {
+                    rewritten.push("kernel32.lib".to_owned());
+                }
+            } else if !rewritten.iter().any(|a| a == "-lkernel32") {
+                rewritten.push("-lkernel32".to_owned());
+            }
+        } else if target.contains("apple") || target.contains("darwin") {
+            if !rewritten.iter().any(|a| a == "-lSystem") {
+                rewritten.push("-lSystem".to_owned());
+            }
+        } else if target.contains("linux") {
+            if !rewritten.iter().any(|a| a == "-ldl") {
+                rewritten.push("-ldl".to_owned());
+            }
+        } else {
+            bail!("unsupported import-loader link target: {target}");
+        }
+    }
+
+    if is_msvc_linker {
+        let rsp = work.path().join("link.rsp");
+        linker_response::write_response_file(&rsp, &rewritten, true)?;
+        execute(
+            Command::new(&link_job[0]).arg(format!("@{}", rsp.display())),
+            "Clang compile-and-link",
+        )?;
+    } else {
+        execute(
+            Command::new(&link_job[0]).args(&rewritten),
+            "Clang compile-and-link",
+        )?;
+    }
+
+    if let Some(staged) = staged_out {
+        ensure!(
+            staged.is_file(),
+            "linker did not produce staged output {}",
+            staged.display()
+        );
+        fs::rename(&staged, &final_output).with_context(|| {
+            format!(
+                "atomically publish linked output {}",
+                final_output.display()
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -2120,5 +2468,72 @@ mod tests {
                 .retain(|entry| entry != required);
             assert!(validate(&invalid).is_err(), "{required}");
         }
+    }
+
+    #[test]
+    fn compile_and_link_rewrites_planned_objects_and_stages_output() {
+        let unix_args: Vec<String> = [
+            "-dynamic",
+            "-o",
+            "/tmp/out/app",
+            "/tmp/a-1234.o",
+            "/tmp/b-5678.o",
+            "-lSystem",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            link_job_output_path(&unix_args),
+            Some(PathBuf::from("/tmp/out/app"))
+        );
+        let rewritten = rewrite_compile_and_link_args(
+            &unix_args,
+            &[
+                (
+                    "/tmp/a-1234.o".to_owned(),
+                    PathBuf::from("/work/tu-0/output.o"),
+                ),
+                (
+                    "/tmp/b-5678.o".to_owned(),
+                    PathBuf::from("/work/tu-1/output.o"),
+                ),
+            ],
+            Some(Path::new("/work/linked")),
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            vec![
+                "-dynamic",
+                "-o",
+                "/work/linked",
+                "/work/tu-0/output.o",
+                "/work/tu-1/output.o",
+                "-lSystem",
+            ]
+        );
+
+        let msvc_args: Vec<String> = ["-out:C:\\out\\app.exe", "-nologo", "C:\\temp\\a.obj"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            link_job_output_path(&msvc_args),
+            Some(PathBuf::from("C:\\out\\app.exe"))
+        );
+        assert!(should_stage_link_output(&msvc_args, true));
+        let msvc_dll_args = vec![
+            "-out:C:\\out\\app.dll".to_owned(),
+            "/dll".to_owned(),
+            "C:\\temp\\a.obj".to_owned(),
+        ];
+        assert!(!should_stage_link_output(&msvc_dll_args, true));
+        let missing = rewrite_compile_and_link_args(
+            &unix_args,
+            &[("/tmp/unreferenced.o".to_owned(), PathBuf::from("/work/u.o"))],
+            None,
+        );
+        assert!(missing.is_err());
     }
 }

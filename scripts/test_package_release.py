@@ -59,10 +59,18 @@ class PackageReleaseTests(unittest.TestCase):
                 output_dir=out_dir,
                 git_sha="deadbeef",
             )
+            win_arm_zip = pr.package_release(
+                tag=tag,
+                target="aarch64-pc-windows-msvc",
+                bin_dir=win_bins,
+                output_dir=out_dir,
+                git_sha="deadbeef",
+            )
 
             self.assertEqual(linux_tar.name, f"lyra-{tag}-x86_64-unknown-linux-gnu.tar.gz")
             self.assertEqual(linux_arm_tar.name, f"lyra-{tag}-aarch64-unknown-linux-gnu.tar.gz")
             self.assertEqual(win_zip.name, f"lyra-{tag}-x86_64-pc-windows-msvc.zip")
+            self.assertEqual(win_arm_zip.name, f"lyra-{tag}-aarch64-pc-windows-msvc.zip")
 
             with tarfile.open(linux_tar, "r:gz") as tf:
                 names = set(tf.getnames())
@@ -100,10 +108,11 @@ class PackageReleaseTests(unittest.TestCase):
 
             sums = out_dir / "SHA256SUMS.txt"
             lines = pr.write_checksums(out_dir, sums)
-            self.assertEqual(len(lines), 3)
+            self.assertEqual(len(lines), 4)
             self.assertIn(linux_tar.name, sums.read_text(encoding="utf-8"))
             self.assertIn(linux_arm_tar.name, sums.read_text(encoding="utf-8"))
             self.assertIn(win_zip.name, sums.read_text(encoding="utf-8"))
+            self.assertIn(win_arm_zip.name, sums.read_text(encoding="utf-8"))
 
     def test_extract_release_notes_falls_back_to_unreleased(self):
         notes_v01 = pr.extract_release_notes("v0.1.0", pr.ROOT / "CHANGELOG.md")

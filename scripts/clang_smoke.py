@@ -59,7 +59,7 @@ class ClangSuite:
         machine = platform.machine().lower()
         supported = ((sys.platform == "darwin" and machine in ("arm64", "aarch64", "x86_64"))
                      or (sys.platform.startswith("linux") and machine in ("x86_64", "amd64", "aarch64", "arm64"))
-                     or (os.name == "nt" and machine in ("amd64", "x86_64")))
+                     or (os.name == "nt" and machine in ("amd64", "x86_64", "arm64", "aarch64")))
         require(supported, f"unsupported Clang qualification platform {sys.platform}/{machine}")
         require(self.runner.lyra.is_file(), f"missing Lyra executable: {self.runner.lyra}")
         receipt_path = self.runner.llvm_bin.parent / ".lyra-llvm-sdk.json"
@@ -699,6 +699,142 @@ class ClangSuite:
         require(obf_out == plain_out,
                 f"compile-commands oracle mismatch: expected {plain_out!r}, got {obf_out!r}")
 
+    def shim_and_compile_link(self, directory):
+        shim_dir = directory / "shim dir"
+        src_dir = directory / "src"
+        src_dir.mkdir(parents=True)
+        canary = "LYRA_SHIM_SECRET_CANARY_7E3D9A1B"
+        helper_c = src_dir / "helper.c"
+        main_c = src_dir / "main.c"
+        broken_c = src_dir / "no_main.c"
+        helper_c.write_text(
+            '#include <stdint.h>\n'
+            '#include <string.h>\n'
+            f'static const char kShimCanary[] = "{canary}";\n'
+            '__attribute__((noinline))\n'
+            'uint32_t shim_mix(uint32_t x) {\n'
+            '    uint32_t h = x ^ 0x51a7c3d9u;\n'
+            '    for (int i = 0; i < 6; ++i) {\n'
+            '        h = ((h << 5) | (h >> 27)) ^ (0x9e3779b9u + (uint32_t)i);\n'
+            '    }\n'
+            '    return h;\n'
+            '}\n'
+            '__attribute__((noinline))\n'
+            'int shim_check(const char *p) {\n'
+            '    return strcmp(p, kShimCanary) == 0 ? 1 : 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        main_c.write_text(
+            '#include <stdint.h>\n'
+            '#include <stdio.h>\n'
+            'uint32_t shim_mix(uint32_t x);\n'
+            'int shim_check(const char *p);\n'
+            'int main(int argc, char **argv) {\n'
+            '    (void)argv;\n'
+            '    static const uint8_t enc[] = {'
+            + ', '.join(str(b ^ 0x55) for b in canary.encode('ascii'))
+            + '};\n'
+            '    volatile uint8_t mask = (uint8_t)(0x55 + (argc - 1));\n'
+            '    char buf[40];\n'
+            '    for (size_t i = 0; i < sizeof(enc); ++i) buf[i] = (char)(enc[i] ^ mask);\n'
+            '    buf[sizeof(enc)] = \'\\0\';\n'
+            '    int ok = shim_check(buf);\n'
+            '    buf[0] = \'Z\';\n'
+            '    int bad = shim_check(buf);\n'
+            '    printf("%u:%d:%d\\n", shim_mix(42u), ok, bad);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        broken_c.write_text("int missing_entry_symbol(int x) { return x + 1; }\n", encoding="utf-8")
+
+        stdout, _ = self.run(
+            directory,
+            "generate-shims",
+            [
+                self.runner.lyra,
+                "shim",
+                "--output-dir",
+                shim_dir,
+                "--preset",
+                "balanced-vm",
+                "--seed",
+                "42",
+                "--compile-and-link",
+                "--json",
+            ],
+            capture=True,
+        )
+        report = json.loads(stdout.decode("utf-8"))
+        require(report["compile_and_link"] is True and report["seed"] == 42,
+                f"unexpected shim report: {report}")
+        cc_shim = Path(report["shims"]["cl" if self.msvc else "cc"])
+        require(cc_shim.is_file() and Path(report["profile"]).is_file(),
+                f"missing generated shim or profile: {report}")
+
+        # 1. Plain reference binary.
+        plain_exe = directory / ("plain" + EXE)
+        if self.msvc:
+            common = ["/O2", "/MD"]
+            self.run(directory, "plain-build", [self.driver, *common, helper_c, main_c, f"/Fe:{plain_exe}"])
+        else:
+            common = (list(self.runner.clang_toolchain.flags)
+                      if self.runner.clang_toolchain is not None
+                      else (["--target=" + self.compiler_target] if self.compiler_target else []))
+            if self.sdk:
+                common = [*common, "-isysroot", self.sdk]
+            common = [*common, "-O2"]
+            self.run(directory, "plain-build", [self.driver, *common, helper_c, main_c, "-o", plain_exe])
+        plain_out, _ = self.run(directory, "plain-run", [plain_exe], capture=True)
+        require(canary.encode("ascii") in plain_exe.read_bytes(),
+                "plain shim reference must embed raw canary string")
+
+        # 2. Separate compile (-c) + link-only workflow via generated shim (Make/Ninja style).
+        obj_ext = ".obj" if self.msvc else ".o"
+        h_obj = directory / ("helper" + obj_ext)
+        m_obj = directory / ("main" + obj_ext)
+        sep_exe = directory / ("separate" + EXE)
+        if self.msvc:
+            self.run(directory, "shim-c-helper", [cc_shim, *common, "/c", helper_c, f"/Fo:{h_obj}"])
+            self.run(directory, "shim-c-main", [cc_shim, *common, "/c", main_c, f"/Fo:{m_obj}"])
+            self.run(directory, "shim-link", [cc_shim, *common, h_obj, m_obj, f"/Fe:{sep_exe}"])
+        else:
+            self.run(directory, "shim-c-helper", [cc_shim, *common, "-c", helper_c, "-o", h_obj])
+            self.run(directory, "shim-c-main", [cc_shim, *common, "-c", main_c, "-o", m_obj])
+            self.run(directory, "shim-link", [cc_shim, *common, h_obj, m_obj, "-o", sep_exe])
+        sep_out, _ = self.run(directory, "shim-sep-run", [sep_exe], capture=True)
+        require(sep_out == plain_out, f"shim separate compile/link mismatch: {sep_out!r} != {plain_out!r}")
+        require(canary.encode("ascii") not in h_obj.read_bytes(),
+                "shim separate compile leaked plaintext canary in helper object")
+        require(canary.encode("ascii") not in sep_exe.read_bytes(),
+                "shim separate compile+link leaked plaintext canary in final binary")
+
+        # 3. Single-command 2-TU compile+link workflow via generated shim (./configure / CLI style).
+        cl_exe = directory / ("compile_and_link" + EXE)
+        if self.msvc:
+            self.run(directory, "shim-cl-build", [cc_shim, *common, helper_c, main_c, f"/Fe:{cl_exe}"])
+        else:
+            self.run(directory, "shim-cl-build", [cc_shim, *common, helper_c, main_c, "-o", cl_exe])
+        cl_out, _ = self.run(directory, "shim-cl-run", [cl_exe], capture=True)
+        require(cl_out == plain_out, f"shim compile+link mismatch: {cl_out!r} != {plain_out!r}")
+        require(canary.encode("ascii") not in cl_exe.read_bytes(),
+                "shim compile+link leaked plaintext canary in helper binary")
+
+        # 4. Link failure must preserve existing output file untouched.
+        sentinel = b"existing binary must survive compile+link failure\x00\xff\n"
+        fail_exe = directory / ("fail_preserve" + EXE)
+        fail_exe.write_bytes(sentinel)
+        fail_out_flag = [f"/Fe:{fail_exe}"] if self.msvc else ["-o", fail_exe]
+        self.run(
+            directory,
+            "shim-cl-link-fail",
+            [cc_shim, *common, broken_c, *fail_out_flag],
+            expected_codes=(1, 2),
+        )
+        require(fail_exe.read_bytes() == sentinel,
+                "compile+link failure overwrote existing output file")
+
 
 def run_suite(runner, *, full=True):
     # Import here so ci_smoke can call this module without a circular module import.
@@ -744,6 +880,7 @@ def run_suite(runner, *, full=True):
         runner.case("clang/constructor-modes", suite.constructor_modes)
         runner.case("clang/mapped-import", suite.imports)
         runner.case("clang/compile-commands", suite.compile_commands)
+        runner.case("clang/shim-and-compile-link", suite.shim_and_compile_link)
     finally:
         if old_error_mode is not None:
             set_error_mode(old_error_mode)

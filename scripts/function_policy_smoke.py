@@ -886,6 +886,111 @@ int main(void) {
         require(b"strict annotation" in bad_err and b"bad_vararg" in bad_err,
                 f"expected strict annotation failure on bad_vararg, got: {bad_err!r}")
 
+    def lyra_cargo_passthrough(self, directory):
+        proj = directory / "cargo_passthrough_proj"
+        (proj / "src").mkdir(parents=True)
+        canary = "LYRA_CARGO_PASSTHROUGH_CANARY_5A2C8E"
+        (proj / "Cargo.toml").write_text(
+            '[package]\n'
+            'name = "cargo_passthrough_proj"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            '[workspace]\n\n'
+            '[features]\n'
+            'default = ["extra"]\n'
+            'extra = []\n'
+            'fast = []\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "main.rs").write_text(
+            'use std::hint::black_box;\n\n'
+            f'static CANARY: &str = "{canary}";\n\n'
+            '#[inline(never)]\n'
+            'fn fold_tag(x: u32) -> u32 {\n'
+            '    let mut h = x ^ 0x51a7_c3d9u32;\n'
+            '    for i in 0..6u32 {\n'
+            '        h = h.rotate_left(5) ^ 0x9e37_79b9u32.wrapping_add(i);\n'
+            '    }\n'
+            '    h\n'
+            '}\n\n'
+            'fn mode_label() -> &\'static str {\n'
+            '    if cfg!(feature = "extra") { "extra" }\n'
+            '    else if cfg!(feature = "fast") { "fast" }\n'
+            '    else { "bare" }\n'
+            '}\n\n'
+            'fn main() {\n'
+            '    let tag = fold_tag(black_box(42));\n'
+            '    println!("{}:{}:{}", mode_label(), tag, CANARY.len());\n'
+            '}\n\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    use super::*;\n'
+            '    #[test]\n'
+            '    fn verifies_fold_tag_and_canary() {\n'
+            '        assert_ne!(fold_tag(black_box(42)), 0);\n'
+            '        assert_eq!(CANARY.len(), 36);\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        self.run(
+            directory,
+            "lyra-cargo-build",
+            [
+                self.runner.lyra,
+                "cargo",
+                "--project",
+                proj,
+                "--target",
+                self.runner.target,
+                "--preset",
+                "balanced-vm",
+                "--seed",
+                "42",
+                "--clean",
+                "--",
+                "build",
+                "--release",
+                "--no-default-features",
+                "--features",
+                "fast",
+            ],
+            cwd=proj,
+        )
+        built = proj / "target" / self.runner.target / "release" / ("cargo_passthrough_proj" + EXE)
+        require(built.is_file(), f"lyra cargo build did not produce {built}")
+        require(canary.encode("ascii") not in built.read_bytes(),
+                "lyra cargo build leaked plaintext canary into release binary")
+        out, err = self.run(directory, "lyra-cargo-run", [built], capture=True)
+        require(out.startswith(b"fast:") and out.strip().endswith(b":36") and not err,
+                f"unexpected lyra cargo binary output: stdout={out!r} stderr={err!r}")
+
+        test_out, _ = self.run(
+            directory,
+            "lyra-cargo-test",
+            [
+                self.runner.lyra,
+                "cargo",
+                "--project",
+                proj,
+                "--target",
+                self.runner.target,
+                "--preset",
+                "balanced",
+                "--seed",
+                "42",
+                "--",
+                "test",
+                "--release",
+                "--",
+                "--nocapture",
+            ],
+            cwd=proj,
+            capture=True,
+        )
+        require(b"verifies_fold_tag_and_canary ... ok" in test_out,
+                f"lyra cargo test did not run unit test cleanly: {test_out!r}")
+
 
 def run_suite(runner):
     from ci_smoke import ADVANCED_FLAGS
@@ -922,6 +1027,7 @@ def run_suite(runner):
     runner.case("policy/inspect-compile-commands", suite.inspect_compile_commands)
     runner.case("policy/rust-function-macros", suite.rust_function_macros)
     runner.case("policy/clang-lyra-h-macros", suite.clang_lyra_h_macros)
+    runner.case("policy/lyra-cargo-passthrough", suite.lyra_cargo_passthrough)
 
 
 def main():

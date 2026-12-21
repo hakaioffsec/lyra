@@ -31,6 +31,11 @@ WINDOWS_LLVM_URL = (
     f"clang%2Bllvm-{LLVM_VERSION}-x86_64-pc-windows-msvc.tar.xz"
 )
 WINDOWS_LLVM_SHA256 = "16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2"
+WINDOWS_ARM64_LLVM_URL = (
+    f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
+    f"clang%2Bllvm-{LLVM_VERSION}-aarch64-pc-windows-msvc.tar.xz"
+)
+WINDOWS_ARM64_LLVM_SHA256 = "fa5a25df6a1405fdfb9942f4d5cc73bfc3b8b31cfd43ee2fbd43bd2e3168be01"
 LINUX_LLVM_URL = (
     f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
     f"LLVM-{LLVM_VERSION}-Linux-X64.tar.xz"
@@ -50,6 +55,8 @@ TARGETS = {
     ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
     ("Darwin", "arm64"): "aarch64-apple-darwin",
     ("Windows", "amd64"): "x86_64-pc-windows-msvc",
+    ("Windows", "arm64"): "aarch64-pc-windows-msvc",
+    ("Windows", "aarch64"): "aarch64-pc-windows-msvc",
 }
 
 
@@ -160,17 +167,39 @@ def install_macos() -> Path:
     return prefix
 
 
-def initialize_msvc(temp: Path) -> None:
+def windows_msvc_config(machine: str) -> dict[str, str]:
+    normalized = machine.lower()
+    if normalized in ("amd64", "x86_64"):
+        return {
+            "target": "x86_64-pc-windows-msvc",
+            "vs_component": "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "arch": "x64",
+            "llvm_url": WINDOWS_LLVM_URL,
+            "llvm_sha256": WINDOWS_LLVM_SHA256,
+        }
+    if normalized in ("arm64", "aarch64"):
+        return {
+            "target": "aarch64-pc-windows-msvc",
+            "vs_component": "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+            "arch": "arm64",
+            "llvm_url": WINDOWS_ARM64_LLVM_URL,
+            "llvm_sha256": WINDOWS_ARM64_LLVM_SHA256,
+        }
+    raise RuntimeError(f"Unsupported Windows architecture: {machine}")
+
+
+def initialize_msvc(temp: Path, machine: str = "amd64") -> None:
+    cfg = windows_msvc_config(machine)
     vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
     installation = run(
         str(vswhere), "-latest", "-products", "*", "-requires",
-        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath", capture=True,
+        cfg["vs_component"], "-property", "installationPath", capture=True,
     )
     if not installation:
-        raise RuntimeError("No Visual Studio installation with native x64 build tools")
+        raise RuntimeError(f"No Visual Studio installation with native {cfg['arch']} build tools")
     script = temp / "msvc-env.cmd"
     script.write_text(
-        f'@call "{installation}\\Common7\\Tools\\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64\n'
+        f'@call "{installation}\\Common7\\Tools\\VsDevCmd.bat" -no_logo -arch={cfg["arch"]} -host_arch={cfg["arch"]}\n'
         '@if errorlevel 1 exit /b %errorlevel%\n@set\n',
         encoding="utf-8",
     )
@@ -216,9 +245,10 @@ def install_archive(temp: Path, url: str, digest: str) -> Path:
     return prefix
 
 
-def install_windows(temp: Path) -> Path:
-    initialize_msvc(temp)
-    return install_archive(temp, WINDOWS_LLVM_URL, WINDOWS_LLVM_SHA256)
+def install_windows(temp: Path, machine: str = "amd64") -> Path:
+    cfg = windows_msvc_config(machine)
+    initialize_msvc(temp, machine)
+    return install_archive(temp, cfg["llvm_url"], cfg["llvm_sha256"])
 
 
 def configure_windows_linker(prefix: Path) -> None:
@@ -254,7 +284,7 @@ def main() -> None:
     elif host[0] == "Darwin":
         stock = install_macos()
     else:
-        stock = install_windows(temp)
+        stock = install_windows(temp, host[1])
     suffix = ".exe" if host[0] == "Windows" else ""
     version = run(str(stock / "bin" / ("llvm-config" + suffix)), "--version", capture=True)
     if version != LLVM_VERSION:

@@ -1495,6 +1495,7 @@ mod tests {
             ("x86_64-apple-darwin", ObjKind::MachO(0x0100_0007)),
             ("aarch64-apple-darwin", ObjKind::MachO(0x0100_000c)),
             ("x86_64-pc-windows-msvc", ObjKind::Coff(0x8664)),
+            ("aarch64-pc-windows-msvc", ObjKind::Coff(0xaa64)),
             ("x86_64-pc-windows-gnullvm", ObjKind::Coff(0x8664)),
             ("aarch64-pc-windows-gnullvm", ObjKind::Coff(0xaa64)),
         ];

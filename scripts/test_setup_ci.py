@@ -11,8 +11,13 @@ from setup_ci import (
     LINUX_ARM64_LLVM_SHA256,
     LINUX_ARM64_LLVM_URL,
     TARGETS,
+    WINDOWS_ARM64_LLVM_SHA256,
+    WINDOWS_ARM64_LLVM_URL,
+    WINDOWS_LLVM_SHA256,
+    WINDOWS_LLVM_URL,
     install_archive,
     pin_homebrew_core,
+    windows_msvc_config,
 )
 
 
@@ -165,6 +170,25 @@ class SDKArchiveTests(unittest.TestCase):
         self.assertEqual(TARGETS[("Linux", "aarch64")], "aarch64-unknown-linux-gnu")
         self.assertIn("LLVM-23.1.6-Linux-ARM64.tar.xz", LINUX_ARM64_LLVM_URL)
         self.assertEqual(len(LINUX_ARM64_LLVM_SHA256), 64)
+
+    def test_windows_arm64_target_and_pinned_archive_metadata(self):
+        self.assertEqual(TARGETS[("Windows", "arm64")], "aarch64-pc-windows-msvc")
+        self.assertEqual(TARGETS[("Windows", "aarch64")], "aarch64-pc-windows-msvc")
+        self.assertIn("clang%2Bllvm-23.1.6-aarch64-pc-windows-msvc.tar.xz", WINDOWS_ARM64_LLVM_URL)
+        self.assertEqual(len(WINDOWS_ARM64_LLVM_SHA256), 64)
+        x64 = windows_msvc_config("AMD64")
+        self.assertEqual(x64["target"], "x86_64-pc-windows-msvc")
+        self.assertEqual(x64["arch"], "x64")
+        self.assertEqual(x64["llvm_url"], WINDOWS_LLVM_URL)
+        self.assertEqual(x64["llvm_sha256"], WINDOWS_LLVM_SHA256)
+        arm64 = windows_msvc_config("ARM64")
+        self.assertEqual(arm64["target"], "aarch64-pc-windows-msvc")
+        self.assertEqual(arm64["arch"], "arm64")
+        self.assertEqual(arm64["vs_component"], "Microsoft.VisualStudio.Component.VC.Tools.ARM64")
+        self.assertEqual(arm64["llvm_url"], WINDOWS_ARM64_LLVM_URL)
+        self.assertEqual(arm64["llvm_sha256"], WINDOWS_ARM64_LLVM_SHA256)
+        with self.assertRaisesRegex(RuntimeError, "Unsupported Windows architecture"):
+            windows_msvc_config("riscv64")
 
 
 if __name__ == "__main__":

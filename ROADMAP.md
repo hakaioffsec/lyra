@@ -3949,6 +3949,40 @@ establishes source-reuse clearance for external files.
   - *Evidence limits:* Multi-block MSVC catchpads, `cleanupret` chaining into
     `catchswitch` or another `cleanuppad`, and non-alloca SSA capture across
     MSVC funclets remain outside the supported subset and fail closed.
+- **Shipped Tier 50 (Cargo lockfile hygiene, `lyra cargo` pass-through,
+  `lyra shim` + opt-in `--compile-and-link` workflow, and Windows ARM64 SDK
+  plumbing):**
+  - *Dependency lockfile refresh (`Cargo.lock`):* Updated yanked `serde`,
+    `serde_core`, and `serde_derive` from `1.0.229` to `1.0.230`.
+  - *`lyra cargo` pass-through (`src/cargo_cmd.rs`, `src/main.rs`):* Added
+    direct `Command::new("cargo")` pass-through (`build`, `test`, `run`,
+    `bench`, `rustc`) supporting arbitrary Cargo flags (`--no-default-features`,
+    `--features`, `--package`, `--workspace`, `--example`, `--profile`,
+    `--locked`, `--offline`, inner `--` args), automatic `--target` forwarding
+    so host build scripts/proc-macros stay untouched, custom profile
+    `LTO=off`/`CODEGEN_UNITS=1` overrides, optional `--clean` with Cargo
+    cleanup profile protection, and automatic target crate resolution.
+  - *Compiler-shim & compile+link workflow (`src/shim.rs`, `src/clang.rs`):*
+    Added `lyra shim --output-dir DIR [--compile-and-link] [--full-lto-link]
+    [--json]` emitting schema-4-validated executable `CC`/`CXX`/`CL` (and
+    Windows `LD` `lld-link`) shims backed by `.lyra-shim-profile.json` for
+    Make/Meson/Autotools/Ninja/`cc-rs`, paired with strictly opt-in
+    `lyra cc --compile-and-link` (default off so accidental multi-job commands
+    stay fail-closed) that transforms 1..=N C/C++ object TUs through patched
+    `llc`, substitutes staged objects into the planned linker job, injects
+    native import-loader libraries when `--import-obfuscate` is active, and
+    atomically publishes outputs so link errors preserve existing files.
+  - *Windows ARM64 SDK & packaging plumbing (`scripts/setup_ci.py`,
+    `scripts/package_release.py`, `scripts/clang_smoke.py`,
+    `src/bin/lyra_wrapper.rs`, `scripts/test_setup_ci.py`,
+    `scripts/test_package_release.py`):* Pinned upstream
+    `clang+llvm-23.1.6-aarch64-pc-windows-msvc.tar.xz` with verified SHA-256,
+    wired ARM64 MSVC `VsDevCmd.bat` (`-arch=arm64 -host_arch=arm64`), enabled
+    `aarch64-pc-windows-msvc` release `.zip` packaging and COFF `0xaa64`
+    cross-target `llc` lowering checks.
+  - *Evidence limits:* Native Windows ARM64 runtime qualification remains
+    pending GitHub `windows-11-arm` runner availability; prebuilt release
+    qualification continues to cover the four active native CI runners.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

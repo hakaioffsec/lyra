@@ -1,10 +1,10 @@
 # Frontends, Profiles, and Build Integration
 
-All frontends (`lyra`, `lyra cc`, `lyra cmake`, `lyra compile-commands`, `lyra ir`) share the same option validation, profile format, and fixed pass pipeline.
+All frontends (`lyra`, `lyra cargo`, `lyra cc`, `lyra shim`, `lyra cmake`, `lyra compile-commands`, `lyra ir`) share the same option validation, profile format, and fixed pass pipeline.
 
 ## Pass profiles and function selection
 
-`--profile profile.json` works with Cargo, `ir`, `cc`, `cmake`, and `compile-commands`.
+`--profile profile.json` works with Cargo (`lyra` / `lyra cargo`), `ir`, `cc`, `shim`, `cmake`, and `compile-commands`.
 
 Version-1 profile (single pass set):
 
@@ -74,6 +74,21 @@ Cargo LTO & codegen-unit contract:
 - Lyra automatically overrides `[profile.release]` `lto` (including `lto = "thin"` and `lto = "fat"`) and `codegen-units` via `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` so per-crate IR can be transformed cleanly without editing `Cargo.toml`.
 - Explicit `RUSTFLAGS` / `.cargo/config.toml` `-C lto=...` (anything other than `off`/`no`/`false`/`n`), `-C linker-plugin-lto`, and `-C codegen-units=N` (`N != 1`) cannot be combined with per-crate native-object replacement and fail closed with an actionable diagnostic.
 
+### Cargo pass-through (`lyra cargo`)
+
+For workflows that need arbitrary Cargo flags (`--no-default-features`, `--all-features`, `--package`, `--workspace`, `--example`, `--profile`, `--locked`, `--offline`, or running `cargo test` / `cargo run` / `cargo bench` / `cargo rustc`):
+
+```sh
+lyra cargo --preset balanced-vm --seed 42 --clean -- \
+  build --release --no-default-features --features fast --locked
+lyra cargo --preset balanced --obfuscate-crate my_core -- \
+  test --release -- --nocapture
+```
+
+- Executes `cargo` directly (never through a shell) with `RUSTC_WRAPPER` set to `lyra_wrapper`, validated `LYRA_*` pass options, and `LTO=off` / `CODEGEN_UNITS=1` overrides (including custom `--profile <NAME>`).
+- Automatically forwards `--target <triple>` when omitted so host build scripts and proc-macros stay untouched while target crates are transformed.
+- Pass `--clean` when switching Lyra flags/seeds on an existing target directory so Cargo does not reuse stale unobfuscated fingerprints (pass profiles inside Cargo cleanup directories are rejected before cleanup).
+
 ## C and C++ (`lyra cc`)
 
 Compile one translation unit at a time with the prepared SDK's Clang, then link normally:
@@ -95,9 +110,21 @@ lyra cc --preset balanced --seed 42 -- `
 Contract notes:
 - `lyra cc` is a Clang launcher, not a GCC or MSVC `cl.exe` plugin.
 - Link-only, query, and preprocessing commands pass through without claiming obfuscation.
-- Combined compile-and-link, ThinLTO, fat objects, offloading, implicit modules, header units, and PCH/full-LTO module mixtures are rejected rather than silently weakened. Use separate `-c`/`/c` compile and link steps.
+- By default, combined compile-and-link, ThinLTO, fat objects, offloading, implicit modules, header units, and PCH/full-LTO module mixtures are rejected rather than silently weakened. Use separate `-c`/`/c` compile and link steps, or pass opt-in `--compile-and-link` when a build system or quick driver compiles 1..=N C/C++ object TUs and links them in one command (each TU still compiles through the prepared SDK's IR + patched `llc` pipeline, and outputs are published atomically when staging is safe).
 - Debug metadata is retained unless `--strip-debug` is passed. C++ exceptions and RTTI remain enabled; unsafe EH/frame constructs stay outside relevant pass subsets.
 - Serialized diagnostics must name files. Hidden argument rewriting via `CCC_OVERRIDE_OPTIONS` and response markers in `CL` / `_CL_` are unsupported.
+
+## Drop-in compiler shims (`lyra shim`)
+
+For Make, Meson, Autotools (`./configure`), Ninja, `cc-rs`, and scripts that expect a single executable path in `CC` / `CXX` / `LD`:
+
+```sh
+lyra shim --output-dir build/lyra-shims --preset balanced-vm --seed 42 --compile-and-link --json
+CC="$PWD/build/lyra-shims/lyra-clang" CXX="$PWD/build/lyra-shims/lyra-clang++" make
+```
+
+- Validates the prepared schema-4 LLVM 23.1.6 SDK receipt up front, writes a locked `.lyra-shim-profile.json`, and emits executable shims (`lyra-clang`, `lyra-clang++`, `lyra-clang-cl` on Unix; `.cmd` equivalents plus `lyra-lld-link.cmd` when `lld-link.exe` is present on Windows) that preserve argument boundaries without word splitting.
+- Works across separate `-c` + link-only builds, and (with `--compile-and-link`) `./configure` compiler probes and single-command compile+link invocations.
 
 ## CMake (`lyra cmake` and manual launchers)
 
