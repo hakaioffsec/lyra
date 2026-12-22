@@ -17,6 +17,9 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ### Added
 
+- **Multi-target & feature parity in `lyra inspect --project`**: added `--bins`, `--test`/`--tests`, `--example`/`--examples`, `--bench`/`--benches`, `--all-targets`, `-p`/`--package`, `--workspace`, `--all-features`, `--no-default-features`, and `--cargo-profile` (with distinct test-harness IR tagging in `lyra_wrapper`)
+- **Meson & Autotools shim output (`lyra shim`)**: added `--meson-native-file FILE` (`[binaries]` INI generation) and `--env-file FILE` (sourceable `CC`/`CXX`/`AR` or Windows `.cmd` environment file), plus `setlocal DisableDelayedExpansion` hardening in Windows `.cmd` shims
+- **Windows ARM64 `gnullvm` (UCRT) CI qualification (`aarch64-pc-windows-gnullvm`)**: extended `scripts/setup_mingw.py`, `scripts/clang_toolchain.py`, `scripts/gnullvm_rust_smoke.py`, and CI on `windows-11-arm` to qualify pinned LLVM-MinGW 23.1.6 ARM64 UCRT C/C++ (`clang`, `pch`, `wide-strings`) and Rust exe/`cdylib` builds alongside explicit COFF `Machine` (`0xAA64`/`0x8664`) PE verification
 - **Neutral held-out benchmark (`v11_compiler_bench`)**: added a neutral 2-TU C++20 compiler/DSP verification suite to `scripts/eval_analysis_impact.py` for A/B multi-model and Ghidra evaluation
 
 ### Fixed

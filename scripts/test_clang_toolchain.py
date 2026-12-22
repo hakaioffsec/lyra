@@ -252,19 +252,50 @@ class ClangToolchainTests(unittest.TestCase):
 
     def test_crt_identity_distinguishes_the_two_target_labels(self):
         self.assertEqual(crt_imports(["KERNEL32.dll", "MSVCRT.dll"], TARGETS[0]), ["MSVCRT.dll"])
-        for name in ("ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
-            self.assertEqual(crt_imports(["KERNEL32.dll", name], TARGETS[1]), [name])
+        for target in (TARGETS[1], TARGETS[2]):
+            for name in ("ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
+                self.assertEqual(crt_imports(["KERNEL32.dll", name], target), [name])
 
     def test_wrong_missing_and_mixed_crts_fail(self):
         for target, imports in ((TARGETS[0], ["ucrtbase.dll"]),
                                 (TARGETS[1], ["msvcrt.dll"]),
+                                (TARGETS[2], ["msvcrt.dll"]),
                                 (TARGETS[0], ["KERNEL32.dll"]),
                                 (TARGETS[1], ["KERNEL32.dll"]),
+                                (TARGETS[2], ["KERNEL32.dll"]),
                                 (TARGETS[0], ["msvcrt.dll", "ucrtbase.dll"]),
-                                (TARGETS[1], ["msvcrt.dll", "api-ms-win-crt-stdio-l1-1-0.dll"])):
+                                (TARGETS[1], ["msvcrt.dll", "api-ms-win-crt-stdio-l1-1-0.dll"]),
+                                (TARGETS[2], ["msvcrt.dll", "api-ms-win-crt-stdio-l1-1-0.dll"])):
             with self.subTest(target=target, imports=imports):
                 with self.assertRaisesRegex(RuntimeError, "wrong or missing CRT imports"):
                     crt_imports(imports, target)
+
+    def test_arm64_clang_target_requires_native_arm64_windows(self):
+        if os.name == "nt":
+            return
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "arm64-out"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/ci_smoke.py"),
+                    "--suite",
+                    "clang",
+                    "--clang-target",
+                    TARGETS[2],
+                    "--mingw-prefix",
+                    str(root),
+                    "--output",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("requires native ARM64 Windows execution", result.stderr)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

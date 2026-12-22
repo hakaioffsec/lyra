@@ -151,6 +151,7 @@ fn main() {
             rustc_args,
             &crate_name,
             &crate_types,
+            is_test_harness,
             Path::new(&inspect_dir),
             debug,
         );
@@ -260,6 +261,7 @@ fn handle_inspect_crate(
     rustc_args: &[String],
     crate_name: &str,
     crate_types: &[String],
+    is_test_harness: bool,
     inspect_dir: &Path,
     debug: bool,
 ) -> i32 {
@@ -308,7 +310,11 @@ fn handle_inspect_crate(
             }
         })
         .collect();
-    let kind_tag = crate_types.first().map(|s| s.as_str()).unwrap_or("crate");
+    let kind_tag = if is_test_harness {
+        "test"
+    } else {
+        crate_types.first().map(|s| s.as_str()).unwrap_or("crate")
+    };
     let stem = format!("{safe_crate}__{kind_tag}__{pid}");
     let dest_ll_name = format!("{stem}.ll");
     let dest_ll = inspect_dir.join(&dest_ll_name);
@@ -316,7 +322,11 @@ fn handle_inspect_crate(
         eprintln!("[lyra_wrapper] inspect: failed to copy IR: {e}");
         return 1;
     }
-    let types_json: Vec<String> = crate_types.iter().map(|t| json_escape_str(t)).collect();
+    let mut effective_types: Vec<String> = crate_types.to_vec();
+    if is_test_harness && !effective_types.iter().any(|t| t == "test") {
+        effective_types.push("test".to_owned());
+    }
+    let types_json: Vec<String> = effective_types.iter().map(|t| json_escape_str(t)).collect();
     let meta_json = format!(
         "{{\"crate\":{},\"crate_types\":[{}],\"ll\":{}}}\n",
         json_escape_str(crate_name),

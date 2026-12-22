@@ -18,15 +18,24 @@ import zipfile
 RELEASE = "20261117"
 LLVM_VERSION = "23.1.6"
 MARKER = ".lyra-mingw-ready.json"
-REQUIRED_FILES = (
+COMMON_REQUIRED_FILES = (
     "bin/clang.exe",
     "bin/ld.lld.exe",
     "bin/mingw32-common.cfg",
     "include/windows.h",
     "include/c++/v1/__config",
     "lib/clang/23/include/stddef.h",
-    "x86_64-w64-mingw32/lib/libc++.a",
 )
+REQUIRED_FILES = COMMON_REQUIRED_FILES + ("x86_64-w64-mingw32/lib/libc++.a",)
+
+
+def required_files_for_arch(arch: str) -> tuple[str, ...]:
+    if arch == "x86_64":
+        return COMMON_REQUIRED_FILES + ("x86_64-w64-mingw32/lib/libc++.a",)
+    if arch == "aarch64":
+        return COMMON_REQUIRED_FILES + ("aarch64-w64-mingw32/lib/libc++.a",)
+    raise ValueError(f"Unsupported MinGW architecture: {arch!r}")
+
 
 PROVIDERS = {
     "ucrt": {
@@ -42,6 +51,19 @@ PROVIDERS = {
         "filename": f"llvm-mingw-{RELEASE}-msvcrt-x86_64.zip",
         "url": f"https://github.com/mstorsjo/llvm-mingw/releases/download/{RELEASE}/llvm-mingw-{RELEASE}-msvcrt-x86_64.zip",
         "sha256": "17db10bd2c0bcbf55e5e4382475190165d0fc90dfe52ca165a51f1dfb1ca19c8",
+    },
+}
+
+PROVIDERS_BY_ARCH = {
+    "x86_64": PROVIDERS,
+    "aarch64": {
+        "ucrt": {
+            "target": "aarch64-pc-windows-gnullvm",
+            "env_var": "LYRA_MINGW_UCRT_PREFIX",
+            "filename": f"llvm-mingw-{RELEASE}-ucrt-aarch64.zip",
+            "url": f"https://github.com/mstorsjo/llvm-mingw/releases/download/{RELEASE}/llvm-mingw-{RELEASE}-ucrt-aarch64.zip",
+            "sha256": "c7f56de1d7aca15196c19083a799205390397b8b87a825aec3485e1e4f3c2cdd",
+        },
     },
 }
 
@@ -110,7 +132,7 @@ def safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
                     shutil.copyfileobj(src, dst)
 
 
-def prefix_is_ready(prefix: Path, crt: str, expected_sha256: str) -> bool:
+def prefix_is_ready(prefix: Path, crt: str, expected_sha256: str, arch: str = "x86_64") -> bool:
     marker_path = prefix / MARKER
     if not marker_path.is_file():
         return False
@@ -123,10 +145,11 @@ def prefix_is_ready(prefix: Path, crt: str, expected_sha256: str) -> bool:
         or receipt.get("release") != RELEASE
         or receipt.get("llvm_version") != LLVM_VERSION
         or receipt.get("crt") != crt
+        or receipt.get("arch", "x86_64") != arch
         or receipt.get("sha256", "").lower() != expected_sha256.lower()
     ):
         return False
-    return all((prefix / rel).is_file() for rel in REQUIRED_FILES)
+    return all((prefix / rel).is_file() for rel in required_files_for_arch(arch))
 
 
 def download_verified(url: str, dest: Path, expected_sha256: str, label: str) -> Path:
@@ -155,43 +178,49 @@ def install_provider(
     explicit_archive: Path | None = None,
     expected_sha256: str | None = None,
     verify_files: bool = True,
+    arch: str = "x86_64",
 ) -> Path:
-    if crt not in PROVIDERS:
-        raise ValueError(f"Unsupported CRT provider: {crt!r}")
-    spec = PROVIDERS[crt]
+    if arch not in PROVIDERS_BY_ARCH:
+        raise ValueError(f"Unsupported MinGW architecture: {arch!r}")
+    arch_providers = PROVIDERS_BY_ARCH[arch]
+    if crt not in arch_providers:
+        raise ValueError(f"Unsupported CRT provider {crt!r} for architecture {arch!r}")
+    spec = arch_providers[crt]
     digest = expected_sha256 or spec["sha256"]
-    prefix = (root / f"llvm-mingw-{RELEASE}-{crt}-x86_64").resolve()
+    prefix = (root / f"llvm-mingw-{RELEASE}-{crt}-{arch}").resolve()
+    required = required_files_for_arch(arch)
 
-    if verify_files and prefix_is_ready(prefix, crt, digest):
-        print(f"Reusing verified LLVM-MinGW ({crt}) prefix: {prefix}", flush=True)
+    if verify_files and prefix_is_ready(prefix, crt, digest, arch=arch):
+        print(f"Reusing verified LLVM-MinGW ({crt}/{arch}) prefix: {prefix}", flush=True)
         return prefix
 
     if explicit_archive is not None:
         archive = explicit_archive.resolve()
         if not archive.is_file():
             raise RuntimeError(f"Archive not found: {archive}")
-        verify_sha256(archive, digest, f"llvm-mingw-{crt}")
+        verify_sha256(archive, digest, f"llvm-mingw-{crt}-{arch}")
     else:
         archive = download_verified(
-            spec["url"], cache_dir / spec["filename"], digest, f"llvm-mingw-{crt}"
+            spec["url"], cache_dir / spec["filename"], digest, f"llvm-mingw-{crt}-{arch}"
         )
 
     root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f"mingw-{crt}-stage-", dir=root))
+    staging = Path(tempfile.mkdtemp(prefix=f"mingw-{crt}-{arch}-stage-", dir=root))
     shutil.rmtree(staging)
     try:
         safe_extract_zip(archive, staging)
         if verify_files:
-            missing = [rel for rel in REQUIRED_FILES if not (staging / rel).is_file()]
+            missing = [rel for rel in required if not (staging / rel).is_file()]
             if missing:
                 raise RuntimeError(
-                    f"Extracted LLVM-MinGW ({crt}) prefix is missing required files: {missing}"
+                    f"Extracted LLVM-MinGW ({crt}/{arch}) prefix is missing required files: {missing}"
                 )
         receipt = {
             "schema_version": 1,
             "release": RELEASE,
             "llvm_version": LLVM_VERSION,
             "crt": crt,
+            "arch": arch,
             "target": spec["target"],
             "sha256": digest.lower(),
         }
@@ -202,7 +231,7 @@ def install_provider(
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    print(f"Installed verified LLVM-MinGW ({crt}) prefix: {prefix}", flush=True)
+    print(f"Installed verified LLVM-MinGW ({crt}/{arch}) prefix: {prefix}", flush=True)
     return prefix
 
 
@@ -219,6 +248,7 @@ def export_github_env(env_var: str, prefix: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--crt", choices=("ucrt", "msvcrt", "both"), default="both")
     parser.add_argument("--root", type=Path, required=True, help="Installation root directory")
     parser.add_argument(
@@ -240,16 +270,23 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    crts = ("ucrt", "msvcrt") if args.crt == "both" else (args.crt,)
+    if args.arch == "aarch64":
+        if args.crt == "msvcrt":
+            parser.error("Windows ARM64 LLVM-MinGW only provides UCRT (not MSVCRT)")
+        crts = ("ucrt",)
+    else:
+        crts = ("ucrt", "msvcrt") if args.crt == "both" else (args.crt,)
     if args.archive is not None and len(crts) != 1:
         parser.error("--archive requires a single --crt (ucrt or msvcrt)")
 
     root = args.root.resolve()
     cache_dir = (args.cache_dir or (root / "downloads")).resolve()
     for crt in crts:
-        prefix = install_provider(crt, root, cache_dir, explicit_archive=args.archive)
+        prefix = install_provider(
+            crt, root, cache_dir, explicit_archive=args.archive, arch=args.arch
+        )
         if args.github_env:
-            export_github_env(PROVIDERS[crt]["env_var"], prefix)
+            export_github_env(PROVIDERS_BY_ARCH[args.arch][crt]["env_var"], prefix)
     return 0
 
 

@@ -120,11 +120,16 @@ Contract notes:
 For Make, Meson, Autotools (`./configure`), Ninja, `cc-rs`, and scripts that expect a single executable path in `CC` / `CXX` / `LD`:
 
 ```sh
-lyra shim --output-dir build/lyra-shims --preset balanced-vm --seed 42 --compile-and-link --json
-CC="$PWD/build/lyra-shims/lyra-clang" CXX="$PWD/build/lyra-shims/lyra-clang++" make
+lyra shim --output-dir build/lyra-shims --preset balanced-vm --seed 42 \
+  --compile-and-link --meson-native-file build/lyra-meson.ini \
+  --env-file build/lyra-env.sh --json
+. build/lyra-env.sh && make
+# Or pass directly to Meson:
+meson setup build-meson --native-file build/lyra-meson.ini
 ```
 
-- Validates the prepared schema-4 LLVM 23.1.6 SDK receipt up front, writes a locked `.lyra-shim-profile.json`, and emits executable shims (`lyra-clang`, `lyra-clang++`, `lyra-clang-cl` on Unix; `.cmd` equivalents plus `lyra-lld-link.cmd` when `lld-link.exe` is present on Windows) that preserve argument boundaries without word splitting.
+- Validates the prepared schema-4 LLVM 23.1.6 SDK receipt up front, writes a locked `.lyra-shim-profile.json`, and emits executable shims (`lyra-clang`, `lyra-clang++`, `lyra-clang-cl` on Unix; `.cmd` equivalents using `setlocal DisableDelayedExpansion` plus `lyra-lld-link.cmd` when `lld-link.exe` is present on Windows) that preserve argument boundaries without word splitting.
+- Optional `--meson-native-file FILE` emits a ready-to-use Meson `[binaries]` INI file (pointing `c`/`cpp` at `lyra-clang`/`lyra-clang++` on Unix or `lyra-clang-cl.cmd` + `c_ld`/`cpp_ld` at `lyra-lld-link.cmd` on Windows, alongside prepared `llvm-ar`/`llvm-strip`), and optional `--env-file FILE` writes a sourceable Make/Autotools environment file.
 - Works across separate `-c` + link-only builds, and (with `--compile-and-link`) `./configure` compiler probes and single-command compile+link invocations.
 
 ## CMake (`lyra cmake` and manual launchers)
@@ -260,8 +265,12 @@ lyra inspect --input input.ll --emit-profile starter-v2.json --seed 42
 lyra inspect --json --emit-profile starter-v2.json -- \
   "$LYRA_LLVM_BIN/clang++" -std=c++17 -O2 -c auth.cpp
 
-# Inspect all workspace crates in a Cargo project without mutating project target/:
-lyra inspect --project ./my-workspace --emit-profile starter-v2.json --seed 42
+# Inspect all workspace crates and targets in a Cargo project without mutating project target/:
+lyra inspect --project ./my-workspace --workspace --all-targets --all-features \
+  --emit-profile starter-v2.json --seed 42
+# Target-specific selectors (`--bin`, `--bins`, `--lib`, `--test`, `--tests`,
+# `--example`, `--examples`, `--bench`, `--benches`, `-p/--package`,
+# `--no-default-features`, `--features`, `--cargo-profile`) mirror `lyra cargo`.
 
 # Inspect all C/C++ translation units in a CMake/Ninja compile_commands.json:
 lyra inspect --compile-commands ./build/compile_commands.json \

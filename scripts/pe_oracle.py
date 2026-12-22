@@ -31,6 +31,12 @@ def pe_headers(image):
     return pe, optional + 64
 
 
+def pe_machine(image):
+    """Return the COFF Machine field (e.g. 0x8664 AMD64, 0xAA64 ARM64)."""
+    pe, _ = pe_headers(image)
+    return struct.unpack_from("<H", image, pe + 4)[0]
+
+
 def rich_regions(image, pe):
     """Find checksum-authenticated records, not incidental literal Rich strings."""
     regions = []

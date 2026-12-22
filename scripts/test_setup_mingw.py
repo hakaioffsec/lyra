@@ -110,11 +110,45 @@ class SetupMingwTests(unittest.TestCase):
                         )
 
     def test_pinned_digests_are_well_formed_sha256(self):
-        for crt, spec in sm.PROVIDERS.items():
-            self.assertEqual(len(spec["sha256"]), 64, crt)
-            int(spec["sha256"], 16)
-            self.assertIn(sm.RELEASE, spec["url"])
-            self.assertIn(crt, spec["filename"])
+        for arch, providers in sm.PROVIDERS_BY_ARCH.items():
+            for crt, spec in providers.items():
+                self.assertEqual(len(spec["sha256"]), 64, f"{arch}/{crt}")
+                int(spec["sha256"], 16)
+                self.assertIn(sm.RELEASE, spec["url"])
+                self.assertIn(crt, spec["filename"])
+                self.assertIn(arch, spec["filename"])
+
+    def test_aarch64_ucrt_install_and_msvcrt_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            archive = tmp_path / "mock-ucrt-arm64.zip"
+            required = sm.required_files_for_arch("aarch64")
+            entries = [
+                (f"llvm-mingw-{sm.RELEASE}-ucrt-aarch64/{rel}", b"stub", None)
+                for rel in required
+            ]
+            digest = make_zip(archive, entries)
+
+            root = tmp_path / "install"
+            prefix = sm.install_provider(
+                "ucrt",
+                root,
+                tmp_path / "cache",
+                explicit_archive=archive,
+                expected_sha256=digest,
+                arch="aarch64",
+            )
+            self.assertTrue((prefix / sm.MARKER).is_file())
+            self.assertTrue((prefix / "aarch64-w64-mingw32/lib/libc++.a").is_file())
+            with self.assertRaisesRegex(ValueError, "Unsupported CRT provider"):
+                sm.install_provider(
+                    "msvcrt",
+                    root,
+                    tmp_path / "cache",
+                    explicit_archive=archive,
+                    expected_sha256=digest,
+                    arch="aarch64",
+                )
 
 
 if __name__ == "__main__":
