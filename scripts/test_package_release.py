@@ -156,6 +156,12 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("standalone_table_getter", notes_v08)
         self.assertIn("v10_adversarial", notes_v08)
         self.assertIn("SHA256SUMS.txt", notes_v08)
+        notes_v09 = pr.extract_release_notes("v0.9.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("@__lyra_pf_dyneq_spn", notes_v09)
+        self.assertIn("aarch64-pc-windows-gnullvm", notes_v09)
+        self.assertIn("--meson-native-file", notes_v09)
+        self.assertIn("v11_compiler_bench", notes_v09)
+        self.assertIn("SHA256SUMS.txt", notes_v09)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
