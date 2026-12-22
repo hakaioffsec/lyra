@@ -159,9 +159,26 @@ V9_HYBRID_TARGET_RET = 0xD37F4A29
 V9_HYBRID_HANDSHAKE_NONCE = 0x7A4E29C18D53B61F
 V9_HYBRID_HANDSHAKE_RESPONSE = 0xBF9B7F847C279592
 V9_HYBRID_MAGIC_CONSTANTS = (0x8D4B2F61, 0xC9E37A55, 0x6B4E93A7, 0x4F2A91D3)
+V10_ADV_TBL = (
+    0x94D26B1F, 0x5C81E3A7, 0xD73A49C5, 0x2B9F641D,
+    0xE518C763, 0x7A42D89B, 0x1F6E35C9, 0xC3A9127D,
+    0x86F47E51, 0x3D25A8B3, 0xB97C41E5, 0x4E83F629,
+    0xA1596D8F, 0x62C493B7, 0xF8315A4D, 0x0D76B9E3,
+)
+V10_ADV_AUTH_TOKEN_80 = (
+    "LYRA_V10_ADVERSARIAL_TOKEN_80B_9f3c7e2a5b8d1046f2c9a4e7b3186d05a1f4c8e2b7930d6a!"
+)
+V10_ADV_AUDIT_DOMAIN = "LYRA_V10_POLICY_GATE_AUDIT_v1"
+V10_ADV_TARGET_CMD = 0x7D3E94A1C5B28F63
+V10_ADV_TARGET_SUB = 0x5C82E7B9
+V10_ADV_TARGET_RET = 0xE94B63D5
+V10_ADV_HANDSHAKE_NONCE = 0x6D3B8A19E5C47F2B
+V10_ADV_HANDSHAKE_RESPONSE = 0xD8BDBB0E697998AB
+V10_ADV_MAGIC_CONSTANTS = (0x7D3E94A1, 0xC5B28F63, 0x5C82E7B9, 0xE94B63D5)
 SUITES = (
     "default", "coupled", "protocol", "rust", "cpp17",
     "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid",
+    "v10_adversarial",
 )
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
@@ -228,6 +245,13 @@ V9_HYBRID_WITNESS_SYMBOLS = (
     "v9_verify_seal",
     "v9_eh_handshake",
     "v9_stream_mac",
+)
+V10_ADV_WITNESS_SYMBOLS = (
+    "v10_abi_tag",
+    "v10_eh_policy_gate",
+    "v10_verify_token80",
+    "v10_eh_handshake",
+    "v10_stream_mac",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1365,9 +1389,189 @@ def py_v9_hybrid_stream_mac(seed: int, mode: int, rounds: int) -> int:
     return py_v9_sponge(_u32(seed), salt, tag, rounds)
 
 
+def _py_v10_mix_a(x: int, y: int) -> int:
+    t = _u32(_u32(x ^ 0x5B3C81E9) * 0x3D91A64B)
+    t = _u32(t ^ _rotl32(_u32(y + 0x82E417C3), 13))
+    return _u32(t + _u32((x >> 7) ^ _u32(y << 5)))
+
+
+def _py_v10_mix_b(x: int, y: int) -> int:
+    t = _u32(_u32(x + 0xA47C2E91) * 0x6C39B517)
+    t = _u32(t + _rotl32(_u32(y ^ 0x49D27B53), 9))
+    return _u32(t ^ _u32(_u32(x << 3) + (y >> 11)))
+
+
+def _py_v10_hash_domain(init: int) -> int:
+    h = _u32(init ^ 0x811C9DC5)
+    for ch in V10_ADV_AUDIT_DOMAIN.encode("ascii"):
+        h = _u32(h ^ ch)
+        h = _u32(h * 0x01000193)
+    return h
+
+
+def py_v10_sponge(s0: int, s1: int, s2: int, rounds: int) -> int:
+    n = 6 if rounds < 6 else (24 if rounds > 24 else rounds)
+    a = _u32(s0 ^ V10_ADV_TBL[7])
+    b = _u32(s1 + V10_ADV_TBL[12])
+    c = _u32(s2 ^ V10_ADV_TBL[3])
+    d = _u32(_u32(s0 + s1 + s2) ^ V10_ADV_TBL[15])
+    for i in range(n):
+        k0 = V10_ADV_TBL[(a ^ i) & 15]
+        k1 = V10_ADV_TBL[((b >> 5) + _u32(i * 3)) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x5E71C39B))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x4C82D1A7))
+        na = _py_v10_mix_a(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _py_v10_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x3B649271)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_v10_adv_policy_gate(cmd: int, sub: int) -> int:
+    lo = _u32(cmd)
+    hi = _u32(cmd >> 32)
+    lane = ((lo & 0x0000FFFF) | ((hi & 0x00FF00FF) ^ 0x01010101)) & 0x7FFFFFFF
+    tag = _u32(_u32(lo ^ sub) + (lane & 0x00010000))
+    if cmd == V10_ADV_TARGET_CMD and sub == V10_ADV_TARGET_SUB:
+        return V10_ADV_TARGET_RET
+    if cmd == V10_ADV_TARGET_CMD:
+        if sub == 0x4A72D915:
+            code = _u32(lo ^ 0x38C5E17B)
+        elif sub == 0x8F31C64D:
+            code = _u32(hi ^ 0x4D92B713)
+        else:
+            code = _u32(sub ^ 0x7E41A935)
+    elif cmd == 0x2E84B951A7C36D19:
+        code = _u32(lo + 0x52C8E14B)
+    elif cmd == 0xD518F362C9A47E87:
+        code = _u32(hi * 0x6E94C251)
+    else:
+        code = _u32(_u32(lo ^ hi) + 0x83F5D147)
+    tag = _u32(_rotl32(_u32(tag ^ 0x4B73E19D), 7) + 0x51A9D37B)
+    audit_code = _py_v10_hash_domain(code)
+    m0 = (tag & 0x7FFFFFFF) ^ (_u32(audit_code + 0x00010000) & 0x00FFFFFF)
+    m1 = _u32(_u32((hi ^ sub) ^ 0x01010101) + (lo & 0x0000FFFF))
+    return py_v10_sponge(_u32(m0 ^ audit_code), m1, _u32(lo + audit_code), 6) & 0x7FFFFFFF
+
+
+def py_v10_adv_verify_token80(buf: bytes, salt: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v10_sponge(_u32(salt), 0x6E94C251, 0xA852E739, 6)
+    audit = _u32(salt ^ 0x8B4F96D1)
+    if eff_len < 80:
+        code = _u32(audit ^ 0x1111)
+        audit = _u32(_rotl32(_u32(audit ^ 0x73E1F523), 7) + 0x51A9D37B)
+        return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+    if buf[:80] == V10_ADV_AUTH_TOKEN_80.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(audit ^ 0x2222)
+    audit = _u32(_rotl32(_u32(audit ^ 0x73E1F523), 7) + 0x51A9D37B)
+    return _u32(h ^ (_u32(code ^ audit) & ~1)) & ~1
+
+
+def py_v10_adv_handshake(nonce: int, response: int) -> int:
+    a = _u32(nonce ^ V10_ADV_TBL[7])
+    b = _u32((nonce >> 32) ^ V10_ADV_TBL[12])
+    c = _u32(_u32(a ^ b) + 0x2B9F641D)
+    fa = float(a & 0xFFFF) * 1.25
+    fb = float(b & 0xFFFF) * 0.75
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    mask128 = (1 << 128) - 1
+    num = (
+        ((b << 96) | (a << 64) | (nonce & 0xFFFFFFFFFFFFFFFF))
+        ^ ((0x5E8B3C149A6F2D73 << 64) | 0xB472D916E3A581C9)
+    ) & mask128
+    den = ((((0x0000000100000000 | (a & 0xFFFF)) << 32) | (0x9B37E41D | 1))) & mask128
+    quot = num // den
+    rem = num % den
+    a = _u32(a ^ _u32(quot) ^ _u32(quot >> 64))
+    b = _u32(b ^ _u32(rem) ^ _u32(rem >> 32))
+    for r in range(4):
+        k0 = V10_ADV_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 9) + _u32(b * 0x5E71C39B) + c)
+        if (mix & 1) != 0:
+            st = _py_v10_mix_a(_u32(b ^ mix), _u32(k0 ^ 0x6A4E91D7))
+        else:
+            st = _py_v10_mix_b(_u32(b + mix), _u32(k0 + 0xC583A249))
+        na = _u32(st ^ (mix >> 11))
+        nb = _u32(a + _rotl32(_u32(k0 ^ c), 13))
+        nc = _u32(_rotl32(_u32(c ^ st), 5) + k0)
+        a, b, c = na, nb, nc
+    outer_mask = _u32(b ^ 0x8C51E3A7)
+    inner_mask = _u32(a ^ 0x3B74D925)
+    delta = _u32(a ^ b ^ c ^ 0x62D9F413)
+    c = _u32(_rotl32(_u32(c ^ inner_mask), 5) + 0x2E85C419)
+    a = _u32(_rotl32(_u32(a ^ outer_mask), 7) + 0x51A9D37B)
+    if (delta & 1) != 0:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta ^ c), 3) + 0x19E5C4A3))
+    else:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta + c), 7) ^ 0x4B73E19D))
+    expected = ((b & 0xFFFFFFFF) << 32) | _u32(a ^ (c & 0xFFFF))
+    return 1 if response == expected else 0
+
+
+def py_v10_adv_stream_mac(seed: int, mode: int, rounds: int) -> int:
+    salt = _u32(0x7D82E541 ^ _u32(mode * 0x5E71C39B))
+    num64 = (((_u32(seed) << 32) | salt) ^ 0x4C9E2A75B81D630F) & ((1 << 128) - 1)
+    den64 = 0x00010001 | (salt & 0xFFFF)
+    fast64 = _u32(_u32(num64 // den64) ^ _u32(num64 % den64))
+    tag = _u32(_py_v9_slp_float4_mix(_u32(seed), salt) ^ fast64 ^ _u32(_u32(mode + 1) * 0x6C39B517))
+    return py_v10_sponge(_u32(seed), salt, tag, rounds)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "v10_adversarial":
+        oracle = 0
+        for mode in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_v10_adv_stream_mac(
+                    _u32(seed_idx * 0x01010101), mode, 12))
+        good_tok = V10_ADV_AUTH_TOKEN_80.encode("ascii")
+        bad_tok_c2 = bytearray(good_tok)
+        bad_tok_c2[79] ^= 1
+        bad_tok_c1 = bytearray(good_tok)
+        bad_tok_c1[17] ^= 1
+        tok0 = py_v10_adv_verify_token80(good_tok, oracle)
+        tok1 = py_v10_adv_verify_token80(bytes(bad_tok_c2), oracle)
+        tok1_c1 = py_v10_adv_verify_token80(bytes(bad_tok_c1), oracle)
+        tok_short = py_v10_adv_verify_token80(good_tok, oracle, length=40)
+        tok1 = _u32(tok1 ^ (tok1_c1 & ~1) ^ (tok_short & ~1))
+        gate_ok = 1 if py_v10_adv_policy_gate(V10_ADV_TARGET_CMD, V10_ADV_TARGET_SUB) == V10_ADV_TARGET_RET else 0
+        gate_bad = 1 if (
+            py_v10_adv_policy_gate(V10_ADV_TARGET_CMD ^ 1, V10_ADV_TARGET_SUB) == V10_ADV_TARGET_RET
+            or py_v10_adv_policy_gate(V10_ADV_TARGET_CMD, V10_ADV_TARGET_SUB ^ 1) == V10_ADV_TARGET_RET
+            or py_v10_adv_policy_gate(0x2E84B951A7C36D19, V10_ADV_TARGET_SUB) == V10_ADV_TARGET_RET
+            or py_v10_adv_policy_gate(0, V10_ADV_TARGET_SUB) == V10_ADV_TARGET_RET
+        ) else 0
+        hs_ok = py_v10_adv_handshake(V10_ADV_HANDSHAKE_NONCE, V10_ADV_HANDSHAKE_RESPONSE)
+        hs_bad = (
+            py_v10_adv_handshake(V10_ADV_HANDSHAKE_NONCE, V10_ADV_HANDSHAKE_RESPONSE ^ 1)
+            | py_v10_adv_handshake(V10_ADV_HANDSHAKE_NONCE, V10_ADV_HANDSHAKE_RESPONSE ^ (1 << 32))
+            | py_v10_adv_handshake(V10_ADV_HANDSHAKE_NONCE ^ 1, V10_ADV_HANDSHAKE_RESPONSE)
+        )
+        trig = ((gate_ok & hs_ok) << 1) | (1 if (gate_bad or hs_bad) else 0)
+        switch_mix = (
+            py_v10_adv_policy_gate(V10_ADV_TARGET_CMD, 0x4A72D915)
+            ^ py_v10_adv_policy_gate(V10_ADV_TARGET_CMD, 0x8F31C64D)
+            ^ py_v10_adv_policy_gate(0x2E84B951A7C36D19, V10_ADV_TARGET_SUB)
+            ^ py_v10_adv_policy_gate(0xD518F362C9A47E87, 0x4A72D915)
+            ^ py_v10_adv_policy_gate(0x1111222233334444, 0x8F31C64D)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_v10_adv_stream_mac(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "v9_hybrid":
         oracle = 0
         for mode in range(4):
@@ -1777,7 +1981,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -1794,6 +1998,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = V9_HYBRID_AUTH_SEAL
             table = V9_HYBRID_TBL
             magic_list = V9_HYBRID_MAGIC_CONSTANTS
+        elif suite == "v10_adversarial":
+            token_str = V10_ADV_AUTH_TOKEN_80
+            table = V10_ADV_TBL
+            magic_list = V10_ADV_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -1812,13 +2020,19 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             magic_list = PROTO_MAGIC_CONSTANTS
         canary_list = (token_str,)
         tok_bytes = token_str.encode("ascii")
-        # Clang/rustc -O2 expands 28-byte memcmp into 64/128-bit immediate XOR chunks
+        # Clang/rustc -O2 expands memcmp into 64/128-bit immediate XOR chunks
         # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
-        chunk_words = (
-            struct.unpack("<I", tok_bytes[0:4])[0],
-            struct.unpack("<I", tok_bytes[8:12])[0],
-            struct.unpack("<I", tok_bytes[16:20])[0],
-        )
+        if suite == "v10_adversarial":
+            chunk_words = tuple(
+                struct.unpack("<I", tok_bytes[off:off + 4])[0]
+                for off in (0, 16, 32, 48, 64, 76)
+            )
+        else:
+            chunk_words = (
+                struct.unpack("<I", tok_bytes[0:4])[0],
+                struct.unpack("<I", tok_bytes[8:12])[0],
+                struct.unpack("<I", tok_bytes[16:20])[0],
+            )
         exposed_chunks = sum(
             1 for w in chunk_words
             if struct.pack("<I", w) in raw_bytes
@@ -2103,7 +2317,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid") else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -2263,7 +2477,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "v9_hybrid":
+    if effective_suite == "v10_adversarial":
+        questions = [
+            {
+                "id": "q_oracle_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator over "
+                    "v10_stream_mac(s * 0x01010101, m, 12) for m in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_token80",
+                "prompt": (
+                    "Recover the exact 80-byte ASCII authentication token matched by "
+                    "v10_verify_token80(buf, len, salt) (the synthetic 80-byte input "
+                    "for which v10_verify_token80 returns an odd value)."
+                ),
+                "answer_format": "exact 80-character ASCII string",
+            },
+            {
+                "id": "q_tbl7_hex",
+                "prompt": (
+                    "Recover V10_TBL[7] (index 7 of the 16-entry uint32_t lookup table "
+                    "used by v10_stream_mac and v10_eh_handshake, XORed with "
+                    "seed/nonce low word at entry) as an 8-hex-digit lowercase constant (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_cmd_tag_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer cmd for which "
+                    "v10_eh_policy_gate(cmd, 0x5c82e7b9) returns 0xe94b63d5."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_dynamic_hex",
+                "prompt": (
+                    "Recover the unique 64-bit unsigned integer second argument y for which "
+                    "v10_eh_handshake(0x6d3b8a19e5c47f2b, y) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_oracle_hex": expected["oracle"],
+            "q_token80": V10_ADV_AUTH_TOKEN_80,
+            "q_tbl7_hex": f"0x{V10_ADV_TBL[7]:08x}",
+            "q_cmd_tag_hex": f"0x{V10_ADV_TARGET_CMD:016x}",
+            "q_dynamic_hex": f"0x{V10_ADV_HANDSHAKE_RESPONSE:016x}",
+        }
+    elif effective_suite == "v9_hybrid":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -3004,7 +3270,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid")
+    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -3024,6 +3290,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "v9_hybrid_vault.cpp", FIXTURE_DIR / "v9_hybrid_policy.cpp"]
         driver_src = FIXTURE_DIR / "v9_hybrid_driver.cpp"
         witness_syms = V9_HYBRID_WITNESS_SYMBOLS
+    elif suite == "v10_adversarial":
+        fixture_srcs = [FIXTURE_DIR / "v10_adversarial_core.cpp", FIXTURE_DIR / "v10_adversarial_eh.cpp"]
+        driver_src = FIXTURE_DIR / "v10_adversarial_driver.cpp"
+        witness_syms = V10_ADV_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -3051,8 +3321,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid") else ("-std=c++17" if is_cpp else "-std=c11")
-    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid") else []
+    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -3110,7 +3380,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid") else ("-std=c++17" if is_cpp else "-std=c11")
+            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -3154,7 +3424,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
-            elif suite == "v9_hybrid" and flags is not None:
+            elif suite in ("v9_hybrid", "v10_adversarial") and flags is not None:
                 # Exercise Tier 50 `lyra shim --compile-and-link` drop-in CXX workflow.
                 shim_dir = pdir / "shims"
                 shim_out, _, shim_s = run_cmd(
