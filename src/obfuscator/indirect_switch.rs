@@ -127,6 +127,7 @@ fn plan<'ctx>(
     }
     let profile_kind = context.get_kind_id("prof");
     let debug_kind = context.get_kind_id("dbg");
+    let flatten_kind = context.get_kind_id(super::super::control_flow_flatten::MARKER);
     unsafe {
         let mut count = 0;
         let entries =
@@ -134,7 +135,7 @@ fn plan<'ctx>(
         // LLVM 23's C API enumerates dbg too, despite the historical name.
         let supported = (0..count).all(|index| {
             let kind = LLVMValueMetadataEntriesGetKind(entries, index as u32);
-            kind == profile_kind || kind == debug_kind
+            kind == profile_kind || kind == debug_kind || kind == flatten_kind
         });
         if !entries.is_null() {
             LLVMDisposeValueMetadataEntries(entries);
@@ -755,5 +756,35 @@ mod tests {
         assert_eq!(stats.transformed, 0);
         assert_eq!(counts.skip_reasons.get("switch_debug_records"), Some(&1));
         assert_eq!(module.print_to_string().to_string(), before);
+    }
+
+    #[test]
+    fn flattened_dispatch_switch_rewrites_and_marks_synthetic_matches() {
+        let ir = r#"
+            define i32 @flat_dispatch(i32 %state) {
+            entry:
+                switch i32 %state, label %def [i32 1001, label %a i32 2002, label %b], !lyra.flatten !0
+            a:
+                ret i32 1
+            b:
+                ret i32 2
+            def:
+                ret i32 0
+            }
+            !0 = !{}
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        let (stats, counts) = run(&context, &mut module);
+        assert_eq!(stats.transformed, 1, "{:?}", counts.skip_reasons);
+        let printed = module.print_to_string().to_string();
+        assert!(printed.contains("indirectbr"), "{printed}");
+        assert!(
+            printed
+                .lines()
+                .filter(|line| line.contains("ibs_match"))
+                .all(|line| line.contains("!lyra.ib.index")),
+            "expected flattened dispatch case matches to carry synthetic !lyra.ib.index:\n{printed}"
+        );
     }
 }
