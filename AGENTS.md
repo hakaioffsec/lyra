@@ -150,12 +150,19 @@ On native x86-64 Windows, install pinned LLVM-MinGW 23.1.6 (`20261117`) via
 `python scripts/setup_mingw.py --crt both --root "<mingw-root>"` and run
 `--suite clang`, `--suite pch` and `--suite wide-strings` with
 `--clang-target x86_64-pc-windows-gnu` and `--mingw-prefix "<absolute-msvcrt-prefix>"`.
-Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. Both providers
+Repeat with `x86_64-pc-windows-gnullvm` and a matching UCRT prefix. On native
+ARM64 Windows (`windows-11-arm`), install pinned LLVM-MinGW 23.1.6 ARM64 UCRT via
+`python scripts/setup_mingw.py --arch aarch64 --crt ucrt --root "<mingw-root>"`
+and run those same three C/C++ suites with `--clang-target aarch64-pc-windows-gnullvm`
+plus `gnullvm_rust_smoke.py --target aarch64-pc-windows-gnullvm` (verifying
+`COFF-ARM64` / `IMAGE_FILE_MACHINE_ARM64` `0xAA64`, `IMAGE_FILE_DLL` on `cdylib`,
+and UCRT-only imports). Both providers
 must be genuine LLVM-MinGW 23.1.6 installations; the prepared Lyra SDK still
 supplies Clang and patched code generation. Native Windows CI enforces all six
-C/C++ suites plus Rust `x86_64-pc-windows-gnullvm` UCRT executable and `cdylib` smoke
+x86-64 C/C++ suites, three ARM64 UCRT C/C++ suites, plus Rust `x86_64-pc-windows-gnullvm`
+and `aarch64-pc-windows-gnullvm` UCRT executable and `cdylib` smoke
 (`python scripts/gnullvm_rust_smoke.py --lyra <lyra.exe> --mingw-prefix <ucrt-prefix> --output <new-dir>`,
-verifying `COFF-x86-64` / `IMAGE_FILE_MACHINE_AMD64` PE headers, `IMAGE_FILE_DLL`
+verifying `COFF-x86-64` / `IMAGE_FILE_MACHINE_AMD64` or `COFF-ARM64` / `IMAGE_FILE_MACHINE_ARM64` PE headers, `IMAGE_FILE_DLL`
 on `cdylib`, UCRT imports without `msvcrt.dll`/`VCRUNTIME*`, and native oracle
 and `ctypes` export parity across `no-passes`, `balanced`, `balanced-vm`, and
 `vm-hardened`) on every PR. Use a new absolute
