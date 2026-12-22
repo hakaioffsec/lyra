@@ -1,6 +1,6 @@
 [package]
 name = "lyra-ir"
-version = "0.8.0"
+version = "0.9.0"
 authors = ["Lyra Contributors"]
 edition = "2021"
 license = "GPL-3.0-or-later"

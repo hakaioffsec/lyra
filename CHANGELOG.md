@@ -7,13 +7,7 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
-### Changed
-
-- **Hardened indexed array keystreams (`--array-encode-indexed`)**: upgraded non-VM table key derivation and decoding to a dual-identity opaque zero, quadratic rolling key schedule with per-array seeded shifts, inline MBA key reconstruction, Klimov–Shamir quadratic power-of-two index permutations, and rotated shift-quadratic element bijections with zero extra globals
-- **Adaptive high-entropy constant blinding (`--constant-blind`)**: genuine high-entropy (tier-3) user constants now receive up to 24 sites per function while general literals stay capped at 8 per function and 128 per module
-- **Windows MSVC EH flattening & EH-aware global indirection**: unlocked `--control-flow-flatten` (`--flatten-keyed`, `--flatten-distributed`) for Windows MSVC EH entry-color blocks (keeping `catchswitch`/`catchpad`/`cleanuppad` funclets intact) and unlocked `--indirect-global` / `--indirect-global-extended` for Itanium and Windows MSVC EH functions including `invoke`/`landingpad` and `catchret` PHIs
-- **Smaller VM codegen & shared homomorphic equality (`--virtualize`, `--constant-blind-icmp`)**: outlined shared `@__lyra_pf_dyneq_spn` (looped conjugated Q32/Q64 SPN + RSA-512), `@__lyra_vm_zinit_*`, `@__lyra_vm_cinit_*`, and cold `@__lyra_vm_eq_*` helpers (`-0.8%` to `-3.7%` `.text`, `-1.5%` to `-5.4%` insns across 6 suites with parity runtime)
-- **Stronger non-VM dynamic equality (`--constant-blind-icmp`)**: upgraded fast non-VM dynamic `icmp eq/ne` to a 2-share quadratic permutation polynomial + 2-round zero-preserving Klimov–Shamir T-function, broadened `PHINode` and `lyra.array_encode` promotion into `@__lyra_pf_dyneq_spn`, and raised budgets to 6/function and 16/module
+## v0.9.0 (2026-12-22)
 
 ### Added
 
@@ -21,6 +15,14 @@ pass contracts, measured benchmarks, and evidence limits live in
 - **Meson & Autotools shim output (`lyra shim`)**: added `--meson-native-file FILE` (`[binaries]` INI generation) and `--env-file FILE` (sourceable `CC`/`CXX`/`AR` or Windows `.cmd` environment file), plus `setlocal DisableDelayedExpansion` hardening in Windows `.cmd` shims
 - **Windows ARM64 `gnullvm` (UCRT) CI qualification (`aarch64-pc-windows-gnullvm`)**: extended `scripts/setup_mingw.py`, `scripts/clang_toolchain.py`, `scripts/gnullvm_rust_smoke.py`, and CI on `windows-11-arm` to qualify pinned LLVM-MinGW 23.1.6 ARM64 UCRT C/C++ (`clang`, `pch`, `wide-strings`) and Rust exe/`cdylib` builds alongside explicit COFF `Machine` (`0xAA64`/`0x8664`) PE verification
 - **Neutral held-out benchmark (`v11_compiler_bench`)**: added a neutral 2-TU C++20 compiler/DSP verification suite to `scripts/eval_analysis_impact.py` and recorded cross-arch blinded ARM64 Mach-O, Linux x86-64 ELF, and Windows x86-64 PE evaluations alongside 8-workload v0.9.0 corpus benchmarks (`sqlite3`, `fmt`, `zlib`, `lz4_flex`, `sha2`, `serde_json`, Rust workspace, C++17 CMake)
+
+### Changed
+
+- **Hardened indexed array keystreams (`--array-encode-indexed`)**: upgraded non-VM table key derivation and decoding to a dual-identity opaque zero, quadratic rolling key schedule with per-array seeded shifts, inline MBA key reconstruction, Klimov–Shamir quadratic power-of-two index permutations, and rotated shift-quadratic element bijections with zero extra globals
+- **Adaptive high-entropy constant blinding (`--constant-blind`)**: genuine high-entropy (tier-3) user constants now receive up to 24 sites per function while general literals stay capped at 8 per function and 128 per module
+- **Windows MSVC EH flattening & EH-aware global indirection**: unlocked `--control-flow-flatten` (`--flatten-keyed`, `--flatten-distributed`) for Windows MSVC EH entry-color blocks (keeping `catchswitch`/`catchpad`/`cleanuppad` funclets intact) and unlocked `--indirect-global` / `--indirect-global-extended` for Itanium and Windows MSVC EH functions including `invoke`/`landingpad` and `catchret` PHIs
+- **Smaller VM codegen & shared homomorphic equality (`--virtualize`, `--constant-blind-icmp`)**: outlined shared `@__lyra_pf_dyneq_spn` (looped conjugated Q32/Q64 SPN + RSA-512), `@__lyra_vm_zinit_*`, `@__lyra_vm_cinit_*`, and cold `@__lyra_vm_eq_*` helpers (`-0.8%` to `-3.7%` `.text`, `-1.5%` to `-5.4%` insns across 6 suites with parity runtime)
+- **Stronger non-VM dynamic equality (`--constant-blind-icmp`)**: upgraded fast non-VM dynamic `icmp eq/ne` to a 2-share quadratic permutation polynomial + 2-round zero-preserving Klimov–Shamir T-function, broadened `PHINode` and `lyra.array_encode` promotion into `@__lyra_pf_dyneq_spn`, and raised budgets to 6/function and 16/module
 
 ### Fixed
 
