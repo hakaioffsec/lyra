@@ -11,6 +11,7 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 - **Caller-indexed table advisories (`lyra inspect`)**: added `caller_indexed_table_consumer` warnings flagging non-VM functions that dynamically index local constant arrays behind externally reachable entry points (while tightening `standalone_table_getter` to loop-free getters only)
 - **First-class `--full-lto` in `lyra cmake` and `lyra shim`**: added `--full-lto` validating the `--with-lld` schema-4 SDK receipt, injecting `-flto=full` / `/clang:-flto=full`, prepared LLD linker paths (`ld.lld` / `ld64.lld` / `lld-link`), `llvm-ar`/`llvm-ranlib`/`llvm-lib`, dedicated `--full-lto-link` linker launchers & shims (`lyra-clang-ld` / `lyra-clang++-ld` / `lyra-lld-link.cmd`), and `[built-in options]` / `CFLAGS`/`CXXFLAGS`/`LDFLAGS` in `--meson-native-file` and `--env-file`
+- **Zero-refusal DSP codec benchmark (`v12_dsp_codec`) & `1.x` stability contract (`docs/stability.md`)**: added neutral 2-TU C++20 DSP/codec evaluation suite (`tests/heldout_analysis/v12_dsp_codec_*`, `scripts/eval_analysis_impact.py`) exercising Tiers 60–62 across native ARM64 Mach-O, Full-LTO, Linux x86-64 ELF, Windows x86-64 PE, Unicorn 2.1.4 / Z3, and blinded multi-model static analysis (`5/5` plain -> `0/5` `annotations-hardened`), plus documented SemVer `1.x` stability guarantees for CLI modes, `schema_version: 1` JSON contracts, v1/v2 profiles, and `lyra-macros` / `include/lyra.h`
 
 ### Changed
 

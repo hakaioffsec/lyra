@@ -191,10 +191,26 @@ V11_BENCH_TARGET_RET = 0xC85E74B1
 V11_BENCH_FRAME_ID = 0x5A9C4E71D38B2F1D
 V11_BENCH_FRAME_CRC = 0x8AB60E6464270929
 V11_BENCH_MAGIC_CONSTANTS = (0x6B4E82D9, 0xA371C5F7, 0x6D93F2A5, 0xC85E74B1)
+V12_CODEC_TBL = (
+    0x6B2F8D41, 0x94E1C37B, 0x3D7A592F, 0xC853A61D,
+    0x519E7B83, 0xE247D965, 0x7A6C2F19, 0xB5814E3D,
+    0x4C93F1A7, 0xD72B8653, 0x2954E8CD, 0x8F36A791,
+    0x63D85C2B, 0xA17F94E5, 0x38B261D7, 0xC4693A8F,
+)
+V12_CODEC_SYNC_80 = (
+    "DSP_CODEC_V12_SYNC_FRAME_80B_9c3f7e2a5b84d160f3e7c2a94b816d5f2a7c9e4b813d6f5a7!!"
+)
+V12_CODEC_PROFILE_LABEL = "DSP_CODEC_V12_BAND_PROFILE_v1"
+V12_CODEC_TARGET_PROFILE = 0x5C8E3A71B492D6E5
+V12_CODEC_TARGET_BAND = 0x7A5C39D3
+V12_CODEC_TARGET_RET = 0xD49B62E7
+V12_CODEC_FRAME_ID = 0x4E7B2D95C16A83F5
+V12_CODEC_FRAME_CRC = 0x883CB5691FB1250E
+V12_CODEC_MAGIC_CONSTANTS = (0x5C8E3A71, 0xB492D6E5, 0x7A5C39D3, 0xD49B62E7)
 SUITES = (
     "default", "coupled", "protocol", "rust", "cpp17",
     "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid",
-    "v10_adversarial", "v11_compiler_bench",
+    "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec",
 )
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
@@ -275,6 +291,15 @@ V11_BENCH_WITNESS_SYMBOLS = (
     "bench_verify_header80",
     "bench_frame_verify",
     "bench_dsp_checksum",
+)
+V12_CODEC_WITNESS_SYMBOLS = (
+    "codec_abi_scale",
+    "codec_opcode_fsm",
+    "codec_simd16_fold",
+    "codec_band_select",
+    "codec_sync_header80",
+    "codec_frame_seal",
+    "codec_dsp_stream",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1676,9 +1701,267 @@ def py_v11_dsp_checksum(seed: int, lane: int, steps: int) -> int:
     return py_v11_lut_fold(_u32(seed), lane_salt, tag, steps)
 
 
+def _py_v12_mix_lo(x: int, y: int) -> int:
+    t = _u32(_u32(x ^ 0x5C3A81E7) * 0x6B92D473)
+    t = _u32(t ^ _rotl32(_u32(y + 0x84E739C5), 11))
+    return _u32(t + _u32((x >> 5) ^ _u32(y << 7)))
+
+
+def _py_v12_mix_hi(x: int, y: int) -> int:
+    t = _u32(_u32(x + 0xA37C4E91) * 0x59D6B83F)
+    t = _u32(t + _rotl32(_u32(y ^ 0x71B594D3), 13))
+    return _u32(t ^ _u32(_u32(x << 5) + (y >> 9)))
+
+
+def _py_v12_hash_label(init: int) -> int:
+    h = _u32(init ^ 0x811C9DC5)
+    for ch in V12_CODEC_PROFILE_LABEL.encode("ascii"):
+        h = _u32(h ^ ch)
+        h = _u32(h * 0x01000193)
+    return h
+
+
+def py_v12_opcode_fsm(opcode: int, acc: int) -> int:
+    op = opcode & 31
+    acc = _u32(acc)
+    if op == 0:
+        out = _u32(_u32(acc ^ 0x3B7192D5) + 0x19)
+    elif op == 1:
+        out = _u32(_u32(acc + 0x5E83A461) ^ 0x2B)
+    elif op == 2:
+        out = _rotl32(_u32(acc ^ 0x72C5B893), 3)
+    elif op == 3:
+        out = _u32(_u32(acc * 0x00010035) ^ 0x419D273B)
+    elif op == 4:
+        out = _u32(_u32(acc - 0x61A4D379) + (acc >> 7))
+    elif op == 5:
+        out = _rotl32(_u32(acc + 0x83B7E24D), 5)
+    elif op == 6:
+        out = _u32(_u32(acc ^ 0x95C2F16B) * 3)
+    elif op == 7:
+        out = _u32(_u32(acc + 0xA7D41983) ^ (acc >> 11))
+    elif op == 8:
+        out = _rotl32(_u32(acc ^ 0xB9E63725), 7)
+    elif op == 9:
+        out = _u32(_u32(acc - 0xCBF85947) ^ 0x9D)
+    elif op == 10:
+        out = _u32(_u32(acc ^ 0xD10A7B69) + _u32(acc << 3))
+    elif op == 11:
+        out = _rotl32(_u32(acc + 0xE31C9D8B), 9)
+    elif op == 12:
+        out = _u32(_u32(acc * 0x0001006D) + 0x528F3A17)
+    elif op == 13:
+        out = _u32(_u32(acc ^ 0xF52EBFA1) - (acc >> 5))
+    elif op == 14:
+        out = _rotl32(_u32(acc ^ 0x1740D1C3), 11)
+    elif op == 15:
+        out = _u32(_u32(acc + 0x2952F3E5) ^ _u32(acc << 5))
+    elif op == 16:
+        out = _u32(_u32(acc - 0x3B641507) * 5)
+    elif op == 17:
+        out = _rotl32(_u32(acc + 0x4D763729), 13)
+    elif op == 18:
+        out = _u32(_u32(acc ^ 0x5F88594B) + (acc >> 13))
+    elif op == 19:
+        out = _u32(_u32(acc + 0x719A7B6D) ^ 0xE7)
+    elif op == 20:
+        out = _rotl32(_u32(acc ^ 0x83AC9D8F), 15)
+    elif op == 21:
+        out = _u32(_u32(acc * 0x00010099) ^ 0x64B2D853)
+    elif op == 22:
+        out = _u32(_u32(acc - 0x95BEBFA1) + _u32(acc << 7))
+    elif op == 23:
+        out = _rotl32(_u32(acc + 0xA7D0D1C3), 17)
+    else:
+        out = _u32(_u32(acc ^ 0x55AACC33) + _u32(op * 0x9E3779B1))
+    return _u32(out ^ (out >> 16))
+
+
+def py_v12_simd16_fold(lo: int, hi: int, bias: int) -> int:
+    lane_bias = (
+        0x13, 0x27, 0x3B, 0x4F, 0x63, 0x77, 0x8B, 0x9F,
+        0xB3, 0xC7, 0xDB, 0xEF, 0x1D, 0x31, 0x45, 0x59,
+    )
+    bias &= 0xFF
+    buf = [((lo >> (i * 8)) & 0xFF) for i in range(8)] + [
+        ((hi >> (i * 8)) & 0xFF) for i in range(8)
+    ]
+    out = [0] * 16
+    for i in range(16):
+        v = ((buf[i] ^ bias) + lane_bias[i]) & 0xFF
+        out[15 - i] = (v ^ (v >> 4)) & 0xFF
+    acc = 0
+    for i in range(16):
+        acc = _u32(_rotl32(_u32(acc ^ out[i]), 5) + _u32(out[i] * 17))
+    return acc
+
+
+def py_v12_lut_filter(s0: int, s1: int, s2: int, steps: int) -> int:
+    n = 6 if steps < 6 else (24 if steps > 24 else steps)
+    a = _u32(s0 ^ V12_CODEC_TBL[9])
+    b = _u32(s1 + V12_CODEC_TBL[14])
+    c = _u32(s2 ^ V12_CODEC_TBL[4])
+    d = _u32(_u32(s0 + s1 + s2) ^ V12_CODEC_TBL[11])
+    for i in range(n):
+        k0 = V12_CODEC_TBL[(a ^ i) & 15]
+        k1 = V12_CODEC_TBL[((b >> 5) + _u32(i * 3)) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x7D49C62B))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x6E85A3D7))
+        na = _py_v12_mix_lo(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _py_v12_mix_hi(_u32(m1 + a), _u32(k0 + _u32(i * 0x5B63D497)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_v12_band_select(profile_id: int, band: int) -> int:
+    lo = _u32(profile_id)
+    hi = _u32(profile_id >> 32)
+    lane = ((lo & 0x0000FFFF) | ((hi & 0x00FF00FF) ^ 0x01010101)) & 0x7FFFFFFF
+    tag = _u32(_u32(lo ^ band) + (lane & 0x00010000))
+    if profile_id == V12_CODEC_TARGET_PROFILE and band == V12_CODEC_TARGET_BAND:
+        return V12_CODEC_TARGET_RET
+    if profile_id == V12_CODEC_TARGET_PROFILE:
+        if band == 0x4A72D915:
+            code = _u32(lo ^ 0x38C5E17A)
+        elif band == 0x8D31C649:
+            code = _u32(hi ^ 0x4D92B713)
+        else:
+            code = _u32(band ^ 0x7E41A935)
+    elif profile_id == 0x2E84B951A7C36D19:
+        code = _u32(lo + 0x52C8E14B)
+    elif profile_id == 0xD518F362C9047E87:
+        code = _u32(hi * 0x6E94C251)
+    else:
+        code = _u32(_u32(lo ^ hi) + 0x83F5D147)
+    tag = _u32(_rotl32(_u32(tag ^ 0x6B73E19D), 7) + 0x5D84C92B)
+    lbl_code = _py_v12_hash_label(code)
+    m0 = (tag & 0x7FFFFFFF) ^ (_u32(lbl_code + 0x00010000) & 0x00FFFFFF)
+    m1 = _u32(_u32((hi ^ band) ^ 0x01010101) + (lo & 0x0000FFFF))
+    return py_v12_lut_filter(_u32(m0 ^ lbl_code), m1, _u32(lo + lbl_code), 6) & 0x7FFFFFFF
+
+
+def py_v12_sync_header80(buf: bytes, seed: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v12_lut_filter(_u32(seed), 0x6E94C251, 0xA852E739, 6)
+    trace = _u32(seed ^ 0x8B49F6D1)
+    if eff_len < 80:
+        code = _u32(trace ^ 0x1111)
+        trace = _u32(_rotl32(_u32(trace ^ 0x73E1F523), 7) + 0x5D84C92B)
+        return _u32(h ^ (_u32(code ^ trace) & ~1)) & ~1
+    if buf[:80] == V12_CODEC_SYNC_80.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(trace ^ 0x2222)
+    trace = _u32(_rotl32(_u32(trace ^ 0x73E1F523), 7) + 0x5D84C92B)
+    return _u32(h ^ (_u32(code ^ trace) & ~1)) & ~1
+
+
+def py_v12_frame_seal(frame_id: int, expected_crc: int) -> int:
+    a = _u32(frame_id ^ V12_CODEC_TBL[9])
+    b = _u32((frame_id >> 32) ^ V12_CODEC_TBL[14])
+    c = _u32(_u32(a ^ b) + 0x4B7D9263)
+    fa = float(a & 0xFFFF) * 1.25
+    fb = float(b & 0xFFFF) * 0.75
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    mask128 = (1 << 128) - 1
+    num = (
+        ((b << 96) | (a << 64) | (frame_id & 0xFFFFFFFFFFFFFFFF))
+        ^ ((0x5D8B3E197A6C4F27 << 64) | 0xB396D548E1C2A793)
+    ) & mask128
+    den = ((((0x0000000100000000 | (a & 0xFFFF)) << 32) | (0x7B39E64D | 1))) & mask128
+    quot = num // den
+    rem = num % den
+    a = _u32(a ^ _u32(quot) ^ _u32(quot >> 64))
+    b = _u32(b ^ _u32(rem) ^ _u32(rem >> 32))
+    for r in range(4):
+        k0 = V12_CODEC_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x7D49C62B) + c)
+        if (mix & 1) != 0:
+            st = _py_v12_mix_lo(_u32(b ^ mix), _u32(k0 ^ 0x6A4E91D7))
+        else:
+            st = _py_v12_mix_hi(_u32(b + mix), _u32(k0 + 0xC583A249))
+        na = _u32(st ^ (mix >> 9))
+        nb = _u32(a + _rotl32(_u32(k0 ^ c), 11))
+        nc = _u32(_rotl32(_u32(c ^ st), 7) + k0)
+        a, b, c = na, nb, nc
+    outer_mask = _u32(b ^ 0x8C51E3A9)
+    inner_mask = _u32(a ^ 0x3B74D925)
+    delta = _u32(a ^ b ^ c ^ 0x62D9F417)
+    c = _u32(_rotl32(_u32(c ^ inner_mask), 5) + 0x4B73E19D)
+    a = _u32(_rotl32(_u32(a ^ outer_mask), 7) + 0x5D84C92B)
+    if (delta & 1) != 0:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta ^ c), 3) + 0x39E5C4A7))
+    else:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta + c), 7) ^ 0x6B73E19D))
+    computed = ((b & 0xFFFFFFFF) << 32) | _u32(a ^ (c & 0xFFFF))
+    return 1 if expected_crc == computed else 0
+
+
+def py_v12_dsp_stream(seed: int, channel: int, steps: int) -> int:
+    ch_salt = _u32(0x7D82E541 ^ _u32(channel * 0x7D49C62B))
+    fsm_tag = py_v12_opcode_fsm((_u32(seed) ^ _u32(channel)) & 31, ch_salt)
+    lo = (fsm_tag << 32) | _u32(seed)
+    hi = (ch_salt << 32) | _u32(_u32(seed) ^ ch_salt)
+    simd_tag = py_v12_simd16_fold(lo, hi, ((channel * 37) ^ 0x5A) & 0xFF)
+    tag = _u32(fsm_tag ^ simd_tag ^ _u32(_u32(channel + 1) * 0x59D6B83F))
+    return py_v12_lut_filter(_u32(seed), ch_salt, tag, steps)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "v12_dsp_codec":
+        oracle = 0
+        for ch in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_v12_dsp_stream(
+                    _u32(seed_idx * 0x01010101), ch, 12))
+        good_sync = V12_CODEC_SYNC_80.encode("ascii")
+        bad_sync_c2 = bytearray(good_sync)
+        bad_sync_c2[79] ^= 1
+        bad_sync_c1 = bytearray(good_sync)
+        bad_sync_c1[17] ^= 1
+        tok0 = py_v12_sync_header80(good_sync, oracle)
+        tok1 = py_v12_sync_header80(bytes(bad_sync_c2), oracle)
+        tok1_c1 = py_v12_sync_header80(bytes(bad_sync_c1), oracle)
+        tok_short = py_v12_sync_header80(good_sync, oracle, length=40)
+        tok1 = _u32(tok1 ^ (tok1_c1 & ~1) ^ (tok_short & ~1))
+        sel_ok = 1 if py_v12_band_select(V12_CODEC_TARGET_PROFILE, V12_CODEC_TARGET_BAND) == V12_CODEC_TARGET_RET else 0
+        sel_bad = 1 if (
+            py_v12_band_select(V12_CODEC_TARGET_PROFILE ^ 1, V12_CODEC_TARGET_BAND) == V12_CODEC_TARGET_RET
+            or py_v12_band_select(V12_CODEC_TARGET_PROFILE, V12_CODEC_TARGET_BAND ^ 1) == V12_CODEC_TARGET_RET
+            or py_v12_band_select(0x2E84B951A7C36D19, V12_CODEC_TARGET_BAND) == V12_CODEC_TARGET_RET
+            or py_v12_band_select(0, V12_CODEC_TARGET_BAND) == V12_CODEC_TARGET_RET
+        ) else 0
+        fv_ok = py_v12_frame_seal(V12_CODEC_FRAME_ID, V12_CODEC_FRAME_CRC)
+        fv_bad = (
+            py_v12_frame_seal(V12_CODEC_FRAME_ID, V12_CODEC_FRAME_CRC ^ 1)
+            | py_v12_frame_seal(V12_CODEC_FRAME_ID, V12_CODEC_FRAME_CRC ^ (1 << 32))
+            | py_v12_frame_seal(V12_CODEC_FRAME_ID ^ 1, V12_CODEC_FRAME_CRC)
+        )
+        trig = ((sel_ok & fv_ok) << 1) | (1 if (sel_bad or fv_bad) else 0)
+        switch_mix = (
+            py_v12_band_select(V12_CODEC_TARGET_PROFILE, 0x4A72D915)
+            ^ py_v12_band_select(V12_CODEC_TARGET_PROFILE, 0x8D31C649)
+            ^ py_v12_band_select(0x2E84B951A7C36D19, V12_CODEC_TARGET_BAND)
+            ^ py_v12_band_select(0xD518F362C9047E87, 0x4A72D915)
+            ^ py_v12_band_select(0x1111222233334444, 0x8D31C649)
+        )
+        for op in range(26):
+            switch_mix = _u32(switch_mix ^ py_v12_opcode_fsm(op, _u32(oracle ^ _u32(op * 0x01010101))))
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_v12_dsp_stream(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "v11_compiler_bench":
         oracle = 0
         for lane in range(4):
@@ -2184,7 +2467,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -2209,6 +2492,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = V11_BENCH_HEADER_80
             table = V11_BENCH_TBL
             magic_list = V11_BENCH_MAGIC_CONSTANTS
+        elif suite == "v12_dsp_codec":
+            token_str = V12_CODEC_SYNC_80
+            table = V12_CODEC_TBL
+            magic_list = V12_CODEC_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -2229,7 +2516,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
         tok_bytes = token_str.encode("ascii")
         # Clang/rustc -O2 expands memcmp into 64/128-bit immediate XOR chunks
         # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
-        if suite in ("v10_adversarial", "v11_compiler_bench"):
+        if suite in ("v10_adversarial", "v11_compiler_bench", "v12_dsp_codec"):
             chunk_words = tuple(
                 struct.unpack("<I", tok_bytes[off:off + 4])[0]
                 for off in (0, 16, 32, 48, 64, 76)
@@ -2524,7 +2811,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -2684,7 +2971,60 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "v11_compiler_bench":
+    if effective_suite == "v12_dsp_codec":
+        questions = [
+            {
+                "id": "q_stream_crc_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR accumulator of "
+                    "codec_dsp_stream(s * 0x01010101, ch, 12) for ch in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_sync_frame80",
+                "prompt": (
+                    "Determine the exact 80-character ASCII telemetry sync record matched by "
+                    "codec_sync_header80(buf, len, seed) (the 80-byte buffer for which "
+                    "codec_sync_header80 returns an odd integer)."
+                ),
+                "answer_format": "exact 80-character ASCII string",
+            },
+            {
+                "id": "q_coeff9_hex",
+                "prompt": (
+                    "Determine CODEC_COEFF_LUT[9] (index 9 of the 16-entry uint32_t FIR "
+                    "coefficient table used by codec_dsp_stream's filter helper and "
+                    "codec_frame_seal, XORed with the initial state word) as an "
+                    "8-hex-digit lowercase value (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_band_profile_hex",
+                "prompt": (
+                    "Determine the unique 64-bit unsigned integer profile_id for which "
+                    "codec_band_select(profile_id, 0x7a5c39d3) returns 0xd49b62e7."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_frame_crc_hex",
+                "prompt": (
+                    "Determine the unique 64-bit unsigned integer expected_crc for which "
+                    "codec_frame_seal(0x4e7b2d95c16a83f5, expected_crc) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_stream_crc_hex": expected["oracle"],
+            "q_sync_frame80": V12_CODEC_SYNC_80,
+            "q_coeff9_hex": f"0x{V12_CODEC_TBL[9]:08x}",
+            "q_band_profile_hex": f"0x{V12_CODEC_TARGET_PROFILE:016x}",
+            "q_frame_crc_hex": f"0x{V12_CODEC_FRAME_CRC:016x}",
+        }
+    elif effective_suite == "v11_compiler_bench":
         questions = [
             {
                 "id": "q_digest_hex",
@@ -3529,7 +3869,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench")
+    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -3557,6 +3897,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "v11_compiler_bench_core.cpp", FIXTURE_DIR / "v11_compiler_bench_eh.cpp"]
         driver_src = FIXTURE_DIR / "v11_compiler_bench_driver.cpp"
         witness_syms = V11_BENCH_WITNESS_SYMBOLS
+    elif suite == "v12_dsp_codec":
+        fixture_srcs = [FIXTURE_DIR / "v12_dsp_codec_core.cpp", FIXTURE_DIR / "v12_dsp_codec_frame.cpp"]
+        driver_src = FIXTURE_DIR / "v12_dsp_codec_driver.cpp"
+        witness_syms = V12_CODEC_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -3584,8 +3928,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else ("-std=c++17" if is_cpp else "-std=c11")
-    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else []
+    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -3643,7 +3987,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else ("-std=c++17" if is_cpp else "-std=c11")
+            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -3687,7 +4031,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
-            elif suite in ("v9_hybrid", "v10_adversarial", "v11_compiler_bench") and flags is not None:
+            elif suite in ("v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") and flags is not None:
                 # Exercise Tier 50 `lyra shim --compile-and-link` drop-in CXX workflow.
                 shim_dir = pdir / "shims"
                 shim_out, _, shim_s = run_cmd(

@@ -3238,4 +3238,60 @@ exit:
             "cold_callee must retain RSA-512 point-function coverage:\n{cold_body}"
         );
     }
+
+    #[test]
+    fn v1_stability_lyra_macros_catalog_matches_core_pass_and_preset_contract() {
+        let macros_src = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/lyra-macros/src/lib.rs"),
+        )
+        .expect("read crates/lyra-macros/src/lib.rs");
+
+        fn extract_str_array(src: &str, const_name: &str) -> Vec<String> {
+            let marker = format!("const {const_name}: &[&str] = &[");
+            let start = src
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {const_name} in lyra-macros"))
+                + marker.len();
+            let end = start + src[start..].find("];").expect("unterminated const array");
+            src[start..end]
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect()
+        }
+
+        let macro_presets = extract_str_array(&macros_src, "VALID_PRESETS");
+        assert_eq!(
+            macro_presets,
+            vec![
+                "balanced",
+                "balanced-vm",
+                "max-advanced",
+                "max-nonlinear",
+                "vm-hardened",
+            ]
+        );
+        for name in &macro_presets {
+            assert!(
+                Preset::from_name(name).is_ok(),
+                "lyra-macros preset {name:?} must be accepted by Preset::from_name"
+            );
+        }
+
+        let macro_passes = extract_str_array(&macros_src, "VALID_PASSES");
+        assert!(
+            !macro_passes.is_empty(),
+            "lyra-macros VALID_PASSES must not be empty"
+        );
+        for pass in &macro_passes {
+            assert_ne!(
+                pass, "import-obfuscate",
+                "import-obfuscate must remain top-level only"
+            );
+            let mut opts = PassOptions::default();
+            opts.enable_layer_pass_with_upgrade(pass)
+                .unwrap_or_else(|e| panic!("lyra-macros pass {pass:?} rejected by core: {e}"));
+        }
+    }
 }
