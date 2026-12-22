@@ -2873,4 +2873,201 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn tier56_hardened_indexed_keystream_klimov_shamir_perm_and_mba_unblind() {
+        // Exercises all 4 integer widths (i8, i16, i32, i64), Klimov-Shamir
+        // pow2 permutations across N=2..=64, select-grouped pow2 arrays,
+        // dual-identity opaque zeros across seeds (all 4 MBA zero kinds &
+        // all 3 MBA key-unblind modes), and cross-target object emission.
+        let mut ir = String::from(
+            r#"
+            @tbl8 = internal constant [8 x i8] [
+                i8 17, i8 -43, i8 91, i8 -120, i8 54, i8 -9, i8 103, i8 -77
+            ], align 1
+            @tbl16 = internal constant [16 x i16] [
+                i16 1234, i16 -5678, i16 9012, i16 -3456,
+                i16 7890, i16 -2345, i16 6789, i16 -8901,
+                i16 4321, i16 -6543, i16 2109, i16 -8765,
+                i16 1357, i16 -2468, i16 3579, i16 -4680
+            ], align 2
+            @tbl32 = internal constant [64 x i32] [
+"#,
+        );
+        for i in 0..64u32 {
+            let v = (0x94d2_6b1fu32.wrapping_add(i.wrapping_mul(0x9e37_79b9))) as i32;
+            if i > 0 {
+                ir.push_str(", ");
+            }
+            ir.push_str(&format!("i32 {v}"));
+        }
+        ir.push_str(
+            r#"
+            ], align 4
+            @tbl64_a = internal constant [4 x i64] [
+                i64 11400714819323198485, i64 -4658895280553007687,
+                i64 -7723592293110705685, i64 6364136223846793005
+            ], align 8
+            @tbl64_b = internal constant [4 x i64] [
+                i64 2862933555777941757, i64 -7046029254386353131,
+                i64 7664345821815920749, i64 -2676586395008836901
+            ], align 8
+
+            define i64 @eval_all(i64 %idx, i32 %sel_in) {
+            entry:
+                %i8 = and i64 %idx, 7
+                %p8 = getelementptr inbounds [8 x i8], ptr @tbl8, i64 0, i64 %i8
+                %v8 = load i8, ptr %p8, align 1
+                %e8 = zext i8 %v8 to i64
+
+                %i16 = and i64 %idx, 15
+                %p16 = getelementptr inbounds [16 x i16], ptr @tbl16, i64 0, i64 %i16
+                %v16 = load i16, ptr %p16, align 2
+                %e16 = zext i16 %v16 to i64
+
+                %i32 = and i64 %idx, 63
+                %p32 = getelementptr inbounds [64 x i32], ptr @tbl32, i64 0, i64 %i32
+                %v32 = load i32, ptr %p32, align 4
+                %e32 = zext i32 %v32 to i64
+
+                %cond = trunc i32 %sel_in to i1
+                %i64 = and i64 %idx, 3
+                %base = select i1 %cond, ptr @tbl64_a, ptr @tbl64_b
+                %p64 = getelementptr inbounds i64, ptr %base, i64 %i64
+                %v64 = load i64, ptr %p64, align 8
+
+                %s0 = xor i64 %e8, %e16
+                %s1 = add i64 %s0, %e32
+                %s2 = xor i64 %s1, %v64
+                ret i64 %s2
+            }
+        "#,
+        );
+
+        let context = Context::create();
+        let plain = parse(&context, &ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 7, 42, 99] {
+            let mut obf = parse(&context, &ir);
+            util::set_native_test_target(&obf);
+            let globals_before = obf.get_globals().count();
+            let (counts, added) = run_mode(&context, &mut obf, seed, true);
+            assert_eq!(counts.transformed, 5, "seed={seed}");
+            assert_eq!(added.indexed_arrays, 5, "seed={seed}");
+            assert_eq!(
+                obf.get_globals().count(),
+                globals_before,
+                "Tier 56 hardened indexed encoding must not add globals"
+            );
+
+            let text = obf.print_to_string().to_string();
+            // Dual-identity opaque zero without telltale `| 1` on array.key.zt0.
+            assert!(
+                text.contains("array.key.zsq")
+                    && text.contains("array.key.zz0")
+                    && text.contains("array.key.zmz")
+                    && text.contains("array.key.zza0")
+                    && text.contains("array.key.zzb0"),
+                "expected dual-identity opaque-zero lanes for seed={seed}"
+            );
+            assert!(
+                !text.lines().any(|l| l.contains("%array.key.zt0 = or i64")),
+                "always-odd affine QR lane must not emit telltale `| 1`:\n{text}"
+            );
+            // Quadratic key schedule + Klimov-Shamir permutation + rotated shift-quadratic decode.
+            for needle in [
+                "array.key.rq0",
+                "array.p.sq",
+                "array.p.tc",
+                "array.p.x2",
+                "array.ks.sq",
+                "array.dec.u2",
+                "array.dec.qm",
+            ] {
+                assert!(
+                    text.contains(needle),
+                    "missing Tier 56 IR marker {needle} for seed={seed}"
+                );
+            }
+
+            // Distinct per-array shift schedules (not hardcoded 17 everywhere).
+            let mut s0_shifts: Vec<u64> = Vec::new();
+            for line in text.lines() {
+                if line.contains("= lshr i64 %array.ks.st") && line.contains("array.ks.s0") {
+                    if let Some(tok) = line.split(',').nth(1) {
+                        if let Ok(sh) = tok.trim().parse::<u64>() {
+                            s0_shifts.push(sh);
+                        }
+                    }
+                }
+            }
+            assert!(s0_shifts.len() >= 4, "expected 4 indexed keystream shifts");
+            assert!(
+                s0_shifts.iter().any(|&sh| sh != 17),
+                "keystream shifts should be seeded per array, got {s0_shifts:?}"
+            );
+
+            for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+                let jit_mod = parse(&context, &text);
+                util::set_native_test_target(&jit_mod);
+                let eng = jit_mod.create_jit_execution_engine(level).unwrap();
+                unsafe {
+                    type EvalFn = unsafe extern "C" fn(u64, u32) -> u64;
+                    let r = plain_eng.get_function::<EvalFn>("eval_all").unwrap();
+                    let o = eng.get_function::<EvalFn>("eval_all").unwrap();
+                    for idx in 0..64u64 {
+                        for sel in [0u32, 1] {
+                            assert_eq!(
+                                o.call(idx, sel),
+                                r.call(idx, sel),
+                                "mismatch seed={seed} level={level:?} idx={idx} sel={sel}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-target object lowering across ELF and COFF x86-64/ARM64.
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+            ("aarch64-pc-windows-msvc", "generic"),
+        ] {
+            let mut m = parse(&context, &ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let (counts, added) = run_mode(&context, &mut m, 42, true);
+            assert_eq!(counts.transformed, 5, "triple={triple_str}");
+            assert_eq!(added.indexed_arrays, 5, "triple={triple_str}");
+            m.verify().unwrap();
+            assert!(
+                tm.write_to_memory_buffer(&m, FileType::Object)
+                    .unwrap()
+                    .as_slice()
+                    .len()
+                    > 64,
+                "empty object for {triple_str}"
+            );
+        }
+    }
 }

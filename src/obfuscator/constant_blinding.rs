@@ -24,6 +24,7 @@ use super::integer_decoder::{self, Decoder, Exclusions};
 use super::{seed, util};
 
 const FUNCTION_LIMIT: usize = 8;
+const TIER3_FUNCTION_LIMIT: usize = 24;
 const MODULE_LIMIT: usize = 128;
 const MARKER: &str = "lyra.constant_blind";
 const FP_MARKER: &str = "lyra.constant_blind_fp";
@@ -419,6 +420,8 @@ fn transform<'ctx>(
     let arg_encode_marker = context.get_kind_id(super::arg_encode::MARKER);
     let flatten_marker = context.get_kind_id(super::control_flow_flatten::MARKER);
     let ib_marker = context.get_kind_id(super::indirect_branch::MARKER);
+    let ib_switch_marker = context.get_kind_id("lyra.ib.switch.index");
+    let ic_marker = context.get_kind_id("lyra.ic.index");
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
     let exclusions = Exclusions::new();
@@ -438,8 +441,14 @@ fn transform<'ctx>(
         // prioritizing genuine high-entropy user constants over structural masks,
         // synthetic pass coefficients, and small/narrow literals, then merging
         // module-wide so early boilerplate functions cannot starve later ones.
-        let func_cap = FUNCTION_LIMIT.saturating_sub(function_used);
-        let mut selected: Vec<Site<'ctx>> = Vec::new();
+        // Tier-3 genuine high-entropy user literals get adaptive per-function
+        // headroom up to `TIER3_FUNCTION_LIMIT` (24), while general sites
+        // (tiers 0..=2) remain capped at `FUNCTION_LIMIT` (8) and total module
+        // sites stay strictly bounded by `MODULE_LIMIT` (128).
+        let general_cap = FUNCTION_LIMIT.saturating_sub(function_used);
+        let tier3_cap = TIER3_FUNCTION_LIMIT.saturating_sub(function_used);
+        let mut selected_t3: Vec<Site<'ctx>> = Vec::new();
+        let mut selected_gen: Vec<Site<'ctx>> = Vec::new();
         let mut eligible_count = 0usize;
         for block in function.get_basic_block_iter() {
             let win_block_excluded = win_entry_blocks
@@ -495,11 +504,13 @@ fn transform<'ctx>(
                     let bits = literal
                         .get_zero_extended_constant()
                         .expect("supported ConstantInt width");
-                    if func_cap > 0 && mod_cap > 0 {
+                    if tier3_cap > 0 && mod_cap > 0 {
                         let synthetic = instruction.get_metadata(mba_coeff_marker).is_some()
                             || instruction.get_metadata(arg_encode_marker).is_some()
                             || instruction.get_metadata(flatten_marker).is_some()
-                            || instruction.get_metadata(ib_marker).is_some();
+                            || instruction.get_metadata(ib_marker).is_some()
+                            || instruction.get_metadata(ib_switch_marker).is_some()
+                            || instruction.get_metadata(ic_marker).is_some();
                         let (tier, entropy_score) = literal_priority(width, bits, synthetic);
                         let candidate = Site {
                             instruction,
@@ -512,29 +523,68 @@ fn transform<'ctx>(
                             tier,
                             entropy_score,
                         };
-                        if selected.len() < func_cap {
-                            if selected.capacity() == 0 {
-                                selected.reserve_exact(func_cap);
-                            }
-                            selected.push(candidate);
-                        } else if let Some((worst_idx, worst)) = selected
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, s)| (s.tier, s.entropy_score, Reverse(s.order)))
-                        {
-                            if (
-                                candidate.tier,
-                                candidate.entropy_score,
-                                Reverse(candidate.order),
-                            ) > (worst.tier, worst.entropy_score, Reverse(worst.order))
+                        if tier >= 3 {
+                            if selected_t3.len() < tier3_cap {
+                                if selected_t3.capacity() == 0 {
+                                    selected_t3.reserve_exact(tier3_cap);
+                                }
+                                selected_t3.push(candidate);
+                            } else if let Some((worst_idx, worst)) = selected_t3
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, s)| (s.tier, s.entropy_score, Reverse(s.order)))
                             {
-                                selected[worst_idx] = candidate;
+                                if (
+                                    candidate.tier,
+                                    candidate.entropy_score,
+                                    Reverse(candidate.order),
+                                ) > (worst.tier, worst.entropy_score, Reverse(worst.order))
+                                {
+                                    selected_t3[worst_idx] = candidate;
+                                }
+                            }
+                        } else if general_cap > 0 {
+                            if selected_gen.len() < general_cap {
+                                if selected_gen.capacity() == 0 {
+                                    selected_gen.reserve_exact(general_cap);
+                                }
+                                selected_gen.push(candidate);
+                            } else if let Some((worst_idx, worst)) = selected_gen
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, s)| (s.tier, s.entropy_score, Reverse(s.order)))
+                            {
+                                if (
+                                    candidate.tier,
+                                    candidate.entropy_score,
+                                    Reverse(candidate.order),
+                                ) > (worst.tier, worst.entropy_score, Reverse(worst.order))
+                                {
+                                    selected_gen[worst_idx] = candidate;
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        selected_t3.sort_by(|a, b| {
+            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
+                a.tier,
+                a.entropy_score,
+                Reverse(a.order),
+            ))
+        });
+        selected_gen.sort_by(|a, b| {
+            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
+                a.tier,
+                a.entropy_score,
+                Reverse(a.order),
+            ))
+        });
+        let gen_take = general_cap.saturating_sub(selected_t3.len());
+        let mut selected = selected_t3;
+        selected.extend(selected_gen.into_iter().take(gen_take));
         let fn_skipped = eligible_count.saturating_sub(selected.len());
         if fn_skipped > 0 {
             if let Some(counts) = counts.as_deref_mut() {
@@ -545,13 +595,6 @@ fn transform<'ctx>(
                 }
             }
         }
-        selected.sort_by(|a, b| {
-            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
-                a.tier,
-                a.entropy_score,
-                Reverse(a.order),
-            ))
-        });
         for (rank, mut site) in selected.into_iter().enumerate() {
             site.fn_rank = rank as u8;
             if module_selected.len() < mod_cap {
@@ -3409,5 +3452,208 @@ entry:
             "user secret store must be blinded ahead of synthetic flatten/indbr constants:\n{printed}"
         );
         module.verify().unwrap();
+    }
+
+    #[test]
+    fn tier56_adaptive_tier3_function_headroom_and_bounds() {
+        let context = Context::create();
+        let marker = context.get_kind_id(MARKER);
+
+        // Case A: 12 genuine Tier-3 high-entropy constants + 6 small Tier-0 constants.
+        // All 12 Tier-3 literals must be blinded (within TIER3_FUNCTION_LIMIT=16),
+        // zero Tier-0 literals expanded, exact JIT parity, and strict idempotence.
+        let mut ir_a = String::from("define i32 @twelve_magic(i32 %x) {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        let mut magics = Vec::new();
+        for i in 0..12u32 {
+            let c = 0x3b71_9c5du32.wrapping_add(i.wrapping_mul(0x1f3d_5b79));
+            assert_eq!(literal_priority(32, u64::from(c), false).0, 3);
+            magics.push(c as i32);
+            let n = format!("%m{i}");
+            ir_a.push_str(&format!("  {n} = xor i32 {prev}, {}\n", c as i32));
+            prev = n;
+        }
+        for i in 0..6u32 {
+            let n = format!("%s{i}");
+            ir_a.push_str(&format!("  {n} = add i32 {prev}, {}\n", i + 1));
+            prev = n;
+        }
+        ir_a.push_str(&format!("  ret i32 {prev}\n}}\n"));
+
+        let plain_a = parse(&context, &ir_a);
+        util::set_native_test_target(&plain_a);
+        let plain_eng = plain_a
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut mod_a = parse(&context, &ir_a);
+        util::set_native_test_target(&mod_a);
+        let mut counts_a = Counts::default();
+        let n_a = transform(
+            &context,
+            &mut mod_a,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts_a),
+        )
+        .unwrap();
+        assert_eq!(n_a, 12);
+        assert_eq!(counts_a.transformed, 12);
+        assert_eq!(counts_a.skip_reasons.get("function_budget"), Some(&6));
+        assert_eq!(
+            retained(mod_a.get_function("twelve_magic").unwrap(), marker),
+            12
+        );
+        let printed_a = mod_a.print_to_string().to_string();
+        for m in &magics {
+            assert!(
+                !printed_a.contains(&format!(", {m}\n")),
+                "Tier-3 literal {m} must be blinded:\n{printed_a}"
+            );
+        }
+        // Re-application must be strictly idempotent (must not blind the 6 Tier-0 literals).
+        let mut counts_a2 = Counts::default();
+        let n_a2 = transform(
+            &context,
+            &mut mod_a,
+            &mut StdRng::seed_from_u64(99),
+            Some(&mut counts_a2),
+        )
+        .unwrap();
+        assert_eq!(n_a2, 0);
+        assert_eq!(counts_a2.skip_reasons.get("function_budget"), Some(&6));
+        let obf_eng = mod_a
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F = unsafe extern "C" fn(u32) -> u32;
+            let r = plain_eng.get_function::<F>("twelve_magic").unwrap();
+            let o = obf_eng.get_function::<F>("twelve_magic").unwrap();
+            for x in [0u32, 1, 0x1234_5678, 0xdead_beef, u32::MAX] {
+                assert_eq!(o.call(x), r.call(x));
+            }
+        }
+
+        // Case B: 20 Tier-0/1/2 constants (no Tier-3) still cap strictly at FUNCTION_LIMIT (8).
+        let mut ir_b = String::from("define i32 @structural_only(i32 %x) {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        for i in 0..20u32 {
+            let c = if i < 10 {
+                1u32 << (i + 12) // Tier 2 power-of-two structural mask
+            } else {
+                i + 1 // Tier 0 small literal
+            };
+            assert!(literal_priority(32, u64::from(c), false).0 < 3);
+            let n = format!("%v{i}");
+            ir_b.push_str(&format!("  {n} = xor i32 {prev}, {}\n", c as i32));
+            prev = n;
+        }
+        ir_b.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        let mut mod_b = parse(&context, &ir_b);
+        util::set_native_test_target(&mod_b);
+        let mut counts_b = Counts::default();
+        let n_b = transform(
+            &context,
+            &mut mod_b,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts_b),
+        )
+        .unwrap();
+        assert_eq!(n_b, FUNCTION_LIMIT);
+        assert_eq!(counts_b.skip_reasons.get("function_budget"), Some(&12));
+
+        // Case C: 28 genuine Tier-3 constants cap strictly at TIER3_FUNCTION_LIMIT (24).
+        let mut ir_c = String::from("define i32 @twenty_eight_magic(i32 %x) {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        for i in 0..28u32 {
+            let c = 0x51a9_2731u32.wrapping_add(i.wrapping_mul(0x1357_246b));
+            assert_eq!(literal_priority(32, u64::from(c), false).0, 3);
+            let n = format!("%m{i}");
+            ir_c.push_str(&format!("  {n} = xor i32 {prev}, {}\n", c as i32));
+            prev = n;
+        }
+        ir_c.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        let mut mod_c = parse(&context, &ir_c);
+        util::set_native_test_target(&mod_c);
+        let mut counts_c = Counts::default();
+        let n_c = transform(
+            &context,
+            &mut mod_c,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts_c),
+        )
+        .unwrap();
+        assert_eq!(n_c, TIER3_FUNCTION_LIMIT);
+        assert_eq!(counts_c.skip_reasons.get("function_budget"), Some(&4));
+        assert_eq!(
+            transform(&context, &mut mod_c, &mut StdRng::seed_from_u64(43), None).unwrap(),
+            0
+        );
+
+        // Case D: 8 functions x 20 Tier-3 constants (160 total) strictly obey MODULE_LIMIT (128)
+        // with fair round-robin distribution (no function starved).
+        let mut ir_d = String::new();
+        for f in 0..8u32 {
+            ir_d.push_str(&format!("define i32 @fn_{f}(i32 %x) {{\nentry:\n"));
+            let mut prev = "%x".to_owned();
+            for i in 0..20u32 {
+                let c = 0x2468_ace1u32
+                    .wrapping_add(f.wrapping_mul(0x0103_0507))
+                    .wrapping_add(i.wrapping_mul(0x1123_3547));
+                assert_eq!(literal_priority(32, u64::from(c), false).0, 3);
+                let n = format!("%v{i}");
+                ir_d.push_str(&format!("  {n} = xor i32 {prev}, {}\n", c as i32));
+                prev = n;
+            }
+            ir_d.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        }
+        let mut mod_d = parse(&context, &ir_d);
+        util::set_native_test_target(&mod_d);
+        let mut counts_d = Counts::default();
+        let n_d = transform(
+            &context,
+            &mut mod_d,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts_d),
+        )
+        .unwrap();
+        assert_eq!(n_d, MODULE_LIMIT);
+        assert_eq!(counts_d.skip_reasons.get("module_budget"), Some(&32));
+        for f in 0..8u32 {
+            let func = mod_d.get_function(&format!("fn_{f}")).unwrap();
+            let got = retained(func, marker);
+            assert!(
+                got == 16,
+                "fn_{f} should get fair round-robin share of MODULE_LIMIT, got {got}"
+            );
+        }
+
+        // Case E: Synthetic indirect-branch/switch/call markers (`lyra.ib.index`,
+        // `lyra.ib.switch.index`, `lyra.ic.index`) are tier-1 synthetic and must
+        // not crowd out genuine Tier-3 user constants even beyond FUNCTION_LIMIT.
+        let mut ir_e =
+            String::from("define i32 @ib_ic_synthetic_priority(i32 %x, ptr %slot) {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        for i in 0..10u32 {
+            let k = 0x41a9_2731u32.wrapping_add(i.wrapping_mul(0x1357_2469));
+            let n = format!("%syn{i}");
+            let md = match i % 3 {
+                0 => "!lyra.ib.index !0",
+                1 => "!lyra.ib.switch.index !0",
+                _ => "!lyra.ic.index !0",
+            };
+            ir_e.push_str(&format!("  {n} = xor i32 {prev}, {}, {md}\n", k as i32));
+            prev = n;
+        }
+        ir_e.push_str("  store i32 -933333839, ptr %slot, align 4\n");
+        ir_e.push_str(&format!("  ret i32 {prev}\n}}\n!0 = !{{}}\n"));
+        let mut mod_e = parse(&context, &ir_e);
+        util::set_native_test_target(&mod_e);
+        let n_e = transform(&context, &mut mod_e, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(n_e, FUNCTION_LIMIT);
+        let printed_e = mod_e.print_to_string().to_string();
+        assert!(
+            !printed_e.contains("store i32 -933333839"),
+            "genuine user secret must outrank lyra.ib/ib.switch/ic synthetic masks:\n{printed_e}"
+        );
     }
 }

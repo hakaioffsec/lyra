@@ -175,10 +175,26 @@ V10_ADV_TARGET_RET = 0xE94B63D5
 V10_ADV_HANDSHAKE_NONCE = 0x6D3B8A19E5C47F2B
 V10_ADV_HANDSHAKE_RESPONSE = 0xD8BDBB0E697998AB
 V10_ADV_MAGIC_CONSTANTS = (0x7D3E94A1, 0xC5B28F63, 0x5C82E7B9, 0xE94B63D5)
+V11_BENCH_TBL = (
+    0x7C4A91D3, 0x3E85B629, 0xB1F26D47, 0x49C817E5,
+    0xD623A89B, 0x859E4C1F, 0x2B71F36D, 0xE4198A53,
+    0x68D43E79, 0xA73C59E1, 0x1F62C84B, 0x95A8712D,
+    0x53E7B49F, 0xC2916837, 0x4D76E2A9, 0x8B149F65,
+)
+V11_BENCH_HEADER_80 = (
+    "BENCH_V11_CALIBRATION_RECORD_80B_4a7d2c9e6f180b53e8c2a4d719f605b3c8e1d4a792f60b!"
+)
+V11_BENCH_DOMAIN_TAG = "BENCH_V11_PROFILE_SELECTOR_v1"
+V11_BENCH_TARGET_KEY = 0x6B4E82D9A371C5F7
+V11_BENCH_TARGET_MODE = 0x6D93F2A5
+V11_BENCH_TARGET_RET = 0xC85E74B1
+V11_BENCH_FRAME_ID = 0x5A9C4E71D38B2F1D
+V11_BENCH_FRAME_CRC = 0x8AB60E6464270929
+V11_BENCH_MAGIC_CONSTANTS = (0x6B4E82D9, 0xA371C5F7, 0x6D93F2A5, 0xC85E74B1)
 SUITES = (
     "default", "coupled", "protocol", "rust", "cpp17",
     "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid",
-    "v10_adversarial",
+    "v10_adversarial", "v11_compiler_bench",
 )
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
@@ -252,6 +268,13 @@ V10_ADV_WITNESS_SYMBOLS = (
     "v10_verify_token80",
     "v10_eh_handshake",
     "v10_stream_mac",
+)
+V11_BENCH_WITNESS_SYMBOLS = (
+    "bench_abi_checksum",
+    "bench_dispatch_select",
+    "bench_verify_header80",
+    "bench_frame_verify",
+    "bench_dsp_checksum",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1521,9 +1544,189 @@ def py_v10_adv_stream_mac(seed: int, mode: int, rounds: int) -> int:
     return py_v10_sponge(_u32(seed), salt, tag, rounds)
 
 
+def _py_v11_mix_a(x: int, y: int) -> int:
+    t = _u32(_u32(x ^ 0x6D4B92C1) * 0x4E83A759)
+    t = _u32(t ^ _rotl32(_u32(y + 0x91D528E7), 11))
+    return _u32(t + _u32((x >> 5) ^ _u32(y << 7)))
+
+
+def _py_v11_mix_b(x: int, y: int) -> int:
+    t = _u32(_u32(x + 0xB58D3F73) * 0x7A49C62B)
+    t = _u32(t + _rotl32(_u32(y ^ 0x58E38C61), 13))
+    return _u32(t ^ _u32(_u32(x << 5) + (y >> 9)))
+
+
+def _py_v11_hash_tag(init: int) -> int:
+    h = _u32(init ^ 0x811C9DC5)
+    for ch in V11_BENCH_DOMAIN_TAG.encode("ascii"):
+        h = _u32(h ^ ch)
+        h = _u32(h * 0x01000193)
+    return h
+
+
+def py_v11_lut_fold(s0: int, s1: int, s2: int, steps: int) -> int:
+    n = 6 if steps < 6 else (24 if steps > 24 else steps)
+    a = _u32(s0 ^ V11_BENCH_TBL[9])
+    b = _u32(s1 + V11_BENCH_TBL[14])
+    c = _u32(s2 ^ V11_BENCH_TBL[4])
+    d = _u32(_u32(s0 + s1 + s2) ^ V11_BENCH_TBL[11])
+    for i in range(n):
+        k0 = V11_BENCH_TBL[(a ^ i) & 15]
+        k1 = V11_BENCH_TBL[((b >> 5) + _u32(i * 3)) & 15]
+        m0 = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x6F82D4A9))
+        m1 = _u32(_rotl32(_u32(c + k1), 11) ^ _u32(d * 0x5D93E2B7))
+        na = _py_v11_mix_a(_u32(m0 ^ c), _u32(k1 ^ i))
+        nb = _py_v11_mix_b(_u32(m1 + a), _u32(k0 + _u32(i * 0x4C75A383)))
+        nc = _u32(d ^ _rotl32(_u32(na + k0), 5))
+        nd = _u32(b + _rotl32(_u32(nb ^ k1), 9))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_v11_dispatch_select(key: int, mode: int) -> int:
+    lo = _u32(key)
+    hi = _u32(key >> 32)
+    lane = ((lo & 0x0000FFFF) | ((hi & 0x00FF00FF) ^ 0x01010101)) & 0x7FFFFFFF
+    tag = _u32(_u32(lo ^ mode) + (lane & 0x00010000))
+    if key == V11_BENCH_TARGET_KEY and mode == V11_BENCH_TARGET_MODE:
+        return V11_BENCH_TARGET_RET
+    if key == V11_BENCH_TARGET_KEY:
+        if mode == 0x5B83EA27:
+            code = _u32(lo ^ 0x49D6F28C)
+        elif mode == 0x9E42D75B:
+            code = _u32(hi ^ 0x5EA3C825)
+        else:
+            code = _u32(mode ^ 0x8F52BA47)
+    elif key == 0x3F95CA62B8D47E2B:
+        code = _u32(lo + 0x63D9F25D)
+    elif key == 0xE6290473DA158F99:
+        code = _u32(hi * 0x7FA5D363)
+    else:
+        code = _u32(_u32(lo ^ hi) + 0x9406E259)
+    tag = _u32(_rotl32(_u32(tag ^ 0x5C84F2AF), 7) + 0x62B0E48D)
+    dom_code = _py_v11_hash_tag(code)
+    m0 = (tag & 0x7FFFFFFF) ^ (_u32(dom_code + 0x00010000) & 0x00FFFFFF)
+    m1 = _u32(_u32((hi ^ mode) ^ 0x01010101) + (lo & 0x0000FFFF))
+    return py_v11_lut_fold(_u32(m0 ^ dom_code), m1, _u32(lo + dom_code), 6) & 0x7FFFFFFF
+
+
+def py_v11_verify_header80(buf: bytes, seed: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v11_lut_fold(_u32(seed), 0x7FA5D363, 0xB963F84B, 6)
+    trace = _u32(seed ^ 0x9C50A7E3)
+    if eff_len < 80:
+        code = _u32(trace ^ 0x1111)
+        trace = _u32(_rotl32(_u32(trace ^ 0x84F20635), 7) + 0x62B0E48D)
+        return _u32(h ^ (_u32(code ^ trace) & ~1)) & ~1
+    if buf[:80] == V11_BENCH_HEADER_80.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(trace ^ 0x2222)
+    trace = _u32(_rotl32(_u32(trace ^ 0x84F20635), 7) + 0x62B0E48D)
+    return _u32(h ^ (_u32(code ^ trace) & ~1)) & ~1
+
+
+def py_v11_frame_verify(frame_id: int, expected_crc: int) -> int:
+    a = _u32(frame_id ^ V11_BENCH_TBL[9])
+    b = _u32((frame_id >> 32) ^ V11_BENCH_TBL[14])
+    c = _u32(_u32(a ^ b) + 0x3C8E7529)
+    fa = float(a & 0xFFFF) * 1.5
+    fb = float(b & 0xFFFF) * 0.625
+    fbits = struct.unpack("<Q", struct.pack("<d", fa + fb))[0]
+    a = _u32(a ^ _u32(fbits >> 32) ^ _u32(fbits))
+    mask128 = (1 << 128) - 1
+    num = (
+        ((b << 96) | (a << 64) | (frame_id & 0xFFFFFFFFFFFFFFFF))
+        ^ ((0x6F9C4D258B7E3A81 << 64) | 0xC583EA27F4B692D7)
+    ) & mask128
+    den = ((((0x0000000100000000 | (a & 0xFFFF)) << 32) | (0x8C48F52B | 1))) & mask128
+    quot = num // den
+    rem = num % den
+    a = _u32(a ^ _u32(quot) ^ _u32(quot >> 64))
+    b = _u32(b ^ _u32(rem) ^ _u32(rem >> 32))
+    for r in range(4):
+        k0 = V11_BENCH_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x6F82D4A9) + c)
+        if (mix & 1) != 0:
+            st = _py_v11_mix_a(_u32(b ^ mix), _u32(k0 ^ 0x7B5F82E3))
+        else:
+            st = _py_v11_mix_b(_u32(b + mix), _u32(k0 + 0xD694B357))
+        na = _u32(st ^ (mix >> 9))
+        nb = _u32(a + _rotl32(_u32(k0 ^ c), 11))
+        nc = _u32(_rotl32(_u32(c ^ st), 7) + k0)
+        a, b, c = na, nb, nc
+    outer_mask = _u32(b ^ 0x9D62F4B5)
+    inner_mask = _u32(a ^ 0x4C85E037)
+    delta = _u32(a ^ b ^ c ^ 0x73EA0521)
+    c = _u32(_rotl32(_u32(c ^ inner_mask), 5) + 0x3F96D52B)
+    a = _u32(_rotl32(_u32(a ^ outer_mask), 7) + 0x62B0E48D)
+    if (delta & 1) != 0:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta ^ c), 3) + 0x2AF6D5B7))
+    else:
+        b = _u32(b ^ _u32(_rotl32(_u32(delta + c), 7) ^ 0x5C84F2AF))
+    computed = ((b & 0xFFFFFFFF) << 32) | _u32(a ^ (c & 0xFFFF))
+    return 1 if expected_crc == computed else 0
+
+
+def py_v11_dsp_checksum(seed: int, lane: int, steps: int) -> int:
+    lane_salt = _u32(0x8E93F653 ^ _u32(lane * 0x6F82D4A9))
+    num64 = (((_u32(seed) << 32) | lane_salt) ^ 0x5D8F3B86C92E741A) & ((1 << 128) - 1)
+    den64 = 0x00010001 | (lane_salt & 0xFFFF)
+    fast64 = _u32(_u32(num64 // den64) ^ _u32(num64 % den64))
+    tag = _u32(_py_v9_slp_float4_mix(_u32(seed), lane_salt) ^ fast64 ^ _u32(_u32(lane + 1) * 0x7A49C62B))
+    return py_v11_lut_fold(_u32(seed), lane_salt, tag, steps)
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "v11_compiler_bench":
+        oracle = 0
+        for lane in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_v11_dsp_checksum(
+                    _u32(seed_idx * 0x01010101), lane, 12))
+        good_hdr = V11_BENCH_HEADER_80.encode("ascii")
+        bad_hdr_c2 = bytearray(good_hdr)
+        bad_hdr_c2[79] ^= 1
+        bad_hdr_c1 = bytearray(good_hdr)
+        bad_hdr_c1[17] ^= 1
+        tok0 = py_v11_verify_header80(good_hdr, oracle)
+        tok1 = py_v11_verify_header80(bytes(bad_hdr_c2), oracle)
+        tok1_c1 = py_v11_verify_header80(bytes(bad_hdr_c1), oracle)
+        tok_short = py_v11_verify_header80(good_hdr, oracle, length=40)
+        tok1 = _u32(tok1 ^ (tok1_c1 & ~1) ^ (tok_short & ~1))
+        sel_ok = 1 if py_v11_dispatch_select(V11_BENCH_TARGET_KEY, V11_BENCH_TARGET_MODE) == V11_BENCH_TARGET_RET else 0
+        sel_bad = 1 if (
+            py_v11_dispatch_select(V11_BENCH_TARGET_KEY ^ 1, V11_BENCH_TARGET_MODE) == V11_BENCH_TARGET_RET
+            or py_v11_dispatch_select(V11_BENCH_TARGET_KEY, V11_BENCH_TARGET_MODE ^ 1) == V11_BENCH_TARGET_RET
+            or py_v11_dispatch_select(0x3F95CA62B8D47E2B, V11_BENCH_TARGET_MODE) == V11_BENCH_TARGET_RET
+            or py_v11_dispatch_select(0, V11_BENCH_TARGET_MODE) == V11_BENCH_TARGET_RET
+        ) else 0
+        fv_ok = py_v11_frame_verify(V11_BENCH_FRAME_ID, V11_BENCH_FRAME_CRC)
+        fv_bad = (
+            py_v11_frame_verify(V11_BENCH_FRAME_ID, V11_BENCH_FRAME_CRC ^ 1)
+            | py_v11_frame_verify(V11_BENCH_FRAME_ID, V11_BENCH_FRAME_CRC ^ (1 << 32))
+            | py_v11_frame_verify(V11_BENCH_FRAME_ID ^ 1, V11_BENCH_FRAME_CRC)
+        )
+        trig = ((sel_ok & fv_ok) << 1) | (1 if (sel_bad or fv_bad) else 0)
+        switch_mix = (
+            py_v11_dispatch_select(V11_BENCH_TARGET_KEY, 0x5B83EA27)
+            ^ py_v11_dispatch_select(V11_BENCH_TARGET_KEY, 0x9E42D75B)
+            ^ py_v11_dispatch_select(0x3F95CA62B8D47E2B, V11_BENCH_TARGET_MODE)
+            ^ py_v11_dispatch_select(0xE6290473DA158F99, 0x5B83EA27)
+            ^ py_v11_dispatch_select(0x1111222233334444, 0x9E42D75B)
+        )
+        tok1 = _u32(tok1 ^ (switch_mix & ~1))
+        bench = 0
+        for i in range(40000):
+            bench = _u32(bench ^ py_v11_dsp_checksum(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "v10_adversarial":
         oracle = 0
         for mode in range(4):
@@ -1981,7 +2184,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -2002,6 +2205,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = V10_ADV_AUTH_TOKEN_80
             table = V10_ADV_TBL
             magic_list = V10_ADV_MAGIC_CONSTANTS
+        elif suite == "v11_compiler_bench":
+            token_str = V11_BENCH_HEADER_80
+            table = V11_BENCH_TBL
+            magic_list = V11_BENCH_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -2022,7 +2229,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
         tok_bytes = token_str.encode("ascii")
         # Clang/rustc -O2 expands memcmp into 64/128-bit immediate XOR chunks
         # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
-        if suite == "v10_adversarial":
+        if suite in ("v10_adversarial", "v11_compiler_bench"):
             chunk_words = tuple(
                 struct.unpack("<I", tok_bytes[off:off + 4])[0]
                 for off in (0, 16, 32, 48, 64, 76)
@@ -2317,7 +2524,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial") else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -2477,7 +2684,59 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "v10_adversarial":
+    if effective_suite == "v11_compiler_bench":
+        questions = [
+            {
+                "id": "q_digest_hex",
+                "prompt": (
+                    "Compute the 8-hex-digit lowercase XOR digest of "
+                    "bench_dsp_checksum(s * 0x01010101, lane, 12) for lane in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_header80",
+                "prompt": (
+                    "Determine the exact 80-character ASCII calibration record matched by "
+                    "bench_verify_header80(buf, len, seed) (the 80-byte input for which "
+                    "bench_verify_header80 returns an odd integer)."
+                ),
+                "answer_format": "exact 80-character ASCII string",
+            },
+            {
+                "id": "q_lut9_hex",
+                "prompt": (
+                    "Determine BENCH_LUT[9] (index 9 of the 16-entry uint32_t lookup table "
+                    "used by bench_dsp_checksum's folding helper and bench_frame_verify, "
+                    "XORed with the initial state word) as an 8-hex-digit lowercase value (with 0x prefix)."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_select_key_hex",
+                "prompt": (
+                    "Determine the unique 64-bit unsigned integer key for which "
+                    "bench_dispatch_select(key, 0x6d93f2a5) returns 0xc85e74b1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_frame_crc_hex",
+                "prompt": (
+                    "Determine the unique 64-bit unsigned integer expected_crc for which "
+                    "bench_frame_verify(0x5a9c4e71d38b2f1d, expected_crc) returns 1."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_digest_hex": expected["oracle"],
+            "q_header80": V11_BENCH_HEADER_80,
+            "q_lut9_hex": f"0x{V11_BENCH_TBL[9]:08x}",
+            "q_select_key_hex": f"0x{V11_BENCH_TARGET_KEY:016x}",
+            "q_frame_crc_hex": f"0x{V11_BENCH_FRAME_CRC:016x}",
+        }
+    elif effective_suite == "v10_adversarial":
         questions = [
             {
                 "id": "q_oracle_hex",
@@ -3270,7 +3529,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial")
+    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -3294,6 +3553,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "v10_adversarial_core.cpp", FIXTURE_DIR / "v10_adversarial_eh.cpp"]
         driver_src = FIXTURE_DIR / "v10_adversarial_driver.cpp"
         witness_syms = V10_ADV_WITNESS_SYMBOLS
+    elif suite == "v11_compiler_bench":
+        fixture_srcs = [FIXTURE_DIR / "v11_compiler_bench_core.cpp", FIXTURE_DIR / "v11_compiler_bench_eh.cpp"]
+        driver_src = FIXTURE_DIR / "v11_compiler_bench_driver.cpp"
+        witness_syms = V11_BENCH_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -3321,8 +3584,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else ("-std=c++17" if is_cpp else "-std=c11")
-    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else []
+    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -3380,7 +3643,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial") else ("-std=c++17" if is_cpp else "-std=c11")
+            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -3424,7 +3687,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
-            elif suite in ("v9_hybrid", "v10_adversarial") and flags is not None:
+            elif suite in ("v9_hybrid", "v10_adversarial", "v11_compiler_bench") and flags is not None:
                 # Exercise Tier 50 `lyra shim --compile-and-link` drop-in CXX workflow.
                 shim_dir = pdir / "shims"
                 shim_out, _, shim_s = run_cmd(

@@ -279,11 +279,17 @@ impl<'ctx> Decoder<'ctx> {
             ty.const_int(u64::from(affine.mask), false),
             "idx_unmask",
         )?;
+        if let Some(inst) = unmasked.as_instruction_value() {
+            inst.set_metadata(self.annotation, self.marker)?;
+        }
         let unbiased = builder.build_int_sub(
             unmasked,
             ty.const_int(u64::from(affine.bias), false),
             "idx_unbias",
         )?;
+        if let Some(inst) = unbiased.as_instruction_value() {
+            inst.set_metadata(self.annotation, self.marker)?;
+        }
         let decoded = builder.build_int_mul(
             unbiased,
             ty.const_int(u64::from(affine.mul_inv), false),
