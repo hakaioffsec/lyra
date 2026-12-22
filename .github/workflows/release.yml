@@ -40,6 +40,9 @@ jobs:
           - platform: windows-x86_64-msvc
             runner: windows-2022
             target: x86_64-pc-windows-msvc
+          - platform: windows-arm64-msvc
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     env:
       LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
     defaults:
@@ -257,7 +260,7 @@ jobs:
           )
 
           # Publish zero-dependency `lyra-macros` first, then `lyra-ir`.
-          # Native build/test/smoke verification already passed across all 4 platforms in `build`.
+          # Native build/test/smoke verification already passed across all 5 platforms in `build`.
           targets = [
               (macros_meta['package_name'], macros_meta['version'], ['--manifest-path', 'crates/lyra-macros/Cargo.toml'], False, False),
               (root_meta['package_name'], root_meta['version'], [], True, True),

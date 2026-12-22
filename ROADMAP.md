@@ -42,8 +42,8 @@ SEH (`invoke` unwinding to single- or multi-block terminal or acyclic chained
 allocas/arguments/constants).
 Extended/quad FP (`half`/`fp128`), variadic FP call arguments, wide/ABI/scalable
 SIMD vectors, variadic function definitions, `i128` external calls,
-multi-block/nested MSVC `catchpad`s, non-terminal `cleanupret`, and unsafe
-frame/ABI contracts remain excluded.
+nested MSVC funclets (`within %parent_pad`), non-alloca SSA capture into MSVC
+funclets, and unsafe frame/ABI contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
 requires `--vm-handler-diversify`).

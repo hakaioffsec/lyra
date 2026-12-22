@@ -1,6 +1,6 @@
 [package]
 name = "lyra-ir"
-version = "0.7.0"
+version = "0.8.0"
 authors = ["Lyra Contributors"]
 edition = "2021"
 license = "GPL-3.0-or-later"
@@ -53,6 +53,19 @@ pkg-fmt = "zip"
 [package.metadata.binstall.overrides.x86_64-pc-windows-gnullvm]
 pkg-url = "{ repo }/releases/download/v{ version }/lyra-v{ version }-x86_64-pc-windows-msvc{ archive-suffix }"
 bin-dir = "lyra-v{ version }-x86_64-pc-windows-msvc/bin/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lyra-v{ version }-aarch64-pc-windows-msvc{ archive-suffix }"
+bin-dir = "lyra-v{ version }-aarch64-pc-windows-msvc/bin/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-gnullvm]
+pkg-url = "{ repo }/releases/download/v{ version }/lyra-v{ version }-aarch64-pc-windows-msvc{ archive-suffix }"
+bin-dir = "lyra-v{ version }-aarch64-pc-windows-msvc/bin/{ bin }{ binary-ext }"
 pkg-fmt = "zip"
 
 [[bin]]

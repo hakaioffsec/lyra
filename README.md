@@ -16,13 +16,13 @@ Lyra uses two required LLVM 23.1.6 patches and refuses unpatched stock installat
 
 ### Prebuilt binaries
 
-Download the archive for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc` from [GitHub Releases](https://github.com/hakaioffsec/lyra/releases) and verify it against `SHA256SUMS.txt`, or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+Download the archive for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` from [GitHub Releases](https://github.com/hakaioffsec/lyra/releases) and verify it against `SHA256SUMS.txt`, or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
 cargo binstall lyra-ir
 ```
 
-Windows `x86_64-pc-windows-gnu` and `x86_64-pc-windows-gnullvm` hosts automatically receive the static-CRT (`/MT`) Windows x64 archive through `cargo-binstall` (with no MSVC runtime DLL dependency). Prebuilt Intel macOS (`x86_64-apple-darwin`) and static musl Linux host binaries are not published because GitHub retired Intel macOS runners and upstream LLVM does not ship static musl SDKs; see [docs/building.md](docs/building.md) to build from source or [docs/cross-compiling.md](docs/cross-compiling.md) to target musl or Windows GNU via cross-compilation.
+Windows `x86_64-pc-windows-{gnu,gnullvm}` and `aarch64-pc-windows-{gnu,gnullvm}` hosts automatically receive the matching static-CRT (`/MT`) Windows archive through `cargo-binstall` (with no MSVC runtime DLL dependency). Prebuilt Intel macOS (`x86_64-apple-darwin`) and static musl Linux host binaries are not published because GitHub retired Intel macOS runners and upstream LLVM does not ship static musl SDKs; see [docs/building.md](docs/building.md) to build from source or [docs/cross-compiling.md](docs/cross-compiling.md) to target musl or Windows GNU via cross-compilation.
 
 Each archive bundles `lyra`, `lyra_linker`, and `lyra_wrapper` together in `bin/` alongside `include/lyra.h`, `scripts/build_llvm.py`, and `patches/` so you can use C/C++ annotations and prepare your local LLVM 23.1.6 SDK without cloning the repository.
 
@@ -176,7 +176,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 
 ## Platform support and verification
 
-Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64** (including static `aarch64-unknown-linux-musl` Rust/C smoke), **macOS ARM64**, and **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT Rust executable & `cdylib` smoke and `gnullvm` UCRT / `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, `lyra cmake`, and `lyra compile-commands` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
+Native CI qualifies **Linux x86-64** (including static `x86_64-unknown-linux-musl` Rust/C smoke), **Linux ARM64** (including static `aarch64-unknown-linux-musl` Rust/C smoke), **macOS ARM64**, **Windows x86-64 MSVC** (plus CI-enforced Windows `gnullvm` UCRT Rust executable & `cdylib` smoke and `gnullvm` UCRT / `gnu` MSVCRT Clang/PCH/wide-string C/C++ suites via pinned LLVM-MinGW 23.1.6), and **Windows ARM64 MSVC** (`aarch64-pc-windows-msvc`). Pinned Rust `dylib`, multi-TU Clang/LLD full-LTO, `lyra cmake`, `lyra shim`, and `lyra compile-commands` builds are qualified with `balanced`, `balanced-vm`, and `vm-hardened`.
 
 Run the test and smoke suite locally from a checkout:
 

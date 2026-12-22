@@ -150,6 +150,12 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("catchswitch", notes_v07)
         self.assertIn("v9_hybrid", notes_v07)
         self.assertIn("SHA256SUMS.txt", notes_v07)
+        notes_v08 = pr.extract_release_notes("v0.8.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("@__lyra_vm_write_", notes_v08)
+        self.assertIn("aarch64-pc-windows-msvc", notes_v08)
+        self.assertIn("standalone_table_getter", notes_v08)
+        self.assertIn("v10_adversarial", notes_v08)
+        self.assertIn("SHA256SUMS.txt", notes_v08)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
