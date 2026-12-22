@@ -2,12 +2,120 @@
 
 All notable changes to Lyra are documented here. Claims reflect measured
 behavior on qualified native Linux x86-64 (including static `x86_64` musl smoke),
-Linux ARM64 (including static `aarch64` musl smoke), macOS ARM64, and Windows
-x86-64 MSVC targets (plus CI-enforced Windows `gnullvm` UCRT Rust executable
-and `cdylib` smoke and Windows GNU MSVCRT/UCRT Clang C/C++ suites); see [AGENTS.md](AGENTS.md)
-and [ROADMAP.md](ROADMAP.md) for supported subsets and evidence limits.
+Linux ARM64 (including static `aarch64` musl smoke), macOS ARM64, Windows
+x86-64 MSVC (plus CI-enforced Windows `gnullvm` UCRT Rust executable and `cdylib`
+smoke and Windows GNU MSVCRT/UCRT Clang C/C++ suites), and Windows ARM64 MSVC;
+see [AGENTS.md](AGENTS.md) and [ROADMAP.md](ROADMAP.md) for supported subsets
+and evidence limits.
 
 ## Unreleased
+
+## v0.8.0 (2026-12-22)
+
+### VM Resistance-to-Cost Round 2 & Multi-Block Windows MSVC EH Parity
+- **Shared cold-path VM write/tag helpers & `ConstantFP` pooling (`src/obfuscator/virtualization.cpp`):**
+  Outlines non-loop bijective register writes (`@__lyra_vm_write_{8,16,32,64}`)
+  and cold `TagCell` integrity folds (`@__lyra_vm_tag_{8,16,32,64}`) to shared
+  per-module `internal fastcc` helpers (renamed by `--opaque-symbols`) while
+  keeping hot-loop handlers inline, and collapses duplicate blinded
+  `ConstantFP` entries into a single per-function constant pool. Also raises
+  loop-resident `SuperDag` fusion to `<= 3` live outputs so multi-accumulator
+  loops fuse cleanly without extra bytecode dispatches. Cuts VM `.text` size a
+  further **`-2.7%` to `-6.3%`** (`-4.2%` to `-8.6%` instructions) across held-out
+  suites (`multitu`, `cpp20_eh`, `coupled`, `protocol`) with flat runtime.
+- **Full multi-block & chained Windows MSVC EH VM parity (`src/obfuscator/virtualization.cpp`):**
+  Extends `EhMode::MsvcEH` under `--vm-opaque-dispatch` from single-block pads
+  to arbitrary multi-block `catchpad`/`cleanuppad` regions with internal control
+  flow and acyclic chained `cleanupret`/`catchswitch` unwind chains (still
+  failing closed on nested `within %parent_pad` funclets and non-alloca SSA
+  capture into funclets).
+
+### Adversarial `--arg-encode` Hardening, Full EH-Aware Non-VM Passes & 128-Byte `@__lyra_pf_memeq`
+- **Rotated shift-quadratic `--arg-encode` with shared opaque-zero key blinding (`src/obfuscator/arg_encode.cpp`):**
+  Directly addresses a high-budget v0.7.0 adversarial stress-test recovery of a
+  standalone non-VM table getter (`v9_tbl_at`). Upgrades `--arg-encode` and
+  `--arg-pack` from 1-round linear affine to a lean 4-key / 3-multiply rotated
+  shift-quadratic bijection (`t1 = (x * M1) ^ K1 -> t2 = t1 ^ ((t1^2 * C1) << (W/2)) -> rotl(t2, R) ^ K2`)
+  with shared per-call-site / per-callee-entry opaque-zero key blinding
+  (`(Enc + Zero) ^ XMask`, zero per-key extra barriers) across both VM and
+  non-VM boundaries, respecting `colorEHFunclets` entry-color filtering on
+  Windows MSVC EH callers.
+- **EH-aware unlocking across remaining non-VM passes (`src/obfuscator/*`, `src/ir.rs`):**
+  Unlocks Itanium (`landingpad`) and Windows MSVC (`catchswitch`/`catchpad`/`cleanuppad`
+  entry-color) EH support for `--indirect-branch` (branches and bounded switches),
+  `--block-duplicate` (including pure scalar barrier recognition), and
+  `--string-lazy` (falling back to eager constructor decryption for funclet-only
+  uses); unlocks unused personalities and bounded Itanium EH (`invoke`,
+  PHI-free `landingpad`, `llvm.eh.typeid.for`, `resume`) for
+  `--control-flow-flatten` (`--flatten-keyed`, `--flatten-distributed`) via
+  normal-edge continuation trampolines while keeping Windows MSVC funclets
+  fail-closed. Marks synthetic flattening (`!lyra.flatten`) and indirect-branch
+  (`!lyra.ib.index`) constants as tier-1 synthetic so genuine tier-3 user
+  secrets always keep priority in `--constant-blind` and MBA.
+- **Chained `57..=128`-byte `@__lyra_pf_memeq` (`src/obfuscator/point_function.cpp`, `src/obfuscator/constant_blinding.rs`):**
+  Broadens zero-plaintext RSA-512 constant byte-slice equality folding from
+  `4..=56` bytes up to `128` bytes by chaining 2–3 balanced `28..=56`-byte
+  RSA-512 checks with independent moduli/targets (branchlessly ANDed) across
+  `memcmp`/`bcmp` (including MSVC `freeze`/`sext`/`zext` shapes), single-block
+  local byte-equality helpers, and inline constant-byte trees, erasing dead
+  `57..=128`-byte secret globals.
+
+### Multi-Target `lyra cargo`, `lyra inspect` Diagnostics & Native Windows ARM64 Qualification
+- **Multi-target & `--test` harness `lyra cargo` (`src/cargo_cmd.rs`, `src/bin/lyra_wrapper.rs`, `src/bin/lyra_linker.rs`):**
+  Adds full `--bins`, `--examples`, `--tests`, `--test NAME`, `--benches`,
+  `--bench NAME`, and `--all-targets` selection (automatically pairing package
+  libraries alongside binaries/tests/examples/benches), fixes `rustc --test`
+  harness interception, and keys multi-unit staging files (`.obf.ll`, `.obf.o`,
+  `.link-codegen.stdout`, Windows `.rsp`) by `{crate}{extra}` so parallel
+  multi-target builds never overwrite each other.
+- **Enhanced `lyra inspect` diagnostics (`src/inspect.rs`):**
+  Adds per-function `eh_kind` (`none`/`itanium`/`windows-msvc`/`unsupported`),
+  tier-3 `high_entropy_constants` counts, coarse `estimated_vm_text_kb`, and
+  `standalone_table_getter` advisories flagging small `noinline` constant-array
+  helpers that block `--array-encode-indexed` consumer fusion and expose
+  callable oracles.
+- **Native Windows ARM64 (`aarch64-pc-windows-msvc`) 5th release platform:**
+  Qualifies native Windows ARM64 on GitHub's `windows-11-arm` runner across the
+  full CI matrix (488/488 Rust unit tests, 194/194 Python unit tests,
+  1,673/1,673 core smoke tests, and 52/52 full-LTO tests), enables Windows
+  ARM64 import obfuscation (`src/obfuscator/import_obfuscation.cpp`, rejecting
+  `arm64ec`), adds `aarch64-pc-windows-msvc` prebuilt `.zip` archives and
+  `cargo-binstall` overrides (including `aarch64-pc-windows-gnu`/`gnullvm`),
+  and keeps both schema-4 LLVM 23.1.6 patches active (upstream PRs
+  `llvm/llvm-project#246408` and `#250885` remain open).
+
+### Held-Out Suite v10 Evaluation, Corpus Benchmarks & Evidence Limits
+- **Held-Out Suite v10 (`v10_adversarial`) static, x86-64, and blinded evaluation:**
+  Fresh 2-TU C++20 witness compiled through `lyra shim --compile-and-link` with
+  `include/lyra.h` annotations covering Tier 52–53 capabilities (`0/1` strings,
+  `hidden` SBOX, `1/4` magic, `0` `standalone_table_getter` advisories, exact
+  oracle parity on ARM64 Mach-O and static cross-arch x86-64 verification).
+  On isolated Mach-O ARM64 `.dylib` + Ghidra 12.2 `decompiled.c` (`<= 32` calls
+  / `360s`, `thinking=medium`, seed 42), completed non-aborted RE secret
+  recovery dropped from **`11/12` (`91.7%`)** on `plain` to **`1/8` (`12.5%`)**
+  on `annotations-only` (`openai-codex/gpt-6.3-astra` lifted the non-VM
+  `--array-encode-indexed` keystream in `v10_sponge` from Ghidra C) and
+  **`0/8` (`0.0%`)** on `annotations-hardened` once `v10_sponge` was
+  virtualized (with `gpt-6-luna` showing zero refusal text across all 3
+  variants and dropping from `3/4` RE on `plain` to `0/4` on both obfuscated
+  variants).
+- **v0.8.0 real-world & fixture corpus benchmarks (macOS ARM64, 7-run medians, seed 42):**
+  `sqlite3 3.49.2` via `lyra shim --compile-and-link`: v0.8.0 outperforms v0.7.0
+  across all 3 presets (`plain` `3.37 ms` -> `balanced` `3.56 ms` [`1.06x`],
+  `balanced-vm` `3.60 ms` [`1.07x`], `vm-hardened` `3.27 ms` [`0.97x`]);
+  `fmt 12.2.1` C++20 EH via `lyra cmake`: `plain` `0.88 ms` -> `balanced`
+  `0.87 ms` (`0.99x`), `balanced-vm` `1.00 ms` (`1.14x`), `vm-hardened`
+  `0.80 ms` (`0.91x`); plus `tests/test_project` and `tests/clang_project`.
+- **Evidence limits:** Non-VM `--array-encode-indexed` consumers can still have
+  their keystream lifted from Ghidra C by frontier models (`v10_sponge` under
+  `annotations-only`); virtualizing the table consumer closed that recovery.
+  Provider `cyber_policy` / `Refusal (cyber)` interruptions (`gpt-6.2-sol` on
+  obfuscated variants, `claude-opus-5-6` and `claude-sonnet-5-6` across all 3
+  variants including `plain`) and `gpt-6.3-astra`'s partial policy-refusal text
+  on `q_token80`/`q_cmd_tag_hex`/`q_dynamic_hex` are disclosed transparently
+  and excluded from obfuscation-resistance claims. Blinded LLM evaluation is
+  scoped to macOS ARM64 Mach-O within 32 calls / 360s; Windows MSVC EH
+  flattening and nested MSVC funclets remain unsupported and fail closed.
 
 ## v0.7.0 (2026-12-21)
 
