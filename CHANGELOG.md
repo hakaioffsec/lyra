@@ -7,6 +7,15 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Added
+
+- **Caller-indexed table advisories (`lyra inspect`)**: added `caller_indexed_table_consumer` warnings flagging non-VM functions that dynamically index local constant arrays behind externally reachable entry points (while tightening `standalone_table_getter` to loop-free getters only)
+
+### Changed
+
+- **Deferred-recombination split-share table fusion (`--array-encode-indexed`)**: added Kogge-Stone 2-share arithmetic-to-Boolean (`A2B`) conversion for 2-stage `Add/Sub -> [rotl/shift] -> Xor`, associative 2-stage `Add/Sub -> Add/Sub`, 2-stage `Xor -> [rotl/shift] -> Xor`, and per-user share refreshing on multi-user table loads so plaintext and intermediate table sums stay split across dynamic traces
+- **Cross-parameter & return context entanglement (`--arg-encode`, `--arg-pack`)**: coupled sibling scalar parameters and return values to a frozen encoded anchor parameter via a nonlinear shift-quadratic mask (reusing existing per-site/per-entry opaque zeros with zero extra inline-asm barriers) so callees cannot be micro-emulated independently of caller context
+
 ## v0.9.0 (2026-12-22)
 
 ### Added

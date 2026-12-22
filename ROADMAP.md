@@ -4639,6 +4639,49 @@ establishes source-reuse clearance for external files.
     `bench_lut_fold` in ELF. Corpus runtime measurements establish overhead
     bounds (including hot-loop parser overhead on `serde_json` and the value of
     `--vm-skip-loops`), not universal resistance.
+- **Shipped Tier 60 (Anti-Micro-Emulation Deferred Split-Share Table Fusion,
+  Cross-Boundary `--arg-encode` Context Entanglement & `lyra inspect` Table
+  Exposure Advisories):**
+  - *Deferred-recombination 2-stage split-share fusion & per-user share
+    refreshing (`src/obfuscator/array_encoding.cpp`,
+    `src/obfuscator/array_encoding.rs`):*
+    - Adds `emitMaskedA2B2` (exact parallel-prefix Kogge-Stone 2-share
+      arithmetic-to-Boolean conversion with fresh state-dependent masking across
+      `i8`/`i16`/`i32`/`i64`) so non-VM `Add/Sub -> [rotl/shift] -> Xor` chains
+      (such as `rotl32(c + k1, 11) ^ ...` and `rotl32(na + k0, 5) ^ ...`) stay
+      split without ever recombining the intermediate sum.
+    - Adds associative 2-stage `Add/Sub -> Add/Sub` fusion and 2-stage
+      `Xor -> [rotl/shift] -> Xor` fusion, plus `refreshSharesForUser`
+      re-masking on secondary users of multi-use table loads so no two consumer
+      sites expose correlated 3-share register tuples in a dynamic trace.
+  - *Cross-parameter & return context entanglement in `--arg-encode` /
+    `--arg-pack` (`src/obfuscator/arg_encode.cpp`,
+    `src/obfuscator/arg_encode.rs`):*
+    - Freezes an encoded anchor parameter (`PackedArg` if `--arg-pack` is
+      active, otherwise the first encoded scalar parameter) at every call site
+      (preserving exact LLVM `poison`/`undef` refinement semantics) and derives
+      a nonlinear shift-quadratic mask (`emitCrossMixMask`, reusing the
+      existing per-site/per-entry opaque zero with zero extra inline-asm
+      barriers) that entangles sibling encoded parameters and return values
+      across both non-VM and `lyra.vm` call boundaries, including recursive
+      callees and Windows MSVC EH callers.
+  - *`lyra inspect` `caller_indexed_table_consumer` advisories (`src/inspect.rs`):*
+    - Tightens `standalone_table_getter` to loop-free getters (`LoopKind::None`)
+      and adds `caller_indexed_table_consumer` warnings flagging non-VM
+      functions that dynamically index a local constant integer array behind an
+      externally reachable entry point (or loop-hot internal consumers called by
+      an exported wrapper, pinpointing `bench_lut_fold` in `v11_compiler_bench`
+      with zero false positives on the other 9 functions).
+  - *Measured A/B (`v11_compiler_bench`, macOS ARM64, seed 42, 5-run medians):*
+    - `annotations-only`: `84,464 -> 85,812 B (+1.6%)`, `0/1` strings, `hidden`
+      SBOX, **`0/4` magic**; `annotations-hardened`: `87,004 -> 88,984 B
+      (+2.3%)`, `0/1` strings, `hidden` SBOX, **`0/4` magic**.
+  - *Evidence limits:* Deferred split-share fusion and cross-boundary context
+    entanglement raise dynamic micro-emulation cost on non-VM table consumers,
+    but an exported function that exposes an unconstrained index into a native
+    table can still be probed via full-function black-box/white-box tracing;
+    `lyra inspect` therefore advises virtualizing (`#[lyra::vm]` / `LYRA_VM`) or
+    hiding sensitive table consumers behind internal context-entangled callers.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

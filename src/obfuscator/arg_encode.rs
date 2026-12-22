@@ -612,4 +612,101 @@ mod tests {
             .unwrap();
         assert!(obj.as_slice().len() > 64);
     }
+
+    #[test]
+    fn tier60_cross_param_and_return_entanglement_with_pack_recursion_and_poison_safety() {
+        let context = Context::create();
+        let ir = r#"
+            define internal i64 @packed_plus_extra(i32 noundef %a, i32 noundef %b, i64 %c, i32 %d) noinline {
+            entry:
+                %a64 = zext i32 %a to i64
+                %b64 = zext i32 %b to i64
+                %d64 = sext i32 %d to i64
+                %t0 = mul i64 %a64, 11400714819323198485
+                %t1 = xor i64 %t0, %b64
+                %t2 = add i64 %t1, %c
+                %out = xor i64 %t2, %d64
+                ret i64 %out
+            }
+
+            define internal i32 @multi_rec(i32 %n, i32 %acc) noinline {
+            entry:
+                %done = icmp eq i32 %n, 0
+                br i1 %done, label %base, label %step
+            base:
+                ret i32 %acc
+            step:
+                %nm1 = sub i32 %n, 1
+                %nacc = xor i32 %acc, %n
+                %nacc2 = add i32 %nacc, 37
+                %r = call i32 @multi_rec(i32 %nm1, i32 %nacc2)
+                ret i32 %r
+            }
+
+            define internal i32 @ignore_poison_first(i32 %unused_or_poison, i32 %live) noinline {
+            entry:
+                %r = add i32 %live, 12345
+                ret i32 %r
+            }
+
+            define i64 @driver(i32 noundef %a, i32 noundef %b, i64 %c, i32 %d) {
+            entry:
+                %p = call i64 @packed_plus_extra(i32 noundef %a, i32 noundef %b, i64 %c, i32 %d)
+                %n = and i32 %a, 7
+                %rec = call i32 @multi_rec(i32 %n, i32 %d)
+                %safe = call i32 @ignore_poison_first(i32 poison, i32 %d)
+                %rec64 = zext i32 %rec to i64
+                %safe64 = zext i32 %safe to i64
+                %s0 = xor i64 %p, %rec64
+                %out = add i64 %s0, %safe64
+                ret i64 %out
+            }
+        "#;
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for enable_pack in [0u32, 1u32] {
+            let obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&obf);
+            let mut stats = ArgEncodeStats::default();
+            assert_eq!(
+                unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 42, enable_pack, &mut stats) },
+                0
+            );
+            assert_eq!(stats.functions_encoded, 3);
+            assert_eq!(stats.returns_encoded, 3);
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("lyra.arg.cm.out")
+                    && text.contains("lyra.arg.dec.cm")
+                    && text.contains("lyra.ret.cm")
+                    && text.contains("lyra.ret.dec.cm"),
+                "expected cross-param and return context entanglement (pack={enable_pack}):\n{text}"
+            );
+            let eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type DriverFn = unsafe extern "C" fn(u32, u32, u64, i32) -> u64;
+                let p = plain_eng.get_function::<DriverFn>("driver").unwrap();
+                let o = eng.get_function::<DriverFn>("driver").unwrap();
+                for &(a, b, c, d) in &[
+                    (0u32, 0u32, 0u64, 0i32),
+                    (1, 2, 3, -5),
+                    (7, u32::MAX, 0xdead_beef_cafe_babe, i32::MIN),
+                    (0x1234_5678, 0x8765_4321, u64::MAX, i32::MAX),
+                ] {
+                    assert_eq!(
+                        o.call(a, b, c, d),
+                        p.call(a, b, c, d),
+                        "pack={enable_pack} a={a} b={b} c={c} d={d}"
+                    );
+                }
+            }
+        }
+    }
 }
