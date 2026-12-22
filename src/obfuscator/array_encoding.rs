@@ -3070,4 +3070,142 @@ entry:
             );
         }
     }
+
+    #[test]
+    fn tier60_deferred_a2b_add_rot_xor_add_sub_xor_xor_and_multi_user_share_refresh() {
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+
+@lut32 = internal constant [16 x i32] [
+  i32 2085261779, i32 1048950313, i32 -1309512377, i32 1237850085,
+  i32 -702306149, i32 -2053223393, i32 728888173, i32 -468088237,
+  i32 1758740089, i32 -1489217055, i32 526567499, i32 -1784123091,
+  i32 1407693983, i32 -1030657993, i32 1299636905, i32 -1961582747
+], align 4
+
+@lut64 = internal constant [8 x i64] [
+  i64 81985529216486895, i64 -81985529216486896, i64 60673241938471291, i64 -29384719283746519,
+  i64 11400714819323198485, i64 7046029254386353131, i64 1, i64 -1
+], align 8
+
+@lut8 = internal constant [8 x i8] [
+  i8 17, i8 -55, i8 127, i8 -128, i8 0, i8 1, i8 -1, i8 83
+], align 1
+
+define i32 @fuse_deferred_32(i32 %a, i32 %b, i32 %c, i64 %idx) memory(read) nounwind willreturn {
+entry:
+  %i = and i64 %idx, 15
+  %p = getelementptr inbounds [16 x i32], ptr @lut32, i64 0, i64 %i
+  %v = load i32, ptr %p, align 4
+  ; 1) Add -> rotl -> Xor (Kogge-Stone A2B 2-stage)
+  %s1 = add i32 %a, %v
+  %r1 = call i32 @llvm.fshl.i32(i32 %s1, i32 %s1, i32 11)
+  %x1 = xor i32 %r1, %b
+  ; 2) Sub(Other, Plain) -> rotr -> Xor (NegR2 + Kogge-Stone A2B 2-stage)
+  %s2 = sub i32 %b, %v
+  %r2 = call i32 @llvm.fshr.i32(i32 %s2, i32 %s2, i32 7)
+  %x2 = xor i32 %r2, %c
+  ; 3) Xor -> rotl -> Xor (2-stage boolean xor bridge)
+  %s3 = xor i32 %c, %v
+  %r3 = call i32 @llvm.fshl.i32(i32 %s3, i32 %s3, i32 5)
+  %x3 = xor i32 %r3, %a
+  ; 4) Add -> Sub associative 2-stage
+  %s4 = add i32 %a, %v
+  %x4 = sub i32 %c, %s4
+  %t0 = xor i32 %x1, %x2
+  %t1 = add i32 %t0, %x3
+  %out = xor i32 %t1, %x4
+  ret i32 %out
+}
+
+define i64 @fuse_deferred_64_and_8(i64 %a, i64 %b, i64 %idx) memory(read) nounwind willreturn {
+entry:
+  %i = and i64 %idx, 7
+  %p64 = getelementptr inbounds [8 x i64], ptr @lut64, i64 0, i64 %i
+  %v64 = load i64, ptr %p64, align 8
+  %s64 = sub i64 %v64, %a
+  %r64 = call i64 @llvm.fshl.i64(i64 %s64, i64 %s64, i64 13)
+  %x64 = xor i64 %r64, %b
+  %a64 = add i64 %b, %v64
+  %y64 = add i64 %a64, %a
+  %p8 = getelementptr inbounds [8 x i8], ptr @lut8, i64 0, i64 %i
+  %v8 = load i8, ptr %p8, align 1
+  %a8 = trunc i64 %a to i8
+  %b8 = trunc i64 %b to i8
+  %s8 = add i8 %a8, %v8
+  %x8 = xor i8 %s8, %b8
+  %z8 = zext i8 %x8 to i64
+  %out0 = xor i64 %x64, %y64
+  %out = add i64 %out0, %z8
+  ret i64 %out
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 3);
+            assert_eq!(added.indexed_arrays, 3);
+            let text = module.print_to_string().to_string();
+            assert!(
+                !text.contains("array.decode"),
+                "deferred 2-stage consumers must not fall back to plaintext array.decode:\n{text}"
+            );
+            assert!(
+                text.contains("array.a2b.b0b")
+                    && text.contains("array.fuse2.ax1b")
+                    && text.contains("array.fuse2.x1b")
+                    && text.contains("array.fuse2.sa1b")
+                    && text.contains("array.fuse2.aa1b")
+                    && text.contains("array.rf.r1"),
+                "expected Kogge-Stone A2B, 2-stage xor/add/sub, and multi-user share refresh:\n{text}"
+            );
+            let eng = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type F32 = unsafe extern "C" fn(u32, u32, u32, u64) -> u32;
+                type F64 = unsafe extern "C" fn(u64, u64, u64) -> u64;
+                let p32 = plain.get_function::<F32>("fuse_deferred_32").unwrap();
+                let o32 = eng.get_function::<F32>("fuse_deferred_32").unwrap();
+                let p64 = plain.get_function::<F64>("fuse_deferred_64_and_8").unwrap();
+                let o64 = eng.get_function::<F64>("fuse_deferred_64_and_8").unwrap();
+                for &(a, b, c) in &[
+                    (0u32, 0u32, 0u32),
+                    (1, 2, 3),
+                    (u32::MAX, 0x8000_0000, 0x1234_5678),
+                    (0xdead_beef, 0xcafe_babe, 0x55aa_ff00),
+                ] {
+                    for idx in 0..16u64 {
+                        assert_eq!(
+                            o32.call(a, b, c, idx),
+                            p32.call(a, b, c, idx),
+                            "32 mismatch level={level:?} idx={idx}"
+                        );
+                    }
+                }
+                for &(a, b) in &[
+                    (0u64, 0u64),
+                    (1, u64::MAX),
+                    (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+                    (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+                ] {
+                    for idx in 0..8u64 {
+                        assert_eq!(
+                            o64.call(a, b, idx),
+                            p64.call(a, b, idx),
+                            "64/8 mismatch level={level:?} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

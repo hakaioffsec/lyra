@@ -255,7 +255,7 @@ lyra cc --full-lto-link -- \
 
 ## Function inspection and starter v2 profiles (`lyra inspect`)
 
-Inspect exact UTF-8 LLVM linkage names, loop classification (`none`, `bounded(<=N)`, `unbounded`, `in-hot-loop`), EH classification (`none`, `itanium`, `windows-msvc`, `unsupported`), Tier-3 high-entropy constant counts, `lyra.no_obfuscate` opt-outs, per-function VM cost tiers (`low`, `medium`, `high`, `excluded`) and coarse `.text` KB estimates, aggregated skip reasons, standalone `noinline` table-getter advisories (`standalone_table_getter`), and VM eligibility (`vm-hardened` vs `balanced-vm`) across single IR files, single Clang TUs, Cargo projects/workspaces, or CMake/Ninja compilation databases:
+Inspect exact UTF-8 LLVM linkage names, loop classification (`none`, `bounded(<=N)`, `unbounded`, `in-hot-loop`), EH classification (`none`, `itanium`, `windows-msvc`, `unsupported`), Tier-3 high-entropy constant counts, `lyra.no_obfuscate` opt-outs, per-function VM cost tiers (`low`, `medium`, `high`, `excluded`) and coarse `.text` KB estimates, aggregated skip reasons, table-exposure advisories (`standalone_table_getter`, `caller_indexed_table_consumer`), and VM eligibility (`vm-hardened` vs `balanced-vm`) across single IR files, single Clang TUs, Cargo projects/workspaces, or CMake/Ninja compilation databases:
 
 ```sh
 # Inspect textual LLVM 23 IR and write a validated starter v2 profile:

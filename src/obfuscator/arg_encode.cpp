@@ -311,6 +311,69 @@ Value *adaptOpaqueZero(IRBuilder<> &B, Value *Zero, IntegerType *ITy,
   return Cast;
 }
 
+struct CrossMixKey {
+  uint64_t Mul;
+  uint64_t QuadC;
+  unsigned Shift;
+};
+
+CrossMixKey pickCrossMixKey(unsigned Width, uint64_t &Seed) {
+  unsigned Half = Width / 2;
+  uint64_t HalfMask = widthMask(Half);
+  uint64_t Mul = pickOddNonOne(Width, Seed);
+  uint64_t QuadC = pickOddNonOne(Width, Seed);
+  if ((QuadC & HalfMask) == 0)
+    QuadC |= 3u;
+  unsigned Shift =
+      (Half > 4) ? (3u + static_cast<unsigned>(nextRandom(Seed) % (Half - 3)))
+                 : 3u;
+  return {Mul, QuadC, Shift};
+}
+
+// Nonlinear cross-boundary keystream mask derived from a frozen encoded anchor
+// parameter so sibling parameters and return values cannot be interpreted or
+// micro-emulated independently of the caller's encoded context.
+Value *emitCrossMixMask(IRBuilder<> &B, Value *AnchorEnc, IntegerType *OutTy,
+                        const CrossMixKey &Key, uint64_t &Seed,
+                        bool CanSiteBarrier, Value *SharedZero,
+                        unsigned ArgEncMDKind, MDNode *ArgEncMD,
+                        uint64_t &InstsAdded) {
+  unsigned Width = OutTy->getBitWidth();
+  unsigned Half = Width / 2;
+  auto Mark = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(ArgEncMDKind, ArgEncMD);
+    return V;
+  };
+  Value *Src = AnchorEnc;
+  if (Src->getType() != OutTy) {
+    Src = Mark(B.CreateZExtOrTrunc(Src, OutTy, "lyra.arg.cm.cast"));
+    ++InstsAdded;
+  }
+  Value *Zero =
+      SharedZero ? adaptOpaqueZero(B, SharedZero, OutTy, ArgEncMDKind, ArgEncMD,
+                                   InstsAdded)
+                 : emitOpaqueZero(B, OutTy, Src, Seed, CanSiteBarrier,
+                                  ArgEncMDKind, ArgEncMD, InstsAdded);
+  Value *KMul = emitBlindedKey(B, OutTy, Key.Mul, Seed, CanSiteBarrier, Zero,
+                               ArgEncMDKind, ArgEncMD, InstsAdded,
+                               "lyra.arg.cmm.op", "lyra.arg.cmm");
+  Value *KQuad = emitBlindedKey(B, OutTy, Key.QuadC, Seed, CanSiteBarrier, Zero,
+                                ArgEncMDKind, ArgEncMD, InstsAdded,
+                                "lyra.arg.cmq.op", "lyra.arg.cmq");
+  Value *M0 = Mark(B.CreateMul(Src, KMul, "lyra.arg.cm.m0"));
+  Value *Sh =
+      Mark(B.CreateLShr(Src, ConstantInt::get(OutTy, Key.Shift), "lyra.arg.cm.s"));
+  Value *T0 = Mark(B.CreateXor(M0, Sh, "lyra.arg.cm.t0"));
+  Value *Sq = Mark(B.CreateMul(T0, T0, "lyra.arg.cm.sq"));
+  Value *Q0 = Mark(B.CreateMul(Sq, KQuad, "lyra.arg.cm.q0"));
+  Value *QSh =
+      Mark(B.CreateShl(Q0, ConstantInt::get(OutTy, Half), "lyra.arg.cm.qsh"));
+  Value *Out = Mark(B.CreateXor(T0, QSh, "lyra.arg.cm.out"));
+  InstsAdded += 7;
+  return Out;
+}
+
 // Lean nonlinear rotated shift-quadratic bijection on Z_{2^W} (W in {32, 64}):
 //   t1  = (x * Mul1) ^ Xor1
 //   t2  = t1 ^ ((t1 * t1 * C1) << (W/2))                [exact self-inverse]
@@ -658,6 +721,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
 
   for (Plan &P : Plans) {
     Function *FPtr = P.Fn;
+    bool HasPackedAnchor = false;
+    unsigned PackedAnchorIdx = 0;
     // 0. If packing two narrow scalar parameters into one bijectively encoded
     // i64 register, create a private replacement function with the reduced
     // signature, splice F's body into it, and rewrite every direct call site.
@@ -677,6 +742,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
                                         : OldF.getArg(I)->getType());
       }
       unsigned NewIdxA = static_cast<unsigned>(OldToNew[IdxA]);
+      HasPackedAnchor = true;
+      PackedAnchorIdx = NewIdxA;
       FunctionType *NewFT =
           FunctionType::get(OldF.getReturnType(), NewParamTys, false);
       Function *NewF = Function::Create(NewFT, OldF.getLinkage(),
@@ -764,6 +831,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
             ArgEncMD, Stats->instructions_added, "lyra.pack.km.op",
             "lyra.pack.km", "lyra.pack.kx.op", "lyra.pack.kx",
             "lyra.pack.enc");
+        Value *EncF = MarkArgEnc(CallB.CreateFreeze(Enc, "lyra.pack.ef"));
+        ++Stats->instructions_added;
 
         SmallVector<Value *, 8> NewArgs;
         const AttributeList &OldCallAL = CI->getAttributes();
@@ -772,7 +841,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
           if (I == IdxB)
             continue;
           if (I == IdxA) {
-            NewArgs.push_back(Enc);
+            NewArgs.push_back(EncF);
             bool BothCallNoUndef =
                 OldCallAL.getParamAttrs(IdxA).hasAttribute(Attribute::NoUndef) &&
                 OldCallAL.getParamAttrs(IdxB).hasAttribute(Attribute::NoUndef);
@@ -811,8 +880,24 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     }
 
     Function &F = *FPtr;
+    // Choose a single frozen encoded anchor parameter (packed i64 if present,
+    // otherwise the first encoded scalar parameter) to entangle sibling
+    // parameters and the return value across the call boundary.
+    bool HasAnchor = HasPackedAnchor ||
+                     (!P.Params.empty() &&
+                      (P.Params.size() >= 2 || P.EncodeReturn));
+    unsigned AnchorIdx = HasPackedAnchor
+                             ? PackedAnchorIdx
+                             : (!P.Params.empty() ? P.Params[0] : 0);
+
     // 1. Decode parameters at function entry and replace all existing uses.
-    SmallVector<std::pair<unsigned, PermKey>, kMaxParamsPerFunction> ParamKeys;
+    struct EncodedParamSpec {
+      unsigned Idx;
+      PermKey Key;
+      bool Coupled;
+      CrossMixKey MixKey;
+    };
+    SmallVector<EncodedParamSpec, kMaxParamsPerFunction> ParamSpecs;
     IRBuilder<> EntryB(&F.getEntryBlock(),
                        F.getEntryBlock().getFirstInsertionPt());
     bool CanBarFnEntry =
@@ -830,11 +915,21 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
                            Stats->instructions_added);
       }
       PermKey Key = pickKey(ITy->getBitWidth(), Seed);
-      ParamKeys.push_back({Idx, Key});
+      bool Coupled = HasAnchor && (Idx != AnchorIdx);
+      CrossMixKey MixKey =
+          Coupled ? pickCrossMixKey(ITy->getBitWidth(), Seed) : CrossMixKey{};
+      ParamSpecs.push_back({Idx, Key, Coupled, MixKey});
       Value *DecVal = emitPermDecode(
           EntryB, Arg, Key, Seed, CanBarFnEntry, EntrySharedZero, ArgEncMDKind,
           ArgEncMD, Stats->instructions_added, "lyra.arg.dkx.op",
           "lyra.arg.dkx", "lyra.arg.dkm.op", "lyra.arg.dkm", "lyra.arg.dec");
+      if (Coupled) {
+        Value *Mask = emitCrossMixMask(
+            EntryB, F.getArg(AnchorIdx), ITy, MixKey, Seed, CanBarFnEntry,
+            EntrySharedZero, ArgEncMDKind, ArgEncMD, Stats->instructions_added);
+        DecVal = MarkArgEnc(EntryB.CreateXor(DecVal, Mask, "lyra.arg.dec.cm"));
+        ++Stats->instructions_added;
+      }
       for (Use *U : OrigUses)
         U->set(DecVal);
       ++Stats->params_encoded;
@@ -846,19 +941,36 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
                                      CanBarrier, WinEntryCache);
       Value *CallSharedZero = nullptr;
-      for (const auto &Entry : ParamKeys) {
-        unsigned Idx = Entry.first;
-        const PermKey &Key = Entry.second;
+      Value *CallAnchorEnc =
+          HasPackedAnchor ? CI->getArgOperand(PackedAnchorIdx) : nullptr;
+      for (const EncodedParamSpec &Entry : ParamSpecs) {
+        unsigned Idx = Entry.Idx;
         Value *OrigArg = CI->getArgOperand(Idx);
+        auto *ITy = cast<IntegerType>(OrigArg->getType());
         if (CanBarCall && !CallSharedZero) {
-          CallSharedZero = emitOpaqueZero(
-              CallB, cast<IntegerType>(OrigArg->getType()), OrigArg, Seed, true,
-              ArgEncMDKind, ArgEncMD, Stats->instructions_added);
+          CallSharedZero = emitOpaqueZero(CallB, ITy, OrigArg, Seed, true,
+                                          ArgEncMDKind, ArgEncMD,
+                                          Stats->instructions_added);
+        }
+        Value *PlainIn = OrigArg;
+        if (Entry.Coupled) {
+          Value *Mask = emitCrossMixMask(
+              CallB, CallAnchorEnc, ITy, Entry.MixKey, Seed, CanBarCall,
+              CallSharedZero, ArgEncMDKind, ArgEncMD,
+              Stats->instructions_added);
+          PlainIn = MarkArgEnc(CallB.CreateXor(OrigArg, Mask, "lyra.arg.cm"));
+          ++Stats->instructions_added;
         }
         Value *EncVal = emitPermEncode(
-            CallB, OrigArg, Key, Seed, CanBarCall, CallSharedZero, ArgEncMDKind,
-            ArgEncMD, Stats->instructions_added, "lyra.arg.ekm.op",
-            "lyra.arg.ekm", "lyra.arg.ekx.op", "lyra.arg.ekx", "lyra.arg.enc");
+            CallB, PlainIn, Entry.Key, Seed, CanBarCall, CallSharedZero,
+            ArgEncMDKind, ArgEncMD, Stats->instructions_added,
+            "lyra.arg.ekm.op", "lyra.arg.ekm", "lyra.arg.ekx.op",
+            "lyra.arg.ekx", "lyra.arg.enc");
+        if (HasAnchor && !HasPackedAnchor && Idx == AnchorIdx) {
+          EncVal = MarkArgEnc(CallB.CreateFreeze(EncVal, "lyra.arg.ef"));
+          ++Stats->instructions_added;
+          CallAnchorEnc = EncVal;
+        }
         CI->setArgOperand(Idx, EncVal);
       }
     }
@@ -868,6 +980,9 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     if (P.EncodeReturn) {
       auto *RetTy = cast<IntegerType>(F.getReturnType());
       PermKey RetKey = pickKey(RetTy->getBitWidth(), Seed);
+      CrossMixKey RetMixKey =
+          HasAnchor ? pickCrossMixKey(RetTy->getBitWidth(), Seed)
+                    : CrossMixKey{};
       for (CallInst *CI : P.Calls) {
         if (CI->use_empty())
           continue;
@@ -878,10 +993,24 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         IRBuilder<> AfterB(CI->getNextNode());
         bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
                                        CanBarrier, WinEntryCache);
+        Value *AfterZero =
+            CanBarCall ? emitOpaqueZero(AfterB, RetTy, CI, Seed, true,
+                                        ArgEncMDKind, ArgEncMD,
+                                        Stats->instructions_added)
+                       : nullptr;
         Value *DecVal = emitPermDecode(
-            AfterB, CI, RetKey, Seed, CanBarCall, nullptr, ArgEncMDKind,
+            AfterB, CI, RetKey, Seed, CanBarCall, AfterZero, ArgEncMDKind,
             ArgEncMD, Stats->instructions_added, "lyra.ret.dkx.op",
             "lyra.ret.dkx", "lyra.ret.dkm.op", "lyra.ret.dkm", "lyra.ret.dec");
+        if (HasAnchor) {
+          Value *RetMask = emitCrossMixMask(
+              AfterB, CI->getArgOperand(AnchorIdx), RetTy, RetMixKey, Seed,
+              CanBarCall, AfterZero, ArgEncMDKind, ArgEncMD,
+              Stats->instructions_added);
+          DecVal =
+              MarkArgEnc(AfterB.CreateXor(DecVal, RetMask, "lyra.ret.dec.cm"));
+          ++Stats->instructions_added;
+        }
         for (Use *U : OrigUses)
           U->set(DecVal);
       }
@@ -892,8 +1021,22 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         Value *OrigRet = RI->getReturnValue();
         bool CanBarRet =
             canBarrierAt(&F, RI->getParent(), CanBarrier, WinEntryCache);
+        Value *RetZero =
+            CanBarRet ? emitOpaqueZero(RetB, RetTy, OrigRet, Seed, true,
+                                       ArgEncMDKind, ArgEncMD,
+                                       Stats->instructions_added)
+                      : nullptr;
+        Value *PlainRet = OrigRet;
+        if (HasAnchor) {
+          Value *RetMask = emitCrossMixMask(
+              RetB, F.getArg(AnchorIdx), RetTy, RetMixKey, Seed, CanBarRet,
+              RetZero, ArgEncMDKind, ArgEncMD, Stats->instructions_added);
+          PlainRet =
+              MarkArgEnc(RetB.CreateXor(OrigRet, RetMask, "lyra.ret.cm"));
+          ++Stats->instructions_added;
+        }
         Value *EncVal = emitPermEncode(
-            RetB, OrigRet, RetKey, Seed, CanBarRet, nullptr, ArgEncMDKind,
+            RetB, PlainRet, RetKey, Seed, CanBarRet, RetZero, ArgEncMDKind,
             ArgEncMD, Stats->instructions_added, "lyra.ret.ekm.op",
             "lyra.ret.ekm", "lyra.ret.ekx.op", "lyra.ret.ekx", "lyra.ret.enc");
         RI->setOperand(0, EncVal);

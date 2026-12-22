@@ -443,6 +443,96 @@ fn detect_standalone_table_getter(module: &Module<'_>, func: FunctionValue<'_>) 
     }
 }
 
+/// Detect non-VM functions that dynamically index a local constant integer
+/// array while remaining directly reachable from outside the module (either
+/// non-local linkage or a loop-hot local function called by an exported
+/// wrapper), which exposes table entries to dynamic micro-emulation even when
+/// static formula lifting is blocked.
+fn detect_caller_indexed_table_consumer(
+    module: &Module<'_>,
+    func: FunctionValue<'_>,
+    info: &InspectedFunction,
+    forced_vm: bool,
+) -> Option<String> {
+    if forced_vm || info.has_no_obfuscate || func.count_basic_blocks() == 0 {
+        return None;
+    }
+    let is_local = matches!(func.get_linkage(), Linkage::Private | Linkage::Internal);
+    if is_local && !info.loop_kind.is_hot() {
+        return None;
+    }
+    let mut local_arrays: BTreeMap<usize, String> = BTreeMap::new();
+    for gv in module.get_globals() {
+        if is_local_const_int_array(gv) {
+            local_arrays.insert(
+                gv.as_value_ref() as usize,
+                gv.get_name().to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if local_arrays.is_empty() {
+        return None;
+    }
+    let mut dynamic_global: Option<String> = None;
+    for bb in func.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            if inst.get_opcode() != InstructionOpcode::GetElementPtr {
+                continue;
+            }
+            let base = unsafe { LLVMGetOperand(inst.as_value_ref(), 0) } as usize;
+            let Some(name) = local_arrays.get(&base) else {
+                continue;
+            };
+            let has_dynamic_index = (1..inst.get_num_operands()).any(|idx| {
+                let op = unsafe { LLVMGetOperand(inst.as_value_ref(), idx) };
+                !op.is_null() && unsafe { LLVMIsAConstantInt(op).is_null() }
+            });
+            if has_dynamic_index {
+                dynamic_global = Some(name.clone());
+                break;
+            }
+        }
+        if dynamic_global.is_some() {
+            break;
+        }
+    }
+    let global_name = dynamic_global?;
+    if !is_local {
+        return Some(global_name);
+    }
+    // For loop-hot local functions (which `balanced-vm` keeps native), check
+    // whether any non-local (exported) function directly calls `func`.
+    let target_raw = func.as_value_ref() as usize;
+    let called_by_nonlocal = module.get_functions().any(|caller| {
+        if caller.count_basic_blocks() == 0
+            || matches!(caller.get_linkage(), Linkage::Private | Linkage::Internal)
+        {
+            return false;
+        }
+        caller.get_basic_block_iter().any(|bb| {
+            bb.get_instructions().any(|inst| {
+                if !matches!(
+                    inst.get_opcode(),
+                    InstructionOpcode::Call | InstructionOpcode::Invoke
+                ) {
+                    return false;
+                }
+                let n = inst.get_num_operands();
+                n > 0
+                    && inst
+                        .get_operand(n - 1)
+                        .and_then(|o| o.value())
+                        .is_some_and(|v| v.as_value_ref() as usize == target_raw)
+            })
+        })
+    });
+    if called_by_nonlocal {
+        Some(global_name)
+    } else {
+        None
+    }
+}
+
 impl InspectReport {
     fn render_text(&self) -> String {
         let mut out = String::new();
@@ -746,7 +836,10 @@ fn build_multi_module_report(
             let (annotations, forced_vm) = ann_by_name.get(&info.name).cloned().unwrap_or_default();
             let (eh_kind, high_entropy_constants) = match fn_by_name.get(&info.name).copied() {
                 Some(func) => {
-                    if let Some(global_name) = detect_standalone_table_getter(&module, func) {
+                    if let Some(global_name) = (info.loop_kind == LoopKind::None)
+                        .then(|| detect_standalone_table_getter(&module, func))
+                        .flatten()
+                    {
                         advisories.push(InspectAdvisory {
                             code: "standalone_table_getter",
                             severity: "warning",
@@ -755,6 +848,19 @@ fn build_multi_module_report(
                             global: Some(global_name.clone()),
                             message: format!(
                                 "noinline table getter reading constant array `{global_name}` prevents --array-encode-indexed consumer fusion and remains a directly callable oracle under dynamic tracing; allow inlining into the consumer or virtualize the consumer"
+                            ),
+                        });
+                    } else if let Some(global_name) =
+                        detect_caller_indexed_table_consumer(&module, func, &info, forced_vm)
+                    {
+                        advisories.push(InspectAdvisory {
+                            code: "caller_indexed_table_consumer",
+                            severity: "warning",
+                            module: item.label.clone(),
+                            function: info.name.clone(),
+                            global: Some(global_name.clone()),
+                            message: format!(
+                                "non-VM function dynamically indexes constant array `{global_name}` behind an externally reachable entry point; dynamic micro-emulation can still probe table entries unless the consumer is virtualized (#[lyra::vm] / LYRA_VM) or kept internal behind caller-entangled --arg-encode"
                             ),
                         });
                     }
@@ -2508,6 +2614,117 @@ lpad:
                 "other_test",
                 "perf_bench"
             ]
+        );
+    }
+
+    #[test]
+    fn tier60_caller_indexed_table_consumer_advisory_flags_exposed_and_loop_hot_only() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ir_path = dir.path().join("tier60_table_advisory.ll");
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+@lut = private constant [8 x i32] [
+    i32 305419896, i32 -1455048749, i32 1513922161, i32 -559038737,
+    i32 2271560481, i32 19088743, i32 -1985229329, i32 4275878552
+]
+@.ann_vm = private unnamed_addr constant [8 x i8] c"lyra:vm\00"
+@llvm.global.annotations = appending global [1 x { ptr, ptr, ptr, i32, ptr }] [
+    { ptr, ptr, ptr, i32, ptr } { ptr @vm_protected_consumer, ptr @.ann_vm, ptr @.ann_vm, i32 1, ptr null }
+]
+
+define i32 @exported_lut_consumer(i32 %x, i64 %idx) nounwind {
+entry:
+  %m = and i64 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @lut, i64 0, i64 %m
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %x, %v
+  %r2 = mul i32 %r, 2654435761
+  ret i32 %r2
+}
+
+define internal i32 @hot_lut_loop(i32 %seed, i32 %n) noinline nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]
+  %idx32 = and i32 %acc, 7
+  %idx = zext i32 %idx32 to i64
+  %p = getelementptr inbounds [8 x i32], ptr @lut, i64 0, i64 %idx
+  %v = load i32, ptr %p, align 4
+  %nacc = xor i32 %acc, %v
+  %ni = add i32 %i, 1
+  %c = icmp ult i32 %ni, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i32 %nacc
+}
+
+define i32 @exported_wrapper(i32 %seed, i32 %n) nounwind {
+entry:
+  %r = call i32 @hot_lut_loop(i32 %seed, i32 %n)
+  ret i32 %r
+}
+
+define i32 @vm_protected_consumer(i32 %x, i64 %idx) nounwind {
+entry:
+  %m = and i64 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @lut, i64 0, i64 %m
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %x, %v
+  ret i32 %r
+}
+
+define internal i32 @internal_cold_consumer(i32 %x, i64 %idx) nounwind {
+entry:
+  %m = and i64 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @lut, i64 0, i64 %m
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %x, %v
+  ret i32 %r
+}
+
+define i32 @opted_out_consumer(i32 %x, i64 %idx) #0 {
+entry:
+  %m = and i64 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @lut, i64 0, i64 %m
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %x, %v
+  ret i32 %r
+}
+
+attributes #0 = { nounwind "lyra.no_obfuscate" }
+"#;
+        fs::write(&ir_path, ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ir_path.display().to_string(),
+            &[ModuleInput {
+                label: "tier60_table_advisory.ll".to_string(),
+                source: ir_path.display().to_string(),
+                ir_path: ir_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+        let flagged: Vec<(&str, &str)> = report
+            .advisories
+            .iter()
+            .map(|a| (a.code, a.function.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![
+                ("caller_indexed_table_consumer", "exported_lut_consumer"),
+                ("caller_indexed_table_consumer", "hot_lut_loop"),
+            ],
+            "unexpected advisories: {flagged:?}"
         );
     }
 }
