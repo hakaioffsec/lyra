@@ -224,6 +224,12 @@ pub(super) fn is_synthetic_pass_inst(context: &Context, inst: InstructionValue<'
         || inst
             .get_metadata(context.get_kind_id(super::indirect_branch::MARKER))
             .is_some()
+        || inst
+            .get_metadata(context.get_kind_id("lyra.ib.switch.index"))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id("lyra.ic.index"))
+            .is_some()
 }
 
 fn synthesize(

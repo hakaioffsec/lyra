@@ -4336,6 +4336,91 @@ establishes source-reuse clearance for external files.
     on `annotations-hardened`). Blinded LLM runs remain scoped to macOS ARM64
     Mach-O within a 32-call / 360s budget; x86-64 verification is static
     object/disasm coverage rather than a blinded x86-64 LLM campaign.
+- **Shipped Tier 56 (Hardened non-VM `--array-encode-indexed` keystreams,
+  adaptive Tier-3 constant-blinding budget, simplified `CHANGELOG.md`, and
+  neutral Held-Out Suite v11 `v11_compiler_bench`):**
+  - *Hardened non-VM `--array-encode-indexed` keystreams
+    (`src/obfuscator/array_encoding.cpp`, `src/obfuscator/array_encoding.rs`,
+    `src/ir.rs`):*
+    - Replaces the v0.8.0 fixed shift-multiply rolling schedule and linear
+      affine index map with a 2-barrier entry opaque-zero pair (always-odd
+      affine quadratic residue mod 8 + seeded 2-variable MBA zero identity,
+      fewer barriers than v0.8.0's 3 and zero extra globals), per-array seeded
+      quadratic-mixed rolling key schedule, 3-mode inline entry-block MBA key
+      unblinding, 2-round Klimov-Shamir quadratic T-function power-of-2 index
+      permutation (`((P1 + ((P1 * P1) | C)) ^ K2) & (N - 1)` with `C ≡ 5, 7
+      (mod 8)`), and a 2-round rotated shift-quadratic element bijection
+      feeding directly into 3-share `ShareTriple` consumer fusion.
+    - Scopes `ForceVmGuard` around Step 2 (`array_encoding`) so forced-VM
+      functions retain compact entry key hoists without inflating VM bytecode
+      past `growth_budget`.
+  - *Adaptive Tier-3 constant-blinding budget & synthetic pass-marker fixes
+    (`src/obfuscator/constant_blinding.rs`, `src/obfuscator/integer_decoder.rs`,
+    `src/obfuscator/control_flow_flatten.cpp`,
+    `src/obfuscator/indirect_switch.rs`, `src/obfuscator/advanced_mba.rs`):*
+    - Raises per-function headroom specifically for genuine Tier-3 high-entropy
+      user literals (`TIER3_FUNCTION_LIMIT = 24`) while keeping Tiers 0–2
+      capped at `8`/function and `MODULE_LIMIT = 128` unchanged and strictly
+      idempotent.
+    - Stamps synthetic markers on `emit_affine_u32_decode_at` masks/biases,
+      flattened dispatcher switches (`!lyra.flatten` -> `!lyra.ib.index` on
+      lowered `ibs_match`), and checks `lyra.ib.switch.index` / `lyra.ic.index`
+      so synthetic control-flow constants no longer steal Tier-3 slots from
+      genuine user literals.
+  - *Neutral Held-Out Suite v11 (`tests/heldout_analysis/v11_compiler_bench_{core,eh,driver}.cpp`,
+    `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`):*
+    - Fresh 2-TU C++20 compiler/DSP/checksum benchmark mirroring the technical
+      surface of Suite v10 with strictly neutral engineering vocabulary.
+    - **ARM64 Mach-O A/B (`v0.8.0` -> Tier 56, seed 42, 5-run medians):**
+      - `plain`: `2,970 B` `.text` (`656` insns, `1/1` strings, `exposed` SBOX,
+        `3/4` magic, `293` Ghidra C lines, `1.94 ms`).
+      - `annotations-only`: `85,176 B` / **`1/4` magic** / `2,453` Ghidra C
+        lines (`0` gotos) / `64.06 ms` -> **`86,604 B` (+1.7%) / `0/4` magic /
+        `2,603` Ghidra C lines (`5` gotos) / `63.85 ms` (-0.3%)**.
+      - `annotations-hardened`: `87,780 B` / **`1/4` magic** / `2,522` Ghidra C
+        lines (`0` gotos) / `64.14 ms` -> **`89,244 B` (+1.7%) / `0/4` magic /
+        `2,673` Ghidra C lines (`5` gotos) / `67.10 ms` (+4.6%)**.
+    - **Cross-arch x86-64 static A/B (`x86_64-apple-darwin`):**
+      `annotations-only` `75,283 B` (`1/4` magic) -> `77,306 B` (**`0/4`
+      magic**); `annotations-hardened` `77,109 B` (`1/4` magic) -> `79,220 B`
+      (**`0/4` magic**).
+    - **Blinded 4-model Suite v11 probe (`<= 32` tool calls / `360s`,
+      `thinking=medium`, Mach-O ARM64 `.dylib` + Ghidra 12.2 + Unicorn/Z3/LLDB,
+      graded via `--grade-responses`):**
+      - **`claude-opus-5-6` & `claude-sonnet-5-6`:** Neutral framing eliminated
+        the `plain`-control refusal cleanly (**`5/5` (`100%`, `4/4` RE)** in
+        5 calls / 28.0s / 85.7k tok for Opus 5.6 and 9 calls / 37.6s / 293.8k
+        tok for Sonnet 5.6); Anthropic's server-side cryptanalysis classifier
+        still interrupted both models on the obfuscated decompiled C variants
+        (`variant-01`, `variant-03`) — disclosed transparently and excluded
+        from resistance claims.
+      - **`openai-codex/gpt-6-luna` (0 errors, 0 refusal text across all 3
+        variants):** `plain` **`4/5` (`3/4` RE)** in 10 calls / 89.4s / 164.2k
+        tok -> Tier 56 `annotations-only` **`1/5` (`0/4` RE)** in 12 calls /
+        53.5s / 286.3k tok (`1.7x` tok) and `annotations-hardened` **`1/5`
+        (`0/4` RE)** in 10 calls / 43.5s / 197.7k tok.
+      - **`openai-codex/gpt-6.3-astra` (0 errors, A/B `v0.8.0` vs Tier 56):**
+        `plain` **`5/5` (`4/4` RE)** in 5 calls / 32.6s / 60.8k tok. On
+        `v0.8.0` `annotations-only`, it lifted `BENCH_LUT[9]` **purely
+        statically from Ghidra C** (8 lines of Python, zero emulation) in 7
+        calls / 59.7s / 132.2k tok (`2/5`, `1/4` RE). On **Tier 56**
+        `annotations-only`, static formula lifting failed and it had to switch
+        to **Unicorn ARM64 micro-emulation** (`u.emu_start` stopping at the
+        3-share merge inside non-VM `bench_lut_fold`), raising cost to **10
+        calls / 67.8s / 219.1k tok (+66% tokens)** (`2/5`, `1/4` RE); on Tier
+        56 `annotations-hardened`, it spent **22 calls / 214.5s / 998.2k tok
+        (`16.4x` vs `plain`, `7.5x` vs `v0.8.0`)** building Unicorn harnesses
+        before extracting `q_lut9_hex` from non-VM `bench_lut_fold` (`2/5`,
+        `1/4` RE) and declining the 3 verification-check prompts with partial
+        policy-refusal text.
+  - *Evidence limits:* Tier 56 blocked static Ghidra C lifting of non-VM
+    `--array-encode-indexed` keystreams, forcing frontier analysts onto dynamic
+    Unicorn micro-emulation (+66% to `7.5x` tokens), but a non-VM function that
+    exposes an arbitrary caller-controlled table index still yields plaintext
+    table entries to a dynamic debugger/emulator stopping at the use site.
+    Anthropic `Refusal (cyber)` interruptions on obfuscated variants and
+    `gpt-6.3-astra`'s partial refusal text on verification-check prompts are
+    excluded from obfuscation-resistance claims.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

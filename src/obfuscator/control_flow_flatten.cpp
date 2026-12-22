@@ -563,7 +563,9 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     BasicBlock *DefaultDest =
         (D + 1 < DispatchCount) ? Dispatches[D + 1] : Invalid;
     unsigned Hint = static_cast<unsigned>((Cases + DispatchCount - 1) / DispatchCount);
-    Switches.push_back(DispatchBuilder.CreateSwitch(Current, DefaultDest, Hint));
+    SwitchInst *SW = DispatchBuilder.CreateSwitch(Current, DefaultDest, Hint);
+    MarkFlatten(SW);
+    Switches.push_back(SW);
   }
   SmallPtrSet<BasicBlock *, 4> Synthetic;
   for (BasicBlock *DB : Dispatches)

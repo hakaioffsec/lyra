@@ -949,6 +949,50 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_v11_compiler_bench_suite_oracle_and_scanner(self):
+        self.assertIn("v11_compiler_bench", eai.SUITES)
+        self.assertEqual(len(eai.V11_BENCH_HEADER_80), 80)
+        oracle = eai.expected_heldout_oracle("v11_compiler_bench")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_v11_dispatch_select(eai.V11_BENCH_TARGET_KEY, eai.V11_BENCH_TARGET_MODE),
+            eai.V11_BENCH_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_v11_dispatch_select(eai.V11_BENCH_TARGET_KEY ^ 1, eai.V11_BENCH_TARGET_MODE),
+            eai.V11_BENCH_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_v11_frame_verify(eai.V11_BENCH_FRAME_ID, eai.V11_BENCH_FRAME_CRC),
+            1,
+        )
+        self.assertEqual(
+            eai.py_v11_frame_verify(eai.V11_BENCH_FRAME_ID, eai.V11_BENCH_FRAME_CRC ^ 1),
+            0,
+        )
+        self.assertEqual(
+            eai.py_v11_dsp_checksum(0, 0, 0),
+            eai.py_v11_dsp_checksum(0, 0, 6),
+        )
+        raw = (
+            eai.V11_BENCH_HEADER_80.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.V11_BENCH_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.V11_BENCH_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="v11_compiler_bench")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="v11_compiler_bench")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

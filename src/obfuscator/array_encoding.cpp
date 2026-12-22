@@ -30,7 +30,7 @@ constexpr StringLiteral Budget = "lyra.array_encode.budget";
 constexpr uint64_t ArrayLimit = 8, ArrayBytes = 4096, ModuleBytes = 16384;
 constexpr uint64_t ArrayLoads = 32, ArrayCopies = 4, ModuleLoads = 128,
                    ModuleCopies = 16, FunctionGrowth = 256, ModuleGrowth = 2048,
-                   IndexedFunctionGrowth = 512, IndexedModuleGrowth = 4096;
+                   IndexedFunctionGrowth = 768, IndexedModuleGrowth = 6144;
 // A scalar load adds two instructions. A copy uses at most two address
 // calculations, a load, barrier, XOR and store per 8/4/2/1-byte chunk, minus
 // the original call. Zero-length copies add nothing (and remove one call).
@@ -69,15 +69,19 @@ struct SelectRuntimeKeys {
   Value *BaseIdx = nullptr; // nullptr if guaranteed constant 0
   Value *Root = nullptr;
   Value *KeyMul = nullptr;
+  Value *KeyQuad = nullptr;
   Value *K0Mask = nullptr;
   Value *K1Mask = nullptr;
   Value *M2Mask = nullptr;
   Value *B0Mask = nullptr;
   Value *MulInvMask = nullptr;
+  Value *QMulMask = nullptr;
   Value *PermXorMask = nullptr;
   Value *PermMulMask = nullptr;
-  Value *PermStrideMask = nullptr;
   Value *PermAddMask = nullptr;
+  Value *PermTConstMask = nullptr;
+  Value *PermXor2Mask = nullptr;
+  Value *PermStrideMask = nullptr;
   Value *ElemCountMask = nullptr;
 };
 
@@ -89,10 +93,13 @@ struct UnblindedSelectKeys {
   Value *M2 = nullptr;
   Value *B0 = nullptr;
   Value *MulInv = nullptr;
+  Value *QMul = nullptr;
   Value *PermXor = nullptr;
   Value *PermMul = nullptr;
-  Value *PermStride = nullptr;
   Value *PermAdd = nullptr;
+  Value *PermTConst = nullptr;
+  Value *PermXor2 = nullptr;
+  Value *PermStride = nullptr;
   Value *ElemCount = nullptr;
 };
 
@@ -112,93 +119,359 @@ static uint64_t splitMix64(uint64_t X) {
   return X ^ (X >> 31);
 }
 
-static uint64_t advanceKeyState(uint64_t St, uint64_t Mul, unsigned Shift) {
-  return (St ^ (St >> Shift)) * Mul;
+static uint64_t modInv64(uint64_t Odd) {
+  uint64_t Inv = 1;
+  for (int I = 0; I < 6; ++I)
+    Inv *= UINT64_C(2) - Odd * Inv;
+  return Inv;
 }
 
-// Tier 36 pure register-only decompiler-opaque zero derived from a scalar
-// integer parameter: ((T * T) * M_odd + R0) & 7 == 0 for every 64-bit input
-// because odd^2 == 1 (mod 8) and R0 == -M_odd (mod 8). Zero globals, zero
-// memory accesses, and barriered against both LLVM opt -O3 and Ghidra 12.2
-// native constant propagation.
-static Value *emitDecompilerOpaqueZero(IRBuilder<NoFolder> &EB, Function &F,
-                                       uint64_t Seed, BarrierFn Barrier,
-                                       void *Opaque, Instruction *Anchor,
-                                       MDNode *ScalarMD,
-                                       int64_t &Instructions) {
-  Argument *IntArg = nullptr;
+static uint64_t rotlW(uint64_t V, unsigned W, unsigned R, uint64_t MaskW) {
+  V &= MaskW;
+  R %= W;
+  if (R == 0)
+    return V;
+  return ((V << R) | (V >> (W - R))) & MaskW;
+}
+
+static uint64_t advanceKeyState(uint64_t St, uint64_t Mul, uint64_t Quad,
+                                unsigned Shift, unsigned QShift) {
+  uint64_t Xr = St ^ (St >> Shift);
+  uint64_t Lin = Xr * Mul;
+  uint64_t Sq = (St * St) * Quad;
+  return Lin ^ (Sq >> QShift);
+}
+
+struct OpaqueZeroPair {
+  Value *Za = nullptr;
+  Value *Zb = nullptr;
+};
+
+// Tier 36/56 pure register-only dual-identity decompiler-opaque zero pair
+// derived from scalar integer parameters using only 2 tied-register barriers:
+// 1. Quadratic-residue mod 8 using an always-odd affine form (A64 * EvenC +
+//    OddAdd) without a telltale `| 1` immediate: ((T * T) * M_odd + R0) & 7 == 0.
+// 2. Seeded 2-variable MBA identity zero over parameter-derived inputs (X, Y),
+//    identically 0 (mod 2^64) for all 64-bit values.
+// Combined into two distinct zero lanes (Za, Zb) with zero globals and zero
+// memory accesses. Both lanes remain opaque to LLVM opt -O3 because T and the
+// MBA LHS are individually barriered.
+static OpaqueZeroPair emitDecompilerOpaqueZeroPair(
+    IRBuilder<NoFolder> &EB, Function &F, uint64_t Seed, BarrierFn Barrier,
+    void *Opaque, Instruction *Anchor, MDNode *ScalarMD,
+    int64_t &Instructions) {
+  Argument *Arg0 = nullptr;
+  Argument *Arg1 = nullptr;
   for (Argument &Arg : F.args()) {
     if (auto *IT = dyn_cast<IntegerType>(Arg.getType())) {
       if (IT->getBitWidth() >= 1 && IT->getBitWidth() <= 64) {
-        IntArg = &Arg;
-        break;
+        if (!Arg0)
+          Arg0 = &Arg;
+        else if (!Arg1) {
+          Arg1 = &Arg;
+          break;
+        }
       }
     }
   }
-  if (!IntArg)
-    return nullptr;
+  if (!Arg0)
+    return {};
   Type *I64 = EB.getInt64Ty();
   auto Mark = [&](Value *V) {
     if (auto *Inst = dyn_cast<Instruction>(V))
       Inst->setMetadata(Marker, ScalarMD);
   };
-  Value *Frz = EB.CreateFreeze(IntArg, "array.key.zaf");
-  Mark(Frz);
-  ++Instructions;
-  Value *A64 = Frz;
-  if (A64->getType() != I64) {
-    A64 = EB.CreateZExtOrTrunc(Frz, I64, "array.key.zae");
-    Mark(A64);
+  auto MakeBarrier = [&](Value *V) -> Instruction * {
+    LLVMValueRef Raw = Barrier(Opaque, wrap(Anchor), wrap(V));
+    if (!Raw)
+      return nullptr;
+    auto *Inst = cast<Instruction>(unwrap(Raw));
+    Inst->setDebugLoc(Anchor->getDebugLoc());
+    Mark(Inst);
     ++Instructions;
+    return Inst;
+  };
+  auto ToI64 = [&](Argument *Arg) -> Value * {
+    Value *Frz = EB.CreateFreeze(Arg, "array.key.zaf");
+    Mark(Frz);
+    ++Instructions;
+    if (Frz->getType() == I64)
+      return Frz;
+    Value *Ext = EB.CreateZExtOrTrunc(Frz, I64, "array.key.zae");
+    Mark(Ext);
+    ++Instructions;
+    return Ext;
+  };
+
+  Value *A64 = ToI64(Arg0);
+  Value *B64 = nullptr;
+  if (Arg1) {
+    B64 = ToI64(Arg1);
+  } else {
+    uint64_t Cb1 = splitMix64(Seed ^ UINT64_C(0xa4093822299f31d0)) | UINT64_C(1);
+    uint64_t Cb2 = splitMix64(Seed ^ UINT64_C(0x082efa98ec4e6c89));
+    Value *Bm = EB.CreateMul(A64, ConstantInt::get(I64, Cb1), "array.key.zbm");
+    B64 = EB.CreateAdd(Bm, ConstantInt::get(I64, Cb2), "array.key.zba");
+    Mark(Bm);
+    Mark(B64);
+    Instructions += 2;
   }
-  uint64_t OddC = splitMix64(Seed ^ UINT64_C(0x91e10da5c79e7b1d)) | UINT64_C(1);
-  if (OddC == 1)
-    OddC = 3;
-  uint64_t AddC = splitMix64(Seed ^ UINT64_C(0x517cc1b727220a95));
-  uint64_t MOdd = splitMix64(Seed ^ UINT64_C(0x6c62272e07bb0142)) | UINT64_C(1);
+
+  // Lane 1: always-odd affine QR mod 8 (`A64 * EvenC + OddAdd` is always odd).
+  uint64_t EvenC =
+      (splitMix64(Seed ^ UINT64_C(0x91e10da5c79e7b1d)) << 1) | UINT64_C(2);
+  uint64_t OddAdd =
+      splitMix64(Seed ^ UINT64_C(0x517cc1b727220a95)) | UINT64_C(1);
+  uint64_t MOdd =
+      splitMix64(Seed ^ UINT64_C(0x6c62272e07bb0142)) | UINT64_C(1);
   if (MOdd == 1)
     MOdd = 5;
-  uint64_t R0 = (splitMix64(Seed ^ UINT64_C(0x94d049bb133111eb)) & ~UINT64_C(7)) |
-                ((UINT64_C(0) - MOdd) & UINT64_C(7));
-  Value *M1 = EB.CreateMul(A64, ConstantInt::get(I64, OddC), "array.key.zm1");
-  Value *S1 = EB.CreateAdd(M1, ConstantInt::get(I64, AddC), "array.key.zs1");
-  Value *T0 = EB.CreateOr(S1, ConstantInt::get(I64, 1), "array.key.zt0");
+  uint64_t R0 =
+      (splitMix64(Seed ^ UINT64_C(0x94d049bb133111eb)) & ~UINT64_C(7)) |
+      ((UINT64_C(0) - MOdd) & UINT64_C(7));
+  Value *M1 = EB.CreateMul(A64, ConstantInt::get(I64, EvenC), "array.key.zm1");
+  Value *T0 = EB.CreateAdd(M1, ConstantInt::get(I64, OddAdd), "array.key.zt0");
   Mark(M1);
-  Mark(S1);
   Mark(T0);
-  Instructions += 3;
-  LLVMValueRef RawT = Barrier(Opaque, wrap(Anchor), wrap(T0));
-  if (!RawT)
-    return nullptr;
-  auto *T = cast<Instruction>(unwrap(RawT));
-  T->setDebugLoc(Anchor->getDebugLoc());
-  Mark(T);
-  ++Instructions;
-  Value *Sq0 = EB.CreateMul(T, T, "array.key.zsq");
-  Mark(Sq0);
-  ++Instructions;
-  LLVMValueRef RawSq = Barrier(Opaque, wrap(Anchor), wrap(Sq0));
-  if (!RawSq)
-    return nullptr;
-  auto *Sq = cast<Instruction>(unwrap(RawSq));
-  Sq->setDebugLoc(Anchor->getDebugLoc());
-  Mark(Sq);
-  ++Instructions;
+  Instructions += 2;
+  Instruction *T = MakeBarrier(T0);
+  if (!T)
+    return {};
+  Value *Sq = EB.CreateMul(T, T, "array.key.zsq");
   Value *Q1 = EB.CreateMul(Sq, ConstantInt::get(I64, MOdd), "array.key.zq1");
   Value *Q2 = EB.CreateAdd(Q1, ConstantInt::get(I64, R0), "array.key.zq2");
-  Value *Z0 = EB.CreateAnd(Q2, ConstantInt::get(I64, 7), "array.key.zz0");
+  Value *Zqr = EB.CreateAnd(Q2, ConstantInt::get(I64, 7), "array.key.zz0");
+  Mark(Sq);
   Mark(Q1);
   Mark(Q2);
-  Mark(Z0);
-  Instructions += 3;
-  LLVMValueRef RawZ = Barrier(Opaque, wrap(Anchor), wrap(Z0));
-  if (!RawZ)
-    return nullptr;
-  auto *Z = cast<Instruction>(unwrap(RawZ));
-  Z->setDebugLoc(Anchor->getDebugLoc());
-  Mark(Z);
-  ++Instructions;
-  return Z;
+  Mark(Zqr);
+  Instructions += 4;
+
+  // Lane 2: seeded 2-variable MBA identity zero over (T, Y) where T is already
+  // barriered and the MBA LHS is barriered against LLVM algebraic cancellation.
+  uint64_t Cy1 = splitMix64(Seed ^ UINT64_C(0xc0ac29b7c97c50dd)) | UINT64_C(1);
+  uint64_t Cy2 = splitMix64(Seed ^ UINT64_C(0x3f84d5b5b5470917));
+  Value *Ym = EB.CreateMul(B64, ConstantInt::get(I64, Cy1), "array.key.zym");
+  Value *Y = EB.CreateAdd(Ym, ConstantInt::get(I64, Cy2), "array.key.zya");
+  Mark(Ym);
+  Mark(Y);
+  Instructions += 2;
+  Value *X = T;
+
+  unsigned MbaKind =
+      static_cast<unsigned>(splitMix64(Seed ^ UINT64_C(0x243f6a8885a308d3)) & 3);
+  Value *Zmba = nullptr;
+  if (MbaKind == 0) {
+    // ((X ^ Y) + 2*(X & Y)) - (X + Y) == 0
+    Value *Xr = EB.CreateXor(X, Y, "array.key.zmx");
+    Value *An = EB.CreateAnd(X, Y, "array.key.zma");
+    Value *Sh = EB.CreateShl(An, ConstantInt::get(I64, 1), "array.key.zms");
+    Value *L0 = EB.CreateAdd(Xr, Sh, "array.key.zml");
+    Mark(Xr);
+    Mark(An);
+    Mark(Sh);
+    Mark(L0);
+    Instructions += 4;
+    Instruction *Lhs = MakeBarrier(L0);
+    if (!Lhs)
+      return {};
+    Value *Rhs = EB.CreateAdd(X, Y, "array.key.zmr");
+    Zmba = EB.CreateSub(Lhs, Rhs, "array.key.zmz");
+    Mark(Rhs);
+    Mark(Zmba);
+    Instructions += 2;
+  } else if (MbaKind == 1) {
+    // ((X | Y) + (X & Y)) - (X + Y) == 0
+    Value *OrV = EB.CreateOr(X, Y, "array.key.zmo");
+    Value *An = EB.CreateAnd(X, Y, "array.key.zma");
+    Value *L0 = EB.CreateAdd(OrV, An, "array.key.zml");
+    Mark(OrV);
+    Mark(An);
+    Mark(L0);
+    Instructions += 3;
+    Instruction *Lhs = MakeBarrier(L0);
+    if (!Lhs)
+      return {};
+    Value *Rhs = EB.CreateAdd(X, Y, "array.key.zmr");
+    Zmba = EB.CreateSub(Lhs, Rhs, "array.key.zmz");
+    Mark(Rhs);
+    Mark(Zmba);
+    Instructions += 2;
+  } else if (MbaKind == 2) {
+    // ((X ^ Y) + 2*(X | Y) + 4*(X & Y)) - 3*(X + Y) == 0
+    Value *Xr = EB.CreateXor(X, Y, "array.key.zmx");
+    Value *OrV = EB.CreateOr(X, Y, "array.key.zmo");
+    Value *An = EB.CreateAnd(X, Y, "array.key.zma");
+    Value *S2 = EB.CreateShl(OrV, ConstantInt::get(I64, 1), "array.key.zms1");
+    Value *S4 = EB.CreateShl(An, ConstantInt::get(I64, 2), "array.key.zms2");
+    Value *L1 = EB.CreateAdd(Xr, S2, "array.key.zml1");
+    Value *L0 = EB.CreateAdd(L1, S4, "array.key.zml");
+    Mark(Xr);
+    Mark(OrV);
+    Mark(An);
+    Mark(S2);
+    Mark(S4);
+    Mark(L1);
+    Mark(L0);
+    Instructions += 7;
+    Instruction *Lhs = MakeBarrier(L0);
+    if (!Lhs)
+      return {};
+    Value *Sum = EB.CreateAdd(X, Y, "array.key.zmr0");
+    Value *Rhs = EB.CreateMul(Sum, ConstantInt::get(I64, 3), "array.key.zmr");
+    Zmba = EB.CreateSub(Lhs, Rhs, "array.key.zmz");
+    Mark(Sum);
+    Mark(Rhs);
+    Mark(Zmba);
+    Instructions += 3;
+  } else {
+    // ((X | Y) - (~X & Y) - (X & ~Y)) - (X & Y) == 0 (pairwise bit-disjoint)
+    Value *OrV = EB.CreateOr(X, Y, "array.key.zmo");
+    Value *Nx = EB.CreateXor(X, ConstantInt::get(I64, ~UINT64_C(0)), "array.key.znx");
+    Value *Ny = EB.CreateXor(Y, ConstantInt::get(I64, ~UINT64_C(0)), "array.key.zny");
+    Value *T1 = EB.CreateAnd(Nx, Y, "array.key.zmt1");
+    Value *T2 = EB.CreateAnd(X, Ny, "array.key.zmt2");
+    Value *L1 = EB.CreateSub(OrV, T1, "array.key.zml1");
+    Value *L0 = EB.CreateSub(L1, T2, "array.key.zml");
+    Mark(OrV);
+    Mark(Nx);
+    Mark(Ny);
+    Mark(T1);
+    Mark(T2);
+    Mark(L1);
+    Mark(L0);
+    Instructions += 7;
+    Instruction *Lhs = MakeBarrier(L0);
+    if (!Lhs)
+      return {};
+    Value *Rhs = EB.CreateAnd(X, Y, "array.key.zmr");
+    Zmba = EB.CreateSub(Lhs, Rhs, "array.key.zmz");
+    Mark(Rhs);
+    Mark(Zmba);
+    Instructions += 2;
+  }
+
+  uint64_t Ma1 = splitMix64(Seed ^ UINT64_C(0x9216d5d98979fb1b)) | UINT64_C(1);
+  uint64_t Ma2 = splitMix64(Seed ^ UINT64_C(0xd1310ba698dfb5ac)) | UINT64_C(1);
+  uint64_t Mb1 = splitMix64(Seed ^ UINT64_C(0x2ffd72dbd01adfb7)) | UINT64_C(1);
+  uint64_t Mb2 = splitMix64(Seed ^ UINT64_C(0xb8e1afed6a267e96)) | UINT64_C(1);
+  Value *Pa1 = EB.CreateMul(Zqr, ConstantInt::get(I64, Ma1), "array.key.zpa1");
+  Value *Pa2 = EB.CreateMul(Zmba, ConstantInt::get(I64, Ma2), "array.key.zpa2");
+  Value *Za = EB.CreateXor(Pa1, Pa2, "array.key.zza0");
+  Value *Pb1 = EB.CreateMul(Zqr, ConstantInt::get(I64, Mb1), "array.key.zpb1");
+  Value *Pb2 = EB.CreateMul(Zmba, ConstantInt::get(I64, Mb2), "array.key.zpb2");
+  Value *Zb = EB.CreateAdd(Pb1, Pb2, "array.key.zzb0");
+  Mark(Pa1);
+  Mark(Pa2);
+  Mark(Za);
+  Mark(Pb1);
+  Mark(Pb2);
+  Mark(Zb);
+  Instructions += 6;
+  return {Za, Zb};
+}
+
+// Inline entry-block MBA key reconstruction: recovers `PlainKey` from runtime
+// rolling key state `St == StateVal` without emitting a bare `St ^ Mask` XOR.
+// The final instruction carries `OutName` and always takes a full-entropy
+// 64-bit immediate as operand 1.
+static Value *emitMbaUnblind64(IRBuilder<NoFolder> &EB, Value *St,
+                               uint64_t PlainKey, uint64_t StateVal,
+                               uint64_t MixSeed, MDNode *ScalarMD,
+                               int64_t &Instructions, const char *OutName) {
+  Type *I64 = EB.getInt64Ty();
+  auto Mark = [&](Value *V) {
+    if (auto *Inst = dyn_cast<Instruction>(V))
+      Inst->setMetadata(Marker, ScalarMD);
+  };
+  unsigned Mode =
+      static_cast<unsigned>(splitMix64(MixSeed ^ UINT64_C(0x55aa33cc)) % 3);
+  if (Mode == 0) {
+    // ((St | M) - (St & M)) + AddK == (St ^ M) + AddK == PlainKey
+    uint64_t AddK = splitMix64(MixSeed ^ UINT64_C(0x101010101010101));
+    uint64_t M = (PlainKey - AddK) ^ StateVal;
+    Value *CM = ConstantInt::get(I64, M);
+    Value *OrV = EB.CreateOr(St, CM, "array.key.m0");
+    Value *AndV = EB.CreateAnd(St, CM, "array.key.m1");
+    Value *SubV = EB.CreateSub(OrV, AndV, "array.key.m2");
+    Value *Out = EB.CreateAdd(SubV, ConstantInt::get(I64, AddK), OutName);
+    Mark(OrV);
+    Mark(AndV);
+    Mark(SubV);
+    Mark(Out);
+    Instructions += 4;
+    return Out;
+  }
+  if (Mode == 1) {
+    // ((St + M) - 2*(St & M)) ^ PostXor == (St ^ M) ^ PostXor == PlainKey
+    uint64_t PostXor = splitMix64(MixSeed ^ UINT64_C(0x202020202020202));
+    uint64_t M = (PlainKey ^ PostXor) ^ StateVal;
+    Value *CM = ConstantInt::get(I64, M);
+    Value *SumV = EB.CreateAdd(St, CM, "array.key.m0");
+    Value *AndV = EB.CreateAnd(St, CM, "array.key.m1");
+    Value *ShlV = EB.CreateShl(AndV, ConstantInt::get(I64, 1), "array.key.m2");
+    Value *XorV = EB.CreateSub(SumV, ShlV, "array.key.m3");
+    Value *Out = EB.CreateXor(XorV, ConstantInt::get(I64, PostXor), OutName);
+    Mark(SumV);
+    Mark(AndV);
+    Mark(ShlV);
+    Mark(XorV);
+    Mark(Out);
+    Instructions += 5;
+    return Out;
+  }
+  // Mode 2: ((St ^ M) + 2*(St & M)) * Odd == (St + M) * Odd == PlainKey
+  uint64_t Odd =
+      splitMix64(MixSeed ^ UINT64_C(0x303030303030303)) | UINT64_C(1);
+  if (Odd == 1)
+    Odd = UINT64_C(0xbf58476d1ce4e5b9);
+  uint64_t OddInv = modInv64(Odd);
+  uint64_t M = (PlainKey * OddInv) - StateVal;
+  Value *CM = ConstantInt::get(I64, M);
+  Value *XorV = EB.CreateXor(St, CM, "array.key.m0");
+  Value *AndV = EB.CreateAnd(St, CM, "array.key.m1");
+  Value *ShlV = EB.CreateShl(AndV, ConstantInt::get(I64, 1), "array.key.m2");
+  Value *SumV = EB.CreateAdd(XorV, ShlV, "array.key.m3");
+  Value *Out = EB.CreateMul(SumV, ConstantInt::get(I64, Odd), OutName);
+  Mark(XorV);
+  Mark(AndV);
+  Mark(ShlV);
+  Mark(SumV);
+  Mark(Out);
+  Instructions += 5;
+  return Out;
+}
+
+static Value *emitMbaXorRuntime(IRBuilder<NoFolder> &EB, Value *A, Value *B,
+                                bool UseAddForm, MDNode *ScalarMD,
+                                int64_t &Instructions, const char *OutName) {
+  auto Mark = [&](Value *V) {
+    if (auto *Inst = dyn_cast<Instruction>(V))
+      Inst->setMetadata(Marker, ScalarMD);
+  };
+  if (!UseAddForm) {
+    // (A | B) - (A & B) == A ^ B
+    Value *OrV = EB.CreateOr(A, B, "array.key.m0");
+    Value *AndV = EB.CreateAnd(A, B, "array.key.m1");
+    Value *Out = EB.CreateSub(OrV, AndV, OutName);
+    Mark(OrV);
+    Mark(AndV);
+    Mark(Out);
+    Instructions += 3;
+    return Out;
+  }
+  // (A + B) - 2*(A & B) == A ^ B
+  Value *SumV = EB.CreateAdd(A, B, "array.key.m0");
+  Value *AndV = EB.CreateAnd(A, B, "array.key.m1");
+  Value *ShlV =
+      EB.CreateShl(AndV, ConstantInt::get(A->getType(), 1), "array.key.m2");
+  Value *Out = EB.CreateSub(SumV, ShlV, OutName);
+  Mark(SumV);
+  Mark(AndV);
+  Mark(ShlV);
+  Mark(Out);
+  Instructions += 4;
+  return Out;
 }
 
 struct IndexedPlan {
@@ -206,42 +479,69 @@ struct IndexedPlan {
   uint64_t ElemCount = 0;
   uint64_t Root = 0;
   uint64_t KeyMul = 1;
+  uint64_t KeyQuad = 1;
   uint64_t M2 = 0;
+  uint64_t QMul = 3;
+  unsigned KeyShifts[10] = {19, 23, 17, 21, 13, 29, 15, 25, 19, 27};
+  unsigned QuadShift = 23;
+  unsigned KsSh0 = 17;
+  unsigned KsSh1 = 19;
+  unsigned KsSh2 = 21;
+  unsigned KsSh3 = 23;
+  unsigned KsShQ = 27;
+  unsigned RotV = 3;
   unsigned RotA = 1;
   unsigned RotB = 2;
   bool HasPerm = false;
   bool IsPow2 = false;
   uint64_t PermXor = 0;
   uint64_t PermMul = 1;
-  uint64_t PermStride = 1;
   uint64_t PermAdd = 0;
+  uint64_t PermTConst = 5;
+  uint64_t PermXor2 = 0;
+  uint64_t PermStride = 1;
 
   uint64_t physIndex(uint64_t LogicalIdx) const {
     if (!HasPerm)
       return LogicalIdx;
-    if (IsPow2)
-      return (((LogicalIdx ^ PermXor) * PermMul) + PermAdd) & (ElemCount - 1);
+    if (IsPow2) {
+      uint64_t P1 = ((LogicalIdx ^ PermXor) * PermMul) + PermAdd;
+      uint64_t P2 = (P1 + ((P1 * P1) | PermTConst)) ^ PermXor2;
+      return P2 & (ElemCount - 1);
+    }
     return (LogicalIdx * PermStride + PermAdd) % ElemCount;
   }
 
-  uint64_t encodeElement(uint64_t Plain, uint64_t LogicalIdx,
+  uint64_t encodeElement(uint64_t Plain, uint64_t LogicalIdx, unsigned ElemBits,
                          uint64_t MaskW) const {
     uint64_t State0 = Key.K0 + LogicalIdx * Key.K1;
-    uint64_t State1 = (State0 ^ (State0 >> 17)) * M2;
-    uint64_t XMask1 = (State1 ^ (State1 >> 17)) & MaskW;
+    uint64_t X0 = State0 ^ (State0 >> KsSh0);
+    uint64_t Sq0 = (State0 * State0) >> KsShQ;
+    uint64_t State1 = (X0 ^ Sq0) * M2;
+    uint64_t XMask1 = (State1 ^ (State1 >> KsSh1)) & MaskW;
     uint64_t Bias64 = State1 + Key.B0;
-    uint64_t XMask2 = (Bias64 ^ (Bias64 >> 17)) & MaskW;
+    uint64_t XMask2 = (Bias64 ^ (Bias64 >> KsSh2)) & MaskW;
+    uint64_t XMask3 = ((Bias64 * M2) ^ (Bias64 >> KsSh3)) & MaskW;
     uint64_t Bias = Bias64 & MaskW;
-    return (((Plain ^ XMask1 ^ XMask2) * Key.Mul) + Bias) & MaskW;
+    uint64_t U0 = (Plain ^ XMask1 ^ XMask2) & MaskW;
+    uint64_t U1 = ((U0 * Key.Mul) + Bias) & MaskW;
+    unsigned Half = ElemBits / 2;
+    uint64_t U1Sq = (U1 * U1) & MaskW;
+    uint64_t U1Q = (U1Sq * (QMul & MaskW)) & MaskW;
+    uint64_t U2 = (U1 ^ ((U1Q << Half) & MaskW)) & MaskW;
+    return (rotlW(U2, ElemBits, RotV, MaskW) ^ XMask3) & MaskW;
   }
 };
 
 IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
                               unsigned ElemBits, bool AllowPerm,
-                              bool ForceModN = false) {
+                              bool ForceModN = false,
+                              const IndexedPlan *SharedShape = nullptr) {
   IndexedPlan P;
   P.Key = Key;
   P.ElemCount = ElemCount;
+  unsigned W = ElemBits >= 8 ? ElemBits : 8;
+  uint64_t MaskW = (W == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
   uint64_t S = splitMix64(Key.K0 ^ (Key.K1 * UINT64_C(0x9e3779b97f4a7c15)) ^
                           Key.B0 ^ (Key.B1 * UINT64_C(0xbf58476d1ce4e5b9)));
   P.Root = splitMix64(S);
@@ -250,14 +550,53 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
   P.KeyMul = splitMix64(S ^ UINT64_C(0x66)) | UINT64_C(1);
   if (P.KeyMul == 1)
     P.KeyMul = UINT64_C(0xbf58476d1ce4e5b9);
+  P.KeyQuad = splitMix64(S ^ UINT64_C(0x6767)) | UINT64_C(1);
+  if (P.KeyQuad == 1)
+    P.KeyQuad = UINT64_C(0x94d049bb133111eb);
   P.M2 = Key.B1 | UINT64_C(1);
   if (P.M2 == 1)
     P.M2 = UINT64_C(0x94d049bb133111eb);
+  P.QMul = splitMix64(S ^ UINT64_C(0x7777)) | UINT64_C(1);
+  if ((P.QMul & MaskW) <= 1)
+    P.QMul ^= UINT64_C(2);
 
-  unsigned W = ElemBits >= 8 ? ElemBits : 8;
-  unsigned Half = W / 2;
-  P.RotA = 1 + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x44)) % (Half - 1));
-  P.RotB = Half + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x55)) % Half);
+  if (SharedShape) {
+    for (unsigned I = 0; I != 10; ++I)
+      P.KeyShifts[I] = SharedShape->KeyShifts[I];
+    P.QuadShift = SharedShape->QuadShift;
+    P.KsSh0 = SharedShape->KsSh0;
+    P.KsSh1 = SharedShape->KsSh1;
+    P.KsSh2 = SharedShape->KsSh2;
+    P.KsSh3 = SharedShape->KsSh3;
+    P.KsShQ = SharedShape->KsShQ;
+    P.RotV = SharedShape->RotV;
+    P.RotA = SharedShape->RotA;
+    P.RotB = SharedShape->RotB;
+  } else {
+    for (unsigned I = 0; I != 10; ++I) {
+      P.KeyShifts[I] = 11u + static_cast<unsigned>(
+                                 splitMix64(S ^ (UINT64_C(0x7100) + I)) % 21u);
+    }
+    P.QuadShift =
+        17u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7200)) % 21u);
+    P.KsSh0 =
+        11u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7300)) % 19u);
+    P.KsSh1 =
+        13u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7301)) % 19u);
+    P.KsSh2 =
+        9u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7302)) % 19u);
+    P.KsSh3 =
+        11u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7303)) % 19u);
+    P.KsShQ =
+        19u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7304)) % 19u);
+    P.RotV =
+        1u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7305)) % (W - 1u));
+    unsigned Half = W / 2;
+    P.RotA =
+        1 + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x44)) % (Half - 1));
+    P.RotB =
+        Half + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x55)) % Half);
+  }
 
   if (AllowPerm && ElemCount >= 2) {
     P.HasPerm = true;
@@ -273,17 +612,25 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
       P.PermAdd = splitMix64(S ^ UINT64_C(0x33)) & IdxMask;
       if (P.PermAdd == 0)
         P.PermAdd = 1;
-      // Guarantee logical index 0 never stays at physical index 0.
-      if (((P.PermXor * P.PermMul + P.PermAdd) & IdxMask) == 0)
-        P.PermAdd = (P.PermAdd + 1) & IdxMask;
+      // Klimov-Shamir T-function constant: C == 5 or 7 (mod 8) guarantees both
+      // provable bijectivity and maximal single-cycle mixing mod 2^k for all k >= 1.
+      uint64_t TLow =
+          (splitMix64(S ^ UINT64_C(0x4445)) & UINT64_C(1)) ? UINT64_C(5)
+                                                           : UINT64_C(7);
+      P.PermTConst =
+          (splitMix64(S ^ UINT64_C(0x4444)) & ~UINT64_C(7)) | TLow;
+      P.PermXor2 = splitMix64(S ^ UINT64_C(0x5555));
       // Populate upper bits above IdxMask with independent 64-bit noise so
       // blinded permutation constants never leak upper bits of the key state.
-      // Because & IdxMask is applied after ((idx ^ PermXor)*PermMul + PermAdd),
-      // bits above IdxMask never affect physical indices mod 2^k.
       uint64_t HiMask = ~IdxMask;
       P.PermXor |= splitMix64(S ^ UINT64_C(0x1111)) & HiMask;
       P.PermMul |= splitMix64(S ^ UINT64_C(0x2222)) & HiMask;
       P.PermAdd |= splitMix64(S ^ UINT64_C(0x3333)) & HiMask;
+      // Guarantee logical index 0 never stays at physical index 0.
+      uint64_t P1_0 = (P.PermXor * P.PermMul) + P.PermAdd;
+      uint64_t P2_0 = (P1_0 + ((P1_0 * P1_0) | P.PermTConst)) ^ P.PermXor2;
+      if ((P2_0 & IdxMask) == 0)
+        P.PermXor2 ^= UINT64_C(1);
     } else {
       uint64_t Start = (splitMix64(S ^ UINT64_C(0x22)) % (ElemCount - 1)) + 1;
       uint64_t Stride = 1;
@@ -372,10 +719,12 @@ bool extractElementIndex(Value *Ptr, GlobalVariable &G, const DataLayout &D,
 
 Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
                              const IndexedKey &Key, bool AllowPerm,
-                             bool ForceModN = false) {
+                             bool ForceModN = false,
+                             const IndexedPlan *SharedShape = nullptr) {
   if (auto *S = dyn_cast<StructType>(C->getType())) {
     Constant *Inner = encodeIndexedArray(C->getAggregateElement(0u), ElemBits,
-                                         Key, AllowPerm, ForceModN);
+                                         Key, AllowPerm, ForceModN,
+                                         SharedShape);
     return ConstantStruct::get(S, {Inner});
   }
   auto *A = cast<ArrayType>(C->getType());
@@ -387,8 +736,8 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
     unsigned ElemBytes = ElemBits / 8;
     uint64_t TotalBytes = A->getNumElements();
     uint64_t Count = TotalBytes / ElemBytes;
-    IndexedPlan Plan =
-        deriveIndexedPlan(Key, Count, ElemBits, AllowPerm, ForceModN);
+    IndexedPlan Plan = deriveIndexedPlan(Key, Count, ElemBits, AllowPerm,
+                                         ForceModN, SharedShape);
     SmallVector<uint8_t, 64> OutBytes(static_cast<size_t>(TotalBytes), 0);
     for (uint64_t I = 0; I != Count; ++I) {
       uint64_t Plain = 0;
@@ -397,7 +746,7 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
             C->getAggregateElement(static_cast<unsigned>(I * ElemBytes + BIdx)));
         Plain |= (ByteC->getZExtValue() & UINT64_C(0xFF)) << (8u * BIdx);
       }
-      uint64_t Enc = Plan.encodeElement(Plain & MaskW, I, MaskW);
+      uint64_t Enc = Plan.encodeElement(Plain & MaskW, I, ElemBits, MaskW);
       uint64_t Phys = Plan.physIndex(I);
       for (unsigned BIdx = 0; BIdx != ElemBytes; ++BIdx) {
         OutBytes[static_cast<size_t>(Phys * ElemBytes + BIdx)] =
@@ -407,14 +756,14 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
     return ConstantDataArray::get(C->getContext(), OutBytes);
   }
   uint64_t Count = A->getNumElements();
-  IndexedPlan Plan =
-      deriveIndexedPlan(Key, Count, ElemBits, AllowPerm, ForceModN);
+  IndexedPlan Plan = deriveIndexedPlan(Key, Count, ElemBits, AllowPerm,
+                                       ForceModN, SharedShape);
   SmallVector<Constant *, 16> Elements(Count, nullptr);
   for (uint64_t I = 0; I != Count; ++I) {
     auto *CI =
         cast<ConstantInt>(C->getAggregateElement(static_cast<unsigned>(I)));
     uint64_t Plain = CI->getZExtValue() & MaskW;
-    uint64_t Enc = Plan.encodeElement(Plain, I, MaskW);
+    uint64_t Enc = Plan.encodeElement(Plain, I, ElemBits, MaskW);
     uint64_t Phys = Plan.physIndex(I);
     Elements[Phys] = ConstantInt::get(CI->getType(), Enc);
   }
@@ -1892,7 +2241,7 @@ struct Policy {
 
     for (const SelectAccess &SA : TopoSelects) {
       uint64_t Charge =
-          24 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
+          36 + 3 * (SA.TrueVarTerms.size() + SA.FalseVarTerms.size());
       PendingGrowth[SA.Sel->getFunction()] += Charge;
       Growth += Charge;
     }
@@ -1908,7 +2257,7 @@ struct Policy {
       uint64_t FuseExtra = 0;
       Function *F = Entry.Load->getFunction();
       canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
-      uint64_t Charge = 24 + 3 * Entry.VarTerms.size() +
+      uint64_t Charge = 40 + 3 * Entry.VarTerms.size() +
                         (isa<SelectInst>(Entry.Base) ? 1 : 0) + FuseExtra;
       PendingGrowth[F] += Charge;
       Growth += Charge;
@@ -2069,10 +2418,10 @@ struct Policy {
           uint64_t FuseExtra = 0;
           Function *F = Entry.Load->getFunction();
           canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
-          uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 32 : 20) : 0;
-          uint64_t PermCost = HasPerm ? 5 : 0;
+          uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 64 : 48) : 0;
+          uint64_t PermCost = HasPerm ? 9 : 0;
           uint64_t Extra =
-              Hoist + 17 + PermCost + 3 * Entry.VarTerms.size() + FuseExtra;
+              Hoist + 31 + PermCost + 3 * Entry.VarTerms.size() + FuseExtra;
           IndexedPending[F] += Extra;
           ExtraTotal += Extra;
         }
@@ -2241,10 +2590,13 @@ struct Policy {
       Value *M2 = nullptr;
       Value *B0 = nullptr;
       Value *MulInv = nullptr;
+      Value *QMul = nullptr;
       Value *PermXor = nullptr;
       Value *PermMul = nullptr;
-      Value *PermStride = nullptr;
       Value *PermAdd = nullptr;
+      Value *PermTConst = nullptr;
+      Value *PermXor2 = nullptr;
+      Value *PermStride = nullptr;
     };
     DenseMap<Function *, FnBlindKeys> HoistedKeys;
 
@@ -2276,104 +2628,163 @@ struct Policy {
         if (auto *Inst = dyn_cast<Instruction>(V))
           Inst->setMetadata(Marker, Scalar);
       };
+      // Functions scheduled for immediate VM bytecode virtualization already
+      // hide all entry constants inside keyed opaque-dispatch VM bytecode and
+      // nonlinear VM handlers; emitting native-only dual-identity opaque zeros
+      // and inline entry-block MBA key reconstructions into a VM-bound input
+      // bloats the VM interpreter without improving VM resistance. Keep the
+      // exact same table encoding/decoding math while using a compact rolling
+      // key derivation for VM-bound functions.
+      bool VmBound = F->hasFnAttribute("lyra.vm.force");
       Value *EffRoot = OpaqueRoot;
       Value *EffMul = OpaqueMul;
-      if (Value *Z = emitDecompilerOpaqueZero(
-              EB, *F, Plan.Root ^ Plan.KeyMul, Barrier, Opaque, Anchor, Scalar,
-              Instructions)) {
-        uint64_t MixR =
-            splitMix64(Plan.Root ^ UINT64_C(0x3c6ef372fe94f82b)) | UINT64_C(1);
-        uint64_t MixM =
-            splitMix64(Plan.KeyMul ^ UINT64_C(0xa54ff53a5f1d36f1)) | UINT64_C(1);
-        Value *PR = EB.CreateMul(Z, ConstantInt::get(I64, MixR), "array.key.zpr");
-        Value *PM = EB.CreateMul(Z, ConstantInt::get(I64, MixM), "array.key.zpm");
-        EffRoot = EB.CreateXor(OpaqueRoot, PR, "array.key.zr");
-        EffMul = EB.CreateXor(OpaqueMul, PM, "array.key.zm");
-        MarkArrayInst(PR);
-        MarkArrayInst(PM);
-        MarkArrayInst(EffRoot);
-        MarkArrayInst(EffMul);
-        Instructions += 4;
+      Value *EffQuad = nullptr;
+      if (!VmBound) {
+        EffQuad = EB.CreateXor(
+            OpaqueMul, ConstantInt::get(I64, Plan.KeyQuad ^ Plan.KeyMul),
+            "array.key.q0");
+        MarkArrayInst(EffQuad);
+        ++Instructions;
+        OpaqueZeroPair ZPair = emitDecompilerOpaqueZeroPair(
+            EB, *F, Plan.Root ^ Plan.KeyMul ^ Plan.KeyQuad, Barrier, Opaque,
+            Anchor, Scalar, Instructions);
+        if (ZPair.Za && ZPair.Zb) {
+          uint64_t MixR =
+              splitMix64(Plan.Root ^ UINT64_C(0x3c6ef372fe94f82b)) | UINT64_C(1);
+          uint64_t MixM =
+              splitMix64(Plan.KeyMul ^ UINT64_C(0xa54ff53a5f1d36f1)) | UINT64_C(1);
+          uint64_t MixQ =
+              splitMix64(Plan.KeyQuad ^ UINT64_C(0x510e527fade682d1)) | UINT64_C(1);
+          Value *PR = EB.CreateMul(ZPair.Za, ConstantInt::get(I64, MixR),
+                                   "array.key.zpr");
+          Value *PM = EB.CreateMul(ZPair.Zb, ConstantInt::get(I64, MixM),
+                                   "array.key.zpm");
+          Value *ZSum = EB.CreateAdd(ZPair.Za, ZPair.Zb, "array.key.zqs");
+          Value *PQ = EB.CreateMul(ZSum, ConstantInt::get(I64, MixQ),
+                                   "array.key.zpq");
+          EffRoot = EB.CreateXor(OpaqueRoot, PR, "array.key.zr");
+          EffMul = EB.CreateXor(OpaqueMul, PM, "array.key.zm");
+          EffQuad = EB.CreateXor(EffQuad, PQ, "array.key.zq");
+          MarkArrayInst(PR);
+          MarkArrayInst(PM);
+          MarkArrayInst(ZSum);
+          MarkArrayInst(PQ);
+          MarkArrayInst(EffRoot);
+          MarkArrayInst(EffMul);
+          MarkArrayInst(EffQuad);
+          Instructions += 7;
+        }
       }
+      auto AdvanceRef = [&](uint64_t St, unsigned Shift) -> uint64_t {
+        if (VmBound)
+          return (St ^ (St >> Shift)) * Plan.KeyMul;
+        return advanceKeyState(St, Plan.KeyMul, Plan.KeyQuad, Shift,
+                               Plan.QuadShift);
+      };
       auto StepState = [&](Value *St, unsigned Shift) -> Value * {
         Value *Sh =
             EB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
         Value *Xr = EB.CreateXor(St, Sh, "array.key.rx");
-        Value *Nx = EB.CreateMul(Xr, EffMul, "array.key.rm");
+        Value *Lin = EB.CreateMul(Xr, EffMul, "array.key.rm");
         MarkArrayInst(Sh);
         MarkArrayInst(Xr);
-        MarkArrayInst(Nx);
+        MarkArrayInst(Lin);
         Instructions += 3;
+        if (VmBound)
+          return Lin;
+        Value *Sq = EB.CreateMul(St, St, "array.key.rq0");
+        Value *SqM = EB.CreateMul(Sq, EffQuad, "array.key.rq1");
+        Value *SqS = EB.CreateLShr(SqM, ConstantInt::get(I64, Plan.QuadShift),
+                                   "array.key.rq2");
+        Value *Nx = EB.CreateXor(Lin, SqS, "array.key.rn");
+        MarkArrayInst(Sq);
+        MarkArrayInst(SqM);
+        MarkArrayInst(SqS);
+        MarkArrayInst(Nx);
+        Instructions += 4;
         return Nx;
       };
-      // Tier 21/36 nonlinear rolling key state: each hoisted key uses an
-      // independent xorshift+mul state derived from two opaque barriers
-      // perturbed by a pure decompiler-opaque zero so neither LLVM opt -O3
-      // nor native decompilers can fold the key schedule into plaintext.
+      auto UnblindKey = [&](Value *St, uint64_t PlainKey, uint64_t StateVal,
+                            uint64_t MixSeed, const char *OutName) -> Value * {
+        if (VmBound) {
+          Value *Out = EB.CreateXor(
+              St, ConstantInt::get(I64, PlainKey ^ StateVal), OutName);
+          MarkArrayInst(Out);
+          ++Instructions;
+          return Out;
+        }
+        return emitMbaUnblind64(EB, St, PlainKey, StateVal, MixSeed, Scalar,
+                                Instructions, OutName);
+      };
+      // Tier 21/36/56 quadratic rolling key schedule with per-array seeded
+      // shifts, dual-identity opaque-zero perturbation, and inline MBA key
+      // reconstruction so neither LLVM opt -O3 nor native decompilers see a
+      // linear key-derivation prologue.
       uint64_t S0 = Plan.Root;
-      uint64_t S1 = advanceKeyState(S0, Plan.KeyMul, 19);
-      uint64_t S2 = advanceKeyState(S1, Plan.KeyMul, 23);
-      uint64_t S3 = advanceKeyState(S2, Plan.KeyMul, 17);
-      uint64_t S4 = advanceKeyState(S3, Plan.KeyMul, 21);
+      uint64_t S1 = AdvanceRef(S0, Plan.KeyShifts[0]);
+      uint64_t S2 = AdvanceRef(S1, Plan.KeyShifts[1]);
+      uint64_t S3 = AdvanceRef(S2, Plan.KeyShifts[2]);
+      uint64_t S4 = AdvanceRef(S3, Plan.KeyShifts[3]);
+      uint64_t S5 = AdvanceRef(S4, Plan.KeyShifts[4]);
       Value *St0 = EffRoot;
-      Value *St1 = StepState(St0, 19);
-      Value *St2 = StepState(St1, 23);
-      Value *St3 = StepState(St2, 17);
-      Value *St4 = StepState(St3, 21);
+      Value *St1 = StepState(St0, Plan.KeyShifts[0]);
+      Value *St2 = StepState(St1, Plan.KeyShifts[1]);
+      Value *St3 = StepState(St2, Plan.KeyShifts[2]);
+      Value *St4 = StepState(St3, Plan.KeyShifts[3]);
+      Value *St5 = StepState(St4, Plan.KeyShifts[4]);
 
+      uint64_t MixBase = Plan.Root ^ (Plan.KeyMul * UINT64_C(0x9e3779b97f4a7c15));
       FnBlindKeys FK;
-      FK.K0 = EB.CreateXor(St0, ConstantInt::get(I64, Key.K0 ^ S0),
-                           "array.key.k0");
-      FK.K1 = EB.CreateXor(St1, ConstantInt::get(I64, Key.K1 ^ S1),
-                           "array.key.k1");
-      FK.M2 = EB.CreateXor(St2, ConstantInt::get(I64, Plan.M2 ^ S2),
-                           "array.key.m2");
-      FK.B0 = EB.CreateXor(St3, ConstantInt::get(I64, Key.B0 ^ S3),
-                           "array.key.b0");
-      MarkArrayInst(FK.K0);
-      MarkArrayInst(FK.K1);
-      MarkArrayInst(FK.M2);
-      MarkArrayInst(FK.B0);
-      Instructions += 4;
-      Value *RootW = St4;
+      FK.K0 = UnblindKey(St0, Key.K0, S0, MixBase ^ UINT64_C(0x10),
+                         "array.key.k0");
+      FK.K1 = UnblindKey(St1, Key.K1, S1, MixBase ^ UINT64_C(0x21),
+                         "array.key.k1");
+      FK.M2 = UnblindKey(St2, Plan.M2, S2, MixBase ^ UINT64_C(0x32),
+                         "array.key.m2");
+      FK.B0 = UnblindKey(St3, Key.B0, S3, MixBase ^ UINT64_C(0x43),
+                         "array.key.b0");
+      Value *MulInv64 = UnblindKey(St4, Key.MulInv, S4, MixBase ^ UINT64_C(0x54),
+                                   "array.key.mi64");
+      Value *QMul64 = UnblindKey(St5, Plan.QMul, S5, MixBase ^ UINT64_C(0x65),
+                                 "array.key.qm64");
       if (IndexedElemBits < 64) {
-        RootW = EB.CreateTrunc(St4, ElemTy, "array.key.rt");
-        MarkArrayInst(RootW);
-        ++Instructions;
+        FK.MulInv = EB.CreateTrunc(MulInv64, ElemTy, "array.key.mi");
+        FK.QMul = EB.CreateTrunc(QMul64, ElemTy, "array.key.qm");
+        MarkArrayInst(FK.MulInv);
+        MarkArrayInst(FK.QMul);
+        Instructions += 2;
+      } else {
+        FK.MulInv = MulInv64;
+        FK.QMul = QMul64;
       }
-      FK.MulInv = EB.CreateXor(
-          RootW, ConstantInt::get(ElemTy, (Key.MulInv ^ S4) & MaskW),
-          "array.key.mi");
-      MarkArrayInst(FK.MulInv);
-      ++Instructions;
 
       if (Plan.HasPerm) {
-        uint64_t S5 = advanceKeyState(S4, Plan.KeyMul, 19);
-        uint64_t S6 = advanceKeyState(S5, Plan.KeyMul, 23);
-        Value *St5 = StepState(St4, 19);
-        Value *St6 = StepState(St5, 23);
+        uint64_t S6 = AdvanceRef(S5, Plan.KeyShifts[5]);
+        uint64_t S7 = AdvanceRef(S6, Plan.KeyShifts[6]);
+        Value *St6 = StepState(St5, Plan.KeyShifts[5]);
+        Value *St7 = StepState(St6, Plan.KeyShifts[6]);
         if (Plan.IsPow2) {
-          uint64_t S7 = advanceKeyState(S6, Plan.KeyMul, 17);
-          Value *St7 = StepState(St6, 17);
-          FK.PermXor = EB.CreateXor(
-              St5, ConstantInt::get(I64, Plan.PermXor ^ S5), "array.perm.x");
-          FK.PermMul = EB.CreateXor(
-              St6, ConstantInt::get(I64, Plan.PermMul ^ S6), "array.perm.m");
-          FK.PermAdd = EB.CreateXor(
-              St7, ConstantInt::get(I64, Plan.PermAdd ^ S7), "array.perm.a");
-          MarkArrayInst(FK.PermXor);
-          MarkArrayInst(FK.PermMul);
-          MarkArrayInst(FK.PermAdd);
-          Instructions += 3;
+          uint64_t S8 = AdvanceRef(S7, Plan.KeyShifts[7]);
+          uint64_t S9 = AdvanceRef(S8, Plan.KeyShifts[8]);
+          uint64_t S10 = AdvanceRef(S9, Plan.KeyShifts[9]);
+          Value *St8 = StepState(St7, Plan.KeyShifts[7]);
+          Value *St9 = StepState(St8, Plan.KeyShifts[8]);
+          Value *St10 = StepState(St9, Plan.KeyShifts[9]);
+          FK.PermXor = UnblindKey(St6, Plan.PermXor, S6,
+                                  MixBase ^ UINT64_C(0x76), "array.perm.x");
+          FK.PermMul = UnblindKey(St7, Plan.PermMul, S7,
+                                  MixBase ^ UINT64_C(0x87), "array.perm.m");
+          FK.PermAdd = UnblindKey(St8, Plan.PermAdd, S8,
+                                  MixBase ^ UINT64_C(0x98), "array.perm.a");
+          FK.PermTConst = UnblindKey(St9, Plan.PermTConst, S9,
+                                     MixBase ^ UINT64_C(0xa9), "array.perm.tc");
+          FK.PermXor2 = UnblindKey(St10, Plan.PermXor2, S10,
+                                   MixBase ^ UINT64_C(0xba), "array.perm.x2");
         } else {
-          FK.PermStride = EB.CreateXor(
-              St5, ConstantInt::get(I64, Plan.PermStride ^ S5),
-              "array.perm.s");
-          FK.PermAdd = EB.CreateXor(
-              St6, ConstantInt::get(I64, Plan.PermAdd ^ S6), "array.perm.a");
-          MarkArrayInst(FK.PermStride);
-          MarkArrayInst(FK.PermAdd);
-          Instructions += 2;
+          FK.PermStride = UnblindKey(St6, Plan.PermStride, S6,
+                                     MixBase ^ UINT64_C(0x76), "array.perm.s");
+          FK.PermAdd = UnblindKey(St7, Plan.PermAdd, S7,
+                                  MixBase ^ UINT64_C(0x87), "array.perm.a");
         }
       }
       HoistedKeys[F] = FK;
@@ -2425,10 +2836,14 @@ struct Policy {
         if (Plan.IsPow2) {
           Value *PX = B.CreateXor(IdxVal, FK.PermXor, "array.p.xor");
           Value *PM = B.CreateMul(PX, FK.PermMul, "array.p.mul");
-          Value *PA = B.CreateAdd(PM, FK.PermAdd, "array.p.add");
-          PhysIdx = B.CreateAnd(PA, ConstantInt::get(I64, Plan.ElemCount - 1),
+          Value *P1 = B.CreateAdd(PM, FK.PermAdd, "array.p.add");
+          Value *P1Sq = B.CreateMul(P1, P1, "array.p.sq");
+          Value *PT = B.CreateOr(P1Sq, FK.PermTConst, "array.p.tc");
+          Value *P2A = B.CreateAdd(P1, PT, "array.p.t2");
+          Value *P2 = B.CreateXor(P2A, FK.PermXor2, "array.p.x2");
+          PhysIdx = B.CreateAnd(P2, ConstantInt::get(I64, Plan.ElemCount - 1),
                                 "array.p.idx");
-          Instructions += 4;
+          Instructions += 8;
         } else {
           Value *PM = B.CreateMul(IdxVal, FK.PermStride, "array.p.mul");
           Value *PA = B.CreateAdd(PM, FK.PermAdd, "array.p.add");
@@ -2468,32 +2883,59 @@ struct Policy {
       OpaqueCipher->setDebugLoc(L->getDebugLoc());
       ++Instructions;
 
-      // 3-share nonlinear blinded multiply-xorshift keystream over logical IdxVal.
+      // 3-share quadratic-mixed keystream with per-array seeded shifts +
+      // 2-round rotated shift-quadratic bijection over logical IdxVal.
       Value *IdxK1 = B.CreateMul(IdxVal, FK.K1, "array.ks.mul");
       Value *State0 = B.CreateAdd(FK.K0, IdxK1, "array.ks.st");
-      Value *Shr0 = B.CreateLShr(State0, ConstantInt::get(I64, 17), "array.ks.s0");
+      Value *Shr0 =
+          B.CreateLShr(State0, ConstantInt::get(I64, Plan.KsSh0), "array.ks.s0");
       Value *X0 = B.CreateXor(State0, Shr0, "array.ks.x0");
-      Value *State1 = B.CreateMul(X0, FK.M2, "array.ks.st1");
-      Value *Shr17 = B.CreateLShr(State1, ConstantInt::get(I64, 17), "array.ks.s17");
-      Value *X1_64 = B.CreateXor(State1, Shr17, "array.ks.x1");
+      Value *St0Sq = B.CreateMul(State0, State0, "array.ks.sq");
+      Value *Sq0 =
+          B.CreateLShr(St0Sq, ConstantInt::get(I64, Plan.KsShQ), "array.ks.sq0");
+      Value *Mix0 = B.CreateXor(X0, Sq0, "array.ks.mx0");
+      Value *State1 = B.CreateMul(Mix0, FK.M2, "array.ks.st1");
+      Value *Shr1 = B.CreateLShr(State1, ConstantInt::get(I64, Plan.KsSh1),
+                                 "array.ks.s1");
+      Value *X1_64 = B.CreateXor(State1, Shr1, "array.ks.x1");
       Value *Bias64 = B.CreateAdd(State1, FK.B0, "array.ks.b");
-      Value *BShr17 = B.CreateLShr(Bias64, ConstantInt::get(I64, 17), "array.ks.bs17");
-      Value *X2_64 = B.CreateXor(Bias64, BShr17, "array.ks.x2");
-      Instructions += 10;
+      Value *Shr2 = B.CreateLShr(Bias64, ConstantInt::get(I64, Plan.KsSh2),
+                                 "array.ks.s2");
+      Value *X2_64 = B.CreateXor(Bias64, Shr2, "array.ks.x2");
+      Value *BM = B.CreateMul(Bias64, FK.M2, "array.ks.bm");
+      Value *Shr3 = B.CreateLShr(Bias64, ConstantInt::get(I64, Plan.KsSh3),
+                                 "array.ks.s3");
+      Value *X3_64 = B.CreateXor(BM, Shr3, "array.ks.x3");
+      Instructions += 16;
 
       Value *XMask1 = X1_64;
       Value *XMask2 = X2_64;
+      Value *XMask3 = X3_64;
       Value *Bias = Bias64;
       if (IndexedElemBits < 64) {
         XMask1 = B.CreateTrunc(X1_64, ElemTy, "array.ks.xm1");
         XMask2 = B.CreateTrunc(X2_64, ElemTy, "array.ks.xm2");
+        XMask3 = B.CreateTrunc(X3_64, ElemTy, "array.ks.xm3");
         Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
-        Instructions += 3;
+        Instructions += 4;
       }
 
-      Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
+      unsigned HalfW = IndexedElemBits / 2;
+      Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
+      Value *RoR =
+          B.CreateLShr(R0, ConstantInt::get(ElemTy, Plan.RotV), "array.dec.rr");
+      Value *RoL = B.CreateShl(
+          R0, ConstantInt::get(ElemTy, IndexedElemBits - Plan.RotV),
+          "array.dec.rl");
+      Value *U2 = B.CreateOr(RoR, RoL, "array.dec.u2");
+      Value *U2Sq = B.CreateMul(U2, U2, "array.dec.sq");
+      Value *U2Q = B.CreateMul(U2Sq, FK.QMul, "array.dec.qm");
+      Value *U2Sh =
+          B.CreateShl(U2Q, ConstantInt::get(ElemTy, HalfW), "array.dec.sh");
+      Value *U1 = B.CreateXor(U2, U2Sh, "array.dec.u1");
+      Value *Unb = B.CreateSub(U1, Bias, "array.unb");
       Value *S0 = B.CreateMul(Unb, FK.MulInv, "array.s0");
-      Instructions += 2;
+      Instructions += 10;
       LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, Plan.RotA, Plan.RotB};
     }
 
@@ -2639,32 +3081,59 @@ struct Policy {
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {
       const IndexedKey &K = Keys[I];
       IndexedPlan P = deriveIndexedPlan(K, GroupCounts[I], IndexedElemBits,
-                                        AllPermOk, ForceModN);
+                                        AllPermOk, ForceModN, &GroupRefPlan);
       uint64_t S0 = P.Root;
-      uint64_t S1 = advanceKeyState(S0, P.KeyMul, 19);
-      uint64_t S2 = advanceKeyState(S1, P.KeyMul, 23);
-      uint64_t S3 = advanceKeyState(S2, P.KeyMul, 17);
-      uint64_t S4 = advanceKeyState(S3, P.KeyMul, 21);
-      uint64_t S5 = advanceKeyState(S4, P.KeyMul, 19);
-      uint64_t S6 = advanceKeyState(S5, P.KeyMul, 23);
-      uint64_t S7 = advanceKeyState(S6, P.KeyMul, 17);
+      uint64_t S1 = advanceKeyState(S0, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[0],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S2 = advanceKeyState(S1, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[1],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S3 = advanceKeyState(S2, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[2],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S4 = advanceKeyState(S3, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[3],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S5 = advanceKeyState(S4, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[4],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S6 = advanceKeyState(S5, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[5],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S7 = advanceKeyState(S6, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[6],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S8 = advanceKeyState(S7, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[7],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S9 = advanceKeyState(S8, P.KeyMul, P.KeyQuad,
+                                    GroupRefPlan.KeyShifts[8],
+                                    GroupRefPlan.QuadShift);
+      uint64_t S10 = advanceKeyState(S9, P.KeyMul, P.KeyQuad,
+                                     GroupRefPlan.KeyShifts[9],
+                                     GroupRefPlan.QuadShift);
       GlobalKeys[GroupGlobals[I]] = SelectRuntimeKeys{
           GroupGlobals[I],
           nullptr,
           ConstantInt::get(I64, P.Root),
           ConstantInt::get(I64, P.KeyMul),
+          ConstantInt::get(I64, P.KeyQuad),
           ConstantInt::get(I64, K.K0 ^ S0),
           ConstantInt::get(I64, K.K1 ^ S1),
           ConstantInt::get(I64, P.M2 ^ S2),
           ConstantInt::get(I64, K.B0 ^ S3),
           ConstantInt::get(ElemTy, (K.MulInv ^ S4) & MaskW),
-          AllSamePow2 ? ConstantInt::get(I64, P.PermXor ^ S5) : nullptr,
-          AllSamePow2 ? ConstantInt::get(I64, P.PermMul ^ S6) : nullptr,
-          ForceModN ? ConstantInt::get(I64, P.PermStride ^ S5) : nullptr,
+          ConstantInt::get(ElemTy, (P.QMul ^ S5) & MaskW),
+          AllSamePow2 ? ConstantInt::get(I64, P.PermXor ^ S6) : nullptr,
+          AllSamePow2 ? ConstantInt::get(I64, P.PermMul ^ S7) : nullptr,
           AllSamePow2
-              ? ConstantInt::get(I64, P.PermAdd ^ S7)
-              : (ForceModN ? ConstantInt::get(I64, P.PermAdd ^ S6) : nullptr),
-          ForceModN ? ConstantInt::get(I64, P.ElemCount ^ S7) : nullptr,
+              ? ConstantInt::get(I64, P.PermAdd ^ S8)
+              : (ForceModN ? ConstantInt::get(I64, P.PermAdd ^ S7) : nullptr),
+          AllSamePow2 ? ConstantInt::get(I64, P.PermTConst ^ S9) : nullptr,
+          AllSamePow2 ? ConstantInt::get(I64, P.PermXor2 ^ S10) : nullptr,
+          ForceModN ? ConstantInt::get(I64, P.PermStride ^ S6) : nullptr,
+          ForceModN ? ConstantInt::get(I64, P.ElemCount ^ S8) : nullptr,
       };
     }
 
@@ -2751,15 +3220,19 @@ struct Policy {
       Value *Root = B.CreateSelect(FrozenCond, TK.Root, FK.Root, "array.sel.rt");
       Value *KeyMul =
           B.CreateSelect(FrozenCond, TK.KeyMul, FK.KeyMul, "array.sel.km");
+      Value *KeyQuad =
+          B.CreateSelect(FrozenCond, TK.KeyQuad, FK.KeyQuad, "array.sel.kq");
       Value *K0M = B.CreateSelect(FrozenCond, TK.K0Mask, FK.K0Mask, "array.sel.k0");
       Value *K1M = B.CreateSelect(FrozenCond, TK.K1Mask, FK.K1Mask, "array.sel.k1");
       Value *M2M = B.CreateSelect(FrozenCond, TK.M2Mask, FK.M2Mask, "array.sel.m2");
       Value *B0M = B.CreateSelect(FrozenCond, TK.B0Mask, FK.B0Mask, "array.sel.b0");
       Value *MinvM =
           B.CreateSelect(FrozenCond, TK.MulInvMask, FK.MulInvMask, "array.sel.minv");
-      Instructions += 7;
-      Value *PX = nullptr, *PM = nullptr, *PS = nullptr, *PA = nullptr,
-            *EC = nullptr;
+      Value *QMulM =
+          B.CreateSelect(FrozenCond, TK.QMulMask, FK.QMulMask, "array.sel.qm");
+      Instructions += 9;
+      Value *PX = nullptr, *PM = nullptr, *PA = nullptr, *PTC = nullptr,
+            *PX2 = nullptr, *PS = nullptr, *EC = nullptr;
       if (AllSamePow2) {
         PX = B.CreateSelect(FrozenCond, TK.PermXorMask, FK.PermXorMask,
                             "array.sel.px");
@@ -2767,7 +3240,11 @@ struct Policy {
                             "array.sel.pm");
         PA = B.CreateSelect(FrozenCond, TK.PermAddMask, FK.PermAddMask,
                             "array.sel.pa");
-        Instructions += 3;
+        PTC = B.CreateSelect(FrozenCond, TK.PermTConstMask, FK.PermTConstMask,
+                             "array.sel.ptc");
+        PX2 = B.CreateSelect(FrozenCond, TK.PermXor2Mask, FK.PermXor2Mask,
+                             "array.sel.px2");
+        Instructions += 5;
       } else if (ForceModN) {
         PS = B.CreateSelect(FrozenCond, TK.PermStrideMask, FK.PermStrideMask,
                             "array.sel.ps");
@@ -2777,9 +3254,11 @@ struct Policy {
                             "array.sel.ec");
         Instructions += 3;
       }
-      SelectKeys[Sel] = SelectRuntimeKeys{BasePtr, BaseIdx, Root, KeyMul, K0M,
-                                          K1M,     M2M,     B0M,  MinvM,  PX,
-                                          PM,      PS,      PA,   EC};
+      SelectKeys[Sel] = SelectRuntimeKeys{BasePtr, BaseIdx, Root, KeyMul,
+                                          KeyQuad, K0M,     K1M,  M2M,
+                                          B0M,     MinvM,   QMulM, PX,
+                                          PM,      PA,      PTC,  PX2,
+                                          PS,      EC};
       SelectAfterAnchor[Sel] = AfterSel;
     }
 
@@ -2805,6 +3284,12 @@ struct Policy {
       auto *OpaqueMul = cast<Instruction>(unwrap(RawMul));
       OpaqueMul->setDebugLoc(Anchor->getDebugLoc());
       ++Instructions;
+      LLVMValueRef RawQuad = Barrier(Opaque, wrap(Anchor), wrap(RK.KeyQuad));
+      if (!RawQuad)
+        return false;
+      auto *OpaqueQuad = cast<Instruction>(unwrap(RawQuad));
+      OpaqueQuad->setDebugLoc(Anchor->getDebugLoc());
+      ++Instructions;
 
       auto MarkArrayInst = [&](Value *V) {
         if (auto *Inst = dyn_cast<Instruction>(V))
@@ -2812,8 +3297,10 @@ struct Policy {
       };
       Value *EffRoot = OpaqueRoot;
       Value *EffMul = OpaqueMul;
+      Value *EffQuad = OpaqueQuad;
       uint64_t RootU = UINT64_C(0x9e3779b97f4a7c15);
       uint64_t MulU = UINT64_C(0xbf58476d1ce4e5b9);
+      uint64_t QuadU = UINT64_C(0x94d049bb133111eb);
       if (auto *CR = dyn_cast<ConstantInt>(RK.Root))
         RootU = CR->getZExtValue();
       else {
@@ -2824,82 +3311,129 @@ struct Policy {
         MulU = CM->getZExtValue();
       else
         MulU = splitMix64(RootU ^ UINT64_C(0x517cc1b727220a95));
-      if (Value *Z = emitDecompilerOpaqueZero(
-              UB, *Anchor->getFunction(), RootU ^ MulU, Barrier, Opaque, Anchor,
-              Scalar, Instructions)) {
+      if (auto *CQ = dyn_cast<ConstantInt>(RK.KeyQuad))
+        QuadU = CQ->getZExtValue();
+      else
+        QuadU = splitMix64(MulU ^ UINT64_C(0x6c62272e07bb0142));
+      OpaqueZeroPair ZPair = emitDecompilerOpaqueZeroPair(
+          UB, *Anchor->getFunction(), RootU ^ MulU ^ QuadU, Barrier, Opaque,
+          Anchor, Scalar, Instructions);
+      if (ZPair.Za && ZPair.Zb) {
         uint64_t MixR =
             splitMix64(RootU ^ UINT64_C(0x3c6ef372fe94f82b)) | UINT64_C(1);
         uint64_t MixM =
             splitMix64(MulU ^ UINT64_C(0xa54ff53a5f1d36f1)) | UINT64_C(1);
-        Value *PR = UB.CreateMul(Z, ConstantInt::get(I64, MixR), "array.key.zpr");
-        Value *PM = UB.CreateMul(Z, ConstantInt::get(I64, MixM), "array.key.zpm");
+        uint64_t MixQ =
+            splitMix64(QuadU ^ UINT64_C(0x510e527fade682d1)) | UINT64_C(1);
+        Value *PR =
+            UB.CreateMul(ZPair.Za, ConstantInt::get(I64, MixR), "array.key.zpr");
+        Value *PM =
+            UB.CreateMul(ZPair.Zb, ConstantInt::get(I64, MixM), "array.key.zpm");
+        Value *ZSum = UB.CreateAdd(ZPair.Za, ZPair.Zb, "array.key.zqs");
+        Value *PQ =
+            UB.CreateMul(ZSum, ConstantInt::get(I64, MixQ), "array.key.zpq");
         EffRoot = UB.CreateXor(OpaqueRoot, PR, "array.key.zr");
         EffMul = UB.CreateXor(OpaqueMul, PM, "array.key.zm");
+        EffQuad = UB.CreateXor(OpaqueQuad, PQ, "array.key.zq");
         MarkArrayInst(PR);
         MarkArrayInst(PM);
+        MarkArrayInst(ZSum);
+        MarkArrayInst(PQ);
         MarkArrayInst(EffRoot);
         MarkArrayInst(EffMul);
-        Instructions += 4;
+        MarkArrayInst(EffQuad);
+        Instructions += 7;
       }
       auto StepState = [&](Value *St, unsigned Shift) -> Value * {
         Value *Sh =
             UB.CreateLShr(St, ConstantInt::get(I64, Shift), "array.key.rs");
         Value *Xr = UB.CreateXor(St, Sh, "array.key.rx");
-        Value *Nx = UB.CreateMul(Xr, EffMul, "array.key.rm");
+        Value *Lin = UB.CreateMul(Xr, EffMul, "array.key.rm");
+        Value *Sq = UB.CreateMul(St, St, "array.key.rq0");
+        Value *SqM = UB.CreateMul(Sq, EffQuad, "array.key.rq1");
+        Value *SqS = UB.CreateLShr(
+            SqM, ConstantInt::get(I64, GroupRefPlan.QuadShift), "array.key.rq2");
+        Value *Nx = UB.CreateXor(Lin, SqS, "array.key.rn");
         MarkArrayInst(Sh);
         MarkArrayInst(Xr);
+        MarkArrayInst(Lin);
+        MarkArrayInst(Sq);
+        MarkArrayInst(SqM);
+        MarkArrayInst(SqS);
         MarkArrayInst(Nx);
-        Instructions += 3;
+        Instructions += 7;
         return Nx;
       };
       Value *St0 = EffRoot;
-      Value *St1 = StepState(St0, 19);
-      Value *St2 = StepState(St1, 23);
-      Value *St3 = StepState(St2, 17);
-      Value *St4 = StepState(St3, 21);
+      Value *St1 = StepState(St0, GroupRefPlan.KeyShifts[0]);
+      Value *St2 = StepState(St1, GroupRefPlan.KeyShifts[1]);
+      Value *St3 = StepState(St2, GroupRefPlan.KeyShifts[2]);
+      Value *St4 = StepState(St3, GroupRefPlan.KeyShifts[3]);
+      Value *St5 = StepState(St4, GroupRefPlan.KeyShifts[4]);
 
       Out.BasePtr = RK.BasePtr;
       Out.BaseIdx = RK.BaseIdx;
-      Out.K0 = UB.CreateXor(St0, RK.K0Mask, "array.key.k0");
-      Out.K1 = UB.CreateXor(St1, RK.K1Mask, "array.key.k1");
-      Out.M2 = UB.CreateXor(St2, RK.M2Mask, "array.key.m2");
-      Out.B0 = UB.CreateXor(St3, RK.B0Mask, "array.key.b0");
-      MarkArrayInst(Out.K0);
-      MarkArrayInst(Out.K1);
-      MarkArrayInst(Out.M2);
-      MarkArrayInst(Out.B0);
-      Instructions += 4;
-      Value *RootW = St4;
+      Out.K0 = emitMbaXorRuntime(UB, St0, RK.K0Mask,
+                                 (GroupRefPlan.KeyShifts[0] & 1) != 0, Scalar,
+                                 Instructions, "array.key.k0");
+      Out.K1 = emitMbaXorRuntime(UB, St1, RK.K1Mask,
+                                 (GroupRefPlan.KeyShifts[1] & 1) != 0, Scalar,
+                                 Instructions, "array.key.k1");
+      Out.M2 = emitMbaXorRuntime(UB, St2, RK.M2Mask,
+                                 (GroupRefPlan.KeyShifts[2] & 1) != 0, Scalar,
+                                 Instructions, "array.key.m2");
+      Out.B0 = emitMbaXorRuntime(UB, St3, RK.B0Mask,
+                                 (GroupRefPlan.KeyShifts[3] & 1) != 0, Scalar,
+                                 Instructions, "array.key.b0");
+      Value *RootW4 = St4;
+      Value *RootW5 = St5;
       if (IndexedElemBits < 64) {
-        RootW = UB.CreateTrunc(St4, ElemTy, "array.key.rt");
-        MarkArrayInst(RootW);
-        ++Instructions;
+        RootW4 = UB.CreateTrunc(St4, ElemTy, "array.key.rt");
+        RootW5 = UB.CreateTrunc(St5, ElemTy, "array.key.rtq");
+        MarkArrayInst(RootW4);
+        MarkArrayInst(RootW5);
+        Instructions += 2;
       }
-      Out.MulInv = UB.CreateXor(RootW, RK.MulInvMask, "array.key.mi");
-      MarkArrayInst(Out.MulInv);
-      ++Instructions;
+      Out.MulInv = emitMbaXorRuntime(UB, RootW4, RK.MulInvMask,
+                                     (GroupRefPlan.KeyShifts[4] & 1) != 0,
+                                     Scalar, Instructions, "array.key.mi");
+      Out.QMul = emitMbaXorRuntime(UB, RootW5, RK.QMulMask,
+                                   (GroupRefPlan.KeyShifts[5] & 1) != 0, Scalar,
+                                   Instructions, "array.key.qm");
       if (AllSamePow2) {
-        Value *St5 = StepState(St4, 19);
-        Value *St6 = StepState(St5, 23);
-        Value *St7 = StepState(St6, 17);
-        Out.PermXor = UB.CreateXor(St5, RK.PermXorMask, "array.perm.x");
-        Out.PermMul = UB.CreateXor(St6, RK.PermMulMask, "array.perm.m");
-        Out.PermAdd = UB.CreateXor(St7, RK.PermAddMask, "array.perm.a");
-        MarkArrayInst(Out.PermXor);
-        MarkArrayInst(Out.PermMul);
-        MarkArrayInst(Out.PermAdd);
-        Instructions += 3;
+        Value *St6 = StepState(St5, GroupRefPlan.KeyShifts[5]);
+        Value *St7 = StepState(St6, GroupRefPlan.KeyShifts[6]);
+        Value *St8 = StepState(St7, GroupRefPlan.KeyShifts[7]);
+        Value *St9 = StepState(St8, GroupRefPlan.KeyShifts[8]);
+        Value *St10 = StepState(St9, GroupRefPlan.KeyShifts[9]);
+        Out.PermXor = emitMbaXorRuntime(UB, St6, RK.PermXorMask,
+                                        (GroupRefPlan.KeyShifts[6] & 1) != 0,
+                                        Scalar, Instructions, "array.perm.x");
+        Out.PermMul = emitMbaXorRuntime(UB, St7, RK.PermMulMask,
+                                        (GroupRefPlan.KeyShifts[7] & 1) != 0,
+                                        Scalar, Instructions, "array.perm.m");
+        Out.PermAdd = emitMbaXorRuntime(UB, St8, RK.PermAddMask,
+                                        (GroupRefPlan.KeyShifts[8] & 1) != 0,
+                                        Scalar, Instructions, "array.perm.a");
+        Out.PermTConst = emitMbaXorRuntime(
+            UB, St9, RK.PermTConstMask, (GroupRefPlan.KeyShifts[9] & 1) != 0,
+            Scalar, Instructions, "array.perm.tc");
+        Out.PermXor2 = emitMbaXorRuntime(UB, St10, RK.PermXor2Mask,
+                                         (GroupRefPlan.QuadShift & 1) != 0,
+                                         Scalar, Instructions, "array.perm.x2");
       } else if (ForceModN) {
-        Value *St5 = StepState(St4, 19);
-        Value *St6 = StepState(St5, 23);
-        Value *St7 = StepState(St6, 17);
-        Out.PermStride = UB.CreateXor(St5, RK.PermStrideMask, "array.perm.s");
-        Out.PermAdd = UB.CreateXor(St6, RK.PermAddMask, "array.perm.a");
-        Out.ElemCount = UB.CreateXor(St7, RK.ElemCountMask, "array.perm.ec");
-        MarkArrayInst(Out.PermStride);
-        MarkArrayInst(Out.PermAdd);
-        MarkArrayInst(Out.ElemCount);
-        Instructions += 3;
+        Value *St6 = StepState(St5, GroupRefPlan.KeyShifts[5]);
+        Value *St7 = StepState(St6, GroupRefPlan.KeyShifts[6]);
+        Value *St8 = StepState(St7, GroupRefPlan.KeyShifts[7]);
+        Out.PermStride = emitMbaXorRuntime(
+            UB, St6, RK.PermStrideMask, (GroupRefPlan.KeyShifts[6] & 1) != 0,
+            Scalar, Instructions, "array.perm.s");
+        Out.PermAdd = emitMbaXorRuntime(UB, St7, RK.PermAddMask,
+                                        (GroupRefPlan.KeyShifts[7] & 1) != 0,
+                                        Scalar, Instructions, "array.perm.a");
+        Out.ElemCount = emitMbaXorRuntime(UB, St8, RK.ElemCountMask,
+                                          (GroupRefPlan.KeyShifts[8] & 1) != 0,
+                                          Scalar, Instructions, "array.perm.ec");
       }
       return true;
     };
@@ -2956,10 +3490,14 @@ struct Policy {
         if (AllSamePow2) {
           Value *PX = B.CreateXor(IdxVal, UK.PermXor, "array.p.xor");
           Value *PM = B.CreateMul(PX, UK.PermMul, "array.p.mul");
-          Value *PA = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
-          PhysIdx = B.CreateAnd(PA, ConstantInt::get(I64, FirstCount - 1),
+          Value *P1 = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
+          Value *P1Sq = B.CreateMul(P1, P1, "array.p.sq");
+          Value *PT = B.CreateOr(P1Sq, UK.PermTConst, "array.p.tc");
+          Value *P2A = B.CreateAdd(P1, PT, "array.p.t2");
+          Value *P2 = B.CreateXor(P2A, UK.PermXor2, "array.p.x2");
+          PhysIdx = B.CreateAnd(P2, ConstantInt::get(I64, FirstCount - 1),
                                 "array.p.idx");
-          Instructions += 4;
+          Instructions += 8;
         } else {
           Value *PM = B.CreateMul(IdxVal, UK.PermStride, "array.p.mul");
           Value *PA = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
@@ -2990,29 +3528,55 @@ struct Policy {
 
       Value *IdxK1 = B.CreateMul(IdxVal, UK.K1, "array.ks.mul");
       Value *State0 = B.CreateAdd(UK.K0, IdxK1, "array.ks.st");
-      Value *Shr0 = B.CreateLShr(State0, ConstantInt::get(I64, 17), "array.ks.s0");
+      Value *Shr0 = B.CreateLShr(
+          State0, ConstantInt::get(I64, GroupRefPlan.KsSh0), "array.ks.s0");
       Value *X0 = B.CreateXor(State0, Shr0, "array.ks.x0");
-      Value *State1 = B.CreateMul(X0, UK.M2, "array.ks.st1");
-      Value *Shr17 = B.CreateLShr(State1, ConstantInt::get(I64, 17), "array.ks.s17");
-      Value *X1_64 = B.CreateXor(State1, Shr17, "array.ks.x1");
+      Value *St0Sq = B.CreateMul(State0, State0, "array.ks.sq");
+      Value *Sq0 = B.CreateLShr(
+          St0Sq, ConstantInt::get(I64, GroupRefPlan.KsShQ), "array.ks.sq0");
+      Value *Mix0 = B.CreateXor(X0, Sq0, "array.ks.mx0");
+      Value *State1 = B.CreateMul(Mix0, UK.M2, "array.ks.st1");
+      Value *Shr1 = B.CreateLShr(
+          State1, ConstantInt::get(I64, GroupRefPlan.KsSh1), "array.ks.s1");
+      Value *X1_64 = B.CreateXor(State1, Shr1, "array.ks.x1");
       Value *Bias64 = B.CreateAdd(State1, UK.B0, "array.ks.b");
-      Value *BShr17 = B.CreateLShr(Bias64, ConstantInt::get(I64, 17), "array.ks.bs17");
-      Value *X2_64 = B.CreateXor(Bias64, BShr17, "array.ks.x2");
-      Instructions += 10;
+      Value *Shr2 = B.CreateLShr(
+          Bias64, ConstantInt::get(I64, GroupRefPlan.KsSh2), "array.ks.s2");
+      Value *X2_64 = B.CreateXor(Bias64, Shr2, "array.ks.x2");
+      Value *BM = B.CreateMul(Bias64, UK.M2, "array.ks.bm");
+      Value *Shr3 = B.CreateLShr(
+          Bias64, ConstantInt::get(I64, GroupRefPlan.KsSh3), "array.ks.s3");
+      Value *X3_64 = B.CreateXor(BM, Shr3, "array.ks.x3");
+      Instructions += 16;
 
       Value *XMask1 = X1_64;
       Value *XMask2 = X2_64;
+      Value *XMask3 = X3_64;
       Value *Bias = Bias64;
       if (IndexedElemBits < 64) {
         XMask1 = B.CreateTrunc(X1_64, ElemTy, "array.ks.xm1");
         XMask2 = B.CreateTrunc(X2_64, ElemTy, "array.ks.xm2");
+        XMask3 = B.CreateTrunc(X3_64, ElemTy, "array.ks.xm3");
         Bias = B.CreateTrunc(Bias64, ElemTy, "array.ks.bt");
-        Instructions += 3;
+        Instructions += 4;
       }
 
-      Value *Unb = B.CreateSub(OpaqueCipher, Bias, "array.unb");
+      unsigned HalfW = IndexedElemBits / 2;
+      Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
+      Value *RoR = B.CreateLShr(
+          R0, ConstantInt::get(ElemTy, GroupRefPlan.RotV), "array.dec.rr");
+      Value *RoL = B.CreateShl(
+          R0, ConstantInt::get(ElemTy, IndexedElemBits - GroupRefPlan.RotV),
+          "array.dec.rl");
+      Value *U2 = B.CreateOr(RoR, RoL, "array.dec.u2");
+      Value *U2Sq = B.CreateMul(U2, U2, "array.dec.sq");
+      Value *U2Q = B.CreateMul(U2Sq, UK.QMul, "array.dec.qm");
+      Value *U2Sh =
+          B.CreateShl(U2Q, ConstantInt::get(ElemTy, HalfW), "array.dec.sh");
+      Value *U1 = B.CreateXor(U2, U2Sh, "array.dec.u1");
+      Value *Unb = B.CreateSub(U1, Bias, "array.unb");
       Value *S0 = B.CreateMul(Unb, UK.MulInv, "array.s0");
-      Instructions += 2;
+      Instructions += 10;
       LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, GroupRefPlan.RotA,
                                   GroupRefPlan.RotB};
     }
@@ -3063,8 +3627,8 @@ struct Policy {
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {
       GlobalVariable *GV = GroupGlobals[I];
       GV->setInitializer(encodeIndexedArray(
-          GV->getInitializer(), IndexedElemBits, Keys[I], AllPermOk,
-          ForceModN));
+          GV->getInitializer(), IndexedElemBits, Keys[I], AllPermOk, ForceModN,
+          &GroupRefPlan));
       if (I == 0) {
         GV->setMetadata(
             Marker, numbers(C, {1, GroupBytes[0], Loads.size(), 0, Growth}));

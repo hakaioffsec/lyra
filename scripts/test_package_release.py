@@ -116,7 +116,7 @@ class PackageReleaseTests(unittest.TestCase):
 
     def test_extract_release_notes_falls_back_to_unreleased(self):
         notes_v01 = pr.extract_release_notes("v0.1.0", pr.ROOT / "CHANGELOG.md")
-        self.assertIn("Frontends & Developer Experience", notes_v01)
+        self.assertIn("Frontends & developer experience", notes_v01)
         self.assertIn("LYRA_LLVM_BIN", notes_v01)
         self.assertIn("SHA256SUMS.txt", notes_v01)
         notes_v02 = pr.extract_release_notes("v0.2.0", pr.ROOT / "CHANGELOG.md")

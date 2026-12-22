@@ -221,6 +221,9 @@ fn rewrite<'ctx>(
     builder.position_before(&old);
     let ib_kind = context.get_kind_id(super::MARKER);
     let ib_md = context.metadata_node(&[]);
+    let is_flatten_switch = old
+        .get_metadata(context.get_kind_id(super::super::control_flow_flatten::MARKER))
+        .is_some();
     let mark_ib = |val: inkwell::values::IntValue<'ctx>| {
         if let Some(inst) = val.as_instruction() {
             let _ = inst.set_metadata(ib_md, ib_kind);
@@ -238,6 +241,9 @@ fn rewrite<'ctx>(
                     value,
                     "ibs_match",
                 )?;
+                if is_flatten_switch {
+                    mark_ib(matches);
+                }
                 selected = builder
                     .build_select(matches, encoded(slots[index + 1]), selected, "ibs_select")?
                     .into_int_value();
@@ -256,6 +262,9 @@ fn rewrite<'ctx>(
                     value,
                     "ibs_match",
                 )?;
+                if is_flatten_switch {
+                    mark_ib(matches);
+                }
                 selected = builder
                     .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
                     .into_int_value();

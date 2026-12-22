@@ -1625,17 +1625,23 @@ fn apply_layered_pipeline(
         }
     }
 
-    // 2. Array encoding.
-    run_grouped(
-        obfuscator,
-        &layers,
-        &order,
-        |p| p.array_encode.then_some(p.array_encode_indexed),
-        |obf, &indexed| {
-            obf.apply_array_encoding(indexed)
-                .context("Array encoding failed")
-        },
-    )?;
+    // 2. Array encoding (mark explicitly forced-VM functions so array encoding
+    //    keeps their hoisted key schedule compact instead of duplicating native
+    //    opaque-zero/MBA bloat into functions about to be virtualized).
+    {
+        let _force_vm_guard =
+            crate::annotations::ForceVmGuard::apply(&obfuscator.module, &forced_vm_all);
+        run_grouped(
+            obfuscator,
+            &layers,
+            &order,
+            |p| p.array_encode.then_some(p.array_encode_indexed),
+            |obf, &indexed| {
+                obf.apply_array_encoding(indexed)
+                    .context("Array encoding failed")
+            },
+        )?;
+    }
 
     // 3. Pre-VM constant-blind memeq.
     let mut pre_memeq_stats = obfuscator::constant_blinding::PointFunctionStats::default();
