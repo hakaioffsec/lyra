@@ -96,11 +96,13 @@ fn main() {
 
     let target = env::var("LYRA_TARGET").unwrap_or_default();
     let crate_types = find_crate_types(rustc_args);
-    let is_linked_output = crate_types
-        .iter()
-        .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
-    let is_rlib_output = crate_types.iter().any(|t| t == "lib" || t == "rlib");
-    let is_staticlib_output = crate_types.iter().any(|t| t == "staticlib");
+    let is_test_harness = is_test_harness_invocation(rustc_args);
+    let is_linked_output = is_test_harness
+        || crate_types
+            .iter()
+            .any(|t| t == "bin" || t == "cdylib" || t == "dylib");
+    let is_rlib_output = !is_test_harness && crate_types.iter().any(|t| t == "lib" || t == "rlib");
+    let is_staticlib_output = !is_test_harness && crate_types.iter().any(|t| t == "staticlib");
     let rustc_args = maybe_print_native_static_libs(
         rustc_args,
         is_staticlib_output,
@@ -385,7 +387,7 @@ fn handle_lib_crate(
     }
 
     let reloc = reloc_model_for(rustc_args);
-    let Some(obf_o) = generate_object(crate_name, &ll_path, obf_dir, &reloc, debug) else {
+    let Some(obf_o) = generate_object(crate_name, &extra, &ll_path, obf_dir, &reloc, debug) else {
         return 1;
     };
 
@@ -425,7 +427,8 @@ fn handle_bin_crate(
     let out_dir = find_opt_value(rustc_args, "--out-dir").unwrap_or_default();
     let extra = find_c_value(rustc_args, "extra-filename").unwrap_or_default();
     let shim = env::var("LYRA_LINKER_SHIM").expect("lyra_wrapper: LYRA_LINKER_SHIM not set");
-    let output = obf_dir.join(format!("{crate_name}.link-codegen.stdout"));
+    let stem = artifact_stem(crate_name, &extra);
+    let output = obf_dir.join(format!("{stem}.link-codegen.stdout"));
     match fs::remove_file(&output) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -489,7 +492,7 @@ fn handle_bin_crate(
             eprintln!("lyra_wrapper: missing emitted IR for mixed-output crate {crate_name}");
             return 1;
         };
-        let obf_o = obf_dir.join(format!("{crate_name}.obf.o"));
+        let obf_o = obf_dir.join(format!("{stem}.obf.o"));
         if let Err(error) = patch_emitted_archives(
             Path::new(&out_dir),
             crate_name,
@@ -519,15 +522,28 @@ fn prepare_link_object() -> i32 {
         return 1;
     };
     let debug = env::var_os("LYRA_DEBUG").is_some();
-    if generate_object(&crate_name, &input, &obf_dir, &reloc, debug).is_some() {
+    if generate_object(&crate_name, &extra, &input, &obf_dir, &reloc, debug).is_some() {
         0
     } else {
         1
     }
 }
 
+fn artifact_stem(crate_name: &str, extra: &str) -> String {
+    if !extra.is_empty() && env::var_os("LYRA_MULTI_UNIT").is_some() {
+        format!("{crate_name}{extra}")
+    } else {
+        crate_name.to_owned()
+    }
+}
+
+fn is_test_harness_invocation(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--test")
+}
+
 fn generate_object(
     crate_name: &str,
+    extra: &str,
     input: &Path,
     obf_dir: &Path,
     reloc: &str,
@@ -544,11 +560,12 @@ fn generate_object(
             return None;
         }
     };
-    let ir = obf_dir.join(format!("{crate_name}.obf.ll"));
+    let stem = artifact_stem(crate_name, extra);
+    let ir = obf_dir.join(format!("{stem}.obf.ll"));
     if !run_obfuscate_subprocess(&lyra, input, &ir, &flags, debug) {
         return None;
     }
-    let object = obf_dir.join(format!("{crate_name}.obf.o"));
+    let object = obf_dir.join(format!("{stem}.obf.o"));
     compile_ir_to_obj(&llc, &target, reloc, &ir, &object, debug).then_some(object)
 }
 

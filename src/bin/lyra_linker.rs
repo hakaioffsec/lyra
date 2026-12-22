@@ -44,6 +44,7 @@ fn main() {
     let real_linker = env::var("LYRA_REAL_LINKER").expect("lyra_linker: LYRA_REAL_LINKER not set");
     let codegen = env::var("LYRA_LINK_CODEGEN").expect("lyra_linker: missing codegen callback");
     let linked_crate = env::var("LYRA_LINK_CRATE").expect("lyra_linker: missing linked crate");
+    let linked_extra = env::var("LYRA_LINK_EXTRA").unwrap_or_default();
 
     let crates: Vec<String> = env::var("LYRA_OBFUSCATE_CRATES")
         .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
@@ -114,14 +115,25 @@ fn main() {
         eprintln!("[lyra-linker] original-input audit failed: {error}");
         exit(1);
     }
-    // Build the per-crate obj map
+    // Build the per-crate obj map. Key the active linked crate by its exact
+    // `{crate}{extra}` compilation-unit stem so parallel multi-target builds
+    // (such as `lib` + `bin` or `lib` + `--test` sharing a crate name) never collide.
     let mut obj_map: HashMap<String, PathBuf> = HashMap::new();
     if let Ok(obf_dir) = env::var("LYRA_OBF_DIR") {
         let d = PathBuf::from(obf_dir);
         for c in &crates {
-            let p = d.join(format!("{c}.obf.o"));
-            if p.exists() {
-                obj_map.insert(c.clone(), p);
+            let exact = if c == &linked_crate {
+                d.join(format!("{linked_crate}{linked_extra}.obf.o"))
+            } else {
+                d.join(format!("{c}.obf.o"))
+            };
+            if exact.exists() {
+                obj_map.insert(c.clone(), exact);
+            } else if c == &linked_crate {
+                let fallback = d.join(format!("{c}.obf.o"));
+                if fallback.exists() {
+                    obj_map.insert(c.clone(), fallback);
+                }
             }
         }
     }
@@ -175,9 +187,13 @@ fn main() {
     let mut command = Command::new(&real_linker);
     if cfg!(windows) {
         // Native Windows has CreateProcess's ~32k command-line limit.
+        let resp_name = format!(
+            "lyra_linker_args-{linked_crate}{linked_extra}-{}.rsp",
+            std::process::id()
+        );
         let resp_file = env::var("LYRA_OBF_DIR")
-            .map(|d| PathBuf::from(d).join("lyra_linker_args.rsp"))
-            .unwrap_or_else(|_| std::env::temp_dir().join("lyra_linker_args.rsp"));
+            .map(|d| PathBuf::from(d).join(&resp_name))
+            .unwrap_or_else(|_| std::env::temp_dir().join(&resp_name));
         if let Err(error) = write_response_file(&resp_file, &new_args, msvc) {
             eprintln!(
                 "[lyra-linker] failed to write response file {}: {error}",

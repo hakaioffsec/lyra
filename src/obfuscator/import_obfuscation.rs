@@ -753,6 +753,7 @@ mod tests {
             ("x86_64-unknown-linux-musl", LAYOUT, Some(2)),
             ("x86_64-unknown-freebsd", LAYOUT, Some(2)),
             ("arm64e-apple-darwin", LAYOUT, Some(2)),
+            ("arm64ec-pc-windows-msvc", LAYOUT, None),
             (LINUX, "e-p:32:32", Some(2)),
             (LINUX, "e-p:64:64-p1:64:64-A1", Some(2)),
             (LINUX, "e-p:64:64-p1:64:64-P1", Some(2)),
@@ -805,8 +806,11 @@ mod tests {
             ("aarch64-apple-darwin", false),
             ("arm64-apple-darwin", false),
             ("x86_64-pc-windows-msvc", true),
+            ("aarch64-pc-windows-msvc", true),
             ("x86_64-pc-windows-gnu", true),
+            ("aarch64-pc-windows-gnu", true),
             ("x86_64-pc-windows-gnullvm", true),
+            ("aarch64-pc-windows-gnullvm", true),
         ] {
             let context = Context::create();
             let body = if windows {

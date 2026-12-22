@@ -888,8 +888,11 @@ int main(void) {
 
     def lyra_cargo_passthrough(self, directory):
         proj = directory / "cargo_passthrough_proj"
-        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "bin").mkdir(parents=True)
+        (proj / "tests").mkdir(parents=True)
         canary = "LYRA_CARGO_PASSTHROUGH_CANARY_5A2C8E"
+        lib_canary = "LYRA_CARGO_LIB_CANARY_8F4D2B10"
+        test_canary = "LYRA_CARGO_INT_TEST_CANARY_9C3E7A"
         (proj / "Cargo.toml").write_text(
             '[package]\n'
             'name = "cargo_passthrough_proj"\n'
@@ -902,6 +905,18 @@ int main(void) {
             'fast = []\n',
             encoding="utf-8",
         )
+        (proj / "src" / "lib.rs").write_text(
+            f'pub static LIB_CANARY: &str = "{lib_canary}";\n\n'
+            '#[inline(never)]\n'
+            'pub fn lib_fold(x: u32) -> u32 {\n'
+            '    let mut h = x ^ 0x3141_5926u32;\n'
+            '    for i in 0..4u32 {\n'
+            '        h = h.rotate_left(7) ^ 0x2718_2818u32.wrapping_add(i);\n'
+            '    }\n'
+            '    h\n'
+            '}\n',
+            encoding="utf-8",
+        )
         (proj / "src" / "main.rs").write_text(
             'use std::hint::black_box;\n\n'
             f'static CANARY: &str = "{canary}";\n\n'
@@ -911,7 +926,7 @@ int main(void) {
             '    for i in 0..6u32 {\n'
             '        h = h.rotate_left(5) ^ 0x9e37_79b9u32.wrapping_add(i);\n'
             '    }\n'
-            '    h\n'
+            '    h ^ cargo_passthrough_proj::lib_fold(x)\n'
             '}\n\n'
             'fn mode_label() -> &\'static str {\n'
             '    if cfg!(feature = "extra") { "extra" }\n'
@@ -920,7 +935,7 @@ int main(void) {
             '}\n\n'
             'fn main() {\n'
             '    let tag = fold_tag(black_box(42));\n'
-            '    println!("{}:{}:{}", mode_label(), tag, CANARY.len());\n'
+            '    println!("{}:{}:{}:{}", mode_label(), tag, CANARY.len(), cargo_passthrough_proj::LIB_CANARY.len());\n'
             '}\n\n'
             '#[cfg(test)]\n'
             'mod tests {\n'
@@ -929,7 +944,27 @@ int main(void) {
             '    fn verifies_fold_tag_and_canary() {\n'
             '        assert_ne!(fold_tag(black_box(42)), 0);\n'
             '        assert_eq!(CANARY.len(), 36);\n'
+            '        assert_eq!(cargo_passthrough_proj::LIB_CANARY.len(), 30);\n'
             '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "bin" / "helper_cli.rs").write_text(
+            'use std::hint::black_box;\n'
+            'fn main() {\n'
+            '    let v = cargo_passthrough_proj::lib_fold(black_box(7));\n'
+            '    println!("helper:{}:{}", v, cargo_passthrough_proj::LIB_CANARY.len());\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (proj / "tests" / "integration_oracle.rs").write_text(
+            'use std::hint::black_box;\n'
+            f'static TEST_CANARY: &str = "{test_canary}";\n'
+            '#[test]\n'
+            'fn integration_checks_obfuscated_lib_and_harness() {\n'
+            '    assert_ne!(cargo_passthrough_proj::lib_fold(black_box(99)), 0);\n'
+            '    assert_eq!(cargo_passthrough_proj::LIB_CANARY.len(), 30);\n'
+            '    assert_eq!(TEST_CANARY.len(), 33);\n'
             '}\n',
             encoding="utf-8",
         )
@@ -951,6 +986,7 @@ int main(void) {
                 "--",
                 "build",
                 "--release",
+                "--bins",
                 "--no-default-features",
                 "--features",
                 "fast",
@@ -958,16 +994,27 @@ int main(void) {
             cwd=proj,
         )
         built = proj / "target" / self.runner.target / "release" / ("cargo_passthrough_proj" + EXE)
+        helper = proj / "target" / self.runner.target / "release" / ("helper_cli" + EXE)
         require(built.is_file(), f"lyra cargo build did not produce {built}")
-        require(canary.encode("ascii") not in built.read_bytes(),
-                "lyra cargo build leaked plaintext canary into release binary")
+        require(helper.is_file(), f"lyra cargo build --bins did not produce {helper}")
+        built_bytes = built.read_bytes()
+        helper_bytes = helper.read_bytes()
+        require(canary.encode("ascii") not in built_bytes,
+                "lyra cargo build leaked plaintext bin canary into release binary")
+        require(lib_canary.encode("ascii") not in built_bytes,
+                "lyra cargo build leaked plaintext lib canary into release binary")
+        require(lib_canary.encode("ascii") not in helper_bytes,
+                "lyra cargo build --bins leaked plaintext lib canary into second binary")
         out, err = self.run(directory, "lyra-cargo-run", [built], capture=True)
-        require(out.startswith(b"fast:") and out.strip().endswith(b":36") and not err,
+        require(out.startswith(b"fast:") and out.strip().endswith(b":36:30") and not err,
                 f"unexpected lyra cargo binary output: stdout={out!r} stderr={err!r}")
+        hout, herr = self.run(directory, "lyra-cargo-helper-run", [helper], capture=True)
+        require(hout.startswith(b"helper:") and hout.strip().endswith(b":30") and not herr,
+                f"unexpected lyra cargo helper_cli output: stdout={hout!r} stderr={herr!r}")
 
-        test_out, _ = self.run(
+        int_out, _ = self.run(
             directory,
-            "lyra-cargo-test",
+            "lyra-cargo-int-test",
             [
                 self.runner.lyra,
                 "cargo",
@@ -982,6 +1029,50 @@ int main(void) {
                 "--",
                 "test",
                 "--release",
+                "--test",
+                "integration_oracle",
+                "--",
+                "--nocapture",
+            ],
+            cwd=proj,
+            capture=True,
+        )
+        require(b"integration_checks_obfuscated_lib_and_harness ... ok" in int_out,
+                f"lyra cargo test --test integration_oracle failed: {int_out!r}")
+        rel_dir = proj / "target" / self.runner.target / "release"
+        int_bins = [
+            p for p in rel_dir.rglob(f"integration_oracle-*{EXE}")
+            if p.is_file()
+            and p.suffix == EXE
+            and not p.name.endswith(".d")
+            and ".dSYM" not in p.parts
+        ]
+        require(len(int_bins) >= 1, f"expected built integration_oracle test binary under {rel_dir}")
+        for tb in int_bins:
+            tb_bytes = tb.read_bytes()
+            require(test_canary.encode("ascii") not in tb_bytes,
+                    f"lyra cargo test leaked plaintext test-harness canary into {tb}")
+            require(lib_canary.encode("ascii") not in tb_bytes,
+                    f"lyra cargo test leaked plaintext lib canary into {tb}")
+
+        test_out, _ = self.run(
+            directory,
+            "lyra-cargo-test-all",
+            [
+                self.runner.lyra,
+                "cargo",
+                "--project",
+                proj,
+                "--target",
+                self.runner.target,
+                "--preset",
+                "balanced",
+                "--seed",
+                "42",
+                "--",
+                "test",
+                "--release",
+                "--all-targets",
                 "--",
                 "--nocapture",
             ],
@@ -989,7 +1080,9 @@ int main(void) {
             capture=True,
         )
         require(b"verifies_fold_tag_and_canary ... ok" in test_out,
-                f"lyra cargo test did not run unit test cleanly: {test_out!r}")
+                f"lyra cargo test --all-targets did not run unit test cleanly: {test_out!r}")
+        require(b"integration_checks_obfuscated_lib_and_harness ... ok" in test_out,
+                f"lyra cargo test --all-targets did not run integration test cleanly: {test_out!r}")
 
 
 def run_suite(runner):

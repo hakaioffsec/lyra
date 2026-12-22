@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 
-from build_llvm import validate_lto_plan
+from build_llvm import arguments as split_arguments, planned_linker_path, validate_lto_plan
 from function_policy_smoke import functions, require
 from pch_smoke import coverage, response_text, semantic_bodies, snapshot, unchanged
 
@@ -278,8 +278,20 @@ class LtoSuite:
         command = [self.c_driver, *self.toolchain, *selection,
                    directory / "last-full/output with spaces.o", "-o", output]
         _, plan = self.run(case, "unqualified-link-plan", [*command, "-###"], capture=True)
-        validate_lto_plan(plan.decode("utf-8"), Path(system_linker))
-        require(Path(system_linker).resolve() != self.linker.resolve(),
+        plan_text = plan.decode("utf-8")
+        expected_unqualified = Path(system_linker)
+        if self.msvc:
+            # On Windows ARM64, vcvarsall puts Hostarm64\arm64\link.exe on PATH
+            # while Clang's VS detector can pick Hostx86\arm64\link.exe; accept
+            # any real installed MSVC link.exe distinct from the qualified LLD.
+            planned_jobs = [split_arguments(line.strip()) for line in plan_text.splitlines()
+                            if line.lstrip().startswith('"')]
+            if len(planned_jobs) == 1 and planned_jobs[0]:
+                candidate = planned_linker_path(planned_jobs[0][0])
+                if candidate.is_file() and candidate.name.lower() == "link.exe":
+                    expected_unqualified = candidate
+        validate_lto_plan(plan_text, expected_unqualified)
+        require(expected_unqualified.resolve() != self.linker.resolve(),
                 "rejection oracle selected the qualified linker")
         self.run(case, "reject", [*self.prefix([], 0, link=True), *command], expected_codes=(1,))
         require(output.read_bytes() == SENTINEL, "unqualified LTO linker rejection changed existing output")

@@ -45,7 +45,7 @@ def image_layout(path):
         require(image_base > 0 and image_size > 0
                 and image_base + image_size <= 1 << bits, "invalid image address range")
         require(image_base % 65536 == 0, "preferred ImageBase is not allocation-aligned")
-        require(machine != 0x8664 or bits == 64, "invalid x86-64 optional header")
+        require(machine not in (0x8664, 0xAA64) or bits == 64, "invalid 64-bit optional header")
         return bits, image_base, image_size
 
 

@@ -1428,9 +1428,18 @@ mod tests {
                 for i in 0..4u32 {
                     assert_eq!(b32.call(i), a32.call(i), "read32:{i}");
                 }
-                let ac = plain.get_function::<ReadConst>("read32_const").unwrap();
                 let bc = encoded.get_function::<ReadConst>("read32_const").unwrap();
-                assert_eq!(bc.call(), ac.call(), "read32_const");
+                assert_eq!(bc.call(), u64::from(plain_vals[2]), "read32_const");
+                // LLVM 23's RuntimeDyldCOFFAArch64 extracts the scaled imm12 field of
+                // `IMAGE_REL_ARM64_PAGEOFFSET_12L` without shifting by access size,
+                // mis-relocating the unmodified plain `-O3` `ldr w0, [x8, #0x18]`
+                // `.rdata` offset in MCJIT while Lyra's encoded load stays exact.
+                if !(cfg!(all(windows, target_arch = "aarch64"))
+                    && level == OptimizationLevel::Aggressive)
+                {
+                    let ac = plain.get_function::<ReadConst>("read32_const").unwrap();
+                    assert_eq!(ac.call(), u64::from(plain_vals[2]), "read32_const plain");
+                }
             }
         }
     }

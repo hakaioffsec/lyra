@@ -14,11 +14,17 @@ use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::context::Context as LLVMContext;
+use inkwell::module::{Linkage, Module};
+use inkwell::types::{AnyTypeEnum, BasicTypeEnum};
+use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionOpcode, IntValue};
+use llvm_sys::core::{LLVMGetOperand, LLVMIsAConstantInt};
 use serde::{Deserialize, Serialize};
 
 use crate::clang;
 use crate::ir::{self, Preset};
+use crate::obfuscator::constant_blinding;
 use crate::obfuscator::virtualization::{
     self, InspectedFunction, LoopKind, DEFAULT_MAX_FUNCTIONS, MAX_VM_FUNCTIONS_LIMIT,
 };
@@ -138,11 +144,26 @@ struct SkippedUnit {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct InspectAdvisory {
+    code: &'static str,
+    severity: &'static str,
+    module: String,
+    function: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    global: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct FunctionRow {
     module: String,
     #[serde(flatten)]
     info: InspectedFunction,
+    eh_kind: &'static str,
+    high_entropy_constants: usize,
     estimated_vm_cost_tier: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_vm_text_kb: Option<u32>,
     recommended_for_vm_override: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     annotations: Vec<String>,
@@ -156,8 +177,12 @@ struct InspectSummary {
     loop_hot_functions: usize,
     bounded_small_loop_functions: usize,
     eh_functions: usize,
+    itanium_eh_functions: usize,
+    windows_msvc_eh_functions: usize,
+    total_high_entropy_constants: usize,
     no_obfuscate_functions: usize,
     annotated_functions: usize,
+    advisories: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +200,8 @@ struct InspectReport {
     summary: InspectSummary,
     skip_reason_counts: BTreeMap<String, usize>,
     recommended_vm_override_functions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    advisories: Vec<InspectAdvisory>,
     functions: Vec<FunctionRow>,
     starter_profile: StarterProfile,
 }
@@ -194,6 +221,173 @@ fn estimated_vm_cost_tier(info: &InspectedFunction) -> &'static str {
         "medium"
     } else {
         "low"
+    }
+}
+
+fn estimated_vm_text_kb(info: &InspectedFunction) -> Option<u32> {
+    if !info.vm_hardened_eligible {
+        return None;
+    }
+    let est = 3u32.saturating_add((info.instructions as u32) / 12);
+    Some(est.min(48))
+}
+
+fn classify_eh_kind(func: FunctionValue<'_>, info: &InspectedFunction) -> &'static str {
+    let mut has_itanium = false;
+    let mut has_msvc = false;
+    for bb in func.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            match inst.get_opcode() {
+                InstructionOpcode::LandingPad => has_itanium = true,
+                InstructionOpcode::CatchPad
+                | InstructionOpcode::CleanupPad
+                | InstructionOpcode::CatchSwitch => has_msvc = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_itanium && !has_msvc {
+        return "none";
+    }
+    if info.vm_hardened_skip_reason.as_deref() == Some("unsupported_eh")
+        || (has_itanium && has_msvc)
+    {
+        return "unsupported";
+    }
+    if has_msvc {
+        "windows-msvc"
+    } else {
+        "itanium"
+    }
+}
+
+fn count_high_entropy_constants(func: FunctionValue<'_>) -> usize {
+    let mut count = 0usize;
+    for bb in func.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            for idx in 0..inst.get_num_operands() {
+                let raw = unsafe { LLVMGetOperand(inst.as_value_ref(), idx) };
+                if raw.is_null() || unsafe { LLVMIsAConstantInt(raw).is_null() } {
+                    continue;
+                }
+                let literal = unsafe { IntValue::new(raw) };
+                let width = literal.get_type().get_bit_width();
+                if matches!(width, 32 | 64) {
+                    if let Some(bits) = literal.get_zero_extended_constant() {
+                        if constant_blinding::literal_priority(width, bits, false).0 >= 3 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn is_local_const_int_array(gv: GlobalValue<'_>) -> bool {
+    if !gv.is_constant() || gv.is_declaration() || gv.is_thread_local() {
+        return false;
+    }
+    if !matches!(gv.get_linkage(), Linkage::Private | Linkage::Internal) {
+        return false;
+    }
+    let AnyTypeEnum::ArrayType(arr) = gv.get_value_type() else {
+        return false;
+    };
+    if arr.len() < 4 {
+        return false;
+    }
+    matches!(
+        arr.get_element_type(),
+        BasicTypeEnum::IntType(it) if matches!(it.get_bit_width(), 8 | 16 | 32 | 64)
+    )
+}
+
+fn detect_standalone_table_getter(module: &Module<'_>, func: FunctionValue<'_>) -> Option<String> {
+    if func.count_basic_blocks() == 0 || func.count_basic_blocks() > 3 {
+        return None;
+    }
+    let noinline = Attribute::get_named_enum_kind_id("noinline");
+    let is_noinline = func
+        .get_enum_attribute(AttributeLoc::Function, noinline)
+        .is_some();
+    if !is_noinline && !matches!(func.get_linkage(), Linkage::Private | Linkage::Internal) {
+        return None;
+    }
+    if !matches!(
+        func.get_type().get_return_type(),
+        Some(BasicTypeEnum::IntType(_))
+    ) {
+        return None;
+    }
+    let mut local_arrays: BTreeMap<usize, String> = BTreeMap::new();
+    for gv in module.get_globals() {
+        if is_local_const_int_array(gv) {
+            local_arrays.insert(
+                gv.as_value_ref() as usize,
+                gv.get_name().to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if local_arrays.is_empty() {
+        return None;
+    }
+    let mut total_insts = 0usize;
+    let mut matched_global: Option<String> = None;
+    for bb in func.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            total_insts += 1;
+            if total_insts > 24 {
+                return None;
+            }
+            match inst.get_opcode() {
+                InstructionOpcode::Call | InstructionOpcode::Invoke => {
+                    // Reject functions performing ordinary calls; a standalone table
+                    // getter only computes an index, loads from the table, and returns.
+                    let n = inst.get_num_operands();
+                    let is_safe_intrinsic = n > 0
+                        && inst
+                            .get_operand(n - 1)
+                            .and_then(|o| o.value())
+                            .is_some_and(|v| {
+                                let raw = v.as_value_ref();
+                                let f = unsafe { llvm_sys::core::LLVMIsAFunction(raw) };
+                                if f.is_null() {
+                                    return false;
+                                }
+                                let Some(fv) = (unsafe { FunctionValue::new(f) }) else {
+                                    return false;
+                                };
+                                fv.get_name().to_str().is_ok_and(|s| s.starts_with("llvm."))
+                            });
+                    if !is_safe_intrinsic {
+                        return None;
+                    }
+                }
+                InstructionOpcode::Store => return None,
+                InstructionOpcode::GetElementPtr => {
+                    let base = unsafe { LLVMGetOperand(inst.as_value_ref(), 0) } as usize;
+                    if let Some(name) = local_arrays.get(&base) {
+                        matched_global = Some(name.clone());
+                    }
+                }
+                InstructionOpcode::Load => {
+                    let ptr = unsafe { LLVMGetOperand(inst.as_value_ref(), 0) } as usize;
+                    if let Some(name) = local_arrays.get(&ptr) {
+                        matched_global = Some(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Only warn when the getter is explicitly `noinline` (preventing LLVM from
+    // inlining it into its consumer so `--array-encode-indexed` can fuse shares).
+    if is_noinline {
+        matched_global
+    } else {
+        None
     }
 }
 
@@ -235,13 +429,16 @@ impl InspectReport {
             String::new()
         };
         out.push_str(&format!(
-            "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH, {} no_obfuscate{ann_suffix})\n",
+            "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH [{} Itanium, {} MSVC], {} tier-3 constants, {} no_obfuscate{ann_suffix})\n",
             self.summary.total_defined_functions,
             self.summary.vm_hardened_eligible,
             self.summary.balanced_vm_eligible,
             self.summary.loop_hot_functions,
             self.summary.bounded_small_loop_functions,
             self.summary.eh_functions,
+            self.summary.itanium_eh_functions,
+            self.summary.windows_msvc_eh_functions,
+            self.summary.total_high_entropy_constants,
             self.summary.no_obfuscate_functions,
         ));
         if !self.skip_reason_counts.is_empty() {
@@ -320,7 +517,12 @@ impl InspectReport {
                 LoopKind::UnboundedOrNested => "unbounded".to_string(),
                 LoopKind::InHotLoopCallee => "in-hot-loop".to_string(),
             };
-            let eh_str = if row.info.has_eh { "yes" } else { "no" };
+            let eh_str = match row.eh_kind {
+                "itanium" => "ita",
+                "windows-msvc" => "msv",
+                "unsupported" => "uns",
+                _ => "no",
+            };
             let vmh_str = if row.info.vm_hardened_eligible {
                 "eligible"
             } else {
@@ -381,6 +583,15 @@ impl InspectReport {
                 ));
             }
         }
+        if !self.advisories.is_empty() {
+            out.push_str(&format!("\nAdvisories ({}):\n", self.advisories.len()));
+            for adv in &self.advisories {
+                out.push_str(&format!(
+                    "  [{}] {} ({}): {}\n",
+                    adv.severity, adv.function, adv.code, adv.message
+                ));
+            }
+        }
         if !self.recommended_vm_override_functions.is_empty() {
             out.push_str(&format!(
                 "\nRecommended v2 override functions ({}, vm-max-functions={}):\n",
@@ -421,10 +632,13 @@ fn build_multi_module_report(
         mod_order: usize,
         module_label: String,
         info: InspectedFunction,
+        eh_kind: &'static str,
+        high_entropy_constants: usize,
         annotations: Vec<String>,
         forced_vm: bool,
     }
     let mut all_entries: Vec<EntryRecord> = Vec::new();
+    let mut advisories: Vec<InspectAdvisory> = Vec::new();
     let mut primary_triple = String::new();
     let mut primary_layout = String::new();
 
@@ -471,12 +685,40 @@ fn build_multi_module_report(
             vm_hardened_eligible: vmh_ok,
             balanced_vm_eligible: bvm_ok,
         });
+        let fn_by_name: BTreeMap<String, FunctionValue<'_>> = module
+            .get_functions()
+            .filter(|f| f.count_basic_blocks() > 0)
+            .map(|f| (f.get_name().to_string_lossy().into_owned(), f))
+            .collect();
         for info in inspected {
             let (annotations, forced_vm) = ann_by_name.get(&info.name).cloned().unwrap_or_default();
+            let (eh_kind, high_entropy_constants) = match fn_by_name.get(&info.name).copied() {
+                Some(func) => {
+                    if let Some(global_name) = detect_standalone_table_getter(&module, func) {
+                        advisories.push(InspectAdvisory {
+                            code: "standalone_table_getter",
+                            severity: "warning",
+                            module: item.label.clone(),
+                            function: info.name.clone(),
+                            global: Some(global_name.clone()),
+                            message: format!(
+                                "noinline table getter reading constant array `{global_name}` prevents --array-encode-indexed consumer fusion and remains a directly callable oracle under dynamic tracing; allow inlining into the consumer or virtualize the consumer"
+                            ),
+                        });
+                    }
+                    (
+                        classify_eh_kind(func, &info),
+                        count_high_entropy_constants(func),
+                    )
+                }
+                None => (if info.has_eh { "itanium" } else { "none" }, 0),
+            };
             all_entries.push(EntryRecord {
                 mod_order,
                 module_label: item.label.clone(),
                 info,
+                eh_kind,
+                high_entropy_constants,
                 annotations,
                 forced_vm,
             });
@@ -539,6 +781,15 @@ fn build_multi_module_report(
             .filter(|e| e.info.loop_kind == LoopKind::BoundedSmall)
             .count(),
         eh_functions: all_entries.iter().filter(|e| e.info.has_eh).count(),
+        itanium_eh_functions: all_entries
+            .iter()
+            .filter(|e| e.eh_kind == "itanium")
+            .count(),
+        windows_msvc_eh_functions: all_entries
+            .iter()
+            .filter(|e| e.eh_kind == "windows-msvc")
+            .count(),
+        total_high_entropy_constants: all_entries.iter().map(|e| e.high_entropy_constants).sum(),
         no_obfuscate_functions: all_entries
             .iter()
             .filter(|e| e.info.has_no_obfuscate)
@@ -547,17 +798,22 @@ fn build_multi_module_report(
             .iter()
             .filter(|e| !e.annotations.is_empty())
             .count(),
+        advisories: advisories.len(),
     };
 
     let functions: Vec<FunctionRow> = all_entries
         .into_iter()
         .map(|entry| {
             let cost_tier = estimated_vm_cost_tier(&entry.info);
+            let est_kb = estimated_vm_text_kb(&entry.info);
             let rec = rec_set.contains(&entry.info.name);
             FunctionRow {
                 module: entry.module_label,
                 info: entry.info,
+                eh_kind: entry.eh_kind,
+                high_entropy_constants: entry.high_entropy_constants,
                 estimated_vm_cost_tier: cost_tier,
+                estimated_vm_text_kb: est_kb,
                 recommended_for_vm_override: rec,
                 annotations: entry.annotations,
             }
@@ -600,6 +856,7 @@ fn build_multi_module_report(
         summary,
         skip_reason_counts,
         recommended_vm_override_functions: recommended,
+        advisories,
         functions,
         starter_profile,
     })
@@ -1843,5 +2100,98 @@ entry:
         let rendered = report.render_text();
         assert!(rendered.contains("2 annotated"));
         assert!(rendered.contains("[attr: vm,strict]"));
+    }
+
+    #[test]
+    fn reports_eh_breakdown_constant_entropy_and_standalone_table_getter_advisory() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ir_path = dir.path().join("tier54_inspect.ll");
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+@secret_tbl = private constant [8 x i32] [
+    i32 305419896, i32 -1455048749, i32 1513922161, i32 -559038737,
+    i32 2271560481, i32 19088743, i32 -1985229329, i32 4275878552
+]
+@mut_tbl = internal global [8 x i32] zeroinitializer
+
+declare i32 @__gxx_personality_v0(...)
+declare void @may_throw()
+
+define internal i32 @bad_getter(i32 %idx) noinline {
+entry:
+  %m = and i32 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @secret_tbl, i64 0, i32 %m
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+
+define internal i32 @inlineable_getter(i32 %idx) {
+entry:
+  %m = and i32 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @secret_tbl, i64 0, i32 %m
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+
+define internal i32 @mut_getter(i32 %idx) noinline {
+entry:
+  %m = and i32 %idx, 7
+  %p = getelementptr inbounds [8 x i32], ptr @mut_tbl, i64 0, i32 %m
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+
+define i32 @itanium_auth(i32 %x) personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @may_throw() to label %ok unwind label %lpad
+ok:
+  %a = xor i32 %x, -1455048749
+  %b = add i32 %a, 1513922161
+  ret i32 %b
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+        fs::write(&ir_path, ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ir_path.display().to_string(),
+            &[ModuleInput {
+                label: "tier54_inspect.ll".to_string(),
+                source: ir_path.display().to_string(),
+                ir_path: ir_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+        assert_eq!(report.summary.itanium_eh_functions, 1);
+        assert_eq!(report.summary.windows_msvc_eh_functions, 0);
+        assert_eq!(report.summary.total_high_entropy_constants, 2);
+        assert_eq!(report.summary.advisories, 1);
+        assert_eq!(report.advisories.len(), 1);
+        assert_eq!(report.advisories[0].code, "standalone_table_getter");
+        assert_eq!(report.advisories[0].function, "bad_getter");
+        assert_eq!(report.advisories[0].global.as_deref(), Some("secret_tbl"));
+
+        let by_name: BTreeMap<&str, &FunctionRow> = report
+            .functions
+            .iter()
+            .map(|r| (r.info.name.as_str(), r))
+            .collect();
+        assert_eq!(by_name["itanium_auth"].eh_kind, "itanium");
+        assert_eq!(by_name["itanium_auth"].high_entropy_constants, 2);
+        assert!(by_name["itanium_auth"].estimated_vm_text_kb.is_some());
+
+        let text = report.render_text();
+        assert!(text.contains("1 Itanium, 0 MSVC"), "{text}");
+        assert!(text.contains("2 tier-3 constants"), "{text}");
+        assert!(text.contains("standalone_table_getter"), "{text}");
     }
 }

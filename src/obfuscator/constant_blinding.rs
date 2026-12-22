@@ -125,7 +125,7 @@ pub(crate) fn is_high_entropy_literal(width: u32, bits: u64) -> bool {
 ///   (e.g. `0x7fffffff`, `0x00010000`, `0x01010101`, `0x00ff00ff`).
 /// - Tier 1: synthetic MBA/arg-encode constants (`width >= 32`, non-small).
 /// - Tier 0: small or narrow (`i8`/`i16`) literals.
-fn literal_priority(width: u32, bits: u64, synthetic: bool) -> (u8, u16) {
+pub(crate) fn literal_priority(width: u32, bits: u64, synthetic: bool) -> (u8, u16) {
     if !is_high_entropy_literal(width, bits) {
         return (0, 0);
     }
