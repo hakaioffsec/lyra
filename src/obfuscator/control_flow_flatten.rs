@@ -1209,12 +1209,14 @@ mod tests {
     }
 
     #[test]
-    fn tier53_flattens_unused_personality_and_itanium_eh_while_keeping_msvc_eh_fail_closed() {
+    fn tier57_flattens_unused_personality_itanium_eh_and_msvc_eh_entry_color() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
         use inkwell::values::AnyValue;
         let ir = r#"
             declare i32 @__gxx_personality_v0(...)
             declare i32 @__CxxFrameHandler3(...)
             declare i32 @llvm.eh.typeid.for.p0(ptr)
+            declare void @raii_dtor(ptr)
             @ti_int = external constant ptr
 
             define i32 @safe_step(i32 %x) noinline {
@@ -1264,34 +1266,59 @@ mod tests {
                 resume { ptr, i32 } %lp
             }
 
-            define i32 @msvc_eh_fail_closed(i32 %x) personality ptr @__CxxFrameHandler3 {
+            define i32 @msvc_eh_entry_flat(i32 %x) personality ptr @__CxxFrameHandler3 {
             entry:
-                %v = invoke i32 @safe_step(i32 %x) to label %ok unwind label %cs
+                %slot = alloca i32, align 4
+                store i32 %x, ptr %slot, align 4
+                %v = invoke i32 @safe_step(i32 %x) to label %ok unwind label %cln
             ok:
                 %c = icmp sgt i32 %v, 0
                 br i1 %c, label %p, label %q
             p:
+                %pv = add i32 %v, 11
                 br label %end
             q:
+                %qv = xor i32 %v, 23
                 br label %end
             end:
-                %r = phi i32 [ %v, %p ], [ 1, %q ], [ -1, %cp ]
+                %r = phi i32 [ %pv, %p ], [ %qv, %q ], [ %cv, %cp_join ]
                 ret i32 %r
+            cln:
+                %cpad = cleanuppad within none []
+                call void @raii_dtor(ptr %slot) [ "funclet"(token %cpad) ]
+                cleanupret from %cpad unwind label %cs
             cs:
                 %sw = catchswitch within none [label %cp] unwind to caller
             cp:
                 %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+                %flag = icmp slt i32 %x, 0
+                br i1 %flag, label %cp_neg, label %cp_pos
+            cp_neg:
+                br label %cp_join
+            cp_pos:
+                br label %cp_join
+            cp_join:
+                %cv = phi i32 [ -7, %cp_neg ], [ -3, %cp_pos ]
                 catchret from %pad to label %end
+            }
+
+            define i32 @msvc_eh_no_personality_fail_closed(i32 %x) {
+            entry:
+                %c = icmp sgt i32 %x, 0
+                br i1 %c, label %a, label %b
+            a:
+                br label %done
+            b:
+                br label %done
+            done:
+                %r = phi i32 [ 1, %a ], [ 2, %b ]
+                ret i32 %r
             }
         "#;
         let context = Context::create();
         for (keyed, distributed) in [(false, false), (true, false), (true, true)] {
             let mut module = parse(&context, ir);
             util::set_native_test_target(&module);
-            let msvc_before = module
-                .get_function("msvc_eh_fail_closed")
-                .unwrap()
-                .print_to_string();
             let mut counts = Counts::default();
             let stats = transform_with_all_options(
                 &mut module,
@@ -1303,16 +1330,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                stats.functions, 2,
+                stats.functions, 4,
                 "keyed={keyed} distributed={distributed}"
-            );
-            assert_eq!(
-                module
-                    .get_function("msvc_eh_fail_closed")
-                    .unwrap()
-                    .print_to_string(),
-                msvc_before,
-                "Windows MSVC EH must stay fail-closed in control-flow-flatten"
             );
             module.verify().unwrap();
             let itanium_ir = module
@@ -1323,11 +1342,27 @@ mod tests {
             assert!(itanium_ir.contains("lyra.flatten.invoke.cont"));
             assert!(itanium_ir.contains("landingpad"));
 
+            let msvc_ir = module
+                .get_function("msvc_eh_entry_flat")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                msvc_ir.contains("lyra.flatten.dispatch")
+                    && msvc_ir.contains("lyra.flatten.invoke.cont")
+                    && msvc_ir.contains("cleanuppad within none")
+                    && msvc_ir.contains("catchswitch within none")
+                    && msvc_ir.contains("catchpad within %sw")
+                    && msvc_ir.contains("catchret from %pad")
+                    && msvc_ir.contains("%cv = phi i32"),
+                "Windows MSVC EH must flatten entry color while preserving funclets & funclet-internal PHIs:\n{msvc_ir}"
+            );
+
             // Remove Windows MSVC EH stub before Mach-O/ELF MCJIT execution.
             unsafe {
                 llvm_sys::core::LLVMDeleteFunction(
                     module
-                        .get_function("msvc_eh_fail_closed")
+                        .get_function("msvc_eh_entry_flat")
                         .unwrap()
                         .as_value_ref(),
                 );
@@ -1350,6 +1385,86 @@ mod tests {
                     assert_eq!(f.call(x, false), x * 3 + 7);
                 }
             }
+        }
+
+        // Verify cross-target COFF x86-64 and ARM64 Windows MSVC lowering of flattened MSVC EH.
+        util::init_llvm_test_targets();
+        let msvc_only_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @raii_dtor(ptr)
+            declare i32 @safe_step(i32)
+
+            define i32 @msvc_eh_entry_flat(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %slot = alloca i32, align 4
+                store i32 %x, ptr %slot, align 4
+                %v = invoke i32 @safe_step(i32 %x) to label %ok unwind label %cln
+            ok:
+                %c = icmp sgt i32 %v, 0
+                br i1 %c, label %p, label %q
+            p:
+                %pv = add i32 %v, 11
+                br label %end
+            q:
+                %qv = xor i32 %v, 23
+                br label %end
+            end:
+                %r = phi i32 [ %pv, %p ], [ %qv, %q ], [ %cv, %cp_join ]
+                ret i32 %r
+            cln:
+                %cpad = cleanuppad within none []
+                call void @raii_dtor(ptr %slot) [ "funclet"(token %cpad) ]
+                cleanupret from %cpad unwind label %cs
+            cs:
+                %sw = catchswitch within none [label %cp] unwind to caller
+            cp:
+                %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+                %flag = icmp slt i32 %x, 0
+                br i1 %flag, label %cp_neg, label %cp_pos
+            cp_neg:
+                br label %cp_join
+            cp_pos:
+                br label %cp_join
+            cp_join:
+                %cv = phi i32 [ -7, %cp_neg ], [ -3, %cp_pos ]
+                catchret from %pad to label %end
+            }
+        "#;
+        for (triple_str, cpu) in [
+            ("x86_64-pc-windows-msvc", "x86-64"),
+            ("aarch64-pc-windows-msvc", "generic"),
+        ] {
+            let mut m = parse(&context, msvc_only_ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_all_options(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                true,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "triple={triple_str}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(
+                !obj.as_slice().is_empty(),
+                "empty COFF object for {triple_str}"
+            );
         }
     }
 

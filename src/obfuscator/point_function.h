@@ -21,9 +21,12 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/NoFolder.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/ModRef.h"
 #include "llvm/Support/raw_ostream.h"
@@ -44,6 +47,7 @@ constexpr unsigned kPfMaxChainedMemEqBytes = 128;
 constexpr const char *kPfHelperName = "__lyra_pf_check";
 constexpr const char *kPfMemEqHelperName = "__lyra_pf_memeq";
 constexpr const char *kPfDynEqHelperName = "__lyra_pf_dyneq";
+constexpr const char *kPfDynEqSpnHelperName = "__lyra_pf_dyneq_spn";
 
 // Portable FIPS 180-4 SHA-256 for cryptographically one-way, domain-separated
 // RSA prime and pad-parameter derivation (no invertible PRNG state shared
@@ -1802,6 +1806,477 @@ inline llvm::Function *getOrCreatePointFunctionDynEqHelper(llvm::Module &M,
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();
+    CreatedNew = false;
+    return nullptr;
+  }
+  CreatedNew = true;
+  return Fn;
+}
+
+// Shared per-module conjugated 2-round quadratic SPN + `@__lyra_pf_dyneq`
+// dynamic equality helper (`@__lyra_pf_dyneq_spn`):
+//   internal fastcc i1 @__lyra_pf_dyneq_spn(
+//       i32 LLoA, i32 LLoB, i32 LHiA, i32 LHiB,
+//       i32 RLoA, i32 RLoB, i32 RHiA, i32 RHiB,
+//       i64 DynEnt64, i32 TagDelta32, ptr readonly noalias nonnull ParamGV)
+// Evaluates 4-way Boolean cross-pairing -> per-side conjugated Q32 SPN ->
+// 64-bit dynamic rotation -> per-side conjugated Q64 SPN -> TagDelta folding ->
+// `@__lyra_pf_dyneq`, deduplicating ~700 IR instructions per VM/non-VM site.
+inline llvm::Function *getOrCreatePointFunctionDynEqSpnHelper(
+    llvm::Module &M, uint64_t Seed, bool CanBarrier, bool &CreatedNew,
+    llvm::Function *&CreatedDynEq) {
+  CreatedNew = false;
+  CreatedDynEq = nullptr;
+  if (llvm::Function *Existing = M.getFunction(kPfDynEqSpnHelperName))
+    return Existing;
+
+  bool DynEqNew = false;
+  llvm::Function *DynEqFn = getOrCreatePointFunctionDynEqHelper(M, DynEqNew);
+  if (!DynEqFn)
+    return nullptr;
+  if (DynEqNew)
+    CreatedDynEq = DynEqFn;
+
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::FunctionType *FnTy = llvm::FunctionType::get(
+      I1, {I32, I32, I32, I32, I32, I32, I32, I32, I64, I32, PtrTy}, false);
+  llvm::Function *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage, kPfDynEqSpnHelperName, &M);
+  Fn->setCallingConv(llvm::CallingConv::Fast);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  Fn->addFnAttr(llvm::Attribute::WillReturn);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  Fn->addParamAttr(10, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(10, llvm::Attribute::NoAlias);
+  Fn->addParamAttr(10, llvm::Attribute::NonNull);
+
+  auto *EntryBB = llvm::BasicBlock::Create(C, "spn.entry", Fn);
+  auto *SideHeadBB = llvm::BasicBlock::Create(C, "spn.side", Fn);
+  auto *HalfHeadBB = llvm::BasicBlock::Create(C, "spn.half", Fn);
+  auto *KoggeHeadBB = llvm::BasicBlock::Create(C, "spn.kogge", Fn);
+  auto *HalfLatchBB = llvm::BasicBlock::Create(C, "spn.half.end", Fn);
+  auto *Side64BB = llvm::BasicBlock::Create(C, "spn.side64", Fn);
+  auto *DoneBB = llvm::BasicBlock::Create(C, "spn.done", Fn);
+  llvm::IRBuilder<llvm::NoFolder> B(EntryBB);
+
+  llvm::Value *LLoA = Fn->getArg(0);
+  llvm::Value *LLoB = Fn->getArg(1);
+  llvm::Value *LHiA = Fn->getArg(2);
+  llvm::Value *LHiB = Fn->getArg(3);
+  llvm::Value *RLoA = Fn->getArg(4);
+  llvm::Value *RLoB = Fn->getArg(5);
+  llvm::Value *RHiA = Fn->getArg(6);
+  llvm::Value *RHiB = Fn->getArg(7);
+  llvm::Value *DynEnt64 = Fn->getArg(8);
+  llvm::Value *TagDelta32 = Fn->getArg(9);
+  llvm::Value *ParamGV = Fn->getArg(10);
+
+  PfCsprng Rng = PfCsprng::derive("lyra.pf.dyneq.spn.v1", Seed, 0, 0);
+  auto RandOdd64 = [&](uint64_t Fallback) -> uint64_t {
+    uint64_t V = Rng.nextU64() | UINT64_C(1);
+    return V == 1 ? Fallback : V;
+  };
+  auto MakeBar32 = [&](llvm::Value *V, const char *Nm) -> llvm::Value * {
+    if (!CanBarrier)
+      return V;
+    llvm::FunctionType *BarTy = llvm::FunctionType::get(I32, {I32}, false);
+    llvm::InlineAsm *Bar = llvm::InlineAsm::get(BarTy, "", "=r,0", false);
+    llvm::CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Nm);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(llvm::Attribute::WillReturn);
+    return CI;
+  };
+  auto MakeBar64 = [&](llvm::Value *V, const char *Nm) -> llvm::Value * {
+    if (!CanBarrier)
+      return V;
+    llvm::FunctionType *BarTy = llvm::FunctionType::get(I64, {I64}, false);
+    llvm::InlineAsm *Bar = llvm::InlineAsm::get(BarTy, "", "=r,0", false);
+    llvm::CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Nm);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(llvm::Attribute::WillReturn);
+    return CI;
+  };
+  auto Derive64 = [&](uint64_t Fallback) -> llvm::Value * {
+    llvm::Value *Tm = B.CreateMul(
+        DynEnt64, llvm::ConstantInt::get(I64, RandOdd64(Fallback)), "spn.dm");
+    return B.CreateXor(Tm, llvm::ConstantInt::get(I64, Rng.nextU64()),
+                       "spn.dv");
+  };
+  llvm::Value *Sh32 = llvm::ConstantInt::get(I64, 32);
+  auto Split32 = [&](llvm::Value *V64, const char *LoNm,
+                     const char *HiNm) -> std::pair<llvm::Value *, llvm::Value *> {
+    llvm::Value *Lo = B.CreateTrunc(V64, I32, LoNm);
+    llvm::Value *Hi =
+        B.CreateTrunc(B.CreateLShr(V64, Sh32, "spn.hs"), I32, HiNm);
+    return {Lo, Hi};
+  };
+  auto EmitModInv = [&](llvm::Value *OddM, llvm::IntegerType *ITy,
+                        unsigned Steps, const char *Nm) -> llvm::Value * {
+    llvm::Value *Two = llvm::ConstantInt::get(ITy, 2);
+    llvm::Value *Inv = OddM;
+    for (unsigned S = 0; S != Steps; ++S) {
+      llvm::Value *Prod = B.CreateMul(OddM, Inv, Nm);
+      Inv = B.CreateMul(Inv, B.CreateSub(Two, Prod, Nm), Nm);
+    }
+    return ITy == I64 ? MakeBar64(Inv, Nm) : MakeBar32(Inv, Nm);
+  };
+  auto ConjugateQuad =
+      [&](llvm::Value *TwoC2, llvm::Value *C1, llvm::Value *C0,
+          llvm::Value *OddM, llvm::Value *ShiftA, llvm::IntegerType *ITy,
+          unsigned Steps) -> std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> {
+    auto BarW = [&](llvm::Value *V, const char *Nm) -> llvm::Value * {
+      return ITy == I64 ? MakeBar64(V, Nm) : MakeBar32(V, Nm);
+    };
+    llvm::Value *Inv = EmitModInv(OddM, ITy, Steps, "spn.inv");
+    llvm::Value *Inv2 = B.CreateMul(Inv, Inv, "spn.inv2");
+    llvm::Value *BVal = B.CreateMul(Inv, ShiftA, "spn.cb");
+    llvm::Value *TwoC2C = BarW(B.CreateMul(TwoC2, Inv2, "spn.c2c"), "spn.c2cb");
+    llvm::Value *TwoC2IB =
+        B.CreateMul(B.CreateMul(TwoC2, Inv, "spn.c2i"), BVal, "spn.c2ib");
+    llvm::Value *C1C = BarW(
+        B.CreateSub(B.CreateMul(C1, Inv, "spn.c1i"),
+                    B.CreateShl(TwoC2IB, llvm::ConstantInt::get(ITy, 1),
+                                "spn.c2ib2"),
+                    "spn.c1c"),
+        "spn.c1cb");
+    llvm::Value *C0C = BarW(
+        B.CreateAdd(
+            B.CreateSub(B.CreateMul(TwoC2, B.CreateMul(BVal, BVal, "spn.cb2"),
+                                    "spn.c0q"),
+                        B.CreateMul(C1, BVal, "spn.c0l"), "spn.c0d"),
+            C0, "spn.c0c"),
+        "spn.c0cb");
+    return {TwoC2C, C1C, C0C};
+  };
+
+  // Derive shared per-invocation 64-bit and 32-bit SPN key material once.
+  llvm::Value *XorK = MakeBar64(Derive64(11), "spn.xk");
+  llvm::Value *Rot64 = B.CreateOr(
+      B.CreateLShr(DynEnt64, llvm::ConstantInt::get(I64, 57), "spn.rts"),
+      llvm::ConstantInt::get(I64, 1), "spn.rot");
+  llvm::Value *MulK = MakeBar64(
+      B.CreateOr(Derive64(13), llvm::ConstantInt::get(I64, 1), "spn.mko"),
+      "spn.mk");
+  llvm::Value *AddK = Derive64(17);
+  llvm::Value *ReMaskL = MakeBar64(Derive64(19), "spn.rml");
+  llvm::Value *ReMaskR = MakeBar64(Derive64(23), "spn.rmr");
+  llvm::Value *AddL1 = MakeBar64(Derive64(29), "spn.al1");
+  llvm::Value *AddR1 = MakeBar64(Derive64(31), "spn.ar1");
+  llvm::Value *QuadC2_64 = MakeBar64(
+      B.CreateShl(B.CreateOr(Derive64(37), llvm::ConstantInt::get(I64, 1),
+                             "spn.q2o"),
+                  llvm::ConstantInt::get(I64, 1), "spn.q2s"),
+      "spn.q2");
+  llvm::Value *Shift64 = Derive64(41);
+  llvm::Value *Sh64L1 = MakeBar64(Derive64(43), "spn.shl1");
+  llvm::Value *Sh64L2 =
+      MakeBar64(B.CreateSub(Shift64, Sh64L1, "spn.shl2"), "spn.shl2b");
+  llvm::Value *Sh64R1 = MakeBar64(Derive64(47), "spn.shr1");
+  llvm::Value *Sh64R2 =
+      MakeBar64(B.CreateSub(Shift64, Sh64R1, "spn.shr2"), "spn.shr2b");
+  llvm::Value *ReAdd64L = MakeBar64(Derive64(53), "spn.ral");
+  llvm::Value *ReAdd64R = MakeBar64(Derive64(59), "spn.rar");
+
+  auto [C2LoR, C2HiR] = Split32(Derive64(61), "spn.q32c2l", "spn.q32c2h");
+  auto [C1LoR, C1HiR] = Split32(Derive64(67), "spn.q32c1l", "spn.q32c1h");
+  auto [Q32C0Lo, Q32C0Hi] = Split32(Derive64(71), "spn.q32c0l", "spn.q32c0h");
+  auto [Q32ShLo, Q32ShHi] = Split32(Derive64(73), "spn.q32shl", "spn.q32shh");
+  llvm::Value *Q32TwoC2Lo = MakeBar32(
+      B.CreateShl(B.CreateOr(C2LoR, llvm::ConstantInt::get(I32, 1),
+                             "spn.q32l2o"),
+                  llvm::ConstantInt::get(I32, 1), "spn.q32l2s"),
+      "spn.q32l2");
+  llvm::Value *Q32TwoC2Hi = MakeBar32(
+      B.CreateShl(B.CreateOr(C2HiR, llvm::ConstantInt::get(I32, 1),
+                             "spn.q32h2o"),
+                  llvm::ConstantInt::get(I32, 1), "spn.q32h2s"),
+      "spn.q32h2");
+  llvm::Value *Q32C1Lo = MakeBar32(
+      B.CreateOr(C1LoR, llvm::ConstantInt::get(I32, 1), "spn.q32l1o"),
+      "spn.q32l1");
+  llvm::Value *Q32C1Hi = MakeBar32(
+      B.CreateOr(C1HiR, llvm::ConstantInt::get(I32, 1), "spn.q32h1o"),
+      "spn.q32h1");
+
+  llvm::Value *XorKLo = MakeBar32(B.CreateTrunc(XorK, I32, "spn.xkl"), "spn.xklb");
+  llvm::Value *XorKHi = MakeBar32(
+      B.CreateTrunc(B.CreateLShr(XorK, Sh32, "spn.xkhs"), I32, "spn.xkh"),
+      "spn.xkhb");
+  llvm::Value *ReLoL = B.CreateTrunc(ReMaskL, I32, "spn.rmlol");
+  llvm::Value *ReHiL =
+      B.CreateTrunc(B.CreateLShr(ReMaskL, Sh32, "spn.rmhsl"), I32, "spn.rmhil");
+  llvm::Value *ReLoR = B.CreateTrunc(ReMaskR, I32, "spn.rmlor");
+  llvm::Value *ReHiR =
+      B.CreateTrunc(B.CreateLShr(ReMaskR, Sh32, "spn.rmhsr"), I32, "spn.rmhir");
+  llvm::Value *KLoL = MakeBar32(B.CreateXor(XorKLo, ReLoL, "spn.klol"), "spn.klolb");
+  llvm::Value *KLoR = MakeBar32(B.CreateXor(XorKLo, ReLoR, "spn.klor"), "spn.klorb");
+  llvm::Value *KHiL = MakeBar32(B.CreateXor(XorKHi, ReHiL, "spn.khil"), "spn.khilb");
+  llvm::Value *KHiR = MakeBar32(B.CreateXor(XorKHi, ReHiR, "spn.khir"), "spn.khirb");
+
+  llvm::Value *PLoA = MakeBar32(B.CreateXor(LLoA, KLoL, "spn.ploa0"), "spn.ploa");
+  llvm::Value *PLoB = MakeBar32(B.CreateXor(RLoB, ReLoL, "spn.plob0"), "spn.plob");
+  llvm::Value *QLoA = MakeBar32(B.CreateXor(RLoA, KLoR, "spn.qloa0"), "spn.qloa");
+  llvm::Value *QLoB = MakeBar32(B.CreateXor(LLoB, ReLoR, "spn.qlob0"), "spn.qlob");
+  llvm::Value *PHiA = MakeBar32(B.CreateXor(LHiA, KHiL, "spn.phia0"), "spn.phia");
+  llvm::Value *PHiB = MakeBar32(B.CreateXor(RHiB, ReHiL, "spn.phib0"), "spn.phib");
+  llvm::Value *QHiA = MakeBar32(B.CreateXor(RHiA, KHiR, "spn.qhia0"), "spn.qhia");
+  llvm::Value *QHiB = MakeBar32(B.CreateXor(LHiB, ReHiR, "spn.qhib0"), "spn.qhib");
+
+  llvm::Value *SeedLLo = Derive64(83);
+  llvm::Value *SeedLHi = Derive64(89);
+  llvm::Value *SeedRLo = Derive64(97);
+  llvm::Value *SeedRHi = Derive64(101);
+  llvm::Value *ConjLLo = Derive64(131);
+  llvm::Value *ConjRLo = Derive64(137);
+  llvm::Value *ConjLHi = Derive64(139);
+  llvm::Value *ConjRHi = Derive64(149);
+  llvm::Value *M64L = MakeBar64(
+      B.CreateOr(Derive64(157), llvm::ConstantInt::get(I64, 1), "spn.m64lo"),
+      "spn.m64l");
+  llvm::Value *A64L = MakeBar64(Derive64(163), "spn.a64l");
+  llvm::Value *M64R = MakeBar64(
+      B.CreateOr(Derive64(167), llvm::ConstantInt::get(I64, 1), "spn.m64ro"),
+      "spn.m64r");
+  llvm::Value *A64R = MakeBar64(Derive64(173), "spn.a64r");
+  llvm::Value *A64_1L = MakeBar64(Derive64(151), "spn.a641l");
+  llvm::Value *A64_1R = MakeBar64(Derive64(155), "spn.a641r");
+  uint64_t MixRMul = RandOdd64(79);
+  uint64_t A1Mul = RandOdd64(109);
+  B.CreateBr(SideHeadBB);
+
+  // Outer 2-side loop (Side == 0 -> Left, Side == 1 -> Right) sharing one
+  // conjugated Q32 + Kogge-Stone A2B + conjugated Q64 SPN body (~4x smaller).
+  B.SetInsertPoint(SideHeadBB);
+  llvm::PHINode *SidePhi = B.CreatePHI(I1, 2, "spn.side.v");
+  llvm::PHINode *SavedLA = B.CreatePHI(I64, 2, "spn.sav.la");
+  llvm::PHINode *SavedLB = B.CreatePHI(I64, 2, "spn.sav.lb");
+  SidePhi->addIncoming(llvm::ConstantInt::get(I1, 0), EntryBB);
+  SavedLA->addIncoming(llvm::ConstantInt::get(I64, 0), EntryBB);
+  SavedLB->addIncoming(llvm::ConstantInt::get(I64, 0), EntryBB);
+
+  llvm::Value *SLoA = B.CreateSelect(SidePhi, QLoA, PLoA, "spn.sloa");
+  llvm::Value *SLoB = B.CreateSelect(SidePhi, QLoB, PLoB, "spn.slob");
+  llvm::Value *SHiA = B.CreateSelect(SidePhi, QHiA, PHiA, "spn.shia");
+  llvm::Value *SHiB = B.CreateSelect(SidePhi, QHiB, PHiB, "spn.shib");
+  llvm::Value *SSeedLo = B.CreateSelect(SidePhi, SeedRLo, SeedLLo, "spn.sslo");
+  llvm::Value *SSeedHi = B.CreateSelect(SidePhi, SeedRHi, SeedLHi, "spn.sshi");
+  llvm::Value *SConjLo = B.CreateSelect(SidePhi, ConjRLo, ConjLLo, "spn.sclo");
+  llvm::Value *SConjHi = B.CreateSelect(SidePhi, ConjRHi, ConjLHi, "spn.schi");
+  B.CreateBr(HalfHeadBB);
+
+  // Inner 2-half loop (Half == 0 -> Lo32, Half == 1 -> Hi32).
+  B.SetInsertPoint(HalfHeadBB);
+  llvm::PHINode *HalfPhi = B.CreatePHI(I1, 2, "spn.half.v");
+  llvm::PHINode *SavedLo0 = B.CreatePHI(I32, 2, "spn.sav.lo0");
+  llvm::PHINode *SavedLo1 = B.CreatePHI(I32, 2, "spn.sav.lo1");
+  HalfPhi->addIncoming(llvm::ConstantInt::get(I1, 0), SideHeadBB);
+  SavedLo0->addIncoming(llvm::ConstantInt::get(I32, 0), SideHeadBB);
+  SavedLo1->addIncoming(llvm::ConstantInt::get(I32, 0), SideHeadBB);
+
+  llvm::Value *TA = B.CreateSelect(HalfPhi, SHiA, SLoA, "spn.ta");
+  llvm::Value *TB = B.CreateSelect(HalfPhi, SHiB, SLoB, "spn.tb");
+  llvm::Value *TwoC2 =
+      B.CreateSelect(HalfPhi, Q32TwoC2Hi, Q32TwoC2Lo, "spn.tc2");
+  llvm::Value *C1 = B.CreateSelect(HalfPhi, Q32C1Hi, Q32C1Lo, "spn.tc1");
+  llvm::Value *C0 = B.CreateSelect(HalfPhi, Q32C0Hi, Q32C0Lo, "spn.tc0");
+  llvm::Value *Sh32K = B.CreateSelect(HalfPhi, Q32ShHi, Q32ShLo, "spn.tsh");
+  llvm::Value *SideSeed64 =
+      B.CreateSelect(HalfPhi, SSeedHi, SSeedLo, "spn.tseed");
+  llvm::Value *Conj64 = B.CreateSelect(HalfPhi, SConjHi, SConjLo, "spn.tconj");
+
+  auto [MRaw, ShiftA] = Split32(Conj64, "spn.mr", "spn.sa");
+  llvm::Value *MOdd = MakeBar32(
+      B.CreateOr(MRaw, llvm::ConstantInt::get(I32, 1), "spn.mo"), "spn.mob");
+  llvm::Value *NegM = MakeBar32(
+      B.CreateSub(llvm::ConstantInt::get(I32, 0), MOdd, "spn.nm"), "spn.nmb");
+  auto [TwoC2C, C1C, C0C] = ConjugateQuad(TwoC2, C1, C0, MOdd, ShiftA, I32, 4);
+  auto [Sh1, C0A] = Split32(SideSeed64, "spn.qsh1", "spn.qc0a");
+  llvm::Value *Sh1B = MakeBar32(Sh1, "spn.qsh1b");
+  llvm::Value *Sh2B =
+      MakeBar32(B.CreateSub(Sh32K, Sh1B, "spn.qsh2"), "spn.qsh2b");
+  llvm::Value *C0AB = MakeBar32(C0A, "spn.qc0ab");
+  llvm::Value *C0BB =
+      MakeBar32(B.CreateSub(C0C, C0AB, "spn.qc0b"), "spn.qc0bb");
+  llvm::Value *MixR = B.CreateMul(
+      SideSeed64, llvm::ConstantInt::get(I64, MixRMul), "spn.qmr");
+  auto [ReAdd32, ReBool32] = Split32(MixR, "spn.qra", "spn.qrb");
+  llvm::Value *ReAddB = MakeBar32(ReAdd32, "spn.qrab");
+  llvm::Value *ReBoolB = MakeBar32(ReBool32, "spn.qrbb");
+  llvm::Value *A1 = MakeBar32(
+      B.CreateTrunc(B.CreateMul(Conj64, llvm::ConstantInt::get(I64, A1Mul),
+                                "spn.a1m"),
+                    I32, "spn.a1"),
+      "spn.a1b");
+  llvm::Value *A2 = MakeBar32(B.CreateSub(ShiftA, A1, "spn.a2"), "spn.a2b");
+  llvm::Value *Off1 = MakeBar32(
+      B.CreateAdd(B.CreateMul(MOdd, Sh1B, "spn.ms1"), A1, "spn.o1"),
+      "spn.o1b");
+  llvm::Value *Off2 = MakeBar32(
+      B.CreateAdd(B.CreateMul(MOdd, Sh2B, "spn.ms2"), A2, "spn.o2"),
+      "spn.o2b");
+  llvm::Value *U1 = MakeBar32(
+      B.CreateAdd(B.CreateMul(MOdd, B.CreateOr(TA, TB, "spn.qor"), "spn.mor"),
+                  Off1, "spn.qu0"),
+      "spn.qu0b");
+  llvm::Value *W1 = MakeBar32(
+      B.CreateAdd(
+          B.CreateMul(NegM, B.CreateAnd(TA, TB, "spn.qand"), "spn.mand"), Off2,
+          "spn.qw0"),
+      "spn.qw0b");
+  llvm::Value *U2 = B.CreateMul(U1, U1, "spn.qu2");
+  llvm::Value *TwoUW = B.CreateShl(B.CreateMul(U1, W1, "spn.quw"),
+                                   llvm::ConstantInt::get(I32, 1), "spn.q2uw");
+  llvm::Value *W2 = B.CreateMul(W1, W1, "spn.qw2");
+  llvm::Value *QA = MakeBar32(
+      B.CreateAdd(
+          B.CreateAdd(B.CreateMul(TwoC2C, B.CreateAdd(U2, TwoUW, "spn.qs1"),
+                                  "spn.qqa"),
+                      B.CreateMul(C1C, U1, "spn.qla"), "spn.qa0"),
+          B.CreateAdd(C0AB, ReAddB, "spn.qa1"), "spn.qa"),
+      "spn.qab");
+  llvm::Value *QB = MakeBar32(
+      B.CreateAdd(
+          B.CreateAdd(B.CreateMul(TwoC2C, W2, "spn.qqb"),
+                      B.CreateMul(C1C, W1, "spn.qlb"), "spn.qb0"),
+          B.CreateSub(C0BB, ReAddB, "spn.qb1"), "spn.qb"),
+      "spn.qbb");
+  llvm::Value *KUF = B.CreateFreeze(QA, "spn.kuf");
+  llvm::Value *KWF = B.CreateFreeze(QB, "spn.kwf");
+  llvm::Value *KP0 = B.CreateXor(KUF, KWF, "spn.kp0");
+  llvm::Value *KG0 = B.CreateAnd(KUF, KWF, "spn.kg0");
+  B.CreateBr(KoggeHeadBB);
+
+  // 5-step Kogge-Stone A2B loop (D = 1, 2, 4, 8, 16).
+  B.SetInsertPoint(KoggeHeadBB);
+  llvm::PHINode *KDist = B.CreatePHI(I32, 2, "spn.kd");
+  llvm::PHINode *KPPhi = B.CreatePHI(I32, 2, "spn.kp");
+  llvm::PHINode *KGPhi = B.CreatePHI(I32, 2, "spn.kg");
+  KDist->addIncoming(llvm::ConstantInt::get(I32, 1), HalfHeadBB);
+  KPPhi->addIncoming(KP0, HalfHeadBB);
+  KGPhi->addIncoming(KG0, HalfHeadBB);
+  llvm::Value *KGSh = B.CreateShl(KGPhi, KDist, "spn.kgs");
+  llvm::Value *KGNext =
+      B.CreateOr(KGPhi, B.CreateAnd(KPPhi, KGSh, "spn.kpg"), "spn.kgn");
+  llvm::Value *KPSh = B.CreateShl(KPPhi, KDist, "spn.kps");
+  llvm::Value *KPNext = B.CreateAnd(KPPhi, KPSh, "spn.kpn");
+  llvm::Value *KDistNext =
+      B.CreateShl(KDist, llvm::ConstantInt::get(I32, 1), "spn.kdn");
+  KDist->addIncoming(KDistNext, KoggeHeadBB);
+  KPPhi->addIncoming(KPNext, KoggeHeadBB);
+  KGPhi->addIncoming(KGNext, KoggeHeadBB);
+  B.CreateCondBr(
+      B.CreateICmpUGE(KDistNext, llvm::ConstantInt::get(I32, 32), "spn.kdone"),
+      HalfLatchBB, KoggeHeadBB);
+
+  B.SetInsertPoint(HalfLatchBB);
+  llvm::Value *Carry =
+      B.CreateShl(KGNext, llvm::ConstantInt::get(I32, 1), "spn.kc");
+  llvm::Value *P0M = MakeBar32(B.CreateXor(KP0, ReBoolB, "spn.kpm"), "spn.kpmb");
+  llvm::Value *HalfOut0 =
+      MakeBar32(B.CreateXor(P0M, Carry, "spn.kv"), "spn.kvb");
+  llvm::Value *HalfOut1 = ReBoolB;
+  HalfPhi->addIncoming(llvm::ConstantInt::get(I1, 1), HalfLatchBB);
+  SavedLo0->addIncoming(HalfOut0, HalfLatchBB);
+  SavedLo1->addIncoming(HalfOut1, HalfLatchBB);
+  B.CreateCondBr(HalfPhi, Side64BB, HalfHeadBB);
+
+  // Per-side 64-bit dynamic rotation + conjugated Q64 SPN.
+  B.SetInsertPoint(Side64BB);
+  llvm::Function *Fshl64 =
+      llvm::Intrinsic::getOrInsertDeclaration(&M, llvm::Intrinsic::fshl, {I64});
+  llvm::Value *T0 = MakeBar64(
+      B.CreateOr(
+          B.CreateShl(B.CreateZExt(HalfOut0, I64, "spn.thz"), Sh32, "spn.ths"),
+          B.CreateZExt(SavedLo0, I64, "spn.tlz"), "spn.t0"),
+      "spn.t0b");
+  llvm::Value *S0 = MakeBar64(
+      B.CreateOr(
+          B.CreateShl(B.CreateZExt(HalfOut1, I64, "spn.shz"), Sh32, "spn.shs"),
+          B.CreateZExt(SavedLo1, I64, "spn.slz"), "spn.s0"),
+      "spn.s0b");
+  llvm::Value *TR =
+      MakeBar64(B.CreateCall(Fshl64, {T0, T0, Rot64}, "spn.tr"), "spn.trb");
+  llvm::Value *SR =
+      MakeBar64(B.CreateCall(Fshl64, {S0, S0, Rot64}, "spn.sr"), "spn.srb");
+  llvm::Value *Sh64_1 = B.CreateSelect(SidePhi, Sh64R1, Sh64L1, "spn.s64.1");
+  llvm::Value *Sh64_2 = B.CreateSelect(SidePhi, Sh64R2, Sh64L2, "spn.s64.2");
+  llvm::Value *ReAdd = B.CreateSelect(SidePhi, ReAdd64R, ReAdd64L, "spn.s64.ra");
+  llvm::Value *AddSplit1 = B.CreateSelect(SidePhi, AddR1, AddL1, "spn.s64.a1");
+  llvm::Value *M64Odd = B.CreateSelect(SidePhi, M64R, M64L, "spn.s64.m");
+  llvm::Value *A64 = B.CreateSelect(SidePhi, A64R, A64L, "spn.s64.a");
+  llvm::Value *A64_1 = B.CreateSelect(SidePhi, A64_1R, A64_1L, "spn.s64.a641");
+
+  auto [Q2C64, MulKC64, AddKC64] =
+      ConjugateQuad(QuadC2_64, MulK, AddK, M64Odd, A64, I64, 5);
+  llvm::Value *NegM64 = MakeBar64(
+      B.CreateSub(llvm::ConstantInt::get(I64, 0), M64Odd, "spn.nm64"),
+      "spn.nm64b");
+  llvm::Value *A64_2 =
+      MakeBar64(B.CreateSub(A64, A64_1, "spn.a642"), "spn.a642b");
+  llvm::Value *Off64_1 = MakeBar64(
+      B.CreateAdd(B.CreateMul(M64Odd, Sh64_1, "spn.m64s1"), A64_1, "spn.o641"),
+      "spn.o641b");
+  llvm::Value *Off64_2 = MakeBar64(
+      B.CreateAdd(B.CreateMul(M64Odd, Sh64_2, "spn.m64s2"), A64_2, "spn.o642"),
+      "spn.o642b");
+  llvm::Value *U64 = MakeBar64(
+      B.CreateAdd(
+          B.CreateMul(M64Odd, B.CreateOr(TR, SR, "spn.or64"), "spn.m64or"),
+          Off64_1, "spn.aa"),
+      "spn.aab");
+  llvm::Value *W64 = MakeBar64(
+      B.CreateAdd(
+          B.CreateMul(NegM64, B.CreateAnd(TR, SR, "spn.an64"), "spn.m64an"),
+          Off64_2, "spn.ab"),
+      "spn.abb");
+  llvm::Value *AddC2 =
+      MakeBar64(B.CreateSub(AddKC64, AddSplit1, "spn.ac2"), "spn.ac2b");
+  llvm::Value *U2_64 = B.CreateMul(U64, U64, "spn.u2");
+  llvm::Value *TwoUW64 = B.CreateShl(B.CreateMul(U64, W64, "spn.uw"),
+                                     llvm::ConstantInt::get(I64, 1), "spn.2uw");
+  llvm::Value *W2_64 = B.CreateMul(W64, W64, "spn.w2");
+  llvm::Value *SideOutA = MakeBar64(
+      B.CreateAdd(
+          B.CreateAdd(B.CreateMul(Q2C64, B.CreateAdd(U2_64, TwoUW64, "spn.qsum"),
+                                  "spn.qma"),
+                      B.CreateMul(U64, MulKC64, "spn.ma"), "spn.oa0"),
+          B.CreateAdd(AddSplit1, ReAdd, "spn.oa1"), "spn.oa"),
+      "spn.oab");
+  llvm::Value *SideOutB = MakeBar64(
+      B.CreateAdd(B.CreateAdd(B.CreateMul(Q2C64, W2_64, "spn.qmb"),
+                              B.CreateMul(W64, MulKC64, "spn.mb"), "spn.ob0"),
+                  B.CreateSub(AddC2, ReAdd, "spn.ob1"), "spn.ob"),
+      "spn.obb");
+  SidePhi->addIncoming(llvm::ConstantInt::get(I1, 1), Side64BB);
+  SavedLA->addIncoming(SideOutA, Side64BB);
+  SavedLB->addIncoming(SideOutB, Side64BB);
+  B.CreateCondBr(SidePhi, DoneBB, SideHeadBB);
+
+  B.SetInsertPoint(DoneBB);
+  llvm::Value *OutLAFold = B.CreateAdd(
+      SavedLA, B.CreateZExt(TagDelta32, I64, "spn.tdz"), "spn.tda");
+  llvm::CallInst *EqCall = B.CreateCall(
+      DynEqFn, {OutLAFold, SavedLB, SideOutA, SideOutB, ParamGV}, "spn.eq");
+  EqCall->setCallingConv(DynEqFn->getCallingConv());
+  llvm::Value *TagOk =
+      B.CreateICmpEQ(TagDelta32, llvm::ConstantInt::get(I32, 0), "spn.td0");
+  B.CreateRet(B.CreateAnd(EqCall, TagOk, "spn.tdeq"));
+
+  if (llvm::verifyFunction(*Fn, &llvm::errs())) {
+    Fn->eraseFromParent();
+    if (CreatedDynEq && CreatedDynEq->use_empty()) {
+      CreatedDynEq->eraseFromParent();
+      CreatedDynEq = nullptr;
+    }
     CreatedNew = false;
     return nullptr;
   }

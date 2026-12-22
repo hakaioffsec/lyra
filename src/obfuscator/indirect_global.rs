@@ -167,7 +167,7 @@ fn transform_with_options<'ctx>(
     for function in module.get_functions() {
         let function_used = retained(function, marker);
         let start = sites.len();
-        let exclusion = exclusions.reason(function);
+        let exclusion = exclusions.reason_allowing_eh(function);
         for block in function.get_basic_block_iter() {
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some() {
@@ -845,14 +845,6 @@ mod tests {
                 %n = ptrtoint ptr @safe to i64
                 ret i64 %n
             }
-            define ptr @eh_user() personality ptr @personality {
-                invoke void @may_throw() to label %normal unwind label %unwind
-            normal:
-                ret ptr @safe
-            unwind:
-                %pad = landingpad { ptr, i32 } cleanup
-                resume { ptr, i32 } %pad
-            }
             define ptr @runtime_function() "lyra.runtime" { ret ptr @safe }
             define ptr @musttail_user() {
                 %cmp = icmp eq ptr @safe, null
@@ -1206,6 +1198,120 @@ mod tests {
             assert_eq!(phi_fn.call(true), 41);
             assert_eq!(phi_fn.call(false), 30);
             assert_eq!(id_fn.call(), 1);
+        }
+    }
+
+    #[test]
+    fn tier57_extended_mode_handles_eh_invoke_and_catchret_phis() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let context = Context::create();
+        let itanium_ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            @g_ok = private global i64 111, align 8
+            @g_alt = private global i64 222, align 8
+            @g_err = private global i64 333, align 8
+
+            define i64 @noop_callee(i64 %x) noinline {
+              %r = add i64 %x, 1
+              ret i64 %r
+            }
+
+            define i64 @itanium_eh_phi(i1 %cond) personality ptr @__gxx_personality_v0 {
+            entry:
+              br i1 %cond, label %call_blk, label %alt_blk
+            call_blk:
+              %v = invoke i64 @noop_callee(i64 5) to label %merge unwind label %lpad
+            alt_blk:
+              br label %merge
+            merge:
+              %p = phi ptr [ @g_ok, %call_blk ], [ @g_alt, %alt_blk ]
+              %val = load i64, ptr %p, align 8
+              ret i64 %val
+            lpad:
+              %ep = phi ptr [ @g_err, %call_blk ]
+              %lp = landingpad { ptr, i32 } cleanup
+              %ev = load i64, ptr %ep, align 8
+              ret i64 %ev
+            }
+        "#;
+        let mut module = parse(&context, itanium_ir);
+        util::set_native_test_target(&module);
+        let added = transform_with_options(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(added.phi_sites, 3);
+        assert_eq!(added.sites, 3);
+        module.verify().unwrap();
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(bool) -> i64>("itanium_eh_phi")
+                .unwrap();
+            assert_eq!(f.call(true), 111);
+            assert_eq!(f.call(false), 222);
+        }
+
+        // Windows MSVC catchret PHI lowering on both x86-64 and ARM64 COFF.
+        util::init_llvm_test_targets();
+        let msvc_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i64 @may_throw(i64)
+            @g_norm = private global i64 41, align 8
+            @g_catch = private global i64 99, align 8
+
+            define i64 @msvc_catchret_phi(i64 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %v = invoke i64 @may_throw(i64 %x) to label %done unwind label %cs
+            cs:
+              %sw = catchswitch within none [label %cp] unwind to caller
+            cp:
+              %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+              catchret from %pad to label %done
+            done:
+              %p = phi ptr [ @g_norm, %entry ], [ @g_catch, %cp ]
+              %out = load i64, ptr %p, align 8
+              ret i64 %out
+            }
+        "#;
+        for (triple_str, cpu) in [
+            ("x86_64-pc-windows-msvc", "x86-64"),
+            ("aarch64-pc-windows-msvc", "generic"),
+        ] {
+            let mut m = parse(&context, msvc_ir);
+            let triple = TargetTriple::create(triple_str);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_options(
+                &context,
+                &mut m,
+                &mut StdRng::seed_from_u64(13),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.phi_sites, 2, "triple={triple_str}");
+            assert_eq!(st.sites, 2, "triple={triple_str}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
         }
     }
 }
