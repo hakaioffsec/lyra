@@ -159,7 +159,21 @@ Instruction *allowedInsertPoint(Instruction &I, unsigned Operand,
     if (!Pred)
       return nullptr;
     Instruction *Term = Pred->getTerminator();
-    if (!Term || !isa<UncondBrInst, CondBrInst, SwitchInst>(Term))
+    if (!Term)
+      return nullptr;
+    bool ValidPred = false;
+    if (isa<UncondBrInst, CondBrInst, SwitchInst>(Term)) {
+      ValidPred = true;
+    } else if (const auto *Inv = dyn_cast<InvokeInst>(Term)) {
+      BasicBlock *PhiBB = PN.getParent();
+      ValidPred = (PhiBB == Inv->getNormalDest() && !PhiBB->isEHPad()) ||
+                  (PhiBB == Inv->getUnwindDest() && PhiBB->isEHPad() &&
+                   isa<LandingPadInst>(PhiBB->getFirstNonPHIIt()));
+    } else if (const auto *CR = dyn_cast<CatchReturnInst>(Term)) {
+      BasicBlock *PhiBB = PN.getParent();
+      ValidPred = (PhiBB == CR->getSuccessor() && !PhiBB->isEHPad());
+    }
+    if (!ValidPred)
       return nullptr;
     // Require a unique incoming block entry so replacing one operand never
     // mismatches duplicate switch edges from the same predecessor.

@@ -5596,10 +5596,10 @@ attributes #0 = { nounwind memory(none) willreturn }
                 && func_ir.contains("vm.msk.pc"),
             "missing per-PC and per-slot dynamic write-mask coupling"
         );
-        // Keyed per-pool constant-init loops.
+        // Keyed per-pool constant-init loops (outlined into shared runtime helper).
         assert!(
-            func_ir.contains("vm.cinit.loop"),
-            "missing keyed constant-init loop"
+            func_ir.contains("@__lyra_vm_cinit_") && mod_ir.contains("vm.cinit.loop"),
+            "missing keyed constant-init helper call/loop"
         );
         assert!(
             mod_ir.contains(".lyra.vm.cidx.") && mod_ir.contains(".lyra.vm.cval."),
@@ -5636,8 +5636,8 @@ attributes #0 = { nounwind memory(none) willreturn }
             "missing dispatch key tag mixing"
         );
         assert!(
-            func_ir.contains("vm.zinit.loop"),
-            "missing pure nonce zero-init loop"
+            func_ir.contains("@__lyra_vm_zinit_") && mod_ir.contains("vm.zinit.loop"),
+            "missing pure nonce zero-init helper call/loop"
         );
         assert!(
             func_ir.contains("vm.tag.ps"),
@@ -6051,9 +6051,12 @@ exit:
                 && func_ir.contains("vm.tag.sp"),
             "missing nonlinear Storage+Nonce TagCell verification: {func_ir}"
         );
+        let mod_ir = obf.print_to_string().to_string();
         assert!(
-            func_ir.contains("vm.zinit.np") && func_ir.contains("vm.zinit.sp"),
-            "missing unified Storage+Nonce zero-init loop: {func_ir}"
+            func_ir.contains("@__lyra_vm_zinit_")
+                && mod_ir.contains("vm.zinit.np")
+                && mod_ir.contains("vm.zinit.sp"),
+            "missing unified Storage+Nonce zero-init helper: {func_ir}"
         );
         assert!(
             func_ir.contains("vm.rm.it"),
@@ -7303,11 +7306,17 @@ caught:
             .unwrap()
             .print_to_string()
             .to_string();
+        let spn_ir = obf
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared __lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
         assert!(
-            func_ir.contains("vm.deq.rot")
-                && func_ir.contains("vm.deq.aab")
-                && func_ir.contains("@__lyra_pf_dyneq"),
-            "expected Tier 28 homomorphic 2-share 512-bit dynamic eq:\n{func_ir}"
+            func_ir.contains("@__lyra_pf_dyneq_spn")
+                && spn_ir.contains("spn.rot")
+                && spn_ir.contains("spn.aab")
+                && spn_ir.contains("@__lyra_pf_dyneq"),
+            "expected Tier 28/57 shared homomorphic 2-share 512-bit dynamic eq:\n{func_ir}\n{spn_ir}"
         );
         assert!(
             !func_ir.contains("icmp eq i64") && !func_ir.contains("icmp ne i64"),
@@ -7528,16 +7537,22 @@ join:
             .unwrap()
             .print_to_string()
             .to_string();
+        let spn_ir = obf
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared __lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
         assert!(
             hs_ir.contains("vm.sperm")
                 && hs_ir.contains("vm.rm.rdec")
                 && hs_ir.contains("vm.rm.renc")
                 && hs_ir.contains("vm.rm.xm3")
                 && hs_ir.contains("vm.deq.tag")
-                && hs_ir.contains("vm.deq.tda")
-                && hs_ir.contains("@__lyra_pf_dyneq")
+                && hs_ir.contains("@__lyra_pf_dyneq_spn")
+                && spn_ir.contains("spn.tda")
+                && spn_ir.contains("@__lyra_pf_dyneq")
                 && hs_ir.contains("vm.ret.tag"),
-            "expected bijective storage, decoupled rotated register encoding, homomorphic 512-bit eq, and TagCell integrity:\n{hs_ir}"
+            "expected bijective storage, decoupled rotated register encoding, homomorphic 512-bit eq, and TagCell integrity:\n{hs_ir}\n{spn_ir}"
         );
         assert!(
             !hs_ir.contains("icmp eq i64")
@@ -7808,14 +7823,20 @@ entry:
                 !fn_ir.contains("vm.mor.dv") && !fn_ir.contains("vm.mor.dm"),
                 "packed i64 dynamic eq inside SuperDag must not emit 64-bit share pair:\n{fn_ir}"
             );
+            let spn_ir = obf_mod
+                .get_function("__lyra_pf_dyneq_spn")
+                .expect("expected shared __lyra_pf_dyneq_spn helper")
+                .print_to_string()
+                .to_string();
             assert!(
-                fn_ir.contains("@__lyra_pf_dyneq")
-                    && fn_ir.contains("vm.deq.tda")
-                    && fn_ir.contains("vm.deq.tdeq"),
-                "expected homomorphic 512-bit dynamic eq with TagCell enforcement:\n{fn_ir}"
+                fn_ir.contains("@__lyra_pf_dyneq_spn")
+                    && spn_ir.contains("@__lyra_pf_dyneq")
+                    && spn_ir.contains("spn.tda")
+                    && spn_ir.contains("spn.tdeq"),
+                "expected homomorphic 512-bit dynamic eq with TagCell enforcement:\n{fn_ir}\n{spn_ir}"
             );
-            // Verify the SuperDag's vm.tag.loop appears before its @__lyra_pf_dyneq comparison.
-            let eq_pos = fn_ir.find("@__lyra_pf_dyneq").unwrap();
+            // Verify the SuperDag's vm.tag.loop appears before its @__lyra_pf_dyneq_spn comparison.
+            let eq_pos = fn_ir.find("@__lyra_pf_dyneq_spn").unwrap();
             let tag_pos = fn_ir[..eq_pos].rfind("vm.tag.loop");
             assert!(
                 tag_pos.is_some(),
@@ -8152,11 +8173,17 @@ exit:
                 .print_to_string()
                 .to_string();
             // Outside-loop dynamic equality must use 512-bit homomorphic trapdoor + TagCell check.
+            let spn_ir = obf_mod
+                .get_function("__lyra_pf_dyneq_spn")
+                .expect("expected shared __lyra_pf_dyneq_spn helper")
+                .print_to_string()
+                .to_string();
             assert!(
-                hs_ir.contains("@__lyra_pf_dyneq")
-                    && hs_ir.contains("vm.deq.tda")
-                    && hs_ir.contains("vm.deq.tdeq"),
-                "outside-loop dynamic equality must use homomorphic 512-bit trapdoor + integrity check:\n{hs_ir}"
+                hs_ir.contains("@__lyra_pf_dyneq_spn")
+                    && spn_ir.contains("@__lyra_pf_dyneq")
+                    && spn_ir.contains("spn.tda")
+                    && spn_ir.contains("spn.tdeq"),
+                "outside-loop dynamic equality must use homomorphic 512-bit trapdoor + integrity check:\n{hs_ir}\n{spn_ir}"
             );
 
             let obf_engine = obf_mod.create_jit_execution_engine(opt).unwrap();
@@ -8403,11 +8430,17 @@ exit:
             !fn_ir.contains("vm.eq.frm") && !fn_ir.contains("vm.eq.rm"),
             "VM equality must not emit and #0x1e / and #(W-1) beacons:\n{fn_ir}"
         );
+        let spn_ir = obf_mod
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared __lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
         assert!(
-            fn_ir.contains("@__lyra_pf_dyneq")
-                && fn_ir.contains("vm.deq.oab")
-                && fn_ir.contains("vm.deq.obb"),
-            "VM loop-free 64-bit dynamic equality must use barriered homomorphic 512-bit trapdoor:\n{fn_ir}"
+            fn_ir.contains("@__lyra_pf_dyneq_spn")
+                && spn_ir.contains("@__lyra_pf_dyneq")
+                && spn_ir.contains("spn.oab")
+                && spn_ir.contains("spn.obb"),
+            "VM loop-free 64-bit dynamic equality must use barriered homomorphic 512-bit trapdoor:\n{fn_ir}\n{spn_ir}"
         );
 
         let obf_engine = obf_mod
@@ -8975,11 +9008,20 @@ exit:
             badd_pos < m1b_pos && m1b_pos < renc_pos,
             "BNT must be consumed into BiasedBNT/Rot before MaskBarrier and FinishWriteX:\n{commit_block}"
         );
-        // Exactly 1 @__lyra_pf_dyneq call (for the exit handshake; in-loop cmp stays fast).
+        // Exactly 1 @__lyra_pf_dyneq_spn call (for the exit handshake; in-loop cmp stays fast).
         assert_eq!(
-            fn_ir.matches("@__lyra_pf_dyneq(").count(),
+            fn_ir.matches("@__lyra_pf_dyneq_spn(").count(),
             1,
-            "expected exactly one homomorphic 512-bit dyneq call (loop-free exit only):\n{fn_ir}"
+            "expected exactly one homomorphic 512-bit dyneq SPN call (loop-free exit only):\n{fn_ir}"
+        );
+        let spn_ir = obf
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared __lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
+        assert!(
+            spn_ir.contains("@__lyra_pf_dyneq("),
+            "expected shared SPN helper to call @__lyra_pf_dyneq:\n{spn_ir}"
         );
 
         let obf_engine = obf
@@ -9584,6 +9626,18 @@ entry:
         assert_eq!(st.functions, 2);
         assert!(obf.verify().is_ok());
 
+        let spn_ir = obf
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared __lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
+        assert!(
+            spn_ir.contains("@__lyra_pf_dyneq(")
+                && spn_ir.contains("spn.q2")
+                && spn_ir.contains("spn.q32l2")
+                && spn_ir.contains("spn.qsum"),
+            "shared SPN helper must emit 2-round quadratic SPN dyneq:\n{spn_ir}"
+        );
         for name in ["vm_t32_dyneq64", "vm_t32_dyneq32_ne"] {
             let fn_ir = obf
                 .get_function(name)
@@ -9591,12 +9645,8 @@ entry:
                 .print_to_string()
                 .to_string();
             assert!(
-                fn_ir.contains("@__lyra_pf_dyneq(")
-                    && fn_ir.contains("vm.deq.q2")
-                    && fn_ir.contains("vm.deq.q32l2")
-                    && fn_ir.contains("vm.deq.qsum")
-                    && !fn_ir.contains("vm.deq.ba"),
-                "{name} must emit 2-round quadratic SPN dyneq without Goubin B2A:\n{fn_ir}"
+                fn_ir.contains("@__lyra_pf_dyneq_spn(") && !fn_ir.contains("vm.deq.ba"),
+                "{name} must emit shared 2-round quadratic SPN dyneq without Goubin B2A:\n{fn_ir}"
             );
         }
 
@@ -10207,8 +10257,10 @@ entry:
                 "expected homomorphic dynamic equality helper call"
             );
             assert!(
-                text.contains("vm.deq.inv2") && text.contains("vm.deq.c2c"),
-                "expected Tier 36 runtime modular-inverse quadratic conjugation in IR"
+                text.contains("__lyra_pf_dyneq_spn")
+                    && text.contains("spn.inv2")
+                    && text.contains("spn.c2c"),
+                "expected Tier 36/57 runtime modular-inverse quadratic conjugation in shared SPN helper"
             );
 
             let obf_engine = obf
@@ -13093,7 +13145,11 @@ entry:
                 && !renamed.contains("__lyra_vm_a2b_")
                 && !renamed.contains("__lyra_vm_write_")
                 && !renamed.contains("__lyra_vm_tag_")
-                && !renamed.contains("__lyra_vm_divrem128"),
+                && !renamed.contains("__lyra_vm_divrem128")
+                && !renamed.contains("__lyra_vm_zinit_")
+                && !renamed.contains("__lyra_vm_cinit_")
+                && !renamed.contains("__lyra_vm_eq_")
+                && !renamed.contains("__lyra_pf_dyneq_spn"),
             "opaque-symbols must rename shared VM helpers"
         );
     }

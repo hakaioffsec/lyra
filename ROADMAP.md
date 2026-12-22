@@ -4421,6 +4421,76 @@ establishes source-reuse clearance for external files.
     Anthropic `Refusal (cyber)` interruptions on obfuscated variants and
     `gpt-6.3-astra`'s partial refusal text on verification-check prompts are
     excluded from obfuscation-resistance claims.
+- **Shipped Tier 57 (Windows MSVC EH entry-color flattening & EH-aware
+  `--indirect-global`, VM Resistance-to-Cost Round 3, and strengthened non-VM
+  dynamic equality):**
+  - *Windows MSVC EH entry-color flattening & EH-aware `--indirect-global`
+    (`src/obfuscator/control_flow_flatten.cpp`,
+    `src/obfuscator/control_flow_flatten.rs`,
+    `src/obfuscator/indirect_global.cpp`,
+    `src/obfuscator/indirect_global.rs`):*
+    - Uses LLVM's `colorEHFunclets(*F)` to flatten strictly entry-color
+      non-EHPad blocks in Windows MSVC EH functions (`__CxxFrameHandler3` /
+      `__C_specific_handler`) while keeping `catchswitch`/`catchpad`/`cleanuppad`
+      funclets and `[ "funclet"(token) ]` calls untouched, splitting only
+      entry-color critical edges, and spilling funclet-escaping SSA values
+      cleanly into entry static allocas (verified with cross-target
+      `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` COFF lowering).
+    - Unlocks `--indirect-global` and `--indirect-global-extended` for Itanium
+      and Windows MSVC EH functions, extending PHI-edge insertion to Itanium
+      `invoke` normal/unwind (`landingpad`) PHIs and Windows MSVC `catchret`
+      PHIs (verified with native MCJIT and cross-target x86-64/ARM64 COFF
+      lowering).
+  - *VM Resistance-to-Cost Round 3 (`src/obfuscator/point_function.h`,
+    `src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`):*
+    - Outlines the 2-round conjugated Q32/Q64 SPN + `@__lyra_pf_dyneq`
+      homomorphic equality sequence into a single per-module looped
+      `internal fastcc` `"lyra.runtime"` helper (`@__lyra_pf_dyneq_spn`) shared
+      across both VM and non-VM callers (2-side × 2-half + 5-step Kogge loop).
+    - Outlines per-pool VM nonce zero-init (`@__lyra_vm_zinit_{8,16,32,64}`),
+      8-register-argument keyed constant-init (`@__lyra_vm_cinit_{8,16,32,64}`
+      with `[6 x i64]` private metadata + 48-byte volatile `WriteCtx` wipe),
+      and cold non-loop Tier-19 equality (`@__lyra_vm_eq_{16,32,64}`, keeping
+      in-loop comparisons inline), and switches `ReadAffToDyneqPair` to
+      non-loop `ToBoolWithMask` (`@__lyra_vm_a2b_*`). All new runtime helpers
+      are renamed cleanly by `--opaque-symbols`.
+  - *Strengthened non-VM dynamic equality (`src/obfuscator/point_function.cpp`,
+    `src/obfuscator/constant_blinding.rs`):*
+    - Upgrades the fast non-Montgomery dynamic `icmp eq/ne` path from linear
+      affine to a 2-share quadratic permutation polynomial
+      `Q(z) = (2*C2)*z^2 + MulK*z + AddK (mod 2^64)` plus a 2-round
+      zero-preserving Klimov–Shamir T-function `f(x) = x ^ (((x * x) * OddK) << 1)`.
+    - Broadens `hasNonlinearMixingOrigin` to depth 6 with cycle-guarded
+      `PHINode` and `lyra.array_encode` `LoadInst`/global promotion into
+      `@__lyra_pf_dyneq_spn`, and raises dynamic-equality budgets to 6/function
+      and 16/module.
+  - *Measured 6-suite A/B vs Tier 56 (macOS ARM64, seed 42, 5-run medians,
+    exact behavioral parity):*
+    - `v11_compiler_bench`: `annotations-only` `86,488 -> 84,464 B (-2.34%,
+      -3.39% insns)` / `62.71 -> 62.88 ms`; `annotations-hardened` `88,964 ->
+      87,004 B (-2.20%, -3.19% insns)` / `65.73 -> 65.92 ms` (smaller than
+      `v0.8.0` `85,176 / 87,780 B` while retaining `0/4` magic, hardened array
+      keystreams, and quadratic dynamic equality).
+    - `v9_hybrid`: `annotations-only` `74,756 -> 74,140 B (-0.82%, -1.57%
+      insns)` / `100.16 -> 100.29 ms`; `annotations-hardened` `76,752 ->
+      76,136 B (-0.80%, -1.52% insns)` / `99.41 -> 99.84 ms` (net smaller even
+      with newly promoted quadratic dynamic equality on `_v9_eh_entropy_gate`).
+    - `cpp20_eh`: `annotations-only` `74,496 -> 72,124 B (-3.18%, -4.46%
+      insns)` / `41.40 -> 41.78 ms`; `annotations-hardened` `76,628 -> 74,244 B
+      (-3.11%, -4.32% insns)` / `44.58 -> 44.90 ms`.
+    - `multitu`: `balanced-vm` `74,332 -> 72,620 B (-2.30%, -3.38% insns)` /
+      `51.87 -> 51.76 ms`; `vm-hardened` `134,456 -> 130,344 B (-3.06%, -4.60%
+      insns)` / `987.26 -> 998.12 ms`.
+    - `coupled`: `balanced-vm` `44,596 -> 44,544 B (-0.12%)` / `41.84 -> 41.80
+      ms`; `vm-hardened` `112,052 -> 110,916 B (-1.01%, -1.87% insns)` /
+      `744.25 -> 732.87 ms (-1.53%)`.
+    - `protocol`: `balanced-vm` `38,852 -> 37,876 B (-2.51%, -3.22% insns)` /
+      `44.23 -> 44.25 ms`; `vm-hardened` `76,040 -> 73,196 B (-3.74%, -5.36%
+      insns)` / `847.83 -> 840.18 ms (-0.90%)`.
+  - *Evidence limits:* Local MSVC EH flattening and `catchret`-PHI verification
+    uses LLVM `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` COFF object
+    lowering; live Windows execution qualification occurs on the native
+    `windows-x86_64-msvc` and `windows-arm64-msvc` CI runners.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

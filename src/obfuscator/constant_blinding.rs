@@ -2209,11 +2209,17 @@ entry:
             !hs_ir.contains("%lo32 =") && !hs_ir.contains("%hi32 ="),
             "absorbed single-use xor/add 32-bit limbs must be erased:\n{hs_ir}"
         );
+        let spn_ir = obf_mod
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared @__lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
         assert!(
             hs_ir.contains("pf.ka.sa")
-                && hs_ir.contains("llvm.fshl.i64")
-                && hs_ir.contains("@__lyra_pf_dyneq"),
-            "expected masked Kogge-Stone SecAdd, 64-bit dynamic rotation, and homomorphic 512-bit trapdoor eq:\n{hs_ir}"
+                && hs_ir.contains("@__lyra_pf_dyneq_spn")
+                && spn_ir.contains("llvm.fshl.i64")
+                && spn_ir.contains("@__lyra_pf_dyneq"),
+            "expected masked Kogge-Stone SecAdd, 64-bit dynamic rotation, and shared homomorphic 512-bit SPN trapdoor eq:\n{hs_ir}\n{spn_ir}"
         );
 
         let sub_ir = obf_mod
@@ -2377,13 +2383,18 @@ entry:
                 !fn_ir.contains("and i32 %pf.deq.rt, 30"),
                 "native dyneq must not emit and #0x1e beacon:\n{fn_ir}"
             );
+            let spn_ir = obf_mod
+                .get_function("__lyra_pf_dyneq_spn")
+                .expect("expected shared @__lyra_pf_dyneq_spn helper")
+                .print_to_string()
+                .to_string();
             assert!(
-                fn_ir.contains("@__lyra_pf_dyneq")
-                    && fn_ir.contains("pf.deq.oab")
+                fn_ir.contains("@__lyra_pf_dyneq_spn")
+                    && spn_ir.contains("spn.oab")
                     && fn_ir.contains("pf.deq.sab")
                     && fn_ir.contains("pf.deq.rtab")
                     && fn_ir.contains("pf.deq.shab"),
-                "expected depth-2 select/rotate/shift absorption and homomorphic 512-bit dyneq barriers:\n{fn_ir}"
+                "expected depth-2 select/rotate/shift absorption and shared homomorphic 512-bit SPN dyneq barriers:\n{fn_ir}\n{spn_ir}"
             );
             // Verify every fshl.i32 call uses identical first two operands (no shldl beacon).
             for line in fn_ir.lines() {
@@ -2602,13 +2613,19 @@ entry:
             .unwrap()
             .print_to_string()
             .to_string();
+        let spn_ir = m
+            .get_function("__lyra_pf_dyneq_spn")
+            .expect("expected shared @__lyra_pf_dyneq_spn helper")
+            .print_to_string()
+            .to_string();
         assert!(
-            fn_ir.contains("@__lyra_pf_dyneq(")
-                && fn_ir.contains("pf.deq.q2")
-                && fn_ir.contains("pf.deq.q32l2")
-                && fn_ir.contains("pf.deq.qsum")
+            fn_ir.contains("@__lyra_pf_dyneq_spn(")
+                && spn_ir.contains("@__lyra_pf_dyneq(")
+                && spn_ir.contains("spn.q2")
+                && spn_ir.contains("spn.q32l2")
+                && spn_ir.contains("spn.qsum")
                 && !fn_ir.contains("pf.deq.ba"),
-            "expected 2-round quadratic SPN without Goubin B2A:\n{fn_ir}"
+            "expected 2-round quadratic SPN via shared helper without Goubin B2A:\n{fn_ir}\n{spn_ir}"
         );
     }
 
@@ -3655,5 +3672,168 @@ entry:
             !printed_e.contains("store i32 -933333839"),
             "genuine user secret must outrank lyra.ib/ib.switch/ic synthetic masks:\n{printed_e}"
         );
+    }
+
+    #[test]
+    fn tier57_fast_quadratic_tfunction_dyneq_phi_array_promotion_and_budgets() {
+        let ir = r#"
+            @tbl = internal constant [4 x i64] [i64 111, i64 222, i64 333, i64 444], align 8
+
+            define i32 @fast_quad_raw(i64 %x, i64 %y) nounwind {
+            entry:
+                %eq = icmp eq i64 %x, %y
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            define i32 @phi_mixed_dyneq(i64 %seed, i32 %n, i64 %expected) nounwind {
+            entry:
+                br label %loop
+            loop:
+                %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+                %acc = phi i64 [ %seed, %entry ], [ %next, %loop ]
+                %x0 = xor i64 %acc, 11400714819323198485
+                %next = mul i64 %x0, -49064778989728563
+                %inext = add i32 %i, 1
+                %done = icmp eq i32 %inext, %n
+                br i1 %done, label %exit, label %loop
+            exit:
+                %eq = icmp eq i64 %next, %expected
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            define i32 @array_encode_dyneq(i32 %idx, i64 %expected) nounwind {
+            entry:
+                %m = and i32 %idx, 3
+                %p = getelementptr inbounds [4 x i64], ptr @tbl, i32 0, i32 %m
+                %v = load i64, ptr %p, align 8, !lyra.array_encode !0
+                %eq = icmp eq i64 %v, %expected
+                %out = zext i1 %eq to i32
+                ret i32 %out
+            }
+
+            !0 = !{}
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(st.dyn_eq_sites_transformed, 3);
+        assert!(obf.verify().is_ok());
+
+        let raw_ir = obf
+            .get_function("fast_quad_raw")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !raw_ir.contains("@__lyra_pf_dyneq")
+                && raw_ir.contains("pf.deq.qsum")
+                && raw_ir.contains("pf.deq.tf1")
+                && raw_ir.contains("pf.deq.tf2")
+                && raw_ir.contains("pf.deq.feq"),
+            "fast dynamic eq must use 2-share quadratic polynomial + 2-round Klimov-Shamir T-function:\n{raw_ir}"
+        );
+        for promoted in ["phi_mixed_dyneq", "array_encode_dyneq"] {
+            let fn_ir = obf
+                .get_function(promoted)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("@__lyra_pf_dyneq_spn("),
+                "{promoted} must promote through broadened mixing analysis to @__lyra_pf_dyneq_spn:\n{fn_ir}"
+            );
+        }
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type RawFn = unsafe extern "C" fn(u64, u64) -> i32;
+            type PhiFn = unsafe extern "C" fn(u64, i32, u64) -> i32;
+            type ArrFn = unsafe extern "C" fn(i32, u64) -> i32;
+            let r_raw = plain_eng.get_function::<RawFn>("fast_quad_raw").unwrap();
+            let o_raw = obf_eng.get_function::<RawFn>("fast_quad_raw").unwrap();
+            for &v in &[
+                0u64,
+                1,
+                2,
+                u64::MAX - 1,
+                u64::MAX,
+                1u64 << 63,
+                0x9e37_79b9_7f4a_7c15,
+            ] {
+                assert_eq!(o_raw.call(v, v), r_raw.call(v, v));
+                assert_eq!(o_raw.call(v, v), 1);
+                for bit in [0u32, 1, 15, 31, 32, 62, 63] {
+                    assert_eq!(o_raw.call(v, v ^ (1u64 << bit)), 0);
+                }
+            }
+            let r_phi = plain_eng.get_function::<PhiFn>("phi_mixed_dyneq").unwrap();
+            let o_phi = obf_eng.get_function::<PhiFn>("phi_mixed_dyneq").unwrap();
+            for &(seed, n) in &[(0u64, 1i32), (0x1234_5678_9abc_def0, 4), (u64::MAX, 3)] {
+                let mut acc = seed;
+                for _ in 0..n {
+                    acc = (acc ^ 11400714819323198485u64)
+                        .wrapping_mul((-49064778989728563i64) as u64);
+                }
+                assert_eq!(o_phi.call(seed, n, acc), r_phi.call(seed, n, acc));
+                assert_eq!(o_phi.call(seed, n, acc), 1);
+                assert_eq!(o_phi.call(seed, n, acc ^ 1), 0);
+                assert_eq!(o_phi.call(seed, n, acc ^ (1u64 << 63)), 0);
+            }
+            let r_arr = plain_eng
+                .get_function::<ArrFn>("array_encode_dyneq")
+                .unwrap();
+            let o_arr = obf_eng.get_function::<ArrFn>("array_encode_dyneq").unwrap();
+            for (idx, exp) in [(0, 111u64), (1, 222), (2, 333), (3, 444)] {
+                assert_eq!(o_arr.call(idx, exp), r_arr.call(idx, exp));
+                assert_eq!(o_arr.call(idx, exp), 1);
+                assert_eq!(o_arr.call(idx, exp ^ 1), 0);
+            }
+        }
+
+        // Verify per-function cap (6) and per-module cap (16) + idempotency.
+        let mut budget_ir = String::new();
+        for f in 0..4u32 {
+            budget_ir.push_str(&format!(
+                "define i32 @bud_{f}(i64 %a, i64 %b) nounwind {{\nentry:\n"
+            ));
+            let mut acc = "0".to_owned();
+            for i in 0..7u32 {
+                let xi = format!("%x{i}");
+                let yi = format!("%y{i}");
+                let ci = format!("%c{i}");
+                let zi = format!("%z{i}");
+                let ai = format!("%s{i}");
+                budget_ir.push_str(&format!(
+                    "  {xi} = add i64 %a, {}\n  {yi} = add i64 %b, {}\n  {ci} = icmp eq i64 {xi}, {yi}\n  {zi} = zext i1 {ci} to i32\n  {ai} = add i32 {acc}, {zi}\n",
+                    i + 1,
+                    i + 10
+                ));
+                acc = ai;
+            }
+            budget_ir.push_str(&format!("  ret i32 {acc}\n}}\n"));
+        }
+        let mut bud_mod = parse(&context, &budget_ir);
+        util::set_native_test_target(&bud_mod);
+        let st_bud = transform_icmp(&mut bud_mod, &mut StdRng::seed_from_u64(7)).unwrap();
+        assert_eq!(st_bud.dyn_eq_sites_transformed, 16);
+        // First function hits per-function limit 6, leaving 1 untouched `icmp eq i64`.
+        let fn0 = bud_mod
+            .get_function("bud_0")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert_eq!(fn0.matches("icmp eq i64").count(), 1, "{fn0}");
+        assert!(bud_mod.verify().is_ok());
     }
 }

@@ -8,6 +8,7 @@
 #include "llvm/Analysis/CFG.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
@@ -330,11 +331,41 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   BasicBlock &Entry = F->getEntryBlock();
   if (!pred_empty(&Entry) || !Entry.phis().empty())
     return Skip(UnsafeFunction);
+
+  // Detect Windows MSVC EH funclets (catchswitch/catchpad/cleanuppad). When
+  // present, flatten strictly the entry-colored non-EHPad CFG while preserving
+  // all funclet blocks and unwind/catchret edges intact.
+  bool HasWinEH = false;
+  for (BasicBlock &BB : *F) {
+    if (BB.isEHPad() &&
+        isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt())) {
+      HasWinEH = true;
+      break;
+    }
+  }
+  SmallPtrSet<BasicBlock *, 32> EntryColorBlocks;
+  if (HasWinEH) {
+    if (!F->hasPersonalityFn())
+      return Skip(UnsafeFunction);
+    DenseMap<BasicBlock *, ColorVector> Colors = colorEHFunclets(*F);
+    for (BasicBlock &BB : *F) {
+      if (BB.isEHPad())
+        continue;
+      auto It = Colors.find(&BB);
+      if (It != Colors.end() && It->second.size() == 1 &&
+          It->second[0] == &Entry)
+        EntryColorBlocks.insert(&BB);
+    }
+    if (!EntryColorBlocks.contains(&Entry))
+      return Skip(UnsafeFunction);
+  }
+
   const DataLayout &DL = F->getDataLayout();
   SmallVector<Instruction *, 32> Registers;
   SmallVector<PHINode *, 32> Phis;
   SmallVector<InvokeInst *, 16> Invokes;
   SmallPtrSet<BasicBlock *, 16> LandingPads;
+  SmallVector<std::pair<Instruction *, unsigned>, 16> WinCriticalEdges;
   uint64_t Transfers = 0;
   uint64_t SourceSwitches = 0;
   uint64_t SourceSwitchCases = 0;
@@ -346,9 +377,58 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   for (BasicBlock &BB : *F) {
     if (BB.hasAddressTaken())
       return Skip(UnsafeFunction);
+    if (HasWinEH && !EntryColorBlocks.contains(&BB)) {
+      // Non-entry-color Windows EH pad/funclet block: never flattened, never
+      // rewritten. Validate that it cannot enter EntryColorBlocks except via a
+      // top-level `catchret` and that any value escaping into EntryColorBlocks
+      // can be spilled cleanly to an entry static alloca.
+      Instruction *Term = BB.getTerminator();
+      if (!Term ||
+          !isa<UncondBrInst, CondBrInst, SwitchInst, InvokeInst,
+               CatchSwitchInst, CatchReturnInst, CleanupReturnInst,
+               UnreachableInst>(Term))
+        return Skip(UnsupportedTerminator);
+      if (const auto *CR = dyn_cast<CatchReturnInst>(Term)) {
+        BasicBlock *Dest = CR->getSuccessor();
+        if (EntryColorBlocks.contains(Dest)) {
+          if (Dest == &Entry)
+            return Skip(UnsafeFunction);
+          const auto *CP = CR->getCatchPad();
+          const auto *CS = CP ? CP->getCatchSwitch() : nullptr;
+          if (!CS || !isa<ConstantTokenNone>(CS->getParentPad()))
+            return Skip(UnsafeFunction);
+        }
+      } else {
+        for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I) {
+          if (EntryColorBlocks.contains(Term->getSuccessor(I)))
+            return Skip(UnsafeFunction);
+        }
+      }
+      for (Instruction &I : BB) {
+        if (isa<AllocaInst>(I))
+          return Skip(UnsafeFunction);
+        bool EscapesToEntryColor = false;
+        for (const User *U : I.users()) {
+          const auto *UI = dyn_cast<Instruction>(U);
+          if (!UI)
+            return Skip(UnsupportedValue);
+          if (EntryColorBlocks.contains(UI->getParent()))
+            EscapesToEntryColor = true;
+        }
+        if (EscapesToEntryColor) {
+          if (!spillType(I.getType(), DL))
+            return Skip(UnsupportedValue);
+          if (Registers.size() + Phis.size() + 1 > 32)
+            return Skip(SpillBudget);
+          Registers.push_back(&I);
+          GrowthBound += 2 + I.getNumUses();
+        }
+      }
+      continue;
+    }
+
     if (BB.isEHPad()) {
-      // Support bounded Itanium EH (landingpad without PHIs); keep Windows MSVC
-      // funclets (catchswitch/catchpad/cleanuppad) fail-closed.
+      // Support bounded Itanium EH (landingpad without PHIs).
       if (&BB == &Entry || !isa<LandingPadInst>(BB.getFirstNonPHIIt()) ||
           !BB.phis().empty())
         return Skip(UnsafeFunction);
@@ -360,9 +440,17 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
              InvokeInst, ResumeInst>(Term))
       return Skip(UnsupportedTerminator);
     if (auto *Inv = dyn_cast<InvokeInst>(Term)) {
-      if (Inv->getNormalDest()->isEHPad() || !Inv->getUnwindDest()->isEHPad() ||
-          !isa<LandingPadInst>(Inv->getUnwindDest()->getFirstNonPHIIt()))
+      BasicBlock *NormalDest = Inv->getNormalDest();
+      BasicBlock *UnwindDest = Inv->getUnwindDest();
+      if (NormalDest->isEHPad() || !UnwindDest->isEHPad())
         return Skip(UnsafeFunction);
+      if (HasWinEH) {
+        if (!EntryColorBlocks.contains(NormalDest) ||
+            !isa<FuncletPadInst, CatchSwitchInst>(UnwindDest->getFirstNonPHIIt()))
+          return Skip(UnsafeFunction);
+      } else if (!isa<LandingPadInst>(UnwindDest->getFirstNonPHIIt())) {
+        return Skip(UnsafeFunction);
+      }
       Invokes.push_back(Inv);
       ++Transfers;
       HasNonEntryTransfer |= &BB != &Entry;
@@ -378,7 +466,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     }
     if (isa<UncondBrInst, CondBrInst, SwitchInst>(Term)) {
       for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I) {
-        if (Term->getSuccessor(I)->isEHPad())
+        BasicBlock *Succ = Term->getSuccessor(I);
+        if (Succ->isEHPad() || (HasWinEH && !EntryColorBlocks.contains(Succ)))
           return Skip(UnsafeFunction);
       }
       ++Transfers;
@@ -386,11 +475,17 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       HasConditional |= isa<CondBrInst>(Term);
       // Match SplitAllCriticalEdges' defaults for non-EH edges. Invoke normal
       // edges are split into dedicated continuation trampolines before
-      // SplitAllCriticalEdges runs, and unwind edges target EH pads which
-      // SplitAllCriticalEdges never splits.
-      if (Term->getNumSuccessors() > 1)
-        for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I)
-          CriticalEdges += isCriticalEdge(Term, I, false);
+      // critical-edge splitting runs, and unwind edges target EH pads which
+      // critical-edge splitting never splits.
+      if (Term->getNumSuccessors() > 1) {
+        for (unsigned I = 0, E = Term->getNumSuccessors(); I != E; ++I) {
+          if (isCriticalEdge(Term, I, false)) {
+            ++CriticalEdges;
+            if (HasWinEH)
+              WinCriticalEdges.push_back({Term, I});
+          }
+        }
+      }
     }
     for (Instruction &I : BB) {
       if (const auto *A = dyn_cast<AllocaInst>(&I))
@@ -450,7 +545,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   if (Reachable.size() != OriginalBlocks)
     return Skip(UnreachableBlock);
   const uint64_t PlannedCases =
-      OriginalBlocks - 1 - LandingPads.size() + CriticalEdges;
+      HasWinEH ? ((EntryColorBlocks.size() - 1) + CriticalEdges)
+               : (OriginalBlocks - 1 - LandingPads.size() + CriticalEdges);
   if (PlannedCases < 3 || PlannedCases > 64)
     return Skip(BlockBudget);
   // Each source case needs at most one equality comparison and one select.
@@ -483,9 +579,24 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Inv->setNormalDest(ContBB);
     OrigNormal->replacePhiUsesWith(InvBB, ContBB);
     InvokeConts.insert(ContBB);
+    if (HasWinEH)
+      EntryColorBlocks.insert(ContBB);
   }
-  if (SplitAllCriticalEdges(*F) != CriticalEdges)
-    report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
+  if (HasWinEH) {
+    uint64_t SplitCount = 0;
+    for (const auto &Edge : WinCriticalEdges) {
+      BasicBlock *SplitBB = SplitCriticalEdge(Edge.first, Edge.second);
+      if (!SplitBB)
+        report_fatal_error("control-flow-flatten: win-eh critical-edge split failed");
+      EntryColorBlocks.insert(SplitBB);
+      ++SplitCount;
+    }
+    if (SplitCount != CriticalEdges)
+      report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
+  } else {
+    if (SplitAllCriticalEdges(*F) != CriticalEdges)
+      report_fatal_error("control-flow-flatten: critical-edge plan mismatch");
+  }
   auto AllocaPoint = Entry.begin();
   while (isa<AllocaInst>(*AllocaPoint))
     ++AllocaPoint;
@@ -498,7 +609,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Spills += DemotePHIToStack(*I, AllocaPoint) != nullptr;
 
   const uint64_t Cases =
-      F->size() - 1 - LandingPads.size() - InvokeConts.size();
+      HasWinEH ? (EntryColorBlocks.size() - 1 - InvokeConts.size())
+               : (F->size() - 1 - LandingPads.size() - InvokeConts.size());
   if (Cases != PlannedCases || Spills > 32)
     report_fatal_error("control-flow-flatten: demotion plan mismatch");
   IntegerType *StateType = Type::getInt32Ty(Context);
@@ -586,7 +698,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   SmallDenseMap<BasicBlock *, unsigned, 128> Buckets;
   for (BasicBlock &BB : *F) {
     if (&BB == &Entry || Synthetic.contains(&BB) || LandingPads.contains(&BB) ||
-        InvokeConts.contains(&BB))
+        InvokeConts.contains(&BB) ||
+        (HasWinEH && !EntryColorBlocks.contains(&BB)))
       continue;
     unsigned Bucket = Distributed ? ((Index + BucketOffset) % DispatchCount) : 0u;
     ConstantInt *ID = ConstantInt::get(StateType, Base + Index++ * Stride);
@@ -596,7 +709,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   }
   uint64_t KeyedTransitions = 0;
   for (BasicBlock &BB : *F) {
-    if (Synthetic.contains(&BB))
+    if (Synthetic.contains(&BB) || (HasWinEH && !EntryColorBlocks.contains(&BB)))
       continue;
     Instruction *Term = BB.getTerminator();
     if (!isa<UncondBrInst, CondBrInst, SwitchInst>(Term))
