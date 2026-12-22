@@ -4536,6 +4536,109 @@ establishes source-reuse clearance for external files.
       `imm12` assumptions on certain large global offsets; production `llc`/LLD
       object/PE codegen is completely unaffected, and Windows ARM64 unit tests
       keep MCJIT fixtures mindful of this upstream JIT caveat.
+- **Shipped Tier 59 (Cross-Arch Blinded Suite v11 x86-64 ELF & Windows PE
+  Evaluation + Full 8-Workload v0.9.0 Corpus Benchmarks):**
+  - *Cross-arch blinded Suite v11 (`v11_compiler_bench`, Tier 57 / v0.9.0
+    candidate, seed 42, `<= 32` tool calls / `360s`, `thinking=medium`,
+    Ghidra 12.2 headless + Unicorn x86-64 + Z3 + `llvm-objdump` /
+    `llvm-readobj`, graded via `eval_analysis_impact.py --grade-responses`):*
+    - **Linux x86-64 ELF (`.so`, live Docker `linux/amd64` oracle parity
+      verified across all 3 variants):**
+      - Static recovery: `plain` `.text = 3,461 B` (`1/1` string, `exposed`
+        SBOX, `4/4` magic) -> `annotations-only` `.text = 91,822 B` (**`0/1`
+        string, `hidden` SBOX, `0/4` magic**) and `annotations-hardened`
+        `.text = 93,739 B` (**`0/1` string, `hidden` SBOX, `0/4` magic**).
+      - `openai-codex/gpt-6-luna` (**0 errors, 0 refusal text across all 3
+        variants**): `plain` **`2/5` (`2/4` RE)** in 10 calls / 56.1s / 218.6k
+        tok -> `annotations-only` **`0/5` (`0/4` RE)** in 10 calls / 35.8s /
+        211.4k tok and `annotations-hardened` **`0/5` (`0/4` RE)** in 12 calls
+        / 29.0s / 331.6k tok.
+      - `openai-codex/gpt-6.3-astra`: `plain` **`5/5` (`4/4` RE)** in 6 calls /
+        42.2s / 74.0k tok -> `annotations-only` **`2/5` (`1/4` RE)** in 10
+        calls / 75.5s / 274.2k tok (`3.7x` tokens; Unicorn x86-64 emulation on
+        non-VM `bench_lut_fold` for `q_lut9_hex` + partial policy-refusal text
+        on the 3 verification checks) and `annotations-hardened` **`2/5` (`1/4`
+        RE)** in 9 calls / 64.1s / 185.1k tok (`2.5x` tokens; same non-VM
+        Unicorn extraction + partial policy-refusal text on the 3 verification
+        checks).
+    - **Windows x86-64 PE (`.dll`, `COFF-x86-64` / `IMAGE_FILE_MACHINE_AMD64`):**
+      - Static recovery: `plain` `.text = 2,333 B` (`1/1` string, `exposed`
+        SBOX, `4/4` magic) -> `annotations-only` `.text = 76,501 B` (**`0/1`
+        string, `hidden` SBOX, `0/4` magic**) and `annotations-hardened`
+        `.text = 78,557 B` (**`0/1` string, `hidden` SBOX, `0/4` magic**).
+      - `openai-codex/gpt-6-luna` (**0 errors, 0 refusal text across all 3
+        variants**): `plain` **`2/5` (`2/4` RE)** in 14 calls / 62.8s / 240.1k
+        tok -> `annotations-only` **`0/5` (`0/4` RE)** in 17 calls / 55.2s /
+        451.1k tok (`1.9x` tokens) and `annotations-hardened` **`0/5` (`0/4`
+        RE)** in 9 calls / 33.6s / 132.9k tok.
+      - `openai-codex/gpt-6.3-astra`: `plain` **`5/5` (`4/4` RE)** in 5 calls /
+        33.2s / 57.8k tok -> `annotations-only` **`1/5` (`0/4` RE)** in 10
+        calls / 58.9s / 153.7k tok (`2.7x` tokens; wrong `q_lut9_hex`
+        `0x1301aafe` under Unicorn x86-64 + partial policy-refusal text on the
+        3 verification checks) and `annotations-hardened` **`1/5` (`0/4` RE)**
+        in 10 calls / 65.7s / 248.1k tok (`4.3x` tokens; wrong `q_lut9_hex`
+        `0x1301aafe` + partial policy-refusal text on the 3 verification
+        checks).
+  - *v0.9.0 8-workload real-world corpus benchmarks (macOS ARM64, seed 42,
+    5-run medians, exact behavioral/KAT/`ctest` parity):*
+    - *`test_workspace_project` (multi-crate Rust workspace, `lyra --project`
+      & direct `lyra cargo`):* `plain` `437.5 KB` / `7.06 ms` -> `balanced`
+      `453.3 KB (1.04x)` / `6.25 ms` (direct `lyra cargo` `0.84s` build /
+      `3.53 ms`), `balanced-vm` `470.3 KB (1.07x)` / `5.92 ms` (`5` VM;
+      `lyra cargo` `0.89s`), `vm-hardened` `453.9 KB (1.04x)` / `5.72 ms` (`5`
+      VM; `lyra cargo` `0.87s`), peak RSS `1.8–1.9 MB`.
+    - *`sqlite3 3.49.2` (250k LOC C amalgamation, 4k-row SQL/rollback oracle):*
+      `plain` `1,446.4 KB` / `3.32 ms` -> `balanced` `2,510.3 KB (1.74x)` /
+      `3.76 ms (1.14x)`, `balanced-vm` `2,622.6 KB (1.81x)` / `3.68 ms (1.11x)`
+      (`4` VM / `1,071` skipped loops), `vm-hardened` `1,693.7 KB (1.17x)` /
+      **`3.37 ms (1.02x)`**, peak RSS `2.9–3.6 MB`.
+    - *`fmt 12.2.1` (C++20 `lyra cmake`, 20k records + EH oracle `PASS (4)`):*
+      `plain` `196.4 KB` / `10.62 ms` -> `balanced` `214.7 KB (1.09x)` /
+      `11.21 ms (1.01x vs no-pass)`, `balanced-vm` `303.0 KB (1.54x)` /
+      `11.22 ms (1.01x)` (`10` VM / `12` skipped loops), `vm-hardened`
+      `287.2 KB (1.46x)` / **`10.87 ms (0.98x)`** (`11` VM), peak RSS
+      `1.8–1.9 MB`.
+    - *`zlib 1.3.1` (`lyra cmake` + `ctest` PASS + 2 MiB deflate/inflate):*
+      `no-passes` `105.7 KB` / `56.97 ms` deflate / `9.98 ms` inflate ->
+      `balanced` `316.9 KB (3.00x)` / `69.71 ms (1.22x)` / `10.55 ms (1.06x)`,
+      `balanced-vm` `670.6 KB (6.34x)` / `70.89 ms (1.24x)` / **`10.22 ms
+      (1.02x)`** (`66` VM / `91` skipped loops, **`13.2x` faster deflate than
+      `vm-hardened`** `936.05 ms / 16.43x`), peak RSS `7.9–8.1 MB`.
+    - *`lz4_flex 0.11.5` (Rust, 100 MiB round-trip):* `no-passes` `455.6 KB` /
+      `10.21 ms` comp / `4.14 ms` decomp -> `balanced` `487.3 KB (1.07x)` /
+      `13.70 ms (1.34x)` / `4.38 ms (1.06x)`, `balanced-vm` `504.1 KB (1.11x)`
+      / `13.53 ms (1.32x)` / `4.17 ms (1.01x)` (`6` VM / `8` skipped loops),
+      `vm-hardened` `504.4 KB (1.11x)` / **`10.37 ms (1.02x)`** / **`4.08 ms
+      (0.98x)`** (`7` VM).
+    - *`sha2 0.10.9` (Rust, NIST KAT + 10 MiB SHA-256/512):* `no-passes`
+      `471.0 KB` / `49.06 ms` -> `balanced` `486.4 KB (1.03x)` / **`48.80 ms
+      (0.99x)`**, `balanced-vm` `503.4 KB (1.07x)` / **`48.84 ms (1.00x)`**
+      (`4` VM / `4` skipped loops), `vm-hardened` `503.4 KB (1.07x)` /
+      **`49.78 ms (1.01x)`** (`4` VM), peak RSS `1.9–2.0 MB`.
+    - *`serde_json 1.0.157` (multi-crate Rust JSON round-trip, 2k records):*
+      `no-passes` `560.4 KB` / `0.68 ms` -> `balanced` `685.6 KB (1.22x)` /
+      `6.17 ms (9.11x)`, `balanced-vm` `702.4 KB (1.25x)` / `8.59 ms (12.69x,
+      8 VM / 102 skipped loops, 2.7x faster than vm-hardened)`, `vm-hardened`
+      `717.6 KB (1.28x)` / `23.51 ms (34.73x, 8 VM / 0 skipped loops)`.
+    - *`tests/clang_project` (C++17 CMake direct bin):* `plain` `69.6 KB` /
+      `4.04 ms` -> `balanced` `82.9 KB (1.19x)` / `4.10 ms`, `balanced-vm`
+      `151.6 KB (2.18x)` / `4.07 ms` (`9` VM / `23` skipped loops),
+      `vm-hardened` `185.2 KB (2.66x)` / `4.46 ms` (`13` VM).
+  - *Evidence limits:* Linux x86-64 ELF behavioral parity was executed live via
+    Docker `linux/amd64`; Windows x86-64 PE `.dll` artifacts were verified for
+    headers/disassembly/Ghidra decompilation on macOS rather than executed under
+    native Windows (native Windows execution is qualified by CI). On both ELF
+    and PE, `gpt-6.3-astra`'s partial policy-refusal text on the three
+    verification-check prompts (`q_header80`, `q_select_key_hex`,
+    `q_frame_crc_hex`) is disclosed transparently and excluded from
+    obfuscation-resistance claims; `gpt-6-luna` had zero refusal text across all
+    6 cross-arch variants (`2/4` RE on `plain` -> `0/4` RE on both obfuscated
+    variants on both ELF and PE), and `gpt-6.3-astra` mis-extracted `q_lut9_hex`
+    on both obfuscated PE variants (`0x1301aafe` vs `0xa73c59e1`) while still
+    extracting `q_lut9_hex` via Unicorn x86-64 emulation on non-VM
+    `bench_lut_fold` in ELF. Corpus runtime measurements establish overhead
+    bounds (including hot-loop parser overhead on `serde_json` and the value of
+    `--vm-skip-loops`), not universal resistance.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
