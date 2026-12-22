@@ -237,6 +237,49 @@ jobs:
             --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
             --output "$RUNNER_TEMP/lyra-mingw-gnullvm-rust" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnullvm-rust.log"
 
+      - name: Cache pinned LLVM-MinGW 23.1.6 ARM64 archive
+        if: matrix.platform == 'windows-arm64-msvc'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lyra-mingw/downloads
+          key: llvm-mingw-20261117-aarch64-ucrt
+
+      - name: Install pinned LLVM-MinGW 23.1.6 ARM64 UCRT SDK
+        if: matrix.platform == 'windows-arm64-msvc'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          python scripts/setup_mingw.py \
+            --arch aarch64 \
+            --crt ucrt \
+            --root "$RUNNER_TEMP/lyra-mingw" \
+            --github-env 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-setup.log"
+
+      - name: Exercise Windows ARM64 gnullvm (UCRT) C/C++ suites
+        if: matrix.platform == 'windows-arm64-msvc'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          for suite in clang pch wide-strings; do
+            python scripts/ci_smoke.py \
+              --suite "$suite" \
+              --clang-target aarch64-pc-windows-gnullvm \
+              --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
+              --output "$RUNNER_TEMP/lyra-mingw-arm64-gnullvm-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-$suite.log"
+          done
+
+      - name: Exercise Windows ARM64 gnullvm (UCRT) Rust smoke
+        if: matrix.platform == 'windows-arm64-msvc'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-pc-windows-gnullvm 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-rust-setup.log"
+          python scripts/gnullvm_rust_smoke.py \
+            --target aarch64-pc-windows-gnullvm \
+            --lyra "$PWD/target/debug/lyra.exe" \
+            --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
+            --output "$RUNNER_TEMP/lyra-mingw-arm64-gnullvm-rust" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-rust.log"
+
       - name: Summarize results
         if: always()
         timeout-minutes: 2
@@ -258,6 +301,10 @@ jobs:
                       for s in ('clang', 'pch', 'wide-strings'):
                           suites.append((f'{crt_label} {s}', f'{prefix}-{s}'))
                   suites.append(('Windows gnullvm (UCRT) Rust', 'lyra-mingw-gnullvm-rust'))
+              if os.environ['LYRA_CI_EXPECTED_TARGET'] == 'aarch64-pc-windows-msvc':
+                  for s in ('clang', 'pch', 'wide-strings'):
+                      suites.append((f'Windows ARM64 gnullvm (UCRT) {s}', f'lyra-mingw-arm64-gnullvm-{s}'))
+                  suites.append(('Windows ARM64 gnullvm (UCRT) Rust', 'lyra-mingw-arm64-gnullvm-rust'))
               for label, directory in suites:
                   report = Path(os.environ['RUNNER_TEMP']) / directory / 'report.json'
                   if report.is_file():
@@ -283,11 +330,13 @@ jobs:
             ${{ runner.temp }}/lyra-musl/
             ${{ runner.temp }}/lyra-mingw-gnullvm-*/
             ${{ runner.temp }}/lyra-mingw-gnu-*/
+            ${{ runner.temp }}/lyra-mingw-arm64-gnullvm-*/
             ${{ runner.temp }}/lyra-toolchain/private/logs/
             !${{ runner.temp }}/lyra-smoke/**/target/**
             !${{ runner.temp }}/lyra-smoke/**/.git/**
             !${{ runner.temp }}/lyra-musl/**/target/**
             !${{ runner.temp }}/lyra-mingw-gnullvm-rust/**/target/**
+            !${{ runner.temp }}/lyra-mingw-arm64-gnullvm-rust/**/target/**
           if-no-files-found: error
           retention-days: 7
           compression-level: 6

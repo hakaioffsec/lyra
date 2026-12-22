@@ -69,6 +69,23 @@ class GnullvmRustSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "IMAGE_FILE_MACHINE_AMD64"):
             grs.verify_gnullvm_ucrt_pe_readobj(arm)
 
+    def test_accepts_arm64_ucrt_pe_and_rejects_x86_64_mismatch(self):
+        arm_sample = (
+            UCRT_PE_SAMPLE.replace("COFF-x86-64", "COFF-ARM64")
+            .replace("Arch: x86_64", "Arch: aarch64")
+            .replace("IMAGE_FILE_MACHINE_AMD64 (0x8664)", "IMAGE_FILE_MACHINE_ARM64 (0xAA64)")
+        )
+        info = grs.verify_gnullvm_ucrt_pe_readobj(
+            arm_sample, target="aarch64-pc-windows-gnullvm"
+        )
+        self.assertEqual(info["format"], "COFF-ARM64")
+        self.assertEqual(info["machine"], "IMAGE_FILE_MACHINE_ARM64")
+        self.assertFalse(info["is_dll"])
+        with self.assertRaisesRegex(RuntimeError, "COFF-ARM64"):
+            grs.verify_gnullvm_ucrt_pe_readobj(
+                UCRT_PE_SAMPLE, target="aarch64-pc-windows-gnullvm"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

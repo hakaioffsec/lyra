@@ -59,13 +59,53 @@ struct InspectArgs {
     #[arg(long, value_name = "TRIPLE")]
     target: Option<String>,
 
-    /// Binary target name for `--project`.
+    /// Binary target name(s) for `--project` (repeatable).
     #[arg(long, value_name = "NAME")]
-    bin: Option<String>,
+    bin: Vec<String>,
+
+    /// Inspect all binary targets (`--bins`) for `--project`.
+    #[arg(long)]
+    bins: bool,
 
     /// Inspect library target (`--lib`) for `--project`.
     #[arg(long)]
     lib: bool,
+
+    /// Integration test target name(s) for `--project` (repeatable).
+    #[arg(long, value_name = "NAME")]
+    test: Vec<String>,
+
+    /// Inspect all test targets (`--tests`) for `--project`.
+    #[arg(long)]
+    tests: bool,
+
+    /// Example target name(s) for `--project` (repeatable).
+    #[arg(long, value_name = "NAME")]
+    example: Vec<String>,
+
+    /// Inspect all example targets (`--examples`) for `--project`.
+    #[arg(long)]
+    examples: bool,
+
+    /// Benchmark target name(s) for `--project` (repeatable).
+    #[arg(long, value_name = "NAME")]
+    bench: Vec<String>,
+
+    /// Inspect all benchmark targets (`--benches`) for `--project`.
+    #[arg(long)]
+    benches: bool,
+
+    /// Inspect all Cargo targets (`--all-targets`) for `--project`.
+    #[arg(long)]
+    all_targets: bool,
+
+    /// Package(s) to inspect in a Cargo workspace (`-p`/`--package`, repeatable).
+    #[arg(short = 'p', long, value_name = "SPEC")]
+    package: Vec<String>,
+
+    /// Inspect all workspace members (`--workspace`) for `--project`.
+    #[arg(long)]
+    workspace: bool,
 
     /// Explicit crate type (`bin`, `cdylib`, `dylib`, `staticlib`) for `--project`.
     #[arg(long = "crate-type", value_enum)]
@@ -78,6 +118,18 @@ struct InspectArgs {
     /// Cargo features forwarded when inspecting `--project` (repeatable).
     #[arg(long, value_name = "FEATURES")]
     features: Vec<String>,
+
+    /// Activate all available Cargo features (`--all-features`) for `--project`.
+    #[arg(long)]
+    all_features: bool,
+
+    /// Do not activate the `default` Cargo feature (`--no-default-features`) for `--project`.
+    #[arg(long)]
+    no_default_features: bool,
+
+    /// Cargo build profile for `--project` (defaults to `release`).
+    #[arg(long = "cargo-profile", value_name = "PROFILE")]
+    cargo_profile: Option<String>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -902,7 +954,21 @@ struct WrapperInspectMeta {
     ll: String,
 }
 
-fn workspace_member_crate_names(metadata: &serde_json::Value) -> Result<Vec<String>> {
+fn cargo_profile_env_suffix(profile: &str) -> Result<String> {
+    ensure!(
+        !profile.is_empty()
+            && profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid --cargo-profile {profile:?}: expected non-empty ASCII letters, digits, `-`, or `_`"
+    );
+    Ok(profile.replace('-', "_").to_ascii_uppercase())
+}
+
+fn selected_project_crate_names(
+    args: &InspectArgs,
+    metadata: &serde_json::Value,
+) -> Result<Vec<String>> {
     let packages = metadata["packages"]
         .as_array()
         .context("cargo metadata has no packages")?;
@@ -912,6 +978,11 @@ fn workspace_member_crate_names(metadata: &serde_json::Value) -> Result<Vec<Stri
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    let package_filter: HashSet<&str> = args.package.iter().map(String::as_str).collect();
+    let want_tests = args.tests || !args.test.is_empty() || args.all_targets;
+    let want_examples = args.examples || !args.example.is_empty() || args.all_targets;
+    let want_benches = args.benches || !args.bench.is_empty() || args.all_targets;
+
     let mut names = BTreeSet::new();
     for pkg in packages {
         let Some(id) = pkg["id"].as_str() else {
@@ -920,14 +991,21 @@ fn workspace_member_crate_names(metadata: &serde_json::Value) -> Result<Vec<Stri
         if !members.contains(id) {
             continue;
         }
+        if !package_filter.is_empty() {
+            let pkg_name = pkg["name"].as_str().unwrap_or("");
+            if !package_filter.contains(pkg_name) {
+                continue;
+            }
+        }
         if let Some(targets) = pkg["targets"].as_array() {
             for target in targets {
                 let is_relevant = target["kind"].as_array().is_some_and(|kinds| {
-                    kinds.iter().any(|k| {
-                        matches!(
-                            k.as_str(),
-                            Some("bin" | "lib" | "rlib" | "cdylib" | "dylib" | "staticlib")
-                        )
+                    kinds.iter().any(|k| match k.as_str() {
+                        Some("bin" | "lib" | "rlib" | "cdylib" | "dylib" | "staticlib") => true,
+                        Some("test") => want_tests,
+                        Some("example") => want_examples,
+                        Some("bench") => want_benches,
+                        _ => false,
                     })
                 });
                 if is_relevant {
@@ -938,7 +1016,89 @@ fn workspace_member_crate_names(metadata: &serde_json::Value) -> Result<Vec<Stri
             }
         }
     }
+    for explicit in args
+        .bin
+        .iter()
+        .chain(args.test.iter())
+        .chain(args.example.iter())
+        .chain(args.bench.iter())
+    {
+        names.insert(explicit.replace('-', "_"));
+    }
     Ok(names.into_iter().collect())
+}
+
+fn has_explicit_cargo_target_flags(args: &InspectArgs) -> bool {
+    args.lib
+        || !args.bin.is_empty()
+        || args.bins
+        || !args.test.is_empty()
+        || args.tests
+        || !args.example.is_empty()
+        || args.examples
+        || !args.bench.is_empty()
+        || args.benches
+        || args.all_targets
+        || args.crate_type.is_some()
+}
+
+fn validate_inspect_args(args: &InspectArgs) -> Result<()> {
+    ensure!(
+        (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&args.vm_max_functions),
+        "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT} (got {})",
+        args.vm_max_functions
+    );
+    Preset::from_name(&args.base_preset)
+        .with_context(|| format!("invalid --base-preset {:?}", args.base_preset))?;
+    Preset::from_name(&args.override_preset)
+        .with_context(|| format!("invalid --override-preset {:?}", args.override_preset))?;
+
+    let mode_count = usize::from(args.input.is_some())
+        + usize::from(args.project.is_some())
+        + usize::from(args.compile_commands.is_some())
+        + usize::from(!args.compiler.is_empty());
+    ensure!(
+        mode_count == 1,
+        "provide exactly one of `--input FILE.ll`, `--project CARGO_DIR`, `--compile-commands FILE`, or `-- <clang|clang++|clang-cl> <ARGS>`"
+    );
+
+    let has_cargo_opts = args.target.is_some()
+        || has_explicit_cargo_target_flags(args)
+        || !args.package.is_empty()
+        || args.workspace
+        || !args.obfuscate_crate.is_empty()
+        || !args.features.is_empty()
+        || args.all_features
+        || args.no_default_features
+        || args.cargo_profile.is_some();
+    ensure!(
+        args.project.is_some() || !has_cargo_opts,
+        "--target, --bin/--bins, --lib, --test/--tests, --example/--examples, --bench/--benches, --all-targets, --package, --workspace, --crate-type, --obfuscate-crate, --features/--all-features/--no-default-features, and --cargo-profile are only valid with --project"
+    );
+    if let Some(profile) = &args.cargo_profile {
+        cargo_profile_env_suffix(profile)?;
+    }
+    if !args.bin.is_empty() {
+        ensure!(
+            !args.lib && !matches!(args.crate_type, Some(k) if k != CrateKind::Bin),
+            "--bin cannot be combined with --lib or a non-bin --crate-type"
+        );
+    }
+    if args.crate_type.is_some() {
+        ensure!(
+            !args.lib
+                && !args.bins
+                && !args.tests
+                && args.test.is_empty()
+                && !args.examples
+                && args.example.is_empty()
+                && !args.benches
+                && args.bench.is_empty()
+                && !args.all_targets,
+            "--crate-type cannot be combined with --lib, --bins, --test/--tests, --example/--examples, --bench/--benches, or --all-targets"
+        );
+    }
+    Ok(())
 }
 
 fn selected_package_has_lib(project_dir: &Path, metadata: &serde_json::Value) -> Result<bool> {
@@ -991,22 +1151,71 @@ fn collect_cargo_project_ir(
     };
     let metadata = crate::read_cargo_metadata(project_dir)?;
 
-    let build_target_args: Vec<String> = if let Some(bin_name) = &args.bin {
-        vec!["--bin".into(), bin_name.clone()]
-    } else if args.lib {
-        vec!["--lib".into()]
-    } else if let Some(kind) = args.crate_type {
-        let name = crate::detect_default_target(project_dir, &metadata, kind)?;
-        kind.cargo_build_arg(&name)
-    } else if let Ok(bin_name) =
-        crate::detect_default_target(project_dir, &metadata, CrateKind::Bin)
-    {
-        vec!["--bin".into(), bin_name]
-    } else if selected_package_has_lib(project_dir, &metadata)? {
-        vec!["--lib".into()]
-    } else {
-        vec!["--workspace".into()]
-    };
+    let mut build_target_args: Vec<String> = Vec::new();
+    if args.workspace {
+        build_target_args.push("--workspace".into());
+    }
+    for pkg in &args.package {
+        build_target_args.push("--package".into());
+        build_target_args.push(pkg.clone());
+    }
+    if has_explicit_cargo_target_flags(args) {
+        if let Some(kind) = args.crate_type {
+            if !args.bin.is_empty() {
+                for bin_name in &args.bin {
+                    build_target_args.push("--bin".into());
+                    build_target_args.push(bin_name.clone());
+                }
+            } else {
+                let name = crate::detect_default_target(project_dir, &metadata, kind)?;
+                build_target_args.extend(kind.cargo_build_arg(&name));
+            }
+        } else {
+            if args.lib {
+                build_target_args.push("--lib".into());
+            }
+            for bin_name in &args.bin {
+                build_target_args.push("--bin".into());
+                build_target_args.push(bin_name.clone());
+            }
+            if args.bins {
+                build_target_args.push("--bins".into());
+            }
+            for test_name in &args.test {
+                build_target_args.push("--test".into());
+                build_target_args.push(test_name.clone());
+            }
+            if args.tests {
+                build_target_args.push("--tests".into());
+            }
+            for example_name in &args.example {
+                build_target_args.push("--example".into());
+                build_target_args.push(example_name.clone());
+            }
+            if args.examples {
+                build_target_args.push("--examples".into());
+            }
+            for bench_name in &args.bench {
+                build_target_args.push("--bench".into());
+                build_target_args.push(bench_name.clone());
+            }
+            if args.benches {
+                build_target_args.push("--benches".into());
+            }
+            if args.all_targets {
+                build_target_args.push("--all-targets".into());
+            }
+        }
+    } else if !args.workspace && args.package.is_empty() {
+        if let Ok(bin_name) = crate::detect_default_target(project_dir, &metadata, CrateKind::Bin) {
+            build_target_args.push("--bin".into());
+            build_target_args.push(bin_name);
+        } else if selected_package_has_lib(project_dir, &metadata)? {
+            build_target_args.push("--lib".into());
+        } else {
+            build_target_args.push("--workspace".into());
+        }
+    }
 
     let mut crates: Vec<String> = args
         .obfuscate_crate
@@ -1014,7 +1223,7 @@ fn collect_cargo_project_ir(
         .map(|name| name.replace('-', "_"))
         .collect();
     if crates.is_empty() {
-        crates = workspace_member_crate_names(&metadata)?;
+        crates = selected_project_crate_names(args, &metadata)?;
     }
     ensure!(
         !crates.is_empty(),
@@ -1033,12 +1242,35 @@ fn collect_cargo_project_ir(
     cmd.env("CARGO_TARGET_DIR", &cargo_target_dir);
     cmd.env("CARGO_PROFILE_RELEASE_LTO", "off");
     cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
+    cmd.env("CARGO_PROFILE_DEV_LTO", "off");
+    cmd.env("CARGO_PROFILE_DEV_CODEGEN_UNITS", "1");
+    cmd.env("CARGO_PROFILE_TEST_LTO", "off");
+    cmd.env("CARGO_PROFILE_TEST_CODEGEN_UNITS", "1");
+    cmd.env("CARGO_PROFILE_BENCH_LTO", "off");
+    cmd.env("CARGO_PROFILE_BENCH_CODEGEN_UNITS", "1");
+    if let Some(profile) = &args.cargo_profile {
+        let suffix = cargo_profile_env_suffix(profile)?;
+        cmd.env(format!("CARGO_PROFILE_{suffix}_LTO"), "off");
+        cmd.env(format!("CARGO_PROFILE_{suffix}_CODEGEN_UNITS"), "1");
+    }
     cmd.env("RUSTC_WRAPPER", &wrapper);
     cmd.env("LYRA_INSPECT_IR_DIR", &inspect_ir_dir);
     cmd.env("LYRA_OBFUSCATE_CRATES", crates.join(","));
     cmd.env("LYRA_TARGET", &target);
-    cmd.args(["build", "--release", "--target", &target]);
+    cmd.arg("build");
+    if let Some(profile) = &args.cargo_profile {
+        cmd.arg("--profile").arg(profile);
+    } else {
+        cmd.arg("--release");
+    }
+    cmd.args(["--target", &target]);
     cmd.args(&build_target_args);
+    if args.all_features {
+        cmd.arg("--all-features");
+    }
+    if args.no_default_features {
+        cmd.arg("--no-default-features");
+    }
     for feat in &args.features {
         cmd.arg("--features").arg(feat);
     }
@@ -1400,45 +1632,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
 
-    ensure!(
-        (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&args.vm_max_functions),
-        "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT} (got {})",
-        args.vm_max_functions
-    );
-    Preset::from_name(&args.base_preset)
-        .with_context(|| format!("invalid --base-preset {:?}", args.base_preset))?;
-    Preset::from_name(&args.override_preset)
-        .with_context(|| format!("invalid --override-preset {:?}", args.override_preset))?;
-
-    let mode_count = usize::from(args.input.is_some())
-        + usize::from(args.project.is_some())
-        + usize::from(args.compile_commands.is_some())
-        + usize::from(!args.compiler.is_empty());
-    ensure!(
-        mode_count == 1,
-        "provide exactly one of `--input FILE.ll`, `--project CARGO_DIR`, `--compile-commands FILE`, or `-- <clang|clang++|clang-cl> <ARGS>`"
-    );
-
-    let has_cargo_opts = args.target.is_some()
-        || args.bin.is_some()
-        || args.lib
-        || args.crate_type.is_some()
-        || !args.obfuscate_crate.is_empty()
-        || !args.features.is_empty();
-    ensure!(
-        args.project.is_some() || !has_cargo_opts,
-        "--target, --bin, --lib, --crate-type, --obfuscate-crate, and --features are only valid with --project"
-    );
-    if args.bin.is_some() {
-        ensure!(
-            !args.lib && !matches!(args.crate_type, Some(k) if k != CrateKind::Bin),
-            "--bin cannot be combined with --lib or a non-bin --crate-type"
-        );
-    }
-    ensure!(
-        !(args.lib && args.crate_type.is_some()),
-        "--lib cannot be combined with --crate-type"
-    );
+    validate_inspect_args(&args)?;
 
     // Keep temporary IR/Cargo staging alive until inspection completes.
     let _staging_guard: Option<WorkDir>;
@@ -2193,5 +2387,127 @@ lpad:
         assert!(text.contains("1 Itanium, 0 MSVC"), "{text}");
         assert!(text.contains("2 tier-3 constants"), "{text}");
         assert!(text.contains("standalone_table_getter"), "{text}");
+    }
+
+    #[test]
+    fn tier58_project_target_feature_and_profile_parity_validation_and_selection() {
+        let parse_and_validate = |argv: &[&str]| {
+            let args = InspectArgs::try_parse_from(
+                std::iter::once("lyra inspect").chain(argv.iter().copied()),
+            )
+            .expect("clap parse");
+            validate_inspect_args(&args).map(|()| args)
+        };
+
+        // Valid multi-target / feature / package / custom-profile invocations.
+        let ok = parse_and_validate(&[
+            "--project",
+            "tests/test_workspace_project",
+            "--package",
+            "my-app",
+            "--bins",
+            "--tests",
+            "--example",
+            "demo-ex",
+            "--bench",
+            "perf-bench",
+            "--no-default-features",
+            "--features",
+            "fast",
+            "--cargo-profile",
+            "release-lto",
+        ])
+        .expect("valid project inspect args");
+        assert_eq!(
+            cargo_profile_env_suffix(ok.cargo_profile.as_deref().unwrap()).unwrap(),
+            "RELEASE_LTO"
+        );
+
+        let all_t = parse_and_validate(&[
+            "--project",
+            "tests/test_project",
+            "--all-targets",
+            "--all-features",
+            "--workspace",
+        ])
+        .expect("valid --all-targets");
+        assert!(all_t.all_targets && all_t.all_features && all_t.workspace);
+
+        // Cargo-only options must fail without --project.
+        for bad in [
+            &["--input", "a.ll", "--tests"][..],
+            &["--input", "a.ll", "--all-targets"][..],
+            &["--input", "a.ll", "--all-features"][..],
+            &["--input", "a.ll", "--no-default-features"][..],
+            &["--input", "a.ll", "--package", "foo"][..],
+            &["--input", "a.ll", "--cargo-profile", "release"][..],
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Conflicting --crate-type and target flags must fail.
+        for bad in [
+            &["--project", "p", "--crate-type", "cdylib", "--tests"][..],
+            &["--project", "p", "--crate-type", "bin", "--all-targets"][..],
+            &["--project", "p", "--cargo-profile", "bad profile!"][..],
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Metadata filtering honors --package and target kinds (test/example/bench).
+        let meta = serde_json::json!({
+            "workspace_members": ["pkg-a", "pkg-b"],
+            "packages": [
+                {
+                    "id": "pkg-a",
+                    "name": "my-app",
+                    "targets": [
+                        { "name": "my-app", "kind": ["bin"] },
+                        { "name": "it-suite", "kind": ["test"] },
+                        { "name": "demo-ex", "kind": ["example"] },
+                        { "name": "perf-bench", "kind": ["bench"] }
+                    ]
+                },
+                {
+                    "id": "pkg-b",
+                    "name": "other-lib",
+                    "targets": [
+                        { "name": "other-lib", "kind": ["lib"] },
+                        { "name": "other-test", "kind": ["test"] }
+                    ]
+                }
+            ]
+        });
+
+        let selected = selected_project_crate_names(&ok, &meta).unwrap();
+        assert_eq!(
+            selected,
+            vec!["demo_ex", "it_suite", "my_app", "perf_bench"]
+        );
+
+        let lib_only = parse_and_validate(&["--project", "p"]).unwrap();
+        assert_eq!(
+            selected_project_crate_names(&lib_only, &meta).unwrap(),
+            vec!["my_app", "other_lib"]
+        );
+
+        let everything = parse_and_validate(&["--project", "p", "--all-targets"]).unwrap();
+        assert_eq!(
+            selected_project_crate_names(&everything, &meta).unwrap(),
+            vec![
+                "demo_ex",
+                "it_suite",
+                "my_app",
+                "other_lib",
+                "other_test",
+                "perf_bench"
+            ]
+        );
     }
 }

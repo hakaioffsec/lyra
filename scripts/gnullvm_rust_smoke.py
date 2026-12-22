@@ -16,6 +16,20 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-gnullvm"
+TARGETS = {
+    "x86_64-pc-windows-gnullvm": {
+        "format": "COFF-x86-64",
+        "machine": "IMAGE_FILE_MACHINE_AMD64",
+        "host_machines": ("amd64", "x86_64"),
+        "linker": "x86_64-w64-mingw32-clang.exe",
+    },
+    "aarch64-pc-windows-gnullvm": {
+        "format": "COFF-ARM64",
+        "machine": "IMAGE_FILE_MACHINE_ARM64",
+        "host_machines": ("arm64", "aarch64"),
+        "linker": "aarch64-w64-mingw32-clang.exe",
+    },
+}
 
 PROFILES: dict[str, list[str]] = {
     "no-passes": [],
@@ -25,12 +39,19 @@ PROFILES: dict[str, list[str]] = {
 }
 
 
-def verify_gnullvm_ucrt_pe_readobj(text: str, *, expect_dll: bool = False) -> dict:
-    """Validate llvm-readobj output proves an AMD64 PE (EXE or DLL) importing Windows UCRT."""
-    if not re.search(r"Format:\s+COFF-x86-64\b", text):
-        raise RuntimeError("PE output is not COFF-x86-64")
-    if not re.search(r"Machine:\s+IMAGE_FILE_MACHINE_AMD64\b", text):
-        raise RuntimeError("PE output is not IMAGE_FILE_MACHINE_AMD64")
+def verify_gnullvm_ucrt_pe_readobj(
+    text: str, *, expect_dll: bool = False, target: str = TARGET
+) -> dict:
+    """Validate llvm-readobj output proves a matching x86-64 or ARM64 PE importing Windows UCRT."""
+    spec = TARGETS.get(target)
+    if spec is None:
+        raise ValueError(f"Unsupported gnullvm target: {target!r}")
+    expected_format = spec["format"]
+    expected_machine = spec["machine"]
+    if not re.search(rf"Format:\s+{re.escape(expected_format)}\b", text):
+        raise RuntimeError(f"PE output is not {expected_format}")
+    if not re.search(rf"Machine:\s+{re.escape(expected_machine)}\b", text):
+        raise RuntimeError(f"PE output is not {expected_machine}")
     is_dll = bool(re.search(r"IMAGE_FILE_DLL\b", text))
     if expect_dll and not is_dll:
         raise RuntimeError("Expected IMAGE_FILE_DLL characteristic on cdylib PE output")
@@ -46,11 +67,11 @@ def verify_gnullvm_ucrt_pe_readobj(text: str, *, expect_dll: bool = False) -> di
     forbidden = [d for d in lower if d == "msvcrt.dll" or d.startswith("vcruntime")]
     if forbidden:
         raise RuntimeError(
-            f"x86_64-pc-windows-gnullvm binary unexpectedly imports MSVCRT/VCRUNTIME: {forbidden}"
+            f"{target} binary unexpectedly imports MSVCRT/VCRUNTIME: {forbidden}"
         )
     return {
-        "format": "COFF-x86-64",
-        "machine": "IMAGE_FILE_MACHINE_AMD64",
+        "format": expected_format,
+        "machine": expected_machine,
         "is_dll": is_dll,
         "imports": imports,
     }
@@ -142,15 +163,19 @@ def run_suite(
     output: Path,
     profiles: list[str],
     seed: int,
+    target: str = TARGET,
 ) -> dict:
-    if platform.system() != "Windows" or platform.machine().lower() not in ("amd64", "x86_64"):
+    spec = TARGETS.get(target)
+    if spec is None:
+        raise RuntimeError(f"Unsupported gnullvm target: {target!r}")
+    if platform.system() != "Windows" or platform.machine().lower() not in spec["host_machines"]:
         raise RuntimeError(
-            f"gnullvm_rust_smoke.py requires native Windows x86-64 execution "
+            f"gnullvm_rust_smoke.py ({target}) requires native Windows {spec['host_machines']} execution "
             f"(got {platform.system()} {platform.machine()})"
         )
     llvm_readobj = llvm_bin / "llvm-readobj.exe"
     mingw_bin = mingw_prefix / "bin"
-    mingw_linker = mingw_bin / "x86_64-w64-mingw32-clang.exe"
+    mingw_linker = mingw_bin / spec["linker"]
     if not mingw_linker.is_file():
         mingw_linker = mingw_bin / "clang.exe"
     for tool in (lyra, llvm_readobj, mingw_linker):
@@ -167,7 +192,7 @@ def run_suite(
     env["PATH"] = f"{mingw_bin}{os.pathsep}{env.get('PATH', '')}"
 
     report: dict = {
-        "target": TARGET,
+        "target": target,
         "seed": seed,
         "host": {"system": platform.system(), "machine": platform.machine()},
         "results": [],
@@ -193,11 +218,11 @@ def run_suite(
 
     def check_rust_target():
         sysroot = Path(run_cmd(["rustc", "--print", "sysroot"], env=env, timeout=30).stdout.strip())
-        target_lib = sysroot / "lib" / "rustlib" / TARGET / "lib"
+        target_lib = sysroot / "lib" / "rustlib" / target / "lib"
         if not target_lib.is_dir():
             raise RuntimeError(
-                f"Rust std for {TARGET} not installed at {target_lib}; run "
-                f"`rustup target add {TARGET}`"
+                f"Rust std for {target} not installed at {target_lib}; run "
+                f"`rustup target add {target}`"
             )
         return {"sysroot": str(sysroot), "target_lib": str(target_lib), "linker": str(mingw_linker)}
 
@@ -222,7 +247,7 @@ def run_suite(
                 "--project",
                 proj,
                 "--target",
-                TARGET,
+                target,
                 "--output",
                 artifact,
                 "--seed",
@@ -237,7 +262,7 @@ def run_suite(
                 env=env,
                 timeout=30,
             )
-            pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout)
+            pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout, target=target)
             cov = parse_coverage_rows((proc.stdout or "") + "\n" + (proc.stderr or ""))
             total_xf = sum(int(r.get("transformed", 0)) for r in cov)
             if pname != "no-passes" and total_xf == 0:
@@ -285,7 +310,7 @@ def run_suite(
                 "--crate-type",
                 "cdylib",
                 "--target",
-                TARGET,
+                target,
                 "--output",
                 artifact,
                 "--seed",
@@ -300,7 +325,7 @@ def run_suite(
                 env=env,
                 timeout=30,
             )
-            pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout, expect_dll=True)
+            pe_info = verify_gnullvm_ucrt_pe_readobj(ro.stdout, expect_dll=True, target=target)
             cov = parse_coverage_rows((proc.stdout or "") + "\n" + (proc.stderr or ""))
             total_xf = sum(int(r.get("transformed", 0)) for r in cov)
             if pname != "no-passes" and total_xf == 0:
@@ -333,6 +358,12 @@ def main() -> int:
         choices=tuple(PROFILES.keys()),
         default=list(PROFILES.keys()),
     )
+    parser.add_argument(
+        "--target",
+        choices=tuple(TARGETS.keys()),
+        default=TARGET,
+        help="Windows gnullvm Rust target triple to qualify",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -358,6 +389,7 @@ def main() -> int:
         out,
         args.profiles,
         args.seed,
+        target=args.target,
     )
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     failed = sum(1 for r in report["results"] if r["status"] != "passed")

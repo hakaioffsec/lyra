@@ -4491,6 +4491,51 @@ establishes source-reuse clearance for external files.
     uses LLVM `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` COFF object
     lowering; live Windows execution qualification occurs on the native
     `windows-x86_64-msvc` and `windows-arm64-msvc` CI runners.
+- **Shipped Tier 58 (Frontend Ergonomics, Windows ARM64 `gnullvm` CI Qualification & Upstream Toolchain Audit):**
+  - *`lyra inspect --project` multi-target & feature parity (`src/inspect.rs`,
+    `src/bin/lyra_wrapper.rs`):*
+    - Mirrors `lyra cargo` target/package/feature/profile selectors: repeatable
+      `--bin`, `--bins`, `--lib`, `--test`, `--tests`, `--example`,
+      `--examples`, `--bench`, `--benches`, `--all-targets`, `-p`/`--package`,
+      `--workspace`, `--all-features`, `--no-default-features`, and
+      `--cargo-profile` (applying per-profile `LTO=off` / `CODEGEN_UNITS=1`
+      isolation automatically).
+    - Tags test-harness crates cleanly (`test`) in `lyra_wrapper`'s read-only
+      inspect metadata so library and unit-test harness modules never collide.
+  - *`lyra shim` Meson/Autotools/Windows `.cmd` ergonomics (`src/shim.rs`,
+    `docs/frontends.md`):*
+    - Adds `--meson-native-file FILE` (generating escaped `[binaries]` INI
+      entries pointing at `lyra-clang`/`lyra-clang++` on Unix or
+      `lyra-clang-cl.cmd`/`lyra-lld-link.cmd` on Windows plus prepared SDK
+      `llvm-ar`/`llvm-strip`) and `--env-file FILE` (sourceable POSIX `sh` or
+      Windows `.cmd` environment file for Make/Autotools).
+    - Hardens Windows `.cmd` shims with `setlocal DisableDelayedExpansion` so
+      `!` characters in preprocessor defines or arguments are preserved verbatim.
+  - *Windows ARM64 `gnullvm` (UCRT) CI & explicit PE `Machine` qualification
+    (`scripts/setup_mingw.py`, `scripts/clang_toolchain.py`,
+    `scripts/gnullvm_rust_smoke.py`, `scripts/pe_oracle.py`,
+    `scripts/ci_smoke.py`, `.github/workflows/ci.yml`):*
+    - Pins `llvm-mingw-20261117-ucrt-aarch64.zip` (LLVM 23.1.6, SHA-256
+      `c7f56de1d7aca15196c19083a799205390397b8b87a825aec3485e1e4f3c2cdd`) and
+      enforces native `windows-11-arm` CI qualification for both C/C++
+      (`clang`, `pch`, `wide-strings`) and Rust (`test_project` exe +
+      `test_dll_project` `cdylib` across `no-passes`, `balanced`,
+      `balanced-vm`, `vm-hardened`), verifying `COFF-ARM64` /
+      `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`) and UCRT-only imports.
+    - Adds explicit `pe_machine` (`0xAA64` / `0x8664`) verification to
+      `scripts/ci_smoke.py`'s PE section-name/size fixtures.
+  - *Upstream LLVM & Rust toolchain audit (checked `2026-12-22`):*
+    - `llvm/llvm-project#246408` (CodeGenPrepare static-alloca GEP cycle) and
+      `llvm/llvm-project#250885` (Clang `-###` `-MJ` preservation) both remain
+      **open** upstream, so Lyra's supplied schema-4 patches remain mandatory.
+    - Latest stable Rust remains **1.100.1** (linked against LLVM **23.1.6**);
+      although upstream LLVM 23.1.8 shipped on `2026-12-15`, Lyra intentionally
+      stays pinned to LLVM 23.1.6 to preserve exact Rust/LLVM version parity.
+    - Documented LLVM 23.1.6 `RuntimeDyldCOFFAArch64.h` note: MCJIT's COFF
+      ARM64 relocator treats `IMAGE_REL_ARM64_PAGEOFFSET_12L` with unscaled
+      `imm12` assumptions on certain large global offsets; production `llc`/LLD
+      object/PE codegen is completely unaffected, and Windows ARM64 unit tests
+      keep MCJIT fixtures mindful of this upstream JIT caveat.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

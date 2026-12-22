@@ -9,7 +9,11 @@ import platform
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ("x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm")
+TARGETS = (
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-gnullvm",
+    "aarch64-pc-windows-gnullvm",
+)
 
 
 def add_arguments(parser):
@@ -30,8 +34,13 @@ def configuration(parser, args, suite):
         parser.error("--mingw-prefix must be absolute")
     if not args.mingw_prefix.is_dir():
         parser.error("--mingw-prefix must be an existing directory")
-    if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
-        parser.error("--clang-target requires native x86-64 Windows execution")
+    machine = platform.machine().lower()
+    if args.clang_target.startswith("aarch64-"):
+        if os.name != "nt" or machine not in ("arm64", "aarch64"):
+            parser.error("--clang-target aarch64-pc-windows-gnullvm requires native ARM64 Windows execution")
+    else:
+        if os.name != "nt" or machine not in ("amd64", "x86_64"):
+            parser.error("--clang-target requires native x86-64 Windows execution")
     toolchain = MinGW(args.clang_target, args.mingw_prefix.resolve())
     for path in toolchain.inputs:
         if not path.is_file():
@@ -49,22 +58,26 @@ def crt_imports(imports, target):
 
 
 class MinGW:
-    llvm_target = "x86_64-pc-windows-gnu"
-
     def __init__(self, target, prefix):
         self.target, self.prefix = target, prefix
+        self.is_arm64 = target.startswith("aarch64-")
+        self.llvm_target = "aarch64-pc-windows-gnu" if self.is_arm64 else "x86_64-pc-windows-gnu"
+        self.expected_machine = (
+            "IMAGE_FILE_MACHINE_ARM64" if self.is_arm64 else "IMAGE_FILE_MACHINE_AMD64"
+        )
+        triplet_dir = "aarch64-w64-mingw32" if self.is_arm64 else "x86_64-w64-mingw32"
         self.inputs = [prefix / name for name in (
             "bin/clang.exe", "bin/ld.lld.exe", "bin/mingw32-common.cfg",
             "include/windows.h", "include/c++/v1/__config",
-            "lib/clang/23/include/stddef.h", "x86_64-w64-mingw32/lib/libc++.a")]
+            "lib/clang/23/include/stddef.h", f"{triplet_dir}/lib/libc++.a")]
         self.flags = ["--target=" + self.llvm_target,
                       "--config=" + (prefix / "bin/mingw32-common.cfg").as_posix(),
                       "--sysroot=" + prefix.as_posix(),
                       "-cxx-isystem", (prefix / "include/c++/v1").as_posix(),
                       "-idirafter", (prefix / "include").as_posix(),
                       "-resource-dir=" + (prefix / "lib/clang/23").as_posix(),
-                      "-B" + (prefix / "x86_64-w64-mingw32/lib").as_posix(),
-                      "-L" + (prefix / "x86_64-w64-mingw32/lib").as_posix(),
+                      "-B" + (prefix / f"{triplet_dir}/lib").as_posix(),
+                      "-L" + (prefix / f"{triplet_dir}/lib").as_posix(),
                       "-fuse-ld=" + (prefix / "bin/ld.lld.exe").as_posix()]
 
     def preflight(self, runner, directory):
@@ -108,6 +121,8 @@ class MinGW:
         out, _ = runner.run(directory, "crt-imports", [reader, "--file-headers", "--coff-imports", executable],
                              timeout=30, capture=True)
         text = out.decode("utf-8")
-        if "Machine: IMAGE_FILE_MACHINE_AMD64" not in text:
-            raise RuntimeError("CRT oracle is not an AMD64 PE executable")
+        if f"Machine: {self.expected_machine}" not in text:
+            raise RuntimeError(
+                f"CRT oracle is not a {self.expected_machine} PE executable"
+            )
         evidence["crt_imports"] = crt_imports(re.findall(r"^\s+Name: (.+)$", text, re.M), self.target)

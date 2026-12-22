@@ -21,7 +21,8 @@ import xml.etree.ElementTree as ET
 from build_llvm import _filesystem_path
 import clang_toolchain
 from pe_oracle import (check_section_report, check_section_size_report, compare_section_names,
-                       compare_section_sizes, compare_stripped, pe_sections, section_size_budget)
+                       compare_section_sizes, compare_stripped, pe_machine, pe_sections,
+                       section_size_budget)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -694,15 +695,21 @@ class Runner:
                      cwd=project)
             artifact = directory / artifact_name
             shutil.copy2(project / "target" / self.target / "release" / artifact_name, artifact)
-            _, names = pe_sections(artifact.read_bytes())
+            artifact_bytes = artifact.read_bytes()
+            expected_machine = 0xAA64 if self.target.startswith("aarch64-") else 0x8664
+            actual_machine = pe_machine(artifact_bytes)
+            require(actual_machine == expected_machine,
+                    f"PE baseline machine mismatch for {self.target}: expected {expected_machine:#06x}, got {actual_machine:#06x}")
+            _, names = pe_sections(artifact_bytes)
             expected = {name.ljust(8, b"\0") for name in
                         (b".text", b".rdata", b".pdata", b".reloc", b".rsrc")}
             require(expected <= set(names), "real PE baseline lacks required native sections")
             if sizes:
-                section_size_budget(artifact.read_bytes())
+                section_size_budget(artifact_bytes)
             baseline_stdout = self.execute_pe(directory, artifact, kind, label="baseline-runtime")
             (directory / "baseline.json").write_text(json.dumps(
-                {"native_target": self.target, "names": [name.hex() for name in names]},
+                {"native_target": self.target, "pe_machine": f"{actual_machine:#06x}",
+                 "names": [name.hex() for name in names]},
                 indent=2) + "\n", encoding="utf-8")
 
         if not self.case(f"{prefix}/baseline", baseline):
@@ -740,6 +747,9 @@ class Runner:
                 reference.mkdir()
                 shutil.copy2(cargo_source, reference / artifact_name)
                 source, delivered = cargo_source.read_bytes(), artifact.read_bytes()
+                expected_machine = 0xAA64 if self.target.startswith("aarch64-") else 0x8664
+                require(pe_machine(delivered) == expected_machine,
+                        f"delivered PE machine mismatch for {self.target}: expected {expected_machine:#06x}, got {pe_machine(delivered):#06x}")
                 require(not cargo_source.samefile(artifact), "delivery aliases the Cargo source")
                 if sizes:
                     evidence = compare_section_sizes(source, delivered, randomize_names=combined,
