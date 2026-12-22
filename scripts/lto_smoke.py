@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 
-from build_llvm import arguments, planned_linker_path, validate_lto_plan
+from build_llvm import arguments as split_arguments, planned_linker_path, validate_lto_plan
 from function_policy_smoke import functions, require
 from pch_smoke import coverage, response_text, semantic_bodies, snapshot, unchanged
 
@@ -284,7 +284,7 @@ class LtoSuite:
             # On Windows ARM64, vcvarsall puts Hostarm64\arm64\link.exe on PATH
             # while Clang's VS detector can pick Hostx86\arm64\link.exe; accept
             # any real installed MSVC link.exe distinct from the qualified LLD.
-            planned_jobs = [arguments(line.strip()) for line in plan_text.splitlines()
+            planned_jobs = [split_arguments(line.strip()) for line in plan_text.splitlines()
                             if line.lstrip().startswith('"')]
             if len(planned_jobs) == 1 and planned_jobs[0]:
                 candidate = planned_linker_path(planned_jobs[0][0])
