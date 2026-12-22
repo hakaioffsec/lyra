@@ -3139,7 +3139,7 @@ entry:
         ])
         .unwrap();
         process_file(&input, &output, &args.passes, false).unwrap();
-        let out_ir = fs::read_to_string(&output).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
         assert!(
             !out_ir.contains("__lyra_stack_dec_") && !out_ir.contains("__lyra_stack_zero_"),
             "layered --opaque-symbols must rename synthesized __lyra_stack_* helpers:\n{out_ir}"
@@ -3216,7 +3216,7 @@ exit:
         ])
         .unwrap();
         process_file(&input, &output, &args.passes, false).unwrap();
-        let out_ir = fs::read_to_string(&output).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
         assert!(
             !out_ir.contains("lyra.hot_loop_callee"),
             "temporary lyra.hot_loop_callee attribute must never leak into output IR:\n{out_ir}"
