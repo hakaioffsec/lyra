@@ -33,8 +33,8 @@ class LtoSuite:
         self.runner = runner
         self.export_dynamic = export_dynamic
 
-    def run(self, directory, label, argv, **kwargs):
-        return self.runner.run(directory, label, argv, cwd=directory, timeout=120, **kwargs)
+    def run(self, directory, label, argv, timeout=120, **kwargs):
+        return self.runner.run(directory, label, argv, cwd=directory, timeout=timeout, **kwargs)
 
     def preflight(self, directory):
         if not hasattr(self.runner, "target"):
@@ -325,6 +325,100 @@ class LtoSuite:
             out, err = self.run(case, "clang-cl-runtime", [cl_artifact], capture=True)
             require(out == err == b"", "clang-cl full-LTO oracle changed output")
 
+    def cmake_and_shim_frontends(self, directory):
+        # 1. First-class `lyra cmake --full-lto`
+        cmake_build = directory / "cmake-build"
+        cmake_cmd = [
+            self.runner.lyra, "cmake",
+            "-S", ROOT / "tests/clang_project",
+            "-B", cmake_build,
+            "--preset", "balanced-vm",
+            "--seed", "42",
+            "--full-lto",
+        ]
+        if self.msvc:
+            # tests/clang_project sets WINDOWS_EXPORT_ALL_SYMBOLS on native_shared,
+            # whose CMake bindexplib scanner requires native COFF objects rather than bitcode.
+            cmake_cmd += ["--target", "consumer_direct", "--target", "consumer_static"]
+        extra_cmake = []
+        sdkroot = self.runner.env.get("SDKROOT") or os.environ.get("SDKROOT")
+        if sys.platform == "darwin" and sdkroot:
+            extra_cmake.append("-DCMAKE_OSX_SYSROOT=" + sdkroot)
+        if self.msvc:
+            extra_cmake.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL")
+        if extra_cmake:
+            cmake_cmd += ["--", *extra_cmake]
+        self.run(directory, "cmake-full-lto", cmake_cmd, timeout=240)
+        obj_suffix = ".obj" if self.msvc else ".o"
+        objs = [p for p in cmake_build.rglob("*" + obj_suffix) if p.is_file()]
+        bc_objs = [p for p in objs if bitcode(p)]
+        require(len(bc_objs) >= 3,
+                f"lyra cmake --full-lto expected >=3 bitcode objects, found {len(bc_objs)}/{len(objs)}")
+        kinds = ("direct", "static") if self.msvc else ("direct", "static", "shared")
+        outputs = []
+        for kind in kinds:
+            out, err = self.run(directory, "cmake-runtime-" + kind,
+                                [cmake_build / "bin" / ("consumer_" + kind + EXE)], capture=True)
+            out = out.replace(b"\r\n", b"\n")
+            require(not err and re.fullmatch(rb"clang native: \d+ revision=\d+\n", out),
+                    f"lyra cmake --full-lto {kind} oracle failed: out={out!r} err={err!r}")
+            outputs.append(out)
+        require(len(set(outputs)) == 1, f"lyra cmake --full-lto targets disagreed: {outputs!r}")
+
+        # 2. First-class `lyra shim --full-lto`
+        shim_dir = directory / "shim-out"
+        env_file = shim_dir / ("env.cmd" if os.name == "nt" else "env.sh")
+        meson_file = shim_dir / "meson.ini"
+        stdout, _ = self.run(directory, "shim-full-lto", [
+            self.runner.lyra, "shim",
+            "--output-dir", shim_dir,
+            "--preset", "balanced-vm",
+            "--seed", "42",
+            "--full-lto",
+            "--env-file", env_file,
+            "--meson-native-file", meson_file,
+            "--json",
+        ], capture=True)
+        meta = json.loads(stdout.decode("utf-8"))
+        require(meta.get("full_lto") is True and meta.get("full_lto_link") is False,
+                f"unexpected lyra shim --full-lto JSON metadata: {meta}")
+        env_text = env_file.read_text(encoding="utf-8")
+        meson_text = meson_file.read_text(encoding="utf-8")
+        require("[built-in options]" in meson_text and "-flto=full" in meson_text,
+                f"lyra shim --full-lto Meson native file missing full-LTO options:\n{meson_text}")
+        if self.msvc:
+            require("/clang:-flto=full" in env_text and meta["shims"].get("lld_link"),
+                    f"Windows lyra shim --full-lto missing MSVC full-LTO env/lld-link: {meta}")
+            cl_obj = directory / "shim_ordinary.obj"
+            self.run(directory, "shim-cl-compile", [
+                Path(meta["shims"]["cl"]), "/nologo", "/O2",
+                "/clang:-flto=full", "/c", FIXTURE / "ordinary.c", f"/Fo:{cl_obj}",
+            ])
+            require(bitcode(cl_obj), "Windows lyra shim --full-lto cl shim did not emit bitcode")
+        else:
+            require("export CC_LD=" in env_text and "export CXX_LD=" in env_text
+                    and meta["shims"].get("cc_ld") and meta["shims"].get("cxx_ld"),
+                    f"Unix lyra shim --full-lto missing CC_LD/CXX_LD: {meta}")
+            ord_o = directory / "shim_ordinary.o"
+            lib_o = directory / "shim_library.o"
+            con_o = directory / "shim_consumer.o"
+            arc = directory / "libshim_lto.a"
+            exe = directory / ("shim_oracle" + EXE)
+            self.run(directory, "shim-c", [meta["shims"]["cc"], *self.common, "-std=c11", "-flto=full",
+                     "-c", FIXTURE / "ordinary.c", "-o", ord_o])
+            self.run(directory, "shim-lib", [meta["shims"]["cxx"], *self.common, "-std=c++17", "-flto=full",
+                     "-c", FIXTURE / "library.cpp", "-o", lib_o])
+            self.run(directory, "shim-con", [meta["shims"]["cxx"], *self.common, "-std=c++17", "-flto=full",
+                     "-c", FIXTURE / "consumer.cpp", "-o", con_o])
+            require(bitcode(ord_o) and bitcode(lib_o) and bitcode(con_o),
+                    "Unix lyra shim --full-lto compiler shims did not emit bitcode")
+            self.run(directory, "shim-ar", [self.runner.llvm_bin / ("llvm-ar" + EXE), "rcs", arc, lib_o])
+            self.run(directory, "shim-link", [meta["shims"]["cxx_ld"], *self.link_flags,
+                     con_o, ord_o, arc, "-o", exe])
+            out, err = self.run(directory, "shim-runtime", [exe], capture=True)
+            require(out.replace(b"\r\n", b"\n") == EXPECTED and err == b"",
+                    f"Unix lyra shim --full-lto oracle failed: out={out!r} err={err!r}")
+
 
 def run_suite(runner, *, full=False, export_dynamic=False):
     from ci_smoke import ARRAY_FLAGS, ARRAY_ADVANCED_FLAGS
@@ -371,6 +465,7 @@ def run_suite(runner, *, full=False, export_dynamic=False):
                                    [*mappings, "--constant-blind"], 42, import_excluded=True))
         runner.case("lto/native/pch", lambda directory:
                     suite.positive(directory, "archive", "selected-constant", selected, 42, pch=True))
+        runner.case("lto/native/cmake-and-shim-frontends", suite.cmake_and_shim_frontends)
         runner.case("lto/native/planning-and-preservation", suite.planning_and_failures)
     finally:
         if previous is None:

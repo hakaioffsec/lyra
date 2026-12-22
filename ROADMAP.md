@@ -4740,6 +4740,50 @@ establishes source-reuse clearance for external files.
     when `compress_internal` monomorphizes in a downstream binary crate) can only
     be classified from loops visible inside their own module unless compiled under
     full LTO or explicitly annotated.
+- **Shipped Tier 62 (First-Class Full-LTO Frontends & VM Coverage Expansion):**
+  - *First-class `--full-lto` in `lyra cmake` and `lyra shim` (`src/cmake.rs`, `src/shim.rs`, `scripts/lto_smoke.py`):*
+    - `lyra cmake --full-lto` validates the `--with-lld` schema-4 SDK receipt,
+      injects `-flto=full` (or `/clang:-flto=full` on `clang-cl`), pins
+      `CMAKE_AR` / `CMAKE_RANLIB` (`llvm-ar` / `llvm-ranlib` on Unix, `llvm-lib`
+      on MSVC), passes prepared LLD flags (`-flto=full -fuse-ld=lld
+      --ld-path=<sdk-lld>` on ELF/Mach-O; `CMAKE_LINKER=lld-link.exe` +
+      `CMAKE_NINJA_FORCE_RESPONSE_FILE=ON` on MSVC), and routes link jobs
+      through `CMAKE_{C,CXX}_LINKER_LAUNCHER` with `--full-lto-link` while
+      keeping compile launchers free of `--full-lto-link`.
+    - `lyra shim --full-lto` validates the `--with-lld` receipt, rejects
+      `--compile-and-link` combinations fail-closed, keeps `lyra-clang` /
+      `lyra-clang++` / `lyra-clang-cl` safe for `-flto=full -c` compilation,
+      emits dedicated `--full-lto-link` linker shims (`lyra-clang-ld`,
+      `lyra-clang++-ld`, `lyra-lld-link.cmd`), exports `CC_LD`/`CXX_LD`/
+      `RANLIB`/`CFLAGS`/`CXXFLAGS`/`LDFLAGS` in `--env-file` and `[built-in
+      options]` in `--meson-native-file`, and exposes `full_lto`, `cc_ld`, and
+      `cxx_ld` in `--json` output.
+    - Qualified end-to-end across all 5 native CI platforms in
+      `scripts/lto_smoke.py` (`lto/native/cmake-and-shim-frontends`).
+  - *VM Coverage Expansion (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`):*
+    - **Balanced `>16`-case switch splitting (`16 < NumCases <= 64`, `MaxBlocksOpaque = 64`):**
+      pre-normalizes large switches on temporary `WorkF` into a balanced binary
+      tree of unsigned `icmp ult` pivots whose leaves each have `<= 16` cases,
+      preserving exact PHI incoming multiplicity (including duplicate targets,
+      negative keys, and default edges) while failing closed above 64 cases
+      (`SwitchCaseBudget`) and keeping legacy non-opaque limits unchanged.
+    - **128-bit closed SLP vectors (`<16 x i8>`):** raised `i8` lane cap in
+      `safeSmallFixedVectorType` to 16 lanes (matching `<8 x i16>`, `<4 x i32>`,
+      `<4 x float>`, `<2 x i64>`, and `<2 x double>`) while keeping `>128`-bit
+      vectors (e.g. `<32 x i8>`, `<8 x float>`) and ABI/scalable vectors native.
+    - **Windows MSVC funclet SSA capture demotion (`demoteMsvcFuncletCaptures`):**
+      automatically pre-demotes up to 16 dominating entry-color scalar/pointer
+      SSA instructions (including single-predecessor `invoke` normal-dest
+      values) read inside MSVC `cleanuppad`/`catchpad` funclets or `catchret`
+      destination PHIs into static entry `vm.eh.spill` allocas before
+      `classifyEhMode` / `Plan`, with `lyra inspect` parity and verified
+      `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` COFF codegen.
+  - *Evidence limits:* On Windows MSVC, CMake's `WINDOWS_EXPORT_ALL_SYMBOLS`
+    (`bindexplib`) scans native COFF `.obj` files and cannot read LLVM bitcode
+    objects; shared DLLs built with `lyra cmake --full-lto` on MSVC require
+    explicit `__declspec(dllexport)` or `.def` files. Nested MSVC funclets
+    (`within %parent_pad`), `>16` SSA captures, non-dominating/unsupported-type
+    (`i128`) captures, and `>64`-case switches remain native fail-closed.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

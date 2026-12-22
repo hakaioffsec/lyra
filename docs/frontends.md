@@ -129,7 +129,8 @@ meson setup build-meson --native-file build/lyra-meson.ini
 ```
 
 - Validates the prepared schema-4 LLVM 23.1.6 SDK receipt up front, writes a locked `.lyra-shim-profile.json`, and emits executable shims (`lyra-clang`, `lyra-clang++`, `lyra-clang-cl` on Unix; `.cmd` equivalents using `setlocal DisableDelayedExpansion` plus `lyra-lld-link.cmd` when `lld-link.exe` is present on Windows) that preserve argument boundaries without word splitting.
-- Optional `--meson-native-file FILE` emits a ready-to-use Meson `[binaries]` INI file (pointing `c`/`cpp` at `lyra-clang`/`lyra-clang++` on Unix or `lyra-clang-cl.cmd` + `c_ld`/`cpp_ld` at `lyra-lld-link.cmd` on Windows, alongside prepared `llvm-ar`/`llvm-strip`), and optional `--env-file FILE` writes a sourceable Make/Autotools environment file.
+- Optional `--meson-native-file FILE` emits a ready-to-use Meson `[binaries]` INI file (pointing `c`/`cpp` at `lyra-clang`/`lyra-clang++` on Unix or `lyra-clang-cl.cmd` + `c_ld`/`cpp_ld` at `lyra-lld-link.cmd` on Windows, alongside prepared `llvm-ar`/`llvm-ranlib`/`llvm-strip`), and optional `--env-file FILE` writes a sourceable Make/Autotools environment file.
+- Pass `--full-lto` (requires a `--with-lld` prepared SDK; mutually exclusive with `--compile-and-link`) to keep `CC`/`CXX`/`CL` shims safe for `-flto=full -c` compilation, emit dedicated `--full-lto-link` linker shims (`lyra-clang-ld`, `lyra-clang++-ld`, `lyra-lld-link.cmd`), and populate `CFLAGS`/`CXXFLAGS`/`LDFLAGS`/`AR`/`RANLIB`/`CC_LD`/`CXX_LD` in `--env-file` and `[built-in options]` in `--meson-native-file`.
 - Works across separate `-c` + link-only builds, and (with `--compile-and-link`) `./configure` compiler probes and single-command compile+link invocations.
 
 ## CMake (`lyra cmake` and manual launchers)
@@ -138,9 +139,13 @@ Your `CMakeLists.txt` does not need Lyra-specific edits:
 
 ```sh
 lyra cmake --source . --build build --preset balanced-vm --seed 42
+# Full-LTO build using the prepared --with-lld SDK (emits bitcode TUs + prepared LLD link):
+lyra cmake --source . --build build-lto --preset balanced-vm --seed 42 --full-lto
 # Extra CMake arguments follow --:
 lyra cmake --source . --build build --preset vm-hardened --seed 42 -- -DBUILD_TESTING=OFF
 ```
+
+- `--full-lto` validates the `--with-lld` SDK receipt, injects `-flto=full` (or `/clang:-flto=full` for `clang-cl`), selects prepared `llvm-ar`/`llvm-ranlib` (`llvm-lib` + `lld-link.exe` on MSVC), configures `CMAKE_{C,CXX}_LINKER_LAUNCHER` with `--full-lto-link`, and keeps compile launchers valid for `-c` bitcode emission. On Windows MSVC, CMake's `WINDOWS_EXPORT_ALL_SYMBOLS` (`bindexplib`) requires native COFF `.obj` files and cannot scan bitcode; shared DLLs under `--full-lto` should use explicit `__declspec(dllexport)` or `.def` files.
 
 Manual `cmake` launcher (Unix + Ninja):
 
