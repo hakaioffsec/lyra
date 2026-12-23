@@ -187,8 +187,9 @@ measured costs for each addition.
   callers and ABI-special signatures). `--function-merge-heterogeneous` (requiring
   `--function-merge`) extends merging to heterogeneous parameter lists and mixed
   `void`/non-`void` return peers via per-type union parameter slots and an
-  undefined return value on `void` paths. EH/callback merging remains outside
-  this subset.
+  undefined return value on `void` paths, plus Itanium EH peers sharing an
+  identical personality via direct `call`/`invoke` rewriting. Windows MSVC
+  funclet EH and address-taken/callback merging remain outside this subset.
 
 ### Existing-pass upgrades
 
@@ -4873,6 +4874,18 @@ establishes source-reuse clearance for external files.
     - Matched `orig (cgu=1)` HTTP latency `23.9 us` p50 / `61,972` conc8 rps (`3,188 KB` RSS) vs fixed `balanced` `25.1 us` / `62,150` rps (`3,264 KB`), fixed `max-nonlinear` `33.0 us` / `56,124` rps (`3,896 KB`), fixed `max-macro` `33.6 us` / `55,243` rps (`3,884 KB`), and fixed `Option<u32>` `29.9 us` / `55,866` rps (`3,880 KB`) — all `11/11` HTTP oracle cases exact.
     - Confirmed the `~75x` Hex-Rays pseudocode expansion (`669 -> 50,124` lines on a `3.83x` machine-code handler) is `~95%` decompiler switch-table repetition (`~100` switches x `~253` cases, `22,227` `goto`s, `1-2` `JUMPOUT`s) over one shared `indirectbr` table, not protection of unblinded Tier-0 literals (`-1`, `9`, `-10`, `90`, `-100`, `400`, `401`).
     - Confirmed on independent `lyra-telemetry-router` that static call-graph hot-loop detection (`loop_analysis.h`) cannot observe dynamic `dyn Trait` vtable dispatch (`1.7 ms` plain vs `450 ms` when a vtable-dispatched method inside a 200k loop gets an RSA-512 point function); documented opt-out guidance in `docs/passes.md`.
+
+- **Shipped Tier 65 (Indirect-Branch Table/Decode Compaction & Itanium EH Function Merging):**
+  - *Indirect-branch table & unconditional-decode compaction (`src/obfuscator/indirect_branch.rs`, `src/obfuscator/integer_decoder.rs`):*
+    - Filtered per-function `@lyra_ib_tbl.*` block-address tables to only blocks actually targeted by rewritten `br` instructions (instead of indexing every non-entry, non-EH-pad basic block in the function), cutting dead `blockaddress` slots and `.data.rel.ro` PIE relocations while keeping `ib_decoy` single-block safety intact.
+    - Added `Decoder::emit_xor_u32_decode_at` (`asm ""` tied-register barrier + single `xor`, zero `sub`/`mul`) for unconditional `indirectbr` edges while retaining full `AffineU32` decoding on conditional branches and indirect switches.
+  - *Itanium EH-aware selective function merging (`src/obfuscator/function_merge.cpp`, `src/obfuscator/function_merge.rs`):*
+    - Switched `function_merge.rs` to `should_skip_function_allowing_eh` and updated `function_merge.cpp` to allow Itanium EH (`landingpad`/`resume`/`invoke`) peers sharing an identical personality function pointer (encoding the personality pointer in homogeneous and heterogeneous compatibility keys, setting the dispatcher personality, and rewriting both `CallInst` and `InvokeInst` sites outside doomed originals while preserving normal/unwind destinations, calling convention, and debug locations). Windows MSVC funclet EH (`catchswitch`/`catchpad`/`cleanuppad`/`catchret`/`cleanupret` and `"funclet"` operand bundles) remains fail-closed.
+  - *Measured impact (`lyra-quote-api`, Linux `x86_64`, Rust `1.100.1`, LLVM `23.1.6`, 3-round medians vs post-v1.0.0 audit baseline):*
+    - `max-nonlinear`: binary size `2,006,392 B -> 1,933,376 B` (`-73.0 KB`), `.text` `1,082,627 B -> 1,057,715 B` (`-24.9 KB`), `.data.rel.ro` `88,344 B -> 76,688 B` (`-11.7 KB`, `-50%` vs `v1.0.0`), `function-merge` `0 -> 13` merged functions (`4` groups, `30` calls), sequential HTTP throughput `35,683 -> 36,950 rps` (`+3.6%`), `VmHWM` `3,872 -> 3,828 KB`.
+    - `max-nonlinear` + `lyra-macros`: binary size `1,993,208 B -> 1,921,656 B` (`-71.6 KB`), `.text` `1,076,019 B -> 1,051,779 B` (`-24.2 KB`), `.data.rel.ro` `88,152 B -> 76,504 B` (`-11.6 KB`), `function-merge` `0 -> 13` merged functions (`4` groups, `30` calls), sequential HTTP throughput `34,903 -> 37,723 rps` (`+8.1%`, p50 `27.3 -> 26.3 us`), `VmHWM` `3,864 -> 3,796 KB`.
+    - `balanced`: `function-merge` `0 -> 14` merged functions (`4` groups, `38` calls), `22.0 us` p50 / `44,574` seq rps / `68,840` conc8 rps.
+    - Verified live native C++20 `throw`/`catch`/RAII oracle on macOS ARM64 (`3/3` Itanium EH functions merged into `@lyra.merged.0`, `6/6` call/invoke sites rewritten, exact `ok=182 caught=3 dtors=60` match), MCJIT parity, cross-target Windows MSVC fail-closed unit tests, and full `ci_smoke.py --suite smoke`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

@@ -518,6 +518,33 @@ impl<'ctx> Decoder<'ctx> {
         Ok(unsafe { IntValue::new(raw) })
     }
 
+    /// Compact 2-instruction tied-register XOR decode for a constant `i32`
+    /// index at the current builder position (`asm ""` + `xor`, zero `sub` /
+    /// `mul`). Retains `self.marker` and `self.opaque_name` / `self.decode_name`
+    /// while halving x86-64/AArch64 instruction size vs full affine decoding.
+    pub(super) fn emit_xor_u32_decode_at(
+        &mut self,
+        builder: &Builder<'ctx>,
+        encoded: IntValue<'ctx>,
+        key: u32,
+    ) -> Result<IntValue<'ctx>> {
+        let ty = encoded.get_type();
+        anyhow::ensure!(
+            ty.get_bit_width() == 32,
+            "emit_xor_u32_decode_at requires i32"
+        );
+        let opaque = self.emit_barrier_at(builder, encoded)?;
+        let decoded = builder.build_xor(
+            opaque,
+            ty.const_int(u64::from(key), false),
+            self.decode_name,
+        )?;
+        if let Some(inst) = decoded.as_instruction_value() {
+            inst.set_metadata(self.annotation, self.marker)?;
+        }
+        Ok(decoded)
+    }
+
     pub(super) fn emit_affine_u32_decode_at(
         &mut self,
         builder: &Builder<'ctx>,

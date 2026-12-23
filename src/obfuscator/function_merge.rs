@@ -149,7 +149,7 @@ fn transform_with_options(
     let excluded: Vec<LLVMValueRef> = module
         .get_functions()
         .filter(|function| {
-            function.count_basic_blocks() != 0 && util::should_skip_function(function)
+            function.count_basic_blocks() != 0 && util::should_skip_function_allowing_eh(function)
         })
         .map(|function| function.as_value_ref())
         .collect();
@@ -596,5 +596,136 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merges_itanium_eh_peers_with_invoke_callers_and_rejects_msvc_funclet_eh() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        let ita_ir = r#"
+            declare i32 @__gxx_personality_v0(...)
+            declare i32 @ext_step(i32)
+
+            define internal i32 @eh_peer_a(i32 %x) personality ptr @__gxx_personality_v0 {
+            entry:
+              %r = invoke i32 @ext_step(i32 %x)
+                      to label %ok unwind label %lp
+            ok:
+              %out = add i32 %r, 11
+              ret i32 %out
+            lp:
+              %ex = landingpad { ptr, i32 } cleanup
+              resume { ptr, i32 } %ex
+            }
+
+            define internal i32 @eh_peer_b(i32 %x) personality ptr @__gxx_personality_v0 {
+            entry:
+              %r = invoke i32 @ext_step(i32 %x)
+                      to label %ok unwind label %lp
+            ok:
+              %out = xor i32 %r, 77
+              ret i32 %out
+            lp:
+              %ex = landingpad { ptr, i32 } cleanup
+              resume { ptr, i32 } %ex
+            }
+
+            define i32 @caller(i32 %x) personality ptr @__gxx_personality_v0 {
+            entry:
+              %a = invoke i32 @eh_peer_a(i32 %x)
+                      to label %next unwind label %lp
+            next:
+              %b = call i32 @eh_peer_b(i32 %a)
+              ret i32 %b
+            lp:
+              %ex = landingpad { ptr, i32 } cleanup
+              resume { ptr, i32 } %ex
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ita_ir);
+        let stats = transform_with_options(&mut module, &mut StdRng::seed_from_u64(42), None, true)
+            .unwrap();
+        assert_eq!(stats.groups_created, 1);
+        assert_eq!(stats.functions_merged, 2);
+        assert_eq!(stats.calls_rewritten, 2);
+        assert!(module.get_function("eh_peer_a").is_none());
+        assert!(module.get_function("eh_peer_b").is_none());
+        module.verify().unwrap();
+        let text = module.print_to_string().to_string();
+        assert!(text.contains("lyra.merged.0"), "{text}");
+        assert!(
+            text.contains("personality ptr @__gxx_personality_v0"),
+            "{text}"
+        );
+        assert!(text.contains("invoke i32 @lyra.merged.0("), "{text}");
+
+        util::init_llvm_test_targets();
+        for triple_str in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            module.set_triple(&triple);
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            assert!(
+                tm.write_to_memory_buffer(&module, FileType::Object)
+                    .unwrap()
+                    .as_slice()
+                    .len()
+                    > 64
+            );
+        }
+
+        // Windows MSVC funclet EH must stay fail-closed.
+        let msvc_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @ext_step(i32)
+
+            define internal i32 @win_a(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %r = invoke i32 @ext_step(i32 %x)
+                      to label %ok unwind label %cp
+            ok:
+              %out = add i32 %r, 5
+              ret i32 %out
+            cp:
+              %pad = cleanuppad within none []
+              cleanupret from %pad unwind to caller
+            }
+
+            define internal i32 @win_b(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %r = invoke i32 @ext_step(i32 %x)
+                      to label %ok unwind label %cp
+            ok:
+              %out = add i32 %r, 9
+              ret i32 %out
+            cp:
+              %pad = cleanuppad within none []
+              cleanupret from %pad unwind to caller
+            }
+
+            define i32 @win_caller(i32 %x) {
+            entry:
+              %a = call i32 @win_a(i32 %x)
+              %b = call i32 @win_b(i32 %a)
+              ret i32 %b
+            }
+        "#;
+        let mut mmod = parse(&context, msvc_ir);
+        let mstats =
+            transform_with_options(&mut mmod, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+        assert_eq!(mstats.groups_created, 0);
+        assert!(mmod.get_function("win_a").is_some());
+        assert!(mmod.get_function("win_b").is_some());
     }
 }
