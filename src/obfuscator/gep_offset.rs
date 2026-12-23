@@ -194,11 +194,22 @@ fn transform_with_options<'ctx>(
     let mut decoder = Decoder::new(context, marker, c"gep.opaque", "gep.decode");
     let builder = context.create_builder();
     let exclusions = Exclusions::new();
+    let hot_callees = if dynamic {
+        super::advanced_mba::collect_hot_loop_callees(module)
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
     let mut summary = Summary::default();
     for function in module.get_functions() {
         let function_used = retained(function, marker);
         let exclusion = module_exclusion.or_else(|| exclusions.reason(function));
+        let is_hot_callee = dynamic && hot_callees.contains(&(function.as_value_ref() as usize));
+        // Skip dynamic GEP expansion inside transitive hot-loop callees (e.g.
+        // string-escaping / container-growth helpers called on every iteration),
+        // while keeping direct bounded dynamic-index GEPs (FUNCTION_LIMIT = 8)
+        // active in functions that index arrays directly.
+        let allow_dynamic_fn = dynamic && !is_hot_callee;
         // Only selected sites are stored, never all candidates in a large input.
         let mut sites = Vec::new();
         for block in function.get_basic_block_iter() {
@@ -213,7 +224,7 @@ fn transform_with_options<'ctx>(
                 }
                 let candidate = match exclusion {
                     Some(reason) => Err(reason),
-                    None => plan_site(instruction, dynamic),
+                    None => plan_site(instruction, allow_dynamic_fn),
                 };
                 let kind = match candidate {
                     Ok(kind) => kind,

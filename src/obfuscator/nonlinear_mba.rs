@@ -146,6 +146,7 @@ fn transform<'ctx>(
     mut counts: Option<&mut Counts>,
 ) -> Result<Stats> {
     let builder = context.create_builder();
+    let hot_callees = super::advanced_mba::collect_hot_loop_callees(module);
     let mut stats = Stats::default();
     for function in module.get_functions() {
         let exclusion = if util::should_skip_function_allowing_eh(&function) {
@@ -170,30 +171,57 @@ fn transform<'ctx>(
         }
         // Collect eligible scalar equality comparisons before rewriting binary
         // ops so newly synthesized MBA instructions are never re-processed.
-        let icmp_targets = collect_icmp_targets(context, &function);
+        let mut icmp_targets = collect_icmp_targets(context, &function);
         let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
-        let mut user_hi_const = Vec::new();
+        let is_hot_callee = hot_callees.contains(&(function.as_value_ref() as usize));
+        let hot_blocks = if is_hot_callee || (targets.is_empty() && icmp_targets.is_empty()) {
+            std::collections::HashSet::new()
+        } else {
+            super::advanced_mba::collect_hot_loop_blocks(&function)
+        };
+        if is_hot_callee {
+            icmp_targets.clear();
+        } else if !hot_blocks.is_empty() {
+            icmp_targets.retain(|inst| !super::advanced_mba::inst_in_hot_loop(*inst, &hot_blocks));
+        }
+        let mut user_hi_const_cold = Vec::new();
+        let mut user_hi_const_hot = Vec::new();
         let mut pass_hi_const = Vec::new();
         let mut other = Vec::new();
         for inst in targets {
+            let in_hot = is_hot_callee || super::advanced_mba::inst_in_hot_loop(inst, &hot_blocks);
             if integer_operands(inst).is_ok_and(|(lhs, rhs)| {
                 super::advanced_mba::has_high_entropy_const_operand(lhs, rhs)
             }) {
                 if super::advanced_mba::is_synthetic_pass_inst(context, inst) {
-                    pass_hi_const.push(inst);
+                    if in_hot {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("hot_loop", 1);
+                        }
+                    } else {
+                        pass_hi_const.push(inst);
+                    }
+                } else if in_hot {
+                    user_hi_const_hot.push(inst);
                 } else {
-                    user_hi_const.push(inst);
+                    user_hi_const_cold.push(inst);
+                }
+            } else if in_hot {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.skip("hot_loop", 1);
                 }
             } else {
                 other.push(inst);
             }
         }
-        user_hi_const.shuffle(rng);
+        user_hi_const_cold.shuffle(rng);
+        user_hi_const_hot.shuffle(rng);
         pass_hi_const.shuffle(rng);
         other.shuffle(rng);
-        user_hi_const.extend(pass_hi_const);
-        user_hi_const.extend(other);
-        let targets = user_hi_const;
+        user_hi_const_cold.extend(user_hi_const_hot);
+        user_hi_const_cold.extend(pass_hi_const);
+        user_hi_const_cold.extend(other);
+        let targets = user_hi_const_cold;
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {

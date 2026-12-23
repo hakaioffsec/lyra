@@ -21,12 +21,95 @@ use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::values::{
-    AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue, Operand,
+    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, InstructionOpcode, InstructionValue,
+    IntValue, Operand,
 };
+use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMModuleRef, LLVMValueRef};
 use rand::{seq::SliceRandom, RngExt};
+use std::collections::HashSet;
 
 use super::coverage::{self, Counts};
 use super::{mba, seed, util};
+
+unsafe extern "C" {
+    fn lyra_collect_function_hot_loop_blocks(
+        fn_ref: LLVMValueRef,
+        out: *mut LLVMBasicBlockRef,
+        max_out: u32,
+    ) -> u32;
+    fn lyra_mark_hot_loop_callees(module: LLVMModuleRef) -> u32;
+    fn lyra_unmark_hot_loop_callees(module: LLVMModuleRef);
+    fn lyra_collect_module_hot_loop_callees(
+        module: LLVMModuleRef,
+        out: *mut LLVMValueRef,
+        max_out: u32,
+    ) -> u32;
+}
+
+/// RAII guard that snapshots transitive hot-loop callees on the intact call
+/// graph (before `--indirect-call` replaces direct calls with table loads) and
+/// unconditionally removes temporary `"lyra.hot_loop_callee"` attributes on drop.
+pub(crate) struct HotLoopCalleeGuard {
+    module: LLVMModuleRef,
+}
+
+impl HotLoopCalleeGuard {
+    pub(crate) fn mark(module: &Module<'_>) -> Self {
+        let raw = module.as_mut_ptr();
+        unsafe {
+            lyra_mark_hot_loop_callees(raw);
+        }
+        Self { module: raw }
+    }
+}
+
+impl Drop for HotLoopCalleeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            lyra_unmark_hot_loop_callees(self.module);
+        }
+    }
+}
+
+pub(crate) fn collect_hot_loop_callees(module: &Module<'_>) -> HashSet<usize> {
+    let raw = module.as_mut_ptr();
+    let total = unsafe { lyra_collect_module_hot_loop_callees(raw, std::ptr::null_mut(), 0) };
+    if total == 0 {
+        return HashSet::new();
+    }
+    let mut fns = vec![std::ptr::null_mut(); total as usize];
+    let written = unsafe { lyra_collect_module_hot_loop_callees(raw, fns.as_mut_ptr(), total) };
+    fns.into_iter()
+        .take(written as usize)
+        .filter(|f| !f.is_null())
+        .map(|f| f as usize)
+        .collect()
+}
+
+pub(crate) fn collect_hot_loop_blocks(function: &FunctionValue<'_>) -> HashSet<usize> {
+    let fn_ref = function.as_value_ref();
+    let total = unsafe { lyra_collect_function_hot_loop_blocks(fn_ref, std::ptr::null_mut(), 0) };
+    if total == 0 {
+        return HashSet::new();
+    }
+    let mut blocks = vec![std::ptr::null_mut(); total as usize];
+    let written =
+        unsafe { lyra_collect_function_hot_loop_blocks(fn_ref, blocks.as_mut_ptr(), total) };
+    blocks
+        .into_iter()
+        .take(written as usize)
+        .filter(|bb| !bb.is_null())
+        .map(|bb| bb as usize)
+        .collect()
+}
+
+pub(crate) fn inst_in_hot_loop(inst: InstructionValue<'_>, hot_blocks: &HashSet<usize>) -> bool {
+    if hot_blocks.is_empty() {
+        return false;
+    }
+    inst.get_parent()
+        .is_some_and(|bb| hot_blocks.contains(&(bb.as_mut_ptr() as usize)))
+}
 
 const MAX_REWRITES: usize = 8;
 const FUNCTION_GROWTH: usize = 160;
@@ -93,6 +176,7 @@ fn transform<'ctx>(
     mut counts: Option<&mut Counts>,
 ) -> Result<Stats> {
     let builder = context.create_builder();
+    let hot_callees = collect_hot_loop_callees(module);
     let mut stats = Stats::default();
     for function in module.get_functions() {
         let exclusion = if util::should_skip_function_allowing_eh(&function) {
@@ -116,28 +200,50 @@ fn transform<'ctx>(
             continue;
         }
         let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
-        let mut user_hi_const = Vec::new();
+        let is_hot_callee = hot_callees.contains(&(function.as_value_ref() as usize));
+        let hot_blocks = if targets.is_empty() || is_hot_callee {
+            HashSet::new()
+        } else {
+            collect_hot_loop_blocks(&function)
+        };
+        let mut user_hi_const_cold = Vec::new();
+        let mut user_hi_const_hot = Vec::new();
         let mut pass_hi_const = Vec::new();
         let mut other = Vec::new();
         for inst in targets {
+            let in_hot = is_hot_callee || inst_in_hot_loop(inst, &hot_blocks);
             if integer_operands(inst)
                 .is_ok_and(|(lhs, rhs)| has_high_entropy_const_operand(lhs, rhs))
             {
                 if is_synthetic_pass_inst(context, inst) {
-                    pass_hi_const.push(inst);
+                    if in_hot {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("hot_loop", 1);
+                        }
+                    } else {
+                        pass_hi_const.push(inst);
+                    }
+                } else if in_hot {
+                    user_hi_const_hot.push(inst);
                 } else {
-                    user_hi_const.push(inst);
+                    user_hi_const_cold.push(inst);
+                }
+            } else if in_hot {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.skip("hot_loop", 1);
                 }
             } else {
                 other.push(inst);
             }
         }
-        user_hi_const.shuffle(rng);
+        user_hi_const_cold.shuffle(rng);
+        user_hi_const_hot.shuffle(rng);
         pass_hi_const.shuffle(rng);
         other.shuffle(rng);
-        user_hi_const.extend(pass_hi_const);
-        user_hi_const.extend(other);
-        let targets = user_hi_const;
+        user_hi_const_cold.extend(user_hi_const_hot);
+        user_hi_const_cold.extend(pass_hi_const);
+        user_hi_const_cold.extend(other);
+        let targets = user_hi_const_cold;
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
@@ -1092,5 +1198,167 @@ mod tests {
                 .len()
                 > 64
         );
+    }
+
+    #[test]
+    fn tier61_hot_loop_throttles_low_entropy_mba_while_preserving_high_entropy_and_small_loops() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i32 @hot_low_only(i32 noundef %n, i32 noundef %seed) {
+            entry:
+              %slot = alloca i32, align 4
+              store i32 %seed, ptr %slot, align 4
+              %z = icmp eq i32 %n, 0
+              br i1 %z, label %exit, label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %cur = load i32, ptr %slot, align 4, !noundef !0
+              %acc1 = xor i32 %cur, %seed
+              %acc2 = add i32 %acc1, 7
+              %acc3 = sub i32 %acc2, 3
+              store i32 %acc3, ptr %slot, align 4
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              %out = load i32, ptr %slot, align 4, !noundef !0
+              ret i32 %out
+            }
+
+            define i32 @hot_with_magic(i32 noundef %n, i32 noundef %seed) {
+            entry:
+              %slot = alloca i32, align 4
+              store i32 %seed, ptr %slot, align 4
+              %z = icmp eq i32 %n, 0
+              br i1 %z, label %exit, label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %cur = load i32, ptr %slot, align 4, !noundef !0
+              %acc1 = xor i32 %cur, 1662111840
+              %acc2 = add i32 %acc1, 1
+              store i32 %acc2, ptr %slot, align 4
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              %out = load i32, ptr %slot, align 4, !noundef !0
+              ret i32 %out
+            }
+
+            define i32 @small_bounded(i32 noundef %seed) {
+            entry:
+              %slot = alloca i32, align 4
+              store i32 %seed, ptr %slot, align 4
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %cur = load i32, ptr %slot, align 4, !noundef !0
+              %acc1 = xor i32 %cur, %seed
+              %acc2 = add i32 %acc1, 7
+              store i32 %acc2, ptr %slot, align 4
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, 4
+              br i1 %done, label %exit, label %loop
+            exit:
+              %out = load i32, ptr %slot, align 4, !noundef !0
+              ret i32 %out
+            }
+            !0 = !{}
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for use_nonlinear in [false, true] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let mut counts = Counts::default();
+            if use_nonlinear {
+                super::super::nonlinear_mba::apply(&context, &mut obf).unwrap();
+            } else {
+                transform(
+                    &context,
+                    &mut obf,
+                    &mut StdRng::seed_from_u64(42),
+                    Some(&mut counts),
+                )
+                .unwrap();
+                assert_eq!(counts.considered, counts.transformed + counts.skipped);
+                assert!(
+                    counts.skip_reasons.get("hot_loop").copied().unwrap_or(0) >= 3,
+                    "expected hot_loop skips: {:?}",
+                    counts.skip_reasons
+                );
+            }
+            obf.verify().unwrap();
+
+            // hot_low_only's hot loop block must stay untouched (0 MBA/cubic-icmp expansion inside the hot loop).
+            let loop_insts = |m: &Module<'_>, name: &str| -> usize {
+                m.get_function(name)
+                    .unwrap()
+                    .get_basic_block_iter()
+                    .find(|b| b.get_name().to_str() == Ok("loop"))
+                    .unwrap()
+                    .get_instructions()
+                    .count()
+            };
+            assert_eq!(
+                loop_insts(&obf, "hot_low_only"),
+                loop_insts(&plain, "hot_low_only"),
+                "hot loop low-entropy ops must not be expanded (nonlinear={use_nonlinear})"
+            );
+
+            // hot_with_magic must still hide its high-entropy user constant.
+            let hot_magic_ir = obf
+                .get_function("hot_with_magic")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !hot_magic_ir.contains("1662111840"),
+                "user high-entropy constant inside hot loop must still be hidden (nonlinear={use_nonlinear}):\n{hot_magic_ir}"
+            );
+
+            // small_bounded (4 trips <= 16) must still be MBA-rewritten.
+            let small_before = plain
+                .get_function("small_bounded")
+                .unwrap()
+                .get_basic_block_iter()
+                .map(|b| b.get_instructions().count())
+                .sum::<usize>();
+            let small_after = obf
+                .get_function("small_bounded")
+                .unwrap()
+                .get_basic_block_iter()
+                .map(|b| b.get_instructions().count())
+                .sum::<usize>();
+            assert!(
+                small_after > small_before,
+                "small constant-bounded loop must still receive MBA (nonlinear={use_nonlinear})"
+            );
+
+            let obf_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type F2 = unsafe extern "C" fn(u32, u32) -> u32;
+                type F1 = unsafe extern "C" fn(u32) -> u32;
+                for name in ["hot_low_only", "hot_with_magic"] {
+                    let rf = plain_eng.get_function::<F2>(name).unwrap();
+                    let of = obf_eng.get_function::<F2>(name).unwrap();
+                    for (n, s) in [(0u32, 11u32), (1, 0xdead_beef), (17, 0x1234_5678)] {
+                        assert_eq!(of.call(n, s), rf.call(n, s), "{name}({n}, {s})");
+                    }
+                }
+                let rf = plain_eng.get_function::<F1>("small_bounded").unwrap();
+                let of = obf_eng.get_function::<F1>("small_bounded").unwrap();
+                for s in [0u32, 1, 0xdead_beef, u32::MAX] {
+                    assert_eq!(of.call(s), rf.call(s), "small_bounded({s})");
+                }
+            }
+        }
     }
 }

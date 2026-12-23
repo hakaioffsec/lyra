@@ -72,6 +72,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/obfuscator/indirect_global.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/shuffle_layout.cpp");
     println!("cargo:rerun-if-changed=src/obfuscator/startup_analysis.h");
+    println!("cargo:rerun-if-changed=src/obfuscator/loop_analysis.h");
     println!("cargo:rerun-if-changed=src/obfuscator/point_function.h");
     println!("cargo:rerun-if-changed=src/obfuscator/point_function.cpp");
 

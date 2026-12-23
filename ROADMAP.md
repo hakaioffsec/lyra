@@ -4682,6 +4682,64 @@ establishes source-reuse clearance for external files.
     table can still be probed via full-function black-box/white-box tracing;
     `lyra inspect` therefore advises virtualizing (`#[lyra::vm]` / `LYRA_VM`) or
     hiding sensitive table consumers behind internal context-entangled callers.
+- **Shipped Tier 61 (Hot-Loop-Aware Non-VM Pass Throttling & VM Code-Size Round 4):**
+  - *Shared hot-loop & transitive hot-loop callee analysis (`src/obfuscator/loop_analysis.h`, `src/obfuscator/point_function.cpp`, `src/ir.rs`, `src/obfuscator/advanced_mba.rs`, `src/obfuscator/nonlinear_mba.rs`, `src/obfuscator/gep_offset.rs`):*
+    - Extracted `lyra::computeSmallBoundedTripCount` (`kMaxSmallLoopTrips = 16`,
+      depth 1, single latch, no subloops) into shared `loop_analysis.h` with
+      `isHotLoopBlock`, `collectFunctionHotLoopBlocks`, and transitive
+      `collectHotLoopCallees` (explicitly preserving `"lyra.vm.force"`
+      functions).
+    - Added an RAII `HotLoopCalleeGuard` in `src/ir.rs` right before
+      `--indirect-call` so transitive hot-loop callee membership survives
+      indirect call-table lowering across `--gep-dynamic`, `--mba-advanced`,
+      `--mba-nonlinear`, and `--constant-blind-icmp`, and unconditionally strips
+      temporary `"lyra.hot_loop_callee"` attributes on drop.
+    - Skips RSA-512 (`@__lyra_pf_memeq`, `@__lyra_pf_check`, `@__lyra_pf_dyneq`)
+      and heavy `pf.deq` dynamic equality expansion in transitive hot-loop
+      callees, skips low-entropy `other`/synthetic MBA ops and hot-loop cubic
+      `icmp`s inside hot loops and hot-loop callees (while keeping genuine user
+      high-entropy constants and small `<= 16`-trip loops protected), and skips
+      `--gep-dynamic` affine expansion inside transitive hot-loop callees (while keeping bounded direct dynamic-index GEPs active).
+  - *VM Code-Size Round 4 (`src/obfuscator/virtualization.cpp`):*
+    - Distinguished `Handler::InHotLoop` (`HotLoopBlocks`) from `Handler::InLoop`
+      (`LoopBlocks`) so small constant-bounded (`<= 16`-trip) VM loops outline
+      through shared `@__lyra_vm_read_f_*`, `@__lyra_vm_write_*`, and
+      `@__lyra_vm_a2b_*` helpers while keeping hot unbounded/nested loops inline
+      and preserving `InLoop` register-compaction and integrity-scan guards.
+    - Packed per-pool VM invocation state into a single lazy stack `PoolCtx`
+      struct (volatile-wiped on both normal and unwind exit paths), shrinking
+      `@__lyra_vm_read_*` from 6 to 2 args, `@__lyra_vm_write_*` from 11 to 8
+      args (zero ARM64 stack spills, alias-sound default memory effects),
+      `@__lyra_vm_tag_*` from 4 to 2 args (`readOnly()`), and
+      `@__lyra_vm_cinit_*` from 8 to 5 args.
+    - Hoisted `DispatchRowPtr` once in `vm.dispatch` and added 4-arg fused
+      `@__lyra_vm_read_f_{8,16,32,64}(ptr %pctx, ptr %row, i32 %field, i32 %pc)`
+      helpers tail-calling `@__lyra_vm_read_{W}` (zero spills even on Windows
+      x64, renamed by `--opaque-symbols`).
+  - *Measured A/B (macOS ARM64, seed 42, 5-run medians):*
+    - **`serde_json 1.0.157` (2k-record round-trip):** `preset-balanced`
+      `6.17 ms (9.11x)` -> **`1.14 ms (1.67x)`** (`5.4x` faster, binary
+      `1.22x -> 1.16x`); `preset-balanced-vm` **`1.14 ms (1.67x)`** (binary
+      `1.25x -> 1.19x`).
+    - **`lz4_flex 0.11.5` (100 MiB compress):** `preset-balanced`
+      `13.78 ms (1.34x)` -> **`12.13 ms (1.20x)`** (binary `1.07x -> 1.03x`),
+      `preset-balanced-vm` `13.60 ms (1.30x)` -> **`12.13 ms (1.20x)`**
+      (binary `1.11x -> 1.07x`), `preset-vm-hardened` **`10.17 ms (1.00x)`**.
+    - **`sqlite3 3.49.2` / `fmt 12.2.1` / `zlib 1.3.1`:** `sqlite3`
+      `preset-balanced-vm` `1.13x`, `preset-vm-hardened` `1.03x`; `fmt`
+      `preset-balanced-vm` `1.01x`, `preset-vm-hardened` `1.01x`; `zlib`
+      `preset-balanced` `1.19x`.
+    - **Held-out VM `.text` size:** `v11_compiler_bench` `annotations-only`
+      `86,488 -> 72,800 B (-15.8%)`, `annotations-hardened`
+      `88,964 -> 76,224 B (-14.3%)` (both `0/4` magic, `0/1` strings, `hidden`
+      SBOX); `v9_hybrid` `annotations-only` `74,756 -> 68,344 B (-8.6%)`,
+      `annotations-hardened` `76,752 -> 71,408 B (-7.0%)`.
+  - *Evidence limits:* Hot-loop-callee throttling is intraprocedural/module-scoped
+    (single-TU or full-LTO bitcode); library functions compiled in separate crates
+    without visible hot-loop callers (such as `lz4_flex::count_same_bytes_tail`
+    when `compress_internal` monomorphizes in a downstream binary crate) can only
+    be classified from loops visible inside their own module unless compiled under
+    full LTO or explicitly annotated.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

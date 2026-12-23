@@ -27,6 +27,7 @@
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include "loop_analysis.h"
 #include "point_function.h"
 #include "startup_analysis.h"
 
@@ -1571,30 +1572,6 @@ static bool hasNonlinearMixingOrigin(const Value *V, unsigned Depth = 6) {
   return hasNonlinearMixingOriginImpl(V, Depth, Seen);
 }
 
-static bool isCalledFromAnyLoop(Function &Target) {
-  SmallPtrSet<Function *, 8> Callers;
-  for (User *U : Target.users()) {
-    auto *CB = dyn_cast<CallBase>(U);
-    if (!CB || CB->getCalledOperand()->stripPointerCasts() != &Target)
-      continue;
-    Function *Caller = CB->getFunction();
-    if (!Caller || Caller->isDeclaration())
-      continue;
-    if (!Callers.insert(Caller).second)
-      continue;
-    DominatorTree DT(*Caller);
-    LoopInfo LI(DT);
-    for (User *U2 : Target.users()) {
-      auto *CB2 = dyn_cast<CallBase>(U2);
-      if (CB2 && CB2->getFunction() == Caller &&
-          CB2->getCalledOperand()->stripPointerCasts() == &Target &&
-          LI.getLoopFor(CB2->getParent()) != nullptr)
-        return true;
-    }
-  }
-  return false;
-}
-
 static bool emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t &Seed,
                                       unsigned DynSiteId, MDNode *MarkerNode,
                                       bool UseHomTrapdoor) {
@@ -2085,6 +2062,73 @@ static bool emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t &Seed,
 
 } // namespace
 
+extern "C" uint32_t lyra_collect_function_hot_loop_blocks(
+    LLVMValueRef FnRef, LLVMBasicBlockRef *Out, uint32_t MaxOut) {
+  if (!FnRef)
+    return 0;
+  auto *F = dyn_cast_or_null<Function>(unwrap(FnRef));
+  if (!F || F->isDeclaration())
+    return 0;
+  SmallVector<BasicBlock *, 16> HotBlocks;
+  lyra::collectFunctionHotLoopBlocks(*F, HotBlocks);
+  uint32_t Total = static_cast<uint32_t>(HotBlocks.size());
+  if (Out && MaxOut > 0) {
+    uint32_t Count = std::min(Total, MaxOut);
+    for (uint32_t I = 0; I != Count; ++I)
+      Out[I] = wrap(HotBlocks[I]);
+  }
+  return Total;
+}
+
+extern "C" uint32_t lyra_mark_hot_loop_callees(LLVMModuleRef ModuleRef) {
+  if (!ModuleRef)
+    return 0;
+  Module &M = *unwrap(ModuleRef);
+  SmallPtrSet<const Function *, 32> HotCallees;
+  lyra::collectHotLoopCallees(M, HotCallees);
+  uint32_t Marked = 0;
+  for (Function &F : M) {
+    if (HotCallees.contains(&F) && !F.hasFnAttribute("lyra.hot_loop_callee")) {
+      F.addFnAttr("lyra.hot_loop_callee");
+      ++Marked;
+    }
+  }
+  return Marked;
+}
+
+extern "C" void lyra_unmark_hot_loop_callees(LLVMModuleRef ModuleRef) {
+  if (!ModuleRef)
+    return;
+  Module &M = *unwrap(ModuleRef);
+  for (Function &F : M) {
+    if (F.hasFnAttribute("lyra.hot_loop_callee"))
+      F.removeFnAttr("lyra.hot_loop_callee");
+  }
+}
+
+extern "C" uint32_t lyra_collect_module_hot_loop_callees(
+    LLVMModuleRef ModuleRef, LLVMValueRef *Out, uint32_t MaxOut) {
+  if (!ModuleRef)
+    return 0;
+  Module &M = *unwrap(ModuleRef);
+  SmallPtrSet<const Function *, 32> HotCallees;
+  lyra::collectHotLoopCallees(M, HotCallees);
+  SmallVector<Function *, 32> Result;
+  for (Function &F : M) {
+    if (!F.isDeclaration() && !F.hasFnAttribute("lyra.vm.force") &&
+        (F.hasFnAttribute("lyra.hot_loop_callee") || HotCallees.contains(&F))) {
+      Result.push_back(&F);
+    }
+  }
+  uint32_t Total = static_cast<uint32_t>(Result.size());
+  if (Out && MaxOut > 0) {
+    uint32_t Count = std::min(Total, MaxOut);
+    for (uint32_t I = 0; I != Count; ++I)
+      Out[I] = wrap(Result[I]);
+  }
+  return Total;
+}
+
 extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
                                                     uint64_t Seed,
                                                     PointFunctionStats *Stats) {
@@ -2105,6 +2149,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
   lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
+  SmallPtrSet<const Function *, 32> HotLoopCallees;
+  lyra::collectHotLoopCallees(M, HotLoopCallees);
+
   SmallVector<Function *, 32> Functions;
   for (Function &F : M)
     Functions.push_back(&F);
@@ -2116,7 +2163,10 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     if (ModuleSites >= kMaxSitesPerModule)
       break;
     Function &F = *FPtr;
-    if (shouldSkipFunction(F, StartupSet))
+    if (shouldSkipFunction(F, StartupSet) ||
+        (!F.hasFnAttribute("lyra.vm.force") &&
+         (F.hasFnAttribute("lyra.hot_loop_callee") ||
+          HotLoopCallees.contains(&F))))
       continue;
     SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
     bool HasWinEH = false;
@@ -2483,6 +2533,9 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
   lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
+  SmallPtrSet<const Function *, 32> HotLoopCallees;
+  lyra::collectHotLoopCallees(M, HotLoopCallees);
+
   SmallVector<Function *, 32> Functions;
   for (Function &F : M)
     Functions.push_back(&F);
@@ -2496,6 +2549,10 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     Function &F = *FPtr;
     if (shouldSkipFunction(F, StartupSet))
       continue;
+    const bool CalledFromHotLoop =
+        !F.hasFnAttribute("lyra.vm.force") &&
+        (F.hasFnAttribute("lyra.hot_loop_callee") ||
+         HotLoopCallees.contains(&F));
     SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
     bool HasWinEH = false;
     if (!collectWindowsEntryBlocks(F, WinEntryBlocks, HasWinEH))
@@ -2587,9 +2644,11 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       if (HasWinEH && !WinEntryBlocks.contains(&BB))
         continue;
       for (Instruction &I : BB) {
-        bool ConstBudget = PlannedFuncSites < kMaxSitesPerFunc &&
+        bool ConstBudget = !CalledFromHotLoop &&
+                           PlannedFuncSites < kMaxSitesPerFunc &&
                            ModuleSites + PlannedFuncSites < kMaxSitesPerModule;
         bool DynBudget =
+            !CalledFromHotLoop &&
             PlannedFuncDynEqSites < kMaxDynEqSitesPerFunc &&
             ModuleDynEqSites + PlannedFuncDynEqSites < kMaxDynEqSitesPerModule;
         if (!ConstBudget && !DynBudget)
@@ -2694,7 +2753,7 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       // flattened/duplicated selector) so hot merged helper calls never incur
       // RSA-512 overhead while keeping user switches inside merged bodies
       // protected.
-      if (PlannedFuncSites < kMaxSitesPerFunc &&
+      if (!CalledFromHotLoop && PlannedFuncSites < kMaxSitesPerFunc &&
           ModuleSites + PlannedFuncSites < kMaxSitesPerModule) {
         if (!BB.isEHPad())
           if (auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
@@ -2884,10 +2943,9 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     }
 
     unsigned FuncDynEqSites = 0;
-    const bool CalledFromLoop = !DynEqSites.empty() && isCalledFromAnyLoop(F);
     for (ICmpInst *DynCmp : DynEqSites) {
       bool UseHomTrapdoor =
-          !CalledFromLoop &&
+          !CalledFromHotLoop &&
           (hasNonlinearMixingOrigin(DynCmp->getOperand(0)) ||
            hasNonlinearMixingOrigin(DynCmp->getOperand(1)));
       if (emitNativeBranchlessDynEq(M, DynCmp, Seed, ModuleDynEqSites,

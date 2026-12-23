@@ -3836,4 +3836,123 @@ entry:
         assert_eq!(fn0.matches("icmp eq i64").count(), 1, "{fn0}");
         assert!(bud_mod.verify().is_ok());
     }
+
+    #[test]
+    fn tier61_transitive_hot_loop_callees_skip_rsa_while_bounded_and_forced_vm_keep_it() {
+        let ir = r#"
+            @tag_hot = private unnamed_addr constant [8 x i8] c"HOT_MODE", align 1
+            @tag_bounded = private unnamed_addr constant [8 x i8] c"BND_MODE", align 1
+            @tag_forced = private unnamed_addr constant [8 x i8] c"FRC_MODE", align 1
+            declare i32 @bcmp(ptr, ptr, i64)
+
+            define internal i32 @hot_leaf(ptr %p, i64 %x, i64 %y) noinline {
+            entry:
+              %mc = call i32 @bcmp(ptr %p, ptr @tag_hot, i64 8)
+              %meq = icmp eq i32 %mc, 0
+              %ceq = icmp eq i64 %x, 3735928559
+              %mix = mul i64 %x, 6364136223846793005
+              %deq = icmp eq i64 %mix, %y
+              %a = zext i1 %meq to i32
+              %b = zext i1 %ceq to i32
+              %c = zext i1 %deq to i32
+              %s1 = add i32 %a, %b
+              %s2 = add i32 %s1, %c
+              ret i32 %s2
+            }
+
+            define internal i32 @hot_mid(ptr %p, i64 %x, i64 %y) noinline {
+            entry:
+              %r = call i32 @hot_leaf(ptr %p, i64 %x, i64 %y)
+              ret i32 %r
+            }
+
+            define internal i32 @forced_vm_leaf(ptr %p, i64 %x) noinline "lyra.vm.force" {
+            entry:
+              %mc = call i32 @bcmp(ptr %p, ptr @tag_forced, i64 8)
+              %meq = icmp eq i32 %mc, 0
+              %ceq = icmp eq i64 %x, 3405691582
+              %a = zext i1 %meq to i32
+              %b = zext i1 %ceq to i32
+              %s = add i32 %a, %b
+              ret i32 %s
+            }
+
+            define i32 @hot_driver(ptr %p, i64 %n, i64 %x, i64 %y) {
+            entry:
+              %zero = icmp eq i64 %n, 0
+              br i1 %zero, label %exit, label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+              %acc = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+              %r1 = call i32 @hot_mid(ptr %p, i64 %x, i64 %y)
+              %r2 = call i32 @forced_vm_leaf(ptr %p, i64 %x)
+              %acc1 = add i32 %acc, %r1
+              %acc2 = add i32 %acc1, %r2
+              %next = add i64 %i, 1
+              %done = icmp eq i64 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              %res = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+              ret i32 %res
+            }
+
+            define internal i32 @bounded_leaf(ptr %p, i64 %x) noinline {
+            entry:
+              %mc = call i32 @bcmp(ptr %p, ptr @tag_bounded, i64 8)
+              %meq = icmp eq i32 %mc, 0
+              %ceq = icmp eq i64 %x, 2882400018
+              %a = zext i1 %meq to i32
+              %b = zext i1 %ceq to i32
+              %s = add i32 %a, %b
+              ret i32 %s
+            }
+
+            define i32 @bounded_driver(ptr %p, i64 %x) {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %acc = phi i32 [ 0, %entry ], [ %acc1, %loop ]
+              %r = call i32 @bounded_leaf(ptr %p, i64 %x)
+              %acc1 = add i32 %acc, %r
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, 4
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret i32 %acc1
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        transform_memeq(&mut module, &mut rng).unwrap();
+        transform_icmp(&mut module, &mut rng).unwrap();
+        module.verify().unwrap();
+
+        let hot_ir = module
+            .get_function("hot_leaf")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !hot_ir.contains("@__lyra_pf_memeq(")
+                && !hot_ir.contains("@__lyra_pf_check(")
+                && !hot_ir.contains("@__lyra_pf_dyneq")
+                && !hot_ir.contains("pf.deq.feq"),
+            "transitive hot-loop callee must skip RSA-512 and heavy dynamic-equality expansion:\n{hot_ir}"
+        );
+
+        for kept in ["bounded_leaf", "forced_vm_leaf"] {
+            let fn_ir = module
+                .get_function(kept)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("@__lyra_pf_memeq(") && fn_ir.contains("@__lyra_pf_check("),
+                "{kept} must retain full RSA-512 point-function coverage:\n{fn_ir}"
+            );
+        }
+    }
 }

@@ -27,6 +27,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
+#include "loop_analysis.h"
 #include "point_function.h"
 #include <algorithm>
 #include <array>
@@ -87,7 +88,7 @@ struct FunctionInspectInfo {
   uint32_t vm_hardened_eligible;
   uint64_t vm_hardened_reason;
 };
-constexpr uint64_t MaxSmallLoopTrips = 16;
+constexpr uint64_t MaxSmallLoopTrips = lyra::kMaxSmallLoopTrips;
 constexpr uint64_t MaxFunctionBoundedTrips = 32;
 enum Reason : uint64_t {
   Success = 0,
@@ -1675,6 +1676,7 @@ struct Handler {
   bool CubicICmp = false;
   bool CheckIntegrity = false;
   bool InLoop = false;
+  bool InHotLoop = false;
   unsigned Variant = 0;
   unsigned PrimaryHandler = 0;
   BasicBlock *UnwindCleanupBB = nullptr;
@@ -1792,6 +1794,7 @@ struct Plan {
   bool EnableHandlerDiversify = false;
   SmallPtrSet<const Value *, 32> Defined;
   SmallPtrSet<const BasicBlock *, 32> LoopBlocks;
+  SmallPtrSet<const BasicBlock *, 32> HotLoopBlocks;
   DenseMap<const BasicBlock *, unsigned> BlockLoopDepth;
   SmallPtrSet<const Instruction *, 32> DeadSkipped;
   unsigned IntegrityCheckHandlers = 0;
@@ -1943,6 +1946,8 @@ struct Plan {
       if (Depth > 0) {
         LoopBlocks.insert(&BB);
         BlockLoopDepth[&BB] = Depth;
+        if (lyra::isHotLoopBlock(&BB, LI))
+          HotLoopBlocks.insert(&BB);
       }
     }
   }
@@ -2057,13 +2062,15 @@ struct Plan {
                    bool CubicICmp = false, bool CheckIntegrity = false,
                    Type *T2 = nullptr, Type *T3 = nullptr,
                    bool InLoop = false, Instruction *SecondI = nullptr,
-                   BasicBlock *UnwindCleanupBB = nullptr) {
+                   BasicBlock *UnwindCleanupBB = nullptr,
+                   bool InHotLoop = false) {
     if (K != Kind::Invoke) {
       for (unsigned H = 0; H != Handlers.size(); ++H) {
         const Handler &Old = Handlers[H];
         if (Old.K == K && Old.Ty == T && Old.Ty2 == T2 && Old.Ty3 == T3 &&
             Old.CubicICmp == CubicICmp &&
             Old.CheckIntegrity == CheckIntegrity && Old.InLoop == InLoop &&
+            Old.InHotLoop == InHotLoop &&
             ((K != Kind::Operation && K != Kind::AggCall) ||
              (!Old.DiversifyFirst &&
               sameOperation(*Old.Source, *I, FoldConstICmp))))
@@ -2072,7 +2079,7 @@ struct Plan {
     }
     if (CheckIntegrity && IntegrityCheckHandlers >= MaxIntegrityCheckHandlers) {
       return handler(K, I, T, CubicICmp, /*CheckIntegrity=*/false, T2, T3,
-                     InLoop, SecondI, UnwindCleanupBB);
+                     InLoop, SecondI, UnwindCleanupBB, InHotLoop);
     }
     Handler NewH{};
     NewH.K = K;
@@ -2085,6 +2092,7 @@ struct Plan {
     NewH.CubicICmp = CubicICmp;
     NewH.CheckIntegrity = CheckIntegrity;
     NewH.InLoop = InLoop;
+    NewH.InHotLoop = InHotLoop;
     if (CheckIntegrity)
       ++IntegrityCheckHandlers;
     Handlers.push_back(std::move(NewH));
@@ -3481,6 +3489,7 @@ struct Plan {
                       isCubicEqICmp(*Cmp, Defined, /*AllowFreeze=*/true);
       bool CheckInt = shouldCheckEqIntegrity(*Cmp);
       bool OpInLoop = LoopBlocks.contains(&BB);
+      bool OpInHotLoop = HotLoopBlocks.contains(&BB);
       if (Ld0 && Ld1 && Ld0 != Ld1) {
         Instruction *Earlier =
             InstOrder.lookup(Ld0) < InstOrder.lookup(Ld1) ? Ld0 : Ld1;
@@ -3500,7 +3509,7 @@ struct Plan {
             if (Old.K == Kind::SuperLoad2Branch && Old.Ty == CmpTy &&
                 Old.Ty2 == Base0->getType() && Old.LoadAlign == AlignVal &&
                 Old.CubicICmp == CubicCmp && Old.CheckIntegrity == CheckInt &&
-                Old.InLoop == OpInLoop &&
+                Old.InLoop == OpInLoop && Old.InHotLoop == OpInHotLoop &&
                 cast<ICmpInst>(Old.Source)->getPredicate() ==
                     Cmp->getPredicate())
               return E;
@@ -3526,6 +3535,7 @@ struct Plan {
             NewH.CubicICmp = CubicCmp;
             NewH.CheckIntegrity = CheckInt;
             NewH.InLoop = OpInLoop;
+            NewH.InHotLoop = OpInHotLoop;
             Handlers.push_back(std::move(NewH));
             ++SuperinstructionHandlers;
             if (CheckInt)
@@ -3564,6 +3574,7 @@ struct Plan {
                 Old.Ty2 == Base0->getType() && Old.Forward == LoadIdx &&
                 Old.LoadAlign == AlignVal && Old.CubicICmp == CubicCmp &&
                 Old.CheckIntegrity == CheckInt && Old.InLoop == OpInLoop &&
+                Old.InHotLoop == OpInHotLoop &&
                 sameOperation(*Old.Source, *Cmp, FoldConstICmp))
               return E;
           }
@@ -3589,6 +3600,7 @@ struct Plan {
             NewH.CubicICmp = CubicCmp;
             NewH.CheckIntegrity = CheckInt;
             NewH.InLoop = OpInLoop;
+            NewH.InHotLoop = OpInHotLoop;
             Handlers.push_back(std::move(NewH));
             ++SuperinstructionHandlers;
             if (CheckInt)
@@ -4002,6 +4014,7 @@ struct Plan {
       for (const Instruction &I : BB)
         InstOrder[&I] = Pos++;
       const bool InLoopBB = LoopBlocks.contains(&BB);
+      const bool InHotLoopBB = HotLoopBlocks.contains(&BB);
       for (auto It = BB.rbegin(); It != BB.rend(); ++It) {
         if (SuperDagCount >= MaxSuperDags)
           return;
@@ -4255,6 +4268,7 @@ struct Plan {
         auto FindMatchingHandler = [&]() -> unsigned {
           for (unsigned H = 0; H != Handlers.size(); ++H) {
             if (Handlers[H].K == DagKind && Handlers[H].InLoop == InLoopBB &&
+                Handlers[H].InHotLoop == InHotLoopBB &&
                 sameSuperDag(Handlers[H].Dag, Desc, FoldConstICmp))
               return H;
           }
@@ -4290,6 +4304,7 @@ struct Plan {
             NewH.DiversifyFirst = OpsNeeded > 0;
             NewH.CheckIntegrity = DagHasIntegrity;
             NewH.InLoop = InLoopBB;
+            NewH.InHotLoop = InHotLoopBB;
             NewH.Dag = std::move(Desc);
             Handlers.push_back(std::move(NewH));
             ++SuperDagHandlerCount;
@@ -4421,6 +4436,7 @@ struct Plan {
         bool CubicCmp = false;
         bool CheckInt = false;
         bool OpInLoop = false;
+        bool OpInHotLoop = false;
         if (EnableHandlerDiversify && K == Kind::SuperBinary) {
           DivFirst = isDiversifiableBinary(I, Defined, EnableOpaqueDispatch);
           DivSecond =
@@ -4430,6 +4446,8 @@ struct Plan {
             CubicCmp = isCubicEqICmp(I, Defined, EnableOpaqueDispatch);
           CheckInt = shouldCheckEqIntegrity(I);
           OpInLoop = EnableOpaqueDispatch && LoopBlocks.contains(I.getParent());
+          OpInHotLoop =
+              EnableOpaqueDispatch && HotLoopBlocks.contains(I.getParent());
         }
         auto FindSuperMatch = [&]() -> unsigned {
           for (unsigned E = 0; E != Handlers.size(); ++E) {
@@ -4439,6 +4457,7 @@ struct Plan {
                 Old.DiversifySecond == DivSecond &&
                 Old.CubicICmp == CubicCmp &&
                 Old.CheckIntegrity == CheckInt && Old.InLoop == OpInLoop &&
+                Old.InHotLoop == OpInHotLoop &&
                 sameOperation(*Old.Source, I, FoldConstICmp) &&
                 ((K == Kind::SuperBranch && EnableOpaqueDispatch) ||
                  sameOperation(*Old.Second, *Second, FoldConstICmp)))
@@ -4479,6 +4498,7 @@ struct Plan {
             NewH.CubicICmp = CubicCmp;
             NewH.CheckIntegrity = CheckInt;
             NewH.InLoop = OpInLoop;
+            NewH.InHotLoop = OpInHotLoop;
             Handlers.push_back(std::move(NewH));
             ++SuperinstructionHandlers;
             if (CheckInt)
@@ -5486,7 +5506,10 @@ struct Plan {
                                 isCubicEqICmp(I, Defined, EnableOpaqueDispatch),
                             shouldCheckEqIntegrity(I), nullptr, nullptr,
                             EnableOpaqueDispatch && isa<ICmpInst>(I) &&
-                                LoopBlocks.contains(I.getParent()));
+                                LoopBlocks.contains(I.getParent()),
+                            nullptr, nullptr,
+                            EnableOpaqueDispatch && isa<ICmpInst>(I) &&
+                                HotLoopBlocks.contains(I.getParent()));
           unsigned R = append(HIdx);
           if (Handlers[HIdx].DiversifyFirst)
             ++DiversifiedSites;
@@ -6253,11 +6276,29 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
   return Fn;
 }
 
+// Compact per-pool invocation context passed as a single `ptr %pctx` to
+// shared cold VM helpers (eliminates repeated 4-pointer + key argument setup
+// and stack spills on ARM64/x86-64/Windows):
+//   0: ptr Storage      (8B)
+//   1: ptr NonceStorage (8B)
+//   2: ptr ReadCtx      (8B)
+//   3: ptr WriteCtx     (8B)
+//   4: i64 AffInv       (8B)
+//   5: i32 NonceMask    (4B)
+//   6: i32 BaseKey      (4B)
+//   7: i32 FieldStride  (4B)
+static StructType *getVmPoolCtxType(LLVMContext &C) {
+  PointerType *PtrTy = PointerType::getUnqual(C);
+  IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
+  return StructType::get(C, {PtrTy, PtrTy, PtrTy, PtrTy, I64, I32, I32, I32});
+}
+
 // Shared per-module fastcc bijective-storage register read helper:
 // performs permuted Storage/Nonce loads, Feistel un-blinding, nonlinear mask
 // derivation, un-affine decode, and inverse rotation for a `{V, XorM}` Boolean
-// share using the caller's per-invocation stack key context `%rctx`.
-// 6 register arguments + 2-word register return on x86-64 and AArch64.
+// share using the caller's per-pool stack context `%pctx`.
+// 2 register arguments + 2-word register return on all targets.
 static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
                                          bool &CreatedNew) {
   CreatedNew = false;
@@ -6272,40 +6313,49 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   IntegerType *NTy = Wide ? I64 : I32;
   PointerType *PtrTy = PointerType::getUnqual(C);
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {MTy, MTy});
-  FunctionType *FT = FunctionType::get(
-      RetTy, {PtrTy, PtrTy, PtrTy, I32, MTy, I32}, /*isVarArg=*/false);
+  FunctionType *FT = FunctionType::get(RetTy, {PtrTy, I32}, /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
   Fn->setCallingConv(CallingConv::Fast);
   Fn->addFnAttr(Attribute::NoInline);
   Fn->addFnAttr(Attribute::NoUnwind);
   Fn->addFnAttr(Attribute::WillReturn);
-  Fn->addFnAttr(Attribute::getWithMemoryEffects(
-      C, MemoryEffects::argMemOnly(ModRefInfo::Ref)));
+  // Dereferences pointers loaded from `%pctx`, so use readOnly() (not
+  // argMemOnly) for full LLVM alias-analysis soundness.
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::readOnly()));
   Fn->addFnAttr("lyra.runtime");
-  for (unsigned ArgIdx : {0u, 1u, 2u}) {
-    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
-    Fn->addParamAttr(ArgIdx,
-                     Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
-  }
+  Fn->addParamAttr(0, Attribute::ReadOnly);
+  Fn->addParamAttr(0, Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
-  Value *StorPtr = Fn->getArg(0);
-  Value *NoncePtr = Fn->getArg(1);
-  Value *RCtxPtr = Fn->getArg(2);
-  Value *Index = Fn->getArg(3);
-  Value *AffInv = Fn->getArg(4);
-  Value *Mask = Fn->getArg(5);
+  Value *PCtx = Fn->getArg(0);
+  Value *Index = Fn->getArg(1);
+
+  auto LoadCtxField = [&](unsigned FieldIdx, Type *Ty,
+                          const char *FName) -> Value * {
+    Value *Ptr = B.CreateInBoundsGEP(
+        PoolCtxTy, PCtx,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, FieldIdx)});
+    return B.CreateLoad(Ty, Ptr, FName);
+  };
+  auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
+    return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
+  };
+
+  Value *StorPtr = LoadCtxField(0, PtrTy, "vm.rm.stor");
+  Value *NoncePtr = LoadCtxField(1, PtrTy, "vm.rm.nonce");
+  Value *RCtxPtr = LoadCtxField(2, PtrTy, "vm.rm.rctx");
+  Value *AffInv =
+      TruncTo(LoadCtxField(4, I64, "vm.rm.ai64"), MTy, "vm.rm.ai");
+  Value *Mask = LoadCtxField(5, I32, "vm.rm.mask");
 
   auto LoadKey = [&](unsigned Slot, const char *KName) -> Value * {
     Value *Ptr =
         B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, Slot)});
     return B.CreateLoad(NTy, Ptr, KName);
-  };
-  auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
-    return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
   };
 
   Value *StorMulN = LoadKey(0, "vm.rm.k.stm");
@@ -6374,12 +6424,81 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   return Fn;
 }
 
+// Shared per-module fastcc fused bytecode-field decode + masked register read
+// helper (`@__lyra_vm_read_f_{8,16,32,64}`): loads and decrypts bytecode word
+// `RowPtr[FieldIdx]` using `PoolCtx`'s `(BaseKey, FieldStride)` and tail-calls
+// `@__lyra_vm_read_{W}(PCtx, Index)` (4 register args on all targets including
+// Windows x64, zero duplicated read-unblinding body).
+static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
+                                              bool &CreatedNew,
+                                              bool &ReadCreatedNew) {
+  CreatedNew = false;
+  ReadCreatedNew = false;
+  std::string Name = "__lyra_vm_read_f_" + std::to_string(Bits);
+  if (Function *Existing = M.getFunction(Name))
+    return Existing;
+
+  LLVMContext &C = M.getContext();
+  IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *MTy = Type::getIntNTy(C, Bits);
+  PointerType *PtrTy = PointerType::getUnqual(C);
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
+  StructType *RetTy = StructType::get(C, {MTy, MTy});
+  FunctionType *FT = FunctionType::get(RetTy, {PtrTy, PtrTy, I32, I32},
+                                       /*isVarArg=*/false);
+  Function *Fn =
+      Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
+  Fn->setCallingConv(CallingConv::Fast);
+  Fn->addFnAttr(Attribute::NoInline);
+  Fn->addFnAttr(Attribute::NoUnwind);
+  Fn->addFnAttr(Attribute::WillReturn);
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::readOnly()));
+  Fn->addFnAttr("lyra.runtime");
+  for (unsigned ArgIdx : {0u, 1u}) {
+    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
+    Fn->addParamAttr(ArgIdx,
+                     Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
+  }
+
+  Function *ReadFn = getOrCreateVmReadHelper(M, Bits, ReadCreatedNew);
+
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
+  IRBuilder<> B(Entry);
+  Value *PCtx = Fn->getArg(0);
+  Value *RowPtr = Fn->getArg(1);
+  Value *FieldIdx = Fn->getArg(2);
+  Value *KeyPc = Fn->getArg(3);
+
+  Value *Word = B.CreateLoad(
+      I32, B.CreateInBoundsGEP(I32, RowPtr, {FieldIdx}, "vm.rf.wp"),
+      "vm.rf.w");
+  Value *BaseKey = B.CreateLoad(
+      I32,
+      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 6)}),
+      "vm.rf.bk");
+  Value *FieldStride = B.CreateLoad(
+      I32,
+      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 7)}),
+      "vm.rf.fs");
+  Value *Slot = B.CreateAdd(
+      KeyPc, B.CreateMul(FieldIdx, FieldStride, "vm.rf.off"), "vm.rf.slot");
+  Value *Mask = B.CreateXor(Slot, BaseKey, "vm.rf.mk");
+  Value *Idx = B.CreateXor(Word, Mask, "vm.rf.idx");
+  CallInst *Call = B.CreateCall(ReadFn, {PCtx, Idx}, "vm.rf.rd");
+  Call->setCallingConv(CallingConv::Fast);
+  Call->setTailCall(true);
+  B.CreateRet(Call);
+  CreatedNew = true;
+  return Fn;
+}
+
 // Shared per-module `internal fastcc` cold bijective register-write/init helper
 // (`@__lyra_vm_write_{8,16,32,64}`): unified handler for both `IsInit`
 // (`AdvanceStep=false`, `BntInput=InitMix`) and runtime writes
-// (`AdvanceStep=true`, `BntInput=PcMix64`), performing barrier-protected
-// dual-share re-masking, `FinishWriteX`, and TagTerm accumulation, returning
-// `{NextStep, NextTag}`. 100% `argMemOnly`; hot-loop writes stay inline.
+// (`AdvanceStep=true`, `BntInput=PcMix64`), taking a single `%pctx` pointer
+// (8 args total, zero stack spills on ARM64). Hot-loop writes stay inline.
 static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
                                           bool CanBarrier, bool &CreatedNew) {
   CreatedNew = false;
@@ -6395,9 +6514,10 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   IntegerType *NTy = Wide ? I64 : I32;
   PointerType *PtrTy = PointerType::getUnqual(C);
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {I64, I64});
   FunctionType *FT = FunctionType::get(
-      RetTy, {PtrTy, PtrTy, PtrTy, PtrTy, I32, MTy, MTy, I64, I64, I64, I1},
+      RetTy, {PtrTy, I32, MTy, MTy, I64, I64, I64, I1},
       /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
@@ -6405,15 +6525,11 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   Fn->addFnAttr(Attribute::NoInline);
   Fn->addFnAttr(Attribute::NoUnwind);
   Fn->addFnAttr(Attribute::WillReturn);
-  Fn->addFnAttr(Attribute::getWithMemoryEffects(
-      C, MemoryEffects::argMemOnly(ModRefInfo::ModRef)));
+  // Writes through pointers loaded from `%pctx`, so omit argMemOnly for full
+  // LLVM alias-analysis soundness.
   Fn->addFnAttr("lyra.runtime");
-  for (unsigned ArgIdx : {0u, 1u, 2u, 3u}) {
-    Fn->addParamAttr(ArgIdx,
-                     Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
-  }
-  Fn->addParamAttr(2, Attribute::ReadOnly);
-  Fn->addParamAttr(3, Attribute::ReadOnly);
+  Fn->addParamAttr(0, Attribute::ReadOnly);
+  Fn->addParamAttr(0, Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   BasicBlock *AdvBB = BasicBlock::Create(C, "adv", Fn);
@@ -6421,17 +6537,27 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   BasicBlock *CommitBB = BasicBlock::Create(C, "commit", Fn);
 
   IRBuilder<> B(Entry);
-  Value *StorPtr = Fn->getArg(0);
-  Value *NoncePtr = Fn->getArg(1);
-  Value *RCtxPtr = Fn->getArg(2);
-  Value *WCtxPtr = Fn->getArg(3);
-  Value *Index = Fn->getArg(4);
-  Value *ShareA = Fn->getArg(5);
-  Value *ShareB = Fn->getArg(6);
-  Value *BntIn64 = Fn->getArg(7);
-  Value *CurStep = Fn->getArg(8);
-  Value *CurTag = Fn->getArg(9);
-  Value *AdvanceStep = Fn->getArg(10);
+  Value *PCtx = Fn->getArg(0);
+  Value *Index = Fn->getArg(1);
+  Value *ShareA = Fn->getArg(2);
+  Value *ShareB = Fn->getArg(3);
+  Value *BntIn64 = Fn->getArg(4);
+  Value *CurStep = Fn->getArg(5);
+  Value *CurTag = Fn->getArg(6);
+  Value *AdvanceStep = Fn->getArg(7);
+
+  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
+    return B.CreateLoad(
+        PtrTy,
+        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                            {ConstantInt::get(I32, 0),
+                             ConstantInt::get(I32, FieldIdx)}),
+        PName);
+  };
+  Value *StorPtr = LoadCtxPtr(0, "vm.ww.stor");
+  Value *NoncePtr = LoadCtxPtr(1, "vm.ww.nonce");
+  Value *RCtxPtr = LoadCtxPtr(2, "vm.ww.rctx");
+  Value *WCtxPtr = LoadCtxPtr(3, "vm.ww.wctx");
 
   auto LoadRKey = [&](unsigned Slot, const char *KName) -> Value * {
     return B.CreateLoad(
@@ -6606,7 +6732,8 @@ static Function *getOrCreateVmTagHelper(Module &M, unsigned Bits,
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   IntegerType *NTy = Wide ? I64 : I32;
   PointerType *PtrTy = PointerType::getUnqual(C);
-  FunctionType *FT = FunctionType::get(I64, {PtrTy, PtrTy, PtrTy, I64},
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
+  FunctionType *FT = FunctionType::get(I64, {PtrTy, I64},
                                        /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
@@ -6614,24 +6741,29 @@ static Function *getOrCreateVmTagHelper(Module &M, unsigned Bits,
   Fn->addFnAttr(Attribute::NoInline);
   Fn->addFnAttr(Attribute::NoUnwind);
   Fn->addFnAttr(Attribute::WillReturn);
-  Fn->addFnAttr(Attribute::getWithMemoryEffects(
-      C, MemoryEffects::argMemOnly(ModRefInfo::Ref)));
+  Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::readOnly()));
   Fn->addFnAttr("lyra.runtime");
-  for (unsigned ArgIdx : {0u, 1u, 2u}) {
-    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
-    Fn->addParamAttr(ArgIdx,
-                     Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
-  }
+  Fn->addParamAttr(0, Attribute::ReadOnly);
+  Fn->addParamAttr(0, Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   BasicBlock *Loop = BasicBlock::Create(C, "loop", Fn);
   BasicBlock *Exit = BasicBlock::Create(C, "exit", Fn);
 
   IRBuilder<> B(Entry);
-  Value *StorPtr = Fn->getArg(0);
-  Value *NoncePtr = Fn->getArg(1);
-  Value *WCtxPtr = Fn->getArg(2);
-  Value *AccIn = Fn->getArg(3);
+  Value *PCtx = Fn->getArg(0);
+  Value *AccIn = Fn->getArg(1);
+  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
+    return B.CreateLoad(
+        PtrTy,
+        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                            {ConstantInt::get(I32, 0),
+                             ConstantInt::get(I32, FieldIdx)}),
+        PName);
+  };
+  Value *StorPtr = LoadCtxPtr(0, "vm.wt.stor");
+  Value *NoncePtr = LoadCtxPtr(1, "vm.wt.nonce");
+  Value *WCtxPtr = LoadCtxPtr(3, "vm.wt.wctx");
 
   Value *TagPoolSalt = B.CreateLoad(
       I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, 2)}),
@@ -6757,8 +6889,9 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   IntegerType *NTy = Wide ? I64 : I32;
   PointerType *PtrTy = PointerType::getUnqual(C);
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
   FunctionType *FT = FunctionType::get(
-      I64, {PtrTy, PtrTy, PtrTy, PtrTy, PtrTy, PtrTy, PtrTy, I64},
+      I64, {PtrTy, PtrTy, PtrTy, PtrTy, I64},
       /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
@@ -6766,15 +6899,11 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   Fn->addFnAttr(Attribute::NoInline);
   Fn->addFnAttr(Attribute::NoUnwind);
   Fn->addFnAttr(Attribute::WillReturn);
-  Fn->addFnAttr(Attribute::getWithMemoryEffects(
-      C, MemoryEffects::argMemOnly(ModRefInfo::ModRef)));
   Fn->addFnAttr("lyra.runtime");
-  for (unsigned ArgIdx : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+  for (unsigned ArgIdx : {0u, 1u, 2u, 3u}) {
+    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
     Fn->addParamAttr(ArgIdx,
                      Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
-  }
-  for (unsigned ArgIdx : {2u, 3u, 4u, 5u, 6u}) {
-    Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
   }
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
@@ -6782,14 +6911,23 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   BasicBlock *Exit = BasicBlock::Create(C, "exit", Fn);
   IRBuilder<> B(Entry);
 
-  Value *StorPtr = Fn->getArg(0);
-  Value *NoncePtr = Fn->getArg(1);
-  Value *RCtxPtr = Fn->getArg(2);
-  Value *WCtxPtr = Fn->getArg(3);
-  Value *IdxArrPtr = Fn->getArg(4);
-  Value *ValArrPtr = Fn->getArg(5);
-  Value *MetaPtr = Fn->getArg(6);
-  Value *CurTagIn = Fn->getArg(7);
+  Value *PCtx = Fn->getArg(0);
+  Value *IdxArrPtr = Fn->getArg(1);
+  Value *ValArrPtr = Fn->getArg(2);
+  Value *MetaPtr = Fn->getArg(3);
+  Value *CurTagIn = Fn->getArg(4);
+  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
+    return B.CreateLoad(
+        PtrTy,
+        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                            {ConstantInt::get(I32, 0),
+                             ConstantInt::get(I32, FieldIdx)}),
+        PName);
+  };
+  Value *StorPtr = LoadCtxPtr(0, "vm.wc.stor");
+  Value *NoncePtr = LoadCtxPtr(1, "vm.wc.nonce");
+  Value *RCtxPtr = LoadCtxPtr(2, "vm.wc.rctx");
+  Value *WCtxPtr = LoadCtxPtr(3, "vm.wc.wctx");
 
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
@@ -8030,6 +8168,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // only when a function actually uses outlined register reads.
   Instruction *ReadCtxInitAnchor =
       UseRegMask ? dyn_cast<Instruction>(CurStepVal) : nullptr;
+  Instruction *PoolCtxInitAnchor = ReadCtxInitAnchor;
+  Value *BaseKeyVal = nullptr;
   AllocaInst *ReadCtx32 = nullptr;
   AllocaInst *ReadCtx64 = nullptr;
   auto GetReadCtx = [&](bool Wide) -> AllocaInst * {
@@ -8094,6 +8234,38 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     WriteCtx[PoolIdx] = Ctx;
     return Ctx;
+  };
+  StructType *PoolCtxTy = getVmPoolCtxType(C);
+  SmallVector<AllocaInst *, 16> PoolCtx(P.Pools.size(), nullptr);
+  auto GetPoolCtx = [&](unsigned PoolIdx) -> AllocaInst * {
+    if (PoolCtx[PoolIdx])
+      return PoolCtx[PoolIdx];
+    unsigned W = MaskIntTy(P.Pools[PoolIdx].Ty)->getBitWidth();
+    AllocaInst *RC = GetReadCtx(W > 32);
+    AllocaInst *WC = GetWriteCtx(PoolIdx);
+    IRBuilder<> AB(&T.getEntryBlock(), T.getEntryBlock().begin());
+    AllocaInst *PC = AB.CreateAlloca(PoolCtxTy, nullptr, "vm.pctx");
+    PC->setAlignment(Align(8));
+    IRBuilder<> SB(PoolCtxInitAnchor->getParent(),
+                   std::next(PoolCtxInitAnchor->getIterator()));
+    Value *Fields[8] = {
+        Storage[PoolIdx],
+        NonceStorage[PoolIdx],
+        RC,
+        WC,
+        AffAInvVal,
+        ConstantInt::get(I32, NoncePoolMask[PoolIdx]),
+        (P.EnableKeyedBytecode && BaseKeyVal) ? BaseKeyVal
+                                              : ConstantInt::get(I32, 0),
+        ConstantInt::get(I32, P.EnableKeyedBytecode ? FieldStride : 0u),
+    };
+    for (unsigned K = 0; K != 8; ++K) {
+      Value *Slot = SB.CreateInBoundsGEP(
+          PoolCtxTy, PC, {SB.getInt32(0), SB.getInt32(K)});
+      SB.CreateStore(Fields[K], Slot);
+    }
+    PoolCtx[PoolIdx] = PC;
+    return PC;
   };
   bool EmittedInlineRead = false;
   bool EmittedInlineInit = false;
@@ -8177,6 +8349,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SlotKey;
     Value *IdxMul;
   };
+  Value *DispatchRowPtr = nullptr;
   Value *DispatchPcKey = nullptr;
   Value *DispatchCntVal = nullptr;
   Value *DispatchPcMix64 = nullptr;
@@ -8259,18 +8432,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
     // through the shared per-module `@__lyra_vm_read_{W}` helper to cut IR
     // growth and `.text` duplication without weakening per-invocation keys.
-    if (EmittedInlineRead && ReadCtxInitAnchor && !CurrentHandlerInLoop &&
+    if (EmittedInlineRead && PoolCtxInitAnchor && !CurrentHandlerInLoop &&
         (W == 8 || W == 16 || W == 32 || W == 64)) {
       bool CreatedNew = false;
       Function *ReadFn = getOrCreateVmReadHelper(M, W, CreatedNew);
       if (CreatedNew)
         Out.CreatedVmHelpers.push_back(ReadFn);
-      AllocaInst *Ctx = GetReadCtx(Wide);
-      Value *MaskVal = B.getInt32(NoncePoolMask[N]);
-      CallInst *Res = B.CreateCall(
-          ReadFn,
-          {Storage[N], NonceStorage[N], Ctx, Index, AffAInv(MTy), MaskVal},
-          "vm.rd");
+      CallInst *Res = B.CreateCall(ReadFn, {GetPoolCtx(N), Index}, "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
       return {B.CreateExtractValue(Res, {0}, "vm.rm.rdec"),
               B.CreateExtractValue(Res, {1}, "vm.aff.b")};
@@ -8363,10 +8531,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           if (CreatedNew)
             Out.CreatedVmHelpers.push_back(TagFn);
           CallInst *NextAcc = B.CreateCall(
-              TagFn,
-              {Storage[PoolIdx], NonceStorage[PoolIdx], GetWriteCtx(PoolIdx),
-               Acc},
-              "vm.tag.an");
+              TagFn, {GetPoolCtx(PoolIdx), Acc}, "vm.tag.an");
           NextAcc->setCallingConv(CallingConv::Fast);
           Acc = NextAcc;
           continue;
@@ -8767,8 +8932,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *TagIn = TagAccInOut ? *TagAccInOut : CurTagVal;
     CallInst *Res = B.CreateCall(
         WriteFn,
-        {Storage[N], NonceStorage[N], GetReadCtx(W > 32), GetWriteCtx(N), Index,
-         ShareA, ShareB, InitMix, CurStepVal, TagIn, B.getInt1(false)},
+        {GetPoolCtx(N), Index, ShareA, ShareB, InitMix, CurStepVal, TagIn,
+         B.getInt1(false)},
         "vm.wr");
     Res->setCallingConv(CallingConv::Fast);
     Value *NextTag = B.CreateExtractValue(Res, {1}, "vm.tag.next");
@@ -8794,8 +8959,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Out.CreatedVmHelpers.push_back(WriteFn);
     CallInst *Res = B.CreateCall(
         WriteFn,
-        {Storage[N], NonceStorage[N], GetReadCtx(W > 32), GetWriteCtx(N), Index,
-         ShareA, ShareB, GetPcMix64(), CurStepVal, CurTagVal, B.getInt1(true)},
+        {GetPoolCtx(N), Index, ShareA, ShareB, GetPcMix64(), CurStepVal,
+         CurTagVal, B.getInt1(true)},
         "vm.wr");
     Res->setCallingConv(CallingConv::Fast);
     CurStepVal = B.CreateExtractValue(Res, {0}, "vm.rm.step.next");
@@ -10527,7 +10692,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                        OpName, DecName)
                       : B.getInt32(V);
   };
-  Value *BaseKeyVal = nullptr;
   Value *InvocKeyVal = nullptr;
   Value *PcAddVal = nullptr;
   Value *PcMulInvVal = nullptr;
@@ -10541,6 +10705,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *InitPcVal = B.getInt32(0);
   if (P.EnableKeyedBytecode) {
     BaseKeyVal = EmitI32Param(BaseKey, "vm.key.opaque", "vm.key.base");
+    if (PoolCtxInitAnchor) {
+      if (auto *BKInst = dyn_cast_or_null<Instruction>(BaseKeyVal))
+        PoolCtxInitAnchor = BKInst;
+    }
   }
   if (P.EnableOpaqueDispatch) {
     InvocKeyVal = EmitI32Param(InvocKey, "vm.pc.invoc.opaque", "vm.pc.invoc");
@@ -10841,8 +11009,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Out.ExtraGlobals.push_back(MetaGV);
       CallInst *NextTagCall = B.CreateCall(
           CInitFn,
-          {Storage[PoolIdx], NonceStorage[PoolIdx], GetReadCtx(Width > 32),
-           GetWriteCtx(PoolIdx), IdxGV, ValGV, MetaGV, CurTagVal},
+          {GetPoolCtx(PoolIdx), IdxGV, ValGV, MetaGV, CurTagVal},
           "vm.cinit.tagn");
       NextTagCall->setCallingConv(CallingConv::Fast);
       CurTagVal = NextTagCall;
@@ -10943,6 +11110,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
     PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
   }
+  DispatchRowPtr = B.CreateInBoundsGEP(
+      CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(0)}, "vm.row");
   Value *PcKey = P.EnableKeyedBytecode
                      ? B.CreateMul(PhysSlot,
                                    P.EnableOpaqueDispatch ? PcStrideVal
@@ -10967,9 +11136,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
   }
   auto Field = [&](unsigned N) -> Value * {
-    Value *Ptr = B.CreateInBoundsGEP(CodeTy, Out.Code,
-                                    {B.getInt32(0), PhysSlot, B.getInt32(N)},
-                                    "vm.field");
+    Value *Ptr = N == 0 ? DispatchRowPtr
+                        : B.CreateInBoundsGEP(I32, DispatchRowPtr,
+                                              {B.getInt32(N)}, "vm.field");
     Value *Word = B.CreateLoad(I32, Ptr, "vm.word");
     if (P.EnableKeyedBytecode) {
       Value *Slot =
@@ -10979,6 +11148,41 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Word = B.CreateXor(Word, MaskVal, "vm.word.dec");
     }
     return Word;
+  };
+  auto ReadAffField = [&](Type *Ty,
+                          unsigned FieldIdx) -> std::pair<Value *, Value *> {
+    unsigned N = PoolIndex(Ty);
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
+    if (EmittedInlineRead && PoolCtxInitAnchor && DispatchRowPtr &&
+        !CurrentHandlerInLoop && (W == 8 || W == 16 || W == 32 || W == 64)) {
+      bool CreatedNew = false;
+      bool ReadCreatedNew = false;
+      Function *FReadFn =
+          getOrCreateVmReadFieldHelper(M, W, CreatedNew, ReadCreatedNew);
+      if (ReadCreatedNew) {
+        if (Function *ReadFn = M.getFunction("__lyra_vm_read_" + std::to_string(W)))
+          Out.CreatedVmHelpers.push_back(ReadFn);
+      }
+      if (CreatedNew)
+        Out.CreatedVmHelpers.push_back(FReadFn);
+      CallInst *Res = B.CreateCall(
+          FReadFn,
+          {GetPoolCtx(N), DispatchRowPtr, B.getInt32(FieldIdx),
+           DispatchPcKey ? DispatchPcKey : B.getInt32(0)},
+          "vm.rd");
+      Res->setCallingConv(CallingConv::Fast);
+      return {B.CreateExtractValue(Res, {0}, "vm.rm.rdec"),
+              B.CreateExtractValue(Res, {1}, "vm.aff.b")};
+    }
+    return ReadAff(Ty, Field(FieldIdx));
+  };
+  auto ReadRegField = [&](Type *Ty, unsigned FieldIdx) -> Value * {
+    if (!IsMaskedPoolType(Ty))
+      return B.CreateLoad(Ty, Address(Ty, Field(FieldIdx)), "vm.value");
+    auto [V, BW] = ReadAffField(Ty, FieldIdx);
+    Value *Bits = B.CreateXor(V, BW, "vm.reg.dec");
+    return IsMaskedFpType(Ty) ? B.CreateBitCast(Bits, Ty, "vm.freg.dec") : Bits;
   };
   auto FallthroughNext = [&]() -> Value * {
     if (!P.EnableOpaqueDispatch)
@@ -11134,7 +11338,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
     const Handler &H = P.Handlers[HIdx];
-    CurrentHandlerInLoop = H.InLoop;
+    CurrentHandlerInLoop = H.InHotLoop;
     const char *Name = H.K == Kind::SuperDag ? "vm.super.dag" :
                        H.K == Kind::SuperDagBranch ? "vm.super.dagbr" :
                        H.K == Kind::SuperDagRet ? "vm.super.dagret" :
@@ -11318,8 +11522,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ExtVals.reserve(H.Dag.InputTypes.size());
         ExtAddCache.resize(H.Dag.InputTypes.size());
         for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K) {
-          auto [Vk, Bk] = ReadAff(H.Dag.InputTypes[K],
-                                  Field(1 + static_cast<unsigned>(NumOuts + K)));
+          auto [Vk, Bk] = ReadAffField(H.Dag.InputTypes[K],
+                                       1 + static_cast<unsigned>(NumOuts + K));
           ExtVals.push_back({Vk, Bk, false});
         }
         SmallVector<MaskedVal, MaxSuperDagOps> IntVals;
@@ -11481,8 +11685,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ExtVals.reserve(H.Dag.InputTypes.size());
         for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
           ExtVals.push_back(
-              ReadReg(H.Dag.InputTypes[K],
-                      Field(1 + static_cast<unsigned>(NumOuts + K))));
+              ReadRegField(H.Dag.InputTypes[K],
+                           1 + static_cast<unsigned>(NumOuts + K)));
         SmallVector<Value *, MaxSuperDagOps> IntVals;
         IntVals.reserve(H.Dag.Ops.size());
         auto Resolve = [&](int32_t Ref) -> Value * {
@@ -11561,12 +11765,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (H.K == Kind::SuperBinary && UseRegMask) {
         Type *Ty = H.Source->getType();
         Value *MaskState = InitDynMaskState();
-        auto [V0, B0] = ReadAff(Ty, Field(2));
-        auto [V1, B1] = ReadAff(Ty, Field(3));
+        auto [V0, B0] = ReadAffField(Ty, 2);
+        auto [V1, B1] = ReadAffField(Ty, 3);
         MaskedVal FirstMV = EmitMaskedInst(
             H.Source, {{V0, B0, false}, {V1, B1, false}}, H.DiversifyFirst,
             false, MaskState, DivSeed, nullptr, nullptr);
-        auto [VO, BO] = ReadAff(Ty, Field(4));
+        auto [VO, BO] = ReadAffField(Ty, 4);
         MaskedVal OtherMV{VO, BO, false};
         MaskedVal LMV = (H.Forward == 0) ? FirstMV : OtherMV;
         MaskedVal RMV = (H.Forward == 0) ? OtherMV : FirstMV;
@@ -11585,8 +11789,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       unsigned FoldVarOpIdx = 0;
       const ConstantInt *FoldCI = nullptr;
       if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
-        Value *Op0 = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
-        Value *Op1 = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
+        Value *Op0 = ReadRegField(H.Source->getOperand(0)->getType(), 2);
+        Value *Op1 = ReadRegField(H.Source->getOperand(1)->getType(), 3);
         FirstVal = emitDiversifiedBinary(B, H.Source->getOpcode(), Op0, Op1,
                                          DivSeed, nullptr, nullptr,
                                          P.EnableHandlerNonlinear,
@@ -11595,7 +11799,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       } else if (HasFoldedConstICmp(H.Source, FoldVarOpIdx, FoldCI)) {
         auto *Cmp = cast<ICmpInst>(H.Source);
         Type *OpTy = Cmp->getOperand(0)->getType();
-        auto [XV, BV] = ReadAff(OpTy, Field(2 + FoldVarOpIdx));
+        auto [XV, BV] = ReadAffField(OpTy, 2 + FoldVarOpIdx);
         FirstVal =
             EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI, DivSeed, H.InLoop);
       } else if (H.CubicICmp) {
@@ -11606,15 +11810,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                   Cmp, Field(2), Field(3), DivSeed, H.CheckIntegrity, H.InLoop)) {
             FirstVal = RawHom;
           } else {
-            auto [X0, B0] = ReadAff(OpTy, Field(2));
-            auto [X1, B1] = ReadAff(OpTy, Field(3));
+            auto [X0, B0] = ReadAffField(OpTy, 2);
+            auto [X1, B1] = ReadAffField(OpTy, 3);
             FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                           /*UseCubic=*/true, H.CheckIntegrity,
                                           H.InLoop);
           }
         } else {
-          Value *Op0 = ReadReg(OpTy, Field(2));
-          Value *Op1 = ReadReg(OpTy, Field(3));
+          Value *Op0 = ReadRegField(OpTy, 2);
+          Value *Op1 = ReadRegField(OpTy, 3);
           FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed,
                                      P.EnableOpaqueDispatch);
         }
@@ -11625,8 +11829,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 Cmp, Field(2), Field(3), DivSeed, H.CheckIntegrity, H.InLoop)) {
           FirstVal = RawHom;
         } else {
-          auto [X0, B0] = ReadAff(OpTy, Field(2));
-          auto [X1, B1] = ReadAff(OpTy, Field(3));
+          auto [X0, B0] = ReadAffField(OpTy, 2);
+          auto [X1, B1] = ReadAffField(OpTy, 3);
           FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                         /*UseCubic=*/false, H.CheckIntegrity,
                                         H.InLoop);
@@ -11636,13 +11840,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         First->setDebugLoc(DebugLoc());
         First->dropDbgRecords();
         for (unsigned O = 0; O != 2; ++O)
-          First->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(),
-                                       Field(2 + O)));
+          First->setOperand(O, ReadRegField(H.Source->getOperand(O)->getType(),
+                                            2 + O));
         B.Insert(First);
         FirstVal = First;
       }
       if (H.K == Kind::SuperBinary) {
-        Value *Other = ReadReg(H.Second->getType(), Field(4));
+        Value *Other = ReadRegField(H.Second->getType(), 4);
         Value *ResVal = nullptr;
         if (H.DiversifySecond) {
           Value *LHS = (H.Forward == 0) ? FirstVal : Other;
@@ -11666,8 +11870,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       } else if (H.K == Kind::SuperSelect) {
         Type *SelTy = H.Second->getType();
         if (IsAffType(SelTy) || IsMaskedFpType(SelTy)) {
-          auto [TV, TB] = ReadAff(SelTy, Field(4));
-          auto [FV, FB] = ReadAff(SelTy, Field(5));
+          auto [TV, TB] = ReadAffField(SelTy, 4);
+          auto [FV, FB] = ReadAffField(SelTy, 5);
           Value *SelA = B.CreateSelect(FirstVal, TV, FV, "vm.aff.sel");
           Value *SelB = B.CreateSelect(FirstVal, TB, FB, "vm.aff.selb");
           EmitBoolCommitJump(SelTy, Field(1), SelA, SelB);
@@ -11676,8 +11880,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Second->setDebugLoc(DebugLoc());
           Second->dropDbgRecords();
           Second->setOperand(0, FirstVal);
-          Second->setOperand(1, ReadReg(SelTy, Field(4)));
-          Second->setOperand(2, ReadReg(SelTy, Field(5)));
+          Second->setOperand(1, ReadRegField(SelTy, 4));
+          Second->setOperand(2, ReadRegField(SelTy, 5));
           B.Insert(Second);
           if (!WriteReg(SelTy, Field(1), Second))
             Next = FallthroughNext();
@@ -11951,7 +12155,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
           if (!fixedOperand(*H.Source, O)) {
             auto [VO, BO] =
-                ReadAff(H.Source->getOperand(O)->getType(), Field(2 + O));
+                ReadAffField(H.Source->getOperand(O)->getType(), 2 + O);
             OpArgs.push_back({VO, BO, false});
           }
         }
@@ -11973,8 +12177,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         break;
       }
       if (H.DiversifyFirst) {
-        Value *LHS = ReadReg(H.Source->getOperand(0)->getType(), Field(2));
-        Value *RHS = ReadReg(H.Source->getOperand(1)->getType(), Field(3));
+        Value *LHS = ReadRegField(H.Source->getOperand(0)->getType(), 2);
+        Value *RHS = ReadRegField(H.Source->getOperand(1)->getType(), 3);
         const std::array<int64_t, 16> *Avoid =
             (H.Variant > 0 && HasCoeffs[H.PrimaryHandler])
                 ? &HandlerCoeffs[H.PrimaryHandler]
@@ -11996,7 +12200,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (HasFoldedConstICmp(H.Source, FoldVarOpIdx, FoldCI)) {
           auto *Cmp = cast<ICmpInst>(H.Source);
           Type *OpTy = Cmp->getOperand(0)->getType();
-          auto [XV, BV] = ReadAff(OpTy, Field(2 + FoldVarOpIdx));
+          auto [XV, BV] = ReadAffField(OpTy, 2 + FoldVarOpIdx);
           Value *Res = EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI,
                                            DivSeed, H.InLoop);
           if (!WriteReg(Cmp->getType(), Field(1), Res))
@@ -12013,15 +12217,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                   Cmp, Field(2), Field(3), DivSeed, H.CheckIntegrity, H.InLoop)) {
             Res = RawHom;
           } else {
-            auto [X0, B0] = ReadAff(OpTy, Field(2));
-            auto [X1, B1] = ReadAff(OpTy, Field(3));
+            auto [X0, B0] = ReadAffField(OpTy, 2);
+            auto [X1, B1] = ReadAffField(OpTy, 3);
             Res = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                      /*UseCubic=*/true, H.CheckIntegrity,
                                      H.InLoop);
           }
         } else {
-          Value *LHS = ReadReg(OpTy, Field(2));
-          Value *RHS = ReadReg(OpTy, Field(3));
+          Value *LHS = ReadRegField(OpTy, 2);
+          Value *RHS = ReadRegField(OpTy, 3);
           Res = emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS, DivSeed,
                                 P.EnableOpaqueDispatch);
         }
@@ -12035,8 +12239,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *Res = TryEmitVmRawSlotHomDynEq(Cmp, Field(2), Field(3), DivSeed,
                                               H.CheckIntegrity, H.InLoop);
         if (!Res) {
-          auto [X0, B0] = ReadAff(OpTy, Field(2));
-          auto [X1, B1] = ReadAff(OpTy, Field(3));
+          auto [X0, B0] = ReadAffField(OpTy, 2);
+          auto [X1, B1] = ReadAffField(OpTy, 3);
           Res = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                    /*UseCubic=*/false, H.CheckIntegrity,
                                    H.InLoop);
@@ -12050,7 +12254,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Clone->dropDbgRecords();
       for (unsigned O = 0; O != Clone->getNumOperands(); ++O)
         if (!fixedOperand(*H.Source, O, P.EnableOpaqueDispatch))
-          Clone->setOperand(O, ReadReg(H.Source->getOperand(O)->getType(), Field(2 + O)));
+          Clone->setOperand(
+              O, ReadRegField(H.Source->getOperand(O)->getType(), 2 + O));
       if (auto *Call = dyn_cast<CallInst>(Clone)) {
         Call->setAttributes(callAttributes(cast<CallInst>(*H.Source)));
         if (Call->getTailCallKind() == CallInst::TCK_Tail)
@@ -12076,12 +12281,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (safeFlatAggregateType(OpTy, P.EnableOpaqueDispatch)) {
           Value *Agg = PoisonValue::get(OpTy);
           for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
-            Value *FV = ReadReg(aggElementType(OpTy, K), Field(WordPos++));
+            Value *FV = ReadRegField(aggElementType(OpTy, K), WordPos++);
             Agg = B.CreateInsertValue(Agg, FV, {K}, "vm.acall.arg");
           }
           Call->setOperand(O, Agg);
         } else {
-          Call->setOperand(O, ReadReg(OpTy, Field(WordPos++)));
+          Call->setOperand(O, ReadRegField(OpTy, WordPos++));
         }
       }
       Call->setAttributes(callAttributes(cast<CallInst>(*H.Source)));
@@ -12110,10 +12315,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     case Kind::Copy: {
       if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty)) {
-        auto [SV, SB] = ReadAff(H.Ty, Field(2));
+        auto [SV, SB] = ReadAffField(H.Ty, 2);
         EmitBoolCommitJump(H.Ty, Field(1), SV, SB);
       } else {
-        Value *V = ReadReg(H.Ty, Field(2));
+        Value *V = ReadRegField(H.Ty, 2);
         if (!WriteReg(H.Ty, Field(1), V))
           Next = FallthroughNext();
       }
@@ -12121,10 +12326,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     case Kind::CopyJump: {
       if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty)) {
-        auto [SV, SB] = ReadAff(H.Ty, Field(2));
+        auto [SV, SB] = ReadAffField(H.Ty, 2);
         EmitBoolCommitJump(H.Ty, Field(1), SV, SB);
       } else {
-        Value *V = ReadReg(H.Ty, Field(2));
+        Value *V = ReadRegField(H.Ty, 2);
         if (!WriteReg(H.Ty, Field(1), V))
           Next = Field(3);
       }
@@ -12137,13 +12342,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *S0A = nullptr, *S0B = nullptr, *V0 = nullptr;
       Value *S1A = nullptr, *S1B = nullptr, *V1 = nullptr;
       if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty))
-        std::tie(S0A, S0B) = ReadAff(H.Ty, Field(2));
+        std::tie(S0A, S0B) = ReadAffField(H.Ty, 2);
       else
-        V0 = ReadReg(H.Ty, Field(2));
+        V0 = ReadRegField(H.Ty, 2);
       if (IsAffType(H.Ty2) || IsMaskedFpType(H.Ty2))
-        std::tie(S1A, S1B) = ReadAff(H.Ty2, Field(4));
+        std::tie(S1A, S1B) = ReadAffField(H.Ty2, 4);
       else
-        V1 = ReadReg(H.Ty2, Field(4));
+        V1 = ReadRegField(H.Ty2, 4);
       if (S0A) {
         if (!OutlinedWriteShares(H.Ty, Dst0, S0A, S0B)) {
           AffWrite W0 = BeginWriteB(H.Ty, Dst0, /*IsInit=*/false);
@@ -12173,17 +12378,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *S1A = nullptr, *S1B = nullptr, *V1 = nullptr;
       Value *S2A = nullptr, *S2B = nullptr, *V2 = nullptr;
       if (IsAffType(H.Ty) || IsMaskedFpType(H.Ty))
-        std::tie(S0A, S0B) = ReadAff(H.Ty, Field(2));
+        std::tie(S0A, S0B) = ReadAffField(H.Ty, 2);
       else
-        V0 = ReadReg(H.Ty, Field(2));
+        V0 = ReadRegField(H.Ty, 2);
       if (IsAffType(H.Ty2) || IsMaskedFpType(H.Ty2))
-        std::tie(S1A, S1B) = ReadAff(H.Ty2, Field(4));
+        std::tie(S1A, S1B) = ReadAffField(H.Ty2, 4);
       else
-        V1 = ReadReg(H.Ty2, Field(4));
+        V1 = ReadRegField(H.Ty2, 4);
       if (IsAffType(H.Ty3) || IsMaskedFpType(H.Ty3))
-        std::tie(S2A, S2B) = ReadAff(H.Ty3, Field(6));
+        std::tie(S2A, S2B) = ReadAffField(H.Ty3, 6);
       else
-        V2 = ReadReg(H.Ty3, Field(6));
+        V2 = ReadRegField(H.Ty3, 6);
       if (S0A) {
         if (!OutlinedWriteShares(H.Ty, Dst0, S0A, S0B)) {
           AffWrite W0 = BeginWriteB(H.Ty, Dst0, /*IsInit=*/false);
@@ -12736,6 +12941,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                  ConstantInt::get(I64, 48),
                                  /*IsVolatile=*/true);
         }
+        uint64_t PoolCtxBytes = DL.getTypeAllocSize(PoolCtxTy);
+        for (AllocaInst *PC : PoolCtx) {
+          if (PC)
+            B.CreateMemSetInline(PC, PC->getAlign(), B.getInt8(0),
+                                 ConstantInt::get(I64, PoolCtxBytes),
+                                 /*IsVolatile=*/true);
+        }
       }
       B.CreateResume(ResVal);
       continue;
@@ -12815,6 +13027,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (WC)
           B.CreateMemSetInline(WC, WC->getAlign(), B.getInt8(0),
                                ConstantInt::get(I64, 48), /*IsVolatile=*/true);
+      }
+      uint64_t PoolCtxBytes = DL.getTypeAllocSize(PoolCtxTy);
+      for (AllocaInst *PC : PoolCtx) {
+        if (PC)
+          B.CreateMemSetInline(PC, PC->getAlign(), B.getInt8(0),
+                               ConstantInt::get(I64, PoolCtxBytes),
+                               /*IsVolatile=*/true);
       }
     }
     if (OutRet)
@@ -15159,177 +15378,6 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   return 1;
 }
 
-// Evaluates whether a top-level natural loop has a statically proven constant
-// iteration bound <= MaxSmallLoopTrips. Supports both rotated (latch-exiting)
-// and unrotated (header-exiting) integer induction loops via exact APInt
-// stepping so wrap-around and signed/unsigned predicates are always sound.
-// Any nested, multi-latch, non-constant, or > MaxSmallLoopTrips loop returns
-// std::nullopt (fail-closed -> treated as hot).
-static std::optional<uint64_t> computeSmallBoundedTripCount(const Loop *L) {
-  if (!L || !L->getSubLoops().empty() || L->getLoopDepth() != 1)
-    return std::nullopt;
-  BasicBlock *Header = L->getHeader();
-  BasicBlock *Latch = L->getLoopLatch();
-  if (!Header || !Latch)
-    return std::nullopt;
-
-  auto TryAnalyzeExit = [&](BasicBlock *ExitBB,
-                            bool HeaderExit) -> std::optional<uint64_t> {
-    auto *Br = dyn_cast<CondBrInst>(ExitBB->getTerminator());
-    if (!Br)
-      return std::nullopt;
-    BasicBlock *S0 = Br->getSuccessor(0);
-    BasicBlock *S1 = Br->getSuccessor(1);
-    bool TrueContinues = HeaderExit ? L->contains(S0) : (S0 == Header);
-    bool FalseContinues = HeaderExit ? L->contains(S1) : (S1 == Header);
-    if (TrueContinues == FalseContinues)
-      return std::nullopt;
-    BasicBlock *ExitSucc = TrueContinues ? S1 : S0;
-    if (L->contains(ExitSucc))
-      return std::nullopt;
-
-    auto *Cond = dyn_cast<ICmpInst>(Br->getCondition());
-    if (!Cond)
-      return std::nullopt;
-    ICmpInst::Predicate Pred = Cond->getPredicate();
-    Value *IVVal = nullptr;
-    const ConstantInt *BoundCI = nullptr;
-    if (auto *C1 = dyn_cast<ConstantInt>(Cond->getOperand(1))) {
-      IVVal = Cond->getOperand(0);
-      BoundCI = C1;
-    } else if (auto *C0 = dyn_cast<ConstantInt>(Cond->getOperand(0))) {
-      Pred = Cond->getSwappedPredicate();
-      IVVal = Cond->getOperand(1);
-      BoundCI = C0;
-    } else {
-      return std::nullopt;
-    }
-    if (!IVVal->getType()->isIntegerTy() || BoundCI->getBitWidth() > 64)
-      return std::nullopt;
-
-    auto ExtractStep = [&](const Value *V, const PHINode *&OutPhi,
-                           APInt &OutStep) -> bool {
-      auto *BO = dyn_cast<BinaryOperator>(V);
-      if (!BO)
-        return false;
-      if (BO->getOpcode() == Instruction::Add) {
-        if (auto *P = dyn_cast<PHINode>(BO->getOperand(0))) {
-          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
-            OutPhi = P;
-            OutStep = C->getValue();
-            return true;
-          }
-        }
-        if (auto *P = dyn_cast<PHINode>(BO->getOperand(1))) {
-          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0))) {
-            OutPhi = P;
-            OutStep = C->getValue();
-            return true;
-          }
-        }
-      } else if (BO->getOpcode() == Instruction::Sub) {
-        if (auto *P = dyn_cast<PHINode>(BO->getOperand(0))) {
-          if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
-            OutPhi = P;
-            OutStep = -C->getValue();
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    const PHINode *IVPhi = nullptr;
-    APInt StepAP;
-    bool CompareNext = false;
-    if (!HeaderExit && ExtractStep(IVVal, IVPhi, StepAP)) {
-      if (!IVPhi || IVPhi->getParent() != Header)
-        return std::nullopt;
-      if (IVPhi->getIncomingValueForBlock(Latch) != IVVal)
-        return std::nullopt;
-      CompareNext = true;
-    } else if (auto *P = dyn_cast<PHINode>(IVVal)) {
-      if (P->getParent() != Header)
-        return std::nullopt;
-      const PHINode *StepPhi = nullptr;
-      if (!ExtractStep(P->getIncomingValueForBlock(Latch), StepPhi, StepAP) ||
-          StepPhi != P)
-        return std::nullopt;
-      IVPhi = P;
-      CompareNext = false;
-    } else {
-      return std::nullopt;
-    }
-
-    if (StepAP.isZero() || StepAP.getBitWidth() != BoundCI->getBitWidth())
-      return std::nullopt;
-
-    SmallVector<APInt, 4> InitVals;
-    bool SawLatchEdge = false;
-    for (unsigned I = 0, E = IVPhi->getNumIncomingValues(); I != E; ++I) {
-      BasicBlock *PredBB = IVPhi->getIncomingBlock(I);
-      if (L->contains(PredBB)) {
-        if (PredBB != Latch)
-          return std::nullopt;
-        SawLatchEdge = true;
-        continue;
-      }
-      auto *InitCI = dyn_cast<ConstantInt>(IVPhi->getIncomingValue(I));
-      if (!InitCI || InitCI->getBitWidth() != BoundCI->getBitWidth())
-        return std::nullopt;
-      if (InitVals.size() >= 4)
-        return std::nullopt;
-      InitVals.push_back(InitCI->getValue());
-    }
-    if (!SawLatchEdge || InitVals.empty())
-      return std::nullopt;
-
-    const APInt &BoundAP = BoundCI->getValue();
-    uint64_t MaxTrips = 0;
-    for (const APInt &InitAP : InitVals) {
-      APInt Cur = InitAP;
-      bool Exited = false;
-      if (HeaderExit) {
-        for (uint64_t BodyIters = 0; BodyIters <= MaxSmallLoopTrips;
-             ++BodyIters) {
-          bool CondRes = ICmpInst::compare(Cur, BoundAP, Pred);
-          bool StaysInLoop = TrueContinues ? CondRes : !CondRes;
-          if (!StaysInLoop) {
-            MaxTrips = std::max(MaxTrips, BodyIters);
-            Exited = true;
-            break;
-          }
-          Cur += StepAP;
-        }
-      } else {
-        for (uint64_t Exec = 1; Exec <= MaxSmallLoopTrips; ++Exec) {
-          APInt Next = Cur + StepAP;
-          const APInt &CmpVal = CompareNext ? Next : Cur;
-          bool CondRes = ICmpInst::compare(CmpVal, BoundAP, Pred);
-          bool TakeBackedge = TrueContinues ? CondRes : !CondRes;
-          if (!TakeBackedge) {
-            MaxTrips = std::max(MaxTrips, Exec);
-            Exited = true;
-            break;
-          }
-          Cur = Next;
-        }
-      }
-      if (!Exited)
-        return std::nullopt;
-    }
-    return MaxTrips;
-  };
-
-  if (auto Trips = TryAnalyzeExit(Latch, /*HeaderExit=*/false))
-    return Trips;
-  if (Header != Latch) {
-    if (auto Trips = TryAnalyzeExit(Header, /*HeaderExit=*/true))
-      return Trips;
-  }
-  return std::nullopt;
-}
-
 struct FunctionLoopSummary {
   LoopClass Class = LoopNone;
   uint32_t LoopCount = 0;
@@ -15398,7 +15446,7 @@ classifyModuleLoops(const Module &M) {
         Stack.push_back(Sub);
     }
     for (const Loop *Top : LI) {
-      if (auto Trips = computeSmallBoundedTripCount(Top)) {
+      if (auto Trips = lyra::computeSmallBoundedTripCount(Top)) {
         SmallBoundedLoops.insert(Top);
         TotalBoundedTrips += *Trips;
         MaxBoundedTrips = std::max(MaxBoundedTrips, *Trips);

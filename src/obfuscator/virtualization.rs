@@ -13153,4 +13153,149 @@ entry:
             "opaque-symbols must rename shared VM helpers"
         );
     }
+
+    #[test]
+    fn tier61_small_bounded_loop_outlines_via_pool_ctx_and_read_field_while_hot_loop_stays_inline()
+    {
+        let ir = r#"
+            define i32 @small_loop_dag(i32 noundef %x, i32 noundef %y) "lyra.vm.force" {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %a = phi i32 [ %x, %entry ], [ %a3, %loop ]
+              %b = phi i32 [ %y, %entry ], [ %b2, %loop ]
+              %a1 = add i32 %a, %b
+              %a2 = xor i32 %a1, 1662111840
+              %a3 = mul i32 %a2, 2654435761
+              %b1 = sub i32 %b, %a3
+              %b2 = xor i32 %b1, %i
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, 4
+              br i1 %done, label %exit, label %loop
+            exit:
+              %res = xor i32 %a3, %b2
+              ret i32 %res
+            }
+
+            define i32 @hot_loop_dag(i32 noundef %n, i32 noundef %x, i32 noundef %y) "lyra.vm.force" {
+            entry:
+              %z = icmp eq i32 %n, 0
+              br i1 %z, label %exit, label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %a = phi i32 [ %x, %entry ], [ %a3, %loop ]
+              %b = phi i32 [ %y, %entry ], [ %b2, %loop ]
+              %a1 = add i32 %a, %b
+              %a2 = xor i32 %a1, 1662111840
+              %a3 = mul i32 %a2, 2654435761
+              %b1 = sub i32 %b, %a3
+              %b2 = xor i32 %b1, %i
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              %res = phi i32 [ %x, %entry ], [ %a3, %loop ]
+              ret i32 %res
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 2);
+        obf.verify().unwrap();
+
+        let mod_ir = obf.print_to_string().to_string();
+        assert!(
+            mod_ir.contains("define internal fastcc { i32, i32 } @__lyra_vm_read_f_32(")
+                && mod_ir.contains("define internal fastcc { i32, i32 } @__lyra_vm_read_32(")
+                && mod_ir.contains("tail call fastcc { i32, i32 } @__lyra_vm_read_32("),
+            "expected fused @__lyra_vm_read_f_32 tail-calling @__lyra_vm_read_32:\n{mod_ir}"
+        );
+        let small_ir = obf
+            .get_function("small_loop_dag")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            small_ir.contains("@__lyra_vm_read_f_32(")
+                && small_ir.contains("@__lyra_vm_a2b_32(")
+                && small_ir.contains("@__lyra_vm_write_32(")
+                && small_ir.contains("%vm.pctx = alloca ")
+                && small_ir.contains("call void @llvm.memset.inline.p0.i64(ptr align 8 %vm.pctx"),
+            "small bounded loop must outline via PoolCtx + @__lyra_vm_read_f_32 + @__lyra_vm_a2b_32 + @__lyra_vm_write_32 and volatile-wipe vm.pctx:\n{small_ir}"
+        );
+        let hot_ir = obf
+            .get_function("hot_loop_dag")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let hot_dag_count = hot_ir.matches("vm.rm.rdec").count();
+        assert!(
+            hot_dag_count >= 2,
+            "hot unbounded loop must keep loop-body reads inline:\n{hot_ir}"
+        );
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type F2 = unsafe extern "C" fn(u32, u32) -> u32;
+            type F3 = unsafe extern "C" fn(u32, u32, u32) -> u32;
+            let rs = plain_eng.get_function::<F2>("small_loop_dag").unwrap();
+            let os = obf_eng.get_function::<F2>("small_loop_dag").unwrap();
+            for (x, y) in [
+                (0u32, 0u32),
+                (1, 2),
+                (0xdead_beef, 0xcafe_babe),
+                (u32::MAX, 7),
+            ] {
+                assert_eq!(
+                    os.call(x, y),
+                    rs.call(x, y),
+                    "small_loop_dag({x:#x}, {y:#x})"
+                );
+            }
+            let rh = plain_eng.get_function::<F3>("hot_loop_dag").unwrap();
+            let oh = obf_eng.get_function::<F3>("hot_loop_dag").unwrap();
+            for (n, x, y) in [
+                (0u32, 5u32, 9u32),
+                (1, 11, 22),
+                (7, 0xdead_beef, 0x1234_5678),
+            ] {
+                assert_eq!(
+                    oh.call(n, x, y),
+                    rh.call(n, x, y),
+                    "hot_loop_dag({n}, {x:#x}, {y:#x})"
+                );
+            }
+        }
+
+        super::super::opaque_symbols::apply(&context, &mut obf).unwrap();
+        obf.verify().unwrap();
+        let renamed = obf.print_to_string().to_string();
+        assert!(
+            !renamed.contains("__lyra_vm_read_f_") && !renamed.contains("__lyra_vm_read_"),
+            "opaque-symbols must rename @__lyra_vm_read_f_* and @__lyra_vm_read_*"
+        );
+    }
 }

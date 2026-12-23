@@ -1275,13 +1275,16 @@ fn apply_single_layer_pipeline(
             .apply_indirect_branch()
             .context("Indirect branch failed")?;
     }
-    // Analyze startup reachability before indirect-call shares target tables
-    // across unrelated functions and obscures the original call graph.
+    // Analyze startup reachability and hot-loop callees before indirect-call
+    // shares target tables across unrelated functions and obscures the
+    // original call graph. The RAII guard unconditionally strips temporary
+    // `lyra.hot_loop_callee` markers before opaque-symbols or exit.
     if passes.indirect_global {
         obfuscator
             .apply_indirect_global(passes.indirect_global_extended)
             .context("Indirect global access failed")?;
     }
+    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
     if passes.indirect_call {
         obfuscator
             .apply_indirect_call()
@@ -1312,6 +1315,7 @@ fn apply_single_layer_pipeline(
             )
             .context("Constant blinding failed")?;
     }
+    drop(_hot_loop_guard);
     if passes.opaque_symbols {
         obfuscator
             .apply_opaque_symbols()
@@ -3135,7 +3139,7 @@ entry:
         ])
         .unwrap();
         process_file(&input, &output, &args.passes, false).unwrap();
-        let out_ir = fs::read_to_string(&output).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
         assert!(
             !out_ir.contains("__lyra_stack_dec_") && !out_ir.contains("__lyra_stack_zero_"),
             "layered --opaque-symbols must rename synthesized __lyra_stack_* helpers:\n{out_ir}"
@@ -3147,6 +3151,91 @@ entry:
         assert!(
             out_ir.contains("define internal i32 @excluded_helper("),
             "user lyra.no_obfuscate helper name must remain preserved:\n{out_ir}"
+        );
+    }
+
+    #[test]
+    fn tier61_hot_loop_callee_guard_survives_indirect_call_and_leaves_no_attr_leak() {
+        let work = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = work.path().join("in.ll");
+        let output = work.path().join("out.ll");
+        let source = r#"
+target triple = "aarch64-apple-darwin"
+target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+
+define internal i32 @hot_callee(i64 noundef %x, i64 noundef %y) noinline {
+entry:
+  %a = xor i64 %x, %y
+  %b = add i64 %a, 7
+  %eq = icmp eq i64 %b, 3735928559
+  %deq = icmp eq i64 %x, %y
+  %z0 = zext i1 %eq to i32
+  %z1 = zext i1 %deq to i32
+  %s = add i32 %z0, %z1
+  ret i32 %s
+}
+
+define internal i32 @cold_callee(i64 noundef %x) noinline {
+entry:
+  %eq = icmp eq i64 %x, 3405691582
+  %z = zext i1 %eq to i32
+  ret i32 %z
+}
+
+define i32 @driver(i64 noundef %n, i64 noundef %x, i64 noundef %y) {
+entry:
+  %c = call i32 @cold_callee(i64 noundef %x)
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ %c, %entry ], [ %acc1, %loop ]
+  %r = call i32 @hot_callee(i64 noundef %x, i64 noundef %y)
+  %acc1 = add i32 %acc, %r
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  %out = phi i32 [ %c, %entry ], [ %acc1, %loop ]
+  ret i32 %out
+}
+"#;
+        fs::write(&input, source).unwrap();
+        let args = IrArgs::try_parse_from([
+            "lyra ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--indirect-call",
+            "--mba-advanced",
+            "--constant-blind",
+            "--constant-blind-icmp",
+        ])
+        .unwrap();
+        process_file(&input, &output, &args.passes, false).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
+        assert!(
+            !out_ir.contains("lyra.hot_loop_callee"),
+            "temporary lyra.hot_loop_callee attribute must never leak into output IR:\n{out_ir}"
+        );
+        // Extract hot_callee and cold_callee definitions to verify hot_callee skipped RSA/pf.deq
+        // even though --indirect-call hid its direct call site before constant-blind-icmp ran.
+        let hot_start = out_ir.find("define internal i32 @hot_callee(").unwrap();
+        let hot_end = hot_start + out_ir[hot_start..].find("\n}\n").unwrap();
+        let hot_body = &out_ir[hot_start..hot_end];
+        assert!(
+            !hot_body.contains("@__lyra_pf_check(") && !hot_body.contains("pf.deq.feq"),
+            "hot_callee must stay free of RSA-512 and heavy pf.deq across --indirect-call:\n{hot_body}"
+        );
+        let cold_start = out_ir.find("define internal i32 @cold_callee(").unwrap();
+        let cold_end = cold_start + out_ir[cold_start..].find("\n}\n").unwrap();
+        let cold_body = &out_ir[cold_start..cold_end];
+        assert!(
+            cold_body.contains("@__lyra_pf_check("),
+            "cold_callee must retain RSA-512 point-function coverage:\n{cold_body}"
         );
     }
 }
