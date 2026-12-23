@@ -113,7 +113,7 @@ fn transform<'ctx>(
             if let Some(counts) = counts.as_deref_mut() {
                 counts.considered += 1;
             }
-            let reason = if util::should_skip_function(&function) {
+            let reason = if util::should_skip_function_allowing_eh(&function) {
                 Some("function_exclusion")
             } else if !matches!(function.get_linkage(), Linkage::Internal | Linkage::Private) {
                 Some("nonlocal_linkage")
@@ -688,5 +688,40 @@ mod tests {
         assert_eq!(stats.functions, 0);
         assert_eq!(counts.skip_reasons.get("no_diversification"), Some(&6));
         assert_eq!(module.print_to_string(), before);
+    }
+
+    #[test]
+    fn tier66_clones_unused_personality_leaf_with_invoke_callers() {
+        let context = Context::create();
+        let ir = r#"
+            declare i32 @rust_eh_personality(...)
+
+            ; Call-free leaf with unused frontend personality (common in rustc IR).
+            define internal i32 @leaf_with_pers(i32 noundef %a, i32 noundef %b) personality ptr @rust_eh_personality {
+            entry:
+                %x = add i32 %a, %b
+                %y = xor i32 %x, %a
+                ret i32 %y
+            }
+
+            define i32 @driver(i32 noundef %a, i32 noundef %b) personality ptr @rust_eh_personality {
+            entry:
+                %r1 = call i32 @leaf_with_pers(i32 noundef %a, i32 noundef %b)
+                %r2 = invoke i32 @leaf_with_pers(i32 noundef %b, i32 noundef %a)
+                    to label %ok unwind label %lpad
+            ok:
+                %sum = add i32 %r1, %r2
+                ret i32 %sum
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let mut module = parse(&context, ir);
+        let stats = transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(stats.functions, 1);
+        assert_eq!(stats.calls, 1);
+        assert!(module.get_function("leaf_with_pers.lyra_clone").is_some());
+        module.verify().unwrap();
     }
 }

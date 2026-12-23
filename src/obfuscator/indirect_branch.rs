@@ -281,9 +281,20 @@ fn transform_function<'ctx>(
         return Ok(None);
     }
 
-    // Collect all non-entry, non-EHPad blocks (and entry-color-only blocks for
-    // Windows MSVC EH). `blockaddress` is illegal on entry blocks and never
-    // valid as an indirectbr target for EH pads.
+    // Collect only non-entry, non-EHPad blocks actually targeted by at least
+    // one rewritten `br` terminator (and entry-color-only blocks for Windows
+    // MSVC EH). Excluding unreferenced `invoke`/`switch`/cold blocks compacts
+    // `@lyra_ib_tbl.<fn>` in `.data.rel.ro` and reduces PIE startup relocations
+    // without changing branch coverage.
+    let mut referenced_targets: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(uncond_brs.len() + cond_brs.len() * 2);
+    for (_, _, dest) in &uncond_brs {
+        referenced_targets.insert(bb_key(*dest));
+    }
+    for (_, _, _, true_dest, false_dest) in &cond_brs {
+        referenced_targets.insert(bb_key(*true_dest));
+        referenced_targets.insert(bb_key(*false_dest));
+    }
     let entry = function.get_first_basic_block();
     let mut indexable: Vec<BasicBlock<'ctx>> = function
         .get_basic_blocks()
@@ -291,6 +302,7 @@ fn transform_function<'ctx>(
         .filter(|b| {
             Some(*b) != entry
                 && !is_eh_pad(*b)
+                && referenced_targets.contains(&bb_key(*b))
                 && win_entry_blocks
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(&bb_key(*b)))
@@ -414,9 +426,12 @@ fn transform_function<'ctx>(
         builder.position_at_end(parent_bb);
 
         if let (Some(dec), Some(decoy)) = (decoder.as_mut(), decoy_bb) {
-            let affine = AffineU32::random(rng);
-            let encoded = i32_ty.const_int(u64::from(affine.encode(idx)), false);
-            let idx_val = dec.emit_affine_u32_decode_at(&builder, encoded, affine)?;
+            let mut key: u32 = rng.random();
+            if key == 0 {
+                key = 0x9e37_79b9;
+            }
+            let encoded = i32_ty.const_int(u64::from(idx ^ key), false);
+            let idx_val = dec.emit_xor_u32_decode_at(&builder, encoded, key)?;
             let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
             let addr = builder
                 .build_load(ptr_ty, gep, "ib_addr")
@@ -1218,6 +1233,77 @@ mod tests {
                 .as_slice()
                 .len()
                 > 64
+        );
+    }
+
+    #[test]
+    fn target_only_table_compaction_and_compact_uncond_xor_decode_preserve_semantics() {
+        let ir = r#"
+            declare i32 @may_throw(i32)
+            declare i32 @__gxx_personality_v0(...)
+
+            define i32 @compact_tbl_fn(i32 noundef %x) personality ptr @__gxx_personality_v0 {
+            entry:
+              %v = invoke i32 @may_throw(i32 %x)
+                      to label %invoke_only unwind label %lpad
+            invoke_only:
+              switch i32 %v, label %sw_def [
+                i32 0, label %sw_a
+                i32 1, label %sw_b
+              ]
+            sw_a:
+              %a = add i32 %x, 10
+              br label %join
+            sw_b:
+              %b = add i32 %x, 20
+              br label %join
+            sw_def:
+              %d = add i32 %x, 30
+              br label %join
+            join:
+              %res = phi i32 [ %a, %sw_a ], [ %b, %sw_b ], [ %d, %sw_def ]
+              ret i32 %res
+            lpad:
+              %lp = landingpad { ptr, i32 } cleanup
+              resume { ptr, i32 } %lp
+            }
+        "#;
+        let context = Context::create();
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let mut module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "ib-compact",
+            ))
+            .unwrap();
+        crate::obfuscator::util::set_native_test_target(&module);
+        let func = module.get_function("compact_tbl_fn").unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_function(&context, &mut module, &func, &mut rng, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((stats.uncond, stats.cond), (3, 0));
+        module.verify().unwrap();
+        let text = module.print_to_string().to_string();
+        // Only `%join` (+ `ib_decoy`) belongs in `@lyra_ib_tbl.compact_tbl_fn`:
+        // `%invoke_only`, `%sw_a`, `%sw_b`, `%sw_def`, and `%lpad` are never
+        // targeted by any rewritten `br`.
+        assert!(
+            text.contains("@lyra_ib_tbl.compact_tbl_fn = private constant [2 x ptr]"),
+            "{text}"
+        );
+        for excluded_bb in ["%invoke_only", "%sw_a", "%sw_b", "%sw_def", "%lpad"] {
+            assert!(
+                !text.contains(&format!("blockaddress(@compact_tbl_fn, {excluded_bb})")),
+                "non-br target {excluded_bb} must not bloat lyra_ib_tbl:\n{text}"
+            );
+        }
+        // Unconditional branches use compact 2-op barrier+XOR without `mul`.
+        assert!(text.contains("ib_opaque"), "{text}");
+        assert!(
+            !text.contains("mul i32"),
+            "uncond br should use 2-op xor decode:\n{text}"
         );
     }
 }

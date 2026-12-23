@@ -165,6 +165,10 @@ bool hasWindowsEhPads(const Function &F) {
     if (BB.isEHPad() &&
         isa<FuncletPadInst, CatchSwitchInst>(BB.getFirstNonPHIIt()))
       return true;
+    const Instruction *Term = BB.getTerminator();
+    if (isa_and_nonnull<CatchSwitchInst, CatchReturnInst, CleanupReturnInst>(
+            Term))
+      return true;
   }
   return false;
 }
@@ -480,22 +484,9 @@ Value *emitPermDecode(IRBuilder<> &B, Value *Enc, const PermKey &Key,
   return Out;
 }
 
-bool hasExceptionHandling(const Function &F) {
-  for (const BasicBlock &BB : F) {
-    for (const Instruction &I : BB) {
-      if (isa<InvokeInst>(I) || isa<LandingPadInst>(I) ||
-          isa<CleanupPadInst>(I) || isa<CatchPadInst>(I) ||
-          isa<CatchSwitchInst>(I) || isa<ResumeInst>(I) ||
-          isa<CatchReturnInst>(I) || isa<CleanupReturnInst>(I))
-        return true;
-    }
-  }
-  return false;
-}
-
 bool unsafeFunction(const Function &F) {
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
-      F.hasSection() || F.hasGC() || hasExceptionHandling(F) || F.isVarArg() ||
+      F.hasSection() || F.hasGC() || hasWindowsEhPads(F) || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.runtime") ||
       F.hasFnAttribute("lyra.arg_encode") || F.hasFnAttribute("thunk"))
@@ -529,7 +520,7 @@ bool unsafeCaller(const Function &Caller,
 
 struct Plan {
   Function *Fn;
-  SmallVector<CallInst *, 8> Calls;
+  SmallVector<CallBase *, 8> Calls;
   SmallVector<unsigned, kMaxParamsPerFunction> Params;
   SmallVector<ReturnInst *, 8> Returns;
   bool EncodeReturn = false;
@@ -537,6 +528,29 @@ struct Plan {
   unsigned PackIdxA = 0;
   unsigned PackIdxB = 0;
 };
+
+bool hasBlockAddressTaken(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    if (BB.hasAddressTaken())
+      return true;
+  }
+  return false;
+}
+
+bool invokeNormalDestSafeForReturnDecode(const InvokeInst *II) {
+  if (II->use_empty())
+    return true;
+  const BasicBlock *ND = II->getNormalDest();
+  if (!ND || ND->isEHPad() || ND->getUniquePredecessor() != II->getParent())
+    return false;
+  for (const PHINode &PN : ND->phis()) {
+    for (const Value *Op : PN.operands()) {
+      if (Op == II)
+        return false;
+    }
+  }
+  return true;
+}
 } // namespace
 
 extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
@@ -579,19 +593,21 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       continue;
     }
 
-    SmallVector<CallInst *, 8> Calls;
+    SmallVector<CallBase *, 8> Calls;
     bool BadUse = false;
     for (Use &U : F.uses()) {
-      auto *CI = dyn_cast<CallInst>(U.getUser());
-      if (!CI || !CI->isCallee(&U) || CI->isMustTailCall() ||
-          CI->hasOperandBundles() ||
-          CI->getCallingConv() != F.getCallingConv() ||
-          CI->getFunctionType() != F.getFunctionType() || !CI->getFunction() ||
-          unsafeCaller(*CI->getFunction(), StartupSet)) {
+      auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)) ||
+          !CB->isCallee(&U) ||
+          (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()) ||
+          CB->hasOperandBundles() ||
+          CB->getCallingConv() != F.getCallingConv() ||
+          CB->getFunctionType() != F.getFunctionType() || !CB->getFunction() ||
+          unsafeCaller(*CB->getFunction(), StartupSet)) {
         BadUse = true;
         break;
       }
-      Calls.push_back(CI);
+      Calls.push_back(CB);
     }
     if (BadUse) {
       ++Stats->skipped[UnsupportedUse];
@@ -606,9 +622,10 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     bool HasPack = false;
     unsigned PackIdxA = 0;
     unsigned PackIdxB = 0;
-    // Never splice/clone a `lyra.vm` callee for parameter packing because its
-    // private handler table holds BlockAddress constants bound to `F`.
-    if (EnablePack != 0 && !F.hasFnAttribute("lyra.vm")) {
+    // Never splice/clone a `lyra.vm` or blockaddress-taken callee for parameter
+    // packing because private handler/branch tables bind BlockAddress to `F`.
+    if (EnablePack != 0 && !F.hasFnAttribute("lyra.vm") &&
+        !hasBlockAddressTaken(F)) {
       SmallVector<unsigned, 4> PackCandidates;
       for (Argument &Arg : F.args()) {
         unsigned Idx = Arg.getArgNo();
@@ -621,8 +638,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
             hasBlockedPackParamAttr(PAttrs))
           continue;
         bool CallBlocked = false;
-        for (CallInst *CI : Calls) {
-          if (hasBlockedPackParamAttr(CI->getAttributes().getParamAttrs(Idx))) {
+        for (CallBase *CB : Calls) {
+          if (hasBlockedPackParamAttr(CB->getAttributes().getParamAttrs(Idx))) {
             CallBlocked = true;
             break;
           }
@@ -652,8 +669,8 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       if (hasBlockedParamAttr(FnAttrs.getParamAttrs(Idx)))
         continue;
       bool CallBlocked = false;
-      for (CallInst *CI : Calls) {
-        if (hasBlockedParamAttr(CI->getAttributes().getParamAttrs(Idx))) {
+      for (CallBase *CB : Calls) {
+        if (hasBlockedParamAttr(CB->getAttributes().getParamAttrs(Idx))) {
           CallBlocked = true;
           break;
         }
@@ -667,10 +684,16 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
     if (supportedScalarInt(F.getReturnType()) &&
         !hasBlockedRetAttr(FnAttrs.getRetAttrs())) {
       bool RetBlocked = false;
-      for (CallInst *CI : Calls) {
-        if (hasBlockedRetAttr(CI->getAttributes().getRetAttrs())) {
+      for (CallBase *CB : Calls) {
+        if (hasBlockedRetAttr(CB->getAttributes().getRetAttrs())) {
           RetBlocked = true;
           break;
+        }
+        if (const auto *II = dyn_cast<InvokeInst>(CB)) {
+          if (!invokeNormalDestSafeForReturnDecode(II)) {
+            RetBlocked = true;
+            break;
+          }
         }
       }
       if (!RetBlocked) {
@@ -814,17 +837,17 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       Stats->params_encoded += 2;
       ++Stats->param_pairs_packed;
 
-      for (CallInst *&CI : P.Calls) {
-        IRBuilder<> CallB(CI);
-        Value *Lo64 = MarkArgEnc(CallB.CreateZExt(CI->getArgOperand(LoIdx),
+      for (CallBase *&CB : P.Calls) {
+        IRBuilder<> CallB(CB);
+        Value *Lo64 = MarkArgEnc(CallB.CreateZExt(CB->getArgOperand(LoIdx),
                                                   I64Ty, "lyra.pack.lo64"));
-        Value *Hi64 = MarkArgEnc(CallB.CreateZExt(CI->getArgOperand(HiIdx),
+        Value *Hi64 = MarkArgEnc(CallB.CreateZExt(CB->getArgOperand(HiIdx),
                                                   I64Ty, "lyra.pack.hi64"));
         Value *HiShl = MarkArgEnc(CallB.CreateShl(
             Hi64, ConstantInt::get(I64Ty, Shift), "lyra.pack.hi.shl"));
         Value *Combined =
             MarkArgEnc(CallB.CreateOr(Lo64, HiShl, "lyra.pack.or"));
-        bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
+        bool CanBarCall = canBarrierAt(CB->getFunction(), CB->getParent(),
                                        CanBarrier, WinEntryCache);
         Value *Enc = emitPermEncode(
             CallB, Combined, PackKey, Seed, CanBarCall, nullptr, ArgEncMDKind,
@@ -835,7 +858,7 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
         ++Stats->instructions_added;
 
         SmallVector<Value *, 8> NewArgs;
-        const AttributeList &OldCallAL = CI->getAttributes();
+        const AttributeList &OldCallAL = CB->getAttributes();
         SmallVector<AttributeSet, 8> NewCallParamAttrs;
         for (unsigned I = 0; I != OldF.arg_size(); ++I) {
           if (I == IdxB)
@@ -851,21 +874,34 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
                                         {Attribute::get(C, Attribute::NoUndef)})
                     : AttributeSet());
           } else {
-            NewArgs.push_back(CI->getArgOperand(I));
+            NewArgs.push_back(CB->getArgOperand(I));
             NewCallParamAttrs.push_back(OldCallAL.getParamAttrs(I));
           }
         }
-        CallInst *NewCI = CallB.CreateCall(NewFT, NewF, NewArgs);
-        NewCI->setCallingConv(CI->getCallingConv());
-        NewCI->setTailCallKind(P.EncodeReturn ? CallInst::TCK_None
-                                              : CI->getTailCallKind());
-        NewCI->setAttributes(AttributeList::get(C, OldCallAL.getFnAttrs(),
-                                                OldCallAL.getRetAttrs(),
-                                                NewCallParamAttrs));
-        NewCI->copyMetadata(*CI);
-        CI->replaceAllUsesWith(NewCI);
-        CI->eraseFromParent();
-        CI = NewCI;
+        AttributeList NewCallAL = AttributeList::get(
+            C, OldCallAL.getFnAttrs(), OldCallAL.getRetAttrs(),
+            NewCallParamAttrs);
+        CallBase *NewCB = nullptr;
+        if (auto *II = dyn_cast<InvokeInst>(CB)) {
+          InvokeInst *NewII = CallB.CreateInvoke(
+              NewFT, NewF, II->getNormalDest(), II->getUnwindDest(), NewArgs);
+          NewII->setCallingConv(II->getCallingConv());
+          NewII->setAttributes(NewCallAL);
+          NewII->copyMetadata(*II);
+          NewCB = NewII;
+        } else {
+          auto *CI = cast<CallInst>(CB);
+          CallInst *NewCI = CallB.CreateCall(NewFT, NewF, NewArgs);
+          NewCI->setCallingConv(CI->getCallingConv());
+          NewCI->setTailCallKind(P.EncodeReturn ? CallInst::TCK_None
+                                                : CI->getTailCallKind());
+          NewCI->setAttributes(NewCallAL);
+          NewCI->copyMetadata(*CI);
+          NewCB = NewCI;
+        }
+        CB->replaceAllUsesWith(NewCB);
+        CB->eraseFromParent();
+        CB = NewCB;
         Stats->instructions_added += 4;
       }
 
@@ -935,17 +971,17 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       ++Stats->params_encoded;
     }
 
-    // 2. Encode arguments at every direct call site.
-    for (CallInst *CI : P.Calls) {
-      IRBuilder<> CallB(CI);
-      bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
+    // 2. Encode arguments at every direct call or invoke site.
+    for (CallBase *CB : P.Calls) {
+      IRBuilder<> CallB(CB);
+      bool CanBarCall = canBarrierAt(CB->getFunction(), CB->getParent(),
                                      CanBarrier, WinEntryCache);
       Value *CallSharedZero = nullptr;
       Value *CallAnchorEnc =
-          HasPackedAnchor ? CI->getArgOperand(PackedAnchorIdx) : nullptr;
+          HasPackedAnchor ? CB->getArgOperand(PackedAnchorIdx) : nullptr;
       for (const EncodedParamSpec &Entry : ParamSpecs) {
         unsigned Idx = Entry.Idx;
-        Value *OrigArg = CI->getArgOperand(Idx);
+        Value *OrigArg = CB->getArgOperand(Idx);
         auto *ITy = cast<IntegerType>(OrigArg->getType());
         if (CanBarCall && !CallSharedZero) {
           CallSharedZero = emitOpaqueZero(CallB, ITy, OrigArg, Seed, true,
@@ -971,40 +1007,49 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
           ++Stats->instructions_added;
           CallAnchorEnc = EncVal;
         }
-        CI->setArgOperand(Idx, EncVal);
+        CB->setArgOperand(Idx, EncVal);
       }
     }
 
-    // 3. Decode return value at call sites (before encoding return instructions
-    // so a direct `ret call` encodes the decoded result cleanly).
+    // 3. Decode return value at call/invoke sites (before encoding return
+    // instructions so a direct `ret call` encodes the decoded result cleanly).
     if (P.EncodeReturn) {
       auto *RetTy = cast<IntegerType>(F.getReturnType());
       PermKey RetKey = pickKey(RetTy->getBitWidth(), Seed);
       CrossMixKey RetMixKey =
           HasAnchor ? pickCrossMixKey(RetTy->getBitWidth(), Seed)
                     : CrossMixKey{};
-      for (CallInst *CI : P.Calls) {
-        if (CI->use_empty())
+      for (CallBase *CB : P.Calls) {
+        if (CB->use_empty())
           continue;
-        CI->setTailCallKind(CallInst::TCK_None);
         SmallVector<Use *, 16> OrigUses;
-        for (Use &U : CI->uses())
+        for (Use &U : CB->uses())
           OrigUses.push_back(&U);
-        IRBuilder<> AfterB(CI->getNextNode());
-        bool CanBarCall = canBarrierAt(CI->getFunction(), CI->getParent(),
-                                       CanBarrier, WinEntryCache);
+        BasicBlock *DecodeBB = nullptr;
+        IRBuilder<> AfterB(ModCtx);
+        if (auto *II = dyn_cast<InvokeInst>(CB)) {
+          DecodeBB = II->getNormalDest();
+          AfterB.SetInsertPoint(DecodeBB, DecodeBB->getFirstInsertionPt());
+        } else {
+          auto *CI = cast<CallInst>(CB);
+          CI->setTailCallKind(CallInst::TCK_None);
+          DecodeBB = CI->getParent();
+          AfterB.SetInsertPoint(CI->getNextNode());
+        }
+        bool CanBarCall = canBarrierAt(CB->getFunction(), DecodeBB, CanBarrier,
+                                       WinEntryCache);
         Value *AfterZero =
-            CanBarCall ? emitOpaqueZero(AfterB, RetTy, CI, Seed, true,
+            CanBarCall ? emitOpaqueZero(AfterB, RetTy, CB, Seed, true,
                                         ArgEncMDKind, ArgEncMD,
                                         Stats->instructions_added)
                        : nullptr;
         Value *DecVal = emitPermDecode(
-            AfterB, CI, RetKey, Seed, CanBarCall, AfterZero, ArgEncMDKind,
+            AfterB, CB, RetKey, Seed, CanBarCall, AfterZero, ArgEncMDKind,
             ArgEncMD, Stats->instructions_added, "lyra.ret.dkx.op",
             "lyra.ret.dkx", "lyra.ret.dkm.op", "lyra.ret.dkm", "lyra.ret.dec");
         if (HasAnchor) {
           Value *RetMask = emitCrossMixMask(
-              AfterB, CI->getArgOperand(AnchorIdx), RetTy, RetMixKey, Seed,
+              AfterB, CB->getArgOperand(AnchorIdx), RetTy, RetMixKey, Seed,
               CanBarCall, AfterZero, ArgEncMDKind, ArgEncMD,
               Stats->instructions_added);
           DecVal =

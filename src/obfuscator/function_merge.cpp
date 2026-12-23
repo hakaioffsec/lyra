@@ -8,6 +8,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -96,10 +97,23 @@ Type *slotClassType(LLVMContext &Ctx, unsigned Cls) {
   }
 }
 
+std::string personalityTag(const Function &F) {
+  if (!F.hasPersonalityFn())
+    return "0";
+  const Constant *Pers = F.getPersonalityFn();
+  if (const auto *PF = dyn_cast<Function>(Pers->stripPointerCasts()))
+    return std::string("p:") + PF->getName().str();
+  std::string Out = "c:";
+  raw_string_ostream OS(Out);
+  Pers->printAsOperand(OS, false);
+  return Out;
+}
+
 std::string returnTypeKey(const Function &F) {
   std::string Key;
   raw_string_ostream OS(Key);
-  OS << static_cast<unsigned>(F.getCallingConv()) << ':';
+  OS << static_cast<unsigned>(F.getCallingConv()) << ':' << personalityTag(F)
+     << ':';
   F.getReturnType()->print(OS);
   return Key;
 }
@@ -157,7 +171,7 @@ bool supportedSignature(const Function &F, const DataLayout &DL) {
 bool unsafeBody(const Function &F, unsigned &InstCount) {
   InstCount = 0;
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
-      F.hasSection() || F.hasGC() || F.hasPersonalityFn() || F.isVarArg() ||
+      F.hasSection() || F.hasGC() || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.no_obfuscate") ||
       F.hasFnAttribute("lyra.no_merge") || F.hasFnAttribute("lyra.vm") ||
@@ -176,14 +190,26 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
       F.hasFnAttribute(Attribute::AlwaysInline) ||
       F.hasFnAttribute(Attribute::OptimizeNone) || F.hasFnAttribute("thunk"))
     return true;
+  // Allow Itanium EH (landingpad/invoke/resume with a non-funclet personality),
+  // while keeping Windows MSVC funclet EH fail-closed.
+  if (F.hasPersonalityFn()) {
+    EHPersonality Pers = classifyEHPersonality(F.getPersonalityFn());
+    if (isFuncletEHPersonality(Pers) || Pers == EHPersonality::Unknown)
+      return true;
+  }
   for (const BasicBlock &BB : F) {
-    if (BB.hasAddressTaken() || BB.isEHPad())
+    if (BB.hasAddressTaken())
+      return true;
+    if (BB.isEHPad() && !isa<LandingPadInst>(BB.getFirstNonPHI()))
       return true;
     for (const Instruction &I : BB) {
       ++InstCount;
-      if (isa<IndirectBrInst, InvokeInst, CallBrInst, ResumeInst,
+      if (isa<IndirectBrInst, CallBrInst, CatchPadInst, CleanupPadInst,
               CatchReturnInst, CleanupReturnInst, CatchSwitchInst, VAArgInst>(
               I))
+        return true;
+      if (isa<InvokeInst, LandingPadInst, ResumeInst>(I) &&
+          !F.hasPersonalityFn())
         return true;
       if (const auto *A = dyn_cast<AllocaInst>(&I)) {
         if (!A->isStaticAlloca() || A->isUsedWithInAlloca() ||
@@ -238,18 +264,20 @@ Reason checkCallUses(const Function &F,
                      const SmallPtrSetImpl<const Value *> &StartupExcluded) {
   unsigned CallCount = 0;
   for (const Use &U : F.uses()) {
-    const auto *CI = dyn_cast<CallInst>(U.getUser());
-    if (!CI || !CI->isCallee(&U) || CI->getCalledFunction() != &F ||
-        CI->getFunctionType() != F.getFunctionType() ||
-        CI->getCallingConv() != F.getCallingConv() || CI->isMustTailCall() ||
-        CI->hasOperandBundles() || CI->isConvergent() ||
-        CI->hasFnAttr(Attribute::ReturnsTwice) ||
-        CI->hasFnAttr(Attribute::NoDuplicate) ||
-        CI->getMetadata(LLVMContext::MD_callees) ||
-        CI->getMetadata(LLVMContext::MD_prof) ||
-        CI->getMetadata(LLVMContext::MD_callee_type))
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)) ||
+        !CB->isCallee(&U) || CB->getCalledFunction() != &F ||
+        CB->getFunctionType() != F.getFunctionType() ||
+        CB->getCallingConv() != F.getCallingConv() ||
+        (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()) ||
+        CB->hasOperandBundles() || CB->isConvergent() ||
+        CB->hasFnAttr(Attribute::ReturnsTwice) ||
+        CB->hasFnAttr(Attribute::NoDuplicate) ||
+        CB->getMetadata(LLVMContext::MD_callees) ||
+        CB->getMetadata(LLVMContext::MD_prof) ||
+        CB->getMetadata(LLVMContext::MD_callee_type))
       return UnsupportedUse;
-    const Function *Caller = CI->getFunction();
+    const Function *Caller = CB->getFunction();
     if (!Caller || ExcludedCallers.contains(Caller) ||
         StartupExcluded.contains(Caller) ||
         Caller->hasFnAttribute("lyra.no_obfuscate") ||
@@ -258,10 +286,10 @@ Reason checkCallUses(const Function &F,
         Caller->hasFnAttribute("lyra.runtime") || Caller->hasComdat() ||
         (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
       return UnsupportedUse;
-    const AttributeList &CAL = CI->getAttributes();
+    const AttributeList &CAL = CB->getAttributes();
     if (hasAbiParamAttr(CAL.getRetAttrs()))
       return UnsupportedUse;
-    for (unsigned I = 0; I != CI->arg_size(); ++I)
+    for (unsigned I = 0; I != CB->arg_size(); ++I)
       if (hasAbiParamAttr(CAL.getParamAttrs(I)))
         return UnsupportedUse;
     ++CallCount;
@@ -272,7 +300,8 @@ Reason checkCallUses(const Function &F,
 std::string signatureKey(const Function &F) {
   std::string Key;
   raw_string_ostream OS(Key);
-  OS << static_cast<unsigned>(F.getCallingConv()) << ':';
+  OS << static_cast<unsigned>(F.getCallingConv()) << ':' << personalityTag(F)
+     << ':';
   F.getFunctionType()->print(OS);
   return Key;
 }
@@ -453,10 +482,12 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
   // matching calling convention and compatible return types (same return type,
   // or void paired with one non-void return type) within kMaxMergedParams.
   if (EnableHeterogeneous != 0 && !Orphans.empty()) {
-    std::map<unsigned, std::map<std::string, std::vector<Candidate>>> ByCCRet;
+    std::map<std::pair<unsigned, std::string>,
+             std::map<std::string, std::vector<Candidate>>>
+        ByCCRet;
     for (const Candidate &C : Orphans) {
       unsigned CC = static_cast<unsigned>(C.Fn->getCallingConv());
-      ByCCRet[CC][returnTypeKey(*C.Fn)].push_back(C);
+      ByCCRet[{CC, personalityTag(*C.Fn)}][returnTypeKey(*C.Fn)].push_back(C);
     }
 
     auto unionSlotTotal = [](const std::vector<Candidate> &Members,
@@ -481,8 +512,9 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       return Sum;
     };
 
-    for (auto &[CC, RetBuckets] : ByCCRet) {
-      std::string VoidKey = std::to_string(CC) + ":void";
+    for (auto &[CCPers, RetBuckets] : ByCCRet) {
+      std::string VoidKey =
+          std::to_string(CCPers.first) + ":" + CCPers.second + ":void";
       auto VoidIt = RetBuckets.find(VoidKey);
       // Pair single non-void orphans with available void orphans of the same CC.
       if (VoidIt != RetBuckets.end() && !VoidIt->second.empty()) {
@@ -601,6 +633,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
         MergedFT, GlobalValue::InternalLinkage,
         "lyra.merged." + std::to_string(GIdx), M);
     Merged->setCallingConv(Proto->getCallingConv());
+    if (Proto->hasPersonalityFn())
+      Merged->setPersonalityFn(Proto->getPersonalityFn());
     Merged->getArg(0)->setName("lyra.merge.sel");
 
     BasicBlock *EntryBB = BasicBlock::Create(Ctx, "lyra.merge.entry", Merged);
@@ -621,7 +655,13 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     bool CloneOk = true;
     for (size_t MIdx = 0; MIdx < G.Members.size(); ++MIdx) {
       Function *Member = G.Members[MIdx].Fn;
-      AllNoUnwind &= Member->doesNotThrow();
+      if (Member->hasPersonalityFn() != Proto->hasPersonalityFn() ||
+          (Member->hasPersonalityFn() &&
+           Member->getPersonalityFn() != Proto->getPersonalityFn())) {
+        CloneOk = false;
+        break;
+      }
+      AllNoUnwind &= Member->doesNotThrow() && !Member->hasPersonalityFn();
       uint32_t Tag = nextUniqueTag(Seed, Tags);
 
       ValueToValueMapTy VMap;
@@ -685,6 +725,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     // merged dispatcher before verifying.
     Merged->setAttributes(AttributeList());
     Merged->setCallingConv(Proto->getCallingConv());
+    if (Proto->hasPersonalityFn())
+      Merged->setPersonalityFn(Proto->getPersonalityFn());
     Merged->addFnAttr(Attribute::NoInline);
     Merged->addFnAttr("lyra.merge");
     if (G.Heterogeneous)
@@ -706,32 +748,39 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     for (size_t MIdx = 0; MIdx < G.Members.size(); ++MIdx) {
       Function *Member = G.Members[MIdx].Fn;
       uint32_t Tag = Tags[MIdx];
-      SmallVector<CallInst *, 16> Calls;
+      SmallVector<CallBase *, 16> Calls;
       for (User *U : Member->users()) {
-        auto *CI = dyn_cast<CallInst>(U);
-        if (!CI || CI->getCalledFunction() != Member)
+        auto *CB = dyn_cast<CallBase>(U);
+        if (!CB || (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)) ||
+            CB->getCalledFunction() != Member)
           return -1;
-        if (!GroupSet.contains(CI->getFunction()))
-          Calls.push_back(CI);
+        if (!GroupSet.contains(CB->getFunction()))
+          Calls.push_back(CB);
       }
-      for (CallInst *CI : Calls) {
-        IRBuilder<> CB(CI);
+      for (CallBase *Call : Calls) {
+        IRBuilder<> B(Call);
         SmallVector<Value *, 10> Args(MergedFT->getNumParams(), nullptr);
         Args[0] = ConstantInt::get(I32Ty, Tag);
         for (unsigned S = 1; S != MergedFT->getNumParams(); ++S)
           Args[S] = Constant::getNullValue(MergedFT->getParamType(S));
-        for (unsigned AIdx = 0; AIdx != CI->arg_size(); ++AIdx)
-          Args[MemberArgSlots[MIdx][AIdx]] = CI->getArgOperand(AIdx);
-        CallInst *NewCI = CB.CreateCall(MergedFT, Merged, Args);
-        NewCI->setCallingConv(CI->getCallingConv());
-        NewCI->setDebugLoc(CI->getDebugLoc());
-        if (AllNoUnwind && CI->doesNotThrow())
-          NewCI->setDoesNotThrow();
-        if (!CI->getType()->isVoidTy()) {
-          NewCI->takeName(CI);
-          CI->replaceAllUsesWith(NewCI);
+        for (unsigned AIdx = 0; AIdx != Call->arg_size(); ++AIdx)
+          Args[MemberArgSlots[MIdx][AIdx]] = Call->getArgOperand(AIdx);
+        CallBase *NewCall = nullptr;
+        if (auto *II = dyn_cast<InvokeInst>(Call)) {
+          NewCall = B.CreateInvoke(MergedFT, Merged, II->getNormalDest(),
+                                   II->getUnwindDest(), Args);
+        } else {
+          NewCall = B.CreateCall(MergedFT, Merged, Args);
         }
-        CI->eraseFromParent();
+        NewCall->setCallingConv(Call->getCallingConv());
+        NewCall->setDebugLoc(Call->getDebugLoc());
+        if (AllNoUnwind && Call->doesNotThrow())
+          NewCall->setDoesNotThrow();
+        if (!Call->getType()->isVoidTy()) {
+          NewCall->takeName(Call);
+          Call->replaceAllUsesWith(NewCall);
+        }
+        Call->eraseFromParent();
         ++CallsRewritten;
       }
     }

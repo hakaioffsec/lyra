@@ -386,8 +386,8 @@ mod tests {
                 ret i64 %out
             }
 
-            ; Actual EH instructions (invoke/landingpad) must stay fail-closed.
-            define internal i64 @eh_blocked(i32 noundef %a) personality ptr @rust_eh_personality {
+            ; Itanium EH callee (invoke/landingpad/resume) is eligible for arg-encode.
+            define internal i64 @eh_callee(i32 noundef %a) personality ptr @rust_eh_personality {
             entry:
                 invoke void @may_throw() to label %ok unwind label %lpad
             ok:
@@ -416,7 +416,7 @@ mod tests {
 
             define i64 @eh_caller(i32 noundef %a) {
             entry:
-                %r = call i64 @eh_blocked(i32 noundef %a)
+                %r = call i64 @eh_callee(i32 noundef %a)
                 ret i64 %r
             }
         "#;
@@ -432,8 +432,8 @@ mod tests {
             let mut stats = ArgEncodeStats::default();
             let status = unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), seed, 1, &mut stats) };
             assert_eq!(status, 0);
-            // Both local_helper (called by lyra.vm) and vm_callee (a lyra.vm callee) are encoded.
-            assert_eq!(stats.functions_encoded, 2);
+            // local_helper, vm_callee, and Itanium eh_callee are all encoded.
+            assert_eq!(stats.functions_encoded, 3);
             // Only local_helper is packed; vm_callee must NOT be spliced/packed because of blockaddress.
             assert_eq!(stats.param_pairs_packed, 1);
             assert_eq!(obf.get_function("local_helper").unwrap().count_params(), 1);
@@ -491,7 +491,7 @@ mod tests {
                 0,
                 "{triple_str}"
             );
-            assert_eq!(stats.functions_encoded, 2, "{triple_str}");
+            assert_eq!(stats.functions_encoded, 3, "{triple_str}");
             assert!(obf.verify().is_ok(), "{triple_str}");
             let obj = tm.write_to_memory_buffer(&obf, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
@@ -729,5 +729,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tier66_itanium_eh_arg_encode_pack_and_invoke_callers_with_msvc_fail_closed() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let context = Context::create();
+        let ir = r#"
+            declare i32 @rust_eh_personality(...)
+            declare void @may_throw(i32 noundef)
+
+            ; Itanium EH callee with 2 narrow noundef params (packed) + i64 return,
+            ; called via both `call` and `invoke` (unique-pred normal dest).
+            define internal i64 @eh_pack_callee(i32 noundef %a, i32 noundef %b) personality ptr @rust_eh_personality {
+            entry:
+                invoke void @may_throw(i32 noundef %a) to label %ok unwind label %lpad
+            ok:
+                %a64 = zext i32 %a to i64
+                %b64 = zext i32 %b to i64
+                %m = mul i64 %a64, 1315423911
+                %x = xor i64 %m, %b64
+                ret i64 %x
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+
+            ; Itanium EH callee whose invoke caller has a critical multi-pred normal dest:
+            ; params still pack/encode while return encoding safely skips.
+            define internal i64 @eh_crit_callee(i32 noundef %a, i32 noundef %b) personality ptr @rust_eh_personality {
+            entry:
+                invoke void @may_throw(i32 noundef %a) to label %ok unwind label %lpad
+            ok:
+                %s = add i32 %a, %b
+                %z = zext i32 %s to i64
+                ret i64 %z
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+
+            define i64 @invoke_driver(i32 noundef %a, i32 noundef %b, i1 %flag) personality ptr @rust_eh_personality {
+            entry:
+                %c = call i64 @eh_pack_callee(i32 noundef %a, i32 noundef %b)
+                %inv = invoke i64 @eh_pack_callee(i32 noundef %b, i32 noundef %a)
+                    to label %norm unwind label %lpad
+            norm:
+                %sum = add i64 %c, %inv
+                br i1 %flag, label %do_crit, label %merge
+            do_crit:
+                %crit = invoke i64 @eh_crit_callee(i32 noundef %a, i32 noundef %b)
+                    to label %merge unwind label %lpad
+            merge:
+                %out = phi i64 [ %sum, %norm ], [ %crit, %do_crit ]
+                ret i64 %out
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        let mut stats = ArgEncodeStats::default();
+        assert_eq!(
+            unsafe { lyra_arg_encode_module(obf.as_mut_ptr(), 42, 1, &mut stats) },
+            0
+        );
+        assert_eq!(stats.functions_encoded, 2);
+        assert_eq!(stats.param_pairs_packed, 2);
+        // Only eh_pack_callee encodes its return; eh_crit_callee skips return encoding due to multi-pred normal dest.
+        assert_eq!(stats.returns_encoded, 1);
+        assert_eq!(stats.calls_rewritten, 3);
+        assert_eq!(
+            obf.get_function("eh_pack_callee").unwrap().count_params(),
+            1
+        );
+        assert_eq!(
+            obf.get_function("eh_crit_callee").unwrap().count_params(),
+            1
+        );
+        let text = obf.print_to_string().to_string();
+        assert!(text.contains("invoke i64 @eh_pack_callee(i64"), "{text}");
+        assert!(text.contains("invoke i64 @eh_crit_callee(i64"), "{text}");
+        assert!(text.contains("lyra.ret.dec"), "{text}");
+        obf.verify().unwrap();
+
+        // Windows MSVC funclet EH callee must remain fail-closed and lower cleanly to COFF.
+        let msvc_ir = r#"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            target triple = "x86_64-pc-windows-msvc"
+
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw()
+
+            define internal i64 @msvc_eh_callee(i32 noundef %a, i32 noundef %b) personality ptr @__CxxFrameHandler3 {
+            entry:
+                invoke void @may_throw() to label %ok unwind label %ehcleanup
+            ok:
+                %s = add i32 %a, %b
+                %z = zext i32 %s to i64
+                ret i64 %z
+            ehcleanup:
+                %cp = cleanuppad within none []
+                cleanupret from %cp unwind to caller
+            }
+
+            define i64 @caller(i32 noundef %a, i32 noundef %b) {
+            entry:
+                %r = call i64 @msvc_eh_callee(i32 noundef %a, i32 noundef %b)
+                ret i64 %r
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        let mmod = parse(&context, msvc_ir);
+        let mut mstats = ArgEncodeStats::default();
+        assert_eq!(
+            unsafe { lyra_arg_encode_module(mmod.as_mut_ptr(), 42, 1, &mut mstats) },
+            0
+        );
+        assert_eq!(mstats.functions_encoded, 0);
+        mmod.verify().unwrap();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        let obj = tm.write_to_memory_buffer(&mmod, FileType::Object).unwrap();
+        assert!(!obj.as_slice().is_empty());
     }
 }
