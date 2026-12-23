@@ -15,6 +15,7 @@ use clap::Parser;
 use rand::RngExt;
 use serde::Serialize;
 
+use crate::clang;
 use crate::ir::{self, PassOptions};
 
 const PROFILE_FILE_NAME: &str = ".lyra-cmake-profile.json";
@@ -57,6 +58,10 @@ struct CmakeArgs {
     /// Retain intermediate IR and compiler outputs in private temp directories.
     #[arg(long)]
     keep_temps: bool,
+    /// Enable full-LTO bitcode compilation (-flto=full) and qualified prepared LLD linking
+    /// (requires a `--with-lld` prepared SDK).
+    #[arg(long)]
+    full_lto: bool,
     /// Override C compiler name inside the prepared SDK bin directory (default: clang / clang-cl.exe).
     #[arg(long, value_name = "NAME")]
     c_compiler: Option<String>,
@@ -105,7 +110,21 @@ fn to_cmake_path(path: &Path) -> Result<String> {
     })
 }
 
-fn resolve_sdk_bin() -> Result<PathBuf> {
+fn cmake_flag_arg(prefix: &str, path: &Path) -> Result<String> {
+    let clean = to_cmake_path(path)?;
+    ensure!(
+        !clean.contains('"') && !clean.contains('\''),
+        "CMake flag path cannot contain quotes: {clean}"
+    );
+    let combined = format!("{prefix}{clean}");
+    if combined.chars().any(char::is_whitespace) {
+        Ok(format!("\"{combined}\""))
+    } else {
+        Ok(combined)
+    }
+}
+
+fn resolve_sdk_bin(require_full_lto: bool) -> Result<PathBuf> {
     let raw = std::env::var_os("LYRA_LLVM_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LLVM_SYS_231_PREFIX").map(|p| PathBuf::from(p).join("bin")))
@@ -114,16 +133,32 @@ fn resolve_sdk_bin() -> Result<PathBuf> {
         )?;
     let bin = dunce::canonicalize(&raw)
         .with_context(|| format!("resolve LLVM SDK bin directory {}", raw.display()))?;
-    let receipt = bin
+    let prefix = bin
         .parent()
-        .context("LLVM SDK bin directory has no parent prefix")?
-        .join(".lyra-llvm-sdk.json");
-    ensure!(
-        receipt.is_file(),
-        "prepared LLVM 23.1.6 SDK receipt not found at {}; prepare an SDK with scripts/build_llvm.py",
-        receipt.display()
-    );
+        .context("LLVM SDK bin directory has no parent prefix")?;
+    let receipt_path = prefix.join(".lyra-llvm-sdk.json");
+    let receipt_bytes = fs::read(&receipt_path).with_context(|| {
+        format!(
+            "prepared LLVM 23.1.6 SDK receipt not found at {}; prepare an SDK with scripts/build_llvm.py",
+            receipt_path.display()
+        )
+    })?;
+    let receipt = clang::parse_sdk_receipt(&receipt_bytes).context("parse SDK receipt")?;
+    clang::validate_sdk_receipt(&receipt)?;
+    if require_full_lto {
+        clang::validate_full_lto_receipt(prefix, &receipt)?;
+    }
     Ok(bin)
+}
+
+fn resolve_sdk_tool(sdk_bin: &Path, stem: &str) -> Result<PathBuf> {
+    let path = sdk_bin.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+    ensure!(
+        path.is_file(),
+        "prepared SDK tool not found: {}",
+        path.display()
+    );
+    Ok(path)
 }
 
 fn resolve_sdk_compiler(
@@ -161,10 +196,14 @@ fn build_launcher(
     strip_debug: bool,
     keep_temps: bool,
     linker_mode: bool,
+    full_lto_link: bool,
 ) -> Result<String> {
     let mut parts = vec![to_cmake_path(lyra_exe)?, "cc".to_owned()];
     if linker_mode {
         parts.push("--linker".to_owned());
+    }
+    if full_lto_link {
+        parts.push("--full-lto-link".to_owned());
     }
     if strip_debug {
         parts.push("--strip-debug".to_owned());
@@ -257,11 +296,59 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let profile_path = build_dir.join(PROFILE_FILE_NAME);
     args.passes.protect_profile(&profile_path)?;
 
-    let sdk_bin = resolve_sdk_bin()?;
+    let sdk_bin = resolve_sdk_bin(args.full_lto)?;
     let default_c = if cfg!(windows) { "clang-cl" } else { "clang" };
     let default_cxx = if cfg!(windows) { "clang-cl" } else { "clang++" };
     let c_compiler = resolve_sdk_compiler(&sdk_bin, args.c_compiler.as_deref(), default_c)?;
     let cxx_compiler = resolve_sdk_compiler(&sdk_bin, args.cxx_compiler.as_deref(), default_cxx)?;
+    let is_msvc_cl = c_compiler
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("clang-cl"));
+
+    struct FullLtoCmakeConfig {
+        compile_flag: String,
+        ar: PathBuf,
+        ranlib: Option<PathBuf>,
+        linker: Option<PathBuf>,
+        link_flags: Option<String>,
+    }
+    let lto_config = if args.full_lto {
+        if is_msvc_cl {
+            Some(FullLtoCmakeConfig {
+                compile_flag: "/clang:-flto=full".to_owned(),
+                ar: resolve_sdk_tool(&sdk_bin, "llvm-lib")?,
+                ranlib: None,
+                linker: Some(resolve_sdk_tool(&sdk_bin, "lld-link")?),
+                link_flags: None,
+            })
+        } else {
+            let link_flags = if cfg!(target_os = "macos") {
+                let lld = resolve_sdk_tool(&sdk_bin, "ld64.lld")?;
+                format!(
+                    "-flto=full -fuse-ld=lld {}",
+                    cmake_flag_arg("--ld-path=", &lld)?
+                )
+            } else if cfg!(windows) {
+                "-flto=full -fuse-ld=lld".to_owned()
+            } else {
+                let lld = resolve_sdk_tool(&sdk_bin, "ld.lld")?;
+                format!(
+                    "-flto=full -fuse-ld=lld {}",
+                    cmake_flag_arg("--ld-path=", &lld)?
+                )
+            };
+            Some(FullLtoCmakeConfig {
+                compile_flag: "-flto=full".to_owned(),
+                ar: resolve_sdk_tool(&sdk_bin, "llvm-ar")?,
+                ranlib: Some(resolve_sdk_tool(&sdk_bin, "llvm-ranlib")?),
+                linker: None,
+                link_flags: Some(link_flags),
+            })
+        }
+    } else {
+        None
+    };
 
     let lyra_exe =
         dunce::canonicalize(std::env::current_exe().context("resolve current lyra executable")?)
@@ -283,6 +370,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         args.strip_debug,
         args.keep_temps,
         false,
+        false,
     )?;
 
     let generator = match &args.generator {
@@ -294,6 +382,9 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let pass_names = args.passes.enabled_pass_names();
     println!("[*] CMake source : {}", source_dir.display());
     println!("[*] CMake build  : {}", build_dir.display());
+    if args.full_lto {
+        println!("[*] LTO          : full (-flto=full + prepared LLD)");
+    }
     println!(
         "[*] Seed         : {}{}",
         seed,
@@ -335,22 +426,34 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         .arg(format!("-DCMAKE_C_COMPILER_LAUNCHER={launcher}"))
         .arg(format!("-DCMAKE_CXX_COMPILER_LAUNCHER={launcher}"));
 
-    if args.passes.import_obfuscate {
-        let is_msvc_cl = c_compiler
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("clang-cl"));
-        let linker_launcher = if is_msvc_cl {
-            build_launcher(
-                &lyra_exe,
-                &profile_path,
-                args.strip_debug,
-                args.keep_temps,
-                true,
-            )?
-        } else {
-            launcher.clone()
-        };
+    if let Some(lto) = &lto_config {
+        configure
+            .arg(format!("-DCMAKE_C_FLAGS_INIT={}", lto.compile_flag))
+            .arg(format!("-DCMAKE_CXX_FLAGS_INIT={}", lto.compile_flag))
+            .arg(format!("-DCMAKE_AR={}", to_cmake_path(&lto.ar)?));
+        if let Some(ranlib) = &lto.ranlib {
+            configure.arg(format!("-DCMAKE_RANLIB={}", to_cmake_path(ranlib)?));
+        }
+        if let Some(linker) = &lto.linker {
+            configure.arg(format!("-DCMAKE_LINKER={}", to_cmake_path(linker)?));
+        }
+        if let Some(link_flags) = &lto.link_flags {
+            configure
+                .arg(format!("-DCMAKE_EXE_LINKER_FLAGS_INIT={link_flags}"))
+                .arg(format!("-DCMAKE_SHARED_LINKER_FLAGS_INIT={link_flags}"))
+                .arg(format!("-DCMAKE_MODULE_LINKER_FLAGS_INIT={link_flags}"));
+        }
+    }
+
+    if args.passes.import_obfuscate || args.full_lto {
+        let linker_launcher = build_launcher(
+            &lyra_exe,
+            &profile_path,
+            args.strip_debug,
+            args.keep_temps,
+            is_msvc_cl,
+            args.full_lto,
+        )?;
         configure
             .arg(format!("-DCMAKE_C_LINKER_LAUNCHER={linker_launcher}"))
             .arg(format!("-DCMAKE_CXX_LINKER_LAUNCHER={linker_launcher}"));
@@ -483,11 +586,65 @@ mod tests {
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
             launcher,
             "/opt/lyra/bin/lyra;cc;--strip-debug;--profile;/tmp/build/.lyra-cmake-profile.json;--"
         );
+
+        // Full-LTO linker launchers carry --full-lto-link (and --linker for clang-cl),
+        // while compiler launchers omit --full-lto-link so -c compilations remain valid.
+        let unix_lto_linker = build_launcher(
+            Path::new("/opt/lyra/bin/lyra"),
+            Path::new("/tmp/build/.lyra-cmake-profile.json"),
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            unix_lto_linker,
+            "/opt/lyra/bin/lyra;cc;--full-lto-link;--keep-temps;--profile;/tmp/build/.lyra-cmake-profile.json;--"
+        );
+        let msvc_lto_linker = build_launcher(
+            Path::new("/opt/lyra/bin/lyra"),
+            Path::new("/tmp/build/.lyra-cmake-profile.json"),
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            msvc_lto_linker,
+            "/opt/lyra/bin/lyra;cc;--linker;--full-lto-link;--profile;/tmp/build/.lyra-cmake-profile.json;--"
+        );
+        assert_eq!(
+            cmake_flag_arg("--ld-path=", Path::new("/opt/sdk/bin/ld.lld")).unwrap(),
+            "--ld-path=/opt/sdk/bin/ld.lld"
+        );
+        assert_eq!(
+            cmake_flag_arg("--ld-path=", Path::new("/opt/my sdk/bin/ld64.lld")).unwrap(),
+            "\"--ld-path=/opt/my sdk/bin/ld64.lld\""
+        );
+        assert!(cmake_flag_arg("--ld-path=", Path::new("/opt/bad\"sdk/ld.lld")).is_err());
+
+        let parsed = CmakeArgs::try_parse_from([
+            "lyra cmake",
+            "-S",
+            "src",
+            "-B",
+            "build",
+            "--preset",
+            "balanced-vm",
+            "--full-lto",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        assert!(parsed.full_lto);
     }
 }

@@ -109,12 +109,15 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn owned_file(prefix: &Path, relative: &str) -> Result<PathBuf> {
-    let path = prefix
+    let canonical_prefix = prefix
+        .canonicalize()
+        .with_context(|| format!("resolve prepared SDK prefix {}", prefix.display()))?;
+    let path = canonical_prefix
         .join(relative)
         .canonicalize()
         .with_context(|| format!("resolve full-LTO SDK tool {relative}"))?;
     ensure!(
-        path.starts_with(prefix) && path.is_file(),
+        path.starts_with(&canonical_prefix) && path.is_file(),
         "full-LTO SDK file must be owned by its prepared prefix: {relative}"
     );
     Ok(path)
@@ -391,6 +394,8 @@ mod tests {
         let prefix = work.path().canonicalize().unwrap();
         let receipt = prepared(&prefix);
         let qualified = Receipt::validate(&prefix, &receipt).unwrap();
+        let simplified = dunce::canonicalize(&prefix).unwrap();
+        assert!(Receipt::validate(&simplified, &receipt).is_ok());
         let selected = prefix.join(receipt["lto"]["flavors"]["elf"].as_str().unwrap());
         assert_eq!(qualified.validate_linker(&selected).unwrap(), selected);
         let outside = WorkDir::create(&std::env::temp_dir(), false).unwrap();
@@ -413,6 +418,8 @@ mod tests {
         let prefix = work.path().canonicalize().unwrap();
         let receipt = prepared(&prefix);
         let qualified = Receipt::validate(&prefix, &receipt).unwrap();
+        let simplified = dunce::canonicalize(&prefix).unwrap();
+        assert!(Receipt::validate(&simplified, &receipt).is_ok());
         for name in ["lld-link", "ld.lld", "ld64.lld"] {
             let planned = prefix.join("bin").join(name);
             let executable = prefix.join("bin").join(format!("{name}.exe"));

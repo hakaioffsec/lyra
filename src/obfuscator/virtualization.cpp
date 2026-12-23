@@ -110,7 +110,11 @@ constexpr unsigned MaxInstructionsOpaque = 512;
 constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
+constexpr unsigned MaxBlocksLegacy = 32;
+constexpr unsigned MaxBlocksOpaque = 64;
 constexpr unsigned MaxSwitchCases = 16;
+constexpr unsigned MaxSplitSwitchCases = 64;
+constexpr unsigned MaxDemotedMsvcCaptures = 16;
 constexpr unsigned MaxSuperinstructions = 16;
 constexpr unsigned MaxSuperinstructionsOpaque = 96;
 constexpr unsigned MaxSuperinstructionHandlers = 8;
@@ -169,8 +173,9 @@ bool safeSmallFixedVectorType(Type *T, const DataLayout &DL) {
   if (!safeSmallVectorElemType(ElemTy))
     return false;
   unsigned N = VTy->getNumElements();
-  unsigned MaxLanes =
-      (ElemTy->isIntegerTy(8) || ElemTy->isIntegerTy(16)) ? 8u : 4u;
+  unsigned MaxLanes = ElemTy->isIntegerTy(8)    ? 16u
+                      : ElemTy->isIntegerTy(16) ? 8u
+                                                : 4u;
   if (N < 2 || N > MaxLanes)
     return false;
   uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
@@ -810,18 +815,321 @@ void collectMsvcNonEntryBlocks(const Function &F,
   }
 }
 
-bool unsafeFunction(const Function &F, bool AllowOpaqueDispatch = false) {
+// Collects MSVC EH funclet blocks (catchswitch blocks plus regions reachable
+// from cleanuppad/catchpad before cleanupret/catchret/unreachable) so
+// pre-normalization can spill dominating entry-color SSA values read inside
+// funclets into static entry allocas.
+bool collectMsvcFuncletBlocksRaw(
+    const Function &F, SmallPtrSetImpl<const BasicBlock *> &NonEntrySet) {
+  constexpr unsigned MaxFuncletBlocks = 64;
+  bool HasMsvc = false;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<LandingPadInst, ResumeInst>(&I))
+        return false;
+      if (isa<CleanupPadInst, CatchPadInst, CatchSwitchInst>(&I))
+        HasMsvc = true;
+    }
+  }
+  if (!HasMsvc)
+    return false;
+  SmallVector<const BasicBlock *, 32> Work;
+  for (const BasicBlock &BB : F) {
+    if (!BB.isEHPad() || &BB == &F.getEntryBlock())
+      continue;
+    const Instruction *First = &*BB.getFirstNonPHIIt();
+    if (isa<CatchSwitchInst>(First)) {
+      if (NonEntrySet.insert(&BB).second &&
+          NonEntrySet.size() > MaxFuncletBlocks)
+        return false;
+    } else if (isa<CleanupPadInst, CatchPadInst>(First)) {
+      if (NonEntrySet.insert(&BB).second) {
+        if (NonEntrySet.size() > MaxFuncletBlocks)
+          return false;
+        Work.push_back(&BB);
+      }
+    }
+  }
+  while (!Work.empty()) {
+    const BasicBlock *Cur = Work.pop_back_val();
+    const Instruction *Term = Cur->getTerminator();
+    if (!Term)
+      return false;
+    if (isa<UncondBrInst, CondBrInst, SwitchInst>(Term)) {
+      for (const BasicBlock *Succ : successors(Cur)) {
+        if (Succ == &F.getEntryBlock() || Succ->isEHPad())
+          continue;
+        if (NonEntrySet.insert(Succ).second) {
+          if (NonEntrySet.size() > MaxFuncletBlocks)
+            return false;
+          Work.push_back(Succ);
+        }
+      }
+    }
+  }
+  return !NonEntrySet.empty();
+}
+
+bool isDemotableMsvcOuterDef(const Instruction *DefI, const Function &F,
+                             const SmallPtrSetImpl<const BasicBlock *> &NonEntry) {
+  if (!DefI || NonEntry.contains(DefI->getParent()))
+    return false;
+  if (isa<AllocaInst>(DefI) || DefI->isEHPad() ||
+      DefI->getType()->isVoidTy() || DefI->getType()->isTokenTy())
+    return false;
+  if (!safeType(DefI->getType(), /*AllowFP=*/true))
+    return false;
+  if (const auto *Inv = dyn_cast<InvokeInst>(DefI)) {
+    const BasicBlock *Norm = Inv->getNormalDest();
+    return Norm && !NonEntry.contains(Norm) &&
+           Norm->getSinglePredecessor() == Inv->getParent();
+  }
+  if (DefI->isTerminator())
+    return false;
+  (void)F;
+  return true;
+}
+
+bool hasDemotableMsvcFuncletCaptures(const Function &F) {
+  if (!F.hasPersonalityFn())
+    return false;
+  SmallPtrSet<const BasicBlock *, 32> NonEntry;
+  if (!collectMsvcFuncletBlocksRaw(F, NonEntry))
+    return false;
+  SmallPtrSet<const Instruction *, 16> Captures;
+  auto InspectVal = [&](const Value *V) -> bool {
+    const auto *DefI = dyn_cast<Instruction>(V);
+    if (!DefI || NonEntry.contains(DefI->getParent()))
+      return true;
+    if (const auto *AI = dyn_cast<AllocaInst>(DefI);
+        AI && AI->isStaticAlloca() && AI->getParent() == &F.getEntryBlock())
+      return true;
+    if (!isDemotableMsvcOuterDef(DefI, F, NonEntry))
+      return false;
+    Captures.insert(DefI);
+    return Captures.size() <= MaxDemotedMsvcCaptures;
+  };
+  for (const BasicBlock *BB : NonEntry) {
+    for (const Instruction &I : *BB) {
+      if (isa<CatchSwitchInst, CatchPadInst, CleanupPadInst, CleanupReturnInst,
+              CatchReturnInst>(&I))
+        continue;
+      if (const auto *PN = dyn_cast<PHINode>(&I)) {
+        for (unsigned K = 0; K != PN->getNumIncomingValues(); ++K) {
+          if (!NonEntry.contains(PN->getIncomingBlock(K)))
+            return false;
+          if (!InspectVal(PN->getIncomingValue(K)))
+            return false;
+        }
+        continue;
+      }
+      if (!I.isTerminator()) {
+        for (const Use &U : I.operands()) {
+          if (!InspectVal(U.get()))
+            return false;
+        }
+      } else if (const auto *Br = dyn_cast<CondBrInst>(&I)) {
+        if (!InspectVal(Br->getCondition()))
+          return false;
+      } else if (const auto *Sw = dyn_cast<SwitchInst>(&I)) {
+        if (!InspectVal(Sw->getCondition()))
+          return false;
+      }
+    }
+    if (const auto *CR = dyn_cast<CatchReturnInst>(BB->getTerminator())) {
+      const BasicBlock *Dest = CR->getSuccessor();
+      if (Dest && !NonEntry.contains(Dest)) {
+        for (const PHINode &PN : Dest->phis()) {
+          for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K) {
+            if (PN.getIncomingBlock(K) == BB &&
+                !InspectVal(PN.getIncomingValue(K)))
+              return false;
+          }
+        }
+      }
+    }
+  }
+  return !Captures.empty();
+}
+
+// Pre-demote dominating entry-color SSA instructions captured inside MSVC
+// cleanup/catch funclets (or catchret destination PHIs) into static entry
+// allocas on temporary WorkF so WinEHPrepare and VM planning stay 100% sound.
+bool demoteMsvcFuncletCaptures(Function &WorkF) {
+  SmallPtrSet<const BasicBlock *, 32> NonEntry;
+  if (!collectMsvcFuncletBlocksRaw(WorkF, NonEntry))
+    return false;
+  DominatorTree DT(WorkF);
+
+  struct InstUseSite {
+    Instruction *UserI;
+    unsigned OpIdx;
+    Instruction *DefI;
+  };
+  struct PhiUseSite {
+    PHINode *Phi;
+    unsigned InIdx;
+    Instruction *ReloadBefore;
+    Instruction *DefI;
+  };
+  SmallVector<Instruction *, 16> DistinctDefs;
+  SmallPtrSet<Instruction *, 16> DistinctDefSet;
+  SmallVector<InstUseSite, 32> InstUses;
+  SmallVector<PhiUseSite, 16> PhiUses;
+
+  auto RegisterDef = [&](Value *V, const Instruction *DomPoint) -> Instruction * {
+    auto *DefI = dyn_cast<Instruction>(V);
+    if (!DefI || NonEntry.contains(DefI->getParent()))
+      return nullptr;
+    if (const auto *AI = dyn_cast<AllocaInst>(DefI);
+        AI && AI->isStaticAlloca() &&
+        AI->getParent() == &WorkF.getEntryBlock())
+      return nullptr;
+    if (!isDemotableMsvcOuterDef(DefI, WorkF, NonEntry))
+      return nullptr;
+    if (!DT.dominates(DefI, DomPoint))
+      return nullptr;
+    if (DistinctDefSet.insert(DefI).second) {
+      if (DistinctDefs.size() >= MaxDemotedMsvcCaptures)
+        return nullptr;
+      DistinctDefs.push_back(DefI);
+    }
+    return DefI;
+  };
+
+  for (BasicBlock &BB : WorkF) {
+    if (!NonEntry.contains(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      if (isa<CatchSwitchInst, CatchPadInst, CleanupPadInst, CleanupReturnInst,
+              CatchReturnInst>(&I))
+        continue;
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        for (unsigned K = 0; K != PN->getNumIncomingValues(); ++K) {
+          BasicBlock *InBB = PN->getIncomingBlock(K);
+          if (!NonEntry.contains(InBB) || !InBB->getTerminator())
+            return false;
+          Value *InV = PN->getIncomingValue(K);
+          auto *DefI = dyn_cast<Instruction>(InV);
+          if (!DefI || NonEntry.contains(DefI->getParent()))
+            continue;
+          if (const auto *AI = dyn_cast<AllocaInst>(DefI);
+              AI && AI->isStaticAlloca() &&
+              AI->getParent() == &WorkF.getEntryBlock())
+            continue;
+          Instruction *Reg = RegisterDef(InV, InBB->getTerminator());
+          if (!Reg)
+            return false;
+          PhiUses.push_back({PN, K, InBB->getTerminator(), Reg});
+        }
+        continue;
+      }
+      auto CheckOperand = [&](unsigned OpIdx) -> bool {
+        Value *V = I.getOperand(OpIdx);
+        auto *DefI = dyn_cast<Instruction>(V);
+        if (!DefI || NonEntry.contains(DefI->getParent()))
+          return true;
+        if (const auto *AI = dyn_cast<AllocaInst>(DefI);
+            AI && AI->isStaticAlloca() &&
+            AI->getParent() == &WorkF.getEntryBlock())
+          return true;
+        Instruction *Reg = RegisterDef(V, &I);
+        if (!Reg)
+          return false;
+        InstUses.push_back({&I, OpIdx, Reg});
+        return true;
+      };
+      if (!I.isTerminator()) {
+        for (unsigned OpIdx = 0; OpIdx != I.getNumOperands(); ++OpIdx)
+          if (!CheckOperand(OpIdx))
+            return false;
+      } else if (isa<CondBrInst, SwitchInst>(&I)) {
+        if (!CheckOperand(0))
+          return false;
+      }
+    }
+    if (auto *CR = dyn_cast<CatchReturnInst>(BB.getTerminator())) {
+      BasicBlock *Dest = CR->getSuccessor();
+      if (Dest && !NonEntry.contains(Dest)) {
+        for (PHINode &PN : Dest->phis()) {
+          for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K) {
+            if (PN.getIncomingBlock(K) != &BB)
+              continue;
+            Value *InV = PN.getIncomingValue(K);
+            auto *DefI = dyn_cast<Instruction>(InV);
+            if (!DefI || NonEntry.contains(DefI->getParent()))
+              continue;
+            if (const auto *AI = dyn_cast<AllocaInst>(DefI);
+                AI && AI->isStaticAlloca() &&
+                AI->getParent() == &WorkF.getEntryBlock())
+              continue;
+            Instruction *Reg = RegisterDef(InV, CR);
+            if (!Reg)
+              return false;
+            PhiUses.push_back({&PN, K, CR, Reg});
+          }
+        }
+      }
+    }
+  }
+
+  if (DistinctDefs.empty())
+    return false;
+
+  const DataLayout &DL = WorkF.getParent()->getDataLayout();
+  DenseMap<Instruction *, AllocaInst *> SpillSlots;
+  IRBuilder<> EntryB(&WorkF.getEntryBlock(), WorkF.getEntryBlock().begin());
+  for (Instruction *DefI : DistinctDefs) {
+    AllocaInst *Slot = EntryB.CreateAlloca(DefI->getType(), nullptr, "vm.eh.spill");
+    Slot->setAlignment(DL.getABITypeAlign(DefI->getType()));
+    SpillSlots[DefI] = Slot;
+    if (auto *Inv = dyn_cast<InvokeInst>(DefI)) {
+      BasicBlock *Norm = Inv->getNormalDest();
+      IRBuilder<> SB(Norm, Norm->getFirstInsertionPt());
+      SB.CreateAlignedStore(DefI, Slot, Slot->getAlign());
+    } else if (isa<PHINode>(DefI)) {
+      IRBuilder<> SB(DefI->getParent(), DefI->getParent()->getFirstInsertionPt());
+      SB.CreateAlignedStore(DefI, Slot, Slot->getAlign());
+    } else {
+      IRBuilder<> SB(DefI->getParent(), std::next(DefI->getIterator()));
+      SB.CreateAlignedStore(DefI, Slot, Slot->getAlign());
+    }
+  }
+
+  for (const InstUseSite &Site : InstUses) {
+    AllocaInst *Slot = SpillSlots[Site.DefI];
+    IRBuilder<> LB(Site.UserI);
+    LoadInst *Reload =
+        LB.CreateAlignedLoad(Site.DefI->getType(), Slot, Slot->getAlign(), "vm.eh.reload");
+    Site.UserI->setOperand(Site.OpIdx, Reload);
+  }
+  for (const PhiUseSite &Site : PhiUses) {
+    AllocaInst *Slot = SpillSlots[Site.DefI];
+    IRBuilder<> LB(Site.ReloadBefore);
+    LoadInst *Reload =
+        LB.CreateAlignedLoad(Site.DefI->getType(), Slot, Slot->getAlign(), "vm.eh.reload");
+    Site.Phi->setIncomingValue(Site.InIdx, Reload);
+  }
+  return true;
+}
+
+bool unsafeFunction(const Function &F, bool AllowOpaqueDispatch = false,
+                    bool AllowMsvcDemote = false) {
   StringRef Name = F.getName();
   if (F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.runtime") ||
       Name.starts_with("__lyra_") ||
       Name.starts_with("lyra_decrypt_strings_stub_") ||
       unsafeCC(F.getCallingConv()) || F.isVarArg() ||
-      classifyEhMode(F, AllowOpaqueDispatch) == EhMode::Unsupported ||
       F.hasGC() || F.getAddressSpace() != 0 || F.hasSection() ||
       F.hasPrefixData() || F.hasPrologueData() ||
       unsafeAttributes(F.getAttributes()) ||
       F.getDataLayout().getAllocaAddrSpace() != 0)
     return true;
+  if (classifyEhMode(F, AllowOpaqueDispatch) == EhMode::Unsupported) {
+    if (!(AllowOpaqueDispatch && AllowMsvcDemote &&
+          hasDemotableMsvcFuncletCaptures(F)))
+      return true;
+  }
   for (unsigned I = 0; I != F.arg_size(); ++I)
     if (unsafeParameter(F.getAttributes().getParamAttrs(I)))
       return true;
@@ -13334,6 +13642,11 @@ bool needsPreNormalization(const Function &F) {
     if (MsvcNonEntry.contains(&BB))
       continue;
     for (const Instruction &I : BB) {
+      if (const auto *Sw = dyn_cast<SwitchInst>(&I)) {
+        if (Sw->getNumCases() > MaxSwitchCases &&
+            Sw->getNumCases() <= MaxSplitSwitchCases)
+          return true;
+      }
       if (auto *C = dyn_cast<CallInst>(&I)) {
         if (isIgnorableHintIntrinsic(*C) || isTransparentExpectIntrinsic(*C) ||
             overflowIntrinsic(*C) != Intrinsic::not_intrinsic)
@@ -13480,11 +13793,95 @@ void stripHintsAndExpects(Function &WorkF) {
     C->eraseFromParent();
 }
 
-// Scalarize tiny fixed-width (2..=4 lane) byte-sized integer/pointer SLP
-// vectors (e.g. Clang -O2 `store <2 x i32>` / `load <2 x i64>` struct-field
-// copies) on a temporary clone before VM planning. Fails closed on ABI vectors,
-// scalable vectors, FP/i1 vectors, >4 lanes, >64 vector instructions, or any
-// unsupported vector operation.
+// Split large switches (16 < NumCases <= MaxSplitSwitchCases) into a balanced
+// binary tree of unsigned `icmp ult` pivots whose leaf switches each have at
+// most MaxSwitchCases (16) cases, preserving exact PHI incoming multiplicity.
+Reason splitLargeSwitches(Function &WorkF) {
+  SmallPtrSet<const BasicBlock *, 32> MsvcNonEntry;
+  collectMsvcNonEntryBlocks(WorkF, MsvcNonEntry);
+  SmallVector<SwitchInst *, 4> LargeSwitches;
+  for (BasicBlock &BB : WorkF) {
+    if (MsvcNonEntry.contains(&BB))
+      continue;
+    if (auto *S = dyn_cast<SwitchInst>(BB.getTerminator())) {
+      if (S->getNumCases() > MaxSwitchCases) {
+        if (S->getNumCases() > MaxSplitSwitchCases)
+          return SwitchCaseBudget;
+        LargeSwitches.push_back(S);
+      }
+    }
+  }
+  if (LargeSwitches.empty())
+    return Success;
+
+  for (SwitchInst *S : LargeSwitches) {
+    BasicBlock *OrigBB = S->getParent();
+    BasicBlock *DefaultBB = S->getDefaultDest();
+    Value *Cond = S->getCondition();
+    SmallVector<std::pair<ConstantInt *, BasicBlock *>, 64> Cases;
+    Cases.reserve(S->getNumCases());
+    for (auto C : S->cases())
+      Cases.emplace_back(C.getCaseValue(), C.getCaseSuccessor());
+    std::sort(Cases.begin(), Cases.end(),
+              [](const auto &A, const auto &B) {
+                return A.first->getValue().ult(B.first->getValue());
+              });
+
+    SmallPtrSet<BasicBlock *, 32> UniqueSuccs;
+    DenseMap<BasicBlock *, SmallVector<std::pair<PHINode *, Value *>, 4>> PhiVals;
+    for (BasicBlock *Succ : successors(OrigBB)) {
+      if (!UniqueSuccs.insert(Succ).second)
+        continue;
+      auto &Entry = PhiVals[Succ];
+      for (PHINode &PN : Succ->phis())
+        Entry.emplace_back(&PN, PN.getIncomingValueForBlock(OrigBB));
+    }
+    for (BasicBlock *Succ : UniqueSuccs) {
+      for (PHINode &PN : Succ->phis()) {
+        for (int Idx = PN.getBasicBlockIndex(OrigBB); Idx != -1;
+             Idx = PN.getBasicBlockIndex(OrigBB))
+          PN.removeIncomingValue(Idx, /*DeletePHIIfEmpty=*/false);
+      }
+    }
+    S->eraseFromParent();
+
+    std::function<void(BasicBlock *, size_t, size_t)> EmitSubtree =
+        [&](BasicBlock *CurBB, size_t Lo, size_t Hi) {
+          if (Hi - Lo <= MaxSwitchCases) {
+            IRBuilder<> B(CurBB);
+            SwitchInst *Leaf = B.CreateSwitch(
+                Cond, DefaultBB, static_cast<unsigned>(Hi - Lo));
+            for (size_t K = Lo; K != Hi; ++K)
+              Leaf->addCase(Cases[K].first, Cases[K].second);
+            for (BasicBlock *Succ : successors(CurBB)) {
+              auto It = PhiVals.find(Succ);
+              if (It == PhiVals.end())
+                continue;
+              for (auto [PN, Val] : It->second)
+                PN->addIncoming(Val, CurBB);
+            }
+            return;
+          }
+          size_t Mid = Lo + (Hi - Lo) / 2;
+          BasicBlock *LoBB =
+              BasicBlock::Create(WorkF.getContext(), "vm.sw.lo", &WorkF);
+          BasicBlock *HiBB =
+              BasicBlock::Create(WorkF.getContext(), "vm.sw.hi", &WorkF);
+          IRBuilder<> B(CurBB);
+          Value *IsLo = B.CreateICmpULT(Cond, Cases[Mid].first, "vm.sw.cmp");
+          B.CreateCondBr(IsLo, LoBB, HiBB);
+          EmitSubtree(LoBB, Lo, Mid);
+          EmitSubtree(HiBB, Mid, Hi);
+        };
+    EmitSubtree(OrigBB, 0, Cases.size());
+  }
+  return Success;
+}
+
+// Scalarize small fixed-width (up to 128-bit closed SLP, including <16 x i8>,
+// <8 x i16>, <4 x i32>/<4 x float>, <2 x i64>/<2 x double>) vectors on a
+// temporary clone before VM planning. Fails closed on ABI vectors, scalable
+// vectors, i1 vectors, >64 vector instructions, or unsupported vector ops.
 Reason scalarizeSmallFixedVectors(Function &WorkF) {
   const DataLayout &DL = WorkF.getParent()->getDataLayout();
   if (WorkF.getReturnType()->isVectorTy())
@@ -13731,7 +14128,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
     }
   }
 
-  DenseMap<const Value *, SmallVector<Value *, 8>> VecMap;
+  DenseMap<const Value *, SmallVector<Value *, 16>> VecMap;
   SmallVector<PHINode *, 8> VecPhis;
   for (Instruction *I : VecInsts) {
     if (auto *PN = dyn_cast<PHINode>(I)) {
@@ -13739,7 +14136,7 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
       unsigned N = VTy->getNumElements();
       Type *ElemTy = VTy->getElementType();
       IRBuilder<> PB(PN);
-      SmallVector<Value *, 8> Lanes;
+      SmallVector<Value *, 16> Lanes;
       Lanes.reserve(N);
       for (unsigned K = 0; K != N; ++K)
         Lanes.push_back(PB.CreatePHI(ElemTy, PN->getNumIncomingValues(),
@@ -13749,13 +14146,13 @@ Reason scalarizeSmallFixedVectors(Function &WorkF) {
     }
   }
 
-  auto GetLanes = [&](Value *V) -> SmallVector<Value *, 8> {
+  auto GetLanes = [&](Value *V) -> SmallVector<Value *, 16> {
     auto It = VecMap.find(V);
     if (It != VecMap.end())
       return It->second;
     auto *C = cast<Constant>(V);
     unsigned N = cast<FixedVectorType>(C->getType())->getNumElements();
-    SmallVector<Value *, 8> Lanes;
+    SmallVector<Value *, 16> Lanes;
     Lanes.reserve(N);
     for (unsigned K = 0; K != N; ++K)
       Lanes.push_back(C->getAggregateElement(K));
@@ -15130,10 +15527,13 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     Stats->reason = R;
     return int32_t{0};
   };
-  if (unsafeFunction(*F, EnableOpaqueDispatch != 0) ||
+  if (unsafeFunction(*F, EnableOpaqueDispatch != 0,
+                     /*AllowMsvcDemote=*/EnableOpaqueDispatch != 0) ||
       !pred_empty(&F->getEntryBlock()) || !F->getEntryBlock().phis().empty())
     return Skip(UnsafeFunction);
-  if (F->size() > 32)
+  const unsigned MaxBlocks =
+      EnableOpaqueDispatch ? MaxBlocksOpaque : MaxBlocksLegacy;
+  if (F->size() > MaxBlocks)
     return Skip(BlockBudget);
   const uint64_t MaxInsts =
       EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
@@ -15172,7 +15572,9 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     if (auto *S = dyn_cast<SwitchInst>(BB->getTerminator())) {
       if (!safeType(S->getCondition()->getType()))
         return Skip(UnsupportedType);
-      if (S->getNumCases() > MaxSwitchCases)
+      const unsigned MaxAllowedCases =
+          EnableOpaqueDispatch ? MaxSplitSwitchCases : MaxSwitchCases;
+      if (S->getNumCases() > MaxAllowedCases)
         return Skip(SwitchCaseBudget);
     }
     for (BasicBlock *Next : successors(BB))
@@ -15198,8 +15600,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Function *PlanF = F;
   NormalizedAggInfo AggInfo;
   bool NeedAggInfo = false;
+  bool NeedMsvcDemote = EnableOpaqueDispatch &&
+                        classifyEhMode(*F, true) == EhMode::Unsupported &&
+                        hasDemotableMsvcFuncletCaptures(*F);
   bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(*F);
-  if (NeedNorm ||
+  if (NeedMsvcDemote || NeedNorm ||
       (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*F))) {
     Function *WorkF = Function::Create(
         F->getFunctionType(), GlobalValue::InternalLinkage, F->getAddressSpace(),
@@ -15229,11 +15634,20 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
         I.dropDbgRecords();
       }
     }
+    if (NeedMsvcDemote) {
+      if (!demoteMsvcFuncletCaptures(*WorkF) ||
+          classifyEhMode(*WorkF, true) != EhMode::MsvcEH)
+        return Skip(UnsafeFunction);
+      NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
+    }
     if (NeedNorm)
       stripHintsAndExpects(*WorkF);
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
+      Reason SwR = splitLargeSwitches(*WorkF);
+      if (SwR != Success)
+        return Skip(SwR);
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return Skip(VecR);
@@ -15520,10 +15934,13 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
                                       uint32_t EnableKeyedBytecode,
                                       uint32_t EnableHandlerNonlinear,
                                       uint32_t EnableOpaqueDispatch) {
-  if (unsafeFunction(F, EnableOpaqueDispatch != 0) ||
+  if (unsafeFunction(F, EnableOpaqueDispatch != 0,
+                     /*AllowMsvcDemote=*/EnableOpaqueDispatch != 0) ||
       !pred_empty(&F.getEntryBlock()) || !F.getEntryBlock().phis().empty())
     return UnsafeFunction;
-  if (F.size() > 32)
+  const unsigned MaxBlocks =
+      EnableOpaqueDispatch ? MaxBlocksOpaque : MaxBlocksLegacy;
+  if (F.size() > MaxBlocks)
     return BlockBudget;
   const uint64_t MaxInsts =
       EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
@@ -15555,7 +15972,9 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
     if (auto *S = dyn_cast<SwitchInst>(BB->getTerminator())) {
       if (!safeType(S->getCondition()->getType()))
         return UnsupportedType;
-      if (S->getNumCases() > MaxSwitchCases)
+      const unsigned MaxAllowedCases =
+          EnableOpaqueDispatch ? MaxSplitSwitchCases : MaxSwitchCases;
+      if (S->getNumCases() > MaxAllowedCases)
         return SwitchCaseBudget;
     }
     for (BasicBlock *Next : successors(BB))
@@ -15581,8 +16000,11 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
   Function *PlanF = &F;
   NormalizedAggInfo AggInfo;
   bool NeedAggInfo = false;
+  bool NeedMsvcDemote = EnableOpaqueDispatch &&
+                        classifyEhMode(F, true) == EhMode::Unsupported &&
+                        hasDemotableMsvcFuncletCaptures(F);
   bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(F);
-  if (NeedNorm ||
+  if (NeedMsvcDemote || NeedNorm ||
       (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(F))) {
     Function *WorkF = Function::Create(
         F.getFunctionType(), GlobalValue::InternalLinkage, F.getAddressSpace(),
@@ -15612,11 +16034,20 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
         I.dropDbgRecords();
       }
     }
+    if (NeedMsvcDemote) {
+      if (!demoteMsvcFuncletCaptures(*WorkF) ||
+          classifyEhMode(*WorkF, true) != EhMode::MsvcEH)
+        return UnsafeFunction;
+      NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
+    }
     if (NeedNorm)
       stripHintsAndExpects(*WorkF);
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
+      Reason SwR = splitLargeSwitches(*WorkF);
+      if (SwR != Success)
+        return SwR;
       Reason VecR = scalarizeSmallFixedVectors(*WorkF);
       if (VecR != Success)
         return VecR;

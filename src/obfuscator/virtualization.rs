@@ -12471,7 +12471,7 @@ exit:
   ret i32 -1
 }
 
-define i32 @reject_msvc_ssa_capture(i32 %x) personality ptr @__CxxFrameHandler3 {
+define i32 @msvc_ssa_capture_demote(i32 %x) personality ptr @__CxxFrameHandler3 {
 entry:
   %p = inttoptr i32 %x to ptr
   %r = invoke i32 @may_throw_win(i32 %x)
@@ -12481,6 +12481,22 @@ ok:
   ret i32 %out
 ehcleanup:
   %cp = cleanuppad within none []
+  call void @guard_drop(ptr %p) [ "funclet"(token %cp) ]
+  cleanupret from %cp unwind to caller
+}
+
+define i32 @reject_msvc_unsupported_i128_capture(i32 %x) personality ptr @__CxxFrameHandler3 {
+entry:
+  %big = zext i32 %x to i128
+  %r = invoke i32 @may_throw_win(i32 %x)
+       to label %ok unwind label %ehcleanup
+ok:
+  %out = add i32 %r, 1
+  ret i32 %out
+ehcleanup:
+  %cp = cleanuppad within none []
+  %tr = trunc i128 %big to i32
+  %p = inttoptr i32 %tr to ptr
   call void @guard_drop(ptr %p) [ "funclet"(token %cp) ]
   cleanupret from %cp unwind to caller
 }
@@ -12499,9 +12515,13 @@ ehcleanup:
             8,
         )
         .unwrap();
-        assert_eq!(mst.functions, 6);
+        assert_eq!(mst.functions, 7);
         assert!(msvc.verify().is_ok());
-        for raii_name in ["msvc_raii_cleanup", "msvc_chained_cleanup"] {
+        for raii_name in [
+            "msvc_raii_cleanup",
+            "msvc_chained_cleanup",
+            "msvc_ssa_capture_demote",
+        ] {
             let raii_fn = msvc.get_function(raii_name).unwrap();
             assert!(
                 raii_fn
@@ -12542,7 +12562,10 @@ ehcleanup:
             mb_txt.contains("vm.inv.cblk") && mb_txt.contains("cleanupret from"),
             "multi-block catchpad + chained cleanupret missing cloned blocks:\n{mb_txt}"
         );
-        for bad in ["reject_msvc_nested_funclet", "reject_msvc_ssa_capture"] {
+        for bad in [
+            "reject_msvc_nested_funclet",
+            "reject_msvc_unsupported_i128_capture",
+        ] {
             assert!(
                 msvc.get_function(bad)
                     .unwrap()
@@ -12632,11 +12655,11 @@ entry:
   ret void
 }
 
-define void @reject_vec16_i8(ptr %p) nounwind {
+define void @reject_vec32_i8(ptr %p) nounwind {
 entry:
-  %v = load <16 x i8>, ptr %p, align 1
-  %w = add <16 x i8> %v, %v
-  store <16 x i8> %w, ptr %p, align 1
+  %v = load <32 x i8>, ptr %p, align 1
+  %w = add <32 x i8> %v, %v
+  store <32 x i8> %w, ptr %p, align 1
   ret void
 }
 "#;
@@ -12673,7 +12696,7 @@ entry:
                 "{ok} should be virtualized"
             );
         }
-        for bad in ["reject_vec8_f32", "reject_vec16_i8"] {
+        for bad in ["reject_vec8_f32", "reject_vec32_i8"] {
             assert!(
                 obf.get_function(bad)
                     .unwrap()
@@ -13297,5 +13320,360 @@ entry:
             !renamed.contains("__lyra_vm_read_f_") && !renamed.contains("__lyra_vm_read_"),
             "opaque-symbols must rename @__lyra_vm_read_f_* and @__lyra_vm_read_*"
         );
+    }
+
+    #[test]
+    fn tier62_balanced_switch_splitting_24_and_40_cases_with_phis_and_65_reject() {
+        let mut cases_24 = String::new();
+        for i in 0..24i32 {
+            // Mix negative, small, and large keys with shared PHI destination arms.
+            let key = if i < 4 { i - 10 } else { i * 7 + 3 };
+            let arm = format!("%arm{}", i % 6);
+            cases_24.push_str(&format!("    i32 {key}, label {arm}\n"));
+        }
+        let mut cases_40 = String::new();
+        let mut blocks_40 = String::new();
+        let mut phi_40 = String::from("[ %seed, %entry ]");
+        for i in 0..40u32 {
+            let key = i * 3 + 1;
+            cases_40.push_str(&format!("    i32 {key}, label %c{i}\n"));
+            blocks_40.push_str(&format!(
+                "c{i}:\n  %v{i} = xor i32 %seed, {}\n  br label %done\n",
+                (i + 1) * 17
+            ));
+            phi_40.push_str(&format!(", [ %v{i}, %c{i} ]"));
+        }
+        let mut cases_65 = String::new();
+        for i in 0..65u32 {
+            cases_65.push_str(&format!("    i32 {i}, label %hit\n"));
+        }
+        let ir = format!(
+            r#"
+define i32 @sw24_shared_phi(i32 %k, i32 %seed) nounwind "lyra.vm.force" {{
+entry:
+  %base = add i32 %seed, 11
+  switch i32 %k, label %def [
+{cases_24}  ]
+arm0:
+  %a0 = add i32 %base, 101
+  br label %merge
+arm1:
+  %a1 = xor i32 %base, 202
+  br label %merge
+arm2:
+  %a2 = mul i32 %base, 3
+  br label %merge
+arm3:
+  %a3 = sub i32 %base, 404
+  br label %merge
+arm4:
+  %a4 = xor i32 %base, 505
+  br label %merge
+arm5:
+  %a5 = add i32 %base, 606
+  br label %merge
+def:
+  %d = xor i32 %base, -1
+  br label %merge
+merge:
+  %res = phi i32 [ %a0, %arm0 ], [ %a1, %arm1 ], [ %a2, %arm2 ], [ %a3, %arm3 ], [ %a4, %arm4 ], [ %a5, %arm5 ], [ %d, %def ]
+  %tag = phi i32 [ 1, %arm0 ], [ 2, %arm1 ], [ 3, %arm2 ], [ 4, %arm3 ], [ 5, %arm4 ], [ 6, %arm5 ], [ 0, %def ]
+  %out = add i32 %res, %tag
+  ret i32 %out
+}}
+
+define i32 @sw40_distinct_blocks(i32 %k, i32 %seed) nounwind "lyra.vm.force" {{
+entry:
+  switch i32 %k, label %done [
+{cases_40}  ]
+{blocks_40}done:
+  %res = phi i32 {phi_40}
+  %out = add i32 %res, %k
+  ret i32 %out
+}}
+
+define i32 @sw65_over_budget(i32 %k, i32 %seed) nounwind "lyra.vm.force" {{
+entry:
+  %a = add i32 %seed, 1
+  %b = xor i32 %a, %k
+  switch i32 %k, label %def [
+{cases_65}  ]
+hit:
+  %h = add i32 %b, 9
+  ret i32 %h
+def:
+  ret i32 %b
+}}
+"#
+        );
+        let context = Context::create();
+        let plain = parse(&context, &ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+        let mut counts = Counts::default();
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(62),
+            Some(&mut counts),
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            8,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 2);
+        assert!(
+            st.switches >= 5,
+            "expected split sub-switches, got {}",
+            st.switches
+        );
+        assert_eq!(
+            st.switch_cases, 64,
+            "24 + 40 cases preserved across split leaves"
+        );
+        assert_eq!(counts.skip_reasons.get("switch_case_budget"), Some(&1));
+        assert!(obf.verify().is_ok());
+        assert!(obf
+            .get_function("sw24_shared_phi")
+            .unwrap()
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some());
+        assert!(obf
+            .get_function("sw40_distinct_blocks")
+            .unwrap()
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some());
+        assert!(obf
+            .get_function("sw65_over_budget")
+            .unwrap()
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_none());
+
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type SwFn = unsafe extern "C" fn(i32, i32) -> i32;
+            let r24 = plain_eng.get_function::<SwFn>("sw24_shared_phi").unwrap();
+            let o24 = obf_eng.get_function::<SwFn>("sw24_shared_phi").unwrap();
+            for k in [
+                -15,
+                -10,
+                -9,
+                -8,
+                -7,
+                -6,
+                0,
+                3,
+                31,
+                38,
+                80,
+                164,
+                165,
+                i32::MIN,
+                i32::MAX,
+            ] {
+                assert_eq!(o24.call(k, 0x12345), r24.call(k, 0x12345), "sw24({k})");
+            }
+            let r40 = plain_eng
+                .get_function::<SwFn>("sw40_distinct_blocks")
+                .unwrap();
+            let o40 = obf_eng
+                .get_function::<SwFn>("sw40_distinct_blocks")
+                .unwrap();
+            for k in [-1, 0, 1, 4, 22, 58, 61, 115, 118, 121, 999] {
+                assert_eq!(o40.call(k, 0x55aa33), r40.call(k, 0x55aa33), "sw40({k})");
+            }
+        }
+    }
+
+    #[test]
+    fn tier62_vec16_i8_closed_slp_vm_bit_exact_parity() {
+        let ir = r#"
+declare i8 @llvm.vector.reduce.xor.v16i8(<16 x i8>) nounwind readnone
+
+define i32 @vm_vec16_i8_cipher(ptr %in_ptr, ptr %out_ptr, i8 %tweak) nounwind "lyra.vm.force" {
+entry:
+  %v = load <16 x i8>, ptr %in_ptr, align 1
+  %t0 = insertelement <16 x i8> poison, i8 %tweak, i32 0
+  %tv = shufflevector <16 x i8> %t0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %x = xor <16 x i8> %v, %tv
+  %a = add <16 x i8> %x, <i8 1, i8 2, i8 3, i8 5, i8 7, i8 11, i8 13, i8 17, i8 19, i8 23, i8 29, i8 31, i8 37, i8 41, i8 43, i8 47>
+  %rev = shufflevector <16 x i8> %a, <16 x i8> poison, <16 x i32> <i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>
+  store <16 x i8> %rev, ptr %out_ptr, align 1
+  %chk = call i8 @llvm.vector.reduce.xor.v16i8(<16 x i8> %rev)
+  %ext = zext i8 %chk to i32
+  ret i32 %ext
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let st = transform_with_budget(
+            &mut obf,
+            &mut StdRng::seed_from_u64(62),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(obf.verify().is_ok());
+        assert!(obf
+            .get_function("vm_vec16_i8_cipher")
+            .unwrap()
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some());
+
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type V16Fn = unsafe extern "C" fn(*const u8, *mut u8, u8) -> i32;
+            let rf = plain_eng
+                .get_function::<V16Fn>("vm_vec16_i8_cipher")
+                .unwrap();
+            let of = obf_eng.get_function::<V16Fn>("vm_vec16_i8_cipher").unwrap();
+            for (input, tweak) in [
+                (
+                    [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                    0x5au8,
+                ),
+                (
+                    [
+                        0xffu8, 0x80, 0x7f, 0x00, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+                        0x13, 0x37, 0x42, 0x99,
+                    ],
+                    0xa5u8,
+                ),
+            ] {
+                let mut ref_out = [0u8; 16];
+                let mut obf_out = [0u8; 16];
+                let r = rf.call(input.as_ptr(), ref_out.as_mut_ptr(), tweak);
+                let o = of.call(input.as_ptr(), obf_out.as_mut_ptr(), tweak);
+                assert_eq!(o, r);
+                assert_eq!(obf_out, ref_out);
+            }
+        }
+    }
+
+    #[test]
+    fn tier62_msvc_funclet_ssa_capture_demotion_x86_64_and_aarch64_coff() {
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        let msvc_ir = r#"
+declare i32 @__CxxFrameHandler3(...)
+declare i32 @may_throw_win(i32)
+declare void @guard_drop_val(ptr, i32)
+@rtti_int = external global i8
+
+define i32 @msvc_catch_and_cleanup_ssa_captures(i32 %x, i32 %y, ptr %ctx) personality ptr @__CxxFrameHandler3 {
+entry:
+  %sum = add i32 %x, %y
+  %tag = xor i32 %sum, 1662111840
+  %p1 = getelementptr inbounds i8, ptr %ctx, i64 8
+  %r1 = invoke i32 @may_throw_win(i32 %sum)
+        to label %after1 unwind label %catch.dispatch
+after1:
+  %mid = mul i32 %r1, 3
+  %r2 = invoke i32 @may_throw_win(i32 %mid)
+        to label %ok unwind label %ehcleanup
+ok:
+  %fin = add i32 %r2, %mid
+  br label %exit
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind label %ehcleanup
+catch:
+  %cp = catchpad within %cs [ptr @rtti_int, i32 0, ptr null]
+  call void @guard_drop_val(ptr %p1, i32 %tag) [ "funclet"(token %cp) ]
+  catchret from %cp to label %exit
+ehcleanup:
+  %cl = cleanuppad within none []
+  call void @guard_drop_val(ptr %p1, i32 %sum) [ "funclet"(token %cl) ]
+  cleanupret from %cl unwind to caller
+exit:
+  %out = phi i32 [ %fin, %ok ], [ %tag, %catch ]
+  ret i32 %out
+}
+"#;
+        for (triple, cpu) in [
+            ("x86_64-pc-windows-msvc", "x86-64"),
+            ("aarch64-pc-windows-msvc", "generic"),
+        ] {
+            let context = Context::create();
+            let full_ir = format!("target triple = \"{triple}\"\n{msvc_ir}");
+            let mut module = parse(&context, &full_ir);
+            let inspect = inspect_module_functions(&module).unwrap();
+            assert_eq!(inspect.len(), 1);
+            assert!(
+                inspect[0].vm_hardened_eligible,
+                "lyra inspect must agree that MSVC SSA-capture function is eligible on {triple}: {:?}",
+                inspect[0]
+            );
+
+            let st = transform_with_budget(
+                &mut module,
+                &mut StdRng::seed_from_u64(62),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "expected virtualization on {triple}");
+            module.verify().unwrap();
+            let txt = module
+                .get_function("msvc_catch_and_cleanup_ssa_captures")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                txt.contains("vm.eh.spill") && txt.contains("vm.eh.reload"),
+                "expected demoted spill/reload on {triple}:\n{txt}"
+            );
+
+            let tt = TargetTriple::create(triple);
+            let target = Target::from_triple(&tt).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &tt,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, FileType::Object)
+                .unwrap();
+            assert!(
+                !obj.as_slice().is_empty(),
+                "expected non-empty COFF object on {triple}"
+            );
+        }
     }
 }
