@@ -4887,6 +4887,16 @@ establishes source-reuse clearance for external files.
     - `balanced`: `function-merge` `0 -> 14` merged functions (`4` groups, `38` calls), `22.0 us` p50 / `44,574` seq rps / `68,840` conc8 rps.
     - Verified live native C++20 `throw`/`catch`/RAII oracle on macOS ARM64 (`3/3` Itanium EH functions merged into `@lyra.merged.0`, `6/6` call/invoke sites rewritten, exact `ok=182 caught=3 dtors=60` match), MCJIT parity, cross-target Windows MSVC fail-closed unit tests, and full `ci_smoke.py --suite smoke`.
 
+- **Shipped Tier 66 (Itanium EH `--arg-encode`/`--arg-pack` & `--function-clone` Coverage):**
+  - *Itanium EH & `InvokeInst` `--arg-encode` / `--arg-pack` (`src/obfuscator/arg_encode.cpp`, `src/obfuscator/arg_encode.rs`):*
+    - Replaced blanket `hasExceptionHandling(F)` rejection with `hasWindowsEhPads(F)` so Itanium EH callees (`invoke`/`landingpad`/`resume` with no Windows MSVC funclets) qualify for scalar argument/return encoding and `--arg-pack` (guarding packing against `blockaddress`-taken functions and copying `PersonalityFn` onto the packed replacement).
+    - Upgraded call-site rewriting from `CallInst` to `CallBase` (`CallInst` + `InvokeInst`), decoding `InvokeInst` returns at unique-predecessor, non-EH-pad normal destinations (gracefully skipping return encoding when an `invoke` normal destination has multiple predecessors or LCSSA PHIs referencing the invoke while still encoding/packing parameters). Windows MSVC funclet callees remain fail-closed.
+  - *Unused-personality & `InvokeInst` `--function-clone` (`src/obfuscator/function_clone.cpp`, `src/obfuscator/function_clone.rs`):*
+    - Switched `function_clone.rs` to `should_skip_function_allowing_eh`, removed the redundant `F.hasPersonalityFn()` rejection on call-free leaves (the body scan already rejects every `CallBase`/EH pad), and extended call-site validation/redirection to `CallBase` (`CallInst` + `InvokeInst`).
+  - *Verification (`lyra-quote-api`, live C++20 `throw`/`catch`/RAII, and unit/smoke suites):*
+    - On `lyra-quote-api` (`x86_64-unknown-linux-gnu`), `--arg-encode` expanded `8x` from `2` functions (`3` calls) to the full module cap of `16` functions (`37` call/invoke sites rewritten), reducing `.text` by another `6.5 KB` (`1,051,779 -> 1,045,283 B` on `max-macro`) while passing all HTTP oracle checks (`24.9 us` p50 `balanced`, `31.2 us` `max-nonlinear`, `32.3 us` `max-macro`).
+    - Verified live native C++20 `throw`/`catch`/RAII oracle on macOS ARM64 (`3/3` functions arg-encoded & packed across `12` call/invoke sites, `pure_leaf` cloned across `4` sites, exact `acc=0000000c41d62152 caught=1 dtors=40` match), MCJIT/verifier/cross-target Windows MSVC COFF fail-closed unit tests, and full `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

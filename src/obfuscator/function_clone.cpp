@@ -26,8 +26,10 @@ enum Reason : uint32_t {
 };
 
 bool unsafeFunction(const Function &F) {
+  // Call-free leaves with an attached frontend personality (common in rustc and
+  // C++ `-fexceptions` IR) have no invokes/EH pads and are safe to clone.
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
-      F.hasSection() || F.hasGC() || F.hasPersonalityFn() || F.isVarArg() ||
+      F.hasSection() || F.hasGC() || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.no_obfuscate"))
     return true;
@@ -69,29 +71,31 @@ bool unsafeFunction(const Function &F) {
 Reason checkCalls(const Function &F, uint64_t &Count) {
   Count = 0;
   for (const Use &U : F.uses()) {
-    const auto *CI = dyn_cast<CallInst>(U.getUser());
-    if (!CI || !CI->isCallee(&U) || CI->getCalledFunction() != &F ||
-        CI->getFunctionType() != F.getFunctionType() ||
-        CI->getCallingConv() != F.getCallingConv() || CI->isMustTailCall() ||
-        CI->hasOperandBundles() || CI->isConvergent() ||
-        CI->hasFnAttr(Attribute::ReturnsTwice) ||
-        CI->hasFnAttr(Attribute::NoDuplicate) ||
-        CI->getMetadata(LLVMContext::MD_callees) ||
-        CI->getMetadata(LLVMContext::MD_prof) ||
-        CI->getMetadata(LLVMContext::MD_callee_type))
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)) ||
+        !CB->isCallee(&U) || CB->getCalledFunction() != &F ||
+        CB->getFunctionType() != F.getFunctionType() ||
+        CB->getCallingConv() != F.getCallingConv() ||
+        (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()) ||
+        CB->hasOperandBundles() || CB->isConvergent() ||
+        CB->hasFnAttr(Attribute::ReturnsTwice) ||
+        CB->hasFnAttr(Attribute::NoDuplicate) ||
+        CB->getMetadata(LLVMContext::MD_callees) ||
+        CB->getMetadata(LLVMContext::MD_prof) ||
+        CB->getMetadata(LLVMContext::MD_callee_type))
       return UnsupportedUse;
     // Rewriting even one callee operand can break COMDAT ExactMatch/SameSize,
     // or make a discardable definition depend on a TU-private randomized clone.
-    const Function *Caller = CI->getFunction();
+    const Function *Caller = CB->getFunction();
     if (Caller->hasFnAttribute("lyra.no_obfuscate") || Caller->hasComdat() ||
         (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
       return UnsupportedUse;
-    for (unsigned I = 0; I != CI->arg_size(); ++I)
-      if (CI->paramHasAttr(I, Attribute::InAlloca) ||
-          CI->paramHasAttr(I, Attribute::Preallocated) ||
-          CI->paramHasAttr(I, Attribute::SwiftError) ||
-          CI->paramHasAttr(I, Attribute::SwiftAsync) ||
-          CI->paramHasAttr(I, Attribute::Nest))
+    for (unsigned I = 0; I != CB->arg_size(); ++I)
+      if (CB->paramHasAttr(I, Attribute::InAlloca) ||
+          CB->paramHasAttr(I, Attribute::Preallocated) ||
+          CB->paramHasAttr(I, Attribute::SwiftError) ||
+          CB->paramHasAttr(I, Attribute::SwiftAsync) ||
+          CB->paramHasAttr(I, Attribute::Nest))
         return UnsupportedUse;
     ++Count;
   }
@@ -178,11 +182,11 @@ extern "C" uint64_t lyra_redirect_clone(LLVMValueRef OriginalRef,
   uint64_t Index = 0;
   uint64_t Redirected = 0;
   for (Use &U : make_early_inc_range(F->uses())) {
-    auto *CI = cast<CallInst>(U.getUser());
-    CI->removeFnAttr(Attribute::AlwaysInline);
-    CI->removeFnAttr(Attribute::InlineHint);
+    auto *CB = cast<CallBase>(U.getUser());
+    CB->removeFnAttr(Attribute::AlwaysInline);
+    CB->removeFnAttr(Attribute::InlineHint);
     if ((Index++ & 1) == (Parity & 1)) {
-      CI->setCalledFunction(Clone);
+      CB->setCalledFunction(Clone);
       ++Redirected;
     }
   }
