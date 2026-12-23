@@ -12,7 +12,7 @@ Add `lyra-macros` to your target crate's `Cargo.toml` (zero dependencies, no LLV
 
 ```toml
 [dependencies]
-lyra-macros = { path = "path/to/lyra/crates/lyra-macros" }
+lyra-macros = "1"
 ```
 
 Import it as `lyra` and annotate target functions:
