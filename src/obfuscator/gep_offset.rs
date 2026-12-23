@@ -126,7 +126,7 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     dynamic: bool,
 ) -> Result<()> {
-    println!("[*] Applying GEP Offset Obfuscation...");
+    tracing::debug!(target: "lyra::pass", pass = "gep-offset", dynamic = dynamic, "applying pass");
     let mut rng = seed::for_pass(
         "gep_offset",
         module.get_name().to_str().unwrap_or("module"),
@@ -158,7 +158,13 @@ pub fn apply_with_options<'ctx>(
         );
     }
     let summary = result?;
-    println!("        Obfuscated {} GEP offset(s)", summary.transformed);
+    tracing::info!(
+        target: "lyra::pass",
+        dynamic = summary.dynamic_sites,
+        added = summary.instructions_added,
+        "gep-offset: obfuscated {} offset(s)",
+        summary.transformed
+    );
     Ok(())
 }
 

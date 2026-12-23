@@ -13,9 +13,11 @@ use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
+use sha2::{Digest, Sha256};
 
 use crate::argument_codec;
 use crate::ir::PassOptions;
+use crate::toolchain;
 use crate::workdir::WorkDir;
 
 const SUPPORTED_SUBCOMMANDS: &[&str] = &["build", "b", "test", "t", "run", "r", "bench", "rustc"];
@@ -34,6 +36,12 @@ struct CargoArgs {
     /// Target triple (defaults to Cargo's --target flag if given, otherwise host triple).
     #[arg(long, value_name = "TRIPLE")]
     target: Option<String>,
+
+    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`;
+    /// optional leading `+` is accepted; `+toolchain` after `--` is also supported).
+    /// Must use an LLVM 23 backend.
+    #[arg(long, value_name = "TOOLCHAIN")]
+    toolchain: Option<String>,
 
     /// Select Rust crates to obfuscate (repeatable; hyphens normalize to underscores).
     /// When omitted, selects the target crate(s) in Cargo's package/target scope.
@@ -67,6 +75,8 @@ struct CargoArgs {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedCargoInvocation {
+    toolchain: Option<String>,
+    has_leading_toolchain: bool,
     subcommand_index: usize,
     subcommand: String,
     target: Option<String>,
@@ -91,15 +101,18 @@ fn parse_cargo_invocation(args: &[OsString]) -> Result<ParsedCargoInvocation> {
         !args.is_empty(),
         "lyra cargo requires a Cargo command after `--`"
     );
+    let mut i = 0;
+    let mut toolchain = None;
+    let mut has_leading_toolchain = false;
     if let Some(first) = args[0].to_str() {
-        ensure!(
-            !first.starts_with('+'),
-            "lyra cargo does not accept rustup `+toolchain` overrides directly; set RUSTUP_TOOLCHAIN so Cargo and Lyra use the same LLVM 23 toolchain"
-        );
+        if first.starts_with('+') {
+            toolchain = Some(toolchain::normalize_toolchain_name(first)?);
+            has_leading_toolchain = true;
+            i = 1;
+        }
     }
 
     // Locate the Cargo subcommand, skipping leading global flags.
-    let mut i = 0;
     let mut manifest_path: Option<PathBuf> = None;
     while i < args.len() {
         let Some(token) = args[i].to_str() else {
@@ -147,6 +160,8 @@ fn parse_cargo_invocation(args: &[OsString]) -> Result<ParsedCargoInvocation> {
     );
 
     let mut out = ParsedCargoInvocation {
+        toolchain,
+        has_leading_toolchain,
         subcommand_index: i,
         subcommand,
         manifest_path,
@@ -334,10 +349,12 @@ fn profile_env_prefix(profile: &str) -> Result<String> {
 fn read_cargo_metadata_with_manifest(
     project_dir: &Path,
     manifest_path: Option<&Path>,
+    toolchain: Option<&str>,
 ) -> Result<serde_json::Value> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(project_dir)
         .args(["metadata", "--format-version", "1", "--no-deps"]);
+    toolchain::apply_toolchain_env(&mut cmd, toolchain);
     if let Some(manifest) = manifest_path {
         cmd.arg("--manifest-path").arg(manifest);
     }
@@ -477,15 +494,128 @@ fn build_forwarded_cargo_args(
     parsed: &ParsedCargoInvocation,
     resolved_target: &str,
 ) -> Vec<OsString> {
+    let start = usize::from(parsed.has_leading_toolchain);
     if parsed.target.is_some() {
-        return raw.to_vec();
+        return raw[start..].to_vec();
     }
-    let mut forwarded = Vec::with_capacity(raw.len() + 2);
-    forwarded.extend_from_slice(&raw[..=parsed.subcommand_index]);
+    let mut forwarded = Vec::with_capacity(raw.len().saturating_sub(start) + 2);
+    forwarded.extend_from_slice(&raw[start..=parsed.subcommand_index]);
     forwarded.push(OsString::from("--target"));
     forwarded.push(OsString::from(resolved_target));
     forwarded.extend_from_slice(&raw[parsed.subcommand_index + 1..]);
     forwarded
+}
+
+fn resolve_selected_packages(
+    metadata: &serde_json::Value,
+    crates_to_obfuscate: &[String],
+) -> Vec<String> {
+    let crate_set: BTreeSet<&str> = crates_to_obfuscate.iter().map(String::as_str).collect();
+    let mut pkgs = BTreeSet::new();
+    if let Some(packages) = metadata["packages"].as_array() {
+        for pkg in packages {
+            let Some(pkg_name) = pkg["name"].as_str() else {
+                continue;
+            };
+            if crate_set.contains(normalize_crate_name(pkg_name).as_str()) {
+                pkgs.insert(pkg_name.to_owned());
+                continue;
+            }
+            if let Some(targets) = pkg["targets"].as_array() {
+                for target in targets {
+                    if let Some(tname) = target["name"].as_str() {
+                        if crate_set.contains(normalize_crate_name(tname).as_str()) {
+                            pkgs.insert(pkg_name.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pkgs.into_iter().collect()
+}
+
+fn compute_cargo_state_fingerprint(
+    crates_to_obfuscate: &[String],
+    encoded_flags: &str,
+    seed: Option<u64>,
+    resolved_target: &str,
+    profile_key: &str,
+    rustc_release: &str,
+    rustc_llvm: &str,
+    lyra_exe: &Path,
+) -> Option<String> {
+    // Non-deterministic OS-entropy builds must never reuse prior obfuscated artifacts.
+    let seed = seed?;
+    let mut h = Sha256::new();
+    h.update(b"lyra-cargo-state-v2\0");
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(b"\0");
+    h.update(rustc_release.as_bytes());
+    h.update(b"\0");
+    h.update(rustc_llvm.as_bytes());
+    h.update(b"\0");
+    h.update(resolved_target.as_bytes());
+    h.update(b"\0");
+    h.update(profile_key.as_bytes());
+    h.update(b"\0");
+    h.update(seed.to_le_bytes());
+    h.update(b"\0");
+    h.update(encoded_flags.as_bytes());
+    h.update(b"\0");
+    for c in crates_to_obfuscate {
+        h.update(c.as_bytes());
+        h.update(b",");
+    }
+    if let Ok(meta) = fs::metadata(lyra_exe) {
+        h.update(meta.len().to_le_bytes());
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                h.update(dur.as_secs().to_le_bytes());
+                h.update(dur.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
+fn state_file_path(
+    metadata: &serde_json::Value,
+    resolved_target: &str,
+    profile_key: &str,
+) -> Option<PathBuf> {
+    let target_dir = metadata["target_directory"].as_str()?;
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    Some(PathBuf::from(target_dir).join(format!(
+        ".lyra-cargo-state-{}-{}.txt",
+        sanitize(resolved_target),
+        sanitize(profile_key)
+    )))
+}
+
+fn detected_profile_key(parsed: &ParsedCargoInvocation, raw_args: &[OsString]) -> String {
+    if let Some(p) = &parsed.profile {
+        return p.clone();
+    }
+    if raw_args.iter().any(|a| a == "--release" || a == "-r") {
+        return "release".to_owned();
+    }
+    match parsed.subcommand.as_str() {
+        "bench" => "bench".to_owned(),
+        "test" | "t" => "test".to_owned(),
+        _ => "dev".to_owned(),
+    }
 }
 
 pub(crate) fn run(raw: &[OsString]) -> Result<()> {
@@ -524,6 +654,26 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         );
     }
 
+    let cli_toolchain = args
+        .toolchain
+        .as_deref()
+        .map(toolchain::normalize_toolchain_name)
+        .transpose()?;
+    let resolved_toolchain = match (&cli_toolchain, &parsed.toolchain) {
+        (Some(cli_tc), Some(plus_tc)) => {
+            ensure!(
+                cli_tc == plus_tc,
+                "conflicting Rust toolchains: --toolchain `{cli_tc}` != `+{plus_tc}`"
+            );
+            Some(cli_tc.clone())
+        }
+        (Some(tc), None) | (None, Some(tc)) => Some(tc.clone()),
+        (None, None) => None,
+    };
+
+    let rustc_info =
+        toolchain::ensure_compatible_rustc(resolved_toolchain.as_deref(), Some(&project_dir))?;
+
     let resolved_target = match (&args.target, &parsed.target) {
         (Some(lyra_t), Some(cargo_t)) => {
             ensure!(
@@ -534,11 +684,14 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         }
         (Some(lyra_t), None) => lyra_t.clone(),
         (None, Some(cargo_t)) => cargo_t.clone(),
-        (None, None) => crate::detect_host_triple()?,
+        (None, None) => rustc_info.host.clone(),
     };
 
-    let metadata =
-        read_cargo_metadata_with_manifest(&project_dir, parsed.manifest_path.as_deref())?;
+    let metadata = read_cargo_metadata_with_manifest(
+        &project_dir,
+        parsed.manifest_path.as_deref(),
+        resolved_toolchain.as_deref(),
+    )?;
     crate::protect_profile_from_cargo_cleanup(&args.passes, &metadata)?;
 
     let crates_to_obfuscate: Vec<String> = if !args.obfuscate_crate.is_empty() {
@@ -571,19 +724,67 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     let obf_dir = work.path().join("obf");
     fs::create_dir_all(&obf_dir).context("creating obfuscation staging dir")?;
 
+    let encoded_flags = argument_codec::encode(&args.passes.internal_args())?;
+    let profile_key = detected_profile_key(&parsed, &args.cargo_args);
+    let desired_state = compute_cargo_state_fingerprint(
+        &crates_to_obfuscate,
+        &encoded_flags,
+        args.seed,
+        &resolved_target,
+        &profile_key,
+        &rustc_info.release,
+        &rustc_info.llvm_version,
+        &lyra_exe,
+    );
+    let state_path = state_file_path(&metadata, &resolved_target, &profile_key);
+
     if args.clean {
         let mut clean = Command::new("cargo");
         clean.current_dir(&project_dir).arg("clean");
+        toolchain::apply_toolchain_env(&mut clean, resolved_toolchain.as_deref());
         if let Some(manifest) = &parsed.manifest_path {
             clean.arg("--manifest-path").arg(manifest);
         }
         let status = clean.status().context("cargo clean")?;
         ensure!(status.success(), "cargo clean failed ({status})");
+    } else if let Some(path) = &state_path {
+        let previous = fs::read_to_string(path).ok().map(|s| s.trim().to_owned());
+        let needs_invalidation = match (&desired_state, &previous) {
+            (Some(want), Some(prev)) => want != prev,
+            _ => true,
+        };
+        if needs_invalidation {
+            let selected_pkgs = resolve_selected_packages(&metadata, &crates_to_obfuscate);
+            if !selected_pkgs.is_empty() {
+                let mut clean = Command::new("cargo");
+                clean
+                    .current_dir(&project_dir)
+                    .arg("clean")
+                    .arg("--target")
+                    .arg(&resolved_target);
+                toolchain::apply_toolchain_env(&mut clean, resolved_toolchain.as_deref());
+                if let Some(manifest) = &parsed.manifest_path {
+                    clean.arg("--manifest-path").arg(manifest);
+                }
+                if let Some(custom_profile) = &parsed.profile {
+                    clean.arg("--profile").arg(custom_profile);
+                } else if profile_key == "release" {
+                    clean.arg("--release");
+                }
+                for pkg in &selected_pkgs {
+                    clean.arg("-p").arg(pkg);
+                }
+                // Best-effort targeted package clean; keeps dependency crates cached.
+                let _ = clean.status();
+            }
+        }
+        let _ = fs::remove_file(path);
     }
 
     let forwarded = build_forwarded_cargo_args(&args.cargo_args, &parsed, &resolved_target);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&project_dir);
+    toolchain::apply_toolchain_env(&mut cmd, resolved_toolchain.as_deref());
     cmd.env("RUSTC_WRAPPER", &wrapper_path);
     cmd.env("LYRA_OBFUSCATE_CRATES", crates_to_obfuscate.join(","));
     cmd.env("LYRA_OBF_DIR", &obf_dir);
@@ -592,12 +793,12 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     cmd.env("LYRA_LLC", &llc_abs);
     cmd.env("LYRA_LLVM_AR", &llvm_ar_abs);
     cmd.env("LYRA_TARGET", &resolved_target);
-    cmd.env(
-        "LYRA_OBFUSCATE_FLAGS",
-        argument_codec::encode(&args.passes.internal_args())?,
-    );
+    cmd.env("LYRA_OBFUSCATE_FLAGS", &encoded_flags);
     cmd.env("LYRA_LINKER_SHIM", &shim_path);
     cmd.env("LYRA_REAL_LINKER", &real_linker);
+    if std::env::var_os("LYRA_COLOR").is_none() {
+        cmd.env("LYRA_COLOR", crate::logging::child_color_env());
+    }
 
     for profile in ["RELEASE", "DEV", "TEST", "BENCH"] {
         cmd.env(format!("CARGO_PROFILE_{profile}_LTO"), "off");
@@ -616,9 +817,12 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     }
     cmd.args(&forwarded);
 
-    eprintln!(
-        "[lyra cargo] subcommand={} target={} crates={:?}",
-        parsed.subcommand, resolved_target, crates_to_obfuscate
+    tracing::info!(
+        target: "lyra::cargo",
+        subcommand = %parsed.subcommand,
+        target = %resolved_target,
+        crates = %crates_to_obfuscate.join(","),
+        "invoking cargo"
     );
     let status = cmd.status().context("execute cargo via lyra_wrapper")?;
     if !status.success() {
@@ -631,6 +835,12 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
                 .join(" "),
             status
         );
+    }
+    if let (Some(path), Some(fp)) = (&state_path, &desired_state) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, fp);
     }
     Ok(())
 }
@@ -694,8 +904,18 @@ mod tests {
         let err = parse_cargo_invocation(&os(&["publish", "--dry-run"])).unwrap_err();
         assert!(err.to_string().contains("unsupported Cargo subcommand"));
 
-        let err = parse_cargo_invocation(&os(&["+nightly", "build"])).unwrap_err();
-        assert!(err.to_string().contains("RUSTUP_TOOLCHAIN"));
+        let nightly_raw = os(&["+nightly", "build", "--release"]);
+        let nightly = parse_cargo_invocation(&nightly_raw).unwrap();
+        assert_eq!(nightly.toolchain.as_deref(), Some("nightly"));
+        assert!(nightly.has_leading_toolchain);
+        assert_eq!(nightly.subcommand, "build");
+        assert_eq!(
+            build_forwarded_cargo_args(&nightly_raw, &nightly, "aarch64-apple-darwin"),
+            os(&["build", "--target", "aarch64-apple-darwin", "--release"])
+        );
+
+        let err = parse_cargo_invocation(&os(&["+", "build"])).unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
     }
 
     #[test]
@@ -772,5 +992,70 @@ mod tests {
             resolve_default_crates(dummy, None, &metadata, &p_lib).unwrap(),
             vec!["demo_core"]
         );
+    }
+
+    #[test]
+    fn state_fingerprint_tracks_flags_seed_crates_and_toolchain() {
+        let dummy_exe = Path::new("/nonexistent/lyra");
+        let crates = vec!["app".to_owned()];
+        assert!(compute_cargo_state_fingerprint(
+            &crates,
+            "balanced",
+            None,
+            "x86_64-unknown-linux-gnu",
+            "release",
+            "1.100.1",
+            "23.1.5",
+            dummy_exe,
+        )
+        .is_none());
+
+        let base = compute_cargo_state_fingerprint(
+            &crates,
+            "balanced",
+            Some(42),
+            "x86_64-unknown-linux-gnu",
+            "release",
+            "1.100.1",
+            "23.1.5",
+            dummy_exe,
+        )
+        .unwrap();
+        let diff_flags = compute_cargo_state_fingerprint(
+            &crates,
+            "max-nonlinear",
+            Some(42),
+            "x86_64-unknown-linux-gnu",
+            "release",
+            "1.100.1",
+            "23.1.5",
+            dummy_exe,
+        )
+        .unwrap();
+        let diff_seed = compute_cargo_state_fingerprint(
+            &crates,
+            "balanced",
+            Some(7),
+            "x86_64-unknown-linux-gnu",
+            "release",
+            "1.100.1",
+            "23.1.5",
+            dummy_exe,
+        )
+        .unwrap();
+        let diff_toolchain = compute_cargo_state_fingerprint(
+            &crates,
+            "balanced",
+            Some(42),
+            "x86_64-unknown-linux-gnu",
+            "release",
+            "1.102.0-nightly",
+            "23.1.8",
+            dummy_exe,
+        )
+        .unwrap();
+        assert_ne!(base, diff_flags);
+        assert_ne!(base, diff_seed);
+        assert_ne!(base, diff_toolchain);
     }
 }

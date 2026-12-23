@@ -37,7 +37,11 @@ mod import_link_options;
 mod linker_response;
 use linker_response::{decode_response_bytes, tokenize_response_file, write_response_file};
 
+#[path = "../logging.rs"]
+mod logging;
+
 fn main() {
+    logging::init();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let debug = env::var("LYRA_DEBUG").is_ok();
 
@@ -62,7 +66,7 @@ fn main() {
     macro_rules! logln {
         ($($arg:tt)*) => {{
             let msg = format!($($arg)*);
-            if debug { eprintln!("[lyra-linker] {msg}"); }
+            if debug { tracing::debug!(target: "lyra::linker", "{msg}"); }
             if let Some(ref mut f) = log { let _ = writeln!(f, "{msg}"); }
         }};
     }
@@ -81,7 +85,7 @@ fn main() {
     ) {
         Ok(enabled) => enabled,
         Err(error) => {
-            eprintln!("lyra_linker: {error}");
+            tracing::error!(target: "lyra::linker", "{error}");
             exit(1);
         }
     };
@@ -91,8 +95,9 @@ fn main() {
             .iter()
             .any(|arg| import_link_options::has_windows_delay_load(arg))
     {
-        eprintln!(
-            "lyra_linker: --import-obfuscate does not support Windows delay-load configuration"
+        tracing::error!(
+            target: "lyra::linker",
+            "--import-obfuscate does not support windows delay-load configuration"
         );
         exit(1);
     }
@@ -100,19 +105,31 @@ fn main() {
         env::var("LYRA_LINK_STDOUT").expect("lyra_linker: missing codegen output path"),
     )
     .expect("lyra_linker: create codegen output");
-    let generated = Command::new(codegen)
-        .arg("__link-codegen")
-        .stdout(output)
+    let stderr_path = env::var("LYRA_LINK_STDERR").ok();
+    let mut codegen_cmd = Command::new(codegen);
+    codegen_cmd.arg("__link-codegen").stdout(output);
+    if let Some(ref err_path) = stderr_path {
+        if let Ok(err_file) = fs::File::create(err_path) {
+            codegen_cmd.stderr(err_file);
+        }
+    }
+    let generated = codegen_cmd
         .status()
         .expect("lyra_linker: start codegen callback");
     if !generated.success() {
+        // Relay callback diagnostics to rustc's captured linker stderr on failure.
+        if let Some(ref err_path) = stderr_path {
+            if let Ok(mut err_in) = fs::File::open(err_path) {
+                let _ = std::io::copy(&mut err_in, &mut std::io::stderr().lock());
+            }
+        }
         exit(generated.code().unwrap_or(1));
     }
     if let Err(error) = audit::run(
         "link",
         std::iter::once(real_linker.as_str()).chain(expanded.iter().map(String::as_str)),
     ) {
-        eprintln!("[lyra-linker] original-input audit failed: {error}");
+        tracing::error!(target: "lyra::linker", error = %error, "original-input audit failed");
         exit(1);
     }
     // Build the per-crate obj map. Key the active linked crate by its exact
@@ -176,12 +193,19 @@ fn main() {
 
     logln!("summary: replaced {total_replaced} object(s), dropped {total_dropped} extra CGU(s)");
     if !substituted.contains_key(&linked_crate) {
-        eprintln!("[lyra-linker] no object for linked crate {linked_crate} was replaced");
+        tracing::error!(
+            target: "lyra::linker",
+            crate_name = %linked_crate,
+            "no object for linked crate was replaced"
+        );
         exit(1);
     }
 
-    eprintln!(
-        "[lyra-linker] replaced {total_replaced} crate object(s), dropped {total_dropped} extra CGU(s)"
+    tracing::info!(
+        target: "lyra::linker",
+        replaced = total_replaced,
+        dropped_extra_cgus = total_dropped,
+        "substituted crate object(s)"
     );
 
     let mut command = Command::new(&real_linker);
@@ -195,9 +219,11 @@ fn main() {
             .map(|d| PathBuf::from(d).join(&resp_name))
             .unwrap_or_else(|_| std::env::temp_dir().join(&resp_name));
         if let Err(error) = write_response_file(&resp_file, &new_args, msvc) {
-            eprintln!(
-                "[lyra-linker] failed to write response file {}: {error}",
-                resp_file.display()
+            tracing::error!(
+                target: "lyra::linker",
+                path = %resp_file.display(),
+                error = %error,
+                "failed to write response file"
             );
             exit(1);
         }
@@ -283,7 +309,7 @@ fn expand_response_files(
         if let Some(path) = a.strip_prefix('@') {
             let mut diag = |msg: &str| {
                 if debug {
-                    eprintln!("[lyra-linker] {msg}");
+                    tracing::debug!(target: "lyra::linker", "{msg}");
                 }
                 if let Some(f) = log.as_mut() {
                     let _ = writeln!(f, "{msg}");

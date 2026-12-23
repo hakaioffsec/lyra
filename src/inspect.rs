@@ -29,6 +29,7 @@ use crate::obfuscator::virtualization::{
     self, InspectedFunction, LoopKind, DEFAULT_MAX_FUNCTIONS, MAX_VM_FUNCTIONS_LIMIT,
 };
 use crate::profile;
+use crate::toolchain;
 use crate::workdir::WorkDir;
 use crate::CrateKind;
 
@@ -58,6 +59,11 @@ struct InspectArgs {
     /// Target triple for `--project` (defaults to host triple).
     #[arg(long, value_name = "TRIPLE")]
     target: Option<String>,
+
+    /// Rust toolchain override for `--project` (e.g. `nightly` or `1.100.1`;
+    /// must use an LLVM 23 backend).
+    #[arg(long, value_name = "TOOLCHAIN")]
+    toolchain: Option<String>,
 
     /// Binary target name(s) for `--project` (repeatable).
     #[arg(long, value_name = "NAME")]
@@ -317,7 +323,14 @@ fn count_high_entropy_constants(func: FunctionValue<'_>) -> usize {
     let mut count = 0usize;
     for bb in func.get_basic_block_iter() {
         for inst in bb.get_instructions() {
+            if constant_blinding::is_assume_only_instruction(inst) {
+                continue;
+            }
+            let opcode = inst.get_opcode();
             for idx in 0..inst.get_num_operands() {
+                if !constant_blinding::is_eligible_operand(opcode, idx) {
+                    continue;
+                }
                 let raw = unsafe { LLVMGetOperand(inst.as_value_ref(), idx) };
                 if raw.is_null() || unsafe { LLVMIsAConstantInt(raw).is_null() } {
                     continue;
@@ -1169,6 +1182,7 @@ fn validate_inspect_args(args: &InspectArgs) -> Result<()> {
     );
 
     let has_cargo_opts = args.target.is_some()
+        || args.toolchain.is_some()
         || has_explicit_cargo_target_flags(args)
         || !args.package.is_empty()
         || args.workspace
@@ -1179,7 +1193,7 @@ fn validate_inspect_args(args: &InspectArgs) -> Result<()> {
         || args.cargo_profile.is_some();
     ensure!(
         args.project.is_some() || !has_cargo_opts,
-        "--target, --bin/--bins, --lib, --test/--tests, --example/--examples, --bench/--benches, --all-targets, --package, --workspace, --crate-type, --obfuscate-crate, --features/--all-features/--no-default-features, and --cargo-profile are only valid with --project"
+        "--target, --toolchain, --bin/--bins, --lib, --test/--tests, --example/--examples, --bench/--benches, --all-targets, --package, --workspace, --crate-type, --obfuscate-crate, --features/--all-features/--no-default-features, and --cargo-profile are only valid with --project"
     );
     if let Some(profile) = &args.cargo_profile {
         cargo_profile_env_suffix(profile)?;
@@ -1251,11 +1265,20 @@ fn collect_cargo_project_ir(
         ir::reject_alias(&manifest, profile_out)?;
     }
 
+    let resolved_toolchain = args
+        .toolchain
+        .as_deref()
+        .map(toolchain::normalize_toolchain_name)
+        .transpose()?;
+    let rustc_info =
+        toolchain::ensure_compatible_rustc(resolved_toolchain.as_deref(), Some(project_dir))?;
+
     let target = match &args.target {
         Some(t) => t.clone(),
-        None => crate::detect_host_triple()?,
+        None => rustc_info.host.clone(),
     };
-    let metadata = crate::read_cargo_metadata(project_dir)?;
+    let metadata =
+        crate::read_cargo_metadata_with_toolchain(project_dir, resolved_toolchain.as_deref())?;
 
     let mut build_target_args: Vec<String> = Vec::new();
     if args.workspace {
@@ -1345,6 +1368,7 @@ fn collect_cargo_project_ir(
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(project_dir);
+    toolchain::apply_toolchain_env(&mut cmd, resolved_toolchain.as_deref());
     cmd.env("CARGO_TARGET_DIR", &cargo_target_dir);
     cmd.env("CARGO_PROFILE_RELEASE_LTO", "off");
     cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
@@ -1830,11 +1854,16 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::logging::write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
     } else {
-        print!("{}", report.render_text());
+        crate::logging::write_stdout_raw(&report.render_text())?;
         if let Some(profile_out) = &args.emit_profile {
-            println!("Wrote starter v2 profile: {}", profile_out.display());
+            tracing::info!(
+                target: "lyra::inspect",
+                status = "ok",
+                path = %profile_out.display(),
+                "wrote starter v2 profile"
+            );
         }
     }
     Ok(())
@@ -2726,5 +2755,44 @@ attributes #0 = { nounwind "lyra.no_obfuscate" }
             ],
             "unexpected advisories: {flagged:?}"
         );
+    }
+
+    #[test]
+    fn high_entropy_constants_ignores_gep_offsets_and_counts_phi_constants() {
+        let ir = r#"
+define i32 @gep_and_phi_mix(ptr %base, i1 %cond) nounwind {
+entry:
+  %p1 = getelementptr inbounds i8, ptr %base, i64 512
+  %p2 = getelementptr inbounds i8, ptr %base, i64 1024
+  %p3 = getelementptr inbounds i8, ptr %base, i64 2048
+  %v1 = load i32, ptr %p1, align 4
+  %v2 = load i32, ptr %p2, align 4
+  %v3 = load i32, ptr %p3, align 4
+  %sum = add i32 %v1, %v2
+  %sum2 = add i32 %sum, %v3
+  br i1 %cond, label %a, label %b
+
+a:
+  br label %join
+
+b:
+  br label %join
+
+join:
+  %price = phi i32 [ 1250, %a ], [ 1125, %b ]
+  %out = add i32 %sum2, %price
+  ret i32 %out
+}
+"#;
+        let ctx = LLVMContext::create();
+        let buf = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(),
+            "gep_phi.ll",
+        );
+        let module = ctx.create_module_from_ir(buf).unwrap();
+        let func = module.get_function("gep_and_phi_mix").unwrap();
+        // Only 1250 and 1125 in the PHI are eligible constant-blind operands;
+        // GEP byte offsets 512, 1024, 2048 must not inflate the count.
+        assert_eq!(count_high_entropy_constants(func), 2);
     }
 }

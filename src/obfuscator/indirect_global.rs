@@ -111,7 +111,12 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     extended: bool,
 ) -> Result<()> {
-    println!("[*] Applying Indirect Global Obfuscation...");
+    tracing::debug!(
+        target: "lyra::pass",
+        pass = "indirect-global",
+        extended = extended,
+        "applying pass"
+    );
     let mut rng = seed::for_pass(
         "indirect_global",
         module.get_name().to_str().unwrap_or("module"),
@@ -138,7 +143,14 @@ pub fn apply_with_options<'ctx>(
             ),
         );
     }
-    println!("        Obfuscated {} global operand(s)", result?.sites);
+    let added = result?;
+    tracing::info!(
+        target: "lyra::pass",
+        tables = added.tables,
+        added = added.instructions,
+        "indirect-global: obfuscated {} global operand(s)",
+        added.sites
+    );
     Ok(())
 }
 

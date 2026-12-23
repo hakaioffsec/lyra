@@ -94,7 +94,7 @@ pub(crate) fn apply_with_report<'ctx>(
     keyed: bool,
     distributed: bool,
 ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
-    println!("[*] Applying Control-Flow Flattening...");
+    tracing::debug!(target: "lyra::pass", pass = "control-flow-flatten", keyed = keyed, distributed = distributed, "applying pass");
     let mut rng = seed::for_pass(
         "control_flow_flatten",
         module.get_name().to_str().unwrap_or("module"),
@@ -117,9 +117,14 @@ pub(crate) fn apply_with_report<'ctx>(
                 counts.considered - counts.transformed - counts.skipped,
             );
         }
+        let transformed_names: Vec<String> = module
+            .get_functions()
+            .filter(|f| outcomes.get(&f.as_value_ref()).is_some_and(Option::is_none))
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},\"keyed_functions\":{},\"keyed_transitions\":{},\"dispatchers\":{},",
+                "\"complete\":true,\"blocks_dispatched\":{},\"spill_slots\":{},\"instructions_added\":{},\"source_switches\":{},\"source_switch_cases\":{},\"keyed_functions\":{},\"keyed_transitions\":{},\"dispatchers\":{},\"transformed_functions\":{},",
                 stats.blocks,
                 stats.spill_slots,
                 stats.instructions_added,
@@ -127,7 +132,8 @@ pub(crate) fn apply_with_report<'ctx>(
                 stats.source_switch_cases,
                 stats.keyed_functions,
                 stats.keyed_transitions,
-                stats.dispatchers
+                stats.dispatchers,
+                coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -139,9 +145,14 @@ pub(crate) fn apply_with_report<'ctx>(
         );
     }
     let stats = result?;
-    println!(
-        "        Flattened {} function(s), dispatched {} blocks across {} dispatcher(s), added {} spill slots and {} IR instructions",
-        stats.functions, stats.blocks, stats.dispatchers, stats.spill_slots, stats.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        blocks = stats.blocks,
+        dispatchers = stats.dispatchers,
+        spills = stats.spill_slots,
+        ir_added = stats.instructions_added,
+        "control-flow-flatten: flattened {} function(s)",
+        stats.functions
     );
     Ok(outcomes)
 }

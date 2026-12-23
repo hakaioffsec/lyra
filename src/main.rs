@@ -15,11 +15,13 @@ mod compile_commands;
 mod doctor;
 mod inspect;
 mod ir;
+mod logging;
 mod obfuscator;
 mod pe;
 mod profile;
 mod selection;
 mod shim;
+mod toolchain;
 mod workdir;
 
 use ir::PassOptions;
@@ -85,7 +87,7 @@ impl CrateKind {
     version,
     about = "LLVM-based code obfuscator for Rust, C and C++",
     long_about = "Lyra applies opt-in LLVM IR obfuscation to selected Rust crates, C/C++ compiler jobs and textual LLVM IR, with optional post-link processing for Cargo Windows PE outputs.",
-    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | --project DIR | --compile-commands FILE | -- <clang|clang++|clang-cl> ARGS] [--json] [--emit-profile OUT.json]\n  lyra cargo [PASS FLAGS | --preset NAME] [--clean] [--obfuscate-crate CRATE] -- <CARGO SUBCOMMAND & ARGS>\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] [--compile-and-link] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra shim --output-dir DIR [PASS FLAGS | --preset NAME] [--compile-and-link] [--json]\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra compile-commands --database compile_commands.json (--output-dir DIR | --in-place) [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
+    after_help = "Additional commands:\n  lyra doctor [--llvm-bin DIR] [--toolchain TOOLCHAIN] [--json] [--require-lto] [--require-rust]\n  lyra inspect [--input INPUT.ll | --project DIR | --compile-commands FILE | -- <clang|clang++|clang-cl> ARGS] [--toolchain TOOLCHAIN] [--json] [--emit-profile OUT.json]\n  lyra cargo [--toolchain TOOLCHAIN] [PASS FLAGS | --preset NAME] [--clean] [--obfuscate-crate CRATE] -- [+TOOLCHAIN] <CARGO SUBCOMMAND & ARGS>\n  lyra ir --input INPUT.ll --output OUTPUT.ll [PASS FLAGS | --preset NAME]\n  lyra cc [PASS FLAGS | --preset NAME] [--compile-and-link] -- <clang|clang++|clang-cl> <COMPILER ARGS>\n  lyra shim --output-dir DIR [PASS FLAGS | --preset NAME] [--compile-and-link] [--json]\n  lyra cmake --source DIR --build DIR [PASS FLAGS | --preset NAME]\n  lyra compile-commands --database compile_commands.json (--output-dir DIR | --in-place) [PASS FLAGS | --preset NAME]\n  lyra pe --input IN.exe --output OUT.exe [--strip-rich-header] [--randomize-section-names] [--jitter-section-sizes]\n\nRun lyra <subcommand> --help for details."
 )]
 struct Args {
     /// Path to the Rust project directory to obfuscate
@@ -106,6 +108,11 @@ struct Args {
     ///   Linux:    x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
     #[arg(long)]
     target: Option<String>,
+
+    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`;
+    /// an optional leading `+` is accepted). Must use an LLVM 23 backend.
+    #[arg(long, value_name = "TOOLCHAIN")]
+    toolchain: Option<String>,
 
     /// What kind of artefact to build. Default `bin`. Use `cdylib` to
     /// obfuscate a Rust DLL with C-ABI exports.
@@ -204,7 +211,18 @@ fn validate_post_link_options(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    logging::init();
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(target: "lyra", "{error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let raw: Vec<_> = std::env::args_os().collect();
     match raw.get(1).and_then(|arg| arg.to_str()) {
         Some("cargo") => return cargo_cmd::run(&raw[2..]),
@@ -223,9 +241,17 @@ fn main() -> Result<()> {
     let mut args = Args::parse_from(raw);
     args.seed = args.passes.resolve_profile(args.seed)?;
     args.passes.protect_profile(&args.output)?;
+    let resolved_toolchain = args
+        .toolchain
+        .as_deref()
+        .map(toolchain::normalize_toolchain_name)
+        .transpose()?;
+    args.toolchain = resolved_toolchain.clone();
 
     if args.target.is_none() {
-        args.target = Some(detect_host_triple()?);
+        let probe_dir = args.project.is_dir().then_some(args.project.as_path());
+        let info = toolchain::probe_rustc(resolved_toolchain.as_deref(), probe_dir)?;
+        args.target = Some(info.host);
     }
     validate_post_link_options(&args)?;
     if matches!(args.effective_kind(), CrateKind::Cdylib | CrateKind::Dylib)
@@ -256,21 +282,23 @@ fn main() -> Result<()> {
         );
     }
 
-    println!("\n╔═══════════════════════════════════════╗");
-    println!(
-        "║      Lyra LLVM Obfuscator v{}     ║",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("╚═══════════════════════════════════════╝\n");
+    let _rustc_info =
+        toolchain::ensure_compatible_rustc(resolved_toolchain.as_deref(), Some(&args.project))?;
 
-    println!("[*] Project: {}", args.project.display());
     let target = args.target.as_deref().unwrap();
-    println!("[*] Target : {}", target);
-    println!("[*] Output : {}", args.output.display());
-    match args.seed {
-        Some(s) => println!("[*] Seed   : {} (deterministic)", s),
-        None => println!("[*] Seed   : (OS entropy, non-deterministic)"),
-    }
+    let seed_label = match args.seed {
+        Some(s) => format!("{s} (deterministic)"),
+        None => "os-entropy".to_owned(),
+    };
+    tracing::info!(
+        target: "lyra",
+        version = env!("CARGO_PKG_VERSION"),
+        project = %args.project.display(),
+        target = target,
+        output = %args.output.display(),
+        seed = %seed_label,
+        "starting build"
+    );
 
     let mut passes: Vec<&str> = Vec::new();
     if args.passes.import_obfuscate {
@@ -415,30 +443,37 @@ fn main() -> Result<()> {
         passes.push("Opaque Symbol Naming");
     }
     if passes.is_empty() {
-        println!(
-            "[*] Passes : none (use --import-obfuscate with --import-map, --array-encode, --string-enc, --virtualize, --function-clone, --function-merge, --block-outline, --block-duplicate, --opaque-predicates, --control-flow-flatten, --shuffle-blocks, --indirect-branch, --indirect-call, --indirect-global, --gep-offset, --mba or --mba-advanced or --mba-nonlinear, --constant-blind)"
+        tracing::info!(
+            target: "lyra",
+            passes = "none",
+            "no obfuscation passes enabled"
         );
     } else {
-        println!("[*] Passes : {}", passes.join(", "));
+        tracing::info!(
+            target: "lyra",
+            passes = %passes.join(", ").to_ascii_lowercase(),
+            "enabled passes"
+        );
     }
     if args.strip_rich_header {
-        println!("[*] Post-link: Rich Header stripping (final PE output only)");
+        tracing::info!(target: "lyra", post_link = "strip-rich-header", "post-link pe metadata stripping enabled");
     }
     if args.randomize_section_names {
-        println!("[*] Post-link: PE section-name randomization (standard labels only)");
+        tracing::info!(target: "lyra", post_link = "randomize-section-names", "post-link pe section-name randomization enabled");
     }
     if args.jitter_section_sizes {
-        println!("[*] Post-link: PE section-size jitter (up to 4 KiB terminal data padding)");
+        tracing::info!(target: "lyra", post_link = "jitter-section-sizes", "post-link pe section-size jitter enabled");
     }
-    println!();
 
     let temp_dir = workdir::WorkDir::create(&std::env::temp_dir(), args.keep_temps)?;
     run_native_flow(&args, temp_dir.path())?;
 
-    println!("\n╔═══════════════════════════════════════╗");
-    println!("║         BUILD SUCCESSFUL! ✓           ║");
-    println!("╚═══════════════════════════════════════╝");
-    println!("\nOutput: {}\n", args.output.display());
+    tracing::info!(
+        target: "lyra",
+        status = "done",
+        output = %args.output.display(),
+        "build succeeded"
+    );
 
     Ok(())
 }
@@ -476,7 +511,8 @@ fn main() -> Result<()> {
 fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     let kind = args.effective_kind();
     let target = args.target.as_deref().unwrap();
-    let metadata = read_cargo_metadata(&args.project)?;
+    let toolchain = args.toolchain.as_deref();
+    let metadata = read_cargo_metadata_with_toolchain(&args.project, toolchain)?;
     // Directory discovery uses Cargo's effective configuration, not guesses at
     // .cargo files or environment precedence. Metadata itself may resolve or
     // update Cargo state; this guarantee is before clean/build, not before Cargo.
@@ -519,20 +555,21 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     if crates_to_obfuscate.is_empty() {
         crates_to_obfuscate.push(target_crate);
     } else if !crates_to_obfuscate.contains(&target_crate) {
-        eprintln!(
-            "[lyra] note: --obfuscate-crate list does not include target '{}'. \
-             Lib crates will be obfuscated inside their rlibs, but the main \
-             target's own source strings won't be. Add --obfuscate-crate {} \
-             to include them.",
-            target_name, target_name
+        tracing::warn!(
+            target: "lyra",
+            target_crate = target_name,
+            "--obfuscate-crate list excludes main target; only selected dependency rlibs will be obfuscated"
         );
     }
 
-    println!(
-        "[ 1/3 ] Building {} ({}) with RUSTC_WRAPPER + obfuscation of {:?} ...",
-        target_name,
-        kind.label(),
-        crates_to_obfuscate
+    tracing::info!(
+        target: "lyra",
+        status = "step",
+        step = "1/3",
+        crate_name = target_name,
+        kind = kind.label(),
+        crates = %crates_to_obfuscate.join(","),
+        "building target with rustc wrapper"
     );
 
     let real_linker = find_real_linker(target)?;
@@ -552,28 +589,35 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     let obf_dir = temp_dir.join("obf");
     fs::create_dir_all(&obf_dir).ok();
 
-    println!("        real linker : {}", real_linker.display());
-    println!("        shim        : {}", shim_path.display());
-    println!("        wrapper     : {}", wrapper_path.display());
-    println!("        obf dir     : {}", obf_dir.display());
+    tracing::debug!(
+        target: "lyra",
+        real_linker = %real_linker.display(),
+        shim = %shim_path.display(),
+        wrapper = %wrapper_path.display(),
+        obf_dir = %obf_dir.display(),
+        "resolved build tooling"
+    );
 
     // `cargo clean` ensures the wrapper is invoked for every crate we care
     // about. Without a clean, cargo would skip anything it considers fresh.
-    println!(
-        "[ 2/3 ] cargo clean + cargo build {} ...",
-        kind.cargo_build_arg(&target_name).join(" ")
+    tracing::info!(
+        target: "lyra",
+        status = "step",
+        step = "2/3",
+        args = %kind.cargo_build_arg(&target_name).join(" "),
+        "running cargo clean and build"
     );
-    let status = Command::new("cargo")
-        .current_dir(&args.project)
-        .arg("clean")
-        .status()
-        .context("cargo clean")?;
+    let mut clean_cmd = Command::new("cargo");
+    clean_cmd.current_dir(&args.project).arg("clean");
+    toolchain::apply_toolchain_env(&mut clean_cmd, toolchain);
+    let status = clean_cmd.status().context("cargo clean")?;
     if !status.success() {
         anyhow::bail!("cargo clean failed");
     }
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&args.project);
+    toolchain::apply_toolchain_env(&mut cmd, toolchain);
     cmd.env("RUSTC_WRAPPER", &wrapper_path);
     cmd.env("LYRA_OBFUSCATE_CRATES", crates_to_obfuscate.join(","));
     cmd.env("LYRA_OBF_DIR", &obf_dir);
@@ -587,6 +631,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
     );
     cmd.env("LYRA_LINKER_SHIM", &shim_path);
     cmd.env("LYRA_REAL_LINKER", &real_linker);
+    if std::env::var_os("LYRA_COLOR").is_none() {
+        cmd.env("LYRA_COLOR", logging::child_color_env());
+    }
     // Force LTO off across the whole build. Our obfuscated .o files are
     // produced by llc + clang without embedded bitcode and so cannot
     // participate in thin/fat LTO. Keeping rlibs + bin objects as plain
@@ -618,7 +665,7 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
         anyhow::bail!("cargo build via RUSTC_WRAPPER failed");
     }
 
-    println!("[ 3/3 ] Copying final artefact to output...");
+    tracing::info!(target: "lyra", status = "step", step = "3/3", "copying final artefact to output");
     let cargo_out = cargo_target_output_path(target_directory, target, &target_name, kind);
     if !cargo_out.exists() {
         anyhow::bail!(
@@ -655,10 +702,12 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
         })?;
     }
     let sz = fs::metadata(&args.output)?.len();
-    println!(
-        "        ✓ Artefact: {} bytes ({:.2} MB)",
-        sz,
-        sz as f64 / 1024.0 / 1024.0
+    tracing::info!(
+        target: "lyra",
+        status = "ok",
+        bytes = sz,
+        mb = format!("{:.2}", sz as f64 / 1024.0 / 1024.0),
+        "wrote artefact"
     );
 
     // Windows targets produce an import library alongside the DLL that
@@ -690,14 +739,20 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
             let dst = args.output.with_extension(ext);
             args.passes.protect_profile(&dst)?;
             if let Err(e) = fs::copy(&src, &dst) {
-                eprintln!(
-                    "[lyra] warning: could not copy import lib {} -> {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
+                tracing::warn!(
+                    target: "lyra",
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    error = %e,
+                    "could not copy import library"
                 );
             } else {
-                println!("        ✓ Import lib: {}", dst.display());
+                tracing::info!(
+                    target: "lyra",
+                    status = "ok",
+                    import_lib = %dst.display(),
+                    "copied import library"
+                );
             }
         }
     }
@@ -709,21 +764,9 @@ fn run_native_flow(args: &Args, temp_dir: &Path) -> Result<()> {
 // Path / tool resolution helpers
 // ===========================================================================
 
+#[allow(dead_code)]
 pub(crate) fn detect_host_triple() -> Result<String> {
-    let out = Command::new("rustc")
-        .args(["-vV"])
-        .output()
-        .context("failed to run `rustc -vV` to detect host triple")?;
-    if !out.status.success() {
-        anyhow::bail!("`rustc -vV` exited with {}", out.status);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if let Some(triple) = line.strip_prefix("host: ") {
-            return Ok(triple.trim().to_string());
-        }
-    }
-    anyhow::bail!("`rustc -vV` output did not contain a `host:` line")
+    Ok(toolchain::probe_rustc(None, None)?.host)
 }
 
 pub(crate) fn exe_name(stem: &str) -> String {
@@ -879,12 +922,20 @@ fn cargo_target_output_path(
     release_dir.join(filename)
 }
 
+#[allow(dead_code)]
 pub(crate) fn read_cargo_metadata(project_dir: &Path) -> Result<serde_json::Value> {
-    let out = Command::new("cargo")
-        .current_dir(project_dir)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .output()
-        .context("cargo metadata")?;
+    read_cargo_metadata_with_toolchain(project_dir, None)
+}
+
+pub(crate) fn read_cargo_metadata_with_toolchain(
+    project_dir: &Path,
+    toolchain: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(project_dir)
+        .args(["metadata", "--format-version", "1", "--no-deps"]);
+    toolchain::apply_toolchain_env(&mut cmd, toolchain);
+    let out = cmd.output().context("cargo metadata")?;
     if !out.status.success() {
         anyhow::bail!("cargo metadata failed");
     }
@@ -1195,57 +1246,16 @@ fn run_internal_obfuscate(args: &[std::ffi::OsString]) -> Result<()> {
         .collect::<Result<_>>()?;
     let flags = parse_obfuscate_flags(&options)?;
 
-    eprintln!(
-        "[lyra __obfuscate-ir] {} -> {} (import_obfuscate={}, import_maps={}, array_encode={}, array_encode_indexed={}, string_enc={}, string_lazy={}, string_stack={}, virtualize={}, vm_superinstructions={}, vm_handler_diversify={}, vm_handler_nonlinear={}, vm_keyed_bytecode={}, vm_opaque_dispatch={}, vm_skip_loops={}, vm_max_functions={}, overrides={}, function_clone={}, function_merge={}, function_merge_heterogeneous={}, arg_encode={}, arg_pack={}, block_outline={}, block_duplicate={}, opaque_predicates={}, opaque_predicates_coupled={}, control_flow_flatten={}, flatten_keyed={}, flatten_distributed={}, shuffle_blocks={}, shuffle_layout={}, indirect_branch={}, indirect_global={}, indirect_global_extended={}, indirect_call={}, gep_offset={}, gep_dynamic={}, mba={}, mba_advanced={}, mba_nonlinear={}, constant_blind={}, constant_blind_fp={}, constant_blind_icmp={}, opaque_symbols={})",
-        input.display(),
-        output.display(),
-        flags.import_obfuscate,
-        flags.import_map.len(),
-        flags.array_encode,
-        flags.array_encode_indexed,
-        flags.string_enc,
-        flags.string_lazy,
-        flags.string_stack,
-        flags.virtualize,
-        flags.vm_superinstructions,
-        flags.vm_handler_diversify,
-        flags.vm_handler_nonlinear,
-        flags.vm_keyed_bytecode,
-        flags.vm_opaque_dispatch,
-        flags.vm_skip_loops,
-        flags.vm_max_functions.unwrap_or(obfuscator::virtualization::DEFAULT_MAX_FUNCTIONS),
-        flags.resolved_overrides.len(),
-        flags.function_clone,
-        flags.function_merge,
-        flags.function_merge_heterogeneous,
-        flags.arg_encode,
-        flags.arg_pack,
-        flags.block_outline,
-        flags.block_duplicate,
-        flags.opaque_predicates,
-        flags.opaque_predicates_coupled,
-        flags.control_flow_flatten,
-        flags.flatten_keyed,
-        flags.flatten_distributed,
-        flags.shuffle_blocks,
-        flags.shuffle_layout,
-        flags.indirect_branch,
-        flags.indirect_global,
-        flags.indirect_global_extended,
-        flags.indirect_call,
-        flags.gep_offset,
-        flags.gep_dynamic,
-        flags.mba,
-        flags.mba_advanced,
-        flags.mba_nonlinear,
-        flags.constant_blind,
-        flags.constant_blind_fp,
-        flags.constant_blind_icmp,
-        flags.opaque_symbols,
+    tracing::debug!(
+        target: "lyra::ir",
+        input = %input.display(),
+        output = %output.display(),
+        passes = %flags.enabled_pass_names().join(","),
+        strict_annotations = flags.strict_annotations,
+        vm_max_functions = flags.vm_max_functions.unwrap_or(obfuscator::virtualization::DEFAULT_MAX_FUNCTIONS),
+        overrides = flags.resolved_overrides.len(),
+        "obfuscating module ir"
     );
-    if flags.strict_annotations {
-        eprintln!("[lyra __obfuscate-ir] strict_annotations=true");
-    }
     ir::process_file(&input, &output, &flags, true)
 }
 

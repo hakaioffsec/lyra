@@ -554,15 +554,17 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             modules.inspect(&sdk.driver, &original, None)?;
             fs::rename(&original, &output_path)
                 .with_context(|| format!("atomically publish PCM {}", output_path.display()))?;
-            eprintln!(
-                "lyra cc: created a compiler PCM; LLVM passes apply to consuming object jobs"
+            tracing::info!(
+                target: "lyra::cc",
+                "created compiler pcm; llvm passes apply to consuming object jobs"
             );
         } else {
             ensure!(original.is_file(), "Clang did not produce a PCH file");
             fs::rename(&original, &output_path)
                 .with_context(|| format!("atomically publish PCH {}", output_path.display()))?;
-            eprintln!(
-                "lyra cc: created a compiler PCH; LLVM passes apply to consuming object jobs"
+            tracing::info!(
+                target: "lyra::cc",
+                "created compiler pch; llvm passes apply to consuming object jobs"
             );
         }
         return Ok(());
@@ -573,7 +575,10 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             .context("transform Clang full-LTO IR")?;
         fs::rename(&bitcode, &output_path)
             .with_context(|| format!("atomically publish bitcode {}", output_path.display()))?;
-        eprintln!("lyra cc: emitted full-LTO bitcode; link with --full-lto-link and the qualified prepared LLD (manual/external consumers have the same requirement)");
+        tracing::info!(
+            target: "lyra::cc",
+            "emitted full-lto bitcode; link with --full-lto-link and the qualified prepared lld"
+        );
         return Ok(());
     }
     let transformed = work.path().join("transformed.ll");
@@ -1364,7 +1369,8 @@ fn emit_driver_diagnostics(plan: &str) {
         {
             continue;
         }
-        eprintln!("{line}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
 }
 

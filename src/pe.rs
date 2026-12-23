@@ -810,16 +810,23 @@ pub(crate) fn copy_processed(source: &Path, output: &Path, options: Options) -> 
 pub(crate) fn print_report(report: &Report) {
     if let Some(rich) = &report.rich {
         match rich {
-            RichOutcome::Absent => println!("[lyra] Rich header: absent; no Rich bytes changed"),
-            RichOutcome::Stripped { offset, bytes } => println!(
-                "[lyra] Rich header: stripped {bytes} bytes at file offset 0x{offset:x} (PE checksum updated: {})",
+            RichOutcome::Absent => tracing::info!(
+                target: "lyra::pe",
+                "rich header: absent; no rich bytes changed"
+            ),
+            RichOutcome::Stripped { offset, bytes } => tracing::info!(
+                target: "lyra::pe",
+                status = "ok",
+                "rich header: stripped {bytes} bytes at file offset 0x{offset:x} (pe checksum updated: {})",
                 report.checksum_updated,
             ),
         }
     }
     if let Some(sections) = &report.sections {
-        println!(
-            "[lyra] PE section names: renamed {}/{} sections; preserved {} names (PE checksum updated: {})",
+        tracing::info!(
+            target: "lyra::pe",
+            status = "ok",
+            "pe section names: renamed {}/{} sections; preserved {} names (pe checksum updated: {})",
             sections.renamed,
             sections.considered,
             sections.considered - sections.renamed,
@@ -829,7 +836,11 @@ pub(crate) fn print_report(report: &Report) {
     if let Some(jitter) = &report.jitter {
         match jitter {
             JitterOutcome::Unchanged { reason } => {
-                println!("[lyra] PE section-size jitter: unchanged ({reason})");
+                tracing::info!(
+                    target: "lyra::pe",
+                    status = "skip",
+                    "pe section-size jitter: unchanged ({reason})"
+                );
             }
             JitterOutcome::Padded {
                 section,
@@ -837,8 +848,10 @@ pub(crate) fn print_report(report: &Report) {
                 new_raw_size,
                 bytes_added,
             } => {
-                println!(
-                    "[lyra] PE section-size jitter: added {bytes_added} bytes to section {section} (raw size {old_raw_size} -> {new_raw_size}; PE checksum updated: {})",
+                tracing::info!(
+                    target: "lyra::pe",
+                    status = "ok",
+                    "pe section-size jitter: added {bytes_added} bytes to section {section} (raw size {old_raw_size} -> {new_raw_size}; pe checksum updated: {})",
                     report.checksum_updated,
                 );
             }

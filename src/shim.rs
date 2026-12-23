@@ -749,30 +749,32 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::logging::write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
     } else {
-        println!("[*] Generated Lyra compiler shims in {}", report.output_dir);
-        println!("    Profile : {} (seed={})", report.profile, report.seed);
-        if report.full_lto {
-            println!("    LTO     : full (-flto=full + prepared LLD)");
-        }
-        println!("    CC      : {}", report.shims.cc);
-        println!("    CXX     : {}", report.shims.cxx);
-        println!("    CL      : {}", report.shims.cl);
+        tracing::info!(
+            target: "lyra::shim",
+            status = "done",
+            output_dir = %report.output_dir,
+            profile = %report.profile,
+            seed = report.seed,
+            lto = if report.full_lto { "full" } else { "off" },
+            "generated compiler shims"
+        );
+        tracing::info!(target: "lyra::shim", cc = %report.shims.cc, cxx = %report.shims.cxx, cl = %report.shims.cl, "compiler wrappers");
         if let Some(cc_ld) = &report.shims.cc_ld {
-            println!("    CC_LD   : {cc_ld}");
+            tracing::info!(target: "lyra::shim", cc_ld = %cc_ld, "c linker wrapper");
         }
         if let Some(cxx_ld) = &report.shims.cxx_ld {
-            println!("    CXX_LD  : {cxx_ld}");
+            tracing::info!(target: "lyra::shim", cxx_ld = %cxx_ld, "c++ linker wrapper");
         }
         if let Some(ld) = &report.shims.lld_link {
-            println!("    LD      : {ld}");
+            tracing::info!(target: "lyra::shim", ld = %ld, "lld-link wrapper");
         }
         if let Some(meson) = &report.meson_native_file {
-            println!("    Meson   : {meson}");
+            tracing::info!(target: "lyra::shim", meson = %meson, "meson native file");
         }
         if let Some(env_file) = &report.env_file {
-            println!("    Env     : {env_file}");
+            tracing::info!(target: "lyra::shim", env = %env_file, "environment file");
         }
     }
     Ok(())

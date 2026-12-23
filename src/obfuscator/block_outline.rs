@@ -55,7 +55,7 @@ unsafe extern "C" {
 }
 
 pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Block Outline...");
+    tracing::debug!(target: "lyra::pass", pass = "block-outline", "applying pass");
     let mut rng = seed::for_pass(
         "block_outline",
         module.get_name().to_str().unwrap_or("module"),
@@ -86,7 +86,11 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         );
     }
     let transformed = result?;
-    println!("        ✓ Outlined {transformed} basic block(s)");
+    tracing::info!(
+        target: "lyra::pass",
+        regions = summary.regions_outlined,
+        "block-outline: outlined {transformed} basic block(s)"
+    );
     Ok(())
 }
 

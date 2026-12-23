@@ -72,13 +72,11 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     heterogeneous: bool,
 ) -> Result<()> {
-    println!(
-        "[*] Applying Selective Function Merge{}...",
-        if heterogeneous {
-            " (heterogeneous)"
-        } else {
-            ""
-        }
+    tracing::debug!(
+        target: "lyra::pass",
+        pass = "function-merge",
+        heterogeneous = heterogeneous,
+        "applying pass"
     );
     let mut rng = seed::for_pass(
         if heterogeneous {
@@ -113,12 +111,13 @@ pub fn apply_with_options<'ctx>(
         );
     }
     let stats = result?;
-    println!(
-        "        Merged {} function(s) ({} heterogeneous) into {} dispatcher(s), rewrote {} call(s)",
-        stats.functions_merged,
-        stats.heterogeneous_functions_merged,
-        stats.groups_created,
-        stats.calls_rewritten
+    tracing::info!(
+        target: "lyra::pass",
+        heterogeneous = stats.heterogeneous_functions_merged,
+        groups = stats.groups_created,
+        calls = stats.calls_rewritten,
+        "function-merge: merged {} function(s)",
+        stats.functions_merged
     );
     Ok(())
 }

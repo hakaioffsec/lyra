@@ -132,7 +132,7 @@ struct Stats {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Advanced MBA...");
+    tracing::debug!(target: "lyra::pass", pass = "mba-advanced", "applying pass");
     let mut rng = seed::for_pass(
         "mba_advanced",
         module.get_name().to_str().unwrap_or("module"),
@@ -162,9 +162,12 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         );
     }
     let stats = result?;
-    println!(
-        "        Generated {} expression(s) in {} function(s), added {} IR instruction(s)",
-        stats.rewritten, stats.functions, stats.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        functions = stats.functions,
+        ir_added = stats.instructions_added,
+        "mba-advanced: generated {} expression(s)",
+        stats.rewritten
     );
     Ok(())
 }
@@ -320,6 +323,9 @@ pub(super) fn is_synthetic_pass_inst(context: &Context, inst: InstructionValue<'
             .is_some()
         || inst
             .get_metadata(context.get_kind_id(super::opaque_predicates::COUPLED_MARKER))
+            .is_some()
+        || inst
+            .get_metadata(context.get_kind_id(super::opaque_predicates::SYNTHETIC_MARKER))
             .is_some()
         || inst
             .get_metadata(context.get_kind_id(super::arg_encode::MARKER))

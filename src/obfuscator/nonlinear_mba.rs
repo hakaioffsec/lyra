@@ -95,7 +95,7 @@ struct PolyPair {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Nonlinear MBA...");
+    tracing::debug!(target: "lyra::pass", pass = "mba-nonlinear", "applying pass");
     let mut rng = seed::for_pass(
         "mba_nonlinear",
         module.get_name().to_str().unwrap_or("module"),
@@ -129,12 +129,13 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         );
     }
     let stats = result?;
-    println!(
-        "        Generated {} nonlinear expression(s) and {} cubic equality comparison(s) in {} function(s), added {} IR instruction(s)",
-        stats.rewritten,
-        stats.icmp_cubic_encoded,
-        stats.functions,
-        stats.instructions_added + stats.icmp_instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        cubic_icmp = stats.icmp_cubic_encoded,
+        functions = stats.functions,
+        added = stats.instructions_added + stats.icmp_instructions_added,
+        "mba-nonlinear: generated {} expression(s)",
+        stats.rewritten
     );
     Ok(())
 }

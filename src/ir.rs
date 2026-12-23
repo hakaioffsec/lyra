@@ -2053,9 +2053,11 @@ fn apply_layered_pipeline(
                         entry.name
                     );
                 }
-                eprintln!(
-                    "[lyra warning] source annotation on function `{}` could not virtualize ({reason}); kept native",
-                    entry.name
+                tracing::warn!(
+                    target: "lyra::ir",
+                    function = %entry.name,
+                    reason = reason,
+                    "source annotation could not virtualize; kept native"
                 );
             }
         } else if entry.requested_flatten {
@@ -2070,9 +2072,11 @@ fn apply_layered_pipeline(
                         entry.name
                     );
                 }
-                eprintln!(
-                    "[lyra warning] source annotation on function `{}` could not flatten ({reason}); kept native",
-                    entry.name
+                tracing::warn!(
+                    target: "lyra::ir",
+                    function = %entry.name,
+                    reason = reason,
+                    "source annotation could not flatten; kept native"
                 );
             }
         } else if entry.ineligible_before_passes {
@@ -2082,9 +2086,10 @@ fn apply_layered_pipeline(
                     entry.name
                 );
             }
-            eprintln!(
-                "[lyra warning] source annotation on function `{}` skipped: function is ineligible for obfuscation (EH, COMDAT, or non-unique linkage)",
-                entry.name
+            tracing::warn!(
+                target: "lyra::ir",
+                function = %entry.name,
+                "source annotation skipped: function is ineligible (eh, comdat, or non-unique linkage)"
             );
         }
     }

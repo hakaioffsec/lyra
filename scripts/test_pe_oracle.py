@@ -67,9 +67,9 @@ def renamed(source, *, strip_rich=False, checked=False):
 
 
 def report(evidence):
-    return (f'[lyra] PE section names: renamed {evidence["renamed"]}/{evidence["considered"]} sections; '
+    return (f'lyra::pe       ok    pe section names: renamed {evidence["renamed"]}/{evidence["considered"]} sections; '
             f'preserved {evidence["preserved"]} names '
-            f'(PE checksum updated: {str(evidence["checksum_updated"]).lower()})\n')
+            f'(pe checksum updated: {str(evidence["checksum_updated"]).lower()})\n')
 
 
 def size_sample(*, pe32=False, checked=False, rich=False, virtual_size=384, raw_size=512):
@@ -107,9 +107,9 @@ def padded(source, delta=512, *, names=False, rich=False, checked=False):
 
 
 def size_report(evidence):
-    return (f'[lyra] PE section-size jitter: added {evidence["bytes_added"]} bytes to section '
+    return (f'lyra::pe       ok    pe section-size jitter: added {evidence["bytes_added"]} bytes to section '
             f'{evidence["section"]} (raw size {evidence["old_raw_size"]} -> '
-            f'{evidence["new_raw_size"]}; PE checksum updated: '
+            f'{evidence["new_raw_size"]}; pe checksum updated: '
             f'{str(evidence["checksum_updated"]).lower()})\n')
 
 
@@ -170,8 +170,8 @@ class PEOracleTests(unittest.TestCase):
         evidence = compare_section_names(source, result, strip_rich=True, checksum_required=True)
         self.assertEqual((evidence["rich_offset"], evidence["rich_bytes"]), (64, 24))
         check_section_report(report(evidence) +
-                             "[lyra] Rich header: stripped 24 bytes at file offset 0x40 "
-                             "(PE checksum updated: true)\n", evidence, strip_rich=True)
+                             "lyra::pe       ok    rich header: stripped 24 bytes at file offset 0x40 "
+                             "(pe checksum updated: true)\n", evidence, strip_rich=True)
         _, offset = pe_headers(result)
         result[offset] ^= 1
         with self.assertRaises(RuntimeError):
@@ -182,7 +182,7 @@ class PEOracleTests(unittest.TestCase):
         result = renamed(source)
         evidence = compare_section_names(source, result, strip_rich=True)
         self.assertEqual((evidence["rich_bytes"], evidence["renamed"]), (0, 1))
-        check_section_report(report(evidence) + "[lyra] Rich header: absent; no Rich bytes changed\n",
+        check_section_report(report(evidence) + "lyra::pe       info  rich header: absent; no rich bytes changed\n",
                              evidence, strip_rich=True)
         evidence = compare_section_names(result, result)
         self.assertEqual((evidence["renamed"], evidence["preserved"]), (0, 2))
@@ -231,8 +231,8 @@ class PESectionSizeOracleTests(unittest.TestCase):
                         if names:
                             summary += report(evidence)
                         if rich:
-                            summary += ("[lyra] Rich header: stripped 24 bytes at file offset 0x40 "
-                                        f'(PE checksum updated: {str(checked).lower()})\n')
+                            summary += ("lyra::pe       ok    rich header: stripped 24 bytes at file offset 0x40 "
+                                        f'(pe checksum updated: {str(checked).lower()})\n')
                         check_section_size_report(summary, evidence, randomize_names=names,
                                                   strip_rich=rich)
 
@@ -248,7 +248,7 @@ class PESectionSizeOracleTests(unittest.TestCase):
                                                  strip_rich=True)
                 check_section_size_report(
                     size_report(evidence) + report(evidence) +
-                    "[lyra] Rich header: absent; no Rich bytes changed\n",
+                    "lyra::pe       info  rich header: absent; no rich bytes changed\n",
                     evidence, randomize_names=True, strip_rich=True)
 
     def test_native_guards_and_initialized_size_overflow(self):
@@ -398,8 +398,8 @@ class PESectionSizeOracleTests(unittest.TestCase):
                         valid.replace("section 1", "section 0"),
                         valid.replace("512 -> 1024", "512 -> 1536"),
                         valid.replace("false", "true"), valid + valid,
-                        "[lyra] PE section-size jitter: unchanged (no-padding-room)\n",
-                        valid + "[lyra] Rich header: absent; no Rich bytes changed\n",
+                        "lyra::pe       skip  pe section-size jitter: unchanged (no-padding-room)\n",
+                        valid + "lyra::pe       info  rich header: absent; no rich bytes changed\n",
                         valid + report(evidence)):
             with self.subTest(summary=invalid), self.assertRaises(RuntimeError):
                 check_section_size_report(invalid, evidence)
