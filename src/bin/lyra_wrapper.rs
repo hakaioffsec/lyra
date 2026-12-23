@@ -57,13 +57,17 @@ mod audit;
 #[path = "../import_link_options.rs"]
 mod import_link_options;
 
+#[path = "../logging.rs"]
+mod logging;
+
 #[path = "../workdir.rs"]
 mod workdir;
 
 fn main() {
+    logging::init();
     let all: Vec<String> = env::args().skip(1).collect();
     if all.is_empty() {
-        eprintln!("lyra_wrapper: no arguments");
+        tracing::error!(target: "lyra::wrapper", "no arguments");
         exit(1);
     }
     if all[0] == "__link-codegen" {
@@ -85,7 +89,7 @@ fn main() {
             exit(match st {
                 Ok(s) => s.code().unwrap_or(1),
                 Err(e) => {
-                    eprintln!("lyra_wrapper: failed to exec rustc: {e}");
+                    tracing::error!(target: "lyra::wrapper", error = %e, "failed to exec rustc");
                     1
                 }
             });
@@ -115,7 +119,7 @@ fn main() {
         find_opt_value(rustc_args, "--target").is_some_and(|actual| actual == target);
     if is_target_build {
         if let Err(error) = validate_target_lto_options(rustc_args) {
-            eprintln!("lyra_wrapper: {error}");
+            tracing::error!(target: "lyra::wrapper", "{error}");
             exit(1);
         }
     }
@@ -129,14 +133,14 @@ fn main() {
         exit(match st {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => {
-                eprintln!("lyra_wrapper: exec rustc failed: {e}");
+                tracing::error!(target: "lyra::wrapper", error = %e, "exec rustc failed");
                 1
             }
         });
     }
 
     if let Err(error) = validate_selected_cgu_options(rustc_args) {
-        eprintln!("lyra_wrapper: {error}");
+        tracing::error!(target: "lyra::wrapper", "{error}");
         exit(1);
     }
 
@@ -172,7 +176,7 @@ fn main() {
     ) {
         Ok(enabled) => enabled,
         Err(error) => {
-            eprintln!("lyra_wrapper: {error}");
+            tracing::error!(target: "lyra::wrapper", "{error}");
             exit(1);
         }
     };
@@ -184,17 +188,21 @@ fn main() {
     ) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("lyra_wrapper: {error}");
+            tracing::error!(target: "lyra::wrapper", "{error}");
             exit(1);
         }
     };
     let rustc_args = configured.as_ref();
 
     if debug {
-        eprintln!(
-            "[lyra_wrapper] crate='{crate_name}' types={crate_types:?} \
-             is_linked_output={is_linked_output} is_rlib_output={is_rlib_output} \
-             is_staticlib_output={is_staticlib_output}"
+        tracing::debug!(
+            target: "lyra::wrapper",
+            crate_name = %crate_name,
+            types = ?crate_types,
+            linked = is_linked_output,
+            rlib = is_rlib_output,
+            staticlib = is_staticlib_output,
+            "intercepting target crate"
         );
     }
 
@@ -269,15 +277,18 @@ fn handle_inspect_crate(
     let extra = find_c_value(rustc_args, "extra-filename").unwrap_or_default();
     let modified = ensure_emit_has_llvm_ir(rustc_args);
     if debug {
-        eprintln!(
-            "[lyra_wrapper] inspect crate='{crate_name}' types={crate_types:?}: rustc {}",
-            modified.join(" ")
+        tracing::debug!(
+            target: "lyra::wrapper",
+            crate_name = %crate_name,
+            types = ?crate_types,
+            cmd = %modified.join(" "),
+            "inspecting crate ir"
         );
     }
     let status = match Command::new(rustc).args(&modified).status() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[lyra_wrapper] failed to exec rustc for inspect: {e}");
+            tracing::error!(target: "lyra::wrapper", error = %e, "failed to exec rustc for inspect");
             return 1;
         }
     };
@@ -290,13 +301,16 @@ fn handle_inspect_crate(
     let Some(ll_path) = find_emitted_ll(Path::new(&out_dir), crate_name, &extra) else {
         // Proc-macros or metadata-only crates might not emit a codegen unit;
         // if this is an ordinary bin/lib target, report clearly.
-        eprintln!(
-            "[lyra_wrapper] inspect: could not find emitted .ll for crate '{crate_name}' in '{out_dir}'"
+        tracing::error!(
+            target: "lyra::wrapper",
+            crate_name = %crate_name,
+            out_dir = %out_dir,
+            "inspect: could not find emitted .ll"
         );
         return 1;
     };
     if let Err(e) = fs::create_dir_all(inspect_dir) {
-        eprintln!("[lyra_wrapper] inspect: create dir failed: {e}");
+        tracing::error!(target: "lyra::wrapper", error = %e, "inspect: create dir failed");
         return 1;
     }
     let pid = std::process::id();
@@ -319,7 +333,7 @@ fn handle_inspect_crate(
     let dest_ll_name = format!("{stem}.ll");
     let dest_ll = inspect_dir.join(&dest_ll_name);
     if let Err(e) = fs::copy(&ll_path, &dest_ll) {
-        eprintln!("[lyra_wrapper] inspect: failed to copy IR: {e}");
+        tracing::error!(target: "lyra::wrapper", error = %e, "inspect: failed to copy ir");
         return 1;
     }
     let mut effective_types: Vec<String> = crate_types.to_vec();
@@ -337,7 +351,7 @@ fn handle_inspect_crate(
     let meta_dst = inspect_dir.join(format!("{stem}.meta.json"));
     if let Err(e) = fs::write(&meta_tmp, meta_json).and_then(|()| fs::rename(&meta_tmp, &meta_dst))
     {
-        eprintln!("[lyra_wrapper] inspect: failed to publish metadata: {e}");
+        tracing::error!(target: "lyra::wrapper", error = %e, "inspect: failed to publish metadata");
         return 1;
     }
     0
@@ -366,12 +380,12 @@ fn handle_lib_crate(
     // let rustc write directly to a path outside out-dir.
     let modified = ensure_emit_has_llvm_ir(rustc_args);
     if debug {
-        eprintln!("[lyra_wrapper] LIB phase A: rustc {}", modified.join(" "));
+        tracing::debug!(target: "lyra::wrapper", cmd = %modified.join(" "), "lib phase a: invoking rustc");
     }
     let status = match Command::new(rustc).args(&modified).status() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[lyra_wrapper] failed to exec rustc: {e}");
+            tracing::error!(target: "lyra::wrapper", error = %e, "failed to exec rustc");
             return 1;
         }
     };
@@ -386,14 +400,17 @@ fn handle_lib_crate(
     let ll_path = match find_emitted_ll(Path::new(&out_dir), crate_name, &extra) {
         Some(p) => p,
         None => {
-            eprintln!(
-                "[lyra_wrapper] could not find emitted .ll for crate '{crate_name}' in '{out_dir}'"
+            tracing::error!(
+                target: "lyra::wrapper",
+                crate_name = %crate_name,
+                out_dir = %out_dir,
+                "could not find emitted .ll"
             );
             return 1;
         }
     };
     if debug {
-        eprintln!("[lyra_wrapper] found IR at {}", ll_path.display());
+        tracing::debug!(target: "lyra::wrapper", path = %ll_path.display(), "found emitted ir");
     }
 
     let reloc = reloc_model_for(rustc_args);
@@ -412,7 +429,7 @@ fn handle_lib_crate(
         has_staticlib,
         debug,
     ) {
-        eprintln!("[lyra_wrapper] archive patch failed: {e}");
+        tracing::error!(target: "lyra::wrapper", error = %e, "archive patch failed");
         return 1;
     }
 
@@ -439,12 +456,19 @@ fn handle_bin_crate(
     let shim = env::var("LYRA_LINKER_SHIM").expect("lyra_wrapper: LYRA_LINKER_SHIM not set");
     let stem = artifact_stem(crate_name, &extra);
     let output = obf_dir.join(format!("{stem}.link-codegen.stdout"));
-    match fs::remove_file(&output) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            eprintln!("lyra_wrapper: cannot clear prior codegen output: {error}");
-            return 1;
+    let stderr_output = obf_dir.join(format!("{stem}.link-codegen.stderr"));
+    for path in [&output, &stderr_output] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::error!(
+                    target: "lyra::wrapper",
+                    error = %error,
+                    "cannot clear prior codegen output"
+                );
+                return 1;
+            }
         }
     }
     let mut modified = ensure_emit_has_llvm_ir(rustc_args);
@@ -455,7 +479,7 @@ fn handle_bin_crate(
         "linker_messages".to_string(),
     ]);
     if debug {
-        eprintln!("[lyra_wrapper] linked rustc: {}", modified.join(" "));
+        tracing::debug!(target: "lyra::wrapper", cmd = %modified.join(" "), "linked rustc");
     }
     let mut command = Command::new(rustc);
     command
@@ -468,28 +492,35 @@ fn handle_bin_crate(
         .env("LYRA_LINK_OUT_DIR", &out_dir)
         .env("LYRA_LINK_EXTRA", &extra)
         .env("LYRA_LINK_RELOC", reloc_model_for(rustc_args))
-        .env("LYRA_LINK_STDOUT", &output);
+        .env("LYRA_LINK_STDOUT", &output)
+        .env("LYRA_LINK_STDERR", &stderr_output);
     if let Some(linker) = find_c_value(rustc_args, "linker") {
         command.env("LYRA_REAL_LINKER", linker);
     }
     let status = match command.status() {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("lyra_wrapper: rustc failed to start: {error}");
+            tracing::error!(target: "lyra::wrapper", error = %error, "rustc failed to start");
             return 1;
         }
     };
-    // rustc captures linker output. Replay the callback's exact stream here so
-    // coverage remains machine-readable to the outer Cargo/release controller.
+    // rustc captures linker output. Replay the callback's exact stdout (for
+    // machine-readable LYRA_COVERAGE) and stderr (for colored tracing pass logs
+    // on successful links; failed links already surfaced stderr through rustc).
+    if status.success() {
+        if let Ok(mut err_in) = fs::File::open(&stderr_output) {
+            let _ = std::io::copy(&mut err_in, &mut std::io::stderr().lock());
+        }
+    }
     match fs::File::open(&output) {
         Ok(mut input) => {
             if let Err(error) = std::io::copy(&mut input, &mut std::io::stdout().lock()) {
-                eprintln!("lyra_wrapper: cannot relay codegen output: {error}");
+                tracing::error!(target: "lyra::wrapper", error = %error, "cannot relay codegen output");
                 return 1;
             }
         }
         Err(error) if status.success() => {
-            eprintln!("lyra_wrapper: linked compilation produced no codegen output: {error}");
+            tracing::error!(target: "lyra::wrapper", error = %error, "linked compilation produced no codegen output");
             return 1;
         }
         Err(_) => {}
@@ -499,7 +530,11 @@ fn handle_bin_crate(
         // output. Reuse the exact generated object so every delivered artifact
         // shares the same transformed codegen unit.
         let Some(ll_path) = find_emitted_ll(Path::new(&out_dir), crate_name, &extra) else {
-            eprintln!("lyra_wrapper: missing emitted IR for mixed-output crate {crate_name}");
+            tracing::error!(
+                target: "lyra::wrapper",
+                crate_name = %crate_name,
+                "missing emitted ir for mixed-output crate"
+            );
             return 1;
         };
         let obf_o = obf_dir.join(format!("{stem}.obf.o"));
@@ -514,7 +549,7 @@ fn handle_bin_crate(
             also_staticlib,
             debug,
         ) {
-            eprintln!("lyra_wrapper: mixed-output archive patch failed: {error}");
+            tracing::error!(target: "lyra::wrapper", error = %error, "mixed-output archive patch failed");
             return 1;
         }
     }
@@ -528,7 +563,11 @@ fn prepare_link_object() -> i32 {
     let reloc = env::var("LYRA_LINK_RELOC").expect("missing linked relocation model");
     let obf_dir = PathBuf::from(env::var("LYRA_OBF_DIR").expect("missing obfuscation directory"));
     let Some(input) = find_emitted_ll(Path::new(&out_dir), &crate_name, &extra) else {
-        eprintln!("lyra_wrapper: no unique LLVM IR for {crate_name}{extra} before linking");
+        tracing::error!(
+            target: "lyra::wrapper",
+            crate_name = %format!("{crate_name}{extra}"),
+            "no unique llvm ir found before linking"
+        );
         return 1;
     };
     let debug = env::var_os("LYRA_DEBUG").is_some();
@@ -566,7 +605,7 @@ fn generate_object(
     {
         Ok(flags) => flags,
         Err(error) => {
-            eprintln!("lyra_wrapper: {error}");
+            tracing::error!(target: "lyra::wrapper", "{error}");
             return None;
         }
     };
@@ -626,10 +665,11 @@ fn patch_emitted_archives(
             )
         })?;
         if debug {
-            eprintln!(
-                "[lyra_wrapper] patching rlib '{}' replacing main .o with '{}'",
-                rlib.display(),
-                obf_o.display()
+            tracing::debug!(
+                target: "lyra::wrapper",
+                rlib = %rlib.display(),
+                object = %obf_o.display(),
+                "patching rlib main object"
             );
         }
         archive::replace_main(&rlib, crate_name, extra, ll_path, obf_o)?;
@@ -642,10 +682,11 @@ fn patch_emitted_archives(
             )
         })?;
         if debug {
-            eprintln!(
-                "[lyra_wrapper] patching staticlib '{}' replacing main .o with '{}'",
-                staticlib.display(),
-                obf_o.display()
+            tracing::debug!(
+                target: "lyra::wrapper",
+                staticlib = %staticlib.display(),
+                object = %obf_o.display(),
+                "patching staticlib main object"
             );
         }
         archive::replace_main(&staticlib, crate_name, extra, ll_path, obf_o)?;
@@ -721,25 +762,27 @@ fn run_obfuscate_subprocess(
         cmd.arg(f);
     }
     if debug {
-        eprintln!(
-            "[lyra_wrapper] obfuscate: {} __obfuscate-ir {} {} {:?}",
-            lyra_exe,
-            ir_in.display(),
-            ir_out.display(),
-            obf_flags
+        tracing::debug!(
+            target: "lyra::wrapper",
+            exe = lyra_exe,
+            input = %ir_in.display(),
+            output = %ir_out.display(),
+            flags = ?obf_flags,
+            "running __obfuscate-ir"
         );
     }
     match cmd.status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
-            eprintln!(
-                "[lyra_wrapper] obfuscate subprocess exit {}",
-                s.code().unwrap_or(-1)
+            tracing::error!(
+                target: "lyra::wrapper",
+                exit_code = s.code().unwrap_or(-1),
+                "obfuscate subprocess failed"
             );
             false
         }
         Err(e) => {
-            eprintln!("[lyra_wrapper] obfuscate subprocess failed: {e}");
+            tracing::error!(target: "lyra::wrapper", error = %e, "obfuscate subprocess failed to spawn");
             false
         }
     }
@@ -768,10 +811,13 @@ fn compile_ir_to_obj(
     // section spelling (LLVM's \\01 symbol prefix can escape into a directive).
     // Relocation and section granularity belong to this code-generation step.
     if debug {
-        eprintln!(
-            "[lyra_wrapper] llc -mtriple={target} --relocation-model={reloc} --function-sections --data-sections -filetype=obj {} -o {}",
-            ll.display(),
-            out_o.display()
+        tracing::debug!(
+            target: "lyra::wrapper",
+            target = target,
+            reloc = reloc,
+            input = %ll.display(),
+            output = %out_o.display(),
+            "running llc"
         );
     }
     match Command::new(llc)
@@ -793,16 +839,19 @@ fn compile_ir_to_obj(
     {
         Ok(status) if status.success() => true,
         Ok(status) => {
-            eprintln!(
-                "[lyra_wrapper] llc exit={:?}: {} -> {} (target={target}, relocation={reloc})",
-                status.code(),
-                ll.display(),
-                out_o.display()
+            tracing::error!(
+                target: "lyra::wrapper",
+                exit_code = ?status.code(),
+                input = %ll.display(),
+                output = %out_o.display(),
+                target = target,
+                reloc = reloc,
+                "llc failed"
             );
             false
         }
         Err(error) => {
-            eprintln!("[lyra_wrapper] failed to spawn llc '{llc}': {error}");
+            tracing::error!(target: "lyra::wrapper", llc = llc, error = %error, "failed to spawn llc");
             false
         }
     }

@@ -197,22 +197,45 @@ def _compare_metadata(source, delivered, *, randomize_names, strip_rich, checksu
             "delivered_sha256": hashlib.sha256(delivered).hexdigest()}
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+PE_LOG_PREFIX_RE = re.compile(
+    r"^(?:\[lyra\] |lyra::pe\s+(?:info|ok|skip|warn|error|done|debug|trace)\s+)"
+)
+
+
+def _pe_report_lines(summary):
+    lines = []
+    for raw in summary.splitlines():
+        clean = ANSI_RE.sub("", raw)
+        match = PE_LOG_PREFIX_RE.match(clean)
+        if match:
+            lines.append(clean[match.end():].lower())
+    return lines
+
+
 def check_section_report(summary, evidence, *, strip_rich=False):
-    outcomes = re.findall(r"^\[lyra\] PE section names: renamed (\d+)/(\d+) sections; "
-                          r"preserved (\d+) names \(PE checksum updated: (true|false)\)$",
-                          summary, re.MULTILINE)
+    lines = _pe_report_lines(summary)
+    outcomes = [
+        match.groups()
+        for line in lines
+        if (match := re.fullmatch(
+            r"pe section names: renamed (\d+)/(\d+) sections; "
+            r"preserved (\d+) names \(pe checksum updated: (true|false)\)",
+            line,
+        ))
+    ]
     expected = (str(evidence["renamed"]), str(evidence["considered"]),
                 str(evidence["preserved"]), str(evidence["checksum_updated"]).lower())
     require(outcomes == [expected], "CLI section counters/checksum report differs from actual bytes")
-    rich_lines = [line for line in summary.splitlines() if line.startswith("[lyra] Rich header:")]
+    rich_lines = [line for line in lines if line.startswith("rich header:")]
     if not strip_rich:
         require(not rich_lines, "names-only profile unexpectedly reported Rich processing")
     elif evidence["rich_bytes"]:
-        expected_rich = (f'[lyra] Rich header: stripped {evidence["rich_bytes"]} bytes at file offset '
-                         f'0x{evidence["rich_offset"]:x} (PE checksum updated: {expected[3]})')
+        expected_rich = (f'rich header: stripped {evidence["rich_bytes"]} bytes at file offset '
+                         f'0x{evidence["rich_offset"]:x} (pe checksum updated: {expected[3]})')
         require(rich_lines == [expected_rich], "CLI Rich report differs from actual removed bytes")
     else:
-        require(rich_lines == ["[lyra] Rich header: absent; no Rich bytes changed"],
+        require(rich_lines == ["rich header: absent; no rich bytes changed"],
                 "CLI did not accurately report absent Rich bytes with section renaming")
     return evidence
 
@@ -324,27 +347,27 @@ def compare_section_sizes(source, delivered, *, randomize_names=False, strip_ric
 
 
 def check_section_size_report(summary, evidence, *, randomize_names=False, strip_rich=False):
-    outcomes = [line for line in summary.splitlines()
-                if line.startswith("[lyra] PE section-size jitter:")]
+    lines = _pe_report_lines(summary)
+    outcomes = [line for line in lines if line.startswith("pe section-size jitter:")]
     updated = str(evidence["checksum_updated"]).lower()
-    expected = (f'[lyra] PE section-size jitter: added {evidence["bytes_added"]} bytes to section '
+    expected = (f'pe section-size jitter: added {evidence["bytes_added"]} bytes to section '
                 f'{evidence["section"]} (raw size {evidence["old_raw_size"]} -> '
-                f'{evidence["new_raw_size"]}; PE checksum updated: {updated})')
+                f'{evidence["new_raw_size"]}; pe checksum updated: {updated})')
     require(outcomes == [expected], "CLI section-size/checksum report differs from actual bytes")
     if randomize_names:
         check_section_report(summary, evidence, strip_rich=strip_rich)
     else:
-        require(not any(line.startswith("[lyra] PE section names:") for line in summary.splitlines()),
+        require(not any(line.startswith("pe section names:") for line in lines),
                 "size-only profile unexpectedly reported section renaming")
-        rich_lines = [line for line in summary.splitlines() if line.startswith("[lyra] Rich header:")]
+        rich_lines = [line for line in lines if line.startswith("rich header:")]
         if not strip_rich:
             require(not rich_lines, "size-only profile unexpectedly reported Rich processing")
         elif evidence["rich_bytes"]:
             require(rich_lines == [
-                f'[lyra] Rich header: stripped {evidence["rich_bytes"]} bytes at file offset '
-                f'0x{evidence["rich_offset"]:x} (PE checksum updated: {updated})'],
+                f'rich header: stripped {evidence["rich_bytes"]} bytes at file offset '
+                f'0x{evidence["rich_offset"]:x} (pe checksum updated: {updated})'],
                 "CLI Rich report differs from actual removed bytes")
         else:
-            require(rich_lines == ["[lyra] Rich header: absent; no Rich bytes changed"],
+            require(rich_lines == ["rich header: absent; no rich bytes changed"],
                     "CLI did not accurately report absent Rich bytes with section padding")
     return evidence

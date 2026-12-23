@@ -153,7 +153,7 @@ fn next_unique_name(prefix: &str, rng: &mut impl RngExt, used: &mut HashSet<Stri
 }
 
 pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result<Stats> {
-    println!("[*] Applying Opaque Symbol Naming...");
+    tracing::debug!(target: "lyra::pass", pass = "opaque-symbols", "applying pass");
     let mut rng = seed::for_pass(
         "opaque_symbols",
         module.get_name().to_str().unwrap_or("module"),
@@ -175,9 +175,13 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
             ),
         );
     }
-    println!(
-        "        ✓ Renamed {} function(s), {} global(s), {} alias(es), {} block(s)",
-        stats.functions_renamed, stats.globals_renamed, stats.aliases_renamed, stats.blocks_renamed
+    tracing::info!(
+        target: "lyra::pass",
+        globals = stats.globals_renamed,
+        aliases = stats.aliases_renamed,
+        blocks = stats.blocks_renamed,
+        "opaque-symbols: renamed {} function(s)",
+        stats.functions_renamed
     );
     Ok(stats)
 }

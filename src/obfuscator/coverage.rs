@@ -52,7 +52,7 @@ impl Counts {
     // Extra fields are internally generated JSON, never input text.
     pub fn emit(&self, pass: &str, unit: &str, module: &str, extra: &str) {
         let counts = self.json();
-        println!(
+        let line = format!(
             "LYRA_COVERAGE {{\"schema_version\":1,\"pass\":{},\"unit\":{},\"module\":{},{}{}",
             quote(pass),
             quote(unit),
@@ -60,7 +60,20 @@ impl Counts {
             extra,
             &counts[1..]
         );
+        let _ = crate::logging::write_stdout_line(&line);
     }
+}
+
+pub(super) fn json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(&quote(item));
+    }
+    out.push(']');
+    out
 }
 
 fn quote(text: &str) -> String {

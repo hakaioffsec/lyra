@@ -196,7 +196,13 @@ pub fn apply_with_mode<'ctx>(
         !(lazy && stack),
         "--string-lazy and --string-stack are mutually exclusive"
     );
-    println!("[*] Applying String Encryption...");
+    tracing::debug!(
+        target: "lyra::pass",
+        pass = "string-enc",
+        lazy = lazy,
+        stack = stack,
+        "applying pass"
+    );
 
     let mut encrypted: Vec<EncryptedString<'ctx>> = Vec::new();
     let mut array_count = 0usize;
@@ -515,19 +521,20 @@ pub fn apply_with_mode<'ctx>(
         );
     }
     if total_encrypted == 0 {
-        println!("        (no eligible string globals found)");
+        tracing::info!(target: "lyra::pass", "string-enc: no eligible string globals found");
         return Ok(());
     }
 
-    println!(
-        "        ✓ Encrypted {} string(s) ({} byte array, {} struct-wrapped, {} wide array, {} lazy / {} stack / {} ctor)",
-        total_encrypted,
-        array_count,
-        struct_count,
-        wide16_count + wide32_count,
-        lazy_records.len(),
-        stack_records.len(),
-        ctor_records.len()
+    tracing::info!(
+        target: "lyra::pass",
+        arrays = array_count,
+        structs = struct_count,
+        wide = wide16_count + wide32_count,
+        lazy = lazy_records.len(),
+        stack = stack_records.len(),
+        ctor = ctor_records.len(),
+        "string-enc: encrypted {} string(s)",
+        total_encrypted
     );
 
     if !stack_records.is_empty() {

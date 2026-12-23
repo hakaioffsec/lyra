@@ -58,7 +58,7 @@ struct Target<'ctx> {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Indirect Call...");
+    tracing::debug!(target: "lyra::pass", pass = "indirect-call", "applying pass");
     let mut rng = seed::for_pass(
         "indirect_call",
         module.get_name().to_str().unwrap_or("module"),
@@ -85,7 +85,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         );
     }
     let transformed = result?;
-    println!("        ✓ Rewrote {transformed} local call(s)");
+    tracing::info!(target: "lyra::pass", "indirect-call: rewrote {transformed} local call(s)");
     Ok(())
 }
 

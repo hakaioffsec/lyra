@@ -50,12 +50,18 @@ impl WorkDir {
 impl Drop for WorkDir {
     fn drop(&mut self) {
         if self.keep {
-            eprintln!("[lyra] Intermediate files kept in: {}", self.path.display());
+            tracing::info!(
+                target: "lyra::workdir",
+                path = %self.path.display(),
+                "intermediate files kept"
+            );
         } else if let Err(error) = fs::remove_dir_all(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "[lyra] Could not remove staging directory {}: {error}",
-                    self.path.display()
+                tracing::warn!(
+                    target: "lyra::workdir",
+                    path = %self.path.display(),
+                    error = %error,
+                    "could not remove staging directory"
                 );
             }
         }

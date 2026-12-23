@@ -13627,6 +13627,66 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
   return Converted;
 }
 
+bool hasNormalizableScalarUndefOrPoison(const Instruction &I, bool AllowFP) {
+  auto IsNorm = [&](const Value *V) {
+    return isa<UndefValue, PoisonValue>(V) && safeType(V->getType(), AllowFP);
+  };
+  if (const auto *PN = dyn_cast<PHINode>(&I)) {
+    for (unsigned K = 0; K != PN->getNumIncomingValues(); ++K)
+      if (IsNorm(PN->getIncomingValue(K)))
+        return true;
+    return false;
+  }
+  if (const auto *Sel = dyn_cast<SelectInst>(&I))
+    return IsNorm(Sel->getTrueValue()) || IsNorm(Sel->getFalseValue());
+  if (const auto *IV = dyn_cast<InsertValueInst>(&I))
+    return IsNorm(IV->getInsertedValueOperand());
+  if (const auto *Ret = dyn_cast<ReturnInst>(&I))
+    return Ret->getReturnValue() && IsNorm(Ret->getReturnValue());
+  return false;
+}
+
+// Soundly refines scalar undef/poison values in PHI, select, insertvalue, and
+// scalar return positions (e.g. Rust `Option<u32>` / `Result<T, E>` payload
+// lanes on the uninitialized variant arm) to concrete zero/null constants.
+// In LLVM IR semantics, replacing undef/poison with a concrete constant is
+// always a valid refinement; arithmetic, switch, call, and metadata operands
+// are intentionally left untouched.
+void normalizeScalarUndefPoison(Function &WorkF, bool AllowFP) {
+  SmallPtrSet<const BasicBlock *, 32> MsvcNonEntry;
+  collectMsvcNonEntryBlocks(WorkF, MsvcNonEntry);
+  auto Refine = [&](Value *V) -> Value * {
+    if (isa<UndefValue, PoisonValue>(V) && safeType(V->getType(), AllowFP))
+      return Constant::getNullValue(V->getType());
+    return nullptr;
+  };
+  for (BasicBlock &BB : WorkF) {
+    if (MsvcNonEntry.contains(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        for (unsigned K = 0; K != PN->getNumIncomingValues(); ++K) {
+          if (Value *R = Refine(PN->getIncomingValue(K)))
+            PN->setIncomingValue(K, R);
+        }
+      } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+        if (Value *R = Refine(Sel->getTrueValue()))
+          Sel->setTrueValue(R);
+        if (Value *R = Refine(Sel->getFalseValue()))
+          Sel->setFalseValue(R);
+      } else if (auto *IV = dyn_cast<InsertValueInst>(&I)) {
+        if (Value *R = Refine(IV->getInsertedValueOperand()))
+          IV->setOperand(1, R);
+      } else if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
+        if (Ret->getReturnValue()) {
+          if (Value *R = Refine(Ret->getReturnValue()))
+            Ret->setOperand(0, R);
+        }
+      }
+    }
+  }
+}
+
 bool needsPreNormalization(const Function &F) {
   const DataLayout &DL = F.getParent()->getDataLayout();
   if (safeFlatAggregateType(F.getReturnType(), /*AllowFP=*/true) ||
@@ -13652,6 +13712,8 @@ bool needsPreNormalization(const Function &F) {
             overflowIntrinsic(*C) != Intrinsic::not_intrinsic)
           return true;
       }
+      if (hasNormalizableScalarUndefOrPoison(I, /*AllowFP=*/true))
+        return true;
       if (isa<ExtractValueInst, InsertValueInst>(&I) ||
           safeFlatAggregateType(I.getType(), /*AllowFP=*/true) ||
           safeSmallFixedVectorType(I.getType(), DL) ||
@@ -15655,6 +15717,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
           scalarizeInternalI128(*WorkF, AggInfo, WorkGuard.CreatedDivRem);
       if (I128R != Success)
         return Skip(I128R);
+      normalizeScalarUndefPoison(*WorkF, EnableOpaqueDispatch != 0);
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)
@@ -16055,6 +16118,7 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
           scalarizeInternalI128(*WorkF, AggInfo, WorkGuard.CreatedDivRem);
       if (I128R != Success)
         return I128R;
+      normalizeScalarUndefPoison(*WorkF, EnableOpaqueDispatch != 0);
       Reason NormR = scalarizeFlatAggregates(*WorkF, EnableOpaqueDispatch != 0,
                                              AggInfo);
       if (NormR != Success)

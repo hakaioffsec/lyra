@@ -606,9 +606,10 @@ class Runner:
                     source, delivered = cargo_source.read_bytes(), artifact.read_bytes()
                     require(not cargo_source.samefile(artifact), "delivery aliases the Cargo source")
                     evidence = compare_stripped(source, delivered, checksum_required=checksum_required)
-                    summary = (directory / "lyra.stdout.log").read_text(encoding="utf-8")
-                    outcome = re.search(r"Rich header: stripped (\d+) bytes at file offset 0x([0-9a-f]+)"
-                                        r" \(PE checksum updated: (true|false)\)", summary)
+                    summary = ((directory / "lyra.stderr.log").read_text(encoding="utf-8")
+                               + "\n" + (directory / "lyra.stdout.log").read_text(encoding="utf-8"))
+                    outcome = re.search(r"(?i)rich header: stripped (\d+) bytes at file offset 0x([0-9a-f]+)"
+                                        r" \(pe checksum updated: (true|false)\)", summary)
                     require(outcome is not None
                             and int(outcome[1]) == evidence["rich_bytes"]
                             and int(outcome[2], 16) == evidence["rich_offset"]
@@ -762,7 +763,8 @@ class Runner:
                                 profile=profile, seed=seed, native_target=self.target)
                 evidence_path = directory / f"{suite}.json"
                 evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-                summary = (directory / "lyra.stdout.log").read_text(encoding="utf-8")
+                summary = ((directory / "lyra.stderr.log").read_text(encoding="utf-8")
+                           + "\n" + (directory / "lyra.stdout.log").read_text(encoding="utf-8"))
                 if sizes:
                     require(evidence["bytes_added"] > 0, "no-op size processing is not native coverage")
                     check_section_size_report(summary, evidence, randomize_names=combined,
@@ -922,7 +924,8 @@ class Runner:
                                                  strip_rich=True, checksum_required=True)
                 require(evidence["bytes_added"] > 0 and evidence["renamed"] > 0 and evidence["rich_bytes"] > 0,
                         f"lyra pe did not exercise all three PE edits: {evidence}")
-                summary = (directory / "lyra-pe-a.stdout.log").read_text(encoding="utf-8")
+                summary = ((directory / "lyra-pe-a.stderr.log").read_text(encoding="utf-8")
+                           + "\n" + (directory / "lyra-pe-a.stdout.log").read_text(encoding="utf-8"))
                 check_section_size_report(summary, evidence, randomize_names=True, strip_rich=True)
                 # Verify alias rejection preserves source.
                 self.run(directory, "lyra-pe-alias", [self.lyra, "pe", "--input", source_path,

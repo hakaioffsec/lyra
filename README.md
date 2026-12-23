@@ -6,7 +6,7 @@ Obfuscation raises analysis cost; it does not guarantee secrecy, universal analy
 
 ## Requirements
 
-- **Rust 1.100.1** (for Rust projects or building Lyra from source)
+- **Rust 1.100.1** (reference pin for building Lyra from source and Rust projects) **or a Rust nightly toolchain backed by LLVM 23** (for Cargo / `lyra cargo` / `lyra inspect --project` via `--toolchain nightly`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed)
 - **Python 3.12+**
 - **Prepared LLVM/Clang 23.1.6 SDK** (`LYRA_LLVM_BIN` pointing to its `bin/` directory)
 
@@ -44,11 +44,14 @@ lyra doctor
 lyra --project ./my-app --output ./my-app-obf --preset balanced-vm --seed 42
 ```
 
-Or pass arbitrary Cargo subcommands and flags directly (`build`, `test`, `run`, `bench`, `rustc`):
+Or pass arbitrary Cargo subcommands and flags directly (`build`, `test`, `run`, `bench`, `rustc`), including LLVM-23 Rust nightly toolchains:
 
 ```sh
 lyra cargo --preset balanced-vm --seed 42 -- build --release --features custom
+lyra cargo --preset balanced-vm --seed 42 -- +nightly build --release
 ```
+
+Human diagnostics are emitted to `stderr` via structured lowercase colored `tracing` logs (configurable via `LYRA_LOG` / `RUST_LOG` and `LYRA_COLOR=always|never` / `NO_COLOR`), leaving `stdout` strictly clean for `--json` and `LYRA_COVERAGE` machine-readable outputs.
 
 ### CMake (no `CMakeLists.txt` edits)
 

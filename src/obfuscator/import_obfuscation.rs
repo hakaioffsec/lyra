@@ -158,7 +158,7 @@ pub fn apply<'ctx>(
     module: &mut Module<'ctx>,
     mappings: &[ImportMapping],
 ) -> Result<()> {
-    println!("[*] Applying Import Obfuscation...");
+    tracing::debug!(target: "lyra::pass", pass = "import-obfuscate", "applying pass");
     let mut rng = seed::for_pass(
         "import_obfuscation",
         module.get_name().to_str().unwrap_or("module"),
@@ -180,9 +180,12 @@ pub fn apply<'ctx>(
         );
     }
     result?;
-    println!(
-        "        Obfuscated {} import(s), rewrote {} call(s), added {} IR instruction(s)",
-        report.counts.transformed, report.calls_rewritten, report.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        calls = report.calls_rewritten,
+        added = report.instructions_added,
+        "import-obfuscate: obfuscated {} import(s)",
+        report.counts.transformed
     );
     Ok(())
 }

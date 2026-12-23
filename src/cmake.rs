@@ -380,28 +380,19 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     };
 
     let pass_names = args.passes.enabled_pass_names();
-    println!("[*] CMake source : {}", source_dir.display());
-    println!("[*] CMake build  : {}", build_dir.display());
-    if args.full_lto {
-        println!("[*] LTO          : full (-flto=full + prepared LLD)");
-    }
-    println!(
-        "[*] Seed         : {}{}",
-        seed,
-        if seed_generated {
-            " (generated for this CMake build)"
-        } else {
-            ""
-        }
-    );
-    println!(
-        "[*] Passes ({})  : {}",
-        pass_names.len(),
-        if pass_names.is_empty() {
+    tracing::info!(
+        target: "lyra::cmake",
+        source = %source_dir.display(),
+        build = %build_dir.display(),
+        lto = if args.full_lto { "full" } else { "off" },
+        seed = seed,
+        seed_mode = if seed_generated { "generated" } else { "fixed" },
+        passes = %if pass_names.is_empty() {
             "none".to_owned()
         } else {
             pass_names.join(", ")
-        }
+        },
+        "configuring cmake build"
     );
 
     let mut configure = Command::new("cmake");
@@ -472,7 +463,11 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     }
 
     if args.configure_only {
-        println!("[*] Configure complete (skipped build due to --configure-only)");
+        tracing::info!(
+            target: "lyra::cmake",
+            status = "done",
+            "configure complete (skipped build due to --configure-only)"
+        );
         return Ok(());
     }
 
@@ -494,7 +489,12 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         bail!("cmake --build failed with exit status {build_status}");
     }
 
-    println!("[+] CMake build complete: {}", build_dir.display());
+    tracing::info!(
+        target: "lyra::cmake",
+        status = "done",
+        build = %build_dir.display(),
+        "cmake build complete"
+    );
     Ok(())
 }
 

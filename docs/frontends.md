@@ -69,6 +69,7 @@ Options:
 - `--features <names>`: forward Cargo features (repeatable or comma-separated).
 - `--obfuscate-crate <name>`: explicitly select target crates (replaces default application-crate selection; host build dependencies stay untouched).
 - `--target <triple>`: cross-target triple (requires matching Rust `std`, linker, and SDK).
+- `--toolchain <name>`: select an explicit rustup toolchain (e.g. `1.100.1`, `nightly`, `nightly-2026-12-16`, with optional leading `+`). Both pinned Rust `1.100.1` and Rust nightly toolchains backed by LLVM 23 are supported; toolchains emitting any other LLVM major version fail closed before building. Project-local `rust-toolchain.toml` files are honored automatically when `--toolchain` and `RUSTUP_TOOLCHAIN` are unset.
 
 Cargo LTO & codegen-unit contract:
 - Lyra automatically overrides `[profile.release]` `lto` (including `lto = "thin"` and `lto = "fat"`) and `codegen-units` via `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` so per-crate IR can be transformed cleanly without editing `Cargo.toml`.
@@ -79,16 +80,20 @@ Cargo LTO & codegen-unit contract:
 For workflows that need arbitrary Cargo flags (`--no-default-features`, `--all-features`, `--package`, `--workspace`, `--example`, `--profile`, `--locked`, `--offline`, or running `cargo test` / `cargo run` / `cargo bench` / `cargo rustc`):
 
 ```sh
-lyra cargo --preset balanced-vm --seed 42 --clean -- \
+lyra cargo --preset balanced-vm --seed 42 -- \
   build --release --no-default-features --features fast --locked
+lyra cargo --preset balanced-vm --seed 42 -- \
+  +nightly build --release
 lyra cargo --preset balanced --obfuscate-crate my_core -- \
   test --release -- --nocapture
 ```
 
 - Executes `cargo` directly (never through a shell) with `RUSTC_WRAPPER` set to `lyra_wrapper`, validated `LYRA_*` pass options, and `LTO=off` / `CODEGEN_UNITS=1` overrides (including custom `--profile <NAME>`).
+- Accepts both `--toolchain <name>` and leading `+toolchain` (e.g. `-- +nightly build --release`) and validates LLVM 23 compatibility across `rustc`, `cargo metadata`, `cargo clean`, and `cargo` builds.
 - Supports multi-target and test-harness builds (`--bins`, `--examples`, `--tests`, `--test NAME`, `--benches`, `--bench NAME`, `--all-targets`), intercepting `--test` harness executables alongside package libraries with collision-free `{crate}{extra}` per-compilation-unit staging.
 - Automatically forwards `--target <triple>` when omitted so host build scripts and proc-macros stay untouched while target crates are transformed.
-- Pass `--clean` when switching Lyra flags/seeds on an existing target directory so Cargo does not reuse stale unobfuscated fingerprints (pass profiles inside Cargo cleanup directories are rejected before cleanup).
+- Automatically tracks a SHA-256 build-state fingerprint (pass flags, seed, selected crates, target, profile, and `rustc` version) in `<target-dir>/.lyra-cargo-state-*.txt` and runs a targeted `cargo clean -p <selected-pkg>` when Lyra settings change (or when `--seed` is omitted), preserving dependency caches while preventing stale unobfuscated artifacts. Pass `--clean` to wipe the entire target directory explicitly (pass profiles inside Cargo cleanup directories are rejected before cleanup).
+- Structured diagnostics are emitted to `stderr` via `tracing` (`LYRA_LOG` / `RUST_LOG`, `LYRA_COLOR=always|never`, `NO_COLOR`), keeping `stdout` strictly clean for `--json` and `LYRA_COVERAGE` outputs.
 
 ## C and C++ (`lyra cc`)
 

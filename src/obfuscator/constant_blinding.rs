@@ -9,13 +9,16 @@
 //! and poison behavior (including exact/nsw/nuw and unknown other operands).
 
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{AsTypeRef, FloatType, IntType};
 use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode, InstructionValue, IntValue};
 use llvm_sys::core::*;
+use llvm_sys::prelude::LLVMBasicBlockRef;
 use llvm_sys::LLVMTypeKind;
 use rand::RngExt;
 
@@ -27,6 +30,7 @@ const FUNCTION_LIMIT: usize = 8;
 const TIER3_FUNCTION_LIMIT: usize = 24;
 const MODULE_LIMIT: usize = 128;
 const MARKER: &str = "lyra.constant_blind";
+const ZERO_MARKER: &str = "lyra.constant_blind_zero";
 const FP_MARKER: &str = "lyra.constant_blind_fp";
 const ICMP_MARKER: &str = "lyra.constant_blind_icmp";
 
@@ -55,6 +59,8 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 struct Site<'ctx> {
     instruction: InstructionValue<'ctx>,
+    insert_before: InstructionValue<'ctx>,
+    phi_pred: Option<LLVMBasicBlockRef>,
     index: u32,
     literal: IntValue<'ctx>,
     bits: u64,
@@ -178,6 +184,40 @@ struct FpSite<'ctx> {
     bits: u64,
 }
 
+pub(crate) fn is_assume_only_instruction(inst: InstructionValue<'_>) -> bool {
+    unsafe {
+        let mut u = LLVMGetFirstUse(inst.as_value_ref());
+        if u.is_null() {
+            return false;
+        }
+        while !u.is_null() {
+            let user = LLVMGetUser(u);
+            if user.is_null() || LLVMIsACallInst(user).is_null() {
+                return false;
+            }
+            let called = LLVMGetCalledValue(user);
+            if called.is_null() {
+                return false;
+            }
+            let mut len = 0usize;
+            let ptr = LLVMGetValueName2(called, &mut len);
+            if ptr.is_null() || len == 0 {
+                return false;
+            }
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+            if bytes != b"llvm.assume" {
+                return false;
+            }
+            u = LLVMGetNextUse(u);
+        }
+        true
+    }
+}
+
+pub(crate) fn is_eligible_operand(opcode: InstructionOpcode, index: u32) -> bool {
+    allowed(opcode, index)
+}
+
 fn allowed(opcode: InstructionOpcode, index: u32) -> bool {
     use InstructionOpcode::*;
     match opcode {
@@ -186,7 +226,39 @@ fn allowed(opcode: InstructionOpcode, index: u32) -> bool {
         }
         Select => index == 1 || index == 2,
         Trunc | ZExt | SExt | Store | Return => index == 0,
+        Phi => true,
         _ => false,
+    }
+}
+
+/// For a `PHINode` incoming constant at `index`, resolves a safe insertion
+/// anchor right before the incoming predecessor block's terminator (only when
+/// the predecessor is outside MSVC EH funclets and ends in a non-EH branch,
+/// switch, or indirectbr terminator).
+fn phi_predecessor_anchor<'ctx>(
+    phi: InstructionValue<'ctx>,
+    index: u32,
+    win_entry_blocks: Option<&HashSet<usize>>,
+) -> Option<(InstructionValue<'ctx>, LLVMBasicBlockRef)> {
+    let pred_raw = unsafe { LLVMGetIncomingBlock(phi.as_value_ref(), index) };
+    if pred_raw.is_null() {
+        return None;
+    }
+    if win_entry_blocks.is_some_and(|allowed| !allowed.contains(&(pred_raw as usize))) {
+        return None;
+    }
+    let pred_bb = unsafe { BasicBlock::new(pred_raw)? };
+    let term = pred_bb.get_terminator()?;
+    if matches!(
+        term.get_opcode(),
+        InstructionOpcode::UncondBr
+            | InstructionOpcode::CondBr
+            | InstructionOpcode::Switch
+            | InstructionOpcode::IndirectBr
+    ) {
+        Some((term, pred_raw))
+    } else {
+        None
     }
 }
 
@@ -231,9 +303,11 @@ pub fn apply_memeq<'ctx>(module: &mut Module<'ctx>) -> Result<PointFunctionStats
     );
     let stats = transform_memeq(module, &mut memeq_rng)?;
     if stats.sites_transformed > 0 {
-        println!(
-            "        Protected {} constant byte-slice equality comparison(s) in {} function(s) via RSA-512 point functions",
-            stats.sites_transformed, stats.functions_transformed
+        tracing::info!(
+            target: "lyra::pass",
+            functions = stats.functions_transformed,
+            "constant-blind: protected {} byte-slice equality site(s) via rsa-512 point functions",
+            stats.sites_transformed
         );
     }
     Ok(stats)
@@ -255,7 +329,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
     icmp: bool,
     pre_memeq: PointFunctionStats,
 ) -> Result<()> {
-    println!("[*] Applying Constant Blinding...");
+    tracing::debug!(target: "lyra::pass", pass = "constant-blind", fp = fp, icmp = icmp, "applying pass");
     let mut memeq_stats = pre_memeq;
     let memeq_result = if icmp {
         let mut memeq_rng = seed::for_pass(
@@ -289,20 +363,45 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
+    let mut zero_rng = seed::for_pass(
+        "constant_blinding_zero",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let int_zero_seed = zero_rng.random::<u64>();
+    let fp_zero_seed = zero_rng.random::<u64>();
     let mut counts = coverage::enabled().then(Counts::default);
+    let mut int_extra_instructions = 0usize;
+    let mut int_functions_blinded = 0usize;
     let result = if memeq_result.is_ok() && icmp_result.is_ok() {
-        transform(context, module, &mut rng, counts.as_mut())
+        transform_inner(
+            context,
+            module,
+            &mut rng,
+            int_zero_seed,
+            counts.as_mut(),
+            &mut int_extra_instructions,
+            &mut int_functions_blinded,
+        )
     } else {
         Ok(0)
     };
     let mut fp_transformed = 0usize;
+    let mut fp_extra_instructions = 0usize;
     let fp_result = if fp && memeq_result.is_ok() && icmp_result.is_ok() && result.is_ok() {
         let mut fp_rng = seed::for_pass(
             "constant_blinding_fp",
             module.get_name().to_str().unwrap_or("module"),
             module.get_source_file_name().to_str().unwrap_or(""),
         );
-        let r = transform_fp(context, module, &mut fp_rng, None);
+        let r = transform_fp_inner(
+            context,
+            module,
+            &mut fp_rng,
+            fp_zero_seed,
+            None,
+            &mut fp_extra_instructions,
+        );
         if let Ok(n) = r {
             fp_transformed = n;
         }
@@ -323,14 +422,17 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
+                "\"complete\":{},\"functions_blinded\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
                 ok,
+                int_functions_blinded,
                 counts.transformed * 2
+                    + int_extra_instructions
                     + fp_transformed * 3
+                    + fp_extra_instructions
                     + icmp_stats.instructions_added as usize
                     + memeq_stats.instructions_added as usize,
                 fp_transformed,
-                fp_transformed * 3,
+                fp_transformed * 3 + fp_extra_instructions,
                 icmp_stats.sites_transformed,
                 icmp_stats.functions_transformed,
                 icmp_stats.instructions_added,
@@ -345,28 +447,15 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
     icmp_result?;
     let transformed = result?;
     let _ = fp_result?;
-    println!("        Blinded {transformed} constant operand(s)");
-    if fp {
-        println!("        Blinded {fp_transformed} floating-point constant operand(s)");
-    }
-    if icmp {
-        if memeq_stats.sites_transformed > 0 {
-            println!(
-                "        Protected {} constant byte-slice equality comparison(s) in {} function(s) via RSA-512 point functions",
-                memeq_stats.sites_transformed, memeq_stats.functions_transformed
-            );
-        }
-        println!(
-            "        Protected {} constant equality comparison(s) in {} function(s) via RSA-512 point functions",
-            icmp_stats.sites_transformed, icmp_stats.functions_transformed
-        );
-        if icmp_stats.dyn_eq_sites_transformed > 0 {
-            println!(
-                "        Protected {} dynamic equality comparison(s) via branchless nonlinear evaluation",
-                icmp_stats.dyn_eq_sites_transformed
-            );
-        }
-    }
+    tracing::info!(
+        target: "lyra::pass",
+        functions = int_functions_blinded,
+        fp = fp_transformed,
+        icmp_pf = icmp_stats.sites_transformed,
+        dyn_eq = icmp_stats.dyn_eq_sites_transformed,
+        memeq_pf = memeq_stats.sites_transformed,
+        "constant-blind: blinded {transformed} constant operand(s)"
+    );
     Ok(())
 }
 
@@ -399,11 +488,34 @@ fn transform_icmp<'ctx>(
     Ok(stats)
 }
 
+#[cfg(test)]
 fn transform<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<usize> {
+    let mut extra = 0usize;
+    let mut fns = 0usize;
+    transform_inner(
+        context,
+        module,
+        rng,
+        0x517c_c1b7_2722_0a95,
+        counts,
+        &mut extra,
+        &mut fns,
+    )
+}
+
+fn transform_inner<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    zero_seed: u64,
     mut counts: Option<&mut Counts>,
+    extra_instructions_out: &mut usize,
+    functions_blinded_out: &mut usize,
 ) -> Result<usize> {
     let supported = integer_decoder::supported_target(module);
     if !supported && counts.is_none() {
@@ -411,12 +523,15 @@ fn transform<'ctx>(
     }
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
+    let zero_marker = context.get_kind_id(ZERO_MARKER);
     let fp_marker = context.get_kind_id(FP_MARKER);
     let icmp_marker = context.get_kind_id(ICMP_MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
     let opaque_coupled_marker = context.get_kind_id(super::opaque_predicates::COUPLED_MARKER);
+    let opaque_synthetic_marker = context.get_kind_id(super::opaque_predicates::SYNTHETIC_MARKER);
+    let synthetic_icmp_marker = context.get_kind_id("lyra.synthetic_icmp");
     let arg_encode_marker = context.get_kind_id(super::arg_encode::MARKER);
     let flatten_marker = context.get_kind_id(super::control_flow_flatten::MARKER);
     let ib_marker = context.get_kind_id(super::indirect_branch::MARKER);
@@ -424,6 +539,7 @@ fn transform<'ctx>(
     let ic_marker = context.get_kind_id("lyra.ic.index");
     let mba_coeff_marker = context.get_kind_id(super::nonlinear_mba::COEFF_MARKER);
     let mut decoder = Decoder::new(context, marker, c"blind.opaque", "blind.decode");
+    decoder.enable_opaque_zero(zero_seed, zero_marker);
     let exclusions = Exclusions::new();
     let module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
     let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
@@ -450,12 +566,14 @@ fn transform<'ctx>(
         let mut selected_t3: Vec<Site<'ctx>> = Vec::new();
         let mut selected_gen: Vec<Site<'ctx>> = Vec::new();
         let mut eligible_count = 0usize;
+        let mut seen_phi_edges: HashSet<(usize, usize)> = HashSet::new();
         for block in function.get_basic_block_iter() {
             let win_block_excluded = win_entry_blocks
                 .as_ref()
                 .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
+                    || instruction.get_metadata(zero_marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
                     || instruction.get_metadata(icmp_marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
@@ -465,12 +583,33 @@ fn transform<'ctx>(
                 {
                     continue;
                 }
+                let opcode = instruction.get_opcode();
                 for index in 0..instruction.get_num_operands() {
                     // Inspect the raw value before wrapping it: calls may carry
                     // metadata operands, which are not LLVM basic values.
                     let operand = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
                     if unsafe { LLVMIsAConstantInt(operand).is_null() } {
                         continue;
+                    }
+                    let mut insert_before = instruction;
+                    let mut phi_pred: Option<LLVMBasicBlockRef> = None;
+                    let mut phi_unsupported = false;
+                    if opcode == InstructionOpcode::Phi {
+                        if let Some((anchor, pred_raw)) =
+                            phi_predecessor_anchor(instruction, index, win_entry_blocks.as_ref())
+                        {
+                            // Multi-edge switch predecessors targeting the same PHI
+                            // must share a single SSA incoming value.
+                            if !seen_phi_edges
+                                .insert((instruction.as_value_ref() as usize, pred_raw as usize))
+                            {
+                                continue;
+                            }
+                            insert_before = anchor;
+                            phi_pred = Some(pred_raw);
+                        } else {
+                            phi_unsupported = true;
+                        }
                     }
                     let literal = unsafe { IntValue::new(operand) };
                     if let Some(counts) = counts.as_deref_mut() {
@@ -483,8 +622,10 @@ fn transform<'ctx>(
                         Some(reason)
                     } else if win_block_excluded {
                         Some("eh_funclet")
-                    } else if !allowed(instruction.get_opcode(), index) {
+                    } else if !allowed(opcode, index) || phi_unsupported {
                         Some("unsupported_context")
+                    } else if is_assume_only_instruction(instruction) {
+                        Some("assume_hint")
                     } else if !matches!(width, 8 | 16 | 32 | 64) {
                         Some("unsupported_width")
                     } else {
@@ -506,6 +647,8 @@ fn transform<'ctx>(
                         .expect("supported ConstantInt width");
                     if tier3_cap > 0 && mod_cap > 0 {
                         let synthetic = instruction.get_metadata(mba_coeff_marker).is_some()
+                            || instruction.get_metadata(synthetic_icmp_marker).is_some()
+                            || instruction.get_metadata(opaque_synthetic_marker).is_some()
                             || instruction.get_metadata(arg_encode_marker).is_some()
                             || instruction.get_metadata(flatten_marker).is_some()
                             || instruction.get_metadata(ib_marker).is_some()
@@ -514,6 +657,8 @@ fn transform<'ctx>(
                         let (tier, entropy_score) = literal_priority(width, bits, synthetic);
                         let candidate = Site {
                             instruction,
+                            insert_before,
+                            phi_pred,
                             index,
                             literal,
                             bits,
@@ -524,25 +669,7 @@ fn transform<'ctx>(
                             entropy_score,
                         };
                         if tier >= 3 {
-                            if selected_t3.len() < tier3_cap {
-                                if selected_t3.capacity() == 0 {
-                                    selected_t3.reserve_exact(tier3_cap);
-                                }
-                                selected_t3.push(candidate);
-                            } else if let Some((worst_idx, worst)) = selected_t3
-                                .iter()
-                                .enumerate()
-                                .min_by_key(|(_, s)| (s.tier, s.entropy_score, Reverse(s.order)))
-                            {
-                                if (
-                                    candidate.tier,
-                                    candidate.entropy_score,
-                                    Reverse(candidate.order),
-                                ) > (worst.tier, worst.entropy_score, Reverse(worst.order))
-                                {
-                                    selected_t3[worst_idx] = candidate;
-                                }
-                            }
+                            selected_t3.push(candidate);
                         } else if general_cap > 0 {
                             if selected_gen.len() < general_cap {
                                 if selected_gen.capacity() == 0 {
@@ -568,13 +695,43 @@ fn transform<'ctx>(
                 }
             }
         }
-        selected_t3.sort_by(|a, b| {
-            (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
-                a.tier,
-                a.entropy_score,
-                Reverse(a.order),
-            ))
-        });
+        // Prioritize distinct, low-multiplicity Tier-3 literals ahead of bulk
+        // repeated constants (e.g. unrolled hash-loop primes repeated >4 times
+        // in the same function) so partial blinding of a loop constant never
+        // starves unique constants under bounded per-function / module caps.
+        if !selected_t3.is_empty() {
+            let mut total_occ: HashMap<(u32, u64), usize> = HashMap::new();
+            for s in &selected_t3 {
+                let w = s.literal.get_type().get_bit_width();
+                *total_occ.entry((w, s.bits)).or_insert(0) += 1;
+            }
+            let mut seen_occ: HashMap<(u32, u64), usize> = HashMap::new();
+            let mut ranked_t3: Vec<(bool, usize, u16, usize, Site<'ctx>)> = selected_t3
+                .into_iter()
+                .map(|s| {
+                    let key = (s.literal.get_type().get_bit_width(), s.bits);
+                    let bulk = total_occ[&key] > 4;
+                    let dup = {
+                        let e = seen_occ.entry(key).or_insert(0);
+                        let cur = *e;
+                        *e += 1;
+                        cur
+                    };
+                    (bulk, dup, s.entropy_score, s.order, s)
+                })
+                .collect();
+            ranked_t3.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            selected_t3 = ranked_t3
+                .into_iter()
+                .take(tier3_cap)
+                .map(|(_, _, _, _, s)| s)
+                .collect();
+        }
         selected_gen.sort_by(|a, b| {
             (b.tier, b.entropy_score, Reverse(b.order)).cmp(&(
                 a.tier,
@@ -619,23 +776,59 @@ fn transform<'ctx>(
         }
     }
     module_selected.sort_by_key(|site| (site.fn_order, site.order));
+    let mut blinded_fn_orders: HashSet<usize> = HashSet::new();
     for site in module_selected {
-        let decoded = decoder.emit(site.instruction, site.literal.get_type(), site.bits, rng)?;
-        assert!(site.instruction.set_operand(site.index, decoded));
+        let decoded = decoder.emit(site.insert_before, site.literal.get_type(), site.bits, rng)?;
+        if let Some(pred_raw) = site.phi_pred {
+            let n_ops = site.instruction.get_num_operands();
+            let mut updated = false;
+            for k in 0..n_ops {
+                if unsafe { LLVMGetIncomingBlock(site.instruction.as_value_ref(), k) } == pred_raw {
+                    assert!(site.instruction.set_operand(k, decoded));
+                    updated = true;
+                }
+            }
+            assert!(updated);
+        } else {
+            assert!(site.instruction.set_operand(site.index, decoded));
+        }
+        blinded_fn_orders.insert(site.fn_order);
         transformed += 1;
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
         }
     }
+    *extra_instructions_out = decoder.extra_instructions_added();
+    *functions_blinded_out = blinded_fn_orders.len();
     util::verify_module(module)?;
     Ok(transformed)
 }
 
+#[cfg(test)]
 fn transform_fp<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<usize> {
+    let mut extra = 0usize;
+    transform_fp_inner(
+        context,
+        module,
+        rng,
+        0x94d0_49bb_1331_11eb,
+        counts,
+        &mut extra,
+    )
+}
+
+fn transform_fp_inner<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    zero_seed: u64,
     mut counts: Option<&mut Counts>,
+    extra_instructions_out: &mut usize,
 ) -> Result<usize> {
     let supported = integer_decoder::supported_target(module);
     if !supported && counts.is_none() {
@@ -643,12 +836,14 @@ fn transform_fp<'ctx>(
     }
     let mut transformed = 0;
     let marker = context.get_kind_id(MARKER);
+    let zero_marker = context.get_kind_id(ZERO_MARKER);
     let fp_marker = context.get_kind_id(FP_MARKER);
     let icmp_marker = context.get_kind_id(ICMP_MARKER);
     let gep_marker = context.get_kind_id(super::gep_offset::MARKER);
     let global_marker = context.get_kind_id(super::indirect_global::MARKER);
     let array_marker = context.get_kind_id(super::array_encoding::MARKER);
     let mut decoder = Decoder::new(context, fp_marker, c"blind.fp.opaque", "blind.fp.decode");
+    decoder.enable_opaque_zero(zero_seed, zero_marker);
     let builder = context.create_builder();
     let annotation = context.metadata_node(&[]);
     let exclusions = Exclusions::new();
@@ -671,6 +866,7 @@ fn transform_fp<'ctx>(
                 .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for instruction in block.get_instructions() {
                 if instruction.get_metadata(marker).is_some()
+                    || instruction.get_metadata(zero_marker).is_some()
                     || instruction.get_metadata(fp_marker).is_some()
                     || instruction.get_metadata(icmp_marker).is_some()
                     || instruction.get_metadata(gep_marker).is_some()
@@ -768,6 +964,7 @@ fn transform_fp<'ctx>(
             module_used += 1;
         }
     }
+    *extra_instructions_out = decoder.extra_instructions_added();
     util::verify_module(module)?;
     Ok(transformed)
 }
@@ -3952,6 +4149,215 @@ entry:
             assert!(
                 fn_ir.contains("@__lyra_pf_memeq(") && fn_ir.contains("@__lyra_pf_check("),
                 "{kept} must retain full RSA-512 point-function coverage:\n{fn_ir}"
+            );
+        }
+    }
+
+    #[test]
+    fn phi_incoming_constants_blinded_with_opaque_zero_and_jit_parity() {
+        let ir = r#"
+define i32 @tiered_pricing(i32 %units) nounwind {
+entry:
+  %lt10 = icmp ult i32 %units, 10
+  br i1 %lt10, label %low, label %check_mid
+
+check_mid:
+  %lt100 = icmp ult i32 %units, 100
+  br i1 %lt100, label %mid, label %high
+
+low:
+  br label %join
+
+mid:
+  br label %join
+
+high:
+  br label %join
+
+join:
+  %price = phi i32 [ 1250, %low ], [ 1125, %mid ], [ 1000, %high ]
+  %total = mul i32 %units, %price
+  ret i32 %total
+}
+
+define i32 @switch_multi_edge_phi(i32 %k) nounwind {
+entry:
+  switch i32 %k, label %join [
+    i32 1, label %join
+    i32 2, label %join
+    i32 3, label %alt
+  ]
+
+alt:
+  br label %join
+
+join:
+  %v = phi i32 [ 9901, %entry ], [ 9901, %entry ], [ 9901, %entry ], [ 54321, %alt ]
+  ret i32 %v
+}
+"#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut counts = Counts::default();
+        let transformed = transform(&context, &mut module, &mut rng, Some(&mut counts)).unwrap();
+        module.verify().unwrap();
+
+        let text = module.print_to_string().to_string();
+        assert!(
+            transformed >= 5,
+            "expected all 3 pricing PHI constants + 2 switch PHI constants blinded (got {transformed}):\n{text}"
+        );
+        let marker = context.get_kind_id(MARKER);
+        let retained_total: usize = module.get_functions().map(|f| retained(f, marker)).sum();
+        assert_eq!(retained_total, transformed);
+        assert!(
+            text.contains("!lyra.constant_blind_zero"),
+            "expected MBA opaque zero marker in blinded IR:\n{text}"
+        );
+        for raw in ["[ 1250,", "[ 1125,", "[ 1000,", "[ 9901,", "[ 54321,"] {
+            assert!(
+                !text.contains(raw),
+                "raw PHI constant `{raw}` leaked unblinded:\n{text}"
+            );
+        }
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut jit_mod = parse(&context, ir);
+            util::set_native_test_target(&mut jit_mod);
+            let mut jit_rng = StdRng::seed_from_u64(42);
+            transform(&context, &mut jit_mod, &mut jit_rng, None).unwrap();
+            let eng = jit_mod.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u32) -> u32;
+                let price_fn = eng.get_function::<FnTy>("tiered_pricing").unwrap();
+                for (u, expected) in [
+                    (1, 1250),
+                    (9, 11250),
+                    (10, 11250),
+                    (99, 111375),
+                    (100, 100000),
+                ] {
+                    assert_eq!(
+                        price_fn.call(u),
+                        expected,
+                        "tiered_pricing({u}) level={level:?}"
+                    );
+                }
+                let sw_fn = eng.get_function::<FnTy>("switch_multi_edge_phi").unwrap();
+                assert_eq!(sw_fn.call(0), 9901);
+                assert_eq!(sw_fn.call(1), 9901);
+                assert_eq!(sw_fn.call(2), 9901);
+                assert_eq!(sw_fn.call(3), 54321);
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_opaque_predicate_and_icmp_constants_do_not_evict_user_tier3_constants() {
+        let mut ir = String::from(
+            r#"
+define i64 @user_secrets(i64 %x) nounwind {
+entry:
+  %a = xor i64 %x, 8746958176233354595
+  %b = add i64 %a, 9901
+  %c = mul i64 %b, 1250
+  ret i64 %c
+}
+"#,
+        );
+        // Add 30 synthetic-only functions with coupled branches + llvm.assume hints
+        // so opaque-predicates + dead assumes generate far more than MODULE_LIMIT (128).
+        ir.push_str("declare void @llvm.assume(i1 noundef)\n");
+        for i in 0..30 {
+            ir.push_str(&format!(
+                r#"
+define i32 @branchy_{i}(i32 %x, i32 %y, i64 %cap) nounwind {{
+entry:
+  %assume_c = icmp ult i64 %cap, 88686269585142076
+  call void @llvm.assume(i1 %assume_c)
+  %c1 = icmp ult i32 %x, %y
+  br i1 %c1, label %t1, label %f1
+t1:
+  %c2 = icmp eq i32 %x, 0
+  br i1 %c2, label %t2, label %f1
+t2:
+  %r1 = add i32 %x, %y
+  ret i32 %r1
+f1:
+  %r2 = xor i32 %x, %y
+  ret i32 %r2
+}}
+"#
+            ));
+        }
+
+        let context = Context::create();
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        super::super::opaque_predicates::apply_with_options(&context, &mut module, true).unwrap();
+        super::super::advanced_mba::apply(&context, &mut module).unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        let transformed = transform(&context, &mut module, &mut rng, None).unwrap();
+        module.verify().unwrap();
+        let marker = context.get_kind_id(MARKER);
+        let retained_total: usize = module.get_functions().map(|f| retained(f, marker)).sum();
+        assert_eq!(retained_total, transformed);
+
+        let user_ir = module
+            .get_function("user_secrets")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !user_ir.contains("8746958176233354595")
+                && !user_ir.contains("9901")
+                && !user_ir.contains("1250"),
+            "synthetic opaque-predicate/MBA/assume constants must not evict user Tier-3 constants:\n{user_ir}"
+        );
+        let b0_ir = module
+            .get_function("branchy_0")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            b0_ir.contains("icmp ult i64 %cap, 88686269585142076"),
+            "llvm.assume-only comparison constant must not be blinded:\n{b0_ir}"
+        );
+    }
+
+    #[test]
+    fn bulk_unrolled_loop_constants_do_not_starve_unique_tier3_constants() {
+        let mut ir =
+            String::from("define i64 @unrolled_plus_unique(i64 %x, i32 %u) nounwind {\nentry:\n");
+        let mut prev = "%x".to_owned();
+        for i in 0..26 {
+            let next = format!("%h{i}");
+            ir.push_str(&format!("  {next} = mul i64 {prev}, 1099511628211\n"));
+            prev = next;
+        }
+        ir.push_str(&format!(
+            "  %a = add i32 %u, 1250\n\
+             %b = add i32 %a, 1125\n\
+             %c = add i32 %b, 1000\n\
+             %d = icmp ult i32 %c, 9901\n\
+             %z = zext i1 %d to i64\n\
+             %r = xor i64 {prev}, %z\n\
+             ret i64 %r\n}}\n"
+        ));
+        let context = Context::create();
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        let transformed = transform(&context, &mut module, &mut rng, None).unwrap();
+        module.verify().unwrap();
+        assert_eq!(transformed, TIER3_FUNCTION_LIMIT);
+        let text = module.print_to_string().to_string();
+        for unique in ["1250", "1125", "1000", "9901"] {
+            assert!(
+                !text.contains(unique),
+                "unique Tier-3 literal `{unique}` was starved by bulk repeated constant:\n{text}"
             );
         }
     }

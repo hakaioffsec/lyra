@@ -13,26 +13,27 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::clang;
-
-const EXPECTED_RUST_VERSION: &str = "1.100.1";
-const EXPECTED_LLVM_MAJOR: &str = "23";
+use crate::toolchain::{self, ToolchainCompatibility, EXPECTED_LLVM_MAJOR, PINNED_RUST_VERSION};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "lyra doctor",
-    about = "Diagnose Lyra binaries, prepared LLVM 23.1.6 SDK, full-LTO LLD, and pinned Rust toolchain"
+    about = "Diagnose Lyra binaries, prepared LLVM 23.1.6 SDK, full-LTO LLD, and Rust toolchain (stable 1.100.1 or LLVM-23 nightly)"
 )]
 struct DoctorArgs {
     /// Override LLVM SDK bin directory (defaults to LYRA_LLVM_BIN or LLVM_SYS_231_PREFIX/bin).
     #[arg(long, value_name = "DIR")]
     llvm_bin: Option<PathBuf>,
+    /// Rust toolchain to probe (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`).
+    #[arg(long, value_name = "TOOLCHAIN")]
+    toolchain: Option<String>,
     /// Emit machine-readable JSON diagnostics.
     #[arg(long)]
     json: bool,
     /// Fail if the prepared SDK lacks full-LTO static LLD support (`--with-lld`).
     #[arg(long)]
     require_lto: bool,
-    /// Fail if the pinned Rust toolchain is missing or mismatched.
+    /// Fail if a compatible LLVM-23 Rust toolchain is missing or mismatched.
     #[arg(long)]
     require_rust: bool,
 }
@@ -80,6 +81,79 @@ impl DoctorReport {
         (pass, warn, fail)
     }
 
+    fn emit_tracing(&self) {
+        tracing::info!(
+            target: "lyra::doctor",
+            version = self.version,
+            os = self.os,
+            arch = self.arch,
+            "environment diagnostics"
+        );
+        for item in &self.checks {
+            let detail = item.detail.as_str();
+            match item.status {
+                CheckStatus::Pass => {
+                    tracing::info!(
+                        target: "lyra::doctor",
+                        status = "ok",
+                        "{}: {}",
+                        item.id,
+                        detail
+                    );
+                }
+                CheckStatus::Warn => {
+                    tracing::warn!(
+                        target: "lyra::doctor",
+                        status = "warn",
+                        "{}: {}",
+                        item.id,
+                        detail
+                    );
+                }
+                CheckStatus::Fail => {
+                    tracing::error!(
+                        target: "lyra::doctor",
+                        status = "fail",
+                        "{}: {}",
+                        item.id,
+                        detail
+                    );
+                }
+            }
+            if let Some(remediation) = &item.remediation {
+                tracing::info!(
+                    target: "lyra::doctor",
+                    status = "skip",
+                    "fix ({}): {}",
+                    item.id,
+                    remediation
+                );
+            }
+        }
+        let (pass, warn, fail) = self.counts();
+        let warn_word = if warn == 1 { "warning" } else { "warnings" };
+        if self.ok {
+            tracing::info!(
+                target: "lyra::doctor",
+                status = "done",
+                passed = pass,
+                warnings = warn,
+                failed = fail,
+                "ready ({pass} passed, {warn} {warn_word}, {fail} failed)"
+            );
+        } else {
+            tracing::error!(
+                target: "lyra::doctor",
+                status = "fail",
+                passed = pass,
+                warnings = warn,
+                failed = fail,
+                "not ready ({pass} passed, {warn} {warn_word}, {fail} failed)"
+            );
+        }
+    }
+
+    #[cfg(test)]
     fn render_text(&self) -> String {
         let mut out = format!(
             "lyra doctor (lyra-ir {}, os={}, arch={})\n",
@@ -118,18 +192,24 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
 
+    let resolved_toolchain = args
+        .toolchain
+        .as_deref()
+        .map(toolchain::normalize_toolchain_name)
+        .transpose()?;
     let current_exe = std::env::current_exe().ok();
     let report = diagnose(
         current_exe.as_deref(),
         args.llvm_bin.as_deref(),
+        resolved_toolchain.as_deref(),
         args.require_lto,
         args.require_rust,
     );
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::logging::write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
     } else {
-        print!("{}", report.render_text());
+        report.emit_tracing();
     }
 
     if !report.ok {
@@ -142,6 +222,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
 fn diagnose(
     current_exe: Option<&Path>,
     cli_llvm_bin: Option<&Path>,
+    toolchain: Option<&str>,
     require_lto: bool,
     require_rust: bool,
 ) -> DoctorReport {
@@ -191,8 +272,8 @@ fn diagnose(
         require_lto,
     ));
 
-    // 6. Pinned Rust toolchain (required for Cargo mode, optional for ir/cc/cmake)
-    checks.push(check_rust_toolchain(require_rust));
+    // 6. Rust toolchain (stable 1.100.1 or LLVM-23 nightly; required for Cargo mode)
+    checks.push(check_rust_toolchain(require_rust, toolchain));
 
     // 7. CMake/Ninja availability (informational for `lyra cmake`)
     checks.push(check_cmake_ninja());
@@ -538,83 +619,86 @@ fn check_full_lto(
     }
 }
 
-fn check_rust_toolchain(required: bool) -> CheckItem {
-    let fail_status = if required {
+fn classify_rustc_check(
+    info: &toolchain::RustcInfo,
+    required: bool,
+    explicit_toolchain: bool,
+) -> CheckItem {
+    let fail_status = if required || explicit_toolchain {
         CheckStatus::Fail
     } else {
         CheckStatus::Warn
     };
-    let output = match Command::new("rustc").arg("-vV").output() {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            return CheckItem {
-                id: "rust_toolchain",
-                status: fail_status,
-                required,
-                detail: format!("`rustc -vV` exited with {}", output.status),
-                remediation: Some(format!(
-                    "Install Rust {EXPECTED_RUST_VERSION}: `rustup toolchain install {EXPECTED_RUST_VERSION} --profile minimal`."
-                )),
-            };
-        }
-        Err(err) => {
-            return CheckItem {
-                id: "rust_toolchain",
-                status: fail_status,
-                required,
-                detail: format!("`rustc` not found on PATH ({err}); Cargo mode unavailable"),
-                remediation: Some(format!(
-                    "Install Rust {EXPECTED_RUST_VERSION} via rustup if obfuscating Rust/Cargo projects (not required for `lyra ir`/`lyra cc`/`lyra cmake`)."
-                )),
-            };
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut host = "";
-    let mut release = "";
-    let mut llvm = "";
-    for line in stdout.lines() {
-        if let Some(v) = line.strip_prefix("host: ") {
-            host = v.trim();
-        } else if let Some(v) = line.strip_prefix("release: ") {
-            release = v.trim();
-        } else if let Some(v) = line.strip_prefix("LLVM version: ") {
-            llvm = v.trim();
-        }
-    }
-    let llvm_major_ok = llvm.split('.').next() == Some(EXPECTED_LLVM_MAJOR);
-    if release == EXPECTED_RUST_VERSION && llvm_major_ok {
-        CheckItem {
+    match info.compatibility() {
+        ToolchainCompatibility::PinnedStable => CheckItem {
             id: "rust_toolchain",
             status: CheckStatus::Pass,
-            required,
-            detail: format!("rustc {release} (host {host}, LLVM {llvm})"),
+            required: required || explicit_toolchain,
+            detail: format!(
+                "rustc {} (host {}, LLVM {})",
+                info.release, info.host, info.llvm_version
+            ),
             remediation: None,
-        }
-    } else if llvm_major_ok {
-        CheckItem {
+        },
+        ToolchainCompatibility::NightlyCompatible => CheckItem {
             id: "rust_toolchain",
-            status: fail_status,
-            required,
+            status: CheckStatus::Pass,
+            required: required || explicit_toolchain,
             detail: format!(
-                "rustc {release} (host {host}, LLVM {llvm}); pinned toolchain is {EXPECTED_RUST_VERSION}"
+                "rustc {} (host {}, LLVM {}; nightly supported with LLVM {})",
+                info.release, info.host, info.llvm_version, EXPECTED_LLVM_MAJOR
+            ),
+            remediation: None,
+        },
+        ToolchainCompatibility::OtherCompatible => CheckItem {
+            id: "rust_toolchain",
+            status: CheckStatus::Warn,
+            required: required || explicit_toolchain,
+            detail: format!(
+                "rustc {} (host {}, LLVM {}); compatible LLVM {}, pinned stable is {}",
+                info.release,
+                info.host,
+                info.llvm_version,
+                EXPECTED_LLVM_MAJOR,
+                PINNED_RUST_VERSION
             ),
             remediation: Some(format!(
-                "Run `rustup toolchain install {EXPECTED_RUST_VERSION} --profile minimal` and `export RUSTUP_TOOLCHAIN={EXPECTED_RUST_VERSION}`."
+                "Use Rust {PINNED_RUST_VERSION} or an LLVM-{EXPECTED_LLVM_MAJOR} nightly (`export RUSTUP_TOOLCHAIN={PINNED_RUST_VERSION}` or `--toolchain nightly`)."
             )),
-        }
+        },
+        ToolchainCompatibility::IncompatibleLlvm => CheckItem {
+            id: "rust_toolchain",
+            status: fail_status,
+            required: required || explicit_toolchain,
+            detail: format!(
+                "rustc {} emits LLVM {}, incompatible with Lyra's LLVM {} SDK",
+                info.release, info.llvm_version, EXPECTED_LLVM_MAJOR
+            ),
+            remediation: Some(format!(
+                "Select Rust {PINNED_RUST_VERSION} or a Rust nightly toolchain backed by LLVM {EXPECTED_LLVM_MAJOR} (`--toolchain {PINNED_RUST_VERSION}` or `--toolchain nightly`)."
+            )),
+        },
+    }
+}
+
+fn check_rust_toolchain(required: bool, toolchain: Option<&str>) -> CheckItem {
+    let explicit = toolchain.is_some();
+    let fail_status = if required || explicit {
+        CheckStatus::Fail
     } else {
-        CheckItem {
+        CheckStatus::Warn
+    };
+    match toolchain::probe_rustc(toolchain, None) {
+        Ok(info) => classify_rustc_check(&info, required, explicit),
+        Err(err) => CheckItem {
             id: "rust_toolchain",
             status: fail_status,
-            required,
-            detail: format!(
-                "rustc {release} emits LLVM {llvm}, incompatible with Lyra's LLVM {EXPECTED_LLVM_MAJOR} SDK"
-            ),
+            required: required || explicit,
+            detail: format!("rustc probe failed ({err}); Cargo mode unavailable"),
             remediation: Some(format!(
-                "Install and select Rust {EXPECTED_RUST_VERSION} (`export RUSTUP_TOOLCHAIN={EXPECTED_RUST_VERSION}`)."
+                "Install Rust {PINNED_RUST_VERSION} or an LLVM-{EXPECTED_LLVM_MAJOR} nightly via rustup (`rustup toolchain install {PINNED_RUST_VERSION} --profile minimal` or `rustup toolchain install nightly --profile minimal`)."
             )),
-        }
+        },
     }
 }
 
@@ -912,7 +996,7 @@ mod tests {
             "#!/bin/sh\necho 'clang version 23.1.6'\n",
         );
 
-        let report = diagnose(Some(&lyra), Some(&sdk.join("bin")), true, false);
+        let report = diagnose(Some(&lyra), Some(&sdk.join("bin")), None, true, false);
         assert!(report.ok, "{}", report.render_text());
         let rendered = report.render_text();
         assert!(rendered.contains("[OK  ] lyra_binaries"));
@@ -962,6 +1046,66 @@ mod tests {
         assert_eq!(
             locate_c_header(Some(&repo_lyra), Some(&bare_dir)),
             Some(repo_hdr)
+        );
+    }
+
+    #[test]
+    fn classify_rustc_check_supports_pinned_stable_and_llvm23_nightly() {
+        let pinned = toolchain::RustcInfo {
+            release: "1.100.1".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            llvm_version: "23.1.5".into(),
+            commit_hash: None,
+            commit_date: None,
+        };
+        assert_eq!(
+            classify_rustc_check(&pinned, true, false).status,
+            CheckStatus::Pass
+        );
+
+        let nightly_ok = toolchain::RustcInfo {
+            release: "1.102.0-nightly".into(),
+            host: "aarch64-apple-darwin".into(),
+            llvm_version: "23.1.8".into(),
+            commit_hash: None,
+            commit_date: None,
+        };
+        let nightly_item = classify_rustc_check(&nightly_ok, true, true);
+        assert_eq!(nightly_item.status, CheckStatus::Pass);
+        assert!(nightly_item
+            .detail
+            .contains("nightly supported with LLVM 23"));
+
+        let other_ok = toolchain::RustcInfo {
+            release: "1.101.0-beta.1".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            llvm_version: "23.1.7".into(),
+            commit_hash: None,
+            commit_date: None,
+        };
+        assert_eq!(
+            classify_rustc_check(&other_ok, false, false).status,
+            CheckStatus::Warn
+        );
+
+        let nightly_llvm24 = toolchain::RustcInfo {
+            release: "1.105.0-nightly".into(),
+            host: "aarch64-apple-darwin".into(),
+            llvm_version: "24.0.0".into(),
+            commit_hash: None,
+            commit_date: None,
+        };
+        assert_eq!(
+            classify_rustc_check(&nightly_llvm24, false, false).status,
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            classify_rustc_check(&nightly_llvm24, true, false).status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            classify_rustc_check(&nightly_llvm24, false, true).status,
+            CheckStatus::Fail
         );
     }
 }

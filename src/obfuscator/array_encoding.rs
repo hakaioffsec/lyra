@@ -200,7 +200,7 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     indexed: bool,
 ) -> Result<()> {
-    println!("[*] Applying Array Encoding...");
+    tracing::debug!(target: "lyra::pass", pass = "array-encode", indexed = indexed, "applying pass");
     let mut rng = seed::for_pass(
         "array_encoding",
         module.get_name().to_str().unwrap_or("module"),
@@ -228,9 +228,12 @@ pub fn apply_with_options<'ctx>(
         );
     }
     let added = result?;
-    println!(
-        "        Encoded {} array(s) ({} indexed), {} byte(s)",
-        added.arrays, added.indexed_arrays, added.bytes
+    tracing::info!(
+        target: "lyra::pass",
+        indexed = added.indexed_arrays,
+        bytes = added.bytes,
+        "array-encode: encoded {} array(s)",
+        added.arrays
     );
     Ok(())
 }
@@ -273,13 +276,13 @@ fn transform<'ctx>(
             unsafe { lyra_array_encoding_exclude(policy.0, function.as_value_ref()) };
         }
     }
+    let marker = context.get_kind_id(MARKER);
+    let mut decoder = Decoder::new(context, marker, c"array.opaque", "array.decode");
+    if indexed {
+        decoder.enable_opaque_zero(rng.random::<u64>(), marker);
+    }
     let mut callback = Callback {
-        decoder: Decoder::new(
-            context,
-            context.get_kind_id(MARKER),
-            c"array.opaque",
-            "array.decode",
-        ),
+        decoder,
         error: None,
     };
     let mut added = Added::default();
@@ -403,6 +406,7 @@ fn transform<'ctx>(
             counts.transformed += 1;
         }
     }
+    added.instructions += callback.decoder.extra_instructions_added() as i64;
     util::verify_module(module)?;
     Ok(added)
 }
@@ -3205,6 +3209,72 @@ entry:
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_copy_only_byte_array_uses_per_byte_keystream_and_opaque_zero() {
+        let ir = r#"
+@field_key = private unnamed_addr constant [11 x i8] c"total_cents", align 1
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
+
+define i64 @copy_field_key(ptr %dst, i64 %salt) nounwind {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %dst, ptr align 1 @field_key, i64 11, i1 false)
+  %b0 = load i8, ptr %dst, align 1
+  %z0 = zext i8 %b0 to i64
+  %out = xor i64 %z0, %salt
+  ret i64 %out
+}
+"#;
+        let context = Context::create();
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let before = instruction_count(&module);
+            let (counts, added) = run_mode(&context, &mut module, 42, true);
+            assert_eq!(counts.transformed, 1);
+            assert_eq!(added.copies, 1);
+            assert_eq!(instruction_count(&module) - before, added.instructions);
+
+            let text = module.print_to_string().to_string();
+            assert!(
+                !text.contains("total_cents"),
+                "plaintext field name must not appear in encoded global:\n{text}"
+            );
+            assert!(
+                text.contains("%lyra.z = sub") && text.contains("%decode.mix = add"),
+                "indexed copy-only array decode must mix in MBA opaque zero:\n{text}"
+            );
+            // Verify the encoded global bytes differ from every single-byte XOR broadcast of "total_cents".
+            let gv = module.get_global("field_key").unwrap();
+            let init = gv.get_initializer().unwrap().into_array_value();
+            let mut encoded_bytes = [0u8; 11];
+            for (i, slot) in encoded_bytes.iter_mut().enumerate() {
+                let elem = unsafe {
+                    llvm_sys::core::LLVMGetAggregateElement(init.as_value_ref(), i as u32)
+                };
+                *slot = unsafe { llvm_sys::core::LLVMConstIntGetZExtValue(elem) } as u8;
+            }
+            let plain = b"total_cents";
+            let first_mask = encoded_bytes[0] ^ plain[0];
+            assert!(
+                encoded_bytes
+                    .iter()
+                    .zip(plain.iter())
+                    .any(|(&e, &p)| (e ^ p) != first_mask),
+                "copy-only byte array must use a non-repeating per-byte keystream (got constant mask 0x{first_mask:02x})"
+            );
+
+            let eng = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(*mut u8, u64) -> u64;
+                let f = eng.get_function::<FnTy>("copy_field_key").unwrap();
+                let mut buf = [0u8; 16];
+                let ret = f.call(buf.as_mut_ptr(), 0x1234);
+                assert_eq!(&buf[..11], b"total_cents", "level={level:?}");
+                assert_eq!(ret, (b't' as u64) ^ 0x1234, "level={level:?}");
             }
         }
     }

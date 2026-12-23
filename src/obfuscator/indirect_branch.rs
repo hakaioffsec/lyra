@@ -79,7 +79,7 @@ use crate::obfuscator::util::{should_skip_function_allowing_eh, windows_eh_entry
 pub(crate) const MARKER: &str = "lyra.ib.index";
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Indirect Branch...");
+    tracing::debug!(target: "lyra::pass", pass = "indirect-branch", "applying pass");
 
     let mut rng = seed::for_pass(
         "indirect_branch",
@@ -124,19 +124,26 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
                         counts.considered - counts.transformed - counts.skipped,
                     );
                 }
-                eprintln!(
-                    "[-] indirect_branch: skipping {} - {}",
-                    function.get_name().to_str().unwrap_or("?"),
-                    e
+                tracing::debug!(
+                    target: "lyra::pass",
+                    function = function.get_name().to_str().unwrap_or("?"),
+                    reason = %e,
+                    "indirect-branch: skipping function"
                 );
             }
         }
     }
     let switch_stats = switches::apply(context, module, &functions, counts.as_mut())?;
 
-    println!(
-        "        ✓ Rewrote {} unconditional + {} conditional br and {} switch ({} br functions, {} switch functions)",
-        total_uncond, total_cond, switch_stats.transformed, total_fns, switch_stats.functions
+    tracing::info!(
+        target: "lyra::pass",
+        uncond = total_uncond,
+        cond = total_cond,
+        switches = switch_stats.transformed,
+        br_fns = total_fns,
+        sw_fns = switch_stats.functions,
+        "indirect-branch: rewrote {} branch(es)",
+        total_uncond + total_cond
     );
     if let Some(counts) = counts {
         counts.emit(

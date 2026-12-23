@@ -64,14 +64,7 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     pack: bool,
 ) -> Result<()> {
-    println!(
-        "[*] Applying Argument/Return Encoding{}...",
-        if pack {
-            " (with parameter packing)"
-        } else {
-            ""
-        }
-    );
+    tracing::debug!(target: "lyra::pass", pass = "arg-encode", pack = pack, "applying pass");
     let mut rng = seed::for_pass(
         if pack {
             "arg_encode_pack"
@@ -121,14 +114,15 @@ pub fn apply_with_options<'ctx>(
     module
         .verify()
         .map_err(|error| anyhow::anyhow!("arg-encode verification failed: {error}"))?;
-    println!(
-        "        Encoded {} function(s) ({} param(s), {} pair(s) packed, {} return(s), {} call site(s), {} added IR instructions)",
-        stats.functions_encoded,
-        stats.params_encoded,
-        stats.param_pairs_packed,
-        stats.returns_encoded,
-        stats.calls_rewritten,
-        stats.instructions_added,
+    tracing::info!(
+        target: "lyra::pass",
+        params = stats.params_encoded,
+        packed = stats.param_pairs_packed,
+        returns = stats.returns_encoded,
+        calls = stats.calls_rewritten,
+        added = stats.instructions_added,
+        "arg-encode: encoded {} function(s)",
+        stats.functions_encoded
     );
     Ok(())
 }

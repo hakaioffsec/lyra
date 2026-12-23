@@ -350,7 +350,7 @@ pub(crate) fn apply_with_forced<'ctx>(
         (1..=MAX_VM_FUNCTIONS_LIMIT).contains(&max_functions),
         "--vm-max-functions must be between 1 and {MAX_VM_FUNCTIONS_LIMIT}"
     );
-    println!("[*] Applying VM Virtualization...");
+    tracing::debug!(target: "lyra::pass", pass = "virtualize", "applying pass");
     let mut rng = seed::for_pass(
         "virtualization",
         module.get_name().to_str().unwrap_or("module"),
@@ -379,9 +379,14 @@ pub(crate) fn apply_with_forced<'ctx>(
                 counts.considered - counts.transformed - counts.skipped,
             );
         }
+        let transformed_names: Vec<String> = module
+            .get_functions()
+            .filter(|f| outcomes.get(&f.as_value_ref()).is_some_and(Option::is_none))
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"skipped_loop_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -391,7 +396,8 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
-                stats.skipped_loop_functions
+                stats.skipped_loop_functions,
+                coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
         };
@@ -403,42 +409,56 @@ pub(crate) fn apply_with_forced<'ctx>(
         );
     }
     let stats = result?;
-    println!(
-        "        Virtualized {} function(s), including {} source switches and {} cases, emitted {} bytecode records, {} registers, {} handlers and {} added IR instructions",
-        stats.functions, stats.switches, stats.switch_cases, stats.bytecode_records,
-        stats.register_slots, stats.handlers, stats.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        switches = stats.switches,
+        cases = stats.switch_cases,
+        records = stats.bytecode_records,
+        regs = stats.register_slots,
+        handlers = stats.handlers,
+        ir_added = stats.instructions_added,
+        "virtualize: virtualized {} function(s)",
+        stats.functions
     );
-    if superinstructions {
-        println!(
-            "        Fused {} pair(s) into {} shared super-instruction handlers ({} records without fusion)",
-            stats.superinstructions, stats.superinstruction_handlers, stats.unfused_bytecode_records
+    if superinstructions && stats.superinstructions > 0 {
+        tracing::debug!(
+            target: "lyra::pass",
+            fused = stats.superinstructions,
+            handlers = stats.superinstruction_handlers,
+            unfused_records = stats.unfused_bytecode_records,
+            "virtualize: fused super-instructions"
         );
     }
-    if handler_diversify {
-        println!(
-            "        Diversified {} handler(s) ({} split variant(s), {} nonlinear) across {} bytecode site(s)",
-            stats.diversified_handlers,
-            stats.diversified_variants,
-            stats.nonlinear_diversified_handlers,
-            stats.diversified_sites
+    if handler_diversify && stats.diversified_handlers > 0 {
+        tracing::debug!(
+            target: "lyra::pass",
+            handlers = stats.diversified_handlers,
+            variants = stats.diversified_variants,
+            nonlinear = stats.nonlinear_diversified_handlers,
+            sites = stats.diversified_sites,
+            "virtualize: diversified handlers"
         );
     }
-    if keyed_bytecode {
-        println!(
-            "        Encoded {} VM bytecode word(s) with per-PC keys and blinded {} VM constant(s)",
-            stats.keyed_bytecode_words, stats.blinded_vm_constants
+    if keyed_bytecode && stats.keyed_bytecode_words > 0 {
+        tracing::debug!(
+            target: "lyra::pass",
+            words = stats.keyed_bytecode_words,
+            blinded_constants = stats.blinded_vm_constants,
+            "virtualize: keyed bytecode"
         );
     }
-    if opaque_dispatch {
-        println!(
-            "        Shuffled VM bytecode layout and applied affine PC/opcode dispatch to {} function(s)",
-            stats.opaque_dispatch_functions
+    if opaque_dispatch && stats.opaque_dispatch_functions > 0 {
+        tracing::debug!(
+            target: "lyra::pass",
+            functions = stats.opaque_dispatch_functions,
+            "virtualize: shuffled opaque dispatch"
         );
     }
     if skip_loops && stats.skipped_loop_functions > 0 {
-        println!(
-            "        Kept {} loop/in-loop-callee function(s) native (--vm-skip-loops)",
-            stats.skipped_loop_functions
+        tracing::debug!(
+            target: "lyra::pass",
+            kept_native = stats.skipped_loop_functions,
+            "virtualize: kept loop functions native (--vm-skip-loops)"
         );
     }
     Ok(outcomes)
@@ -13674,6 +13694,138 @@ exit:
                 !obj.as_slice().is_empty(),
                 "expected non-empty COFF object on {triple}"
             );
+        }
+    }
+
+    #[test]
+    fn option_u32_undef_and_poison_phi_virtualizes_with_jit_parity() {
+        let ir = r#"
+define i64 @total_cents_option_u32_undef(i32 %units) nounwind "lyra.vm.force" {
+entry:
+  %zero = icmp eq i32 %units, 0
+  %hi = icmp ugt i32 %units, 10000
+  %bad = or i1 %zero, %hi
+  br i1 %bad, label %none, label %some
+
+some:
+  %lt10 = icmp ult i32 %units, 10
+  %lt100 = icmp ult i32 %units, 100
+  %p1 = select i1 %lt100, i32 1125, i32 1000
+  %price = select i1 %lt10, i32 1250, i32 %p1
+  %total = mul i32 %units, %price
+  br label %join
+
+none:
+  br label %join
+
+join:
+  %tag = phi i32 [ 1, %some ], [ 0, %none ]
+  %payload = phi i32 [ %total, %some ], [ undef, %none ]
+  %a0 = insertvalue { i32, i32 } poison, i32 %tag, 0
+  %a1 = insertvalue { i32, i32 } %a0, i32 %payload, 1
+  %t = extractvalue { i32, i32 } %a1, 0
+  %v = extractvalue { i32, i32 } %a1, 1
+  %t64 = zext i32 %t to i64
+  %v64 = zext i32 %v to i64
+  %hi_bits = shl i64 %t64, 32
+  %packed = or i64 %hi_bits, %v64
+  ret i64 %packed
+}
+
+define i64 @total_cents_option_u32_poison(i32 %units) nounwind "lyra.vm.force" {
+entry:
+  %zero = icmp eq i32 %units, 0
+  br i1 %zero, label %none, label %some
+
+some:
+  %total = mul i32 %units, 1250
+  br label %join
+
+none:
+  br label %join
+
+join:
+  %tag = phi i32 [ 1, %some ], [ 0, %none ]
+  %payload = phi i32 [ %total, %some ], [ poison, %none ]
+  %t64 = zext i32 %tag to i64
+  %v64 = zext i32 %payload to i64
+  %hi_bits = shl i64 %t64, 32
+  %packed = or i64 %hi_bits, %v64
+  ret i64 %packed
+}
+"#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let inspected = inspect_module_functions(&plain_mod).unwrap();
+        assert_eq!(inspected.len(), 2);
+        for item in &inspected {
+            assert!(
+                item.vm_hardened_eligible,
+                "Option<u32> undef/poison PHI function must be VM-eligible: {item:?}"
+            );
+        }
+
+        for level in [OptimizationLevel::None, OptimizationLevel::Aggressive] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let st = transform_with_budget(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+            )
+            .unwrap();
+            assert_eq!(
+                st.functions, 2,
+                "expected both Option<u32> functions virtualized"
+            );
+            module.verify().unwrap();
+
+            let eng = module.create_jit_execution_engine(level).unwrap();
+            unsafe {
+                type FnTy = unsafe extern "C" fn(u32) -> u64;
+                let f_undef = eng
+                    .get_function::<FnTy>("total_cents_option_u32_undef")
+                    .unwrap();
+                let f_poison = eng
+                    .get_function::<FnTy>("total_cents_option_u32_poison")
+                    .unwrap();
+                for units in [0u32, 1, 9, 10, 99, 100, 10000, 10001, u32::MAX] {
+                    let got_u = f_undef.call(units);
+                    let got_tag = (got_u >> 32) as u32;
+                    let got_val = got_u as u32;
+                    if units == 0 || units > 10000 {
+                        assert_eq!(got_tag, 0, "expected None tag for units={units}");
+                    } else {
+                        let expected_price = if units < 10 {
+                            1250
+                        } else if units < 100 {
+                            1125
+                        } else {
+                            1000
+                        };
+                        assert_eq!(got_tag, 1);
+                        assert_eq!(got_val, units.wrapping_mul(expected_price));
+                    }
+
+                    let got_p = f_poison.call(units);
+                    let p_tag = (got_p >> 32) as u32;
+                    let p_val = got_p as u32;
+                    if units == 0 {
+                        assert_eq!(p_tag, 0);
+                    } else {
+                        assert_eq!(p_tag, 1);
+                        assert_eq!(p_val, units.wrapping_mul(1250));
+                    }
+                }
+            }
         }
     }
 }

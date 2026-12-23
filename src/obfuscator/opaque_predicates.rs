@@ -40,6 +40,7 @@ use super::integer_decoder::{self, Decoder, Exclusions};
 use super::{seed, util};
 
 pub(super) const COUPLED_MARKER: &str = "lyra.opaque_coupled";
+pub(super) const SYNTHETIC_MARKER: &str = "lyra.opaque_synthetic";
 
 const FUNCTION_LIMIT: usize = 4;
 const MODULE_LIMIT: usize = 32;
@@ -184,9 +185,11 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     coupled: bool,
 ) -> Result<()> {
-    println!(
-        "[*] Applying Opaque Predicates{}...",
-        if coupled { " (coupled)" } else { "" }
+    tracing::debug!(
+        target: "lyra::pass",
+        pass = "opaque-predicates",
+        coupled = coupled,
+        "applying pass"
     );
     let mut rng = seed::for_pass(
         if coupled {
@@ -236,9 +239,12 @@ pub fn apply_with_options<'ctx>(
         );
     }
     let stats = result?;
-    println!(
-        "        Guarded {} branch(es) in {} function(s), added {} IR instruction(s)",
-        stats.guards, stats.functions, stats.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        functions = stats.functions,
+        added = stats.instructions_added,
+        "opaque-predicates: guarded {} branch(es)",
+        stats.guards
     );
     Ok(())
 }
@@ -512,6 +518,9 @@ fn emit_coupled_entry_state<'ctx>(
     builder.position_before(&anchor);
     let shadow = builder.build_int_mul(decoded, ty.const_int(odd_a_inv, false), "")?;
 
+    let ctx = ty.get_context();
+    let synth_kind = ctx.get_kind_id(SYNTHETIC_MARKER);
+    let synth_md = ctx.metadata_node(&[]);
     let mut added = 0;
     let mut current = anchor.get_previous_instruction();
     while current != previous {
@@ -521,6 +530,7 @@ fn emit_coupled_entry_state<'ctx>(
             added < COUPLED_ENTRY_MAX_NEW,
             "coupled opaque entry instruction budget exceeded"
         );
+        let _ = instruction.set_metadata(synth_md, synth_kind);
         added += 1;
         current = instruction.get_previous_instruction();
     }
@@ -625,6 +635,14 @@ fn guard_branch_coupled<'ctx>(
         added != 0,
         "coupled opaque predicate did not create a condition"
     );
+    {
+        let ctx = ty.get_context();
+        let synth_kind = ctx.get_kind_id(SYNTHETIC_MARKER);
+        let synth_md = ctx.metadata_node(&[]);
+        for instruction in inserted[..added].iter().flatten() {
+            let _ = instruction.set_metadata(synth_md, synth_kind);
+        }
+    }
     ensure!(
         site.branch.set_operand(0, guarded),
         "cannot install coupled opaque predicate condition"
@@ -695,6 +713,14 @@ fn guard_branch<'ctx>(
         return Ok(0);
     }
     ensure!(added != 0, "opaque predicate did not create a condition");
+    {
+        let ctx = ty.get_context();
+        let synth_kind = ctx.get_kind_id(SYNTHETIC_MARKER);
+        let synth_md = ctx.metadata_node(&[]);
+        for instruction in inserted[..added].iter().flatten() {
+            let _ = instruction.set_metadata(synth_md, synth_kind);
+        }
+    }
     // Keep the original instruction and both successor operands, including its
     // branch weights, loop metadata, debug location, and PHI predecessor edges.
     ensure!(

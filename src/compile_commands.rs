@@ -545,17 +545,24 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             units,
         };
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::logging::write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
         } else {
-            println!(
-                "lyra compile-commands dry-run: {} planned TU(s), {} skipped (mode={}, seed={})",
-                report.planned_units,
-                report.skipped_units.len(),
-                report.mode,
-                report.seed
+            tracing::info!(
+                target: "lyra::ccdb",
+                planned = report.planned_units,
+                skipped = report.skipped_units.len(),
+                mode = %report.mode,
+                seed = report.seed,
+                "compile-commands dry-run"
             );
             for u in &report.units {
-                println!("  [plan] {} -> {}", u.file, u.output);
+                tracing::info!(
+                    target: "lyra::ccdb",
+                    status = "plan",
+                    "{} -> {}",
+                    u.file,
+                    u.output
+                );
             }
         }
         return Ok(());
@@ -620,23 +627,33 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::logging::write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
     } else {
-        println!(
-            "lyra compile-commands: {}/{} TU(s) compiled ({} skipped, mode={}, jobs={}, seed={})",
-            report.succeeded_units,
-            report.planned_units,
-            report.skipped_units.len(),
-            report.mode,
-            report.jobs,
-            report.seed
+        tracing::info!(
+            target: "lyra::ccdb",
+            succeeded = report.succeeded_units,
+            planned = report.planned_units,
+            skipped = report.skipped_units.len(),
+            mode = %report.mode,
+            jobs = report.jobs,
+            seed = report.seed,
+            "compile-commands summary"
         );
         for u in &report.units {
             if u.status == "ok" {
-                println!("  [OK  ] {} -> {} ({} ms)", u.file, u.output, u.elapsed_ms);
+                tracing::info!(
+                    target: "lyra::ccdb",
+                    status = "ok",
+                    elapsed_ms = u.elapsed_ms,
+                    "{} -> {}",
+                    u.file,
+                    u.output
+                );
             } else {
-                eprintln!(
-                    "  [FAIL] {} -> {}: {}",
+                tracing::error!(
+                    target: "lyra::ccdb",
+                    status = "fail",
+                    "{} -> {}: {}",
                     u.file,
                     u.output,
                     u.error.as_deref().unwrap_or("unknown error")

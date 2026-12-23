@@ -67,7 +67,8 @@ static bool hasSkipMetadata(const Instruction &I) {
       "lyra.constant_blind",      "lyra.constant_blind_fp",
       "lyra.constant_blind_icmp", "lyra.gep_offset",
       "lyra.indirect_global",     "lyra.array_encode",
-      "lyra.opaque_coupled",      "lyra.synthetic_icmp",
+      "lyra.opaque_coupled",      "lyra.opaque_synthetic",
+      "lyra.synthetic_icmp",
   };
   for (const char *Name : kMarkers) {
     if (I.getMetadata(Name) != nullptr)

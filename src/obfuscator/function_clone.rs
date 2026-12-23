@@ -48,7 +48,7 @@ struct Stats {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Function Clone...");
+    tracing::debug!(target: "lyra::pass", pass = "function-clone", "applying pass");
     let mut rng = seed::for_pass(
         "function_clone",
         module.get_name().to_str().unwrap_or("module"),
@@ -78,9 +78,12 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         );
     }
     let stats = result?;
-    println!(
-        "        Cloned {} function(s), redirected {} call(s), added {} IR instruction(s)",
-        stats.functions, stats.calls, stats.instructions
+    tracing::info!(
+        target: "lyra::pass",
+        calls = stats.calls,
+        added = stats.instructions,
+        "function-clone: cloned {} function(s)",
+        stats.functions
     );
     Ok(())
 }

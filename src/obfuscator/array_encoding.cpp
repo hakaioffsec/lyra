@@ -2059,12 +2059,50 @@ Constant *encode(Constant *C, uint8_t Key) {
   return ConstantStruct::get(S, Elements);
 }
 
+static uint8_t copyByteKey(uint8_t Key, uint64_t ByteOffset) {
+  uint64_t Mixed = splitMix64((uint64_t(Key) * UINT64_C(0x9e3779b97f4a7c15)) ^
+                              (ByteOffset * UINT64_C(0xbf58476d1ce4e5b9) + 1));
+  uint8_t Byte = static_cast<uint8_t>(Mixed & 0xFF);
+  return Byte ? Byte : static_cast<uint8_t>(Key | 1);
+}
+
+static uint64_t copyChunkMask(uint8_t Key, uint64_t StartOffset, unsigned Width) {
+  uint64_t Mask = 0;
+  for (unsigned B = 0; B != Width; ++B)
+    Mask |= uint64_t(copyByteKey(Key, StartOffset + B)) << (8 * B);
+  return Mask;
+}
+
+Constant *encodeByteStream(Constant *C, uint8_t Key, uint64_t &ByteOffset) {
+  if (auto *I = dyn_cast<ConstantInt>(C)) {
+    unsigned W = I->getBitWidth();
+    unsigned N = W / 8;
+    uint64_t Mask = copyChunkMask(Key, ByteOffset, N);
+    ByteOffset += N;
+    uint64_t WidthMask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+    return ConstantInt::get(I->getType(), (I->getZExtValue() ^ Mask) & WidthMask);
+  }
+  SmallVector<Constant *, 16> Elements;
+  if (auto *A = dyn_cast<ArrayType>(C->getType())) {
+    for (uint64_t I = 0; I != A->getNumElements(); ++I)
+      Elements.push_back(encodeByteStream(
+          C->getAggregateElement(static_cast<unsigned>(I)), Key, ByteOffset));
+    return ConstantArray::get(A, Elements);
+  }
+  auto *S = cast<StructType>(C->getType());
+  for (unsigned I = 0; I != S->getNumElements(); ++I)
+    Elements.push_back(
+        encodeByteStream(C->getAggregateElement(I), Key, ByteOffset));
+  return ConstantStruct::get(S, Elements);
+}
+
 unsigned chunks(uint64_t N) {
   return N / 8 + ((N & 4) != 0) + ((N & 2) != 0) + (N & 1);
 }
 
 struct CopySite {
   MemCpyInst *Call;
+  uint64_t StartOffset;
   uint64_t Length;
 };
 
@@ -2217,7 +2255,7 @@ struct Policy {
       return 8;
     if (Copies.size() == ArrayCopies)
       return 9;
-    Copies.push_back({&C, N});
+    Copies.push_back({&C, uint64_t(Offset), N});
     uint64_t Charge = N ? 6 * chunks(N) - 1 : 0;
     PendingGrowth[C.getFunction()] += Charge;
     Growth += Charge;
@@ -2740,6 +2778,8 @@ struct Policy {
     LLVMContext &C = M.getContext();
     MDNode *Scalar = kind(C, "scalar"), *Copy = kind(C, "copy"),
            *Generated = kind(C, "generated");
+    bool PerByteCopyStream =
+        Loads.empty() && !Copies.empty() && M.getDataLayout().isLittleEndian();
     uint64_t Mask = uint64_t(Key) * UINT64_C(0x0101010101010101);
     int64_t Instructions = 0;
     for (LoadInst *L : Loads) {
@@ -2781,7 +2821,11 @@ struct Policy {
               commonAlignment(Call->getSourceAlign().valueOrOne(), Offset), "array.cipher");
           Load->copyMetadata(*Call);
           Load->setMetadata(Marker, Copy);
-          LLVMValueRef Raw = Decoder(Opaque, wrap(Call), wrap(Load), Mask);
+          uint64_t ChunkMask =
+              PerByteCopyStream
+                  ? copyChunkMask(Key, Site.StartOffset + Offset, Width)
+                  : Mask;
+          LLVMValueRef Raw = Decoder(Opaque, wrap(Call), wrap(Load), ChunkMask);
           if (!Raw)
             return false;
           auto *Plain = cast<Instruction>(unwrap(Raw));
@@ -2801,7 +2845,13 @@ struct Policy {
     }
     // Commit the immutable initializer only after all decoder callbacks succeed.
     // On callback failure the Rust caller returns an error, never output IR.
-    Global->setInitializer(encode(Global->getInitializer(), Key));
+    if (PerByteCopyStream) {
+      uint64_t ByteOffset = 0;
+      Global->setInitializer(
+          encodeByteStream(Global->getInitializer(), Key, ByteOffset));
+    } else {
+      Global->setInitializer(encode(Global->getInitializer(), Key));
+    }
     Global->setMetadata(Marker, numbers(C, {1, Bytes, Loads.size(), Copies.size(), Growth}));
     ++Used[1];
     Used[2] += Bytes;

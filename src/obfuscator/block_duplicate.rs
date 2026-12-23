@@ -73,7 +73,7 @@ struct Summary {
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying Block Duplication...");
+    tracing::debug!(target: "lyra::pass", pass = "block-duplicate", "applying pass");
     let mut rng = seed::for_pass(
         "block_duplicate",
         module.get_name().to_str().unwrap_or("module"),
@@ -106,12 +106,13 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         );
     }
     let summary = result?;
-    println!(
-        "        Duplicated {} block(s), redirected {} edge(s), diversified {} copy(ies), added {} IR instruction(s)",
-        summary.blocks_duplicated,
-        summary.edges_redirected,
-        summary.diversified_copies,
-        summary.instructions_added
+    tracing::info!(
+        target: "lyra::pass",
+        edges = summary.edges_redirected,
+        diversified = summary.diversified_copies,
+        added = summary.instructions_added,
+        "block-duplicate: duplicated {} block(s)",
+        summary.blocks_duplicated
     );
     Ok(())
 }

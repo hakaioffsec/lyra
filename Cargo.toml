@@ -102,6 +102,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 dunce = "1.0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "std",
+    "fmt",
+    "env-filter",
+    "ansi",
+] }
 
 [build-dependencies]
 cc = "1"

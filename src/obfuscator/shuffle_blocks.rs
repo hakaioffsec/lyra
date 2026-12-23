@@ -67,7 +67,7 @@ pub fn apply_with_options<'ctx>(
     module: &mut Module<'ctx>,
     layout: bool,
 ) -> Result<()> {
-    println!("[*] Applying Shuffle Blocks...");
+    tracing::debug!(target: "lyra::pass", pass = "shuffle-blocks", layout = layout, "applying pass");
 
     let mut rng = seed::for_pass(
         "shuffle_blocks",
@@ -86,9 +86,12 @@ pub fn apply_with_options<'ctx>(
             .map_err(|error| anyhow::anyhow!("shuffle-layout verification failed: {error}"))?;
     }
 
-    println!(
-        "        ✓ Shuffled {} block(s) across {} function(s)",
-        total_blocks_moved, total_functions
+    tracing::info!(
+        target: "lyra::pass",
+        functions = total_functions,
+        reordered = layout_stats.instructions_reordered,
+        "shuffle-blocks: shuffled {} block(s)",
+        total_blocks_moved
     );
     if let Some(counts) = counts {
         let extra = format!(

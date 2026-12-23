@@ -60,7 +60,7 @@ const ROUNDS: usize = 2;
 const PROBABILITY: f64 = 0.6;
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
-    println!("[*] Applying MBA...");
+    tracing::debug!(target: "lyra::pass", pass = "mba", "applying pass");
 
     let mut rng = seed::for_pass(
         "mba",
@@ -110,9 +110,12 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
     }
 
-    println!(
-        "        \u{2713} {} substitution(s) in {} function(s) ({} round(s))",
-        total_subs, total_fns, ROUNDS
+    tracing::info!(
+        target: "lyra::pass",
+        functions = total_fns,
+        rounds = ROUNDS,
+        "mba: applied {} substitution(s)",
+        total_subs
     );
     if let Some(rounds) = rounds {
         emit_coverage(module, &rounds, true);
