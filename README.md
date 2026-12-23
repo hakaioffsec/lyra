@@ -170,6 +170,7 @@ Post-link Windows PE options (`lyra pe` or Cargo): `--strip-rich-header`, `--ran
 - [docs/frontends.md](docs/frontends.md): Rust crate types (`bin`, `cdylib`, `dylib`, `staticlib`), `lyra cargo`, `lyra cc`, `lyra shim`, `lyra cmake`, Visual Studio `CMakePresets.json`, PCH, C++20 named modules, full LTO, JSON profiles, function selection, and Windows PE options.
 - [docs/cross-compiling.md](docs/cross-compiling.md): Cross-compiling Rust, C, and C++ targets (`linux-musl`, `linux-gnu`, `windows-gnullvm`) using Zig or `cross` containers.
 - [docs/passes.md](docs/passes.md): All 19 opt-in passes in pipeline order, virtualization modifiers, supported subsets, and the import obfuscation contract.
+- [docs/stability.md](docs/stability.md): Semantic Versioning `1.x` compatibility guarantees for CLI modes, `schema_version: 1` JSON contracts, v1/v2 pass profiles, `lyra-macros` / `include/lyra.h`, and audited upstream toolchain status.
 - [AGENTS.md](AGENTS.md): Maintainer invariants, budgets, and qualification matrices.
 - [ROADMAP.md](ROADMAP.md): Measured corpus benchmarks, held-out evaluations, evidence limits, and roadmap.
 - [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

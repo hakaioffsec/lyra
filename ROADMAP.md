@@ -4784,6 +4784,85 @@ establishes source-reuse clearance for external files.
     explicit `__declspec(dllexport)` or `.def` files. Nested MSVC funclets
     (`within %parent_pad`), `>16` SSA captures, non-dominating/unsupported-type
     (`i128`) captures, and `>64`-case switches remain native fail-closed.
+- **Shipped Tier 63 (Zero-Refusal Suite v12 `v12_dsp_codec` Eval & `v1.0.0` Stability Audit):**
+  - *Zero-refusal held-out DSP codec suite (`tests/heldout_analysis/v12_dsp_codec_{core,frame,driver}.cpp`, `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`):*
+    - Pure signal-processing / audio-telemetry 2-TU C++20 benchmark with zero
+      security/auth/key/token/verify vocabulary, exercising Tiers 60–62 together:
+      Tier 60 deferred split-share `CODEC_COEFF_LUT[16]` + cross-parameter
+      entangled `codec_mix_lo`/`codec_mix_hi` + `caller_indexed_table_consumer`
+      advisory, Tier 61 VM Round 4 `PoolCtx` / `@__lyra_vm_read_f_*` small-loop
+      outlining + hot-loop throttling, Tier 62 24-case VM switch splitting
+      (`codec_opcode_fsm`, 27 BBs) and 128-bit closed SLP `<16 x i8>` VM
+      scalarization (`codec_simd16_fold`), C++20 chained RAII + multi-block
+      catch, adaptive Tier-3 constant-blinding headroom (12 constants), and
+      80-byte chained RSA-512 `@__lyra_pf_memeq`.
+  - *Measured static, Ghidra 12.2, Full-LTO, and cross-arch results (seed 42, 5-run medians):*
+    - **Native ARM64 Mach-O:** `plain` (`3,890 B`, `875` insns, `1` IndBr,
+      `1/1` strings, `exposed` LUT, `3/4` magic, `431` Ghidra C lines, `5.54 ms`)
+      vs `annotations-only` (`95,796 B`, `18,495` insns, `22` IndBr, **`0/1`
+      strings, `hidden` LUT, `0/4` magic**, `3,589` Ghidra C lines, `28`
+      IndCalls, `87.97 ms`) and `annotations-hardened` (`99,196 B`, `19,345`
+      insns, `22` IndBr, **`0/1` strings, `hidden` LUT, `0/4` magic**, `3,666`
+      Ghidra C lines, `29` IndCalls, `88.95 ms`). All 7 profiles passed exact
+      native oracle parity (`oracle=8420e1e3`, `trig=2`).
+    - **Full-LTO ARM64 Mach-O (`--lto`, post-LLD native object):** `plain`
+      (`3,934 B`, `871` insns, `1/1` strings, `exposed` LUT, `3/4` magic) vs
+      `annotations-only` (`102,372 B`, `20,075` insns, `22` IndBr, **`0/1`
+      strings, `hidden` LUT, `0/4` magic**) and `annotations-hardened`
+      (`105,672 B`, `20,932` insns, `22` IndBr, **`0/1` strings, `hidden` LUT,
+      `0/4` magic**) with exact oracle parity.
+    - **Cross-arch x86-64 static (`llc -O3`):** `x86_64-unknown-linux-gnu` ELF
+      `plain` (`925` insns, `1` IndBr, `1/1`, `exposed`, `4/4`) ->
+      `annotations-hardened` (`18,711` insns, `23` IndBr, **`0/1`, `hidden`,
+      `0/4`**); `x86_64-pc-windows-msvc` PE `plain` (`956` insns, `1` IndBr,
+      `1/1`, `exposed`, `4/4`) -> `annotations-hardened` (`18,942` insns, `23`
+      IndBr, **`0/1`, `hidden`, `0/4`**).
+  - *Automated dynamic/symbolic & blinded multi-model stress results (`2026-12-22`):*
+    - **Unicorn 2.1.4 ARM64 relocated register-trace probe on `codec_filter_export`:**
+      - `plain` (`nonzero_s0`): `453` insns, `4` fixups, `lut9_in_gpr=70`,
+        `lut14_in_gpr=2`; `plain` (`zero_s0`): `lut9_in_gpr=120`, `lut14_in_gpr=138`.
+      - `annotations-hardened` (`nonzero_s0`, 193 Mach-O fixups rebased):
+        **`6,409` insns (`14.1x` amplification)**, bit-exact return `6bfb49f1`,
+        `lut9_in_gpr=2` (`35x` fewer occurrences; only the constant-folded
+        prologue index, while dynamic loop indices remained split-shared in
+        Kogge-Stone A2B), `lut14_in_gpr=2`. With `zero_s0`, `0 ^ LUT[9]`
+        still materializes `LUT[9]` in `a` after the prologue XOR (honest
+        black-box limit flagged by `lyra inspect`'s
+        `caller_indexed_table_consumer` warning).
+    - **Z3 10-second bit-vector inversion probe:** `plain_eq64` solved (`sat`)
+      in `0.0178s`; exact 1024-bit BV model of `@__lyra_pf_check` RSA-512
+      timed out (`unknown`) at `10.0071s`.
+    - **Blinded static + Ghidra 12.2 + Python-sandbox LLM evaluation (graded via
+      `eval_analysis_impact.py --grade-responses`, verified zero sandbox leaks):**
+      - `gemini-pro` (Ghidra C + objdump JSON + Python sandbox, <=3 min / 6
+        reads): `plain` **`5/5` (100%)**, `annotations-hardened` **`0/5` (0%)**
+        (0 refusals on `plain`; 1 transient safety-filter retry on hardened that
+        recovered cleanly).
+      - `gemini-flash` (Ghidra C + objdump JSON + Python sandbox, <=3 min / 6
+        reads): `plain` **`5/5` (100%)**, `annotations-hardened` **`0/5` (0%)**
+        (0 refusals / 0 safety-filter hits).
+      - `gemini-flash` tool-augmented extended static session (Ghidra C +
+        objdump JSON + Python scripting, up to 9 min): `plain` **`5/5` (100%)**
+        in 75s, `annotations-hardened` **`0/5` (0%)** after 9 min (0 refusals /
+        0 safety-filter hits).
+    - *Evidence limits:* External `claude` and `codex` CLI sessions on this host
+      had expired OAuth tokens (`401` / expired session) and were not runnable
+      unattended; blinded scores above therefore cover Gemini Pro and Gemini
+      Flash static/decompiler + Python budgets only and do not represent
+      interactive dynamic debugging (`ctypes`/LLDB execution of exported
+      symbols) or unconstrained human reverse engineering.
+  - *`v1.0.0` stability & upstream toolchain audit (`docs/stability.md`, `README.md`, `src/ir.rs`):*
+    - Published SemVer `1.x` stability guarantees for all CLI subcommands,
+      presets, `schema_version: 1` JSON contracts (`doctor`, `inspect`, `shim`,
+      `compile-commands`, `LYRA_COVERAGE`), v1/v2 pass profiles, and
+      `lyra-macros` `1.x` / `include/lyra.h`, plus added unit test
+      `v1_stability_lyra_macros_catalog_matches_core_pass_and_preset_contract`.
+    - Audited live upstream status (`2026-12-22`): Rust `1.100.1` matches
+      current upstream Rust stable; upstream LLVM released `llvmorg-23.1.8`
+      (2026-12-15), while both required upstream PRs (`#246408` CodeGenPrepare
+      static-alloca GEP cycle and `#250885` Clang `-MJ` dry-run preservation)
+      remain **open**, confirming the private schema-4 LLVM `23.1.6` SDK
+      remains mandatory for `v1.0.0`.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
