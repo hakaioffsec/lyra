@@ -90,7 +90,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     let mut total_fns = 0usize;
     let mut total_uncond = 0usize;
     let mut total_cond = 0usize;
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
     for function in &functions {
@@ -114,6 +114,9 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
                 total_fns += 1;
                 total_uncond += stats.uncond;
                 total_cond += stats.cond;
+                if let Some(counts) = counts.as_mut() {
+                    counts.record_function(&function.get_name().to_string_lossy());
+                }
             }
             Ok(None) => {} // nothing to do
             Err(e) => {

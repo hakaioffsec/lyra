@@ -370,9 +370,10 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
     );
     let int_zero_seed = zero_rng.random::<u64>();
     let fp_zero_seed = zero_rng.random::<u64>();
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let mut int_extra_instructions = 0usize;
     let mut int_functions_blinded = 0usize;
+    let mut int_tier_stats = IntTierStats::default();
     let result = if memeq_result.is_ok() && icmp_result.is_ok() {
         transform_inner(
             context,
@@ -382,6 +383,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             counts.as_mut(),
             &mut int_extra_instructions,
             &mut int_functions_blinded,
+            &mut int_tier_stats,
         )
     } else {
         Ok(0)
@@ -411,6 +413,29 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
     };
     let ok = memeq_result.is_ok() && icmp_result.is_ok() && result.is_ok() && fp_result.is_ok();
     if let Some(counts) = counts.as_mut() {
+        if ok
+            && (fp_transformed > 0
+                || icmp_stats.sites_transformed > 0
+                || icmp_stats.dyn_eq_sites_transformed > 0
+                || memeq_stats.sites_transformed > 0)
+        {
+            let fp_kind = context.get_kind_id(FP_MARKER);
+            let icmp_kind = context.get_kind_id(ICMP_MARKER);
+            for function in module.get_functions() {
+                if function.count_basic_blocks() == 0 {
+                    continue;
+                }
+                let has_aux = function
+                    .get_basic_block_iter()
+                    .flat_map(|b| b.get_instructions())
+                    .any(|i| {
+                        i.get_metadata(fp_kind).is_some() || i.get_metadata(icmp_kind).is_some()
+                    });
+                if has_aux {
+                    counts.record_function(&function.get_name().to_string_lossy());
+                }
+            }
+        }
         if !ok {
             counts.skip(
                 "pass_aborted",
@@ -422,9 +447,12 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"functions_blinded\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
+                "\"complete\":{},\"functions_blinded\":{},\"tier3_transformed\":{},\"general_transformed\":{},\"phi_transformed\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
                 ok,
                 int_functions_blinded,
+                int_tier_stats.tier3,
+                int_tier_stats.general,
+                int_tier_stats.phi,
                 counts.transformed * 2
                     + int_extra_instructions
                     + fp_transformed * 3
@@ -488,6 +516,13 @@ fn transform_icmp<'ctx>(
     Ok(stats)
 }
 
+#[derive(Default)]
+struct IntTierStats {
+    tier3: usize,
+    general: usize,
+    phi: usize,
+}
+
 #[cfg(test)]
 fn transform<'ctx>(
     context: &'ctx Context,
@@ -497,6 +532,7 @@ fn transform<'ctx>(
 ) -> Result<usize> {
     let mut extra = 0usize;
     let mut fns = 0usize;
+    let mut tier_stats = IntTierStats::default();
     transform_inner(
         context,
         module,
@@ -505,9 +541,11 @@ fn transform<'ctx>(
         counts,
         &mut extra,
         &mut fns,
+        &mut tier_stats,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_inner<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
@@ -516,6 +554,7 @@ fn transform_inner<'ctx>(
     mut counts: Option<&mut Counts>,
     extra_instructions_out: &mut usize,
     functions_blinded_out: &mut usize,
+    tier_stats_out: &mut IntTierStats,
 ) -> Result<usize> {
     let supported = integer_decoder::supported_target(module);
     if !supported && counts.is_none() {
@@ -792,10 +831,21 @@ fn transform_inner<'ctx>(
         } else {
             assert!(site.instruction.set_operand(site.index, decoded));
         }
+        if site.tier >= 3 {
+            tier_stats_out.tier3 += 1;
+        } else {
+            tier_stats_out.general += 1;
+        }
+        if site.phi_pred.is_some() {
+            tier_stats_out.phi += 1;
+        }
         blinded_fn_orders.insert(site.fn_order);
         transformed += 1;
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
+            if let Some(parent_fn) = site.instruction.get_parent().and_then(|bb| bb.get_parent()) {
+                counts.record_function(&parent_fn.get_name().to_string_lossy());
+            }
         }
     }
     *extra_instructions_out = decoder.extra_instructions_added();
@@ -4360,5 +4410,168 @@ f1:
                 "unique Tier-3 literal `{unique}` was starved by bulk repeated constant:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn point_function_skips_bitmasks_and_tagged_niches_while_protecting_magic_constants() {
+        let ir = r#"
+            define i32 @classify_frame(i64 noundef %tag, i32 noundef %magic) noinline {
+            entry:
+              %is_niche = icmp eq i64 %tag, -9223372036854775805
+              br i1 %is_niche, label %niche, label %check_mask
+            niche:
+              ret i32 1
+            check_mask:
+              %is_mask = icmp eq i64 %tag, 1095216660480
+              br i1 %is_mask, label %mask, label %check_magic
+            mask:
+              ret i32 2
+            check_magic:
+              %is_magic = icmp eq i32 %magic, 322420958
+              br i1 %is_magic, label %hit, label %miss
+            hit:
+              ret i32 99
+            miss:
+              ret i32 0
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_icmp(&mut module, &mut rng).unwrap();
+        module.verify().unwrap();
+        // Only the genuine magic constant `0x1337c0de` (322420958) should receive
+        // an RSA-512 point function; the tagged pointer niche and shifted mask must not.
+        assert_eq!(stats.sites_transformed, 1);
+        assert_eq!(stats.functions_transformed, 1);
+        let text = module.print_to_string().to_string();
+        assert!(text.contains("@__lyra_pf_check("));
+        assert!(!text.contains("322420958"));
+        assert!(text.contains("-9223372036854775805"));
+        assert!(text.contains("1095216660480"));
+
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(i64, i32) -> i32>("classify_frame")
+                .unwrap();
+            assert_eq!(f.call(-9223372036854775805, 0), 1);
+            assert_eq!(f.call(1095216660480, 0), 2);
+            assert_eq!(f.call(7, 0x1337_c0de), 99);
+            assert_eq!(f.call(7, 0x1337_c0df), 0);
+        }
+    }
+
+    #[test]
+    fn coverage_records_transformed_functions_and_tier_phi_breakdown() {
+        let ir = r#"
+            define i32 @route_packet(i32 noundef %kind, i32 noundef %x) noinline {
+            entry:
+              %c0 = icmp ult i32 %kind, 5
+              br i1 %c0, label %fast, label %slow
+            fast:
+              br label %merge
+            slow:
+              br label %merge
+            merge:
+              %weight = phi i32 [ 4097, %fast ], [ 8195, %slow ]
+              %sum = add i32 %x, %weight
+              ret i32 %sum
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut counts = Counts::with_function_tracking();
+        let mut extra = 0usize;
+        let mut fns = 0usize;
+        let mut tier_stats = IntTierStats::default();
+        let mut rng = StdRng::seed_from_u64(42);
+        let transformed = transform_inner(
+            &context,
+            &mut module,
+            &mut rng,
+            0x517c_c1b7_2722_0a95,
+            Some(&mut counts),
+            &mut extra,
+            &mut fns,
+            &mut tier_stats,
+        )
+        .unwrap();
+        module.verify().unwrap();
+        assert_eq!(transformed, 3);
+        assert_eq!(fns, 1);
+        assert_eq!(tier_stats.tier3, 2);
+        assert_eq!(tier_stats.general, 1);
+        assert_eq!(tier_stats.phi, 2);
+        assert!(counts.transformed_functions.contains("route_packet"));
+
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("route_packet")
+                .unwrap();
+            assert_eq!(f.call(2, 100), 4197);
+            assert_eq!(f.call(9, 100), 8295);
+        }
+    }
+
+    #[test]
+    fn point_function_skips_flattened_dispatcher_and_cubic_bitmask_and_ext_decl_dyneq() {
+        let ir = r#"
+            declare i64 @ext_buf_len(ptr) nounwind
+
+            define i32 @serialize_like(ptr noundef %p, i64 noundef %x, i64 noundef %y) noinline {
+            entry:
+              %is_max = icmp eq i64 %x, 9223372036854775807
+              br i1 %is_max, label %hit_max, label %check_len
+            hit_max:
+              ret i32 1
+            check_len:
+              %n = call i64 @ext_buf_len(ptr %p)
+              %eq_len = icmp eq i64 %n, %y
+              br i1 %eq_len, label %eq_bb, label %ne_bb
+            eq_bb:
+              ret i32 2
+            ne_bb:
+              %sw = add i32 0, 1
+              switch i32 %sw, label %def [
+                i32 305419896, label %c1
+                i32 1144201745, label %c2
+              ], !lyra.flatten !0
+            c1:
+              ret i32 3
+            c2:
+              ret i32 4
+            def:
+              ret i32 5
+            }
+
+            !0 = !{}
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        // Run nonlinear MBA first (cubic-encodes `icmp eq %x, 0x7fffffffffffffff`),
+        // then run constant_blinding_icmp.
+        super::super::nonlinear_mba::apply(&context, &mut module).unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_icmp(&mut module, &mut rng).unwrap();
+        module.verify().unwrap();
+
+        // Neither the cubic-encoded i64::MAX check nor the !lyra.flatten switch
+        // dispatcher may receive an RSA-512 point function.
+        assert_eq!(stats.sites_transformed, 0);
+        let text = module.print_to_string().to_string();
+        assert!(!text.contains("@__lyra_pf_check("), "{text}");
+        // The external-declaration length comparison must stay on the fast
+        // branchless dyn_eq path, never promoted to 512-bit __lyra_pf_dyneq_spn.
+        assert!(!text.contains("@__lyra_pf_dyneq_spn("), "{text}");
+        assert!(!text.contains("@__lyra_pf_dyneq("), "{text}");
     }
 }

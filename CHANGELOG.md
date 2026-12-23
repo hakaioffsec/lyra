@@ -7,6 +7,16 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Added
+
+- **Per-function `LYRA_COVERAGE` attribution (`schema_version: 1`)**: added additive `transformed_functions` arrays to all function-scoped passes, plus `tier3_transformed` / `general_transformed` / `phi_transformed` counts in `constant-blind` and `vm_hardened_skip_reason_counts` in `lyra inspect` (text and `--json`)
+
+### Fixed
+
+- **RELRO vtable preservation & startup-taint fix (`--string-enc`, `startup_analysis.h`)**: stopped `--string-enc` from turning function-pointer-bearing `.data.rel.ro` structs (such as Rust trait-object vtables) and binary metadata inside pointer structs (`core::panic::Location` length/line/column bytes) into writable `.data`, and prevented `lyra_decrypt_strings_stub_*` from transitively tainting unrelated application functions in `startup_analysis.h` (restoring `--arg-encode`, `--function-merge`, `--indirect-global`, and `--constant-blind-icmp` coverage on Rust crates)
+- **Layered `HotLoopCalleeGuard` & point-function interaction fixes (`src/ir.rs`, `--constant-blind-icmp`, `--mba-nonlinear`)**: wired `HotLoopCalleeGuard` into `apply_layered_pipeline` (matching the single-layer pipeline so annotated/v2-profile builds no longer lose hot-loop throttling across `--indirect-call`), marked `!lyra.flatten` / cubic-encoded bitmask (`0x7fffffffffffffff`, `0xff << 32`, `0x8000_0000_0000_0003`) comparisons synthetic, and prevented synthetic MBA arithmetic and external-declaration calls from promoting dynamic comparisons to 512-bit homomorphic checks
+- **Coverage & layered diagnostics accuracy (`--virtualize`, `--mba-nonlinear`, `src/ir.rs`)**: fixed `mba-nonlinear` `LYRA_COVERAGE` `instructions_added` to include `icmp_instructions_added` (matching pass logs), fixed layered `--virtualize` to respect pre-existing `lyra.vm` counts and report `block_budget` / `instruction_budget` / `module_budget` instead of misreporting `growth_budget`, and elided guaranteed no-op post-VM layer invocations in `run_per_layer`
+
 ## v1.0.0 (2026-12-23)
 
 ### Added

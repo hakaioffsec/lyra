@@ -74,6 +74,20 @@ pub fn apply_with_options<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
+    let cov_enabled = coverage::enabled();
+    let pre_encoded: std::collections::HashSet<String> = if cov_enabled {
+        module
+            .get_functions()
+            .filter(|f| {
+                f.count_basic_blocks() != 0
+                    && f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, MARKER)
+                        .is_some()
+            })
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut stats = ArgEncodeStats::default();
     let status = unsafe {
         lyra_arg_encode_module(
@@ -84,11 +98,24 @@ pub fn apply_with_options<'ctx>(
         )
     };
     let ok = status == 0;
-    if coverage::enabled() {
-        let mut counts = Counts::default();
+    if cov_enabled {
+        let mut counts = Counts::with_function_tracking();
         counts.considered = stats.considered as usize;
         counts.eligible = stats.eligible as usize;
         counts.transformed = stats.functions_encoded as usize;
+        if ok && stats.functions_encoded > 0 {
+            for f in module.get_functions() {
+                if f.count_basic_blocks() != 0
+                    && f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, MARKER)
+                        .is_some()
+                {
+                    let name = f.get_name().to_string_lossy();
+                    if !pre_encoded.contains(name.as_ref()) {
+                        counts.record_function(&name);
+                    }
+                }
+            }
+        }
         for (reason, &count) in REASONS.iter().zip(stats.skipped.iter()) {
             if count > 0 {
                 counts.skip(reason, count as usize);

@@ -70,8 +70,8 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 
     let mut total_fns = 0usize;
     let mut total_subs = 0usize;
-    let mut rounds =
-        coverage::enabled().then(|| std::array::from_fn::<_, ROUNDS, _>(|_| Counts::default()));
+    let mut rounds = coverage::enabled()
+        .then(|| std::array::from_fn::<_, ROUNDS, _>(|_| Counts::with_function_tracking()));
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
     for function in functions {
@@ -107,6 +107,9 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         if count > 0 {
             total_fns += 1;
             total_subs += count;
+            if let Some(rounds) = rounds.as_mut() {
+                rounds[0].record_function(&function.get_name().to_string_lossy());
+            }
         }
     }
 

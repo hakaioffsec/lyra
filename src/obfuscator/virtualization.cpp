@@ -102,6 +102,7 @@ enum Reason : uint64_t {
   GrowthBudget = 8,
   UnreachableBlock = 9,
   SwitchCaseBudget = 10,
+  ModuleBudget = 11,
 };
 constexpr unsigned MaxRegisters = 256;
 constexpr unsigned MaxPreColorRegisters = 512;
@@ -15621,7 +15622,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   // Bound cumulative virtualized functions per module (default 4, max 16),
   // even for direct callers of this C ABI.
   if (Transformed >= MaxFunctions)
-    return Skip(GrowthBudget);
+    return Skip(ModuleBudget);
 
   SmallPtrSet<BasicBlock *, 32> Reachable;
   SmallVector<BasicBlock *, 32> Work{&F->getEntryBlock()};

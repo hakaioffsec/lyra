@@ -189,13 +189,37 @@ struct PfCsprng {
   }
 };
 
+inline bool pfIsContiguousOnes(uint64_t X) {
+  if (X == 0)
+    return false;
+  uint64_t Low = X & (UINT64_C(0) - X);
+  uint64_t Shifted = X + Low;
+  return (Shifted & (Shifted - UINT64_C(1))) == 0;
+}
+
 inline bool pfEligibleConstant(unsigned Width, uint64_t Value) {
   if (Width != 32 && Width != 64)
     return false;
   uint64_t Mask = Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
   uint64_t V = Value & Mask;
   uint64_t NegV = (UINT64_C(0) - V) & Mask;
-  return V > UINT64_C(255) && NegV > UINT64_C(255);
+  if (V <= UINT64_C(255) || NegV <= UINT64_C(255))
+    return false;
+  // Reject trivial structural bitmasks (e.g. single-bit flags, `0xff << 32`,
+  // `isize::MAX`) and 64-bit sign-tagged pointer/enum niches (e.g.
+  // `0x8000_0000_0000_0003` used by Rust `std::io::Error` / `tokio` tags) so
+  // bounded RSA-512 point-function slots are not wasted on runtime tag checks.
+  uint64_t InvV = (~V) & Mask;
+  if (pfIsContiguousOnes(V) || pfIsContiguousOnes(InvV) ||
+      pfIsContiguousOnes(NegV))
+    return false;
+  if (Width == 64) {
+    if ((V >> 56) != 0 && (V & UINT64_C(0x00ffffffffffff00)) == 0)
+      return false;
+    if ((NegV >> 56) != 0 && (NegV & UINT64_C(0x00ffffffffffff00)) == 0)
+      return false;
+  }
+  return true;
 }
 
 inline void pfMul64(uint64_t A, uint64_t B, uint64_t &Hi, uint64_t &Lo) {

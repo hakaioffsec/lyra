@@ -1,7 +1,7 @@
 // Copyright (c) 2025 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(super) fn enabled() -> bool {
@@ -15,9 +15,25 @@ pub(super) struct Counts {
     pub transformed: usize,
     pub skipped: usize,
     pub skip_reasons: BTreeMap<&'static str, usize>,
+    pub track_functions: bool,
+    pub transformed_functions: BTreeSet<String>,
 }
 
 impl Counts {
+    pub fn with_function_tracking() -> Self {
+        Self {
+            track_functions: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn record_function(&mut self, name: &str) {
+        self.track_functions = true;
+        if !name.is_empty() && !self.transformed_functions.contains(name) {
+            self.transformed_functions.insert(name.to_owned());
+        }
+    }
+
     pub fn skip(&mut self, reason: &'static str, count: usize) {
         if count != 0 {
             self.skipped += count;
@@ -29,8 +45,14 @@ impl Counts {
         self.considered += other.considered;
         self.eligible += other.eligible;
         self.transformed += other.transformed;
+        self.track_functions |= other.track_functions;
         for (&reason, &count) in &other.skip_reasons {
             self.skip(reason, count);
+        }
+        for name in &other.transformed_functions {
+            if !self.transformed_functions.contains(name) {
+                self.transformed_functions.insert(name.clone());
+            }
         }
     }
 
@@ -52,12 +74,19 @@ impl Counts {
     // Extra fields are internally generated JSON, never input text.
     pub fn emit(&self, pass: &str, unit: &str, module: &str, extra: &str) {
         let counts = self.json();
+        let fn_field = if self.track_functions && !extra.contains("\"transformed_functions\":") {
+            let names: Vec<String> = self.transformed_functions.iter().cloned().collect();
+            format!("\"transformed_functions\":{},", json_string_array(&names))
+        } else {
+            String::new()
+        };
         let line = format!(
-            "LYRA_COVERAGE {{\"schema_version\":1,\"pass\":{},\"unit\":{},\"module\":{},{}{}",
+            "LYRA_COVERAGE {{\"schema_version\":1,\"pass\":{},\"unit\":{},\"module\":{},{}{}{}",
             quote(pass),
             quote(unit),
             quote(module),
             extra,
+            fn_field,
             &counts[1..]
         );
         let _ = crate::logging::write_stdout_line(&line);

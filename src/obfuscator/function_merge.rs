@@ -87,7 +87,7 @@ pub fn apply_with_options<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let result = transform_with_options(module, &mut rng, counts.as_mut(), heterogeneous);
     if let Some(counts) = counts.as_mut() {
         let extra = match &result {
@@ -137,6 +137,15 @@ fn transform_with_options(
     mut counts: Option<&mut Counts>,
     heterogeneous: bool,
 ) -> Result<MergeStats> {
+    let before_names: Vec<String> = if counts.is_some() {
+        module
+            .get_functions()
+            .filter(|f| f.count_basic_blocks() != 0)
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let excluded: Vec<LLVMValueRef> = module
         .get_functions()
         .filter(|function| {
@@ -164,6 +173,18 @@ fn transform_with_options(
         counts.considered += stats.considered as usize;
         counts.eligible += stats.eligible as usize;
         counts.transformed += stats.functions_merged as usize;
+        if stats.functions_merged > 0 {
+            let after_names: std::collections::HashSet<String> = module
+                .get_functions()
+                .filter(|f| f.count_basic_blocks() != 0)
+                .map(|f| f.get_name().to_string_lossy().into_owned())
+                .collect();
+            for name in &before_names {
+                if !after_names.contains(name) {
+                    counts.record_function(name);
+                }
+            }
+        }
         for (reason, count) in REASONS.iter().zip(stats.skipped) {
             counts.skip(reason, count as usize);
         }

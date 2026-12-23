@@ -68,7 +68,10 @@ static bool hasSkipMetadata(const Instruction &I) {
       "lyra.constant_blind_icmp", "lyra.gep_offset",
       "lyra.indirect_global",     "lyra.array_encode",
       "lyra.opaque_coupled",      "lyra.opaque_synthetic",
-      "lyra.synthetic_icmp",
+      "lyra.synthetic_icmp",      "lyra.flatten",
+      "lyra.ib.index",            "lyra.ib.switch.index",
+      "lyra.ic.index",            "lyra.arg_encode",
+      "lyra.mba_coeff",
   };
   for (const char *Name : kMarkers) {
     if (I.getMetadata(Name) != nullptr)
@@ -1498,6 +1501,12 @@ static bool hasNonlinearMixingOriginImpl(const Value *V, unsigned Depth,
   const auto *I = dyn_cast<Instruction>(V);
   if (!I)
     return false;
+  // Synthetic pass arithmetic (MBA coefficients, GEP/IB/IC/flatten/blind
+  // scaffolding) must not promote unrelated dynamic comparisons into 512-bit
+  // homomorphic modular-exponentiation trapdoors. Keep `lyra.array_encode`
+  // loads eligible below because encoded lookup tables are genuine origins.
+  if (!isa<LoadInst>(I) && hasSkipMetadata(*I))
+    return false;
   if (const auto *BO = dyn_cast<BinaryOperator>(I)) {
     switch (BO->getOpcode()) {
     case Instruction::Xor:
@@ -1534,6 +1543,12 @@ static bool hasNonlinearMixingOriginImpl(const Value *V, unsigned Depth,
     if (CI->isInlineAsm())
       return CI->arg_size() == 1 &&
              hasNonlinearMixingOriginImpl(CI->getArgOperand(0), Depth - 1, Seen);
+    // External stdlib/allocator declarations (e.g. `BytesMut::reserve`,
+    // `strlen`, `itoa`) are not module-local nonlinear mixing helpers.
+    if (const Function *Callee = CI->getCalledFunction()) {
+      if (Callee->isDeclaration())
+        return false;
+    }
     return true;
   }
   if (isa<CastInst>(I) || isa<FreezeInst>(I))

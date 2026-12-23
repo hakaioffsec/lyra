@@ -122,7 +122,7 @@ pub fn apply_with_options<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let result = transform_with_options(context, module, &mut rng, extended, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -290,6 +290,9 @@ fn transform_with_options<'ctx>(
         }
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
+            if let Some(parent_fn) = site.instruction.get_parent().and_then(|bb| bb.get_parent()) {
+                counts.record_function(&parent_fn.get_name().to_string_lossy());
+            }
         }
     }
     util::verify_module(module)?;

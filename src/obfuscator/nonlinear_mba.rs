@@ -101,7 +101,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let result = transform(context, module, &mut rng, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -112,9 +112,10 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},",
                 stats.functions,
-                stats.instructions_added,
+                stats.instructions_added + stats.icmp_instructions_added,
+                stats.icmp_instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
                 stats.icmp_cubic_encoded,
@@ -285,7 +286,12 @@ fn transform<'ctx>(
             }
         }
         stats.rewritten += rewritten;
-        stats.functions += usize::from(rewritten != 0 || icmp_rewritten != 0);
+        if rewritten != 0 || icmp_rewritten != 0 {
+            stats.functions += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.record_function(&function.get_name().to_string_lossy());
+            }
+        }
     }
     module
         .verify()
@@ -521,11 +527,30 @@ fn substitute_icmp<'ctx>(
         return Ok(None);
     }
     let mask = width_mask(width);
+    let is_contiguous_ones = |v: u64| -> bool {
+        if v == 0 {
+            return false;
+        }
+        let low = v & v.wrapping_neg();
+        let shifted = v.wrapping_add(low);
+        (shifted & shifted.wrapping_sub(1)) == 0
+    };
     let is_trivial_const = |v: IntValue<'ctx>| -> bool {
         v.get_zero_extended_constant().is_some_and(|raw| {
             let x = raw & mask;
             let neg = x.wrapping_neg() & mask;
-            x <= 255 || neg <= 255
+            let inv = (!x) & mask;
+            if x <= 255
+                || neg <= 255
+                || is_contiguous_ones(x)
+                || is_contiguous_ones(inv)
+                || is_contiguous_ones(neg)
+            {
+                return true;
+            }
+            width == 64
+                && (((x >> 56) != 0 && (x & 0x00ff_ffff_ffff_ff00) == 0)
+                    || ((neg >> 56) != 0 && (neg & 0x00ff_ffff_ffff_ff00) == 0))
         })
     };
     let synthetic_kind = context.get_kind_id("lyra.synthetic_icmp");
@@ -1268,5 +1293,48 @@ mod tests {
                 .len()
                 > 64
         );
+    }
+
+    #[test]
+    fn coverage_records_transformed_functions_and_total_added_with_cubic_icmp() {
+        let ir = r#"
+            define i32 @checksum_gate(i32 noundef %a, i32 noundef %b) noinline {
+            entry:
+              %mix = xor i32 %a, %b
+              %eq = icmp eq i32 %mix, 305419896
+              %res = select i1 %eq, i32 1, i32 0
+              ret i32 %res
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        let mut counts = Counts::with_function_tracking();
+        let stats = transform(
+            &context,
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        module.verify().unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(stats.rewritten > 0);
+        assert_eq!(stats.icmp_cubic_encoded, 1);
+        assert!(stats.icmp_instructions_added > 0);
+        assert!(counts.transformed_functions.contains("checksum_gate"));
+        let total_added = stats.instructions_added + stats.icmp_instructions_added;
+        assert!(total_added > stats.instructions_added);
+
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let f = engine
+                .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("checksum_gate")
+                .unwrap();
+            assert_eq!(f.call(0x1234_5678, 0), 1);
+            assert_eq!(f.call(0x1234_5670, 0x8), 1);
+            assert_eq!(f.call(0x1234_5670, 0x9), 0);
+        }
     }
 }
