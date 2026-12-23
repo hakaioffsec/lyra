@@ -4897,6 +4897,10 @@ establishes source-reuse clearance for external files.
     - On `lyra-quote-api` (`x86_64-unknown-linux-gnu`), `--arg-encode` expanded `8x` from `2` functions (`3` calls) to the full module cap of `16` functions (`37` call/invoke sites rewritten), reducing `.text` by another `6.5 KB` (`1,051,779 -> 1,045,283 B` on `max-macro`) while passing all HTTP oracle checks (`24.9 us` p50 `balanced`, `31.2 us` `max-nonlinear`, `32.3 us` `max-macro`).
     - Verified live native C++20 `throw`/`catch`/RAII oracle on macOS ARM64 (`3/3` functions arg-encoded & packed across `12` call/invoke sites, `pure_leaf` cloned across `4` sites, exact `acc=0000000c41d62152 caught=1 dtors=40` match), MCJIT/verifier/cross-target Windows MSVC COFF fail-closed unit tests, and full `ci_smoke.py --suite smoke`.
 
+- **Shipped Tier 67 (EH-Aware `--gep-offset` / `--gep-dynamic`):**
+  - Switched `src/obfuscator/gep_offset.rs` from `Exclusions::reason` to `Exclusions::reason_allowing_eh` + `util::windows_eh_entry_blocks` (skipping Windows MSVC funclet blocks with `eh_funclet`), removing the last non-EH `Exclusions::reason` call across all 19 passes.
+  - Verified with Itanium EH + Windows MSVC COFF cross-target unit tests (`tier67_eh_aware_gep_offset_supports_itanium_and_msvc_entry_blocks_while_skipping_funclets`), live native C++20 `throw`/`catch`/RAII GEP oracle, and `ci_smoke.py --suite gep-offset` / `--suite gep-dynamic` / `--suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not
