@@ -162,6 +162,13 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("--meson-native-file", notes_v09)
         self.assertIn("v11_compiler_bench", notes_v09)
         self.assertIn("SHA256SUMS.txt", notes_v09)
+        notes_v10 = pr.extract_release_notes("v1.0.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("docs/stability.md", notes_v10)
+        self.assertIn("v12_dsp_codec", notes_v10)
+        self.assertIn("--full-lto", notes_v10)
+        self.assertIn("--toolchain", notes_v10)
+        self.assertIn("tracing", notes_v10)
+        self.assertIn("SHA256SUMS.txt", notes_v10)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()

@@ -6,7 +6,7 @@ Starting with **Lyra `1.0.0`**, Lyra follows Semantic Versioning (`MAJOR.MINOR.P
 
 ### 1. Public CLI subcommands and presets
 
-- Subcommands: `lyra` (default Cargo build), `lyra cargo`, `lyra cc`, `lyra cmake`, `lyra shim`, `lyra compile-commands`, `lyra ir`, `lyra inspect`, and `lyra doctor`.
+- Subcommands: `lyra` (default Cargo build), `lyra cargo`, `lyra cc`, `lyra cmake`, `lyra shim`, `lyra compile-commands`, `lyra ir`, `lyra inspect`, `lyra pe`, and `lyra doctor`.
 - Named presets: `balanced`, `balanced-vm`, `vm-hardened`, `max-advanced`, and `max-nonlinear`.
 - Existing pass flags and mode flags remain accepted throughout `1.x`. Within `1.x`, new optional flags or passes may be added, and preset internals may be refined to improve resistance-to-cost without breaking existing invocations or safety contracts.
 
@@ -34,10 +34,10 @@ Within `schema_version: 1`, Lyra may add new optional fields (consumers should i
 - `crates/lyra-macros` (`MIT OR Apache-2.0`, zero runtime or build dependencies) commits to stable Rust proc-macro attribute names and argument forms documented in [docs/annotations.md](annotations.md): `#[lyra::vm]`, `#[lyra::obfuscate(...)]`, `#[lyra::no_obfuscate]`, `#[lyra::flatten]`, `#[lyra::mba]`, `#[lyra::mba_nonlinear]`, `#[lyra::string_stack]`, `#[lyra::array_encode]`, `#[lyra::constant_blind]`, `#[lyra::opaque_predicates]`, `#[lyra::block_outline]`, `#[lyra::block_duplicate]`, `#[lyra::indirect_branch]`, `#[lyra::indirect_call]`, `#[lyra::shuffle_blocks]`, and `#[lyra::opaque_symbols]`.
 - `include/lyra.h` (`MIT OR Apache-2.0`) commits to the corresponding C/C++ `LYRA_*` macros and safe no-op expansion under non-Clang compilers.
 
-## Pinned toolchain status (audited 2026-12-22)
+## Pinned toolchain status (audited 2026-12-23)
 
-- **Rust:** `1.100.1` (matches the latest upstream Rust stable release `1.100.1` as of 2026-12-22).
-- **LLVM / Clang:** Private schema-4 patched LLVM `23.1.6` SDK (`scripts/build_llvm.py`). Although upstream LLVM has released `llvmorg-23.1.8` (2026-12-15), both required upstream fixes — LLVM PR `#246408` (*CodeGenPrepare static-alloca GEP unmerging across `indirectbr`*) and LLVM PR `#250885` (*Clang driver `-MJ` preservation during `-###` dry runs*) — remain **open** upstream as of 2026-12-22. Lyra therefore continues requiring the prepared schema-4 LLVM `23.1.6` SDK rather than an unpatched stock toolchain.
+- **Rust:** `1.100.1` (reference pin; matches the latest upstream Rust stable release `1.100.1` as of 2026-12-23), plus Rust nightly toolchains backed by LLVM 23 (selected via `--toolchain`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed).
+- **LLVM / Clang:** Private schema-4 patched LLVM `23.1.6` SDK (`scripts/build_llvm.py`). Although upstream LLVM has released `llvmorg-23.1.8` (2026-12-15), both required upstream fixes — LLVM PR `#246408` (*CodeGenPrepare static-alloca GEP unmerging across `indirectbr`*) and LLVM PR `#250885` (*Clang driver `-MJ` preservation during `-###` dry runs*) — remain **open** upstream as of 2026-12-23. Lyra therefore continues requiring the prepared schema-4 LLVM `23.1.6` SDK rather than an unpatched stock toolchain.
 
 ## Explicit non-guarantees
 

@@ -7,6 +7,8 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+## v1.0.0 (2026-12-23)
+
 ### Added
 
 - **Caller-indexed table advisories (`lyra inspect`)**: added `caller_indexed_table_consumer` warnings flagging non-VM functions that dynamically index local constant arrays behind externally reachable entry points (while tightening `standalone_table_getter` to loop-free getters only)
