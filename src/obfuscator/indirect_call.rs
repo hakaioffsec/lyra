@@ -64,7 +64,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let result = transform(context, module, &mut rng, counts.as_mut());
     if let Some(counts) = counts.as_mut() {
         if result.is_err() {
@@ -268,6 +268,7 @@ fn transform<'ctx>(
             );
             if let Some(counts) = counts.as_deref_mut() {
                 counts.transformed += 1;
+                counts.record_function(&site.caller.get_name().to_string_lossy());
             }
         }
     }

@@ -450,6 +450,9 @@ pub(super) fn apply<'ctx>(
         if changed {
             super::drop_gep_nuw_flags(&function);
             stats.functions += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.record_function(&function.get_name().to_string_lossy());
+            }
         }
     }
     Ok(stats)

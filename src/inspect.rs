@@ -257,6 +257,7 @@ struct InspectReport {
     skipped_units: Vec<SkippedUnit>,
     summary: InspectSummary,
     skip_reason_counts: BTreeMap<String, usize>,
+    vm_hardened_skip_reason_counts: BTreeMap<String, usize>,
     recommended_vm_override_functions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advisories: Vec<InspectAdvisory>,
@@ -603,7 +604,20 @@ impl InspectReport {
                 .into_iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
-            out.push_str(&format!("Skips  : {}\n", formatted.join(", ")));
+            out.push_str(&format!(
+                "Skips  : {} (balanced-vm)\n",
+                formatted.join(", ")
+            ));
+        }
+        if !self.vm_hardened_skip_reason_counts.is_empty() {
+            let mut by_count: Vec<(&String, &usize)> =
+                self.vm_hardened_skip_reason_counts.iter().collect();
+            by_count.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let formatted: Vec<String> = by_count
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            out.push_str(&format!("Skips (vm-hardened): {}\n", formatted.join(", ")));
         }
         if self.functions.is_empty() {
             out.push_str("\n(no defined functions in inspected module(s))\n");
@@ -927,9 +941,15 @@ fn build_multi_module_report(
     }
 
     let mut skip_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut vm_hardened_skip_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
     for entry in &all_entries {
         if let Some(reason) = &entry.info.balanced_vm_skip_reason {
             *skip_reason_counts.entry(reason.clone()).or_insert(0) += 1;
+        }
+        if let Some(reason) = &entry.info.vm_hardened_skip_reason {
+            *vm_hardened_skip_reason_counts
+                .entry(reason.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -1026,6 +1046,7 @@ fn build_multi_module_report(
         skipped_units,
         summary,
         skip_reason_counts,
+        vm_hardened_skip_reason_counts,
         recommended_vm_override_functions: recommended,
         advisories,
         functions,
@@ -2794,5 +2815,80 @@ join:
         // Only 1250 and 1125 in the PHI are eligible constant-blind operands;
         // GEP byte offsets 512, 1024, 2048 must not inflate the count.
         assert_eq!(count_high_entropy_constants(func), 2);
+    }
+
+    #[test]
+    fn inspect_reports_both_balanced_vm_and_vm_hardened_skip_reason_counts() {
+        let mut ir = String::from(
+            r#"
+            define i32 @big_handler(i32 noundef %n) noinline {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+              %next = add i32 %i, 1
+              %cond = icmp slt i32 %next, %n
+              br i1 %cond, label %loop, label %b0
+            "#,
+        );
+        for i in 0..70 {
+            let next = if i + 1 < 70 {
+                format!("%b{}", i + 1)
+            } else {
+                "%exit".to_owned()
+            };
+            ir.push_str(&format!("b{i}:\n  br label {next}\n"));
+        }
+        ir.push_str(
+            r#"exit:
+              ret i32 %n
+            }
+
+            define i32 @small_leaf(i32 noundef %x) noinline {
+            entry:
+              %a = add i32 %x, 1
+              %b = xor i32 %a, 2
+              %c = mul i32 %b, 3
+              ret i32 %c
+            }
+            "#,
+        );
+
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ll_path = dir.path().join("sample.ll");
+        fs::write(&ll_path, &ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ll_path.display().to_string(),
+            &[ModuleInput {
+                label: "sample".to_owned(),
+                source: ll_path.display().to_string(),
+                ir_path: ll_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+
+        assert_eq!(report.summary.total_defined_functions, 2);
+        assert_eq!(report.summary.vm_hardened_eligible, 1);
+        assert_eq!(report.summary.balanced_vm_eligible, 1);
+        assert_eq!(report.skip_reason_counts.get("loop_function"), Some(&1));
+        assert_eq!(
+            report.vm_hardened_skip_reason_counts.get("block_budget"),
+            Some(&1)
+        );
+        let text = report.render_text();
+        assert!(
+            text.contains("Skips  : loop_function=1 (balanced-vm)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Skips (vm-hardened): block_budget=1"),
+            "{text}"
+        );
     }
 }

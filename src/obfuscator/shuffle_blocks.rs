@@ -74,7 +74,7 @@ pub fn apply_with_options<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let (total_functions, total_blocks_moved) = transform(module, &mut rng, counts.as_mut());
     let mut layout_stats = ShuffleLayoutStats::default();
     if layout {
@@ -143,6 +143,7 @@ fn transform(
                     counts.skip("identity_permutation", 1);
                 } else {
                     counts.transformed += 1;
+                    counts.record_function(&function.get_name().to_string_lossy());
                 }
             }
         }

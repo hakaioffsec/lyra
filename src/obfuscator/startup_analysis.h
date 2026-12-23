@@ -34,11 +34,35 @@ inline void reachable(llvm::SmallVectorImpl<const llvm::Value *> &Work,
     if (!Seen.insert(V).second)
       continue;
     if (const auto *F = llvm::dyn_cast<llvm::Function>(V)) {
+      const bool IsStringCtor =
+          F->hasFnAttribute("lyra.string_ctor") ||
+          F->getName().starts_with("lyra_decrypt_strings_stub_");
       for (const llvm::BasicBlock &BB : *F)
         for (const llvm::Instruction &I : BB)
           for (const llvm::Use &U : I.operands())
-            if (llvm::isa<llvm::Constant>(U.get()))
-              Work.push_back(U.get());
+            if (const auto *C = llvm::dyn_cast<llvm::Constant>(U.get())) {
+              if (IsStringCtor) {
+                // Lyra's string-decryption startup stub only decrypts byte
+                // slices via its runtime helper; it never invokes function
+                // pointers stored in sibling fields of decrypted structs.
+                // Follow called helpers and mark directly decrypted globals
+                // as seen without expanding unrelated sibling initializers.
+                if (llvm::isa<llvm::Function>(C)) {
+                  Work.push_back(C);
+                } else if (const auto *G =
+                               llvm::dyn_cast<llvm::GlobalVariable>(C)) {
+                  Seen.insert(G);
+                } else if (const auto *CE =
+                               llvm::dyn_cast<llvm::ConstantExpr>(C)) {
+                  for (const llvm::Use &CU : CE->operands())
+                    if (const auto *G =
+                            llvm::dyn_cast<llvm::GlobalVariable>(CU.get()))
+                      Seen.insert(G);
+                }
+              } else {
+                Work.push_back(C);
+              }
+            }
     } else if (const auto *G = llvm::dyn_cast<llvm::GlobalVariable>(V)) {
       if (G->hasInitializer())
         Work.push_back(G->getInitializer());

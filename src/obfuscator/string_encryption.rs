@@ -338,7 +338,20 @@ pub fn apply_with_mode<'ctx>(
             // Struct-wrapped (Rust / C++ NTTP): scan every field for
             // const string arrays, encrypt each, then rebuild the struct
             // initializer in one pass.
+            //
+            // Never turn function-pointer-bearing RELRO tables (e.g. Rust
+            // trait-object vtables `<{ ptr @drop_glue, [16 x i8], ptr @fn }>`
+            // or C++ callback tables) writable, and reject binary metadata
+            // byte fields (e.g. `core::panic::Location` length/line/column
+            // bytes or zero-padded integer headers) inside structs.
             BasicValueEnum::StructValue(stru) => {
+                if struct_contains_function_pointer(stru.as_value_ref()) {
+                    if let Some(counts) = counts.as_mut() {
+                        counts.skip("no_encryptable_struct_fields", 1);
+                    }
+                    continue;
+                }
+                let has_ptr_reloc = struct_contains_pointer_relocation(stru.as_value_ref());
                 let mut field_records: Vec<(u32, Vec<u8>, u32, u32, ArrayValue<'ctx>)> = Vec::new();
 
                 for i in 0..stru.count_fields() {
@@ -351,7 +364,7 @@ pub fn apply_with_mode<'ctx>(
                     let Some(bytes) = string_bytes(&arr) else {
                         continue;
                     };
-                    if bytes.len() <= 1 {
+                    if !is_likely_struct_string_field(bytes, has_ptr_reloc) {
                         continue;
                     }
 
@@ -883,6 +896,89 @@ fn global_exclusion<'ctx>(g: &GlobalValue<'ctx>) -> Option<&'static str> {
     None
 }
 
+/// Returns true if a constant struct initializer transitively references any
+/// `Function` value (e.g. Rust trait-object vtables or C++ callback tables).
+/// Encrypting binary fields inside such structs would move `.data.rel.ro`
+/// function-pointer tables into writable `.data` and taint every referenced
+/// method as startup-reachable through `llvm.global_ctors`.
+fn struct_contains_function_pointer(root: llvm_sys::prelude::LLVMValueRef) -> bool {
+    use llvm_sys::core::{LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstant, LLVMIsAFunction};
+
+    let mut pending = vec![root];
+    let mut visited: HashSet<usize> = HashSet::new();
+    while let Some(value) = pending.pop() {
+        if value.is_null() || !visited.insert(value as usize) {
+            continue;
+        }
+        unsafe {
+            if !LLVMIsAFunction(value).is_null() {
+                return true;
+            }
+            if !LLVMIsAConstant(value).is_null() {
+                for index in 0..LLVMGetNumOperands(value) {
+                    pending.push(LLVMGetOperand(value, index as u32));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a constant struct initializer references any `GlobalValue`
+/// pointer relocation (e.g. `core::panic::Location` `<{ ptr @file, [16 x i8] }>`).
+fn struct_contains_pointer_relocation(root: llvm_sys::prelude::LLVMValueRef) -> bool {
+    use llvm_sys::core::{LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstant, LLVMIsAGlobalValue};
+
+    let mut pending = vec![root];
+    let mut visited: HashSet<usize> = HashSet::new();
+    while let Some(value) = pending.pop() {
+        if value.is_null() || !visited.insert(value as usize) {
+            continue;
+        }
+        unsafe {
+            if !LLVMIsAGlobalValue(value).is_null() {
+                return true;
+            }
+            if !LLVMIsAConstant(value).is_null() {
+                for index in 0..LLVMGetNumOperands(value) {
+                    pending.push(LLVMGetOperand(value, index as u32));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Filters `[N x i8]` fields inside constant structs so binary integer metadata
+/// (such as Rust `core::panic::Location` length/line/column bytes or
+/// zero-padded integer headers) is not falsely encrypted as a string literal.
+fn is_likely_struct_string_field(bytes: &[u8], has_ptr_reloc: bool) -> bool {
+    if bytes.len() <= 1 {
+        return false;
+    }
+    // Reject all-zero or leading-double-NUL binary headers (e.g. little-endian
+    // null pointer / zero-padded integer fields like `\0\0\0\0\0\0\0\0\x14`).
+    if bytes.starts_with(&[0, 0]) || bytes.iter().all(|&b| b == 0) {
+        return false;
+    }
+    if !has_ptr_reloc {
+        return true;
+    }
+    // Inside pointer-bearing structs (`.data.rel.ro` candidates), only encrypt
+    // genuine text fields (valid UTF-8 with no interior NULs or non-whitespace
+    // ASCII control bytes after trimming trailing NUL padding).
+    let trailing_nuls = bytes.iter().rev().take_while(|&&b| b == 0).count();
+    let core = &bytes[..bytes.len() - trailing_nuls];
+    if core.len() < 2 || core.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(core) else {
+        return false;
+    };
+    text.bytes()
+        .all(|b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | 0x1b))
+}
+
 fn string_bytes<'a>(arr: &'a ArrayValue<'a>) -> Option<&'a [u8]> {
     if arr.is_null() || arr.is_undef() {
         return None;
@@ -1304,6 +1400,8 @@ fn build_ctor_stub<'ctx>(
     let stub_ty = context.void_type().fn_type(&[], false);
     let stub = module.add_function(name, stub_ty, None);
     stub.set_linkage(Linkage::Internal);
+    let ctor_attr = context.create_string_attribute("lyra.string_ctor", "");
+    stub.add_attribute(AttributeLoc::Function, ctor_attr);
 
     let entry = context.append_basic_block(stub, "entry");
     let builder = context.create_builder();
@@ -7017,5 +7115,105 @@ mod tests {
                 .len()
                 > 64
         );
+    }
+
+    #[test]
+    fn vtable_and_location_structs_stay_relro_and_do_not_taint_startup_reachability() {
+        let ir = r#"
+            @secret_str = private unnamed_addr constant [12 x i8] c"api-secret!\00", align 1
+            @text_struct = private unnamed_addr constant <{ ptr, [12 x i8] }> <{ ptr @secret_str, [12 x i8] c"hello-world\00" }>, align 8
+            @vtable.0 = private unnamed_addr constant <{ ptr, [16 x i8], ptr }> <{ ptr @drop_helper, [16 x i8] c"\08\00\00\00\00\00\00\00\08\00\00\00\00\00\00\00", ptr @protocol_dispatch }>, align 8
+            @loc_meta = private unnamed_addr constant <{ ptr, [16 x i8] }> <{ ptr @secret_str, [16 x i8] c"c\00\00\00\00\00\00\00\B7\00\00\002\00\00\00" }>, align 8
+            @bin_hdr = private unnamed_addr constant <{ [9 x i8] }> <{ [9 x i8] c"\00\00\00\00\00\00\00\00\14" }>, align 8
+            @local_cfg = private unnamed_addr constant i64 42, align 8
+
+            define internal void @drop_helper(ptr %p) noinline {
+            entry:
+              ret void
+            }
+
+            define internal i32 @protocol_dispatch(i32 noundef %cmd, i32 noundef %a) noinline {
+            entry:
+              %is_magic = icmp eq i32 %cmd, 305419896
+              %v = load i64, ptr @local_cfg, align 8
+              %v32 = trunc i64 %v to i32
+              %sum = add i32 %a, %v32
+              %res = select i1 %is_magic, i32 %sum, i32 0
+              ret i32 %res
+            }
+
+            define i32 @run_probe(i32 noundef %cmd, i32 noundef %a) noinline {
+            entry:
+              %vt_fn_slot = getelementptr inbounds <{ ptr, [16 x i8], ptr }>, ptr @vtable.0, i32 0, i32 2
+              %vt_fn = load ptr, ptr %vt_fn_slot, align 8
+              %r = call i32 %vt_fn(i32 noundef %cmd, i32 noundef %a)
+              %s0 = load i8, ptr @secret_str, align 1
+              %ts_ptr = getelementptr inbounds <{ ptr, [12 x i8] }>, ptr @text_struct, i32 0, i32 1, i32 0
+              %t0 = load i8, ptr %ts_ptr, align 1
+              %loc_ptr = getelementptr inbounds <{ ptr, [16 x i8] }>, ptr @loc_meta, i32 0, i32 1, i32 0
+              %l0 = load i8, ptr %loc_ptr, align 1
+              %b_ptr = getelementptr inbounds <{ [9 x i8] }>, ptr @bin_hdr, i32 0, i32 0, i32 8
+              %b8 = load i8, ptr %b_ptr, align 1
+              %z0 = zext i8 %s0 to i32
+              %z1 = zext i8 %t0 to i32
+              %z2 = zext i8 %l0 to i32
+              %z3 = zext i8 %b8 to i32
+              %x0 = add i32 %r, %z0
+              %x1 = add i32 %x0, %z1
+              %x2 = add i32 %x1, %z2
+              %x3 = add i32 %x2, %z3
+              ret i32 %x3
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        super::super::util::set_native_test_target(&module);
+
+        apply_with_mode(&context, &mut module, &[], false, false).unwrap();
+        module.verify().unwrap();
+
+        // Only @secret_str and @text_struct are genuine string globals;
+        // vtables, Location metadata, and zero-padded binary headers stay read-only RELRO.
+        assert!(module.get_global("vtable.0").unwrap().is_constant());
+        assert!(module.get_global("loc_meta").unwrap().is_constant());
+        assert!(module.get_global("bin_hdr").unwrap().is_constant());
+        assert!(!module.get_global("secret_str").unwrap().is_constant());
+        assert!(!module.get_global("text_struct").unwrap().is_constant());
+
+        // Downstream passes using startup_analysis.h must NOT see @protocol_dispatch
+        // or @local_cfg falsely tainted via llvm.global_ctors -> lyra_decrypt_strings_stub_*.
+        super::super::constant_blinding::apply_with_options(&context, &mut module, false, true)
+            .unwrap();
+        super::super::indirect_global::apply_with_options(&context, &mut module, false).unwrap();
+        module.verify().unwrap();
+
+        let obf_ir = module.print_to_string().to_string();
+        assert!(
+            obf_ir.contains("@__lyra_pf_check("),
+            "expected constant-blind-icmp to protect @protocol_dispatch after string-enc:\n{obf_ir}"
+        );
+        assert!(
+            obf_ir.contains("lyra.indirect_global"),
+            "expected indirect-global to rewrite @local_cfg in @protocol_dispatch after string-enc:\n{obf_ir}"
+        );
+
+        // Execute constructor + probe via MCJIT and check exact semantic equivalence.
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            for ctor in constructor_names(&module) {
+                let init = engine
+                    .get_function::<unsafe extern "C" fn()>(&ctor)
+                    .unwrap();
+                init.call();
+            }
+            let probe = engine
+                .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("run_probe")
+                .unwrap();
+            let base = i32::from(b'a') + i32::from(b'h') + i32::from(b'c') + 0x14;
+            assert_eq!(probe.call(0x1234_5678, 100), 142 + base);
+            assert_eq!(probe.call(0x1234_5679, 100), base);
+        }
     }
 }

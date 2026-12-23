@@ -1558,6 +1558,7 @@ fn apply_layered_pipeline(
         layers: &mut [(&PassOptions, HashSet<LLVMValueRef>, bool, bool)],
         order: &[usize],
         adopt_new: bool,
+        skip_vm: bool,
         mut enabled_fn: EnFn,
         mut run_fn: RunFn,
     ) -> Result<()>
@@ -1577,11 +1578,24 @@ fn apply_layered_pipeline(
                 continue;
             }
             let before_live = live_defined_functions(&obfuscator.module);
+            let vm_fns: HashSet<LLVMValueRef> = if skip_vm {
+                obfuscator
+                    .module
+                    .get_functions()
+                    .filter(|f| {
+                        f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                            .is_some()
+                    })
+                    .map(|f| f.as_value_ref())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             let active: HashSet<LLVMValueRef> = layers[idx]
                 .1
                 .iter()
                 .copied()
-                .filter(|fn_ref| before_live.contains(fn_ref))
+                .filter(|fn_ref| before_live.contains(fn_ref) && !vm_fns.contains(fn_ref))
                 .collect();
             if active.is_empty() {
                 continue;
@@ -1683,6 +1697,7 @@ fn apply_layered_pipeline(
         &mut layers,
         &order,
         /*adopt_new=*/ false,
+        /*skip_vm=*/ false,
         |p| p.virtualize,
         |obf, p, active, is_ann_layer, explicit_max| {
             let layer_forced: HashSet<LLVMValueRef> = if is_ann_layer {
@@ -1735,6 +1750,7 @@ fn apply_layered_pipeline(
         &mut layers,
         &order,
         /*adopt_new=*/ true,
+        /*skip_vm=*/ true,
         |p| p.function_clone,
         |obf, _, _, _, _| {
             obf.apply_function_clone()
@@ -1748,6 +1764,7 @@ fn apply_layered_pipeline(
         &mut layers,
         &order,
         /*adopt_new=*/ true,
+        /*skip_vm=*/ true,
         |p| p.function_merge,
         |obf, p, _, _, _| {
             obf.apply_function_merge(p.function_merge_heterogeneous)
@@ -1841,6 +1858,7 @@ fn apply_layered_pipeline(
         &mut layers,
         &order,
         /*adopt_new=*/ true,
+        /*skip_vm=*/ true,
         |p| p.block_outline,
         |obf, _, _, _, _| obf.apply_block_outline().context("Block outlining failed"),
     )?;
@@ -1878,6 +1896,7 @@ fn apply_layered_pipeline(
         &mut layers,
         &order,
         /*adopt_new=*/ false,
+        /*skip_vm=*/ true,
         |p| p.control_flow_flatten,
         |obf, p, active, _, _| {
             let report = obf
@@ -1927,6 +1946,12 @@ fn apply_layered_pipeline(
                 .context("Indirect global access failed")
         },
     )?;
+
+    // Snapshot transitive hot-loop callees on the intact call graph before
+    // `--indirect-call` rewrites direct calls into table loads, matching the
+    // single-layer pipeline. The RAII guard unconditionally strips temporary
+    // `lyra.hot_loop_callee` markers before opaque-symbols or early error exit.
+    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
 
     // 16. Indirect call.
     run_grouped(
@@ -1992,6 +2017,8 @@ fn apply_layered_pipeline(
                 .context("Constant blinding failed")
         },
     )?;
+
+    drop(_hot_loop_guard);
 
     // 20. Opaque symbols (runs once at the very end across all selected layers
     //     plus Lyra-synthesized runtime helpers so `__lyra_*` names never leak).
@@ -3298,5 +3325,123 @@ exit:
             opts.enable_layer_pass_with_upgrade(pass)
                 .unwrap_or_else(|e| panic!("lyra-macros pass {pass:?} rejected by core: {e}"));
         }
+    }
+
+    #[test]
+    fn layered_vm_annotation_elides_empty_post_vm_layers_and_keeps_semantics() {
+        let ir = r#"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            target triple = "x86_64-unknown-linux-gnu"
+
+            define internal i32 @annotated_calc(i32 noundef %x) noinline {
+            entry:
+              call void asm sideeffect "/* lyra.attr:vm,strict */", ""()
+              %a = add i32 %x, 1250
+              %b = xor i32 %a, 4099
+              %c = mul i32 %b, 3
+              ret i32 %c
+            }
+
+            define i32 @caller_entry(i32 noundef %x) noinline {
+            entry:
+              %r = call i32 @annotated_calc(i32 noundef %x)
+              %out = add i32 %r, 7777
+              ret i32 %out
+            }
+        "#;
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("in.ll");
+        let output = dir.path().join("out.ll");
+        fs::write(&input, ir).unwrap();
+        let mut args = IrArgs::try_parse_from([
+            "ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--preset",
+            "max-nonlinear",
+            "--strict-annotations",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        args.passes.resolve_profile(args.seed).unwrap();
+        process_file(&input, &output, &args.passes, false).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
+        assert!(out_ir.contains("\"lyra.vm\""), "{out_ir}");
+        assert!(out_ir.contains("lyra.constant_blind"), "{out_ir}");
+        assert!(!out_ir.contains("lyra.attr:"), "{out_ir}");
+    }
+
+    #[test]
+    fn layered_pipeline_preserves_hot_loop_callee_guard_across_indirect_call() {
+        let ir = r#"
+            target triple = "x86_64-unknown-linux-gnu"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+            define internal i32 @annotated_vm_leaf(i32 noundef %x) noinline {
+            entry:
+              call void asm sideeffect "/* lyra.attr:vm,strict */", ""()
+              %a = add i32 %x, 1250
+              %b = xor i32 %a, 4099
+              %c = mul i32 %b, 3
+              ret i32 %c
+            }
+
+            define internal i32 @hot_callee(i64 noundef %x, i64 noundef %y) noinline {
+            entry:
+              %m = xor i64 %x, %y
+              %is_magic = icmp eq i64 %m, 305419896
+              %eq_dyn = icmp eq i64 %m, %y
+              %both = and i1 %is_magic, %eq_dyn
+              %r = zext i1 %both to i32
+              ret i32 %r
+            }
+
+            define i32 @driver_loop(i32 noundef %n, i64 noundef %a, i64 noundef %b) noinline {
+            entry:
+              %seed = call i32 @annotated_vm_leaf(i32 noundef %n)
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i32 [ %seed, %entry ], [ %nacc, %loop ]
+              %v = call i32 @hot_callee(i64 noundef %a, i64 noundef %b)
+              %nacc = add i32 %acc, %v
+              %ni = add i32 %i, 1
+              %done = icmp eq i32 %ni, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret i32 %nacc
+            }
+        "#;
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("in.ll");
+        let output = dir.path().join("out.ll");
+        fs::write(&input, ir).unwrap();
+        let mut args = IrArgs::try_parse_from([
+            "ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--preset",
+            "max-nonlinear",
+            "--strict-annotations",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        args.passes.resolve_profile(args.seed).unwrap();
+        process_file(&input, &output, &args.passes, false).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
+        // Hot-loop callee must stay free of RSA-512 / 512-bit homomorphic checks
+        // even in layered/annotated mode after `--indirect-call`, and temporary
+        // `lyra.hot_loop_callee` attributes must not leak into final IR.
+        assert!(!out_ir.contains("lyra.hot_loop_callee"), "{out_ir}");
+        assert!(
+            !out_ir.contains("__lyra_pf_check") && !out_ir.contains("__lyra_pf_dyneq"),
+            "hot_callee in layered mode must not receive 512-bit point functions:\n{out_ir}"
+        );
     }
 }

@@ -24,7 +24,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
-const REASONS: [&str; 10] = [
+const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
     "instruction_budget",
@@ -35,6 +35,7 @@ const REASONS: [&str; 10] = [
     "growth_budget",
     "unreachable_block",
     "switch_case_budget",
+    "module_budget",
 ];
 
 // Fixed-width layout and reason order shared with virtualization.cpp.
@@ -844,10 +845,39 @@ fn transform_with_budget_and_forced(
         });
     }
 
-    for (_, _, _, function) in candidates {
+    let existing_vm = module
+        .get_functions()
+        .filter(|f| {
+            f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                .is_some()
+        })
+        .count();
+    let max_blocks = if opaque_dispatch { 64usize } else { 32usize };
+    let max_insts = if opaque_dispatch { 512usize } else { 128usize };
+
+    for (is_forced, _, _, function) in candidates {
         let fn_ref = function.as_value_ref();
-        let skip = if total.functions == max_functions {
-            Some("module_budget")
+        let skip = if existing_vm + total.functions >= max_functions {
+            let bbs = function.count_basic_blocks() as usize;
+            let raw_insts: usize = function
+                .get_basic_block_iter()
+                .map(|bb| bb.get_instructions().count())
+                .sum();
+            let min_insts = if is_forced { 1usize } else { 4usize };
+            if bbs > max_blocks {
+                Some("block_budget")
+            } else if raw_insts < min_insts
+                || raw_insts
+                    > if opaque_dispatch {
+                        max_insts * 2
+                    } else {
+                        max_insts
+                    }
+            {
+                Some("instruction_budget")
+            } else {
+                Some("module_budget")
+            }
         } else {
             let mut stats = VirtualizationStats::default();
             let status = unsafe {
@@ -13827,5 +13857,88 @@ join:
                 }
             }
         }
+    }
+
+    #[test]
+    fn layered_vm_respects_existing_vm_count_and_distinguishes_block_vs_module_budget() {
+        let mut ir = String::from(
+            r#"
+            define i32 @already_vm(i32 noundef %x) "lyra.vm" noinline {
+            entry:
+              %a = add i32 %x, 1
+              %b = xor i32 %a, 2
+              %c = mul i32 %b, 3
+              ret i32 %c
+            }
+
+            define i32 @elig_a(i32 noundef %x) noinline {
+            entry:
+              %a = add i32 %x, 11
+              %b = xor i32 %a, 22
+              %c = mul i32 %b, 33
+              ret i32 %c
+            }
+
+            define i32 @elig_b(i32 noundef %x) noinline {
+            entry:
+              %a = add i32 %x, 44
+              %b = xor i32 %a, 55
+              %c = mul i32 %b, 66
+              ret i32 %c
+            }
+
+            define i32 @elig_c(i32 noundef %x) noinline {
+            entry:
+              %a = add i32 %x, 77
+              %b = xor i32 %a, 88
+              %c = mul i32 %b, 99
+              ret i32 %c
+            }
+
+            define i32 @too_many_blocks(i32 noundef %x) noinline {
+            entry:
+              br label %b0
+            "#,
+        );
+        for i in 0..70 {
+            let next = if i + 1 < 70 {
+                format!("%b{}", i + 1)
+            } else {
+                "%done".to_owned()
+            };
+            ir.push_str(&format!("b{i}:\n  br label {next}\n"));
+        }
+        ir.push_str("done:\n  ret i32 %x\n}\n");
+
+        let context = Context::create();
+        let mut module = parse(&context, &ir);
+        util::set_native_test_target(&module);
+
+        let mut counts = Counts::default();
+        let stats = transform_with_budget_and_forced(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            2,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        module.verify().unwrap();
+
+        // 1 already virtualized + cap 2 => exactly 1 new function virtualized.
+        assert_eq!(stats.functions, 1);
+        assert_eq!(counts.transformed, 1);
+        // Must report module_budget for the 2 skipped eligible functions and
+        // block_budget for @too_many_blocks — NEVER growth_budget.
+        assert_eq!(counts.skip_reasons.get("growth_budget"), None);
+        assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
+        assert_eq!(counts.skip_reasons.get("block_budget"), Some(&1));
     }
 }

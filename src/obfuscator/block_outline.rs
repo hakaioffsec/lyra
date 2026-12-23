@@ -61,7 +61,7 @@ pub fn apply<'ctx>(_context: &'ctx Context, module: &mut Module<'ctx>) -> Result
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
-    let mut counts = coverage::enabled().then(Counts::default);
+    let mut counts = coverage::enabled().then(Counts::with_function_tracking);
     let mut summary = OutlineSummary::default();
     let result = transform_with_summary(module, &mut rng, counts.as_mut(), &mut summary);
     if let Some(counts) = counts.as_mut() {
@@ -150,6 +150,9 @@ fn transform_with_summary(
                     counts.skip(reason, skipped as usize);
                 }
                 counts.transformed += outlined_blocks;
+                if outlined_blocks > 0 {
+                    counts.record_function(&function.get_name().to_string_lossy());
+                }
             }
             if outlined_blocks > 0 {
                 summary.regions_outlined += 1;
