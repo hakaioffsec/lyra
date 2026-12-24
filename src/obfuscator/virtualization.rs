@@ -14235,3 +14235,158 @@ big:
   %bg = add i64 %tok, 990
   ret i64 %bg
 }
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        util::set_native_test_target(&obf);
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut rng,
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            DEFAULT_MAX_FUNCTIONS,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(
+            stats.dark_bound_branches >= 3,
+            "expected dark-bound PF select + PF branch + switch/general branches, got {}",
+            stats.dark_bound_branches
+        );
+        let fn_ir = obf
+            .get_function("auth_and_sw")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let dia_ir = obf
+            .get_function("auth_diamond")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.contains("vm.dk.out")
+                && fn_ir.contains("vm.th.pcok")
+                && fn_ir.contains("vm.th.sslot")
+                && dia_ir.contains("vm.dk.sel.tv"),
+            "expected dark-branch & dark-select one-way key binding and InvalidSlot clamping:\n{fn_ir}\n{dia_ir}"
+        );
+        obf.verify().unwrap();
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let plain_fn = unsafe {
+            plain_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_and_sw")
+                .unwrap()
+        };
+        let obf_fn = unsafe {
+            obf_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_and_sw")
+                .unwrap()
+        };
+        // Exact preimage for `(tok ^ 0x428a2f98d728ae22) * -7046029254386353131 == 5733577826762452501`
+        let mut inv = 1u64;
+        let m = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(m.wrapping_mul(inv)));
+        }
+        let valid_tok = 5733577826762452501u64.wrapping_mul(inv) ^ 4794697086780616226u64;
+        assert_eq!(
+            (valid_tok ^ 4794697086780616226u64).wrapping_mul(m),
+            5733577826762452501u64
+        );
+        for &(tok, code) in &[
+            (valid_tok, 0u64),
+            (valid_tok, 1518082531u64),
+            (0u64, 1518082531u64),
+            (42u64, 2118234633u64),
+            (500u64, 999u64),
+            (50_000u64, 999u64),
+            (u64::MAX, 0u64),
+        ] {
+            let p = unsafe { plain_fn.call(tok, code) };
+            let o = unsafe { obf_fn.call(tok, code) };
+            assert_eq!(o, p, "auth_and_sw({tok:#x}, {code:#x}) mismatch");
+        }
+        let plain_dia = unsafe {
+            plain_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_diamond")
+                .unwrap()
+        };
+        let obf_dia = unsafe {
+            obf_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_diamond")
+                .unwrap()
+        };
+        for &(tok, nonce) in &[
+            (valid_tok, 0x1122_3344_5566_7788u64),
+            (valid_tok, 0u64),
+            (0u64, 0x1122_3344_5566_7788u64),
+            (valid_tok ^ 1, 0xdead_beefu64),
+            (u64::MAX, 42u64),
+        ] {
+            let p = unsafe { plain_dia.call(tok, nonce) };
+            let o = unsafe { obf_dia.call(tok, nonce) };
+            assert_eq!(o, p, "auth_diamond({tok:#x}, {nonce:#x}) mismatch");
+        }
+        // Cross-target lowering verification (x86_64 ELF, AArch64 ELF, Windows MSVC COFF)
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m2 = parse(&ctx, ir);
+            let triple = TargetTriple::create(triple_str);
+            m2.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m2.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut rng2 = StdRng::seed_from_u64(42);
+            let st2 = transform_with_budget_and_forced(
+                &mut m2,
+                &mut rng2,
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                DEFAULT_MAX_FUNCTIONS,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st2.functions, 2);
+            assert!(st2.dark_bound_branches >= 3);
+            m2.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m2, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
+}
