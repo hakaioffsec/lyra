@@ -209,7 +209,12 @@ fn transform_with_options<'ctx>(
     let mut summary = Summary::default();
     for function in module.get_functions() {
         let function_used = retained(function, marker);
-        let exclusion = module_exclusion.or_else(|| exclusions.reason(function));
+        let exclusion = module_exclusion.or_else(|| exclusions.reason_allowing_eh(function));
+        let win_entry_blocks = if exclusion.is_none() {
+            util::windows_eh_entry_blocks(&function)
+        } else {
+            None
+        };
         let is_hot_callee = dynamic && hot_callees.contains(&(function.as_value_ref() as usize));
         // Skip dynamic GEP expansion inside transitive hot-loop callees (e.g.
         // string-escaping / container-growth helpers called on every iteration),
@@ -219,6 +224,9 @@ fn transform_with_options<'ctx>(
         // Only selected sites are stored, never all candidates in a large input.
         let mut sites = Vec::new();
         for block in function.get_basic_block_iter() {
+            let block_excluded = win_entry_blocks
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&(block.as_mut_ptr() as usize)));
             for instruction in block.get_instructions() {
                 if instruction.get_opcode() != InstructionOpcode::GetElementPtr
                     || instruction.get_metadata(marker).is_some()
@@ -228,9 +236,12 @@ fn transform_with_options<'ctx>(
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.considered += 1;
                 }
-                let candidate = match exclusion {
-                    Some(reason) => Err(reason),
-                    None => plan_site(instruction, allow_dynamic_fn),
+                let candidate = if let Some(reason) = exclusion {
+                    Err(reason)
+                } else if block_excluded {
+                    Err("eh_funclet")
+                } else {
+                    plan_site(instruction, allow_dynamic_fn)
                 };
                 let kind = match candidate {
                     Ok(kind) => kind,
@@ -1066,5 +1077,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tier67_eh_aware_gep_offset_supports_itanium_and_msvc_entry_blocks_while_skipping_funclets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let context = Context::create();
+        let itanium_ir = r#"
+            %Pair = type { i32, i64 }
+            declare i32 @__gxx_personality_v0(...)
+            declare void @may_throw(i32)
+
+            define ptr @itanium_eh_gep(ptr %base, i64 %idx) personality ptr @__gxx_personality_v0 {
+            entry:
+                %field = getelementptr inbounds %Pair, ptr %base, i64 0, i32 1
+                invoke void @may_throw(i32 1) to label %ok unwind label %lpad
+            ok:
+                %elem = getelementptr inbounds i64, ptr %field, i64 %idx
+                ret ptr %elem
+            lpad:
+                %lp = landingpad { ptr, i32 } cleanup
+                %cleanup_ptr = getelementptr i8, ptr %base, i64 16
+                store i8 1, ptr %cleanup_ptr
+                resume { ptr, i32 } %lp
+            }
+        "#;
+        let mut imod = targeted(&context, LAYOUT, itanium_ir);
+        let mut icounts = Counts::default();
+        let istats = transform_with_options(
+            &context,
+            &mut imod,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut icounts),
+            true,
+        )
+        .unwrap();
+        assert_eq!(istats.transformed, 3);
+        assert_eq!(istats.dynamic_sites, 1);
+        assert_eq!(icounts.skipped, 0);
+        imod.verify().unwrap();
+
+        let msvc_ir = r#"
+            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            target triple = "x86_64-pc-windows-msvc"
+
+            %Pair = type { i32, i64 }
+            declare i32 @__CxxFrameHandler3(...)
+            declare void @may_throw(i32)
+
+            define ptr @msvc_eh_gep(ptr %base, i64 %idx) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %field = getelementptr inbounds %Pair, ptr %base, i64 0, i32 1
+                invoke void @may_throw(i32 1) to label %ok unwind label %ehcleanup
+            ok:
+                %elem = getelementptr inbounds i64, ptr %field, i64 %idx
+                ret ptr %elem
+            ehcleanup:
+                %cp = cleanuppad within none []
+                %cleanup_ptr = getelementptr i8, ptr %base, i64 16
+                store i8 1, ptr %cleanup_ptr
+                cleanupret from %cp unwind to caller
+            }
+        "#;
+        let mut mmod = parse(&context, msvc_ir);
+        let mut mcounts = Counts::default();
+        let mstats = transform_with_options(
+            &context,
+            &mut mmod,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut mcounts),
+            true,
+        )
+        .unwrap();
+        // Entry and normal-continuation GEPs transform; cleanuppad funclet GEP is skipped.
+        assert_eq!(mstats.transformed, 2);
+        assert_eq!(mstats.dynamic_sites, 1);
+        assert_eq!(mcounts.skip_reasons.get("eh_funclet"), Some(&1));
+        mmod.verify().unwrap();
+
+        super::super::util::init_llvm_test_targets();
+        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
+        let tm = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "x86-64",
+                "",
+                OptimizationLevel::Aggressive,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        let obj = tm.write_to_memory_buffer(&mmod, FileType::Object).unwrap();
+        assert!(!obj.as_slice().is_empty());
     }
 }

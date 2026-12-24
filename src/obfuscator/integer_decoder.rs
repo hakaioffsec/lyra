@@ -89,32 +89,22 @@ impl Exclusions {
         }
     }
 
-    pub(super) fn reason(&self, function: FunctionValue<'_>) -> Option<&'static str> {
-        self.reason_inner(function, false, false)
-    }
-
     pub(super) fn reason_allowing_eh(&self, function: FunctionValue<'_>) -> Option<&'static str> {
-        self.reason_inner(function, true, false)
+        self.reason_inner(function, false)
     }
 
     pub(super) fn reason_allowing_eh_and_vm(
         &self,
         function: FunctionValue<'_>,
     ) -> Option<&'static str> {
-        self.reason_inner(function, true, true)
+        self.reason_inner(function, true)
     }
 
-    fn reason_inner(
-        &self,
-        function: FunctionValue<'_>,
-        allow_eh: bool,
-        allow_vm: bool,
-    ) -> Option<&'static str> {
-        let skipped = match (allow_eh, allow_vm) {
-            (true, true) => util::should_skip_function_allowing_eh_and_vm(&function),
-            (true, false) => util::should_skip_function_allowing_eh(&function),
-            (false, true) => util::should_skip_function_allowing_vm(&function),
-            (false, false) => util::should_skip_function(&function),
+    fn reason_inner(&self, function: FunctionValue<'_>, allow_vm: bool) -> Option<&'static str> {
+        let skipped = if allow_vm {
+            util::should_skip_function_allowing_eh_and_vm(&function)
+        } else {
+            util::should_skip_function_allowing_eh(&function)
         };
         if skipped
             || self.attributes.iter().any(|&kind| {
