@@ -16,6 +16,7 @@ pass contracts, measured benchmarks, and evidence limits live in
 ### Added
 
 - **Per-function `LYRA_COVERAGE` attribution (`schema_version: 1`)**: added additive `transformed_functions` arrays to all function-scoped passes, plus `tier3_transformed` / `general_transformed` / `phi_transformed` counts in `constant-blind` and `vm_hardened_skip_reason_counts` in `lyra inspect` (text and `--json`)
+- **White-box trace-devirtualization & VTIL-style lifting benchmark (`scripts/eval_trace_devirt.py`)**: added self-verifying AArch64 Unicorn trace lifter (`StackPinning` + `opt -O3`), VMHunt dispatcher/helper landmark analyzer, backward taint slicer, Z3 solver + concolic `B.cond`/`CSEL` branch-flip forgery probe, and Syntia-style handler synthesizer over four freestanding VM targets (`tests/heldout_analysis/trace_devirt_bench.cpp`)
 
 ### Fixed
 
