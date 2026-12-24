@@ -69,6 +69,7 @@ struct VirtualizationStats {
   uint64_t nonlinear_diversified_handlers;
   uint64_t opaque_dispatch_functions;
   uint64_t threaded_dispatch_sites;
+  uint64_t dark_bound_branches;
 };
 // Keep the layout and loop-class numbers in sync with virtualization.rs.
 enum LoopClass : uint32_t {
@@ -6467,6 +6468,47 @@ Value *emitDiversifiedBinary(IRBuilder<> &B, unsigned Opcode, Value *LHS,
   return Sum;
 }
 
+// Non-bijective (one-way) 64-bit keyed compression function for dark-branch
+// preimage binding: `(H1 * H1)` squaring prevents algebraic inversion from the
+// stored expected digest back to `L0 = (X & Mask) ^ P0` or secret `C`.
+static uint64_t evalDarkBranchKey64(uint64_t L0, uint64_t Salt) {
+  uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
+  uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
+  uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
+  uint64_t H0 = L0 ^ Salt;
+  uint64_t H1 = H0 * M1;
+  H1 ^= (H1 >> 29);
+  uint64_t H2 = (H1 * M2) ^ (H1 * H1);
+  H2 ^= (H2 >> 31);
+  uint64_t H3 = (H2 * M3) ^ (H2 >> 27);
+  return H3 ^ (H3 >> 33);
+}
+
+static Value *emitDarkBranchKey64(IRBuilder<> &B, Value *L0, uint64_t Salt) {
+  IntegerType *I64 = B.getInt64Ty();
+  uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
+  uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
+  uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
+  Value *H0 = B.CreateXor(L0, ConstantInt::get(I64, Salt), "vm.dk.h0");
+  Value *H1 = B.CreateMul(H0, ConstantInt::get(I64, M1), "vm.dk.h1");
+  H1 = B.CreateXor(H1, B.CreateLShr(H1, ConstantInt::get(I64, 29), "vm.dk.s1"),
+                   "vm.dk.x1");
+  Value *H2 = B.CreateXor(B.CreateMul(H1, ConstantInt::get(I64, M2), "vm.dk.m2"),
+                          B.CreateMul(H1, H1, "vm.dk.sq"), "vm.dk.h2");
+  H2 = B.CreateXor(H2, B.CreateLShr(H2, ConstantInt::get(I64, 31), "vm.dk.s2"),
+                   "vm.dk.x2");
+  Value *H3 = B.CreateMul(H2, ConstantInt::get(I64, M3), "vm.dk.m3");
+  H3 = B.CreateXor(H3, B.CreateLShr(H2, ConstantInt::get(I64, 27), "vm.dk.s3"),
+                   "vm.dk.x3");
+  return B.CreateXor(H3, B.CreateLShr(H3, ConstantInt::get(I64, 33), "vm.dk.s4"),
+                     "vm.dk.out");
+}
+
+struct DarkProof {
+  Value *Delta64 = nullptr;
+  bool MatchIsTrue = true;
+};
+
 struct Candidate {
   Function *Body = nullptr;
   Function *CreatedPfHelper = nullptr;
@@ -6474,6 +6516,7 @@ struct Candidate {
   SmallVector<Function *, 8> CreatedVmHelpers;
   unsigned TrapdoorSites = 0;
   uint64_t ThreadedDispatchSites = 0;
+  uint64_t DarkBoundBranches = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -8349,6 +8392,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   GlobalVariable *SwP0Tbl = nullptr;
   ArrayType *SwP0TblTy = nullptr;
   Value *SwP0KeyVal = nullptr;
+  GlobalVariable *SwDarkExpTbl = nullptr;
+  ArrayType *SwDarkExpTblTy = nullptr;
+  Value *SwDarkKeyVal = nullptr;
+  uint64_t SwDarkSalt = 0;
   if (!P.SwitchPfEntries.empty()) {
     bool CreatedPf = false;
     SwPfFn = lyra::getOrCreatePointFunctionHelper(M, CreatedPf);
@@ -8357,10 +8404,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Out.CreatedPfHelper = SwPfFn;
       uint64_t SwitchPfSeed = Seed ^ UINT64_C(0x564d535750463133);
       uint64_t SwP0Key = nextRandom(KeySeed) | UINT64_C(1);
+      uint64_t SwDarkKey = 0;
+      if (UseThreadedDispatch) {
+        SwDarkSalt = nextRandom(ThreadSeed) | UINT64_C(1);
+        SwDarkKey = nextRandom(ThreadSeed) | UINT64_C(1);
+      }
       SmallVector<Constant *, 8> SwParamPtrs;
       SmallVector<Constant *, 8> SwP0Vals;
+      SmallVector<Constant *, 8> SwDarkExpVals;
       SwParamPtrs.reserve(P.SwitchPfEntries.size());
       SwP0Vals.reserve(P.SwitchPfEntries.size());
+      if (UseThreadedDispatch)
+        SwDarkExpVals.reserve(P.SwitchPfEntries.size());
       for (unsigned I = 0; I != P.SwitchPfEntries.size(); ++I) {
         const SwitchPfEntry &E = P.SwitchPfEntries[I];
         uint64_t Mask = E.Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
@@ -8372,6 +8427,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Out.ExtraGlobals.push_back(ParamGV);
         SwParamPtrs.push_back(ParamGV);
         SwP0Vals.push_back(ConstantInt::get(I64, P0 ^ SwP0Key));
+        if (UseThreadedDispatch) {
+          uint64_t ExpectL0 = (E.TargetBits & Mask) ^ P0;
+          uint64_t ExpHash = evalDarkBranchKey64(ExpectL0, SwDarkSalt);
+          SwDarkExpVals.push_back(ConstantInt::get(I64, ExpHash ^ SwDarkKey));
+        }
         ++Out.TrapdoorSites;
         if (P.EnableKeyedBytecode && CanBarrier)
           ++P.BlindedVmConstants;
@@ -8397,6 +8457,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
       SwP0KeyVal = emitBlindedInt(B, I64, SwP0Key, KeySeed, "vm.pf.swk.op",
                                   "vm.pf.swk");
+      if (UseThreadedDispatch) {
+        SwDarkExpTblTy = ArrayType::get(I64, SwDarkExpVals.size());
+        SwDarkExpTbl = new GlobalVariable(
+            M, SwDarkExpTblTy, true, GlobalValue::PrivateLinkage,
+            ConstantArray::get(SwDarkExpTblTy, SwDarkExpVals),
+            P.Name + ".lyra.pf.swdk");
+        SwDarkExpTbl->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+        SwDarkExpTbl->setAlignment(Align(8));
+        Out.ExtraGlobals.push_back(SwDarkExpTbl);
+        SwDarkKeyVal = emitBlindedInt(B, I64, SwDarkKey, ThreadSeed,
+                                      "vm.dk.swk.op", "vm.dk.swk");
+      }
     }
   }
   Value *RegStepMulVal = nullptr;
@@ -10712,7 +10784,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   constexpr unsigned MaxTrapdoorSitesPerFunc = 8;
   auto EmitFoldedConstICmp =
       [&](const ICmpInst *Cmp, MaskedVal VarMV, const ConstantInt *CI,
-          uint64_t &DivSeedRef, bool CompactLoop = false) -> Value * {
+          uint64_t &DivSeedRef, bool CompactLoop = false,
+          DarkProof *OutDark = nullptr) -> Value * {
     auto *ITy = cast<IntegerType>(CI->getType());
     unsigned W = ITy->getBitWidth();
     uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
@@ -10758,6 +10831,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         if (P.EnableKeyedBytecode && CanBarrier)
           ++P.BlindedVmConstants;
+        if (UseThreadedDispatch && OutDark) {
+          // Tier 71 dark-branch one-way preimage binding: compute Delta64
+          // directly from L0 = (X & Mask) ^ P0 so flipping `Eq` or `CSEL`
+          // without knowing C scrambles the Match PC into InvalidSlot + tag.
+          uint64_t DarkSalt = nextRandom(ThreadSeed) | UINT64_C(1);
+          uint64_t ExpectL0 = (CI->getZExtValue() & Mask) ^ P0;
+          uint64_t ExpectKey = evalDarkBranchKey64(ExpectL0, DarkSalt);
+          Value *ActualKey = emitDarkBranchKey64(B, L0, DarkSalt);
+          Value *ExpectVal = emitBlindedInt(B, I64, ExpectKey, ThreadSeed,
+                                            "vm.dk.exp.op", "vm.dk.exp");
+          OutDark->Delta64 = MaskBarrier(
+              B.CreateXor(ActualKey, ExpectVal, "vm.dk.d"), "vm.dk.db");
+          OutDark->MatchIsTrue = (Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+        }
         CallInst *Eq = B.CreateCall(PfFn, {L0, ParamGV}, "vm.pf.eq");
         Eq->setCallingConv(PfFn->getCallingConv());
         return Cmp->getPredicate() == ICmpInst::ICMP_NE
@@ -10936,7 +11023,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           const std::array<int64_t, 16> *Avoid,
           std::array<int64_t, 16> *OutCoeffs, bool CheckIntegrity = false,
           Value **SharedTagDelta32 = nullptr,
-          bool CompactLoop = false) -> MaskedVal {
+          bool CompactLoop = false, DarkProof *OutDark = nullptr,
+          const DarkProof *CondDark = nullptr) -> MaskedVal {
     Type *DstTy = Inst->getType();
     unsigned Opc = Inst->getOpcode();
     switch (Opc) {
@@ -11095,7 +11183,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       const ConstantInt *FoldCI = nullptr;
       Value *Cond = nullptr;
       if (HasFoldedConstICmp(Cmp, VarOpIdx, FoldCI)) {
-        Cond = EmitFoldedConstICmp(Cmp, Ops[0], FoldCI, DivSeedRef, CompactLoop);
+        Cond = EmitFoldedConstICmp(Cmp, Ops[0], FoldCI, DivSeedRef, CompactLoop,
+                                   OutDark);
       } else {
         ICmpInst::Predicate Pred = Cmp->getPredicate();
         if ((Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
@@ -11122,6 +11211,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     case Instruction::Select: {
       Value *CondPlain = UnmaskShare(Ops[0]);
+      if (UseThreadedDispatch && CondDark && CondDark->Delta64 &&
+          DstTy->isIntegerTy()) {
+        // Tier 71 dark-select one-way preimage encryption: XOR the Match arm's
+        // Boolean share with Trunc(OneWayHash64(L0) ^ ExpectHash64) BEFORE CSEL
+        // so flipping either `lyra_pf_check` or `CSEL` without knowing C yields
+        // cryptographic garbage instead of the untaken Match arm value.
+        Value *DarkD =
+            TruncOrSame(CondDark->Delta64, DstTy, "vm.dk.sel.d");
+        Value *MOut = NextDynMask(MaskState, DstTy);
+        MaskedVal TV = ToBoolWithMask(Ops[1], MOut, CompactLoop);
+        MaskedVal FV = ToBoolWithMask(Ops[2], MOut, CompactLoop);
+        if (CondDark->MatchIsTrue)
+          TV.A = B.CreateXor(TV.A, DarkD, "vm.dk.sel.tv");
+        else
+          FV.A = B.CreateXor(FV.A, DarkD, "vm.dk.sel.fv");
+        ++Out.DarkBoundBranches;
+        return {B.CreateSelect(CondPlain, TV.A, FV.A, "vm.aff.sel"), MOut,
+                false};
+      }
       if (Ops[1].IsAdd || Ops[2].IsAdd) {
         MaskedVal TV = Ops[1].IsAdd ? Ops[1] : ToAdd(Ops[1], MaskState);
         MaskedVal FV = Ops[2].IsAdd ? Ops[2] : ToAdd(Ops[2], MaskState);
@@ -11651,10 +11759,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     CurTagVal = TagPhi;
   }
   Value *PhysSlot = PC;
+  Value *DispPcOk = nullptr;
   if (P.EnableOpaqueDispatch) {
     Value *PcUnx = B.CreateXor(PC, InvocKeyVal, "vm.pc.unx");
     Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
     PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
+    if (UseThreadedDispatch) {
+      DispPcOk = B.CreateICmpULT(PhysSlot, B.getInt32(NumRecords), "vm.pc.ok");
+      PhysSlot = B.CreateSelect(DispPcOk, PhysSlot, B.getInt32(0), "vm.pc.safe");
+    }
   }
   Value *DispRowPtrOrig = B.CreateInBoundsGEP(
       CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(0)}, "vm.row");
@@ -11800,13 +11913,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *NextPcUnx = B.CreateXor(NextPcVal, InvocKeyVal, "vm.th.pc.unx");
     Value *NextPcSub = B.CreateSub(NextPcUnx, PcAddVal, "vm.th.pc.sub");
     Value *NextPhys = B.CreateMul(NextPcSub, PcMulInvVal, "vm.th.phys");
+    // Bounds-clamp decoded PC & handler slot to InvalidSlot (llvm.trap) so
+    // dark-branch key corruption on a concolic flip traps safely without OOB.
+    Value *PcOk =
+        B.CreateICmpULT(NextPhys, B.getInt32(NumRecords), "vm.th.pcok");
+    Value *SafePhys =
+        B.CreateSelect(PcOk, NextPhys, B.getInt32(0), "vm.th.sphys");
     Value *NextRow = B.CreateInBoundsGEP(
-        CodeTy, Out.Code, {B.getInt32(0), NextPhys, B.getInt32(0)}, "vm.th.row");
+        CodeTy, Out.Code, {B.getInt32(0), SafePhys, B.getInt32(0)}, "vm.th.row");
     Value *NextPcKey =
         P.EnableKeyedBytecode
-            ? B.CreateMul(NextPhys, PcStrideVal, "vm.th.pck")
+            ? B.CreateMul(SafePhys, PcStrideVal, "vm.th.pck")
             : nullptr;
-    B.CreateStore(NextPhys, ThPhysSlot);
+    B.CreateStore(SafePhys, ThPhysSlot);
     B.CreateStore(NextRow, ThRowSlot);
     if (ThPcKeySlot && NextPcKey)
       B.CreateStore(NextPcKey, ThPcKeySlot);
@@ -11841,10 +11960,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.th.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.th.slot");
+    Value *SlotOk = B.CreateAnd(
+        PcOk,
+        B.CreateICmpULT(SlotIdx, B.getInt32(HandlerTableLen), "vm.th.slok"),
+        "vm.th.allok");
+    Value *SafeSlot = B.CreateSelect(SlotOk, SlotIdx, B.getInt32(InvalidSlot),
+                                     "vm.th.sslot");
     Type *PtrTy = PointerType::get(C, 0);
     Type *IdxTy = M.getDataLayout().getIndexType(PtrTy);
     Value *SlotExt =
-        IdxTy == I32 ? SlotIdx : B.CreateZExt(SlotIdx, IdxTy, "vm.th.ext");
+        IdxTy == I32 ? SafeSlot : B.CreateZExt(SafeSlot, IdxTy, "vm.th.ext");
     Value *HdlPtr = B.CreateInBoundsGEP(
         HandlerTblTy, Out.HandlerTable, {ConstantInt::get(IdxTy, 0), SlotExt},
         "vm.th.hptr");
@@ -11901,6 +12026,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.op.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.op.disp");
+    if (UseThreadedDispatch) {
+      Value *SlotOk =
+          B.CreateICmpULT(SlotIdx, B.getInt32(HandlerTableLen), "vm.op.slok");
+      if (DispPcOk)
+        SlotOk = B.CreateAnd(DispPcOk, SlotOk, "vm.op.allok");
+      SlotIdx = B.CreateSelect(SlotOk, SlotIdx, B.getInt32(InvalidSlot),
+                               "vm.op.sslot");
+    }
     Type *PtrTy = PointerType::get(C, 0);
     Type *IdxTy = M.getDataLayout().getIndexType(PtrTy);
     Value *SlotExt = IdxTy == I32 ? SlotIdx : B.CreateZExt(SlotIdx, IdxTy, "vm.hdl.ext");
@@ -12281,6 +12414,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           return Base;
         };
+        DarkProof BranchDarkProof;
+        SmallVector<DarkProof, MaxSuperDagOps> IntDarkProofs(H.Dag.Ops.size());
+        SmallVector<MaskedVal, 4> LastBranchArgs;
         for (size_t Idx = 0; Idx != H.Dag.Ops.size(); ++Idx) {
           if (SkipDagOp[Idx]) {
             IntVals.push_back({nullptr, nullptr, false});
@@ -12328,15 +12464,124 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           bool OpCompact = Op.InLoop || H.InLoop;
           for (unsigned K = 0; K != Op.OperandRef.size(); ++K)
             OpArgs.push_back(ResolveFor(Op.OperandRef[K], Op.Inst, K, OpCompact));
+          bool IsTermBranchCmp =
+              (H.K == Kind::SuperDagBranch) && (Idx + 1 == H.Dag.Ops.size());
+          if (IsTermBranchCmp)
+            LastBranchArgs = OpArgs;
+          const DarkProof *CondDarkPtr = nullptr;
+          if (isa<SelectInst>(Op.Inst) && !Op.OperandRef.empty() &&
+              Op.OperandRef[0] < 0) {
+            size_t CIdx = static_cast<size_t>(-1 - Op.OperandRef[0]);
+            if (CIdx < IntDarkProofs.size() && IntDarkProofs[CIdx].Delta64)
+              CondDarkPtr = &IntDarkProofs[CIdx];
+          }
+          DarkProof *EmitDarkOut =
+              IsTermBranchCmp
+                  ? &BranchDarkProof
+                  : (isa<ICmpInst>(Op.Inst) ? &IntDarkProofs[Idx] : nullptr);
           IntVals.push_back(EmitMaskedInst(
               Op.Inst, OpArgs, Op.Diversify, Op.CubicICmp, MaskState, DivSeed,
-              nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, OpCompact));
+              nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, OpCompact,
+              EmitDarkOut, CondDarkPtr));
         }
         if (H.K == Kind::SuperDagBranch) {
           Value *Cond = UnmaskShare(IntVals.back());
           unsigned TrueW =
               1 + static_cast<unsigned>(NumOuts + H.Dag.InputTypes.size());
-          Value *BranchNext = SelectPC(Cond, Field(TrueW), Field(TrueW + 1));
+          Value *RawTruePC = Field(TrueW);
+          Value *RawFalsePC = Field(TrueW + 1);
+          Value *BranchNext = nullptr;
+          if (UseThreadedDispatch && BranchDarkProof.Delta64) {
+            // Tier 71 dark-branch one-way key binding: encrypt the Match PC
+            // with the one-way digest delta BEFORE SelectPC so any concolic
+            // flip (in lyra_pf_check OR at SelectPC) without C yields a
+            // garbage PC that traps at InvalidSlot and corrupts CurTagVal.
+            Value *DarkDelta32 =
+                B.CreateTrunc(BranchDarkProof.Delta64, I32, "vm.dk.d32");
+            Value *BoundTruePC =
+                BranchDarkProof.MatchIsTrue
+                    ? B.CreateXor(RawTruePC, DarkDelta32, "vm.dk.tpc")
+                    : RawTruePC;
+            Value *BoundFalsePC =
+                !BranchDarkProof.MatchIsTrue
+                    ? B.CreateXor(RawFalsePC, DarkDelta32, "vm.dk.fpc")
+                    : RawFalsePC;
+            BranchNext = SelectPC(Cond, BoundTruePC, BoundFalsePC);
+            Value *MatchTaken =
+                BranchDarkProof.MatchIsTrue
+                    ? Cond
+                    : B.CreateXor(Cond, B.getInt1(true), "vm.dk.mt");
+            Value *MatchMask64 = B.CreateSub(
+                ConstantInt::get(I64, 0),
+                B.CreateZExt(MatchTaken, I64, "vm.dk.mz"), "vm.dk.mm");
+            if (UseRegMask && CurTagVal) {
+              CurTagVal = B.CreateXor(
+                  CurTagVal,
+                  B.CreateAnd(MatchMask64, BranchDarkProof.Delta64, "vm.dk.tm"),
+                  "vm.dk.tag");
+            }
+            ++Out.DarkBoundBranches;
+          } else if (UseThreadedDispatch &&
+                     isa<ICmpInst>(H.Dag.Ops.back().Inst) &&
+                     !H.InLoop && LastBranchArgs.size() >= 1) {
+            // Tier 71 dual-check anti-concolic guard on non-PF branches:
+            // re-derive the predicate across MaskBarrier and compare two
+            // independent SelectPC results so a single-instruction flip on
+            // Cond, CondCheck, or SelectPC scrambles Next -> InvalidSlot.
+            auto *TermCmp = cast<ICmpInst>(H.Dag.Ops.back().Inst);
+            Value *Next1 = SelectPC(Cond, RawTruePC, RawFalsePC);
+            unsigned VarIdx = 0;
+            const ConstantInt *FoldCI = nullptr;
+            Value *CondCheck = nullptr;
+            if (HasFoldedConstICmp(TermCmp, VarIdx, FoldCI)) {
+              Value *VarChk =
+                  MaskBarrier(UnmaskShare(LastBranchArgs[0]), "vm.chk.v");
+              Value *ConstChk =
+                  MaskBarrier(ConstantInt::get(FoldCI->getType(),
+                                               FoldCI->getZExtValue()),
+                              "vm.chk.c");
+              CondCheck =
+                  VarIdx == 0
+                      ? B.CreateICmp(TermCmp->getPredicate(), VarChk, ConstChk,
+                                     "vm.chk.cmp")
+                      : B.CreateICmp(TermCmp->getPredicate(), ConstChk, VarChk,
+                                     "vm.chk.cmp");
+            } else if (LastBranchArgs.size() >= 2) {
+              Value *LhsChk =
+                  MaskBarrier(UnmaskShare(LastBranchArgs[0]), "vm.chk.l");
+              Value *RhsChk =
+                  MaskBarrier(UnmaskShare(LastBranchArgs[1]), "vm.chk.r");
+              CondCheck = B.CreateICmp(TermCmp->getPredicate(), LhsChk, RhsChk,
+                                       "vm.chk.cmp");
+            }
+            if (CondCheck) {
+              Value *Next2 = SelectPC(
+                  CondCheck, MaskBarrier(RawTruePC, "vm.chk.tp"),
+                  MaskBarrier(RawFalsePC, "vm.chk.fp"));
+              Value *FlipDelta =
+                  MaskBarrier(B.CreateXor(Next1, Next2, "vm.chk.dx"),
+                              "vm.chk.dxb");
+              uint32_t FlipMul32 =
+                  static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+              uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+              BranchNext = B.CreateXor(
+                  Next1,
+                  B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.chk.sc"),
+                  "vm.chk.next");
+              if (UseRegMask && CurTagVal) {
+                CurTagVal = B.CreateXor(
+                    CurTagVal,
+                    B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.chk.dz"),
+                                ConstantInt::get(I64, FlipTag64), "vm.chk.tm"),
+                    "vm.chk.tag");
+              }
+              ++Out.DarkBoundBranches;
+            } else {
+              BranchNext = Next1;
+            }
+          } else {
+            BranchNext = SelectPC(Cond, RawTruePC, RawFalsePC);
+          }
           if (NumOuts == 0) {
             Next = BranchNext;
           } else {
@@ -13191,7 +13436,31 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       CallInst *Matches = B.CreateCall(SwPfFn, {L0, ParamPtr}, "vm.pf.sw.eq");
       Matches->setCallingConv(SwPfFn->getCallingConv());
-      Next = SelectPC(Matches, Field(5), Field(6));
+      Value *MatchPC = Field(5);
+      Value *MissPC = Field(6);
+      if (UseThreadedDispatch && SwDarkExpTbl && SwDarkKeyVal) {
+        Value *EncExp = B.CreateLoad(
+            I64,
+            B.CreateInBoundsGEP(SwDarkExpTblTy, SwDarkExpTbl,
+                                {B.getInt32(0), PfIdx}, "vm.dk.sw.gep"),
+            "vm.dk.sw.enc");
+        Value *ExpHash = B.CreateXor(EncExp, SwDarkKeyVal, "vm.dk.sw.exp");
+        Value *ActHash = emitDarkBranchKey64(B, L0, SwDarkSalt);
+        Value *DarkDelta64 = MaskBarrier(
+            B.CreateXor(ActHash, ExpHash, "vm.dk.sw.d"), "vm.dk.sw.db");
+        Value *DarkDelta32 = B.CreateTrunc(DarkDelta64, I32, "vm.dk.sw.d32");
+        MatchPC = B.CreateXor(MatchPC, DarkDelta32, "vm.dk.sw.pc");
+        if (UseRegMask && CurTagVal) {
+          Value *MatchMask64 = B.CreateSub(
+              ConstantInt::get(I64, 0),
+              B.CreateZExt(Matches, I64, "vm.dk.sw.mz"), "vm.dk.sw.mm");
+          CurTagVal = B.CreateXor(
+              CurTagVal, B.CreateAnd(MatchMask64, DarkDelta64, "vm.dk.sw.tm"),
+              "vm.dk.sw.tag");
+        }
+        ++Out.DarkBoundBranches;
+      }
+      Next = SelectPC(Matches, MatchPC, MissPC);
       break;
     }
     case Kind::SwitchDense: {
@@ -16259,6 +16528,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->nonlinear_diversified_handlers = P.NonlinearDiversifiedHandlers;
   Stats->opaque_dispatch_functions = P.EnableOpaqueDispatch ? 1 : 0;
   Stats->threaded_dispatch_sites = C.ThreadedDispatchSites;
+  Stats->dark_bound_branches = C.DarkBoundBranches;
   return 1;
 }
 

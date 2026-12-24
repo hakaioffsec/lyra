@@ -69,6 +69,7 @@ struct VirtualizationStats {
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
     threaded_dispatch_sites: u64,
+    dark_bound_branches: u64,
 }
 
 #[repr(C)]
@@ -305,6 +306,7 @@ struct Stats {
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
     threaded_dispatch_sites: u64,
+    dark_bound_branches: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,7 +397,7 @@ pub(crate) fn apply_with_forced<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -405,7 +407,8 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
-                stats.threaded_dispatch_sites, stats.skipped_loop_functions,
+                stats.threaded_dispatch_sites, stats.dark_bound_branches,
+                stats.skipped_loop_functions,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -1045,6 +1048,7 @@ fn transform_with_budget_and_forced(
                 total.nonlinear_diversified_handlers += stats.nonlinear_diversified_handlers;
                 total.opaque_dispatch_functions += stats.opaque_dispatch_functions;
                 total.threaded_dispatch_sites += stats.threaded_dispatch_sites;
+                total.dark_bound_branches += stats.dark_bound_branches;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -14166,4 +14170,68 @@ join:
             }
         }
     }
+
+    #[test]
+    fn tier71_dark_branch_key_binding_and_invalid_slot_trap_preserve_semantics() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @auth_diamond(i64 noundef %tok, i64 noundef %nonce) noinline {
+entry:
+  %h0 = xor i64 %tok, 4794697086780616226
+  %h1 = mul i64 %h0, -7046029254386353131
+  %eq = icmp eq i64 %h1, 5733577826762452501
+  br i1 %eq, label %grant, label %deny
+
+grant:
+  %g0 = xor i64 %tok, %nonce
+  %g1 = or i64 %g0, 1152921504606846976
+  br label %join
+
+deny:
+  %d0 = xor i64 %h1, %nonce
+  %d1 = or i64 %d0, -4985484787499139072
+  br label %join
+
+join:
+  %res = phi i64 [ %g1, %grant ], [ %d1, %deny ]
+  ret i64 %res
+}
+
+define i64 @auth_and_sw(i64 noundef %tok, i64 noundef %code) noinline {
+entry:
+  %h0 = xor i64 %tok, 4794697086780616226
+  %h1 = mul i64 %h0, -7046029254386353131
+  %eq = icmp eq i64 %h1, 5733577826762452501
+  br i1 %eq, label %grant, label %deny
+
+grant:
+  %g0 = xor i64 %tok, 7046029254386353131
+  %g1 = or i64 %g0, 1152921504606846976
+  ret i64 %g1
+
+deny:
+  switch i64 %code, label %fallback [
+    i64 1518082531, label %sw1
+    i64 2118234633, label %sw2
+  ]
+
+sw1:
+  %s1 = add i64 %tok, 1250
+  ret i64 %s1
+
+sw2:
+  %s2 = xor i64 %tok, 9901
+  ret i64 %s2
+
+fallback:
+  %lt = icmp ult i64 %tok, 10000
+  br i1 %lt, label %small, label %big
+
+small:
+  %sm = mul i64 %tok, 1125
+  ret i64 %sm
+
+big:
+  %bg = add i64 %tok, 990
+  ret i64 %bg
 }

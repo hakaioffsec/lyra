@@ -4931,7 +4931,29 @@ establishes source-reuse clearance for external files.
     - Value-only frontier blindness: `plain` `0/4` (`ok`), `vm-basic` `0/4` (`ok`), **Tier 70 `vm-hardened` `4/4` (`BLND`, `vo_live=[]` vs `sym=[0,1]`, `64` data-indexed `.rodata` table loads per target)**.
     - Post-`opt -O3` Mode B instruction survival (`vs plain`) & `fwd∩bwd` slice: `td_arx_mix` `1,510` (`60.4x`, `58.1%`), `td_tier_policy` `26,470` (`2,205.8x`, `60.3%`), `td_state_crc` `6,985` (`101.2x`, `59.1%`), `td_auth_gate` `27,222` (`824.9x`, `60.3%`); Z3 hits `100,000` node cap (`unknown`) on `4/4` targets; `lifted_simba_4pt_recovered = False` on `4/4` targets (`simba_4pt_handlers`: `0/0/0/2`).
     - Tradeoff: freestanding ELF `.text` across all 4 targets grew from `36,812 B` (Tier 69) to `48,404 B` (`1.31x`), plus `2 KiB` total `.rodata` for `SplitA`/`SplitB` tables; `td_auth_gate` concolic branch-flip forgery (`auth_forgery_blocked=False`) remains open for Tier 71.
-    - Verified with `tier70_mixed_domain_xor_and_nonlinear_mask_state_preserve_semantics` (MCJIT + cross-target ELF/Mach-O/COFF), 6 `test_eval_trace_devirt.py` unit tests, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+    - Verified with `tier70_cross_share_mul_and_mixed_domain_xor_preserve_semantics_and_hide_constants` (MCJIT + cross-target ELF/Mach-O/COFF), 6 `test_eval_trace_devirt.py` unit tests, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
+- **Shipped Tier 71 (Dark-Branch / Dark-Select One-Way Preimage Key Binding & Anti-Concolic Guards):**
+  - *Implementation (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`, `docs/passes.md`):*
+    - Added non-bijective one-way compression `evalDarkBranchKey64`/`emitDarkBranchKey64` (`(H1 * M2) ^ (H1 * H1)` squaring term prevents algebraic inversion from the stored digest back to `L0 = (X & Mask) ^ P0` or secret `C`).
+    - Bound RSA-512 point-function `SuperDagBranch`, `SwitchCasePf` (via parallel `.rodata` `SwDarkExpTbl`), and diamond-flattened `Instruction::Select` arms directly to `Delta64 = MaskBarrier(OneWayHash64(L0, DarkSalt) ^ ExpectHash64)` **before** `SelectPC`/`CSEL`, plus branchless `CurTagVal` coupling — so flipping either `__lyra_pf_check` (`cset w0, eq`) or the branch/select `CSEL` without knowing `C` yields a scrambled PC or 64-bit cryptographic garbage instead of the untaken `Match` arm.
+    - Added dual-check anti-concolic branch guards on non-PF `SuperDagBranch` predicates (independent `MaskBarrier`-separated re-evaluation + two `SelectPC` comparisons scrambling `Next` and `CurTagVal` on mismatch) and memory-safe `InvalidSlot` (`llvm.trap()`) bounds clamping in `EmitNextTransition` and `Dispatch`.
+    - Added additive `dark_bound_branches` counter to `VirtualizationStats` / `LYRA_COVERAGE` (`schema_version: 1`).
+  - *Measured Tier 70 → Tier 71 A/B (`eval_trace_devirt.py --seed 42`, Mode B symbolic `.rodata` tables + `opt -O3` + Z3 `QF_BV`, `12/12` exact semantic parity):*
+    - `td_auth_gate`: **`auth_forgery_blocked = False -> True`** (both `__lyra_pf_check`'s `cset w0, eq` AND the dark `CSEL` return 64-bit cryptographic garbage on forced flip; zero forgery possible; `postO3 = 27,347` = `828.7x`, `fwbw = 60.5%`, `vo_blind = True`, `sec = 0`, `simba_h = 0`).
+    - `td_tier_policy`: branch-flip resilience `33.3% (4/12) -> 100.0% (12/12)` (`postO3 = 26,590` = `2,215.8x`, `fwbw = 60.1%`, `vo_blind = True`, `sec = 0`).
+    - `td_state_crc`: branch-flip resilience `0.0% (0/2) -> 66.7% (8/12)` (`postO3 = 7,041` = `102.0x`, `fwbw = 58.5%`, `vo_blind = True`, `sec = 0`).
+    - `td_arx_mix`: `postO3 = 1,501` (`60.0x`), `fwbw = 57.9%`, `vo_blind = True`, `sec = 0`, `simba_h = 0`.
+    - Tradeoff: freestanding ELF `.text` across all 4 targets grew modestly from `48,404 B` (Tier 70) to `49,100 B` (`+696 B`, `+1.4%`); `balanced-vm` remains unaffected.
+    - Verified with `tier71_dark_branch_key_binding_and_invalid_slot_trap_preserve_semantics` (MCJIT `auth_and_sw` + `auth_diamond` + cross-target x86-64/AArch64/Windows MSVC COFF), full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+  - *Cross-Suite & Real-World Corpus Qualification (`Darwin arm64`, `Rust 1.100.1`, `LLVM 23.1.6`, seed 42, 5 runs):*
+    - Held-out `v12_dsp_codec` (`annotations-hardened`, `main` vs Tier 71): `.text` `98,716 B -> 148,452 B` (`1.50x`), `IndBr` `22 -> 65` (`2.95x`), `Strings` `0/1`, `SBOX` `hidden`, `Magic` `1/4`, median runtime `90.46 ms -> 100.37 ms` (`+10.9%`), exact native oracle parity.
+    - Unmodified 5-workload corpus (`scripts/corpus_benchmark.py`, `preset-balanced-vm` / `preset-vm-hardened`, all oracles + `ctest` + C++17 EH PASS):
+      - `zlib 1.3.1`: `balanced-vm` `1.25x` deflate / `1.05x` inflate (`66` VM); `vm-hardened` `19.25x` deflate / `4.86x` inflate (`86` VM, `ctest` PASS).
+      - `fmt 12.2.1`: `balanced-vm` `0.98x` (`1.53x` size, EH PASS 4/4); `vm-hardened` `0.98x` (`1.63x` size, EH PASS 4/4).
+      - `lz4_flex 0.11.5`: `balanced-vm` `0.98x` comp / `0.98x` decomp (`1.07x` size); `vm-hardened` `1.41x` comp / `0.99x` decomp (`1.18x` size).
+      - `sqlite3 3.49.2`: `balanced-vm` `1.11x` (`1.81x` size); `vm-hardened` `1.27x` (`1.18x` size).
+      - `serde_json 1.0.157`: `balanced-vm` `0.91x` (`1.28x` size); `vm-hardened` `13.41x` (`1.25x` size, `8` VM incl. hot loops).
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
