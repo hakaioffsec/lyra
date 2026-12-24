@@ -12968,6 +12968,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *FirstVal = nullptr;
       unsigned FoldVarOpIdx = 0;
       const ConstantInt *FoldCI = nullptr;
+      DarkProof SuperDarkProof;
+      Value *SuperCmpOp0 = nullptr;
+      Value *SuperCmpOp1 = nullptr;
+      bool SuperCmpIsFoldConst = false;
       if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
         Value *Op0 = ReadRegField(H.Source->getOperand(0)->getType(), 2);
         Value *Op1 = ReadRegField(H.Source->getOperand(1)->getType(), 3);
@@ -12980,8 +12984,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         auto *Cmp = cast<ICmpInst>(H.Source);
         Type *OpTy = Cmp->getOperand(0)->getType();
         auto [XV, BV] = ReadAffField(OpTy, 2 + FoldVarOpIdx);
-        FirstVal =
-            EmitFoldedConstICmp(Cmp, {XV, BV, false}, FoldCI, DivSeed, H.InLoop);
+        SuperCmpIsFoldConst = true;
+        if (UseThreadedDispatch && CanBarrier)
+          SuperCmpOp0 = B.CreateXor(XV, BV, "vm.sup.chkx");
+        FirstVal = EmitFoldedConstICmp(
+            Cmp, {XV, BV, false}, FoldCI, DivSeed, H.InLoop,
+            UseThreadedDispatch ? &SuperDarkProof : nullptr);
       } else if (H.CubicICmp) {
         auto *Cmp = cast<ICmpInst>(H.Source);
         Type *OpTy = Cmp->getOperand(0)->getType();
@@ -12992,6 +13000,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           } else {
             auto [X0, B0] = ReadAffField(OpTy, 2);
             auto [X1, B1] = ReadAffField(OpTy, 3);
+            if (UseThreadedDispatch && CanBarrier) {
+              SuperCmpOp0 = B.CreateXor(X0, B0, "vm.sup.chkl");
+              SuperCmpOp1 = B.CreateXor(X1, B1, "vm.sup.chkr");
+            }
             FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                           /*UseCubic=*/true, H.CheckIntegrity,
                                           H.InLoop);
@@ -12999,6 +13011,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         } else {
           Value *Op0 = ReadRegField(OpTy, 2);
           Value *Op1 = ReadRegField(OpTy, 3);
+          SuperCmpOp0 = Op0;
+          SuperCmpOp1 = Op1;
           FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed,
                                      P.EnableOpaqueDispatch);
         }
@@ -13011,6 +13025,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         } else {
           auto [X0, B0] = ReadAffField(OpTy, 2);
           auto [X1, B1] = ReadAffField(OpTy, 3);
+          if (UseThreadedDispatch && CanBarrier) {
+            SuperCmpOp0 = B.CreateXor(X0, B0, "vm.sup.chkl");
+            SuperCmpOp1 = B.CreateXor(X1, B1, "vm.sup.chkr");
+          }
           FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                         /*UseCubic=*/false, H.CheckIntegrity,
                                         H.InLoop);
@@ -13019,12 +13037,44 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
         First->dropDbgRecords();
-        for (unsigned O = 0; O != 2; ++O)
-          First->setOperand(O, ReadRegField(H.Source->getOperand(O)->getType(),
-                                            2 + O));
+        Value *OpsRead[2] = {nullptr, nullptr};
+        for (unsigned O = 0; O != 2; ++O) {
+          OpsRead[O] =
+              ReadRegField(H.Source->getOperand(O)->getType(), 2 + O);
+          First->setOperand(O, OpsRead[O]);
+        }
+        if (isa<ICmpInst>(H.Source) &&
+            H.Source->getOperand(0)->getType()->isIntegerTy()) {
+          SuperCmpOp0 = OpsRead[0];
+          SuperCmpOp1 = OpsRead[1];
+        }
         B.Insert(First);
         FirstVal = First;
       }
+      auto EmitSuperDualCmp = [&]() -> Value * {
+        auto *TermCmp = dyn_cast<ICmpInst>(H.Source);
+        if (!TermCmp || !CanBarrier || !SuperCmpOp0 ||
+            !TermCmp->getOperand(0)->getType()->isIntegerTy())
+          return nullptr;
+        if (SuperCmpIsFoldConst && FoldCI) {
+          Value *VarChk = MaskBarrier(SuperCmpOp0, "vm.schk.v");
+          Value *ConstChk = MaskBarrier(
+              ConstantInt::get(FoldCI->getType(), FoldCI->getZExtValue()),
+              "vm.schk.c");
+          return FoldVarOpIdx == 0
+                     ? B.CreateICmp(TermCmp->getPredicate(), VarChk, ConstChk,
+                                    "vm.schk.cmp")
+                     : B.CreateICmp(TermCmp->getPredicate(), ConstChk, VarChk,
+                                    "vm.schk.cmp");
+        }
+        if (SuperCmpOp1) {
+          Value *LhsChk = MaskBarrier(SuperCmpOp0, "vm.schk.l");
+          Value *RhsChk = MaskBarrier(SuperCmpOp1, "vm.schk.r");
+          return B.CreateICmp(TermCmp->getPredicate(), LhsChk, RhsChk,
+                              "vm.schk.cmp");
+        }
+        return nullptr;
+      };
       if (H.K == Kind::SuperBinary) {
         Value *Other = ReadRegField(H.Second->getType(), 4);
         Value *ResVal = nullptr;
@@ -13052,9 +13102,76 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (IsAffType(SelTy) || IsMaskedFpType(SelTy)) {
           auto [TV, TB] = ReadAffField(SelTy, 4);
           auto [FV, FB] = ReadAffField(SelTy, 5);
-          Value *SelA = B.CreateSelect(FirstVal, TV, FV, "vm.aff.sel");
-          Value *SelB = B.CreateSelect(FirstVal, TB, FB, "vm.aff.selb");
-          EmitBoolCommitJump(SelTy, Field(1), SelA, SelB);
+          if (UseThreadedDispatch && SelTy->isIntegerTy()) {
+            // Tier 76: eliminate raw CSEL in SuperSelect via branchless
+            // bitmask selection + dark-select preimage binding or independent
+            // dual-check predicate guard.
+            if (SuperDarkProof.Delta64) {
+              Value *DarkD =
+                  TruncOrSame(SuperDarkProof.Delta64, SelTy, "vm.ssel.dk");
+              if (SuperDarkProof.MatchIsTrue)
+                TV = B.CreateXor(TV, DarkD, "vm.ssel.dkt");
+              else
+                FV = B.CreateXor(FV, DarkD, "vm.ssel.dkf");
+              if (UseRegMask && CurTagVal) {
+                Value *MatchCond = SuperDarkProof.MatchIsTrue
+                                       ? FirstVal
+                                       : B.CreateNot(FirstVal, "vm.ssel.nm");
+                Value *MatchMask64 = B.CreateSub(
+                    ConstantInt::get(I64, 0),
+                    B.CreateZExt(MatchCond, I64, "vm.ssel.mz"), "vm.ssel.mm");
+                CurTagVal = B.CreateXor(
+                    CurTagVal,
+                    B.CreateAnd(MatchMask64, SuperDarkProof.Delta64,
+                                "vm.ssel.tm"),
+                    "vm.ssel.tg");
+              }
+              ++Out.DarkBoundBranches;
+            }
+            Value *SMask = B.CreateSub(
+                ConstantInt::get(SelTy, 0),
+                B.CreateZExt(FirstVal, SelTy, "vm.bsel.z"), "vm.bsel.m");
+            Value *SelA = B.CreateXor(
+                FV,
+                B.CreateAnd(SMask, B.CreateXor(TV, FV, "vm.bsel.da"),
+                            "vm.bsel.aa"),
+                "vm.bsel.r");
+            Value *SelB = B.CreateXor(
+                FB,
+                B.CreateAnd(SMask, B.CreateXor(TB, FB, "vm.bsel.db"),
+                            "vm.bsel.ab"),
+                "vm.bsel.rb");
+            if (!SuperDarkProof.Delta64 && DualCheckSelectCount < 8) {
+              if (Value *CondCheck = EmitSuperDualCmp()) {
+                Value *FlipBit = B.CreateXor(FirstVal, CondCheck, "vm.csel.fx");
+                Value *FlipMask = MaskBarrier(
+                    B.CreateSub(ConstantInt::get(I64, 0),
+                                B.CreateZExt(FlipBit, I64, "vm.csel.fz"),
+                                "vm.csel.fm"),
+                    "vm.csel.fmb");
+                uint64_t PenTag = nextRandom(ThreadSeed) | UINT64_C(1);
+                uint64_t PenVal = nextRandom(ThreadSeed) | UINT64_C(1);
+                Value *Corrupt64 = B.CreateAnd(
+                    FlipMask, ConstantInt::get(I64, PenTag), "vm.csel.pen");
+                if (UseRegMask && CurTagVal)
+                  CurTagVal = B.CreateXor(CurTagVal, Corrupt64, "vm.csel.tag");
+                SelA = B.CreateXor(
+                    SelA,
+                    TruncOrSame(B.CreateAnd(FlipMask,
+                                            ConstantInt::get(I64, PenVal),
+                                            "vm.csel.sv"),
+                                SelTy, "vm.csel.svt"),
+                    "vm.csel.sa");
+                ++DualCheckSelectCount;
+                ++Out.DarkBoundBranches;
+              }
+            }
+            EmitBoolCommitJump(SelTy, Field(1), SelA, SelB);
+          } else {
+            Value *SelA = B.CreateSelect(FirstVal, TV, FV, "vm.aff.sel");
+            Value *SelB = B.CreateSelect(FirstVal, TB, FB, "vm.aff.selb");
+            EmitBoolCommitJump(SelTy, Field(1), SelA, SelB);
+          }
         } else {
           Instruction *Second = H.Second->clone();
           Second->setDebugLoc(DebugLoc());
@@ -13069,7 +13186,62 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       } else if (P.EnableOpaqueDispatch) {
         Value *TruePC = Field(4);
         Value *FalsePC = Field(5);
-        Next = SelectPC(FirstVal, TruePC, FalsePC);
+        if (UseThreadedDispatch && SuperDarkProof.Delta64) {
+          Value *DarkDelta32 =
+              B.CreateTrunc(SuperDarkProof.Delta64, I32, "vm.dk.d32");
+          Value *BoundTruePC =
+              SuperDarkProof.MatchIsTrue
+                  ? B.CreateXor(TruePC, DarkDelta32, "vm.dk.tpc")
+                  : TruePC;
+          Value *BoundFalsePC =
+              !SuperDarkProof.MatchIsTrue
+                  ? B.CreateXor(FalsePC, DarkDelta32, "vm.dk.fpc")
+                  : FalsePC;
+          Next = SelectPC(FirstVal, BoundTruePC, BoundFalsePC);
+          if (UseRegMask && CurTagVal) {
+            Value *MatchCond = SuperDarkProof.MatchIsTrue
+                                   ? FirstVal
+                                   : B.CreateNot(FirstVal, "vm.dk.nm");
+            Value *MatchMask64 = B.CreateSub(
+                ConstantInt::get(I64, 0),
+                B.CreateZExt(MatchCond, I64, "vm.dk.mz"), "vm.dk.mm");
+            CurTagVal = B.CreateXor(
+                CurTagVal,
+                B.CreateAnd(MatchMask64, SuperDarkProof.Delta64, "vm.dk.tm"),
+                "vm.dk.tag");
+          }
+          ++Out.DarkBoundBranches;
+        } else if (UseThreadedDispatch && DualCheckBranchCount < 10) {
+          Value *Next1 = SelectPC(FirstVal, TruePC, FalsePC);
+          if (Value *CondCheck = EmitSuperDualCmp()) {
+            Value *Next2 = SelectPC(
+                CondCheck, MaskBarrier(TruePC, "vm.chk.tp"),
+                MaskBarrier(FalsePC, "vm.chk.fp"));
+            Value *FlipDelta =
+                MaskBarrier(B.CreateXor(Next1, Next2, "vm.chk.dx"),
+                            "vm.chk.dxb");
+            uint32_t FlipMul32 =
+                static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+            uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+            Next = B.CreateXor(
+                Next1,
+                B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.chk.sc"),
+                "vm.chk.next");
+            if (UseRegMask && CurTagVal) {
+              CurTagVal = B.CreateXor(
+                  CurTagVal,
+                  B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.chk.dz"),
+                              ConstantInt::get(I64, FlipTag64), "vm.chk.tm"),
+                  "vm.chk.tag");
+            }
+            ++DualCheckBranchCount;
+            ++Out.DarkBoundBranches;
+          } else {
+            Next = Next1;
+          }
+        } else {
+          Next = SelectPC(FirstVal, TruePC, FalsePC);
+        }
       } else {
         Instruction *Second = H.Second->clone();
         Second->setDebugLoc(DebugLoc());
@@ -13714,21 +13886,90 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             ConstantInt::get(H.Ty, 0), "vm.swd.hiz");
         InRange = B.CreateAnd(InRange, HiZero, "vm.swd.ok64");
       }
-      Value *SlotWord = B.CreateSelect(
-          InRange, B.CreateAdd(Rel, B.getInt32(5), "vm.swd.wi"), B.getInt32(4),
-          "vm.swd.idx");
-      // Always index the current handler's bytecode row and PC key
-      // (DispatchRowPtr / DispatchPcKey), never vm.dispatch's stale PhysSlot /
-      // PcKey which go stale across direct-threaded handler-to-handler edges.
-      Value *TargetPtr =
-          B.CreateInBoundsGEP(I32, DispatchRowPtr, SlotWord, "vm.swd.ptr");
-      Value *RawPc = B.CreateLoad(I32, TargetPtr, "vm.swd.raw");
-      Value *SlotOff =
-          B.CreateMul(SlotWord, B.getInt32(FieldStride), "vm.swd.off");
-      Value *MaskVal = B.CreateXor(
-          B.CreateAdd(DispatchPcKey, SlotOff, "vm.swd.sl"), BaseKeyVal,
-          "vm.swd.mk");
-      Next = B.CreateXor(RawPc, MaskVal, "vm.next");
+      auto DecodeDenseSlot = [&](Value *SW, const char *Suffix) -> Value * {
+        // Always index the current handler's bytecode row and PC key
+        // (DispatchRowPtr / DispatchPcKey), never vm.dispatch's stale
+        // PhysSlot / PcKey which go stale across direct-threaded edges.
+        Value *TPtr = B.CreateInBoundsGEP(I32, DispatchRowPtr, SW,
+                                          Twine("vm.swd.ptr") + Suffix);
+        Value *Raw = B.CreateLoad(I32, TPtr, Twine("vm.swd.raw") + Suffix);
+        Value *Off = B.CreateMul(SW, B.getInt32(FieldStride),
+                                 Twine("vm.swd.off") + Suffix);
+        Value *Msk = B.CreateXor(
+            B.CreateAdd(DispatchPcKey, Off, Twine("vm.swd.sl") + Suffix),
+            BaseKeyVal, Twine("vm.swd.mk") + Suffix);
+        return B.CreateXor(Raw, Msk, Twine("vm.next") + Suffix);
+      };
+      if (UseThreadedDispatch && UseRegMask && CanBarrier &&
+          DualCheckBranchCount < 12) {
+        // Tier 76: branchless bitmask range selection (eliminates raw CSEL/CMOV
+        // on SwitchDense bounds check) + independent barriered dual-check.
+        // Masking CaseWord with `& 15` is an identity for all valid Rel < 11
+        // and keeps TargetPtr strictly in-bounds [0..15] even under concolic
+        // fault injection.
+        Value *InMask = B.CreateSub(B.getInt32(0),
+                                    B.CreateZExt(InRange, I32, "vm.swd.z"),
+                                    "vm.swd.m");
+        Value *CaseWord = B.CreateAnd(
+            B.CreateAdd(Rel, B.getInt32(5), "vm.swd.wi"), B.getInt32(15),
+            "vm.swd.wc");
+        Value *SlotWord = B.CreateXor(
+            B.getInt32(4),
+            B.CreateAnd(InMask,
+                        B.CreateXor(CaseWord, B.getInt32(4), "vm.swd.xd"),
+                        "vm.swd.xa"),
+            "vm.swd.idx");
+        Value *Next1 = DecodeDenseSlot(SlotWord, "");
+
+        Value *Sel32B = MaskBarrier(Sel32, "vm.swd.s2");
+        Value *MinVB = MaskBarrier(MinV, "vm.swd.m2");
+        Value *SpanVB = MaskBarrier(SpanV, "vm.swd.p2");
+        Value *Rel2 = B.CreateSub(Sel32B, MinVB, "vm.swd.rel2");
+        Value *InRange2 = B.CreateICmpULT(Rel2, SpanVB, "vm.swd.ok2");
+        if (cast<IntegerType>(H.Ty)->getBitWidth() > 32) {
+          Value *SelValB = MaskBarrier(SelVal, "vm.swd.v2");
+          Value *HiZero2 = B.CreateICmpEQ(
+              B.CreateLShr(SelValB, ConstantInt::get(H.Ty, 32), "vm.swd.hi2"),
+              ConstantInt::get(H.Ty, 0), "vm.swd.hiz2");
+          InRange2 = B.CreateAnd(InRange2, HiZero2, "vm.swd.ok642");
+        }
+        Value *InMask2 = B.CreateSub(B.getInt32(0),
+                                     B.CreateZExt(InRange2, I32, "vm.swd.z2"),
+                                     "vm.swd.m2b");
+        Value *CaseWord2 = B.CreateAnd(
+            B.CreateAdd(Rel2, B.getInt32(5), "vm.swd.wi2"), B.getInt32(15),
+            "vm.swd.wc2");
+        Value *SlotWord2 = B.CreateXor(
+            B.getInt32(4),
+            B.CreateAnd(InMask2,
+                        B.CreateXor(CaseWord2, B.getInt32(4), "vm.swd.xd2"),
+                        "vm.swd.xa2"),
+            "vm.swd.idx2");
+        Value *Next2 = DecodeDenseSlot(SlotWord2, ".chk");
+        Value *FlipDelta =
+            MaskBarrier(B.CreateXor(Next1, Next2, "vm.swd.dx"), "vm.swd.dxb");
+        uint32_t FlipMul32 =
+            static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+        uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+        Next = B.CreateXor(
+            Next1,
+            B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.swd.sc"),
+            "vm.swd.chk");
+        if (CurTagVal) {
+          CurTagVal = B.CreateXor(
+              CurTagVal,
+              B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.swd.dz"),
+                          ConstantInt::get(I64, FlipTag64), "vm.swd.tm"),
+              "vm.swd.tag");
+        }
+        ++DualCheckBranchCount;
+        ++Out.DarkBoundBranches;
+      } else {
+        Value *SlotWord = B.CreateSelect(
+            InRange, B.CreateAdd(Rel, B.getInt32(5), "vm.swd.wi"),
+            B.getInt32(4), "vm.swd.idx");
+        Next = DecodeDenseSlot(SlotWord, "");
+      }
       break;
     }
     case Kind::Return: {

@@ -721,6 +721,8 @@ inline void collectHotLoopCallees(
   for (llvm::Function &Caller : M) {
     if (Caller.isDeclaration())
       continue;
+    if (Caller.hasFnAttribute("lyra.flatten.acyclic"))
+      continue;
     llvm::DominatorTree DT(Caller);
     llvm::LoopInfo LI(DT);
     if (LI.empty())

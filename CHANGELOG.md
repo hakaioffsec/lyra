@@ -7,6 +7,10 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Changed
+
+- **Anti-concolic `SuperSelect`/`SuperBranch`/`SwitchDense` guards & acyclic flattened switch protection (`--vm-threaded-dispatch`, `--control-flow-flatten`, `--constant-blind-icmp`)**: extended branchless bitmask selection, dark-branch/dark-select key binding, and independent dual-check anti-concolic guards to `SuperSelect`, `SuperBranch`, and `SwitchDense` (`td_tier_policy` branch-flip resilience `33.3% -> 83.3%`, new `td_dense_dispatch` target `227.4x` post-`opt -O3` / `80.0%` flip resilience / `0` multi-trace secrets), and stopped `--control-flow-flatten` from treating user source-switch comparisons (`lyra.flatten.match`) or originally loop-free flattened CFGs as synthetic hot loops so `--constant-blind-icmp` protects flattened source-switch magic constants (`v12_dsp_codec` exposed magic `1/4 -> 0/4`)
+
 ## v1.1.1 (2026-12-24)
 
 ### Fixed

@@ -128,6 +128,21 @@ TARGET_SPECS: list[dict[str, Any]] = [
         ],
         "valid_alt_check": "auth_gate",
     },
+    {
+        "name": "td_dense_dispatch",
+        "args": [2, 0x1357_9BDF_2468_ACE0],
+        "alt_args": [
+            [0, 0xCAFE_BABE_DEAD_BEEF],
+            [7, 0x0123_4567_89AB_CDEF],
+        ],
+        "secrets": [
+            0x3C6E_F372_FE94_F82B,
+            0xA54F_F53A_5F1D_36F1,
+            0x510E_527F_ADE6_82D1,
+            0x9B05_688C_2B3E_6C1F,
+        ],
+        "valid_alt_check": None,
+    },
 ]
 
 
@@ -2739,8 +2754,16 @@ def evaluate_profile(
 def default_profiles(seed: int, include_non_vm: bool = False) -> list[tuple[str, list[str], bool]]:
     profs: list[tuple[str, list[str], bool]] = [
         ("plain", [], False),
-        ("vm-basic", ["--virtualize", "--vm-superinstructions", "--seed", str(seed)], False),
-        ("vm-hardened", ["--preset", "vm-hardened", "--strict-annotations", "--seed", str(seed)], True),
+        (
+            "vm-basic",
+            ["--virtualize", "--vm-superinstructions", "--vm-max-functions", "5", "--seed", str(seed)],
+            False,
+        ),
+        (
+            "vm-hardened",
+            ["--preset", "vm-hardened", "--strict-annotations", "--vm-max-functions", "5", "--seed", str(seed)],
+            True,
+        ),
     ]
     if include_non_vm:
         profs.extend([

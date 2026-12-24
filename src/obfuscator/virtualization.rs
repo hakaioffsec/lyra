@@ -14696,6 +14696,10 @@ big:
                     !sw_block.contains("%vm.pc.safe") && !sw_block.contains("%vm.key.pc"),
                     "SwitchDense in {name} must not use stale vm.dispatch SSA values (seed={seed}):\n{sw_block}"
                 );
+                assert!(
+                    sw_block.contains("vm.swd.chk") && !sw_block.contains("select i1 %vm.swd.ok"),
+                    "SwitchDense in {name} must use branchless bitmask selection + dual-check guard (seed={seed}):\n{sw_block}"
+                );
             }
 
             let obf_eng = obf_mod

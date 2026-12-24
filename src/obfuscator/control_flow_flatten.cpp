@@ -6,8 +6,10 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -544,6 +546,13 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         Pending.push_back(Successor);
   if (Reachable.size() != OriginalBlocks)
     return Skip(UnreachableBlock);
+  // Record whether the original CFG had zero natural loops before flattening
+  // wraps blocks into the synthetic dispatcher loop, so downstream passes
+  // (`--constant-blind-icmp`, hot-loop callee analysis) do not mistake the
+  // flattening dispatcher for a source hot loop.
+  DominatorTree OrigDT(*F);
+  LoopInfo OrigLI(OrigDT);
+  const bool OriginallyAcyclic = OrigLI.empty();
   const uint64_t PlannedCases =
       HasWinEH ? ((EntryColorBlocks.size() - 1) + CriticalEdges)
                : (OriginalBlocks - 1 - LandingPads.size() + CriticalEdges);
@@ -729,12 +738,14 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
       // Reuse the selector SSA value: do not reevaluate, freeze or spill it
       // per case. Successors already include any critical-edge helper blocks.
+      // Keep `lyra.flatten.match` unmarked so downstream point-function / MBA /
+      // constant-blinding passes protect the user's original switch-case
+      // constants (synthetic dispatcher state IDs stay tagged via `MarkFlatten`
+      // on `Dispatches[D]` and `lyra.flatten.next`).
       Value *Selector = SI->getCondition();
       for (const auto &Case : SI->cases()) {
         Value *Matches = Builder.CreateICmpEQ(
             Selector, Case.getCaseValue(), "lyra.flatten.match");
-        if (auto *MI = dyn_cast<Instruction>(Matches))
-          MI->setMetadata("lyra.synthetic_icmp", MDNode::get(F->getContext(), {}));
         Next = MarkFlatten(Builder.CreateSelect(
             Matches, IDs.lookup(Case.getCaseSuccessor()), Next,
             "lyra.flatten.next"));
@@ -764,6 +775,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   if (Added > GrowthBound || Added > MaxGrowth)
     report_fatal_error("control-flow-flatten: instruction growth plan exceeded");
   F->addFnAttr("lyra.flatten");
+  if (OriginallyAcyclic)
+    F->addFnAttr("lyra.flatten.acyclic");
   if (Distributed)
     F->addFnAttr("lyra.flatten.distributed");
   Stats->reason = Success;

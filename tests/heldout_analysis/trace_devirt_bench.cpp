@@ -139,4 +139,38 @@ uint64_t td_auth_gate(uint64_t token, uint64_t challenge) {
   return 0xbad0000000000000ULL | (rej & 0x0000ffffffffffffULL);
 }
 
+// Target 5: Dense 6-case command dispatcher with non-PC0 pre-mix and secret
+// per-arm constants. Exercises `Kind::SwitchDense` under `--vm-threaded-dispatch`
+// (branchless bitmask range selection + dual-check anti-concolic guard +
+// persistent split shares).
+TD_VM __attribute__((used, noinline))
+uint64_t td_dense_dispatch(uint64_t cmd, uint64_t payload) {
+  uint64_t acc = (payload ^ 0x3c6ef372fe94f82bULL) * 0x9e3779b97f4a7c15ULL;
+  uint32_t tag = static_cast<uint32_t>(cmd & 7ULL);
+  switch (tag) {
+    case 0:
+      acc = rotl64(acc + 0xa54ff53a5f1d36f1ULL, 13);
+      break;
+    case 1:
+      acc = rotl64(acc ^ 0x510e527fade682d1ULL, 17);
+      break;
+    case 2:
+      acc = (acc * 0x9b05688c2b3e6c1fULL) ^ rotl64(payload, 9);
+      break;
+    case 3:
+      acc = rotl64(acc + payload, 23) ^ 0xa54ff53a5f1d36f1ULL;
+      break;
+    case 4:
+      acc = (acc ^ 0x510e527fade682d1ULL) + (payload * 0x9b05688c2b3e6c1fULL);
+      break;
+    case 5:
+      acc = rotl64(acc ^ payload, 31) + 0x3c6ef372fe94f82bULL;
+      break;
+    default:
+      acc = (acc ^ 0x510e527fade682d1ULL) ^ rotl64(acc, 7);
+      break;
+  }
+  return acc ^ (acc >> 29);
+}
+
 } // extern "C"

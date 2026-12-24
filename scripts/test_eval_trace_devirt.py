@@ -132,7 +132,7 @@ entry:
         )
         self.assertEqual(
             [s["name"] for s in self.etd.TARGET_SPECS],
-            ["td_arx_mix", "td_tier_policy", "td_state_crc", "td_auth_gate"],
+            ["td_arx_mix", "td_tier_policy", "td_state_crc", "td_auth_gate", "td_dense_dispatch"],
         )
         for spec in self.etd.TARGET_SPECS:
             self.assertGreaterEqual(len(spec.get("alt_args", [])), 2)
