@@ -70,6 +70,7 @@ struct VirtualizationStats {
     opaque_dispatch_functions: u64,
     threaded_dispatch_sites: u64,
     dark_bound_branches: u64,
+    table_reencode_sites: u64,
 }
 
 #[repr(C)]
@@ -307,6 +308,7 @@ struct Stats {
     opaque_dispatch_functions: u64,
     threaded_dispatch_sites: u64,
     dark_bound_branches: u64,
+    table_reencode_sites: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,7 +399,7 @@ pub(crate) fn apply_with_forced<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -408,7 +410,7 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
                 stats.threaded_dispatch_sites, stats.dark_bound_branches,
-                stats.skipped_loop_functions,
+                stats.table_reencode_sites, stats.skipped_loop_functions,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -1049,6 +1051,7 @@ fn transform_with_budget_and_forced(
                 total.opaque_dispatch_functions += stats.opaque_dispatch_functions;
                 total.threaded_dispatch_sites += stats.threaded_dispatch_sites;
                 total.dark_bound_branches += stats.dark_bound_branches;
+                total.table_reencode_sites += stats.table_reencode_sites;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -14384,9 +14387,108 @@ big:
             .unwrap();
             assert_eq!(st2.functions, 2);
             assert!(st2.dark_bound_branches >= 3);
+            assert!(st2.table_reencode_sites >= 1);
             m2.verify().unwrap();
             let obj = tm.write_to_memory_buffer(&m2, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn tier73_mid_exec_split_table_reencode_and_branchless_select_dual_check_preserve_semantics() {
+        let ir = r#"
+            define i64 @crc_and_select(i64 noundef %seed, i64 noundef %steps) noinline nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+              %bit = and i64 %acc, 1
+              %is_odd = icmp ne i64 %bit, 0
+              %shr = lshr i64 %acc, 1
+              %xored = xor i64 %shr, 1442695040888963407
+              %nacc = select i1 %is_odd, i64 %xored, i64 %shr
+              %ni = add i64 %i, 1
+              %cont = icmp ult i64 %ni, %steps
+              br i1 %cont, label %loop, label %done
+            done:
+              %final = xor i64 %nacc, 6364136223846793005
+              ret i64 %final
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        let plain_eng = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let mut obf_mod = parse(&context, ir);
+        util::set_native_test_target(&obf_mod);
+        let mut rng = StdRng::seed_from_u64(42);
+        let st = transform_with_budget_and_forced(
+            &mut obf_mod,
+            &mut rng,
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            DEFAULT_MAX_FUNCTIONS,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st.functions, 1);
+        assert!(
+            st.table_reencode_sites >= 1,
+            "expected mid-execution split-table re-encoding, got {}",
+            st.table_reencode_sites
+        );
+        assert!(
+            st.dark_bound_branches >= 2,
+            "expected dual-check select + loop branch guards, got {}",
+            st.dark_bound_branches
+        );
+        let text = obf_mod.print_to_string().to_string();
+        assert!(
+            text.contains("vm.rtbl.xa"),
+            "missing mid-exec table re-encoding:\n{text}"
+        );
+        assert!(
+            text.contains("vm.bsel.r"),
+            "missing branchless bitmask select:\n{text}"
+        );
+        assert!(
+            text.contains("vm.csel.pen"),
+            "missing select dual-check guard:\n{text}"
+        );
+        obf_mod.verify().unwrap();
+
+        let obf_eng = obf_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let p_fn = plain_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("crc_and_select")
+                .unwrap();
+            let o_fn = obf_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("crc_and_select")
+                .unwrap();
+            for &(seed, steps) in &[
+                (0u64, 1u64),
+                (1u64, 4u64),
+                (0xCAFE_BABE_1337_4242, 3),
+                (0xFFFF_FFFF_FFFF_FFFF, 8),
+                (0x1234_5678_9ABC_DEF0, 12),
+            ] {
+                assert_eq!(
+                    o_fn.call(seed, steps),
+                    p_fn.call(seed, steps),
+                    "seed={seed:#x} steps={steps}"
+                );
+            }
         }
     }
 }
