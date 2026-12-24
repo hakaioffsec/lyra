@@ -16558,6 +16558,7 @@ classifyModuleLoops(const Module &M) {
   SmallPtrSet<const Function *, 32> HotLoopFns;
   SmallPtrSet<const Function *, 32> InHotLoopCallees;
   SmallVector<const Function *, 32> Worklist;
+  lyra::VtableSlotIndex VtableIdx(M);
 
   auto EnqueueHotCallee = [&](const Function *Callee) {
     if (Callee && !Callee->isDeclaration() &&
@@ -16627,10 +16628,10 @@ classifyModuleLoops(const Module &M) {
           auto *CB = dyn_cast<CallBase>(&I);
           if (!CB)
             continue;
-          const Value *CalleeVal = CB->getCalledOperand();
-          if (CalleeVal)
-            CalleeVal = CalleeVal->stripPointerCasts();
-          if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
+          SmallVector<const Function *, 8> Targets;
+          bool ResolvedAny = false;
+          lyra::resolveCallTargets(CB, M, VtableIdx, Targets, ResolvedAny);
+          for (const Function *Callee : Targets)
             EnqueueHotCallee(Callee);
         }
       }
@@ -16648,10 +16649,10 @@ classifyModuleLoops(const Module &M) {
         auto *CB = dyn_cast<CallBase>(&I);
         if (!CB)
           continue;
-        const Value *CalleeVal = CB->getCalledOperand();
-        if (CalleeVal)
-          CalleeVal = CalleeVal->stripPointerCasts();
-        if (auto *Callee = dyn_cast_or_null<Function>(CalleeVal))
+        SmallVector<const Function *, 8> Targets;
+        bool ResolvedAny = false;
+        lyra::resolveCallTargets(CB, M, VtableIdx, Targets, ResolvedAny);
+        for (const Function *Callee : Targets)
           EnqueueHotCallee(Callee);
       }
     }

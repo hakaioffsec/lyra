@@ -4574,4 +4574,194 @@ f1:
         assert!(!text.contains("@__lyra_pf_dyneq_spn("), "{text}");
         assert!(!text.contains("@__lyra_pf_dyneq("), "{text}");
     }
+
+    #[test]
+    fn tier72_vtable_and_fn_ptr_table_hot_loop_callees_skip_rsa_while_cold_and_forced_vm_keep_it() {
+        let ir = r#"
+            @vtable_rust = private unnamed_addr constant <{ [24 x i8], ptr }>
+              <{ [24 x i8] zeroinitializer, ptr @hot_rust_trait_method }>, align 8
+            @_ZTV8HotStage = linkonce_odr unnamed_addr constant { [5 x ptr] }
+              { [5 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr @hot_cpp_virtual_method] }, align 8
+            @vtable_forced = private unnamed_addr constant <{ [24 x i8], ptr }>
+              <{ [24 x i8] zeroinitializer, ptr @hot_forced_vm_trait_method }>, align 8
+            @vtable_cold = private unnamed_addr constant <{ [24 x i8], ptr }>
+              <{ [24 x i8] zeroinitializer, ptr @cold_unrelated_trait_method }>, align 8
+            @fn_tbl = private constant [2 x ptr] [ptr @hot_table_cb_a, ptr @hot_table_cb_b], align 8
+
+            define internal i64 @hot_rust_trait_method(ptr %self, i64 %x) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 1234605616436508552
+              %r = select i1 %c, i64 7, i64 %x
+              ret i64 %r
+            }
+
+            define internal i64 @hot_cpp_virtual_method(ptr %self, i64 %x) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 2469211232873017104
+              %r = select i1 %c, i64 11, i64 %x
+              ret i64 %r
+            }
+
+            define internal i64 @hot_forced_vm_trait_method(ptr %self, i64 %x) noinline nounwind "lyra.vm.force" {
+            entry:
+              %c = icmp eq i64 %x, 3703816849309525656
+              %r = select i1 %c, i64 13, i64 %x
+              ret i64 %r
+            }
+
+            ; Different signature (takes 2 i64s instead of 1) so vtable slot matching
+            ; must NOT falsely classify it as a hot-loop callee.
+            define internal i64 @cold_unrelated_trait_method(ptr %self, i64 %x, i64 %y) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 4938422465746034208
+              %s = add i64 %x, %y
+              %r = select i1 %c, i64 19, i64 %s
+              ret i64 %r
+            }
+
+            define internal i64 @hot_table_cb_a(i64 %x) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 6173028082182542760
+              %r = select i1 %c, i64 23, i64 %x
+              ret i64 %r
+            }
+
+            define internal i64 @hot_table_cb_b(i64 %x) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 7407633698619051312
+              %r = select i1 %c, i64 29, i64 %x
+              ret i64 %r
+            }
+
+            define internal i64 @hot_local_cb_arg(i64 %x) noinline nounwind {
+            entry:
+              %c = icmp eq i64 %x, 8642239315055559864
+              %r = select i1 %c, i64 31, i64 %x
+              ret i64 %r
+            }
+
+            define i64 @run_rust_dyn_loop(ptr %objs, ptr %vtables, i64 %n, i64 %seed) noinline nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+              %vt_ptr = getelementptr inbounds ptr, ptr %vtables, i64 %i
+              %vt = load ptr, ptr %vt_ptr, align 8
+              %slot = getelementptr inbounds i8, ptr %vt, i64 24
+              %fp = load ptr, ptr %slot, align 8
+              %obj_ptr = getelementptr inbounds ptr, ptr %objs, i64 %i
+              %obj = load ptr, ptr %obj_ptr, align 8
+              %nacc = call i64 %fp(ptr %obj, i64 %acc)
+              %ni = add i64 %i, 1
+              %cond = icmp ult i64 %ni, %n
+              br i1 %cond, label %loop, label %done
+            done:
+              ret i64 %nacc
+            }
+
+            define i64 @run_cpp_virtual_loop(ptr %objs, i64 %n, i64 %seed) noinline nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+              %op = getelementptr inbounds ptr, ptr %objs, i64 %i
+              %obj = load ptr, ptr %op, align 8
+              %vt = load ptr, ptr %obj, align 8
+              %slot = getelementptr inbounds i8, ptr %vt, i64 16
+              %fp = load ptr, ptr %slot, align 8
+              %nacc = call i64 %fp(ptr %obj, i64 %acc)
+              %ni = add i64 %i, 1
+              %cond = icmp ult i64 %ni, %n
+              br i1 %cond, label %loop, label %done
+            done:
+              ret i64 %nacc
+            }
+
+            define i64 @run_fn_tbl_loop(i64 %n, i64 %seed) noinline nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+              %idx = and i64 %i, 1
+              %slot = getelementptr inbounds [2 x ptr], ptr @fn_tbl, i64 0, i64 %idx
+              %fp = load ptr, ptr %slot, align 8
+              %nacc = call i64 %fp(i64 %acc)
+              %ni = add i64 %i, 1
+              %cond = icmp ult i64 %ni, %n
+              br i1 %cond, label %loop, label %done
+            done:
+              ret i64 %nacc
+            }
+
+            define internal i64 @run_local_cb_loop(ptr %cb, i64 %n, i64 %seed) noinline nounwind {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+              %nacc = call i64 %cb(i64 %acc)
+              %ni = add i64 %i, 1
+              %cond = icmp ult i64 %ni, %n
+              br i1 %cond, label %loop, label %done
+            done:
+              ret i64 %nacc
+            }
+
+            define i64 @register_vtables_and_run(ptr %slot, i64 %n, i64 %seed) nounwind {
+            entry:
+              store ptr @vtable_rust, ptr %slot, align 8
+              store ptr getelementptr inbounds (i8, ptr @_ZTV8HotStage, i64 16), ptr %slot, align 8
+              store ptr @vtable_forced, ptr %slot, align 8
+              store ptr @vtable_cold, ptr %slot, align 8
+              %r = call i64 @run_local_cb_loop(ptr @hot_local_cb_arg, i64 %n, i64 %seed)
+              ret i64 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_icmp(&mut module, &mut rng).unwrap();
+        module.verify().unwrap();
+
+        // Only `cold_unrelated_trait_method` and `hot_forced_vm_trait_method`
+        // should receive RSA-512 point functions; all five hot-dispatched
+        // vtable/table/local-callback targets must skip RSA-512.
+        assert_eq!(
+            stats.sites_transformed, 2,
+            "sites_transformed={} dyn_eq={}",
+            stats.sites_transformed, stats.dyn_eq_sites_transformed
+        );
+        for skipped in [
+            "hot_rust_trait_method",
+            "hot_cpp_virtual_method",
+            "hot_table_cb_a",
+            "hot_table_cb_b",
+            "hot_local_cb_arg",
+        ] {
+            let f_ir = module
+                .get_function(skipped)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !f_ir.contains("@__lyra_pf_check("),
+                "hot-dispatched `{skipped}` must skip RSA-512:\n{f_ir}"
+            );
+        }
+        for protected in ["cold_unrelated_trait_method", "hot_forced_vm_trait_method"] {
+            let f_ir = module
+                .get_function(protected)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                f_ir.contains("@__lyra_pf_check("),
+                "`{protected}` must retain RSA-512:\n{f_ir}"
+            );
+        }
+    }
 }

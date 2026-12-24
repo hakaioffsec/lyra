@@ -20,7 +20,35 @@ use inkwell::module::{Linkage, Module};
 use inkwell::types::{AnyTypeEnum, BasicTypeEnum};
 use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionOpcode, IntValue};
 use llvm_sys::core::{LLVMGetOperand, LLVMIsAConstantInt};
+use llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
 use serde::{Deserialize, Serialize};
+
+unsafe extern "C" {
+    fn lyra_collect_unresolved_hot_loop_indirect_callers(
+        module: LLVMModuleRef,
+        out: *mut LLVMValueRef,
+        max_out: u32,
+    ) -> u32;
+}
+
+fn collect_unresolved_hot_loop_indirect_callers(module: &Module<'_>) -> HashSet<usize> {
+    let raw = module.as_mut_ptr();
+    let count =
+        unsafe { lyra_collect_unresolved_hot_loop_indirect_callers(raw, std::ptr::null_mut(), 0) }
+            as usize;
+    if count == 0 {
+        return HashSet::new();
+    }
+    let mut buf: Vec<LLVMValueRef> = vec![std::ptr::null_mut(); count];
+    let written = unsafe {
+        lyra_collect_unresolved_hot_loop_indirect_callers(raw, buf.as_mut_ptr(), count as u32)
+    } as usize;
+    buf.into_iter()
+        .take(written)
+        .filter(|p| !p.is_null())
+        .map(|p| p as usize)
+        .collect()
+}
 
 use crate::clang;
 use crate::ir::{self, Preset};
@@ -854,6 +882,7 @@ fn build_multi_module_report(
             vm_hardened_eligible: vmh_ok,
             balanced_vm_eligible: bvm_ok,
         });
+        let unresolved_indirect_hot_callers = collect_unresolved_hot_loop_indirect_callers(&module);
         let fn_by_name: BTreeMap<String, FunctionValue<'_>> = module
             .get_functions()
             .filter(|f| f.count_basic_blocks() > 0)
@@ -889,6 +918,18 @@ fn build_multi_module_report(
                             message: format!(
                                 "non-VM function dynamically indexes constant array `{global_name}` behind an externally reachable entry point; dynamic micro-emulation can still probe table entries unless the consumer is virtualized (#[lyra::vm] / LYRA_VM) or kept internal behind caller-entangled --arg-encode"
                             ),
+                        });
+                    }
+                    if !info.has_no_obfuscate
+                        && unresolved_indirect_hot_callers.contains(&(func.as_value_ref() as usize))
+                    {
+                        advisories.push(InspectAdvisory {
+                            code: "hot_loop_indirect_call",
+                            severity: "warning",
+                            module: item.label.clone(),
+                            function: info.name.clone(),
+                            global: None,
+                            message: "hot loop invokes an unresolved indirect call (dynamic callback or external vtable); static hot-loop throttling cannot see its callees — annotate hot callback targets with #[lyra::no_constant_blind_icmp] or #[lyra::no_obfuscate] if they contain high-entropy comparisons".to_string(),
                         });
                     }
                     (
@@ -2890,5 +2931,93 @@ join:
             text.contains("Skips (vm-hardened): block_budget=1"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn tier72_inspect_resolves_vtable_hot_callees_and_warns_on_unresolved_indirect_hot_calls() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ir_path = dir.path().join("tier72_vtable_inspect.ll");
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+@vtable_stage = private unnamed_addr constant <{ [24 x i8], ptr }>
+  <{ [24 x i8] zeroinitializer, ptr @hot_stage_apply }>, align 8
+
+define internal i64 @hot_stage_apply(ptr %self, i64 %x) noinline nounwind {
+entry:
+  %a = xor i64 %x, 3735928559
+  %b = add i64 %a, 7
+  ret i64 %b
+}
+
+define i64 @run_resolved_vtable_loop(ptr %self, ptr %vt, i64 %n, i64 %seed) noinline nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+  %slot = getelementptr inbounds i8, ptr %vt, i64 24
+  %fp = load ptr, ptr %slot, align 8
+  %nacc = call i64 %fp(ptr %self, i64 %acc)
+  %ni = add i64 %i, 1
+  %cond = icmp ult i64 %ni, %n
+  br i1 %cond, label %loop, label %done
+done:
+  ret i64 %nacc
+}
+
+define i64 @run_unresolved_callback_loop(ptr %cb, i64 %n, i64 %seed) noinline nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i64 [ %seed, %entry ], [ %nacc, %loop ]
+  %nacc = call i64 %cb(i64 %acc)
+  %ni = add i64 %i, 1
+  %cond = icmp ult i64 %ni, %n
+  br i1 %cond, label %loop, label %done
+done:
+  ret i64 %nacc
+}
+
+define void @anchor_vtable(ptr %out) nounwind {
+entry:
+  store ptr @vtable_stage, ptr %out, align 8
+  ret void
+}
+"#;
+        fs::write(&ir_path, ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ir_path.display().to_string(),
+            &[ModuleInput {
+                label: "tier72_vtable_inspect.ll".to_string(),
+                source: ir_path.display().to_string(),
+                ir_path: ir_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+
+        let stage = report
+            .functions
+            .iter()
+            .find(|f| f.info.name == "hot_stage_apply")
+            .unwrap();
+        assert_eq!(stage.info.loop_kind, LoopKind::InHotLoopCallee);
+        assert!(!stage.info.balanced_vm_eligible);
+
+        let indirect_advisories: Vec<&str> = report
+            .advisories
+            .iter()
+            .filter(|a| a.code == "hot_loop_indirect_call")
+            .map(|a| a.function.as_str())
+            .collect();
+        assert_eq!(indirect_advisories, vec!["run_unresolved_callback_loop"]);
     }
 }
