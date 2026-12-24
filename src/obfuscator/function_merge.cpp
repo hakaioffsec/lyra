@@ -190,12 +190,16 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
       F.hasFnAttribute(Attribute::AlwaysInline) ||
       F.hasFnAttribute(Attribute::OptimizeNone) || F.hasFnAttribute("thunk"))
     return true;
-  // Allow Itanium EH (landingpad/invoke/resume with a non-funclet personality),
-  // while keeping Windows MSVC funclet EH fail-closed.
+  // Allow Itanium EH (landingpad/invoke/resume with a non-funclet personality)
+  // AND unused Windows MSVC personalities (e.g. `@__CxxFrameHandler3` with
+  // zero funclet pads and zero invokes, common on Rust MSVC functions), while
+  // keeping active Windows MSVC funclet EH fail-closed.
+  bool IsFuncletPers = false;
   if (F.hasPersonalityFn()) {
     EHPersonality Pers = classifyEHPersonality(F.getPersonalityFn());
-    if (isFuncletEHPersonality(Pers) || Pers == EHPersonality::Unknown)
+    if (Pers == EHPersonality::Unknown)
       return true;
+    IsFuncletPers = isFuncletEHPersonality(Pers);
   }
   for (const BasicBlock &BB : F) {
     if (BB.hasAddressTaken())
@@ -209,7 +213,7 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
               I))
         return true;
       if (isa<InvokeInst, LandingPadInst, ResumeInst>(I) &&
-          !F.hasPersonalityFn())
+          (!F.hasPersonalityFn() || IsFuncletPers))
         return true;
       if (const auto *A = dyn_cast<AllocaInst>(&I)) {
         if (!A->isStaticAlloca() || A->isUsedWithInAlloca() ||

@@ -485,8 +485,12 @@ Value *emitPermDecode(IRBuilder<> &B, Value *Enc, const PermKey &Key,
 }
 
 bool unsafeFunction(const Function &F) {
+  // Windows MSVC EH callees are supported: parameter decoding runs in the entry
+  // block and return encoding runs before `ReturnInst` (both guaranteed entry-
+  // color; `canBarrierAt` additionally guards inline-asm barrier placement),
+  // while funclet-internal call sites remain excluded via `hasOperandBundles()`.
   if (!F.hasExactDefinition() || F.isInterposable() || F.hasComdat() ||
-      F.hasSection() || F.hasGC() || hasWindowsEhPads(F) || F.isVarArg() ||
+      F.hasSection() || F.hasGC() || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.runtime") ||
       F.hasFnAttribute("lyra.arg_encode") || F.hasFnAttribute("thunk"))

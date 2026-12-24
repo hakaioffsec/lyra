@@ -727,5 +727,72 @@ mod tests {
         assert_eq!(mstats.groups_created, 0);
         assert!(mmod.get_function("win_a").is_some());
         assert!(mmod.get_function("win_b").is_some());
+
+        // Tier 75: unused Windows MSVC `@__CxxFrameHandler3` personality (zero
+        // funclets, zero invokes — common on Rust MSVC crates) merges cleanly
+        // and lowers to both x86_64 and aarch64 Windows MSVC COFF.
+        let msvc_unused_ir = r#"
+            declare i32 @__CxxFrameHandler3(...)
+
+            define internal i32 @win_unused_a(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %t = mul i32 %x, 3
+              %out = add i32 %t, 5
+              ret i32 %out
+            }
+
+            define internal i32 @win_unused_b(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %t = xor i32 %x, 19
+              %out = add i32 %t, 9
+              ret i32 %out
+            }
+
+            define i32 @win_unused_caller(i32 %x) personality ptr @__CxxFrameHandler3 {
+            entry:
+              %a = call i32 @win_unused_a(i32 %x)
+              %b = call i32 @win_unused_b(i32 %a)
+              ret i32 %b
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-pc-windows-msvc",
+                "x86-64",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mut umod = parse(&context, msvc_unused_ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            umod.set_triple(&triple);
+            let tm = inkwell::targets::Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::Default,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            umod.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            let ustats =
+                transform_with_options(&mut umod, &mut StdRng::seed_from_u64(42), None, true)
+                    .unwrap();
+            assert_eq!(ustats.groups_created, 1);
+            assert_eq!(ustats.functions_merged, 2);
+            umod.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&umod, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
     }
 }

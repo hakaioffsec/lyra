@@ -1642,6 +1642,7 @@ enum StackSiteKind {
     Call,
     InvokeLandingPad,
     InvokeCleanupPad,
+    InvokeCatchSwitch,
     LocalReadFunction,
 }
 
@@ -2214,8 +2215,16 @@ fn collect_direct_call_stack_sites<'ctx>(
                 StackSiteKind::InvokeLandingPad
             } else if unsafe { !LLVMIsACleanupPadInst(pad).is_null() } {
                 StackSiteKind::InvokeCleanupPad
+            } else if unsafe {
+                !llvm_sys::core::LLVMIsACatchSwitchInst(pad).is_null()
+                    && llvm_sys::core::LLVMGetNumOperandBundles(user) == 0
+                    && !llvm_sys::core::LLVMIsAConstantTokenNone(LLVMGetOperand(pad, 0)).is_null()
+            } {
+                // Tier 75: entry-level Windows MSVC invoke unwinding to a
+                // `catchswitch within none` gets a cleanuppad trampoline that
+                // wipes the stack buffer on both caught and uncaught unwinds.
+                StackSiteKind::InvokeCatchSwitch
             } else {
-                // E.g. catchswitch cannot host instructions before its terminator.
                 return None;
             }
         };
@@ -4760,7 +4769,9 @@ fn emit_stack_sites<'ctx>(
                         .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
                         .context("stack string zero call failed")?;
                 }
-                StackSiteKind::InvokeLandingPad | StackSiteKind::InvokeCleanupPad => {
+                StackSiteKind::InvokeLandingPad
+                | StackSiteKind::InvokeCleanupPad
+                | StackSiteKind::InvokeCatchSwitch => {
                     let invoke_ref = call_inst.as_value_ref();
                     let invoke_bb = unsafe { LLVMGetInstructionParent(invoke_ref) };
                     let normal_bb_raw = unsafe { LLVMGetNormalDest(invoke_ref) };
@@ -4785,25 +4796,31 @@ fn emit_stack_sites<'ctx>(
                         norm_tramp.as_mut_ptr(),
                     );
 
-                    // 2. Unwind exit cleanup: zero buffer immediately after landingpad / cleanuppad.
-                    let pad_raw = first_non_phi_instruction(unwind_bb_raw)
-                        .ok_or_else(|| anyhow::anyhow!("invoke unwind dest missing EH pad"))?;
-                    let after_pad_raw = unsafe { LLVMGetNextInstruction(pad_raw) };
-                    anyhow::ensure!(
-                        !after_pad_raw.is_null(),
-                        "EH pad must have a following instruction"
-                    );
-                    let after_pad = unsafe { InstructionValue::new(after_pad_raw) };
-                    builder.position_before(&after_pad);
-                    if site.kind == StackSiteKind::InvokeLandingPad {
-                        builder
-                            .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
-                            .context("stack string landingpad zero call failed")?;
-                    } else {
-                        // Windows MSVC cleanuppad requires a matching "funclet" operand bundle.
-                        let mut pad_arg = pad_raw;
+                    if site.kind == StackSiteKind::InvokeCatchSwitch {
+                        // 2. Windows MSVC catchswitch unwind trampoline:
+                        //    `invoke ... unwind label %lyra.str.stack.unwind`
+                        //    `%cp = cleanuppad within none []`
+                        //    `call void @stack_zero(buf, len) [ "funclet"(token %cp) ]`
+                        //    `cleanupret from %cp unwind label %orig_catchswitch`
+                        let pad_raw =
+                            first_non_phi_instruction(unwind_bb_raw).ok_or_else(|| {
+                                anyhow::anyhow!("invoke unwind dest missing catchswitch")
+                            })?;
+                        let parent_pad = unsafe { LLVMGetOperand(pad_raw, 0) };
+                        let unwind_tramp =
+                            context.append_basic_block(site.func, "lyra.str.stack.unwind");
+                        builder.position_at_end(unwind_tramp);
+                        let mut cp_raw = unsafe {
+                            llvm_sys::core::LLVMBuildCleanupPad(
+                                builder.as_mut_ptr(),
+                                parent_pad,
+                                std::ptr::null_mut(),
+                                0,
+                                c"lyra.str.cp".as_ptr(),
+                            )
+                        };
                         let bundle = unsafe {
-                            LLVMCreateOperandBundle(c"funclet".as_ptr(), 7, &mut pad_arg, 1)
+                            LLVMCreateOperandBundle(c"funclet".as_ptr(), 7, &mut cp_raw, 1)
                         };
                         let mut call_args = [buf.as_value_ref(), len_val.as_value_ref()];
                         let mut bundles = [bundle];
@@ -4819,6 +4836,58 @@ fn emit_stack_sites<'ctx>(
                                 c"".as_ptr(),
                             );
                             llvm_sys::core::LLVMDisposeOperandBundle(bundle);
+                            llvm_sys::core::LLVMBuildCleanupRet(
+                                builder.as_mut_ptr(),
+                                cp_raw,
+                                unwind_bb_raw,
+                            );
+                            llvm_sys::core::LLVMSetUnwindDest(
+                                invoke_ref,
+                                unwind_tramp.as_mut_ptr(),
+                            );
+                        }
+                        rewrite_phi_predecessor(
+                            &builder,
+                            unwind_bb_raw,
+                            invoke_bb,
+                            unwind_tramp.as_mut_ptr(),
+                        );
+                    } else {
+                        // 2. Unwind exit cleanup: zero buffer immediately after landingpad / cleanuppad.
+                        let pad_raw = first_non_phi_instruction(unwind_bb_raw)
+                            .ok_or_else(|| anyhow::anyhow!("invoke unwind dest missing EH pad"))?;
+                        let after_pad_raw = unsafe { LLVMGetNextInstruction(pad_raw) };
+                        anyhow::ensure!(
+                            !after_pad_raw.is_null(),
+                            "EH pad must have a following instruction"
+                        );
+                        let after_pad = unsafe { InstructionValue::new(after_pad_raw) };
+                        builder.position_before(&after_pad);
+                        if site.kind == StackSiteKind::InvokeLandingPad {
+                            builder
+                                .build_call(stack_zero_fn, &[buf.into(), len_val.into()], "")
+                                .context("stack string landingpad zero call failed")?;
+                        } else {
+                            // Windows MSVC cleanuppad requires a matching "funclet" operand bundle.
+                            let mut pad_arg = pad_raw;
+                            let bundle = unsafe {
+                                LLVMCreateOperandBundle(c"funclet".as_ptr(), 7, &mut pad_arg, 1)
+                            };
+                            let mut call_args = [buf.as_value_ref(), len_val.as_value_ref()];
+                            let mut bundles = [bundle];
+                            unsafe {
+                                LLVMBuildCallWithOperandBundles(
+                                    builder.as_mut_ptr(),
+                                    stack_zero_fn.get_type().as_type_ref(),
+                                    stack_zero_fn.as_value_ref(),
+                                    call_args.as_mut_ptr(),
+                                    2,
+                                    bundles.as_mut_ptr(),
+                                    1,
+                                    c"".as_ptr(),
+                                );
+                                llvm_sys::core::LLVMDisposeOperandBundle(bundle);
+                            }
                         }
                     }
                 }
@@ -6164,6 +6233,75 @@ mod tests {
             2
         );
         assert!(msvc.get_global("msvc_secret").unwrap().is_constant());
+
+        // 3. Tier 75 Windows MSVC catchswitch unwind: inserts a cleanuppad
+        //    trampoline (`cleanupret unwind label %catch.dispatch`) and lowers
+        //    cleanly to both x86_64 and aarch64 Windows MSVC COFF.
+        let msvc_cs_ir = r#"
+            @msvc_cs_secret = private constant [18 x i8] c"MSVC_CS_SECRET_75\00", align 1
+            declare i32 @__CxxFrameHandler3(...)
+            declare i32 @may_throw_win(ptr readonly captures(none))
+            define i32 @try_win_catchswitch() personality ptr @__CxxFrameHandler3 {
+            entry:
+              %r = invoke i32 @may_throw_win(ptr @msvc_cs_secret)
+                      to label %done unwind label %catch.dispatch
+            done:
+              ret i32 %r
+            catch.dispatch:
+              %cs = catchswitch within none [label %catch] unwind to caller
+            catch:
+              %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+              catchret from %cp to label %caught
+            caught:
+              ret i32 -1
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-pc-windows-msvc",
+                "x86-64",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mut cs_mod = parse(&context, msvc_cs_ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            cs_mod.set_triple(&triple);
+            let tm = inkwell::targets::Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    inkwell::OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::Default,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            cs_mod.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            apply_with_mode(&context, &mut cs_mod, &[], false, true).unwrap();
+            cs_mod.verify().unwrap();
+            let cs_text = cs_mod.print_to_string().to_string();
+            assert!(!cs_text.contains("MSVC_CS_SECRET_75"), "{cs_text}");
+            assert!(!cs_text.contains("llvm.global_ctors"), "{cs_text}");
+            assert!(cs_text.contains("lyra.str.stack.unwind"), "{cs_text}");
+            assert!(cs_text.contains("cleanuppad within none"), "{cs_text}");
+            assert!(
+                cs_text.contains("cleanupret from %lyra.str.cp unwind label %catch.dispatch"),
+                "{cs_text}"
+            );
+            assert_eq!(cs_text.matches("call void @__lyra_stack_zero_").count(), 2);
+            assert!(cs_mod.get_global("msvc_cs_secret").unwrap().is_constant());
+            let obj = tm
+                .write_to_memory_buffer(&cs_mod, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
     }
 
     #[test]

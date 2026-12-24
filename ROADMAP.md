@@ -4980,6 +4980,13 @@ establishes source-reuse clearance for external files.
     - Added additive `small_constants` (per-function) and `total_small_constants` (summary) fields to `lyra inspect --json` (`schema_version: 1`).
   - *Verification:* `tier74_annotated_small_and_narrow_constants_get_tier3_priority_without_affecting_unannotated` (MCJIT exact parity), `tier74_annotated_constant_blind_promotes_small_and_narrow_literals_and_strips_marker`, `tier74_inspect_counts_small_and_narrow_constants_separately_from_tier3`, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
 
+- **Shipped Tier 75 (Windows MSVC EH Coverage Parity: `--function-merge`, `--arg-encode`/`--arg-pack`, `--string-stack`):**
+  - *Implementation (`src/obfuscator/function_merge.cpp`, `src/obfuscator/arg_encode.cpp`, `src/obfuscator/string_encryption.rs`, `docs/passes.md`):*
+    - `--function-merge` (`function_merge.cpp`): allows merging peers carrying an unused Windows MSVC personality (`@__CxxFrameHandler3` with zero funclet pads and zero invokes — common on Rust Windows MSVC functions) while keeping active MSVC funclet pads fail-closed.
+    - `--arg-encode` / `--arg-pack` (`arg_encode.cpp`): allows Windows MSVC EH callees (`cleanuppad`/`catchswitch`/`catchpad`, entry-color parameter decoding & return encoding guarded by `canBarrierAt`) and entry-color `invoke` call sites while keeping funclet-internal calls (carrying `"funclet"` operand bundles) fail-closed.
+    - `--string-stack` (`string_encryption.rs`): handles entry-level Windows MSVC `invoke` call sites unwinding directly to a `catchswitch within none` by inserting a `cleanuppad` trampoline (`lyra.str.stack.unwind` → `call @__lyra_stack_zero [ "funclet"(token %cp) ]` → `cleanupret from %cp unwind label %orig_catchswitch`) instead of falling back to startup `ctor`.
+  - *Verification:* Cross-target `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` COFF object-lowering unit tests across all three modules (`function_merge.rs`, `arg_encode.rs`, `string_encryption.rs`), full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

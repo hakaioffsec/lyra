@@ -814,13 +814,14 @@ mod tests {
         assert!(text.contains("lyra.ret.dec"), "{text}");
         obf.verify().unwrap();
 
-        // Windows MSVC funclet EH callee must remain fail-closed and lower cleanly to COFF.
+        // Tier 75: Windows MSVC EH callee (with cleanuppad/catchswitch and
+        // entry-color invoke caller) encodes & packs cleanly and lowers to
+        // both x86_64 and aarch64 Windows MSVC COFF, while a callee invoked
+        // inside a funclet (carrying a `"funclet"` operand bundle) stays fail-closed.
         let msvc_ir = r#"
-            target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-            target triple = "x86_64-pc-windows-msvc"
-
             declare i32 @__CxxFrameHandler3(...)
             declare void @may_throw()
+            declare void @use_i32(i32)
 
             define internal i64 @msvc_eh_callee(i32 noundef %a, i32 noundef %b) personality ptr @__CxxFrameHandler3 {
             entry:
@@ -831,37 +832,71 @@ mod tests {
                 ret i64 %z
             ehcleanup:
                 %cp = cleanuppad within none []
+                call void @use_i32(i32 %a) [ "funclet"(token %cp) ]
                 cleanupret from %cp unwind to caller
             }
 
-            define i64 @caller(i32 noundef %a, i32 noundef %b) {
+            define internal i64 @msvc_funclet_called(i32 noundef %x) {
             entry:
-                %r = call i64 @msvc_eh_callee(i32 noundef %a, i32 noundef %b)
+                %z = zext i32 %x to i64
+                ret i64 %z
+            }
+
+            define i64 @caller(i32 noundef %a, i32 noundef %b) personality ptr @__CxxFrameHandler3 {
+            entry:
+                %r = invoke i64 @msvc_eh_callee(i32 noundef %a, i32 noundef %b)
+                        to label %done unwind label %ehcleanup
+            done:
                 ret i64 %r
+            ehcleanup:
+                %cp = cleanuppad within none []
+                %ig = call i64 @msvc_funclet_called(i32 noundef %a) [ "funclet"(token %cp) ]
+                cleanupret from %cp unwind to caller
             }
         "#;
         super::super::util::init_llvm_test_targets();
-        let mmod = parse(&context, msvc_ir);
-        let mut mstats = ArgEncodeStats::default();
-        assert_eq!(
-            unsafe { lyra_arg_encode_module(mmod.as_mut_ptr(), 42, 1, &mut mstats) },
-            0
-        );
-        assert_eq!(mstats.functions_encoded, 0);
-        mmod.verify().unwrap();
-        let triple = TargetTriple::create("x86_64-pc-windows-msvc");
-        let tm = Target::from_triple(&triple)
-            .unwrap()
-            .create_target_machine(
-                &triple,
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-pc-windows-msvc",
                 "x86-64",
-                "",
-                OptimizationLevel::Aggressive,
-                RelocMode::Default,
-                CodeModel::Default,
-            )
-            .unwrap();
-        let obj = tm.write_to_memory_buffer(&mmod, FileType::Object).unwrap();
-        assert!(!obj.as_slice().is_empty());
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mmod = parse(&context, msvc_ir);
+            let triple = TargetTriple::create(triple_str);
+            mmod.set_triple(&triple);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            mmod.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            let mut mstats = ArgEncodeStats::default();
+            assert_eq!(
+                unsafe { lyra_arg_encode_module(mmod.as_mut_ptr(), 42, 1, &mut mstats) },
+                0
+            );
+            assert_eq!(mstats.functions_encoded, 1);
+            assert_eq!(mstats.params_encoded, 2);
+            assert_eq!(mstats.param_pairs_packed, 1);
+            assert_eq!(mstats.returns_encoded, 1);
+            let mt = mmod.print_to_string().to_string();
+            assert!(mt.contains("invoke i64 @msvc_eh_callee(i64"), "{mt}");
+            assert!(mt.contains("call i64 @msvc_funclet_called(i32"), "{mt}");
+            mmod.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&mmod, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
     }
 }
