@@ -8413,6 +8413,70 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *FeistelMul32 = nullptr;
   Value *XorMaskMul1_32 = nullptr;
   Value *XorMaskSalt32 = nullptr;
+  // Bounded 256-byte split-share tables (`SplitA[b] ^ SplitB[b] == b`) for
+  // address-mediated integer argument ingestion under --vm-threaded-dispatch:
+  // every input byte crosses through an immutable `.rodata` table index so
+  // value-only backward trace slicing loses the direct input-to-output edge.
+  GlobalVariable *SplitAGV = nullptr;
+  GlobalVariable *SplitBGV = nullptr;
+  ArrayType *SplitTblTy = ArrayType::get(B.getInt8Ty(), 256);
+  auto EnsureSplitTables = [&]() {
+    if (SplitAGV)
+      return;
+    SmallVector<uint8_t, 256> ABytes(256);
+    SmallVector<uint8_t, 256> BBytes(256);
+    for (unsigned I = 0; I != 256; ++I) {
+      uint8_t R = static_cast<uint8_t>(nextRandom(ThreadSeed) & 0xFFu);
+      ABytes[I] = R;
+      BBytes[I] = static_cast<uint8_t>(I ^ R);
+    }
+    SplitAGV = new GlobalVariable(
+        M, SplitTblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+        ConstantDataArray::get(C, ABytes), P.Name + ".lyra.vm.splita");
+    SplitAGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    SplitAGV->setAlignment(Align(16));
+    SplitBGV = new GlobalVariable(
+        M, SplitTblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+        ConstantDataArray::get(C, BBytes), P.Name + ".lyra.vm.splitb");
+    SplitBGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    SplitBGV->setAlignment(Align(16));
+    Out.ExtraGlobals.push_back(SplitAGV);
+    Out.ExtraGlobals.push_back(SplitBGV);
+  };
+  auto SplitViaTables = [&](Value *Val) -> std::pair<Value *, Value *> {
+    EnsureSplitTables();
+    auto *ITy = cast<IntegerType>(Val->getType());
+    unsigned W = ITy->getBitWidth();
+    unsigned NBytes = W / 8;
+    Type *IdxTy = M.getDataLayout().getIndexType(PointerType::get(C, 0));
+    Value *SA = ConstantInt::get(ITy, 0);
+    Value *SB = ConstantInt::get(ITy, 0);
+    for (unsigned Bi = 0; Bi != NBytes; ++Bi) {
+      Value *Shifted =
+          Bi == 0 ? Val
+                  : B.CreateLShr(Val, ConstantInt::get(ITy, Bi * 8),
+                                 "vm.tbl.shr");
+      Value *Byte8 = B.CreateTrunc(Shifted, B.getInt8Ty(), "vm.tbl.b");
+      Value *Idx = B.CreateZExt(Byte8, IdxTy, "vm.tbl.idx");
+      Value *APtr = B.CreateInBoundsGEP(
+          SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), Idx},
+          "vm.tbl.ap");
+      Value *BPtr = B.CreateInBoundsGEP(
+          SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), Idx},
+          "vm.tbl.bp");
+      Value *AV = B.CreateZExt(B.CreateLoad(B.getInt8Ty(), APtr, "vm.tbl.a"),
+                               ITy, "vm.tbl.ae");
+      Value *BV = B.CreateZExt(B.CreateLoad(B.getInt8Ty(), BPtr, "vm.tbl.b"),
+                               ITy, "vm.tbl.be");
+      if (Bi > 0) {
+        AV = B.CreateShl(AV, ConstantInt::get(ITy, Bi * 8), "vm.tbl.as");
+        BV = B.CreateShl(BV, ConstantInt::get(ITy, Bi * 8), "vm.tbl.bs");
+      }
+      SA = Bi == 0 ? AV : B.CreateOr(SA, AV, "vm.tbl.sa");
+      SB = Bi == 0 ? BV : B.CreateOr(SB, BV, "vm.tbl.sb");
+    }
+    return {SA, SB};
+  };
   if (UseRegMask) {
     Value *RegKeyVal = emitBlindedInt(B, I64, RegKey64, KeySeed,
                                       "vm.rm.key.opaque", "vm.rm.key");
@@ -8448,6 +8512,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     auto MixSaltInt = [&](Value *IntVal) {
       Value *Frz = B.CreateFreeze(IntVal, "vm.rm.arg.frz");
       Value *Ext = B.CreateZExtOrTrunc(Frz, I64, "vm.rm.arg.ext");
+      if (UseThreadedDispatch) {
+        auto [SA, SB] = SplitViaTables(Ext);
+        Value *M0 = B.CreateXor(Salt, SA, "vm.rm.salt.x0");
+        Value *P0 = B.CreateMul(M0, ConstantInt::get(I64, RegMixMul64),
+                                "vm.rm.salt.m0");
+        Value *M1 = B.CreateXor(P0, SB, "vm.rm.salt.x1");
+        Value *Prod = B.CreateMul(M1, ConstantInt::get(I64, RegMixMul64),
+                                  "vm.rm.salt.mul");
+        Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
+                                  "vm.rm.salt.shr");
+        Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
+        return;
+      }
       Value *Mixed = B.CreateXor(Salt, Ext, "vm.rm.salt.xor");
       Value *Prod = B.CreateMul(Mixed, ConstantInt::get(I64, RegMixMul64),
                                 "vm.rm.salt.mul");
@@ -9414,9 +9491,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     MaskState = B.CreateAdd(
         MaskState, ConstantInt::get(I64, nextRandom(OpaqueSeed) | UINT64_C(1)),
         "vm.msk.st");
+    if (UseThreadedDispatch) {
+      // Nonlinear xorshift step breaks constant additive differences between
+      // consecutive masks inside a handler under VTIL/opt -O3 trace folding.
+      MaskState = B.CreateXor(
+          MaskState, B.CreateLShr(MaskState, ConstantInt::get(I64, 17), "vm.msk.sh"),
+          "vm.msk.nl");
+    }
     return TruncOrSame(MaskState, Ty, "vm.msk.r");
   };
-  auto ToAdd = [&](MaskedVal MV, Value *& /*MaskState*/) -> MaskedVal {
+  auto ToAdd = [&](MaskedVal MV, Value *&MaskState) -> MaskedVal {
     if (MV.IsAdd)
       return MV;
     auto *ITy = cast<IntegerType>(MV.A->getType());
@@ -9430,6 +9514,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *U = B.CreateOr(VF, BF, "vm.b2a.u");
     Value *W = B.CreateSub(ConstantInt::get(ITy, 0),
                            B.CreateAnd(VF, BF, "vm.b2a.and"), "vm.b2a.w");
+    if (UseThreadedDispatch) {
+      Value *R = NextDynMask(MaskState, ITy);
+      U = B.CreateAdd(U, R, "vm.b2a.ur");
+      W = B.CreateSub(W, R, "vm.b2a.wr");
+    }
     return {U, W, true};
   };
   auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut, bool Unroll = false,
@@ -10819,21 +10908,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       [&](MaskedVal X, MaskedVal Y, Value *MOut, bool Diversify,
           uint64_t &DivSeedRef, const std::array<int64_t, 16> *Avoid,
           std::array<int64_t, 16> *OutCoeffs) -> MaskedVal {
-    Value *T0 =
-        B.CreateXor(MOut, B.CreateAnd(X.A, Y.A, "vm.mand.vv"), "vm.mand.0");
-    Value *T1 =
-        B.CreateXor(T0, B.CreateAnd(X.A, Y.B, "vm.mand.vm"), "vm.mand.1");
-    Value *T2 =
-        B.CreateXor(T1, B.CreateAnd(X.B, Y.A, "vm.mand.mv"), "vm.mand.2");
-    Value *Term3 = B.CreateAnd(X.B, Y.B, "vm.mand.mm");
-    Value *VOut = Diversify
-                      ? emitDiversifiedBinary(B, Instruction::Xor, T2, Term3,
-                                              DivSeedRef, Avoid, OutCoeffs,
-                                              P.EnableHandlerNonlinear,
-                                              &P.NonlinearDiversifiedHandlers,
-                                              /*FreezeOperands=*/true)
-                      : B.CreateXor(T2, Term3, "vm.mand.v");
-    return {VOut, MOut, false};
+    // Cross-share split Boolean AND:
+    //   S_A = ((X.A & Y.A) ^ MOut) ^ (X.B & Y.B)
+    //   S_B = ((X.A & Y.B) ^ MOut) ^ (X.B & Y.A)
+    // S_A ^ S_B == (X.A ^ X.B) & (Y.A ^ Y.B) == X & Y, while neither share
+    // contains a common factor (`X.A & (Y.A ^ Y.B)`), preventing VTIL +
+    // `opt -O3` from factoring out constant `Y.A ^ Y.B == C`.
+    Value *AA = B.CreateXor(MOut, B.CreateAnd(X.A, Y.A, "vm.mand.vv"),
+                            "vm.mand.0");
+    Value *BB = B.CreateAnd(X.B, Y.B, "vm.mand.mm");
+    Value *SA = Diversify
+                    ? emitDiversifiedBinary(B, Instruction::Xor, AA, BB,
+                                            DivSeedRef, Avoid, OutCoeffs,
+                                            P.EnableHandlerNonlinear,
+                                            &P.NonlinearDiversifiedHandlers,
+                                            /*FreezeOperands=*/true)
+                    : B.CreateXor(AA, BB, "vm.mand.v");
+    Value *AB = B.CreateXor(MOut, B.CreateAnd(X.A, Y.B, "vm.mand.vm"),
+                            "vm.mand.1");
+    Value *BA = B.CreateAnd(X.B, Y.A, "vm.mand.mv");
+    Value *SB = B.CreateXor(AB, BA, "vm.mand.b");
+    return {SA, SB, false};
   };
   auto EmitMaskedInst =
       [&](Instruction *Inst, ArrayRef<MaskedVal> Ops, bool Diversify,
@@ -10846,6 +10941,39 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned Opc = Inst->getOpcode();
     switch (Opc) {
     case Instruction::Xor: {
+      // Under --vm-threaded-dispatch, evaluate 32/64-bit XOR across mixed
+      // additive + Boolean masked shares via `x ^ y = (x + y) - 2*(x & y)`.
+      // This prevents VTIL + LLVM `opt -O3` from reassociating linear XOR
+      // masks `(x ^ m1) ^ (C ^ m2) ^ m1 ^ m2 -> x ^ C` and recovering secret
+      // constants verbatim in lifted traces.
+      if (UseThreadedDispatch && cast<IntegerType>(DstTy)->getBitWidth() >= 32) {
+        MaskedVal XA = ToAdd(Ops[0], MaskState);
+        MaskedVal YA = ToAdd(Ops[1], MaskState);
+        Value *SumU = Diversify
+                          ? emitDiversifiedBinary(
+                                B, Instruction::Add, XA.A, YA.A, DivSeedRef,
+                                Avoid, OutCoeffs, P.EnableHandlerNonlinear,
+                                &P.NonlinearDiversifiedHandlers,
+                                /*FreezeOperands=*/true)
+                          : B.CreateAdd(XA.A, YA.A, "vm.mxa.su");
+        Value *SumW = B.CreateAdd(XA.B, YA.B, "vm.mxa.sw");
+        MaskedVal XB = EnsureBool(Ops[0], MaskState, CompactLoop);
+        MaskedVal YB = EnsureBool(Ops[1], MaskState, CompactLoop);
+        MaskedVal AndB = EmitMaskedAnd(
+            XB, YB, NextDynMask(MaskState, DstTy), /*Diversify=*/false,
+            DivSeedRef, Avoid, OutCoeffs);
+        MaskedVal AndA = ToAdd(AndB, MaskState);
+        Value *TwoAndU =
+            B.CreateShl(AndA.A, ConstantInt::get(DstTy, 1), "vm.mxa.au");
+        Value *TwoAndW =
+            B.CreateShl(AndA.B, ConstantInt::get(DstTy, 1), "vm.mxa.aw");
+        Value *R = NextDynMask(MaskState, DstTy);
+        Value *OutU = B.CreateAdd(B.CreateSub(SumU, TwoAndU, "vm.mxa.u0"), R,
+                                  "vm.mxa.u");
+        Value *OutW = B.CreateSub(B.CreateSub(SumW, TwoAndW, "vm.mxa.w0"), R,
+                                  "vm.mxa.w");
+        return {OutU, OutW, true};
+      }
       MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
       MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
       Value *V = Diversify
@@ -10910,16 +11038,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {U, W, true};
     }
     case Instruction::Mul: {
+      // Cross-share regrouping: U = (X.A*Y.A + X.B*Y.B) + R,
+      // W = (X.A*Y.B + X.B*Y.A) - R. Zero extra multiplications, and neither
+      // share contains a common factor (`X.A*(Y.A+Y.B)`), preventing VTIL +
+      // `opt -O3` from factoring out `Y.A + Y.B == C` and exposing secret
+      // multiplicative constants.
       MaskedVal X = ToAdd(Ops[0], MaskState);
       MaskedVal Y = ToAdd(Ops[1], MaskState);
       Value *R = NextDynMask(MaskState, DstTy);
       Value *U = B.CreateAdd(
           B.CreateAdd(B.CreateMul(X.A, Y.A, "vm.mmul.uu"),
-                      B.CreateMul(X.A, Y.B, "vm.mmul.uw"), "vm.mmul.u1"),
+                      B.CreateMul(X.B, Y.B, "vm.mmul.ww"), "vm.mmul.u1"),
           R, "vm.aff.mul.s");
       Value *W = B.CreateSub(
-          B.CreateAdd(B.CreateMul(X.B, Y.A, "vm.mmul.wu"),
-                      B.CreateMul(X.B, Y.B, "vm.mmul.ww"), "vm.mmul.w1"),
+          B.CreateAdd(B.CreateMul(X.A, Y.B, "vm.mmul.uw"),
+                      B.CreateMul(X.B, Y.A, "vm.mmul.wu"), "vm.mmul.w1"),
           R, "vm.mmul.w");
       return {U, W, true};
     }
@@ -11075,11 +11208,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     return false;
   };
-  auto Initialize = [&](Value *Source, Value *ValueToStore) {
+  auto Initialize = [&](Value *Source, Value *ValueToStore,
+                        bool TableSplitArg = false) {
     Register R = P.Registers.lookup(Source);
     uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
-    WriteRegCore(Source->getType(), B.getInt32(PhysIdx), ValueToStore,
-                 /*IsInit=*/true);
+    Type *Ty = Source->getType();
+    if (TableSplitArg && UseThreadedDispatch && UseRegMask &&
+        Ty->isIntegerTy() && IsMaskedPoolType(Ty)) {
+      unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+      if (W == 8 || W == 16 || W == 32 || W == 64) {
+        auto [SA, SB] = SplitViaTables(ValueToStore);
+        AffWrite WRec = BeginWriteB(Ty, B.getInt32(PhysIdx), /*IsInit=*/true);
+        Value *EncV = B.CreateXor(
+            B.CreateXor(SA, WRec.BW, "vm.tbl.sa.m"), SB, "vm.tbl.enc");
+        FinishWriteX(Ty, B.getInt32(PhysIdx), EncV, WRec.BiasedBNT,
+                     WRec.CurStep, /*AdvanceStep=*/false, WRec.SlotKey,
+                     WRec.AddM, nullptr, WRec.Rot);
+        return;
+      }
+    }
+    WriteRegCore(Ty, B.getInt32(PhysIdx), ValueToStore, /*IsInit=*/true);
   };
   auto EmitI32Param = [&](uint32_t V, const char *OpName,
                           const char *DecName) -> Value * {
@@ -11133,7 +11281,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (!NonceStorage[PoolIdx])
         continue;
       uint32_t NSize = NoncePoolMask[PoolIdx] + 1;
-      if (ReadCtxInitAnchor && IsMaskedPoolType(P.Pools[PoolIdx].Ty)) {
+      if (!InlineAllVRegAccess && ReadCtxInitAnchor &&
+          IsMaskedPoolType(P.Pools[PoolIdx].Ty)) {
         unsigned PW = MaskIntTy(P.Pools[PoolIdx].Ty)->getBitWidth();
         if (PW == 8 || PW == 16 || PW == 32 || PW == 64) {
           bool CreatedNew = false;
@@ -11182,7 +11331,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   for (Argument &A : F.args())
     if (!safeFlatAggregateType(A.getType(), P.EnableOpaqueDispatch) &&
         !(P.EnableOpaqueDispatch && A.getType()->isIntegerTy(128)))
-      Initialize(&A, T.getArg(A.getArgNo()));
+      Initialize(&A, T.getArg(A.getArgNo()),
+                 /*TableSplitArg=*/F.hasParamAttribute(A.getArgNo(),
+                                                       Attribute::NoUndef));
   for (ExtractValueInst *AE : P.ArgExtracts) {
     auto *Arg = cast<Argument>(AE->getAggregateOperand());
     Value *Field = B.CreateExtractValue(T.getArg(Arg->getArgNo()),

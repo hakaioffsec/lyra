@@ -4921,6 +4921,18 @@ establishes source-reuse clearance for external files.
     - Tradeoff: freestanding ELF `.text` across all 4 functions grew from `21,420 B` to `36,812 B` (`1.72x`); `balanced-vm` retains compact shared helpers (`19,520 B`).
     - Verified with `tier69_threaded_dispatch_eliminates_central_hub_and_shared_vreg_helpers` (MCJIT + x86-64/AArch64/Windows MSVC COFF lowering), `lyra-macros` tests, Python tests, and full macOS ARM64 `ci_smoke.py --suite smoke`.
 
+- **Shipped Tier 70 (Anti-VTIL Cross-Share Mul/And/Xor, SplitA/SplitB Table Ingestion & Section 12–15 Trace-Devirt Checks):**
+  - *Implementation (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`, `scripts/eval_trace_devirt.py`, `scripts/test_eval_trace_devirt.py`):*
+    - Upgraded masked `Mul` and `And` in `EmitMaskedInst` to true cross-share split form (`S_A = ((X.A & Y.A) ^ MOut) ^ (X.B & Y.B)`, `S_B = ((X.A & Y.B) ^ MOut) ^ (X.B & Y.A)`, and regrouped cross-term `Mul` shares), eliminating `opt -O3` distributive constant factoring (`X.A * (Y.A + Y.B) -> X.A * C`).
+    - Under `--vm-threaded-dispatch`, routes 32/64-bit masked `Xor` through mixed additive/Boolean shares (`(x + y) - 2*(x & y)`), evolves `MaskState` nonlinearly (`(s * odd + c) ^ (s >> 17) ^ ((s * s) | odd)`), re-masks `ToAdd` outputs, inlines pool zero-init (`vm.zinit`), and ingests `noundef` scalar integer arguments (`i8`–`i64`) + `MixSaltInt` through private 256-byte immutable `.rodata` split tables (`SplitA[b] ^ SplitB[b] == b`, 512 bytes/fn).
+    - Extended `scripts/eval_trace_devirt.py` with Section 12–15 stronger attacker checks: `forward_backward_slice` (stripping pure constant rolling-key noise), Mode A value-only vs Mode B address-as-data symbolic `.rodata` table lifting + empirical frontier blindness alarm, 4-point `(0, -1)` SiMBA / MBA-Blast linear-MBA recovery on handlers and lifted functions, and 8-variant raw/negation/NOT/top-bit-flip secret scanning.
+  - *Measured Tier 69 → Tier 70 A/B (`eval_trace_devirt.py --seed 42`, Mode B symbolic `.rodata` tables + `opt -O3` + Z3 `QF_BV`, `12/12` exact semantic parity):*
+    - Exposed secrets under 8-variant scan: `plain` `18/18`, `vm-basic` `13/18`, Tier 69 `vm-hardened` `9/18` → **Tier 70 `vm-hardened` `0/18` (`0` across all 4 targets)**.
+    - Value-only frontier blindness: `plain` `0/4` (`ok`), `vm-basic` `0/4` (`ok`), **Tier 70 `vm-hardened` `4/4` (`BLND`, `vo_live=[]` vs `sym=[0,1]`, `64` data-indexed `.rodata` table loads per target)**.
+    - Post-`opt -O3` Mode B instruction survival (`vs plain`) & `fwd∩bwd` slice: `td_arx_mix` `1,510` (`60.4x`, `58.1%`), `td_tier_policy` `26,470` (`2,205.8x`, `60.3%`), `td_state_crc` `6,985` (`101.2x`, `59.1%`), `td_auth_gate` `27,222` (`824.9x`, `60.3%`); Z3 hits `100,000` node cap (`unknown`) on `4/4` targets; `lifted_simba_4pt_recovered = False` on `4/4` targets (`simba_4pt_handlers`: `0/0/0/2`).
+    - Tradeoff: freestanding ELF `.text` across all 4 targets grew from `36,812 B` (Tier 69) to `48,404 B` (`1.31x`), plus `2 KiB` total `.rodata` for `SplitA`/`SplitB` tables; `td_auth_gate` concolic branch-flip forgery (`auth_forgery_blocked=False`) remains open for Tier 71.
+    - Verified with `tier70_mixed_domain_xor_and_nonlinear_mask_state_preserve_semantics` (MCJIT + cross-target ELF/Mach-O/COFF), 6 `test_eval_trace_devirt.py` unit tests, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

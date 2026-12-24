@@ -14092,4 +14092,78 @@ join:
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
+
+    #[test]
+    fn tier70_cross_share_mul_and_mixed_domain_xor_preserve_semantics_and_hide_constants() {
+        let ir = r#"
+            define i64 @cipher_round(i64 noundef %x, i64 noundef %y) {
+            entry:
+                %a = xor i64 %x, -7046029254386353131
+                %b = add i64 %y, -4658895280553007687
+                %m = mul i64 %a, -7723592293110705685
+                %c = xor i64 %m, %b
+                %d = xor i64 %c, 2685821657736338717
+                %e = mul i64 %d, -4658895280553007687
+                %out = xor i64 %e, %a
+                ret i64 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+        let fn_ir = obf
+            .get_function("cipher_round")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let mod_ir = obf.print_to_string().to_string();
+        assert!(
+            fn_ir.contains("vm.mxa.u")
+                && fn_ir.contains("vm.msk.nl")
+                && mod_ir.contains(".lyra.vm.splita")
+                && mod_ir.contains(".lyra.vm.splitb"),
+            "expected mixed-domain masked xor, nonlinear MaskState, and SplitA/SplitB ingestion tables:\n{fn_ir}"
+        );
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            let p = plain_eng.get_function::<FnTy>("cipher_round").unwrap();
+            let o = obf_eng.get_function::<FnTy>("cipher_round").unwrap();
+            for &(x, y) in &[
+                (0, 0),
+                (1, -1),
+                (0x1234_5678_9abc_def0_u64 as i64, 0x0fed_cba9_8765_4321),
+                (i64::MIN, i64::MAX),
+                (-42, 1337),
+            ] {
+                assert_eq!(o.call(x, y), p.call(x, y), "x={x:#x} y={y:#x}");
+            }
+        }
+    }
 }

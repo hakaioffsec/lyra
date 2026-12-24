@@ -258,6 +258,8 @@ class SSAGraph:
         # tuple: (op, width, args, concrete_val, trace_step)
         self.const_cache: dict[tuple[int, int], int] = {}
         self.arg_ids: list[int] = []
+        self._live_args_cache: list[frozenset[int]] = []
+        self.ro_tables: dict[tuple[int, int], bytes] = {}
         for i in range(num_args):
             nid = self._add("arg", 64, (i,), arg_vals[i] & MASK64, -1)
             self.arg_ids.append(nid)
@@ -267,7 +269,38 @@ class SSAGraph:
         cval &= mask
         nid = len(self.nodes)
         self.nodes.append((op, width, args, cval, step))
+        if op == "arg":
+            self._live_args_cache.append(frozenset((args[0],)))
+        elif op == "const":
+            self._live_args_cache.append(frozenset())
+        elif op == "tbl_load":
+            # args = (idx_nid, base_addr, tbl_len, nbytes)
+            self._live_args_cache.append(self._live_args_cache[args[0]])
+        else:
+            la: set[int] = set()
+            for a in args:
+                if isinstance(a, int) and 0 <= a < len(self._live_args_cache):
+                    la.update(self._live_args_cache[a])
+            self._live_args_cache.append(frozenset(la))
         return nid
+
+    def live_args_of(self, nid: int) -> frozenset[int]:
+        return self._live_args_cache[nid]
+
+    def tbl_load(
+        self,
+        base_addr: int,
+        idx_nid: int,
+        tbl_bytes: bytes,
+        nbytes: int,
+        concrete_val: int,
+        step: int,
+    ) -> int:
+        tbl_len = len(tbl_bytes)
+        self.ro_tables[(base_addr, tbl_len)] = tbl_bytes
+        if self.is_const(idx_nid):
+            return self.const(nbytes * 8, concrete_val, step)
+        return self._add("tbl_load", nbytes * 8, (idx_nid, base_addr, tbl_len, nbytes), concrete_val, step)
 
     def const(self, width: int, val: int, step: int = -1) -> int:
         mask = (1 << width) - 1
@@ -446,21 +479,50 @@ class SSAGraph:
                 steps.add(st)
             if op == "arg":
                 live_args.add(args[0])
+            elif op == "tbl_load":
+                if args[0] not in visited:
+                    stack.append(args[0])
             elif op != "const":
                 for a in args:
                     if isinstance(a, int) and a not in visited:
                         stack.append(a)
         return visited, steps, live_args
 
+    def forward_backward_slice(self, root: int) -> tuple[set[int], set[int], set[int]]:
+        """Return forward-from-inputs intersected with backward-from-output (Sec 15).
+
+        Strips pure constant/rolling-key history that never depends on any input arg.
+        """
+        bwd_nodes, _bwd_steps, live_args = self.backward_slice(root)
+        fwd_bwd_nodes = {nid for nid in bwd_nodes if bool(self._live_args_cache[nid])}
+        fwd_bwd_steps = {self.nodes[nid][4] for nid in fwd_bwd_nodes if self.nodes[nid][4] >= 0}
+        return fwd_bwd_nodes, fwd_bwd_steps, live_args
+
     def to_llvm_ir(self, root: int, fn_name: str = "vtil_lifted") -> tuple[str, int]:
         """Emit reachable SSA subgraph as valid straight-line LLVM IR."""
         visited, _, _ = self.backward_slice(root)
         ordered = sorted(visited)
         arg_sig = ", ".join(f"i64 %arg{i}" for i in range(len(self.arg_ids)))
-        lines = [
+        header = [
             'target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"',
             'target triple = "aarch64-unknown-linux-gnu"',
             "",
+        ]
+        used_tables: dict[tuple[int, int], str] = {}
+        for nid in ordered:
+            op, _w, args, _cv, _st = self.nodes[nid]
+            if op == "tbl_load":
+                key = (args[1], args[2])
+                if key not in used_tables:
+                    tname = f"@.ro_tbl_{args[1]:x}_{args[2]}"
+                    used_tables[key] = tname
+                    raw = self.ro_tables[key]
+                    arr_elems = ", ".join(f"i8 {b}" for b in raw)
+                    header.append(f"{tname} = private unnamed_addr constant [{len(raw)} x i8] [{arr_elems}], align 1")
+        if used_tables:
+            header.append("")
+        lines = [
+            *header,
             f"define i64 @{fn_name}({arg_sig}) local_unnamed_addr {{",
             "entry:",
         ]
@@ -514,6 +576,21 @@ class SSAGraph:
             elif op == "ctpop":
                 decls.add(f"declare {ty} @llvm.ctpop.{ty}({ty})")
                 lines.append(f"  {v} = call {ty} @llvm.ctpop.{ty}({ty} {val_name[args[0]]})")
+            elif op == "tbl_load":
+                idx_id, base_addr, tbl_len, _nbytes = args
+                tname = used_tables[(base_addr, tbl_len)]
+                idx_v = val_name[idx_id]
+                if self.width(idx_id) != 64:
+                    lines.append(f"  {v}.i64 = zext i{self.width(idx_id)} {idx_v} to i64")
+                    idx_v = f"{v}.i64"
+                    ir_insns += 1
+                if (tbl_len & (tbl_len - 1)) == 0:
+                    lines.append(f"  {v}.m = and i64 {idx_v}, {tbl_len - 1}")
+                else:
+                    lines.append(f"  {v}.m = urem i64 {idx_v}, {tbl_len}")
+                lines.append(f"  {v}.p = getelementptr inbounds [{tbl_len} x i8], ptr {tname}, i64 0, i64 {v}.m")
+                lines.append(f"  {v} = load {ty}, ptr {v}.p, align 1")
+                ir_insns += 2
             else:
                 raise ValueError(f"unhandled LLVM IR op: {op}")
 
@@ -674,6 +751,7 @@ def lift_trace_to_vtil_ssa(
     trace: list[dict[str, Any]],
     args: list[int],
     verify_every_step: bool = True,
+    symbolic_rodata_tables: bool = False,
 ) -> dict[str, Any]:
     g = SSAGraph(len(args), args)
     regs: list[int] = [g.const(64, 0) for _ in range(31)]
@@ -696,7 +774,40 @@ def lift_trace_to_vtil_ssa(
     bl_targets: collections.Counter[int] = collections.Counter()
     tainted_cond_branches: list[dict[str, Any]] = []
     handler_segments: list[dict[str, Any]] = []
+    ro_table_loads: list[dict[str, Any]] = []
+    symbolic_rodata_table_loads = 0
     seg_start_idx = 0
+
+    def try_split_ro_table_addr(addr_nid: int, concrete_addr: int, nbytes: int) -> tuple[int, int, int] | None:
+        """If `addr_nid` indexes a bounded immutable `.rodata` table, return (tbl_base, idx_nid, tbl_len)."""
+        op, _w, a_args, _cv, _st = g.nodes[addr_nid]
+        cand_base: int | None = None
+        cand_idx: int | None = None
+        if op == "add":
+            l_id, r_id = a_args
+            l_la, r_la = g.live_args_of(l_id), g.live_args_of(r_id)
+            if not l_la and r_la:
+                cand_base, cand_idx = g.val(l_id), r_id
+            elif not r_la and l_la:
+                cand_base, cand_idx = g.val(r_id), l_id
+        if cand_base is None or cand_idx is None:
+            return None
+        off = concrete_addr - cand_base
+        if off < 0 or off >= 4096:
+            return None
+        if not all((cand_base + bi) in elf.ro_bytes for bi in range(off + nbytes)):
+            return None
+        # Determine table size: prefer 256 for byte-indexed tables (SplitA/SplitB/S-boxes),
+        # else extend contiguously up to 4096 within immutable ELF bytes.
+        tbl_len = 256 if off + nbytes <= 256 and all((cand_base + bi) in elf.ro_bytes for bi in range(256)) else 0
+        if tbl_len == 0:
+            lim = min(4096, max(256, 1 << (off + nbytes).bit_length()))
+            while lim > off + nbytes and not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
+                lim //= 2
+            if not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
+                return None
+            tbl_len = lim
+        return cand_base, cand_idx, tbl_len
 
     def read_reg(r: int, w: int, step: int, sp_concrete: int, allow_sp: bool = False) -> int:
         if r == 31:
@@ -1128,7 +1239,62 @@ def lift_trace_to_vtil_ssa(
                         mem_store_val(a0, v, nbytes, st)
                     else:
                         a0 = reads[0][0]
-                        v = mem_load_val(a0, nbytes, st)
+                        # Reconstruct effective address SSA node to detect address-mediated .rodata table loads
+                        addr_ssa: int | None = None
+                        if ((insn >> 24) & 1) == 1:
+                            imm12 = ((insn >> 10) & 0xFFF) * nbytes
+                            base_s = read_reg(rn, 64, st, sp_b, allow_sp=True)
+                            addr_ssa = (
+                                base_s
+                                if imm12 == 0
+                                else g.binop("add", base_s, g.const(64, imm12, st), st)
+                            )
+                        elif ((insn >> 21) & 1) == 1 and ((insn >> 10) & 3) == 2:
+                            rm_ld = (insn >> 16) & 31
+                            opt_ld = (insn >> 13) & 7
+                            s_ld = (insn >> 12) & 1
+                            sh_ld = size_f if s_ld else 0
+                            base_s = read_reg(rn, 64, st, sp_b, allow_sp=True)
+                            idx_s = extend_op(read_reg(rm_ld, 64, st, sp_b), opt_ld, sh_ld, 64, st)
+                            addr_ssa = g.binop("add", base_s, idx_s, st)
+                        elif ((insn >> 21) & 1) == 0:
+                            sub_mode = (insn >> 10) & 3
+                            imm9 = 0 if sub_mode == 1 else sxt((insn >> 12) & 0x1FF, 9)
+                            base_s = read_reg(rn, 64, st, sp_b, allow_sp=True)
+                            addr_ssa = (
+                                base_s
+                                if imm9 == 0
+                                else g.binop("add", base_s, g.const(64, imm9 & MASK64, st), st)
+                            )
+
+                        is_untouched_ro = all(
+                            (a0 + bi) not in mem_bytes and (a0 + bi) in elf.ro_bytes for bi in range(nbytes)
+                        )
+                        v: int | None = None
+                        if is_untouched_ro and addr_ssa is not None:
+                            addr_la = g.live_args_of(addr_ssa)
+                            if addr_la:
+                                ro_table_loads.append(
+                                    {
+                                        "step": st,
+                                        "pc": pc,
+                                        "addr": a0,
+                                        "nbytes": nbytes,
+                                        "addr_args": sorted(addr_la),
+                                    }
+                                )
+                                if symbolic_rodata_tables:
+                                    split = try_split_ro_table_addr(addr_ssa, a0, nbytes)
+                                    if split is not None:
+                                        tbl_base, idx_nid, tbl_len = split
+                                        tbl_bytes = bytes(elf.ro_bytes[tbl_base + bi] for bi in range(tbl_len))
+                                        cval = 0
+                                        for bi in range(nbytes):
+                                            cval |= elf.ro_bytes.get(a0 + bi, 0) << (bi * 8)
+                                        v = g.tbl_load(tbl_base, idx_nid, tbl_bytes, nbytes, cval, st)
+                                        symbolic_rodata_table_loads += 1
+                        if v is None:
+                            v = mem_load_val(a0, nbytes, st)
                         if opc == 2:  # LDRSB/LDRSH/LDRSW -> 64-bit sext
                             v = g.sext(v, 64, st)
                         elif opc == 3:  # LDRSB/LDRSH -> 32-bit sext then zext64
@@ -1416,6 +1582,8 @@ def lift_trace_to_vtil_ssa(
         "bl_targets": bl_targets,
         "tainted_cond_branches": tainted_cond_branches,
         "handler_segments": handler_segments,
+        "ro_table_loads": ro_table_loads,
+        "symbolic_rodata_table_loads": symbolic_rodata_table_loads,
     }
 
 
@@ -1442,7 +1610,92 @@ UNARY_INTR_RE = re.compile(
 MINMAX_RE = re.compile(
     r"^\s*(%[\w.$]+)\s*=\s*(?:tail\s+)?call\s+(?:noundef\s+)?i(\d+)\s+@llvm\.(umin|umax|smin|smax)\.i\d+\(i\d+\s+([^,]+),\s*i\d+\s+([^)]+)\)"
 )
+RO_TBL_RE = re.compile(
+    r"^(@\.ro_tbl_[\w.$]+)\s*=.*constant\s+\[(\d+)\s+x\s+i8\]\s+(?:\[([^\]]+)\]|c\"([^\"]*)\")"
+)
+GEP_TBL_RE = re.compile(
+    r"^\s*(%[\w.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*(?:\[\d+\s+x\s+i8\]|i8),\s*ptr\s+(@\.ro_tbl_[\w.$]+),\s*(?:i64\s+0,\s*)?i64\s+(.+)$"
+)
+LOAD_TBL_RE = re.compile(
+    r"^\s*(%[\w.$]+)\s*=\s*load\s+i(\d+),\s*ptr\s+(%[\w.$]+|@\.ro_tbl_[\w.$]+)(?:,\s*align\s+\d+)?$"
+)
 RET_RE = re.compile(r"^\s*ret\s+i(\d+)\s+(.+)$")
+
+
+def _decode_llvm_c_string(escaped: str) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(escaped)
+    while i < n:
+        if escaped[i] == "\\" and i + 1 < n:
+            if escaped[i + 1] == "\\":
+                out.append(0x5C)
+                i += 2
+                continue
+            if i + 2 < n:
+                hex_s = escaped[i + 1 : i + 3]
+                if all(ch in "0123456789abcdefABCDEF" for ch in hex_s):
+                    out.append(int(hex_s, 16))
+                    i += 3
+                    continue
+        out.append(ord(escaped[i]))
+        i += 1
+    return bytes(out)
+
+
+def simba_4pt_linear_probe(
+    eval_fn: Any,
+    n_vars: int,
+    width: int = 64,
+    verify_points: list[tuple[tuple[int, ...], int]] | None = None,
+) -> str | None:
+    """Section 15 4-point (0 / -1) SiMBA / MBA-Blast linear-MBA recovery probe.
+
+    For any 1- or 2-variable linear MBA expression over `{1, x, y, x & y}` mod 2^w:
+      - 1-var: f(x) = c0 + cx * x, recovered from {0, -1}
+      - 2-var: f(x, y) = c0 + cx * x + cy * y + cxy * (x & y),
+               recovered from {(0,0), (-1,0), (0,-1), (-1,-1)}
+    Verifies against independent random inputs; nonlinear/gated MBA fails verification.
+    """
+    mask = (1 << width) - 1
+    ones = mask
+    if n_vars == 1:
+        e0 = eval_fn((0,)) & mask
+        e1 = eval_fn((ones,)) & mask
+        c0 = e0
+        cx = (e0 - e1) & mask
+        pred = lambda pt: (c0 + cx * (pt[0] & mask)) & mask
+        tag = f"simba_4pt_linear_1v_i{width}"
+    elif n_vars == 2:
+        e00 = eval_fn((0, 0)) & mask
+        e10 = eval_fn((ones, 0)) & mask
+        e01 = eval_fn((0, ones)) & mask
+        e11 = eval_fn((ones, ones)) & mask
+        c0 = e00
+        cx = (e00 - e10) & mask
+        cy = (e00 - e01) & mask
+        cxy = (e10 + e01 - e00 - e11) & mask
+        pred = lambda pt: (
+            c0 + cx * (pt[0] & mask) + cy * (pt[1] & mask) + cxy * ((pt[0] & pt[1]) & mask)
+        ) & mask
+        tag = f"simba_4pt_linear_2v_i{width}"
+    else:
+        return None
+
+    pts = verify_points
+    if pts is None:
+        rng = 0x51A8_A409_C3F1_7E2D
+        pts = []
+        for _ in range(8):
+            tup = []
+            for _j in range(n_vars):
+                rng = (rng * 6364136223846793005 + 1442695040888963407) & MASK64
+                tup.append(rng & mask)
+            t = tuple(tup)
+            pts.append((t, eval_fn(t) & mask))
+    if all(pred(pt) == (exp & mask) for pt, exp in pts):
+        return tag
+    return None
 
 
 def parse_opt_ir_metrics_and_z3(
@@ -1470,20 +1723,77 @@ def parse_opt_ir_metrics_and_z3(
 
     post_opt_insns = len(body)
 
-    # Scan for exposed secret constants (raw, signed negative, or bitwise-NOT)
-    all_nums: set[int] = set()
+    # Parse any embedded immutable .rodata lookup tables emitted by Mode B lifting
+    ro_tables: dict[str, bytes] = {}
+    for ln in ir_text.splitlines():
+        tm = RO_TBL_RE.match(ln.strip())
+        if tm:
+            tname, tlen_s, arr_s, cstr_s = tm.groups()
+            if arr_s is not None:
+                raw_b = bytes(int(x.strip().split()[-1]) & 0xFF for x in arr_s.split(",") if x.strip())
+            else:
+                raw_b = _decode_llvm_c_string(cstr_s or "")
+            ro_tables[tname] = raw_b
+
+    # Scan for exposed secret constants under 8-variant algebraic/XOR equivalences
+    # (Section 12: raw, negation -v, bitwise-NOT ~v, top-bit-flip v^TOP, (-v)^TOP, (~v)^TOP
+    # across both 64-bit and 32-bit widths).
+    TOP64 = 1 << 63
+    TOP32 = 1 << 31
+    M32 = 0xFFFF_FFFF
+    all_nums_64: set[int] = set()
+    all_nums_32: set[int] = set()
     for ln in body:
         for tok in re.findall(r"-?\d+", ln):
             v = int(tok)
-            all_nums.add(v & MASK64)
-            all_nums.add((-v) & MASK64)
-            all_nums.add((~v) & MASK64)
-    exposed_secrets = [hex(s) for s in secrets if (s & MASK64) in all_nums]
+            for cand in (
+                v & MASK64,
+                (-v) & MASK64,
+                (~v) & MASK64,
+                (v ^ TOP64) & MASK64,
+                ((-v) ^ TOP64) & MASK64,
+                ((~v) ^ TOP64) & MASK64,
+            ):
+                all_nums_64.add(cand)
+            for cand32 in (
+                v & M32,
+                (-v) & M32,
+                (~v) & M32,
+                (v ^ TOP32) & M32,
+                ((-v) ^ TOP32) & M32,
+                ((~v) ^ TOP32) & M32,
+            ):
+                all_nums_32.add(cand32)
+    exposed_secrets = [
+        hex(s)
+        for s in secrets
+        if ((s & MASK64) in all_nums_64) or (0 < s <= M32 and (s & M32) in all_nums_32)
+    ]
 
     # Translate straight-line LLVM IR to Z3 BitVecs + verify concrete evaluation!
     z3_args = [z3.BitVec(f"arg{i}", 64) for i in range(len(args_concrete))]
     env: dict[str, z3.BitVecRef | z3.BoolRef] = {f"%arg{i}": z3_args[i] for i in range(len(args_concrete))}
     c_env: dict[str, int] = {f"%arg{i}": a & MASK64 for i, a in enumerate(args_concrete)}
+    gep_env: dict[str, tuple[str, z3.BitVecRef, int]] = {}
+    def bv_table_lookup(raw: bytes, idx_bv: z3.BitVecRef) -> z3.BitVecRef:
+        if z3.is_bv_value(idx_bv):
+            iv = idx_bv.as_long()
+            return z3.BitVecVal(raw[iv] if 0 <= iv < len(raw) else 0, 8)
+        idx_bits = max(1, (len(raw) - 1).bit_length())
+        size = 1 << idx_bits
+        idx_s = z3.Extract(idx_bits - 1, 0, idx_bv)
+
+        def rec(lo: int, hi: int, bit: int) -> z3.BitVecRef:
+            if hi - lo == 1:
+                return z3.BitVecVal(raw[lo] if lo < len(raw) else 0, 8)
+            mid = (lo + hi) >> 1
+            left = rec(lo, mid, bit - 1)
+            right = rec(mid, hi, bit - 1)
+            if left.eq(right):
+                return left
+            return z3.If(z3.Extract(bit, bit, idx_s) == 1, right, left)
+
+        return rec(0, size, idx_bits - 1)
 
     def get_bv(tok: str, w: int) -> tuple[z3.BitVecRef, int]:
         tok = tok.strip()
@@ -1695,6 +2005,44 @@ def parse_opt_ir_metrics_and_z3(
             c_env[dst] = ec
             continue
 
+        m = GEP_TBL_RE.match(ln)
+        if m:
+            dst, tname, idx_tok = m.groups()
+            if tname in ro_tables:
+                iz, ic = get_bv(idx_tok, 64)
+                gep_env[dst] = (tname, iz, ic)
+                continue
+
+        m = LOAD_TBL_RE.match(ln)
+        if m:
+            dst, ws, ptr_tok = m.groups()
+            w = int(ws)
+            nbytes = w // 8
+            if ptr_tok in gep_env:
+                tname, iz, ic = gep_env[ptr_tok]
+            elif ptr_tok in ro_tables:
+                tname, iz, ic = ptr_tok, z3.BitVecVal(0, 64), 0
+            else:
+                unparsed += 1
+                continue
+            raw = ro_tables[tname]
+            if nbytes == 1:
+                ez = bv_table_lookup(raw, iz)
+                ec = raw[ic] if 0 <= ic < len(raw) else 0
+            else:
+                z_bytes = [
+                    bv_table_lookup(raw, iz + z3.BitVecVal(bi, 64))
+                    for bi in reversed(range(nbytes))
+                ]
+                ez = z3.Concat(*z_bytes)
+                ec = 0
+                for bi in range(nbytes):
+                    if 0 <= ic + bi < len(raw):
+                        ec |= raw[ic + bi] << (bi * 8)
+            env[dst] = ez
+            c_env[dst] = ec
+            continue
+
         m = RET_RE.match(ln)
         if m:
             ws, tok = m.groups()
@@ -1709,7 +2057,19 @@ def parse_opt_ir_metrics_and_z3(
     z3_nodes = 0
     z3_status = "skipped"
     z3_ms = 0.0
+    lifted_simba_4pt: str | None = None
     if opt_parity_ok and ret_expr is not None:
+        # Section 15: 4-point (0 / -1) SiMBA linear-MBA recovery probe on the lifted whole-function expression
+        if len(z3_args) in (1, 2):
+            try:
+                def _eval_lifted_z3(pt: tuple[int, ...]) -> int:
+                    subs = [(z3_args[i], z3.BitVecVal(pt[i] & MASK64, 64)) for i in range(len(z3_args))]
+                    v = z3.simplify(z3.substitute(ret_expr, *subs))
+                    return v.as_long() & MASK64 if z3.is_bv_value(v) else -1
+
+                lifted_simba_4pt = simba_4pt_linear_probe(_eval_lifted_z3, len(z3_args), 64)
+            except Exception:
+                lifted_simba_4pt = None
         # Count unique AST nodes on simplified Z3 expression (bounded)
         try:
             simp = z3.simplify(ret_expr)
@@ -1745,6 +2105,8 @@ def parse_opt_ir_metrics_and_z3(
         "opt_semantic_parity": opt_parity_ok,
         "exposed_secrets": exposed_secrets,
         "exposed_secret_count": len(exposed_secrets),
+        "lifted_simba_4pt_recovered": lifted_simba_4pt is not None,
+        "lifted_simba_4pt_kind": lifted_simba_4pt,
         "z3_ast_nodes": z3_nodes,
         "z3_solve_status": z3_status,
         "z3_solve_ms": round(z3_ms, 2),
@@ -1771,6 +2133,7 @@ def probe_handler_synthesis(
 
     low_arity_pure = 0
     synthesized = 0
+    simba_4pt_recovered = 0
     synth_ops: collections.Counter[str] = collections.Counter()
 
     rng_state = 0x9E37_79B9_7F4A_7C15
@@ -1900,6 +2263,22 @@ def probe_handler_synthesis(
                 if all(fn(s[0][r0], s[0][r1]) == s[1] for s in samples):
                     matched_tpl = name
                     break
+        if matched_tpl is None:
+            # Section 15: 4-point (0 / -1) SiMBA / MBA-Blast linear-MBA recovery on handler DAG!
+            def _eval_h(pt: tuple[int, ...]) -> int:
+                return eval_dag({live_list[i]: pt[i] for i in range(len(live_list))})
+
+            verify_pts = [(tuple(s[0][r] for r in live_list), s[1]) for s in samples]
+            simba_hit = simba_4pt_linear_probe(_eval_h, len(live_list), 64, verify_points=verify_pts)
+            if simba_hit is None:
+                verify_pts_32 = [(tuple(s[0][r] & 0xFFFF_FFFF for r in live_list), s[1] & 0xFFFF_FFFF) for s in samples]
+                simba_hit = simba_4pt_linear_probe(
+                    lambda pt: _eval_h(pt) & 0xFFFF_FFFF, len(live_list), 32, verify_points=verify_pts_32
+                )
+            if simba_hit is not None:
+                matched_tpl = simba_hit
+                simba_4pt_recovered += 1
+
         if matched_tpl:
             synthesized += 1
             synth_ops[matched_tpl] += 1
@@ -1909,6 +2288,7 @@ def probe_handler_synthesis(
         "unique_handlers_traced": len(by_entry),
         "low_arity_pure_handlers": low_arity_pure,
         "synthesized_handlers": synthesized,
+        "simba_4pt_handlers": simba_4pt_recovered,
         "handler_synthesis_rate_pct": rate,
         "synthesized_templates": dict(synth_ops),
     }
@@ -2124,9 +2504,42 @@ def evaluate_profile(
             if tr["ret"] != exp:
                 raise RuntimeError(f"{profile_name}/{tname} oracle mismatch: got {tr['ret']:#x} != plain {exp:#x}")
 
-        lifted = lift_trace_to_vtil_ssa(elf, tr["trace"], spec["args"], verify_every_step=True)
+        # Mode A (Sections 6-12): Classic value-only VTIL/backward slice (rodata reads = constants)
+        lifted_vo = lift_trace_to_vtil_ssa(
+            elf, tr["trace"], spec["args"], verify_every_step=True, symbolic_rodata_tables=False
+        )
+        vo_g: SSAGraph = lifted_vo["graph"]
+        vo_root = lifted_vo["ret_root"]
+        _vo_bwd_nodes, vo_bwd_steps, vo_live_args = vo_g.backward_slice(vo_root)
+
+        # Empirical input-reachability check (Section 12/15 frontier oracle):
+        # perturb each input argument in Unicorn to see which args genuinely affect the output.
+        empirically_live_args: list[int] = []
+        for ai in range(len(spec["args"])):
+            for delta in (1, 0x0101_0101, 0x1000_0001):
+                pargs = list(spec["args"])
+                pargs[ai] = (pargs[ai] ^ delta) & MASK64
+                ptr = execute_and_trace(elf, fn_addr, pargs, max_steps=max(200_000, tr["steps"] * 4))
+                if not ptr["trapped"] and ptr["ret"] != tr["ret"]:
+                    empirically_live_args.append(ai)
+                    break
+        # Mode B (Section 12 "Way out one: let addresses be data"):
+        # If address-mediated .rodata table loads occur, re-lift keeping bounded .rodata table loads
+        # symbolic so `opt -O3`, Z3, and fwd∩bwd slicing are evaluated against the upgraded attacker!
+        if lifted_vo["ro_table_loads"]:
+            lifted = lift_trace_to_vtil_ssa(
+                elf, tr["trace"], spec["args"], verify_every_step=True, symbolic_rodata_tables=True
+            )
+        else:
+            lifted = lifted_vo
         g: SSAGraph = lifted["graph"]
         ret_root = lifted["ret_root"]
+
+        # Section 12 frontier alarm: inputs that are data-live through address-mediated .rodata
+        # tables (Mode B) and empirically live, yet vanish from classic value-only slicing (Mode A).
+        _sym_nodes_pre, _sym_steps_pre, sym_live_args_pre = g.backward_slice(ret_root)
+        value_only_lost_args = sorted((set(sym_live_args_pre) & set(empirically_live_args)) - set(vo_live_args))
+        value_only_frontier_blind = bool(value_only_lost_args)
 
         # Attack 1: VMHunt / VTIL Landmarks
         raw_insns = tr["steps"]
@@ -2163,9 +2576,12 @@ def evaluate_profile(
             solve_timeout_ms=solve_timeout_ms,
         )
 
-        # Attack 3: Backward Taint Slicing
+        # Attack 3: Backward Taint Slicing + Section 15 Forward∩Backward Input Slice
         slice_nodes, slice_steps, live_args = g.backward_slice(ret_root)
+        fwd_bwd_nodes, fwd_bwd_steps, _ = g.forward_backward_slice(ret_root)
         taint_pct = round(100.0 * len(slice_steps) / raw_insns, 1) if raw_insns else 0.0
+        fwd_bwd_pct = round(100.0 * len(fwd_bwd_steps) / raw_insns, 1) if raw_insns else 0.0
+        vo_slice_pct = round(100.0 * len(vo_bwd_steps) / raw_insns, 1) if raw_insns else 0.0
 
         # Attack 4b: Concolic Branch-Flip Resilience
         flip_res = probe_branch_flip_resilience(elf, fn_addr, spec, tr, lifted["tainted_cond_branches"])
@@ -2195,10 +2611,22 @@ def evaluate_profile(
             "opt_semantic_parity": opt_z3["opt_semantic_parity"],
             "exposed_secret_count": opt_z3["exposed_secret_count"],
             "exposed_secrets": opt_z3["exposed_secrets"],
+            "lifted_simba_4pt_recovered": opt_z3["lifted_simba_4pt_recovered"],
+            "lifted_simba_4pt_kind": opt_z3["lifted_simba_4pt_kind"],
             "taint_slice_trace_insns": len(slice_steps),
             "taint_slice_pct": taint_pct,
             "taint_slice_ssa_nodes": len(slice_nodes),
+            "fwd_bwd_slice_trace_insns": len(fwd_bwd_steps),
+            "fwd_bwd_slice_pct": fwd_bwd_pct,
+            "fwd_bwd_slice_ssa_nodes": len(fwd_bwd_nodes),
             "live_input_args": sorted(live_args),
+            "empirically_live_args": empirically_live_args,
+            "value_only_live_args": sorted(vo_live_args),
+            "value_only_lost_input_args": value_only_lost_args,
+            "value_only_frontier_blind": value_only_frontier_blind,
+            "value_only_slice_pct": vo_slice_pct,
+            "address_mediated_rodata_loads": len(lifted_vo["ro_table_loads"]),
+            "symbolic_rodata_table_loads": lifted["symbolic_rodata_table_loads"],
             "z3_ast_nodes": opt_z3["z3_ast_nodes"],
             "z3_solve_status": opt_z3["z3_solve_status"],
             "z3_solve_ms": opt_z3["z3_solve_ms"],
@@ -2227,18 +2655,22 @@ def default_profiles(seed: int) -> list[tuple[str, list[str], bool]]:
 def print_summary(report: dict[str, Any]) -> None:
     print(
         f"{'Profile':14s} {'Target':15s} {'Raw':>6s} {'PostO3':>6s} {'vsPln':>6s} "
-        f"{'TopBR%':>6s} {'BLs':>5s} {'Tnt%':>5s} {'Sec':>3s} {'Z3Nodes':>7s} "
-        f"{'Z3':>7s} {'Flip%':>5s} {'Syn':>5s}"
+        f"{'TopBR%':>6s} {'BLs':>5s} {'FwBw%':>5s} {'VOBl':>4s} {'Sec':>3s} {'Z3Nodes':>7s} "
+        f"{'Z3':>7s} {'Flip%':>5s} {'Syn':>5s} {'Smb':>3s}"
     )
-    print("-" * 105)
+    print("-" * 121)
     for prof_name, pdata in report["profiles"].items():
         for tname, t in pdata["targets"].items():
             syn = f"{t['synthesized_handlers']}/{t['low_arity_pure_handlers']}"
+            vobl = "BLND" if t.get("value_only_frontier_blind") else "ok"
+            smb = t.get("simba_4pt_handlers", 0)
             print(
                 f"{prof_name:14s} {tname:15s} {t['raw_trace_insns']:6d} {t['post_vtil_opt_insns']:6d} "
                 f"{t['post_vtil_vs_plain']:5.1f}x {t['top_br_share_pct']:5.1f}% {t['internal_bl_execs']:5d} "
-                f"{t['taint_slice_pct']:4.1f}% {t['exposed_secret_count']:3d} {t['z3_ast_nodes']:7d} "
-                f"{t['z3_solve_status']:>7s} {t['branch_flip_resilience_pct']:4.1f}% {syn:>5s}"
+                f"{t.get('fwd_bwd_slice_pct', t['taint_slice_pct']):4.1f}% {vobl:>4s} "
+                f"{t['exposed_secret_count']:3d} {t['z3_ast_nodes']:7d} "
+                f"{t['z3_solve_status']:>7s} {t['branch_flip_resilience_pct']:4.1f}% "
+                f"{syn:>5s} {smb:3d}"
             )
 
 

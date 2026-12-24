@@ -58,6 +58,69 @@ class TraceDevirtUnitTests(unittest.TestCase):
         self.assertEqual(steps, {0, 1, 2, 3})
         self.assertGreaterEqual(len(nodes), 5)
 
+    def test_fwd_bwd_slice_strips_pure_key_history(self):
+        g = self.etd.SSAGraph(1, [0x1234])
+        a = g.arg_ids[0]
+        # Pure rolling-key computation unrelated to any input arg (steps 10..12)
+        k = g.const(64, 0xCAFE, 10)
+        k = g._add("xor", 64, (k, g.const(64, 0xBABE, 11)), 0xCAFE ^ 0xBABE, 11)
+        k = g._add("mul", 64, (k, g.const(64, 0x1337, 12)), ((0xCAFE ^ 0xBABE) * 0x1337) & self.etd.MASK64, 12)
+        out = g.binop("xor", a, k, 20)
+        _bwd_n, bwd_steps, _ = g.backward_slice(out)
+        _fb_n, fb_steps, live = g.forward_backward_slice(out)
+        self.assertEqual(live, {0})
+        self.assertIn(11, bwd_steps)
+        self.assertIn(12, bwd_steps)
+        self.assertEqual(fb_steps, {20})
+
+    def test_rodata_tbl_load_ir_and_z3_parity(self):
+        tbl_a = bytes((i * 73 + 19) & 0xFF for i in range(256))
+        tbl_b = bytes(i ^ tbl_a[i] for i in range(256))
+        g = self.etd.SSAGraph(1, [0x5A])
+        a = g.arg_ids[0]
+        idx = g.binop("and", a, g.const(64, 0xFF, 0), 0)
+        la = g.zext(g.tbl_load(0x420000, idx, tbl_a, 1, tbl_a[0x5A], 1), 64, 1)
+        lb = g.zext(g.tbl_load(0x420100, idx, tbl_b, 1, tbl_b[0x5A], 2), 64, 2)
+        out = g.binop("xor", la, lb, 3)
+        ir, _ = g.to_llvm_ir(out)
+        self.assertIn("@.ro_tbl_420000_256", ir)
+        self.assertIn("@.ro_tbl_420100_256", ir)
+        res = self.etd.parse_opt_ir_metrics_and_z3(ir, [0x5A], 0x5A, [], solve_timeout_ms=2000)
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["z3_solve_status"], "sat")
+        # LLVM c-string double-backslash literal (\\ -> 0x5C, not hex escape)
+        self.assertEqual(self.etd._decode_llvm_c_string(r"\\A0\00\5C"), b"\\A0\x00\\")
+
+    def test_simba_4pt_linear_probe_and_top_bit_flip_secret_scan(self):
+        M = self.etd.MASK64
+        # Linear MBA: 5*(x ^ y) + 7*(x & y) - 2*(x | y) + 11 (must be caught by 4-pt SiMBA!)
+        lin_hit = self.etd.simba_4pt_linear_probe(
+            lambda pt: (5 * (pt[0] ^ pt[1]) + 7 * (pt[0] & pt[1]) - 2 * (pt[0] | pt[1]) + 11) & M,
+            2,
+            64,
+        )
+        self.assertEqual(lin_hit, "simba_4pt_linear_2v_i64")
+        # Nonlinear MBA: (x * y) ^ (x + 0x9e3779b9) (must resist 4-pt linear SiMBA!)
+        nl_hit = self.etd.simba_4pt_linear_probe(
+            lambda pt: (((pt[0] * pt[1]) & M) ^ ((pt[0] + 0x9E3779B9) & M)) & M,
+            2,
+            64,
+        )
+        self.assertIsNone(nl_hit)
+        # Top-bit-flip and negation equivalences in constant scan
+        sec = 0x9E37_79B9_7F4A_7C15
+        flipped_neg = ((-sec) ^ (1 << 63)) & M
+        ir = f"""
+define i64 @vtil_lifted(i64 %arg0) {{
+entry:
+  %v = add i64 %arg0, {flipped_neg}
+  ret i64 %v
+}}
+"""
+        res = self.etd.parse_opt_ir_metrics_and_z3(ir, [1], (1 + flipped_neg) & M, [sec], solve_timeout_ms=2000)
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["exposed_secret_count"], 1)
+
     def test_default_profiles_and_targets_schema(self):
         profs = self.etd.default_profiles(42)
         names = [p[0] for p in profs]
