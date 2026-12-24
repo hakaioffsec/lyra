@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Hakai Offensive Security.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for scripts/eval_trace_devirt.py."""
+
+import importlib.util
+import unittest
+
+HAS_DEPS = (
+    importlib.util.find_spec("unicorn") is not None
+    and importlib.util.find_spec("z3") is not None
+)
+
+
+@unittest.skipUnless(HAS_DEPS, "unicorn and z3 required for trace-devirt tests")
+class TraceDevirtUnitTests(unittest.TestCase):
+    def setUp(self):
+        import eval_trace_devirt as etd
+
+        self.etd = etd
+
+    def test_decode_bitmask_imm_common_aarch64_masks(self):
+        # tst w10, #1 -> n=0, imms=0, immr=0, 32-bit
+        self.assertEqual(self.etd.decode_bitmask_imm(0, 0, 0, 32), 1)
+        # orr x12, x12, #1 -> n=1, imms=0, immr=0, 64-bit
+        self.assertEqual(self.etd.decode_bitmask_imm(1, 0, 0, 64), 1)
+        # and x0, x0, #0xff -> n=1, imms=7, immr=0, 64-bit
+        self.assertEqual(self.etd.decode_bitmask_imm(1, 7, 0, 64), 0xFF)
+        # and x0, x0, #0xffffffff -> n=1, imms=31, immr=0, 64-bit
+        self.assertEqual(self.etd.decode_bitmask_imm(1, 31, 0, 64), 0xFFFF_FFFF)
+
+    def test_ssa_graph_llvm_ir_and_z3_roundtrip_parity(self):
+        g = self.etd.SSAGraph(2, [0x1122334455667788, 0x0102030405060708])
+        a, b = g.arg_ids
+        secret = 0x9E37_79B9_7F4A_7C15
+        x = g.binop("xor", a, g.const(64, secret, 0), 0)
+        y = g.ror(g.binop("add", x, b, 1), g.const(64, 13, 2), 2)
+        out = g.binop("mul", y, g.const(64, 0xBF58_476D_1CE4_E5B9, 3), 3)
+
+        ir, insns = g.to_llvm_ir(out)
+        self.assertGreater(insns, 0)
+        self.assertIn("define i64 @vtil_lifted", ir)
+
+        res = self.etd.parse_opt_ir_metrics_and_z3(
+            ir,
+            [0x1122334455667788, 0x0102030405060708],
+            g.val(out),
+            [secret, 0xBF58_476D_1CE4_E5B9],
+            solve_timeout_ms=2000,
+        )
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["exposed_secret_count"], 2)
+        self.assertGreater(res["z3_ast_nodes"], 0)
+        self.assertEqual(res["z3_solve_status"], "sat")
+
+        nodes, steps, live_args = g.backward_slice(out)
+        self.assertEqual(live_args, {0, 1})
+        self.assertEqual(steps, {0, 1, 2, 3})
+        self.assertGreaterEqual(len(nodes), 5)
+
+    def test_fwd_bwd_slice_strips_pure_key_history(self):
+        g = self.etd.SSAGraph(1, [0x1234])
+        a = g.arg_ids[0]
+        # Pure rolling-key computation unrelated to any input arg (steps 10..12)
+        k = g.const(64, 0xCAFE, 10)
+        k = g._add("xor", 64, (k, g.const(64, 0xBABE, 11)), 0xCAFE ^ 0xBABE, 11)
+        k = g._add("mul", 64, (k, g.const(64, 0x1337, 12)), ((0xCAFE ^ 0xBABE) * 0x1337) & self.etd.MASK64, 12)
+        out = g.binop("xor", a, k, 20)
+        _bwd_n, bwd_steps, _ = g.backward_slice(out)
+        _fb_n, fb_steps, live = g.forward_backward_slice(out)
+        self.assertEqual(live, {0})
+        self.assertIn(11, bwd_steps)
+        self.assertIn(12, bwd_steps)
+        self.assertEqual(fb_steps, {20})
+
+    def test_rodata_tbl_load_ir_and_z3_parity(self):
+        tbl_a = bytes((i * 73 + 19) & 0xFF for i in range(256))
+        tbl_b = bytes(i ^ tbl_a[i] for i in range(256))
+        g = self.etd.SSAGraph(1, [0x5A])
+        a = g.arg_ids[0]
+        idx = g.binop("and", a, g.const(64, 0xFF, 0), 0)
+        la = g.zext(g.tbl_load(0x420000, idx, tbl_a, 1, tbl_a[0x5A], 1), 64, 1)
+        lb = g.zext(g.tbl_load(0x420100, idx, tbl_b, 1, tbl_b[0x5A], 2), 64, 2)
+        out = g.binop("xor", la, lb, 3)
+        ir, _ = g.to_llvm_ir(out)
+        self.assertIn("@.ro_tbl_420000_256", ir)
+        self.assertIn("@.ro_tbl_420100_256", ir)
+        res = self.etd.parse_opt_ir_metrics_and_z3(ir, [0x5A], 0x5A, [], solve_timeout_ms=2000)
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["z3_solve_status"], "sat")
+        # LLVM c-string double-backslash literal (\\ -> 0x5C, not hex escape)
+        self.assertEqual(self.etd._decode_llvm_c_string(r"\\A0\00\5C"), b"\\A0\x00\\")
+
+    def test_simba_4pt_linear_probe_and_top_bit_flip_secret_scan(self):
+        M = self.etd.MASK64
+        # Linear MBA: 5*(x ^ y) + 7*(x & y) - 2*(x | y) + 11 (must be caught by 4-pt SiMBA!)
+        lin_hit = self.etd.simba_4pt_linear_probe(
+            lambda pt: (5 * (pt[0] ^ pt[1]) + 7 * (pt[0] & pt[1]) - 2 * (pt[0] | pt[1]) + 11) & M,
+            2,
+            64,
+        )
+        self.assertEqual(lin_hit, "simba_4pt_linear_2v_i64")
+        # Nonlinear MBA: (x * y) ^ (x + 0x9e3779b9) (must resist 4-pt linear SiMBA!)
+        nl_hit = self.etd.simba_4pt_linear_probe(
+            lambda pt: (((pt[0] * pt[1]) & M) ^ ((pt[0] + 0x9E3779B9) & M)) & M,
+            2,
+            64,
+        )
+        self.assertIsNone(nl_hit)
+        # Top-bit-flip and negation equivalences in constant scan
+        sec = 0x9E37_79B9_7F4A_7C15
+        flipped_neg = ((-sec) ^ (1 << 63)) & M
+        ir = f"""
+define i64 @vtil_lifted(i64 %arg0) {{
+entry:
+  %v = add i64 %arg0, {flipped_neg}
+  ret i64 %v
+}}
+"""
+        res = self.etd.parse_opt_ir_metrics_and_z3(ir, [1], (1 + flipped_neg) & M, [sec], solve_timeout_ms=2000)
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["exposed_secret_count"], 1)
+
+    def test_default_profiles_and_targets_schema(self):
+        profs = self.etd.default_profiles(42)
+        names = [p[0] for p in profs]
+        self.assertEqual(names, ["plain", "vm-basic", "vm-hardened"])
+        self.assertEqual(
+            [s["name"] for s in self.etd.TARGET_SPECS],
+            ["td_arx_mix", "td_tier_policy", "td_state_crc", "td_auth_gate"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,6 +24,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 16384;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
@@ -67,6 +68,8 @@ struct VirtualizationStats {
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
+    threaded_dispatch_sites: u64,
+    dark_bound_branches: u64,
 }
 
 #[repr(C)]
@@ -93,6 +96,7 @@ unsafe extern "C" {
         enable_keyed_bytecode: u32,
         enable_handler_nonlinear: u32,
         enable_opaque_dispatch: u32,
+        enable_threaded_dispatch: u32,
         max_functions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
@@ -301,6 +305,8 @@ struct Stats {
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
+    threaded_dispatch_sites: u64,
+    dark_bound_branches: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,6 +318,7 @@ pub fn apply<'ctx>(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
 ) -> Result<()> {
@@ -323,6 +330,7 @@ pub fn apply<'ctx>(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        threaded_dispatch,
         skip_loops,
         max_functions,
         &HashSet::new(),
@@ -343,6 +351,7 @@ pub(crate) fn apply_with_forced<'ctx>(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
@@ -368,6 +377,7 @@ pub(crate) fn apply_with_forced<'ctx>(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        threaded_dispatch,
         skip_loops,
         max_functions,
         forced_vm,
@@ -387,7 +397,7 @@ pub(crate) fn apply_with_forced<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -397,6 +407,7 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
+                stats.threaded_dispatch_sites, stats.dark_bound_branches,
                 stats.skipped_loop_functions,
                 coverage::json_string_array(&transformed_names),
             ),
@@ -758,6 +769,7 @@ fn transform_with_budget(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        false,
         skip_loops,
         max_functions,
         &HashSet::new(),
@@ -775,6 +787,7 @@ fn transform_with_budget_and_forced(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
@@ -889,6 +902,7 @@ fn transform_with_budget_and_forced(
                     u32::from(keyed_bytecode),
                     u32::from(handler_nonlinear),
                     u32::from(opaque_dispatch),
+                    u32::from(threaded_dispatch),
                     max_functions as u32,
                     &mut stats,
                 )
@@ -931,7 +945,9 @@ fn transform_with_budget_and_forced(
                 } else {
                     stats.bytecode_records
                 };
-                let max_added_instructions = if opaque_dispatch {
+                let max_added_instructions = if threaded_dispatch {
+                    MAX_ADDED_INSTRUCTIONS_THREADED
+                } else if opaque_dispatch {
                     MAX_ADDED_INSTRUCTIONS_OPAQUE
                 } else {
                     MAX_ADDED_INSTRUCTIONS
@@ -1031,6 +1047,8 @@ fn transform_with_budget_and_forced(
                 total.blinded_vm_constants += stats.blinded_vm_constants;
                 total.nonlinear_diversified_handlers += stats.nonlinear_diversified_handlers;
                 total.opaque_dispatch_functions += stats.opaque_dispatch_functions;
+                total.threaded_dispatch_sites += stats.threaded_dispatch_sites;
+                total.dark_bound_branches += stats.dark_bound_branches;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -1487,6 +1505,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -2411,21 +2430,23 @@ mod tests {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
             unsafe {
-                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 4, &mut stats)
+                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 4, &mut stats)
             },
             -1
         );
         let context = Context::create();
         let module = parse(&context, &candidate("candidate", "", ""));
         let before = module.print_to_string();
-        for (si, hd, kb, nl, od, mf) in [
-            (2, 0, 0, 0, 0, 4),
-            (0, 2, 0, 0, 0, 4),
-            (0, 0, 2, 0, 0, 4),
-            (0, 0, 0, 1, 0, 4),
-            (0, 0, 0, 0, 1, 4),
-            (0, 0, 0, 0, 0, 0),
-            (0, 0, 0, 0, 0, 17),
+        for (si, hd, kb, nl, od, td, mf) in [
+            (2, 0, 0, 0, 0, 0, 4),
+            (0, 2, 0, 0, 0, 0, 4),
+            (0, 0, 2, 0, 0, 0, 4),
+            (0, 0, 0, 1, 0, 0, 4),
+            (0, 0, 0, 0, 1, 0, 4),
+            (0, 0, 1, 0, 0, 1, 4),
+            (0, 0, 1, 0, 1, 2, 4),
+            (0, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 17),
         ] {
             assert_eq!(
                 unsafe {
@@ -2437,6 +2458,7 @@ mod tests {
                         kb,
                         nl,
                         od,
+                        td,
                         mf,
                         &mut stats,
                     )
@@ -3487,6 +3509,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         0,
@@ -13925,6 +13948,7 @@ join:
             true,
             true,
             false,
+            false,
             2,
             &HashSet::new(),
             None,
@@ -13940,5 +13964,429 @@ join:
         assert_eq!(counts.skip_reasons.get("growth_budget"), None);
         assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
         assert_eq!(counts.skip_reasons.get("block_budget"), Some(&1));
+    }
+
+    #[test]
+    fn tier69_threaded_dispatch_eliminates_central_hub_and_shared_vreg_helpers() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+            define i64 @threaded_mix(i64 noundef %a, i64 noundef %b) {
+            entry:
+                %c = icmp eq i64 %b, 0
+                br i1 %c, label %zero, label %loop
+            zero:
+                %z = xor i64 %a, 305419896
+                ret i64 %z
+            loop:
+                %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+                %acc = phi i64 [ %a, %entry ], [ %acc_next, %loop ]
+                %m = mul i64 %acc, 65537
+                %x = xor i64 %m, %b
+                %acc_next = add i64 %x, %i
+                %inext = add i64 %i, 1
+                %done = icmp eq i64 %inext, %b
+                br i1 %done, label %exit, label %loop
+            exit:
+                ret i64 %acc_next
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        obf.verify().unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(
+            stats.threaded_dispatch_sites >= 2,
+            "expected multiple direct-threaded indirectbr sites, got {}",
+            stats.threaded_dispatch_sites
+        );
+        let fn_ir = obf
+            .get_function("threaded_mix")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.matches("indirectbr ptr ").count() >= 3,
+            "expected entry + threaded handler indirectbrs:\n{fn_ir}"
+        );
+        // Small/medium threaded VM functions must inline VReg read/write/a2b
+        // rather than calling shared trace-landmark helpers.
+        assert!(
+            !fn_ir.contains("@__lyra_vm_read_")
+                && !fn_ir.contains("@__lyra_vm_write_")
+                && !fn_ir.contains("@__lyra_vm_a2b_"),
+            "unexpected shared VReg helper call in threaded VM function:\n{fn_ir}"
+        );
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            let p = plain_eng.get_function::<FnTy>("threaded_mix").unwrap();
+            let o = obf_eng.get_function::<FnTy>("threaded_mix").unwrap();
+            for &(a, b) in &[(0, 0), (7, 0), (1, 1), (42, 5), (-99, 12), (0x12345678, 3)] {
+                assert_eq!(o.call(a, b), p.call(a, b), "a={a} b={b}");
+            }
+        }
+
+        // Cross-target object lowering across Linux x86-64, AArch64, and Windows MSVC.
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_budget_and_forced(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "{triple_str}");
+            assert!(st.threaded_dispatch_sites >= 2, "{triple_str}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier70_cross_share_mul_and_mixed_domain_xor_preserve_semantics_and_hide_constants() {
+        let ir = r#"
+            define i64 @cipher_round(i64 noundef %x, i64 noundef %y) {
+            entry:
+                %a = xor i64 %x, -7046029254386353131
+                %b = add i64 %y, -4658895280553007687
+                %m = mul i64 %a, -7723592293110705685
+                %c = xor i64 %m, %b
+                %d = xor i64 %c, 2685821657736338717
+                %e = mul i64 %d, -4658895280553007687
+                %out = xor i64 %e, %a
+                ret i64 %out
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+        let fn_ir = obf
+            .get_function("cipher_round")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let mod_ir = obf.print_to_string().to_string();
+        assert!(
+            fn_ir.contains("vm.mxa.u")
+                && fn_ir.contains("vm.msk.nl")
+                && mod_ir.contains(".lyra.vm.splita")
+                && mod_ir.contains(".lyra.vm.splitb"),
+            "expected mixed-domain masked xor, nonlinear MaskState, and SplitA/SplitB ingestion tables:\n{fn_ir}"
+        );
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            let p = plain_eng.get_function::<FnTy>("cipher_round").unwrap();
+            let o = obf_eng.get_function::<FnTy>("cipher_round").unwrap();
+            for &(x, y) in &[
+                (0, 0),
+                (1, -1),
+                (0x1234_5678_9abc_def0_u64 as i64, 0x0fed_cba9_8765_4321),
+                (i64::MIN, i64::MAX),
+                (-42, 1337),
+            ] {
+                assert_eq!(o.call(x, y), p.call(x, y), "x={x:#x} y={y:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn tier71_dark_branch_key_binding_and_invalid_slot_trap_preserve_semantics() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @auth_diamond(i64 noundef %tok, i64 noundef %nonce) noinline {
+entry:
+  %h0 = xor i64 %tok, 4794697086780616226
+  %h1 = mul i64 %h0, -7046029254386353131
+  %eq = icmp eq i64 %h1, 5733577826762452501
+  br i1 %eq, label %grant, label %deny
+
+grant:
+  %g0 = xor i64 %tok, %nonce
+  %g1 = or i64 %g0, 1152921504606846976
+  br label %join
+
+deny:
+  %d0 = xor i64 %h1, %nonce
+  %d1 = or i64 %d0, -4985484787499139072
+  br label %join
+
+join:
+  %res = phi i64 [ %g1, %grant ], [ %d1, %deny ]
+  ret i64 %res
+}
+
+define i64 @auth_and_sw(i64 noundef %tok, i64 noundef %code) noinline {
+entry:
+  %h0 = xor i64 %tok, 4794697086780616226
+  %h1 = mul i64 %h0, -7046029254386353131
+  %eq = icmp eq i64 %h1, 5733577826762452501
+  br i1 %eq, label %grant, label %deny
+
+grant:
+  %g0 = xor i64 %tok, 7046029254386353131
+  %g1 = or i64 %g0, 1152921504606846976
+  ret i64 %g1
+
+deny:
+  switch i64 %code, label %fallback [
+    i64 1518082531, label %sw1
+    i64 2118234633, label %sw2
+  ]
+
+sw1:
+  %s1 = add i64 %tok, 1250
+  ret i64 %s1
+
+sw2:
+  %s2 = xor i64 %tok, 9901
+  ret i64 %s2
+
+fallback:
+  %lt = icmp ult i64 %tok, 10000
+  br i1 %lt, label %small, label %big
+
+small:
+  %sm = mul i64 %tok, 1125
+  ret i64 %sm
+
+big:
+  %bg = add i64 %tok, 990
+  ret i64 %bg
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        util::set_native_test_target(&obf);
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut rng,
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            DEFAULT_MAX_FUNCTIONS,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(
+            stats.dark_bound_branches >= 3,
+            "expected dark-bound PF select + PF branch + switch/general branches, got {}",
+            stats.dark_bound_branches
+        );
+        let fn_ir = obf
+            .get_function("auth_and_sw")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let dia_ir = obf
+            .get_function("auth_diamond")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.contains("vm.dk.out")
+                && fn_ir.contains("vm.th.pcok")
+                && fn_ir.contains("vm.th.sslot")
+                && dia_ir.contains("vm.dk.sel.tv"),
+            "expected dark-branch & dark-select one-way key binding and InvalidSlot clamping:\n{fn_ir}\n{dia_ir}"
+        );
+        obf.verify().unwrap();
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let plain_fn = unsafe {
+            plain_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_and_sw")
+                .unwrap()
+        };
+        let obf_fn = unsafe {
+            obf_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_and_sw")
+                .unwrap()
+        };
+        // Exact preimage for `(tok ^ 0x428a2f98d728ae22) * -7046029254386353131 == 5733577826762452501`
+        let mut inv = 1u64;
+        let m = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(m.wrapping_mul(inv)));
+        }
+        let valid_tok = 5733577826762452501u64.wrapping_mul(inv) ^ 4794697086780616226u64;
+        assert_eq!(
+            (valid_tok ^ 4794697086780616226u64).wrapping_mul(m),
+            5733577826762452501u64
+        );
+        for &(tok, code) in &[
+            (valid_tok, 0u64),
+            (valid_tok, 1518082531u64),
+            (0u64, 1518082531u64),
+            (42u64, 2118234633u64),
+            (500u64, 999u64),
+            (50_000u64, 999u64),
+            (u64::MAX, 0u64),
+        ] {
+            let p = unsafe { plain_fn.call(tok, code) };
+            let o = unsafe { obf_fn.call(tok, code) };
+            assert_eq!(o, p, "auth_and_sw({tok:#x}, {code:#x}) mismatch");
+        }
+        let plain_dia = unsafe {
+            plain_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_diamond")
+                .unwrap()
+        };
+        let obf_dia = unsafe {
+            obf_eng
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("auth_diamond")
+                .unwrap()
+        };
+        for &(tok, nonce) in &[
+            (valid_tok, 0x1122_3344_5566_7788u64),
+            (valid_tok, 0u64),
+            (0u64, 0x1122_3344_5566_7788u64),
+            (valid_tok ^ 1, 0xdead_beefu64),
+            (u64::MAX, 42u64),
+        ] {
+            let p = unsafe { plain_dia.call(tok, nonce) };
+            let o = unsafe { obf_dia.call(tok, nonce) };
+            assert_eq!(o, p, "auth_diamond({tok:#x}, {nonce:#x}) mismatch");
+        }
+        // Cross-target lowering verification (x86_64 ELF, AArch64 ELF, Windows MSVC COFF)
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m2 = parse(&ctx, ir);
+            let triple = TargetTriple::create(triple_str);
+            m2.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m2.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut rng2 = StdRng::seed_from_u64(42);
+            let st2 = transform_with_budget_and_forced(
+                &mut m2,
+                &mut rng2,
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                DEFAULT_MAX_FUNCTIONS,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st2.functions, 2);
+            assert!(st2.dark_bound_branches >= 3);
+            m2.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m2, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
     }
 }

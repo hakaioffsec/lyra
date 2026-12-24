@@ -156,6 +156,7 @@ impl Preset {
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
                 "vm-opaque-dispatch",
+                "vm-threaded-dispatch",
                 "function-clone",
                 "function-merge",
                 "function-merge-heterogeneous",
@@ -193,6 +194,7 @@ impl Preset {
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
                 "vm-opaque-dispatch",
+                "vm-threaded-dispatch",
                 "constant-blind",
                 "constant-blind-fp",
                 "constant-blind-icmp",
@@ -274,6 +276,9 @@ pub(crate) struct PassOptions {
     /// Shuffle VM bytecode layout and encode PCs/opcodes through barriered affine transforms; requires --vm-keyed-bytecode.
     #[arg(long)]
     pub(crate) vm_opaque_dispatch: bool,
+    /// Emit polymorphic direct-threaded handler tails and inline VReg access to remove central dispatcher/helper trace landmarks; requires --vm-opaque-dispatch.
+    #[arg(long)]
+    pub(crate) vm_threaded_dispatch: bool,
     /// Keep functions containing natural loops and their transitive in-loop callees native; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_skip_loops: bool,
@@ -434,6 +439,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_opaque_dispatch || self.vm_keyed_bytecode,
             "--vm-opaque-dispatch requires --vm-keyed-bytecode"
+        );
+        anyhow::ensure!(
+            !self.vm_threaded_dispatch || self.vm_opaque_dispatch,
+            "--vm-threaded-dispatch requires --vm-opaque-dispatch"
         );
         anyhow::ensure!(
             !self.vm_skip_loops || self.virtualize,
@@ -697,7 +706,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 40] {
+    fn switches(&self) -> [(bool, &'static str); 41] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -711,6 +720,7 @@ impl PassOptions {
             (self.vm_handler_nonlinear, "--vm-handler-nonlinear"),
             (self.vm_keyed_bytecode, "--vm-keyed-bytecode"),
             (self.vm_opaque_dispatch, "--vm-opaque-dispatch"),
+            (self.vm_threaded_dispatch, "--vm-threaded-dispatch"),
             (self.vm_skip_loops, "--vm-skip-loops"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
@@ -817,6 +827,7 @@ impl PassOptions {
             "vm-handler-nonlinear" => self.vm_handler_nonlinear = true,
             "vm-keyed-bytecode" => self.vm_keyed_bytecode = true,
             "vm-opaque-dispatch" => self.vm_opaque_dispatch = true,
+            "vm-threaded-dispatch" => self.vm_threaded_dispatch = true,
             "vm-skip-loops" => self.vm_skip_loops = true,
             "function-clone" => self.function_clone = true,
             "function-merge" => self.function_merge = true,
@@ -1225,6 +1236,7 @@ fn apply_single_layer_pipeline(
                 passes.vm_keyed_bytecode,
                 passes.vm_handler_nonlinear,
                 passes.vm_opaque_dispatch,
+                passes.vm_threaded_dispatch,
                 passes.vm_skip_loops,
                 passes.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
             )
@@ -1730,6 +1742,7 @@ fn apply_layered_pipeline(
                     p.vm_keyed_bytecode,
                     p.vm_handler_nonlinear,
                     p.vm_opaque_dispatch,
+                    p.vm_threaded_dispatch,
                     p.vm_skip_loops,
                     effective_max,
                     &layer_forced,

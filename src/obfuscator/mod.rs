@@ -89,6 +89,7 @@ impl<'ctx> Obfuscator<'ctx> {
         keyed_bytecode: bool,
         handler_nonlinear: bool,
         opaque_dispatch: bool,
+        threaded_dispatch: bool,
         skip_loops: bool,
         max_functions: usize,
     ) -> Result<()> {
@@ -100,6 +101,7 @@ impl<'ctx> Obfuscator<'ctx> {
             keyed_bytecode,
             handler_nonlinear,
             opaque_dispatch,
+            threaded_dispatch,
             skip_loops,
             max_functions,
         )?;
@@ -114,6 +116,7 @@ impl<'ctx> Obfuscator<'ctx> {
         keyed_bytecode: bool,
         handler_nonlinear: bool,
         opaque_dispatch: bool,
+        threaded_dispatch: bool,
         skip_loops: bool,
         max_functions: usize,
         forced_vm: &HashSet<LLVMValueRef>,
@@ -126,6 +129,7 @@ impl<'ctx> Obfuscator<'ctx> {
             keyed_bytecode,
             handler_nonlinear,
             opaque_dispatch,
+            threaded_dispatch,
             skip_loops,
             max_functions,
             forced_vm,

@@ -48,6 +48,7 @@ const VALID_PASSES: &[&str] = &[
     "vm-handler-nonlinear",
     "vm-keyed-bytecode",
     "vm-opaque-dispatch",
+    "vm-threaded-dispatch",
     "vm-skip-loops",
     "function-clone",
     "function-merge",

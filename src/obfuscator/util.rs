@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn function_policy_preserves_bodies_while_selected_neighbors_execute() {
         type Pass = for<'ctx> fn(&'ctx Context, &mut Module<'ctx>) -> anyhow::Result<()>;
-        let passes: [(&str, Pass); 19] = [
+        let passes: [(&str, Pass); 20] = [
             ("mba", mba::apply),
             ("advanced-mba", advanced_mba::apply),
             ("nonlinear-mba", nonlinear_mba::apply),
@@ -306,6 +306,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     virtualization::DEFAULT_MAX_FUNCTIONS,
                 )
             }),
@@ -314,6 +315,7 @@ mod tests {
                     context,
                     module,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -332,6 +334,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     virtualization::DEFAULT_MAX_FUNCTIONS,
                 )
             }),
@@ -345,6 +348,7 @@ mod tests {
                     true,
                     false,
                     false,
+                    false,
                     virtualization::DEFAULT_MAX_FUNCTIONS,
                 )
             }),
@@ -355,6 +359,7 @@ mod tests {
                     false,
                     false,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -371,6 +376,21 @@ mod tests {
                     false,
                     true,
                     false,
+                    false,
+                    virtualization::DEFAULT_MAX_FUNCTIONS,
+                )
+            }),
+            ("vm-threaded-dispatch", |context, module| {
+                virtualization::apply(
+                    context,
+                    module,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                    true,
+                    false,
                     virtualization::DEFAULT_MAX_FUNCTIONS,
                 )
             }),
@@ -383,6 +403,7 @@ mod tests {
                     true,
                     false,
                     true,
+                    false,
                     true,
                     virtualization::DEFAULT_MAX_FUNCTIONS,
                 )

@@ -321,7 +321,13 @@ fn run() -> Result<()> {
         });
     }
     if args.passes.virtualize {
-        passes.push(if args.passes.vm_opaque_dispatch {
+        passes.push(if args.passes.vm_threaded_dispatch {
+            if args.passes.vm_skip_loops {
+                "VM Virtualization (threaded dispatch, skip loops)"
+            } else {
+                "VM Virtualization (threaded dispatch)"
+            }
+        } else if args.passes.vm_opaque_dispatch {
             if args.passes.vm_skip_loops {
                 "VM Virtualization (opaque dispatch, skip loops)"
             } else {
@@ -1621,6 +1627,7 @@ mod tests {
             "--vm-handler-diversify",
             "--vm-keyed-bytecode",
             "--vm-opaque-dispatch",
+            "--vm-threaded-dispatch",
             "--vm-skip-loops",
             "--arg-encode",
             "--control-flow-flatten",
@@ -1652,6 +1659,7 @@ mod tests {
                 && parsed.vm_handler_diversify
                 && parsed.vm_keyed_bytecode
                 && parsed.vm_opaque_dispatch
+                && parsed.vm_threaded_dispatch
                 && parsed.vm_skip_loops
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
