@@ -4974,6 +4974,12 @@ establishes source-reuse clearance for external files.
     - Non-VM controls (`non-vm-mba-adv`, `non-vm-mba-nl`, `non-vm-full`): `0/18` multi-trace secrets and `lifted_simba_4pt_recovered = False`, but collapse to `1.1x–4.4x` post-`opt -O3` (`td_tier_policy` Z3 `sat`), `vo_blind = False`, and `auth_forgery_blocked = False` (`0%` flip resilience), confirming empirically why VM cross-share encoding + table transitions + dark-branch binding remain essential against white-box trace devirtualization.
   - *Verification:* `tier73_mid_exec_split_table_reencode_and_branchless_select_dual_check_preserve_semantics` (MCJIT exact parity), full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
 
+- **Shipped Tier 74 (Annotated Small-Constant & Narrow-Width Blinding + `lyra inspect` Small-Constant Visibility):**
+  - *Implementation (`src/annotations.rs`, `src/ir.rs`, `src/obfuscator/constant_blinding.rs`, `src/inspect.rs`, `docs/passes.md`):*
+    - Added zero-trace RAII `AnnotatedConstantBlindGuard` (`lyra.cb.annotated`) in `src/annotations.rs` / `src/ir.rs` so source-annotated functions enabling `--constant-blind` promote non-trivial small and narrow (`i8`/`i16`/`i32`/`i64`, excluding `0`/`1`/`-1`) literals into Tier-3 adaptive headroom (`TIER3_FUNCTION_LIMIT = 24`, sub-ranked strictly below genuine `>= 32`-bit high-entropy constants) while leaving unannotated presets byte-identical.
+    - Added additive `small_constants` (per-function) and `total_small_constants` (summary) fields to `lyra inspect --json` (`schema_version: 1`).
+  - *Verification:* `tier74_annotated_small_and_narrow_constants_get_tier3_priority_without_affecting_unannotated` (MCJIT exact parity), `tier74_annotated_constant_blind_promotes_small_and_narrow_literals_and_strips_marker`, `tier74_inspect_counts_small_and_narrow_constants_separately_from_tier3`, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

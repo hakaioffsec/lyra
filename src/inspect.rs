@@ -247,6 +247,7 @@ struct FunctionRow {
     info: InspectedFunction,
     eh_kind: &'static str,
     high_entropy_constants: usize,
+    small_constants: usize,
     estimated_vm_cost_tier: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_vm_text_kb: Option<u32>,
@@ -266,6 +267,7 @@ struct InspectSummary {
     itanium_eh_functions: usize,
     windows_msvc_eh_functions: usize,
     total_high_entropy_constants: usize,
+    total_small_constants: usize,
     no_obfuscate_functions: usize,
     annotated_functions: usize,
     advisories: usize,
@@ -371,6 +373,35 @@ fn count_high_entropy_constants(func: FunctionValue<'_>) -> usize {
                         if constant_blinding::literal_priority(width, bits, false).0 >= 3 {
                             count += 1;
                         }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn count_small_constants(func: FunctionValue<'_>) -> usize {
+    let mut count = 0usize;
+    for bb in func.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            if constant_blinding::is_assume_only_instruction(inst) {
+                continue;
+            }
+            let opcode = inst.get_opcode();
+            for idx in 0..inst.get_num_operands() {
+                if !constant_blinding::is_eligible_operand(opcode, idx) {
+                    continue;
+                }
+                let raw = unsafe { LLVMGetOperand(inst.as_value_ref(), idx) };
+                if raw.is_null() || unsafe { LLVMIsAConstantInt(raw).is_null() } {
+                    continue;
+                }
+                let literal = unsafe { IntValue::new(raw) };
+                let width = literal.get_type().get_bit_width();
+                if let Some(bits) = literal.get_zero_extended_constant() {
+                    if constant_blinding::is_nontrivial_small_or_narrow_literal(width, bits) {
+                        count += 1;
                     }
                 }
             }
@@ -831,6 +862,7 @@ fn build_multi_module_report(
         info: InspectedFunction,
         eh_kind: &'static str,
         high_entropy_constants: usize,
+        small_constants: usize,
         annotations: Vec<String>,
         forced_vm: bool,
     }
@@ -890,7 +922,10 @@ fn build_multi_module_report(
             .collect();
         for info in inspected {
             let (annotations, forced_vm) = ann_by_name.get(&info.name).cloned().unwrap_or_default();
-            let (eh_kind, high_entropy_constants) = match fn_by_name.get(&info.name).copied() {
+            let (eh_kind, high_entropy_constants, small_constants) = match fn_by_name
+                .get(&info.name)
+                .copied()
+            {
                 Some(func) => {
                     if let Some(global_name) = (info.loop_kind == LoopKind::None)
                         .then(|| detect_standalone_table_getter(&module, func))
@@ -935,9 +970,10 @@ fn build_multi_module_report(
                     (
                         classify_eh_kind(func, &info),
                         count_high_entropy_constants(func),
+                        count_small_constants(func),
                     )
                 }
-                None => (if info.has_eh { "itanium" } else { "none" }, 0),
+                None => (if info.has_eh { "itanium" } else { "none" }, 0, 0),
             };
             all_entries.push(EntryRecord {
                 mod_order,
@@ -945,6 +981,7 @@ fn build_multi_module_report(
                 info,
                 eh_kind,
                 high_entropy_constants,
+                small_constants,
                 annotations,
                 forced_vm,
             });
@@ -1022,6 +1059,7 @@ fn build_multi_module_report(
             .filter(|e| e.eh_kind == "windows-msvc")
             .count(),
         total_high_entropy_constants: all_entries.iter().map(|e| e.high_entropy_constants).sum(),
+        total_small_constants: all_entries.iter().map(|e| e.small_constants).sum(),
         no_obfuscate_functions: all_entries
             .iter()
             .filter(|e| e.info.has_no_obfuscate)
@@ -1044,6 +1082,7 @@ fn build_multi_module_report(
                 info: entry.info,
                 eh_kind: entry.eh_kind,
                 high_entropy_constants: entry.high_entropy_constants,
+                small_constants: entry.small_constants,
                 estimated_vm_cost_tier: cost_tier,
                 estimated_vm_text_kb: est_kb,
                 recommended_for_vm_override: rec,
@@ -3019,5 +3058,67 @@ entry:
             .map(|a| a.function.as_str())
             .collect();
         assert_eq!(indirect_advisories, vec!["run_unresolved_callback_loop"]);
+    }
+
+    #[test]
+    fn tier74_inspect_counts_small_and_narrow_constants_separately_from_tier3() {
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ir_path = dir.path().join("tier74_small_consts.ll");
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i32 @check_status(i32 %qty, i16 %code) noinline nounwind {
+entry:
+  %a = icmp eq i32 %qty, 1250
+  %b = icmp ult i32 %qty, 9
+  %c = icmp eq i16 %code, 400
+  %d = icmp eq i16 %code, 401
+  %e = icmp eq i32 %qty, 0
+  %f = icmp eq i32 %qty, 1
+  %g = icmp eq i32 %qty, -1
+  %za = zext i1 %a to i32
+  %zb = zext i1 %b to i32
+  %zc = zext i1 %c to i32
+  %zd = zext i1 %d to i32
+  %ze = zext i1 %e to i32
+  %zf = zext i1 %f to i32
+  %zg = zext i1 %g to i32
+  %s1 = add i32 %za, %zb
+  %s2 = add i32 %s1, %zc
+  %s3 = add i32 %s2, %zd
+  %s4 = add i32 %s3, %ze
+  %s5 = add i32 %s4, %zf
+  %s6 = add i32 %s5, %zg
+  ret i32 %s6
+}
+"#;
+        fs::write(&ir_path, ir).unwrap();
+        let report = build_multi_module_report(
+            "ir",
+            ir_path.display().to_string(),
+            &[ModuleInput {
+                label: "tier74_small_consts.ll".to_string(),
+                source: ir_path.display().to_string(),
+                ir_path: ir_path.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+        )
+        .unwrap();
+        let row = report
+            .functions
+            .iter()
+            .find(|f| f.info.name == "check_status")
+            .unwrap();
+        // 1250 is Tier-3; 9 (i32), 400 (i16), and 401 (i16) are small/narrow;
+        // 0, 1, -1 are excluded as trivial.
+        assert_eq!(row.high_entropy_constants, 1);
+        assert_eq!(row.small_constants, 3);
+        assert_eq!(report.summary.total_high_entropy_constants, 1);
+        assert_eq!(report.summary.total_small_constants, 3);
     }
 }

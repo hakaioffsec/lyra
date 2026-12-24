@@ -20,6 +20,7 @@ use crate::obfuscator::virtualization::MAX_VM_FUNCTIONS_LIMIT;
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 1024;
 pub(crate) const MAX_ANNOTATIONS_PER_FUNCTION: usize = 32;
 pub(crate) const FORCE_VM_ATTR: &str = "lyra.vm.force";
+pub(crate) const ANNOTATED_CONSTANT_BLIND_ATTR: &str = "lyra.cb.annotated";
 const NO_OBFUSCATE_ATTR: &str = "lyra.no_obfuscate";
 
 type AnnotationCallback = extern "C" fn(
@@ -453,6 +454,46 @@ impl Drop for ForceVmGuard<'_> {
     fn drop(&mut self) {
         for function in &self.functions {
             function.remove_string_attribute(AttributeLoc::Function, FORCE_VM_ATTR);
+        }
+    }
+}
+
+/// RAII guard that temporarily tags explicitly source-annotated functions with
+/// `lyra.cb.annotated` during `--constant-blind` so non-trivial narrow (`i8`/`i16`)
+/// and small (`<= 0xff` / `-100..=-2`) literals receive Tier-3 per-function
+/// priority without bloating unannotated functions or leaving trace attributes.
+pub(crate) struct AnnotatedConstantBlindGuard<'ctx> {
+    functions: Vec<FunctionValue<'ctx>>,
+}
+
+impl<'ctx> AnnotatedConstantBlindGuard<'ctx> {
+    pub(crate) fn apply(module: &Module<'ctx>, annotated: &HashSet<LLVMValueRef>) -> Self {
+        let context = module.get_context();
+        let mut functions = Vec::new();
+        for function in module.get_functions() {
+            if function.count_basic_blocks() == 0 {
+                continue;
+            }
+            if annotated.contains(&function.as_value_ref())
+                && function
+                    .get_string_attribute(AttributeLoc::Function, ANNOTATED_CONSTANT_BLIND_ATTR)
+                    .is_none()
+            {
+                function.add_attribute(
+                    AttributeLoc::Function,
+                    context.create_string_attribute(ANNOTATED_CONSTANT_BLIND_ATTR, ""),
+                );
+                functions.push(function);
+            }
+        }
+        Self { functions }
+    }
+}
+
+impl Drop for AnnotatedConstantBlindGuard<'_> {
+    fn drop(&mut self) {
+        for function in &self.functions {
+            function.remove_string_attribute(AttributeLoc::Function, ANNOTATED_CONSTANT_BLIND_ATTR);
         }
     }
 }
@@ -928,5 +969,51 @@ entry:
                 .is_none(),
             "2-instruction tiny_mba should be skipped by ambient auto-VM without failing strict mba=nonlinear"
         );
+    }
+
+    #[test]
+    fn tier74_annotated_constant_blind_promotes_small_and_narrow_literals_and_strips_marker() {
+        let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i32 @annotated_small(i32 noundef %qty, i16 noundef %code) noinline nounwind {
+entry:
+  tail call void asm sideeffect "/* lyra.attr:pass=constant-blind */", ""()
+  %m0 = and i32 %qty, 2147483647
+  %m1 = xor i32 %m0, 65536
+  %m2 = xor i32 %m1, 131072
+  %m3 = xor i32 %m2, 262144
+  %m4 = xor i32 %m3, 524288
+  %m5 = xor i32 %m4, 1048576
+  %m6 = xor i32 %m5, 2097152
+  %m7 = xor i32 %m6, 4194304
+  %c1 = icmp ult i32 %qty, 9
+  %c2 = icmp eq i16 %code, 400
+  %c3 = icmp eq i16 %code, 401
+  %z1 = zext i1 %c1 to i32
+  %z2 = zext i1 %c2 to i32
+  %z3 = zext i1 %c3 to i32
+  %s1 = add i32 %m7, %z1
+  %s2 = add i32 %s1, %z2
+  %s3 = add i32 %s2, %z3
+  ret i32 %s3
+}
+"#;
+        let out = run_ir(ir, PassOptions::default()).unwrap();
+        assert!(
+            !out.contains("lyra.cb.annotated"),
+            "temporary marker leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("lyra.attr:"),
+            "source annotation leaked:\n{out}"
+        );
+        for lit in ["i32 %qty, 9", "i16 %code, 400", "i16 %code, 401"] {
+            assert!(
+                !out.contains(lit),
+                "annotated small/narrow literal `{lit}` left plaintext:\n{out}"
+            );
+        }
     }
 }

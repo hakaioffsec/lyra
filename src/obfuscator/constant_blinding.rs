@@ -175,6 +175,53 @@ pub(crate) fn literal_priority(width: u32, bits: u64, synthetic: bool) -> (u8, u
     (3, score)
 }
 
+/// True for non-trivial small (`<= 0xff` / negative small values other than -1)
+/// or narrow (`i8`/`i16`) literals that stay Tier-0 in unannotated builds
+/// (excluding `0`, `1`, and all-ones/`-1`).
+pub(crate) fn is_nontrivial_small_or_narrow_literal(width: u32, bits: u64) -> bool {
+    if !matches!(width, 8 | 16 | 32 | 64) || is_high_entropy_literal(width, bits) {
+        return false;
+    }
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let value = bits & mask;
+    value != 0 && value != 1 && value != mask
+}
+
+/// Function-aware priority ranking: explicitly source-annotated functions
+/// (`lyra.cb.annotated`) promote non-trivial narrow (`i8`/`i16`) and small
+/// user literals into Tier 3 with sub-scores strictly below genuine `>= 32`-bit
+/// high-entropy constants (`>= 65`), so magic/crypto literals still rank first
+/// while domain constants (range bounds, narrow status codes) get adaptive
+/// per-function headroom instead of starving in Tier 0.
+pub(crate) fn literal_priority_for_function(
+    width: u32,
+    bits: u64,
+    synthetic: bool,
+    annotated_priority: bool,
+) -> (u8, u16) {
+    let base = literal_priority(width, bits, synthetic);
+    if annotated_priority
+        && !synthetic
+        && base.0 == 0
+        && is_nontrivial_small_or_narrow_literal(width, bits)
+    {
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let value = bits & mask;
+        let wide_narrow_bonus = if value > 0xff { 8u16 } else { 0u16 };
+        let sub_score = 1u16 + (width / 8) as u16 + wide_narrow_bonus;
+        return (3, sub_score);
+    }
+    base
+}
+
 #[derive(Clone, Copy)]
 struct FpSite<'ctx> {
     instruction: InstructionValue<'ctx>,
@@ -600,6 +647,12 @@ fn transform_inner<'ctx>(
         // headroom up to `TIER3_FUNCTION_LIMIT` (24), while general sites
         // (tiers 0..=2) remain capped at `FUNCTION_LIMIT` (8) and total module
         // sites stay strictly bounded by `MODULE_LIMIT` (128).
+        let annotated_priority = function
+            .get_string_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                crate::annotations::ANNOTATED_CONSTANT_BLIND_ATTR,
+            )
+            .is_some();
         let general_cap = FUNCTION_LIMIT.saturating_sub(function_used);
         let tier3_cap = TIER3_FUNCTION_LIMIT.saturating_sub(function_used);
         let mut selected_t3: Vec<Site<'ctx>> = Vec::new();
@@ -693,7 +746,12 @@ fn transform_inner<'ctx>(
                             || instruction.get_metadata(ib_marker).is_some()
                             || instruction.get_metadata(ib_switch_marker).is_some()
                             || instruction.get_metadata(ic_marker).is_some();
-                        let (tier, entropy_score) = literal_priority(width, bits, synthetic);
+                        let (tier, entropy_score) = literal_priority_for_function(
+                            width,
+                            bits,
+                            synthetic,
+                            annotated_priority,
+                        );
                         let candidate = Site {
                             instruction,
                             insert_before,
@@ -4762,6 +4820,143 @@ f1:
                 f_ir.contains("@__lyra_pf_check("),
                 "`{protected}` must retain RSA-512:\n{f_ir}"
             );
+        }
+    }
+
+    #[test]
+    fn tier74_annotated_small_and_narrow_constants_get_tier3_priority_without_affecting_unannotated(
+    ) {
+        let ir = r#"
+            define i32 @annotated_policy(i32 noundef %qty, i16 noundef %status) noinline nounwind "lyra.cb.annotated" {
+            entry:
+              ; Saturate 8 general-tier structural masks first so Tier-0 would starve
+              ; if annotated promotion were not active.
+              %m0 = and i32 %qty, 2147483647
+              %m1 = xor i32 %m0, 65536
+              %m2 = xor i32 %m1, 131072
+              %m3 = xor i32 %m2, 262144
+              %m4 = xor i32 %m3, 524288
+              %m5 = xor i32 %m4, 1048576
+              %m6 = xor i32 %m5, 2097152
+              %m7 = xor i32 %m6, 4194304
+              %c1 = icmp ult i32 %qty, 9
+              %c2 = icmp ult i32 %qty, 90
+              %c3 = icmp eq i16 %status, 400
+              %c4 = icmp eq i16 %status, 401
+              %z1 = zext i1 %c1 to i32
+              %z2 = zext i1 %c2 to i32
+              %z3 = zext i1 %c3 to i32
+              %z4 = zext i1 %c4 to i32
+              %s1 = add i32 %m7, %z1
+              %s2 = add i32 %s1, %z2
+              %s3 = add i32 %s2, %z3
+              %s4 = add i32 %s3, %z4
+              ret i32 %s4
+            }
+
+            define i32 @unannotated_policy(i32 noundef %qty, i16 noundef %status) noinline nounwind {
+            entry:
+              %m0 = and i32 %qty, 2147483647
+              %m1 = xor i32 %m0, 65536
+              %m2 = xor i32 %m1, 131072
+              %m3 = xor i32 %m2, 262144
+              %m4 = xor i32 %m3, 524288
+              %m5 = xor i32 %m4, 1048576
+              %m6 = xor i32 %m5, 2097152
+              %m7 = xor i32 %m6, 4194304
+              %c1 = icmp ult i32 %qty, 9
+              %c2 = icmp ult i32 %qty, 90
+              %c3 = icmp eq i16 %status, 400
+              %c4 = icmp eq i16 %status, 401
+              %z1 = zext i1 %c1 to i32
+              %z2 = zext i1 %c2 to i32
+              %z3 = zext i1 %c3 to i32
+              %z4 = zext i1 %c4 to i32
+              %s1 = add i32 %m7, %z1
+              %s2 = add i32 %s1, %z2
+              %s3 = add i32 %s2, %z3
+              %s4 = add i32 %s3, %z4
+              ret i32 %s4
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut extra = 0usize;
+        let mut fns = 0usize;
+        let mut tier_stats = IntTierStats::default();
+        transform_inner(
+            &context,
+            &mut obf,
+            &mut rng,
+            0x517c_c1b7_2722_0a95,
+            None,
+            &mut extra,
+            &mut fns,
+            &mut tier_stats,
+        )
+        .unwrap();
+        obf.verify().unwrap();
+        assert!(tier_stats.tier3 >= 4);
+
+        let ann_ir = obf
+            .get_function("annotated_policy")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        for lit in [
+            "i32 %qty, 9",
+            "i32 %qty, 90",
+            "i16 %status, 400",
+            "i16 %status, 401",
+        ] {
+            assert!(
+                !ann_ir.contains(lit),
+                "annotated function must blind small/narrow literal `{lit}`:\n{ann_ir}"
+            );
+        }
+        let unann_ir = obf
+            .get_function("unannotated_policy")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        for lit in [
+            "i32 %qty, 9",
+            "i32 %qty, 90",
+            "i16 %status, 400",
+            "i16 %status, 401",
+        ] {
+            assert!(
+                unann_ir.contains(lit),
+                "unannotated function must preserve default Tier-0/8-site budget (`{lit}`):\n{unann_ir}"
+            );
+        }
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let p_fn = plain_eng
+                .get_function::<unsafe extern "C" fn(i32, i16) -> i32>("annotated_policy")
+                .unwrap();
+            let o_fn = obf_eng
+                .get_function::<unsafe extern "C" fn(i32, i16) -> i32>("annotated_policy")
+                .unwrap();
+            for &(q, s) in &[
+                (0, 200),
+                (8, 400),
+                (9, 401),
+                (89, 400),
+                (90, 500),
+                (1000, 401),
+            ] {
+                assert_eq!(o_fn.call(q, s), p_fn.call(q, s), "q={q} s={s}");
+            }
         }
     }
 }
