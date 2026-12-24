@@ -2145,6 +2145,27 @@ extern "C" uint32_t lyra_collect_module_hot_loop_callees(
   return Total;
 }
 
+extern "C" uint32_t lyra_collect_unresolved_hot_loop_indirect_callers(
+    LLVMModuleRef ModuleRef, LLVMValueRef *Out, uint32_t MaxOut) {
+  if (!ModuleRef)
+    return 0;
+  const Module &M = *unwrap(ModuleRef);
+  SmallPtrSet<const Function *, 32> Callers;
+  lyra::collectUnresolvedHotLoopIndirectCallers(M, Callers);
+  SmallVector<Function *, 32> Result;
+  for (const Function &F : M) {
+    if (Callers.contains(&F))
+      Result.push_back(const_cast<Function *>(&F));
+  }
+  uint32_t Total = static_cast<uint32_t>(Result.size());
+  if (Out && MaxOut > 0) {
+    uint32_t Count = std::min(Total, MaxOut);
+    for (uint32_t I = 0; I != Count; ++I)
+      Out[I] = wrap(Result[I]);
+  }
+  return Total;
+}
+
 extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
                                                     uint64_t Seed,
                                                     PointFunctionStats *Stats) {

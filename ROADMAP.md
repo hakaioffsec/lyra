@@ -4955,6 +4955,15 @@ establishes source-reuse clearance for external files.
       - `sqlite3 3.49.2`: `balanced-vm` `1.11x` (`1.81x` size); `vm-hardened` `1.27x` (`1.18x` size).
       - `serde_json 1.0.157`: `balanced-vm` `0.91x` (`1.28x` size); `vm-hardened` `13.41x` (`1.25x` size, `8` VM incl. hot loops).
 
+- **Shipped Tier 72 (Hot-Loop Indirect / Vtable Dispatch Awareness & `hot_loop_indirect_call` Advisory):**
+  - *Implementation (`src/obfuscator/loop_analysis.h`, `src/obfuscator/virtualization.cpp`, `src/obfuscator/point_function.cpp`, `src/inspect.rs`):*
+    - Added bounded read-only `VtableSlotIndex` + `resolveCallTargets` in `loop_analysis.h` indexing immutable module constant tables (Rust `dyn Trait` vtables, C++ Itanium `_ZTV` / MSVC `??_7` vtables with discovered address-point offsets, and constant function-pointer tables) and tracing `select`/`phi`/local-alloca/local-callback-arg provenance, shared by `collectHotLoopCallees` (`point_function.cpp`, `advanced_mba.rs`, `nonlinear_mba.rs`, `gep_offset.rs`) and `virtualization.cpp::classifyModuleLoops` (`--vm-skip-loops`, `lyra inspect`). Explicit `#[lyra::vm]` / `LYRA_VM` (`"lyra.vm.force"`) overrides remain protected.
+    - Exported `lyra_collect_unresolved_hot_loop_indirect_callers` and surfaced a `hot_loop_indirect_call` warning advisory in `lyra inspect` (ignoring null-only `void(ptr)` vtable drop slots) when a hot loop invokes an unresolved dynamic indirect call.
+  - *Measured A/B (Darwin arm64, `Rust 1.100.1` + `LLVM 23.1.6`, 200k-iteration vtable pipeline under `--preset balanced --seed 42`, exact oracle parity):*
+    - C++20 `std::vector<Stage *>` `virtual` pipeline: `plain 1.792 ms`, pre-Tier-72 `425.304 ms` → Tier 72 **`3.357 ms` (`126.7x` faster)** while cold `ColdAuthImpl::check_token` retains RSA-512.
+    - Rust `Vec<Box<dyn Stage>>` `dyn Trait` pipeline: `plain 1.490 ms`, pre-Tier-72 `421.464 ms` → Tier 72 **`2.843 ms` (`148.2x` faster)**; `lyra inspect` classifies `ScaleStage::transform` as `in-hot-loop` and `ColdAuthImpl::check_token` as `none` / `balanced-vm eligible`.
+  - *Verification:* `tier72_vtable_and_fn_ptr_table_hot_loop_callees_skip_rsa_while_cold_and_forced_vm_keep_it`, `tier72_inspect_resolves_vtable_hot_callees_and_warns_on_unresolved_indirect_hot_calls`, full Rust/Python suites, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

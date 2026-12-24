@@ -13,14 +13,19 @@
 #define LYRA_LOOP_ANALYSIS_H
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -232,15 +237,487 @@ inline void collectFunctionHotLoopBlocks(
   }
 }
 
+inline constexpr unsigned kMaxVtableWalkDepth = 4;
+inline constexpr size_t kMaxVtableEntriesPerGlobal = 256;
+inline constexpr size_t kMaxVtableAddressPoints = 16;
+inline constexpr size_t kMaxVtableMatchesPerSite = 32;
+inline constexpr unsigned kMaxProvenanceDepth = 6;
+inline constexpr size_t kMaxProvenanceVisited = 32;
+inline constexpr unsigned kMaxCallersPerLocalArg = 8;
+
+inline bool isLyraSyntheticTableName(llvm::StringRef Name) {
+  return Name.starts_with("llvm.") || Name.starts_with("lyra_") ||
+         Name.starts_with(".lyra") || Name.starts_with("__lyra_");
+}
+
+// Strips pointer casts and constant-offset GEPs, returning the underlying base
+// pointer and the accumulated constant byte offset (or std::nullopt if any
+// traversed GEP uses a dynamic index).
+inline std::pair<const llvm::Value *, std::optional<int64_t>>
+stripConstByteOffset(const llvm::Value *Ptr, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  int64_t TotalOff = 0;
+  bool HasDynamic = false;
+  for (unsigned Steps = 0; Steps < 16 && Ptr; ++Steps) {
+    Ptr = Ptr->stripPointerCasts();
+    if (const auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      unsigned IdxBits = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+      APInt StepOff(IdxBits, 0);
+      if (!HasDynamic && GEP->accumulateConstantOffset(DL, StepOff) &&
+          StepOff.getSignificantBits() <= 64) {
+        int64_t Delta = StepOff.getSExtValue();
+        if ((Delta > 0 && TotalOff > INT64_MAX - Delta) ||
+            (Delta < 0 && TotalOff < INT64_MIN - Delta)) {
+          HasDynamic = true;
+        } else {
+          TotalOff += Delta;
+        }
+      } else {
+        HasDynamic = true;
+      }
+      Ptr = GEP->getPointerOperand();
+      continue;
+    }
+    break;
+  }
+  if (HasDynamic)
+    return {Ptr, std::nullopt};
+  return {Ptr, TotalOff};
+}
+
+// Bounded read-only index of immutable module constant tables (Rust `dyn Trait`
+// vtables, C++ Itanium `_ZTV` / MSVC `??_7` vtables, and constant function
+// pointer tables) mapping byte offsets -> defined functions.
+struct VtableSlotIndex {
+  struct TableInfo {
+    const llvm::GlobalVariable *GV = nullptr;
+    llvm::SmallVector<uint64_t, 4> AddressPoints;
+    llvm::SmallVector<std::pair<uint64_t, const llvm::Function *>, 16> Entries;
+  };
+
+  llvm::SmallVector<TableInfo, 32> Tables;
+  llvm::DenseMap<const llvm::GlobalVariable *, size_t> ByGlobal;
+  uint64_t PtrSize = 8;
+
+  static void extractConstFunctions(
+      const llvm::Constant *C, uint64_t BaseOff, const llvm::DataLayout &DL,
+      llvm::SmallVectorImpl<std::pair<uint64_t, const llvm::Function *>> &Out,
+      unsigned Depth) {
+    using namespace llvm;
+    if (!C || Depth > kMaxVtableWalkDepth ||
+        Out.size() >= kMaxVtableEntriesPerGlobal)
+      return;
+    if (const auto *Fn = dyn_cast<Function>(C->stripPointerCasts())) {
+      if (!Fn->isDeclaration())
+        Out.emplace_back(BaseOff, Fn);
+      return;
+    }
+    if (const auto *CS = dyn_cast<ConstantStruct>(C)) {
+      const StructLayout *SL = DL.getStructLayout(CS->getType());
+      for (unsigned I = 0, E = CS->getNumOperands(); I != E; ++I) {
+        extractConstFunctions(CS->getOperand(I),
+                              BaseOff + SL->getElementOffset(I), DL, Out,
+                              Depth + 1);
+        if (Out.size() >= kMaxVtableEntriesPerGlobal)
+          break;
+      }
+      return;
+    }
+    if (const auto *CA = dyn_cast<ConstantArray>(C)) {
+      uint64_t ElemSz = DL.getTypeAllocSize(CA->getType()->getElementType());
+      unsigned E = std::min<unsigned>(CA->getNumOperands(), 256u);
+      for (unsigned I = 0; I != E; ++I) {
+        extractConstFunctions(CA->getOperand(I), BaseOff + I * ElemSz, DL, Out,
+                              Depth + 1);
+        if (Out.size() >= kMaxVtableEntriesPerGlobal)
+          break;
+      }
+    }
+  }
+
+  static void addUniqueOff(llvm::SmallVectorImpl<uint64_t> &Vec, uint64_t Off) {
+    if (Vec.size() >= kMaxVtableAddressPoints)
+      return;
+    if (std::find(Vec.begin(), Vec.end(), Off) == Vec.end())
+      Vec.push_back(Off);
+  }
+
+  explicit VtableSlotIndex(const llvm::Module &M) {
+    using namespace llvm;
+    const DataLayout &DL = M.getDataLayout();
+    PtrSize = DL.getPointerSize(0);
+    if (PtrSize == 0)
+      PtrSize = 8;
+
+    for (const GlobalVariable &GV : M.globals()) {
+      if (!GV.isConstant() || !GV.hasInitializer())
+        continue;
+      if (isLyraSyntheticTableName(GV.getName()))
+        continue;
+      if (GV.hasLocalLinkage() && GV.use_empty())
+        continue;
+
+      TableInfo Info;
+      Info.GV = &GV;
+      extractConstFunctions(GV.getInitializer(), 0, DL, Info.Entries, 0);
+      if (Info.Entries.empty())
+        continue;
+
+      unsigned UserBudget = 128;
+      for (const User *U : GV.users()) {
+        if (UserBudget-- == 0)
+          break;
+        if (const auto *GEP = dyn_cast<GEPOperator>(U)) {
+          if (GEP->getPointerOperand() == &GV) {
+            unsigned IdxBits =
+                DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+            APInt Off(IdxBits, 0);
+            if (GEP->accumulateConstantOffset(DL, Off) && !Off.isNegative() &&
+                Off.getActiveBits() <= 64) {
+              addUniqueOff(Info.AddressPoints, Off.getZExtValue());
+              continue;
+            }
+          }
+        }
+        addUniqueOff(Info.AddressPoints, 0);
+      }
+
+      // Support cross-TU C++ Itanium (`_ZTV`) and MSVC (`??_7`) vtables even
+      // when the constructor storing the vptr lives in another translation unit.
+      StringRef Name = GV.getName();
+      if (Name.starts_with("_ZTV") || Name.starts_with("__ZTV")) {
+        uint64_t ItaniumBase = 2 * PtrSize;
+        for (const auto &Entry : Info.Entries) {
+          if (Entry.first >= ItaniumBase) {
+            addUniqueOff(Info.AddressPoints, ItaniumBase);
+            break;
+          }
+        }
+      } else if (Name.starts_with("??_7")) {
+        addUniqueOff(Info.AddressPoints, 0);
+        addUniqueOff(Info.AddressPoints, PtrSize);
+      }
+      if (Info.AddressPoints.empty() && !GV.hasLocalLinkage())
+        addUniqueOff(Info.AddressPoints, 0);
+      if (Info.AddressPoints.empty())
+        continue;
+
+      ByGlobal[&GV] = Tables.size();
+      Tables.push_back(std::move(Info));
+    }
+  }
+
+  static const llvm::Function *lookupEntry(const TableInfo &TI,
+                                           uint64_t ByteOff) {
+    for (const auto &E : TI.Entries) {
+      if (E.first == ByteOff)
+        return E.second;
+    }
+    return nullptr;
+  }
+
+  bool matchVtableSlot(
+      uint64_t SlotOff, const llvm::FunctionType *FTy,
+      llvm::SmallVectorImpl<const llvm::Function *> &Out) const {
+    if (!FTy)
+      return false;
+    llvm::SmallVector<const llvm::Function *, 8> Matches;
+    llvm::SmallPtrSet<const llvm::Function *, 16> Seen;
+    for (const TableInfo &TI : Tables) {
+      for (uint64_t BaseOff : TI.AddressPoints) {
+        if (BaseOff > UINT64_MAX - SlotOff)
+          continue;
+        if (const llvm::Function *Cand = lookupEntry(TI, BaseOff + SlotOff)) {
+          if (Cand->getFunctionType() == FTy && Seen.insert(Cand).second) {
+            Matches.push_back(Cand);
+            if (Matches.size() > kMaxVtableMatchesPerSite)
+              return false;
+          }
+        }
+      }
+    }
+    if (Matches.empty())
+      return false;
+    Out.append(Matches.begin(), Matches.end());
+    return true;
+  }
+};
+
+// Trace a vtable base pointer backward through casts/GEPs, selects, PHIs,
+// local-function call arguments, and local alloca stores to exact `(GV, Off)`
+// pairs when statically known.
+inline void traceKnownVtableBase(
+    const llvm::Value *V, const llvm::DataLayout &DL,
+    const VtableSlotIndex &Idx,
+    llvm::SmallVectorImpl<std::pair<const llvm::GlobalVariable *, uint64_t>>
+        &Out,
+    unsigned Depth, llvm::SmallPtrSetImpl<const llvm::Value *> &Visited) {
+  using namespace llvm;
+  if (!V || Depth >= kMaxProvenanceDepth ||
+      Visited.size() >= kMaxProvenanceVisited || !Visited.insert(V).second)
+    return;
+  auto [Base, OffOpt] = stripConstByteOffset(V, DL);
+  if (!Base)
+    return;
+  if (const auto *GV = dyn_cast<GlobalVariable>(Base)) {
+    if (OffOpt.has_value() && *OffOpt >= 0 && Idx.ByGlobal.count(GV))
+      Out.emplace_back(GV, static_cast<uint64_t>(*OffOpt));
+    return;
+  }
+  if (!OffOpt.has_value() || *OffOpt != 0)
+    return;
+  if (const auto *Sel = dyn_cast<SelectInst>(Base)) {
+    traceKnownVtableBase(Sel->getTrueValue(), DL, Idx, Out, Depth + 1, Visited);
+    traceKnownVtableBase(Sel->getFalseValue(), DL, Idx, Out, Depth + 1,
+                         Visited);
+    return;
+  }
+  if (const auto *Phi = dyn_cast<PHINode>(Base)) {
+    unsigned Limit = std::min<unsigned>(Phi->getNumIncomingValues(), 8u);
+    for (unsigned I = 0; I != Limit; ++I)
+      traceKnownVtableBase(Phi->getIncomingValue(I), DL, Idx, Out, Depth + 1,
+                           Visited);
+    return;
+  }
+  if (const auto *Arg = dyn_cast<Argument>(Base)) {
+    const Function *Parent = Arg->getParent();
+    if (Parent && Parent->hasLocalLinkage()) {
+      unsigned SeenCallers = 0;
+      for (const User *U : Parent->users()) {
+        const auto *CallerCB = dyn_cast<CallBase>(U);
+        if (!CallerCB || CallerCB->getCalledFunction() != Parent)
+          continue;
+        if (Arg->getArgNo() < CallerCB->arg_size()) {
+          traceKnownVtableBase(CallerCB->getArgOperand(Arg->getArgNo()), DL,
+                               Idx, Out, Depth + 1, Visited);
+        }
+        if (++SeenCallers >= kMaxCallersPerLocalArg)
+          break;
+      }
+    }
+    return;
+  }
+  if (const auto *LI = dyn_cast<LoadInst>(Base)) {
+    auto [SlotBase, SlotOff] =
+        stripConstByteOffset(LI->getPointerOperand(), DL);
+    if (const auto *AI = dyn_cast<AllocaInst>(SlotBase)) {
+      if (SlotOff.has_value()) {
+        unsigned Stores = 0;
+        for (const User *U : AI->users()) {
+          if (const auto *SI = dyn_cast<StoreInst>(U)) {
+            if (SI->getPointerOperand()->stripPointerCasts() == AI &&
+                *SlotOff == 0) {
+              traceKnownVtableBase(SI->getValueOperand(), DL, Idx, Out,
+                                   Depth + 1, Visited);
+              if (++Stores >= 8)
+                break;
+            }
+          } else if (const auto *GEP = dyn_cast<GEPOperator>(U)) {
+            auto [GBase, GOff] = stripConstByteOffset(GEP, DL);
+            if (GBase == AI && GOff == SlotOff) {
+              for (const User *GU : GEP->users()) {
+                if (const auto *SI = dyn_cast<StoreInst>(GU)) {
+                  if (SI->getPointerOperand() == GEP) {
+                    traceKnownVtableBase(SI->getValueOperand(), DL, Idx, Out,
+                                         Depth + 1, Visited);
+                    if (++Stores >= 8)
+                      break;
+                  }
+                }
+              }
+            }
+          }
+          if (Stores >= 8)
+            break;
+        }
+      }
+    }
+  }
+}
+
+// Resolve direct and bounded indirect call targets (select/PHI/alloca/local-arg
+// callbacks, constant fn-ptr tables, and Rust `dyn Trait` / C++ `virtual`
+// vtable slot loads). Sets `ResolvedAny = true` iff at least one target (even
+// an external declaration) was resolved.
+inline void resolveCallTargets(
+    const llvm::CallBase *CB, const llvm::Module &M,
+    const VtableSlotIndex &Idx,
+    llvm::SmallVectorImpl<const llvm::Function *> &Out, bool &ResolvedAny) {
+  using namespace llvm;
+  ResolvedAny = false;
+  if (!CB || CB->isInlineAsm() ||
+      CB->getIntrinsicID() != Intrinsic::not_intrinsic)
+    return;
+  const Value *CalleeV = CB->getCalledOperand();
+  if (!CalleeV)
+    return;
+
+  const DataLayout &DL = M.getDataLayout();
+  const FunctionType *FTy = CB->getFunctionType();
+  SmallPtrSet<const Function *, 8> SeenFns;
+  auto AddFn = [&](const Function *F) {
+    if (!F)
+      return;
+    ResolvedAny = true;
+    if (!F->isDeclaration() && SeenFns.insert(F).second)
+      Out.push_back(F);
+  };
+
+  SmallPtrSet<const Value *, 32> Visited;
+  auto Trace = [&](auto &Self, const Value *V, unsigned Depth) -> void {
+    if (!V || Depth >= kMaxProvenanceDepth ||
+        Visited.size() >= kMaxProvenanceVisited || !Visited.insert(V).second)
+      return;
+    V = V->stripPointerCasts();
+    if (const auto *Fn = dyn_cast<Function>(V)) {
+      AddFn(Fn);
+      return;
+    }
+    if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+      Self(Self, Sel->getTrueValue(), Depth + 1);
+      Self(Self, Sel->getFalseValue(), Depth + 1);
+      return;
+    }
+    if (const auto *Phi = dyn_cast<PHINode>(V)) {
+      unsigned Limit = std::min<unsigned>(Phi->getNumIncomingValues(), 8u);
+      for (unsigned I = 0; I != Limit; ++I)
+        Self(Self, Phi->getIncomingValue(I), Depth + 1);
+      return;
+    }
+    if (const auto *Arg = dyn_cast<Argument>(V)) {
+      const Function *Parent = Arg->getParent();
+      if (Parent && Parent->hasLocalLinkage()) {
+        unsigned SeenCallers = 0;
+        for (const User *U : Parent->users()) {
+          const auto *CallerCB = dyn_cast<CallBase>(U);
+          if (!CallerCB || CallerCB->getCalledFunction() != Parent)
+            continue;
+          if (Arg->getArgNo() < CallerCB->arg_size())
+            Self(Self, CallerCB->getArgOperand(Arg->getArgNo()), Depth + 1);
+          if (++SeenCallers >= kMaxCallersPerLocalArg)
+            break;
+        }
+      }
+      return;
+    }
+    if (const auto *LI = dyn_cast<LoadInst>(V)) {
+      auto [Base, OffOpt] = stripConstByteOffset(LI->getPointerOperand(), DL);
+      if (!Base)
+        return;
+      // Case A: direct or indexed load from a constant function-pointer table.
+      if (const auto *GV = dyn_cast<GlobalVariable>(Base)) {
+        auto It = Idx.ByGlobal.find(GV);
+        if (It != Idx.ByGlobal.end()) {
+          const auto &TI = Idx.Tables[It->second];
+          if (OffOpt.has_value() && *OffOpt >= 0) {
+            if (const Function *Fn =
+                    VtableSlotIndex::lookupEntry(TI, static_cast<uint64_t>(*OffOpt))) {
+              AddFn(Fn);
+            }
+          } else {
+            // Dynamic index into a constant fn-ptr table (`fn_tbl[i]`).
+            unsigned Added = 0;
+            for (const auto &E : TI.Entries) {
+              if (E.second->getFunctionType() == FTy) {
+                AddFn(E.second);
+                if (++Added >= kMaxVtableMatchesPerSite)
+                  break;
+              }
+            }
+          }
+        }
+        return;
+      }
+      // Case B: load from a local stack slot (`AllocaInst`).
+      if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+        if (OffOpt.has_value()) {
+          unsigned Stores = 0;
+          for (const User *U : AI->users()) {
+            if (const auto *SI = dyn_cast<StoreInst>(U)) {
+              if (SI->getPointerOperand()->stripPointerCasts() == AI &&
+                  *OffOpt == 0) {
+                Self(Self, SI->getValueOperand(), Depth + 1);
+                if (++Stores >= 8)
+                  break;
+              }
+            } else if (const auto *GEP = dyn_cast<GEPOperator>(U)) {
+              auto [GBase, GOff] = stripConstByteOffset(GEP, DL);
+              if (GBase == AI && GOff == OffOpt) {
+                for (const User *GU : GEP->users()) {
+                  if (const auto *SI = dyn_cast<StoreInst>(GU)) {
+                    if (SI->getPointerOperand() == GEP) {
+                      Self(Self, SI->getValueOperand(), Depth + 1);
+                      if (++Stores >= 8)
+                        break;
+                    }
+                  }
+                }
+              }
+            }
+            if (Stores >= 8)
+              break;
+          }
+        }
+        return;
+      }
+      // Case C: vtable slot load (`load ptr, gep %vptr, ConstByteOff`).
+      if (OffOpt.has_value() && *OffOpt >= 0) {
+        uint64_t SlotOff = static_cast<uint64_t>(*OffOpt);
+        SmallVector<std::pair<const GlobalVariable *, uint64_t>, 4> KnownVts;
+        SmallPtrSet<const Value *, 32> VtVisited;
+        traceKnownVtableBase(Base, DL, Idx, KnownVts, 0, VtVisited);
+        if (!KnownVts.empty()) {
+          for (const auto &[GV, BaseOff] : KnownVts) {
+            auto It = Idx.ByGlobal.find(GV);
+            if (It == Idx.ByGlobal.end() || BaseOff > UINT64_MAX - SlotOff)
+              continue;
+            if (const Function *Fn = VtableSlotIndex::lookupEntry(
+                    Idx.Tables[It->second], BaseOff + SlotOff)) {
+              AddFn(Fn);
+            }
+          }
+          return;
+        }
+        // Opaque vtable pointer (e.g., `&[Box<dyn Trait>]` slice load, C++
+        // `load ptr, %obj`, or fat-pointer argument): match constant module
+        // vtables at exact aligned byte offset + exact `FunctionType`.
+        bool PlausibleVtableBase = isa<LoadInst>(Base) || isa<Argument>(Base) ||
+                                   isa<ExtractValueInst>(Base) ||
+                                   isa<PHINode>(Base) ||
+                                   isa<SelectInst>(Base) || isa<CallBase>(Base);
+        if (PlausibleVtableBase && (SlotOff % Idx.PtrSize) == 0) {
+          SmallVector<const Function *, 8> Matches;
+          if (Idx.matchVtableSlot(SlotOff, FTy, Matches)) {
+            for (const Function *Cand : Matches)
+              AddFn(Cand);
+          }
+        }
+      }
+    }
+  };
+
+  Trace(Trace, CalleeV, 0);
+}
+
 // Transitive hot-loop callee discovery across M:
-// Marks every defined function directly invoked (call or invoke) from a hot
-// loop block in M, and transitively every defined function reachable through
-// direct calls/invokes from those hot callees. Explicitly preserves functions
-// carrying `"lyra.vm.force"` (user-annotated `#[lyra::vm]` / `LYRA_VM`).
+// Marks every defined function invoked (directly, or through bounded vtable /
+// constant-fn-ptr / local-callback provenance) from a hot loop block in M, and
+// transitively every defined function reachable from those hot callees.
+// Explicitly preserves functions carrying `"lyra.vm.force"` (`#[lyra::vm]` /
+// `LYRA_VM`).
 inline void collectHotLoopCallees(
     llvm::Module &M,
     llvm::SmallPtrSetImpl<const llvm::Function *> &HotCallees) {
+  VtableSlotIndex Idx(M);
   llvm::SmallVector<const llvm::Function *, 32> Worklist;
+  auto Enqueue = [&](const llvm::Function *Callee) {
+    if (!Callee || Callee->isDeclaration() ||
+        Callee->hasFnAttribute("lyra.vm.force"))
+      return;
+    if (HotCallees.insert(Callee).second)
+      Worklist.push_back(Callee);
+  };
+
   for (llvm::Function &Caller : M) {
     if (Caller.isDeclaration())
       continue;
@@ -255,16 +732,11 @@ inline void collectHotLoopCallees(
         const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
         if (!CB)
           continue;
-        const llvm::Value *CalleeV = CB->getCalledOperand();
-        if (!CalleeV)
-          continue;
-        const auto *Callee =
-            llvm::dyn_cast<llvm::Function>(CalleeV->stripPointerCasts());
-        if (!Callee || Callee->isDeclaration() ||
-            Callee->hasFnAttribute("lyra.vm.force"))
-          continue;
-        if (HotCallees.insert(Callee).second)
-          Worklist.push_back(Callee);
+        llvm::SmallVector<const llvm::Function *, 8> Targets;
+        bool ResolvedAny = false;
+        resolveCallTargets(CB, M, Idx, Targets, ResolvedAny);
+        for (const llvm::Function *Callee : Targets)
+          Enqueue(Callee);
       }
     }
   }
@@ -275,18 +747,80 @@ inline void collectHotLoopCallees(
         const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
         if (!CB)
           continue;
-        const llvm::Value *CalleeV = CB->getCalledOperand();
-        if (!CalleeV)
-          continue;
-        const auto *Callee =
-            llvm::dyn_cast<llvm::Function>(CalleeV->stripPointerCasts());
-        if (!Callee || Callee->isDeclaration() ||
-            Callee->hasFnAttribute("lyra.vm.force"))
-          continue;
-        if (HotCallees.insert(Callee).second)
-          Worklist.push_back(Callee);
+        llvm::SmallVector<const llvm::Function *, 8> Targets;
+        bool ResolvedAny = false;
+        resolveCallTargets(CB, M, Idx, Targets, ResolvedAny);
+        for (const llvm::Function *Callee : Targets)
+          Enqueue(Callee);
       }
     }
+  }
+}
+
+// Collect defined functions whose hot loops contain at least one indirect
+// non-intrinsic, non-inline-asm call whose callee cannot be resolved by
+// bounded local/vtable provenance (for `lyra inspect` advisories).
+inline void collectUnresolvedHotLoopIndirectCallers(
+    const llvm::Module &M,
+    llvm::SmallPtrSetImpl<const llvm::Function *> &OutCallers) {
+  VtableSlotIndex Idx(M);
+  for (const llvm::Function &Caller : M) {
+    if (Caller.isDeclaration())
+      continue;
+    llvm::DominatorTree DT(const_cast<llvm::Function &>(Caller));
+    llvm::LoopInfo LI(DT);
+    if (LI.empty())
+      continue;
+    bool FoundUnresolved = false;
+    for (const llvm::BasicBlock &BB : Caller) {
+      if (!isHotLoopBlock(&BB, LI))
+        continue;
+      for (const llvm::Instruction &I : BB) {
+        const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (!CB || CB->isInlineAsm() ||
+            CB->getIntrinsicID() != llvm::Intrinsic::not_intrinsic)
+          continue;
+        const llvm::Value *CalleeV = CB->getCalledOperand();
+        if (!CalleeV ||
+            llvm::isa<llvm::Function>(CalleeV->stripPointerCasts()))
+          continue;
+        llvm::SmallVector<const llvm::Function *, 8> Targets;
+        bool ResolvedAny = false;
+        resolveCallTargets(CB, M, Idx, Targets, ResolvedAny);
+        if (!ResolvedAny) {
+          // Ignore trivial Rust/C++ vtable drop-slot calls (`void(ptr)` loaded
+          // at offset 0 of a vtable pointer) when the module contains vtables
+          // whose offset-0 drop slot is null (no non-trivial `Drop` impl).
+          bool IsTrivialVtableDrop = false;
+          if (!Idx.Tables.empty()) {
+            const llvm::FunctionType *FTy = CB->getFunctionType();
+            if (FTy && FTy->getReturnType()->isVoidTy() &&
+                FTy->getNumParams() == 1 &&
+                FTy->getParamType(0)->isPointerTy()) {
+              if (const auto *LI =
+                      llvm::dyn_cast<llvm::LoadInst>(CalleeV->stripPointerCasts())) {
+                auto [Base, OffOpt] =
+                    stripConstByteOffset(LI->getPointerOperand(), M.getDataLayout());
+                if (OffOpt.has_value() && *OffOpt == 0 &&
+                    (llvm::isa<llvm::LoadInst>(Base) ||
+                     llvm::isa<llvm::Argument>(Base) ||
+                     llvm::isa<llvm::ExtractValueInst>(Base))) {
+                  IsTrivialVtableDrop = true;
+                }
+              }
+            }
+          }
+          if (!IsTrivialVtableDrop) {
+            FoundUnresolved = true;
+            break;
+          }
+        }
+      }
+      if (FoundUnresolved)
+        break;
+    }
+    if (FoundUnresolved)
+      OutCallers.insert(&Caller);
   }
 }
 
