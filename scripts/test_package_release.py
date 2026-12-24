@@ -169,6 +169,13 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("--toolchain", notes_v10)
         self.assertIn("tracing", notes_v10)
         self.assertIn("SHA256SUMS.txt", notes_v10)
+        notes_v11 = pr.extract_release_notes("v1.1.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("--vm-threaded-dispatch", notes_v11)
+        self.assertIn("eval_trace_devirt.py", notes_v11)
+        self.assertIn("hot_loop_indirect_call", notes_v11)
+        self.assertIn("small_constants", notes_v11)
+        self.assertIn("catchswitch", notes_v11)
+        self.assertIn("SHA256SUMS.txt", notes_v11)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()

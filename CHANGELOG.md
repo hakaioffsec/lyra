@@ -7,6 +7,8 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+## v1.1.0 (2026-12-24)
+
 ### Changed
 
 - **Target-only `--indirect-branch` compaction & Itanium EH `--function-merge`**: restricted `@lyra_ib_tbl.*` block-address tables to actual rewritten branch destinations (eliminating unreachable/EH-pad/switch-only pointer slots and PIE relocations), replaced the 4-op affine decode on unconditional `indirectbr` with a compact 2-op barrier+XOR decode (`~25 KB` smaller `.text`, `-11.7 KB` `.data.rel.ro`, and `+8%` sequential HTTP throughput on `lyra-quote-api` under `max-nonlinear`), and enabled `--function-merge` / `--function-merge-heterogeneous` for Itanium EH functions sharing an identical personality with direct `call` and `invoke` site rewriting (unlocking 13–14 merged functions on Rust crates while keeping Windows MSVC funclets fail-closed)
