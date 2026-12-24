@@ -70,6 +70,7 @@ struct VirtualizationStats {
   uint64_t opaque_dispatch_functions;
   uint64_t threaded_dispatch_sites;
   uint64_t dark_bound_branches;
+  uint64_t table_reencode_sites;
 };
 // Keep the layout and loop-class numbers in sync with virtualization.rs.
 enum LoopClass : uint32_t {
@@ -6517,6 +6518,7 @@ struct Candidate {
   unsigned TrapdoorSites = 0;
   uint64_t ThreadedDispatchSites = 0;
   uint64_t DarkBoundBranches = 0;
+  uint64_t TableReencodeSites = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -11017,6 +11019,75 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SB = B.CreateXor(AB, BA, "vm.mand.b");
     return {SA, SB, false};
   };
+  // Tier 73 mid-execution data-indexed split-share re-masking: routes BOTH
+  // Boolean shares (A, B) independently through the private 256-byte `.rodata`
+  // tables `SplitA`/`SplitB` (`SplitA[x] ^ SplitB[x] == x`) without ever
+  // recombining plaintext `A ^ B`:
+  //   SA_i = SplitA[a_i] ^ SplitA[b_i],  SB_i = SplitB[a_i] ^ SplitB[b_i]
+  //   => SA_i ^ SB_i == a_i ^ b_i == byte(A ^ B, i).
+  auto ReMaskShareViaTables = [&](Value *ShareA, Value *ShareB, Value *MOut,
+                                  unsigned MaxBytes)
+      -> std::pair<Value *, Value *> {
+    EnsureSplitTables();
+    auto *ITy = cast<IntegerType>(ShareA->getType());
+    unsigned W = ITy->getBitWidth();
+    unsigned NB = std::min<unsigned>(W / 8, MaxBytes);
+    Type *IdxTy = M.getDataLayout().getIndexType(PointerType::get(C, 0));
+    Value *SA = ConstantInt::get(ITy, 0);
+    Value *SB = ConstantInt::get(ITy, 0);
+    for (unsigned Bi = 0; Bi != NB; ++Bi) {
+      Value *AShr = Bi == 0 ? ShareA
+                            : B.CreateLShr(ShareA, ConstantInt::get(ITy, Bi * 8),
+                                           "vm.rtbl.ashr");
+      Value *BShr = Bi == 0 ? ShareB
+                            : B.CreateLShr(ShareB, ConstantInt::get(ITy, Bi * 8),
+                                           "vm.rtbl.bshr");
+      Value *IdxA = B.CreateZExt(B.CreateTrunc(AShr, B.getInt8Ty(), "vm.rtbl.ba"),
+                                 IdxTy, "vm.rtbl.ia");
+      Value *IdxB = B.CreateZExt(B.CreateTrunc(BShr, B.getInt8Ty(), "vm.rtbl.bb"),
+                                 IdxTy, "vm.rtbl.ib");
+      Value *AA = B.CreateLoad(
+          B.getInt8Ty(),
+          B.CreateInBoundsGEP(SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), IdxA},
+                              "vm.rtbl.aap"),
+          "vm.rtbl.aa");
+      Value *BA = B.CreateLoad(
+          B.getInt8Ty(),
+          B.CreateInBoundsGEP(SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), IdxA},
+                              "vm.rtbl.bap"),
+          "vm.rtbl.ba2");
+      Value *AB = B.CreateLoad(
+          B.getInt8Ty(),
+          B.CreateInBoundsGEP(SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), IdxB},
+                              "vm.rtbl.abp"),
+          "vm.rtbl.ab");
+      Value *BB = B.CreateLoad(
+          B.getInt8Ty(),
+          B.CreateInBoundsGEP(SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), IdxB},
+                              "vm.rtbl.bbp"),
+          "vm.rtbl.bb2");
+      Value *XA = B.CreateZExt(B.CreateXor(AA, AB, "vm.rtbl.xa"), ITy, "vm.rtbl.xae");
+      Value *XB = B.CreateZExt(B.CreateXor(BA, BB, "vm.rtbl.xb"), ITy, "vm.rtbl.xbe");
+      if (Bi > 0) {
+        XA = B.CreateShl(XA, ConstantInt::get(ITy, Bi * 8), "vm.rtbl.xas");
+        XB = B.CreateShl(XB, ConstantInt::get(ITy, Bi * 8), "vm.rtbl.xbs");
+      }
+      SA = Bi == 0 ? XA : B.CreateOr(SA, XA, "vm.rtbl.sa");
+      SB = Bi == 0 ? XB : B.CreateOr(SB, XB, "vm.rtbl.sb");
+    }
+    if (NB * 8 < W) {
+      uint64_t LowMask = (UINT64_C(1) << (NB * 8)) - 1;
+      uint64_t FullMask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+      Value *HiMaskV = ConstantInt::get(ITy, FullMask & ~LowMask);
+      SA = B.CreateOr(B.CreateAnd(ShareA, HiMaskV, "vm.rtbl.ahi"), SA, "vm.rtbl.ca");
+      SB = B.CreateOr(B.CreateAnd(ShareB, HiMaskV, "vm.rtbl.bhi"), SB, "vm.rtbl.cb");
+    }
+    Value *NewA = MaskBarrier(B.CreateXor(SA, MOut, "vm.rtbl.na"), "vm.rtbl.nab");
+    Value *NewB = B.CreateXor(SB, MOut, "vm.rtbl.nb");
+    return {NewA, NewB};
+  };
+  unsigned DualCheckBranchCount = 0;
+  unsigned DualCheckSelectCount = 0;
   auto EmitMaskedInst =
       [&](Instruction *Inst, ArrayRef<MaskedVal> Ops, bool Diversify,
           bool CubicICmp, Value *&MaskState, uint64_t &DivSeedRef,
@@ -11024,7 +11095,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           std::array<int64_t, 16> *OutCoeffs, bool CheckIntegrity = false,
           Value **SharedTagDelta32 = nullptr,
           bool CompactLoop = false, DarkProof *OutDark = nullptr,
-          const DarkProof *CondDark = nullptr) -> MaskedVal {
+          const DarkProof *CondDark = nullptr,
+          const ICmpInst *CondCmpInst = nullptr,
+          ArrayRef<MaskedVal> CondCmpArgs = {},
+          Value **OutFlipCorrupt64 = nullptr) -> MaskedVal {
     Type *DstTy = Inst->getType();
     unsigned Opc = Inst->getOpcode();
     switch (Opc) {
@@ -11229,6 +11303,71 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ++Out.DarkBoundBranches;
         return {B.CreateSelect(CondPlain, TV.A, FV.A, "vm.aff.sel"), MOut,
                 false};
+      }
+      if (UseThreadedDispatch && DstTy->isIntegerTy()) {
+        // Tier 73 branchless bitmask selection (eliminates raw CSEL for non-PF
+        // selects) + bounded dual-check anti-concolic predicate verification
+        // folding any single-flip mismatch into DagFlipCorrupt64 + CurTagVal.
+        unsigned SW = cast<IntegerType>(DstTy)->getBitWidth();
+        Value *SMask =
+            SW == 1 ? CondPlain
+                    : B.CreateSub(ConstantInt::get(DstTy, 0),
+                                  B.CreateZExt(CondPlain, DstTy, "vm.bsel.z"),
+                                  "vm.bsel.m");
+        Value *MOut = NextDynMask(MaskState, DstTy);
+        MaskedVal TV = ToBoolWithMask(Ops[1], MOut, CompactLoop);
+        MaskedVal FV = ToBoolWithMask(Ops[2], MOut, CompactLoop);
+        Value *SelA = B.CreateXor(
+            FV.A,
+            B.CreateAnd(SMask, B.CreateXor(TV.A, FV.A, "vm.bsel.d"),
+                        "vm.bsel.a"),
+            "vm.bsel.r");
+        if (CondCmpInst && !CondCmpArgs.empty() && OutFlipCorrupt64 &&
+            DualCheckSelectCount < 6) {
+          unsigned VarIdx = 0;
+          const ConstantInt *FoldCI = nullptr;
+          Value *CondCheck = nullptr;
+          if (HasFoldedConstICmp(CondCmpInst, VarIdx, FoldCI)) {
+            Value *VarChk =
+                MaskBarrier(UnmaskShare(CondCmpArgs[0]), "vm.csel.v");
+            Value *ConstChk = MaskBarrier(
+                ConstantInt::get(FoldCI->getType(), FoldCI->getZExtValue()),
+                "vm.csel.c");
+            CondCheck =
+                VarIdx == 0
+                    ? B.CreateICmp(CondCmpInst->getPredicate(), VarChk, ConstChk,
+                                   "vm.csel.cmp")
+                    : B.CreateICmp(CondCmpInst->getPredicate(), ConstChk, VarChk,
+                                   "vm.csel.cmp");
+          } else if (CondCmpArgs.size() >= 2) {
+            Value *LChk =
+                MaskBarrier(UnmaskShare(CondCmpArgs[0]), "vm.csel.l");
+            Value *RChk =
+                MaskBarrier(UnmaskShare(CondCmpArgs[1]), "vm.csel.r");
+            CondCheck = B.CreateICmp(CondCmpInst->getPredicate(), LChk, RChk,
+                                     "vm.csel.cmp");
+          }
+          if (CondCheck) {
+            Value *Mis64 = B.CreateZExt(
+                B.CreateXor(CondPlain, CondCheck, "vm.csel.mx"), I64,
+                "vm.csel.mz");
+            uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+            Value *Pen64 = B.CreateMul(MaskBarrier(Mis64, "vm.csel.mb"),
+                                       ConstantInt::get(I64, FlipTag64),
+                                       "vm.csel.pen");
+            *OutFlipCorrupt64 =
+                *OutFlipCorrupt64
+                    ? B.CreateXor(*OutFlipCorrupt64, Pen64, "vm.csel.acc")
+                    : Pen64;
+            if (UseRegMask && CurTagVal)
+              CurTagVal = B.CreateXor(CurTagVal, Pen64, "vm.csel.tag");
+            SelA = B.CreateXor(SelA, TruncOrSame(Pen64, DstTy, "vm.csel.sp"),
+                               "vm.csel.sa");
+            ++DualCheckSelectCount;
+            ++Out.DarkBoundBranches;
+          }
+        }
+        return {SelA, MOut, false};
       }
       if (Ops[1].IsAdd || Ops[2].IsAdd) {
         MaskedVal TV = Ops[1].IsAdd ? Ops[1] : ToAdd(Ops[1], MaskState);
@@ -12416,7 +12555,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         };
         DarkProof BranchDarkProof;
         SmallVector<DarkProof, MaxSuperDagOps> IntDarkProofs(H.Dag.Ops.size());
+        SmallVector<SmallVector<MaskedVal, 2>, MaxSuperDagOps> IntCmpArgs(
+            H.Dag.Ops.size());
         SmallVector<MaskedVal, 4> LastBranchArgs;
+        Value *DagFlipCorrupt64 = nullptr;
         for (size_t Idx = 0; Idx != H.Dag.Ops.size(); ++Idx) {
           if (SkipDagOp[Idx]) {
             IntVals.push_back({nullptr, nullptr, false});
@@ -12468,12 +12610,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               (H.K == Kind::SuperDagBranch) && (Idx + 1 == H.Dag.Ops.size());
           if (IsTermBranchCmp)
             LastBranchArgs = OpArgs;
+          if (isa<ICmpInst>(Op.Inst)) {
+            for (const MaskedVal &A : OpArgs) {
+              if (IntCmpArgs[Idx].size() < 2)
+                IntCmpArgs[Idx].push_back(A);
+            }
+          }
           const DarkProof *CondDarkPtr = nullptr;
+          const ICmpInst *CondCmpPtr = nullptr;
+          ArrayRef<MaskedVal> CondCmpArgRef;
           if (isa<SelectInst>(Op.Inst) && !Op.OperandRef.empty() &&
               Op.OperandRef[0] < 0) {
             size_t CIdx = static_cast<size_t>(-1 - Op.OperandRef[0]);
             if (CIdx < IntDarkProofs.size() && IntDarkProofs[CIdx].Delta64)
               CondDarkPtr = &IntDarkProofs[CIdx];
+            else if (CIdx < H.Dag.Ops.size() &&
+                     isa<ICmpInst>(H.Dag.Ops[CIdx].Inst) &&
+                     !IntCmpArgs[CIdx].empty()) {
+              CondCmpPtr = cast<ICmpInst>(H.Dag.Ops[CIdx].Inst);
+              CondCmpArgRef = IntCmpArgs[CIdx];
+            }
           }
           DarkProof *EmitDarkOut =
               IsTermBranchCmp
@@ -12482,7 +12638,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           IntVals.push_back(EmitMaskedInst(
               Op.Inst, OpArgs, Op.Diversify, Op.CubicICmp, MaskState, DivSeed,
               nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, OpCompact,
-              EmitDarkOut, CondDarkPtr));
+              EmitDarkOut, CondDarkPtr, CondCmpPtr, CondCmpArgRef,
+              &DagFlipCorrupt64));
         }
         if (H.K == Kind::SuperDagBranch) {
           Value *Cond = UnmaskShare(IntVals.back());
@@ -12523,7 +12680,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             ++Out.DarkBoundBranches;
           } else if (UseThreadedDispatch &&
                      isa<ICmpInst>(H.Dag.Ops.back().Inst) &&
-                     !H.InLoop && LastBranchArgs.size() >= 1) {
+                     DualCheckBranchCount < 8 && LastBranchArgs.size() >= 1) {
             // Tier 71 dual-check anti-concolic guard on non-PF branches:
             // re-derive the predicate across MaskBarrier and compare two
             // independent SelectPC results so a single-instruction flip on
@@ -12575,12 +12732,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                 ConstantInt::get(I64, FlipTag64), "vm.chk.tm"),
                     "vm.chk.tag");
               }
+              ++DualCheckBranchCount;
               ++Out.DarkBoundBranches;
             } else {
               BranchNext = Next1;
             }
           } else {
             BranchNext = SelectPC(Cond, RawTruePC, RawFalsePC);
+          }
+          if (DagFlipCorrupt64) {
+            BranchNext = B.CreateXor(
+                BranchNext, B.CreateTrunc(DagFlipCorrupt64, I32, "vm.csel.bn"),
+                "vm.csel.bnx");
           }
           if (NumOuts == 0) {
             Next = BranchNext;
@@ -12591,6 +12754,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                 IntVals[H.Dag.OutputOpIdxs[J]]);
             }
             size_t LastOutIdx = H.Dag.OutputOpIdxs.back();
+            MaskedVal LastOutMV = IntVals[LastOutIdx];
+            if (UseThreadedDispatch && CanBarrier && !H.InLoop &&
+                Out.TableReencodeSites < 3 &&
+                H.Dag.OutputTypes.back()->isIntegerTy()) {
+              unsigned OW =
+                  cast<IntegerType>(H.Dag.OutputTypes.back())->getBitWidth();
+              if (OW >= 16 && OW <= 64 && (OW % 8) == 0) {
+                MaskedVal BShare = EnsureBool(LastOutMV, MaskState, H.InLoop);
+                auto [NA, NB] = ReMaskShareViaTables(
+                    BShare.A, BShare.B,
+                    NextDynMask(MaskState, H.Dag.OutputTypes.back()), 2);
+                LastOutMV = {NA, NB, false};
+                ++Out.TableReencodeSites;
+              }
+            }
             unsigned LastOpc = H.Dag.Ops[LastOutIdx].Inst->getOpcode();
             const char *FixName = LastOpc == Instruction::Mul ? "vm.aff.mul.fix"
                                   : LastOpc == Instruction::Add ? "vm.aff.add.fix"
@@ -12598,11 +12776,33 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                                                 : "vm.reg.enc";
             CommitMaskedStore(H.Dag.OutputTypes.back(),
                               Field(static_cast<unsigned>(NumOuts)),
-                              IntVals[LastOutIdx], FixName, B.getInt1(true),
+                              LastOutMV, FixName, B.getInt1(true),
                               BranchNext);
           }
         } else if (H.K == Kind::SuperDagRet) {
-          Value *RetVal = UnmaskShare(IntVals.back());
+          MaskedVal RetMV = IntVals.back();
+          if (UseThreadedDispatch && CanBarrier &&
+              Out.TableReencodeSites < 4 && H.Ty->isIntegerTy()) {
+            unsigned RW = cast<IntegerType>(H.Ty)->getBitWidth();
+            if (RW >= 16 && RW <= 64 && (RW % 8) == 0) {
+              MaskedVal BShare = EnsureBool(RetMV, MaskState, H.InLoop);
+              auto [NA, NB] = ReMaskShareViaTables(
+                  BShare.A, BShare.B, NextDynMask(MaskState, H.Ty), 4);
+              RetMV = {NA, NB, false};
+              ++Out.TableReencodeSites;
+            }
+          }
+          Value *RetVal = UnmaskShare(RetMV);
+          if (DagFlipCorrupt64) {
+            if (DagTagDelta64) {
+              DagTagDelta64 =
+                  B.CreateXor(DagTagDelta64, DagFlipCorrupt64, "vm.csel.rtd");
+            } else if (H.Ty->isIntegerTy()) {
+              RetVal = B.CreateXor(
+                  RetVal, TruncOrSame(DagFlipCorrupt64, H.Ty, "vm.csel.rv"),
+                  "vm.csel.rvx");
+            }
+          }
           EmitReturnCore(RetVal, H.Ty, DagTagDelta64);
           continue;
         } else {
@@ -12612,14 +12812,40 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                               IntVals[H.Dag.OutputOpIdxs[J]]);
           }
           size_t LastOutIdx = H.Dag.OutputOpIdxs.back();
+          MaskedVal LastOutMV = IntVals[LastOutIdx];
+          if (UseThreadedDispatch && CanBarrier && !H.InLoop &&
+              Out.TableReencodeSites < 3 &&
+              H.Dag.OutputTypes.back()->isIntegerTy()) {
+            unsigned OW =
+                cast<IntegerType>(H.Dag.OutputTypes.back())->getBitWidth();
+            if (OW >= 16 && OW <= 64 && (OW % 8) == 0) {
+              MaskedVal BShare = EnsureBool(LastOutMV, MaskState, H.InLoop);
+              auto [NA, NB] = ReMaskShareViaTables(
+                  BShare.A, BShare.B,
+                  NextDynMask(MaskState, H.Dag.OutputTypes.back()), 2);
+              LastOutMV = {NA, NB, false};
+              ++Out.TableReencodeSites;
+            }
+          }
           unsigned LastOpc = H.Dag.Ops[LastOutIdx].Inst->getOpcode();
           const char *FixName = LastOpc == Instruction::Mul ? "vm.aff.mul.fix"
                                 : LastOpc == Instruction::Add ? "vm.aff.add.fix"
                                 : LastOpc == Instruction::Sub ? "vm.aff.sub.fix"
                                                               : "vm.reg.enc";
-          CommitMaskedStore(H.Dag.OutputTypes.back(),
-                            Field(static_cast<unsigned>(NumOuts)),
-                            IntVals[LastOutIdx], FixName);
+          if (DagFlipCorrupt64) {
+            Value *CorruptNext = B.CreateXor(
+                FallthroughNext(),
+                B.CreateTrunc(DagFlipCorrupt64, I32, "vm.csel.dn"),
+                "vm.csel.dnx");
+            CommitMaskedStore(H.Dag.OutputTypes.back(),
+                              Field(static_cast<unsigned>(NumOuts)),
+                              LastOutMV, FixName, B.getInt1(true),
+                              CorruptNext);
+          } else {
+            CommitMaskedStore(H.Dag.OutputTypes.back(),
+                              Field(static_cast<unsigned>(NumOuts)),
+                              LastOutMV, FixName);
+          }
         }
       } else {
         const size_t NumOuts = H.Dag.OutputOpIdxs.size();
@@ -13528,7 +13754,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         EmitReturnCore(Packed, H.Ty);
         continue;
       }
-      Value *RetVal = H.Ty->isVoidTy() ? nullptr : ReadReg(H.Ty, Field(2));
+      Value *RetVal = nullptr;
+      if (!H.Ty->isVoidTy()) {
+        if (UseThreadedDispatch && CanBarrier && Out.TableReencodeSites < 4 &&
+            IsAffType(H.Ty) && H.Ty->isIntegerTy()) {
+          unsigned RW = cast<IntegerType>(H.Ty)->getBitWidth();
+          if (RW >= 16 && RW <= 64 && (RW % 8) == 0) {
+            auto [RA, RB] = ReadAff(H.Ty, Field(2));
+            Value *MState = InitDynMaskState();
+            auto [NA, NB] =
+                ReMaskShareViaTables(RA, RB, NextDynMask(MState, H.Ty), 4);
+            RetVal = B.CreateXor(NA, NB, "vm.rtbl.ret");
+            ++Out.TableReencodeSites;
+          }
+        }
+        if (!RetVal)
+          RetVal = ReadReg(H.Ty, Field(2));
+      }
       EmitReturnCore(RetVal, H.Ty);
       continue;
     }
@@ -16529,6 +16771,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->opaque_dispatch_functions = P.EnableOpaqueDispatch ? 1 : 0;
   Stats->threaded_dispatch_sites = C.ThreadedDispatchSites;
   Stats->dark_bound_branches = C.DarkBoundBranches;
+  Stats->table_reencode_sites = C.TableReencodeSites;
   return 1;
 }
 

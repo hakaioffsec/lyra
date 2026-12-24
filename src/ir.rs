@@ -2011,6 +2011,13 @@ fn apply_layered_pipeline(
     )?;
 
     // 19. Constant blinding.
+    let cb_annotated: HashSet<LLVMValueRef> = layers
+        .iter()
+        .filter(|(cfg, _, is_ann_layer, _)| *is_ann_layer && cfg.constant_blind)
+        .flat_map(|(_, fns, _, _)| fns.iter().copied())
+        .collect();
+    let _cb_annotated_guard =
+        crate::annotations::AnnotatedConstantBlindGuard::apply(&obfuscator.module, &cb_annotated);
     let mut pending_pre_memeq = Some(pre_memeq_stats);
     run_grouped(
         obfuscator,
@@ -2030,6 +2037,7 @@ fn apply_layered_pipeline(
                 .context("Constant blinding failed")
         },
     )?;
+    drop(_cb_annotated_guard);
 
     drop(_hot_loop_guard);
 

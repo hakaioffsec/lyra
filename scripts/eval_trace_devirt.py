@@ -72,6 +72,10 @@ TARGET_SPECS: list[dict[str, Any]] = [
     {
         "name": "td_arx_mix",
         "args": [0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321],
+        "alt_args": [
+            [0xCAFE_BABE_DEAD_BEEF, 0x1357_9BDF_2468_ACE0],
+            [0x0000_0000_0000_0001, 0xFFFF_FFFF_FFFF_FFFE],
+        ],
         "secrets": [
             0x9E37_79B9_7F4A_7C15,
             0xBF58_476D_1CE4_E5B9,
@@ -85,12 +89,20 @@ TARGET_SPECS: list[dict[str, Any]] = [
     {
         "name": "td_tier_policy",
         "args": [50, 0x5A7C_19E3],
+        "alt_args": [
+            [5, 0x5A7C_19E3],
+            [500, 0x7E41_B209],
+        ],
         "secrets": [1250, 1125, 1000, 990, 0x5A7C_19E3, 0x7E41_B209],
         "valid_alt_check": "tier_policy",
     },
     {
         "name": "td_state_crc",
         "args": [0xCAFE_BABE_1337_4242, 3],
+        "alt_args": [
+            [0x1122_3344_5566_7788, 2],
+            [0xDEAD_C0DE_FEED_FACE, 4],
+        ],
         "secrets": [
             0xD6E8_FEB8_6659_FD93,
             0x5851_F42D_4C95_7F2D,
@@ -104,6 +116,10 @@ TARGET_SPECS: list[dict[str, Any]] = [
         # Deliberately invalid token so the reject branch runs; branch-flip
         # test checks whether forcing the branch forges a 0x1000... proof!
         "args": [0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011],
+        "alt_args": [
+            [0x9988_7766_5544_3322, 0x0123_4567_89AB_CDEF],
+            [0x0000_0000_0000_0000, 0x1111_1111_1111_1111],
+        ],
         "secrets": [
             0x428A_2F98_D728_AE22,
             0x7137_4491_23EF_65CD,
@@ -1578,6 +1594,7 @@ def lift_trace_to_vtil_ssa(
     return {
         "graph": g,
         "ret_root": ret_root,
+        "final_regs": list(regs[:29]),
         "br_sites": br_sites,
         "bl_targets": bl_targets,
         "tainted_cond_branches": tainted_cond_branches,
@@ -1704,6 +1721,7 @@ def parse_opt_ir_metrics_and_z3(
     expected_ret: int,
     secrets: list[int],
     solve_timeout_ms: int = 3000,
+    run_z3: bool = True,
 ) -> dict[str, Any]:
     """Parse straight-line post-`opt -O3` LLVM IR, verify concrete parity, scan secrets, and run Z3."""
     # Extract body lines inside define ... { ... }
@@ -2058,7 +2076,7 @@ def parse_opt_ir_metrics_and_z3(
     z3_status = "skipped"
     z3_ms = 0.0
     lifted_simba_4pt: str | None = None
-    if opt_parity_ok and ret_expr is not None:
+    if run_z3 and opt_parity_ok and ret_expr is not None:
         # Section 15: 4-point (0 / -1) SiMBA linear-MBA recovery probe on the lifted whole-function expression
         if len(z3_args) in (1, 2):
             try:
@@ -2164,14 +2182,23 @@ def probe_handler_synthesis(
         except Exception:
             continue
         g: SSAGraph = res["graph"]
-        # Pick primary non-constant output register (excluding link/SP)
-        # Re-read the final regs by checking which changed reg has a non-const node
-        # Note: lift_trace_to_vtil_ssa returns ret_root = regs[0], so check X0..X28
-        # only when X0 changed (or scan nodes written at end of handler).
-        # To stay exact and fast, synthesize on X0 if X0 changed and depends on 1..2 live regs.
-        out_id = res["ret_root"]
-        nodes, _, live_in = g.backward_slice(out_id)
-        if not live_in or len(live_in) > 2 or len(nodes) > 400:
+        # Only probe genuinely modified GP registers (skip unchanged X0 so an
+        # untouched register never triggers a bogus `x ^ 0` identity hit).
+        final_regs = res.get("final_regs", [res["ret_root"]])
+        out_id: int | None = None
+        nodes: set[int] = set()
+        live_in: set[int] = set()
+        for r in changed_regs:
+            if r >= len(final_regs):
+                continue
+            cand_id = final_regs[r]
+            c_nodes, _, c_live = g.backward_slice(cand_id)
+            if c_live and len(c_live) <= 2 and 2 < len(c_nodes) <= 400:
+                out_id = cand_id
+                nodes = c_nodes
+                live_in = c_live
+                break
+        if out_id is None:
             continue
         low_arity_pure += 1
         live_list = sorted(live_in)
@@ -2589,6 +2616,70 @@ def evaluate_profile(
         # Attack 5: Syntia / QSynthesis Handler Synthesis
         synth_res = probe_handler_synthesis(elf, tr["trace"], lifted["handler_segments"])
 
+        # Attack 6 (Mode C): Multi-Trace Differential Probe across alternate inputs
+        diff_res: dict[str, Any] = {}
+        alt_list = spec.get("alt_args", [])
+        if alt_list:
+            diff_parity_ok = True
+            diff_secrets: set[str] = set(opt_z3["exposed_secrets"])
+            diff_min_opt = opt_z3["post_vtil_opt_insns"]
+            # Compare mid-trace GP register fingerprint across distinct inputs
+            # to verify invocation-local masks actually vary with inputs.
+            def _mid_fp(trace_rows: list[dict[str, Any]]) -> tuple[int, ...]:
+                if not trace_rows:
+                    return ()
+                mid = trace_rows[len(trace_rows) // 2]["regs_after"]
+                return tuple(mid[1:16])
+
+            fps: set[tuple[int, ...]] = {_mid_fp(tr["trace"])}
+            alt_rets: list[int] = []
+            for ai, a_args in enumerate(alt_list):
+                atr = execute_and_trace(elf, fn_addr, a_args)
+                if atr["trapped"]:
+                    diff_parity_ok = False
+                    continue
+                alt_rets.append(atr["ret"])
+                if plain_oracles is not None:
+                    p_alts = plain_oracles[tname].get("alt_rets", [])
+                    if ai < len(p_alts) and atr["ret"] != p_alts[ai]:
+                        diff_parity_ok = False
+                fps.add(_mid_fp(atr["trace"]))
+                alifted = lift_trace_to_vtil_ssa(
+                    elf, atr["trace"], a_args, verify_every_step=False, symbolic_rodata_tables=True
+                )
+                ag: SSAGraph = alifted["graph"]
+                all_pre, _ = ag.to_llvm_ir(alifted["ret_root"])
+                all_pre_p = work_dir / profile_name / f"{tname}.alt{ai}.pre.ll"
+                all_opt_p = work_dir / profile_name / f"{tname}.alt{ai}.opt.ll"
+                all_pre_p.write_text(all_pre, encoding="utf-8")
+                aproc = subprocess.run(
+                    [str(opt_bin), "-passes=default<O3>", "-S", str(all_pre_p), "-o", str(all_opt_p)],
+                    capture_output=True,
+                    text=True,
+                )
+                if aproc.returncode != 0:
+                    diff_parity_ok = False
+                    continue
+                a_opt = parse_opt_ir_metrics_and_z3(
+                    all_opt_p.read_text(encoding="utf-8"),
+                    a_args,
+                    atr["ret"],
+                    spec["secrets"],
+                    solve_timeout_ms=0,
+                    run_z3=False,
+                )
+                if not a_opt["opt_semantic_parity"]:
+                    diff_parity_ok = False
+                diff_secrets.update(a_opt["exposed_secrets"])
+                diff_min_opt = min(diff_min_opt, a_opt["post_vtil_opt_insns"])
+            diff_res = {
+                "alt_rets": alt_rets,
+                "diff_parity_ok": diff_parity_ok,
+                "diff_secret_leaks": len(diff_secrets),
+                "diff_mask_varies": len(fps) > 1,
+                "diff_min_post_opt": diff_min_opt,
+            }
+
         plain_opt = plain_oracles[tname]["post_vtil_opt_insns"] if plain_oracles else opt_z3["post_vtil_opt_insns"]
         vtil_vs_plain = round(opt_z3["post_vtil_opt_insns"] / max(1, plain_opt), 2)
         vtil_collapse = round(raw_insns / max(1, opt_z3["post_vtil_opt_insns"]), 1)
@@ -2632,6 +2723,7 @@ def evaluate_profile(
             "z3_solve_ms": opt_z3["z3_solve_ms"],
             **flip_res,
             **synth_res,
+            **diff_res,
         }
 
     return {
@@ -2644,33 +2736,59 @@ def evaluate_profile(
     }
 
 
-def default_profiles(seed: int) -> list[tuple[str, list[str], bool]]:
-    return [
+def default_profiles(seed: int, include_non_vm: bool = False) -> list[tuple[str, list[str], bool]]:
+    profs: list[tuple[str, list[str], bool]] = [
         ("plain", [], False),
         ("vm-basic", ["--virtualize", "--vm-superinstructions", "--seed", str(seed)], False),
         ("vm-hardened", ["--preset", "vm-hardened", "--strict-annotations", "--seed", str(seed)], True),
     ]
+    if include_non_vm:
+        profs.extend([
+            ("non-vm-mba-adv", ["--mba-advanced", "--constant-blind", "--seed", str(seed)], False),
+            (
+                "non-vm-mba-nl",
+                ["--mba-nonlinear", "--constant-blind", "--constant-blind-icmp", "--seed", str(seed)],
+                False,
+            ),
+            (
+                "non-vm-full",
+                [
+                    "--mba-nonlinear",
+                    "--constant-blind",
+                    "--constant-blind-icmp",
+                    "--array-encode",
+                    "--array-encode-indexed",
+                    "--indirect-branch",
+                    "--opaque-predicates",
+                    "--seed",
+                    str(seed),
+                ],
+                False,
+            ),
+        ])
+    return profs
 
 
 def print_summary(report: dict[str, Any]) -> None:
     print(
         f"{'Profile':14s} {'Target':15s} {'Raw':>6s} {'PostO3':>6s} {'vsPln':>6s} "
         f"{'TopBR%':>6s} {'BLs':>5s} {'FwBw%':>5s} {'VOBl':>4s} {'Sec':>3s} {'Z3Nodes':>7s} "
-        f"{'Z3':>7s} {'Flip%':>5s} {'Syn':>5s} {'Smb':>3s}"
+        f"{'Z3':>7s} {'Flip%':>5s} {'Syn':>5s} {'Smb':>3s} {'DSc':>3s}"
     )
-    print("-" * 121)
+    print("-" * 125)
     for prof_name, pdata in report["profiles"].items():
         for tname, t in pdata["targets"].items():
             syn = f"{t['synthesized_handlers']}/{t['low_arity_pure_handlers']}"
             vobl = "BLND" if t.get("value_only_frontier_blind") else "ok"
             smb = t.get("simba_4pt_handlers", 0)
+            dsc = t.get("diff_secret_leaks", t["exposed_secret_count"])
             print(
                 f"{prof_name:14s} {tname:15s} {t['raw_trace_insns']:6d} {t['post_vtil_opt_insns']:6d} "
                 f"{t['post_vtil_vs_plain']:5.1f}x {t['top_br_share_pct']:5.1f}% {t['internal_bl_execs']:5d} "
                 f"{t.get('fwd_bwd_slice_pct', t['taint_slice_pct']):4.1f}% {vobl:>4s} "
                 f"{t['exposed_secret_count']:3d} {t['z3_ast_nodes']:7d} "
                 f"{t['z3_solve_status']:>7s} {t['branch_flip_resilience_pct']:4.1f}% "
-                f"{syn:>5s} {smb:3d}"
+                f"{syn:>5s} {smb:3d} {dsc:3d}"
             )
 
 
@@ -2688,12 +2806,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Additional profile as NAME=FLAG1,FLAG2,... (repeatable)",
     )
     ap.add_argument("--output", default=None, help="Directory to retain report.json and lifted IR")
+    ap.add_argument(
+        "--include-non-vm",
+        action="store_true",
+        help="Also benchmark non-VM passes (linear --mba-advanced vs --mba-nonlinear + RSA-512) under Unicorn/SiMBA/Z3",
+    )
     args = ap.parse_args(argv)
 
     llvm_bin = resolve_llvm_bin(args.llvm_bin)
     lyra_bin = Path(args.lyra).resolve()
     src = Path(args.src).resolve()
-    profs = default_profiles(args.seed)
+    profs = default_profiles(args.seed, include_non_vm=args.include_non_vm)
     for item in args.extra_profile:
         name, raw_flags = item.split("=", 1)
         flags = [f for f in raw_flags.split(",") if f]

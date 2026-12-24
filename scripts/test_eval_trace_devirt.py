@@ -125,10 +125,20 @@ entry:
         profs = self.etd.default_profiles(42)
         names = [p[0] for p in profs]
         self.assertEqual(names, ["plain", "vm-basic", "vm-hardened"])
+        profs_all = self.etd.default_profiles(42, include_non_vm=True)
+        self.assertEqual(
+            [p[0] for p in profs_all],
+            ["plain", "vm-basic", "vm-hardened", "non-vm-mba-adv", "non-vm-mba-nl", "non-vm-full"],
+        )
         self.assertEqual(
             [s["name"] for s in self.etd.TARGET_SPECS],
             ["td_arx_mix", "td_tier_policy", "td_state_crc", "td_auth_gate"],
         )
+        for spec in self.etd.TARGET_SPECS:
+            self.assertGreaterEqual(len(spec.get("alt_args", [])), 2)
+        non_vm_full = dict((p[0], p[1]) for p in profs_all)["non-vm-full"]
+        self.assertIn("--array-encode", non_vm_full)
+        self.assertIn("--array-encode-indexed", non_vm_full)
 
 
 if __name__ == "__main__":
