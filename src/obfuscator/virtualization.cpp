@@ -68,6 +68,7 @@ struct VirtualizationStats {
   uint64_t blinded_vm_constants;
   uint64_t nonlinear_diversified_handlers;
   uint64_t opaque_dispatch_functions;
+  uint64_t threaded_dispatch_sites;
 };
 // Keep the layout and loop-class numbers in sync with virtualization.rs.
 enum LoopClass : uint32_t {
@@ -2185,6 +2186,7 @@ struct Plan {
   bool EnableKeyedBytecode = false;
   bool EnableHandlerNonlinear = false;
   bool EnableOpaqueDispatch = false;
+  bool EnableThreadedDispatch = false;
   bool FoldConstICmp = false;
   uint64_t KeyedBytecodeWords = 0;
   uint64_t BlindedVmConstants = 0;
@@ -6471,6 +6473,7 @@ struct Candidate {
   Function *CreatedDynEqHelper = nullptr;
   SmallVector<Function *, 8> CreatedVmHelpers;
   unsigned TrapdoorSites = 0;
+  uint64_t ThreadedDispatchSites = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -8256,11 +8259,36 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   T.setAttributes(F.getAttributes());
   if (F.hasPersonalityFn())
     T.setPersonalityFn(F.getPersonalityFn());
+  const bool UseThreadedDispatch =
+      P.EnableThreadedDispatch && UseIndirectDispatch &&
+      P.Handlers.size() <= 32;
+  const bool InlineAllVRegAccess =
+      UseThreadedDispatch && P.Handlers.size() <= 24;
+  uint64_t ThreadSeed = Seed ^ UINT64_C(0x544852454144564d);
   BasicBlock *Entry = BasicBlock::Create(C, "vm.entry", &T);
   BasicBlock *Dispatch = BasicBlock::Create(C, "vm.dispatch", &T);
   BasicBlock *Invalid = BasicBlock::Create(C, "vm.invalid", &T);
   IRBuilder<> B(Entry);
   IntegerType *I64 = B.getInt64Ty();
+  AllocaInst *ThPhysSlot = nullptr;
+  AllocaInst *ThRowSlot = nullptr;
+  AllocaInst *ThPcKeySlot = nullptr;
+  AllocaInst *ThDispSlot = nullptr;
+  AllocaInst *ThStepSlot = nullptr;
+  AllocaInst *ThTagSlot = nullptr;
+  if (UseThreadedDispatch) {
+    ThPhysSlot = B.CreateAlloca(I32, nullptr, "vm.th.phys.slot");
+    ThRowSlot = B.CreateAlloca(PointerType::get(C, 0), nullptr, "vm.th.row.slot");
+    if (P.EnableKeyedBytecode)
+      ThPcKeySlot = B.CreateAlloca(I32, nullptr, "vm.th.pck.slot");
+    if (UseRegMask) {
+      ThDispSlot = B.CreateAlloca(I32, nullptr, "vm.th.dc.slot");
+      ThStepSlot = B.CreateAlloca(I64, nullptr, "vm.th.st.slot");
+      ThTagSlot = B.CreateAlloca(I64, nullptr, "vm.th.tg.slot");
+    }
+  }
+  SmallVector<IndirectBrInst *, 40> ThreadedIBrs;
+  SmallVector<BasicBlock *, 40> HandlerBlocks;
   SmallVector<AllocaInst *, 16> Storage;
   SmallVector<AllocaInst *, 16> NonceStorage;
   SmallVector<uint32_t, 16> NoncePoolMask;
@@ -8658,12 +8686,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SlotKey;
     Value *IdxMul;
   };
+  Value *CurPhysSlot = nullptr;
+  Value *CurNextDisp = nullptr;
   Value *DispatchRowPtr = nullptr;
   Value *DispatchPcKey = nullptr;
   Value *DispatchCntVal = nullptr;
   Value *DispatchPcMix64 = nullptr;
   Value *DispatchPcMix32 = nullptr;
   Value *DispatchCommitMask64 = nullptr;
+  std::function<Value *()> FallthroughNextFn;
+  std::function<Value *(Value *, Value *, Value *)> SelectPCFn;
+  std::function<void(Value *, Value *, Value *, Value *, bool)> EmitNextTransition;
   auto GetPcMix64 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey)
       return RegSaltShrVal;
@@ -8741,8 +8774,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
     // through the shared per-module `@__lyra_vm_read_{W}` helper to cut IR
     // growth and `.text` duplication without weakening per-invocation keys.
-    if (EmittedInlineRead && PoolCtxInitAnchor && !CurrentHandlerInLoop &&
-        (W == 8 || W == 16 || W == 32 || W == 64)) {
+    if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
+        !CurrentHandlerInLoop && (W == 8 || W == 16 || W == 32 || W == 64)) {
       bool CreatedNew = false;
       Function *ReadFn = getOrCreateVmReadHelper(M, W, CreatedNew);
       if (CreatedNew)
@@ -8765,7 +8798,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
     Value *BNT = B.CreateSub(Unh, SlotKey, "vm.rm.bnt");
     auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
-    Value *V = W > 1 ? B.CreateSub(Unmul, AddM, "vm.rm.unadd") : Unmul;
+    Value *V = nullptr;
+    if (InlineAllVRegAccess && W > 1) {
+      uint64_t PolyMask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+      Value *PolyV = ConstantInt::get(MTy, (nextRandom(ThreadSeed) | UINT64_C(1)) & PolyMask);
+      Value *AddShifted = B.CreateAdd(AddM, PolyV, "vm.rm.padd");
+      Value *VSub = B.CreateSub(Unmul, AddShifted, "vm.rm.psub");
+      if (CanBarrier) {
+        FunctionType *BarTy = FunctionType::get(MTy, {MTy}, false);
+        InlineAsm *Bar =
+            InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
+        CallInst *CI = B.CreateCall(BarTy, Bar, {VSub}, "vm.rm.pb");
+        CI->setDoesNotAccessMemory();
+        CI->setDoesNotThrow();
+        CI->addFnAttr(Attribute::WillReturn);
+        VSub = CI;
+      }
+      V = B.CreateAdd(VSub, PolyV, "vm.rm.unadd");
+    } else {
+      V = W > 1 ? B.CreateSub(Unmul, AddM, "vm.rm.unadd") : Unmul;
+    }
     if (W == 8 || W == 16 || W == 32 || W == 64) {
       Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy,
                                "vm.rm.rot");
@@ -9132,6 +9184,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                 Value *ShareB, Value *UsePc = nullptr,
                                 Value *OverridePc = nullptr,
                                 Value *PreCB = nullptr) {
+    if (InlineAllVRegAccess) {
+      AffWrite W = BeginWriteB(Ty, Index, /*IsInit=*/false);
+      Value *EncV = B.CreateXor(
+          B.CreateXor(ShareA, W.BW, "vm.cm.sa"), ShareB, "vm.cm.enc");
+      FinishWriteX(Ty, Index, EncV, W.BiasedBNT, W.CurStep,
+                   /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
+      Value *Next = FallthroughNextFn();
+      if (UsePc && OverridePc)
+        Next = SelectPCFn(UsePc, OverridePc, Next);
+      EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
+                         /*AllowThreaded=*/true);
+      return;
+    }
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
     CommitTarget &CT = CommitTargets[N];
@@ -9171,11 +9236,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     B.CreateBr(CT.BB);
   };
+  std::function<void(Type *, Value *, Value *, Value *, Value *, Value *)>
+      InlineAddCommitFn;
   auto EmitAddCommitJump = [&](Type *Ty, Value *Index, Value *ShareU,
                                Value *ShareW, Value *UsePc = nullptr,
                                Value *OverridePc = nullptr) {
     if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
       EmitBoolCommitJump(Ty, Index, ShareU, ShareW, UsePc, OverridePc);
+      return;
+    }
+    if (InlineAllVRegAccess) {
+      InlineAddCommitFn(Ty, Index, ShareU, ShareW, UsePc, OverridePc);
       return;
     }
     unsigned N = PoolIndex(Ty);
@@ -9227,7 +9298,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto OutlinedInitShares = [&](Type *Ty, Value *Index, Value *ShareA,
                                 Value *ShareB, Value *InitMix,
                                 Value **TagAccInOut = nullptr) -> bool {
-    if (!EmittedInlineInit || !ReadCtxInitAnchor || !IsMaskedPoolType(Ty))
+    if (InlineAllVRegAccess || !EmittedInlineInit || !ReadCtxInitAnchor ||
+        !IsMaskedPoolType(Ty))
       return false;
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
@@ -9254,8 +9326,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto OutlinedWriteShares = [&](Type *Ty, Value *Index, Value *ShareA,
                                  Value *ShareB, bool AllowInLoop = false) -> bool {
-    if (!ReadCtxInitAnchor || (!AllowInLoop && CurrentHandlerInLoop) ||
-        !IsMaskedPoolType(Ty))
+    if (InlineAllVRegAccess || !ReadCtxInitAnchor ||
+        (!AllowInLoop && CurrentHandlerInLoop) || !IsMaskedPoolType(Ty))
       return false;
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
@@ -9370,7 +9442,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     auto *ITy = cast<IntegerType>(MV.A->getType());
     unsigned Bits = ITy->getBitWidth();
-    if (!ForceInline && !CurrentHandlerInLoop && (Bits == 32 || Bits == 64)) {
+    if (!ForceInline && !InlineAllVRegAccess && !CurrentHandlerInLoop &&
+        (Bits == 32 || Bits == 64)) {
       bool CreatedNew = false;
       Function *A2BFn =
           getOrCreateVmA2BHelper(M, Bits, CanBarrier, CreatedNew);
@@ -9442,6 +9515,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (!MV.IsAdd)
       return MV;
     return ToBoolWithMask(MV, NextDynMask(MaskState, MV.A->getType()), Unroll);
+  };
+  InlineAddCommitFn = [&](Type *Ty, Value *Index, Value *ShareU, Value *ShareW,
+                          Value *UsePc, Value *OverridePc) {
+    Value *Mix = MaskBarrier(
+        TruncOrSame(B.CreateXor(GetPcMix64(), CurStepVal, "vm.cma.mx0"), Ty,
+                    "vm.cma.mx"),
+        "vm.cma.mxb");
+    MaskedVal BoolOut =
+        ToBoolWithMask({ShareU, ShareW, true}, Mix,
+                       /*Unroll=*/CurrentHandlerInLoop,
+                       /*BarrierMasked=*/true, /*ForceInline=*/true);
+    EmitBoolCommitJump(Ty, Index, BoolOut.A, BoolOut.B, UsePc, OverridePc,
+                       nullptr);
   };
   auto UnmaskShare = [&](MaskedVal MV) -> Value * {
     return MV.IsAdd ? B.CreateAdd(MV.A, MV.B, "vm.msk.unadd")
@@ -11419,8 +11505,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
     PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
   }
-  DispatchRowPtr = B.CreateInBoundsGEP(
+  Value *DispRowPtrOrig = B.CreateInBoundsGEP(
       CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(0)}, "vm.row");
+  DispatchRowPtr = DispRowPtrOrig;
   Value *PcKey = P.EnableKeyedBytecode
                      ? B.CreateMul(PhysSlot,
                                    P.EnableOpaqueDispatch ? PcStrideVal
@@ -11429,20 +11516,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                      : nullptr;
   DispatchPcKey = PcKey;
   DispatchCntVal = DispCnt;
+  CurPhysSlot = PhysSlot;
+  CurNextDisp = NextDisp;
+  Value *DispPcMix64Orig = nullptr;
+  Value *DispPcMix32Orig = nullptr;
+  Value *DispCommitMask64Orig = nullptr;
   if (UseRegMask && PcKey) {
-    DispatchPcMix64 = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
+    DispPcMix64Orig = B.CreateXor(B.CreateZExt(PcKey, I64, "vm.disp.pc64"),
                                   RegSaltShrVal, "vm.disp.pm64");
-    DispatchPcMix32 = B.CreateTrunc(DispatchPcMix64, I32, "vm.disp.pm32");
+    DispPcMix32Orig = B.CreateTrunc(DispPcMix64Orig, I32, "vm.disp.pm32");
     if (DispatchCntVal) {
       Value *CntMix64 = B.CreateMul(
           B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.disp.c64"),
-                      DispatchPcMix64, "vm.disp.cx"),
+                      DispPcMix64Orig, "vm.disp.cx"),
           RegStepMulVal, "vm.disp.cm");
-      DispatchCommitMask64 = B.CreateXor(
+      DispCommitMask64Orig = B.CreateXor(
           CntMix64,
           B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
           "vm.disp.cb64");
     }
+    DispatchPcMix64 = DispPcMix64Orig;
+    DispatchPcMix32 = DispPcMix32Orig;
+    DispatchCommitMask64 = DispCommitMask64Orig;
   }
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = N == 0 ? DispatchRowPtr
@@ -11451,8 +11546,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Word = B.CreateLoad(I32, Ptr, "vm.word");
     if (P.EnableKeyedBytecode) {
       Value *Slot =
-          N == 0 ? PcKey
-                 : B.CreateAdd(PcKey, B.getInt32(N * FieldStride), "vm.key.slot");
+          N == 0 ? DispatchPcKey
+                 : B.CreateAdd(DispatchPcKey, B.getInt32(N * FieldStride),
+                               "vm.key.slot");
       Value *MaskVal = B.CreateXor(Slot, BaseKeyVal, "vm.key.mask");
       Word = B.CreateXor(Word, MaskVal, "vm.word.dec");
     }
@@ -11463,8 +11559,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
-    if (EmittedInlineRead && PoolCtxInitAnchor && DispatchRowPtr &&
-        !CurrentHandlerInLoop && (W == 8 || W == 16 || W == 32 || W == 64)) {
+    if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
+        DispatchRowPtr && !CurrentHandlerInLoop &&
+        (W == 8 || W == 16 || W == 32 || W == 64)) {
       bool CreatedNew = false;
       bool ReadCreatedNew = false;
       Function *FReadFn =
@@ -11497,10 +11594,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (!P.EnableOpaqueDispatch)
       return B.CreateAdd(PC, B.getInt32(1), "vm.next");
     Value *NextPtr = B.CreateInBoundsGEP(NextTy, Out.NextTable,
-                                         {B.getInt32(0), PhysSlot},
+                                         {B.getInt32(0), CurPhysSlot},
                                          "vm.next.ptr");
     Value *NextRaw = B.CreateLoad(I32, NextPtr, "vm.next.raw");
-    Value *NextSlot = B.CreateAdd(PcKey, NextSaltVal, "vm.next.slot");
+    Value *NextSlot = B.CreateAdd(DispatchPcKey, NextSaltVal, "vm.next.slot");
     Value *NextMask = B.CreateXor(NextSlot, BaseKeyVal, "vm.next.mask");
     return B.CreateXor(NextRaw, NextMask, "vm.next");
   };
@@ -11515,6 +11612,94 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Diff = B.CreateXor(TruePC, FalsePC, "vm.br.diff");
     Value *Masked = B.CreateAnd(Mask, Diff, "vm.br.masked");
     return B.CreateXor(FalsePC, Masked, "vm.next");
+  };
+  FallthroughNextFn = FallthroughNext;
+  SelectPCFn = SelectPC;
+  EmitNextTransition = [&](Value *NextPcVal, Value *NextDispVal,
+                           Value *NextStepVal, Value *NextTagVal,
+                           bool AllowThreaded) {
+    if (!UseThreadedDispatch || !AllowThreaded) {
+      BasicBlock *FromBB = B.GetInsertBlock();
+      B.CreateBr(Dispatch);
+      PC->addIncoming(NextPcVal, FromBB);
+      if (DispCnt)
+        DispCnt->addIncoming(NextDispVal, FromBB);
+      if (UseRegMask) {
+        StepPhi->addIncoming(NextStepVal, FromBB);
+        TagPhi->addIncoming(NextTagVal, FromBB);
+      }
+      return;
+    }
+    if (DispCnt) {
+      BasicBlock *FromBB = B.GetInsertBlock();
+      BasicBlock *FastBB = BasicBlock::Create(C, "vm.th.go", &T);
+      Value *PhaseVal =
+          B.CreateAnd(NextDispVal, B.getInt32(TagCheckMask), "vm.th.phase");
+      B.CreateCondBr(
+          B.CreateICmpEQ(PhaseVal, B.getInt32(TagCheckPhase), "vm.th.chk"),
+          Dispatch, FastBB);
+      PC->addIncoming(NextPcVal, FromBB);
+      DispCnt->addIncoming(NextDispVal, FromBB);
+      if (UseRegMask) {
+        StepPhi->addIncoming(NextStepVal, FromBB);
+        TagPhi->addIncoming(NextTagVal, FromBB);
+      }
+      B.SetInsertPoint(FastBB);
+    }
+    Value *NextPcUnx = B.CreateXor(NextPcVal, InvocKeyVal, "vm.th.pc.unx");
+    Value *NextPcSub = B.CreateSub(NextPcUnx, PcAddVal, "vm.th.pc.sub");
+    Value *NextPhys = B.CreateMul(NextPcSub, PcMulInvVal, "vm.th.phys");
+    Value *NextRow = B.CreateInBoundsGEP(
+        CodeTy, Out.Code, {B.getInt32(0), NextPhys, B.getInt32(0)}, "vm.th.row");
+    Value *NextPcKey =
+        P.EnableKeyedBytecode
+            ? B.CreateMul(NextPhys, PcStrideVal, "vm.th.pck")
+            : nullptr;
+    B.CreateStore(NextPhys, ThPhysSlot);
+    B.CreateStore(NextRow, ThRowSlot);
+    if (ThPcKeySlot && NextPcKey)
+      B.CreateStore(NextPcKey, ThPcKeySlot);
+    if (UseRegMask) {
+      B.CreateStore(NextDispVal, ThDispSlot);
+      B.CreateStore(NextStepVal, ThStepSlot);
+      B.CreateStore(NextTagVal, ThTagSlot);
+    }
+    // Polymorphic per-handler-tail opcode decode with a unique seeded 32-bit
+    // salt across a pure register barrier so LLVM BranchFolding/TailMerge
+    // retains distinct indirectbr instructions per handler.
+    Value *RawOp = B.CreateLoad(I32, NextRow, "vm.th.word");
+    uint32_t SiteSalt = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
+    Value *SaltVal = B.getInt32(SiteSalt);
+    Value *OpUnx = nullptr;
+    if (OpCombinedXorVal) {
+      Value *MixKey =
+          MaskBarrier(B.CreateXor(OpCombinedXorVal, SaltVal, "vm.th.sm"),
+                      "vm.th.smb");
+      Value *RowX = B.CreateXor(RawOp, NextPcKey, "vm.th.rx");
+      OpUnx = B.CreateXor(B.CreateXor(RowX, SaltVal, "vm.th.rs"), MixKey,
+                          "vm.th.unx");
+    } else {
+      Value *WordDec = RawOp;
+      if (P.EnableKeyedBytecode && NextPcKey)
+        WordDec = B.CreateXor(
+            RawOp, B.CreateXor(NextPcKey, BaseKeyVal, "vm.th.km"), "vm.th.wd");
+      Value *MixKey =
+          MaskBarrier(B.CreateXor(OpXorVal, SaltVal, "vm.th.sm"), "vm.th.smb");
+      OpUnx = B.CreateXor(B.CreateXor(WordDec, SaltVal, "vm.th.rs"), MixKey,
+                          "vm.th.unx");
+    }
+    Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.th.sub");
+    Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.th.slot");
+    Type *PtrTy = PointerType::get(C, 0);
+    Type *IdxTy = M.getDataLayout().getIndexType(PtrTy);
+    Value *SlotExt =
+        IdxTy == I32 ? SlotIdx : B.CreateZExt(SlotIdx, IdxTy, "vm.th.ext");
+    Value *HdlPtr = B.CreateInBoundsGEP(
+        HandlerTblTy, Out.HandlerTable, {ConstantInt::get(IdxTy, 0), SlotExt},
+        "vm.th.hptr");
+    Value *TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.th.addr");
+    IndirectBrInst *TIBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
+    ThreadedIBrs.push_back(TIBr);
   };
   Value *DispatchTagMask = nullptr;
   bool RetNeedsTag =
@@ -11572,6 +11757,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                         {ConstantInt::get(IdxTy, 0), SlotExt},
                                         "vm.hdl.ptr");
     Value *TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.hdl.addr");
+    if (UseThreadedDispatch) {
+      B.CreateStore(PhysSlot, ThPhysSlot);
+      B.CreateStore(DispRowPtrOrig, ThRowSlot);
+      if (ThPcKeySlot && PcKey)
+        B.CreateStore(PcKey, ThPcKeySlot);
+      if (UseRegMask) {
+        B.CreateStore(DispCnt, ThDispSlot);
+        B.CreateStore(StepPhi, ThStepSlot);
+        B.CreateStore(TagPhi, ThTagSlot);
+      }
+    }
     IBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
     IBr->addDestination(Invalid);
     Out.HandlerSlots[InvalidSlot] = Invalid;
@@ -11669,6 +11865,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                            ? "vm.handler.div"
                            : "vm.handler";
     BasicBlock *Block = BasicBlock::Create(C, Name, &T);
+    HandlerBlocks.push_back(Block);
     if (UseIndirectDispatch) {
       IBr->addDestination(Block);
       Out.HandlerSlots[HandlerSlot[HIdx]] = Block;
@@ -11678,9 +11875,49 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Switch->addCase(B.getInt32(SwitchCaseVal), Block);
     }
     B.SetInsertPoint(Block);
-    if (UseRegMask) {
-      CurStepVal = StepPhi;
-      CurTagVal = TagPhi;
+    if (UseThreadedDispatch) {
+      CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.th.phys.ld");
+      DispatchRowPtr =
+          B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.th.row.ld");
+      DispatchPcKey = ThPcKeySlot
+                          ? B.CreateLoad(I32, ThPcKeySlot, "vm.th.pck.ld")
+                          : nullptr;
+      if (UseRegMask) {
+        DispatchCntVal = B.CreateLoad(I32, ThDispSlot, "vm.th.dc.ld");
+        CurNextDisp = B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.th.dn");
+        CurStepVal = B.CreateLoad(I64, ThStepSlot, "vm.th.st.ld");
+        CurTagVal = B.CreateLoad(I64, ThTagSlot, "vm.th.tg.ld");
+        DispatchPcMix64 = nullptr;
+        DispatchPcMix32 = nullptr;
+        DispatchCommitMask64 = nullptr;
+        if (DispatchPcKey) {
+          DispatchPcMix64 = B.CreateXor(
+              B.CreateZExt(DispatchPcKey, I64, "vm.th.pc64"), RegSaltShrVal,
+              "vm.th.pm64");
+          DispatchPcMix32 = B.CreateTrunc(DispatchPcMix64, I32, "vm.th.pm32");
+          Value *CntMix64 = B.CreateMul(
+              B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.th.c64"),
+                          DispatchPcMix64, "vm.th.cx"),
+              RegStepMulVal, "vm.th.cm");
+          DispatchCommitMask64 = B.CreateXor(
+              CntMix64,
+              B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.th.cs"),
+              "vm.th.cb64");
+        }
+      }
+    } else {
+      CurPhysSlot = PhysSlot;
+      DispatchRowPtr = DispRowPtrOrig;
+      DispatchPcKey = PcKey;
+      DispatchCntVal = DispCnt;
+      CurNextDisp = NextDisp;
+      DispatchPcMix64 = DispPcMix64Orig;
+      DispatchPcMix32 = DispPcMix32Orig;
+      DispatchCommitMask64 = DispCommitMask64Orig;
+      if (UseRegMask) {
+        CurStepVal = StepPhi;
+        CurTagVal = TagPhi;
+      }
     }
     Value *Next = nullptr;
     switch (H.K) {
@@ -12935,15 +13172,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                        /*IsInit=*/false);
         }
       }
-      BasicBlock *OkEnd = B.GetInsertBlock();
-      B.CreateBr(Dispatch);
-      PC->addIncoming(NormalPC, OkEnd);
-      if (DispCnt)
-        DispCnt->addIncoming(NextDisp, OkEnd);
-      if (UseRegMask) {
-        StepPhi->addIncoming(CurStepVal, OkEnd);
-        TagPhi->addIncoming(CurTagVal, OkEnd);
-      }
+      EmitNextTransition(NormalPC, CurNextDisp, CurStepVal, CurTagVal,
+                         /*AllowThreaded=*/false);
 
       // Unwind continuation: Itanium landingpad or MSVC terminal cleanuppad.
       B.SetInsertPoint(UnwBB);
@@ -12965,15 +13195,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           WriteRegCore(OrigLP->getType(), LpSlotVals[0], ClonedLP,
                        /*IsInit=*/false);
         }
-        BasicBlock *UnwEnd = B.GetInsertBlock();
-        B.CreateBr(Dispatch);
-        PC->addIncoming(UnwindPC, UnwEnd);
-        if (DispCnt)
-          DispCnt->addIncoming(NextDisp, UnwEnd);
-        if (UseRegMask) {
-          StepPhi->addIncoming(CurStepVal, UnwEnd);
-          TagPhi->addIncoming(CurTagVal, UnwEnd);
-        }
+        EmitNextTransition(UnwindPC, CurNextDisp, CurStepVal, CurTagVal,
+                           /*AllowThreaded=*/false);
       } else {
         // Windows MSVC SEH unwind DAG: recursively clone chained cleanuppad
         // regions, catchswitch blocks, and single- or multi-block catchpad
@@ -13137,15 +13360,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 uint32_t EncDestPC = P.EnableOpaqueDispatch
                                          ? EncodePhysPc(LogToPhys[LogDestPC])
                                          : LogDestPC;
-                BasicBlock *BridgeEnd = B.GetInsertBlock();
-                B.CreateBr(Dispatch);
-                PC->addIncoming(B.getInt32(EncDestPC), BridgeEnd);
-                if (DispCnt)
-                  DispCnt->addIncoming(NextDisp, BridgeEnd);
-                if (UseRegMask) {
-                  StepPhi->addIncoming(CurStepVal, BridgeEnd);
-                  TagPhi->addIncoming(CurTagVal, BridgeEnd);
-                }
+                EmitNextTransition(B.getInt32(EncDestPC), CurNextDisp,
+                                   CurStepVal, CurTagVal,
+                                   /*AllowThreaded=*/false);
               }
             }
             return CSBB;
@@ -13267,15 +13484,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     if (!Next)
       continue;
-    BasicBlock *HdlEnd = B.GetInsertBlock();
-    B.CreateBr(Dispatch);
-    PC->addIncoming(Next, HdlEnd);
-    if (DispCnt)
-      DispCnt->addIncoming(NextDisp, HdlEnd);
-    if (UseRegMask) {
-      StepPhi->addIncoming(CurStepVal, HdlEnd);
-      TagPhi->addIncoming(CurTagVal, HdlEnd);
-    }
+    EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
+                       /*AllowThreaded=*/true);
   }
   if (SharedRetTagBB) {
     B.SetInsertPoint(SharedRetTagBB);
@@ -13357,6 +13567,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(CT.AddBB);
       CurStepVal = CT.AddStepPhi;
       CurTagVal = CT.AddTagPhi;
+      if (UseThreadedDispatch) {
+        CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.cma.phys");
+        DispatchPcKey = ThPcKeySlot
+                            ? B.CreateLoad(I32, ThPcKeySlot, "vm.cma.pck")
+                            : nullptr;
+        DispatchCntVal =
+            ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cma.dc") : nullptr;
+        DispatchPcMix64 = nullptr;
+        DispatchPcMix32 = nullptr;
+        DispatchCommitMask64 = nullptr;
+      } else {
+        CurPhysSlot = PhysSlot;
+        DispatchPcKey = PcKey;
+        DispatchCntVal = DispCnt;
+        DispatchPcMix64 = DispPcMix64Orig;
+        DispatchPcMix32 = DispPcMix32Orig;
+        DispatchCommitMask64 = DispCommitMask64Orig;
+      }
       Value *Mix = TruncOrSame(GetPcMix64(), Ty, "vm.cma.mix");
       Value *UIn = CT.AddUPhi;
       Value *WIn = CT.AddWPhi;
@@ -13381,6 +13609,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.SetInsertPoint(CT.BB);
     CurStepVal = CT.StepPhi;
     CurTagVal = CT.TagPhi;
+    if (UseThreadedDispatch) {
+      CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.cm.phys");
+      DispatchPcKey = ThPcKeySlot
+                          ? B.CreateLoad(I32, ThPcKeySlot, "vm.cm.pck")
+                          : nullptr;
+      DispatchCntVal =
+          ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cm.dc") : nullptr;
+      CurNextDisp = DispatchCntVal
+                        ? B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.cm.dn")
+                        : nullptr;
+      DispatchPcMix64 = nullptr;
+      DispatchPcMix32 = nullptr;
+      DispatchCommitMask64 = nullptr;
+    } else {
+      CurPhysSlot = PhysSlot;
+      DispatchPcKey = PcKey;
+      DispatchCntVal = DispCnt;
+      CurNextDisp = NextDisp;
+      DispatchPcMix64 = DispPcMix64Orig;
+      DispatchPcMix32 = DispPcMix32Orig;
+      DispatchCommitMask64 = DispCommitMask64Orig;
+    }
     CurrentHandlerInLoop = CT.HasLoopWriter;
     bool OutlinedCommit = false;
     if (EmittedInlineCommit && !CT.HasLoopWriter) {
@@ -13408,16 +13658,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Next = FallthroughNext();
     if (CT.UsePcPhi)
       Next = SelectPC(CT.UsePcPhi, CT.OverridePcPhi, Next);
-    BasicBlock *CommitEnd = B.GetInsertBlock();
-    B.CreateBr(Dispatch);
-    PC->addIncoming(Next, CommitEnd);
-    if (DispCnt)
-      DispCnt->addIncoming(NextDisp, CommitEnd);
-    if (UseRegMask) {
-      StepPhi->addIncoming(CurStepVal, CommitEnd);
-      TagPhi->addIncoming(CurTagVal, CommitEnd);
-    }
+    EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
+                       /*AllowThreaded=*/true);
   }
+  for (IndirectBrInst *TIBr : ThreadedIBrs) {
+    TIBr->addDestination(Invalid);
+    for (BasicBlock *BB : HandlerBlocks)
+      TIBr->addDestination(BB);
+  }
+  Out.ThreadedDispatchSites = ThreadedIBrs.size();
   if (UseIndirectDispatch) {
     SmallVector<Constant *, 64> CandidateAddrs;
     CandidateAddrs.reserve(HandlerTableLen);
@@ -15571,6 +15820,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableKeyedBytecode,
                                            uint32_t EnableHandlerNonlinear,
                                            uint32_t EnableOpaqueDispatch,
+                                           uint32_t EnableThreadedDispatch,
                                            uint32_t MaxFunctions,
                                            VirtualizationStats *Stats) {
   if (!Stats)
@@ -15579,9 +15829,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (!FunctionRef || EnableSuperinstructions > 1 ||
       EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
       EnableHandlerNonlinear > 1 || EnableOpaqueDispatch > 1 ||
+      EnableThreadedDispatch > 1 ||
       MaxFunctions == 0 || MaxFunctions > 16 ||
       (EnableHandlerNonlinear && !EnableHandlerDiversify) ||
-      (EnableOpaqueDispatch && !EnableKeyedBytecode))
+      (EnableOpaqueDispatch && !EnableKeyedBytecode) ||
+      (EnableThreadedDispatch && !EnableOpaqueDispatch))
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -15743,6 +15995,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Plan P(*PlanF, EnableHandlerDiversify != 0, EnableKeyedBytecode != 0,
          EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F->getName(),
          NeedAggInfo ? &AggInfo : nullptr);
+  P.EnableThreadedDispatch = EnableThreadedDispatch != 0;
   P.computeLoopBlocks();
   P.computeDeadSkipped();
   if (EnableHandlerDiversify)
@@ -15764,7 +16017,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   buildCandidate(P, Seed, C);
   uint64_t After = C.Body->getInstructionCount();
   uint64_t Added = After > Before ? After - Before : 0;
-  const uint64_t MaxAdded = EnableOpaqueDispatch ? 8192 : 4096;
+  const uint64_t MaxAdded = EnableThreadedDispatch ? 16384
+                          : (EnableOpaqueDispatch ? 8192 : 4096);
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
   if (verifyFunction(*C.Body, &errs()))
@@ -15853,6 +16107,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->blinded_vm_constants = P.BlindedVmConstants;
   Stats->nonlinear_diversified_handlers = P.NonlinearDiversifiedHandlers;
   Stats->opaque_dispatch_functions = P.EnableOpaqueDispatch ? 1 : 0;
+  Stats->threaded_dispatch_sites = C.ThreadedDispatchSites;
   return 1;
 }
 

@@ -325,6 +325,7 @@ fn apply_directive(
                 "vm-handler-nonlinear",
                 "vm-keyed-bytecode",
                 "vm-opaque-dispatch",
+                "vm-threaded-dispatch",
             ] {
                 push_unique_pass(&mut ann.added_passes, pass);
             }

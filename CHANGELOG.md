@@ -17,6 +17,7 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 - **Per-function `LYRA_COVERAGE` attribution (`schema_version: 1`)**: added additive `transformed_functions` arrays to all function-scoped passes, plus `tier3_transformed` / `general_transformed` / `phi_transformed` counts in `constant-blind` and `vm_hardened_skip_reason_counts` in `lyra inspect` (text and `--json`)
 - **White-box trace-devirtualization & VTIL-style lifting benchmark (`scripts/eval_trace_devirt.py`)**: added self-verifying AArch64 Unicorn trace lifter (`StackPinning` + `opt -O3`), VMHunt dispatcher/helper landmark analyzer, backward taint slicer, Z3 solver + concolic `B.cond`/`CSEL` branch-flip forgery probe, and Syntia-style handler synthesizer over four freestanding VM targets (`tests/heldout_analysis/trace_devirt_bench.cpp`)
+- **Direct-threaded VM dispatch & polymorphic inlined VRegs (`--vm-threaded-dispatch`)**: added opt-in `--vm-threaded-dispatch` (requiring `--vm-opaque-dispatch`, enabled in `--preset vm-hardened`, `--preset max-nonlinear`, and `#[lyra::vm]`), emitting per-handler polymorphic direct-threaded `indirectbr` tails and inline masked VReg read/write/A2B access on bounded functions (`<= 24` handlers), cutting central dispatcher `BR` concentration from `100%` to `18–20%` and shared helper `BL` trace landmarks by `73–91%` on `eval_trace_devirt.py`
 
 ### Fixed
 

@@ -24,6 +24,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 16384;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
@@ -67,6 +68,7 @@ struct VirtualizationStats {
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
+    threaded_dispatch_sites: u64,
 }
 
 #[repr(C)]
@@ -93,6 +95,7 @@ unsafe extern "C" {
         enable_keyed_bytecode: u32,
         enable_handler_nonlinear: u32,
         enable_opaque_dispatch: u32,
+        enable_threaded_dispatch: u32,
         max_functions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
@@ -301,6 +304,7 @@ struct Stats {
     blinded_vm_constants: u64,
     nonlinear_diversified_handlers: u64,
     opaque_dispatch_functions: u64,
+    threaded_dispatch_sites: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,6 +316,7 @@ pub fn apply<'ctx>(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
 ) -> Result<()> {
@@ -323,6 +328,7 @@ pub fn apply<'ctx>(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        threaded_dispatch,
         skip_loops,
         max_functions,
         &HashSet::new(),
@@ -343,6 +349,7 @@ pub(crate) fn apply_with_forced<'ctx>(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
@@ -368,6 +375,7 @@ pub(crate) fn apply_with_forced<'ctx>(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        threaded_dispatch,
         skip_loops,
         max_functions,
         forced_vm,
@@ -387,7 +395,7 @@ pub(crate) fn apply_with_forced<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -397,7 +405,7 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.bit_scan_calls, stats.sat_arith_calls,
                 stats.keyed_bytecode_words, stats.blinded_vm_constants,
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
-                stats.skipped_loop_functions,
+                stats.threaded_dispatch_sites, stats.skipped_loop_functions,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -758,6 +766,7 @@ fn transform_with_budget(
         keyed_bytecode,
         handler_nonlinear,
         opaque_dispatch,
+        false,
         skip_loops,
         max_functions,
         &HashSet::new(),
@@ -775,6 +784,7 @@ fn transform_with_budget_and_forced(
     keyed_bytecode: bool,
     handler_nonlinear: bool,
     opaque_dispatch: bool,
+    threaded_dispatch: bool,
     skip_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
@@ -889,6 +899,7 @@ fn transform_with_budget_and_forced(
                     u32::from(keyed_bytecode),
                     u32::from(handler_nonlinear),
                     u32::from(opaque_dispatch),
+                    u32::from(threaded_dispatch),
                     max_functions as u32,
                     &mut stats,
                 )
@@ -931,7 +942,9 @@ fn transform_with_budget_and_forced(
                 } else {
                     stats.bytecode_records
                 };
-                let max_added_instructions = if opaque_dispatch {
+                let max_added_instructions = if threaded_dispatch {
+                    MAX_ADDED_INSTRUCTIONS_THREADED
+                } else if opaque_dispatch {
                     MAX_ADDED_INSTRUCTIONS_OPAQUE
                 } else {
                     MAX_ADDED_INSTRUCTIONS
@@ -1031,6 +1044,7 @@ fn transform_with_budget_and_forced(
                 total.blinded_vm_constants += stats.blinded_vm_constants;
                 total.nonlinear_diversified_handlers += stats.nonlinear_diversified_handlers;
                 total.opaque_dispatch_functions += stats.opaque_dispatch_functions;
+                total.threaded_dispatch_sites += stats.threaded_dispatch_sites;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -1487,6 +1501,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -2411,21 +2426,23 @@ mod tests {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
             unsafe {
-                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 4, &mut stats)
+                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 4, &mut stats)
             },
             -1
         );
         let context = Context::create();
         let module = parse(&context, &candidate("candidate", "", ""));
         let before = module.print_to_string();
-        for (si, hd, kb, nl, od, mf) in [
-            (2, 0, 0, 0, 0, 4),
-            (0, 2, 0, 0, 0, 4),
-            (0, 0, 2, 0, 0, 4),
-            (0, 0, 0, 1, 0, 4),
-            (0, 0, 0, 0, 1, 4),
-            (0, 0, 0, 0, 0, 0),
-            (0, 0, 0, 0, 0, 17),
+        for (si, hd, kb, nl, od, td, mf) in [
+            (2, 0, 0, 0, 0, 0, 4),
+            (0, 2, 0, 0, 0, 0, 4),
+            (0, 0, 2, 0, 0, 0, 4),
+            (0, 0, 0, 1, 0, 0, 4),
+            (0, 0, 0, 0, 1, 0, 4),
+            (0, 0, 1, 0, 0, 1, 4),
+            (0, 0, 1, 0, 1, 2, 4),
+            (0, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 17),
         ] {
             assert_eq!(
                 unsafe {
@@ -2437,6 +2454,7 @@ mod tests {
                         kb,
                         nl,
                         od,
+                        td,
                         mf,
                         &mut stats,
                     )
@@ -3487,6 +3505,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         0,
@@ -13925,6 +13944,7 @@ join:
             true,
             true,
             false,
+            false,
             2,
             &HashSet::new(),
             None,
@@ -13940,5 +13960,136 @@ join:
         assert_eq!(counts.skip_reasons.get("growth_budget"), None);
         assert_eq!(counts.skip_reasons.get("module_budget"), Some(&2));
         assert_eq!(counts.skip_reasons.get("block_budget"), Some(&1));
+    }
+
+    #[test]
+    fn tier69_threaded_dispatch_eliminates_central_hub_and_shared_vreg_helpers() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+            define i64 @threaded_mix(i64 noundef %a, i64 noundef %b) {
+            entry:
+                %c = icmp eq i64 %b, 0
+                br i1 %c, label %zero, label %loop
+            zero:
+                %z = xor i64 %a, 305419896
+                ret i64 %z
+            loop:
+                %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+                %acc = phi i64 [ %a, %entry ], [ %acc_next, %loop ]
+                %m = mul i64 %acc, 65537
+                %x = xor i64 %m, %b
+                %acc_next = add i64 %x, %i
+                %inext = add i64 %i, 1
+                %done = icmp eq i64 %inext, %b
+                br i1 %done, label %exit, label %loop
+            exit:
+                ret i64 %acc_next
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        obf.verify().unwrap();
+        assert_eq!(stats.functions, 1);
+        assert!(
+            stats.threaded_dispatch_sites >= 2,
+            "expected multiple direct-threaded indirectbr sites, got {}",
+            stats.threaded_dispatch_sites
+        );
+        let fn_ir = obf
+            .get_function("threaded_mix")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.matches("indirectbr ptr ").count() >= 3,
+            "expected entry + threaded handler indirectbrs:\n{fn_ir}"
+        );
+        // Small/medium threaded VM functions must inline VReg read/write/a2b
+        // rather than calling shared trace-landmark helpers.
+        assert!(
+            !fn_ir.contains("@__lyra_vm_read_")
+                && !fn_ir.contains("@__lyra_vm_write_")
+                && !fn_ir.contains("@__lyra_vm_a2b_"),
+            "unexpected shared VReg helper call in threaded VM function:\n{fn_ir}"
+        );
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            let p = plain_eng.get_function::<FnTy>("threaded_mix").unwrap();
+            let o = obf_eng.get_function::<FnTy>("threaded_mix").unwrap();
+            for &(a, b) in &[(0, 0), (7, 0), (1, 1), (42, 5), (-99, 12), (0x12345678, 3)] {
+                assert_eq!(o.call(a, b), p.call(a, b), "a={a} b={b}");
+            }
+        }
+
+        // Cross-target object lowering across Linux x86-64, AArch64, and Windows MSVC.
+        util::init_llvm_test_targets();
+        for (triple_str, cpu) in [
+            ("x86_64-unknown-linux-gnu", "x86-64"),
+            ("aarch64-unknown-linux-gnu", "generic"),
+            ("x86_64-pc-windows-msvc", "x86-64"),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            let tm = Target::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_triple(&triple);
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_budget_and_forced(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "{triple_str}");
+            assert!(st.threaded_dispatch_sites >= 2, "{triple_str}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
     }
 }

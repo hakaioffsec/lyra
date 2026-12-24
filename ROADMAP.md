@@ -4908,6 +4908,19 @@ establishes source-reuse clearance for external files.
     - `vm-basic` (`--virtualize --vm-superinstructions`) collapses completely under VTIL + `opt -O3`: `td_arx_mix` `457 -> 31` insns (`1.2x` plain, `6/6` secrets exposed), `td_tier_policy` `383 -> 5` insns (`0.4x`, Z3 `sat`), `td_state_crc` `2,322 -> 39` insns (`0.6x`, `4/4` secrets), `td_auth_gate` `452 -> 24` insns (`0.7x`, `auth_forgery_blocked = False`).
     - `vm-hardened` resists naive collapse (`td_arx_mix` `745` insns / `29.8x`, `td_tier_policy` `26,320` / `2,193x`, `td_state_crc` `4,779` / `69.3x`, `td_auth_gate` `26,452` / `801.6x`, Z3 `unknown` on all 4), while exposing four concrete hardening gaps: (a) `100.0%` central `vm.dispatch` `BR` concentration (`unique_br_sites = 1`), (b) `18–34` shared helper `BL` landmarks (`38.5–82.8%` top helper share), (c) `7` secret `mul`/`xor` constants still folding back to plaintext after VTIL + `opt -O3` (`2` in `td_arx_mix`, `3` in `td_state_crc`, `2` in `td_auth_gate`), and (d) `td_auth_gate` `CSEL` branch-flipping still forging a valid `0x1000...` proof (`auth_forgery_blocked = False`, `0/10` flips corrupted).
 
+- **Shipped Tier 69 (Direct-Threaded VM Dispatch & Anti-Landmark Polymorphic Inlined VRegs):**
+  - *Implementation (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`, `src/ir.rs`, `src/main.rs`, `src/annotations.rs`, `crates/lyra-macros/src/lib.rs`):*
+    - Added additive `--vm-threaded-dispatch` (requiring `--vm-opaque-dispatch`, enabled in `--preset vm-hardened`, `--preset max-nonlinear`, and `#[lyra::vm]`; kept off in `--preset balanced-vm` for compact code size).
+    - Emits polymorphic per-handler-tail `indirectbr` transitions (`<= 32` handlers, with unique seeded 32-bit `SiteSalt` across a pure `memory(none)` barrier so backend `BranchFolding`/`TailMerge` retains distinct `BR`/`JMP` sites; periodic 1-in-16 integrity checks and EH edges cleanly route through `vm.dispatch`), reporting additive `threaded_dispatch_sites` in `LYRA_COVERAGE`.
+    - On bounded threaded functions (`<= 24` handlers), inlines masked VReg reads (with per-site polymorphic additive-mask shift across a pure barrier), masked writes/commits, and A2B conversions directly inside each handler instead of calling shared `@__lyra_vm_read_*` / `@__lyra_vm_write_*` / `@__lyra_vm_a2b_*` helpers.
+  - *Measured A/B on `scripts/eval_trace_devirt.py` (`vm-hardened`, seed 42, `opt_semantic_parity = True` across all 12 runs):*
+    - `td_tier_policy`: `unique_br_sites` `1 -> 9`, `top_br_share_pct` `100.0% -> 18.2%`, `internal_bl_execs` `26 -> 7` (`-73%`), `top_helper_share_pct` `38.5% -> 14.3%`.
+    - `td_state_crc`: `unique_br_sites` `1 -> 9`, `top_br_share_pct` `100.0% -> 20.0%`, `internal_bl_execs` `29 -> 3` (`-90%`), `top_helper_share_pct` `82.8% -> 33.3%`, Syntia synthesized handlers `1/1 -> 0`.
+    - `td_auth_gate`: `unique_br_sites` `1 -> 5`, `top_br_share_pct` `100.0% -> 20.0%`, `internal_bl_execs` `34 -> 3` (`-91%`), `top_helper_share_pct` `64.7% -> 33.3%`.
+    - `td_arx_mix`: `internal_bl_execs` `18 -> 2` (`-89%`, only stack-zero `memset`; `1` total `BR` because the entire 4-round cipher fuses into one `SuperDag` + `Return`).
+    - Tradeoff: freestanding ELF `.text` across all 4 functions grew from `21,420 B` to `36,812 B` (`1.72x`); `balanced-vm` retains compact shared helpers (`19,520 B`).
+    - Verified with `tier69_threaded_dispatch_eliminates_central_hub_and_shared_vreg_helpers` (MCJIT + x86-64/AArch64/Windows MSVC COFF lowering), `lyra-macros` tests, Python tests, and full macOS ARM64 `ci_smoke.py --suite smoke`.
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not
