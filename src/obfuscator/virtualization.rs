@@ -14491,4 +14491,310 @@ big:
             }
         }
     }
+
+    #[test]
+    fn v111_threaded_dispatch_switch_dense_uses_current_row_and_pckey() {
+        // Minimal standalone reproduction of the v1.1.0 SIGILL regression:
+        // direct-threaded VM dispatch (`<= 32` handlers) executing `Kind::SwitchDense`
+        // after a preceding instruction so `CurPhysSlot != PhysSlot` (vm.dispatch's
+        // stale PC-0 SSA value). Covers:
+        // 1. `drop_enum_tag`: 6-variant enum tag load + dense `i8` switch (`0..=5`)
+        //    calling per-variant side-effect helpers (exact analog of
+        //    `core::ptr::drop_glue<serde_json::value::Value>`).
+        // 2. `loop_dense_i32`: dense `i32` switch (`MinV=1, Span=6`) executed across
+        //    multiple loop iterations hitting every case and default.
+        // 3. `dense_i64_nonpc0`: dense `i64` switch (`MinV=0, Span=5`) preceded by
+        //    arithmetic (not at PC 0), verifying high-bit-nonzero rejection to default.
+        let ir = r#"
+            %EnumBox = type { i8, [7 x i8], i64 }
+
+            define internal i64 @arm_helper(i64 %acc, i64 %tag, i64 %payload) noinline {
+            entry:
+              %s = mul i64 %tag, 131
+              %x = xor i64 %payload, %s
+              %r = add i64 %acc, %x
+              ret i64 %r
+            }
+
+            define i64 @drop_enum_tag(ptr %box, i64 %init) noinline {
+            entry:
+              %tag = load i8, ptr %box, align 8
+              %pptr = getelementptr inbounds %EnumBox, ptr %box, i32 0, i32 2
+              %pay = load i64, ptr %pptr, align 8
+              switch i8 %tag, label %sw.def [
+                i8 0, label %sw.0
+                i8 1, label %sw.1
+                i8 2, label %sw.2
+                i8 3, label %sw.3
+                i8 4, label %sw.4
+                i8 5, label %sw.5
+              ]
+            sw.0:
+              %r0 = call i64 @arm_helper(i64 %init, i64 10, i64 %pay)
+              ret i64 %r0
+            sw.1:
+              %r1 = call i64 @arm_helper(i64 %init, i64 20, i64 %pay)
+              ret i64 %r1
+            sw.2:
+              %r2 = call i64 @arm_helper(i64 %init, i64 30, i64 %pay)
+              ret i64 %r2
+            sw.3:
+              %r3 = call i64 @arm_helper(i64 %init, i64 40, i64 %pay)
+              ret i64 %r3
+            sw.4:
+              %r4 = call i64 @arm_helper(i64 %init, i64 50, i64 %pay)
+              ret i64 %r4
+            sw.5:
+              %r5 = call i64 @arm_helper(i64 %init, i64 60, i64 %pay)
+              ret i64 %r5
+            sw.def:
+              %rd = xor i64 %init, %pay
+              ret i64 %rd
+            }
+
+            define i32 @loop_dense_i32(i32 %start, i32 %n) noinline {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %ni, %latch ]
+              %acc = phi i32 [ %start, %entry ], [ %nacc, %latch ]
+              %sel = add i32 %i, 1
+              switch i32 %sel, label %def [
+                i32 1, label %c1
+                i32 2, label %c2
+                i32 3, label %c3
+                i32 4, label %c4
+                i32 5, label %c5
+                i32 6, label %c6
+              ]
+            c1:
+              %v1 = add i32 %acc, 11
+              br label %latch
+            c2:
+              %v2 = add i32 %acc, 23
+              br label %latch
+            c3:
+              %v3 = xor i32 %acc, 37
+              br label %latch
+            c4:
+              %v4 = sub i32 %acc, 19
+              br label %latch
+            c5:
+              %v5 = mul i32 %acc, 3
+              br label %latch
+            c6:
+              %v6 = add i32 %acc, 71
+              br label %latch
+            def:
+              %vd = xor i32 %acc, 101
+              br label %latch
+            latch:
+              %nacc = phi i32 [ %v1, %c1 ], [ %v2, %c2 ], [ %v3, %c3 ], [ %v4, %c4 ], [ %v5, %c5 ], [ %v6, %c6 ], [ %vd, %def ]
+              %ni = add i32 %i, 1
+              %cont = icmp slt i32 %ni, %n
+              br i1 %cont, label %loop, label %exit
+            exit:
+              ret i32 %nacc
+            }
+
+            define i64 @dense_i64_nonpc0(i64 %x, i64 %y) noinline {
+            entry:
+              %adj = xor i64 %x, 1
+              %sel = xor i64 %adj, 1
+              switch i64 %sel, label %def [
+                i64 0, label %c0
+                i64 1, label %c1
+                i64 2, label %c2
+                i64 3, label %c3
+                i64 4, label %c4
+              ]
+            c0:
+              %r0 = add i64 %y, 100
+              ret i64 %r0
+            c1:
+              %r1 = add i64 %y, 200
+              ret i64 %r1
+            c2:
+              %r2 = add i64 %y, 300
+              ret i64 %r2
+            c3:
+              %r3 = add i64 %y, 400
+              ret i64 %r3
+            c4:
+              %r4 = add i64 %y, 500
+              ret i64 %r4
+            def:
+              %rd = xor i64 %y, 999
+              ret i64 %rd
+            }
+        "#;
+
+        #[repr(C)]
+        struct EnumBox {
+            tag: u8,
+            _pad: [u8; 7],
+            payload: u64,
+        }
+
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_eng = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf_mod = parse(&context, ir);
+            util::set_native_test_target(&obf_mod);
+            let mut forced = HashSet::new();
+            for name in ["drop_enum_tag", "loop_dense_i32", "dense_i64_nonpc0"] {
+                forced.insert(obf_mod.get_function(name).unwrap().as_value_ref());
+            }
+            let mut rng = StdRng::seed_from_u64(seed);
+            let st = transform_with_budget_and_forced(
+                &mut obf_mod,
+                &mut rng,
+                None,
+                true,  // superinstructions
+                true,  // handler_diversify
+                true,  // keyed_bytecode
+                true,  // handler_nonlinear
+                true,  // opaque_dispatch
+                true,  // threaded_dispatch
+                false, // skip_loops
+                3,
+                &forced,
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 3, "seed={seed}");
+            assert!(st.threaded_dispatch_sites >= 3, "seed={seed}");
+            obf_mod.verify().unwrap();
+
+            for name in ["drop_enum_tag", "loop_dense_i32", "dense_i64_nonpc0"] {
+                let fn_ir = obf_mod
+                    .get_function(name)
+                    .unwrap()
+                    .print_to_string()
+                    .to_string();
+                assert!(
+                    fn_ir.contains("vm.sw.dense:"),
+                    "expected SwitchDense in {name} (seed={seed}):\n{fn_ir}"
+                );
+                assert!(
+                    fn_ir.contains("vm.th.phys.ld"),
+                    "expected direct-threaded dispatch in {name} (seed={seed}):\n{fn_ir}"
+                );
+                let sw_block = fn_ir
+                    .split("vm.sw.dense:")
+                    .nth(1)
+                    .unwrap()
+                    .split("\n\n")
+                    .next()
+                    .unwrap();
+                assert!(
+                    !sw_block.contains("%vm.pc.safe") && !sw_block.contains("%vm.key.pc"),
+                    "SwitchDense in {name} must not use stale vm.dispatch SSA values (seed={seed}):\n{sw_block}"
+                );
+            }
+
+            let obf_eng = obf_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            unsafe {
+                type DropFn = unsafe extern "C" fn(*const EnumBox, u64) -> u64;
+                type LoopFn = unsafe extern "C" fn(i32, i32) -> i32;
+                type I64Fn = unsafe extern "C" fn(u64, u64) -> u64;
+
+                let p_drop = plain_eng.get_function::<DropFn>("drop_enum_tag").unwrap();
+                let o_drop = obf_eng.get_function::<DropFn>("drop_enum_tag").unwrap();
+                for tag in [0u8, 1, 2, 3, 4, 5, 6, 42, 255] {
+                    let b = EnumBox {
+                        tag,
+                        _pad: [0; 7],
+                        payload: 0xDEAD_BEEF_1234_0000 ^ u64::from(tag),
+                    };
+                    assert_eq!(
+                        o_drop.call(&b, 0x1122_3344_5566_7788),
+                        p_drop.call(&b, 0x1122_3344_5566_7788),
+                        "drop_enum_tag seed={seed} tag={tag}"
+                    );
+                }
+
+                let p_loop = plain_eng.get_function::<LoopFn>("loop_dense_i32").unwrap();
+                let o_loop = obf_eng.get_function::<LoopFn>("loop_dense_i32").unwrap();
+                for &(start, n) in &[(0, 1), (7, 6), (42, 10), (-123, 15)] {
+                    assert_eq!(
+                        o_loop.call(start, n),
+                        p_loop.call(start, n),
+                        "loop_dense_i32 seed={seed} start={start} n={n}"
+                    );
+                }
+
+                let p_i64 = plain_eng.get_function::<I64Fn>("dense_i64_nonpc0").unwrap();
+                let o_i64 = obf_eng.get_function::<I64Fn>("dense_i64_nonpc0").unwrap();
+                for &x in &[0u64, 1, 2, 3, 4, 5, 0x1_0000_0000, 0x1_0000_0002, u64::MAX] {
+                    assert_eq!(
+                        o_i64.call(x, 0x55AA_1234),
+                        p_i64.call(x, 0x55AA_1234),
+                        "dense_i64_nonpc0 seed={seed} x={x:#x}"
+                    );
+                }
+            }
+        }
+
+        // Cross-target lowering sanity (Linux x86_64, macOS ARM64, Windows x64/ARM64 MSVC)
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut obf_mod = parse(&context, ir);
+            obf_mod.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            obf_mod.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut forced = HashSet::new();
+            for name in ["drop_enum_tag", "loop_dense_i32", "dense_i64_nonpc0"] {
+                forced.insert(obf_mod.get_function(name).unwrap().as_value_ref());
+            }
+            let mut rng = StdRng::seed_from_u64(42);
+            let st = transform_with_budget_and_forced(
+                &mut obf_mod,
+                &mut rng,
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                3,
+                &forced,
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 3, "triple={triple}");
+            obf_mod.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&obf_mod, FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
+    }
 }

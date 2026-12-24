@@ -6519,6 +6519,7 @@ struct Candidate {
   uint64_t ThreadedDispatchSites = 0;
   uint64_t DarkBoundBranches = 0;
   uint64_t TableReencodeSites = 0;
+  bool ThreadedDispatchInvalid = false;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -6528,6 +6529,7 @@ struct Candidate {
   Candidate(const Candidate &) = delete;
   Candidate &operator=(const Candidate &) = delete;
   void reset() {
+    ThreadedDispatchInvalid = false;
     if (HandlerTable)
       HandlerTable->setInitializer(nullptr);
     for (GlobalVariable *GV : ExtraGlobals)
@@ -12116,6 +12118,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     IndirectBrInst *TIBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
     ThreadedIBrs.push_back(TIBr);
   };
+  SmallPtrSet<const BasicBlock *, 8> DispatchOnlyBlocks;
+  DispatchOnlyBlocks.insert(Dispatch);
   Value *DispatchTagMask = nullptr;
   bool RetNeedsTag =
       UseRegMask && !F.getReturnType()->isVoidTy() &&
@@ -12128,13 +12132,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     BasicBlock *PreBB = B.GetInsertBlock();
     BasicBlock *CheckBB = BasicBlock::Create(C, "vm.tag.chk", &T);
     BasicBlock *JoinBB = BasicBlock::Create(C, "vm.tag.join", &T);
+    DispatchOnlyBlocks.insert(CheckBB);
+    DispatchOnlyBlocks.insert(JoinBB);
     Value *PhaseVal =
         B.CreateAnd(DispCnt, B.getInt32(TagCheckMask), "vm.tag.phase");
     B.CreateCondBr(
         B.CreateICmpEQ(PhaseVal, B.getInt32(TagCheckPhase), "vm.tag.go"),
         CheckBB, JoinBB);
     B.SetInsertPoint(CheckBB);
+    SmallPtrSet<const BasicBlock *, 16> PreCheckBlocks;
+    for (const BasicBlock &ExistingBB : T)
+      PreCheckBlocks.insert(&ExistingBB);
     Value *Delta = EmitTagDelta(/*Compact=*/true);
+    for (const BasicBlock &MaybeNewBB : T)
+      if (!PreCheckBlocks.contains(&MaybeNewBB))
+        DispatchOnlyBlocks.insert(&MaybeNewBB);
     Value *MaskVal = FoldDelta(Delta, I32);
     BasicBlock *CheckEndBB = B.GetInsertBlock();
     B.CreateBr(JoinBB);
@@ -13705,13 +13717,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *SlotWord = B.CreateSelect(
           InRange, B.CreateAdd(Rel, B.getInt32(5), "vm.swd.wi"), B.getInt32(4),
           "vm.swd.idx");
-      Value *TargetPtr = B.CreateInBoundsGEP(
-          CodeTy, Out.Code, {B.getInt32(0), PhysSlot, SlotWord}, "vm.swd.ptr");
+      // Always index the current handler's bytecode row and PC key
+      // (DispatchRowPtr / DispatchPcKey), never vm.dispatch's stale PhysSlot /
+      // PcKey which go stale across direct-threaded handler-to-handler edges.
+      Value *TargetPtr =
+          B.CreateInBoundsGEP(I32, DispatchRowPtr, SlotWord, "vm.swd.ptr");
       Value *RawPc = B.CreateLoad(I32, TargetPtr, "vm.swd.raw");
       Value *SlotOff =
           B.CreateMul(SlotWord, B.getInt32(FieldStride), "vm.swd.off");
-      Value *MaskVal = B.CreateXor(B.CreateAdd(PcKey, SlotOff, "vm.swd.sl"),
-                                   BaseKeyVal, "vm.swd.mk");
+      Value *MaskVal = B.CreateXor(
+          B.CreateAdd(DispatchPcKey, SlotOff, "vm.swd.sl"), BaseKeyVal,
+          "vm.swd.mk");
       Next = B.CreateXor(RawPc, MaskVal, "vm.next");
       break;
     }
@@ -14336,6 +14352,30 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CandidateAddrs.push_back(BlockAddress::get(&T, BB));
     Out.HandlerTable->setInitializer(
         ConstantArray::get(HandlerTblTy, CandidateAddrs));
+  }
+  // Fail-closed invariant: under direct-threaded dispatch, handlers bypass
+  // vm.dispatch via vm.th.go* edges. Any instruction outside DispatchOnlyBlocks
+  // referencing an SSA value defined inside DispatchOnlyBlocks would read a
+  // stale PC/row/key from an earlier dispatch iteration.
+  if (UseThreadedDispatch) {
+    for (const BasicBlock &BB : T) {
+      if (DispatchOnlyBlocks.contains(&BB))
+        continue;
+      for (const Instruction &I : BB) {
+        for (const Value *Op : I.operands()) {
+          if (const auto *Def = dyn_cast<Instruction>(Op)) {
+            if (DispatchOnlyBlocks.contains(Def->getParent())) {
+              Out.ThreadedDispatchInvalid = true;
+              break;
+            }
+          }
+        }
+        if (Out.ThreadedDispatchInvalid)
+          break;
+      }
+      if (Out.ThreadedDispatchInvalid)
+        break;
+    }
   }
 }
 
@@ -16683,7 +16723,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                           : (EnableOpaqueDispatch ? 8192 : 4096);
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
-  if (verifyFunction(*C.Body, &errs()))
+  if (C.ThreadedDispatchInvalid || verifyFunction(*C.Body, &errs()))
     return -1;
 
   // Commit only now. Erase blocks explicitly: Function::deleteBody also changes

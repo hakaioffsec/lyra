@@ -1455,6 +1455,125 @@ class Runner:
             for seed in (0, 1, 42):
                 self.case(f"vm-switches/{profile}/seed-{seed}", lambda directory: measurements.update(
                     {f"{profile}/seed-{seed}": self.vm_switch_probe(directory, state, flags, seed)}))
+        for profile, flags in (
+            ("dense-threaded-vm-hardened", ["--preset", "vm-hardened"]),
+            ("dense-threaded-max-nonlinear", ["--preset", "max-nonlinear"]),
+        ):
+            for seed in (0, 1, 42):
+                self.case(
+                    f"vm-switches/{profile}/seed-{seed}",
+                    lambda directory, f=flags, s=seed: measurements.update(
+                        {f"{profile}/seed-{s}": self.vm_dense_threaded_probe(directory, f, s)}
+                    ),
+                )
+
+    def vm_dense_threaded_probe(self, directory, flags, seed):
+        # Standalone native regression for SwitchDense under direct-threaded VM
+        # dispatch (v1.1.0 SIGILL root cause: SwitchDense executed after a
+        # preceding load/op so CurPhysSlot != vm.dispatch's stale PhysSlot).
+        source = directory / "vm_dense_threaded.c"
+        source.write_text(
+            """\
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+  uint8_t tag;
+  uint64_t payload;
+} EnumBox;
+
+__attribute__((noinline))
+static uint64_t arm_helper(uint64_t acc, uint64_t tag, uint64_t payload) {
+  return acc + (payload ^ (tag * 131ULL));
+}
+
+__attribute__((noinline))
+uint64_t drop_enum_tag(const EnumBox *box, uint64_t init) {
+  uint8_t tag = box->tag;
+  uint64_t pay = box->payload;
+  switch (tag) {
+    case 0: return arm_helper(init, 10, pay);
+    case 1: return arm_helper(init, 20, pay);
+    case 2: return arm_helper(init, 30, pay);
+    case 3: return arm_helper(init, 40, pay);
+    case 4: return arm_helper(init, 50, pay);
+    case 5: return arm_helper(init, 60, pay);
+    default: return init ^ pay;
+  }
+}
+
+__attribute__((noinline))
+uint64_t loop_dense_switch(uint64_t start) {
+  uint64_t acc = start;
+  for (uint32_t i = 0; i < 12U; ++i) {
+    uint32_t sel = (i + 1U) & 7U;
+    switch (sel) {
+      case 1: acc += 11ULL; break;
+      case 2: acc += 23ULL; break;
+      case 3: acc ^= 37ULL; break;
+      case 4: acc -= 19ULL; break;
+      case 5: acc *= 3ULL; break;
+      case 6: acc += 71ULL; break;
+      default: acc ^= 101ULL; break;
+    }
+  }
+  return acc;
+}
+
+int main(void) {
+  uint64_t acc = 0x1122334455667788ULL;
+  const uint8_t tags[] = {0, 1, 2, 3, 4, 5, 6, 42, 255};
+  for (size_t i = 0; i < sizeof(tags); ++i) {
+    EnumBox b = {tags[i], 0xDEADBEEF12340000ULL ^ (uint64_t)tags[i]};
+    acc ^= drop_enum_tag(&b, acc);
+  }
+  acc ^= loop_dense_switch(0x13572468ULL);
+  printf("dense=%016llx\\n", (unsigned long long)acc);
+  return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        toolchain = self.import_toolchain(directory)
+        plain_exe = directory / ("plain" + EXE)
+        plain_ir = directory / "plain.ll"
+        obf_ir = directory / "obf.ll"
+        clang = self.llvm_bin / ("clang" + EXE)
+        cc_args = [*toolchain, "-O1", "-std=c11", *(["-fPIC"] if os.name != "nt" else [])]
+        self.run(directory, "plain-build", [clang, *cc_args, source, "-o", plain_exe])
+        plain_out, plain_err = self.run(directory, "plain-run", [plain_exe], cwd=directory, timeout=30, capture=True)
+        require(plain_out.startswith(b"dense=") and not plain_err,
+                f"unexpected plain dense-switch output: {plain_out!r} {plain_err!r}")
+        self.run(directory, "emit-ir", [clang, *cc_args, "-S", "-emit-llvm", source, "-o", plain_ir])
+        previous = self.env.get("LYRA_COVERAGE")
+        self.env["LYRA_COVERAGE"] = "1"
+        try:
+            stdout, _ = self.run(
+                directory,
+                "lyra-ir",
+                [self.lyra, "ir", "--input", plain_ir, "--output", obf_ir,
+                 *flags, "--seed", str(seed), "--vm-max-functions", "4"],
+                capture=True,
+            )
+        finally:
+            if previous is None:
+                self.env.pop("LYRA_COVERAGE", None)
+            else:
+                self.env["LYRA_COVERAGE"] = previous
+        records = [json.loads(line.removeprefix("LYRA_COVERAGE "))
+                   for line in stdout.decode().splitlines() if line.startswith("LYRA_COVERAGE ")]
+        vm_rows = [row for row in records if row["pass"] == "virtualize"]
+        require(len(vm_rows) == 1 and vm_rows[0].get("threaded_dispatch_sites", 0) > 0
+                and vm_rows[0].get("switches", 0) >= 2,
+                f"expected threaded VM switch coverage in dense-threaded regression: {vm_rows}")
+        text = obf_ir.read_text(encoding="utf-8")
+        require("vm.swd.ptr" in text and "vm.th.phys.ld" in text,
+                "expected SwitchDense + direct-threaded dispatch in dense-threaded regression IR")
+        artifact = self.native_build(directory, obf_ir, optimize=True, toolchain=toolchain)
+        obf_out, obf_err = self.run(directory, "obf-run", [artifact], cwd=directory, timeout=30, capture=True)
+        require(obf_out == plain_out and not obf_err,
+                f"dense-threaded mismatch: got {obf_out!r} err={obf_err!r}, expected {plain_out!r}")
+        return {"coverage": records, "stdout": obf_out.decode("utf-8", "replace").strip()}
 
     def vm_super_cargo_coverage(self, ir_files, records):
         rows = [row for row in records if row["pass"] == "virtualize"]

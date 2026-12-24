@@ -7,6 +7,10 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Fixed
+
+- **Direct-threaded `SwitchDense` SIGILL regression (`--vm-threaded-dispatch`, `src/obfuscator/virtualization.cpp`)**: fixed `Kind::SwitchDense` handlers (`3..=11` dense contiguous integer switches inside `<= 32`-handler virtualized functions such as Rust enum `drop_glue`) to index the current handler's bytecode row (`DispatchRowPtr`) and PC key (`DispatchPcKey`) instead of `vm.dispatch`'s stale `PhysSlot`/`PcKey` SSA values (which went stale across handler-to-handler `vm.th.go*` edges and decoded garbage next PCs into `vm.invalid` / `ud2` `SIGILL` under `--preset vm-hardened`, `--preset max-nonlinear`, and `#[lyra::vm]`), added a fail-closed structural check rejecting any future `vm.dispatch`-scoped SSA leak across direct-threaded edges, and added MCJIT + cross-target + native `ci_smoke.py --suite vm-switches` dense-threaded regression coverage
+
 ## v1.1.0 (2026-12-24)
 
 ### Changed
