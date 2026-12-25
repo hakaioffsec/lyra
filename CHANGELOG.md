@@ -9,8 +9,14 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ### Changed
 
+- **Zero-plaintext VM ordered `ICmp`, blinded anti-concolic dual-checks, & branchless threaded PC clamping (`--vm-threaded-dispatch`)**: evaluated `i8`–`i64` ordered VM comparisons (`ult`/`ule`/`ugt`/`uge`/`slt`/`sle`/`sgt`/`sge`) purely in split shares via additive subtraction + Kogge-Stone A2B + disjoint `(~u & v) ^ ((~u ^ v) & d)` borrow-MBA (never unmasking threshold operands in traces), replaced raw `FoldCI` constants in anti-concolic dual-checks with affine-salted blinded checks (and bitwise-complement `~L`/`~R` dual checks for ordered predicates) plus `SwitchCase` dual-check guards, and replaced raw `cmp/csel` bounds clamps in direct-threaded `SafePhys`/`SafeSlot` transitions with branchless bitmask clamps (`td_dense_dispatch` flip resilience `70.0% -> 100.0%`, `td_tier_policy` `83.3% -> 91.7%`, `td_state_crc` `91.7%`)
+
 - **Ordered-range borrow-MBA threshold blinding & `SuperLoadBranch`/`SuperLoad2Branch` anti-concolic guards (`--mba-nonlinear`, `--vm-threaded-dispatch`)**: extended `--mba-nonlinear` with branchless `W`-bit borrow-out MBA and pure tied-register barrier threshold decoding for proven-defined `i8`–`i64` ordered threshold comparisons (`ult`/`ule`/`ugt`/`uge`/`slt`/`sle`/`sgt`/`sge`, reporting additive `icmp_ordered_encoded` in `LYRA_COVERAGE`), and extended `--vm-threaded-dispatch` dark-branch and dual-check anti-concolic guards to `SuperLoadBranch` and `SuperLoad2Branch` (`td_state_crc` flip resilience `58.3% -> 91.7%`, `0/22` multi-trace secrets across all 5 targets)
 - **Anti-concolic `SuperSelect`/`SuperBranch`/`SwitchDense` guards & acyclic flattened switch protection (`--vm-threaded-dispatch`, `--control-flow-flatten`, `--constant-blind-icmp`)**: extended branchless bitmask selection, dark-branch/dark-select key binding, and independent dual-check anti-concolic guards to `SuperSelect`, `SuperBranch`, and `SwitchDense` (`td_tier_policy` branch-flip resilience `33.3% -> 83.3%`, new `td_dense_dispatch` target `227.4x` post-`opt -O3` / `80.0%` flip resilience / `0` multi-trace secrets), and stopped `--control-flow-flatten` from treating user source-switch comparisons (`lyra.flatten.match`) or originally loop-free flattened CFGs as synthetic hot loops so `--constant-blind-icmp` protects flattened source-switch magic constants (`v12_dsp_codec` exposed magic `1/4 -> 0/4`)
+
+### Fixed
+
+- **CI concurrency cancellation status (`.github/workflows/ci.yml`)**: switched `jobs.required` from `if: always()` to `if: ${{ !cancelled() }}` so workflow runs auto-cancelled by a newer push/dispatch stay `cancelled` instead of reporting a false red `CI required` failure
 
 ## v1.1.1 (2026-12-24)
 

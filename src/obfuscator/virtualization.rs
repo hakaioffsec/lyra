@@ -14801,4 +14801,41 @@ big:
             assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
         }
     }
+
+    #[test]
+    fn tier78_vm_zero_plaintext_ordered_icmp_and_blinded_dual_check_preserve_semantics() {
+        let ir = r#"
+define i32 @ord_all_i8(i8 noundef %a, i8 noundef %b) noinline {
+entry:
+  %c0 = icmp ult i8 %a, %b
+  %c1 = icmp ule i8 %a, %b
+  %c2 = icmp ugt i8 %a, %b
+  %c3 = icmp uge i8 %a, %b
+  %c4 = icmp slt i8 %a, %b
+  %c5 = icmp sle i8 %a, %b
+  %c6 = icmp sgt i8 %a, %b
+  %c7 = icmp sge i8 %a, %b
+  %z0 = zext i1 %c0 to i32
+  %z1 = zext i1 %c1 to i32
+  %z2 = zext i1 %c2 to i32
+  %z3 = zext i1 %c3 to i32
+  %z4 = zext i1 %c4 to i32
+  %z5 = zext i1 %c5 to i32
+  %z6 = zext i1 %c6 to i32
+  %z7 = zext i1 %c7 to i32
+  %s1 = shl i32 %z1, 1
+  %s2 = shl i32 %z2, 2
+  %s3 = shl i32 %z3, 3
+  %s4 = shl i32 %z4, 4
+  %s5 = shl i32 %z5, 5
+  %s6 = shl i32 %z6, 6
+  %s7 = shl i32 %z7, 7
+  %r0 = or i32 %z0, %s1
+  %r1 = or i32 %r0, %s2
+  %r2 = or i32 %r1, %s3
+  %r3 = or i32 %r2, %s4
+  %r4 = or i32 %r3, %s5
+  %r5 = or i32 %r4, %s6
+  %r6 = or i32 %r5, %s7
+  ret i32 %r6
 }
