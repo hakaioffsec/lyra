@@ -88,7 +88,7 @@ struct InspectArgs {
     #[arg(long, value_name = "TRIPLE")]
     target: Option<String>,
 
-    /// Rust toolchain override for `--project` (e.g. `nightly` or `1.100.1`;
+    /// Rust toolchain override for `--project` (e.g. `nightly` or `1.101.0`;
     /// must use an LLVM 23 backend).
     #[arg(long, value_name = "TOOLCHAIN")]
     toolchain: Option<String>,

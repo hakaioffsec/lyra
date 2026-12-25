@@ -5142,6 +5142,13 @@ establishes source-reuse clearance for external files.
     - *Evidence limit:* IDA Pro / Hex-Rays line counts, JUMPOUTs, and raw-artifact scans measure static surface disruption and retention, not universal LLM/human resistance.
   - *Verification:* `test_v13_telemetry_router_suite_oracle_and_scanner` + full Python test suite (`209`, `1` skipped) + blinded `--export-tasks` smoke check + native Linux `x86_64` and macOS `arm64` oracle/IDA runs.
 
+- **Shipped Tier 87 (Rust `1.101.0` Reference Toolchain Upgrade, `llvmorg-23.1.8` SDK Audit, & CI `pull_request` Trigger Fix):**
+  - *Implementation (`rust-toolchain.toml`, `src/toolchain.rs`, `src/doctor.rs`, `src/cargo_cmd.rs`, `src/inspect.rs`, `src/main.rs`, `.github/workflows/ci.yml`, `AGENTS.md`, `README.md`, `docs/*.md`):*
+    - Upgraded Lyra's pinned Rust reference toolchain from `1.100.1` (LLVM `23.1.5`) to **`1.101.0`** (`4fe83d837 2026-12-22`, LLVM `23.1.8`), keeping Lyra's schema-4 patched **LLVM `23.1.6`** SDK pinned after verifying via GitHub Releases API that `llvmorg-23.1.8` does not publish prebuilt `x86_64-pc-windows-msvc` or `macOS-ARM64` development archives and both upstream LLVM PRs (`llvm/llvm-project#246408` and `#250885`) remain open.
+    - Removed `edited` from `.github/workflows/ci.yml` `pull_request.types` (`[opened, synchronize, reopened]`) so PR title/body edits never trigger duplicate cancelled check-suites that stall branch protection.
+    - Audited `src/obfuscator/arg_encode.cpp` and confirmed all 19 passes already handle Windows MSVC EH safely (`canBarrierAt` + `hasOperandBundles()` on funclet call sites).
+  - *Verification:* `RUSTUP_TOOLCHAIN=1.101.0` `cargo fmt --all -- --check`, `cargo test --release --locked --bins` (`558 + 9 + 21`), `lyra-macros` (`2/2`), `lyra doctor --require-rust --require-lto` (`9/9` reporting Rust `1.101.0` / LLVM `23.1.8` `PinnedStable`), Python unit tests (`209`, `1` skipped), and macOS ARM64 `ci_smoke.py --suite smoke` (`1,642/1,642`, `0` failures).
+
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
 Runtime secrecy, universal analysis resistance, and detection evasion are not

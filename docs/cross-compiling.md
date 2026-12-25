@@ -2,7 +2,7 @@
 
 Lyra transforms LLVM IR and lowers target objects through its prepared LLVM 23.1.6 `llc`, which supports all enabled LLVM backends (`x86_64`, `aarch64`, etc.) from any host. Cross-compiling only requires:
 
-1. The matching Rust `std` target (`rustup +1.100.1 target add <triple>`).
+1. The matching Rust `std` target (`rustup +1.101.0 target add <triple>`).
 2. A cross-linker for the target triple (via `.cargo/config.toml`, `CARGO_TARGET_<TRIPLE>_LINKER`, or `LYRA_REAL_LINKER`).
 3. The prepared host LLVM 23.1.6 SDK (`LYRA_LLVM_BIN`).
 
@@ -15,7 +15,7 @@ Rather than invoking `cargo-zigbuild` as an outer wrapper (which competes with L
 ### Linux x86-64 static (`x86_64-unknown-linux-musl`)
 
 ```sh
-rustup +1.100.1 target add x86_64-unknown-linux-musl
+rustup +1.101.0 target add x86_64-unknown-linux-musl
 
 cat > /tmp/zig-cc-x86_64-musl.sh <<'EOF'
 #!/bin/sh
@@ -38,7 +38,7 @@ Notes:
 Pin an explicit glibc baseline (for example `2.31`) for portable Linux deployment:
 
 ```sh
-rustup +1.100.1 target add x86_64-unknown-linux-gnu
+rustup +1.101.0 target add x86_64-unknown-linux-gnu
 
 cat > /tmp/zig-cc-x86_64-gnu.sh <<'EOF'
 #!/bin/sh
@@ -56,7 +56,7 @@ lyra --project ./my-app --target x86_64-unknown-linux-gnu \
 `x86_64-pc-windows-gnullvm` is the recommended Windows cross-target: it links against Windows' built-in UCRT (`api-ms-win-crt-*.dll`, `KERNEL32.dll`, `ntdll.dll`) with no `vcruntime140.dll`, `libgcc`, or `libwinpthread` runtime DLLs.
 
 ```sh
-rustup +1.100.1 target add x86_64-pc-windows-gnullvm
+rustup +1.101.0 target add x86_64-pc-windows-gnullvm
 
 cat > /tmp/zig-cxx-win-gnullvm.sh <<'EOF'
 #!/bin/sh
@@ -91,13 +91,13 @@ Recommended pattern (custom container image via `Cross.toml` or direct container
 # Dockerfile.lyra-cross (example for Linux x86-64 host -> aarch64-unknown-linux-gnu)
 FROM ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main
 
-# Install pinned Rust 1.100.1 and copy the host-arch (x86_64) Lyra binaries + prepared LLVM 23.1.6 SDK
+# Install pinned Rust 1.101.0 and copy the host-arch (x86_64) Lyra binaries + prepared LLVM 23.1.6 SDK
 COPY lyra-linux-x86_64/bin/ /opt/lyra/bin/
 COPY lyra-llvm23-sdk/ /opt/lyra-llvm23/
 
 ENV PATH="/opt/lyra/bin:${PATH}"
 ENV LYRA_LLVM_BIN="/opt/lyra-llvm23/bin"
-ENV RUSTUP_TOOLCHAIN="1.100.1"
+ENV RUSTUP_TOOLCHAIN="1.101.0"
 ```
 
 Run `lyra` directly inside the container with your repository bind-mounted:

@@ -109,7 +109,7 @@ struct Args {
     #[arg(long)]
     target: Option<String>,
 
-    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`;
+    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.101.0`;
     /// an optional leading `+` is accepted). Must use an LLVM 23 backend.
     #[arg(long, value_name = "TOOLCHAIN")]
     toolchain: Option<String>,

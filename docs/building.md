@@ -1,6 +1,6 @@
 # Building Lyra and Preparing the LLVM SDK
 
-Lyra requires **Rust 1.100.1**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6** SDK containing Lyra's required compiler patches.
+Lyra requires **Rust 1.101.0**, **Python 3.12+**, and a prepared **LLVM/Clang 23.1.6** SDK containing Lyra's required compiler patches.
 
 ## What the LLVM directories mean
 
@@ -42,8 +42,8 @@ python3 --version
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --default-toolchain none
 . "$HOME/.cargo/env"
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt
-export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install 1.101.0 --profile minimal --component rustfmt
+export RUSTUP_TOOLCHAIN=1.101.0
 
 mkdir -p "$HOME/src"
 git clone https://github.com/hakaioffsec/lyra.git "$HOME/src/lyra"
@@ -79,7 +79,7 @@ This produces `lyra`, `lyra_wrapper`, and `lyra_linker`. Keep all three executab
 For subsequent terminals:
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.100.1
+export RUSTUP_TOOLCHAIN=1.101.0
 export LLVM_SYS_231_PREFIX="$HOME/.local/opt/lyra-llvm-23.1.6"
 export LYRA_LLVM_BIN="$LLVM_SYS_231_PREFIX/bin"
 # macOS only:
@@ -105,8 +105,8 @@ Open **x64 Native Tools Command Prompt for VS 2022**, then start `powershell` in
 ```powershell
 where.exe cl
 python --version
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt
-$env:RUSTUP_TOOLCHAIN = "1.100.1"
+rustup toolchain install 1.101.0 --profile minimal --component rustfmt
+$env:RUSTUP_TOOLCHAIN = "1.101.0"
 
 New-Item -ItemType Directory -Force "$env:USERPROFILE\src" | Out-Null
 git clone https://github.com/hakaioffsec/lyra.git "$env:USERPROFILE\src\lyra"
@@ -169,7 +169,7 @@ lyra doctor --require-rust --require-lto
 lyra doctor --json
 ```
 
-`lyra doctor` checks that `lyra`, `lyra_wrapper`, and `lyra_linker` are co-located, validates the schema-4 `.lyra-llvm-sdk.json` receipt and both required LLVM 23.1.6 patch digests, verifies `llc` and `clang` versions without reading user compiler settings, checks full-LTO LLD readiness, and checks the pinned Rust `1.100.1` toolchain.
+`lyra doctor` checks that `lyra`, `lyra_wrapper`, and `lyra_linker` are co-located, validates the schema-4 `.lyra-llvm-sdk.json` receipt and both required LLVM 23.1.6 patch digests, verifies `llc` and `clang` versions without reading user compiler settings, checks full-LTO LLD readiness, and checks the pinned Rust `1.101.0` toolchain.
 
 ## Prebuilt host targets vs. cross-compilation targets
 

@@ -18,13 +18,13 @@ use crate::toolchain::{self, ToolchainCompatibility, EXPECTED_LLVM_MAJOR, PINNED
 #[derive(Debug, Parser)]
 #[command(
     name = "lyra doctor",
-    about = "Diagnose Lyra binaries, prepared LLVM 23.1.6 SDK, full-LTO LLD, and Rust toolchain (stable 1.100.1 or LLVM-23 nightly)"
+    about = "Diagnose Lyra binaries, prepared LLVM 23.1.6 SDK, full-LTO LLD, and Rust toolchain (stable 1.101.0 or LLVM-23 nightly)"
 )]
 struct DoctorArgs {
     /// Override LLVM SDK bin directory (defaults to LYRA_LLVM_BIN or LLVM_SYS_231_PREFIX/bin).
     #[arg(long, value_name = "DIR")]
     llvm_bin: Option<PathBuf>,
-    /// Rust toolchain to probe (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`).
+    /// Rust toolchain to probe (e.g. `nightly`, `nightly-2026-12-16`, or `1.101.0`).
     #[arg(long, value_name = "TOOLCHAIN")]
     toolchain: Option<String>,
     /// Emit machine-readable JSON diagnostics.
@@ -272,7 +272,7 @@ fn diagnose(
         require_lto,
     ));
 
-    // 6. Rust toolchain (stable 1.100.1 or LLVM-23 nightly; required for Cargo mode)
+    // 6. Rust toolchain (stable 1.101.0 or LLVM-23 nightly; required for Cargo mode)
     checks.push(check_rust_toolchain(require_rust, toolchain));
 
     // 7. CMake/Ninja availability (informational for `lyra cmake`)
@@ -1052,9 +1052,9 @@ mod tests {
     #[test]
     fn classify_rustc_check_supports_pinned_stable_and_llvm23_nightly() {
         let pinned = toolchain::RustcInfo {
-            release: "1.100.1".into(),
+            release: "1.101.0".into(),
             host: "x86_64-unknown-linux-gnu".into(),
-            llvm_version: "23.1.5".into(),
+            llvm_version: "23.1.8".into(),
             commit_hash: None,
             commit_date: None,
         };

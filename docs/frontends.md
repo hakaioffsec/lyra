@@ -64,12 +64,12 @@ lyra --project "$env:USERPROFILE\src\lyra-hello" `
 Options:
 - `--bin <name>`: select a binary in a multi-binary crate.
 - `--crate-type cdylib`: build a C-ABI shared library.
-- `--crate-type dylib`: build a Rust-ABI shared library. Producer, consumer, and dynamic `std` must use the exact same pinned Rust toolchain (`1.100.1`). Qualified with integer-only controls and the `balanced`, `balanced-vm`, and `vm-hardened` presets (see [AGENTS.md](../AGENTS.md#rust-dylib-qualification)).
+- `--crate-type dylib`: build a Rust-ABI shared library. Producer, consumer, and dynamic `std` must use the exact same pinned Rust toolchain (`1.101.0`). Qualified with integer-only controls and the `balanced`, `balanced-vm`, and `vm-hardened` presets (see [AGENTS.md](../AGENTS.md#rust-dylib-qualification)).
 - `--crate-type staticlib`: transform selected CGU members in place and propagate `rustc`'s `native-static-libs` diagnostic.
 - `--features <names>`: forward Cargo features (repeatable or comma-separated).
 - `--obfuscate-crate <name>`: explicitly select target crates (replaces default application-crate selection; host build dependencies stay untouched).
 - `--target <triple>`: cross-target triple (requires matching Rust `std`, linker, and SDK).
-- `--toolchain <name>`: select an explicit rustup toolchain (e.g. `1.100.1`, `nightly`, `nightly-2026-12-16`, with optional leading `+`). Both pinned Rust `1.100.1` and Rust nightly toolchains backed by LLVM 23 are supported; toolchains emitting any other LLVM major version fail closed before building. Project-local `rust-toolchain.toml` files are honored automatically when `--toolchain` and `RUSTUP_TOOLCHAIN` are unset.
+- `--toolchain <name>`: select an explicit rustup toolchain (e.g. `1.101.0`, `nightly`, `nightly-2026-12-16`, with optional leading `+`). Both pinned Rust `1.101.0` and Rust nightly toolchains backed by LLVM 23 are supported; toolchains emitting any other LLVM major version fail closed before building. Project-local `rust-toolchain.toml` files are honored automatically when `--toolchain` and `RUSTUP_TOOLCHAIN` are unset.
 
 Cargo LTO & codegen-unit contract:
 - Lyra automatically overrides `[profile.release]` `lto` (including `lto = "thin"` and `lto = "fat"`) and `codegen-units` via `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` so per-crate IR can be transformed cleanly without editing `Cargo.toml`.

@@ -4,7 +4,7 @@
 //! Rust toolchain discovery and LLVM-23 compatibility validation.
 //!
 //! Lyra's prepared LLVM SDK is LLVM 23.1.6. Both the pinned stable Rust
-//! toolchain (`1.100.1`) and Rust nightly toolchains backed by LLVM 23 are
+//! toolchain (`1.101.0`) and Rust nightly toolchains backed by LLVM 23 are
 //! supported across Cargo, `lyra cargo`, `lyra inspect --project`, and
 //! `lyra doctor`. Toolchains emitting an incompatible LLVM major version
 //! (e.g. LLVM 22 or a future LLVM 24 nightly) fail closed before building.
@@ -14,7 +14,7 @@ use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 
-pub(crate) const PINNED_RUST_VERSION: &str = "1.100.1";
+pub(crate) const PINNED_RUST_VERSION: &str = "1.101.0";
 pub(crate) const EXPECTED_LLVM_MAJOR: &str = "23";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub(crate) struct RustcInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolchainCompatibility {
-    /// Exact pinned stable toolchain (`1.100.1` + LLVM 23).
+    /// Exact pinned stable toolchain (`1.101.0` + LLVM 23).
     PinnedStable,
     /// Rust nightly toolchain backed by LLVM 23 (first-class support).
     NightlyCompatible,
@@ -70,7 +70,7 @@ impl RustcInfo {
 }
 
 /// Validate and normalize a user-supplied Rust toolchain selector
-/// (e.g. `nightly`, `+nightly`, `nightly-2026-12-16`, or `1.100.1`).
+/// (e.g. `nightly`, `+nightly`, `nightly-2026-12-16`, or `1.101.0`).
 pub(crate) fn normalize_toolchain_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let name = trimmed.strip_prefix('+').unwrap_or(trimmed);
@@ -221,7 +221,7 @@ mod tests {
             normalize_toolchain_name("+nightly-2026-12-16").unwrap(),
             "nightly-2026-12-16"
         );
-        assert_eq!(normalize_toolchain_name("1.100.1").unwrap(), "1.100.1");
+        assert_eq!(normalize_toolchain_name("1.101.0").unwrap(), "1.101.0");
 
         assert!(normalize_toolchain_name("").is_err());
         assert!(normalize_toolchain_name("+").is_err());
@@ -233,13 +233,13 @@ mod tests {
     #[test]
     fn classifies_pinned_nightly_other_and_incompatible_llvm() {
         let stable = parse_rustc_vv(
-            "rustc 1.100.1 (abc 2026-11-01)\n\
+            "rustc 1.101.0 (4fe83d837 2026-12-22)\n\
              binary: rustc\n\
-             commit-hash: abc\n\
-             commit-date: 2026-11-01\n\
+             commit-hash: 4fe83d837\n\
+             commit-date: 2026-12-22\n\
              host: aarch64-apple-darwin\n\
-             release: 1.100.1\n\
-             LLVM version: 23.1.5\n",
+             release: 1.101.0\n\
+             LLVM version: 23.1.8\n",
         )
         .unwrap();
         assert_eq!(stable.compatibility(), ToolchainCompatibility::PinnedStable);

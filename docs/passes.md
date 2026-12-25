@@ -81,7 +81,7 @@ lyra --project ./app --output ./app-obfuscated \
 The anchor must be a separate ordinary import from the intended provider; it stays visible and keeps that provider loaded.
 
 - Ordinary C calls only: interposition, symbol versioning, weak/ordinal/delay-load imports, and cross-image forwarding are unsupported.
-- With Rust 1.100.1, Windows GNU/GNU LLVM imports (including `raw-dylib`) stay unobfuscated.
+- With Rust 1.101.0, Windows GNU/GNU LLVM imports (including `raw-dylib`) stay unobfuscated.
 - A missing export or wrong provider terminates the process with **exit code 127** on first call.
 - Do not map calls in loader-locked, signal-handler, or sensitive startup/shutdown paths.
 - POSIX requires PIC.

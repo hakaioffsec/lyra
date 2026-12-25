@@ -37,7 +37,7 @@ struct CargoArgs {
     #[arg(long, value_name = "TRIPLE")]
     target: Option<String>,
 
-    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.100.1`;
+    /// Rust toolchain override (e.g. `nightly`, `nightly-2026-12-16`, or `1.101.0`;
     /// optional leading `+` is accepted; `+toolchain` after `--` is also supported).
     /// Must use an LLVM 23 backend.
     #[arg(long, value_name = "TOOLCHAIN")]
@@ -1004,8 +1004,8 @@ mod tests {
             None,
             "x86_64-unknown-linux-gnu",
             "release",
-            "1.100.1",
-            "23.1.5",
+            "1.101.0",
+            "23.1.8",
             dummy_exe,
         )
         .is_none());
@@ -1016,8 +1016,8 @@ mod tests {
             Some(42),
             "x86_64-unknown-linux-gnu",
             "release",
-            "1.100.1",
-            "23.1.5",
+            "1.101.0",
+            "23.1.8",
             dummy_exe,
         )
         .unwrap();
@@ -1027,8 +1027,8 @@ mod tests {
             Some(42),
             "x86_64-unknown-linux-gnu",
             "release",
-            "1.100.1",
-            "23.1.5",
+            "1.101.0",
+            "23.1.8",
             dummy_exe,
         )
         .unwrap();
@@ -1038,8 +1038,8 @@ mod tests {
             Some(7),
             "x86_64-unknown-linux-gnu",
             "release",
-            "1.100.1",
-            "23.1.5",
+            "1.101.0",
+            "23.1.8",
             dummy_exe,
         )
         .unwrap();
