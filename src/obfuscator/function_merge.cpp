@@ -190,10 +190,17 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
       F.hasFnAttribute(Attribute::AlwaysInline) ||
       F.hasFnAttribute(Attribute::OptimizeNone) || F.hasFnAttribute("thunk"))
     return true;
-  // Allow Itanium EH (landingpad/invoke/resume with a non-funclet personality)
-  // AND unused Windows MSVC personalities (e.g. `@__CxxFrameHandler3` with
-  // zero funclet pads and zero invokes, common on Rust MSVC functions), while
-  // keeping active Windows MSVC funclet EH fail-closed.
+  auto hasOnlyFuncletOrNoBundles = [](const CallBase &CB) -> bool {
+    if (!CB.hasOperandBundles())
+      return true;
+    return CB.getNumOperandBundles() == 1 &&
+           CB.getOperandBundleAt(0).getTagID() == LLVMContext::OB_funclet;
+  };
+  // Allow both Itanium EH (`landingpad`/`invoke`/`resume`) AND Windows MSVC
+  // funclet EH (`catchswitch`/`catchpad`/`cleanuppad`/`catchret`/`cleanupret`
+  // + `"funclet"` operand bundles) when all merged peers share the exact same
+  // recognized personality function; unknown personalities and non-funclet
+  // operand bundles remain fail-closed.
   bool IsFuncletPers = false;
   if (F.hasPersonalityFn()) {
     EHPersonality Pers = classifyEHPersonality(F.getPersonalityFn());
@@ -204,16 +211,29 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
   for (const BasicBlock &BB : F) {
     if (BB.hasAddressTaken())
       return true;
-    if (BB.isEHPad() && !isa<LandingPadInst>(BB.getFirstNonPHI()))
-      return true;
+    if (BB.isEHPad()) {
+      const Instruction *First = BB.getFirstNonPHI();
+      if (!F.hasPersonalityFn())
+        return true;
+      if (IsFuncletPers) {
+        if (!isa<FuncletPadInst, CatchSwitchInst>(First))
+          return true;
+      } else if (!isa<LandingPadInst>(First)) {
+        return true;
+      }
+    }
     for (const Instruction &I : BB) {
       ++InstCount;
-      if (isa<IndirectBrInst, CallBrInst, CatchPadInst, CleanupPadInst,
-              CatchReturnInst, CleanupReturnInst, CatchSwitchInst, VAArgInst>(
-              I))
+      if (isa<IndirectBrInst, CallBrInst, VAArgInst>(I))
         return true;
-      if (isa<InvokeInst, LandingPadInst, ResumeInst>(I) &&
+      if (isa<LandingPadInst, ResumeInst>(I) &&
           (!F.hasPersonalityFn() || IsFuncletPers))
+        return true;
+      if (isa<CatchPadInst, CleanupPadInst, CatchReturnInst, CleanupReturnInst,
+              CatchSwitchInst>(I) &&
+          (!F.hasPersonalityFn() || !IsFuncletPers))
+        return true;
+      if (isa<InvokeInst>(I) && !F.hasPersonalityFn())
         return true;
       if (const auto *A = dyn_cast<AllocaInst>(&I)) {
         if (!A->isStaticAlloca() || A->isUsedWithInAlloca() ||
@@ -222,7 +242,9 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
       }
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
         if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
-            CB->isConvergent() || CB->hasOperandBundles())
+            CB->isConvergent() ||
+            (CB->hasOperandBundles() &&
+             (!IsFuncletPers || !hasOnlyFuncletOrNoBundles(*CB))))
           return true;
         if (const auto *CI = dyn_cast<CallInst>(CB))
           if (CI->isMustTailCall())
@@ -274,8 +296,10 @@ Reason checkCallUses(const Function &F,
         CB->getFunctionType() != F.getFunctionType() ||
         CB->getCallingConv() != F.getCallingConv() ||
         (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()) ||
-        CB->hasOperandBundles() || CB->isConvergent() ||
-        CB->hasFnAttr(Attribute::ReturnsTwice) ||
+        (CB->hasOperandBundles() &&
+         !(CB->getNumOperandBundles() == 1 &&
+           CB->getOperandBundleAt(0).getTagID() == LLVMContext::OB_funclet)) ||
+        CB->isConvergent() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
         CB->hasFnAttr(Attribute::NoDuplicate) ||
         CB->getMetadata(LLVMContext::MD_callees) ||
         CB->getMetadata(LLVMContext::MD_prof) ||
@@ -769,12 +793,14 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
           Args[S] = Constant::getNullValue(MergedFT->getParamType(S));
         for (unsigned AIdx = 0; AIdx != Call->arg_size(); ++AIdx)
           Args[MemberArgSlots[MIdx][AIdx]] = Call->getArgOperand(AIdx);
+        SmallVector<OperandBundleDef, 1> Bundles;
+        Call->getOperandBundlesAsDefs(Bundles);
         CallBase *NewCall = nullptr;
         if (auto *II = dyn_cast<InvokeInst>(Call)) {
           NewCall = B.CreateInvoke(MergedFT, Merged, II->getNormalDest(),
-                                   II->getUnwindDest(), Args);
+                                   II->getUnwindDest(), Args, Bundles);
         } else {
-          NewCall = B.CreateCall(MergedFT, Merged, Args);
+          NewCall = B.CreateCall(MergedFT, Merged, Args, Bundles);
         }
         NewCall->setCallingConv(Call->getCallingConv());
         NewCall->setDebugLoc(Call->getDebugLoc());

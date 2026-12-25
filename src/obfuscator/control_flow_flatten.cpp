@@ -3,6 +3,7 @@
 
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
@@ -369,6 +370,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   SmallPtrSet<BasicBlock *, 16> LandingPads;
   SmallVector<std::pair<Instruction *, unsigned>, 16> WinCriticalEdges;
   uint64_t Transfers = 0;
+  uint64_t CondBranches = 0;
   uint64_t SourceSwitches = 0;
   uint64_t SourceSwitchCases = 0;
   uint64_t CriticalEdges = 0;
@@ -473,6 +475,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
           return Skip(UnsafeFunction);
       }
       ++Transfers;
+      if (isa<CondBrInst>(Term))
+        ++CondBranches;
       HasNonEntryTransfer |= &BB != &Entry;
       HasConditional |= isa<CondBrInst>(Term);
       // Match SplitAllCriticalEdges' defaults for non-EH edges. Invoke normal
@@ -566,7 +570,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   const unsigned PlannedDispatchers =
       Distributed ? (PlannedCases < 6 ? 2u : 3u) : 1u;
   if (Keyed)
-    GrowthBound += 6 + 5 * (Transfers + CriticalEdges);
+    GrowthBound += 11 + 9 * (Transfers + CriticalEdges) + 5 * CondBranches +
+                   (Distributed ? 4 * (PlannedDispatchers - 1) : 0);
   if (Distributed)
     GrowthBound += 5 * (PlannedDispatchers - 1);
   const uint64_t MaxGrowth = Keyed ? 1024 : 512;
@@ -631,6 +636,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   InlineAsm *Barrier = nullptr;
   uint32_t KeyMul = 0;
   uint32_t KeyAdd = 0;
+  uint32_t KsC = 0;
+  uint64_t KeyRng = splitMix64(Seed ^ 0x243f6a8885a308d3ULL);
   unsigned FlattenMDKind = Context.getMDKindID("lyra.flatten");
   MDNode *FlattenMD = MDNode::get(Context, {});
   auto MarkFlatten = [&](Value *V) -> Value * {
@@ -652,6 +659,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     const uint32_t InitKey = static_cast<uint32_t>(S1) | uint32_t{1};
     KeyMul = (static_cast<uint32_t>(S1 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
     KeyAdd = static_cast<uint32_t>(S2) | uint32_t{1};
+    KsC = static_cast<uint32_t>(S2 >> 32) | uint32_t{1};
     BarrierTy = FunctionType::get(StateType, {StateType}, false);
     Barrier = InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
     Key = EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.key");
@@ -668,18 +676,39 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                                    : std::string("lyra.flatten.dispatch");
     Dispatches.push_back(BasicBlock::Create(Context, Name, F));
   }
+  // Self-inverse Klimov–Shamir shift-quadratic T-function involution on i32:
+  //   ks(x) = x ^ (((x + KsC) * (x + KsC)) << 16)  (ks(ks(x)) == x mod 2^32).
+  auto EmitKsInvolution = [&](IRBuilder<> &B, Value *X,
+                              const char *OutName) -> Value * {
+    Value *Shifted = MarkFlatten(
+        B.CreateAdd(X, ConstantInt::get(StateType, KsC), "lyra.flatten.ks.a"));
+    Value *Sq =
+        MarkFlatten(B.CreateMul(Shifted, Shifted, "lyra.flatten.ks.sq"));
+    Value *Hi = MarkFlatten(B.CreateShl(
+        Sq, ConstantInt::get(StateType, 16), "lyra.flatten.ks.hi"));
+    return MarkFlatten(B.CreateXor(X, Hi, OutName));
+  };
   BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
-  IRBuilder<>(Invalid).CreateUnreachable();
+  {
+    IRBuilder<> InvalidBuilder(Invalid);
+    if (Keyed) {
+      Function *TrapFn =
+          Intrinsic::getOrInsertDeclaration(F->getParent(), Intrinsic::trap);
+      InvalidBuilder.CreateCall(TrapFn);
+    }
+    InvalidBuilder.CreateUnreachable();
+  }
   for (unsigned D = 0; D != DispatchCount; ++D) {
     IRBuilder<> DispatchBuilder(Dispatches[D]);
     Value *Current = DispatchBuilder.CreateLoad(
         StateType, State, Keyed ? "lyra.flatten.encoded" : "lyra.flatten.current");
     if (Keyed) {
       Value *Opaque = MakeBarrier(DispatchBuilder, Current, "lyra.flatten.opaque");
+      Value *UnKs = EmitKsInvolution(DispatchBuilder, Opaque, "lyra.flatten.ks");
       Value *CurKey =
           DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
       Current = MarkFlatten(
-          DispatchBuilder.CreateXor(Opaque, CurKey, "lyra.flatten.current"));
+          DispatchBuilder.CreateXor(UnKs, CurKey, "lyra.flatten.current"));
     }
     BasicBlock *DefaultDest =
         (D + 1 < DispatchCount) ? Dispatches[D + 1] : Invalid;
@@ -705,15 +734,18 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   uint32_t Index = 0;
   SmallDenseMap<BasicBlock *, ConstantInt *, 128> IDs;
   SmallDenseMap<BasicBlock *, unsigned, 128> Buckets;
+  SmallDenseSet<uint32_t, 128> ValidIDs;
   for (BasicBlock &BB : *F) {
     if (&BB == &Entry || Synthetic.contains(&BB) || LandingPads.contains(&BB) ||
         InvokeConts.contains(&BB) ||
         (HasWinEH && !EntryColorBlocks.contains(&BB)))
       continue;
     unsigned Bucket = Distributed ? ((Index + BucketOffset) % DispatchCount) : 0u;
-    ConstantInt *ID = ConstantInt::get(StateType, Base + Index++ * Stride);
+    uint32_t RawID = Base + Index++ * Stride;
+    ConstantInt *ID = ConstantInt::get(StateType, RawID);
     IDs.insert({&BB, ID});
     Buckets.insert({&BB, Bucket});
+    ValidIDs.insert(RawID);
     Switches[Bucket]->addCase(ID, &BB);
   }
   uint64_t KeyedTransitions = 0;
@@ -730,38 +762,93 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         TargetDispatch = B;
     }
     IRBuilder<> Builder(Term);
+    const auto *Conditional = dyn_cast<CondBrInst>(Term);
     Value *Next = IDs.lookup(Term->getSuccessor(0));
-    if (const auto *Conditional = dyn_cast<CondBrInst>(Term))
-      Next = MarkFlatten(Builder.CreateSelect(
-          Conditional->getCondition(), Next, IDs.lookup(Term->getSuccessor(1)),
-          "lyra.flatten.next"));
-    else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
-      // Reuse the selector SSA value: do not reevaluate, freeze or spill it
-      // per case. Successors already include any critical-edge helper blocks.
-      // Keep `lyra.flatten.match` unmarked so downstream point-function / MBA /
-      // constant-blinding passes protect the user's original switch-case
-      // constants (synthetic dispatcher state IDs stay tagged via `MarkFlatten`
-      // on `Dispatches[D]` and `lyra.flatten.next`).
-      Value *Selector = SI->getCondition();
-      for (const auto &Case : SI->cases()) {
-        Value *Matches = Builder.CreateICmpEQ(
-            Selector, Case.getCaseValue(), "lyra.flatten.match");
-        Next = MarkFlatten(Builder.CreateSelect(
-            Matches, IDs.lookup(Case.getCaseSuccessor()), Next,
-            "lyra.flatten.next"));
+    if (Keyed && Conditional) {
+      // Condition-coupled anti-concolic key salting: derive `KeyDelta` through
+      // an independent arithmetic + register-barrier path while selecting the
+      // salted state ID through `select`. Flipping either arm produces a
+      // mismatched state ID guaranteed outside `ValidIDs`, trapping in
+      // `lyra.flatten.invalid`.
+      const uint32_t TrueRaw =
+          static_cast<uint32_t>(IDs.lookup(Term->getSuccessor(0))->getZExtValue());
+      const uint32_t FalseRaw =
+          static_cast<uint32_t>(IDs.lookup(Term->getSuccessor(1))->getZExtValue());
+      uint32_t TrueSalt = 0;
+      uint32_t FalseSalt = 0;
+      for (;;) {
+        KeyRng = splitMix64(KeyRng + 0x9e3779b97f4a7c15ULL);
+        TrueSalt = static_cast<uint32_t>(KeyRng) | 1u;
+        FalseSalt = static_cast<uint32_t>(KeyRng >> 32) | 1u;
+        if (TrueSalt == FalseSalt)
+          continue;
+        const uint32_t Delta = TrueSalt ^ FalseSalt;
+        if (!ValidIDs.contains(TrueRaw ^ Delta) &&
+            !ValidIDs.contains(FalseRaw ^ Delta))
+          break;
       }
-    }
-    if (Keyed) {
+      Value *Cond = Conditional->getCondition();
+      Value *SaltedNext = MarkFlatten(Builder.CreateSelect(
+          Cond, ConstantInt::get(StateType, TrueRaw ^ TrueSalt),
+          ConstantInt::get(StateType, FalseRaw ^ FalseSalt),
+          "lyra.flatten.next"));
       Value *PrevKey =
           Builder.CreateLoad(StateType, Key, "lyra.flatten.k.prev");
       Value *MulKey = MarkFlatten(Builder.CreateMul(
           PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul"));
-      Value *NextKey = MarkFlatten(Builder.CreateXor(
-          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next"));
+      Value *BaseKey = MarkFlatten(Builder.CreateXor(
+          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.base"));
+      Value *CondExt =
+          MarkFlatten(Builder.CreateZExt(Cond, StateType, "lyra.flatten.cext"));
+      Value *DeltaScaled = MarkFlatten(Builder.CreateMul(
+          CondExt, ConstantInt::get(StateType, TrueSalt - FalseSalt),
+          "lyra.flatten.cdelta"));
+      Value *DeltaRaw = MarkFlatten(Builder.CreateAdd(
+          DeltaScaled, ConstantInt::get(StateType, FalseSalt),
+          "lyra.flatten.csalt"));
+      Value *KeyDelta =
+          MakeBarrier(Builder, DeltaRaw, "lyra.flatten.k.opaque");
+      Value *NextKey = MarkFlatten(
+          Builder.CreateXor(BaseKey, KeyDelta, "lyra.flatten.k.next"));
       MarkFlatten(Builder.CreateStore(NextKey, Key));
-      Next = MarkFlatten(
-          Builder.CreateXor(Next, NextKey, "lyra.flatten.next.enc"));
+      Value *PlainEnc = MarkFlatten(
+          Builder.CreateXor(SaltedNext, BaseKey, "lyra.flatten.next.xor"));
+      Next = EmitKsInvolution(Builder, PlainEnc, "lyra.flatten.next.enc");
       ++KeyedTransitions;
+    } else {
+      if (Conditional)
+        Next = MarkFlatten(Builder.CreateSelect(
+            Conditional->getCondition(), Next, IDs.lookup(Term->getSuccessor(1)),
+            "lyra.flatten.next"));
+      else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
+        // Reuse the selector SSA value: do not reevaluate, freeze or spill it
+        // per case. Successors already include any critical-edge helper blocks.
+        // Keep `lyra.flatten.match` unmarked so downstream point-function / MBA /
+        // constant-blinding passes protect the user's original switch-case
+        // constants (synthetic dispatcher state IDs stay tagged via `MarkFlatten`
+        // on `Dispatches[D]` and `lyra.flatten.next`).
+        Value *Selector = SI->getCondition();
+        for (const auto &Case : SI->cases()) {
+          Value *Matches = Builder.CreateICmpEQ(
+              Selector, Case.getCaseValue(), "lyra.flatten.match");
+          Next = MarkFlatten(Builder.CreateSelect(
+              Matches, IDs.lookup(Case.getCaseSuccessor()), Next,
+              "lyra.flatten.next"));
+        }
+      }
+      if (Keyed) {
+        Value *PrevKey =
+            Builder.CreateLoad(StateType, Key, "lyra.flatten.k.prev");
+        Value *MulKey = MarkFlatten(Builder.CreateMul(
+            PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul"));
+        Value *NextKey = MarkFlatten(Builder.CreateXor(
+            MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next"));
+        MarkFlatten(Builder.CreateStore(NextKey, Key));
+        Value *PlainEnc = MarkFlatten(
+            Builder.CreateXor(Next, NextKey, "lyra.flatten.next.xor"));
+        Next = EmitKsInvolution(Builder, PlainEnc, "lyra.flatten.next.enc");
+        ++KeyedTransitions;
+      }
     }
     MarkFlatten(Builder.CreateStore(Next, State));
     // IRBuilder retains the old terminator's debug location, but none of its

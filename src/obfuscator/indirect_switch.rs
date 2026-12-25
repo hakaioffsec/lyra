@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use crate::obfuscator::{
     coverage::Counts,
-    integer_decoder::{self, AffineU32, Decoder, Exclusions},
+    integer_decoder::{self, Decoder, Exclusions, TFunctionU32},
     seed,
     util::{should_skip_function_allowing_eh, windows_eh_entry_blocks},
 };
@@ -232,8 +232,8 @@ fn rewrite<'ctx>(
     };
     let constructed = (|| -> Result<()> {
         let index = if let Some(dec) = decoder.as_deref_mut() {
-            let affine = AffineU32::random(rng);
-            let encoded = |slot: u32| i32_type.const_int(u64::from(affine.encode(slot)), false);
+            let tf = TFunctionU32::random(rng);
+            let encoded = |slot: u32| i32_type.const_int(u64::from(tf.encode(slot)), false);
             let mut selected = encoded(slots[0]);
             for (index, &value) in plan.cases.iter().enumerate() {
                 let matches = builder.build_int_compare(
@@ -250,7 +250,7 @@ fn rewrite<'ctx>(
                     .into_int_value();
                 mark_ib(selected);
             }
-            dec.emit_affine_u32_decode_at(&builder, selected, affine)?
+            dec.emit_tfunc_u32_decode_at(&builder, selected, tf)?
         } else {
             let offset = rng.random_range(1..=200u32);
             let biased =

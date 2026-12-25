@@ -40,7 +40,7 @@ use rand::{seq::SliceRandom, RngExt};
 use std::collections::HashMap;
 
 use super::coverage::{self, Counts};
-use super::integer_decoder::{self, AffineU32, Decoder, Exclusions};
+use super::integer_decoder::{self, Decoder, Exclusions, TFunctionU32};
 use super::seed;
 use super::util::{should_skip_function_allowing_eh_and_vm, windows_eh_entry_blocks};
 
@@ -228,10 +228,9 @@ fn transform<'ctx>(
             builder.position_before(&site.call);
             let (slot_ptr, key_val) = if use_barrier {
                 let dec = decoder.as_mut().context("missing indirect-call decoder")?;
-                let affine = AffineU32::random(rng);
-                let enc_idx =
-                    i32_type.const_int(u64::from(affine.encode(target.slot_index)), false);
-                let idx_i32 = dec.emit_affine_u32_decode_at(&builder, enc_idx, affine)?;
+                let tf = TFunctionU32::random(rng);
+                let enc_idx = i32_type.const_int(u64::from(tf.encode(target.slot_index)), false);
+                let idx_i32 = dec.emit_tfunc_u32_decode_at(&builder, enc_idx, tf)?;
                 let idx_val = if width == 64 {
                     builder.build_int_z_extend(idx_i32, int_type, "")?
                 } else {

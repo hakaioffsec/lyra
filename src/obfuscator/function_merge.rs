@@ -685,48 +685,134 @@ mod tests {
             );
         }
 
-        // Windows MSVC funclet EH must stay fail-closed.
+        // Tier 83: Windows MSVC funclet EH peers (`@__CxxFrameHandler3` with
+        // `invoke` + `cleanuppad`/`catchswitch`/`catchpad`/`catchret` + entry
+        // static allocas + funclet-bundled calls inside a caller's cleanuppad)
+        // merge cleanly and lower to both x86_64 and aarch64 Windows MSVC COFF.
         let msvc_ir = r#"
             declare i32 @__CxxFrameHandler3(...)
             declare i32 @ext_step(i32)
+            declare void @ext_dtor(ptr)
 
             define internal i32 @win_a(i32 %x) personality ptr @__CxxFrameHandler3 {
             entry:
+              %slot = alloca i32, align 4
+              store i32 %x, ptr %slot, align 4
               %r = invoke i32 @ext_step(i32 %x)
                       to label %ok unwind label %cp
             ok:
-              %out = add i32 %r, 5
+              %v = load i32, ptr %slot, align 4
+              %out = add i32 %r, %v
               ret i32 %out
             cp:
               %pad = cleanuppad within none []
+              call void @ext_dtor(ptr %slot) [ "funclet"(token %pad) ]
               cleanupret from %pad unwind to caller
             }
 
             define internal i32 @win_b(i32 %x) personality ptr @__CxxFrameHandler3 {
             entry:
               %r = invoke i32 @ext_step(i32 %x)
-                      to label %ok unwind label %cp
+                      to label %ok unwind label %cs
             ok:
               %out = add i32 %r, 9
               ret i32 %out
-            cp:
-              %pad = cleanuppad within none []
-              cleanupret from %pad unwind to caller
+            cs:
+              %sw = catchswitch within none [label %handler] unwind to caller
+            handler:
+              %cpad = catchpad within %sw [ptr null, i32 64, ptr null]
+              catchret from %cpad to label %caught
+            caught:
+              ret i32 -1
             }
 
-            define i32 @win_caller(i32 %x) {
+            define i32 @win_caller(i32 %x) personality ptr @__CxxFrameHandler3 {
             entry:
-              %a = call i32 @win_a(i32 %x)
+              %a = invoke i32 @win_a(i32 %x)
+                      to label %next unwind label %caller_cp
+            next:
               %b = call i32 @win_b(i32 %a)
+              ret i32 %b
+            caller_cp:
+              %cp = cleanuppad within none []
+              %ignored = call i32 @win_b(i32 %x) [ "funclet"(token %cp) ]
+              cleanupret from %cp unwind to caller
+            }
+        "#;
+        super::super::util::init_llvm_test_targets();
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-pc-windows-msvc",
+                "x86-64",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mut mmod = parse(&context, msvc_ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            mmod.set_triple(&triple);
+            mmod.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            let mstats =
+                transform_with_options(&mut mmod, &mut StdRng::seed_from_u64(42), None, true)
+                    .unwrap();
+            assert_eq!(mstats.groups_created, 1);
+            assert_eq!(mstats.functions_merged, 2);
+            assert_eq!(mstats.calls_rewritten, 3);
+            assert!(mmod.get_function("win_a").is_none());
+            assert!(mmod.get_function("win_b").is_none());
+            let mtext = mmod.print_to_string().to_string();
+            assert!(
+                mtext.contains("\"funclet\"(token %cp)"),
+                "caller funclet operand bundle must survive merge:\n{mtext}"
+            );
+            mmod.verify().unwrap();
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&mmod, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+
+        // Unknown personalities and non-funclet operand bundles must stay fail-closed.
+        let bad_bundle_ir = r#"
+            declare i32 @__unknown_pers(...)
+            define internal i32 @bad_a(i32 %x) personality ptr @__unknown_pers {
+            entry:
+              %r = add i32 %x, 1
+              ret i32 %r
+            }
+            define internal i32 @bad_b(i32 %x) personality ptr @__unknown_pers {
+            entry:
+              %r = add i32 %x, 2
+              ret i32 %r
+            }
+            define i32 @bad_caller(i32 %x) {
+            entry:
+              %a = call i32 @bad_a(i32 %x)
+              %b = call i32 @bad_b(i32 %a) [ "deopt"(i32 0) ]
               ret i32 %b
             }
         "#;
-        let mut mmod = parse(&context, msvc_ir);
-        let mstats =
-            transform_with_options(&mut mmod, &mut StdRng::seed_from_u64(42), None, true).unwrap();
-        assert_eq!(mstats.groups_created, 0);
-        assert!(mmod.get_function("win_a").is_some());
-        assert!(mmod.get_function("win_b").is_some());
+        let mut bmod = parse(&context, bad_bundle_ir);
+        let bstats =
+            transform_with_options(&mut bmod, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+        assert_eq!(bstats.groups_created, 0);
+        assert!(bmod.get_function("bad_a").is_some());
+        assert!(bmod.get_function("bad_b").is_some());
 
         // Tier 75: unused Windows MSVC `@__CxxFrameHandler3` personality (zero
         // funclets, zero invokes — common on Rust MSVC crates) merges cleanly
