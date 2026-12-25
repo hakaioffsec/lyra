@@ -5049,4 +5049,70 @@ f1:
             }
         }
     }
+
+    #[test]
+    fn tier85_non_vm_pf_dark_select_and_branch_bind_outputs_without_exposing_secret() {
+        let context = Context::create();
+        let ir = r#"
+define i64 @auth_branch_gate(i64 noundef %x, i64 noundef %y) noinline {
+entry:
+  %c = icmp eq i64 %x, 5733577112202604053
+  br i1 %c, label %ok, label %fail
+ok:
+  %p = xor i64 %y, 123456789
+  %res = or i64 %p, 1152921504606846976
+  ret i64 %res
+fail:
+  %q = add i64 %y, 7
+  ret i64 %q
+}
+
+define i64 @auth_select_gate(i64 noundef %x, i64 noundef %y) noinline {
+entry:
+  %c = icmp ne i64 %x, 5733577112202604053
+  %okv = xor i64 %y, 987654321
+  %failv = add i64 %y, 3
+  %r = select i1 %c, i64 %failv, i64 %okv
+  ret i64 %r
+}
+"#;
+        let plain = parse(&context, ir);
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        super::super::util::set_native_test_target(&obf);
+        let st = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(st.sites_transformed, 2);
+        obf.verify().unwrap();
+        let text = obf.print_to_string().to_string();
+        assert!(
+            text.contains("pf.dk.bar") && text.contains("pf.dk.bind"),
+            "expected Tier 85 non-VM dark-branch & dark-select output binding:\n{text}"
+        );
+        assert!(
+            !text.contains("5733577112202604053"),
+            "secret target must remain hidden from dark-bound IR:\n{text}"
+        );
+        let pe = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let oe = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            for name in ["auth_branch_gate", "auth_select_gate"] {
+                let pf = pe.get_function::<FnTy>(name).unwrap();
+                let of = oe.get_function::<FnTy>(name).unwrap();
+                for &(x, y) in &[
+                    (5733577112202604053i64, 0i64),
+                    (5733577112202604053, 0x1234_5678),
+                    (5733577112202604052, 0x1234_5678),
+                    (0, 42),
+                    (-1, -7),
+                ] {
+                    assert_eq!(of.call(x, y), pf.call(x, y), "{name}({x}, {y})");
+                }
+            }
+        }
+    }
 }

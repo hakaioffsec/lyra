@@ -15,7 +15,7 @@ use rand::{seq::SliceRandom, RngExt};
 use std::ffi::c_void;
 
 use super::coverage::{self, Counts};
-use super::integer_decoder::{Decoder, Exclusions};
+use super::integer_decoder::{Decoder, Exclusions, TFunctionU32};
 use super::{seed, util};
 
 const FUNCTION_LIMIT: usize = 8;
@@ -267,9 +267,35 @@ fn transform_with_options<'ctx>(
         context.i64_type()
     };
     let mut decoder = Decoder::new(context, marker, c"global.opaque", "global.decode");
+    let builder = context.create_builder();
+    let i32_ty = context.i32_type();
+    let annotation = context.metadata_node(&[]);
     for site in sites {
         let slot = unsafe { lyra_indirect_global_slot(policy.0, site.source) };
-        let decoded = decoder.emit(site.insert_before, ty, slot, rng)?;
+        let (decoded, base_insns) = if extended {
+            // Tier 85: Nonlinear full-word Klimov-Shamir T-function slot decode
+            // under `--indirect-global-extended` (preserving exact 4-insn XOR
+            // contract and legacy seed stream when extended == false).
+            builder.position_before(&site.insert_before);
+            let tf = TFunctionU32::random(rng);
+            let enc = tf.encode(slot as u32);
+            let dec32 = decoder.emit_tfunc_u32_decode_at(
+                &builder,
+                i32_ty.const_int(u64::from(enc), false),
+                tf,
+            )?;
+            if width == 64 {
+                let z = builder.build_int_z_extend(dec32, ty, "global.decode.z")?;
+                if let Some(inst) = z.as_instruction() {
+                    inst.set_metadata(annotation, marker)?;
+                }
+                (z, 7usize)
+            } else {
+                (dec32, 6usize)
+            }
+        } else {
+            (decoder.emit(site.insert_before, ty, slot, rng)?, 4usize)
+        };
         unsafe {
             lyra_indirect_global_replace(
                 policy.0,
@@ -281,7 +307,7 @@ fn transform_with_options<'ctx>(
             )
         };
         added.sites += 1;
-        added.instructions += 4 + site.depth as usize;
+        added.instructions += base_insns + site.depth as usize;
         if (site.flags & 1) != 0 {
             added.phi_sites += 1;
         }
@@ -1200,6 +1226,11 @@ mod tests {
         assert_eq!(added.alias_sites, 4);
         assert_eq!(added.sites, 6);
         assert_eq!(counts.skip_reasons.get("startup_dependency"), Some(&1));
+        let ext_ir = module.print_to_string().to_string();
+        assert!(
+            ext_ir.contains("idx_sq") && ext_ir.contains("idx_mix"),
+            "extended indirect-global must decode slots via Klimov-Shamir TFunctionU32:\n{ext_ir}"
+        );
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::Aggressive)
             .unwrap();

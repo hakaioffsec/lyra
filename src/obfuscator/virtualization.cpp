@@ -11459,6 +11459,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {U, W, true};
     }
     case Instruction::Shl: {
+      unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+      if (UseThreadedDispatch && Ops.size() > 1 &&
+          (W == 8 || W == 16 || W == 32 || W == 64)) {
+        // Tier 84: Zero-plaintext masked barrel shift for dynamic shift amount
+        // `amt = AmtB.A ^ AmtB.B` (no unmasking of X or shift amount).
+        MaskedVal AmtB = EnsureBool(Ops[1], MaskState, CompactLoop);
+        Value *CurA = Ops[0].A;
+        Value *CurB = Ops[0].B;
+        unsigned Stages = (W == 8) ? 3 : (W == 16) ? 4 : (W == 32) ? 5 : 6;
+        for (unsigned Bit = 0; Bit != Stages; ++Bit) {
+          Value *ShBit = ConstantInt::get(DstTy, Bit);
+          Value *BA = B.CreateTrunc(
+              B.CreateLShr(AmtB.A, ShBit, "vm.bsh.ba"), B.getInt1Ty(),
+              "vm.bsh.b1a");
+          Value *BB = B.CreateTrunc(
+              B.CreateLShr(AmtB.B, ShBit, "vm.bsh.bb"), B.getInt1Ty(),
+              "vm.bsh.b1b");
+          Value *SM = B.CreateXor(
+              MaskBarrier(B.CreateSExt(BA, DstTy, "vm.bsh.sa"), "vm.bsh.bar"),
+              B.CreateSExt(BB, DstTy, "vm.bsh.sb"), "vm.bsh.m");
+          Value *StepC = ConstantInt::get(DstTy, UINT64_C(1) << Bit);
+          Value *NextA = B.CreateShl(CurA, StepC, "vm.bsh.na");
+          Value *NextB = B.CreateShl(CurB, StepC, "vm.bsh.nb");
+          CurA = B.CreateXor(
+              CurA,
+              B.CreateAnd(SM, B.CreateXor(NextA, CurA, "vm.bsh.da"),
+                          "vm.bsh.aa"),
+              "vm.bsh.ra");
+          CurB = B.CreateXor(
+              CurB,
+              B.CreateAnd(SM, B.CreateXor(NextB, CurB, "vm.bsh.db"),
+                          "vm.bsh.ab"),
+              "vm.bsh.rb");
+        }
+        return {CurA, CurB, Ops[0].IsAdd};
+      }
       Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
       // (A + B) << s == (A << s) + (B << s) (mod 2^W), so Shl stays in the
       // additive domain without a Kogge-Stone A2B conversion.
@@ -11468,6 +11504,49 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     case Instruction::LShr:
     case Instruction::AShr: {
       MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
+      unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+      if (UseThreadedDispatch && Ops.size() > 1 &&
+          (W == 8 || W == 16 || W == 32 || W == 64)) {
+        // Tier 84: Zero-plaintext masked barrel right shift (logical or
+        // arithmetic — both are exact linear operators over GF(2) on Boolean
+        // shares `(CurA, CurB)`).
+        MaskedVal AmtB = EnsureBool(Ops[1], MaskState, CompactLoop);
+        Value *CurA = X.A;
+        Value *CurB = X.B;
+        unsigned Stages = (W == 8) ? 3 : (W == 16) ? 4 : (W == 32) ? 5 : 6;
+        for (unsigned Bit = 0; Bit != Stages; ++Bit) {
+          Value *ShBit = ConstantInt::get(DstTy, Bit);
+          Value *BA = B.CreateTrunc(
+              B.CreateLShr(AmtB.A, ShBit, "vm.brsh.ba"), B.getInt1Ty(),
+              "vm.brsh.b1a");
+          Value *BB = B.CreateTrunc(
+              B.CreateLShr(AmtB.B, ShBit, "vm.brsh.bb"), B.getInt1Ty(),
+              "vm.brsh.b1b");
+          Value *SM = B.CreateXor(
+              MaskBarrier(B.CreateSExt(BA, DstTy, "vm.brsh.sa"), "vm.brsh.bar"),
+              B.CreateSExt(BB, DstTy, "vm.brsh.sb"), "vm.brsh.m");
+          Value *StepC = ConstantInt::get(DstTy, UINT64_C(1) << Bit);
+          Value *NextA =
+              (Opc == Instruction::LShr)
+                  ? B.CreateLShr(CurA, StepC, "vm.brsh.na")
+                  : B.CreateAShr(CurA, StepC, "vm.brsh.na");
+          Value *NextB =
+              (Opc == Instruction::LShr)
+                  ? B.CreateLShr(CurB, StepC, "vm.brsh.nb")
+                  : B.CreateAShr(CurB, StepC, "vm.brsh.nb");
+          CurA = B.CreateXor(
+              CurA,
+              B.CreateAnd(SM, B.CreateXor(NextA, CurA, "vm.brsh.da"),
+                          "vm.brsh.aa"),
+              "vm.brsh.ra");
+          CurB = B.CreateXor(
+              CurB,
+              B.CreateAnd(SM, B.CreateXor(NextB, CurB, "vm.brsh.db"),
+                          "vm.brsh.ab"),
+              "vm.brsh.rb");
+        }
+        return {CurA, CurB, false};
+      }
       Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
       if (Opc == Instruction::LShr)
         return {B.CreateLShr(X.A, Amt, "vm.mlshr.v"),
@@ -11527,39 +11606,40 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {B.CreateXor(Cond, M1, "vm.mcmp.v"), M1, false};
     }
     case Instruction::Select: {
-      Value *CondPlain = UnmaskShare(Ops[0]);
-      if (UseThreadedDispatch && CondDark && CondDark->Delta64 &&
-          DstTy->isIntegerTy()) {
-        // Tier 71 dark-select one-way preimage encryption: XOR the Match arm's
-        // Boolean share with Trunc(OneWayHash64(L0) ^ ExpectHash64) BEFORE CSEL
-        // so flipping either `lyra_pf_check` or `CSEL` without knowing C yields
-        // cryptographic garbage instead of the untaken Match arm value.
-        Value *DarkD =
-            TruncOrSame(CondDark->Delta64, DstTy, "vm.dk.sel.d");
-        Value *MOut = NextDynMask(MaskState, DstTy);
-        MaskedVal TV = ToBoolWithMask(Ops[1], MOut, CompactLoop);
-        MaskedVal FV = ToBoolWithMask(Ops[2], MOut, CompactLoop);
-        if (CondDark->MatchIsTrue)
-          TV.A = B.CreateXor(TV.A, DarkD, "vm.dk.sel.tv");
-        else
-          FV.A = B.CreateXor(FV.A, DarkD, "vm.dk.sel.fv");
-        ++Out.DarkBoundBranches;
-        return {B.CreateSelect(CondPlain, TV.A, FV.A, "vm.aff.sel"), MOut,
-                false};
-      }
       if (UseThreadedDispatch && DstTy->isIntegerTy()) {
-        // Tier 73 branchless bitmask selection (eliminates raw CSEL for non-PF
-        // selects) + bounded dual-check anti-concolic predicate verification
-        // folding any single-flip mismatch into DagFlipCorrupt64 + CurTagVal.
+        // Tier 84: Zero-plaintext branchless split-share selection — derive the
+        // full-width selection mask `SMask = MaskBarrier(sext(CA)) ^ sext(CB)`
+        // directly from the 1-bit Boolean shares `(CA, CB)` without ever
+        // forming plaintext `CondPlain = CA ^ CB` or emitting `select`/`CSEL`.
         unsigned SW = cast<IntegerType>(DstTy)->getBitWidth();
-        Value *SMask =
-            SW == 1 ? CondPlain
-                    : B.CreateSub(ConstantInt::get(DstTy, 0),
-                                  B.CreateZExt(CondPlain, DstTy, "vm.bsel.z"),
-                                  "vm.bsel.m");
+        Value *SMask = nullptr;
+        if (SW == 1) {
+          SMask = B.CreateXor(Ops[0].A, Ops[0].B, "vm.bsel.m1");
+        } else {
+          Value *SA = B.CreateSExt(Ops[0].A, DstTy, "vm.bsel.sa");
+          Value *SB = B.CreateSExt(Ops[0].B, DstTy, "vm.bsel.sb");
+          SMask =
+              B.CreateXor(MaskBarrier(SA, "vm.bsel.sbar"), SB, "vm.bsel.m");
+        }
         Value *MOut = NextDynMask(MaskState, DstTy);
         MaskedVal TV = ToBoolWithMask(Ops[1], MOut, CompactLoop);
         MaskedVal FV = ToBoolWithMask(Ops[2], MOut, CompactLoop);
+        if (CondDark && CondDark->Delta64) {
+          // Tier 71+84 dark-select one-way preimage encryption combined with
+          // zero-plaintext branchless share selection (no CSEL).
+          Value *DarkD = TruncOrSame(CondDark->Delta64, DstTy, "vm.dk.sel.d");
+          if (CondDark->MatchIsTrue)
+            TV.A = B.CreateXor(TV.A, DarkD, "vm.dk.sel.tv");
+          else
+            FV.A = B.CreateXor(FV.A, DarkD, "vm.dk.sel.fv");
+          Value *SelA = B.CreateXor(
+              FV.A,
+              B.CreateAnd(SMask, B.CreateXor(TV.A, FV.A, "vm.dk.bsel.d"),
+                          "vm.dk.bsel.a"),
+              "vm.dk.bsel.r");
+          ++Out.DarkBoundBranches;
+          return {SelA, MOut, false};
+        }
         Value *SelA = B.CreateXor(
             FV.A,
             B.CreateAnd(SMask, B.CreateXor(TV.A, FV.A, "vm.bsel.d"),
@@ -11580,9 +11660,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 MaskState, DivSeedRef, CompactLoop, "vm.csel.cmp");
           }
           if (CondCheck) {
-            Value *Mis64 = B.CreateZExt(
-                B.CreateXor(CondPlain, CondCheck, "vm.csel.mx"), I64,
-                "vm.csel.mz");
+            // Compute mismatch `(CA ^ CB) ^ CondCheck` as
+            // `(CA ^ CondCheck) ^ CB` so plaintext `CA ^ CB` is never formed.
+            Value *Mis1 = B.CreateXor(
+                B.CreateXor(Ops[0].A, CondCheck, "vm.csel.m0"), Ops[0].B,
+                "vm.csel.mx");
+            Value *Mis64 = B.CreateZExt(Mis1, I64, "vm.csel.mz");
             uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
             Value *Pen64 = B.CreateMul(MaskBarrier(Mis64, "vm.csel.mb"),
                                        ConstantInt::get(I64, FlipTag64),
@@ -11601,6 +11684,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         return {SelA, MOut, false};
       }
+      Value *CondPlain = UnmaskShare(Ops[0]);
       if (Ops[1].IsAdd || Ops[2].IsAdd) {
         MaskedVal TV = Ops[1].IsAdd ? Ops[1] : ToAdd(Ops[1], MaskState);
         MaskedVal FV = Ops[2].IsAdd ? Ops[2] : ToAdd(Ops[2], MaskState);
@@ -11629,9 +11713,105 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (ID == Intrinsic::fshl || ID == Intrinsic::fshr) {
         MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
         MaskedVal Y = EnsureBool(Ops[1], MaskState, CompactLoop);
+        Function *IntrFn = Intrinsic::getOrInsertDeclaration(&M, ID, {DstTy});
+        unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+        if (UseThreadedDispatch && Ops.size() > 2 &&
+            (W == 8 || W == 16 || W == 32 || W == 64)) {
+          // Tier 84: Zero-plaintext masked barrel funnel-shift / rotate for
+          // dynamic shift amount `amt = AmtB.A ^ AmtB.B` (exact mod W).
+          MaskedVal AmtB = EnsureBool(Ops[2], MaskState, CompactLoop);
+          unsigned Stages = (W == 8) ? 3 : (W == 16) ? 4 : (W == 32) ? 5 : 6;
+          bool IsRotate = Call->getArgOperand(0) == Call->getArgOperand(1);
+          Value *HiA = X.A, *HiB = X.B;
+          Value *LoA = Y.A, *LoB = Y.B;
+          for (unsigned Bit = 0; Bit != Stages; ++Bit) {
+            Value *ShBit = ConstantInt::get(DstTy, Bit);
+            Value *BA = B.CreateTrunc(
+                B.CreateLShr(AmtB.A, ShBit, "vm.bfsh.ba"), B.getInt1Ty(),
+                "vm.bfsh.b1a");
+            Value *BB = B.CreateTrunc(
+                B.CreateLShr(AmtB.B, ShBit, "vm.bfsh.bb"), B.getInt1Ty(),
+                "vm.bfsh.b1b");
+            Value *SM = B.CreateXor(
+                MaskBarrier(B.CreateSExt(BA, DstTy, "vm.bfsh.sa"),
+                            "vm.bfsh.bar"),
+                B.CreateSExt(BB, DstTy, "vm.bfsh.sb"), "vm.bfsh.m");
+            Value *StepC = ConstantInt::get(DstTy, UINT64_C(1) << Bit);
+            if (IsRotate) {
+              Value *NA = B.CreateCall(IntrFn, {HiA, HiA, StepC}, "vm.bfsh.na");
+              Value *NB = B.CreateCall(IntrFn, {HiB, HiB, StepC}, "vm.bfsh.nb");
+              HiA = B.CreateXor(
+                  HiA,
+                  B.CreateAnd(SM, B.CreateXor(NA, HiA, "vm.bfsh.da"),
+                              "vm.bfsh.aa"),
+                  "vm.bfsh.ra");
+              HiB = B.CreateXor(
+                  HiB,
+                  B.CreateAnd(SM, B.CreateXor(NB, HiB, "vm.bfsh.db"),
+                              "vm.bfsh.ab"),
+                  "vm.bfsh.rb");
+            } else if (ID == Intrinsic::fshl) {
+              Value *NHiA =
+                  B.CreateCall(IntrFn, {HiA, LoA, StepC}, "vm.bfsh.nha");
+              Value *NHiB =
+                  B.CreateCall(IntrFn, {HiB, LoB, StepC}, "vm.bfsh.nhb");
+              Value *NLoA = B.CreateShl(LoA, StepC, "vm.bfsh.nla");
+              Value *NLoB = B.CreateShl(LoB, StepC, "vm.bfsh.nlb");
+              HiA = B.CreateXor(
+                  HiA,
+                  B.CreateAnd(SM, B.CreateXor(NHiA, HiA, "vm.bfsh.dha"),
+                              "vm.bfsh.aha"),
+                  "vm.bfsh.rha");
+              HiB = B.CreateXor(
+                  HiB,
+                  B.CreateAnd(SM, B.CreateXor(NHiB, HiB, "vm.bfsh.dhb"),
+                              "vm.bfsh.ahb"),
+                  "vm.bfsh.rhb");
+              LoA = B.CreateXor(
+                  LoA,
+                  B.CreateAnd(SM, B.CreateXor(NLoA, LoA, "vm.bfsh.dla"),
+                              "vm.bfsh.ala"),
+                  "vm.bfsh.rla");
+              LoB = B.CreateXor(
+                  LoB,
+                  B.CreateAnd(SM, B.CreateXor(NLoB, LoB, "vm.bfsh.dlb"),
+                              "vm.bfsh.alb"),
+                  "vm.bfsh.rlb");
+            } else {
+              Value *NLoA =
+                  B.CreateCall(IntrFn, {HiA, LoA, StepC}, "vm.bfsh.nla");
+              Value *NLoB =
+                  B.CreateCall(IntrFn, {HiB, LoB, StepC}, "vm.bfsh.nlb");
+              Value *NHiA = B.CreateLShr(HiA, StepC, "vm.bfsh.nha");
+              Value *NHiB = B.CreateLShr(HiB, StepC, "vm.bfsh.nhb");
+              LoA = B.CreateXor(
+                  LoA,
+                  B.CreateAnd(SM, B.CreateXor(NLoA, LoA, "vm.bfsh.dla"),
+                              "vm.bfsh.ala"),
+                  "vm.bfsh.rla");
+              LoB = B.CreateXor(
+                  LoB,
+                  B.CreateAnd(SM, B.CreateXor(NLoB, LoB, "vm.bfsh.dlb"),
+                              "vm.bfsh.alb"),
+                  "vm.bfsh.rlb");
+              HiA = B.CreateXor(
+                  HiA,
+                  B.CreateAnd(SM, B.CreateXor(NHiA, HiA, "vm.bfsh.dha"),
+                              "vm.bfsh.aha"),
+                  "vm.bfsh.rha");
+              HiB = B.CreateXor(
+                  HiB,
+                  B.CreateAnd(SM, B.CreateXor(NHiB, HiB, "vm.bfsh.dhb"),
+                              "vm.bfsh.ahb"),
+                  "vm.bfsh.rhb");
+            }
+          }
+          if (IsRotate || ID == Intrinsic::fshl)
+            return {HiA, HiB, false};
+          return {LoA, LoB, false};
+        }
         Value *Amt =
             Ops.size() > 2 ? UnmaskShare(Ops[2]) : Call->getArgOperand(2);
-        Function *IntrFn = Intrinsic::getOrInsertDeclaration(&M, ID, {DstTy});
         return {B.CreateCall(IntrFn, {X.A, Y.A, Amt}, "vm.mfsh.v"),
                 B.CreateCall(IntrFn, {X.B, Y.B, Amt}, "vm.mfsh.m"), false};
       }
@@ -11673,7 +11853,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           // For x in i8..i64: if x <s 0, return -x (mod 2^W, which matches
           // both is_int_min_poison=false and true on all non-poison inputs).
           // Compute `NegX = 0 - x` purely in additive shares (`(-A, -B)`) and
-          // select via the MSB sign bit of Boolean shares (`(XB.A ^ XB.B) >> (W-1)`).
+          // select via the arithmetic sign-bit masks of Boolean shares
+          // `MaskBarrier(ashr(XB.A, W-1)) ^ ashr(XB.B, W-1)` without unmasking.
           MaskedVal XB = EnsureBool(Ops[0], MaskState, CompactLoop);
           MaskedVal XA = ToAdd(XB, MaskState);
           MaskedVal NegX{B.CreateSub(ConstantInt::get(DstTy, 0), XA.A,
@@ -11683,14 +11864,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                          true};
           unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
           Value *ShAmt = ConstantInt::get(DstTy, W - 1);
-          Value *SBitA = B.CreateTrunc(B.CreateLShr(XB.A, ShAmt, "vm.mabs.sa"),
-                                       B.getInt1Ty(), "vm.mabs.b1a");
-          Value *SBitB = B.CreateTrunc(B.CreateLShr(XB.B, ShAmt, "vm.mabs.sb"),
-                                       B.getInt1Ty(), "vm.mabs.b1b");
-          Value *IsNeg = B.CreateXor(SBitA, SBitB, "vm.mabs.neg");
-          Value *NegMask = B.CreateSub(
-              ConstantInt::get(DstTy, 0),
-              B.CreateZExt(IsNeg, DstTy, "vm.mabs.z"), "vm.mabs.m");
+          Value *NegMask = B.CreateXor(
+              MaskBarrier(B.CreateAShr(XB.A, ShAmt, "vm.mabs.sa"),
+                          "vm.mabs.sbar"),
+              B.CreateAShr(XB.B, ShAmt, "vm.mabs.sb"), "vm.mabs.m");
           Value *MOut = NextDynMask(MaskState, DstTy);
           MaskedVal PosB = ToBoolWithMask(XB, MOut, CompactLoop);
           MaskedVal NegB = ToBoolWithMask(NegX, MOut, CompactLoop);
@@ -11701,6 +11878,111 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               "vm.mabs.r");
           return {OutA, MOut, false};
         }
+        if (ID == Intrinsic::uadd_sat || ID == Intrinsic::usub_sat) {
+          // Tier 84: Zero-plaintext unsigned saturating add/sub in split shares.
+          MaskedVal XA = ToAdd(Ops[0], MaskState);
+          MaskedVal YA = ToAdd(Ops[1], MaskState);
+          MaskedVal ResAdd =
+              (ID == Intrinsic::uadd_sat)
+                  ? MaskedVal{B.CreateAdd(XA.A, YA.A, "vm.msat.a"),
+                              B.CreateAdd(XA.B, YA.B, "vm.msat.b"), true}
+                  : MaskedVal{B.CreateSub(XA.A, YA.A, "vm.msat.a"),
+                              B.CreateSub(XA.B, YA.B, "vm.msat.b"), true};
+          Value *SatCond =
+              (ID == Intrinsic::uadd_sat)
+                  ? EmitMaskedValOrdCmp(ICmpInst::ICMP_ULT, ResAdd, Ops[0],
+                                        MaskState, DivSeedRef, CompactLoop)
+                  : EmitMaskedValOrdCmp(ICmpInst::ICMP_ULT, Ops[0], Ops[1],
+                                        MaskState, DivSeedRef, CompactLoop);
+          Value *SatMask = B.CreateSExt(SatCond, DstTy, "vm.msat.m");
+          Value *MOut = NextDynMask(MaskState, DstTy);
+          MaskedVal ResB = ToBoolWithMask(ResAdd, MOut, CompactLoop);
+          Value *SatVal = (ID == Intrinsic::uadd_sat)
+                              ? ConstantInt::getAllOnesValue(DstTy)
+                              : ConstantInt::get(DstTy, 0);
+          Value *SatA = B.CreateXor(SatVal, MOut, "vm.msat.sv");
+          Value *OutA = B.CreateXor(
+              ResB.A,
+              B.CreateAnd(SatMask, B.CreateXor(SatA, ResB.A, "vm.msat.d"),
+                          "vm.msat.aa"),
+              "vm.msat.r");
+          return {OutA, MOut, false};
+        }
+        if (ID == Intrinsic::sadd_sat || ID == Intrinsic::ssub_sat) {
+          // Tier 84: Zero-plaintext signed saturating add/sub in split shares.
+          // Signed overflow bit is MSB of `(X ^ S) & (Y ^ S)` for sadd_sat and
+          // `(X ^ Y) & (X ^ D)` for ssub_sat; saturated limit is
+          // `SMAX ^ ashr(X, W-1)` (`SMAX` when X >= 0, `SMIN` when X < 0).
+          unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+          MaskedVal XB = EnsureBool(Ops[0], MaskState, CompactLoop);
+          MaskedVal YB = EnsureBool(Ops[1], MaskState, CompactLoop);
+          MaskedVal XA = ToAdd(XB, MaskState);
+          MaskedVal YA = ToAdd(YB, MaskState);
+          MaskedVal ResAdd =
+              (ID == Intrinsic::sadd_sat)
+                  ? MaskedVal{B.CreateAdd(XA.A, YA.A, "vm.mssat.a"),
+                              B.CreateAdd(XA.B, YA.B, "vm.mssat.b"), true}
+                  : MaskedVal{B.CreateSub(XA.A, YA.A, "vm.mssat.a"),
+                              B.CreateSub(XA.B, YA.B, "vm.mssat.b"), true};
+          Value *MOut = NextDynMask(MaskState, DstTy);
+          MaskedVal ResB = ToBoolWithMask(ResAdd, MOut, CompactLoop);
+          MaskedVal T0{B.CreateXor(XB.A,
+                                   (ID == Intrinsic::sadd_sat) ? ResB.A : YB.A,
+                                   "vm.mssat.t0a"),
+                       B.CreateXor(XB.B,
+                                   (ID == Intrinsic::sadd_sat) ? ResB.B : YB.B,
+                                   "vm.mssat.t0b"),
+                       false};
+          MaskedVal T1{B.CreateXor((ID == Intrinsic::sadd_sat) ? YB.A : XB.A,
+                                   ResB.A, "vm.mssat.t1a"),
+                       B.CreateXor((ID == Intrinsic::sadd_sat) ? YB.B : XB.B,
+                                   ResB.B, "vm.mssat.t1b"),
+                       false};
+          MaskedVal Ov = EmitMaskedAnd(T0, T1, NextDynMask(MaskState, DstTy),
+                                       false, DivSeedRef, nullptr, nullptr);
+          Value *ShAmt = ConstantInt::get(DstTy, W - 1);
+          Value *OvMask = B.CreateXor(
+              MaskBarrier(B.CreateAShr(Ov.A, ShAmt, "vm.mssat.oa"),
+                          "vm.mssat.obar"),
+              B.CreateAShr(Ov.B, ShAmt, "vm.mssat.ob"), "vm.mssat.om");
+          uint64_t SMaxBits = (UINT64_C(1) << (W - 1)) - 1;
+          Value *XSignA = B.CreateAShr(XB.A, ShAmt, "vm.mssat.xsa");
+          Value *XSignB = B.CreateAShr(XB.B, ShAmt, "vm.mssat.xsb");
+          MaskedVal SatB = ToBoolWithMask(
+              MaskedVal{B.CreateXor(ConstantInt::get(DstTy, SMaxBits), XSignA,
+                                    "vm.mssat.sva"),
+                        XSignB, false},
+              MOut, CompactLoop);
+          Value *OutA = B.CreateXor(
+              ResB.A,
+              B.CreateAnd(OvMask, B.CreateXor(SatB.A, ResB.A, "vm.mssat.d"),
+                          "vm.mssat.aa"),
+              "vm.mssat.r");
+          return {OutA, MOut, false};
+        }
+      }
+      if (UseThreadedDispatch && ID == Intrinsic::ctpop &&
+          DstTy->isIntegerTy() && IsAffType(DstTy)) {
+        // Tier 84: Zero-plaintext popcount via exact Boolean-share identity:
+        // `ctpop(A ^ B) == ctpop(A) + ctpop(B) - 2 * ctpop(A & B) (mod 2^W)`
+        // for every width W in 2..64 (and identity for W == 1).
+        unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+        if (W == 1)
+          return Ops[0];
+        MaskedVal XB = EnsureBool(Ops[0], MaskState, CompactLoop);
+        Value *A = MaskBarrier(XB.A, "vm.mctp.ba");
+        Function *CtFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::ctpop, {DstTy});
+        Value *PA = B.CreateCall(CtFn, {A}, "vm.mctp.a");
+        Value *PB = B.CreateCall(CtFn, {XB.B}, "vm.mctp.b");
+        Value *PAB = B.CreateCall(
+            CtFn, {B.CreateAnd(A, XB.B, "vm.mctp.ab")}, "vm.mctp.pab");
+        Value *Pop = B.CreateSub(
+            B.CreateAdd(PA, PB, "vm.mctp.s"),
+            B.CreateShl(PAB, ConstantInt::get(DstTy, 1), "vm.mctp.2"),
+            "vm.mctp.r");
+        Value *MOut = NextDynMask(MaskState, DstTy);
+        return {B.CreateXor(Pop, MOut, "vm.mctp.v"), MOut, false};
       }
       break;
     }
@@ -11747,11 +12029,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           ID == Intrinsic::bswap || ID == Intrinsic::bitreverse)
         return true;
       if (UseThreadedDispatch && IsAffType(I->getType()) &&
-          cast<IntegerType>(I->getType())->getBitWidth() >= 8 &&
-          cast<IntegerType>(I->getType())->getBitWidth() <= 64 &&
-          (ID == Intrinsic::smin || ID == Intrinsic::smax ||
-           ID == Intrinsic::umin || ID == Intrinsic::umax ||
-           ID == Intrinsic::abs))
+          ((cast<IntegerType>(I->getType())->getBitWidth() >= 8 &&
+            cast<IntegerType>(I->getType())->getBitWidth() <= 64 &&
+            (ID == Intrinsic::smin || ID == Intrinsic::smax ||
+             ID == Intrinsic::umin || ID == Intrinsic::umax ||
+             ID == Intrinsic::abs || ID == Intrinsic::uadd_sat ||
+             ID == Intrinsic::usub_sat || ID == Intrinsic::sadd_sat ||
+             ID == Intrinsic::ssub_sat)) ||
+           ID == Intrinsic::ctpop))
         return true;
       return false;
     }

@@ -15350,4 +15350,106 @@ r_b:
             }
         }
     }
+
+    #[test]
+    fn tier84_masked_select_barrel_shifts_sat_and_ctpop_preserve_exact_semantics() {
+        let context = Context::create();
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.ssub.sat.i32(i32, i32)
+declare i32 @llvm.ctpop.i32(i32)
+
+define i32 @masked_ops_kernel(i32 noundef %a, i32 noundef %b, i32 noundef %amt_raw) noinline {
+entry:
+  %amt = and i32 %amt_raw, 31
+  %s1 = shl i32 %a, %amt
+  %s2 = lshr i32 %b, %amt
+  %s3 = ashr i32 %a, %amt
+  %rot = call i32 @llvm.fshl.i32(i32 %a, i32 %a, i32 %amt_raw)
+  %fl = call i32 @llvm.fshl.i32(i32 %a, i32 %b, i32 %amt_raw)
+  %fr = call i32 @llvm.fshr.i32(i32 %a, i32 %b, i32 %amt_raw)
+  %ua = call i32 @llvm.uadd.sat.i32(i32 %a, i32 %b)
+  %us = call i32 @llvm.usub.sat.i32(i32 %a, i32 %b)
+  %sa = call i32 @llvm.sadd.sat.i32(i32 %a, i32 %b)
+  %ss = call i32 @llvm.ssub.sat.i32(i32 %a, i32 %b)
+  %pc = call i32 @llvm.ctpop.i32(i32 %a)
+  %c = icmp ult i32 %a, %b
+  %sel = select i1 %c, i32 %ua, i32 %sa
+  %m0 = xor i32 %s1, %s2
+  %m1 = xor i32 %m0, %s3
+  %m2 = xor i32 %m1, %rot
+  %m3 = xor i32 %m2, %fl
+  %m4 = xor i32 %m3, %fr
+  %m5 = add i32 %m4, %us
+  %m6 = xor i32 %m5, %ss
+  %m7 = add i32 %m6, %pc
+  %out = xor i32 %m7, %sel
+  ret i32 %out
+}
+"#;
+        for seed in [0u64, 1, 42] {
+            let plain = parse(&context, ir);
+            let mut obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&plain);
+            super::super::util::set_native_test_target(&obf);
+            let mut forced = HashSet::new();
+            forced.insert(
+                obf.get_function("masked_ops_kernel")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            let mut rng = StdRng::seed_from_u64(seed);
+            let stats = transform_with_budget_and_forced(
+                &mut obf, &mut rng, None, true, true, true, true, true, true, false, 4, &forced,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1, "seed={seed}");
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("vm.bsh.bar")
+                    && text.contains("vm.brsh.bar")
+                    && text.contains("vm.bfsh.bar")
+                    && text.contains("vm.bsel.sbar")
+                    && text.contains("vm.mctp.ba")
+                    && text.contains("vm.msat.")
+                    && text.contains("vm.mssat."),
+                "expected Tier 84 zero-plaintext masked barrel shifts, select, ctpop, and sat markers (seed={seed}):\n{text}"
+            );
+            let pe = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let oe = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            type Fn32 = unsafe extern "C" fn(u32, u32, u32) -> u32;
+            let pf = unsafe { pe.get_function::<Fn32>("masked_ops_kernel").unwrap() };
+            let of = unsafe { oe.get_function::<Fn32>("masked_ops_kernel").unwrap() };
+            for &(a, b, amt) in &[
+                (0u32, 0u32, 0u32),
+                (0, 1, 1),
+                (1, 0, 31),
+                (u32::MAX, 1, 5),
+                (0x7fff_ffff, 1, 17),
+                (0x8000_0000, u32::MAX, 32),
+                (0xdead_beef, 0xcafe_babe, 13),
+                (0x1234_5678, 0x9abc_def0, 63),
+                (0x8000_0000, 0x8000_0000, 7),
+                (0x7fff_ffff, 0x8000_0000, 24),
+            ] {
+                unsafe {
+                    assert_eq!(
+                        of.call(a, b, amt),
+                        pf.call(a, b, amt),
+                        "seed={seed} ({a:#x}, {b:#x}, {amt})"
+                    );
+                }
+            }
+        }
+    }
 }
