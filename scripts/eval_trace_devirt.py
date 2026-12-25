@@ -1716,6 +1716,10 @@ def simba_4pt_linear_probe(
         e1 = eval_fn((ones,)) & mask
         c0 = e0
         cx = (e0 - e1) & mask
+        if cx == 0:
+            # Constant function (e.g. bounds-clamped trap decoder hitting slot 0
+            # at both 0 and -1): not a recovered non-trivial linear MBA expression.
+            return None
         pred = lambda pt: (c0 + cx * (pt[0] & mask)) & mask
         tag = f"simba_4pt_linear_1v_i{width}"
     elif n_vars == 2:
@@ -1727,6 +1731,8 @@ def simba_4pt_linear_probe(
         cx = (e00 - e10) & mask
         cy = (e00 - e01) & mask
         cxy = (e10 + e01 - e00 - e11) & mask
+        if cx == 0 and cy == 0 and cxy == 0:
+            return None
         pred = lambda pt: (
             c0 + cx * (pt[0] & mask) + cy * (pt[1] & mask) + cxy * ((pt[0] & pt[1]) & mask)
         ) & mask
@@ -2335,13 +2341,25 @@ def probe_handler_synthesis(
                     break
         if matched_tpl is None:
             # Section 15: 4-point (0 / -1) SiMBA / MBA-Blast linear-MBA recovery on handler DAG!
+            # Always include the actual observed concrete handler input/output point in
+            # `verify_points` so bounded trap-clamped decoders (which map random OOB inputs
+            # to 0/InvalidSlot, falsely matching `f(x) == 0` on random samples) are never
+            # miscounted as recovered linear MBA!
             def _eval_h(pt: tuple[int, ...]) -> int:
                 return eval_dag({live_list[i]: pt[i] for i in range(len(live_list))})
 
-            verify_pts = [(tuple(s[0][r] for r in live_list), s[1]) for s in samples]
+            obs_pt = tuple(init_regs[r] for r in live_list)
+            obs_out = g.val(out_id)
+            verify_pts = [(obs_pt, obs_out)] + [
+                (tuple(s[0][r] for r in live_list), s[1]) for s in samples
+            ]
             simba_hit = simba_4pt_linear_probe(_eval_h, len(live_list), 64, verify_points=verify_pts)
             if simba_hit is None:
-                verify_pts_32 = [(tuple(s[0][r] & 0xFFFF_FFFF for r in live_list), s[1] & 0xFFFF_FFFF) for s in samples]
+                obs_pt32 = tuple(v & 0xFFFF_FFFF for v in obs_pt)
+                verify_pts_32 = [(obs_pt32, obs_out & 0xFFFF_FFFF)] + [
+                    (tuple(s[0][r] & 0xFFFF_FFFF for r in live_list), s[1] & 0xFFFF_FFFF)
+                    for s in samples
+                ]
                 simba_hit = simba_4pt_linear_probe(
                     lambda pt: _eval_h(pt) & 0xFFFF_FFFF, len(live_list), 32, verify_points=verify_pts_32
                 )

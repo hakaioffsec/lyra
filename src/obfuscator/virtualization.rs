@@ -15318,8 +15318,11 @@ r_b:
             obf.verify().unwrap();
             let text = obf.print_to_string().to_string();
             assert!(
-                text.contains("vm.br.c2") && text.contains("vm.br.next"),
-                "expected standalone Kind::Branch dual-check markers (seed={seed}):\n{text}"
+                text.contains("vm.br.c2")
+                    && text.contains("vm.br.next")
+                    && text.contains("vm.th.pc.nl")
+                    && text.contains("vm.th.op.nl"),
+                "expected standalone Kind::Branch dual-check + Tier 82 nonlinear dispatch markers (seed={seed}):\n{text}"
             );
             let pe = plain
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)

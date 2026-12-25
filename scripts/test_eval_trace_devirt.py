@@ -182,6 +182,14 @@ entry:
         )
         self.assertEqual(res["graph"].val(res["final_regs"][0]), (7 * 0x12345679) & 0xFFFF_FFFF)
 
+    def test_simba_rejects_clamped_nonzero_handler_when_observed_point_included(self):
+        # A bounds-clamped nonlinear decoder returns 9 on its valid encoded input
+        # (0x12345678) and 0 on all out-of-range inputs including 0, -1, and randoms.
+        # Including the observed point must reject a bogus `f(x) == 0` SiMBA match.
+        fn = lambda pt: 9 if pt[0] == 0x12345678 else 0
+        verify_pts = [((0x12345678,), 9)] + [((i * 0x9E3779B9,), 0) for i in range(1, 9)]
+        self.assertIsNone(self.etd.simba_4pt_linear_probe(fn, 1, 64, verify_points=verify_pts))
+
 
 if __name__ == "__main__":
     unittest.main()

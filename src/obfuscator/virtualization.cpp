@@ -7767,11 +7767,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint32_t PcMul = 1;
   uint32_t PcMulInv = 1;
   uint32_t PcAdd = 0;
+  uint32_t PcTQuad = 0;
   uint32_t InvocKey = 0;
   uint32_t NextSalt = 0;
   uint32_t OpMul = 1;
   uint32_t OpMulInv = 1;
   uint32_t OpAdd = 0;
+  uint32_t OpTQuad = 0;
   uint32_t OpXor = 0;
   uint64_t OpaqueSeed = Seed ^ UINT64_C(0x564d4f5041514431);
   const bool CanBarrier = supportedBarrierTarget(M);
@@ -7841,11 +7843,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       ++N;
     return RegLogToPhys[N][LogSlot];
   };
+  // Tier 82: When --vm-threaded-dispatch is active, compose the 32-bit
+  // affine PC/opcode bijection with a self-inverse shift-quadratic
+  // Klimov-Shamir T-function (`t ^ (((t * t) * Q) << 16)` mod 2^32).
+  // Because `((t^2 * Q) << 16)` depends strictly on the low 16 bits of `t`,
+  // XORing it into the high 16 bits is an exact involution (f(f(t)) == t)
+  // that introduces genuine quadratic nonlinearity (`x^2`) into every
+  // handler's PC/opcode decode tail, breaking 4-point SiMBA / MBA-Blast
+  // linear-MBA recovery on threaded handler segments at 3 instructions cost.
+  auto ApplyShiftQuad32 = [](uint32_t V, uint32_t Q) -> uint32_t {
+    if (Q == 0u)
+      return V;
+    return V ^ (static_cast<uint32_t>(V * V * Q) << 16);
+  };
   auto EncodePhysPc = [&](uint32_t Phys) -> uint32_t {
-    return static_cast<uint32_t>(Phys * PcMul + PcAdd) ^ InvocKey;
+    uint32_t A = static_cast<uint32_t>(Phys * PcMul + PcAdd);
+    return ApplyShiftQuad32(A, PcTQuad) ^ InvocKey;
   };
   auto EncodeOpcode = [&](uint32_t RawOp) -> uint32_t {
-    return static_cast<uint32_t>(RawOp * OpMul + OpAdd) ^ OpXor;
+    uint32_t A = static_cast<uint32_t>(RawOp * OpMul + OpAdd);
+    return ApplyShiftQuad32(A, OpTQuad) ^ OpXor;
   };
 
   if (P.EnableOpaqueDispatch) {
@@ -7871,6 +7888,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     OpMulInv = static_cast<uint32_t>(invMod2W(OpMul, UINT64_C(0xFFFFFFFF)));
     OpAdd = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
     OpXor = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
+    if (P.EnableThreadedDispatch && UseIndirectDispatch) {
+      uint64_t NLSeed =
+          OpaqueSeed ^ UINT64_C(0xA5C391E7B42D6F01);
+      PcTQuad = static_cast<uint32_t>(nextRandom(NLSeed)) | 1u;
+      if (PcTQuad == 1u)
+        PcTQuad = 5u;
+      OpTQuad = static_cast<uint32_t>(nextRandom(NLSeed)) | 1u;
+      if (OpTQuad == 1u)
+        OpTQuad = 7u;
+    }
 
     if (UseIndirectDispatch) {
       SmallVector<uint32_t, 64> SlotPerm(HandlerTableLen);
@@ -11760,11 +11787,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *InvocKeyVal = nullptr;
   Value *PcAddVal = nullptr;
   Value *PcMulInvVal = nullptr;
+  Value *PcTQuadVal = nullptr;
   Value *PcStrideVal = nullptr;
   Value *NextSaltVal = nullptr;
   Value *OpMulVal = nullptr;
   Value *OpMulInvVal = nullptr;
   Value *OpAddVal = nullptr;
+  Value *OpTQuadVal = nullptr;
   Value *OpXorVal = nullptr;
   Value *OpCombinedXorVal = nullptr;
   Value *InitPcVal = B.getInt32(0);
@@ -11779,11 +11808,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     InvocKeyVal = EmitI32Param(InvocKey, "vm.pc.invoc.opaque", "vm.pc.invoc");
     PcAddVal = EmitI32Param(PcAdd, "vm.pc.add.opaque", "vm.pc.add");
     PcMulInvVal = EmitI32Param(PcMulInv, "vm.pc.mulinv.opaque", "vm.pc.mulinv");
+    if (PcTQuad != 0u)
+      PcTQuadVal = EmitI32Param(PcTQuad, "vm.pc.tquad.opaque", "vm.pc.tquad");
     PcStrideVal = EmitI32Param(PcStride, "vm.pc.stride.opaque", "vm.pc.stride");
     NextSaltVal = EmitI32Param(NextSalt, "vm.next.salt.opaque", "vm.next.salt");
     if (UseIndirectDispatch) {
       OpMulInvVal =
           EmitI32Param(OpMulInv, "vm.op.mulinv.opaque", "vm.op.mulinv");
+      if (OpTQuad != 0u)
+        OpTQuadVal = EmitI32Param(OpTQuad, "vm.op.tquad.opaque", "vm.op.tquad");
     } else {
       OpMulVal = EmitI32Param(OpMul, "vm.op.mul.opaque", "vm.op.mul");
     }
@@ -12174,8 +12207,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   }
   Value *PhysSlot = PC;
   Value *DispPcOk = nullptr;
+  auto UndoShiftQuad32 = [&](Value *V, Value *QVal, const char *Tag) -> Value * {
+    if (!QVal)
+      return V;
+    Value *Sq = B.CreateMul(V, V, Tag);
+    Value *Scaled = B.CreateMul(Sq, QVal, Tag);
+    Value *Sh = B.CreateShl(Scaled, B.getInt32(16), Tag);
+    return B.CreateXor(V, Sh, Tag);
+  };
   if (P.EnableOpaqueDispatch) {
     Value *PcUnx = B.CreateXor(PC, InvocKeyVal, "vm.pc.unx");
+    PcUnx = UndoShiftQuad32(PcUnx, PcTQuadVal, "vm.pc.nl");
     Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
     PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
     if (UseThreadedDispatch) {
@@ -12330,6 +12372,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(FastBB);
     }
     Value *NextPcUnx = B.CreateXor(NextPcVal, InvocKeyVal, "vm.th.pc.unx");
+    NextPcUnx = UndoShiftQuad32(NextPcUnx, PcTQuadVal, "vm.th.pc.nl");
     Value *NextPcSub = B.CreateSub(NextPcUnx, PcAddVal, "vm.th.pc.sub");
     Value *NextPhys = B.CreateMul(NextPcSub, PcMulInvVal, "vm.th.phys");
     // Bounds-clamp decoded PC & handler slot to InvalidSlot (llvm.trap) so
@@ -12381,6 +12424,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       OpUnx = B.CreateXor(B.CreateXor(WordDec, SaltVal, "vm.th.rs"), MixKey,
                           "vm.th.unx");
     }
+    OpUnx = UndoShiftQuad32(OpUnx, OpTQuadVal, "vm.th.op.nl");
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.th.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.th.slot");
     Value *SlotOk = B.CreateAnd(
@@ -12463,6 +12507,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         DispatchKey = B.CreateXor(DispatchKey, DispatchTagMask, "vm.disp.tag");
       OpUnx = B.CreateXor(DispatchKey, OpXorVal, "vm.op.unx");
     }
+    OpUnx = UndoShiftQuad32(OpUnx, OpTQuadVal, "vm.op.nl");
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.op.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.op.disp");
     if (UseThreadedDispatch) {
