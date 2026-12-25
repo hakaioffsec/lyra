@@ -7,16 +7,21 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
-## v1.3.0 (2026-12-25)
-
 ### Added
 
 - **Kerckhoffs anti-fingerprinting audit harness (`scripts/audit_fingerprint.py`, `scripts/test_audit_fingerprint.py`)**: added red-team binary/IR audit verifying zero `lyra` token leaks, zero `^[sd]_[0-9a-f]{8}$` synthetic hex symbols, zero fixed RSA-65537 `cmp #17`/`#18` + `264 B`/`328 B` helpers, zero fixed `64 B` VM strides or `<< 16` Klimov–Shamir shifts, zero adjacent/stride-2 `256 B` split tables, and cross-seed structural polymorphism
-- **Held-Out Suite v13 (`v13_telemetry_router`) & LLM-RE research roadmap (`tests/heldout_analysis/`, `scripts/eval_analysis_impact.py`, `ROADMAP.md`)**: added zero-security-vocabulary C++20 multi-TU telemetry router benchmark covering hot virtual dispatch, threaded-VM dynamic shifts/saturating/popcount/dense-switch/dark-branch, non-VM dark-branch + borrow-MBA + `TFunctionU32` calibration gate, and 80-byte sync frame (`annotations-hardened` `1.06x` on macOS ARM64 and `1.26x` / `15.7x` faster than `v1.0.0` on Linux x86_64 with `0/1` strings, `hidden` S-box, `0/4` magic), plus 24-paper LLM-RE / virtualization / agentic-RE & Tigress pass-family roadmap synthesis
 
 ### Changed
 
 - **Kerckhoffs structural polymorphism across symbols, algebraic decoders, RSA point functions, & VM geometry (`--opaque-symbols`, `--constant-blind-icmp`, `--opaque-predicates`, `--flatten-keyed`, `--indirect-*`, `--vm-opaque-dispatch`, `--vm-threaded-dispatch`)**: replaced synthetic `s_`/`d_` hex symbols with neutral compiler-plausible identifiers + `private`-linkage demotion for Lyra-synthesized data tables and full pass block-label cleanup; diversified opaque-zero MBA across 6 exact mod-$2^{64}$ identities, `TFunctionU32` across 6 four-instruction bijections, `--opaque-predicates` across 74 quadratic non-residue pairs (`p ∈ 3..31`), `--flatten-keyed` across `KsShift ∈ {17..20}` and `Add|Sub|Xor`, RSA-512 point-function helpers across per-helper odd exponents (`TotalSteps ∈ {15, 16, 19, 20, 21}`) and permuted/decoy-padded tables (`34..40`/`42..48 × u64`), and VM geometry across non-power-of-two record strides (`18..24 × i32`), seeded decoy offsets, 4-variant nonlinear PC/opcode decoders, variable `TagCheckMask`/`SaltShift`, and a unified interleaved/XOR-permuted/share-biased split-share table (`0/9` strict fingerprint hits across seeds `0, 1, 42`, `90/90` honest Mode B `eval_trace_devirt.py` parity, `1,642/1,642` macOS ARM64 smoke)
+
+## v1.3.0 (2026-12-25)
+
+### Added
+
+- **Held-Out Suite v13 (`v13_telemetry_router`) & LLM-RE research roadmap (`tests/heldout_analysis/`, `scripts/eval_analysis_impact.py`, `ROADMAP.md`)**: added zero-security-vocabulary C++20 multi-TU telemetry router benchmark covering hot virtual dispatch, threaded-VM dynamic shifts/saturating/popcount/dense-switch/dark-branch, non-VM dark-branch + borrow-MBA + `TFunctionU32` calibration gate, and 80-byte sync frame (`annotations-hardened` `1.06x` on macOS ARM64 and `1.26x` / `15.7x` faster than `v1.0.0` on Linux x86_64 with `0/1` strings, `hidden` S-box, `0/4` magic), plus 24-paper LLM-RE / virtualization / agentic-RE & Tigress pass-family roadmap synthesis
+
+### Changed
 
 - **Rust `1.101.0` reference toolchain pin & CI workflow hygiene (`rust-toolchain.toml`, `src/toolchain.rs`, `src/doctor.rs`, `.github/workflows/ci.yml`)**: upgraded the pinned stable Rust toolchain from `1.100.1` (LLVM `23.1.5`) to **`1.101.0`** (LLVM `23.1.8`, compatible with Lyra's schema-4 patched LLVM `23.1.6` SDK; upstream `llvmorg-23.1.8` lacks prebuilt `x86_64-pc-windows-msvc`/`macOS-ARM64` SDK archives and both upstream LLVM PRs `#246408` and `#250885` remain open) and removed `edited` from `.github/workflows/ci.yml`'s `pull_request.types` so PR metadata edits no longer spawn duplicate cancelled check-suites
 - **Zero-plaintext masked VM `Select`, dynamic barrel shifts, saturating ops, & `ctpop` (`--vm-threaded-dispatch`)**: eliminated plaintext `CondPlain`/`CSEL` from integer `Instruction::Select` (including dark-select) via barriered split-share masks `MaskBarrier(sext(CA)) ^ sext(CB)`, replaced dynamic shift-amount unmasking on `Shl`/`LShr`/`AShr`/`fshl`/`fshr` (`i8`–`i64`) with branchless `log2(W)`-stage masked barrel shifts, and added zero-plaintext split-share evaluation for `uadd.sat`/`usub.sat`/`sadd.sat`/`ssub.sat` (`i8`–`i64`) and `ctpop` (`ctpop(A) + ctpop(B) - 2*ctpop(A & B) mod 2^W` for `i2`–`i64`)
