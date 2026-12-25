@@ -11187,21 +11187,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return Invert ? B.CreateXor(BrwBit, B.getInt1(true), "vm.mord.inv")
                   : BrwBit;
   };
-  // Tier 78: Blinded anti-concolic dual-check predicate re-derivation.
-  // Never emits a raw plaintext FoldCI immediate in the dual-check branch:
-  // - For folded equality (`eq`/`ne`), compares affine-salted `(X ^ K) * Odd`
-  //   against blinded `((C ^ K) * Odd)` across MaskBarrier.
-  // - For general two-operand equality (`eq`/`ne`), compares affine-salted
-  //   `(L ^ K) * Odd` against `(R ^ K) * Odd` across MaskBarrier.
-  // - For ordered comparisons (`ult`/`ule`/`ugt`/`uge`/`slt`/`sle`/`sgt`/
-  //   `sge`), uses bitwise-complement dual identity `cmp(a, b) == swap(~a, ~b)`
-  //   on barriered masked inputs so the second check is algebraically distinct
-  //   from the primary borrow-MBA check and shares no common instruction.
+  // Tier 79: Zero-plaintext split-share anti-concolic dual-check predicate
+  // re-derivation. Takes MaskedVal shares directly and NEVER unmasks plaintext
+  // operands or emits raw plaintext FoldCI immediates:
+  // - For folded equality (`eq`/`ne`), transforms `(L.A, L.B)` in additive
+  //   domain into `(L.A + SaltK) * Odd` vs `((C + SaltK) * Odd) - L.B * Odd`
+  //   across MaskBarrier (`L.A + L.B == C` iff LHS == RHS mod 2^W).
+  // - For general two-operand equality (`eq`/`ne`), transforms additive shares
+  //   into `(L.A - R.B + SaltK) * Odd` vs `(R.A - L.B + SaltK) * Odd` across
+  //   MaskBarrier (cross-paired shares: `L.A + L.B == R.A + R.B` iff
+  //   `L.A - R.B == R.A - L.B`, so neither `L` nor `R` ever materializes!).
+  // - For ordered comparisons (`ult`..`sge`, width 8..64), evaluates
+  //   `swapped_pred(~L, ~R)` on complemented Boolean shares `(~L.A, L.B)` and
+  //   `(~R.A, R.B)` through `EmitMaskedValOrdCmp` with a fresh dynamic mask
+  //   state and seed, so the dual check stays 100% zero-plaintext and shares no
+  //   intermediate SSA nodes with the primary borrow-MBA evaluation.
   auto EmitBlindedDualCheck =
-      [&](const ICmpInst *Cmp, Value *LhsVal, Value *RhsVal,
-          const ConstantInt *FoldCI, unsigned FoldVarIdx,
+      [&](const ICmpInst *Cmp, MaskedVal LhsMV, MaskedVal RhsMV,
+          const ConstantInt *FoldCI, unsigned FoldVarIdx, Value *&MaskState,
+          uint64_t &DivSeedRef, bool CompactLoop,
           const char *Tag) -> Value * {
-    if (!Cmp || !CanBarrier || !LhsVal)
+    if (!Cmp || !CanBarrier || !LhsMV.A || !LhsMV.B)
       return nullptr;
     auto *ITy = dyn_cast<IntegerType>(Cmp->getOperand(0)->getType());
     if (!ITy)
@@ -11209,6 +11215,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned W = ITy->getBitWidth();
     uint64_t WMask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
     ICmpInst::Predicate Pred = Cmp->getPredicate();
+    Value *LocalMS = MaskState ? MaskState : InitDynMaskState();
     if (FoldCI) {
       // Folded constants are always EQ / NE (see foldedConstICmpOperand).
       uint64_t SaltK = nextRandom(ThreadSeed) & WMask;
@@ -11216,43 +11223,82 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (OddM == 1)
         OddM = 3 & WMask;
       uint64_t CVal = FoldCI->getZExtValue() & WMask;
-      uint64_t ExpImg = ((CVal ^ SaltK) * OddM) & WMask;
+      uint64_t ExpImg = ((CVal + SaltK) * OddM) & WMask;
+      MaskedVal LA = ToAdd(LhsMV, LocalMS);
       Value *SaltV = emitBlindedInt(B, ITy, SaltK, ThreadSeed, "vm.dchk.sk.op",
                                     "vm.dchk.sk");
       Value *OddV = ConstantInt::get(ITy, OddM);
       Value *LhsImg = MaskBarrier(
-          B.CreateMul(B.CreateXor(LhsVal, SaltV, "vm.dchk.lx"), OddV,
+          B.CreateMul(B.CreateAdd(LA.A, SaltV, "vm.dchk.la"), OddV,
                       "vm.dchk.lm"),
           "vm.dchk.lb");
       Value *ExpV = emitBlindedInt(B, ITy, ExpImg, ThreadSeed, "vm.dchk.ex.op",
                                    "vm.dchk.ex");
-      return FoldVarIdx == 0 ? B.CreateICmp(Pred, LhsImg, ExpV, Tag)
-                             : B.CreateICmp(Pred, ExpV, LhsImg, Tag);
+      Value *RhsImg = MaskBarrier(
+          B.CreateSub(ExpV, B.CreateMul(LA.B, OddV, "vm.dchk.bm"),
+                      "vm.dchk.rs"),
+          "vm.dchk.rb");
+      return FoldVarIdx == 0 ? B.CreateICmp(Pred, LhsImg, RhsImg, Tag)
+                             : B.CreateICmp(Pred, RhsImg, LhsImg, Tag);
     }
-    if (!RhsVal)
+    if (!RhsMV.A || !RhsMV.B)
       return nullptr;
     if (Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) {
       uint64_t SaltK = nextRandom(ThreadSeed) & WMask;
       uint64_t OddM = (nextRandom(ThreadSeed) | UINT64_C(1)) & WMask;
       if (OddM == 1)
         OddM = 3 & WMask;
+      MaskedVal LA = ToAdd(LhsMV, LocalMS);
+      MaskedVal RA = ToAdd(RhsMV, LocalMS);
       Value *SaltV = ConstantInt::get(ITy, SaltK);
       Value *OddV = ConstantInt::get(ITy, OddM);
+      // Cross-paired shares: (L.A - R.B + SaltK)*Odd == (R.A - L.B + SaltK)*Odd
+      // iff L.A + L.B == R.A + R.B (mod 2^W); neither L nor R materializes.
       Value *LI = MaskBarrier(
-          B.CreateMul(B.CreateXor(LhsVal, SaltV, "vm.dchk.lx"), OddV,
-                      "vm.dchk.lm"),
+          B.CreateMul(
+              B.CreateAdd(B.CreateSub(LA.A, RA.B, "vm.dchk.l0"), SaltV,
+                          "vm.dchk.lx"),
+              OddV, "vm.dchk.lm"),
           "vm.dchk.lb");
       Value *RI = MaskBarrier(
-          B.CreateMul(B.CreateXor(RhsVal, SaltV, "vm.dchk.rx"), OddV,
-                      "vm.dchk.rm"),
+          B.CreateMul(
+              B.CreateAdd(B.CreateSub(RA.A, LA.B, "vm.dchk.r0"), SaltV,
+                          "vm.dchk.rx"),
+              OddV, "vm.dchk.rm"),
           "vm.dchk.rb");
       return B.CreateICmp(Pred, LI, RI, Tag);
     }
     // Ordered predicates: `cmp(L, R) == swapped_pred(~L, ~R)` holds identically
-    // for all signed and unsigned W-bit integers (since ~x = -1 - x reverses
-    // both unsigned and two's-complement order).
-    Value *NL = MaskBarrier(B.CreateNot(LhsVal, "vm.dchk.nl"), "vm.dchk.nlb");
-    Value *NR = MaskBarrier(B.CreateNot(RhsVal, "vm.dchk.nr"), "vm.dchk.nrb");
+    // for all signed and unsigned W-bit integers. For width 8..64 (supported by
+    // EmitMaskedValOrdCmp), run the complemented Boolean shares through the
+    // zero-plaintext split-share borrow-MBA with fresh barriered shares so
+    // neither plaintext operand ever appears in registers.
+    if (CanEmitMaskedOrdCmp(Cmp)) {
+      MaskedVal LB = EnsureBool(LhsMV, LocalMS, CompactLoop);
+      MaskedVal RB = EnsureBool(RhsMV, LocalMS, CompactLoop);
+      Value *ML = NextDynMask(LocalMS, ITy);
+      Value *MR = NextDynMask(LocalMS, ITy);
+      MaskedVal NotL{
+          MaskBarrier(B.CreateXor(B.CreateNot(LB.A, "vm.dchk.nla"), ML,
+                                  "vm.dchk.nlx"),
+                      "vm.dchk.nlb"),
+          MaskBarrier(B.CreateXor(LB.B, ML, "vm.dchk.nly"), "vm.dchk.nlc"),
+          false};
+      MaskedVal NotR{
+          MaskBarrier(B.CreateXor(B.CreateNot(RB.A, "vm.dchk.nra"), MR,
+                                  "vm.dchk.nrx"),
+                      "vm.dchk.nrb"),
+          MaskBarrier(B.CreateXor(RB.B, MR, "vm.dchk.nry"), "vm.dchk.nrc"),
+          false};
+      uint64_t DualSeed = DivSeedRef ^ nextRandom(ThreadSeed);
+      return EmitMaskedValOrdCmp(ICmpInst::getSwappedPredicate(Pred), NotL,
+                                 NotR, LocalMS, DualSeed, CompactLoop);
+    }
+    // Fallback for narrow (i1..i7) ordered predicates: barriered complement.
+    Value *NL =
+        MaskBarrier(B.CreateNot(UnmaskShare(LhsMV), "vm.dchk.nl"), "vm.dchk.nlb");
+    Value *NR =
+        MaskBarrier(B.CreateNot(UnmaskShare(RhsMV), "vm.dchk.nr"), "vm.dchk.nrb");
     return B.CreateICmp(ICmpInst::getSwappedPredicate(Pred), NL, NR, Tag);
   };
   auto EmitMaskedInst =
@@ -11499,12 +11545,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *CondCheck = nullptr;
           if (HasFoldedConstICmp(CondCmpInst, VarIdx, FoldCI)) {
             CondCheck = EmitBlindedDualCheck(
-                CondCmpInst, UnmaskShare(CondCmpArgs[0]), nullptr, FoldCI,
-                VarIdx, "vm.csel.cmp");
+                CondCmpInst, CondCmpArgs[0], MaskedVal{}, FoldCI, VarIdx,
+                MaskState, DivSeedRef, CompactLoop, "vm.csel.cmp");
           } else if (CondCmpArgs.size() >= 2) {
             CondCheck = EmitBlindedDualCheck(
-                CondCmpInst, UnmaskShare(CondCmpArgs[0]),
-                UnmaskShare(CondCmpArgs[1]), nullptr, 0, "vm.csel.cmp");
+                CondCmpInst, CondCmpArgs[0], CondCmpArgs[1], nullptr, 0,
+                MaskState, DivSeedRef, CompactLoop, "vm.csel.cmp");
           }
           if (CondCheck) {
             Value *Mis64 = B.CreateZExt(
@@ -11568,6 +11614,67 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         return {B.CreateCall(IntrFn, {X.A}, "vm.mbit.v"),
                 B.CreateCall(IntrFn, {X.B}, "vm.mbit.m"), false};
       }
+      // Tier 79: Zero-plaintext masked evaluation of smin/smax/umin/umax/abs
+      // for i8..i64 under --vm-threaded-dispatch via EmitMaskedValOrdCmp +
+      // branchless split-share selection (never unmasking clamped/abs values).
+      if (UseThreadedDispatch && DstTy->isIntegerTy() && IsAffType(DstTy) &&
+          cast<IntegerType>(DstTy)->getBitWidth() >= 8 &&
+          cast<IntegerType>(DstTy)->getBitWidth() <= 64) {
+        if (ID == Intrinsic::smin || ID == Intrinsic::smax ||
+            ID == Intrinsic::umin || ID == Intrinsic::umax) {
+          ICmpInst::Predicate PPred =
+              (ID == Intrinsic::smin)   ? ICmpInst::ICMP_SLT
+              : (ID == Intrinsic::smax) ? ICmpInst::ICMP_SGT
+              : (ID == Intrinsic::umin) ? ICmpInst::ICMP_ULT
+                                        : ICmpInst::ICMP_UGT;
+          Value *TakeX = EmitMaskedValOrdCmp(PPred, Ops[0], Ops[1], MaskState,
+                                             DivSeedRef, CompactLoop);
+          Value *SelMask = B.CreateSub(
+              ConstantInt::get(DstTy, 0),
+              B.CreateZExt(TakeX, DstTy, "vm.mmm.z"), "vm.mmm.m");
+          Value *MOut = NextDynMask(MaskState, DstTy);
+          MaskedVal XB = ToBoolWithMask(Ops[0], MOut, CompactLoop);
+          MaskedVal YB = ToBoolWithMask(Ops[1], MOut, CompactLoop);
+          Value *OutA = B.CreateXor(
+              YB.A,
+              B.CreateAnd(SelMask, B.CreateXor(XB.A, YB.A, "vm.mmm.d"),
+                          "vm.mmm.a"),
+              "vm.mmm.r");
+          return {OutA, MOut, false};
+        }
+        if (ID == Intrinsic::abs) {
+          // For x in i8..i64: if x <s 0, return -x (mod 2^W, which matches
+          // both is_int_min_poison=false and true on all non-poison inputs).
+          // Compute `NegX = 0 - x` purely in additive shares (`(-A, -B)`) and
+          // select via the MSB sign bit of Boolean shares (`(XB.A ^ XB.B) >> (W-1)`).
+          MaskedVal XB = EnsureBool(Ops[0], MaskState, CompactLoop);
+          MaskedVal XA = ToAdd(XB, MaskState);
+          MaskedVal NegX{B.CreateSub(ConstantInt::get(DstTy, 0), XA.A,
+                                     "vm.mabs.na"),
+                         B.CreateSub(ConstantInt::get(DstTy, 0), XA.B,
+                                     "vm.mabs.nb"),
+                         true};
+          unsigned W = cast<IntegerType>(DstTy)->getBitWidth();
+          Value *ShAmt = ConstantInt::get(DstTy, W - 1);
+          Value *SBitA = B.CreateTrunc(B.CreateLShr(XB.A, ShAmt, "vm.mabs.sa"),
+                                       B.getInt1Ty(), "vm.mabs.b1a");
+          Value *SBitB = B.CreateTrunc(B.CreateLShr(XB.B, ShAmt, "vm.mabs.sb"),
+                                       B.getInt1Ty(), "vm.mabs.b1b");
+          Value *IsNeg = B.CreateXor(SBitA, SBitB, "vm.mabs.neg");
+          Value *NegMask = B.CreateSub(
+              ConstantInt::get(DstTy, 0),
+              B.CreateZExt(IsNeg, DstTy, "vm.mabs.z"), "vm.mabs.m");
+          Value *MOut = NextDynMask(MaskState, DstTy);
+          MaskedVal PosB = ToBoolWithMask(XB, MOut, CompactLoop);
+          MaskedVal NegB = ToBoolWithMask(NegX, MOut, CompactLoop);
+          Value *OutA = B.CreateXor(
+              PosB.A,
+              B.CreateAnd(NegMask, B.CreateXor(NegB.A, PosB.A, "vm.mabs.d"),
+                          "vm.mabs.a"),
+              "vm.mabs.r");
+          return {OutA, MOut, false};
+        }
+      }
       break;
     }
     default:
@@ -11609,8 +11716,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (lyraPureScalarBarrier(*C))
         return true;
       Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
-      return ID == Intrinsic::fshl || ID == Intrinsic::fshr ||
-             ID == Intrinsic::bswap || ID == Intrinsic::bitreverse;
+      if (ID == Intrinsic::fshl || ID == Intrinsic::fshr ||
+          ID == Intrinsic::bswap || ID == Intrinsic::bitreverse)
+        return true;
+      if (UseThreadedDispatch && IsAffType(I->getType()) &&
+          cast<IntegerType>(I->getType())->getBitWidth() >= 8 &&
+          cast<IntegerType>(I->getType())->getBitWidth() <= 64 &&
+          (ID == Intrinsic::smin || ID == Intrinsic::smax ||
+           ID == Intrinsic::umin || ID == Intrinsic::umax ||
+           ID == Intrinsic::abs))
+        return true;
+      return false;
     }
     return false;
   };
@@ -12876,12 +12992,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             Value *CondCheck = nullptr;
             if (HasFoldedConstICmp(TermCmp, VarIdx, FoldCI)) {
               CondCheck = EmitBlindedDualCheck(
-                  TermCmp, UnmaskShare(LastBranchArgs[0]), nullptr, FoldCI,
-                  VarIdx, "vm.chk.cmp");
+                  TermCmp, LastBranchArgs[0], MaskedVal{}, FoldCI, VarIdx,
+                  MaskState, DivSeed, H.InLoop, "vm.chk.cmp");
             } else if (LastBranchArgs.size() >= 2) {
               CondCheck = EmitBlindedDualCheck(
-                  TermCmp, UnmaskShare(LastBranchArgs[0]),
-                  UnmaskShare(LastBranchArgs[1]), nullptr, 0, "vm.chk.cmp");
+                  TermCmp, LastBranchArgs[0], LastBranchArgs[1], nullptr, 0,
+                  MaskState, DivSeed, H.InLoop, "vm.chk.cmp");
             }
             if (CondCheck) {
               Value *Next2 = SelectPC(
@@ -13129,9 +13245,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       unsigned FoldVarOpIdx = 0;
       const ConstantInt *FoldCI = nullptr;
       DarkProof SuperDarkProof;
-      Value *SuperCmpOp0 = nullptr;
-      Value *SuperCmpOp1 = nullptr;
+      MaskedVal SuperCmpMV0;
+      MaskedVal SuperCmpMV1;
+      Value *SuperMaskState = nullptr;
       bool SuperCmpIsFoldConst = false;
+      auto WrapPlainAsMV = [&](Value *PlainVal) -> MaskedVal {
+        if (!SuperMaskState)
+          SuperMaskState = InitDynMaskState();
+        Value *M = NextDynMask(SuperMaskState, PlainVal->getType());
+        return {B.CreateXor(PlainVal, M, "vm.sup.pm"), M, false};
+      };
       if (H.K == Kind::SuperBinary && H.DiversifyFirst) {
         Value *Op0 = ReadRegField(H.Source->getOperand(0)->getType(), 2);
         Value *Op1 = ReadRegField(H.Source->getOperand(1)->getType(), 3);
@@ -13145,10 +13268,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Type *OpTy = Cmp->getOperand(0)->getType();
         auto [XV, BV] = ReadAffField(OpTy, 2 + FoldVarOpIdx);
         SuperCmpIsFoldConst = true;
-        if (UseThreadedDispatch && CanBarrier)
-          SuperCmpOp0 = B.CreateXor(XV, BV, "vm.sup.chkx");
+        SuperCmpMV0 = {XV, BV, false};
         FirstVal = EmitFoldedConstICmp(
-            Cmp, {XV, BV, false}, FoldCI, DivSeed, H.InLoop,
+            Cmp, SuperCmpMV0, FoldCI, DivSeed, H.InLoop,
             UseThreadedDispatch ? &SuperDarkProof : nullptr);
       } else if (H.CubicICmp) {
         auto *Cmp = cast<ICmpInst>(H.Source);
@@ -13160,10 +13282,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           } else {
             auto [X0, B0] = ReadAffField(OpTy, 2);
             auto [X1, B1] = ReadAffField(OpTy, 3);
-            if (UseThreadedDispatch && CanBarrier) {
-              SuperCmpOp0 = B.CreateXor(X0, B0, "vm.sup.chkl");
-              SuperCmpOp1 = B.CreateXor(X1, B1, "vm.sup.chkr");
-            }
+            SuperCmpMV0 = {X0, B0, false};
+            SuperCmpMV1 = {X1, B1, false};
             FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                           /*UseCubic=*/true, H.CheckIntegrity,
                                           H.InLoop);
@@ -13171,8 +13291,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         } else {
           Value *Op0 = ReadRegField(OpTy, 2);
           Value *Op1 = ReadRegField(OpTy, 3);
-          SuperCmpOp0 = Op0;
-          SuperCmpOp1 = Op1;
+          if (UseThreadedDispatch && CanBarrier) {
+            SuperCmpMV0 = WrapPlainAsMV(Op0);
+            SuperCmpMV1 = WrapPlainAsMV(Op1);
+          }
           FirstVal = emitCubicEqICmp(B, Cmp->getPredicate(), Op0, Op1, DivSeed,
                                      P.EnableOpaqueDispatch);
         }
@@ -13185,10 +13307,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         } else {
           auto [X0, B0] = ReadAffField(OpTy, 2);
           auto [X1, B1] = ReadAffField(OpTy, 3);
-          if (UseThreadedDispatch && CanBarrier) {
-            SuperCmpOp0 = B.CreateXor(X0, B0, "vm.sup.chkl");
-            SuperCmpOp1 = B.CreateXor(X1, B1, "vm.sup.chkr");
-          }
+          SuperCmpMV0 = {X0, B0, false};
+          SuperCmpMV1 = {X1, B1, false};
           FirstVal = EmitMaskedAffEqCmp(Cmp, X0, B0, X1, B1, DivSeed,
                                         /*UseCubic=*/false, H.CheckIntegrity,
                                         H.InLoop);
@@ -13198,14 +13318,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Type *OpTy = OrdCmp->getOperand(0)->getType();
         auto [X0, B0] = ReadAffField(OpTy, 2);
         auto [X1, B1] = ReadAffField(OpTy, 3);
-        Value *OrdMaskState = InitDynMaskState();
-        if (UseThreadedDispatch && CanBarrier) {
-          SuperCmpOp0 = B.CreateXor(X0, B0, "vm.sup.chkl");
-          SuperCmpOp1 = B.CreateXor(X1, B1, "vm.sup.chkr");
-        }
+        SuperMaskState = InitDynMaskState();
+        SuperCmpMV0 = {X0, B0, false};
+        SuperCmpMV1 = {X1, B1, false};
         FirstVal = EmitMaskedValOrdCmp(
-            OrdCmp->getPredicate(), {X0, B0, false}, {X1, B1, false},
-            OrdMaskState, DivSeed, H.InLoop);
+            OrdCmp->getPredicate(), SuperCmpMV0, SuperCmpMV1,
+            SuperMaskState, DivSeed, H.InLoop);
       } else {
         Instruction *First = H.Source->clone();
         First->setDebugLoc(DebugLoc());
@@ -13216,25 +13334,27 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               ReadRegField(H.Source->getOperand(O)->getType(), 2 + O);
           First->setOperand(O, OpsRead[O]);
         }
-        if (isa<ICmpInst>(H.Source) &&
+        if (UseThreadedDispatch && CanBarrier && isa<ICmpInst>(H.Source) &&
             H.Source->getOperand(0)->getType()->isIntegerTy()) {
-          SuperCmpOp0 = OpsRead[0];
-          SuperCmpOp1 = OpsRead[1];
+          SuperCmpMV0 = WrapPlainAsMV(OpsRead[0]);
+          SuperCmpMV1 = WrapPlainAsMV(OpsRead[1]);
         }
         B.Insert(First);
         FirstVal = First;
       }
       auto EmitSuperDualCmp = [&]() -> Value * {
         auto *TermCmp = dyn_cast<ICmpInst>(H.Source);
-        if (!TermCmp || !CanBarrier || !SuperCmpOp0 ||
+        if (!TermCmp || !CanBarrier || !SuperCmpMV0.A ||
             !TermCmp->getOperand(0)->getType()->isIntegerTy())
           return nullptr;
         if (SuperCmpIsFoldConst && FoldCI)
-          return EmitBlindedDualCheck(TermCmp, SuperCmpOp0, nullptr, FoldCI,
-                                      FoldVarOpIdx, "vm.schk.cmp");
-        if (SuperCmpOp1)
-          return EmitBlindedDualCheck(TermCmp, SuperCmpOp0, SuperCmpOp1,
-                                      nullptr, 0, "vm.schk.cmp");
+          return EmitBlindedDualCheck(TermCmp, SuperCmpMV0, MaskedVal{}, FoldCI,
+                                      FoldVarOpIdx, SuperMaskState, DivSeed,
+                                      H.InLoop, "vm.schk.cmp");
+        if (SuperCmpMV1.A)
+          return EmitBlindedDualCheck(TermCmp, SuperCmpMV0, SuperCmpMV1,
+                                      nullptr, 0, SuperMaskState, DivSeed,
+                                      H.InLoop, "vm.schk.cmp");
         return nullptr;
       };
       if (H.K == Kind::SuperBinary) {
@@ -13594,21 +13714,32 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (H.K == Kind::SuperLoad2Branch) {
         Value *V0 = EmitByteOffLoad(Field(1), Field(2));
         Value *V1 = EmitByteOffLoad(Field(3), Field(4));
+        Value *Lbr2MaskState = nullptr;
+        MaskedVal Lbr2MV0;
+        MaskedVal Lbr2MV1;
         if (IsAffEqCmp(Cmp)) {
           bool LeanMask = H.InLoop && !H.CheckIntegrity &&
                           cast<IntegerType>(H.Ty)->getBitWidth() <= 16;
-          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          Lbr2MaskState = LeanMask ? nullptr : InitDynMaskState();
           Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
-                               : NextDynMask(MaskState, H.Ty);
+                               : NextDynMask(Lbr2MaskState, H.Ty);
           Value *M1 = LeanMask ? TruncOrSame(GetPcMix64(), H.Ty, "vm.lbr.m1")
-                               : NextDynMask(MaskState, H.Ty);
-          MaskedVal LHS{B.CreateXor(V0, M0, "vm.lbr.l"), M0, false};
-          MaskedVal RHS{B.CreateXor(V1, M1, "vm.lbr.r"), M1, false};
+                               : NextDynMask(Lbr2MaskState, H.Ty);
+          Lbr2MV0 = {B.CreateXor(V0, M0, "vm.lbr.l"), M0, false};
+          Lbr2MV1 = {B.CreateXor(V1, M1, "vm.lbr.r"), M1, false};
           Value *TD32 = (H.CheckIntegrity && UseRegMask)
                             ? FoldDelta(EmitTagDelta(), I32)
                             : nullptr;
-          Cond = EmitMaskedValEqCmp(Cmp, LHS, RHS, MaskState, DivSeed,
-                                    H.CubicICmp, TD32, H.InLoop);
+          Cond = EmitMaskedValEqCmp(Cmp, Lbr2MV0, Lbr2MV1, Lbr2MaskState,
+                                    DivSeed, H.CubicICmp, TD32, H.InLoop);
+        } else if (CanEmitMaskedOrdCmp(Cmp)) {
+          Lbr2MaskState = InitDynMaskState();
+          Value *M0 = NextDynMask(Lbr2MaskState, H.Ty);
+          Value *M1 = NextDynMask(Lbr2MaskState, H.Ty);
+          Lbr2MV0 = {B.CreateXor(V0, M0, "vm.lbr.ol"), M0, false};
+          Lbr2MV1 = {B.CreateXor(V1, M1, "vm.lbr.or"), M1, false};
+          Cond = EmitMaskedValOrdCmp(Cmp->getPredicate(), Lbr2MV0, Lbr2MV1,
+                                     Lbr2MaskState, DivSeed, H.InLoop);
         } else if (H.CubicICmp) {
           Cond = emitCubicEqICmp(B, Cmp->getPredicate(), V0, V1, DivSeed,
                                  P.EnableOpaqueDispatch);
@@ -13619,31 +13750,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *FalsePC = Field(6);
         if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy() &&
             DualCheckBranchCount < 12) {
-          Value *Next1 = SelectPC(Cond, TruePC, FalsePC);
-          Value *LhsChk = MaskBarrier(V0, "vm.lbr.chk.l");
-          Value *RhsChk = MaskBarrier(V1, "vm.lbr.chk.r");
-          Value *CondCheck =
-              B.CreateICmp(Cmp->getPredicate(), LhsChk, RhsChk, "vm.lbr.chk.c");
-          Value *Next2 = SelectPC(CondCheck, MaskBarrier(TruePC, "vm.lbr.tp"),
-                                  MaskBarrier(FalsePC, "vm.lbr.fp"));
-          Value *FlipDelta = MaskBarrier(
-              B.CreateXor(Next1, Next2, "vm.lbr.dx"), "vm.lbr.dxb");
-          uint32_t FlipMul32 =
-              static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
-          uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
-          Next = B.CreateXor(
-              Next1,
-              B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.lbr.sc"),
-              "vm.lbr.next");
-          if (UseRegMask && CurTagVal) {
-            CurTagVal = B.CreateXor(
-                CurTagVal,
-                B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.lbr.dz"),
-                            ConstantInt::get(I64, FlipTag64), "vm.lbr.tm"),
-                "vm.lbr.tag");
+          if (!Lbr2MV0.A) {
+            if (!Lbr2MaskState)
+              Lbr2MaskState = InitDynMaskState();
+            Value *M0 = NextDynMask(Lbr2MaskState, H.Ty);
+            Value *M1 = NextDynMask(Lbr2MaskState, H.Ty);
+            Lbr2MV0 = {B.CreateXor(V0, M0, "vm.lbr.dl"), M0, false};
+            Lbr2MV1 = {B.CreateXor(V1, M1, "vm.lbr.dr"), M1, false};
           }
-          ++DualCheckBranchCount;
-          ++Out.DarkBoundBranches;
+          Value *Next1 = SelectPC(Cond, TruePC, FalsePC);
+          Value *CondCheck = EmitBlindedDualCheck(
+              Cmp, Lbr2MV0, Lbr2MV1, nullptr, 0, Lbr2MaskState, DivSeed,
+              H.InLoop, "vm.lbr.chk.c");
+          if (CondCheck) {
+            Value *Next2 = SelectPC(CondCheck, MaskBarrier(TruePC, "vm.lbr.tp"),
+                                    MaskBarrier(FalsePC, "vm.lbr.fp"));
+            Value *FlipDelta = MaskBarrier(
+                B.CreateXor(Next1, Next2, "vm.lbr.dx"), "vm.lbr.dxb");
+            uint32_t FlipMul32 =
+                static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+            uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+            Next = B.CreateXor(
+                Next1,
+                B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.lbr.sc"),
+                "vm.lbr.next");
+            if (UseRegMask && CurTagVal) {
+              CurTagVal = B.CreateXor(
+                  CurTagVal,
+                  B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.lbr.dz"),
+                              ConstantInt::get(I64, FlipTag64), "vm.lbr.tm"),
+                  "vm.lbr.tag");
+            }
+            ++DualCheckBranchCount;
+            ++Out.DarkBoundBranches;
+          } else {
+            Next = Next1;
+          }
         } else {
           Next = SelectPC(Cond, TruePC, FalsePC);
         }
@@ -13652,8 +13794,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         unsigned FoldVarOpIdx = 0;
         const ConstantInt *FoldCI = nullptr;
         DarkProof LbrDarkProof;
-        Value *LbrLhs = nullptr;
-        Value *LbrRhs = nullptr;
+        MaskedVal LbrMV0;
+        MaskedVal LbrMV1;
+        Value *LbrMaskState = nullptr;
         bool LbrIsFoldConst = false;
         if (HasFoldedConstICmp(Cmp, FoldVarOpIdx, FoldCI)) {
           bool LeanMask =
@@ -13662,51 +13805,51 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                   cast<IntegerType>(H.Ty)->getBitWidth(),
                   FoldCI->getZExtValue()) &&
               UseRegMask && CanBarrier;
-          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          LbrMaskState = LeanMask ? nullptr : InitDynMaskState();
           Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
-                               : NextDynMask(MaskState, H.Ty);
+                               : NextDynMask(LbrMaskState, H.Ty);
           LbrIsFoldConst = true;
-          LbrLhs = VL;
+          LbrMV0 = {B.CreateXor(VL, M0, "vm.lbr.l"), M0, false};
           Cond = EmitFoldedConstICmp(
-              Cmp, {B.CreateXor(VL, M0, "vm.lbr.l"), M0, false}, FoldCI,
-              DivSeed, H.InLoop,
+              Cmp, LbrMV0, FoldCI, DivSeed, H.InLoop,
               UseThreadedDispatch ? &LbrDarkProof : nullptr);
         } else if (IsAffEqCmp(Cmp)) {
           auto [OX, OB] = ReadAff(H.Ty, Field(3));
           bool LeanMask = H.InLoop && !H.CheckIntegrity &&
                           cast<IntegerType>(H.Ty)->getBitWidth() <= 16;
-          Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
+          LbrMaskState = LeanMask ? nullptr : InitDynMaskState();
           Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
-                               : NextDynMask(MaskState, H.Ty);
+                               : NextDynMask(LbrMaskState, H.Ty);
           MaskedVal LMV{B.CreateXor(VL, M0, "vm.lbr.l"), M0, false};
           MaskedVal OMV{OX, OB, false};
-          Value *OtherPlain = B.CreateXor(OX, OB, "vm.lbr.op");
-          LbrLhs = H.Forward == 0 ? VL : OtherPlain;
-          LbrRhs = H.Forward == 0 ? OtherPlain : VL;
+          LbrMV0 = H.Forward == 0 ? LMV : OMV;
+          LbrMV1 = H.Forward == 0 ? OMV : LMV;
           Value *TD32 = (H.CheckIntegrity && UseRegMask)
                             ? FoldDelta(EmitTagDelta(), I32)
                             : nullptr;
-          Cond = EmitMaskedValEqCmp(Cmp, H.Forward == 0 ? LMV : OMV,
-                                    H.Forward == 0 ? OMV : LMV, MaskState,
-                                    DivSeed, H.CubicICmp, TD32, H.InLoop);
+          Cond = EmitMaskedValEqCmp(Cmp, LbrMV0, LbrMV1, LbrMaskState, DivSeed,
+                                    H.CubicICmp, TD32, H.InLoop);
         } else if (CanEmitMaskedOrdCmp(Cmp)) {
           auto [OX, OB] = ReadAff(H.Ty, Field(3));
-          Value *OrdMaskState = InitDynMaskState();
-          Value *M0 = NextDynMask(OrdMaskState, H.Ty);
+          LbrMaskState = InitDynMaskState();
+          Value *M0 = NextDynMask(LbrMaskState, H.Ty);
           MaskedVal LMV{B.CreateXor(VL, M0, "vm.lbr.ol"), M0, false};
           MaskedVal OMV{OX, OB, false};
-          Value *OtherPlain = B.CreateXor(OX, OB, "vm.lbr.op");
-          LbrLhs = H.Forward == 0 ? VL : OtherPlain;
-          LbrRhs = H.Forward == 0 ? OtherPlain : VL;
-          Cond = EmitMaskedValOrdCmp(
-              Cmp->getPredicate(), H.Forward == 0 ? LMV : OMV,
-              H.Forward == 0 ? OMV : LMV, OrdMaskState, DivSeed, H.InLoop);
+          LbrMV0 = H.Forward == 0 ? LMV : OMV;
+          LbrMV1 = H.Forward == 0 ? OMV : LMV;
+          Cond = EmitMaskedValOrdCmp(Cmp->getPredicate(), LbrMV0, LbrMV1,
+                                     LbrMaskState, DivSeed, H.InLoop);
         } else {
           Value *Other = ReadReg(H.Ty, Field(3));
           Value *LHS = H.Forward == 0 ? VL : Other;
           Value *RHS = H.Forward == 0 ? Other : VL;
-          LbrLhs = LHS;
-          LbrRhs = RHS;
+          if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy()) {
+            LbrMaskState = InitDynMaskState();
+            Value *M0 = NextDynMask(LbrMaskState, H.Ty);
+            Value *M1 = NextDynMask(LbrMaskState, H.Ty);
+            LbrMV0 = {B.CreateXor(LHS, M0, "vm.lbr.pl"), M0, false};
+            LbrMV1 = {B.CreateXor(RHS, M1, "vm.lbr.pr"), M1, false};
+          }
           Cond = H.CubicICmp
                      ? emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS,
                                        DivSeed, P.EnableOpaqueDispatch)
@@ -13741,14 +13884,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
           ++Out.DarkBoundBranches;
         } else if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy() &&
-                   DualCheckBranchCount < 12 && LbrLhs) {
+                   DualCheckBranchCount < 12 && LbrMV0.A) {
           Value *Next1 = SelectPC(Cond, TruePC, FalsePC);
           Value *CondCheck = nullptr;
           if (LbrIsFoldConst && FoldCI) {
-            CondCheck = EmitBlindedDualCheck(Cmp, LbrLhs, nullptr, FoldCI,
-                                             FoldVarOpIdx, "vm.lbr.chk.cmp");
-          } else if (LbrRhs) {
-            CondCheck = EmitBlindedDualCheck(Cmp, LbrLhs, LbrRhs, nullptr, 0,
+            CondCheck = EmitBlindedDualCheck(Cmp, LbrMV0, MaskedVal{}, FoldCI,
+                                             FoldVarOpIdx, LbrMaskState,
+                                             DivSeed, H.InLoop,
+                                             "vm.lbr.chk.cmp");
+          } else if (LbrMV1.A) {
+            CondCheck = EmitBlindedDualCheck(Cmp, LbrMV0, LbrMV1, nullptr, 0,
+                                             LbrMaskState, DivSeed, H.InLoop,
                                              "vm.lbr.chk.cmp");
           }
           if (CondCheck) {
@@ -14072,10 +14218,43 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Next = Field(2);
       break;
     case Kind::Branch: {
-      Value *Condition = ReadReg(B.getInt1Ty(), Field(2));
       Value *TruePC = Field(3);
       Value *FalsePC = Field(4);
-      Next = SelectPC(Condition, TruePC, FalsePC);
+      if (UseThreadedDispatch && CanBarrier && UseRegMask &&
+          DualCheckBranchCount < 12) {
+        // Tier 80: standalone Kind::Branch dual-check + CurTagVal coupling.
+        // Reads the masked i1 VReg as two Boolean shares (CA, CB), computes
+        // Cond1 = CA ^ CB and an independent barriered Cond2 = (~CA) ^ (~CB),
+        // then scrambles Next -> InvalidSlot and CurTagVal on any flip.
+        auto [CA, CB] = ReadAff(B.getInt1Ty(), Field(2));
+        Value *Cond1 = B.CreateXor(CA, CB, "vm.br.c1");
+        Value *Next1 = SelectPC(Cond1, TruePC, FalsePC);
+        Value *Cond2 = B.CreateXor(
+            MaskBarrier(B.CreateNot(CA, "vm.br.na"), "vm.br.nab"),
+            MaskBarrier(B.CreateNot(CB, "vm.br.nb"), "vm.br.nbb"), "vm.br.c2");
+        Value *Next2 = SelectPC(Cond2, MaskBarrier(TruePC, "vm.br.tp"),
+                                MaskBarrier(FalsePC, "vm.br.fp"));
+        Value *FlipDelta =
+            MaskBarrier(B.CreateXor(Next1, Next2, "vm.br.dx"), "vm.br.dxb");
+        uint32_t FlipMul32 =
+            static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+        uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+        Next = B.CreateXor(
+            Next1, B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.br.sc"),
+            "vm.br.next");
+        if (CurTagVal) {
+          CurTagVal = B.CreateXor(
+              CurTagVal,
+              B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.br.dz"),
+                          ConstantInt::get(I64, FlipTag64), "vm.br.tm"),
+              "vm.br.tag");
+        }
+        ++DualCheckBranchCount;
+        ++Out.DarkBoundBranches;
+      } else {
+        Value *Condition = ReadReg(B.getInt1Ty(), Field(2));
+        Next = SelectPC(Condition, TruePC, FalsePC);
+      }
       break;
     }
     case Kind::SwitchCase: {
@@ -14108,8 +14287,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *MissPC = Field(6);
       if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy() &&
           DualCheckBranchCount < 12) {
-        // Tier 78: independent affine-salted dual-check on SwitchCase so
-        // flipping `Matches` or `SelectPC` scrambles Next -> InvalidSlot.
+        // Tier 79: zero-plaintext split-share affine dual-check on SwitchCase
+        // (`(A + SaltK)*Odd == (Imm + SaltK)*Odd - B*Odd` mod 2^W) so neither
+        // PlainSel nor RawImm unmasks while flipping scrambles Next -> trap.
         Value *Next1 = SelectPC(Matches, MatchPC, MissPC);
         auto *SwITy = cast<IntegerType>(H.Ty);
         unsigned SW = SwITy->getBitWidth();
@@ -14118,19 +14298,29 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         uint64_t OddM = (nextRandom(ThreadSeed) | UINT64_C(1)) & SWMask;
         if (OddM == 1)
           OddM = 3 & SWMask;
-        Value *PlainSel =
-            SelB ? B.CreateXor(B.CreateXor(RawLhs, SelB, "vm.sw.p0"),
-                               AffA(H.Ty), "vm.sw.p")
-                 : RawLhs;
+        Value *SwMS = InitDynMaskState();
+        MaskedVal SelMV =
+            SelB ? MaskedVal{RawLhs, B.CreateXor(SelB, AffA(H.Ty), "vm.sw.b"),
+                             false}
+                 : MaskedVal{B.CreateXor(RawLhs, NextDynMask(SwMS, SwITy),
+                                         "vm.sw.pa"),
+                             nullptr, false};
+        if (!SelMV.B) {
+          Value *M = NextDynMask(SwMS, SwITy);
+          SelMV = {B.CreateXor(RawLhs, M, "vm.sw.pa"), M, false};
+        }
+        MaskedVal SelA = ToAdd(SelMV, SwMS);
         Value *SaltV = ConstantInt::get(SwITy, SaltK);
         Value *OddV = ConstantInt::get(SwITy, OddM);
         Value *SI = MaskBarrier(
-            B.CreateMul(B.CreateXor(PlainSel, SaltV, "vm.sw.sx"), OddV,
+            B.CreateMul(B.CreateAdd(SelA.A, SaltV, "vm.sw.sx"), OddV,
                         "vm.sw.sm"),
             "vm.sw.sb");
         Value *II = MaskBarrier(
-            B.CreateMul(B.CreateXor(RawImm, SaltV, "vm.sw.ix"), OddV,
-                        "vm.sw.im"),
+            B.CreateSub(
+                B.CreateMul(B.CreateAdd(RawImm, SaltV, "vm.sw.ix"), OddV,
+                            "vm.sw.im"),
+                B.CreateMul(SelA.B, OddV, "vm.sw.bm"), "vm.sw.is"),
             "vm.sw.ib");
         Value *MatchCheck = B.CreateICmpEQ(SI, II, "vm.sw.chk");
         Value *Next2 = SelectPC(MatchCheck, MaskBarrier(MatchPC, "vm.sw.mp"),

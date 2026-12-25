@@ -720,8 +720,11 @@ def execute_and_trace(
         )
         step_count += 1
 
-    def hook_mem_read(_uc: Uc, _access: int, addr: int, size: int, value: int, _user: Any) -> None:
-        cur_reads.append((addr, size, value))
+    def hook_mem_read(uc: Uc, _access: int, addr: int, size: int, _value: int, _user: Any) -> None:
+        # Unicorn passes value=0 for UC_HOOK_MEM_READ callbacks; read actual
+        # bytes directly from guest memory so sub-trace lifting has real values.
+        raw = int.from_bytes(uc.mem_read(addr, size), "little")
+        cur_reads.append((addr, size, raw))
 
     def hook_mem_write(_uc: Uc, _access: int, addr: int, size: int, value: int, _user: Any) -> None:
         cur_writes.append((addr, size, value))
@@ -783,6 +786,7 @@ def lift_trace_to_vtil_ssa(
     args: list[int],
     verify_every_step: bool = True,
     symbolic_rodata_tables: bool = False,
+    seed_mem_from_reads: bool = False,
 ) -> dict[str, Any]:
     g = SSAGraph(len(args), args)
     regs: list[int] = [g.const(64, 0) for _ in range(31)]
@@ -860,12 +864,28 @@ def lift_trace_to_vtil_ssa(
                 b = g.trunc(sh, 8, step)
             mem_bytes[addr + bi] = b
 
+    # Optional concrete read-fallback table for mid-trace sub-segment lifting
+    # (handler synthesis): maps (step, addr) -> concrete byte value observed by
+    # Unicorn so pre-segment stack slots do not silently read as 0.
+    read_fallback: dict[tuple[int, int], int] = {}
+    if seed_mem_from_reads:
+        for entry in trace:
+            est = entry["step"]
+            for r_addr, r_sz, r_val in entry["reads"]:
+                for bi in range(r_sz):
+                    read_fallback[(est, r_addr + bi)] = (r_val >> (bi * 8)) & 0xFF
+
+    def _fallback_byte(addr: int, step: int) -> int:
+        if seed_mem_from_reads and (step, addr) in read_fallback:
+            return read_fallback[(step, addr)]
+        return elf.ro_bytes.get(addr, 0)
+
     def mem_load_val(addr: int, nbytes: int, step: int) -> int:
         # Fast path: check if all bytes are untouched immutable binary bytes
         if all((addr + bi) not in mem_bytes for bi in range(nbytes)):
             v = 0
             for bi in range(nbytes):
-                v |= elf.ro_bytes.get(addr + bi, 0) << (bi * 8)
+                v |= _fallback_byte(addr + bi, step) << (bi * 8)
             return g.const(nbytes * 8, v, step)
         tw = nbytes * 8
         acc: int | None = None
@@ -873,7 +893,7 @@ def lift_trace_to_vtil_ssa(
             if (addr + bi) in mem_bytes:
                 b = mem_bytes[addr + bi]
             else:
-                b = g.const(8, elf.ro_bytes.get(addr + bi, 0), step)
+                b = g.const(8, _fallback_byte(addr + bi, step), step)
             ext = g.zext(b, tw, step) if tw > 8 else b
             if bi > 0:
                 ext = g.binop("shl", ext, g.const(tw, bi * 8, step), step)
@@ -2191,9 +2211,17 @@ def probe_handler_synthesis(
         if not changed_regs:
             continue
 
-        # Run lightweight concrete-taint lifting starting from symbolic X0..X28
+        # Run exact concrete-seeded sub-trace lifting starting from symbolic X0..X28
+        # with Unicorn's observed pre-segment stack reads (eliminating fake `mul *, 0`
+        # artifacts caused by zero-filled stack slots).
         try:
-            res = lift_trace_to_vtil_ssa(elf, sub, init_regs[:29], verify_every_step=False)
+            res = lift_trace_to_vtil_ssa(
+                elf,
+                sub,
+                init_regs[:29],
+                verify_every_step=False,
+                seed_mem_from_reads=True,
+            )
         except Exception:
             continue
         g: SSAGraph = res["graph"]
@@ -2648,6 +2676,12 @@ def evaluate_profile(
 
             fps: set[tuple[int, ...]] = {_mid_fp(tr["trace"])}
             alt_rets: list[int] = []
+            # Tier 80: differential trace-alignment divergence probe — across
+            # matching PC prefix steps between base and alternate inputs, count
+            # what fraction of live GP register values differ (measures whether
+            # invocation-local masks/shares diverge immediately from entry).
+            base_pcs = [e["pc"] for e in tr["trace"]]
+            align_div_pcts: list[float] = []
             for ai, a_args in enumerate(alt_list):
                 atr = execute_and_trace(elf, fn_addr, a_args)
                 if atr["trapped"]:
@@ -2659,6 +2693,24 @@ def evaluate_profile(
                     if ai < len(p_alts) and atr["ret"] != p_alts[ai]:
                         diff_parity_ok = False
                 fps.add(_mid_fp(atr["trace"]))
+                alt_pcs = [e["pc"] for e in atr["trace"]]
+                pfx_len = 0
+                for bp, ap in zip(base_pcs, alt_pcs):
+                    if bp != ap:
+                        break
+                    pfx_len += 1
+                if pfx_len >= 8:
+                    samp = max(1, pfx_len // 32)
+                    diff_slots = 0
+                    tot_slots = 0
+                    for si in range(0, pfx_len, samp):
+                        r_b = tr["trace"][si]["regs_after"]
+                        r_a = atr["trace"][si]["regs_after"]
+                        for ri in range(1, 20):
+                            tot_slots += 1
+                            if r_b[ri] != r_a[ri]:
+                                diff_slots += 1
+                    align_div_pcts.append(round(100.0 * diff_slots / max(1, tot_slots), 1))
                 alifted = lift_trace_to_vtil_ssa(
                     elf, atr["trace"], a_args, verify_every_step=False, symbolic_rodata_tables=True
                 )
@@ -2692,6 +2744,11 @@ def evaluate_profile(
                 "diff_parity_ok": diff_parity_ok,
                 "diff_secret_leaks": len(diff_secrets),
                 "diff_mask_varies": len(fps) > 1,
+                "diff_align_reg_div_pct": round(
+                    sum(align_div_pcts) / len(align_div_pcts), 1
+                )
+                if align_div_pcts
+                else 0.0,
                 "diff_min_post_opt": diff_min_opt,
             }
 

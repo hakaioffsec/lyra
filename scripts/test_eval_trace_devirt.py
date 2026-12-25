@@ -140,6 +140,48 @@ entry:
         self.assertIn("--array-encode", non_vm_full)
         self.assertIn("--array-encode-indexed", non_vm_full)
 
+    def test_seed_mem_from_reads_preserves_pre_segment_stack_constants(self):
+        # Minimal synthetic 2-step sub-trace: LDR W0, [SP, #0x10]; MUL W0, W1, W0
+        # LDR W0, [SP, #0x10] = 0xB94013E0; MUL W0, W1, W0 = 0x1B007C20
+        sp = self.etd.STACK_TOP - 0x40
+        addr = sp + 0x10
+        sub = [
+            {
+                "step": 100,
+                "pc": 0x401000,
+                "word": 0xB94013E0,
+                "regs_before": [0, 7] + [0] * 29,
+                "regs_after": [0x12345679, 7] + [0] * 29,
+                "sp_before": sp,
+                "sp_after": sp,
+                "nzcv_before": 0,
+                "nzcv_after": 0,
+                "reads": [(addr, 4, 0x12345679)],
+                "writes": [],
+            },
+            {
+                "step": 101,
+                "pc": 0x401004,
+                "word": 0x1B007C20,
+                "regs_before": [0x12345679, 7] + [0] * 29,
+                "regs_after": [(7 * 0x12345679) & 0xFFFF_FFFF, 7] + [0] * 29,
+                "sp_before": sp,
+                "sp_after": sp,
+                "nzcv_before": 0,
+                "nzcv_after": 0,
+                "reads": [],
+                "writes": [],
+            },
+        ]
+
+        class DummyElf:
+            ro_bytes = {}
+
+        res = self.etd.lift_trace_to_vtil_ssa(
+            DummyElf(), sub, sub[0]["regs_before"][:29], verify_every_step=False, seed_mem_from_reads=True
+        )
+        self.assertEqual(res["graph"].val(res["final_regs"][0]), (7 * 0x12345679) & 0xFFFF_FFFF)
+
 
 if __name__ == "__main__":
     unittest.main()

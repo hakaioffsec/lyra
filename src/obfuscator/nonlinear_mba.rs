@@ -688,14 +688,18 @@ fn collect_ordered_icmp_targets<'ctx>(
             }
             let lhs_c = lhs.get_zero_extended_constant();
             let rhs_c = rhs.get_zero_extended_constant();
-            // Focus ordered borrow-MBA on threshold/range checks with one
-            // nonzero constant operand (skipping trivial `x <s 0` / `x >=u 0`).
+            // Tier 77 + Tier 81: Rewrite proven-defined ordered comparisons
+            // with either a nonzero threshold constant (`x < C`) OR two
+            // dynamic operands (`a < b`, e.g. policy/bounds checks after
+            // constant blinding or table loads), skipping trivial zero checks
+            // (`x <s 0` / `x >=u 0`) and constant-folded comparisons.
             let mask = width_mask(width);
-            let has_nonzero_const = match (lhs_c, rhs_c) {
+            let eligible_operands = match (lhs_c, rhs_c) {
                 (Some(c), None) | (None, Some(c)) => (c & mask) != 0,
-                _ => false,
+                (None, None) => true,
+                (Some(_), Some(_)) => false,
             };
-            if !has_nonzero_const {
+            if !eligible_operands {
                 continue;
             }
             if mba::value_is_defined(lhs, &defined) && mba::value_is_defined(rhs, &defined) {
@@ -1777,6 +1781,165 @@ mod tests {
             m.set_data_layout(&tm.get_target_data().get_data_layout());
             let st = transform(&context, &mut m, &mut StdRng::seed_from_u64(42), None).unwrap();
             assert_eq!(st.icmp_ordered_encoded, 11, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "empty obj for {triple}");
+        }
+    }
+
+    #[test]
+    fn tier81_var_var_ordered_icmp_borrow_mba_preserves_semantics_across_targets() {
+        let context = Context::create();
+        let ir = r#"
+define i32 @var_ord_signed_i32(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %c_lt = icmp slt i32 %a, %b
+  %c_le = icmp sle i32 %a, %b
+  %c_gt = icmp sgt i32 %a, %b
+  %c_ge = icmp sge i32 %a, %b
+  %b0 = zext i1 %c_lt to i32
+  %b1 = shl i32 (zext i1 %c_le to i32), 1
+  %b2 = shl i32 (zext i1 %c_gt to i32), 2
+  %b3 = shl i32 (zext i1 %c_ge to i32), 3
+  %r0 = or i32 %b0, %b1
+  %r1 = or i32 %b2, %b3
+  %r = or i32 %r0, %r1
+  ret i32 %r
+}
+
+define i64 @var_ord_unsigned_i64(i64 noundef %a, i64 noundef %b) noinline {
+entry:
+  %c_lt = icmp ult i64 %a, %b
+  %c_le = icmp ule i64 %a, %b
+  %c_gt = icmp ugt i64 %a, %b
+  %c_ge = icmp uge i64 %a, %b
+  %b0 = zext i1 %c_lt to i64
+  %b1 = zext i1 %c_le to i64
+  %b2 = zext i1 %c_gt to i64
+  %b3 = zext i1 %c_ge to i64
+  %s1 = shl i64 %b1, 1
+  %s2 = shl i64 %b2, 2
+  %s3 = shl i64 %b3, 3
+  %r0 = or i64 %b0, %s1
+  %r1 = or i64 %s2, %s3
+  %r = or i64 %r0, %r1
+  ret i64 %r
+}
+"#;
+        // Fix valid LLVM IR (no inline zext expression inside shl)
+        let ir = ir
+            .replace(
+                "%b1 = shl i32 (zext i1 %c_le to i32), 1\n  %b2 = shl i32 (zext i1 %c_gt to i32), 2\n  %b3 = shl i32 (zext i1 %c_ge to i32), 3",
+                "%z1 = zext i1 %c_le to i32\n  %z2 = zext i1 %c_gt to i32\n  %z3 = zext i1 %c_ge to i32\n  %b1 = shl i32 %z1, 1\n  %b2 = shl i32 %z2, 2\n  %b3 = shl i32 %z3, 3",
+            );
+        for seed in [0u64, 1, 42] {
+            let plain = parse(&context, &ir);
+            let mut obf = parse(&context, &ir);
+            super::super::util::set_native_test_target(&plain);
+            super::super::util::set_native_test_target(&obf);
+            let st = transform(&context, &mut obf, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(st.icmp_ordered_encoded, 8, "seed={seed}");
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                !text.contains("icmp slt")
+                    && !text.contains("icmp sle")
+                    && !text.contains("icmp sgt")
+                    && !text.contains("icmp sge")
+                    && !text.contains("icmp ult")
+                    && !text.contains("icmp ule")
+                    && !text.contains("icmp ugt")
+                    && !text.contains("icmp uge"),
+                "expected all 8 var-vs-var ordered icmps rewritten (seed={seed}):\n{text}"
+            );
+
+            let pe = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let oe = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let p32 = unsafe {
+                pe.get_function::<unsafe extern "C" fn(i32, i32) -> i32>("var_ord_signed_i32")
+                    .unwrap()
+            };
+            let o32 = unsafe {
+                oe.get_function::<unsafe extern "C" fn(i32, i32) -> i32>("var_ord_signed_i32")
+                    .unwrap()
+            };
+            let p64 = unsafe {
+                pe.get_function::<unsafe extern "C" fn(u64, u64) -> u64>("var_ord_unsigned_i64")
+                    .unwrap()
+            };
+            let o64 = unsafe {
+                oe.get_function::<unsafe extern "C" fn(u64, u64) -> u64>("var_ord_unsigned_i64")
+                    .unwrap()
+            };
+            let svals = [
+                i32::MIN,
+                i32::MIN + 1,
+                -100,
+                -1,
+                0,
+                1,
+                100,
+                i32::MAX - 1,
+                i32::MAX,
+            ];
+            for &a in &svals {
+                for &b in &svals {
+                    unsafe {
+                        assert_eq!(o32.call(a, b), p32.call(a, b), "i32 ({a}, {b})");
+                    }
+                }
+            }
+            let uvals = [
+                0u64,
+                1,
+                9,
+                100,
+                1u64 << 63,
+                (1u64 << 63) - 1,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for &a in &uvals {
+                for &b in &uvals {
+                    unsafe {
+                        assert_eq!(o64.call(a, b), p64.call(a, b), "u64 ({a}, {b})");
+                    }
+                }
+            }
+        }
+
+        // Cross-target COFF lowering check (including Windows MSVC x64 & ARM64).
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, &ir);
+            let tt = TargetTriple::create(triple);
+            m.set_triple(&tt);
+            let target = Target::from_triple(&tt).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &tt,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform(&context, &mut m, &mut StdRng::seed_from_u64(42), None).unwrap();
+            assert_eq!(st.icmp_ordered_encoded, 8, "triple={triple}");
             m.verify().unwrap();
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty(), "empty obj for {triple}");

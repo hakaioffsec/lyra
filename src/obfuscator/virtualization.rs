@@ -15058,4 +15058,293 @@ n9:
             assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
         }
     }
+
+    #[test]
+    fn tier79_zero_plaintext_dualcheck_and_masked_minmax_abs_preserve_semantics() {
+        let context = Context::create();
+        let ir = r#"
+declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.smax.i32(i32, i32)
+declare i32 @llvm.umin.i32(i32, i32)
+declare i32 @llvm.umax.i32(i32, i32)
+declare i32 @llvm.abs.i32(i32, i1)
+declare i64 @llvm.smin.i64(i64, i64)
+declare i64 @llvm.umax.i64(i64, i64)
+declare i64 @llvm.abs.i64(i64, i1)
+
+define i32 @masked_minmax_abs_i32(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %mn = call i32 @llvm.smin.i32(i32 %a, i32 %b)
+  %mx = call i32 @llvm.smax.i32(i32 %a, i32 %b)
+  %umn = call i32 @llvm.umin.i32(i32 %a, i32 %b)
+  %umx = call i32 @llvm.umax.i32(i32 %a, i32 %b)
+  %ab = call i32 @llvm.abs.i32(i32 %a, i1 false)
+  %t0 = xor i32 %mn, %mx
+  %t1 = add i32 %t0, %umn
+  %t2 = xor i32 %t1, %umx
+  %t3 = add i32 %t2, %ab
+  ret i32 %t3
+}
+
+define i64 @masked_minmax_abs_and_load2_ord(ptr noundef %p, i64 noundef %x, i64 noundef %y) noinline {
+entry:
+  %p1 = getelementptr inbounds i64, ptr %p, i64 1
+  %v0 = load i64, ptr %p, align 8
+  %v1 = load i64, ptr %p1, align 8
+  %c0 = icmp slt i64 %v0, %v1
+  br i1 %c0, label %lo, label %hi
+lo:
+  %sm = call i64 @llvm.smin.i64(i64 %x, i64 %y)
+  %ab = call i64 @llvm.abs.i64(i64 %sm, i1 false)
+  %r0 = xor i64 %ab, %v0
+  ret i64 %r0
+hi:
+  %um = call i64 @llvm.umax.i64(i64 %x, i64 %y)
+  %ab2 = call i64 @llvm.abs.i64(i64 %y, i1 false)
+  %r1 = add i64 %um, %ab2
+  %r2 = xor i64 %r1, %v1
+  ret i64 %r2
+}
+"#;
+        for seed in [0u64, 1, 42] {
+            let plain = parse(&context, ir);
+            let mut obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&plain);
+            super::super::util::set_native_test_target(&obf);
+            let mut forced = HashSet::new();
+            forced.insert(
+                obf.get_function("masked_minmax_abs_i32")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            forced.insert(
+                obf.get_function("masked_minmax_abs_and_load2_ord")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            let mut rng = StdRng::seed_from_u64(seed);
+            let stats = transform_with_budget_and_forced(
+                &mut obf, &mut rng, None, true, true, true, true, true, true, false, 4, &forced,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed}");
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            // Zero-plaintext masked smin/smax/umin/umax/abs must use split-share
+            // borrow-MBA + branchless selection, NOT fall through to plain calls.
+            assert!(
+                !text.contains("call i32 @llvm.smin.i32")
+                    && !text.contains("call i32 @llvm.smax.i32")
+                    && !text.contains("call i32 @llvm.umin.i32")
+                    && !text.contains("call i32 @llvm.umax.i32")
+                    && !text.contains("call i32 @llvm.abs.i32")
+                    && !text.contains("call i64 @llvm.smin.i64")
+                    && !text.contains("call i64 @llvm.umax.i64")
+                    && !text.contains("call i64 @llvm.abs.i64"),
+                "expected zero-plaintext masked smin/smax/umin/umax/abs (seed={seed}):\n{text}"
+            );
+            assert!(
+                text.contains("vm.mmm.") && text.contains("vm.mabs."),
+                "missing masked minmax/abs markers (seed={seed})"
+            );
+
+            let pe = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let oe = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            type Fn32 = unsafe extern "C" fn(i32, i32) -> i32;
+            type Fn64 = unsafe extern "C" fn(*const i64, i64, i64) -> i64;
+            let p32 = unsafe { pe.get_function::<Fn32>("masked_minmax_abs_i32").unwrap() };
+            let o32 = unsafe { oe.get_function::<Fn32>("masked_minmax_abs_i32").unwrap() };
+            let p64 = unsafe {
+                pe.get_function::<Fn64>("masked_minmax_abs_and_load2_ord")
+                    .unwrap()
+            };
+            let o64 = unsafe {
+                oe.get_function::<Fn64>("masked_minmax_abs_and_load2_ord")
+                    .unwrap()
+            };
+
+            let vals32 = [
+                0i32,
+                1,
+                -1,
+                42,
+                -42,
+                i32::MAX,
+                i32::MIN + 1,
+                i32::MIN,
+                0x7fff_0000,
+                -0x1234_5678,
+            ];
+            for &a in &vals32 {
+                for &b in &vals32 {
+                    unsafe {
+                        assert_eq!(o32.call(a, b), p32.call(a, b), "seed={seed} i32 ({a}, {b})");
+                    }
+                }
+            }
+            let pairs = [
+                [-100i64, 50],
+                [50, -100],
+                [0, 0],
+                [i64::MIN, i64::MAX],
+                [i64::MAX, i64::MIN],
+            ];
+            let vals64 = [
+                0i64,
+                1,
+                -1,
+                -999_999_999_999,
+                i64::MAX,
+                i64::MIN + 1,
+                i64::MIN,
+            ];
+            for pair in &pairs {
+                for &x in &vals64 {
+                    for &y in &vals64 {
+                        unsafe {
+                            assert_eq!(
+                                o64.call(pair.as_ptr(), x, y),
+                                p64.call(pair.as_ptr(), x, y),
+                                "seed={seed} i64 ({pair:?}, {x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-target ELF/Mach-O/MSVC COFF lowering sanity
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut forced = HashSet::new();
+            forced.insert(
+                m.get_function("masked_minmax_abs_i32")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            forced.insert(
+                m.get_function("masked_minmax_abs_and_load2_ord")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            let mut rng = StdRng::seed_from_u64(42);
+            let st = transform_with_budget_and_forced(
+                &mut m, &mut rng, None, true, true, true, true, true, true, false, 4, &forced, None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
+    }
+
+    #[test]
+    fn tier80_standalone_branch_dualcheck_preserves_multiuse_cond_semantics() {
+        let context = Context::create();
+        // Condition `%c` is used by TWO branches (preventing SuperBranch fusion),
+        // exercising standalone `Kind::Branch` dual-check + CurTagVal coupling.
+        let ir = r#"
+define i64 @multiuse_cond_branch(i64 noundef %a, i64 noundef %b) noinline {
+entry:
+  %c = icmp ult i64 %a, %b
+  %x = xor i64 %a, %b
+  br i1 %c, label %left, label %right
+left:
+  %y = add i64 %x, 17
+  br i1 %c, label %l1, label %l2
+l1:
+  %r1 = mul i64 %y, 3
+  ret i64 %r1
+l2:
+  %r2 = xor i64 %y, 99
+  ret i64 %r2
+right:
+  %z = sub i64 %x, 5
+  br i1 %c, label %r_a, label %r_b
+r_a:
+  %ra = add i64 %z, 77
+  ret i64 %ra
+r_b:
+  %rb = mul i64 %z, 5
+  ret i64 %rb
+}
+"#;
+        for seed in [0u64, 1, 42] {
+            let plain = parse(&context, ir);
+            let mut obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&plain);
+            super::super::util::set_native_test_target(&obf);
+            let mut forced = HashSet::new();
+            forced.insert(
+                obf.get_function("multiuse_cond_branch")
+                    .unwrap()
+                    .as_value_ref(),
+            );
+            let mut rng = StdRng::seed_from_u64(seed);
+            let st = transform_with_budget_and_forced(
+                &mut obf, &mut rng, None, true, true, true, true, true, true, false, 4, &forced,
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "seed={seed}");
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("vm.br.c2") && text.contains("vm.br.next"),
+                "expected standalone Kind::Branch dual-check markers (seed={seed}):\n{text}"
+            );
+            let pe = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let oe = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            type Fn64 = unsafe extern "C" fn(u64, u64) -> u64;
+            let pf = unsafe { pe.get_function::<Fn64>("multiuse_cond_branch").unwrap() };
+            let of = unsafe { oe.get_function::<Fn64>("multiuse_cond_branch").unwrap() };
+            for &(a, b) in &[
+                (0u64, 0u64),
+                (0, 1),
+                (1, 0),
+                (42, 42),
+                (100, 99),
+                (99, 100),
+                (u64::MAX, 0),
+                (0, u64::MAX),
+                (1 << 63, (1 << 63) - 1),
+            ] {
+                unsafe {
+                    assert_eq!(of.call(a, b), pf.call(a, b), "seed={seed} ({a}, {b})");
+                }
+            }
+        }
+    }
 }
