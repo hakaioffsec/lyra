@@ -1037,6 +1037,58 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_v13_telemetry_router_suite_oracle_and_scanner(self):
+        self.assertIn("v13_telemetry_router", eai.SUITES)
+        self.assertEqual(len(eai.V13_ROUTER_SYNC_80), 80)
+        oracle = eai.expected_heldout_oracle("v13_telemetry_router")
+        for key in ("oracle", "tok0", "tok1", "bench"):
+            self.assertRegex(oracle[key], r"^[0-9a-f]{8}$")
+        self.assertEqual(oracle["trig"], "2")
+        self.assertEqual(int(oracle["tok0"], 16) & 1, 1)
+        self.assertEqual(int(oracle["tok1"], 16) & 1, 0)
+        self.assertEqual(
+            eai.py_v13_calibrate_gate(
+                eai.V13_ROUTER_TARGET_CALIB, eai.V13_ROUTER_TARGET_BAND, 0x10000000
+            ),
+            eai.V13_ROUTER_TARGET_RET,
+        )
+        self.assertNotEqual(
+            eai.py_v13_calibrate_gate(
+                eai.V13_ROUTER_TARGET_CALIB ^ 1, eai.V13_ROUTER_TARGET_BAND, 0x10000000
+            ),
+            eai.V13_ROUTER_TARGET_RET,
+        )
+        self.assertEqual(
+            eai.py_v13_route_packet(eai.V13_ROUTER_TARGET_PKT, 0x1122334455667788, 11) >> 60,
+            2,
+        )
+        self.assertNotEqual(
+            eai.py_v13_route_packet(eai.V13_ROUTER_TARGET_PKT ^ 1, 0x1122334455667788, 11) >> 60,
+            2,
+        )
+        self.assertEqual(
+            eai.py_v13_frame_seal(eai.V13_ROUTER_FRAME_ID, eai.V13_ROUTER_FRAME_CRC),
+            1,
+        )
+        self.assertEqual(
+            eai.py_v13_frame_seal(eai.V13_ROUTER_FRAME_ID, eai.V13_ROUTER_FRAME_CRC ^ 1),
+            0,
+        )
+        raw = (
+            eai.V13_ROUTER_SYNC_80.encode("ascii")
+            + b"".join(struct.pack("<I", w) for w in eai.V13_ROUTER_TBL[:4])
+            + b"".join(struct.pack("<I", c) for c in eai.V13_ROUTER_MAGIC_CONSTANTS[:2])
+        )
+        rec = eai.scan_raw_artifacts(raw, "", suite="v13_telemetry_router")
+        self.assertEqual(rec["canary_strings_exposed"], 1)
+        self.assertTrue(rec["sbox_plaintext_exposed"])
+        self.assertEqual(rec["magic_constants_exposed"], 2)
+
+        hidden = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="v13_telemetry_router")
+        self.assertEqual(hidden["canary_strings_exposed"], 0)
+        self.assertFalse(hidden["sbox_plaintext_exposed"])
+        self.assertEqual(hidden["magic_constants_exposed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,7 @@ Within `schema_version: 1`, Lyra may add new optional fields (consumers should i
 
 ## Pinned toolchain status (audited 2026-12-23)
 
-- **Rust:** `1.100.1` (reference pin; matches the latest upstream Rust stable release `1.100.1` as of 2026-12-23), plus Rust nightly toolchains backed by LLVM 23 (selected via `--toolchain`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed).
+- **Rust:** `1.101.0` (reference pin; matches the latest upstream Rust stable release `1.101.0` / LLVM `23.1.8` as of 2026-12-24), plus Rust nightly toolchains backed by LLVM 23 (selected via `--toolchain`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed).
 - **LLVM / Clang:** Private schema-4 patched LLVM `23.1.6` SDK (`scripts/build_llvm.py`). Although upstream LLVM has released `llvmorg-23.1.8` (2026-12-15), both required upstream fixes — LLVM PR `#246408` (*CodeGenPrepare static-alloca GEP unmerging across `indirectbr`*) and LLVM PR `#250885` (*Clang driver `-MJ` preservation during `-###` dry runs*) — remain **open** upstream as of 2026-12-23. Lyra therefore continues requiring the prepared schema-4 LLVM `23.1.6` SDK rather than an unpatched stock toolchain.
 
 ## Explicit non-guarantees

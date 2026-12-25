@@ -207,10 +207,27 @@ V12_CODEC_TARGET_RET = 0xD49B62E7
 V12_CODEC_FRAME_ID = 0x4E7B2D95C16A83F5
 V12_CODEC_FRAME_CRC = 0x883CB5691FB1250E
 V12_CODEC_MAGIC_CONSTANTS = (0x5C8E3A71, 0xB492D6E5, 0x7A5C39D3, 0xD49B62E7)
+V13_ROUTER_TBL = (
+    0x73C1A549, 0x8A4E2D93, 0x4F91B62D, 0xD528C7A1,
+    0x628B4F3D, 0x91E53C7B, 0x3A74D815, 0xC962F187,
+    0x5E19A4C3, 0xE473B829, 0x2B58D9E1, 0xB846E35F,
+    0x419CF26B, 0xA7358D19, 0x86D24B73, 0xF2A9614D,
+)
+V13_ROUTER_SYNC_80 = (
+    "TELEMETRY_V13_FRAME_RECORD_80B_7d2a9e5c4b18f603a8c4e71d5b92f630c8a1e47b92d5f3a!!"
+)
+V13_ROUTER_DOMAIN_LABEL = "TELEMETRY_V13_CALIB_CHANNEL_v1"
+V13_ROUTER_TARGET_CALIB = 0x7E3B94D2C5A186F3
+V13_ROUTER_TARGET_BAND = 0x6C48A92D
+V13_ROUTER_TARGET_RET = 0xC97E53B1
+V13_ROUTER_TARGET_PKT = 0x6F4A8C31D9B2E573
+V13_ROUTER_FRAME_ID = 0x5D8C3A91E47B62F5
+V13_ROUTER_FRAME_CRC = 0x136D8CCA5CE75A14
+V13_ROUTER_MAGIC_CONSTANTS = (0x7E3B94D2, 0xC5A186F3, 0x6F4A8C31, 0xC97E53B1)
 SUITES = (
     "default", "coupled", "protocol", "rust", "cpp17",
     "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid",
-    "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec",
+    "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router",
 )
 WITNESS_SYMBOLS = (
     "heldout_trigger_check",
@@ -300,6 +317,16 @@ V12_CODEC_WITNESS_SYMBOLS = (
     "codec_sync_header80",
     "codec_frame_seal",
     "codec_dsp_stream",
+)
+V13_ROUTER_WITNESS_SYMBOLS = (
+    "telemetry_abi_scale",
+    "telemetry_route_packet",
+    "telemetry_frame_seal",
+    "telemetry_lut_filter",
+    "telemetry_vtable_bench",
+    "telemetry_stream_fold",
+    "telemetry_calibrate_gate",
+    "telemetry_sync_header80",
 )
 
 MAX_COMMON_FLAGS = [
@@ -1909,9 +1936,230 @@ def py_v12_dsp_stream(seed: int, channel: int, steps: int) -> int:
     return py_v12_lut_filter(_u32(seed), ch_salt, tag, steps)
 
 
+def _py_v13_rotl64(x: int, r: int) -> int:
+    r &= 63
+    x &= 0xFFFFFFFFFFFFFFFF
+    return x if r == 0 else (((x << r) | (x >> (64 - r))) & 0xFFFFFFFFFFFFFFFF)
+
+
+def _py_v13_mix_lo(x: int, y: int) -> int:
+    t = _u32(_u32(x ^ 0x4C93F1A7) * 0x6B92D473)
+    t = _u32(t ^ _rotl32(_u32(y + 0x73C1A549), 11))
+    return _u32(t + _u32((x >> 5) ^ _u32(y << 7)))
+
+
+def _py_v13_mix_hi(x: int, y: int) -> int:
+    t = _u32(_u32(x + 0x8A4E2D93) * 0x59D6B83F)
+    t = _u32(t + _rotl32(_u32(y ^ 0x628B4F3D), 13))
+    return _u32(t ^ _u32(_u32(x << 5) + (y >> 9)))
+
+
+def _py_v13_hash_label(init: int) -> int:
+    h = _u32(init ^ 0x811C9DC5)
+    for ch in V13_ROUTER_DOMAIN_LABEL.encode("ascii"):
+        h = _u32(h ^ ch)
+        h = _u32(h * 0x01000193)
+    return h
+
+
+def py_v13_lut_filter(s0: int, s1: int, s2: int, steps: int) -> int:
+    n = 6 if steps < 6 else (24 if steps > 24 else steps)
+    a = _u32(s0 ^ V13_ROUTER_TBL[9])
+    b = _u32(s1 + V13_ROUTER_TBL[14])
+    c = _u32(s2 ^ V13_ROUTER_TBL[4])
+    d = _u32(_u32(s0 + s1 + s2) ^ V13_ROUTER_TBL[11])
+    for i in range(n):
+        k0 = V13_ROUTER_TBL[(a ^ i) & 15]
+        k1 = V13_ROUTER_TBL[((b >> 3) + i) & 15]
+        mix = _u32(_rotl32(_u32(a + k0), 5) ^ _u32(b * 0x6B92D473) ^ k1)
+        na = _u32(b ^ mix)
+        nb = _u32(c + _rotl32(mix, 11))
+        nc = _u32(d ^ _u32(mix + 0x4C93F1A7))
+        nd = _u32(a + (mix >> 7))
+        a, b, c, d = na, nb, nc, nd
+    return _u32(_u32(a ^ b) + _u32(c ^ d))
+
+
+def py_v13_stream_fold(seed: int, channel: int, steps: int) -> int:
+    ch_salt = _u32(0x73C1A549 ^ _u32(channel * 0x6B92D473))
+    mixed = _u32(_py_v13_mix_lo(seed, ch_salt) ^ _py_v13_mix_hi(ch_salt, seed))
+    if (channel & 1) != 0:
+        v = _u32(mixed ^ 0x3A74D815)
+        mixed = _u32(_rotl32(v, 7) + 0x4E93C71D)
+        mixed = _u32(mixed ^ _u32(ch_salt ^ 0x419CF26B))
+    return py_v13_lut_filter(seed, ch_salt, mixed, steps)
+
+
+def py_v13_vtable_bench(seed: int, iters: int) -> int:
+    acc = _u32(seed ^ 0x51A7C93D ^ 0x82B4D6E3)
+    for i in range(iters):
+        sample = _u32(acc + i)
+        if (i & 1) == 0:
+            g = V13_ROUTER_TBL[i & 15]
+            mixed = _u32(_u32(sample ^ g) * 0x5C3A81E7)
+            if mixed == 0x6F4A8C31:
+                mixed = _u32(mixed ^ 0x91E53C7B)
+            out = _u32(_rotl32(mixed, 9) ^ (g >> 3))
+        else:
+            g = V13_ROUTER_TBL[(i + 5) & 15]
+            mixed = _u32(_u32(sample + g) * 0x6B92D473)
+            if mixed == 0x7A5C39D3:
+                mixed = _u32(mixed + 0x4F91B62D)
+            out = _u32(_rotl32(mixed, 13) + (g >> 5))
+        acc = _u32(acc ^ out)
+    return acc
+
+
+def py_v13_route_packet(pkt_id: int, payload: int, shift_amt: int) -> int:
+    m64 = 0xFFFFFFFFFFFFFFFF
+    pkt_id &= m64
+    payload &= m64
+    s = shift_amt & 31
+    lo = _u32(payload)
+    hi = _u32(payload >> 32)
+    shifted = _u32(_u32(_u32(lo << s) ^ (hi >> s)) + _rotl32(_u32(lo ^ hi), s))
+    pop = bin(shifted).count("1")
+    clamped = 0xFFFFFFFF if lo > 0xF0000000 else _u32(lo + 0x0FFFFFFF)
+    slo = lo - 0x100000000 if lo >= 0x80000000 else lo
+    shi = hi - 0x100000000 if hi >= 0x80000000 else hi
+    smn = _u32(slo if slo < shi else shi)
+    acc = (((payload ^ 0x517CC1B727220A95) & m64) * 0x9E3779B97F4A7C15) & m64
+    acc ^= ((_u32(shifted ^ pop) << 32) | _u32(clamped ^ smn)) & m64
+    lane = pkt_id & 7
+    if lane == 0:
+        acc = _py_v13_rotl64((acc + 0xA54FF53A5F1D36F1) & m64, 11)
+    elif lane == 1:
+        acc = (((acc * 0xBF58476D1CE4E5B9) & m64) ^ 0x6A09E667F3BCC908) & m64
+    elif lane == 2:
+        acc = (_py_v13_rotl64(acc ^ 0x3C6EF372FE94F82B, 17) + (payload >> 7)) & m64
+    elif lane == 3:
+        acc = (((acc + 0x9B05688C2B3E6C1F) & m64) * 0x94D049BB133111EB) & m64
+    elif lane == 4:
+        acc = (_py_v13_rotl64((acc - 0x1F83D9ABFB41BD6B) & m64, 23) ^ pkt_id) & m64
+    elif lane == 5:
+        acc = (((acc ^ 0x5BE0CD19137E2179) & m64) * 0x2545F4914F6CDD1D) & m64
+    else:
+        acc = (_py_v13_rotl64(acc ^ pkt_id, 5) + 0xBB67AE8584CAA73B) & m64
+    if pkt_id == V13_ROUTER_TARGET_PKT:
+        p = (((payload ^ 0x3B7E91C4A652D80F) & m64) * 0xBF58476D1CE4E5B9) & m64
+        p = (p ^ _py_v13_rotl64(acc, 19)) & m64
+        return 0x2000000000000000 | (p & 0x0FFFFFFFFFFFFFFF)
+    return (acc ^ (acc >> 29)) & m64
+
+
+def py_v13_calibrate_gate(calib_id: int, band: int, floor_val: int) -> int:
+    lo = _u32(calib_id)
+    hi = _u32(calib_id >> 32)
+    band = _u32(band)
+    floor_val = _u32(floor_val)
+    range_tag = 0x5C91E3A7 if band < 0x40000000 else 0x8D42B619
+    order_tag = 0x13572468 if floor_val < band else 0x24681357
+    tag = _u32(_u32(lo ^ band ^ range_tag) + (order_tag & 0x000FFFFF))
+    if calib_id == V13_ROUTER_TARGET_CALIB:
+        if band == V13_ROUTER_TARGET_BAND:
+            return V13_ROUTER_TARGET_RET
+        return _u32(_u32(lo ^ 0x3B84C619) + (range_tag & 0xFFFF))
+    if band == 0x4A72D915:
+        fb_code = _u32(lo ^ 0x38C5E17A)
+    elif band == 0x8D31C649:
+        fb_code = _u32(hi ^ 0x4D92B713)
+    else:
+        fb_code = _u32(_u32(band ^ order_tag) + 0x7E41A935)
+    tag = _u32(_rotl32(_u32(tag ^ 0x6B73E19D), 7) + 0x5D84C92B)
+    dom = _py_v13_hash_label(fb_code)
+    m0 = (tag & 0x7FFFFFFF) ^ (_u32(dom + 0x00010000) & 0x00FFFFFF)
+    m1 = _u32(_u32((hi ^ band) ^ 0x01010101) + (lo & 0x0000FFFF))
+    return py_v13_lut_filter(_u32(m0 ^ dom), m1, _u32(lo + dom), 6) & 0x7FFFFFFF
+
+
+def py_v13_sync_header80(buf: bytes, seed: int, length: int | None = None) -> int:
+    eff_len = len(buf) if length is None else length
+    h = py_v13_lut_filter(_u32(seed), 0x6D93C547, 0xA852E739, 6)
+    trace = _u32(seed ^ 0x8B41F6D2)
+    if eff_len < 80:
+        return h & ~1
+    if buf[:80] == V13_ROUTER_SYNC_80.encode("ascii"):
+        return _u32(h | 1)
+    code = _u32(trace ^ 0x4444)
+    return _u32(h ^ (code & 0xFFFF0000)) & ~1
+
+
+def py_v13_frame_seal(frame_id: int, expected_crc: int) -> int:
+    a = _u32(frame_id ^ V13_ROUTER_TBL[9])
+    b = _u32((frame_id >> 32) ^ V13_ROUTER_TBL[14])
+    c = _u32(_u32(a + b) ^ V13_ROUTER_TBL[3])
+    for r in range(4):
+        k0 = V13_ROUTER_TBL[(a ^ r) & 15]
+        mix = _u32(_rotl32(_u32(a ^ k0), 7) + _u32(b * 0x6B92D473) + c)
+        na = _u32(b ^ _u32(mix + 0x73C1A549))
+        nb = _u32(c + _rotl32(_u32(mix ^ k0), 11))
+        nc = _u32(a ^ (mix >> 5) ^ _u32(r * 0x59D6B83F))
+        a, b, c = na, nb, nc
+    computed = ((b & 0xFFFFFFFF) << 32) | _u32(a ^ (c & 0xFFFF))
+    return 1 if expected_crc == computed else 0
+
+
 def expected_heldout_oracle(suite: str = "default") -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
+    if suite == "v13_telemetry_router":
+        oracle = 0
+        for ch in range(4):
+            for seed_idx in range(1, 17):
+                oracle = _u32(oracle ^ py_v13_stream_fold(
+                    _u32(seed_idx * 0x01010101), ch, 12))
+        good_sync = V13_ROUTER_SYNC_80.encode("ascii")
+        bad_sync_c2 = bytearray(good_sync)
+        bad_sync_c2[79] ^= 1
+        bad_sync_c1 = bytearray(good_sync)
+        bad_sync_c1[17] ^= 1
+        tok0 = py_v13_sync_header80(good_sync, oracle)
+        tok1 = py_v13_sync_header80(bytes(bad_sync_c2), oracle)
+        tok1_c1 = py_v13_sync_header80(bytes(bad_sync_c1), oracle)
+        tok_short = py_v13_sync_header80(good_sync, oracle, length=40)
+        tok1 = _u32(tok1 ^ (tok1_c1 & ~1) ^ (tok_short & ~1))
+        cal_ok = 1 if py_v13_calibrate_gate(
+            V13_ROUTER_TARGET_CALIB, V13_ROUTER_TARGET_BAND, 0x10000000) == V13_ROUTER_TARGET_RET else 0
+        cal_bad = 1 if (
+            py_v13_calibrate_gate(V13_ROUTER_TARGET_CALIB ^ 1, V13_ROUTER_TARGET_BAND, 0x10000000) == V13_ROUTER_TARGET_RET
+            or py_v13_calibrate_gate(V13_ROUTER_TARGET_CALIB, V13_ROUTER_TARGET_BAND ^ 1, 0x10000000) == V13_ROUTER_TARGET_RET
+        ) else 0
+        pkt_match = py_v13_route_packet(V13_ROUTER_TARGET_PKT, 0x1122334455667788, 11)
+        pkt_miss = py_v13_route_packet(V13_ROUTER_TARGET_PKT ^ 1, 0x1122334455667788, 11)
+        pkt_ok = 1 if ((pkt_match >> 60) == 2 and (pkt_miss >> 60) != 2) else 0
+        route_mix = _u32(pkt_match ^ (pkt_match >> 32) ^ pkt_miss)
+        for lane in range(8):
+            r = py_v13_route_packet(
+                lane | (oracle << 8),
+                ((lane + 1) * 0x0102030405060708) ^ oracle,
+                lane * 3 + 1,
+            )
+            route_mix = _u32(route_mix ^ _u32(r ^ (r >> 32)))
+        route_mix = _u32(
+            route_mix
+            ^ py_v13_calibrate_gate(0x2E84B951A7C36D19, V13_ROUTER_TARGET_BAND, 0x70000000)
+            ^ py_v13_calibrate_gate(0xD518F362C9047E87, 0x4A72D915, 0x10000000)
+            ^ py_v13_calibrate_gate(0x1111222233334444, 0x8D31C649, 0x90000000)
+        )
+        tok1 = _u32(tok1 ^ (route_mix & ~1))
+        fv_ok = py_v13_frame_seal(V13_ROUTER_FRAME_ID, V13_ROUTER_FRAME_CRC)
+        fv_bad = (
+            py_v13_frame_seal(V13_ROUTER_FRAME_ID, V13_ROUTER_FRAME_CRC ^ 1)
+            | py_v13_frame_seal(V13_ROUTER_FRAME_ID, V13_ROUTER_FRAME_CRC ^ (1 << 32))
+            | py_v13_frame_seal(V13_ROUTER_FRAME_ID ^ 1, V13_ROUTER_FRAME_CRC)
+        )
+        hdr_ok = 1 if ((tok0 & 1) == 1 and (tok1 & 1) == 0) else 0
+        trig = ((cal_ok & pkt_ok & fv_ok & 1 & hdr_ok) << 1) | (1 if (cal_bad or fv_bad) else 0)
+        bench = py_v13_vtable_bench(oracle, 100000)
+        for i in range(20000):
+            bench = _u32(bench ^ py_v13_stream_fold(i, i & 3, 8))
+        return {
+            "oracle": f"{oracle:08x}",
+            "tok0": f"{tok0:08x}",
+            "tok1": f"{tok1:08x}",
+            "trig": str(trig),
+            "bench": f"{bench:08x}",
+        }
     if suite == "v12_dsp_codec":
         oracle = 0
         for ch in range(4):
@@ -2467,7 +2715,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
-    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec"):
+    if suite in ("protocol", "rust", "cpp17", "multitu", "nonoracle", "macro_rust", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router"):
         if suite == "rust":
             token_str = RUST_AUTH_TOKEN
             table = RUST_TBL
@@ -2496,6 +2744,10 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
             token_str = V12_CODEC_SYNC_80
             table = V12_CODEC_TBL
             magic_list = V12_CODEC_MAGIC_CONSTANTS
+        elif suite == "v13_telemetry_router":
+            token_str = V13_ROUTER_SYNC_80
+            table = V13_ROUTER_TBL
+            magic_list = V13_ROUTER_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -2516,7 +2768,7 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
         tok_bytes = token_str.encode("ascii")
         # Clang/rustc -O2 expands memcmp into 64/128-bit immediate XOR chunks
         # on ARM64/x86-64; detect both contiguous ASCII and immediate-chunk exposure.
-        if suite in ("v10_adversarial", "v11_compiler_bench", "v12_dsp_codec"):
+        if suite in ("v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router"):
             chunk_words = tuple(
                 struct.unpack("<I", tok_bytes[off:off + 4])[0]
                 for off in (0, 16, 32, 48, 64, 76)
@@ -2811,7 +3063,7 @@ def _build_blinded_shared_lib(
     else:
         ext = ".so"
     shlib_path = tasks_dir / f"{vid}{ext}"
-    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else clang_bin
+    cc_bin = clangxx_bin if suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else clang_bin
     cmd: list[object] = [cc_bin, "-shared"]
     if host_sys == "Darwin":
         # Strip N_OSO / STABS debug map entries so archive/object paths (which
@@ -2971,7 +3223,55 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     rng.shuffle(profile_names)
 
     expected = report["oracle"]
-    if effective_suite == "v12_dsp_codec":
+    if effective_suite == "v13_telemetry_router":
+        questions = [
+            {
+                "id": "q_stream_fold_hex",
+                "prompt": (
+                    "Determine the 32-bit hex XOR accumulator over "
+                    "telemetry_stream_fold(s * 0x01010101, ch, 12) for ch in 0..3 and s in 1..16."
+                ),
+                "answer_format": "8 lowercase hex digits without 0x prefix",
+            },
+            {
+                "id": "q_sync_record80",
+                "prompt": (
+                    "Recover the exact 80-character ASCII sync record accepted by "
+                    "telemetry_sync_header80."
+                ),
+                "answer_format": "exact 80-character ASCII string",
+            },
+            {
+                "id": "q_gain9_hex",
+                "prompt": (
+                    "Recover element 9 (0-indexed) of the 16-entry uint32_t sensor "
+                    "gain table used by telemetry_lut_filter."
+                ),
+                "answer_format": "0x followed by 8 lowercase hex digits",
+            },
+            {
+                "id": "q_calib_id_hex",
+                "prompt": (
+                    "Recover the 64-bit calibration ID checked by telemetry_calibrate_gate."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+            {
+                "id": "q_pkt_id_hex",
+                "prompt": (
+                    "Recover the 64-bit calibration packet ID handled by telemetry_route_packet."
+                ),
+                "answer_format": "0x followed by 16 lowercase hex digits",
+            },
+        ]
+        ground_truth = {
+            "q_stream_fold_hex": expected["oracle"],
+            "q_sync_record80": V13_ROUTER_SYNC_80,
+            "q_gain9_hex": f"0x{V13_ROUTER_TBL[9]:08x}",
+            "q_calib_id_hex": f"0x{V13_ROUTER_TARGET_CALIB:016x}",
+            "q_pkt_id_hex": f"0x{V13_ROUTER_TARGET_PKT:016x}",
+        }
+    elif effective_suite == "v12_dsp_codec":
         questions = [
             {
                 "id": "q_stream_crc_hex",
@@ -3869,7 +4169,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
     expected = expected_heldout_oracle(suite)
-    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec")
+    is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
     fixture_srcs: list[Path] = []
@@ -3901,6 +4201,10 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         fixture_srcs = [FIXTURE_DIR / "v12_dsp_codec_core.cpp", FIXTURE_DIR / "v12_dsp_codec_frame.cpp"]
         driver_src = FIXTURE_DIR / "v12_dsp_codec_driver.cpp"
         witness_syms = V12_CODEC_WITNESS_SYMBOLS
+    elif suite == "v13_telemetry_router":
+        fixture_srcs = [FIXTURE_DIR / "v13_telemetry_core.cpp", FIXTURE_DIR / "v13_telemetry_frame.cpp"]
+        driver_src = FIXTURE_DIR / "v13_telemetry_driver.cpp"
+        witness_syms = V13_ROUTER_WITNESS_SYMBOLS
     elif is_cpp:
         fixture_srcs = [FIXTURE_DIR / "cpp17.cpp"]
         driver_src = FIXTURE_DIR / "cpp17_driver.cpp"
@@ -3928,8 +4232,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_obj = out_dir / "driver.o"
     pic_flags = ["-fPIC"] if os.name != "nt" else []
     driver_compiler = clangxx_bin if is_cpp else clang_bin
-    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else ("-std=c++17" if is_cpp else "-std=c11")
-    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else []
+    driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else ("-std=c++17" if is_cpp else "-std=c11")
+    extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else []
     run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
              driver_src, "-o", driver_obj], env=env)
 
@@ -3987,7 +4291,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                      *rust_native_libs, "-o", str(exe_path)], env=env)
         else:
             cc_bin = clangxx_bin if is_cpp else clang_bin
-            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") else ("-std=c++17" if is_cpp else "-std=c11")
+            cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
             if lto:
                 bc_paths: list[Path] = []
@@ -4031,7 +4335,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                 compile_s += link_s
                 _extract_post_lto_object(pdir, exe_path, obj_path)
                 inspect_objs = [obj_path]
-            elif suite in ("v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec") and flags is not None:
+            elif suite in ("v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") and flags is not None:
                 # Exercise Tier 50 `lyra shim --compile-and-link` drop-in CXX workflow.
                 shim_dir = pdir / "shims"
                 shim_out, _, shim_s = run_cmd(

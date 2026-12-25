@@ -6,7 +6,7 @@ Obfuscation raises analysis cost; it does not guarantee secrecy, universal analy
 
 ## Requirements
 
-- **Rust 1.100.1** (reference pin for building Lyra from source and Rust projects) **or a Rust nightly toolchain backed by LLVM 23** (for Cargo / `lyra cargo` / `lyra inspect --project` via `--toolchain nightly`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed)
+- **Rust 1.101.0** (reference pin for building Lyra from source and Rust projects) **or a Rust nightly toolchain backed by LLVM 23** (for Cargo / `lyra cargo` / `lyra inspect --project` via `--toolchain nightly`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed)
 - **Python 3.12+**
 - **Prepared LLVM/Clang 23.1.6 SDK** (`LYRA_LLVM_BIN` pointing to its `bin/` directory)
 
