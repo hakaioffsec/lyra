@@ -176,6 +176,10 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("small_constants", notes_v11)
         self.assertIn("catchswitch", notes_v11)
         self.assertIn("SHA256SUMS.txt", notes_v11)
+        notes_v111 = pr.extract_release_notes("v1.1.1", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("SwitchDense", notes_v111)
+        self.assertIn("DispatchRowPtr", notes_v111)
+        self.assertIn("SHA256SUMS.txt", notes_v111)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
