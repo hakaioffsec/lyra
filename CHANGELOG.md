@@ -7,6 +7,11 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Changed
+
+- **Zero-plaintext masked VM `Select`, dynamic barrel shifts, saturating ops, & `ctpop` (`--vm-threaded-dispatch`)**: eliminated plaintext `CondPlain`/`CSEL` from integer `Instruction::Select` (including dark-select) via barriered split-share masks `MaskBarrier(sext(CA)) ^ sext(CB)`, replaced dynamic shift-amount unmasking on `Shl`/`LShr`/`AShr`/`fshl`/`fshr` (`i8`–`i64`) with branchless `log2(W)`-stage masked barrel shifts, and added zero-plaintext split-share evaluation for `uadd.sat`/`usub.sat`/`sadd.sat`/`ssub.sat` (`i8`–`i64`) and `ctpop` (`ctpop(A) + ctpop(B) - 2*ctpop(A & B) mod 2^W` for `i2`–`i64`)
+- **Non-VM one-way dark-select/dark-branch anti-concolic coupling & nonlinear `--indirect-global-extended` slot decoding (`--constant-blind-icmp`, `--indirect-global-extended`)**: bound non-VM RSA-512 point-function `SelectInst` and unique-predecessor `CondBrInst` integer outputs / flattened next-state selects (walking 1-hop `!lyra.opaque_synthetic` and `xor true` wrappers) to a non-bijective ARX+squaring preimage digest (`pf.dk.bar`/`pf.dk.bind`, raising `td_auth_gate` `auth_forgery_blocked` from `False` to **`True`** across both `non-vm-mba-nl` and `non-vm-full` with zero secret exposure and zero reject-path overhead), and upgraded `--indirect-global-extended` slot index decoding to 32-bit Klimov–Shamir `TFunctionU32` (`u + (u^2 | C) mod 2^32`) while keeping base `--indirect-global` at its exact 4-instruction XOR contract
+
 ## v1.2.0 (2026-12-25)
 
 ### Changed
