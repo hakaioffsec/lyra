@@ -5958,15 +5958,22 @@ ret_neg:
                 "target constant {leaked} must not appear in plaintext IR"
             );
         }
-        // Check all 4 parameter tables in the same function are pairwise distinct.
+        // Check all 4 parameter tables in the same function are pairwise distinct
+        // and use polymorphic padded lengths (34..=40 words, never legacy 33).
         let tables: Vec<&str> = ir42a
             .lines()
-            .filter(|l| l.contains(".lyra.pf.") && l.contains("[33 x i64]"))
+            .filter(|l| l.contains(".lyra.pf.") && l.contains(" x i64]"))
             .collect();
         assert_eq!(tables.len(), 4);
+        for t in &tables {
+            assert!(
+                !t.contains("[33 x i64]"),
+                "polymorphic PF table must not use fixed legacy [33 x i64]: {t}"
+            );
+        }
         let uniq: std::collections::HashSet<&str> = tables
             .iter()
-            .map(|l| l.split("[33 x i64]").nth(1).unwrap())
+            .map(|l| l.split(" x i64]").nth(1).unwrap())
             .collect();
         assert_eq!(
             uniq.len(),
@@ -14151,9 +14158,9 @@ join:
         assert!(
             fn_ir.contains("vm.mxa.u")
                 && fn_ir.contains("vm.msk.nl")
-                && mod_ir.contains(".lyra.vm.splita")
-                && mod_ir.contains(".lyra.vm.splitb"),
-            "expected mixed-domain masked xor, nonlinear MaskState, and SplitA/SplitB ingestion tables:\n{fn_ir}"
+                && mod_ir.contains(".lyra.vm.split")
+                && !mod_ir.contains(".lyra.vm.splita"),
+            "expected mixed-domain masked xor, nonlinear MaskState, and unified interleaved split table:\n{fn_ir}"
         );
         let obf_eng = obf
             .create_jit_execution_engine(OptimizationLevel::Aggressive)
@@ -15450,6 +15457,154 @@ entry:
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier90_polymorphic_vm_geometry_rsa_layout_and_4target_coff_elf_macho() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+            define i64 @poly_vm_gate(i64 noundef %x, i64 noundef %y) noinline {
+            entry:
+              %mix = xor i64 %x, 51966
+              %sum = add i64 %mix, %y
+              %eq = icmp eq i64 %x, 3735928559
+              br i1 %eq, label %hit, label %miss
+            hit:
+              %h1 = mul i64 %sum, 2654435761
+              %h2 = xor i64 %h1, 2246822519
+              ret i64 %h2
+            miss:
+              %m1 = sub i64 %sum, %x
+              %m2 = xor i64 %m1, 3266489917
+              ret i64 %m2
+            }
+        "#;
+        let context = Context::create();
+        let mut strides = std::collections::HashSet::new();
+        let mut pf_lens = std::collections::HashSet::new();
+        for seed in [0u64, 1, 7, 42] {
+            let plain = parse(&context, ir);
+            let mut obf = parse(&context, ir);
+            super::super::util::set_native_test_target(&plain);
+            super::super::util::set_native_test_target(&obf);
+            let stats = transform_with_budget_and_forced(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            // Never emit legacy [16 x i32] bytecode stride or [33 x i64] PF table or adjacent splita/splitb.
+            assert!(
+                !text.contains("[16 x i32]"),
+                "seed={seed} emitted legacy 16-word stride"
+            );
+            assert!(
+                !text.contains("[33 x i64]"),
+                "seed={seed} emitted legacy 33-word PF table"
+            );
+            assert!(text.contains(".lyra.vm.split") && !text.contains(".lyra.vm.splita"));
+            for w in [18usize, 20, 22, 24] {
+                if text.contains(&format!("[{w} x i32]")) {
+                    strides.insert(w);
+                }
+            }
+            for n in 34usize..=40 {
+                if text.contains(&format!("[{n} x i64]")) {
+                    pf_lens.insert(n);
+                }
+            }
+            let pe = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let oe = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            type Fn64 = unsafe extern "C" fn(u64, u64) -> u64;
+            let pf = unsafe { pe.get_function::<Fn64>("poly_vm_gate").unwrap() };
+            let of = unsafe { oe.get_function::<Fn64>("poly_vm_gate").unwrap() };
+            for &(x, y) in &[
+                (0xdead_beefu64, 0u64),
+                (0xdead_beef, 0x1234_5678_9abc_def0),
+                (0xdead_beee, 7),
+                (0, 0),
+                (u64::MAX, 1),
+            ] {
+                unsafe {
+                    assert_eq!(of.call(x, y), pf.call(x, y), "seed={seed} ({x:#x}, {y:#x})");
+                }
+            }
+            // Verify opaque-symbols cleans lyra.pf.cfg metadata and renames cleanly.
+            super::super::opaque_symbols::apply(&context, &mut obf).unwrap();
+            obf.verify().unwrap();
+            let clean = obf.print_to_string().to_string();
+            assert!(!clean.contains("lyra.pf.cfg") && !clean.contains("__lyra_"));
+        }
+        assert!(
+            strides.len() >= 2,
+            "expected polymorphic VM strides across seeds: {strides:?}"
+        );
+        assert!(
+            pf_lens.len() >= 2,
+            "expected polymorphic PF table sizes across seeds: {pf_lens:?}"
+        );
+
+        // Cross-target object lowering across Linux x86-64, macOS ARM64, Windows x64 & ARM64 MSVC.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            transform_with_budget_and_forced(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            super::super::opaque_symbols::apply(&context, &mut m).unwrap();
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
 }

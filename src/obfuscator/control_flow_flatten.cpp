@@ -637,6 +637,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   uint32_t KeyMul = 0;
   uint32_t KeyAdd = 0;
   uint32_t KsC = 0;
+  uint32_t KsShift = 17;
+  uint32_t KsPreOp = 0;
   uint64_t KeyRng = splitMix64(Seed ^ 0x243f6a8885a308d3ULL);
   unsigned FlattenMDKind = Context.getMDKindID("lyra.flatten");
   MDNode *FlattenMD = MDNode::get(Context, {});
@@ -657,9 +659,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     const uint64_t S1 = splitMix64(Seed ^ 0x9e3779b97f4a7c15ULL);
     const uint64_t S2 = splitMix64(S1);
     const uint32_t InitKey = static_cast<uint32_t>(S1) | uint32_t{1};
+    const uint64_t S3 = splitMix64(S2 ^ 0x517cc1b727220a95ULL);
     KeyMul = (static_cast<uint32_t>(S1 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
     KeyAdd = static_cast<uint32_t>(S2) | uint32_t{1};
     KsC = static_cast<uint32_t>(S2 >> 32) | uint32_t{1};
+    KsShift = 17u + static_cast<uint32_t>(S3 & 3u); // {17, 18, 19, 20}: 2*s >= 34 >= 32 -> exact involution
+    KsPreOp = static_cast<uint32_t>((S3 >> 8) % 3u); // {Add, Sub, Xor}
     BarrierTy = FunctionType::get(StateType, {StateType}, false);
     Barrier = InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
     Key = EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.key");
@@ -676,16 +681,24 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                                    : std::string("lyra.flatten.dispatch");
     Dispatches.push_back(BasicBlock::Create(Context, Name, F));
   }
-  // Self-inverse Klimov–Shamir shift-quadratic T-function involution on i32:
-  //   ks(x) = x ^ (((x + KsC) * (x + KsC)) << 16)  (ks(ks(x)) == x mod 2^32).
+  // Polymorphic self-inverse Klimov–Shamir shift-quadratic T-function involution:
+  //   ks(x) = x ^ ((m(x, KsC)^2) << KsShift), KsShift in {17, 18, 19, 20},
+  //   m in {Add, Sub, Xor}. Because 2*KsShift >= 34 >= 32, ks(ks(x)) == x mod 2^32
+  //   for every x while eliminating any fixed `<< 16` signature across builds.
   auto EmitKsInvolution = [&](IRBuilder<> &B, Value *X,
                               const char *OutName) -> Value * {
-    Value *Shifted = MarkFlatten(
-        B.CreateAdd(X, ConstantInt::get(StateType, KsC), "lyra.flatten.ks.a"));
+    Value *KC = ConstantInt::get(StateType, KsC);
+    Value *Shifted = nullptr;
+    if (KsPreOp == 0)
+      Shifted = MarkFlatten(B.CreateAdd(X, KC, "lyra.flatten.ks.a"));
+    else if (KsPreOp == 1)
+      Shifted = MarkFlatten(B.CreateSub(X, KC, "lyra.flatten.ks.a"));
+    else
+      Shifted = MarkFlatten(B.CreateXor(X, KC, "lyra.flatten.ks.a"));
     Value *Sq =
         MarkFlatten(B.CreateMul(Shifted, Shifted, "lyra.flatten.ks.sq"));
     Value *Hi = MarkFlatten(B.CreateShl(
-        Sq, ConstantInt::get(StateType, 16), "lyra.flatten.ks.hi"));
+        Sq, ConstantInt::get(StateType, KsShift), "lyra.flatten.ks.hi"));
     return MarkFlatten(B.CreateXor(X, Hi, OutName));
   };
   BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);

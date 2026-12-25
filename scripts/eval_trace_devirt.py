@@ -815,34 +815,43 @@ def lift_trace_to_vtil_ssa(
 
     def try_split_ro_table_addr(addr_nid: int, concrete_addr: int, nbytes: int) -> tuple[int, int, int] | None:
         """If `addr_nid` indexes a bounded immutable `.rodata` table, return (tbl_base, idx_nid, tbl_len)."""
-        op, _w, a_args, _cv, _st = g.nodes[addr_nid]
-        cand_base: int | None = None
-        cand_idx: int | None = None
-        if op == "add":
-            l_id, r_id = a_args
-            l_la, r_la = g.live_args_of(l_id), g.live_args_of(r_id)
-            if not l_la and r_la:
-                cand_base, cand_idx = g.val(l_id), r_id
-            elif not r_la and l_la:
-                cand_base, cand_idx = g.val(r_id), l_id
-        if cand_base is None or cand_idx is None:
+        # Flatten nested `add` chains (e.g. `add(add(tbl_base, idx << 1), pad_offset)`)
+        # so offset-padded and strided interleaved tables are lifted honestly in Mode B.
+        const_terms: list[int] = []
+        dyn_terms: list[int] = []
+        stack = [addr_nid]
+        while stack:
+            nid = stack.pop()
+            op, _w, a_args, _cv, _st = g.nodes[nid]
+            if op == "add":
+                stack.append(a_args[0])
+                stack.append(a_args[1])
+            elif not g.live_args_of(nid):
+                const_terms.append(g.val(nid))
+            else:
+                dyn_terms.append(nid)
+        if not const_terms or not dyn_terms:
             return None
+        cand_base = sum(const_terms) & MASK64
+        cand_idx = dyn_terms[0]
+        for extra_id in dyn_terms[1:]:
+            cand_idx = g.binop("add", cand_idx, extra_id, g.nodes[addr_nid][4])
         off = concrete_addr - cand_base
         if off < 0 or off >= 4096:
             return None
         if not all((cand_base + bi) in elf.ro_bytes for bi in range(off + nbytes)):
             return None
-        # Determine table size: prefer 256 for byte-indexed tables (SplitA/SplitB/S-boxes),
-        # else extend contiguously up to 4096 within immutable ELF bytes.
-        tbl_len = 256 if off + nbytes <= 256 and all((cand_base + bi) in elf.ro_bytes for bi in range(256)) else 0
-        if tbl_len == 0:
-            lim = min(4096, max(256, 1 << (off + nbytes).bit_length()))
-            while lim > off + nbytes and not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
-                lim //= 2
-            if not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
-                return None
-            tbl_len = lim
-        return cand_base, cand_idx, tbl_len
+        # Choose smallest power-of-two table span covering the full index domain
+        # (256 for unscaled byte tables, 512 for stride-2 interleaved byte tables, up to 4096).
+        idx_op, _iw, idx_args, _icv, _ist = g.nodes[cand_idx]
+        min_span = 512 if (idx_op == "shl" and g.val(idx_args[1]) == 1) else 256
+        need = max(min_span, off + nbytes)
+        lim = min(4096, 1 << (need - 1).bit_length())
+        while lim > off + nbytes and not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
+            lim = max(off + nbytes, lim // 2)
+        if not all((cand_base + bi) in elf.ro_bytes for bi in range(lim)):
+            return None
+        return cand_base, cand_idx, lim
 
     def read_reg(r: int, w: int, step: int, sp_concrete: int, allow_sp: bool = False) -> int:
         if r == 31:
