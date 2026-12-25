@@ -14839,3 +14839,223 @@ entry:
   %r6 = or i32 %r5, %s7
   ret i32 %r6
 }
+
+define i64 @ord_branch_and_sparse_switch(i64 noundef %x, i64 noundef %lim) noinline {
+entry:
+  %lt = icmp ult i64 %x, %lim
+  br i1 %lt, label %low, label %high
+low:
+  %sg = icmp sge i64 %x, -1000
+  %sel = select i1 %sg, i64 111111, i64 222222
+  %r1 = add i64 %sel, %x
+  ret i64 %r1
+high:
+  switch i64 %x, label %def [
+    i64 1000, label %c1
+    i64 5000000, label %c2
+    i64 9000000000, label %c3
+  ]
+c1:
+  %a1 = xor i64 %x, 305419896
+  ret i64 %a1
+c2:
+  %a2 = add i64 %x, 1234567
+  ret i64 %a2
+c3:
+  %a3 = sub i64 %x, 7654321
+  ret i64 %a3
+def:
+  %ad = xor i64 %x, %lim
+  ret i64 %ad
+}
+
+define i64 @many_eq_past_pf_budget(i64 noundef %x) noinline {
+entry:
+  %e0 = icmp eq i64 %x, 305419896
+  br i1 %e0, label %h0, label %n0
+h0:
+  ret i64 100
+n0:
+  %e1 = icmp eq i64 %x, 305419897
+  br i1 %e1, label %h1, label %n1
+h1:
+  ret i64 101
+n1:
+  %e2 = icmp eq i64 %x, 305419898
+  br i1 %e2, label %h2, label %n2
+h2:
+  ret i64 102
+n2:
+  %e3 = icmp eq i64 %x, 305419899
+  br i1 %e3, label %h3, label %n3
+h3:
+  ret i64 103
+n3:
+  %e4 = icmp eq i64 %x, 305419900
+  br i1 %e4, label %h4, label %n4
+h4:
+  ret i64 104
+n4:
+  %e5 = icmp eq i64 %x, 305419901
+  br i1 %e5, label %h5, label %n5
+h5:
+  ret i64 105
+n5:
+  %e6 = icmp eq i64 %x, 305419902
+  br i1 %e6, label %h6, label %n6
+h6:
+  ret i64 106
+n6:
+  %e7 = icmp eq i64 %x, 305419903
+  br i1 %e7, label %h7, label %n7
+h7:
+  ret i64 107
+n7:
+  %e8 = icmp eq i64 %x, 3735928559
+  br i1 %e8, label %h8, label %n8
+h8:
+  ret i64 108
+n8:
+  %e9 = icmp eq i64 %x, 3405691582
+  br i1 %e9, label %h9, label %n9
+h9:
+  ret i64 109
+n9:
+  ret i64 %x
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        let mut forced = HashSet::new();
+        for name in [
+            "ord_all_i8",
+            "ord_branch_and_sparse_switch",
+            "many_eq_past_pf_budget",
+        ] {
+            forced.insert(obf.get_function(name).unwrap().as_value_ref());
+        }
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform_with_budget_and_forced(
+            &mut obf, &mut rng, None, true, true, true, true, true, true, false, 3, &forced, None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 3);
+        obf.verify().unwrap();
+        let ir_out = obf.print_to_string().to_string();
+        // Zero-plaintext split-share ordered ICmp emits vm.mord.* borrow logic
+        assert!(
+            ir_out.contains("vm.mord.bit"),
+            "expected split-share ordered ICmp borrow-MBA in threaded VM IR"
+        );
+        // Past-PF-budget equality checks (e8 = 0xdeadbeef = 3735928559,
+        // e9 = 0xcafebabe = 3405691582) must NOT leak raw plaintext in dual-check IR
+        assert!(
+            !ir_out.contains("3735928559") && !ir_out.contains("3405691582"),
+            "dual-check must blind folded equality constants past PF budget:\n{ir_out}"
+        );
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type OrdI8Fn = unsafe extern "C" fn(u8, u8) -> u32;
+            let p_i8 = plain_eng.get_function::<OrdI8Fn>("ord_all_i8").unwrap();
+            let o_i8 = obf_eng.get_function::<OrdI8Fn>("ord_all_i8").unwrap();
+            for &a in &[0u8, 1, 2, 126, 127, 128, 129, 254, 255] {
+                for &b in &[0u8, 1, 2, 126, 127, 128, 129, 254, 255] {
+                    assert_eq!(o_i8.call(a, b), p_i8.call(a, b), "i8 ({a}, {b})");
+                }
+            }
+
+            type OrdSwFn = unsafe extern "C" fn(i64, i64) -> i64;
+            let p_sw = plain_eng
+                .get_function::<OrdSwFn>("ord_branch_and_sparse_switch")
+                .unwrap();
+            let o_sw = obf_eng
+                .get_function::<OrdSwFn>("ord_branch_and_sparse_switch")
+                .unwrap();
+            for &(x, lim) in &[
+                (-2000i64, 500i64),
+                (-1000, 500),
+                (-1, -1),
+                (0, 1000),
+                (999, 1000),
+                (1000, 1000),
+                (5_000_000, 1000),
+                (9_000_000_000, 1000),
+                (i64::MIN, i64::MAX),
+                (i64::MAX, i64::MIN),
+            ] {
+                assert_eq!(o_sw.call(x, lim), p_sw.call(x, lim), "sw ({x}, {lim})");
+            }
+
+            type ManyEqFn = unsafe extern "C" fn(u64) -> u64;
+            let p_eq = plain_eng
+                .get_function::<ManyEqFn>("many_eq_past_pf_budget")
+                .unwrap();
+            let o_eq = obf_eng
+                .get_function::<ManyEqFn>("many_eq_past_pf_budget")
+                .unwrap();
+            for &x in &[
+                0u64,
+                305419896,
+                305419903,
+                3735928559,
+                3405691582,
+                3405691583,
+                u64::MAX,
+            ] {
+                assert_eq!(o_eq.call(x), p_eq.call(x), "eq ({x})");
+            }
+        }
+
+        // Cross-target ELF/Mach-O/MSVC COFF lowering sanity
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let mut forced = HashSet::new();
+            for name in [
+                "ord_all_i8",
+                "ord_branch_and_sparse_switch",
+                "many_eq_past_pf_budget",
+            ] {
+                forced.insert(m.get_function(name).unwrap().as_value_ref());
+            }
+            let mut rng = StdRng::seed_from_u64(42);
+            let st = transform_with_budget_and_forced(
+                &mut m, &mut rng, None, true, true, true, true, true, true, false, 3, &forced, None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 3, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
+    }
+}
