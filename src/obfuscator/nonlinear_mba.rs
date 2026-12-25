@@ -1592,4 +1592,194 @@ mod tests {
             assert_eq!(f.call(0x1234_5670, 0x9), 0);
         }
     }
+
+    #[test]
+    fn tier77_ordered_icmp_borrow_mba_preserves_all_8_predicates_and_hides_thresholds() {
+        let ir = r#"
+            define zeroext i8 @ord_i8_all(i8 noundef zeroext %x) noinline nounwind {
+            entry:
+              %c0 = icmp ult i8 %x, 9
+              %c1 = icmp ule i8 %x, 99
+              %c2 = icmp ugt i8 %x, 200
+              %c3 = icmp uge i8 %x, 128
+              %z0 = zext i1 %c0 to i8
+              %z1 = zext i1 %c1 to i8
+              %z2 = zext i1 %c2 to i8
+              %z3 = zext i1 %c3 to i8
+              %s1 = shl i8 %z1, 1
+              %s2 = shl i8 %z2, 2
+              %s3 = shl i8 %z3, 3
+              %o0 = or i8 %z0, %s1
+              %o1 = or i8 %o0, %s2
+              %o2 = or i8 %o1, %s3
+              ret i8 %o2
+            }
+
+            define i32 @ord_i32_signed(i32 noundef %x) noinline nounwind {
+            entry:
+              %c0 = icmp slt i32 %x, -12345
+              %c1 = icmp sle i32 %x, 99
+              %c2 = icmp sgt i32 %x, 10000
+              %c3 = icmp sge i32 %x, 1
+              %z0 = zext i1 %c0 to i32
+              %z1 = zext i1 %c1 to i32
+              %z2 = zext i1 %c2 to i32
+              %z3 = zext i1 %c3 to i32
+              %s1 = shl i32 %z1, 1
+              %s2 = shl i32 %z2, 2
+              %s3 = shl i32 %z3, 3
+              %o0 = or i32 %z0, %s1
+              %o1 = or i32 %o0, %s2
+              %o2 = or i32 %o1, %s3
+              ret i32 %o2
+            }
+
+            define i64 @ord_i64_policy(i64 noundef %units) noinline nounwind {
+            entry:
+              %gt_max = icmp ugt i64 %units, 10000
+              br i1 %gt_max, label %reject, label %check9
+            check9:
+              %le9 = icmp ule i64 %units, 9
+              br i1 %le9, label %t1, label %check99
+            check99:
+              %le99 = icmp ule i64 %units, 99
+              %rate = select i1 %le99, i64 1125, i64 1000
+              ret i64 %rate
+            t1:
+              ret i64 1250
+            reject:
+              ret i64 0
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let mut counts = Counts::with_function_tracking();
+        let stats = transform(
+            &context,
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            Some(&mut counts),
+        )
+        .unwrap();
+        obf.verify().unwrap();
+        assert_eq!(stats.icmp_ordered_encoded, 11);
+        let text = obf.print_to_string().to_string();
+        for bad in [
+            "icmp ult", "icmp ule", "icmp ugt", "icmp uge", "icmp slt", "icmp sle", "icmp sgt",
+            "icmp sge", "10000", "-12345",
+        ] {
+            assert!(
+                !text.contains(bad),
+                "ordered borrow-MBA must eliminate `{bad}`:\n{text}"
+            );
+        }
+        assert!(text.contains("mba.ord.diff") && text.contains("mba.ord.op"));
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let p8 = plain_eng
+                .get_function::<unsafe extern "C" fn(u8) -> u8>("ord_i8_all")
+                .unwrap();
+            let o8 = obf_eng
+                .get_function::<unsafe extern "C" fn(u8) -> u8>("ord_i8_all")
+                .unwrap();
+            for x in 0u8..=255 {
+                assert_eq!(o8.call(x), p8.call(x), "i8 x={x}");
+            }
+
+            let p32 = plain_eng
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("ord_i32_signed")
+                .unwrap();
+            let o32 = obf_eng
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("ord_i32_signed")
+                .unwrap();
+            for &x in &[
+                i32::MIN,
+                i32::MIN + 1,
+                -12346,
+                -12345,
+                -12344,
+                -1,
+                0,
+                1,
+                2,
+                98,
+                99,
+                100,
+                9999,
+                10000,
+                10001,
+                i32::MAX - 1,
+                i32::MAX,
+            ] {
+                assert_eq!(o32.call(x), p32.call(x), "i32 x={x}");
+            }
+
+            let p64 = plain_eng
+                .get_function::<unsafe extern "C" fn(u64) -> u64>("ord_i64_policy")
+                .unwrap();
+            let o64 = obf_eng
+                .get_function::<unsafe extern "C" fn(u64) -> u64>("ord_i64_policy")
+                .unwrap();
+            for &u in &[
+                0u64,
+                1,
+                8,
+                9,
+                10,
+                98,
+                99,
+                100,
+                9999,
+                10000,
+                10001,
+                1u64 << 63,
+                u64::MAX,
+            ] {
+                assert_eq!(o64.call(u), p64.call(u), "i64 u={u}");
+            }
+        }
+
+        // Cross-target COFF lowering check (including Windows MSVC x64 & ARM64).
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let tt = TargetTriple::create(triple);
+            m.set_triple(&tt);
+            let target = Target::from_triple(&tt).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &tt,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform(&context, &mut m, &mut StdRng::seed_from_u64(42), None).unwrap();
+            assert_eq!(st.icmp_ordered_encoded, 11, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "empty obj for {triple}");
+        }
+    }
 }
