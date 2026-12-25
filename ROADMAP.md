@@ -278,6 +278,82 @@ measured costs for each addition.
   operations). Broader nonlinear/algebraic encodings remain subject to the same
   definedness, native retention, and cost gates rather than stacking MBA stages.
 
+### LLM-RE, virtualization & agentic-RE literature synthesis (24 references audited 2026-12-25)
+
+Every candidate below is grounded in direct reads of reachable papers/blogs
+(recording exact reachability: arXiv full HTML/PDF for 18 papers, abstract-only
+where HTML returned 404 on `arXiv:2605.09961v1`, author full PDF where Springer
+returned 503 on `10.1007/978-3-031-97620-9_15`, conference/snippet metadata where
+ACM returned 403 on Devmp `10.1145/3755881.3755892` and IEEE Xplore timed out on
+`11395868`, full NDSS BAR 2026 PDF `bar2026-58.pdf`, full Quarkslab blog, and
+noting `arXiv:2102.04805` is Menguy et al.'s critical Syntia evaluation rather
+than USENIX'17 Syntia).
+
+- **Observed attacker capabilities & why isolated syntactic passes fail:**
+  - *Frontier agents bypass decompilers and lift/emulate directly:* NDSS BAR 2026
+    (`bar2026-58.pdf`) found removing the decompiler barely changed CTF solve
+    rates (`63% -> 71%` Claude Code, `58% -> 58%` Codex) because agents read
+    assembly directly and wrote custom bytecode emulators for 6/8 custom VMs;
+    Quarkslab (Aug 2026) observed Opus 4.6/5 never statically deobfuscated
+    flattened/MBA binaries—instead routing around via Python lifting, Unicorn,
+    and QEMU; `arXiv:2612.05213` (40 C programs + backdoor, 18 Tigress options,
+    12,120 binaries, GPT 5.5 + Ghidra/Binja MCP) reached `91.7%` functional
+    reconstruction at extra-high effort, with standalone opaque predicates,
+    switch-flattening, anti-alias, anti-taint, branch encoding, arg
+    randomization, and splitting staying near the `85%` baseline.
+  - *Trace-free & hybrid automated devirtualizers/deobfuscators:* `Pushan`
+    (`arXiv:2603.18355v1`) recovers VM CFGs trace-free via `(native_pc, VPC)`
+    symbolic emulation (explicitly scoping out MBA, packing, and unrecoverable
+    VPCs); `VMPredator` (`arXiv:2605.30902v1`) and `Devmp`
+    (`10.1145/3755881.3755892`) anchor on VM-context memory writes even across
+    threaded dispatch, backward-slice handler blocks, and SMT-simplify ASTs
+    (failing when handler AST depth `> 6`); `VMSpec` (`arXiv:2610.29566v1`)
+    lifts handlers via DSE into Ghidra SLEIGH processor specs (leaving
+    unresolved jumps when global/cross-handler encryption context exceeds local
+    handler scope); `TraceLift` (`arXiv:2611.38722`) simplifies 60/60 FLA/BCF/
+    MBA/SMC ELFs via Unicorn W⊕X epoch snapshots, causal dynamic-data-flow
+    slicing, concolic BCF, and Z3 MBA certification (noting `GAMBA` failed on
+    mixed-width masked sub-DAGs); `arXiv:2102.04805` showed Syntia drops to
+    `16.5%` (1s) / `42.3%` (600s) on B2 (`>= 4` inputs, mixed Boolean/arithmetic
+    operators); `arXiv:2511.19130` showed adding KLEE symbolic artifacts
+    consistently boosts LLM semantic recovery.
+  - *What empirically held up against frontier LLMs:* On `arXiv:2612.05213`,
+    **only virtualization** cut GPT 5.5 markedly (`28.8%` direct / `10.1%`
+    interpolation at medium; `78.8%` at extra-high), and **44.6%** of
+    VM-containing ordered two-layer pairs beat independent multiplicative
+    prediction (vs `2.3%` non-VM), with **five VM + literal/flattening pairs
+    driving execution pass rate to `0%`** and non-VM `flatten-indirect ->
+    encode-literals` dropping to `14%` (vs `35%` reversed); on `OASIF /
+    VMISA-Bench` (`arXiv:2606.29155`), one-to-many / context-obscured handlers
+    held Themida recovery to `8.7%` baseline / `14.5%` OASIF; on `SRE-Bench`
+    (`arXiv:2608.11469`, 19 private ~16.9k-LoC programs, 1,572 tasks), hardening
+    cut GPT-5.6-Sol from `4.69` to `2.50/6` and most other models to `<= 0.33`
+    (while warning resistance is model-dependent—GPT-6-Astra lost only `0.10`);
+    NDSS BAR 2026 identified four exploitable agent failure modes (`W1` training
+    bias, `W2` over-trust in observations, `W3` context limits, `W4` plan
+    persistence); Quarkslab highlighted **binding results to execution state
+    without observable crash branches** (`key ^= check << k`, returning
+    plausible wrong output rather than crashing).
+- **Scoped LLVM-IR roadmap candidates (compliant with `AGENTS.md` correctness, ABI & startup invariants):**
+  - *Anti-dynamic-taint / implicit control-flow data propagation (opt-in, bounded to cold functions):* generalize Tier 70's 256-byte `SplitA`/`SplitB` table-mediated ingestion into a bounded nibble/byte implicit-flow propagation option (small lookup-table or 16-way branch-mediated data transfer for cold scalar key/tag/policy inputs) so value-only dynamic taint engines (`TraceLift` causal slices, `VMPredator` slices) lose data-flow edges while preserving exact semantics and bounded runtime cost.
+  - *Global / invocation-dynamic VPC & flattened-state entanglement (`Pushan`/`VMSpec`-hardening):* entangle VM `VPC` and `--flatten-keyed` next-state decoding with live cross-block / cross-handler runtime state (not solely static per-block constants) so trace-free `(native_pc, VPC)` enumeration (`Pushan`) and local-context SLEIGH synthesis (`VMSpec`) cannot resolve transitions statically.
+  - *Non-crashing data-bound integrity mode & immutable `.rodata` bytecode checksum folding:* add an opt-in silent-perturbation mode (inspired by Quarkslab Steps 3–5, complementing fail-closed `@llvm.trap()`) that folds VM `TagCell` mismatches, anti-concolic dual-check failures, and bounded checksums of immutable `.rodata` VM bytecode / RSA parameter tables directly into `MaskState`/`RegSalt` so tampering or branch-flipping produces plausible-looking wrong arithmetic rather than an easily located trap site (never reading `.text`, preserving XOM/execute-only compatibility).
+  - *Mixed-width masked MBA sub-DAGs, `>= 4`-input `SuperDag` handlers, & one-to-many / interpolation-style VM lowering:* target `GAMBA`'s mixed-width failure mode (`TraceLift`), `Syntia`'s `>= 4`-input cliff (`arXiv:2102.04805`), `VMPredator`'s depth-`>6` handler AST cutoff, and the `arXiv:2612.05213` / `OASIF` finding that multi-handler / interpolation-style virtualization most strongly degrades GPT-5.5/LLM recovery.
+  - *CFI/unwind-safe IR branch dispatchers (Tigress `EncodeBranches` LLVM analogue):* centralize selected intra-function branches through private `noinline` / `indirectbr` trampoline helpers using nonlinear `TFunctionU32` target decoding without mutating return addresses (preserving Intel CET shadow stacks, ARM64 PAC/BTI, and DWARF/SEH unwinding).
+  - *On-demand per-use scoped zeroizing buffers:* extend `--string-stack` (already volatile-zeroed on normal and EH unwind paths) and `--array-encode` with bounded per-call ephemeral decode + volatile scrub so post-execution memory snapshots see minimal plaintext residence (documenting that live DBI at the exact read still observes active bytes).
+  - *Evaluation methodology upgrades (`eval_analysis_impact.py` & `eval_trace_devirt.py`, incorporating `arXiv:2505.19887`, `2505.07360`, `2506.20170`, `10.1007/978-3-031-97620-9_15`, `2503.07215v2`, `2604.06095`, `2604.08083v1`, `2606.17398v2`, `2604.14317v1`, `2607.25425v1`, `2608.11469`, `2611.38722`, `2612.05213`, `2605.09961v1`, `2601.10261v1`, IEEE `11395868`):*
+    - Report syntax/validity, functional correctness (`F`), hidden-behavior recovery (`B`, `F ∩ B`), simplification, and similarity separately (`JsDeObsBench`, `arXiv:2612.05213`); record refusals/timeouts explicitly.
+    - Add **randomized-constant memorization controls** (`DIMVA 2025`), **multi-run consistency (`pass@k` vs selection)** (`SRE-Bench`), **with- vs without-decompiler & multi-backend (IDA + Ghidra + Binary Ninja)** comparisons (`NDSS BAR 2026`, `arXiv:2612.05213`, `CodeInverter`), and **realistic multi-TU scale** alongside Suite v13.
+    - Extend `eval_trace_devirt.py` with a `Pushan`-style static `(pc, VPC)` enumerability metric, `VMPredator`-style handler AST depth metric, and `TraceLift`-style Unicorn causal-slice + mixed-width Z3 MBA certification probe.
+- **Explicitly parked / out-of-scope families (with concrete `AGENTS.md` rationale):**
+  - *JIT / self-modifying code (SMC, runtime W⊕X code patching):* violates Apple Silicon `MAP_JIT`/Hardened Runtime, Windows HVCI/ACG, Linux SELinux `execmem`, and LLVM IR portability; furthermore `TraceLift` (`arXiv:2611.38722`) already defeats user-space SMC via epoch-versioned Unicorn W⊕X snapshots.
+  - *Raw OS signal-driven control flow (`SIGSEGV`/`SIGILL`/`SIGTRAP` hijacking):* non-portable across POSIX/Windows SEH, unsafe in multi-threaded/library/async-signal/Rust-panic hosts, and breaks ABI/debugger/sanitizer contracts. (Standard ABI-compliant C++ `try/catch` EH remains supported.)
+  - *Executable `.text` self-checksumming:* breaks execute-only memory (XOM on ARM64 macOS/iOS/Android/Linux) and runtime relocations; Lyra limits integrity checks to immutable `.rodata` tables.
+  - *Return-address-patching branch functions:* breaks Intel CET shadow stacks, ARM64 PAC/BTI, and DWARF/SEH unwinding; only CFI/unwind-safe IR dispatchers are in scope.
+  - *OS/tool-specific anti-debug, anti-VM, and RASP heuristics:* arms-race, false-positive prone in CI/containers/Rosetta/profilers; remains parked outside compiler IR passes.
+  - *Prompt injection / adversarial strings targeting RE AI agents (`arXiv:2605.30667`):* exploits agent input integrity rather than raising program-level semantic analysis cost and is trivially filtered by humans or sanitized harnesses; explicitly out of scope for Lyra.
+  - *EH-metadata shadowing (`XuanJia`, `arXiv:2601.10261v1`):* custom unwind-table rewriting conflicts with native system unwinders (`libunwind`, Windows SEH/RtlVirtualUnwind) and platform ABI contracts; remains out of scope unless a platform-ABI-compliant mechanism is specified and qualified per OS.
+
 ### Deferred experiments
 
 - SIMD representation work remains experimental. Compare against compiler
@@ -5051,6 +5127,20 @@ establishes source-reuse clearance for external files.
     - `eval_trace_devirt.py --include-non-vm` (`90/90` parity): `vm-hardened` hit **`100.0%` (`12/12`)** flip resilience on `td_state_crc` and **`100.0%` (`10/10`)** on `td_dense_dispatch`, **`0/19`** SiMBA recovery, `0/22` multi-trace secrets, `5/5` `value_only_frontier_blind=True`, `5/5` Z3 `unknown (100k)`, and **`auth_forgery_blocked = True`** across **all three** hardened profiles (`vm-hardened`, `non-vm-mba-nl`, AND `non-vm-full` — up from `False` in both non-VM profiles in `v1.2.0`).
     - Held-out `v12_dsp_codec` (`annotations-hardened`): `0/1` canary strings, S-box `hidden`, `0/4` magic constants, `0/3` MBA collapses, `108.1 ms` median.
   - *Verification:* `tier84_masked_select_barrel_shifts_sat_and_ctpop_preserve_exact_semantics`, `tier85_non_vm_pf_dark_select_and_branch_bind_outputs_without_exposing_secret`, `indirect_global::tests` (`idx_sq`/`idx_mix`), full Rust (`558 + 9 + 21`), Python (`208`, `1` skipped), and macOS ARM64 `ci_smoke.py --suite smoke` (`1,642/1,642`, `0` failures).
+
+- **Shipped Tier 86 (Held-Out Suite v13 `v13_telemetry_router` & Empirical `plain` vs `v1.0.0` vs `post-Tier-85` Evaluation + 24-Paper Literature Synthesis):**
+  - *Implementation (`tests/heldout_analysis/v13_telemetry_core.cpp`, `v13_telemetry_frame.cpp`, `v13_telemetry_driver.cpp`, `scripts/eval_analysis_impact.py`, `scripts/test_eval_analysis_impact.py`, `ROADMAP.md`):*
+    - Added zero-security-vocabulary C++20 multi-TU Suite v13 (`v13_telemetry_router`) combining indexed `SENSOR_GAIN_LUT[16]`, hot 100k-iteration C++ virtual dispatch (`TelemetryStage::apply_gain`), threaded-VM packet router (`LYRA_VM` with 6-case `SwitchDense`, dynamic shifts/rotates, `ctpop`, saturating clamp, signed min, and dark branch), non-VM calibration gate (`telemetry_calibrate_gate` with RSA-512 + Tier 85 dark-branch output coupling + Tiers 77/81 borrow-MBA constant & var-var range checks + Tier 83/85 Klimov–Shamir `TFunctionU32` indirect-branch/global-extended + C++20 RAII EH), and 80-byte sync frame (`telemetry_sync_header80`), with deterministic Python oracle and blinded 5-question task export.
+    - Audited 24 LLM-RE, virtualization, agentic-RE, and LLM-resistant protection papers/blogs plus Tigress dynamic-analysis pass families and integrated scoped LLVM-IR roadmap items and explicit out-of-scope/parked boundaries into `ROADMAP.md`.
+  - *Measured cross-host A/B (`seed 42`, 5 runs/profile, 100% bit-exact oracle parity):*
+    - **Linux `x86_64` (`plain` vs `v1.0.0` vs `post-Tier-85` + IDA Pro 9.1 / Hex-Rays):**
+      - `plain`: `3,706 B` `.text`, `1/1` strings, `exposed` S-box, `4/4` magic, `9.87–12.05 ms` median; IDA 9.1 recovers `telemetry_route_packet` (`457 B`, `13` BBs, `61` lines, `2` magics) and `telemetry_calibrate_gate` (`302 B`, `14` BBs, `34` lines, `1` magic).
+      - `Lyra v1.0.0` (`annotations-hardened`): `55,498 B` `.text`, `0/1` strings, `hidden` S-box, `0/4` magic, **`252.62 ms`** median (`25.6x` slowdown due to hot virtual-dispatch RSA-512); IDA 9.1: `telemetry_route_packet` (`8,116 B`, `27` BBs, `869` lines, `0` magics), `telemetry_calibrate_gate` (`936 B`, `21` BBs, `341` lines, `0` magics, `0` JUMPOUT).
+      - `Lyra post-Tier-85` (`annotations-hardened`): `96,058 B` `.text`, `0/1` strings, `hidden` S-box, `0/4` magic, `0/3` MBA collapses, **`16.13 ms`** median (**`1.264x` vs `no-passes` — `15.7x` faster than `v1.0.0`!**); IDA 9.1: `telemetry_route_packet` (`3,818 B` — `2.1x` smaller than `v1.0.0`, `87` BBs, `3,820` lines, `0` magics), `telemetry_calibrate_gate` (`1,182 B`, `8` lines, `1` JUMPOUT, `0` magics).
+      - `Lyra post-Tier-85` (`max-nonlinear`): `153,147 B` `.text`, `0/1` strings, `hidden` S-box, `0/4` magic, `514.52 ms` (vs `v1.0.0` `482.27 ms`).
+    - **macOS `arm64` (`post-Tier-85`):** `plain` `3,428 B` / `170.1 ms` (`1/1` strings, `exposed` S-box, `3/4` magic); `annotations-hardened` `93,404 B` / **`184.7 ms` (`1.061x` vs `no-passes`)** with `0/1` strings, `hidden` S-box, `0/4` magic, `0/3` MBA collapses; `max-nonlinear` `147,008 B` / `586.2 ms` (`3.366x`).
+    - *Evidence limit:* IDA Pro / Hex-Rays line counts, JUMPOUTs, and raw-artifact scans measure static surface disruption and retention, not universal LLM/human resistance.
+  - *Verification:* `test_v13_telemetry_router_suite_oracle_and_scanner` + full Python test suite (`209`, `1` skipped) + blinded `--export-tasks` smoke check + native Linux `x86_64` and macOS `arm64` oracle/IDA runs.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.

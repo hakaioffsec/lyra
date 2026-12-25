@@ -7,6 +7,10 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Added
+
+- **Held-Out Suite v13 (`v13_telemetry_router`) & LLM-RE research roadmap (`tests/heldout_analysis/`, `scripts/eval_analysis_impact.py`, `ROADMAP.md`)**: added zero-security-vocabulary C++20 multi-TU telemetry router benchmark covering hot virtual dispatch, threaded-VM dynamic shifts/saturating/popcount/dense-switch/dark-branch, non-VM dark-branch + borrow-MBA + `TFunctionU32` calibration gate, and 80-byte sync frame (`annotations-hardened` `1.06x` on macOS ARM64 and `1.26x` / `15.7x` faster than `v1.0.0` on Linux x86_64 with `0/1` strings, `hidden` S-box, `0/4` magic), plus 24-paper LLM-RE / virtualization / agentic-RE & Tigress pass-family roadmap synthesis
+
 ### Changed
 
 - **Zero-plaintext masked VM `Select`, dynamic barrel shifts, saturating ops, & `ctpop` (`--vm-threaded-dispatch`)**: eliminated plaintext `CondPlain`/`CSEL` from integer `Instruction::Select` (including dark-select) via barriered split-share masks `MaskBarrier(sext(CA)) ^ sext(CB)`, replaced dynamic shift-amount unmasking on `Shl`/`LShr`/`AShr`/`fshl`/`fshr` (`i8`–`i64`) with branchless `log2(W)`-stage masked barrel shifts, and added zero-plaintext split-share evaluation for `uadd.sat`/`usub.sat`/`sadd.sat`/`ssub.sat` (`i8`–`i64`) and `ctpop` (`ctpop(A) + ctpop(B) - 2*ctpop(A & B) mod 2^W` for `i2`–`i64`)
