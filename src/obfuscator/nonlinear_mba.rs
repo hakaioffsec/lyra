@@ -37,6 +37,7 @@ use inkwell::IntPredicate;
 use rand::{seq::SliceRandom, RngExt};
 
 use super::coverage::{self, Counts};
+use super::integer_decoder::{self, Decoder, Exclusions};
 use super::{mba, seed, util};
 
 const MIN_WIDTH: u32 = 8;
@@ -45,6 +46,7 @@ pub(crate) const COEFF_MARKER: &str = "lyra.mba_coeff";
 
 const MAX_REWRITES: usize = 8;
 const MAX_ICMP_REWRITES: usize = 4;
+const MAX_ORDERED_ICMP_REWRITES: usize = 4;
 const FUNCTION_GROWTH: usize = 256;
 const MODULE_GROWTH: usize = 2048;
 // Worst case per site:
@@ -59,6 +61,10 @@ const RESERVATION: usize = MAX_NEW - 1;
 // Worst case per cubic permutation icmp eq/ne site: 6 Horner ops per dynamic
 // operand (up to 12) + 1 replacement icmp replacing 1 original => net +12.
 const ICMP_RESERVATION: usize = 12;
+// Worst case per ordered-range borrow-MBA site: 2 barrier ops for blinded
+// threshold + 1 sign-flip xor + 9 borrow-MBA ops + 1 invert xor + 1 trunc
+// replacing 1 icmp => net +13 (reserve 14).
+const ORDERED_ICMP_RESERVATION: usize = 14;
 const FREE_MASKS: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 12, 13, 14];
 const FREE_MASKS_NO_XOR: [u8; 8] = [3, 5, 7, 10, 11, 12, 13, 14];
 const COEFFICIENTS: [i64; 14] = [-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7];
@@ -71,6 +77,7 @@ struct Stats {
     degree2_encodes: usize,
     degree3_inverses: usize,
     icmp_cubic_encoded: usize,
+    icmp_ordered_encoded: usize,
     icmp_instructions_added: usize,
 }
 
@@ -112,13 +119,14 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
                 stats.functions,
                 stats.instructions_added + stats.icmp_instructions_added,
                 stats.icmp_instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
                 stats.icmp_cubic_encoded,
+                stats.icmp_ordered_encoded,
             ),
             Err(_) => "\"complete\":false,\"mode\":\"generated_nonlinear_poly\",".to_owned(),
         };
@@ -133,6 +141,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     tracing::info!(
         target: "lyra::pass",
         cubic_icmp = stats.icmp_cubic_encoded,
+        ordered_icmp = stats.icmp_ordered_encoded,
         functions = stats.functions,
         added = stats.instructions_added + stats.icmp_instructions_added,
         "mba-nonlinear: generated {} expression(s)",
@@ -148,6 +157,11 @@ fn transform<'ctx>(
     mut counts: Option<&mut Counts>,
 ) -> Result<Stats> {
     let builder = context.create_builder();
+    let coeff_marker = context.get_kind_id(COEFF_MARKER);
+    let target_supports_barrier = integer_decoder::supported_target(module);
+    let mut ord_decoder = target_supports_barrier
+        .then(|| Decoder::new(context, coeff_marker, c"mba.ord.op", "mba.ord.dec"));
+    let barrier_exclusions = Exclusions::new();
     let hot_callees = super::advanced_mba::collect_hot_loop_callees(module);
     let mut stats = Stats::default();
     for function in module.get_functions() {
@@ -171,20 +185,27 @@ fn transform<'ctx>(
             }
             continue;
         }
-        // Collect eligible scalar equality comparisons before rewriting binary
-        // ops so newly synthesized MBA instructions are never re-processed.
+        // Collect eligible scalar equality and ordered-range comparisons before
+        // rewriting binary ops so newly synthesized MBA instructions are never
+        // re-processed.
         let mut icmp_targets = collect_icmp_targets(context, &function);
+        let mut ord_icmp_targets = collect_ordered_icmp_targets(context, &function);
         let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
         let is_hot_callee = hot_callees.contains(&(function.as_value_ref() as usize));
-        let hot_blocks = if is_hot_callee || (targets.is_empty() && icmp_targets.is_empty()) {
+        let hot_blocks = if is_hot_callee
+            || (targets.is_empty() && icmp_targets.is_empty() && ord_icmp_targets.is_empty())
+        {
             std::collections::HashSet::new()
         } else {
             super::advanced_mba::collect_hot_loop_blocks(&function)
         };
         if is_hot_callee {
             icmp_targets.clear();
+            ord_icmp_targets.clear();
         } else if !hot_blocks.is_empty() {
             icmp_targets.retain(|inst| !super::advanced_mba::inst_in_hot_loop(*inst, &hot_blocks));
+            ord_icmp_targets
+                .retain(|inst| !super::advanced_mba::inst_in_hot_loop(*inst, &hot_blocks));
         }
         let mut user_hi_const_cold = Vec::new();
         let mut user_hi_const_hot = Vec::new();
@@ -282,6 +303,50 @@ fn transform<'ctx>(
                     stats.icmp_instructions_added += growth;
                     stats.icmp_cubic_encoded += 1;
                     icmp_rewritten += 1;
+                }
+            }
+        }
+        if !ord_icmp_targets.is_empty() {
+            let allow_barrier_fn = target_supports_barrier
+                && barrier_exclusions.reason_allowing_eh(function).is_none();
+            let win_entry_blocks = if allow_barrier_fn {
+                util::windows_eh_entry_blocks(&function)
+            } else {
+                None
+            };
+            let mut ord_rewritten = 0;
+            ord_icmp_targets.shuffle(rng);
+            for inst in ord_icmp_targets {
+                if ord_rewritten == MAX_ORDERED_ICMP_REWRITES
+                    || function_growth + ORDERED_ICMP_RESERVATION > FUNCTION_GROWTH
+                    || stats.instructions_added
+                        + stats.icmp_instructions_added
+                        + ORDERED_ICMP_RESERVATION
+                        > MODULE_GROWTH
+                {
+                    break;
+                }
+                if inst.get_first_use().is_none() {
+                    continue;
+                }
+                let block_can_barrier = allow_barrier_fn
+                    && win_entry_blocks.as_ref().is_none_or(|allowed| {
+                        inst.get_parent()
+                            .is_some_and(|bb| allowed.contains(&(bb.as_mut_ptr() as usize)))
+                    });
+                let dec_ref = if block_can_barrier {
+                    ord_decoder.as_mut()
+                } else {
+                    None
+                };
+                if let Some(growth) =
+                    substitute_ordered_icmp(context, &builder, inst, dec_ref, rng)?
+                {
+                    function_growth += growth;
+                    stats.icmp_instructions_added += growth;
+                    stats.icmp_ordered_encoded += 1;
+                    icmp_rewritten += 1;
+                    ord_rewritten += 1;
                 }
             }
         }
@@ -571,6 +636,195 @@ fn substitute_icmp<'ctx>(
     let added = added_lhs + added_rhs;
     unsafe {
         llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), cmp.as_value_ref());
+    }
+    inst.erase_from_basic_block();
+    Ok(Some(added))
+}
+
+fn collect_ordered_icmp_targets<'ctx>(
+    context: &'ctx Context,
+    function: &inkwell::values::FunctionValue<'ctx>,
+) -> Vec<InstructionValue<'ctx>> {
+    let defined = mba::compute_defined_ints(context, function);
+    let synth_kind = context.get_kind_id("lyra.synthetic_icmp");
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let mut out = Vec::new();
+    for block in function.get_basic_block_iter() {
+        for inst in block.get_instructions() {
+            if inst.get_opcode() != InstructionOpcode::ICmp {
+                continue;
+            }
+            if !matches!(
+                inst.get_icmp_predicate(),
+                Some(
+                    IntPredicate::ULT
+                        | IntPredicate::ULE
+                        | IntPredicate::UGT
+                        | IntPredicate::UGE
+                        | IntPredicate::SLT
+                        | IntPredicate::SLE
+                        | IntPredicate::SGT
+                        | IntPredicate::SGE
+                )
+            ) {
+                continue;
+            }
+            if inst.get_metadata(synth_kind).is_some()
+                || inst.get_metadata(coeff_kind).is_some()
+                || super::advanced_mba::is_synthetic_pass_inst(context, inst)
+            {
+                continue;
+            }
+            let (
+                Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+                Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+            ) = (inst.get_operand(0), inst.get_operand(1))
+            else {
+                continue;
+            };
+            let width = lhs.get_type().get_bit_width();
+            if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+                continue;
+            }
+            let lhs_c = lhs.get_zero_extended_constant();
+            let rhs_c = rhs.get_zero_extended_constant();
+            // Focus ordered borrow-MBA on threshold/range checks with one
+            // nonzero constant operand (skipping trivial `x <s 0` / `x >=u 0`).
+            let mask = width_mask(width);
+            let has_nonzero_const = match (lhs_c, rhs_c) {
+                (Some(c), None) | (None, Some(c)) => (c & mask) != 0,
+                _ => false,
+            };
+            if !has_nonzero_const {
+                continue;
+            }
+            if mba::value_is_defined(lhs, &defined) && mba::value_is_defined(rhs, &defined) {
+                out.push(inst);
+            }
+        }
+    }
+    out
+}
+
+/// Replaces a proven-defined ordered integer threshold comparison
+/// (`ult`/`ule`/`ugt`/`uge`/`slt`/`sle`/`sgt`/`sge`) with an exact,
+/// overflow-safe `W`-bit unsigned borrow-out MBA expression:
+///
+///   `a <u b  <==>  msb((~a & b) | ((~a | b) & ((a ^ b) - 2*(~a & b))))`
+///
+/// Signed predicates fold `SIGN_BIT = 1 << (W - 1)` into both operands (into
+/// the constant at compile time, and via `xor` on the dynamic operand). When a
+/// tied-register `Decoder` is permitted for the target/block (`W in {8,16,32,64}`),
+/// the threshold constant is materialized across a pure `=r,0` register barrier
+/// so LLVM `opt -O3` and static decompilers cannot recover bare `cmp $C, %reg`.
+fn substitute_ordered_icmp<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    inst: InstructionValue<'ctx>,
+    mut decoder: Option<&mut Decoder<'ctx>>,
+    rng: &mut impl RngExt,
+) -> Result<Option<usize>> {
+    let Some(pred) = inst.get_icmp_predicate() else {
+        return Ok(None);
+    };
+    let (is_signed, swap, invert) = match pred {
+        IntPredicate::ULT => (false, false, false),
+        IntPredicate::UGE => (false, false, true),
+        IntPredicate::UGT => (false, true, false),
+        IntPredicate::ULE => (false, true, true),
+        IntPredicate::SLT => (true, false, false),
+        IntPredicate::SGE => (true, false, true),
+        IntPredicate::SGT => (true, true, false),
+        IntPredicate::SLE => (true, true, true),
+        _ => return Ok(None),
+    };
+    let (lhs, rhs) = integer_operands(inst)?;
+    let ty = lhs.get_type();
+    let width = ty.get_bit_width();
+    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+        return Ok(None);
+    }
+    let mask = width_mask(width);
+    let sign_bit = 1u64 << (width - 1);
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let coeff_md = context.metadata_node(&[]);
+    let mark = |val: IntValue<'ctx>| {
+        if let Some(iv) = val.as_instruction_value() {
+            let _ = iv.set_metadata(coeff_md, coeff_kind);
+        }
+    };
+
+    let (raw_a, raw_b) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+    let can_decode = matches!(width, 8 | 16 | 32 | 64) && decoder.is_some();
+    let mut added = 0usize;
+    builder.position_before(&inst);
+
+    let mut prep_operand = |op: IntValue<'ctx>| -> Result<IntValue<'ctx>> {
+        if let Some(raw_c) = op.get_zero_extended_constant() {
+            let bits = (if is_signed { raw_c ^ sign_bit } else { raw_c }) & mask;
+            if can_decode {
+                if let Some(dec) = decoder.as_deref_mut() {
+                    let dec_val = dec.emit(inst, ty, bits, rng)?;
+                    added += 2;
+                    // Re-position builder after Decoder::emit (which uses its own builder).
+                    builder.position_before(&inst);
+                    return Ok(dec_val);
+                }
+            }
+            return Ok(ty.const_int(bits, false));
+        }
+        if is_signed {
+            let flipped = builder.build_xor(op, ty.const_int(sign_bit, false), "mba.ord.s")?;
+            mark(flipped);
+            added += 1;
+            Ok(flipped)
+        } else {
+            Ok(op)
+        }
+    };
+
+    let a = prep_operand(raw_a)?;
+    let b = prep_operand(raw_b)?;
+
+    let all_ones = ty.const_int(mask, false);
+    let na = builder.build_xor(a, all_ones, "mba.ord.na")?;
+    mark(na);
+    let nba = builder.build_and(na, b, "mba.ord.nba")?;
+    mark(nba);
+    let axb = builder.build_xor(a, b, "mba.ord.axb")?;
+    mark(axb);
+    let nba2 = builder.build_left_shift(nba, ty.const_int(1, false), "mba.ord.nba2")?;
+    mark(nba2);
+    let diff = builder.build_int_sub(axb, nba2, "mba.ord.diff")?;
+    mark(diff);
+    let naob = builder.build_or(na, b, "mba.ord.naob")?;
+    mark(naob);
+    let andd = builder.build_and(naob, diff, "mba.ord.andd")?;
+    mark(andd);
+    let braw = builder.build_or(nba, andd, "mba.ord.braw")?;
+    mark(braw);
+    let bbit = builder.build_right_shift(
+        braw,
+        ty.const_int(u64::from(width - 1), false),
+        false,
+        "mba.ord.bit",
+    )?;
+    mark(bbit);
+    added += 9;
+
+    let final_w = if invert {
+        let inv = builder.build_xor(bbit, ty.const_int(1, false), "mba.ord.inv")?;
+        mark(inv);
+        added += 1;
+        inv
+    } else {
+        bbit
+    };
+    let res = builder.build_int_truncate(final_w, context.bool_type(), "mba.ord.res")?;
+    mark(res);
+    // Replaces the original `icmp` instruction, so net added is `added`.
+    unsafe {
+        llvm_sys::core::LLVMReplaceAllUsesWith(inst.as_value_ref(), res.as_value_ref());
     }
     inst.erase_from_basic_block();
     Ok(Some(added))
@@ -1207,12 +1461,13 @@ mod tests {
         util::set_native_test_target(&module);
         let stats = transform(&context, &mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
         assert_eq!(stats.icmp_cubic_encoded, 2);
+        assert_eq!(stats.icmp_ordered_encoded, 1);
         let text = module.print_to_string().to_string();
         assert!(
             !text.contains("2083629541"),
             "literal comparison target 0x7c31a9e5 should be folded into P(target): {text}"
         );
-        assert!(text.contains("icmp ult i32 %x, 999"));
+        assert!(!text.contains("icmp ult i32 %x, 999"));
         assert!(text.contains("icmp eq i32 %u, 12345"));
 
         let engine = module

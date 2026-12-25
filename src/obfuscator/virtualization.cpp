@@ -13453,11 +13453,46 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         } else {
           Cond = B.CreateICmp(Cmp->getPredicate(), V0, V1, "vm.lbr.cmp");
         }
-        Next = SelectPC(Cond, Field(5), Field(6));
+        Value *TruePC = Field(5);
+        Value *FalsePC = Field(6);
+        if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy() &&
+            DualCheckBranchCount < 12) {
+          Value *Next1 = SelectPC(Cond, TruePC, FalsePC);
+          Value *LhsChk = MaskBarrier(V0, "vm.lbr.chk.l");
+          Value *RhsChk = MaskBarrier(V1, "vm.lbr.chk.r");
+          Value *CondCheck =
+              B.CreateICmp(Cmp->getPredicate(), LhsChk, RhsChk, "vm.lbr.chk.c");
+          Value *Next2 = SelectPC(CondCheck, MaskBarrier(TruePC, "vm.lbr.tp"),
+                                  MaskBarrier(FalsePC, "vm.lbr.fp"));
+          Value *FlipDelta = MaskBarrier(
+              B.CreateXor(Next1, Next2, "vm.lbr.dx"), "vm.lbr.dxb");
+          uint32_t FlipMul32 =
+              static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+          uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+          Next = B.CreateXor(
+              Next1,
+              B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.lbr.sc"),
+              "vm.lbr.next");
+          if (UseRegMask && CurTagVal) {
+            CurTagVal = B.CreateXor(
+                CurTagVal,
+                B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.lbr.dz"),
+                            ConstantInt::get(I64, FlipTag64), "vm.lbr.tm"),
+                "vm.lbr.tag");
+          }
+          ++DualCheckBranchCount;
+          ++Out.DarkBoundBranches;
+        } else {
+          Next = SelectPC(Cond, TruePC, FalsePC);
+        }
       } else {
         Value *VL = EmitByteOffLoad(Field(1), Field(2));
         unsigned FoldVarOpIdx = 0;
         const ConstantInt *FoldCI = nullptr;
+        DarkProof LbrDarkProof;
+        Value *LbrLhs = nullptr;
+        Value *LbrRhs = nullptr;
+        bool LbrIsFoldConst = false;
         if (HasFoldedConstICmp(Cmp, FoldVarOpIdx, FoldCI)) {
           bool LeanMask =
               H.InLoop &&
@@ -13468,9 +13503,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *MaskState = LeanMask ? nullptr : InitDynMaskState();
           Value *M0 = LeanMask ? TruncOrSame(CurStepVal, H.Ty, "vm.lbr.m0")
                                : NextDynMask(MaskState, H.Ty);
+          LbrIsFoldConst = true;
+          LbrLhs = VL;
           Cond = EmitFoldedConstICmp(
               Cmp, {B.CreateXor(VL, M0, "vm.lbr.l"), M0, false}, FoldCI,
-              DivSeed, H.InLoop);
+              DivSeed, H.InLoop,
+              UseThreadedDispatch ? &LbrDarkProof : nullptr);
         } else if (IsAffEqCmp(Cmp)) {
           auto [OX, OB] = ReadAff(H.Ty, Field(3));
           bool LeanMask = H.InLoop && !H.CheckIntegrity &&
@@ -13480,6 +13518,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                : NextDynMask(MaskState, H.Ty);
           MaskedVal LMV{B.CreateXor(VL, M0, "vm.lbr.l"), M0, false};
           MaskedVal OMV{OX, OB, false};
+          Value *OtherPlain = B.CreateXor(OX, OB, "vm.lbr.op");
+          LbrLhs = H.Forward == 0 ? VL : OtherPlain;
+          LbrRhs = H.Forward == 0 ? OtherPlain : VL;
           Value *TD32 = (H.CheckIntegrity && UseRegMask)
                             ? FoldDelta(EmitTagDelta(), I32)
                             : nullptr;
@@ -13490,13 +13531,89 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *Other = ReadReg(H.Ty, Field(3));
           Value *LHS = H.Forward == 0 ? VL : Other;
           Value *RHS = H.Forward == 0 ? Other : VL;
+          LbrLhs = LHS;
+          LbrRhs = RHS;
           Cond = H.CubicICmp
                      ? emitCubicEqICmp(B, Cmp->getPredicate(), LHS, RHS,
                                        DivSeed, P.EnableOpaqueDispatch)
                      : B.CreateICmp(Cmp->getPredicate(), LHS, RHS,
                                     "vm.lbr.cmp");
         }
-        Next = SelectPC(Cond, Field(4), Field(5));
+        Value *TruePC = Field(4);
+        Value *FalsePC = Field(5);
+        if (UseThreadedDispatch && LbrDarkProof.Delta64) {
+          Value *DarkDelta32 =
+              B.CreateTrunc(LbrDarkProof.Delta64, I32, "vm.lbr.dk32");
+          Value *BoundTruePC =
+              LbrDarkProof.MatchIsTrue
+                  ? B.CreateXor(TruePC, DarkDelta32, "vm.lbr.dkt")
+                  : TruePC;
+          Value *BoundFalsePC =
+              !LbrDarkProof.MatchIsTrue
+                  ? B.CreateXor(FalsePC, DarkDelta32, "vm.lbr.dkf")
+                  : FalsePC;
+          Next = SelectPC(Cond, BoundTruePC, BoundFalsePC);
+          if (UseRegMask && CurTagVal) {
+            Value *MatchCond = LbrDarkProof.MatchIsTrue
+                                   ? Cond
+                                   : B.CreateNot(Cond, "vm.lbr.dknm");
+            Value *MatchMask64 = B.CreateSub(
+                ConstantInt::get(I64, 0),
+                B.CreateZExt(MatchCond, I64, "vm.lbr.dkmz"), "vm.lbr.dkmm");
+            CurTagVal = B.CreateXor(
+                CurTagVal,
+                B.CreateAnd(MatchMask64, LbrDarkProof.Delta64, "vm.lbr.dktm"),
+                "vm.lbr.dktag");
+          }
+          ++Out.DarkBoundBranches;
+        } else if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy() &&
+                   DualCheckBranchCount < 12 && LbrLhs) {
+          Value *Next1 = SelectPC(Cond, TruePC, FalsePC);
+          Value *CondCheck = nullptr;
+          if (LbrIsFoldConst && FoldCI) {
+            Value *VarChk = MaskBarrier(LbrLhs, "vm.lbr.chk.v");
+            Value *ConstChk = MaskBarrier(
+                ConstantInt::get(FoldCI->getType(), FoldCI->getZExtValue()),
+                "vm.lbr.chk.c");
+            CondCheck =
+                FoldVarOpIdx == 0
+                    ? B.CreateICmp(Cmp->getPredicate(), VarChk, ConstChk,
+                                   "vm.lbr.chk.cmp")
+                    : B.CreateICmp(Cmp->getPredicate(), ConstChk, VarChk,
+                                   "vm.lbr.chk.cmp");
+          } else if (LbrRhs) {
+            Value *LhsChk = MaskBarrier(LbrLhs, "vm.lbr.chk.l");
+            Value *RhsChk = MaskBarrier(LbrRhs, "vm.lbr.chk.r");
+            CondCheck = B.CreateICmp(Cmp->getPredicate(), LhsChk, RhsChk,
+                                     "vm.lbr.chk.cmp");
+          }
+          if (CondCheck) {
+            Value *Next2 = SelectPC(CondCheck, MaskBarrier(TruePC, "vm.lbr.tp"),
+                                    MaskBarrier(FalsePC, "vm.lbr.fp"));
+            Value *FlipDelta = MaskBarrier(
+                B.CreateXor(Next1, Next2, "vm.lbr.dx"), "vm.lbr.dxb");
+            uint32_t FlipMul32 =
+                static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+            uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+            Next = B.CreateXor(
+                Next1,
+                B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.lbr.sc"),
+                "vm.lbr.next");
+            if (UseRegMask && CurTagVal) {
+              CurTagVal = B.CreateXor(
+                  CurTagVal,
+                  B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.lbr.dz"),
+                              ConstantInt::get(I64, FlipTag64), "vm.lbr.tm"),
+                  "vm.lbr.tag");
+            }
+            ++DualCheckBranchCount;
+            ++Out.DarkBoundBranches;
+          } else {
+            Next = Next1;
+          }
+        } else {
+          Next = SelectPC(Cond, TruePC, FalsePC);
+        }
       }
       break;
     }
