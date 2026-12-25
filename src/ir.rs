@@ -1328,12 +1328,24 @@ fn apply_single_layer_pipeline(
             .context("Constant blinding failed")?;
     }
     drop(_hot_loop_guard);
+    strip_temporary_flatten_acyclic(&obfuscator.module);
     if passes.opaque_symbols {
         obfuscator
             .apply_opaque_symbols()
             .context("Opaque symbol naming failed")?;
     }
     Ok(())
+}
+
+fn strip_temporary_flatten_acyclic(module: &inkwell::module::Module<'_>) {
+    let mut cur = module.get_first_function();
+    while let Some(f) = cur {
+        f.remove_string_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            "lyra.flatten.acyclic",
+        );
+        cur = f.get_next_function();
+    }
 }
 
 fn live_defined_functions(module: &inkwell::module::Module<'_>) -> HashSet<LLVMValueRef> {
@@ -2040,6 +2052,7 @@ fn apply_layered_pipeline(
     drop(_cb_annotated_guard);
 
     drop(_hot_loop_guard);
+    strip_temporary_flatten_acyclic(&obfuscator.module);
 
     // 20. Opaque symbols (runs once at the very end across all selected layers
     //     plus Lyra-synthesized runtime helpers so `__lyra_*` names never leak).

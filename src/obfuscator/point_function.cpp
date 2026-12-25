@@ -2673,10 +2673,14 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       return tracesToSel(V);
     };
 
+    // If `--control-flow-flatten` flattened an originally loop-free function,
+    // the only loop in `LI` is the synthetic flattening dispatcher loop, so
+    // each original user block still executes at most once per call.
+    const bool FlattenedAcyclic = F.hasFnAttribute("lyra.flatten.acyclic");
     for (BasicBlock &BB : F) {
       // Keep RSA-512 checks and dynamic equality hardening out of loops to
       // preserve bounded O(1) cost per call.
-      if (LI.getLoopFor(&BB) != nullptr)
+      if (!FlattenedAcyclic && LI.getLoopFor(&BB) != nullptr)
         continue;
       if (HasWinEH && !WinEntryBlocks.contains(&BB))
         continue;

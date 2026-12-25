@@ -4959,4 +4959,94 @@ f1:
             }
         }
     }
+
+    #[test]
+    fn tier76_flattened_source_switch_secrets_receive_rsa_point_function() {
+        let ir = r#"
+            define i64 @flattened_switch_dispatch(i64 noundef %id, i64 noundef %x) noinline nounwind {
+            entry:
+              %flag = icmp ne i64 %x, 0
+              br i1 %flag, label %dispatch, label %early
+            early:
+              %e = xor i64 %x, 7
+              ret i64 %e
+            dispatch:
+              switch i64 %id, label %def [
+                i64 6669332620772628197, label %arm0
+                i64 3352007783028583705, label %arm1
+              ]
+            arm0:
+              %r0 = add i64 %x, 111
+              br label %done
+            arm1:
+              %r1 = add i64 %x, 222
+              br label %done
+            def:
+              %rd = add i64 %x, 333
+              br label %done
+            done:
+              %res = phi i64 [ %r0, %arm0 ], [ %r1, %arm1 ], [ %rd, %def ]
+              ret i64 %res
+            }
+        "#;
+        let context = Context::create();
+        let plain_mod = parse(&context, ir);
+        util::set_native_test_target(&plain_mod);
+        let plain_eng = plain_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        // Flatten first so the source switch becomes `lyra.flatten.match` icmp + dispatcher switch.
+        let mut flat_rng = StdRng::seed_from_u64(42);
+        let flat_st = crate::obfuscator::control_flow_flatten::apply(&context, &mut obf)
+            .unwrap_or_else(|e| panic!("flatten failed: {e}"));
+        let _ = (&mut flat_rng, flat_st);
+        let after_flat = obf.print_to_string().to_string();
+        assert!(
+            after_flat.contains("lyra.flatten.match"),
+            "expected flattened source-switch comparisons:\n{after_flat}"
+        );
+        assert!(
+            !after_flat.contains(
+                "lyra.flatten.match = icmp eq i64 %id, 6669332620772628197, !lyra.synthetic_icmp"
+            ),
+            "flattened source-switch match must not be marked synthetic:\n{after_flat}"
+        );
+
+        let icmp_st = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(
+            icmp_st.sites_transformed, 2,
+            "expected both flattened source-switch magic constants to receive RSA-512 point functions"
+        );
+        let after_pf = obf.print_to_string().to_string();
+        assert!(
+            !after_pf.contains("6669332620772628197") && !after_pf.contains("3352007783028583705"),
+            "plaintext magic switch constants must not remain after --constant-blind-icmp:\n{after_pf}"
+        );
+        obf.verify().unwrap();
+
+        let obf_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type FnTy = unsafe extern "C" fn(i64, i64) -> i64;
+            let p_fn = plain_eng
+                .get_function::<FnTy>("flattened_switch_dispatch")
+                .unwrap();
+            let o_fn = obf_eng
+                .get_function::<FnTy>("flattened_switch_dispatch")
+                .unwrap();
+            for &(id, x) in &[
+                (6669332620772628197i64, 5i64),
+                (3352007783028583705, 5),
+                (6669332620772628196, 5),
+                (0, 5),
+                (6669332620772628197, 0),
+            ] {
+                assert_eq!(o_fn.call(id, x), p_fn.call(id, x), "id={id} x={x}");
+            }
+        }
+    }
 }

@@ -343,7 +343,7 @@ jobs:
 
   required:
     name: CI required
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [policy, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
