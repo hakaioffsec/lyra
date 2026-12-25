@@ -1551,4 +1551,133 @@ mod tests {
             assert_eq!(f.call(100, false), 100 ^ 29);
         }
     }
+
+    #[test]
+    fn tier83_keyed_flattening_nonlinear_ks_and_condition_coupled_key_lower_all_targets() {
+        let ir = r#"
+            define i32 @keyed_policy(i32 noundef %x, i32 noundef %y) {
+            entry:
+              %c1 = icmp sgt i32 %x, 10
+              br i1 %c1, label %a, label %b
+            a:
+              %c2 = icmp slt i32 %y, 5
+              br i1 %c2, label %c, label %d
+            b:
+              %v1 = xor i32 %x, %y
+              br label %exit
+            c:
+              %v2 = add i32 %x, %y
+              br label %exit
+            d:
+              %v3 = sub i32 %x, %y
+              br label %exit
+            exit:
+              %r = phi i32 [ %v1, %b ], [ %v2, %c ], [ %v3, %d ]
+              ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        for seed in [0u64, 1, 42] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let stats = transform_with_all_options(
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                true,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert_eq!(stats.keyed_functions, 1);
+            assert!(stats.keyed_transitions >= 5);
+            let text = module.print_to_string().to_string();
+            assert!(
+                text.contains("lyra.flatten.ks.sq"),
+                "missing KS square:\n{text}"
+            );
+            assert!(
+                text.contains("lyra.flatten.k.opaque"),
+                "missing cond-coupled key barrier:\n{text}"
+            );
+            assert!(
+                text.contains("@llvm.trap"),
+                "missing trap in lyra.flatten.invalid:\n{text}"
+            );
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("keyed_policy")
+                    .unwrap()
+            };
+            for (x, y) in [(11i32, 4i32), (11, 5), (10, 4), (-5, 9), (100, -3)] {
+                let expected = if x > 10 {
+                    if y < 5 {
+                        x.wrapping_add(y)
+                    } else {
+                        x.wrapping_sub(y)
+                    }
+                } else {
+                    x ^ y
+                };
+                assert_eq!(unsafe { f.call(x, y) }, expected);
+            }
+        }
+        util::init_llvm_test_targets();
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "x86-64",
+                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "apple-m1",
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "x86-64",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mut module = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            module.set_triple(&triple);
+            module.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            transform_with_all_options(
+                &mut module,
+                &mut StdRng::seed_from_u64(42),
+                true,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            module.verify().unwrap();
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
+    }
 }

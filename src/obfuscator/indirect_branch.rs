@@ -72,7 +72,7 @@ use rand::{seq::SliceRandom, RngExt};
 use std::collections::HashMap;
 
 use crate::obfuscator::coverage::{self, Counts};
-use crate::obfuscator::integer_decoder::{self, AffineU32, Decoder, Exclusions};
+use crate::obfuscator::integer_decoder::{self, Decoder, Exclusions, TFunctionU32};
 use crate::obfuscator::seed;
 use crate::obfuscator::util::{should_skip_function_allowing_eh, windows_eh_entry_blocks};
 
@@ -319,7 +319,7 @@ fn transform_function<'ctx>(
     let can_barrier = integer_decoder::supported_target(module)
         && exclusions.reason_allowing_eh(*function).is_none();
 
-    let decoy_bb = if can_barrier && !uncond_brs.is_empty() {
+    let decoy_bb = if can_barrier && (!uncond_brs.is_empty() || !cond_brs.is_empty()) {
         let bb = context.append_basic_block(*function, "ib_decoy");
         let trap_builder = context.create_builder();
         trap_builder.position_at_end(bb);
@@ -389,6 +389,7 @@ fn transform_function<'ctx>(
     table_gv.set_constant(true);
 
     let ib_kind = context.get_kind_id(MARKER);
+    let synth_icmp_kind = context.get_kind_id("lyra.synthetic_icmp");
     let ib_md = context.metadata_node(&[]);
     let mark_ib = |val: IntValue<'ctx>| {
         if let Some(inst) = val.as_instruction() {
@@ -511,16 +512,84 @@ fn transform_function<'ctx>(
         delete_instruction(old_term);
 
         builder.position_at_end(parent_bb);
-        let idx_val = if let Some(dec) = decoder.as_mut() {
-            let affine = AffineU32::random(rng);
-            let t_enc = i32_ty.const_int(u64::from(affine.encode(t_idx)), false);
-            let f_enc = i32_ty.const_int(u64::from(affine.encode(f_idx)), false);
+        let (idx_val, include_decoy) = if let (Some(dec), Some(decoy)) =
+            (decoder.as_mut(), decoy_bb)
+        {
+            let decoy_idx = idx_of[&bb_key(decoy)];
+            let tf = TFunctionU32::random(rng);
+            let t_raw = tf.encode(t_idx);
+            let f_raw = tf.encode(f_idx);
+            // Pick distinct nonzero salts so flipping either the `select`
+            // (`ib_sel`) or the arithmetic unmask path produces a guaranteed
+            // out-of-bounds decoded index that traps via `ib_decoy`.
+            let (salt_t, salt_f) = loop {
+                let st = rng.random::<u32>() | 1;
+                let sf = rng.random::<u32>() | 1;
+                if st == sf {
+                    continue;
+                }
+                if tf.decode(t_raw ^ st ^ sf) >= n_blocks && tf.decode(f_raw ^ sf ^ st) >= n_blocks
+                {
+                    break (st, sf);
+                }
+            };
+            let t_enc = i32_ty.const_int(u64::from(t_raw ^ salt_t), false);
+            let f_enc = i32_ty.const_int(u64::from(f_raw ^ salt_f), false);
             let selected = builder
                 .build_select(cond_iv, t_enc, f_enc, "ib_sel")
                 .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
                 .into_int_value();
             mark_ib(selected);
-            dec.emit_affine_u32_decode_at(&builder, selected, affine)?
+
+            // Independent arithmetic condition unmask across a register barrier
+            // so LLVM cannot CSE/merge it with `ib_sel`.
+            let cond_ext = builder
+                .build_int_z_extend(cond_iv, i32_ty, "ib_cext")
+                .map_err(|e| anyhow::anyhow!("build_int_z_extend: {e:?}"))?;
+            mark_ib(cond_ext);
+            let salt_diff = i32_ty.const_int(u64::from(salt_t.wrapping_sub(salt_f)), false);
+            let scaled = builder
+                .build_int_mul(cond_ext, salt_diff, "ib_cscale")
+                .map_err(|e| anyhow::anyhow!("build_int_mul: {e:?}"))?;
+            mark_ib(scaled);
+            let unmask_raw = builder
+                .build_int_add(
+                    scaled,
+                    i32_ty.const_int(u64::from(salt_f), false),
+                    "ib_cmask",
+                )
+                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+            mark_ib(unmask_raw);
+            let unmask = dec.emit_barrier_at(&builder, unmask_raw)?;
+            let encoded = builder
+                .build_xor(selected, unmask, "ib_enc")
+                .map_err(|e| anyhow::anyhow!("build_xor: {e:?}"))?;
+            mark_ib(encoded);
+
+            let decoded = dec.emit_tfunc_u32_decode_at(&builder, encoded, tf)?;
+            let is_oob = builder
+                .build_int_compare(
+                    IntPredicate::UGE,
+                    decoded,
+                    i32_ty.const_int(u64::from(n_blocks), false),
+                    "ib_oob",
+                )
+                .map_err(|e| anyhow::anyhow!("build_int_compare: {e:?}"))?;
+            mark_ib(is_oob);
+            if let Some(inst) = is_oob.as_instruction() {
+                let _ = inst.set_metadata(ib_md, synth_icmp_kind);
+            }
+            let safe_idx = builder
+                .build_select(
+                    is_oob,
+                    i32_ty.const_int(u64::from(decoy_idx), false),
+                    decoded,
+                    "ib_safe",
+                )
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+                .into_int_value();
+            mark_ib(safe_idx);
+            (safe_idx, true)
         } else {
             let offset = (rng.random::<u32>() % 200).wrapping_add(1);
             let t_biased = i32_ty.const_int(t_idx.wrapping_sub(offset) as u64, false);
@@ -535,16 +604,22 @@ fn transform_function<'ctx>(
                 .build_int_add(selected, offset_val, "ib_idx")
                 .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
             mark_ib(idx);
-            idx
+            (idx, false)
         };
 
         let gep = build_table_gep(&builder, table_ty, table_gv.as_pointer_value(), idx_val)?;
         let addr = builder
             .build_load(ptr_ty, gep, "ib_addr")
             .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
-        builder
-            .build_indirect_branch(addr, &[true_dest, false_dest])
-            .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+        if let (true, Some(decoy)) = (include_decoy, decoy_bb) {
+            builder
+                .build_indirect_branch(addr, &[true_dest, false_dest, decoy])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+        } else {
+            builder
+                .build_indirect_branch(addr, &[true_dest, false_dest])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+        }
         stats.cond += 1;
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
@@ -1305,5 +1380,149 @@ mod tests {
             !text.contains("mul i32"),
             "uncond br should use 2-op xor decode:\n{text}"
         );
+    }
+
+    #[test]
+    fn tier83_tfunction_conditional_indirect_branch_guards_and_lowers_all_targets() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..8 {
+            let tf = TFunctionU32::random(&mut rng);
+            for slot in [0u32, 1, 2, 7, 15, 31, 63, 255, 0x1234_5678, u32::MAX] {
+                let enc = tf.encode(slot);
+                assert_eq!(tf.decode(enc), slot);
+            }
+        }
+        let ir = r#"
+            define i32 @cond_guard(i32 noundef %x, i32 noundef %y) {
+            entry:
+              %c = icmp sgt i32 %x, %y
+              br i1 %c, label %hi, label %lo
+            hi:
+              %a = add i32 %x, 11
+              br label %done
+            lo:
+              %b = sub i32 %y, 7
+              br label %done
+            done:
+              %r = phi i32 [ %a, %hi ], [ %b, %lo ]
+              ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        for seed in [0u64, 1, 42] {
+            let mut bytes = ir.as_bytes().to_vec();
+            bytes.push(0);
+            let mut module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes,
+                    "t83-ib-cond",
+                ))
+                .unwrap();
+            crate::obfuscator::util::set_native_test_target(&module);
+            let func = module.get_function("cond_guard").unwrap();
+            let stats = transform_function(
+                &context,
+                &mut module,
+                &func,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((stats.uncond, stats.cond), (2, 1));
+            module.verify().unwrap();
+            let text = module.print_to_string().to_string();
+            assert!(text.contains("idx_sq"), "missing TFunction square:\n{text}");
+            assert!(text.contains("idx_mix"), "missing TFunction OR:\n{text}");
+            assert!(
+                text.contains("ib_oob"),
+                "missing anti-concolic OOB check:\n{text}"
+            );
+            assert!(
+                text.contains("ib_safe"),
+                "missing anti-concolic decoy select:\n{text}"
+            );
+            assert!(
+                text.contains("ib_decoy"),
+                "missing trap decoy block:\n{text}"
+            );
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("cond_guard")
+                    .unwrap()
+            };
+            for (x, y) in [(10, 3), (3, 10), (0, 0), (-5, -10), (i32::MIN, i32::MAX)] {
+                let expected = if x > y {
+                    x.wrapping_add(11)
+                } else {
+                    y.wrapping_sub(7)
+                };
+                assert_eq!(unsafe { f.call(x, y) }, expected);
+            }
+        }
+        crate::obfuscator::util::init_llvm_test_targets();
+        for (triple_str, cpu, dl) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "x86-64",
+                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "apple-m1",
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "x86-64",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "generic",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let mut bytes = ir.as_bytes().to_vec();
+            bytes.push(0);
+            let mut module = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes,
+                    "t83-ib-obj",
+                ))
+                .unwrap();
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            module.set_triple(&triple);
+            module.set_data_layout(&inkwell::targets::TargetData::create(dl).get_data_layout());
+            let func = module.get_function("cond_guard").unwrap();
+            transform_function(
+                &context,
+                &mut module,
+                &func,
+                &mut StdRng::seed_from_u64(42),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            module.verify().unwrap();
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    cpu,
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&module, inkwell::targets::FileType::Object)
+                .unwrap();
+            assert!(!obj.as_slice().is_empty());
+        }
     }
 }

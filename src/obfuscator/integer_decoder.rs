@@ -23,42 +23,44 @@ use std::ffi::CStr;
 
 use super::util;
 
-pub(super) fn mod_inv_u32(a: u32) -> u32 {
-    debug_assert!(a & 1 == 1, "mod_inv_u32 requires an odd multiplier");
-    let mut x = 1u32;
-    for _ in 0..5 {
-        x = x.wrapping_mul(2u32.wrapping_sub(a.wrapping_mul(x)));
-    }
-    debug_assert_eq!(a.wrapping_mul(x), 1);
-    x
-}
-
+/// Full-word Klimov–Shamir nonlinear T-function permutation on `u32`:
+///
+///   `decode(u) = (u + (u * u | c)) mod 2^32`  (for any odd `c`).
+///
+/// Because bit `k` of `u^2` depends strictly on bits `0..k-1` of `u` for `k >= 1`
+/// and bit `0` of `u^2 | c` is fixed to `1` when `c` is odd, `decode` is a
+/// guaranteed bijection on `Z / 2^32 Z` mixing modular squaring, bitwise OR, and
+/// carry-propagating addition across all 32 bits in 4 IR instructions (including
+/// the tied-register `=r,0` barrier).
 #[derive(Clone, Copy)]
-pub(super) struct AffineU32 {
-    pub mul: u32,
-    pub mul_inv: u32,
-    pub bias: u32,
-    pub mask: u32,
+pub(super) struct TFunctionU32 {
+    pub c: u32,
 }
 
-impl AffineU32 {
+impl TFunctionU32 {
     pub(super) fn random(rng: &mut impl RngExt) -> Self {
-        let mut mul = rng.random::<u32>() | 1;
-        if mul == 1 {
-            mul = 3;
+        let mut c = rng.random::<u32>() | 1;
+        if c == 1 || c == u32::MAX {
+            c = 0x9e37_79b9;
         }
-        let bias = rng.random::<u32>() | 1;
-        let mask = rng.random::<u32>() | 1;
-        Self {
-            mul,
-            mul_inv: mod_inv_u32(mul),
-            bias,
-            mask,
-        }
+        Self { c }
     }
 
-    pub(super) fn encode(self, slot: u32) -> u32 {
-        slot.wrapping_mul(self.mul).wrapping_add(self.bias) ^ self.mask
+    #[inline]
+    pub(super) fn decode(self, u: u32) -> u32 {
+        u.wrapping_add(u.wrapping_mul(u) | self.c)
+    }
+
+    pub(super) fn encode(self, target: u32) -> u32 {
+        let mut u = 0u32;
+        for k in 0..32u32 {
+            let out = self.decode(u);
+            if ((out ^ target) >> k) & 1 != 0 {
+                u |= 1u32 << k;
+            }
+        }
+        debug_assert_eq!(self.decode(u), target);
+        u
     }
 }
 
@@ -535,39 +537,29 @@ impl<'ctx> Decoder<'ctx> {
         Ok(decoded)
     }
 
-    pub(super) fn emit_affine_u32_decode_at(
+    /// 4-instruction full-word nonlinear Klimov–Shamir T-function decode at the
+    /// current builder position (`barrier`, `mul u, u`, `or sq, C`, `add u, mix`).
+    pub(super) fn emit_tfunc_u32_decode_at(
         &mut self,
         builder: &Builder<'ctx>,
         encoded: IntValue<'ctx>,
-        affine: AffineU32,
+        tf: TFunctionU32,
     ) -> Result<IntValue<'ctx>> {
         let ty = encoded.get_type();
         anyhow::ensure!(
             ty.get_bit_width() == 32,
-            "emit_affine_u32_decode_at requires i32"
+            "emit_tfunc_u32_decode_at requires i32"
         );
         let opaque = self.emit_barrier_at(builder, encoded)?;
-        let unmasked = builder.build_xor(
-            opaque,
-            ty.const_int(u64::from(affine.mask), false),
-            "idx_unmask",
-        )?;
-        if let Some(inst) = unmasked.as_instruction_value() {
+        let sq = builder.build_int_mul(opaque, opaque, "idx_sq")?;
+        if let Some(inst) = sq.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }
-        let unbiased = builder.build_int_sub(
-            unmasked,
-            ty.const_int(u64::from(affine.bias), false),
-            "idx_unbias",
-        )?;
-        if let Some(inst) = unbiased.as_instruction_value() {
+        let mix = builder.build_or(sq, ty.const_int(u64::from(tf.c), false), "idx_mix")?;
+        if let Some(inst) = mix.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }
-        let decoded = builder.build_int_mul(
-            unbiased,
-            ty.const_int(u64::from(affine.mul_inv), false),
-            self.decode_name,
-        )?;
+        let decoded = builder.build_int_add(opaque, mix, self.decode_name)?;
         if let Some(inst) = decoded.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }
