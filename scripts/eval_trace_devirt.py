@@ -109,7 +109,7 @@ TARGET_SPECS: list[dict[str, Any]] = [
             0x2545_F491_4F6C_DD1D,
             0x1405_7B7E_F767_814F,
         ],
-        "valid_alt_check": None,
+        "valid_alt_check": "state_crc",
     },
     {
         "name": "td_auth_gate",
@@ -141,7 +141,7 @@ TARGET_SPECS: list[dict[str, Any]] = [
             0x510E_527F_ADE6_82D1,
             0x9B05_688C_2B3E_6C1F,
         ],
-        "valid_alt_check": None,
+        "valid_alt_check": "dense_dispatch",
     },
 ]
 
@@ -2202,6 +2202,8 @@ def probe_handler_synthesis(
     low_arity_pure = 0
     synthesized = 0
     simba_4pt_recovered = 0
+    max_handler_ast_depth = 0
+    handlers_gt_depth6 = 0
     synth_ops: collections.Counter[str] = collections.Counter()
 
     rng_state = 0x9E37_79B9_7F4A_7C15
@@ -2258,6 +2260,19 @@ def probe_handler_synthesis(
                 break
         if out_id is None:
             continue
+        # VMPredator-style handler AST-depth metric (cutoff at depth > 6).
+        depth_memo: dict[int, int] = {}
+        for nid in sorted(nodes):
+            op, _w, args, _cv, _st = g.nodes[nid]
+            if op in ("arg", "const") or not args:
+                depth_memo[nid] = 0
+            else:
+                depth_memo[nid] = 1 + max((depth_memo.get(a, 0) for a in args), default=0)
+        h_depth = depth_memo.get(out_id, 0)
+        if h_depth > max_handler_ast_depth:
+            max_handler_ast_depth = h_depth
+        if h_depth > 6:
+            handlers_gt_depth6 += 1
         low_arity_pure += 1
         live_list = sorted(live_in)
 
@@ -2386,6 +2401,8 @@ def probe_handler_synthesis(
         "low_arity_pure_handlers": low_arity_pure,
         "synthesized_handlers": synthesized,
         "simba_4pt_handlers": simba_4pt_recovered,
+        "max_handler_ast_depth": max_handler_ast_depth,
+        "handlers_gt_depth6": handlers_gt_depth6,
         "handler_synthesis_rate_pct": rate,
         "synthesized_templates": dict(synth_ops),
     }
@@ -2416,10 +2433,71 @@ def probe_branch_flip_resilience(
             break
 
     corrupted = 0
+    trapped_cnt = 0
+    silent_corrupt_cnt = 0
     clean_alt = 0
     auth_forgery_succeeded = False
     base_ret = base_res["ret"]
     step_cap = max(10_000, base_res["steps"] * 3)
+    def _rotl64(v: int, k: int) -> int:
+        v &= MASK64
+        return ((v << k) | (v >> (64 - k))) & MASK64
+
+    # Exact valid alternative-arm outputs for each benchmark target so silent
+    # non-crashing data-bound integrity corruption (`ret` scrambled) is
+    # distinguished accurately from clean concolic alternate-path execution.
+    forged_grant_val: int | None = None
+    valid_alt_set: set[int] = set()
+    check_kind = spec.get("valid_alt_check")
+    if check_kind == "auth_gate" and len(spec["args"]) >= 2:
+        tok_a, chal_a = spec["args"][0] & MASK64, spec["args"][1] & MASK64
+        p_a = (tok_a ^ 0x61C8864680B583EB) & MASK64
+        q_a = (chal_a * 0x94D049BB133111EB) & MASK64
+        p_a = (_rotl64((p_a + q_a) & MASK64, 17) ^ 0x517CC1B727220A95) & MASK64
+        q_a = (((p_a * 0xBF58476D1CE4E5B9) & MASK64) ^ (q_a >> 13)) & MASK64
+        p_a = (p_a ^ ((_rotl64(q_a, 29) + 0x9E3779B97F4A7C15) & MASK64)) & MASK64
+        forged_grant_val = 0x1000000000000000 | (p_a & 0x0FFFFFFFFFFFFFFF)
+    elif check_kind == "dense_dispatch" and len(spec["args"]) >= 2:
+        payload_a = spec["args"][1] & MASK64
+        acc0 = (((payload_a ^ 0x3C6EF372FE94F82B) & MASK64) * 0x9E3779B97F4A7C15) & MASK64
+        for arm in range(7):
+            if arm == 0:
+                a = _rotl64((acc0 + 0xA54FF53A5F1D36F1) & MASK64, 13)
+            elif arm == 1:
+                a = _rotl64(acc0 ^ 0x510E527FADE682D1, 17)
+            elif arm == 2:
+                a = (((acc0 * 0x9B05688C2B3E6C1F) & MASK64) ^ _rotl64(payload_a, 9)) & MASK64
+            elif arm == 3:
+                a = (_rotl64((acc0 + payload_a) & MASK64, 23) ^ 0xA54FF53A5F1D36F1) & MASK64
+            elif arm == 4:
+                a = (((acc0 ^ 0x510E527FADE682D1) + ((payload_a * 0x9B05688C2B3E6C1F) & MASK64)) & MASK64)
+            elif arm == 5:
+                a = ((_rotl64(acc0 ^ payload_a, 31) + 0x3C6EF372FE94F82B) & MASK64)
+            else:
+                a = ((acc0 ^ 0x510E527FADE682D1) ^ _rotl64(acc0, 7)) & MASK64
+            valid_alt_set.add((a ^ (a >> 29)) & MASK64)
+    elif check_kind == "state_crc" and len(spec["args"]) >= 2:
+        seed_a = spec["args"][0] & MASK64
+        acc0 = (seed_a ^ 0xD6E8FEB86659FD93) & MASK64
+        lane0 = ((seed_a >> 17) | 1) & MASK64
+        # Enumerate all clean branch-flip states for loop lengths 0..8 (1-flip on
+        # inner parity branch or loop exit branch).
+        states = [(acc0, lane0)]
+        valid_alt_set.add((acc0 ^ lane0) & MASK64)
+        for i in range(8):
+            next_states = []
+            for ac, ln in states:
+                sk = (((i * 0x9E3779B97F4A7C15) & MASK64) ^ ln) & MASK64
+                for take_odd in (True, False):
+                    if take_odd:
+                        nac = (_rotl64(ac ^ sk, 11) + 0x5851F42D4C957F2D) & MASK64
+                    else:
+                        nac = (((ac * 0x2545F4914F6CDD1D) & MASK64) ^ _rotl64(sk, 7)) & MASK64
+                    nln = (_rotl64((ln + nac) & MASK64, 5) ^ 0x14057B7EF767814F) & MASK64
+                    valid_alt_set.add((nac ^ nln) & MASK64)
+                    if len(next_states) < 256:
+                        next_states.append((nac, nln))
+            states = next_states
 
     for br in sites:
         if br["kind"] == "csel":
@@ -2443,19 +2521,22 @@ def probe_branch_flip_resilience(
             )
         if alt["trapped"]:
             corrupted += 1
+            trapped_cnt += 1
             continue
         ret = alt["ret"]
         check = spec.get("valid_alt_check")
         if check == "auth_gate":
-            # A clean branch flip that forges the valid proof tag (0x1000...)
-            # without solving for `token` is a critical concolic forgery!
-            if (ret >> 60) == 0x1:
+            # A clean branch flip that executes the grant arm and produces the
+            # exact forged proof (or valid deny tag) is a concolic forgery;
+            # silent data-bound corruption returns scrambled non-proof data.
+            if forged_grant_val is not None and ret == forged_grant_val:
                 auth_forgery_succeeded = True
                 clean_alt += 1
-            elif (ret >> 48) == 0xBAD0:
+            elif ret == base_ret or (ret >> 48) == 0xBAD0:
                 clean_alt += 1
             else:
                 corrupted += 1
+                silent_corrupt_cnt += 1
         elif check == "tier_policy":
             # Valid tier outputs for units=50 are 0, 50*1250, 50*1125, 50*1000,
             # 50*990 (optionally *85/100 or -500)
@@ -2467,17 +2548,27 @@ def probe_branch_flip_resilience(
                 clean_alt += 1
             else:
                 corrupted += 1
+                silent_corrupt_cnt += 1
+        elif check in ("dense_dispatch", "state_crc"):
+            if ret in valid_alt_set and ret != base_ret:
+                clean_alt += 1
+            else:
+                corrupted += 1
+                silent_corrupt_cnt += 1
         else:
             if ret != base_ret:
                 clean_alt += 1
             else:
                 corrupted += 1
+                silent_corrupt_cnt += 1
 
     tested = len(sites)
     resilience = round(100.0 * corrupted / tested, 1) if tested else 0.0
     out: dict[str, Any] = {
         "tainted_branches_tested": tested,
         "branch_flips_corrupted": corrupted,
+        "branch_flips_trapped": trapped_cnt,
+        "branch_flips_silent_corrupt": silent_corrupt_cnt,
         "branch_flips_clean_alt": clean_alt,
         "branch_flip_resilience_pct": resilience,
     }
@@ -2593,6 +2684,12 @@ def evaluate_profile(
     for spec in TARGET_SPECS:
         tname = spec["name"]
         fn_addr, fn_size = elf.symbols[tname]
+        fn_raw = bytes(elf.ro_bytes.get(fn_addr + off, 0) for off in range(fn_size))
+        trap_landmarks = sum(
+            1
+            for off in range(0, len(fn_raw) - 3, 4)
+            if (int.from_bytes(fn_raw[off : off + 4], "little") & 0xFFE0001F) == 0xD4200000
+        )
         tr = execute_and_trace(elf, fn_addr, spec["args"])
         if tr["trapped"]:
             raise RuntimeError(f"{profile_name}/{tname} trapped in Unicorn: {tr['trap_reason']}")
@@ -2709,6 +2806,7 @@ def evaluate_profile(
             # invocation-local masks/shares diverge immediately from entry).
             base_pcs = [e["pc"] for e in tr["trace"]]
             align_div_pcts: list[float] = []
+            vpc_state_div_pcts: list[float] = []
             for ai, a_args in enumerate(alt_list):
                 atr = execute_and_trace(elf, fn_addr, a_args)
                 if atr["trapped"]:
@@ -2738,6 +2836,20 @@ def evaluate_profile(
                             if r_b[ri] != r_a[ri]:
                                 diff_slots += 1
                     align_div_pcts.append(round(100.0 * diff_slots / max(1, tot_slots), 1))
+                    # Tier 92 Pushan check: compare live GP register states at
+                    # matching `br xN` indirect-branch transitions across inputs.
+                    br_diff = 0
+                    br_tot = 0
+                    for si in range(pfx_len):
+                        if (tr["trace"][si]["word"] & 0xFFFFFC1F) == 0xD61F0000:
+                            r_b = tr["trace"][si]["regs_before"]
+                            r_a = atr["trace"][si]["regs_before"]
+                            for ri in range(0, 20):
+                                br_tot += 1
+                                if r_b[ri] != r_a[ri]:
+                                    br_diff += 1
+                    if br_tot > 0:
+                        vpc_state_div_pcts.append(round(100.0 * br_diff / br_tot, 1))
                 alifted = lift_trace_to_vtil_ssa(
                     elf, atr["trace"], a_args, verify_every_step=False, symbolic_rodata_tables=True
                 )
@@ -2776,6 +2888,12 @@ def evaluate_profile(
                 )
                 if align_div_pcts
                 else 0.0,
+                "vpc_dynamic_across_inputs": bool(vpc_state_div_pcts and max(vpc_state_div_pcts) > 0.0),
+                "vpc_state_div_pct": round(
+                    sum(vpc_state_div_pcts) / len(vpc_state_div_pcts), 1
+                )
+                if vpc_state_div_pcts
+                else 0.0,
                 "diff_min_post_opt": diff_min_opt,
             }
 
@@ -2786,6 +2904,7 @@ def evaluate_profile(
         targets_out[tname] = {
             "ret": tr["ret"],
             "fn_bytes": fn_size,
+            "trap_landmarks": trap_landmarks,
             "raw_trace_insns": raw_insns,
             "unique_pcs": unique_pcs,
             "indirect_br_execs": br_total,
