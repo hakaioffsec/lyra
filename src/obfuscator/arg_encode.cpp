@@ -575,6 +575,32 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
 
   std::vector<Plan> Plans;
   uint64_t PlannedCalls = 0;
+  DenseMap<const Function *, unsigned> CallerAddedEst;
+  auto IsCffSizedCaller = [](const Function &Caller) -> bool {
+    unsigned BBs = 0;
+    unsigned Insns = 0;
+    bool HasBranchOrSwitch = false;
+    for (const BasicBlock &BB : Caller) {
+      ++BBs;
+      for (const Instruction &I : BB) {
+        if (!I.isDebugOrPseudoInst())
+          ++Insns;
+      }
+      if (isa<CondBrInst>(BB.getTerminator()) ||
+          isa<SwitchInst>(BB.getTerminator())) {
+        HasBranchOrSwitch = true;
+      }
+    }
+    return BBs >= 4 && BBs <= 32 && Insns <= 256 && HasBranchOrSwitch;
+  };
+  auto CountInsns = [](const Function &Fn) -> unsigned {
+    unsigned N = 0;
+    for (const BasicBlock &BB : Fn)
+      for (const Instruction &I : BB)
+        if (!I.isDebugOrPseudoInst())
+          ++N;
+    return N;
+  };
 
   for (Function &F : *M) {
     if (F.isDeclaration())
@@ -721,6 +747,35 @@ extern "C" int32_t lyra_arg_encode_module(LLVMModuleRef ModuleRef,
       ++Stats->skipped[ModuleBudget];
       continue;
     }
+
+    // Preserve downstream control-flow-flatten 256-instruction eligibility on
+    // compact multi-block callers (especially under whole-program LTO where
+    // cross-TU internalization exposes many additional direct callees).
+    unsigned Slots = static_cast<unsigned>(EligibleParams.size()) +
+                     (EncodeRet ? 1u : 0u) + (HasPack ? 1u : 0u);
+    unsigned EstPerCall = 28u * Slots + 16u;
+    DenseMap<const Function *, unsigned> ThisCallerCalls;
+    for (CallBase *CB : Calls)
+      ++ThisCallerCalls[CB->getFunction()];
+    bool WouldBlowCffCaller = false;
+    for (const auto &Entry : ThisCallerCalls) {
+      const Function *Caller = Entry.first;
+      if (IsCffSizedCaller(*Caller)) {
+        unsigned Projected =
+            CountInsns(*Caller) + CallerAddedEst.lookup(Caller) +
+            EstPerCall * Entry.second;
+        if (Projected > 216u) {
+          WouldBlowCffCaller = true;
+          break;
+        }
+      }
+    }
+    if (WouldBlowCffCaller) {
+      ++Stats->skipped[ModuleBudget];
+      continue;
+    }
+    for (const auto &Entry : ThisCallerCalls)
+      CallerAddedEst[Entry.first] += EstPerCall * Entry.second;
 
     Plan P;
     P.Fn = &F;

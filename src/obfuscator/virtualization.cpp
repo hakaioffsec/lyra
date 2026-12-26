@@ -5786,7 +5786,9 @@ struct Plan {
                 if (V > MaxV)
                   MaxV = V;
               }
-              if (MinV <= 16 && MaxV >= MinV && (MaxV - MinV + 1) <= 11)
+              // Use subtraction without `+ 1` so `MinV == 0 && MaxV == UINT64_MAX`
+              // (e.g. `switch i64` with `0` and `-1` cases) cannot wrap to 0.
+              if (MinV <= 16 && MaxV >= MinV && (MaxV - MinV) <= 10)
                 EmitDense = true;
             }
             if (EmitDense) {

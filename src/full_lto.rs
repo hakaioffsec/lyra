@@ -591,6 +591,8 @@ mod tests {
         let sdk = super::super::Sdk {
             driver: prefix.join("must-not-run"),
             llc: prefix.join("unused-llc"),
+            opt: prefix.join("unused-opt"),
+            llvm_nm: prefix.join("unused-llvm-nm"),
             prefix: prefix.clone(),
             receipt,
         };
