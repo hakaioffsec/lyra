@@ -505,8 +505,8 @@ def main(argv: list[str] | None = None) -> int:
                 hard_failures.append(f"seed {seed_s} {label}: fixed 64B VM stride={d['vm_fixed_stride64_fns']}")
             if s16 > 0:
                 hard_failures.append(f"seed {seed_s} {label}: fixed << 16 KS shift={d['vm_fixed_ks_shl16_fns']}")
-            if label in ("vm_elf", "win_x64_coff", "win_arm64_coff") and traps > 0:
-                hard_failures.append(f"seed {seed_s} {label}: VM crash-oracle trap landmarks={d['vm_trap_landmark_fns']}")
+            if label in ("vm_elf", "non_vm_elf", "win_x64_coff", "win_arm64_coff") and traps > 0:
+                hard_failures.append(f"seed {seed_s} {label}: crash-oracle trap landmarks={d['vm_trap_landmark_fns']}")
 
     cs = rep["cross_seed"]
     print("\nCross-seed structural polymorphism:")

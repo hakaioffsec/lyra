@@ -27,6 +27,7 @@
 //! the expression; native retention and cost require measurement.
 
 use anyhow::{ensure, Result};
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
@@ -76,6 +77,7 @@ struct Stats {
     instructions_added: usize,
     degree2_encodes: usize,
     degree3_inverses: usize,
+    masked_dataflow_sites: usize,
     icmp_cubic_encoded: usize,
     icmp_ordered_encoded: usize,
     icmp_instructions_added: usize,
@@ -119,12 +121,13 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"masked_dataflow_sites\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
                 stats.functions,
                 stats.instructions_added + stats.icmp_instructions_added,
                 stats.icmp_instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
+                stats.masked_dataflow_sites,
                 stats.icmp_cubic_encoded,
                 stats.icmp_ordered_encoded,
             ),
@@ -192,8 +195,16 @@ fn transform<'ctx>(
         let mut ord_icmp_targets = collect_ordered_icmp_targets(context, &function);
         let targets = mba::collect_targets(context, &function, counts.as_deref_mut());
         let is_hot_callee = hot_callees.contains(&(function.as_value_ref() as usize));
+        let mul_const_targets = if is_hot_callee {
+            Vec::new()
+        } else {
+            collect_const_mul_targets(context, &function, counts.as_deref_mut())
+        };
         let hot_blocks = if is_hot_callee
-            || (targets.is_empty() && icmp_targets.is_empty() && ord_icmp_targets.is_empty())
+            || (targets.is_empty()
+                && mul_const_targets.is_empty()
+                && icmp_targets.is_empty()
+                && ord_icmp_targets.is_empty())
         {
             std::collections::HashSet::new()
         } else {
@@ -211,7 +222,7 @@ fn transform<'ctx>(
         let mut user_hi_const_hot = Vec::new();
         let mut pass_hi_const = Vec::new();
         let mut other = Vec::new();
-        for inst in targets {
+        for inst in targets.into_iter().chain(mul_const_targets) {
             let in_hot = is_hot_callee || super::advanced_mba::inst_in_hot_loop(inst, &hot_blocks);
             if integer_operands(inst).is_ok_and(|(lhs, rhs)| {
                 super::advanced_mba::has_high_entropy_const_operand(lhs, rhs)
@@ -225,7 +236,13 @@ fn transform<'ctx>(
                         pass_hi_const.push(inst);
                     }
                 } else if in_hot {
-                    user_hi_const_hot.push(inst);
+                    if inst.get_opcode() == InstructionOpcode::Mul {
+                        if let Some(counts) = counts.as_deref_mut() {
+                            counts.skip("hot_loop", 1);
+                        }
+                    } else {
+                        user_hi_const_hot.push(inst);
+                    }
                 } else {
                     user_hi_const_cold.push(inst);
                 }
@@ -245,40 +262,82 @@ fn transform<'ctx>(
         user_hi_const_cold.extend(pass_hi_const);
         user_hi_const_cold.extend(other);
         let targets = user_hi_const_cold;
+        let can_mask_barrier =
+            target_supports_barrier && barrier_exclusions.reason_allowing_eh(function).is_none();
+        let mut dyn_mask_cache: Option<Option<IntValue<'ctx>>> = None;
         let mut function_growth = 0;
         let mut rewritten = 0;
         for inst in targets {
-            let reason = if rewritten == MAX_REWRITES
-                || function_growth + RESERVATION > FUNCTION_GROWTH
-            {
-                Some("function_budget")
-            } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
-                > MODULE_GROWTH
-            {
-                Some("module_budget")
-            } else if inst.get_first_use().is_none() {
-                Some("dead_instruction")
-            } else {
-                let (lhs, rhs) = integer_operands(inst)?;
-                let width = lhs.get_type().get_bit_width();
-                if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
-                    Some("unsupported_width")
-                } else if lhs.is_constant_int() && rhs.is_constant_int() {
-                    Some("constant_operands")
-                } else if let Some(growth) = substitute(context, &builder, inst, lhs, rhs, rng)? {
-                    function_growth += growth;
-                    stats.instructions_added += growth;
-                    stats.degree2_encodes += 1;
-                    stats.degree3_inverses += 1;
-                    rewritten += 1;
-                    if let Some(counts) = counts.as_deref_mut() {
-                        counts.transformed += 1;
-                    }
-                    None
+            let reason =
+                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
+                    Some("function_budget")
+                } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
+                    > MODULE_GROWTH
+                {
+                    Some("module_budget")
+                } else if inst.get_first_use().is_none() {
+                    Some("dead_instruction")
                 } else {
-                    Some("substitution_declined")
-                }
-            };
+                    let (lhs, rhs) = integer_operands(inst)?;
+                    let width = lhs.get_type().get_bit_width();
+                    if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) {
+                        Some("unsupported_width")
+                    } else if lhs.is_constant_int() && rhs.is_constant_int() {
+                        Some("constant_operands")
+                    } else {
+                        let is_cold = !is_hot_callee
+                            && !super::advanced_mba::inst_in_hot_loop(inst, &hot_blocks);
+                        let want_dyn_mask = is_cold
+                            && matches!(
+                                inst.get_opcode(),
+                                InstructionOpcode::Add
+                                    | InstructionOpcode::Sub
+                                    | InstructionOpcode::Xor
+                                    | InstructionOpcode::Mul
+                            )
+                            && super::advanced_mba::has_high_entropy_const_operand(lhs, rhs)
+                            && !super::advanced_mba::is_synthetic_pass_inst(context, inst);
+                        let dyn_mask = if want_dyn_mask {
+                            let cached = match dyn_mask_cache {
+                                Some(v) => v,
+                                None => {
+                                    let (m_opt, entry_added) = emit_entry_dynamic_mask(
+                                        context,
+                                        &builder,
+                                        &function,
+                                        can_mask_barrier,
+                                        rng,
+                                    )?;
+                                    function_growth += entry_added;
+                                    stats.instructions_added += entry_added;
+                                    dyn_mask_cache = Some(m_opt);
+                                    m_opt
+                                }
+                            };
+                            cached
+                        } else {
+                            None
+                        };
+                        if let Some((growth, used_masked)) =
+                            substitute(context, &builder, inst, lhs, rhs, dyn_mask, rng)?
+                        {
+                            function_growth += growth;
+                            stats.instructions_added += growth;
+                            stats.degree2_encodes += 1;
+                            stats.degree3_inverses += 1;
+                            if used_masked {
+                                stats.masked_dataflow_sites += 1;
+                            }
+                            rewritten += 1;
+                            if let Some(counts) = counts.as_deref_mut() {
+                                counts.transformed += 1;
+                            }
+                            None
+                        } else {
+                            Some("substitution_declined")
+                        }
+                    }
+                };
             if let (Some(reason), Some(counts)) = (reason, counts.as_deref_mut()) {
                 counts.skip(reason, 1);
             }
@@ -938,20 +997,237 @@ fn build_partial_sum<'ctx>(
     sum.ok_or_else(|| anyhow::anyhow!("empty nonlinear MBA partial sum"))
 }
 
+/// Tier 97B: Collects cold proven-defined scalar `mul` instructions with a
+/// high-entropy 32/64-bit constant operand so non-VM branchless kernels hide
+/// multiplication constants behind 2-share invocation-dynamic nonlinear MBA.
+fn collect_const_mul_targets<'ctx>(
+    context: &'ctx Context,
+    function: &inkwell::values::FunctionValue<'ctx>,
+    mut counts: Option<&mut Counts>,
+) -> Vec<InstructionValue<'ctx>> {
+    let defined = mba::compute_defined_ints(context, function);
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let mut out = Vec::new();
+    for block in function.get_basic_block_iter() {
+        for inst in block.get_instructions() {
+            if inst.get_opcode() != InstructionOpcode::Mul {
+                continue;
+            }
+            if inst.get_metadata(coeff_kind).is_some()
+                || super::advanced_mba::is_synthetic_pass_inst(context, inst)
+            {
+                continue;
+            }
+            let (
+                Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+                Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+            ) = (inst.get_operand(0), inst.get_operand(1))
+            else {
+                continue;
+            };
+            if !super::advanced_mba::has_high_entropy_const_operand(lhs, rhs) {
+                continue;
+            }
+            if mba::value_is_defined(lhs, &defined) && mba::value_is_defined(rhs, &defined) {
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts.considered += 1;
+                    counts.eligible += 1;
+                }
+                out.push(inst);
+            }
+        }
+    }
+    out
+}
+
+/// Tier 97B: Emits a single pure invocation-dynamic 64-bit share mask in the
+/// function's entry block derived from `noundef` scalar integer parameter(s).
+/// Strictly `memory(none)`, `nounwind`, `willreturn`, zero `freeze`, zero
+/// globals; returns `(None, 0)` if no `noundef` scalar integer parameter exists.
+fn emit_entry_dynamic_mask<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    function: &inkwell::values::FunctionValue<'ctx>,
+    allow_barrier: bool,
+    rng: &mut impl RngExt,
+) -> Result<(Option<IntValue<'ctx>>, usize)> {
+    let noundef_attr = Attribute::get_named_enum_kind_id("noundef");
+    let mut params = Vec::new();
+    for (idx, param) in function.get_param_iter().enumerate() {
+        if params.len() >= 2 {
+            break;
+        }
+        if let BasicValueEnum::IntValue(iv) = param {
+            let bw = iv.get_type().get_bit_width();
+            if (8..=64).contains(&bw)
+                && function
+                    .get_enum_attribute(AttributeLoc::Param(idx as u32), noundef_attr)
+                    .is_some()
+            {
+                params.push(iv);
+            }
+        }
+    }
+    let Some(first_param) = params.first().copied() else {
+        return Ok((None, 0));
+    };
+    let Some(entry) = function.get_first_basic_block() else {
+        return Ok((None, 0));
+    };
+    // Insert right after leading static allocas so entry static-alloca order
+    // remains intact for LLVM Reg2Mem and Windows MSVC EH.
+    let mut insert_pt = entry.get_first_instruction();
+    while let Some(cur) = insert_pt {
+        if cur.get_opcode() == InstructionOpcode::Alloca {
+            insert_pt = cur.get_next_instruction();
+        } else {
+            break;
+        }
+    }
+    match insert_pt {
+        Some(ip) => builder.position_before(&ip),
+        None => builder.position_at_end(entry),
+    }
+
+    let i64_ty = context.i64_type();
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let coeff_md = context.metadata_node(&[]);
+    let mut added = 0usize;
+    let mut mark = |v: IntValue<'ctx>| {
+        if let Some(iv) = v.as_instruction_value() {
+            let _ = iv.set_metadata(coeff_md, coeff_kind);
+            added += 1;
+        }
+    };
+    let p0 = if first_param.get_type().get_bit_width() < 64 {
+        let z = builder.build_int_z_extend(first_param, i64_ty, "dm.p0")?;
+        mark(z);
+        z
+    } else {
+        first_param
+    };
+    let mixed = if let Some(&second_param) = params.get(1) {
+        let p1 = if second_param.get_type().get_bit_width() < 64 {
+            let z = builder.build_int_z_extend(second_param, i64_ty, "dm.p1")?;
+            mark(z);
+            z
+        } else {
+            second_param
+        };
+        let s1 = i64_ty.const_int(rng.random::<u64>() | 1, false);
+        let mul1 = builder.build_int_mul(p1, s1, "dm.m1")?;
+        mark(mul1);
+        let x = builder.build_xor(p0, mul1, "dm.x")?;
+        mark(x);
+        x
+    } else {
+        let s0 = i64_ty.const_int(rng.random::<u64>() | 1, false);
+        let x = builder.build_xor(p0, s0, "dm.x")?;
+        mark(x);
+        x
+    };
+    let odd = builder.build_or(mixed, i64_ty.const_int(1, false), "dm.o")?;
+    mark(odd);
+    let sq = builder.build_int_mul(mixed, odd, "dm.sq")?;
+    mark(sq);
+    let hi = builder.build_right_shift(sq, i64_ty.const_int(17, false), false, "dm.hi")?;
+    mark(hi);
+    let mut mask = builder.build_xor(sq, hi, "dm.m")?;
+    mark(mask);
+    if allow_barrier {
+        let mut dec = Decoder::new(context, coeff_kind, c"dm.bar", "dm.b");
+        mask = dec.emit_barrier_at(builder, mask)?;
+        added += 1;
+    }
+    builder.clear_insertion_position();
+    Ok((Some(mask), added))
+}
+
+/// Compact 1-free-mask linear MBA for `Add` / `Xor` (bit-0 == 0 masks only, so
+/// `~(x|y)` is never emitted and total 2-share masked site growth stays <= 38).
+fn synthesize_linear_compact(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
+    let base: [i64; 4] = match opcode {
+        InstructionOpcode::Add => [0, 1, 1, 2],
+        InstructionOpcode::Xor => [0, 1, 1, 0],
+        _ => unreachable!("compact linear MBA only targets Add/Xor"),
+    };
+    const COMPACT_FREE: [u8; 4] = [6, 10, 12, 14];
+    for _ in 0..16 {
+        let mut residual = base;
+        let mut coefficients = [0i64; 16];
+        let mask = COMPACT_FREE[rng.random_range(0..COMPACT_FREE.len())];
+        let c = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
+        coefficients[mask as usize] = c;
+        for (row, value) in residual.iter_mut().enumerate() {
+            *value -= c * i64::from((mask >> row) & 1);
+        }
+        for (row, coefficient) in residual.into_iter().enumerate() {
+            coefficients[1 << row] = coefficient;
+        }
+        let nonzero = coefficients.iter().filter(|&&v| v != 0).count();
+        if (2..=4).contains(&nonzero) {
+            return coefficients;
+        }
+    }
+    // Deterministic fallback: 2*(x^y) + 2*(x&y) - (x&~y) - (~x&y) for Add,
+    // or 2*(x|y) - 2*(x&y) - (x&~y) - (~x&y) for Xor.
+    let mut fallback = [0i64; 16];
+    if opcode == InstructionOpcode::Add {
+        fallback[6] = 2;
+        fallback[2] = -1;
+        fallback[4] = -1;
+        fallback[8] = 2;
+    } else {
+        fallback[14] = 2;
+        fallback[2] = -1;
+        fallback[4] = -1;
+        fallback[8] = -2;
+    }
+    fallback
+}
+
 fn substitute<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
     inst: InstructionValue<'ctx>,
     lhs: IntValue<'ctx>,
     rhs: IntValue<'ctx>,
+    dyn_mask: Option<IntValue<'ctx>>,
     rng: &mut impl RngExt,
-) -> Result<Option<usize>> {
+) -> Result<Option<(usize, bool)>> {
     let ty = lhs.get_type();
     let width = ty.get_bit_width();
     let mask_bits = width_mask(width);
-    let avoid_xor_recombine = inst.get_opcode() == InstructionOpcode::Xor
+    let orig_opcode = inst.get_opcode();
+    let use_2share = dyn_mask.is_some()
+        && matches!(
+            orig_opcode,
+            InstructionOpcode::Add
+                | InstructionOpcode::Sub
+                | InstructionOpcode::Xor
+                | InstructionOpcode::Mul
+        )
         && super::advanced_mba::has_high_entropy_const_operand(lhs, rhs);
-    let coefficients = synthesize_linear(inst.get_opcode(), avoid_xor_recombine, rng);
+    if orig_opcode == InstructionOpcode::Mul && !use_2share {
+        return Ok(None);
+    }
+    let mba_opcode = if use_2share {
+        if orig_opcode == InstructionOpcode::Xor {
+            InstructionOpcode::Xor
+        } else {
+            InstructionOpcode::Add
+        }
+    } else {
+        orig_opcode
+    };
+    let avoid_xor_recombine = !use_2share
+        && orig_opcode == InstructionOpcode::Xor
+        && super::advanced_mba::has_high_entropy_const_operand(lhs, rhs);
+    let coefficients = if use_2share {
+        synthesize_linear_compact(mba_opcode, rng)
+    } else {
+        synthesize_linear(mba_opcode, avoid_xor_recombine, rng)
+    };
     let mut masks = [0u8; 6];
     let mut terms = 0;
     for (mask, &coefficient) in coefficients.iter().enumerate() {
@@ -970,15 +1246,81 @@ fn substitute<'ctx>(
 
     let previous = inst.get_previous_instruction();
     builder.position_before(&inst);
-    let (mba_lhs, mba_rhs, pre_mask_inst) = match super::advanced_mba::split_high_entropy_constant(
-        builder,
-        inst.get_opcode(),
-        lhs,
-        rhs,
-        rng,
-    )? {
-        Some((nl, nr, pre)) => (nl, nr, Some(pre)),
-        None => (lhs, rhs, None),
+    let (mba_lhs, mba_rhs, pre_mask_inst) = if let (true, Some(m64)) = (use_2share, dyn_mask) {
+        let m = if width < 64 {
+            builder.build_int_truncate(m64, ty, "")?
+        } else {
+            m64
+        };
+        let (x, c_bits, const_on_lhs) = match (
+            lhs.get_zero_extended_constant(),
+            rhs.get_zero_extended_constant(),
+        ) {
+            (None, Some(c)) => (lhs, c & mask_bits, false),
+            (Some(c), None) => (rhs, c & mask_bits, true),
+            _ => return Ok(None),
+        };
+        let (t0, t1) = match orig_opcode {
+            InstructionOpcode::Xor => {
+                let mut k = rng.random::<u64>() & mask_bits;
+                if k == 0 || k == mask_bits || k == c_bits || k == (c_bits ^ mask_bits) {
+                    k = (c_bits ^ 0x5A5A_A5A5_3C3C_C3C3u64) & mask_bits;
+                }
+                let xm = builder.build_xor(x, m, "")?;
+                let t0 =
+                    builder.build_xor(xm, ty.const_int((c_bits ^ k) & mask_bits, false), "")?;
+                let t1 = builder.build_xor(m, ty.const_int(k, false), "")?;
+                (t0, t1)
+            }
+            InstructionOpcode::Add => {
+                let c1 = (rng.random::<u64>() | 1) & mask_bits;
+                let c2 = c_bits.wrapping_sub(c1) & mask_bits;
+                let xm = builder.build_int_add(x, m, "")?;
+                let t0 = builder.build_int_add(xm, ty.const_int(c1, false), "")?;
+                let t1 = builder.build_int_sub(ty.const_int(c2, false), m, "")?;
+                (t0, t1)
+            }
+            InstructionOpcode::Sub => {
+                let c1 = (rng.random::<u64>() | 1) & mask_bits;
+                if !const_on_lhs {
+                    // x - C == x + (-C)
+                    let neg_c = c_bits.wrapping_neg() & mask_bits;
+                    let c2 = neg_c.wrapping_sub(c1) & mask_bits;
+                    let xm = builder.build_int_add(x, m, "")?;
+                    let t0 = builder.build_int_add(xm, ty.const_int(c1, false), "")?;
+                    let t1 = builder.build_int_sub(ty.const_int(c2, false), m, "")?;
+                    (t0, t1)
+                } else {
+                    // C - x == ((C1 + M) - x) + (C2 - M)
+                    let c2 = c_bits.wrapping_sub(c1) & mask_bits;
+                    let c1m = builder.build_int_add(ty.const_int(c1, false), m, "")?;
+                    let t0 = builder.build_int_sub(c1m, x, "")?;
+                    let t1 = builder.build_int_sub(ty.const_int(c2, false), m, "")?;
+                    (t0, t1)
+                }
+            }
+            InstructionOpcode::Mul => {
+                let mut c1 = (rng.random::<u64>() | 1) & mask_bits;
+                if c1 == c_bits || c1 == 0 {
+                    c1 = (c_bits ^ 0x3737_5959_7B7B_9D9Du64 | 1) & mask_bits;
+                }
+                let c2 = c_bits.wrapping_sub(c1) & mask_bits;
+                let xm = builder.build_int_add(x, m, "")?;
+                let t0 = builder.build_int_mul(xm, ty.const_int(c1, false), "")?;
+                let xc2 = builder.build_int_mul(x, ty.const_int(c2, false), "")?;
+                let mc1 = builder.build_int_mul(m, ty.const_int(c1, false), "")?;
+                let t1 = builder.build_int_sub(xc2, mc1, "")?;
+                (t0, t1)
+            }
+            _ => unreachable!(),
+        };
+        (t0, t1, None)
+    } else {
+        match super::advanced_mba::split_high_entropy_constant(builder, orig_opcode, lhs, rhs, rng)?
+        {
+            Some((nl, nr, pre)) => (nl, nr, Some(pre)),
+            None => (lhs, rhs, None),
+        }
     };
     let mut cache = [None; 16];
     cache[10] = Some(mba_rhs);
@@ -1071,7 +1413,11 @@ fn substitute<'ctx>(
         }
         return Ok(None);
     }
-    if let Some(pre) = pre_mask_inst {
+    if use_2share {
+        for instruction in inserted[..count].iter().flatten() {
+            let _ = instruction.set_metadata(coeff_md, coeff_kind);
+        }
+    } else if let Some(pre) = pre_mask_inst {
         for instruction in inserted[..count].iter().flatten() {
             if *instruction != pre {
                 let _ = instruction.set_metadata(coeff_md, coeff_kind);
@@ -1083,7 +1429,7 @@ fn substitute<'ctx>(
         llvm_sys::core::LLVMInstructionEraseFromParent(inst.as_value_ref());
     }
     builder.clear_insertion_position();
-    Ok(Some(count - 1))
+    Ok(Some((count - 1, use_2share)))
 }
 
 #[cfg(test)]
@@ -1943,6 +2289,99 @@ entry:
             m.verify().unwrap();
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty(), "empty obj for {triple}");
+        }
+    }
+
+    #[test]
+    fn tier97_nonlinear_mba_2share_dynamic_masking_hides_add_sub_xor_mul_constants() {
+        let ir = r#"
+            define i64 @arx_kernel(i64 noundef %x, i64 noundef %y) {
+            entry:
+              %a0 = xor i64 %x, -7046029254386353131
+              %b0 = add i64 %y, -4658895280553007687
+              %s0 = sub i64 %a0, 5871781006564002453
+              %s1 = sub i64 2685821657736338717, %b0
+              %m0 = mul i64 %s0, -7723592293110705685
+              %m1 = mul i64 %s1, -4658895280553007687
+              %r = xor i64 %m0, %m1
+              ret i64 %r
+            }
+
+            define i32 @arx32(i32 noundef %x) {
+            entry:
+              %a = add i32 %x, 1942070601
+              %b = mul i32 %a, -1640531527
+              %c = xor i32 %b, -2048144777
+              ret i32 %c
+            }
+        "#;
+        let context = Context::create();
+        for seed in [0u64, 1, 42] {
+            let mut module = parse(&context, ir);
+            util::set_native_test_target(&module);
+            let mut counts = Counts::default();
+            let stats = transform(
+                &context,
+                &mut module,
+                &mut StdRng::seed_from_u64(seed),
+                Some(&mut counts),
+            )
+            .unwrap();
+            assert!(
+                stats.masked_dataflow_sites >= 9,
+                "seed={seed}: expected >=9 masked sites, got {}",
+                stats.masked_dataflow_sites
+            );
+            assert_eq!(counts.considered, counts.transformed + counts.skipped);
+            let text = module.print_to_string().to_string();
+            for secret in [
+                "-7046029254386353131",
+                "-4658895280553007687",
+                "5871781006564002453",
+                "2685821657736338717",
+                "-7723592293110705685",
+                "1942070601",
+                "-1640531527",
+                "-2048144777",
+            ] {
+                assert!(
+                    !text.contains(secret),
+                    "seed={seed}: raw secret {secret} leaked in IR!"
+                );
+            }
+            let engine = module
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f64_fn = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("arx_kernel")
+                    .unwrap()
+            };
+            for (x, y) in [
+                (0u64, 0u64),
+                (1, 2),
+                (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321),
+                (u64::MAX, 0xdead_beef_cafe_babe),
+            ] {
+                let a0 = x ^ 0x9e37_79b9_7f4a_7c15u64;
+                let b0 = y.wrapping_add(0xbf58_476d_1ce4_e5b9u64);
+                let s0 = a0.wrapping_sub(0x517c_c1b7_2722_0a95u64);
+                let s1 = 0x2545_f491_4f6c_dd1du64.wrapping_sub(b0);
+                let m0 = s0.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+                let m1 = s1.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+                assert_eq!(unsafe { f64_fn.call(x, y) }, m0 ^ m1, "seed={seed}");
+            }
+            let f32_fn = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn(u32) -> u32>("arx32")
+                    .unwrap()
+            };
+            for x in [0u32, 1, 42, 0x1357_9bdf, u32::MAX] {
+                let a = x.wrapping_add(0x73c1_a549);
+                let b = a.wrapping_mul(0x9e37_79b9);
+                let c = b ^ 0x85eb_ca77;
+                assert_eq!(unsafe { f32_fn.call(x) }, c, "seed={seed}");
+            }
         }
     }
 }

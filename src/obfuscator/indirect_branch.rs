@@ -468,17 +468,20 @@ fn transform_function_with_pool<'ctx>(
     let can_barrier = integer_decoder::supported_target(module)
         && exclusions.reason_allowing_eh(*function).is_none();
 
+    let ib_kind = context.get_kind_id(MARKER);
     let decoy_bb = if can_barrier && (!uncond_brs.is_empty() || !cond_brs.is_empty()) {
         let bb = context.append_basic_block(*function, "ib_decoy");
         let trap_builder = context.create_builder();
         trap_builder.position_at_end(bb);
-        let trap_fn = get_or_declare_trap(context, module);
-        trap_builder
-            .build_call(trap_fn, &[], "")
-            .map_err(|e| anyhow::anyhow!("build_call trap: {e:?}"))?;
-        trap_builder
-            .build_unreachable()
-            .map_err(|e| anyhow::anyhow!("build_unreachable: {e:?}"))?;
+        if !emit_silent_decoy_return(context, &trap_builder, *function, ib_kind, rng)? {
+            let trap_fn = get_or_declare_trap(context, module);
+            trap_builder
+                .build_call(trap_fn, &[], "")
+                .map_err(|e| anyhow::anyhow!("build_call trap: {e:?}"))?;
+            trap_builder
+                .build_unreachable()
+                .map_err(|e| anyhow::anyhow!("build_unreachable: {e:?}"))?;
+        }
         indexable.push(bb);
         Some(bb)
     } else {
@@ -906,8 +909,246 @@ fn transform_function_with_pool<'ctx>(
     Ok(Some(stats))
 }
 
+/// Returns whether `ret_ty` is safe for silent data-bound decoy perturbation
+/// (`void`, `i1..=i128`, `f32`, `f64`, or flat scalar-only struct/array <= 8
+/// elements). Pointer and non-scalar returns stay fail-closed via `@llvm.trap()`.
+fn is_silent_decoy_ret_type(ret_ty: Option<inkwell::types::BasicTypeEnum<'_>>) -> bool {
+    use inkwell::types::{AsTypeRef, BasicTypeEnum};
+    let is_scalar = |t: BasicTypeEnum<'_>| match t {
+        BasicTypeEnum::IntType(it) => (1..=128).contains(&it.get_bit_width()),
+        BasicTypeEnum::FloatType(ft) => {
+            let k = unsafe { llvm_sys::core::LLVMGetTypeKind(ft.as_type_ref()) };
+            matches!(
+                k,
+                llvm_sys::LLVMTypeKind::LLVMFloatTypeKind
+                    | llvm_sys::LLVMTypeKind::LLVMDoubleTypeKind
+            )
+        }
+        _ => false,
+    };
+    match ret_ty {
+        None => true,
+        Some(t) if is_scalar(t) => true,
+        Some(BasicTypeEnum::StructType(st)) => {
+            !st.is_opaque()
+                && st.count_fields() > 0
+                && st.count_fields() <= 8
+                && st.get_field_types().into_iter().all(is_scalar)
+        }
+        Some(BasicTypeEnum::ArrayType(at)) => {
+            at.len() > 0 && at.len() <= 8 && is_scalar(at.get_element_type())
+        }
+        _ => false,
+    }
+}
+
+/// Tier 96: Emits a silent, data-bound corrupted return in `ib_decoy` for
+/// scalar/void/flat-aggregate return functions (eliminating `@llvm.trap()`
+/// crash-oracle landmarks on non-VM indirect-branched functions). Returns
+/// `Ok(false)` for pointer/non-scalar returns so the caller emits `@llvm.trap()`.
+fn emit_silent_decoy_return<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    function: FunctionValue<'ctx>,
+    ib_kind: u32,
+    rng: &mut impl RngExt,
+) -> Result<bool> {
+    use inkwell::types::{AsTypeRef, BasicTypeEnum};
+    let ret_ty = function.get_type().get_return_type();
+    if !is_silent_decoy_ret_type(ret_ty) {
+        return Ok(false);
+    }
+    let Some(rty) = ret_ty else {
+        builder
+            .build_return(None)
+            .map_err(|e| anyhow::anyhow!("build_return void: {e:?}"))?;
+        return Ok(true);
+    };
+    let i32_ty = context.i32_type();
+    let i64_ty = context.i64_type();
+    let ib_md = context.metadata_node(&[]);
+    let mark = |val: IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction() {
+            let _ = inst.set_metadata(ib_md, ib_kind);
+        }
+    };
+    let salt: u32 = rng.random::<u32>() | 1;
+    let noundef_attr = Attribute::get_named_enum_kind_id("noundef");
+    let mut seed_val = i32_ty.const_int(u64::from(salt), false);
+    for (idx, p) in function.get_param_iter().enumerate() {
+        if let inkwell::values::BasicValueEnum::IntValue(iv) = p {
+            let bw = iv.get_type().get_bit_width();
+            if (8..=64).contains(&bw)
+                && function
+                    .get_enum_attribute(AttributeLoc::Param(idx as u32), noundef_attr)
+                    .is_some()
+            {
+                let p32 = if bw == 32 {
+                    iv
+                } else if bw < 32 {
+                    let z = builder
+                        .build_int_z_extend(iv, i32_ty, "ib_dc_z")
+                        .map_err(|e| anyhow::anyhow!("zext: {e:?}"))?;
+                    mark(z);
+                    z
+                } else {
+                    let t = builder
+                        .build_int_truncate(iv, i32_ty, "ib_dc_t")
+                        .map_err(|e| anyhow::anyhow!("trunc: {e:?}"))?;
+                    mark(t);
+                    t
+                };
+                let x = builder
+                    .build_xor(p32, seed_val, "ib_dc_x")
+                    .map_err(|e| anyhow::anyhow!("xor: {e:?}"))?;
+                mark(x);
+                seed_val = x;
+                break;
+            }
+        }
+    }
+    let mut dec = Decoder::new(context, ib_kind, c"ib_dc_bar", "ib_dc_n");
+    let noise32 = dec.emit_barrier_at(builder, seed_val)?;
+
+    let build_scalar = |ty: BasicTypeEnum<'ctx>,
+                        step_salt: u32|
+     -> Result<inkwell::values::BasicValueEnum<'ctx>> {
+        let base32 = if step_salt == 0 {
+            noise32
+        } else {
+            let x = builder
+                .build_xor(
+                    noise32,
+                    i32_ty.const_int(u64::from(step_salt), false),
+                    "ib_dc_e",
+                )
+                .map_err(|e| anyhow::anyhow!("xor: {e:?}"))?;
+            mark(x);
+            x
+        };
+        match ty {
+            BasicTypeEnum::IntType(it) => {
+                let w = it.get_bit_width();
+                let v = if w == 32 {
+                    base32
+                } else if w < 32 {
+                    let t = builder
+                        .build_int_truncate(base32, it, "ib_dc_tr")
+                        .map_err(|e| anyhow::anyhow!("trunc: {e:?}"))?;
+                    mark(t);
+                    t
+                } else {
+                    let z = builder
+                        .build_int_z_extend(base32, it, "ib_dc_ze")
+                        .map_err(|e| anyhow::anyhow!("zext: {e:?}"))?;
+                    mark(z);
+                    let mut acc = z;
+                    let mut shift = 32u32;
+                    while shift < w {
+                        let sh = builder
+                            .build_left_shift(z, it.const_int(u64::from(shift), false), "ib_dc_sh")
+                            .map_err(|e| anyhow::anyhow!("shl: {e:?}"))?;
+                        mark(sh);
+                        acc = builder
+                            .build_xor(acc, sh, "ib_dc_or")
+                            .map_err(|e| anyhow::anyhow!("xor: {e:?}"))?;
+                        mark(acc);
+                        shift += 32;
+                    }
+                    acc
+                };
+                Ok(v.into())
+            }
+            BasicTypeEnum::FloatType(ft) => {
+                let k = unsafe { llvm_sys::core::LLVMGetTypeKind(ft.as_type_ref()) };
+                if k == llvm_sys::LLVMTypeKind::LLVMFloatTypeKind {
+                    let m = builder
+                        .build_and(base32, i32_ty.const_int(0x3FFF_FFFF, false), "ib_dc_fm")
+                        .map_err(|e| anyhow::anyhow!("and: {e:?}"))?;
+                    mark(m);
+                    let b = builder
+                        .build_or(m, i32_ty.const_int(0x3F80_0000, false), "ib_dc_fb")
+                        .map_err(|e| anyhow::anyhow!("or: {e:?}"))?;
+                    mark(b);
+                    let f = builder
+                        .build_bit_cast(b, ft, "ib_dc_f")
+                        .map_err(|e| anyhow::anyhow!("bitcast: {e:?}"))?;
+                    Ok(f)
+                } else {
+                    let z64 = builder
+                        .build_int_z_extend(base32, i64_ty, "ib_dc_d64")
+                        .map_err(|e| anyhow::anyhow!("zext: {e:?}"))?;
+                    mark(z64);
+                    let hi = builder
+                        .build_left_shift(z64, i64_ty.const_int(32, false), "ib_dc_dhi")
+                        .map_err(|e| anyhow::anyhow!("shl: {e:?}"))?;
+                    mark(hi);
+                    let raw = builder
+                        .build_or(hi, z64, "ib_dc_dr")
+                        .map_err(|e| anyhow::anyhow!("or: {e:?}"))?;
+                    mark(raw);
+                    let m = builder
+                        .build_and(
+                            raw,
+                            i64_ty.const_int(0x3FFF_FFFF_FFFF_FFFF, false),
+                            "ib_dc_dm",
+                        )
+                        .map_err(|e| anyhow::anyhow!("and: {e:?}"))?;
+                    mark(m);
+                    let b = builder
+                        .build_or(
+                            m,
+                            i64_ty.const_int(0x3FF0_0000_0000_0000, false),
+                            "ib_dc_db",
+                        )
+                        .map_err(|e| anyhow::anyhow!("or: {e:?}"))?;
+                    mark(b);
+                    let d = builder
+                        .build_bit_cast(b, ft, "ib_dc_d")
+                        .map_err(|e| anyhow::anyhow!("bitcast: {e:?}"))?;
+                    Ok(d)
+                }
+            }
+            _ => unreachable!("is_silent_decoy_ret_type filtered non-scalars"),
+        }
+    };
+
+    let ret_val: inkwell::values::BasicValueEnum<'ctx> = match rty {
+        BasicTypeEnum::StructType(st) => {
+            let mut agg = st.get_poison();
+            for (i, fty) in st.get_field_types().into_iter().enumerate() {
+                let s = if i == 0 { 0 } else { rng.random::<u32>() | 1 };
+                let el = build_scalar(fty, s)?;
+                agg = builder
+                    .build_insert_value(agg, el, i as u32, "ib_dc_ins")
+                    .map_err(|e| anyhow::anyhow!("insertvalue: {e:?}"))?
+                    .into_struct_value();
+            }
+            agg.into()
+        }
+        BasicTypeEnum::ArrayType(at) => {
+            let mut agg = at.get_poison();
+            let ety = at.get_element_type();
+            for i in 0..at.len() {
+                let s = if i == 0 { 0 } else { rng.random::<u32>() | 1 };
+                let el = build_scalar(ety, s)?;
+                agg = builder
+                    .build_insert_value(agg, el, i, "ib_dc_ins")
+                    .map_err(|e| anyhow::anyhow!("insertvalue: {e:?}"))?
+                    .into_array_value();
+            }
+            agg.into()
+        }
+        other => build_scalar(other, 0)?,
+    };
+    builder
+        .build_return(Some(&ret_val))
+        .map_err(|e| anyhow::anyhow!("build_return: {e:?}"))?;
+    Ok(true)
+}
+
 /// Get or declare `@llvm.trap()` for the unreachable decoy target of barriered
-/// unconditional indirect branches.
+/// indirect branches on pointer/non-scalar return functions.
 fn get_or_declare_trap<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> FunctionValue<'ctx> {
     if let Some(existing) = module.get_function("llvm.trap") {
         return existing;
@@ -1368,11 +1609,15 @@ mod tests {
                 text.contains("ib_opaque"),
                 "missing register barrier: {text}"
             );
+            assert!(text.contains("ib_decoy"), "missing decoy block: {text}");
             assert!(
-                text.contains("ib_decoy"),
-                "missing decoy trap block: {text}"
+                !text.contains("@llvm.trap"),
+                "Tier 96 scalar ib_decoy must use silent return, not @llvm.trap: {text}"
             );
-            assert!(text.contains("@llvm.trap"), "missing llvm.trap: {text}");
+            assert!(
+                text.contains("ib_dc_bar"),
+                "missing silent decoy barrier: {text}"
+            );
             assert!(
                 !text.contains("lyra_ib_key"),
                 "barrier path should not emit volatile key global: {text}"
