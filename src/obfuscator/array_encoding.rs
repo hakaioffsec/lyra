@@ -169,6 +169,7 @@ struct Added {
     bytes: i64,
     loads: i64,
     copies: i64,
+    ephemeral_zeroized_copies: i64,
     instructions: i64,
 }
 
@@ -222,8 +223,8 @@ pub fn apply_with_options<'ctx>(
             "globals",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"indexed_arrays\":{},\"encoded_bytes\":{},\"scalar_loads\":{},\"copies\":{},\"instructions_added\":{},",
-                result.is_ok(), added.indexed_arrays, added.bytes, added.loads, added.copies, added.instructions
+                "\"complete\":{},\"indexed_arrays\":{},\"encoded_bytes\":{},\"scalar_loads\":{},\"copies\":{},\"ephemeral_zeroized_copies\":{},\"instructions_added\":{},",
+                result.is_ok(), added.indexed_arrays, added.bytes, added.loads, added.copies, added.ephemeral_zeroized_copies, added.instructions
             ),
         );
     }
@@ -325,7 +326,7 @@ fn transform<'ctx>(
             }
             continue;
         }
-        let mut delta = [0i64; 4];
+        let mut delta = [0i64; 5];
         let success = if use_indexed && select_group {
             let mut keys_flat = Vec::with_capacity((group_size as usize) * 6);
             let mut members = Vec::with_capacity(group_size as usize);
@@ -402,6 +403,7 @@ fn transform<'ctx>(
         added.loads += delta[1];
         added.copies += delta[2];
         added.instructions += delta[3];
+        added.ephemeral_zeroized_copies += delta[4];
         if let Some(counts) = counts.as_deref_mut() {
             counts.transformed += 1;
         }
@@ -3277,5 +3279,85 @@ entry:
                 assert_eq!(ret, (b't' as u64) ^ 0x1234, "level={level:?}");
             }
         }
+    }
+
+    #[test]
+    fn tier94_indexed_ephemeral_stack_copy_zeroizes_on_normal_and_itanium_eh_paths() {
+        let ir = r#"
+@secret_key = private unnamed_addr constant [16 x i8] c"0123456789abcdef", align 1
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
+declare i32 @__gxx_personality_v0(...)
+declare i64 @may_throw_use(ptr)
+
+define i64 @use_stack_secret(i64 %salt) nounwind {
+entry:
+  %buf = alloca [16 x i8], align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %buf, ptr align 1 @secret_key, i64 16, i1 false)
+  %b0 = load i8, ptr %buf, align 1
+  %p15 = getelementptr inbounds i8, ptr %buf, i64 15
+  %b15 = load i8, ptr %p15, align 1
+  %z0 = zext i8 %b0 to i64
+  %z15 = zext i8 %b15 to i64
+  %mix = xor i64 %z0, %z15
+  %out = add i64 %mix, %salt
+  ret i64 %out
+}
+
+define i64 @use_stack_secret_eh() personality ptr @__gxx_personality_v0 {
+entry:
+  %buf = alloca [16 x i8], align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %buf, ptr align 1 @secret_key, i64 16, i1 false)
+  %r = invoke i64 @may_throw_use(ptr %buf) to label %ok unwind label %lpad
+
+ok:
+  ret i64 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let before = instruction_count(&module);
+        let (counts, added) = run_mode(&context, &mut module, 42, true);
+        assert_eq!(counts.transformed, 1);
+        assert_eq!(added.copies, 2);
+        assert_eq!(added.ephemeral_zeroized_copies, 2);
+        assert_eq!(instruction_count(&module) - before, added.instructions);
+        module.verify().unwrap();
+
+        let f_norm = module
+            .get_function("use_stack_secret")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            f_norm.contains("llvm.memset.inline.p0.i64") && f_norm.contains("i1 true"),
+            "missing volatile ephemeral stack wipe on normal return:\n{f_norm}"
+        );
+        let f_eh = module
+            .get_function("use_stack_secret_eh")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert_eq!(
+            f_eh.matches("llvm.memset.inline.p0.i64").count(),
+            2,
+            "expected volatile ephemeral stack wipes before both ret and EH resume:\n{f_eh}"
+        );
+
+        let eng = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f = unsafe {
+            eng.get_function::<unsafe extern "C" fn(u64) -> u64>("use_stack_secret")
+                .unwrap()
+        };
+        assert_eq!(
+            unsafe { f.call(100) },
+            ((b'0' as u64) ^ (b'f' as u64)) + 100
+        );
     }
 }
