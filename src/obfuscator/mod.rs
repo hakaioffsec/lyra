@@ -82,7 +82,7 @@ impl<'ctx> Obfuscator<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_virtualization(
+    pub(crate) fn apply_virtualization_with_outline(
         &mut self,
         superinstructions: bool,
         handler_diversify: bool,
@@ -91,11 +91,10 @@ impl<'ctx> Obfuscator<'ctx> {
         opaque_dispatch: bool,
         threaded_dispatch: bool,
         skip_loops: bool,
+        outline_loops: bool,
         max_functions: usize,
     ) -> Result<()> {
-        virtualization::apply(
-            self.context,
-            &mut self.module,
+        let _ = self.apply_virtualization_with_forced_and_outline(
             superinstructions,
             handler_diversify,
             keyed_bytecode,
@@ -103,13 +102,15 @@ impl<'ctx> Obfuscator<'ctx> {
             opaque_dispatch,
             threaded_dispatch,
             skip_loops,
+            outline_loops,
             max_functions,
+            &HashSet::new(),
         )?;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_virtualization_with_forced(
+    pub(crate) fn apply_virtualization_with_forced_and_outline(
         &mut self,
         superinstructions: bool,
         handler_diversify: bool,
@@ -118,10 +119,11 @@ impl<'ctx> Obfuscator<'ctx> {
         opaque_dispatch: bool,
         threaded_dispatch: bool,
         skip_loops: bool,
+        outline_loops: bool,
         max_functions: usize,
         forced_vm: &HashSet<LLVMValueRef>,
     ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
-        virtualization::apply_with_forced(
+        virtualization::apply_with_forced_and_outline(
             self.context,
             &mut self.module,
             superinstructions,
@@ -131,6 +133,7 @@ impl<'ctx> Obfuscator<'ctx> {
             opaque_dispatch,
             threaded_dispatch,
             skip_loops,
+            outline_loops,
             max_functions,
             forced_vm,
         )

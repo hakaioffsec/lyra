@@ -282,6 +282,9 @@ pub(crate) struct PassOptions {
     /// Keep functions containing natural loops and their transitive in-loop callees native; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_skip_loops: bool,
+    /// Outline eligible hot inner natural loops into native noinline helpers before VM selection so cold outer policy logic can be virtualized at native inner-loop speed; requires --virtualize.
+    #[arg(long)]
+    pub(crate) vm_outline_loops: bool,
     /// Maximum eligible functions virtualized per module (1..=16, default 4); requires --virtualize.
     #[arg(long, value_name = "N")]
     pub(crate) vm_max_functions: Option<usize>,
@@ -447,6 +450,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_skip_loops || self.virtualize,
             "--vm-skip-loops requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.vm_outline_loops || self.virtualize,
+            "--vm-outline-loops requires --virtualize"
         );
         if let Some(max_fns) = self.vm_max_functions {
             anyhow::ensure!(self.virtualize, "--vm-max-functions requires --virtualize");
@@ -706,7 +713,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 41] {
+    fn switches(&self) -> [(bool, &'static str); 42] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -722,6 +729,7 @@ impl PassOptions {
             (self.vm_opaque_dispatch, "--vm-opaque-dispatch"),
             (self.vm_threaded_dispatch, "--vm-threaded-dispatch"),
             (self.vm_skip_loops, "--vm-skip-loops"),
+            (self.vm_outline_loops, "--vm-outline-loops"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (
@@ -829,6 +837,7 @@ impl PassOptions {
             "vm-opaque-dispatch" => self.vm_opaque_dispatch = true,
             "vm-threaded-dispatch" => self.vm_threaded_dispatch = true,
             "vm-skip-loops" => self.vm_skip_loops = true,
+            "vm-outline-loops" => self.vm_outline_loops = true,
             "function-clone" => self.function_clone = true,
             "function-merge" => self.function_merge = true,
             "function-merge-heterogeneous" => self.function_merge_heterogeneous = true,
@@ -1230,7 +1239,7 @@ fn apply_single_layer_pipeline(
     }
     if passes.virtualize {
         obfuscator
-            .apply_virtualization(
+            .apply_virtualization_with_outline(
                 passes.vm_superinstructions,
                 passes.vm_handler_diversify,
                 passes.vm_keyed_bytecode,
@@ -1238,6 +1247,7 @@ fn apply_single_layer_pipeline(
                 passes.vm_opaque_dispatch,
                 passes.vm_threaded_dispatch,
                 passes.vm_skip_loops,
+                passes.vm_outline_loops,
                 passes.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
             )
             .context("VM virtualization failed")?;
@@ -1748,7 +1758,7 @@ fn apply_layered_pipeline(
                 base_max
             };
             let report = obf
-                .apply_virtualization_with_forced(
+                .apply_virtualization_with_forced_and_outline(
                     p.vm_superinstructions,
                     p.vm_handler_diversify,
                     p.vm_keyed_bytecode,
@@ -1756,6 +1766,7 @@ fn apply_layered_pipeline(
                     p.vm_opaque_dispatch,
                     p.vm_threaded_dispatch,
                     p.vm_skip_loops,
+                    p.vm_outline_loops,
                     effective_max,
                     &layer_forced,
                 )

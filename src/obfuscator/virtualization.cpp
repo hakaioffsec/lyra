@@ -26,6 +26,7 @@
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/CodeExtractor.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "loop_analysis.h"
 #include "point_function.h"
@@ -18984,5 +18985,163 @@ extern "C" int32_t lyra_inspect_module_functions(LLVMModuleRef ModuleRef,
     OutInfo[Written++] = Info;
   }
   *OutCount = Written;
+  return 0;
+}
+
+// Tier 98B: Outlines eligible hot inner natural loops (`1..=16` blocks,
+// `2..=128` non-PHI/non-terminator instructions, `<= 8` inputs, `<= 2` outputs,
+// EH/alloca/indirectbr/ret-free) out of `F` into private `noinline` native
+// helpers tagged `"lyra.no_vm"` + `"lyra.hot_loop_outline"` using LLVM's
+// `CodeExtractor`. Runs before VM loop classification / selection when
+// `--vm-outline-loops` is enabled so cold outer policy/auth code runs inside
+// the hardened VM while the O(N) inner loop stays native machine code.
+extern "C" int32_t lyra_outline_hot_loops_for_vm(LLVMValueRef FnRef,
+                                                 uint32_t MaxLoops,
+                                                 uint32_t *OutOutlined) {
+  if (!FnRef || !OutOutlined)
+    return -1;
+  *OutOutlined = 0;
+  auto *F = unwrap<Function>(FnRef);
+  if (!F || F->isDeclaration() || F->empty() || MaxLoops == 0)
+    return 0;
+  if (F->hasPersonalityFn() || F->hasFnAttribute(Attribute::Naked) ||
+      F->hasFnAttribute(Attribute::OptimizeNone) ||
+      F->hasFnAttribute(Attribute::AlwaysInline) ||
+      F->hasFnAttribute(Attribute::ReturnsTwice) ||
+      F->hasFnAttribute(Attribute::Convergent) ||
+      F->hasFnAttribute("lyra.vm") || F->hasFnAttribute("lyra.no_vm") ||
+      F->hasFnAttribute("lyra.no_obfuscate") ||
+      F->hasFnAttribute("lyra.runtime") ||
+      F->hasFnAttribute("lyra.hot_loop_outline"))
+    return 0;
+  for (const BasicBlock &BB : *F)
+    if (!BB.getTerminator())
+      return 0;
+
+  const DataLayout &DL = F->getDataLayout();
+  auto SafeBoundaryTy = [&](Type *Ty) -> bool {
+    if (!Ty || Ty->isTokenTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
+        Ty->isScalableTargetExtTy() || !Ty->isSized() ||
+        DL.getTypeAllocSize(Ty).isScalable())
+      return false;
+    if (Ty->isIntegerTy()) {
+      unsigned W = Ty->getIntegerBitWidth();
+      return W >= 1u && W <= 64u;
+    }
+    if (auto *PT = dyn_cast<PointerType>(Ty))
+      return PT->getAddressSpace() == 0;
+    return Ty->isFloatTy() || Ty->isDoubleTy();
+  };
+
+  uint32_t OutlinedCount = 0;
+  for (uint32_t Step = 0; Step < MaxLoops; ++Step) {
+    DominatorTree DT(*F);
+    LoopInfo LI(DT);
+    if (LI.empty())
+      break;
+
+    SmallVector<BasicBlock *, 16> ChosenBlocks;
+    for (Loop *Top : LI) {
+      if (lyra::computeSmallBoundedTripCount(Top).has_value())
+        continue;
+      auto LBlocks = Top->getBlocks();
+      if (LBlocks.empty() || LBlocks.size() > 16)
+        continue;
+      SmallPtrSet<const BasicBlock *, 16> InLoop(LBlocks.begin(), LBlocks.end());
+      if (InLoop.contains(&F->getEntryBlock()))
+        continue;
+
+      unsigned LoopInsns = 0;
+      unsigned OuterInsns = 0;
+      bool LoopSafe = true;
+      for (BasicBlock &BB : *F) {
+        const bool Inside = InLoop.contains(&BB);
+        for (Instruction &I : BB) {
+          if (isa<PHINode>(&I) || I.isTerminator()) {
+            if (Inside && (isa<IndirectBrInst, ReturnInst, ResumeInst,
+                               InvokeInst, CatchSwitchInst, CatchReturnInst,
+                               CleanupReturnInst>(&I))) {
+              LoopSafe = false;
+              break;
+            }
+            continue;
+          }
+          if (Inside) {
+            ++LoopInsns;
+            if (isa<AllocaInst, VAArgInst, LandingPadInst, FuncletPadInst>(&I)) {
+              LoopSafe = false;
+              break;
+            }
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+              if (CB->isInlineAsm() || CB->isMustTailCall() ||
+                  CB->cannotDuplicate() ||
+                  CB->hasFnAttr(Attribute::ReturnsTwice) ||
+                  CB->hasFnAttr(Attribute::Convergent)) {
+                LoopSafe = false;
+                break;
+              }
+            }
+          } else {
+            ++OuterInsns;
+          }
+        }
+        if (!LoopSafe)
+          break;
+      }
+      if (!LoopSafe || LoopInsns < 2 || LoopInsns > 128 || OuterInsns < 4)
+        continue;
+
+      // CodeExtractor requires the loop header first in the region list.
+      SmallVector<BasicBlock *, 16> Region;
+      BasicBlock *Header = Top->getHeader();
+      Region.push_back(Header);
+      for (BasicBlock *B : LBlocks)
+        if (B != Header)
+          Region.push_back(B);
+
+      CodeExtractor CE(Region, &DT, /*aggregateArgs=*/false, nullptr, nullptr,
+                       nullptr, /*allowVarArgs=*/false, /*allowAlloca=*/false,
+                       nullptr, {}, "lyra_vm_loop");
+      if (!CE.isEligible())
+        continue;
+      SetVector<Value *> Inputs, Outputs, Allocas;
+      CE.findInputsOutputs(Inputs, Outputs, Allocas);
+      if (Inputs.size() > 8 || Outputs.size() > 2)
+        continue;
+      bool TypesOK = true;
+      for (Value *V : Inputs)
+        TypesOK &= SafeBoundaryTy(V->getType()) && !V->isSwiftError();
+      for (Value *V : Outputs)
+        TypesOK &= SafeBoundaryTy(V->getType());
+      if (!TypesOK)
+        continue;
+
+      ChosenBlocks = std::move(Region);
+      break;
+    }
+
+    if (ChosenBlocks.empty())
+      break;
+
+    CodeExtractor CE(ChosenBlocks, &DT, /*aggregateArgs=*/false, nullptr,
+                     nullptr, nullptr, /*allowVarArgs=*/false,
+                     /*allowAlloca=*/false, nullptr, {}, "lyra_vm_loop");
+    CodeExtractorAnalysisCache Cache(*F);
+    Function *Helper = CE.extractCodeRegion(Cache);
+    if (!Helper)
+      break;
+    Helper->setLinkage(GlobalValue::InternalLinkage);
+    Helper->setPersonalityFn(nullptr);
+    Helper->removeFnAttr(Attribute::AlwaysInline);
+    Helper->removeFnAttr(Attribute::InlineHint);
+    Helper->addFnAttr(Attribute::NoInline);
+    Helper->addFnAttr("lyra.no_vm");
+    Helper->addFnAttr("lyra.hot_loop_outline");
+    if (verifyFunction(*Helper, &errs()) || verifyFunction(*F, &errs()))
+      return -1;
+    ++OutlinedCount;
+  }
+
+  *OutOutlined = OutlinedCount;
   return 0;
 }

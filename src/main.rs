@@ -1629,6 +1629,7 @@ mod tests {
             "--vm-opaque-dispatch",
             "--vm-threaded-dispatch",
             "--vm-skip-loops",
+            "--vm-outline-loops",
             "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
@@ -1661,6 +1662,7 @@ mod tests {
                 && parsed.vm_opaque_dispatch
                 && parsed.vm_threaded_dispatch
                 && parsed.vm_skip_loops
+                && parsed.vm_outline_loops
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
