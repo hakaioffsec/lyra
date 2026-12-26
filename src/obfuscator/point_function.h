@@ -445,19 +445,22 @@ inline uint64_t pfGcd64(uint64_t A, uint64_t B) {
   return A;
 }
 
-inline uint64_t pfMod256ByU64(const std::array<uint64_t, 4> &V, uint64_t M) {
+inline uint32_t pfMod256ByU32(const std::array<uint64_t, 4> &V, uint32_t M) {
   uint64_t Rem = 0;
+  const uint64_t Mod = M;
   for (int I = 3; I >= 0; --I) {
-    __uint128_t Cur = (static_cast<__uint128_t>(Rem) << 64) | V[I];
-    Rem = static_cast<uint64_t>(Cur % M);
+    const uint64_t Hi = V[I] >> 32;
+    const uint64_t Lo = V[I] & UINT64_C(0xFFFFFFFF);
+    Rem = ((Rem << 32) | Hi) % Mod;
+    Rem = ((Rem << 32) | Lo) % Mod;
   }
-  return Rem;
+  return static_cast<uint32_t>(Rem);
 }
 
 inline bool pfCoprimeToMinus1(const std::array<uint64_t, 4> &P, uint32_t Exp) {
   std::array<uint64_t, 4> Pm1 = P;
   Pm1[0] -= UINT64_C(1); // P is always odd >= 3.
-  return pfGcd64(Exp, pfMod256ByU64(Pm1, Exp)) == UINT64_C(1);
+  return pfGcd64(Exp, pfMod256ByU32(Pm1, Exp)) == UINT64_C(1);
 }
 
 inline std::array<uint64_t, 4> pfGeneratePrime256(PfCsprng &Rng,
