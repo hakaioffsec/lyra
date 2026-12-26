@@ -1151,6 +1151,17 @@ entry:
             self.assertFalse(graded["per_profile"]["annotations-hardened"]["joint_f_and_b"])
             self.assertAlmostEqual(graded["joint_f_and_b_rate"], 0.5)
 
+    def test_scan_raw_artifacts_honors_randomized_v13_constants(self) -> None:
+        c = eai.derive_v13_constants(99)
+        hi_calib = (c["calib"] >> 32) & 0xFFFFFFFF
+        lo_pkt = c["pkt"] & 0xFFFFFFFF
+        raw = struct.pack("<II", hi_calib, lo_pkt)
+        exposed = eai.scan_raw_artifacts(raw, "", suite="v13_telemetry_router", v13_consts=c)
+        self.assertEqual(exposed["magic_constants_exposed"], 2)
+        self.assertEqual(exposed["magic_constants_total"], 4)
+        clean = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="v13_telemetry_router", v13_consts=c)
+        self.assertEqual(clean["magic_constants_exposed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
