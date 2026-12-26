@@ -567,10 +567,23 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   // each invoke normal-continuation trampoline.
   GrowthBound += Invokes.size() + CriticalEdges +
                  2 * (Transfers + CriticalEdges) + 2 * SourceSwitchCases + 4;
+  SmallVector<Argument *, 4> DynKeyArgs;
+  if (Keyed) {
+    for (Argument &A : F->args()) {
+      if (DynKeyArgs.size() >= 4)
+        break;
+      if (A.hasAttribute(Attribute::NoUndef) && A.getType()->isIntegerTy()) {
+        unsigned AW = cast<IntegerType>(A.getType())->getBitWidth();
+        if (AW >= 8 && AW <= 64)
+          DynKeyArgs.push_back(&A);
+      }
+    }
+  }
   const unsigned PlannedDispatchers =
       Distributed ? (PlannedCases < 6 ? 2u : 3u) : 1u;
   if (Keyed)
-    GrowthBound += 11 + 9 * (Transfers + CriticalEdges) + 5 * CondBranches +
+    GrowthBound += 11 + 4 * DynKeyArgs.size() +
+                   9 * (Transfers + CriticalEdges) + 5 * CondBranches +
                    (Distributed ? 4 * (PlannedDispatchers - 1) : 0);
   if (Distributed)
     GrowthBound += 5 * (PlannedDispatchers - 1);
@@ -671,6 +684,25 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Value *InitKeyVal =
         MakeBarrier(EntryBuilder, ConstantInt::get(StateType, InitKey),
                     "lyra.flatten.key.init");
+    // Tier 92: Invocation-dynamic argument mixing into the keyed flattening
+    // state schedule so stored encoded state IDs vary across inputs (`Pushan`
+    // static state-table hardening) while strictly using `noundef` scalar args.
+    for (Argument *DA : DynKeyArgs) {
+      KeyRng = splitMix64(KeyRng + 0x9e3779b97f4a7c15ULL);
+      uint32_t ArgMul = static_cast<uint32_t>(KeyRng) | uint32_t{1};
+      unsigned AW = cast<IntegerType>(DA->getType())->getBitWidth();
+      Value *Arg32 =
+          AW == 32 ? static_cast<Value *>(DA)
+                   : (AW < 32
+                          ? MarkFlatten(EntryBuilder.CreateZExt(
+                                DA, StateType, "lyra.flatten.argz"))
+                          : MarkFlatten(EntryBuilder.CreateTrunc(
+                                DA, StateType, "lyra.flatten.argt")));
+      Value *Scaled = MarkFlatten(EntryBuilder.CreateMul(
+          Arg32, ConstantInt::get(StateType, ArgMul), "lyra.flatten.argm"));
+      InitKeyVal = MarkFlatten(
+          EntryBuilder.CreateXor(InitKeyVal, Scaled, "lyra.flatten.key.arg"));
+    }
     MarkFlatten(EntryBuilder.CreateStore(InitKeyVal, Key));
   }
   const unsigned DispatchCount = Distributed ? (Cases < 6 ? 2u : 3u) : 1u;
@@ -777,6 +809,11 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     IRBuilder<> Builder(Term);
     const auto *Conditional = dyn_cast<CondBrInst>(Term);
     Value *Next = IDs.lookup(Term->getSuccessor(0));
+    uint32_t BlockKeyAdd = KeyAdd;
+    if (Keyed) {
+      KeyRng = splitMix64(KeyRng + 0x517cc1b727220a95ULL);
+      BlockKeyAdd = static_cast<uint32_t>(KeyRng) | uint32_t{1};
+    }
     if (Keyed && Conditional) {
       // Condition-coupled anti-concolic key salting: derive `KeyDelta` through
       // an independent arithmetic + register-barrier path while selecting the
@@ -810,7 +847,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Value *MulKey = MarkFlatten(Builder.CreateMul(
           PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul"));
       Value *BaseKey = MarkFlatten(Builder.CreateXor(
-          MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.base"));
+          MulKey, ConstantInt::get(StateType, BlockKeyAdd), "lyra.flatten.k.base"));
       Value *CondExt =
           MarkFlatten(Builder.CreateZExt(Cond, StateType, "lyra.flatten.cext"));
       Value *DeltaScaled = MarkFlatten(Builder.CreateMul(
@@ -855,7 +892,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         Value *MulKey = MarkFlatten(Builder.CreateMul(
             PrevKey, ConstantInt::get(StateType, KeyMul), "lyra.flatten.k.mul"));
         Value *NextKey = MarkFlatten(Builder.CreateXor(
-            MulKey, ConstantInt::get(StateType, KeyAdd), "lyra.flatten.k.next"));
+            MulKey, ConstantInt::get(StateType, BlockKeyAdd), "lyra.flatten.k.next"));
         MarkFlatten(Builder.CreateStore(NextKey, Key));
         Value *PlainEnc = MarkFlatten(
             Builder.CreateXor(Next, NextKey, "lyra.flatten.next.xor"));

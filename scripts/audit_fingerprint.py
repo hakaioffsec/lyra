@@ -48,6 +48,7 @@ VM_TAG1023_AARCH64_RE = re.compile(r"\b(?:and|tst)\s+[wx]\d+,\s*[wx]\d+,\s*#0x3f
 VM_TAG1023_X86_RE = re.compile(r"\b(?:and|test)[lq]?\s+\$0x3ff,|\b(?:and|test)\s+[re][a-z0-9]+,\s*0x3ff\b")
 KS_SHL16_AARCH64_RE = re.compile(r"\beor\s+w\d+,\s*w\d+,\s*w\d+,\s*lsl\s+#16\b")
 KS_SHL16_X86_RE = re.compile(r"\bshl[lq]?\s+\$0x10,|\bshl\s+e[a-z0-9]+,\s*16\b")
+TRAP_LANDMARK_RE = re.compile(r"\b(?:brk\s+#|ud2\b)")
 
 
 def resolve_llvm_bin(explicit: str | None = None) -> Path:
@@ -181,6 +182,7 @@ def audit_binary(
     vm_stride64_hits: list[str] = []
     vm_tag1023_hits: list[str] = []
     ks_shl16_hits: list[str] = []
+    vm_trap_hits: list[str] = []
     for fname, body in fn_bodies.items():
         has_step17 = bool(RSA_STEP17_AARCH64_RE.search(body) or RSA_STEP17_X86_RE.search(body))
         has_limb8 = bool(RSA_LIMB8_AARCH64_RE.search(body) or RSA_LIMB8_X86_RE.search(body))
@@ -196,6 +198,8 @@ def audit_binary(
                 vm_tag1023_hits.append(fname)
             if KS_SHL16_AARCH64_RE.search(body) or KS_SHL16_X86_RE.search(body):
                 ks_shl16_hits.append(fname)
+            if TRAP_LANDMARK_RE.search(body):
+                vm_trap_hits.append(fname)
 
     split_scan = scan_rodata_split_pairs(raw_bytes)
 
@@ -211,6 +215,7 @@ def audit_binary(
         "vm_fixed_stride64_fns": sorted(vm_stride64_hits),
         "vm_fixed_tag1023_fns": sorted(vm_tag1023_hits),
         "vm_fixed_ks_shl16_fns": sorted(ks_shl16_hits),
+        "vm_trap_landmark_fns": sorted(vm_trap_hits),
         **split_scan,
     }
 
@@ -416,9 +421,9 @@ def main(argv: list[str] | None = None) -> int:
     # Concise summary table
     print(
         f"{'Seed':>4s} {'Target':<12s} {'LyraLk':>6s} {'HexSym':>6s} {'RSA65537':>8s} "
-        f"{'Strd64':>6s} {'Tag1023':>7s} {'Shl16':>5s} {'SplitTbl':>8s}"
+        f"{'Strd64':>6s} {'Tag1023':>7s} {'Shl16':>5s} {'Traps':>5s} {'SplitTbl':>8s}"
     )
-    print("-" * 76)
+    print("-" * 82)
     hard_failures: list[str] = []
     for seed_s, sdata in rep["seeds"].items():
         for label in ("vm_elf", "non_vm_elf", "v13_host_obj"):
@@ -429,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             st64 = len(d["vm_fixed_stride64_fns"])
             t1023 = len(d["vm_fixed_tag1023_fns"])
             s16 = len(d["vm_fixed_ks_shl16_fns"])
+            traps = len(d["vm_trap_landmark_fns"])
             sp256 = (
                 d["adjacent_256b_xor_pairs"]
                 + d["adjacent_256b_add_pairs"]
@@ -436,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(
                 f"{seed_s:>4s} {label:<12s} {leaks:>6d} {hex_s:>6d} {rsa_h:>8d} "
-                f"{st64:>6d} {t1023:>7d} {s16:>5d} {sp256:>8d}"
+                f"{st64:>6d} {t1023:>7d} {s16:>5d} {traps:>5d} {sp256:>8d}"
             )
             if leaks > 0:
                 hard_failures.append(f"seed {seed_s} {label}: lyra leaks={d['lyra_symbol_leaks'] + d['lyra_disasm_leaks']}")
@@ -450,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
                 hard_failures.append(f"seed {seed_s} {label}: fixed 64B VM stride={d['vm_fixed_stride64_fns']}")
             if s16 > 0:
                 hard_failures.append(f"seed {seed_s} {label}: fixed << 16 KS shift={d['vm_fixed_ks_shl16_fns']}")
+            if label == "vm_elf" and traps > 0:
+                hard_failures.append(f"seed {seed_s} {label}: VM crash-oracle trap landmarks={d['vm_trap_landmark_fns']}")
 
     cs = rep["cross_seed"]
     print("\nCross-seed structural polymorphism:")

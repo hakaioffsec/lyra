@@ -15607,4 +15607,255 @@ entry:
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
+
+    #[test]
+    fn tier91_92_silent_integrity_rodata_checksum_and_dynamic_path_vpc() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @t91_loop_and_switch(i64 noundef %a, i64 noundef %b, i64 noundef %cmd) noinline {
+entry:
+  %h0 = xor i64 %a, 4794697086780616226
+  %h1 = mul i64 %h0, -7046029254386353131
+  %eq = icmp eq i64 %h1, 5733577826762452501
+  br i1 %eq, label %fast, label %loop.pre
+
+fast:
+  %f0 = xor i64 %a, %b
+  %f1 = add i64 %f0, 9901
+  ret i64 %f1
+
+loop.pre:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %loop.pre ], [ %ni, %loop ]
+  %acc = phi i64 [ %b, %loop.pre ], [ %nacc, %loop ]
+  %m = mul i64 %acc, 6364136223846793005
+  %nacc = xor i64 %m, %a
+  %ni = add i64 %i, 1
+  %done = icmp eq i64 %ni, 4
+  br i1 %done, label %sw, label %loop
+
+sw:
+  switch i64 %cmd, label %def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+
+c0:
+  %r0 = add i64 %nacc, 1125
+  ret i64 %r0
+
+c1:
+  %r1 = sub i64 %nacc, 1250
+  ret i64 %r1
+
+c2:
+  %r2 = xor i64 %nacc, 4096
+  ret i64 %r2
+
+def:
+  ret i64 %nacc
+}
+
+define double @t91_fp_silent(double noundef %x, i64 noundef %k) noinline {
+entry:
+  %s = add i64 %k, 7
+  %cond = icmp ugt i64 %s, 10
+  br i1 %cond, label %hi, label %lo
+
+hi:
+  %a = fadd double %x, 2.5
+  ret double %a
+
+lo:
+  %b = fsub double %x, 1.25
+  ret double %b
+}
+
+define void @t91_void_silent(ptr noundef %out, i64 noundef %x) noinline {
+entry:
+  %v0 = xor i64 %x, 131071
+  %v1 = mul i64 %v0, 2654435761
+  %v2 = add i64 %v1, 42
+  store i64 %v2, ptr %out, align 8
+  ret void
+}
+
+define ptr @t91_ptr_failclosed(ptr noundef %base, i64 noundef %idx) noinline {
+entry:
+  %k = and i64 %idx, 7
+  %off = shl i64 %k, 3
+  %p = getelementptr i8, ptr %base, i64 %off
+  ret ptr %p
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 4);
+        obf.verify().unwrap();
+
+        // Scalar / fp / void returns must emit Tier 91 silent integrity (ZERO @llvm.trap),
+        // Tier 91 .rodata checksum folding, and Tier 92 invocation-dynamic path-entangled VPC.
+        for name in ["t91_loop_and_switch", "t91_fp_silent", "t91_void_silent"] {
+            let fn_ir = obf
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !fn_ir.contains("@llvm.trap"),
+                "{name} must not emit crash-oracle @llvm.trap under silent integrity:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.rchk.delta") && fn_ir.contains("vm.rm.salt.chk"),
+                "{name} missing Tier 91 .rodata checksum folding:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.si.v"),
+                "{name} missing Tier 91 silent integrity exit:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("vm.th.path.slot")
+                    && fn_ir.contains("vm.vpc.dk")
+                    && fn_ir.contains("vm.th.pc.path"),
+                "{name} missing Tier 92 invocation-dynamic path-entangled VPC:\n{fn_ir}"
+            );
+        }
+        // Pointer-returning functions stay fail-closed (never fabricate pointers).
+        let ptr_ir = obf
+            .get_function("t91_ptr_failclosed")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            ptr_ir.contains("@llvm.trap"),
+            "pointer-returning VM function must remain fail-closed:\n{ptr_ir}"
+        );
+
+        // Exact MCJIT semantic parity across loops, switches, FP, void, and ptr.
+        let p_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let o_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let p_sw = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(u64, u64, u64) -> u64>("t91_loop_and_switch")
+                .unwrap()
+        };
+        let o_sw = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(u64, u64, u64) -> u64>("t91_loop_and_switch")
+                .unwrap()
+        };
+        for a in [0u64, 1, 42, 0xdead_beef_cafe_babe, u64::MAX] {
+            for b in [0u64, 17, 0x1234_5678_9abc_def0] {
+                for cmd in [0u64, 1, 2, 3, 99] {
+                    assert_eq!(unsafe { o_sw.call(a, b, cmd) }, unsafe {
+                        p_sw.call(a, b, cmd)
+                    });
+                }
+            }
+        }
+        let p_fp = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(f64, u64) -> f64>("t91_fp_silent")
+                .unwrap()
+        };
+        let o_fp = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(f64, u64) -> f64>("t91_fp_silent")
+                .unwrap()
+        };
+        for (x, k) in [(0.0f64, 0u64), (-3.5, 4), (12.25, 10), (1e9, 100)] {
+            assert_eq!(
+                unsafe { o_fp.call(x, k) }.to_bits(),
+                unsafe { p_fp.call(x, k) }.to_bits()
+            );
+        }
+        let p_void = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(*mut u64, u64)>("t91_void_silent")
+                .unwrap()
+        };
+        let o_void = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(*mut u64, u64)>("t91_void_silent")
+                .unwrap()
+        };
+        for x in [0u64, 1, 0xfeed_face, u64::MAX] {
+            let (mut pv, mut ov) = (0u64, 0u64);
+            unsafe {
+                p_void.call(&mut pv, x);
+                o_void.call(&mut ov, x);
+            }
+            assert_eq!(ov, pv);
+        }
+
+        // Cross-target object lowering across Linux x64, macOS ARM64, Windows x64 & ARM64 MSVC.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            transform_with_budget_and_forced(
+                &mut m,
+                &mut StdRng::seed_from_u64(7),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
 }

@@ -1680,4 +1680,95 @@ mod tests {
             assert!(!obj.as_slice().is_empty());
         }
     }
+
+    #[test]
+    fn tier92_keyed_flatten_mixes_noundef_args_and_distinct_block_salts() {
+        let ir = r#"
+define i64 @t92_keyed_dyn(i64 noundef %x, i32 noundef %y) noinline {
+entry:
+  %c0 = icmp ugt i64 %x, 50
+  br i1 %c0, label %hi, label %lo
+
+hi:
+  %c1 = icmp sgt i32 %y, 0
+  br i1 %c1, label %hi_pos, label %hi_neg
+
+hi_pos:
+  %ext1 = sext i32 %y to i64
+  %r1 = add i64 %x, %ext1
+  br label %done
+
+hi_neg:
+  %ext2 = sext i32 %y to i64
+  %r2 = sub i64 %x, %ext2
+  br label %done
+
+lo:
+  %m = mul i64 %x, 3
+  %r3 = xor i64 %m, 77
+  br label %done
+
+done:
+  %res = phi i64 [ %r1, %hi_pos ], [ %r2, %hi_neg ], [ %r3, %lo ]
+  ret i64 %res
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        super::super::util::set_native_test_target(&obf);
+        let stats = transform_with_all_options(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            true,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.keyed_functions, 1);
+        obf.verify().unwrap();
+        let text = obf.print_to_string().to_string();
+        assert!(
+            text.contains("lyra.flatten.key.arg"),
+            "missing Tier 92 invocation-dynamic arg mixing in --flatten-keyed:\n{text}"
+        );
+        // Verify distinct per-block key-roll XOR constants across transitions.
+        let block_salts: std::collections::HashSet<&str> = text
+            .lines()
+            .filter(|l| l.contains("lyra.flatten.k.base") || l.contains("lyra.flatten.k.next"))
+            .filter_map(|l| l.split(", !").next().and_then(|s| s.rsplit(", ").next()))
+            .collect();
+        assert!(
+            block_salts.len() >= 3,
+            "expected distinct per-block key salts, got {block_salts:?}"
+        );
+        let p_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let o_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let pf = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(u64, i32) -> u64>("t92_keyed_dyn")
+                .unwrap()
+        };
+        let of = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(u64, i32) -> u64>("t92_keyed_dyn")
+                .unwrap()
+        };
+        for (x, y) in [
+            (0u64, 0i32),
+            (50, 5),
+            (51, 5),
+            (51, -7),
+            (999, 123),
+            (u64::MAX, -1),
+        ] {
+            assert_eq!(unsafe { of.call(x, y) }, unsafe { pf.call(x, y) });
+        }
+    }
 }

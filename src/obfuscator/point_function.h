@@ -573,15 +573,24 @@ inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
     std::swap(BlockOrder[I - 1], BlockOrder[SwapIdx]);
   }
   static constexpr uint32_t kBlockLens[5] = {kPfLimbs, 1u, kPfLimbs, kPfLimbs, kPfLimbs};
-  uint32_t Gaps[6] = {};
-  for (uint32_t P = 0; P != PadWords; ++P)
-    ++Gaps[Rng.nextU64() % 6u];
   uint32_t Offs[5] = {};
-  uint32_t Cursor = Gaps[0];
-  for (unsigned I = 0; I != 5; ++I) {
-    unsigned Bid = BlockOrder[I];
-    Offs[Bid] = Cursor;
-    Cursor += kBlockLens[Bid] + Gaps[I + 1];
+  uint32_t Cursor = 0u;
+  for (unsigned Attempt = 0; Attempt != 16u; ++Attempt) {
+    uint32_t Gaps[6] = {};
+    for (uint32_t P = 0; P != PadWords; ++P)
+      ++Gaps[Rng.nextU64() % 6u];
+    Cursor = Gaps[0];
+    bool HitNine = false;
+    for (unsigned I = 0; I != 5; ++I) {
+      unsigned Bid = BlockOrder[I];
+      Offs[Bid] = Cursor;
+      if (kBlockLens[Bid] == kPfLimbs && (Cursor == 9u || Cursor == 10u))
+        HitNine = true;
+      Cursor += kBlockLens[Bid] + Gaps[I + 1];
+    }
+    if (!HitNine)
+      break;
+    std::swap(BlockOrder[0], BlockOrder[1 + (Attempt % 4u)]);
   }
   PfLayout L;
   L.Exp = Exp;
@@ -1488,15 +1497,24 @@ inline PfDynEqLayout pfDeriveDynEqLayout(uint64_t Seed) {
     std::swap(BlockOrder[I - 1], BlockOrder[SwapIdx]);
   }
   static constexpr uint32_t kLens[6] = {kPfLimbs, 1u, kPfLimbs, kPfLimbs, kPfLimbs, kPfLimbs};
-  uint32_t Gaps[7] = {};
-  for (uint32_t P = 0; P != PadWords; ++P)
-    ++Gaps[Rng.nextU64() % 7u];
   uint32_t Offs[6] = {};
-  uint32_t Cursor = Gaps[0];
-  for (unsigned I = 0; I != 6; ++I) {
-    unsigned Bid = BlockOrder[I];
-    Offs[Bid] = Cursor;
-    Cursor += kLens[Bid] + Gaps[I + 1];
+  uint32_t Cursor = 0u;
+  for (unsigned Attempt = 0; Attempt != 16u; ++Attempt) {
+    uint32_t Gaps[7] = {};
+    for (uint32_t P = 0; P != PadWords; ++P)
+      ++Gaps[Rng.nextU64() % 7u];
+    Cursor = Gaps[0];
+    bool HitNine = false;
+    for (unsigned I = 0; I != 6; ++I) {
+      unsigned Bid = BlockOrder[I];
+      Offs[Bid] = Cursor;
+      if (kLens[Bid] == kPfLimbs && (Cursor == 9u || Cursor == 10u))
+        HitNine = true;
+      Cursor += kLens[Bid] + Gaps[I + 1];
+    }
+    if (!HitNine)
+      break;
+    std::swap(BlockOrder[0], BlockOrder[1 + (Attempt % 5u)]);
   }
   return {Cursor, Offs[0], Offs[1], Offs[2], Offs[3], Offs[4], Offs[5]};
 }
