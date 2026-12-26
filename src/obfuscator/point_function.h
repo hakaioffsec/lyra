@@ -436,7 +436,35 @@ inline bool pfIsProbablePrime256(const std::array<uint64_t, 4> &P,
   return true;
 }
 
-inline std::array<uint64_t, 4> pfGeneratePrime256(PfCsprng &Rng) {
+inline uint64_t pfGcd64(uint64_t A, uint64_t B) {
+  while (B != 0) {
+    uint64_t T = A % B;
+    A = B;
+    B = T;
+  }
+  return A;
+}
+
+inline uint32_t pfMod256ByU32(const std::array<uint64_t, 4> &V, uint32_t M) {
+  uint64_t Rem = 0;
+  const uint64_t Mod = M;
+  for (int I = 3; I >= 0; --I) {
+    const uint64_t Hi = V[I] >> 32;
+    const uint64_t Lo = V[I] & UINT64_C(0xFFFFFFFF);
+    Rem = ((Rem << 32) | Hi) % Mod;
+    Rem = ((Rem << 32) | Lo) % Mod;
+  }
+  return static_cast<uint32_t>(Rem);
+}
+
+inline bool pfCoprimeToMinus1(const std::array<uint64_t, 4> &P, uint32_t Exp) {
+  std::array<uint64_t, 4> Pm1 = P;
+  Pm1[0] -= UINT64_C(1); // P is always odd >= 3.
+  return pfGcd64(Exp, pfMod256ByU32(Pm1, Exp)) == UINT64_C(1);
+}
+
+inline std::array<uint64_t, 4> pfGeneratePrime256(PfCsprng &Rng,
+                                                  uint32_t Exp = 65537u) {
   auto Draw = [&]() {
     std::array<uint64_t, 4> P{};
     for (unsigned I = 0; I != 4; ++I)
@@ -446,7 +474,7 @@ inline std::array<uint64_t, 4> pfGeneratePrime256(PfCsprng &Rng) {
     return P;
   };
   auto P = Draw();
-  while (!pfIsProbablePrime256(P, Rng)) {
+  while (!pfCoprimeToMinus1(P, Exp) || !pfIsProbablePrime256(P, Rng)) {
     uint64_t Carry = 2;
     for (unsigned I = 0; I != 4 && Carry != 0; ++I) {
       uint64_t Sum = P[I] + Carry;
@@ -492,19 +520,141 @@ pfPad(uint64_t L0, const std::array<uint64_t, kPfLimbs> &PadK) {
   return Pad;
 }
 
-inline std::array<uint64_t, kPfLimbs>
-pfMontExp65537(const std::array<uint64_t, kPfLimbs> &Pad,
-               const std::array<uint64_t, kPfLimbs> &N, uint64_t Ninv,
-               const std::array<uint64_t, kPfLimbs> &R2) {
-  auto Base = pfMontMul<kPfLimbs>(Pad, R2, N, Ninv);
-  auto Acc = Base;
-  for (unsigned Step = 0; Step != 16; ++Step)
-    Acc = pfMontMul<kPfLimbs>(Acc, Acc, N, Ninv);
-  return pfMontMul<kPfLimbs>(Acc, Base, N, Ninv);
+// Per-helper polymorphic RSA-512 exponent & parameter-table geometry.
+// Destroys fixed `e = 65537` (`step == 17/18`) and fixed `33 * u64` (`264 B`)
+// open-source fingerprints while preserving exact RSA-512 CRT bijectivity.
+struct PfLayout {
+  uint32_t Exp = 16385u;
+  uint32_t TotalSteps = 16u;
+  uint32_t MulBaseMask = (1u << 15);
+  uint32_t TableWords = 34u;
+  uint32_t OffN = 0u;
+  uint32_t OffNinv = 8u;
+  uint32_t OffR2 = 9u;
+  uint32_t OffPadK = 17u;
+  uint32_t OffTarget = 25u;
+};
+
+inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
+  PfCsprng Rng = PfCsprng::derive("lyra.pf.lay.v1", Seed, DomainTag, 0);
+  // Choose top exponent bit K in {13, 14, 17, 18} and optional middle bit J in
+  // [2..K-2], skipping TotalSteps in {17, 18} so neither `cmp #17` nor `cmp #18`
+  // collides with legacy fixed `e = 65537` (`TotalSteps ∈ {15, 16, 19, 20, 21}`).
+  static constexpr uint32_t kTopBits[4] = {13u, 14u, 17u, 18u};
+  uint32_t K = kTopBits[Rng.nextU64() % 4u];
+  uint32_t J = 0u;
+  if ((Rng.nextU64() & 1u) != 0u) {
+    uint32_t CandJ = 2u + static_cast<uint32_t>(Rng.nextU64() % (K - 3u));
+    uint32_t CandSteps = 1u + K + 2u;
+    if (CandSteps != 17u && CandSteps != 18u)
+      J = CandJ;
+  }
+  uint32_t Exp = (1u << K) | (J != 0u ? (1u << J) : 0u) | 1u;
+  // Build flat Montgomery multiplication step schedule:
+  //   Step 0: Acc = MontMul(Pad, R2); Base = Acc
+  //   For Bit = K-1 down to 0:
+  //     square step (bit = 0)
+  //     if ((Exp >> Bit) & 1): mul-by-Base step (bit = 1)
+  uint32_t Step = 1u;
+  uint32_t Mask = 0u;
+  for (int Bit = static_cast<int>(K) - 1; Bit >= 0; --Bit) {
+    ++Step; // square
+    if ((Exp >> static_cast<unsigned>(Bit)) & 1u) {
+      Mask |= (1u << Step);
+      ++Step; // mul by Base
+    }
+  }
+  // Permute the 5 logical blocks {N(8), Ninv(1), R2(8), PadK(8), Target(8)}
+  // interleaved with PadWords in [1..7] decoy u64 words -> 34..40 words (272..320 B).
+  uint32_t PadWords = 1u + static_cast<uint32_t>(Rng.nextU64() % 7u);
+  uint32_t BlockOrder[5] = {0u, 1u, 2u, 3u, 4u};
+  for (unsigned I = 5; I > 1; --I) {
+    unsigned SwapIdx = static_cast<unsigned>(Rng.nextU64() % I);
+    std::swap(BlockOrder[I - 1], BlockOrder[SwapIdx]);
+  }
+  static constexpr uint32_t kBlockLens[5] = {kPfLimbs, 1u, kPfLimbs, kPfLimbs, kPfLimbs};
+  uint32_t Gaps[6] = {};
+  for (uint32_t P = 0; P != PadWords; ++P)
+    ++Gaps[Rng.nextU64() % 6u];
+  uint32_t Offs[5] = {};
+  uint32_t Cursor = Gaps[0];
+  for (unsigned I = 0; I != 5; ++I) {
+    unsigned Bid = BlockOrder[I];
+    Offs[Bid] = Cursor;
+    Cursor += kBlockLens[Bid] + Gaps[I + 1];
+  }
+  PfLayout L;
+  L.Exp = Exp;
+  L.TotalSteps = Step;
+  L.MulBaseMask = Mask;
+  L.TableWords = Cursor;
+  L.OffN = Offs[0];
+  L.OffNinv = Offs[1];
+  L.OffR2 = Offs[2];
+  L.OffPadK = Offs[3];
+  L.OffTarget = Offs[4];
+  return L;
 }
 
-inline void pfBuildParams(uint64_t TargetConst, uint64_t &Seed, uint64_t &OutP0,
-                          std::array<uint64_t, kPfTableWords> &OutTable) {
+inline void pfAttachLayout(llvm::Function *Fn, const PfLayout &L) {
+  llvm::LLVMContext &C = Fn->getContext();
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  auto M32 = [&](uint32_t V) -> llvm::Metadata * {
+    return llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32, V));
+  };
+  llvm::Metadata *Vals[9] = {
+      M32(L.Exp),        M32(L.TotalSteps), M32(L.MulBaseMask),
+      M32(L.TableWords), M32(L.OffN),       M32(L.OffNinv),
+      M32(L.OffR2),      M32(L.OffPadK),    M32(L.OffTarget),
+  };
+  Fn->setMetadata("lyra.pf.cfg", llvm::MDNode::get(C, Vals));
+}
+
+inline PfLayout pfReadLayout(const llvm::Function *Fn) {
+  PfLayout L;
+  if (!Fn)
+    return L;
+  llvm::MDNode *MD = Fn->getMetadata("lyra.pf.cfg");
+  if (!MD || MD->getNumOperands() != 9)
+    return L;
+  auto R32 = [&](unsigned Idx) -> uint32_t {
+    if (auto *CM = llvm::dyn_cast<llvm::ConstantAsMetadata>(MD->getOperand(Idx)))
+      if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(CM->getValue()))
+        return static_cast<uint32_t>(CI->getZExtValue());
+    return 0u;
+  };
+  L.Exp = R32(0);
+  L.TotalSteps = R32(1);
+  L.MulBaseMask = R32(2);
+  L.TableWords = R32(3);
+  L.OffN = R32(4);
+  L.OffNinv = R32(5);
+  L.OffR2 = R32(6);
+  L.OffPadK = R32(7);
+  L.OffTarget = R32(8);
+  return L;
+}
+
+inline std::array<uint64_t, kPfLimbs>
+pfMontExpSchedule(const std::array<uint64_t, kPfLimbs> &Pad,
+                  const std::array<uint64_t, kPfLimbs> &N, uint64_t Ninv,
+                  const std::array<uint64_t, kPfLimbs> &R2,
+                  uint32_t TotalSteps, uint32_t MulBaseMask) {
+  auto Base = pfMontMul<kPfLimbs>(Pad, R2, N, Ninv);
+  auto Acc = Base;
+  for (uint32_t Step = 1u; Step != TotalSteps; ++Step) {
+    if ((MulBaseMask >> Step) & 1u)
+      Acc = pfMontMul<kPfLimbs>(Acc, Base, N, Ninv);
+    else
+      Acc = pfMontMul<kPfLimbs>(Acc, Acc, N, Ninv);
+  }
+  return Acc;
+}
+
+inline void pfBuildParams(const llvm::Function *HelperFn, uint64_t TargetConst,
+                          uint64_t &Seed, uint64_t &OutP0,
+                          llvm::SmallVectorImpl<uint64_t> &OutTable) {
+  const PfLayout L = pfReadLayout(HelperFn);
   // Derive cryptographically independent 256-bit SHA-256 CSPRNG streams:
   // - PrimeRng binds TargetConst so even knowing caller Seed cannot reproduce
   //   p, q without already knowing TargetConst.
@@ -512,16 +662,16 @@ inline void pfBuildParams(uint64_t TargetConst, uint64_t &Seed, uint64_t &OutP0,
   //   constants leak zero state about p, q or caller Seed.
   // - Caller Seed is advanced one-way via SHA-256 to sever downstream state.
   PfCsprng PrimeRng =
-      PfCsprng::derive("lyra.pf.prime.v1", Seed, TargetConst, 0);
-  PfCsprng PadRng = PfCsprng::derive("lyra.pf.pad.v1", Seed, 0, 0);
+      PfCsprng::derive("lyra.pf.prime.v1", Seed, TargetConst, L.Exp);
+  PfCsprng PadRng = PfCsprng::derive("lyra.pf.pad.v1", Seed, L.Exp, 0);
   PfCsprng AdvRng = PfCsprng::derive("lyra.pf.adv.v1", Seed, 0, 0);
   Seed = AdvRng.nextU64();
 
-  auto P = pfGeneratePrime256(PrimeRng);
-  auto Q = pfGeneratePrime256(PrimeRng);
+  auto P = pfGeneratePrime256(PrimeRng, L.Exp);
+  auto Q = pfGeneratePrime256(PrimeRng, L.Exp);
   while (Q == P ||
          (P[3] > Q[3] ? (P[3] - Q[3]) : (Q[3] - P[3])) < (UINT64_C(1) << 32)) {
-    Q = pfGeneratePrime256(PrimeRng);
+    Q = pfGeneratePrime256(PrimeRng, L.Exp);
   }
   auto N = pfMul4x4To8(P, Q);
   uint64_t Ninv = pfMontInv(N[0]);
@@ -531,24 +681,29 @@ inline void pfBuildParams(uint64_t TargetConst, uint64_t &Seed, uint64_t &OutP0,
   for (unsigned I = 0; I != kPfLimbs; ++I)
     PadK[I] = PadRng.nextU64() | (I == 0 ? UINT64_C(0) : UINT64_C(1));
   auto Pad = pfPad(TargetConst ^ OutP0, PadK);
-  auto Target = pfMontExp65537(Pad, N, Ninv, R2);
+  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask);
+  OutTable.resize(L.TableWords);
+  for (uint32_t W = 0; W != L.TableWords; ++W)
+    OutTable[W] = PadRng.nextU64();
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[I] = N[I];
-  OutTable[8] = Ninv;
+    OutTable[L.OffN + I] = N[I];
+  OutTable[L.OffNinv] = Ninv;
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[9 + I] = R2[I];
+    OutTable[L.OffR2 + I] = R2[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[17 + I] = PadK[I];
+    OutTable[L.OffPadK + I] = PadK[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[25 + I] = Target[I];
+    OutTable[L.OffTarget + I] = Target[I];
 }
 
 // Builds RSA-512 point-function parameters for an exact byte-slice equality
 // check on `Bytes[0..Len)` (`4 <= Len <= 56`, i.e., up to 448 bits packed
 // directly into limbs 0..6, leaving limb 7 fixed in [2^62, 2^63) so Pad < N
 // is strictly injective with mathematically zero false positives).
-inline void pfBuildMemEqParams(const uint8_t *Bytes, size_t Len, uint64_t &Seed,
-                               std::array<uint64_t, kPfTableWords> &OutTable) {
+inline void pfBuildMemEqParams(const llvm::Function *HelperFn,
+                               const uint8_t *Bytes, size_t Len, uint64_t &Seed,
+                               llvm::SmallVectorImpl<uint64_t> &OutTable) {
+  const PfLayout L = pfReadLayout(HelperFn);
   uint8_t DigMsg[16 + 8 + kPfMaxMemEqBytes] = {};
   static constexpr const char kDigDom[16] = "lyra.pf.mdig.v1";
   for (unsigned I = 0; I != 15; ++I)
@@ -566,16 +721,16 @@ inline void pfBuildMemEqParams(const uint8_t *Bytes, size_t Len, uint64_t &Seed,
     D1 |= static_cast<uint64_t>(Digest[8 + B]) << (8 * B);
   }
 
-  PfCsprng PrimeRng = PfCsprng::derive("lyra.pf.mprm.v1", Seed, D0, D1);
-  PfCsprng PadRng = PfCsprng::derive("lyra.pf.mpad.v1", Seed, 0, 0);
+  PfCsprng PrimeRng = PfCsprng::derive("lyra.pf.mprm.v1", Seed, D0, D1 ^ L.Exp);
+  PfCsprng PadRng = PfCsprng::derive("lyra.pf.mpad.v1", Seed, L.Exp, 0);
   PfCsprng AdvRng = PfCsprng::derive("lyra.pf.madv.v1", Seed, 0, 0);
   Seed = AdvRng.nextU64();
 
-  auto P = pfGeneratePrime256(PrimeRng);
-  auto Q = pfGeneratePrime256(PrimeRng);
+  auto P = pfGeneratePrime256(PrimeRng, L.Exp);
+  auto Q = pfGeneratePrime256(PrimeRng, L.Exp);
   while (Q == P ||
          (P[3] > Q[3] ? (P[3] - Q[3]) : (Q[3] - P[3])) < (UINT64_C(1) << 32)) {
-    Q = pfGeneratePrime256(PrimeRng);
+    Q = pfGeneratePrime256(PrimeRng, L.Exp);
   }
   auto N = pfMul4x4To8(P, Q);
   uint64_t Ninv = pfMontInv(N[0]);
@@ -588,26 +743,29 @@ inline void pfBuildMemEqParams(const uint8_t *Bytes, size_t Len, uint64_t &Seed,
   std::array<uint64_t, kPfLimbs> Pad = PadK;
   for (size_t K = 0; K != Len && K != kPfMaxMemEqBytes; ++K)
     Pad[K >> 3] ^= static_cast<uint64_t>(Bytes[K]) << ((K & 7u) * 8u);
-  auto Target = pfMontExp65537(Pad, N, Ninv, R2);
+  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask);
+  OutTable.resize(L.TableWords);
+  for (uint32_t W = 0; W != L.TableWords; ++W)
+    OutTable[W] = PadRng.nextU64();
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[I] = N[I];
-  OutTable[8] = Ninv;
+    OutTable[L.OffN + I] = N[I];
+  OutTable[L.OffNinv] = Ninv;
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[9 + I] = R2[I];
+    OutTable[L.OffR2 + I] = R2[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[17 + I] = PadK[I];
+    OutTable[L.OffPadK + I] = PadK[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[25 + I] = Target[I];
+    OutTable[L.OffTarget + I] = Target[I];
 }
 
 inline llvm::GlobalVariable *
 pfCreateParamGlobal(llvm::Module &M, const llvm::Twine &Name,
-                    const std::array<uint64_t, kPfTableWords> &Table) {
+                    llvm::ArrayRef<uint64_t> Table) {
   llvm::LLVMContext &C = M.getContext();
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
-  llvm::ArrayType *ArrTy = llvm::ArrayType::get(I64, kPfTableWords);
-  llvm::SmallVector<llvm::Constant *, kPfTableWords> Elems;
-  Elems.reserve(kPfTableWords);
+  llvm::ArrayType *ArrTy = llvm::ArrayType::get(I64, Table.size());
+  llvm::SmallVector<llvm::Constant *, 48> Elems;
+  Elems.reserve(Table.size());
   for (uint64_t W : Table)
     Elems.push_back(llvm::ConstantInt::get(I64, W));
   auto *GV = new llvm::GlobalVariable(
@@ -625,7 +783,8 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
                                  llvm::AllocaInst *Tmp, llvm::AllocaInst *Diff,
                                  llvm::BasicBlock *PadDoneBB,
                                  llvm::Value *NPtr, llvm::Value *Ninv,
-                                 llvm::Value *R2Ptr, llvm::Value *TgtPtr) {
+                                 llvm::Value *R2Ptr, llvm::Value *TgtPtr,
+                                 const PfLayout &Layout) {
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
   llvm::IntegerType *I128 = llvm::Type::getInt128Ty(C);
@@ -655,17 +814,19 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
 
   B.CreateBr(ExpHeadBB);
 
-  // Outer exponentiation loop:
-  //   step = 0:      Acc = MontMul(Pad, R2); Base = Acc
-  //   step = 1..16:  Acc = MontMul(Acc, Acc)
-  //   step = 17:     Acc = MontMul(Acc, Base)
+  // Outer polymorphic exponentiation loop:
+  //   step = 0:                     Acc = MontMul(Pad, R2); Base = Acc
+  //   step in 1..TotalSteps-1:      bit `step` of MulBaseMask selects Base vs Acc
   B.SetInsertPoint(ExpHeadBB);
   llvm::PHINode *Step = B.CreatePHI(I32, 2, "pf.step");
   Step->addIncoming(B.getInt32(0), PadDoneBB);
   llvm::Value *IsStep0 = B.CreateICmpEQ(Step, B.getInt32(0), "pf.s0");
-  llvm::Value *IsStep17 = B.CreateICmpEQ(Step, B.getInt32(17), "pf.s17");
+  llvm::Value *SchedShr =
+      B.CreateLShr(B.getInt32(Layout.MulBaseMask), Step, "pf.sched");
+  llvm::Value *IsMulBase = B.CreateICmpNE(
+      B.CreateAnd(SchedShr, B.getInt32(1), "pf.mb"), B.getInt32(0), "pf.ismb");
   llvm::Value *APtr = B.CreateSelect(IsStep0, Pad, Acc, "pf.aptr");
-  llvm::Value *BNon0 = B.CreateSelect(IsStep17, Base, Acc, "pf.bptr1");
+  llvm::Value *BNon0 = B.CreateSelect(IsMulBase, Base, Acc, "pf.bptr1");
   llvm::Value *BPtr = B.CreateSelect(IsStep0, R2Ptr, BNon0, "pf.bptr");
   B.CreateBr(ZeroLoopBB);
 
@@ -853,8 +1014,9 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
   B.SetInsertPoint(ExpLatchBB);
   llvm::Value *StepNext = B.CreateAdd(Step, B.getInt32(1), "pf.step.n");
   Step->addIncoming(StepNext, ExpLatchBB);
-  B.CreateCondBr(B.CreateICmpEQ(StepNext, B.getInt32(18), "pf.exp.done"),
-                 CmpPrepBB, ExpHeadBB);
+  B.CreateCondBr(
+      B.CreateICmpEQ(StepNext, B.getInt32(Layout.TotalSteps), "pf.exp.done"),
+      CmpPrepBB, ExpHeadBB);
 
   // Constant-time limb equality check Acc[0..7] == Target[0..7].
   B.SetInsertPoint(CmpPrepBB);
@@ -883,11 +1045,13 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
 }
 
 inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
+                                                      uint64_t Seed,
                                                       bool &CreatedNew) {
   if (llvm::Function *Existing = M.getFunction(kPfHelperName)) {
     CreatedNew = false;
     return Existing;
   }
+  const PfLayout Layout = pfDeriveLayout(Seed, UINT64_C(0x50465343414c3031));
   llvm::LLVMContext &C = M.getContext();
   llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
@@ -931,13 +1095,13 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
     return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
   };
 
-  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *NPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffN), "pf.n.p");
   llvm::Value *Ninv =
-      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pf.ninv.p"),
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(Layout.OffNinv), "pf.ninv.p"),
                    "pf.ninv");
-  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(9), "pf.r2.p");
-  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pf.padk.p");
-  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pf.tgt.p");
+  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffR2), "pf.r2.p");
+  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffPadK), "pf.padk.p");
+  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffTarget), "pf.tgt.p");
 
   B.CreateStore(L0Arg, Idx64Ptr(Pad, B.getInt32(0), "pf.pad0"));
   B.CreateBr(PadLoopBB);
@@ -976,7 +1140,8 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
   B.CreateStore(Pad7Clamp, Pad7P);
 
   emitPfMontVerifyBody(B, C, Fn, Pad, Base, Acc, Tmp, Diff, PadDoneBB, NPtr,
-                       Ninv, R2Ptr, TgtPtr);
+                       Ninv, R2Ptr, TgtPtr, Layout);
+  pfAttachLayout(Fn, Layout);
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();
@@ -993,11 +1158,13 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
 // PadK[0..6] with Pad[7] clamped into [2^62, 2^63), then checks
 // MontExp(Pad, 65537, N) == Target with zero external libcalls.
 inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
-                                                            bool &CreatedNew) {
+                                                           uint64_t Seed,
+                                                           bool &CreatedNew) {
   if (llvm::Function *Existing = M.getFunction(kPfMemEqHelperName)) {
     CreatedNew = false;
     return Existing;
   }
+  const PfLayout Layout = pfDeriveLayout(Seed, UINT64_C(0x50464d454d455132));
   llvm::LLVMContext &C = M.getContext();
   llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
   llvm::IntegerType *I8 = llvm::Type::getInt8Ty(C);
@@ -1048,13 +1215,13 @@ inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
     return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
   };
 
-  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *NPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffN), "pf.n.p");
   llvm::Value *Ninv =
-      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pf.ninv.p"),
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(Layout.OffNinv), "pf.ninv.p"),
                    "pf.ninv");
-  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(9), "pf.r2.p");
-  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pf.padk.p");
-  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pf.tgt.p");
+  llvm::Value *R2Ptr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffR2), "pf.r2.p");
+  llvm::Value *PadKPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffPadK), "pf.padk.p");
+  llvm::Value *TgtPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffTarget), "pf.tgt.p");
   B.CreateBr(InitLoopBB);
 
   // Copy PadK[0..7] into Pad[0..7].
@@ -1111,7 +1278,8 @@ inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
 
   B.SetInsertPoint(PadDoneBB);
   emitPfMontVerifyBody(B, C, Fn, Pad, Base, Acc, Tmp, Diff, PadDoneBB, NPtr,
-                       Ninv, R2Ptr, TgtPtr);
+                       Ninv, R2Ptr, TgtPtr, Layout);
+  pfAttachLayout(Fn, Layout);
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();
@@ -1301,8 +1469,70 @@ pfGenerateSpecialPrime256(const std::array<uint64_t, 2> &R, PfCsprng &Rng,
 // Hence x -> g^x mod N is strictly injective on all of [0, 2^64) with
 // mathematically zero false positives and zero false negatives.
 // Immediately discards P, Q, R, K; emits only (N, Ninv, OneM, G1M, G2M, GInv64M).
-inline bool pfBuildDynEqParams(uint64_t &Seed,
-                               std::array<uint64_t, kPfDynEqTableWords> &OutTable) {
+struct PfDynEqLayout {
+  uint32_t TableWords = 42u;
+  uint32_t OffN = 0u;
+  uint32_t OffNinv = 8u;
+  uint32_t OffOneM = 9u;
+  uint32_t OffG1M = 17u;
+  uint32_t OffG2M = 25u;
+  uint32_t OffGInv64M = 33u;
+};
+
+inline PfDynEqLayout pfDeriveDynEqLayout(uint64_t Seed) {
+  PfCsprng Rng = PfCsprng::derive("lyra.pfd.lay.v1", Seed, 0, 0);
+  uint32_t PadWords = 1u + static_cast<uint32_t>(Rng.nextU64() % 7u);
+  uint32_t BlockOrder[6] = {0u, 1u, 2u, 3u, 4u, 5u};
+  for (unsigned I = 6; I > 1; --I) {
+    unsigned SwapIdx = static_cast<unsigned>(Rng.nextU64() % I);
+    std::swap(BlockOrder[I - 1], BlockOrder[SwapIdx]);
+  }
+  static constexpr uint32_t kLens[6] = {kPfLimbs, 1u, kPfLimbs, kPfLimbs, kPfLimbs, kPfLimbs};
+  uint32_t Gaps[7] = {};
+  for (uint32_t P = 0; P != PadWords; ++P)
+    ++Gaps[Rng.nextU64() % 7u];
+  uint32_t Offs[6] = {};
+  uint32_t Cursor = Gaps[0];
+  for (unsigned I = 0; I != 6; ++I) {
+    unsigned Bid = BlockOrder[I];
+    Offs[Bid] = Cursor;
+    Cursor += kLens[Bid] + Gaps[I + 1];
+  }
+  return {Cursor, Offs[0], Offs[1], Offs[2], Offs[3], Offs[4], Offs[5]};
+}
+
+inline void pfAttachDynEqLayout(llvm::Function *Fn, const PfDynEqLayout &L) {
+  llvm::LLVMContext &C = Fn->getContext();
+  llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
+  auto M32 = [&](uint32_t V) -> llvm::Metadata * {
+    return llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32, V));
+  };
+  llvm::Metadata *Vals[7] = {
+      M32(L.TableWords), M32(L.OffN),   M32(L.OffNinv),
+      M32(L.OffOneM),    M32(L.OffG1M), M32(L.OffG2M), M32(L.OffGInv64M),
+  };
+  Fn->setMetadata("lyra.pfd.cfg", llvm::MDNode::get(C, Vals));
+}
+
+inline PfDynEqLayout pfReadDynEqLayout(const llvm::Function *Fn) {
+  PfDynEqLayout L;
+  if (!Fn)
+    return L;
+  llvm::MDNode *MD = Fn->getMetadata("lyra.pfd.cfg");
+  if (!MD || MD->getNumOperands() != 7)
+    return L;
+  auto R32 = [&](unsigned Idx) -> uint32_t {
+    if (auto *CM = llvm::dyn_cast<llvm::ConstantAsMetadata>(MD->getOperand(Idx)))
+      if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(CM->getValue()))
+        return static_cast<uint32_t>(CI->getZExtValue());
+    return 0u;
+  };
+  return {R32(0), R32(1), R32(2), R32(3), R32(4), R32(5), R32(6)};
+}
+
+inline bool pfBuildDynEqParams(const llvm::Function *DynEqFn, uint64_t &Seed,
+                               llvm::SmallVectorImpl<uint64_t> &OutTable) {
+  const PfDynEqLayout L = pfReadDynEqLayout(DynEqFn);
   PfCsprng PrimeRng = PfCsprng::derive("lyra.pf.deq.p.v1", Seed, 0, 0);
   PfCsprng GenRng = PfCsprng::derive("lyra.pf.deq.g.v1", Seed, 0, 0);
   PfCsprng AdvRng = PfCsprng::derive("lyra.pf.deq.a.v1", Seed, 0, 0);
@@ -1428,28 +1658,31 @@ inline bool pfBuildDynEqParams(uint64_t &Seed,
   if (pfMontMul<kPfLimbs>(Step64, GInv64M, N, Ninv) != OneM)
     return false;
 
+  OutTable.resize(L.TableWords);
+  for (uint32_t W = 0; W != L.TableWords; ++W)
+    OutTable[W] = GenRng.nextU64();
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[I] = N[I];
-  OutTable[8] = Ninv;
+    OutTable[L.OffN + I] = N[I];
+  OutTable[L.OffNinv] = Ninv;
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[9 + I] = OneM[I];
+    OutTable[L.OffOneM + I] = OneM[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[17 + I] = G1M[I];
+    OutTable[L.OffG1M + I] = G1M[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[25 + I] = G2M[I];
+    OutTable[L.OffG2M + I] = G2M[I];
   for (unsigned I = 0; I != kPfLimbs; ++I)
-    OutTable[33 + I] = GInv64M[I];
+    OutTable[L.OffGInv64M + I] = GInv64M[I];
   return true;
 }
 
 inline llvm::GlobalVariable *
 pfCreateDynEqParamGlobal(llvm::Module &M, const llvm::Twine &Name,
-                         const std::array<uint64_t, kPfDynEqTableWords> &Table) {
+                         llvm::ArrayRef<uint64_t> Table) {
   llvm::LLVMContext &C = M.getContext();
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
-  llvm::ArrayType *ArrTy = llvm::ArrayType::get(I64, kPfDynEqTableWords);
-  llvm::SmallVector<llvm::Constant *, kPfDynEqTableWords> Elems;
-  Elems.reserve(kPfDynEqTableWords);
+  llvm::ArrayType *ArrTy = llvm::ArrayType::get(I64, Table.size());
+  llvm::SmallVector<llvm::Constant *, 56> Elems;
+  Elems.reserve(Table.size());
   for (uint64_t W : Table)
     Elems.push_back(llvm::ConstantInt::get(I64, W));
   auto *GV = new llvm::GlobalVariable(
@@ -1468,11 +1701,13 @@ pfCreateDynEqParamGlobal(llvm::Module &M, const llvm::Twine &Name,
 // via constant-time Shamir simultaneous 2-share Montgomery exponentiation
 // without ever materializing (a + b) or (c + d), then returns C_L == C_R.
 inline llvm::Function *getOrCreatePointFunctionDynEqHelper(llvm::Module &M,
+                                                           uint64_t Seed,
                                                            bool &CreatedNew) {
   if (llvm::Function *Existing = M.getFunction(kPfDynEqHelperName)) {
     CreatedNew = false;
     return Existing;
   }
+  const PfDynEqLayout Layout = pfDeriveDynEqLayout(Seed);
   llvm::LLVMContext &C = M.getContext();
   llvm::IntegerType *I1 = llvm::Type::getInt1Ty(C);
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
@@ -1540,14 +1775,14 @@ inline llvm::Function *getOrCreatePointFunctionDynEqHelper(llvm::Module &M,
     return B.CreateInBoundsGEP(I64, BasePtr, Idx, Name);
   };
 
-  llvm::Value *NPtr = ParamsArg;
+  llvm::Value *NPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffN), "pfd.n.p");
   llvm::Value *Ninv =
-      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(8), "pfd.ninv.p"),
+      B.CreateLoad(I64, Idx64Ptr(ParamsArg, B.getInt32(Layout.OffNinv), "pfd.ninv.p"),
                    "pfd.ninv");
-  llvm::Value *OneMPtr = Idx64Ptr(ParamsArg, B.getInt32(9), "pfd.one.p");
-  llvm::Value *G1MPtr = Idx64Ptr(ParamsArg, B.getInt32(17), "pfd.g1.p");
-  llvm::Value *G2MPtr = Idx64Ptr(ParamsArg, B.getInt32(25), "pfd.g2.p");
-  llvm::Value *GInv64MPtr = Idx64Ptr(ParamsArg, B.getInt32(33), "pfd.ginv.p");
+  llvm::Value *OneMPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffOneM), "pfd.one.p");
+  llvm::Value *G1MPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffG1M), "pfd.g1.p");
+  llvm::Value *G2MPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffG2M), "pfd.g2.p");
+  llvm::Value *GInv64MPtr = Idx64Ptr(ParamsArg, B.getInt32(Layout.OffGInv64M), "pfd.ginv.p");
   B.CreateBr(SideHeadBB);
 
   // Outer 2-side loop: Side = 0 -> (A, B), Side = 1 -> (C, D).
@@ -1827,6 +2062,7 @@ inline llvm::Function *getOrCreatePointFunctionDynEqHelper(llvm::Module &M,
   B.SetInsertPoint(RetBB);
   B.CreateRet(
       B.CreateICmpEQ(QNextDiff, llvm::ConstantInt::get(I64, 0), "pfd.eq"));
+  pfAttachDynEqLayout(Fn, Layout);
 
   if (llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->eraseFromParent();
@@ -1855,7 +2091,7 @@ inline llvm::Function *getOrCreatePointFunctionDynEqSpnHelper(
     return Existing;
 
   bool DynEqNew = false;
-  llvm::Function *DynEqFn = getOrCreatePointFunctionDynEqHelper(M, DynEqNew);
+  llvm::Function *DynEqFn = getOrCreatePointFunctionDynEqHelper(M, Seed, DynEqNew);
   if (!DynEqFn)
     return nullptr;
   if (DynEqNew)

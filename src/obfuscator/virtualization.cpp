@@ -7732,7 +7732,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
   Type *I32 = Type::getInt32Ty(C);
-  ArrayType *RecordTy = ArrayType::get(I32, RecordWords);
+  // Tier 90: Polymorphic VM record stride, base offset, tag cadence, and salt shift
+  // when --vm-opaque-dispatch is active, eliminating fixed 64-byte (`<< 6`) record
+  // stride, fixed word-0 opcode offset, and fixed tag/salt constants.
+  uint64_t GeoSeed = Seed ^ UINT64_C(0x564d47454f4d3930);
+  uint32_t PhysRecordWords = RecordWords;
+  uint32_t RecordBaseOffset = 0u;
+  uint32_t TagCheckMask = 1023u;
+  uint32_t SaltShift = 13u;
+  if (P.EnableOpaqueDispatch) {
+    static constexpr uint32_t kPhysWidths[4] = {18u, 20u, 22u, 24u};
+    static constexpr uint32_t kTagMasks[4] = {255u, 511u, 1023u, 2047u};
+    static constexpr uint32_t kSaltShifts[7] = {7u, 11u, 13u, 17u, 19u, 23u, 29u};
+    PhysRecordWords = kPhysWidths[nextRandom(GeoSeed) & 3u];
+    uint32_t ExtraWords = PhysRecordWords - RecordWords;
+    RecordBaseOffset = 1u + static_cast<uint32_t>(nextRandom(GeoSeed) % ExtraWords);
+    TagCheckMask = kTagMasks[nextRandom(GeoSeed) & 3u];
+    SaltShift = kSaltShifts[nextRandom(GeoSeed) % 7u];
+  }
+  ArrayType *RecordTy = ArrayType::get(I32, PhysRecordWords);
   ArrayType *CodeTy = ArrayType::get(RecordTy, P.Records.size());
   for (unsigned N = 0; N != P.Handlers.size(); ++N) {
     uint32_t Op;
@@ -7768,12 +7786,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint32_t PcMulInv = 1;
   uint32_t PcAdd = 0;
   uint32_t PcTQuad = 0;
+  uint32_t PcNlKind = 0;
+  uint32_t PcNlShift = 17;
   uint32_t InvocKey = 0;
   uint32_t NextSalt = 0;
   uint32_t OpMul = 1;
   uint32_t OpMulInv = 1;
   uint32_t OpAdd = 0;
   uint32_t OpTQuad = 0;
+  uint32_t OpNlKind = 0;
+  uint32_t OpNlShift = 17;
   uint32_t OpXor = 0;
   uint64_t OpaqueSeed = Seed ^ UINT64_C(0x564d4f5041514431);
   const bool CanBarrier = supportedBarrierTarget(M);
@@ -7805,7 +7827,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t InitStepXor64 = 0;
   uint64_t TagMul64 = 1;
   uint32_t TagCheckPhase = 6;
-  constexpr uint32_t TagCheckMask = 1023;
   SmallVector<uint64_t, 16> TagPoolSalts(P.Pools.size(), 0);
   auto IsAffType = [&](Type *Ty) -> bool {
     return UseRegMask && Ty->isIntegerTy() &&
@@ -7843,26 +7864,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       ++N;
     return RegLogToPhys[N][LogSlot];
   };
-  // Tier 82: When --vm-threaded-dispatch is active, compose the 32-bit
-  // affine PC/opcode bijection with a self-inverse shift-quadratic
-  // Klimov-Shamir T-function (`t ^ (((t * t) * Q) << 16)` mod 2^32).
-  // Because `((t^2 * Q) << 16)` depends strictly on the low 16 bits of `t`,
-  // XORing it into the high 16 bits is an exact involution (f(f(t)) == t)
-  // that introduces genuine quadratic nonlinearity (`x^2`) into every
-  // handler's PC/opcode decode tail, breaking 4-point SiMBA / MBA-Blast
-  // linear-MBA recovery on threaded handler segments at 3 instructions cost.
-  auto ApplyShiftQuad32 = [](uint32_t V, uint32_t Q) -> uint32_t {
-    if (Q == 0u)
+  // Tier 82 + Tier 90: Polymorphic 4-variant nonlinear 32-bit T-function bijection
+  // for PC and handler-slot decoding under --vm-threaded-dispatch:
+  //   kind 0: v ^ ((v^2 * Q) << s),  s in {17, 18, 19, 20} (exact involution, never << 16)
+  //   kind 1: v + ((v^2) | oddC)     (Klimov-Shamir add-or-square)
+  //   kind 2: v ^ ((v^2) | oddC)     (Klimov-Shamir xor-or-square)
+  //   kind 3: v - ((v^2) | oddC)     (Klimov-Shamir sub-or-square)
+  // All 4 are exact bijections on Z / 2^32 Z invertible at compile time in 32
+  // Hensel bit-lifting steps, breaking both 4-point SiMBA and fixed `<< 16` scans.
+  auto DecodeNl32Host = [](uint32_t V, uint32_t Kind, uint32_t Param,
+                           uint32_t Shift) -> uint32_t {
+    if (Param == 0u)
       return V;
-    return V ^ (static_cast<uint32_t>(V * V * Q) << 16);
+    uint32_t Sq = static_cast<uint32_t>(V * V);
+    if (Kind == 0u)
+      return V ^ (static_cast<uint32_t>(Sq * Param) << Shift);
+    uint32_t Mix = Sq | Param;
+    if (Kind == 1u)
+      return static_cast<uint32_t>(V + Mix);
+    if (Kind == 2u)
+      return V ^ Mix;
+    return static_cast<uint32_t>(V - Mix);
+  };
+  auto EncodeNl32Host = [&](uint32_t Target, uint32_t Kind, uint32_t Param,
+                            uint32_t Shift) -> uint32_t {
+    if (Param == 0u)
+      return Target;
+    if (Kind == 0u)
+      return DecodeNl32Host(Target, 0u, Param, Shift);
+    uint32_t U = 0u;
+    for (uint32_t K = 0u; K != 32u; ++K) {
+      if (((DecodeNl32Host(U, Kind, Param, Shift) ^ Target) >> K) & 1u)
+        U |= (1u << K);
+    }
+    return U;
   };
   auto EncodePhysPc = [&](uint32_t Phys) -> uint32_t {
     uint32_t A = static_cast<uint32_t>(Phys * PcMul + PcAdd);
-    return ApplyShiftQuad32(A, PcTQuad) ^ InvocKey;
+    return EncodeNl32Host(A, PcNlKind, PcTQuad, PcNlShift) ^ InvocKey;
   };
   auto EncodeOpcode = [&](uint32_t RawOp) -> uint32_t {
     uint32_t A = static_cast<uint32_t>(RawOp * OpMul + OpAdd);
-    return ApplyShiftQuad32(A, OpTQuad) ^ OpXor;
+    return EncodeNl32Host(A, OpNlKind, OpTQuad, OpNlShift) ^ OpXor;
   };
 
   if (P.EnableOpaqueDispatch) {
@@ -7891,12 +7934,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (P.EnableThreadedDispatch && UseIndirectDispatch) {
       uint64_t NLSeed =
           OpaqueSeed ^ UINT64_C(0xA5C391E7B42D6F01);
+      PcNlKind = static_cast<uint32_t>(nextRandom(NLSeed) & 3u);
+      PcNlShift = 17u + static_cast<uint32_t>(nextRandom(NLSeed) & 3u);
       PcTQuad = static_cast<uint32_t>(nextRandom(NLSeed)) | 1u;
-      if (PcTQuad == 1u)
-        PcTQuad = 5u;
+      if (PcTQuad == 1u || PcTQuad == ~0u)
+        PcTQuad = 0x9e3779b9u;
+      OpNlKind = static_cast<uint32_t>(nextRandom(NLSeed) & 3u);
+      OpNlShift = 17u + static_cast<uint32_t>(nextRandom(NLSeed) & 3u);
       OpTQuad = static_cast<uint32_t>(nextRandom(NLSeed)) | 1u;
-      if (OpTQuad == 1u)
-        OpTQuad = 7u;
+      if (OpTQuad == 1u || OpTQuad == ~0u)
+        OpTQuad = 0x85ebca77u;
     }
 
     if (UseIndirectDispatch) {
@@ -8259,7 +8306,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     uint32_t LogIdx = PhysToLog[PhysIdx];
     Record &R = P.Records[LogIdx];
     R.Words[0] = P.Handlers[R.HandlerIndex].Opcode;
-    SmallVector<Constant *, RecordWords> Words;
+    SmallVector<Constant *, 24> Words;
+    Words.reserve(PhysRecordWords);
+    for (uint32_t Pad = 0; Pad != RecordBaseOffset; ++Pad)
+      Words.push_back(ConstantInt::get(I32, static_cast<uint32_t>(nextRandom(GeoSeed))));
     for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
       uint32_t W = R.Words[FieldIdx];
       if (P.EnableKeyedBytecode) {
@@ -8270,6 +8320,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       Words.push_back(ConstantInt::get(I32, W));
     }
+    for (uint32_t Pad = RecordBaseOffset + RecordWords; Pad != PhysRecordWords; ++Pad)
+      Words.push_back(ConstantInt::get(I32, static_cast<uint32_t>(nextRandom(GeoSeed))));
     Code.push_back(ConstantArray::get(RecordTy, Words));
     if (P.EnableOpaqueDispatch) {
       const Handler &H = P.Handlers[R.HandlerIndex];
@@ -8429,7 +8481,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t SwDarkSalt = 0;
   if (!P.SwitchPfEntries.empty()) {
     bool CreatedPf = false;
-    SwPfFn = lyra::getOrCreatePointFunctionHelper(M, CreatedPf);
+    SwPfFn = lyra::getOrCreatePointFunctionHelper(M, Seed, CreatedPf);
     if (SwPfFn) {
       if (CreatedPf)
         Out.CreatedPfHelper = SwPfFn;
@@ -8451,8 +8503,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         const SwitchPfEntry &E = P.SwitchPfEntries[I];
         uint64_t Mask = E.Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
         uint64_t P0 = 0;
-        std::array<uint64_t, lyra::kPfTableWords> Table{};
-        lyra::pfBuildParams(E.TargetBits & Mask, SwitchPfSeed, P0, Table);
+        SmallVector<uint64_t, 48> Table;
+        lyra::pfBuildParams(SwPfFn, E.TargetBits & Mask, SwitchPfSeed, P0, Table);
         GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
             M, P.Name + ".lyra.pf.sw." + std::to_string(I), Table);
         Out.ExtraGlobals.push_back(ParamGV);
@@ -8516,35 +8568,66 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *FeistelMul32 = nullptr;
   Value *XorMaskMul1_32 = nullptr;
   Value *XorMaskSalt32 = nullptr;
-  // Bounded 256-byte split-share tables (`SplitA[b] ^ SplitB[b] == b`) for
-  // address-mediated integer argument ingestion under --vm-threaded-dispatch:
-  // every input byte crosses through an immutable `.rodata` table index so
-  // value-only backward trace slicing loses the direct input-to-output edge.
-  GlobalVariable *SplitAGV = nullptr;
-  GlobalVariable *SplitBGV = nullptr;
-  ArrayType *SplitTblTy = ArrayType::get(B.getInt8Ty(), 256);
+  // Tier 70 + Tier 90: Unified interleaved, offset-padded, XOR-permuted, and
+  // share-biased split-share `.rodata` table (`SplitTblGV`):
+  //   Pair `K = byte ^ SplitIdxXor` lives at `SplitPadBefore + 2*K + {0, 1}`
+  //   with `A ^ B == byte ^ SplitShareBias` (and random swap of A/B slot order),
+  //   so neither adjacent 256-byte nor stride-2 `T[2i]^T[2i+1]==i` scanners can
+  //   fingerprint the table while value-only backward slicing still loses input edges.
+  GlobalVariable *SplitTblGV = nullptr;
+  ArrayType *SplitTblTy = nullptr;
+  uint32_t SplitPadBefore = 0u;
+  uint32_t SplitIdxXor = 0u;
+  uint8_t SplitShareBias = 0u;
+  uint32_t SplitSwap = 0u;
   auto EnsureSplitTables = [&]() {
-    if (SplitAGV)
+    if (SplitTblGV)
       return;
-    SmallVector<uint8_t, 256> ABytes(256);
-    SmallVector<uint8_t, 256> BBytes(256);
-    for (unsigned I = 0; I != 256; ++I) {
+    SplitPadBefore = 3u + static_cast<uint32_t>(nextRandom(ThreadSeed) % 27u);
+    uint32_t SplitPadAfter = 3u + static_cast<uint32_t>(nextRandom(ThreadSeed) % 27u);
+    SplitIdxXor = 1u + static_cast<uint32_t>(nextRandom(ThreadSeed) % 255u);
+    SplitShareBias = static_cast<uint8_t>(1u + (nextRandom(ThreadSeed) % 255u));
+    SplitSwap = static_cast<uint32_t>(nextRandom(ThreadSeed) & 1u);
+    uint32_t TotalLen = SplitPadBefore + 512u + SplitPadAfter;
+    SmallVector<uint8_t, 576> TblBytes(TotalLen);
+    for (uint32_t P = 0; P != TotalLen; ++P)
+      TblBytes[P] = static_cast<uint8_t>(nextRandom(ThreadSeed) & 0xFFu);
+    for (unsigned Bv = 0; Bv != 256; ++Bv) {
       uint8_t R = static_cast<uint8_t>(nextRandom(ThreadSeed) & 0xFFu);
-      ABytes[I] = R;
-      BBytes[I] = static_cast<uint8_t>(I ^ R);
+      uint8_t Partner = static_cast<uint8_t>(Bv ^ R ^ SplitShareBias);
+      uint32_t K = Bv ^ SplitIdxXor;
+      uint32_t Base = SplitPadBefore + 2u * K;
+      TblBytes[Base + SplitSwap] = R;
+      TblBytes[Base + (1u - SplitSwap)] = Partner;
     }
-    SplitAGV = new GlobalVariable(
+    SplitTblTy = ArrayType::get(B.getInt8Ty(), TotalLen);
+    SplitTblGV = new GlobalVariable(
         M, SplitTblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
-        ConstantDataArray::get(C, ABytes), P.Name + ".lyra.vm.splita");
-    SplitAGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
-    SplitAGV->setAlignment(Align(16));
-    SplitBGV = new GlobalVariable(
-        M, SplitTblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
-        ConstantDataArray::get(C, BBytes), P.Name + ".lyra.vm.splitb");
-    SplitBGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
-    SplitBGV->setAlignment(Align(16));
-    Out.ExtraGlobals.push_back(SplitAGV);
-    Out.ExtraGlobals.push_back(SplitBGV);
+        ConstantDataArray::get(C, TblBytes), P.Name + ".lyra.vm.split");
+    SplitTblGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    SplitTblGV->setAlignment(Align(16));
+    Out.ExtraGlobals.push_back(SplitTblGV);
+  };
+  auto LookupSplitBytePair = [&](Value *Byte8, Type *IdxTy)
+      -> std::pair<Value *, Value *> {
+    Value *Perm = B.CreateXor(
+        B.CreateZExt(Byte8, IdxTy, "vm.tbl.idx"),
+        ConstantInt::get(IdxTy, SplitIdxXor), "vm.tbl.perm");
+    Value *Base = B.CreateAdd(
+        B.CreateShl(Perm, ConstantInt::get(IdxTy, 1), "vm.tbl.s2"),
+        ConstantInt::get(IdxTy, SplitPadBefore), "vm.tbl.base");
+    Value *AIdx = SplitSwap == 0u
+                      ? Base
+                      : B.CreateAdd(Base, ConstantInt::get(IdxTy, 1), "vm.tbl.ai");
+    Value *BIdx = SplitSwap == 0u
+                      ? B.CreateAdd(Base, ConstantInt::get(IdxTy, 1), "vm.tbl.bi")
+                      : Base;
+    Value *APtr = B.CreateInBoundsGEP(
+        SplitTblTy, SplitTblGV, {ConstantInt::get(IdxTy, 0), AIdx}, "vm.tbl.ap");
+    Value *BPtr = B.CreateInBoundsGEP(
+        SplitTblTy, SplitTblGV, {ConstantInt::get(IdxTy, 0), BIdx}, "vm.tbl.bp");
+    return {B.CreateLoad(B.getInt8Ty(), APtr, "vm.tbl.a"),
+            B.CreateLoad(B.getInt8Ty(), BPtr, "vm.tbl.b")};
   };
   auto SplitViaTables = [&](Value *Val) -> std::pair<Value *, Value *> {
     EnsureSplitTables();
@@ -8554,23 +8637,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Type *IdxTy = M.getDataLayout().getIndexType(PointerType::get(C, 0));
     Value *SA = ConstantInt::get(ITy, 0);
     Value *SB = ConstantInt::get(ITy, 0);
+    uint64_t BiasWord = 0u;
     for (unsigned Bi = 0; Bi != NBytes; ++Bi) {
+      BiasWord |= static_cast<uint64_t>(SplitShareBias) << (Bi * 8u);
       Value *Shifted =
           Bi == 0 ? Val
                   : B.CreateLShr(Val, ConstantInt::get(ITy, Bi * 8),
                                  "vm.tbl.shr");
       Value *Byte8 = B.CreateTrunc(Shifted, B.getInt8Ty(), "vm.tbl.b");
-      Value *Idx = B.CreateZExt(Byte8, IdxTy, "vm.tbl.idx");
-      Value *APtr = B.CreateInBoundsGEP(
-          SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), Idx},
-          "vm.tbl.ap");
-      Value *BPtr = B.CreateInBoundsGEP(
-          SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), Idx},
-          "vm.tbl.bp");
-      Value *AV = B.CreateZExt(B.CreateLoad(B.getInt8Ty(), APtr, "vm.tbl.a"),
-                               ITy, "vm.tbl.ae");
-      Value *BV = B.CreateZExt(B.CreateLoad(B.getInt8Ty(), BPtr, "vm.tbl.b"),
-                               ITy, "vm.tbl.be");
+      auto [RawA, RawB] = LookupSplitBytePair(Byte8, IdxTy);
+      Value *AV = B.CreateZExt(RawA, ITy, "vm.tbl.ae");
+      Value *BV = B.CreateZExt(RawB, ITy, "vm.tbl.be");
       if (Bi > 0) {
         AV = B.CreateShl(AV, ConstantInt::get(ITy, Bi * 8), "vm.tbl.as");
         BV = B.CreateShl(BV, ConstantInt::get(ITy, Bi * 8), "vm.tbl.bs");
@@ -8578,6 +8655,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       SA = Bi == 0 ? AV : B.CreateOr(SA, AV, "vm.tbl.sa");
       SB = Bi == 0 ? BV : B.CreateOr(SB, BV, "vm.tbl.sb");
     }
+    SA = B.CreateXor(SA, ConstantInt::get(ITy, BiasWord), "vm.tbl.unb");
     return {SA, SB};
   };
   if (UseRegMask) {
@@ -8657,7 +8735,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     RegSaltVal = Salt;
     RegSaltShrVal =
-        B.CreateLShr(RegSaltVal, ConstantInt::get(I64, 13), "vm.rm.salt13");
+        B.CreateLShr(RegSaltVal, ConstantInt::get(I64, SaltShift), "vm.rm.salts");
     for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
       if (NonceStorage[PoolIdx]) {
         Value *BaseSalt = TagPoolSaltVals[PoolIdx];
@@ -9868,8 +9946,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Out.CreatedDynEqHelper = CreatedDynEq;
     if (CreatedSpn)
       Out.CreatedVmHelpers.push_back(DynEqSpnFn);
-    std::array<uint64_t, lyra::kPfDynEqTableWords> DynTable{};
-    if (!lyra::pfBuildDynEqParams(SeedIn, DynTable))
+    SmallVector<uint64_t, 56> DynTable;
+    if (!lyra::pfBuildDynEqParams(M.getFunction(lyra::kPfDynEqHelperName), SeedIn, DynTable))
       return nullptr;
     GlobalVariable *DynParamGV = lyra::pfCreateDynEqParamGlobal(
         M, P.Name + ".lyra.pf.vmdeq." + std::to_string(VmDynEqSites++),
@@ -10825,12 +10903,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Out.TrapdoorSites < MaxTrapdoorSitesPerFunc) {
       bool CreatedPf = false;
       if (Function *PfFn =
-              lyra::getOrCreatePointFunctionHelper(M, CreatedPf)) {
+              lyra::getOrCreatePointFunctionHelper(M, Seed, CreatedPf)) {
         if (CreatedPf)
           Out.CreatedPfHelper = PfFn;
         uint64_t P0 = 0;
-        std::array<uint64_t, lyra::kPfTableWords> Table{};
-        lyra::pfBuildParams(CI->getZExtValue() & Mask, DivSeedRef, P0, Table);
+        SmallVector<uint64_t, 48> Table;
+        lyra::pfBuildParams(PfFn, CI->getZExtValue() & Mask, DivSeedRef, P0, Table);
         GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
             M, P.Name + ".lyra.pf." + std::to_string(Out.TrapdoorSites),
             Table);
@@ -11071,30 +11149,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *BShr = Bi == 0 ? ShareB
                             : B.CreateLShr(ShareB, ConstantInt::get(ITy, Bi * 8),
                                            "vm.rtbl.bshr");
-      Value *IdxA = B.CreateZExt(B.CreateTrunc(AShr, B.getInt8Ty(), "vm.rtbl.ba"),
-                                 IdxTy, "vm.rtbl.ia");
-      Value *IdxB = B.CreateZExt(B.CreateTrunc(BShr, B.getInt8Ty(), "vm.rtbl.bb"),
-                                 IdxTy, "vm.rtbl.ib");
-      Value *AA = B.CreateLoad(
-          B.getInt8Ty(),
-          B.CreateInBoundsGEP(SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), IdxA},
-                              "vm.rtbl.aap"),
-          "vm.rtbl.aa");
-      Value *BA = B.CreateLoad(
-          B.getInt8Ty(),
-          B.CreateInBoundsGEP(SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), IdxA},
-                              "vm.rtbl.bap"),
-          "vm.rtbl.ba2");
-      Value *AB = B.CreateLoad(
-          B.getInt8Ty(),
-          B.CreateInBoundsGEP(SplitTblTy, SplitAGV, {ConstantInt::get(IdxTy, 0), IdxB},
-                              "vm.rtbl.abp"),
-          "vm.rtbl.ab");
-      Value *BB = B.CreateLoad(
-          B.getInt8Ty(),
-          B.CreateInBoundsGEP(SplitTblTy, SplitBGV, {ConstantInt::get(IdxTy, 0), IdxB},
-                              "vm.rtbl.bbp"),
-          "vm.rtbl.bb2");
+      Value *ByteA = B.CreateTrunc(AShr, B.getInt8Ty(), "vm.rtbl.ba");
+      Value *ByteB = B.CreateTrunc(BShr, B.getInt8Ty(), "vm.rtbl.bb");
+      auto [AA, BA] = LookupSplitBytePair(ByteA, IdxTy);
+      auto [AB, BB] = LookupSplitBytePair(ByteB, IdxTy);
       Value *XA = B.CreateZExt(B.CreateXor(AA, AB, "vm.rtbl.xa"), ITy, "vm.rtbl.xae");
       Value *XB = B.CreateZExt(B.CreateXor(BA, BB, "vm.rtbl.xb"), ITy, "vm.rtbl.xbe");
       if (Bi > 0) {
@@ -12492,17 +12550,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   }
   Value *PhysSlot = PC;
   Value *DispPcOk = nullptr;
-  auto UndoShiftQuad32 = [&](Value *V, Value *QVal, const char *Tag) -> Value * {
-    if (!QVal)
+  auto UndoNl32 = [&](Value *V, uint32_t Kind, Value *ParamVal, uint32_t Shift,
+                      const char *Tag) -> Value * {
+    if (!ParamVal)
       return V;
     Value *Sq = B.CreateMul(V, V, Tag);
-    Value *Scaled = B.CreateMul(Sq, QVal, Tag);
-    Value *Sh = B.CreateShl(Scaled, B.getInt32(16), Tag);
-    return B.CreateXor(V, Sh, Tag);
+    if (Kind == 0u) {
+      Value *Scaled = B.CreateMul(Sq, ParamVal, Tag);
+      Value *Sh = B.CreateShl(Scaled, B.getInt32(Shift), Tag);
+      return B.CreateXor(V, Sh, Tag);
+    }
+    Value *Mix = B.CreateOr(Sq, ParamVal, Tag);
+    if (Kind == 1u)
+      return B.CreateAdd(V, Mix, Tag);
+    if (Kind == 2u)
+      return B.CreateXor(V, Mix, Tag);
+    return B.CreateSub(V, Mix, Tag);
   };
   if (P.EnableOpaqueDispatch) {
     Value *PcUnx = B.CreateXor(PC, InvocKeyVal, "vm.pc.unx");
-    PcUnx = UndoShiftQuad32(PcUnx, PcTQuadVal, "vm.pc.nl");
+    PcUnx = UndoNl32(PcUnx, PcNlKind, PcTQuadVal, PcNlShift, "vm.pc.nl");
     Value *PcSub = B.CreateSub(PcUnx, PcAddVal, "vm.pc.sub");
     PhysSlot = B.CreateMul(PcSub, PcMulInvVal, "vm.pc.phys");
     if (UseThreadedDispatch) {
@@ -12516,7 +12583,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
   }
   Value *DispRowPtrOrig = B.CreateInBoundsGEP(
-      CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(0)}, "vm.row");
+      CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)},
+      "vm.row");
   DispatchRowPtr = DispRowPtrOrig;
   Value *PcKey = P.EnableKeyedBytecode
                      ? B.CreateMul(PhysSlot,
@@ -12657,7 +12725,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(FastBB);
     }
     Value *NextPcUnx = B.CreateXor(NextPcVal, InvocKeyVal, "vm.th.pc.unx");
-    NextPcUnx = UndoShiftQuad32(NextPcUnx, PcTQuadVal, "vm.th.pc.nl");
+    NextPcUnx = UndoNl32(NextPcUnx, PcNlKind, PcTQuadVal, PcNlShift, "vm.th.pc.nl");
     Value *NextPcSub = B.CreateSub(NextPcUnx, PcAddVal, "vm.th.pc.sub");
     Value *NextPhys = B.CreateMul(NextPcSub, PcMulInvVal, "vm.th.phys");
     // Bounds-clamp decoded PC & handler slot to InvalidSlot (llvm.trap) so
@@ -12671,7 +12739,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.getInt32(0), B.CreateZExt(PcOk, I32, "vm.th.pcokz"), "vm.th.pcokm");
     Value *SafePhys = B.CreateAnd(NextPhys, PcOkMask, "vm.th.sphys");
     Value *NextRow = B.CreateInBoundsGEP(
-        CodeTy, Out.Code, {B.getInt32(0), SafePhys, B.getInt32(0)}, "vm.th.row");
+        CodeTy, Out.Code,
+        {B.getInt32(0), SafePhys, B.getInt32(RecordBaseOffset)}, "vm.th.row");
     Value *NextPcKey =
         P.EnableKeyedBytecode
             ? B.CreateMul(SafePhys, PcStrideVal, "vm.th.pck")
@@ -12709,7 +12778,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       OpUnx = B.CreateXor(B.CreateXor(WordDec, SaltVal, "vm.th.rs"), MixKey,
                           "vm.th.unx");
     }
-    OpUnx = UndoShiftQuad32(OpUnx, OpTQuadVal, "vm.th.op.nl");
+    OpUnx = UndoNl32(OpUnx, OpNlKind, OpTQuadVal, OpNlShift, "vm.th.op.nl");
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.th.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.th.slot");
     Value *SlotOk = B.CreateAnd(
@@ -12779,7 +12848,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *OpUnx = nullptr;
     if (OpCombinedXorVal) {
       Value *RawOpPtr = B.CreateInBoundsGEP(
-          CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(0)},
+          CodeTy, Out.Code,
+          {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)},
           "vm.field");
       Value *RawOp = B.CreateLoad(I32, RawOpPtr, "vm.word");
       Value *MaskVal = B.CreateXor(PcKey, OpCombinedXorVal, "vm.op.cmask");
@@ -12792,7 +12862,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         DispatchKey = B.CreateXor(DispatchKey, DispatchTagMask, "vm.disp.tag");
       OpUnx = B.CreateXor(DispatchKey, OpXorVal, "vm.op.unx");
     }
-    OpUnx = UndoShiftQuad32(OpUnx, OpTQuadVal, "vm.op.nl");
+    OpUnx = UndoNl32(OpUnx, OpNlKind, OpTQuadVal, OpNlShift, "vm.op.nl");
     Value *OpSub = B.CreateSub(OpUnx, OpAddVal, "vm.op.sub");
     Value *SlotIdx = B.CreateMul(OpSub, OpMulInvVal, "vm.op.disp");
     if (UseThreadedDispatch) {

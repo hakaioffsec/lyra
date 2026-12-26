@@ -23,32 +23,57 @@ use std::ffi::CStr;
 
 use super::util;
 
-/// Full-word Klimov–Shamir nonlinear T-function permutation on `u32`:
+/// Polymorphic 6-variant full-word Klimov–Shamir nonlinear T-function family on `u32`:
 ///
-///   `decode(u) = (u + (u * u | c)) mod 2^32`  (for any odd `c`).
+///   - variant 0: `(u + (u^2 | odd_c))  mod 2^32`
+///   - variant 1: `(u - (u^2 | odd_c))  mod 2^32`
+///   - variant 2: `(u ^ (u^2 | odd_c))  mod 2^32`
+///   - variant 3: `(u + (u^2 & even_c)) mod 2^32`
+///   - variant 4: `(u - (u^2 & even_c)) mod 2^32`
+///   - variant 5: `(u ^ (u^2 & even_c)) mod 2^32`
 ///
-/// Because bit `k` of `u^2` depends strictly on bits `0..k-1` of `u` for `k >= 1`
-/// and bit `0` of `u^2 | c` is fixed to `1` when `c` is odd, `decode` is a
-/// guaranteed bijection on `Z / 2^32 Z` mixing modular squaring, bitwise OR, and
-/// carry-propagating addition across all 32 bits in 4 IR instructions (including
-/// the tied-register `=r,0` barrier).
+/// In every variant, bit `k` (`k >= 1`) of `u^2` depends strictly on bits `0..k-1`
+/// of `u` and bit `0` of `(u^2 | odd_c)` / `(u^2 & even_c)` is constant (`1` / `0`),
+/// guaranteeing a full-word bijection on `Z / 2^32 Z` with 32-step Hensel bit-lifting
+/// inverse in the exact same 4 IR instructions (including the tied-register `=r,0`
+/// barrier) while eliminating uniform `mul; or; add` signature matching.
 #[derive(Clone, Copy)]
 pub(super) struct TFunctionU32 {
     pub c: u32,
+    pub variant: u8,
 }
 
 impl TFunctionU32 {
     pub(super) fn random(rng: &mut impl RngExt) -> Self {
-        let mut c = rng.random::<u32>() | 1;
-        if c == 1 || c == u32::MAX {
-            c = 0x9e37_79b9;
+        let variant = rng.random_range(0u8..6);
+        let mut c = rng.random::<u32>();
+        if variant < 3 {
+            c |= 1;
+            if c == 1 || c == u32::MAX {
+                c = 0x9e37_79b9;
+            }
+        } else {
+            c &= !1u32;
+            if c == 0 || c == !1u32 {
+                c = 0x9e37_79b8;
+            }
         }
-        Self { c }
+        Self { c, variant }
     }
 
     #[inline]
     pub(super) fn decode(self, u: u32) -> u32 {
-        u.wrapping_add(u.wrapping_mul(u) | self.c)
+        let sq = u.wrapping_mul(u);
+        let mix = if self.variant < 3 {
+            sq | self.c
+        } else {
+            sq & self.c
+        };
+        match self.variant % 3 {
+            0 => u.wrapping_add(mix),
+            1 => u.wrapping_sub(mix),
+            _ => u ^ mix,
+        }
     }
 
     pub(super) fn encode(self, target: u32) -> u32 {
@@ -393,16 +418,93 @@ impl<'ctx> Decoder<'ctx> {
         };
 
         let m_const = i64_ty.const_int(mask_val, false);
+        let nm_const = i64_ty.const_int(!mask_val, false);
         let one = i64_ty.const_int(1, false);
-        // Identity: ((x ^ M) + 2 * (x & M)) - (x + M) == 0 (mod 2^64).
-        let xr = builder.build_xor(x64, m_const, "lyra.z.xr")?;
-        mark(xr, &mut self.extra_instructions);
-        let an = builder.build_and(x64, m_const, "lyra.z.an")?;
-        mark(an, &mut self.extra_instructions);
-        let sh = builder.build_left_shift(an, one, "lyra.z.sh")?;
-        mark(sh, &mut self.extra_instructions);
-        let lhs = builder.build_int_add(xr, sh, "lyra.z.lhs")?;
-        mark(lhs, &mut self.extra_instructions);
+        let mix_hash = splitmix64(mask_val ^ seed ^ 0x5a17_4c39_d1e8_6b2f);
+        let variant = (mix_hash % 6) as u8;
+        let flip_sub = ((mix_hash >> 8) & 1) != 0;
+
+        // Polymorphic 6-family exact mod-2^64 MBA zero identities (all <= 7 IR insns + 1 barrier):
+        //   v0: ((x ^ M) + 2*(x & M))   - (x + M) == 0
+        //   v1: ((x | M) + (x & M))     - (x + M) == 0
+        //   v2: ((x | M) - (~x & M))    - x       == 0
+        //   v3: ((x & M) + (x & ~M))    - x       == 0
+        //   v4: ((x ^ M) - 2*(~x & M))  - (x - M) == 0
+        //   v5: (2*(x | M) - (x ^ M))   - (x + M) == 0
+        let (lhs, rhs) = match variant {
+            0 => {
+                let xr = builder.build_xor(x64, m_const, "lyra.z.v0.xr")?;
+                mark(xr, &mut self.extra_instructions);
+                let an = builder.build_and(x64, m_const, "lyra.z.v0.an")?;
+                mark(an, &mut self.extra_instructions);
+                let sh = builder.build_left_shift(an, one, "lyra.z.v0.sh")?;
+                mark(sh, &mut self.extra_instructions);
+                let l = builder.build_int_add(xr, sh, "lyra.z.v0.l")?;
+                mark(l, &mut self.extra_instructions);
+                let r = builder.build_int_add(x64, m_const, "lyra.z.v0.r")?;
+                mark(r, &mut self.extra_instructions);
+                (l, r)
+            }
+            1 => {
+                let orv = builder.build_or(x64, m_const, "lyra.z.v1.or")?;
+                mark(orv, &mut self.extra_instructions);
+                let an = builder.build_and(x64, m_const, "lyra.z.v1.an")?;
+                mark(an, &mut self.extra_instructions);
+                let l = builder.build_int_add(orv, an, "lyra.z.v1.l")?;
+                mark(l, &mut self.extra_instructions);
+                let r = builder.build_int_add(x64, m_const, "lyra.z.v1.r")?;
+                mark(r, &mut self.extra_instructions);
+                (l, r)
+            }
+            2 => {
+                let orv = builder.build_or(x64, m_const, "lyra.z.v2.or")?;
+                mark(orv, &mut self.extra_instructions);
+                let nx = builder.build_not(x64, "lyra.z.v2.nx")?;
+                mark(nx, &mut self.extra_instructions);
+                let an = builder.build_and(nx, m_const, "lyra.z.v2.an")?;
+                mark(an, &mut self.extra_instructions);
+                let l = builder.build_int_sub(orv, an, "lyra.z.v2.l")?;
+                mark(l, &mut self.extra_instructions);
+                (l, x64)
+            }
+            3 => {
+                let a1 = builder.build_and(x64, m_const, "lyra.z.v3.a1")?;
+                mark(a1, &mut self.extra_instructions);
+                let a2 = builder.build_and(x64, nm_const, "lyra.z.v3.a2")?;
+                mark(a2, &mut self.extra_instructions);
+                let l = builder.build_int_add(a1, a2, "lyra.z.v3.l")?;
+                mark(l, &mut self.extra_instructions);
+                (l, x64)
+            }
+            4 => {
+                let xr = builder.build_xor(x64, m_const, "lyra.z.v4.xr")?;
+                mark(xr, &mut self.extra_instructions);
+                let nx = builder.build_not(x64, "lyra.z.v4.nx")?;
+                mark(nx, &mut self.extra_instructions);
+                let an = builder.build_and(nx, m_const, "lyra.z.v4.an")?;
+                mark(an, &mut self.extra_instructions);
+                let sh = builder.build_left_shift(an, one, "lyra.z.v4.sh")?;
+                mark(sh, &mut self.extra_instructions);
+                let l = builder.build_int_sub(xr, sh, "lyra.z.v4.l")?;
+                mark(l, &mut self.extra_instructions);
+                let r = builder.build_int_sub(x64, m_const, "lyra.z.v4.r")?;
+                mark(r, &mut self.extra_instructions);
+                (l, r)
+            }
+            _ => {
+                let orv = builder.build_or(x64, m_const, "lyra.z.v5.or")?;
+                mark(orv, &mut self.extra_instructions);
+                let sh = builder.build_left_shift(orv, one, "lyra.z.v5.sh")?;
+                mark(sh, &mut self.extra_instructions);
+                let xr = builder.build_xor(x64, m_const, "lyra.z.v5.xr")?;
+                mark(xr, &mut self.extra_instructions);
+                let l = builder.build_int_sub(sh, xr, "lyra.z.v5.l")?;
+                mark(l, &mut self.extra_instructions);
+                let r = builder.build_int_add(x64, m_const, "lyra.z.v5.r")?;
+                mark(r, &mut self.extra_instructions);
+                (l, r)
+            }
+        };
         let bar = self.emit_barrier_with_raw_builder(builder.as_mut_ptr(), lhs)?;
         if let Some(inst) = bar.as_instruction_value() {
             // Re-tag barrier with zero_marker (and clear self.marker if distinct).
@@ -414,9 +516,11 @@ impl<'ctx> Decoder<'ctx> {
             let _ = inst.set_metadata(self.annotation, zero_marker);
             self.extra_instructions += 1;
         }
-        let rhs = builder.build_int_add(x64, m_const, "lyra.z.rhs")?;
-        mark(rhs, &mut self.extra_instructions);
-        let z64 = builder.build_int_sub(bar, rhs, "lyra.z")?;
+        let z64 = if flip_sub {
+            builder.build_int_sub(rhs, bar, "lyra.z")?
+        } else {
+            builder.build_int_sub(bar, rhs, "lyra.z")?
+        };
         mark(z64, &mut self.extra_instructions);
 
         Ok(Some([None, None, None, Some(z64)]))
@@ -537,8 +641,8 @@ impl<'ctx> Decoder<'ctx> {
         Ok(decoded)
     }
 
-    /// 4-instruction full-word nonlinear Klimov–Shamir T-function decode at the
-    /// current builder position (`barrier`, `mul u, u`, `or sq, C`, `add u, mix`).
+    /// 4-instruction polymorphic full-word nonlinear Klimov–Shamir T-function decode
+    /// at the current builder position (`barrier`, `mul u, u`, `or|and sq, C`, `add|sub|xor u, mix`).
     pub(super) fn emit_tfunc_u32_decode_at(
         &mut self,
         builder: &Builder<'ctx>,
@@ -555,11 +659,28 @@ impl<'ctx> Decoder<'ctx> {
         if let Some(inst) = sq.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }
-        let mix = builder.build_or(sq, ty.const_int(u64::from(tf.c), false), "idx_mix")?;
+        let c_val = ty.const_int(u64::from(tf.c), false);
+        let mix_name = match tf.variant {
+            0 => "idx_mix.v0",
+            1 => "idx_mix.v1",
+            2 => "idx_mix.v2",
+            3 => "idx_mix.v3",
+            4 => "idx_mix.v4",
+            _ => "idx_mix.v5",
+        };
+        let mix = if tf.variant < 3 {
+            builder.build_or(sq, c_val, mix_name)?
+        } else {
+            builder.build_and(sq, c_val, mix_name)?
+        };
         if let Some(inst) = mix.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }
-        let decoded = builder.build_int_add(opaque, mix, self.decode_name)?;
+        let decoded = match tf.variant % 3 {
+            0 => builder.build_int_add(opaque, mix, self.decode_name)?,
+            1 => builder.build_int_sub(opaque, mix, self.decode_name)?,
+            _ => builder.build_xor(opaque, mix, self.decode_name)?,
+        };
         if let Some(inst) = decoded.as_instruction_value() {
             inst.set_metadata(self.annotation, self.marker)?;
         }

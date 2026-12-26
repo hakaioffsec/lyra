@@ -1816,7 +1816,7 @@ entry:
         };
         let mut checked_tables = 0usize;
         for line in text.lines() {
-            if line.contains(".lyra.pf.cb.") && line.contains("[33 x i64]") {
+            if line.contains(".lyra.pf.cb.") && line.contains(" x i64]") {
                 let start = line.find('[').unwrap();
                 let body = &line[start..];
                 let nums: Vec<u64> = body
@@ -1830,15 +1830,18 @@ entry:
                         raw.parse::<i64>().unwrap() as u64
                     })
                     .collect();
-                assert_eq!(nums.len(), 33);
-                let padk = &nums[17..25];
-                for pair in padk.windows(2) {
+                assert!(
+                    (34..=40).contains(&nums.len()),
+                    "polymorphic PF table length must be in 34..=40, got {}",
+                    nums.len()
+                );
+                for pair in nums.windows(2) {
                     for b0 in 0..=1u64 {
                         for b1 in 0..=1u64 {
                             let diff = unsm(pair[1] ^ b1).wrapping_sub(unsm(pair[0] ^ b0));
                             assert_ne!(
                                 diff, 0x9e3779b97f4a7c15u64,
-                                "PadK words must not come from an invertible SplitMix64 stream"
+                                "PF table words must not come from an invertible SplitMix64 stream"
                             );
                         }
                     }

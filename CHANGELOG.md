@@ -7,6 +7,14 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Added
+
+- **Kerckhoffs anti-fingerprinting audit harness (`scripts/audit_fingerprint.py`, `scripts/test_audit_fingerprint.py`)**: added red-team binary/IR audit verifying zero `lyra` token leaks, zero `^[sd]_[0-9a-f]{8}$` synthetic hex symbols, zero fixed RSA-65537 `cmp #17`/`#18` + `264 B`/`328 B` helpers, zero fixed `64 B` VM strides or `<< 16` Klimov–Shamir shifts, zero adjacent/stride-2 `256 B` split tables, and cross-seed structural polymorphism
+
+### Changed
+
+- **Kerckhoffs structural polymorphism across symbols, algebraic decoders, RSA point functions, & VM geometry (`--opaque-symbols`, `--constant-blind-icmp`, `--opaque-predicates`, `--flatten-keyed`, `--indirect-*`, `--vm-opaque-dispatch`, `--vm-threaded-dispatch`)**: replaced synthetic `s_`/`d_` hex symbols with neutral compiler-plausible identifiers + `private`-linkage demotion for Lyra-synthesized data tables and full pass block-label cleanup; diversified opaque-zero MBA across 6 exact mod-$2^{64}$ identities, `TFunctionU32` across 6 four-instruction bijections, `--opaque-predicates` across 74 quadratic non-residue pairs (`p ∈ 3..31`), `--flatten-keyed` across `KsShift ∈ {17..20}` and `Add|Sub|Xor`, RSA-512 point-function helpers across per-helper odd exponents (`TotalSteps ∈ {15, 16, 19, 20, 21}`) and permuted/decoy-padded tables (`34..40`/`42..48 × u64`), and VM geometry across non-power-of-two record strides (`18..24 × i32`), seeded decoy offsets, 4-variant nonlinear PC/opcode decoders, variable `TagCheckMask`/`SaltShift`, and a unified interleaved/XOR-permuted/share-biased split-share table (`0/9` strict fingerprint hits across seeds `0, 1, 42`, `90/90` honest Mode B `eval_trace_devirt.py` parity, `1,642/1,642` macOS ARM64 smoke)
+
 ## v1.3.0 (2026-12-25)
 
 ### Added

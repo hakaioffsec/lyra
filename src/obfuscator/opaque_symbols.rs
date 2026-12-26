@@ -49,6 +49,38 @@ fn is_lyra_internal_name(name: &str) -> bool {
         || name.contains(".lyra.")
 }
 
+fn is_synthesized_block_label(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("lyra")
+        || lower.starts_with("pf.")
+        || lower.starts_with("pfd.")
+        || lower.starts_with("vm.")
+        || lower.starts_with("ib_")
+        || lower.starts_with("ic_")
+        || lower.starts_with("ig_")
+        || lower.starts_with("gep.")
+        || lower.starts_with("arr.")
+        || lower.starts_with("mba.")
+        || lower.starts_with("cb.")
+}
+
+// Neutral systems-programming identifier stems shared identically across
+// functions, globals, and aliases so renamed local symbols never match a
+// synthetic `^[sd]_[0-9a-f]{8}$` regex or leak symbol kind / Lyra origin.
+const SYM_STEM_A: &[&str] = &[
+    "buf", "ctx", "vec", "blk", "tbl", "row", "seg", "hdr", "cfg", "idx", "map", "slot", "node",
+    "item", "page", "ring", "span", "pool", "view", "core", "io", "sys", "mem", "reg", "key",
+    "tag", "pad", "sum", "crc", "chk", "fmt", "str", "arr", "ptr", "len", "pos", "lim", "cap",
+    "cnt", "off", "bit", "msk", "val", "ref", "obj", "ent", "rec", "aux",
+];
+
+const SYM_STEM_B: &[&str] = &[
+    "init", "step", "next", "prev", "load", "save", "pack", "copy", "move", "swap", "fill", "zero",
+    "sync", "read", "emit", "eval", "fold", "scan", "find", "sort", "push", "pop", "peek", "trim",
+    "grow", "drop", "free", "bind", "link", "open", "poll", "wait", "done", "fail", "norm", "wrap",
+    "mask", "hash", "mix", "rot", "sub", "add", "cmp", "get", "set", "put", "run", "ops",
+];
+
 fn has_custom_section(val: LLVMValueRef) -> bool {
     let sec = unsafe { LLVMGetSection(val) };
     if sec.is_null() {
@@ -143,9 +175,28 @@ fn raw_name_string(val: LLVMValueRef) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
 }
 
-fn next_unique_name(prefix: &str, rng: &mut impl RngExt, used: &mut HashSet<String>) -> String {
+fn next_natural_name(rng: &mut impl RngExt, used: &mut HashSet<String>) -> String {
+    for attempt in 0u32..64 {
+        let a = SYM_STEM_A[rng.random_range(0..SYM_STEM_A.len())];
+        let b = SYM_STEM_B[rng.random_range(0..SYM_STEM_B.len())];
+        let style = rng.random_range(0u8..4);
+        let candidate = match (attempt > 8, style) {
+            (false, 0) => format!("{a}_{b}"),
+            (false, 1) => format!("{a}_{b}_{}", rng.random_range(1u32..97)),
+            (false, 2) => {
+                let c = SYM_STEM_A[rng.random_range(0..SYM_STEM_A.len())];
+                format!("{a}_{c}_{b}")
+            }
+            _ => format!("{a}_{b}_{}", rng.random_range(10u32..999)),
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
     loop {
-        let candidate = format!("{prefix}_{:08x}", rng.random::<u32>());
+        let a = SYM_STEM_A[rng.random_range(0..SYM_STEM_A.len())];
+        let b = SYM_STEM_B[rng.random_range(0..SYM_STEM_B.len())];
+        let candidate = format!("{a}_{b}_{}", rng.random_range(1000u32..99999));
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -217,13 +268,25 @@ fn transform(
     }
 
     let mut stats = Stats::default();
+    let pf_cfg_md_kind = unsafe {
+        let ctx = LLVMGetModuleContext(module.as_mut_ptr());
+        LLVMGetMDKindIDInContext(ctx, c"lyra.pf.cfg".as_ptr(), 11)
+    };
+    let pfd_cfg_md_kind = unsafe {
+        let ctx = LLVMGetModuleContext(module.as_mut_ptr());
+        LLVMGetMDKindIDInContext(ctx, c"lyra.pfd.cfg".as_ptr(), 12)
+    };
 
-    // 1. Rename eligible local defined functions and neutralize Lyra block labels.
+    // 1. Rename eligible local defined functions and neutralize synthesized block labels.
     let funcs: Vec<_> = module.get_functions().collect();
     for func in funcs {
         let raw = func.as_value_ref();
         if func.get_first_basic_block().is_none() {
             continue;
+        }
+        unsafe {
+            LLVMSetMetadata(raw, pf_cfg_md_kind, std::ptr::null_mut());
+            LLVMSetMetadata(raw, pfd_cfg_md_kind, std::ptr::null_mut());
         }
         let Some(name) = raw_name_string(raw) else {
             continue;
@@ -236,13 +299,13 @@ fn transform(
             .get_string_attribute(AttributeLoc::Function, "lyra.no_obfuscate")
             .is_some();
 
-        // Neutralize self-documenting Lyra basic-block labels in non-excluded functions.
+        // Neutralize self-documenting pass-synthesized basic-block labels in non-excluded functions.
         if !no_obf && !name.starts_with("llvm.") {
             let mut bb_idx = 0u32;
             for bb in func.get_basic_block_iter() {
                 let bb_val = unsafe { LLVMBasicBlockAsValue(bb.as_mut_ptr()) };
                 if let Some(bname) = raw_name_string(bb_val) {
-                    if bname.to_ascii_lowercase().contains("lyra") {
+                    if is_synthesized_block_label(&bname) {
                         let new_bname = format!("b{bb_idx}");
                         bb_idx += 1;
                         unsafe {
@@ -285,7 +348,7 @@ fn transform(
         if let Some(c) = counts.as_deref_mut() {
             c.eligible += 1;
         }
-        let new_name = next_unique_name("s", rng, &mut existing_names);
+        let new_name = next_natural_name(rng, &mut existing_names);
         unsafe {
             LLVMSetValueName2(raw, new_name.as_ptr().cast(), new_name.len());
         }
@@ -339,9 +402,15 @@ fn transform(
         if let Some(c) = counts.as_deref_mut() {
             c.eligible += 1;
         }
-        let new_name = next_unique_name("d", rng, &mut existing_names);
+        let new_name = next_natural_name(rng, &mut existing_names);
+        let was_lyra_internal = is_lyra_internal_name(&name);
         unsafe {
             LLVMSetValueName2(raw, new_name.as_ptr().cast(), new_name.len());
+            // Demote purely Lyra-synthesized internal data globals to private
+            // linkage so assembler-local tables are omitted from `.symtab`.
+            if was_lyra_internal && global.get_linkage() == Linkage::Internal {
+                LLVMSetLinkage(raw, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
+            }
         }
         stats.globals_renamed += 1;
         if let Some(c) = counts.as_deref_mut() {
@@ -395,7 +464,7 @@ fn transform(
         if let Some(c) = counts.as_deref_mut() {
             c.eligible += 1;
         }
-        let new_name = next_unique_name("d", rng, &mut existing_names);
+        let new_name = next_natural_name(rng, &mut existing_names);
         unsafe {
             LLVMSetValueName2(raw, new_name.as_ptr().cast(), new_name.len());
         }
@@ -557,5 +626,62 @@ mod tests {
         assert!(text.contains("@user_table ="));
         assert!(!text.contains("lyra_ic_table"));
         assert!(!text.contains("__lyra_dec_strings_12345678__"));
+    }
+
+    #[test]
+    fn tier88_natural_names_avoid_synthetic_hex_regex_and_demote_lyra_internal_globals() {
+        let context = Context::create();
+        let ir = r#"
+            @__lyra_str_key_0 = internal constant [4 x i8] c"\01\02\03\04"
+            @user_tbl = internal constant [2 x i32] [i32 7, i32 9]
+            define internal i32 @__lyra_pf_check(i32 %x) !lyra.pf.cfg !0 {
+            pf.entry:
+              br label %pf.exp.head
+            pf.exp.head:
+              %p = getelementptr [2 x i32], ptr @user_tbl, i64 0, i64 0
+              %v = load i32, ptr %p
+              %r = add i32 %x, %v
+              ret i32 %r
+            }
+            define i32 @entry_pub(i32 %x) {
+            entry:
+              %k = load i8, ptr @__lyra_str_key_0
+              %ke = zext i8 %k to i32
+              %c = call i32 @__lyra_pf_check(i32 %x)
+              %o = add i32 %c, %ke
+              ret i32 %o
+            }
+            !0 = !{i32 16385, i32 16, i32 32768, i32 36, i32 0, i32 8, i32 9, i32 17, i32 25}
+        "#;
+        let mut module = parse(&context, ir);
+        let mut rng = StdRng::seed_from_u64(42);
+        let stats = transform(&mut module, &mut rng, None).unwrap();
+        module.verify().unwrap();
+        assert_eq!(stats.functions_renamed, 1);
+        assert_eq!(stats.globals_renamed, 2);
+        assert_eq!(stats.blocks_renamed, 2);
+        let text = module.print_to_string().to_string();
+        assert!(!text.contains("__lyra_"));
+        assert!(!text.contains("lyra.pf.cfg"));
+        assert!(!text.contains("pf.entry"));
+        assert!(!text.contains("pf.exp.head"));
+        // Lyra-internal global is demoted to private linkage (stripped from .symtab).
+        let private_key_lines = text
+            .lines()
+            .filter(|l| l.contains("= private constant [4 x i8]"))
+            .count();
+        assert_eq!(
+            private_key_lines, 1,
+            "expected private linkage on demoted lyra global:\n{text}"
+        );
+        // No renamed symbol may match the legacy synthetic `^[sd]_[0-9a-f]{8}$` fingerprint.
+        for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if tok.len() == 10
+                && (tok.starts_with("s_") || tok.starts_with("d_"))
+                && tok[2..].chars().all(|ch| ch.is_ascii_hexdigit())
+            {
+                panic!("legacy synthetic hex symbol fingerprint survived: {tok}\n{text}");
+            }
+        }
     }
 }

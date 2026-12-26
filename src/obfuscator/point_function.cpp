@@ -255,8 +255,8 @@ static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
   for (size_t Idx = 0; Idx != Chunks.size(); ++Idx) {
     const size_t Off = Chunks[Idx].first;
     const size_t Len = Chunks[Idx].second;
-    std::array<uint64_t, lyra::kPfTableWords> Table{};
-    lyra::pfBuildMemEqParams(Bytes.data() + Off, Len, Seed, Table);
+    SmallVector<uint64_t, 48> Table;
+    lyra::pfBuildMemEqParams(MemEqFn, Bytes.data() + Off, Len, Seed, Table);
     std::string Name =
         Chunks.size() == 1 ? BaseParamName
                            : (BaseParamName + ".c" + std::to_string(Idx));
@@ -509,8 +509,8 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
   IntegerType *I64 = Type::getInt64Ty(C);
   uint64_t Mask = Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
   uint64_t P0 = 0;
-  std::array<uint64_t, lyra::kPfTableWords> Table{};
-  lyra::pfBuildParams(TargetConst & Mask, Seed, P0, Table);
+  SmallVector<uint64_t, 48> Table;
+  lyra::pfBuildParams(PfFn, TargetConst & Mask, Seed, P0, Table);
 
   GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
       M, F.getName() + ".lyra.pf.cb." + std::to_string(SiteId), Table);
@@ -689,8 +689,8 @@ static void rewriteMultiWordOrTree(Module &M, Function *MemEqFn,
       ++WordPos;
     }
   }
-  std::array<uint64_t, lyra::kPfTableWords> Table{};
-  lyra::pfBuildMemEqParams(TargetBytes.data(), TargetBytes.size(), Seed, Table);
+  SmallVector<uint64_t, 48> Table;
+  lyra::pfBuildMemEqParams(MemEqFn, TargetBytes.data(), TargetBytes.size(), Seed, Table);
   GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(M, ParamName, Table);
 
   Instruction *Prev = OS.Cmp->getPrevNode();
@@ -1826,8 +1826,8 @@ static bool emitNativeBranchlessDynEq(Module &M, ICmpInst *Cmp, uint64_t &Seed,
         M, Seed, /*CanBarrier=*/true, CreatedSpn, CreatedDynEq);
     if (!DynEqSpnFn)
       return false;
-    std::array<uint64_t, lyra::kPfDynEqTableWords> DynTable{};
-    if (!lyra::pfBuildDynEqParams(Seed, DynTable))
+    SmallVector<uint64_t, 56> DynTable;
+    if (!lyra::pfBuildDynEqParams(M.getFunction(lyra::kPfDynEqHelperName), Seed, DynTable))
       return false;
     DynParamGV = lyra::pfCreateDynEqParamGlobal(
         M, ParentFn->getName() + ".lyra.pf.deq." + std::to_string(DynSiteId),
@@ -2664,7 +2664,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       continue;
 
     bool CreatedNew = false;
-    Function *MemEqFn = lyra::getOrCreatePointFunctionMemEqHelper(M, CreatedNew);
+    Function *MemEqFn = lyra::getOrCreatePointFunctionMemEqHelper(M, Seed, CreatedNew);
     if (!MemEqFn)
       return -1;
     AllocaInst *WordsAlloca = nullptr;
@@ -3068,7 +3068,7 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     Function *PfFn = nullptr;
     if (NeedScalarHelper) {
       bool CreatedNew = false;
-      PfFn = lyra::getOrCreatePointFunctionHelper(M, CreatedNew);
+      PfFn = lyra::getOrCreatePointFunctionHelper(M, Seed, CreatedNew);
       if (!PfFn)
         return -1;
     }
@@ -3076,7 +3076,7 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     AllocaInst *WordsAlloca = nullptr;
     if (NeedMemEqHelper) {
       bool CreatedNew = false;
-      MemEqFn = lyra::getOrCreatePointFunctionMemEqHelper(M, CreatedNew);
+      MemEqFn = lyra::getOrCreatePointFunctionMemEqHelper(M, Seed, CreatedNew);
       if (!MemEqFn)
         return -1;
       IRBuilder<> EB(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
