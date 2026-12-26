@@ -22,6 +22,9 @@ mod linker_response;
 #[path = "full_lto.rs"]
 mod full_lto;
 
+#[path = "whole_program_lto.rs"]
+mod whole_program_lto;
+
 #[path = "sdk_receipt.rs"]
 mod sdk_receipt;
 
@@ -295,6 +298,13 @@ struct CcArgs {
     /// accidental multi-job commands remain fail-closed.
     #[arg(long)]
     compile_and_link: bool,
+    /// Post-optimization whole-program merged-bitcode obfuscation: merges
+    /// multi-TU LLVM bitcode, internalizes non-exported symbols on executables,
+    /// runs LLVM `opt` *before* Lyra's passes (eliminating post-pass LTO
+    /// erosion and unlocking cross-TU merging/indirection), lowers once via
+    /// patched `llc`, and links natively.
+    #[arg(long)]
+    whole_program_lto: bool,
     /// Compiler (or MSVC linker with --linker), followed by its arguments.
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM ARG...")]
     compiler: Vec<OsString>,
@@ -312,6 +322,14 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     args.seed = args.passes.resolve_profile(args.seed)?;
+    ensure!(
+        !(args.whole_program_lto && args.full_lto_link),
+        "--whole-program-lto cannot be combined with --full-lto-link"
+    );
+    ensure!(
+        !(args.whole_program_lto && args.linker),
+        "--whole-program-lto requires the Clang driver, not --linker"
+    );
     if args.linker {
         return direct_msvc_link(&args);
     }
@@ -374,6 +392,9 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         }
         ensure!(plan.jobs.len() == 1 && is_linker(&plan.jobs[0][0]),
             "unsupported Clang action: expected one C/C++ frontend or a link-only job (assembly/offloading is unsupported)");
+        if args.whole_program_lto {
+            return run_whole_program_link(&sdk, &args, driver_args, &plan);
+        }
         return link(
             &sdk,
             driver_args,
@@ -397,15 +418,22 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         !args.full_lto_link,
         "--full-lto-link is a link-only guard, not a compilation option"
     );
-    if args.compile_and_link
+    if (args.compile_and_link || args.whole_program_lto)
         && plan.jobs.len() >= 2
         && frontends.len() == plan.jobs.len() - 1
         && plan.jobs.last().is_some_and(|job| is_linker(&job[0]))
     {
+        if args.whole_program_lto {
+            return run_whole_program_compile_and_link(&sdk, &args, &plan);
+        }
         return run_compile_and_link(&sdk, &args, &plan, text);
     }
+    ensure!(
+        !args.whole_program_lto,
+        "--whole-program-lto applies to multi-TU compile-and-link or bitcode link invocations, not single-TU -c compilation"
+    );
     ensure!(plan.jobs.len() == 1 && frontends.len() == 1,
-        "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver (or pass --compile-and-link for compile+link workflows)");
+        "unsupported multi-job compilation: compile one C/C++ translation unit with -c (clang-cl: /c), then link separately through the original driver (or pass --compile-and-link / --whole-program-lto for compile+link workflows)");
     let job = frontends[0];
     let output_kind = compile_output(job)?;
     let pch_output = output_kind == CompileOutput::Pch;
@@ -938,9 +966,439 @@ fn run_compile_and_link(sdk: &Sdk, args: &CcArgs, plan: &Plan, driver_text: &str
     Ok(())
 }
 
+fn run_whole_program_compile_and_link(sdk: &Sdk, args: &CcArgs, plan: &Plan) -> Result<()> {
+    ensure!(
+        sdk.opt.is_file(),
+        "prepared LLVM SDK is missing opt ({})",
+        sdk.opt.display()
+    );
+    ensure!(
+        sdk.llvm_nm.is_file(),
+        "prepared LLVM SDK is missing llvm-nm ({})",
+        sdk.llvm_nm.display()
+    );
+    let frontend_jobs = &plan.jobs[..plan.jobs.len() - 1];
+    let link_job = plan.jobs.last().context("missing linker job")?;
+    ensure!(
+        frontend_jobs
+            .iter()
+            .all(|job| job.iter().any(|a| a == "-cc1")),
+        "unsupported multi-job compilation: every pre-link job must be a C/C++ frontend"
+    );
+    let final_output = link_job_output_path(&link_job[1..])
+        .context("cannot determine final output path for --whole-program-lto")?;
+    ensure!(
+        final_output != Path::new("-") && !final_output.as_os_str().is_empty(),
+        "stdout or empty output paths are unsupported for --whole-program-lto"
+    );
+    ensure!(
+        !final_output.exists() || fs::metadata(&final_output)?.is_file(),
+        "linker output must be a regular file path, not stdout, a device or a directory"
+    );
+    args.passes.protect_profile(&final_output)?;
+    if args.passes.import_obfuscate {
+        let target = plan
+            .target
+            .as_deref()
+            .context("Clang driver did not report a target for import linking")?;
+        validate_import_link_options(target, &link_job[1..])?;
+        if target.contains("windows-msvc") {
+            validate_msvc_link_environment()?;
+        }
+    }
+
+    let sdk_driver_canon = fs::canonicalize(&sdk.driver)?;
+    struct TuSpec<'a> {
+        job: &'a [String],
+        source: PathBuf,
+        planned_obj: String,
+        backend: Backend,
+        pch: Option<&'a Path>,
+        modules: named_modules::Inputs<'a>,
+    }
+    let mut tus = Vec::with_capacity(frontend_jobs.len());
+    for job in frontend_jobs {
+        let output_kind = compile_output(job)?;
+        ensure!(
+            matches!(output_kind, CompileOutput::Object | CompileOutput::FullLto),
+            "--whole-program-lto only supports object/full-LTO compilation frontends"
+        );
+        ensure!(
+            fs::canonicalize(&job[0]).context("resolve planned Clang frontend")?
+                == sdk_driver_canon,
+            "driver selected a frontend outside the prepared LLVM SDK"
+        );
+        let modules = named_modules::Inputs::from_job(job)?;
+        let pch = pch_input(job)?;
+        modules.validate_context(job, &output_kind, pch)?;
+        let backend = Backend::from_job(job)?;
+        let planned_obj = required_value(job, "-o")?.to_owned();
+        let source = PathBuf::from(job.last().context("missing Clang source input")?);
+        ensure!(
+            source != Path::new("-") && source.is_file(),
+            "source input must be a regular file, not stdin, a device or a pipe"
+        );
+        reject_compile_aliases(&source, pch, &final_output)?;
+        modules.reject_aliases(&final_output)?;
+        if args.passes.import_obfuscate {
+            require_import_pic(&backend)?;
+        }
+        tus.push(TuSpec {
+            job,
+            source,
+            planned_obj,
+            backend,
+            pch,
+            modules,
+        });
+    }
+
+    let base_backend = &tus[0].backend;
+    for tu in &tus[1..] {
+        ensure!(
+            tu.backend.triple == base_backend.triple
+                && tu.backend.relocation == base_backend.relocation,
+            "--whole-program-lto requires all merged translation units to share target triple ({} vs {}) and relocation model ({} vs {})",
+            base_backend.triple,
+            tu.backend.triple,
+            base_backend.relocation,
+            tu.backend.relocation,
+        );
+    }
+
+    let parent = final_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    if let Some(seed) = args.seed {
+        std::env::set_var("LYRA_SEED", seed.to_string());
+    }
+
+    let mut bitcode_paths = Vec::with_capacity(tus.len());
+    let mut consumed_inputs = Vec::with_capacity(tus.len());
+    let mut planned_set = std::collections::HashSet::with_capacity(tus.len());
+    for (idx, tu) in tus.iter().enumerate() {
+        let tu_dir = work.path().join(format!("tu-{idx}"));
+        fs::create_dir_all(&tu_dir).context("creating whole-program TU staging dir")?;
+        let bc_out = tu_dir.join("unit.bc");
+        let mut frontend = Command::new(&tu.job[0]);
+        for (arg, val) in frontend_options(tu.job) {
+            match arg {
+                "-emit-obj" | "-emit-llvm" | "-emit-llvm-bc" => {
+                    frontend.arg("-emit-llvm-bc");
+                }
+                "-o" => {
+                    frontend.arg("-o").arg(&bc_out);
+                }
+                other => {
+                    frontend.arg(other);
+                    if let Some(val) = val {
+                        frontend.arg(val);
+                    }
+                }
+            }
+        }
+        let _ = (&tu.pch, &tu.modules);
+        frontend.arg(&tu.source);
+        execute(&mut frontend, "Clang whole-program bitcode frontend")?;
+        ensure!(
+            bc_out.is_file(),
+            "Clang frontend produced no bitcode output for {}",
+            tu.source.display()
+        );
+        bitcode_paths.push(bc_out);
+        planned_set.insert(tu.planned_obj.clone());
+        consumed_inputs.push(tu.planned_obj.clone());
+    }
+
+    let (extra_bc, native_inputs) =
+        whole_program_lto::partition_link_inputs(&link_job[1..], &planned_set);
+    for bc in extra_bc {
+        consumed_inputs.push(bc.to_string_lossy().into_owned());
+        bitcode_paths.push(bc);
+    }
+
+    let mut preserve =
+        whole_program_lto::collect_external_native_undefs(&sdk.llvm_nm, &native_inputs)?;
+    for entry in whole_program_lto::extract_entry_symbols(&link_job[1..]) {
+        preserve.insert(entry);
+    }
+    let internalize = !whole_program_lto::link_preserves_default_exports(&link_job[1..]);
+
+    let merged_ll = work.path().join("whole_program.merged.ll");
+    let post_opt_ll = work.path().join("whole_program.post_opt.ll");
+    let transformed_ll = work.path().join("whole_program.transformed.ll");
+    let ext = if tus[0].planned_obj.ends_with(".obj") {
+        "obj"
+    } else {
+        "o"
+    };
+    let whole_obj = work.path().join(format!("whole_program.{ext}"));
+
+    let summary = whole_program_lto::merge_bitcode_modules(
+        &bitcode_paths,
+        &merged_ll,
+        &preserve,
+        internalize,
+    )?;
+    tracing::info!(
+        target: "lyra::cc",
+        "whole-program-lto: merged {} module(s) triple={} internalized_fns={} internalized_globals={} protected_annotated={}",
+        summary.merged_modules,
+        summary.target_triple,
+        summary.internalized_functions,
+        summary.internalized_globals,
+        summary.protected_annotated_functions
+    );
+
+    let opt_flag = base_backend
+        .args
+        .get(3)
+        .map(String::as_str)
+        .unwrap_or("-O2");
+    whole_program_lto::run_post_opt_obfuscate_and_lower(
+        &sdk.opt,
+        &sdk.llc,
+        &merged_ll,
+        &post_opt_ll,
+        &transformed_ll,
+        &whole_obj,
+        opt_flag,
+        &base_backend.args,
+        &args.passes,
+        args.strip_debug,
+    )?;
+
+    finish_whole_program_link(
+        link_job,
+        plan,
+        args,
+        &work,
+        &final_output,
+        &consumed_inputs,
+        &whole_obj,
+    )
+}
+
+fn run_whole_program_link(
+    sdk: &Sdk,
+    args: &CcArgs,
+    driver_args: &[OsString],
+    plan: &Plan,
+) -> Result<()> {
+    ensure!(
+        sdk.opt.is_file(),
+        "prepared LLVM SDK is missing opt ({})",
+        sdk.opt.display()
+    );
+    ensure!(
+        sdk.llvm_nm.is_file(),
+        "prepared LLVM SDK is missing llvm-nm ({})",
+        sdk.llvm_nm.display()
+    );
+    let link_job = &plan.jobs[0];
+    let final_output = link_job_output_path(&link_job[1..])
+        .context("cannot determine final output path for --whole-program-lto link")?;
+    ensure!(
+        final_output != Path::new("-") && !final_output.as_os_str().is_empty(),
+        "stdout or empty output paths are unsupported for --whole-program-lto"
+    );
+    ensure!(
+        !final_output.exists() || fs::metadata(&final_output)?.is_file(),
+        "linker output must be a regular file path, not stdout, a device or a directory"
+    );
+    args.passes.protect_profile(&final_output)?;
+    if args.passes.import_obfuscate {
+        let target = plan
+            .target
+            .as_deref()
+            .context("Clang driver did not report a target for import linking")?;
+        validate_import_link_options(target, &link_job[1..])?;
+        if target.contains("windows-msvc") {
+            validate_msvc_link_environment()?;
+        }
+    }
+
+    let empty_planned = std::collections::HashSet::new();
+    let (bitcode_paths, native_inputs) =
+        whole_program_lto::partition_link_inputs(&link_job[1..], &empty_planned);
+    ensure!(
+        !bitcode_paths.is_empty(),
+        "--whole-program-lto link job found no LLVM bitcode inputs (.o/.obj/.bc); compile translation units with -flto=full -c or pass C/C++ sources directly"
+    );
+    for bc in &bitcode_paths {
+        reject_compile_aliases(bc, None, &final_output)?;
+    }
+
+    let consumed_inputs: Vec<String> = bitcode_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let mut preserve =
+        whole_program_lto::collect_external_native_undefs(&sdk.llvm_nm, &native_inputs)?;
+    for entry in whole_program_lto::extract_entry_symbols(&link_job[1..]) {
+        preserve.insert(entry);
+    }
+    let internalize = !whole_program_lto::link_preserves_default_exports(&link_job[1..]);
+
+    let parent = final_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let work = WorkDir::create(parent, args.keep_temps)?;
+    if let Some(seed) = args.seed {
+        std::env::set_var("LYRA_SEED", seed.to_string());
+    }
+
+    let merged_ll = work.path().join("whole_program.merged.ll");
+    let post_opt_ll = work.path().join("whole_program.post_opt.ll");
+    let transformed_ll = work.path().join("whole_program.transformed.ll");
+
+    let summary = whole_program_lto::merge_bitcode_modules(
+        &bitcode_paths,
+        &merged_ll,
+        &preserve,
+        internalize,
+    )?;
+    tracing::info!(
+        target: "lyra::cc",
+        "whole-program-lto: merged {} bitcode input(s) triple={} internalized_fns={} internalized_globals={} protected_annotated={}",
+        summary.merged_modules,
+        summary.target_triple,
+        summary.internalized_functions,
+        summary.internalized_globals,
+        summary.protected_annotated_functions
+    );
+
+    let ext = if summary.target_triple.to_ascii_lowercase().contains("msvc") {
+        "obj"
+    } else {
+        "o"
+    };
+    let whole_obj = work.path().join(format!("whole_program.{ext}"));
+    let opt_flag = whole_program_lto::infer_opt_level(driver_args);
+    let llc_args = whole_program_lto::derive_link_only_llc_args(
+        &summary.target_triple,
+        opt_flag,
+        &link_job[1..],
+    );
+
+    whole_program_lto::run_post_opt_obfuscate_and_lower(
+        &sdk.opt,
+        &sdk.llc,
+        &merged_ll,
+        &post_opt_ll,
+        &transformed_ll,
+        &whole_obj,
+        opt_flag,
+        &llc_args,
+        &args.passes,
+        args.strip_debug,
+    )?;
+
+    finish_whole_program_link(
+        link_job,
+        plan,
+        args,
+        &work,
+        &final_output,
+        &consumed_inputs,
+        &whole_obj,
+    )
+}
+
+fn finish_whole_program_link(
+    link_job: &[String],
+    plan: &Plan,
+    args: &CcArgs,
+    work: &WorkDir,
+    final_output: &Path,
+    consumed_inputs: &[String],
+    whole_obj: &Path,
+) -> Result<()> {
+    let linker_stem = Path::new(&link_job[0])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_msvc_linker =
+        linker_stem.eq_ignore_ascii_case("link") || linker_stem.eq_ignore_ascii_case("lld-link");
+    let stage_out = should_stage_link_output(&link_job[1..], is_msvc_linker);
+    let staged_out = stage_out.then(|| {
+        let ext = final_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        work.path().join(format!("linked{ext}"))
+    });
+
+    let mut rewritten = whole_program_lto::rewrite_whole_program_link_args(
+        &link_job[1..],
+        consumed_inputs,
+        whole_obj,
+        staged_out.as_deref(),
+    )?;
+    if args.passes.import_obfuscate {
+        let target = plan.target.as_deref().unwrap_or("");
+        if target.contains("windows") {
+            if is_msvc_linker {
+                if !rewritten
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("kernel32.lib"))
+                {
+                    rewritten.push("kernel32.lib".to_owned());
+                }
+            } else if !rewritten.iter().any(|a| a == "-lkernel32") {
+                rewritten.push("-lkernel32".to_owned());
+            }
+        } else if target.contains("linux") {
+            if !rewritten.iter().any(|a| a == "-ldl") {
+                rewritten.push("-ldl".to_owned());
+            }
+        } else if target.contains("darwin") || target.contains("apple") {
+            if !rewritten.iter().any(|a| a == "-lSystem") {
+                rewritten.push("-lSystem".to_owned());
+            }
+        } else {
+            bail!("unsupported import-loader link target: {target}");
+        }
+    }
+
+    if is_msvc_linker {
+        let rsp = work.path().join("link.rsp");
+        linker_response::write_response_file(&rsp, &rewritten, true)?;
+        execute(
+            Command::new(&link_job[0]).arg(format!("@{}", rsp.display())),
+            "Clang whole-program LTO link",
+        )?;
+    } else {
+        execute(
+            Command::new(&link_job[0]).args(&rewritten),
+            "Clang whole-program LTO link",
+        )?;
+    }
+
+    if let Some(staged) = staged_out {
+        ensure!(
+            staged.is_file(),
+            "Clang whole-program LTO link produced no output file"
+        );
+        fs::rename(&staged, final_output).with_context(|| {
+            format!(
+                "atomically publish whole-program output {}",
+                final_output.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 struct Sdk {
     driver: PathBuf,
     llc: PathBuf,
+    opt: PathBuf,
+    llvm_nm: PathBuf,
     prefix: PathBuf,
     receipt: serde_json::Value,
 }
@@ -983,6 +1441,8 @@ impl Sdk {
             );
         }
         let llc = bin.join(format!("llc{}", std::env::consts::EXE_SUFFIX));
+        let opt = bin.join(format!("opt{}", std::env::consts::EXE_SUFFIX));
+        let llvm_nm = bin.join(format!("llvm-nm{}", std::env::consts::EXE_SUFFIX));
         require_clang_version(Command::new(&driver))?;
         require_version(Command::new(&llc), "LLVM version ")?;
         let prefix = bin
@@ -992,6 +1452,8 @@ impl Sdk {
         Ok(Self {
             driver,
             llc,
+            opt,
+            llvm_nm,
             prefix,
             receipt,
         })

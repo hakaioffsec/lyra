@@ -1,8 +1,19 @@
 # Lyra
 
-Lyra is an LLVM IR obfuscator for Rust, C, and C++ that transforms compiled code without modifying application source. It supports Cargo (`lyra` and `lyra cargo` pass-through), Clang (`lyra cc` and drop-in `lyra shim` wrappers), CMake, `compile_commands.json` replay, textual LLVM IR, and optional Windows PE post-link cleanup.
+Lyra is an LLVM IR obfuscator for Rust, C, and C++ built to deliver fast, optimized obfuscation hardened against modern automated and LLM-led reverse engineering—including symbolic and concolic execution, binary-to-IR lifting, SMT solvers (such as Z3 and Bitwuzla), and micro-emulation/tracing frameworks (such as Unicorn). Its virtualization pass is specifically designed to resist LLM-led analysis and trace-based devirtualization while preserving practical runtime performance and native ABI/EH contracts. It transforms compiled code without modifying application source and supports Cargo (`lyra` and `lyra cargo` pass-through), Clang (`lyra cc`, `--whole-program-lto`, and drop-in `lyra shim` wrappers), CMake, `compile_commands.json` replay, textual LLVM IR, and optional Windows PE post-link cleanup.
 
 Obfuscation raises analysis cost; it does not guarantee secrecy, universal analysis resistance, or detection evasion.
+
+![Plain clang++ -O2 vs Lyra --preset vm-hardened ARM64 CFG and Ghidra 12.2 decompilation](docs/assets/cfg-before-after.png)
+
+<details>
+<summary>IDA Pro 9.1 Graph View — threaded VM dispatcher &amp; jump-table mesh (<code>td_tier_policy</code>, <code>--preset vm-hardened</code>, 116 blocks / 8,818 insns / 26 indirect branches)</summary>
+
+![Lyra --preset vm-hardened in IDA Pro 9.1 Graph View](docs/assets/ida-vm-graph.png)
+
+</details>
+
+![Runtime overhead across real unmodified OSS workloads including rust-analyzer, sqlite3, fmt, lz4_flex, zlib, and serde_json](docs/assets/perf-benchmarks.png)
 
 ## Requirements
 

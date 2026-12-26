@@ -16125,6 +16125,60 @@ entry:
     }
 
     #[test]
+    fn switch_i64_with_zero_and_neg_one_does_not_overflow_dense_span() {
+        // Regression for rust-analyzer `syntax` crate: `switch i64` containing
+        // both `0` and `-1` (`UINT64_MAX`) must not wrap `MaxV - MinV + 1` to 0.
+        let ir = r#"
+target triple = "aarch64-unknown-linux-gnu"
+target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+
+define i64 @switch_wrap(i64 noundef %x) {
+entry:
+  %tag = xor i64 %x, 3
+  switch i64 %tag, label %def [
+    i64 0, label %c0
+    i64 4, label %c4
+    i64 -1, label %cn1
+  ]
+c0:
+  %r0 = add i64 %x, 11
+  ret i64 %r0
+c4:
+  %r4 = add i64 %x, 22
+  ret i64 %r4
+cn1:
+  %rn = add i64 %x, 33
+  ret i64 %rn
+def:
+  %rd = add i64 %x, 44
+  ret i64 %rd
+}
+"#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let st = transform_with_budget_forced_and_outline(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .expect("virtualize switch with 0 and -1 without wraparound crash");
+        assert_eq!(st.functions, 1);
+        assert!(module.print_to_string().to_string().contains("\"lyra.vm\""));
+    }
+
+    #[test]
     fn tier98_vm_outline_loops_virtualizes_cold_outer_policy_while_keeping_hot_inner_loop_native() {
         let ir = r#"
             define i64 @mixed_policy_and_loop(i64 noundef %auth, ptr noundef %buf, i64 noundef %n) nounwind {

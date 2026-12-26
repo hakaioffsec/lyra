@@ -4255,6 +4255,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       profile_names: list[str], seed: int, runs: int,
                       export_tasks: bool, suite: str = "default",
                       lto: bool = False,
+                      whole_program_lto: bool = False,
                       export_shared_lib: bool = False,
                       export_decompiled: bool = False,
                       ghidra_headless: Path | None = None,
@@ -4423,7 +4424,48 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             cc_bin = clangxx_bin if is_cpp else clang_bin
             cc_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else ("-std=c++17" if is_cpp else "-std=c11")
             compile_s = 0.0
-            if lto:
+            if whole_program_lto:
+                bc_paths: list[Path] = []
+                for idx_tu, tu_src in enumerate(fixture_srcs):
+                    bc_path = pdir / f"{tu_src.stem}.bc.o"
+                    _, _, tu_s = run_cmd(
+                        [cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-flto=full", "-c",
+                         tu_src, "-o", bc_path],
+                        env=env,
+                    )
+                    compile_s += tu_s
+                    bc_paths.append(bc_path)
+                if flags is None:
+                    inspect_objs = []
+                    for tu_src in fixture_srcs:
+                        tu_obj = pdir / f"{tu_src.stem}.o"
+                        _, _, tu_s = run_cmd(
+                            [cc_bin, "-O2", cc_std, *pic_flags, *extra_inc, "-c",
+                             tu_src, "-o", tu_obj],
+                            env=env,
+                        )
+                        compile_s += tu_s
+                        inspect_objs.append(tu_obj)
+                    _, _, link_s = run_cmd(
+                        [cc_bin, "-O2", *[str(p) for p in inspect_objs], str(driver_obj),
+                         "-o", str(exe_path)],
+                        env=env,
+                    )
+                    compile_s += link_s
+                else:
+                    link_cmd = [
+                        lyra_bin, "cc", "--whole-program-lto", "--keep-temps",
+                        *flags, "--seed", str(seed), "--",
+                        cc_bin, "-O2", *[str(p) for p in bc_paths], str(driver_obj),
+                        "-o", str(exe_path),
+                    ]
+                    _, _, link_s = run_cmd(link_cmd, env=env)
+                    compile_s += link_s
+                    wp_objs = sorted(pdir.glob("*/whole_program.o*"))
+                    if not wp_objs:
+                        raise RuntimeError(f"{prof}: --whole-program-lto produced no retained whole_program object")
+                    inspect_objs = [wp_objs[-1]]
+            elif lto:
                 bc_paths: list[Path] = []
                 for idx_tu, tu_src in enumerate(fixture_srcs):
                     bc_path = (
@@ -4667,6 +4709,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         "schema": 1,
         "suite": suite,
         "lto": lto,
+        "whole_program_lto": whole_program_lto,
         "host": {
             "system": platform.system(),
             "machine": platform.machine(),
@@ -4704,7 +4747,7 @@ def format_markdown_summary(report: dict) -> str:
         "",
         f"- Host: `{report['host']['system']} {report['host']['machine']}`",
         f"- Clang: `{report['host']['clang_version']}`",
-        f"- Suite: `{report.get('suite', 'default')}` | Mode: `{'full-LTO' if report.get('lto') else 'native'}` | Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
+        f"- Suite: `{report.get('suite', 'default')}` | Mode: `{'whole-program-LTO' if report.get('whole_program_lto') else ('full-LTO' if report.get('lto') else 'native')}` | Seed: `{report['seed']}` | Runs/profile: `{report['runs']}`",
         "",
         "## Static Artifact Recovery, Structure & Runtime Cost",
         "",
@@ -4772,6 +4815,8 @@ def main():
                         help="Derive seed-scoped randomized trigger constants (memorization control on v13_telemetry_router)")
     parser.add_argument("--lto", "--full-lto", dest="lto", action="store_true",
                         help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects and linked binary metadata")
+    parser.add_argument("--whole-program-lto", action="store_true",
+                        help="Compile C/C++ TUs to plain LLVM bitcode and run post-opt merged-bitcode obfuscation via `lyra cc --whole-program-lto`")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--export-shared-lib", action="store_true",
@@ -4800,7 +4845,7 @@ def main():
     report = evaluate_profiles(
         args.lyra.resolve(), llvm_bin, args.output.resolve(),
         args.profiles, args.seed, args.runs, args.export_tasks,
-        suite=args.suite, lto=args.lto,
+        suite=args.suite, lto=args.lto, whole_program_lto=args.whole_program_lto,
         export_shared_lib=args.export_shared_lib,
         export_decompiled=args.export_decompiled,
         ghidra_headless=ghidra_bin,
