@@ -115,6 +115,12 @@ unsafe extern "C" {
         capacity: usize,
         out_count: *mut usize,
     ) -> i32;
+
+    fn lyra_outline_hot_loops_for_vm(
+        function: LLVMValueRef,
+        max_loops: u32,
+        out_outlined: *mut u32,
+    ) -> i32;
 }
 
 /// Classification of natural loops in a defined function for `--vm-skip-loops`
@@ -309,10 +315,12 @@ struct Stats {
     threaded_dispatch_sites: u64,
     dark_bound_branches: u64,
     table_reencode_sites: u64,
+    outlined_hot_loops: u64,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn apply<'ctx>(
+pub(crate) fn apply<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     superinstructions: bool,
@@ -324,7 +332,7 @@ pub fn apply<'ctx>(
     skip_loops: bool,
     max_functions: usize,
 ) -> Result<()> {
-    let _ = apply_with_forced(
+    let _ = apply_with_forced_and_outline(
         context,
         module,
         superinstructions,
@@ -334,6 +342,7 @@ pub fn apply<'ctx>(
         opaque_dispatch,
         threaded_dispatch,
         skip_loops,
+        false,
         max_functions,
         &HashSet::new(),
     )?;
@@ -345,7 +354,7 @@ pub fn apply<'ctx>(
 /// via a temporary `lyra.vm.force` attribute stripped on drop). Returns the
 /// per-function outcome (`None` = virtualized, `Some(reason)` = skipped).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_with_forced<'ctx>(
+pub(crate) fn apply_with_forced_and_outline<'ctx>(
     _context: &'ctx Context,
     module: &mut Module<'ctx>,
     superinstructions: bool,
@@ -355,6 +364,7 @@ pub(crate) fn apply_with_forced<'ctx>(
     opaque_dispatch: bool,
     threaded_dispatch: bool,
     skip_loops: bool,
+    outline_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
 ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
@@ -370,7 +380,7 @@ pub(crate) fn apply_with_forced<'ctx>(
     );
     let mut counts = coverage::enabled().then(Counts::default);
     let mut outcomes = HashMap::new();
-    let result = transform_with_budget_and_forced(
+    let result = transform_with_budget_forced_and_outline(
         module,
         &mut rng,
         counts.as_mut(),
@@ -381,6 +391,7 @@ pub(crate) fn apply_with_forced<'ctx>(
         opaque_dispatch,
         threaded_dispatch,
         skip_loops,
+        outline_loops,
         max_functions,
         forced_vm,
         Some(&mut outcomes),
@@ -399,7 +410,7 @@ pub(crate) fn apply_with_forced<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"outlined_hot_loops\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -411,6 +422,7 @@ pub(crate) fn apply_with_forced<'ctx>(
                 stats.nonlinear_diversified_handlers, stats.opaque_dispatch_functions,
                 stats.threaded_dispatch_sites, stats.dark_bound_branches,
                 stats.table_reencode_sites, stats.skipped_loop_functions,
+                stats.outlined_hot_loops,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -547,6 +559,15 @@ fn is_excluded_internal_helper(
     ctor_dtor_fns: &HashSet<LLVMValueRef>,
 ) -> bool {
     if ctor_dtor_fns.contains(&function.as_value_ref()) {
+        return true;
+    }
+    if function
+        .get_string_attribute(AttributeLoc::Function, "lyra.no_vm")
+        .is_some()
+        || function
+            .get_string_attribute(AttributeLoc::Function, "lyra.hot_loop_outline")
+            .is_some()
+    {
         return true;
     }
     if let Ok(name) = function.get_name().to_str() {
@@ -779,8 +800,43 @@ fn transform_with_budget(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transform_with_budget_and_forced(
+    module: &mut Module<'_>,
+    rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+    superinstructions: bool,
+    handler_diversify: bool,
+    keyed_bytecode: bool,
+    handler_nonlinear: bool,
+    opaque_dispatch: bool,
+    threaded_dispatch: bool,
+    skip_loops: bool,
+    max_functions: usize,
+    forced_vm: &HashSet<LLVMValueRef>,
+    outcomes: Option<&mut HashMap<LLVMValueRef, Option<&'static str>>>,
+) -> Result<Stats> {
+    transform_with_budget_forced_and_outline(
+        module,
+        rng,
+        counts,
+        superinstructions,
+        handler_diversify,
+        keyed_bytecode,
+        handler_nonlinear,
+        opaque_dispatch,
+        threaded_dispatch,
+        skip_loops,
+        false,
+        max_functions,
+        forced_vm,
+        outcomes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_with_budget_forced_and_outline(
     module: &mut Module<'_>,
     rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
@@ -791,6 +847,7 @@ fn transform_with_budget_and_forced(
     opaque_dispatch: bool,
     threaded_dispatch: bool,
     skip_loops: bool,
+    outline_loops: bool,
     max_functions: usize,
     forced_vm: &HashSet<LLVMValueRef>,
     mut outcomes: Option<&mut HashMap<LLVMValueRef, Option<&'static str>>>,
@@ -798,6 +855,30 @@ fn transform_with_budget_and_forced(
     let mut total = Stats::default();
     let _force_guard = crate::annotations::ForceVmGuard::apply(module, forced_vm);
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
+    if outline_loops {
+        const MAX_MODULE_OUTLINED_LOOPS: u64 = 8;
+        const MAX_FN_OUTLINED_LOOPS: u32 = 2;
+        let orig_fns: Vec<FunctionValue<'_>> = module
+            .get_functions()
+            .filter(|f| f.count_basic_blocks() > 0)
+            .collect();
+        for f in orig_fns {
+            if total.outlined_hot_loops >= MAX_MODULE_OUTLINED_LOOPS {
+                break;
+            }
+            if is_excluded_internal_helper(&f, &ctor_dtor_fns) {
+                continue;
+            }
+            let remaining = (MAX_MODULE_OUTLINED_LOOPS - total.outlined_hot_loops)
+                .min(u64::from(MAX_FN_OUTLINED_LOOPS)) as u32;
+            let mut outlined: u32 = 0;
+            let rc = unsafe {
+                lyra_outline_hot_loops_for_vm(f.as_value_ref(), remaining, &mut outlined)
+            };
+            ensure!(rc == 0, "VM hot-loop outlining bridge failed");
+            total.outlined_hot_loops += u64::from(outlined);
+        }
+    }
     let loop_hot_fns = if skip_loops {
         collect_loop_hot_functions(module)?
     } else {
@@ -16040,6 +16121,144 @@ entry:
             m.verify().unwrap();
             let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
+
+    #[test]
+    fn tier98_vm_outline_loops_virtualizes_cold_outer_policy_while_keeping_hot_inner_loop_native() {
+        let ir = r#"
+            define i64 @mixed_policy_and_loop(i64 noundef %auth, ptr noundef %buf, i64 noundef %n) nounwind {
+            entry:
+              %gate = xor i64 %auth, 5871781006564002453
+              %ok = icmp eq i64 %gate, 305419896
+              br i1 %ok, label %loop.pre, label %deny
+            loop.pre:
+              %has = icmp sgt i64 %n, 0
+              br i1 %has, label %loop.body, label %exit
+            loop.body:
+              %i = phi i64 [ 0, %loop.pre ], [ %ni, %loop.body ]
+              %acc = phi i64 [ 11400714819323198485, %loop.pre ], [ %nacc, %loop.body ]
+              %p = getelementptr inbounds i8, ptr %buf, i64 %i
+              %b = load i8, ptr %p, align 1
+              %bz = zext i8 %b to i64
+              %m = mul i64 %acc, 1099511628211
+              %nacc = xor i64 %m, %bz
+              %ni = add nuw nsw i64 %i, 1
+              %cont = icmp slt i64 %ni, %n
+              br i1 %cont, label %loop.body, label %exit
+            exit:
+              %fin = phi i64 [ 11400714819323198485, %loop.pre ], [ %nacc, %loop.body ]
+              %res = xor i64 %fin, %auth
+              ret i64 %res
+            deny:
+              %d = add i64 %auth, 7
+              ret i64 %d
+            }
+        "#;
+        let context = Context::create();
+
+        // 1. Without --vm-outline-loops, --vm-skip-loops skips the whole function.
+        let mut m_skip = parse(&context, ir);
+        util::set_native_test_target(&m_skip);
+        let st_skip = transform_with_budget_forced_and_outline(
+            &mut m_skip,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st_skip.functions, 0);
+        assert_eq!(st_skip.outlined_hot_loops, 0);
+
+        // 2. With --vm-outline-loops + --vm-skip-loops, the hot O(N) inner loop
+        //    is outlined into a native noinline lyra.no_vm helper while the cold
+        //    outer auth/policy logic is virtualized into the hardened threaded VM!
+        let mut m_out = parse(&context, ir);
+        util::set_native_test_target(&m_out);
+        let st_out = transform_with_budget_forced_and_outline(
+            &mut m_out,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st_out.outlined_hot_loops, 1);
+        assert_eq!(st_out.functions, 1);
+        let main_fn = m_out.get_function("mixed_policy_and_loop").unwrap();
+        assert!(main_fn
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some());
+        let helper = m_out
+            .get_functions()
+            .find(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.hot_loop_outline")
+                    .is_some()
+            })
+            .expect("missing outlined native hot-loop helper");
+        assert!(helper
+            .get_string_attribute(AttributeLoc::Function, "lyra.no_vm")
+            .is_some());
+        assert!(helper
+            .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_none());
+        m_out.verify().unwrap();
+
+        let engine = m_out
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn(u64, *const u8, i64) -> u64>(
+                    "mixed_policy_and_loop",
+                )
+                .unwrap()
+        };
+        let buf: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 37 + 13) & 0xff) as u8)
+            .collect();
+        let valid_auth = 5871781006564002453u64 ^ 305419896u64;
+        for &(auth, n) in &[
+            (valid_auth, 0i64),
+            (valid_auth, 1),
+            (valid_auth, 17),
+            (valid_auth, 4096),
+            (valid_auth ^ 1, 4096),
+            (0u64, 100),
+        ] {
+            let expected = if (auth ^ 5871781006564002453u64) == 305419896u64 {
+                let mut acc = 11400714819323198485u64;
+                for &b in &buf[..(n.max(0) as usize)] {
+                    acc = acc.wrapping_mul(1099511628211u64) ^ u64::from(b);
+                }
+                acc ^ auth
+            } else {
+                auth.wrapping_add(7)
+            };
+            assert_eq!(
+                unsafe { f.call(auth, buf.as_ptr(), n) },
+                expected,
+                "auth={auth:#x} n={n}"
+            );
         }
     }
 }

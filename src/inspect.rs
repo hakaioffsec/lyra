@@ -64,6 +64,7 @@ use crate::CrateKind;
 const MAX_PROFILE_NAME_BYTES: usize = 4096;
 const MAX_COMPILE_DB_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INSPECT_UNITS: usize = 256;
+const MAX_PROFDATA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -189,6 +190,14 @@ struct InspectArgs {
     #[arg(long, value_name = "NAME", default_value = "vm-hardened")]
     override_preset: String,
 
+    /// Optional LLVM PGO profile (`.profdata` indexed file or `llvm-profdata show`/`.proftext`/KV text) to classify hot vs. cold functions and guide starter v2 profile VM placement.
+    #[arg(long, value_name = "FILE")]
+    profdata: Option<PathBuf>,
+
+    /// Explicit execution-count threshold classifying functions as PGO-hot (requires `--profdata`; default: `max(100, max_count / 100)`).
+    #[arg(long, value_name = "COUNT")]
+    pgo_hot_threshold: Option<u64>,
+
     /// Optional single-TU Clang invocation after `--` (e.g. `-- clang -O2 -c auth.c`).
     #[arg(last = true, value_name = "PROGRAM ARG...")]
     compiler: Vec<OsString>,
@@ -252,6 +261,10 @@ struct FunctionRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_vm_text_kb: Option<u32>,
     recommended_for_vm_override: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pgo_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pgo_hot: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     annotations: Vec<String>,
 }
@@ -271,6 +284,313 @@ struct InspectSummary {
     no_obfuscate_functions: usize,
     annotated_functions: usize,
     advisories: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pgo_hot_threshold: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pgo_matched_functions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pgo_hot_functions: Option<usize>,
+}
+
+/// Parsed LLVM PGO profile mapping linkage names to maximum observed execution
+/// counts (`max(Function count, max(Block counts))`) and a hot/cold cutoff.
+#[derive(Debug, Clone)]
+struct PgoProfile {
+    counts: BTreeMap<String, u64>,
+    suffix_counts: BTreeMap<String, Option<u64>>,
+    hot_threshold: u64,
+}
+
+impl PgoProfile {
+    fn from_counts(
+        counts: BTreeMap<String, u64>,
+        explicit_threshold: Option<u64>,
+        source_label: String,
+    ) -> Result<Self> {
+        ensure!(
+            !counts.is_empty(),
+            "PGO profile {source_label} contained no function execution counts"
+        );
+        let max_count = counts.values().copied().max().unwrap_or(0);
+        let hot_threshold = match explicit_threshold {
+            Some(t) => t.max(1),
+            None => {
+                if max_count == 0 {
+                    1
+                } else {
+                    (max_count / 100).max(100).min(max_count)
+                }
+            }
+        };
+        let mut suffix_counts: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        for (k, &v) in &counts {
+            if let Some((_, suffix)) = k.rsplit_once(':') {
+                if !suffix.is_empty() {
+                    suffix_counts
+                        .entry(suffix.to_string())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(v));
+                }
+            }
+        }
+        Ok(Self {
+            counts,
+            suffix_counts,
+            hot_threshold,
+        })
+    }
+
+    fn lookup(&self, linkage_name: &str) -> Option<u64> {
+        if let Some(&v) = self.counts.get(linkage_name) {
+            return Some(v);
+        }
+        let trimmed = linkage_name.strip_prefix('_').unwrap_or(linkage_name);
+        if trimmed != linkage_name {
+            if let Some(&v) = self.counts.get(trimmed) {
+                return Some(v);
+            }
+        }
+        if let Some(Some(v)) = self.suffix_counts.get(linkage_name) {
+            return Some(*v);
+        }
+        if trimmed != linkage_name {
+            if let Some(Some(v)) = self.suffix_counts.get(trimmed) {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    fn is_hot(&self, count: u64) -> bool {
+        count >= self.hot_threshold
+    }
+}
+
+fn record_pgo_count(out: &mut BTreeMap<String, u64>, name: &str, count: u64) {
+    let key = name.trim();
+    if key.is_empty() {
+        return;
+    }
+    out.entry(key.to_string())
+        .and_modify(|cur| *cur = (*cur).max(count))
+        .or_insert(count);
+}
+
+fn parse_pgo_text(text: &str) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+
+    // Format 1: `llvm-profdata show --all-functions --counts` text output
+    // (frontend profiles emit `Function count:` + `Block counts:`; IR profiles emit `Block counts:`).
+    if text.contains("Function count:") || text.contains("Block counts:") {
+        let mut cur_name: Option<String> = None;
+        let mut cur_max: u64 = 0;
+        let mut have_count = false;
+        let flush = |out: &mut BTreeMap<String, u64>,
+                     name: &mut Option<String>,
+                     cur_max: &mut u64,
+                     have_count: &mut bool| {
+            if let Some(n) = name.take() {
+                if *have_count {
+                    record_pgo_count(out, &n, *cur_max);
+                }
+            }
+            *cur_max = 0;
+            *have_count = false;
+        };
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Instrumentation level:")
+                || trimmed.starts_with("Functions shown:")
+                || trimmed.starts_with("Total functions:")
+                || trimmed.starts_with("Maximum function count:")
+                || trimmed.starts_with("Maximum internal block count:")
+                || trimmed.starts_with("Total number of blocks:")
+                || trimmed.starts_with("Total count:")
+                || trimmed == "Counters:"
+            {
+                if trimmed.starts_with("Instrumentation level:")
+                    || trimmed.starts_with("Total functions:")
+                {
+                    flush(&mut out, &mut cur_name, &mut cur_max, &mut have_count);
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Function count:") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    cur_max = cur_max.max(v);
+                    have_count = true;
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Block counts:") {
+                let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+                for tok in inner.split(',') {
+                    if let Ok(v) = tok.trim().parse::<u64>() {
+                        cur_max = cur_max.max(v);
+                        have_count = true;
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with("Hash:") || trimmed.starts_with("Counters:") {
+                continue;
+            }
+            if let Some(header) = trimmed.strip_suffix(':') {
+                if !header.is_empty() && !header.contains(' ') {
+                    flush(&mut out, &mut cur_name, &mut cur_max, &mut have_count);
+                    cur_name = Some(header.to_string());
+                }
+            }
+        }
+        flush(&mut out, &mut cur_name, &mut cur_max, &mut have_count);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Format 2: LLVM `.proftext` IR/frontend text format:
+    //   <name>\n<hash>\n<num_counters>\n<c0>\n...
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(':'))
+        .collect();
+    let mut i = 0usize;
+    let mut matched_proftext = false;
+    while i + 3 < lines.len() {
+        let name = lines[i];
+        let hash_ok = lines[i + 1].parse::<u64>().is_ok()
+            || lines[i + 1]
+                .strip_prefix("0x")
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .is_some();
+        let n_counters = lines[i + 2].parse::<usize>().ok();
+        if !name.contains(' ') && hash_ok {
+            if let Some(nc) = n_counters {
+                if nc >= 1 && i + 3 + nc <= lines.len() {
+                    let mut cvals = Vec::with_capacity(nc);
+                    let mut all_ok = true;
+                    for &s in &lines[i + 3..i + 3 + nc] {
+                        if let Ok(v) = s.parse::<u64>() {
+                            cvals.push(v);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        matched_proftext = true;
+                        let max_v = cvals.into_iter().max().unwrap_or(0);
+                        record_pgo_count(&mut out, name, max_v);
+                        i += 3 + nc;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if matched_proftext && !out.is_empty() {
+        return out;
+    }
+
+    // Format 3: Simple `<linkage_name> <count>` (whitespace or `=` separated) lines.
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = if trimmed.contains('=') {
+            trimmed.splitn(2, '=').map(str::trim).collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if parts.len() == 2 {
+            if let Ok(v) = parts[1].parse::<u64>() {
+                record_pgo_count(&mut out, parts[0], v);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_llvm_profdata_bin() -> Result<PathBuf> {
+    let bin_dir = std::env::var_os("LYRA_LLVM_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LLVM_SYS_231_PREFIX")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("bin"))
+        })
+        .context(
+            "binary `.profdata` inspection requires LYRA_LLVM_BIN or LLVM_SYS_231_PREFIX pointing to the prepared LLVM 23 SDK",
+        )?;
+    let exe_name = if cfg!(windows) {
+        "llvm-profdata.exe"
+    } else {
+        "llvm-profdata"
+    };
+    let tool = bin_dir.join(exe_name);
+    ensure!(
+        tool.is_file(),
+        "prepared SDK tool `{}` not found; pass a text profile or ensure `llvm-profdata` is present in LYRA_LLVM_BIN",
+        tool.display()
+    );
+    Ok(tool)
+}
+
+fn load_pgo_profile(path: &Path, explicit_threshold: Option<u64>) -> Result<PgoProfile> {
+    let meta =
+        fs::metadata(path).with_context(|| format!("inspect PGO profile {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "PGO profile {} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        meta.len() > 0 && meta.len() <= MAX_PROFDATA_BYTES,
+        "PGO profile {} size ({} bytes) must be in 1..={MAX_PROFDATA_BYTES}",
+        path.display(),
+        meta.len()
+    );
+    let mut bytes = Vec::with_capacity(meta.len().min(65536) as usize);
+    File::open(path)
+        .with_context(|| format!("open PGO profile {}", path.display()))?
+        .take(MAX_PROFDATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read PGO profile {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_PROFDATA_BYTES,
+        "PGO profile {} exceeded {MAX_PROFDATA_BYTES} byte limit",
+        path.display()
+    );
+
+    let is_binary_profdata = bytes.starts_with(b"\x81profr")
+        || bytes.starts_with(b"\xfflprofi")
+        || std::str::from_utf8(&bytes).is_err();
+
+    let text = if is_binary_profdata {
+        let tool = resolve_llvm_profdata_bin()?;
+        let output = Command::new(&tool)
+            .args(["show", "--all-functions", "--counts"])
+            .arg(path)
+            .output()
+            .with_context(|| format!("execute {} on {}", tool.display(), path.display()))?;
+        ensure!(
+            output.status.success(),
+            "llvm-profdata show failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        String::from_utf8(output.stdout).context("llvm-profdata output was not valid UTF-8")?
+    } else {
+        String::from_utf8(bytes).context("PGO text profile was not valid UTF-8")?
+    };
+
+    let counts = parse_pgo_text(&text);
+    PgoProfile::from_counts(counts, explicit_threshold, path.display().to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -643,6 +963,15 @@ impl InspectReport {
         } else {
             String::new()
         };
+        if let (Some(thresh), Some(matched), Some(hot)) = (
+            self.summary.pgo_hot_threshold,
+            self.summary.pgo_matched_functions,
+            self.summary.pgo_hot_functions,
+        ) {
+            out.push_str(&format!(
+                "PGO    : hot_threshold>={thresh}, matched={matched}, pgo_hot={hot}\n"
+            ));
+        }
         out.push_str(&format!(
             "Summary: {} defined ({} vm-hardened eligible, {} balanced-vm eligible, {} loop-hot, {} bounded-loop, {} EH [{} Itanium, {} MSVC], {} tier-3 constants, {} no_obfuscate{ann_suffix})\n",
             self.summary.total_defined_functions,
@@ -840,6 +1169,8 @@ fn is_valid_profile_function_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_PROFILE_NAME_BYTES && !name.as_bytes().contains(&0)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn build_multi_module_report(
     mode: &'static str,
     input_label: String,
@@ -849,6 +1180,31 @@ fn build_multi_module_report(
     vm_max_functions: usize,
     base_preset: &str,
     override_preset: &str,
+) -> Result<InspectReport> {
+    build_multi_module_report_with_pgo(
+        mode,
+        input_label,
+        module_inputs,
+        skipped_units,
+        seed,
+        vm_max_functions,
+        base_preset,
+        override_preset,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_multi_module_report_with_pgo(
+    mode: &'static str,
+    input_label: String,
+    module_inputs: &[ModuleInput],
+    skipped_units: Vec<SkippedUnit>,
+    seed: u64,
+    vm_max_functions: usize,
+    base_preset: &str,
+    override_preset: &str,
+    pgo: Option<&PgoProfile>,
 ) -> Result<InspectReport> {
     ensure!(
         !module_inputs.is_empty(),
@@ -865,6 +1221,8 @@ fn build_multi_module_report(
         small_constants: usize,
         annotations: Vec<String>,
         forced_vm: bool,
+        pgo_count: Option<u64>,
+        pgo_hot: Option<bool>,
     }
     let mut all_entries: Vec<EntryRecord> = Vec::new();
     let mut advisories: Vec<InspectAdvisory> = Vec::new();
@@ -975,6 +1333,11 @@ fn build_multi_module_report(
                 }
                 None => (if info.has_eh { "itanium" } else { "none" }, 0, 0),
             };
+            let pgo_count = pgo.and_then(|p| p.lookup(&info.name));
+            let pgo_hot = match (pgo, pgo_count) {
+                (Some(p), Some(c)) => Some(p.is_hot(c)),
+                _ => None,
+            };
             all_entries.push(EntryRecord {
                 mod_order,
                 module_label: item.label.clone(),
@@ -984,23 +1347,42 @@ fn build_multi_module_report(
                 small_constants,
                 annotations,
                 forced_vm,
+                pgo_count,
+                pgo_hot,
             });
         }
     }
 
-    // Rank eligible functions across all modules: explicitly forced-VM
-    // source-annotated functions first, then balanced-vm eligible functions
-    // sorted identically to `virtualization::apply`.
-    let mut ranked: Vec<(bool, usize, &InspectedFunction)> = all_entries
+    // Rank eligible functions across all modules:
+    // - Explicitly forced-VM source-annotated functions always come first.
+    // - When PGO data is supplied (`--profdata`), empirically hot functions
+    //   (`pgo_hot == Some(true)`) are demoted out of automatic VM overrides
+    //   into the native base preset, while empirically cold functions
+    //   (`pgo_hot == Some(false)`) that are `vm_hardened_eligible` are unlocked
+    //   and ranked ahead of unprofiled functions.
+    let mut ranked: Vec<(bool, bool, usize, &InspectedFunction)> = all_entries
         .iter()
         .filter(|e| {
-            ((e.forced_vm && e.info.vm_hardened_eligible) || e.info.balanced_vm_eligible)
-                && is_valid_profile_function_name(&e.info.name)
+            if !is_valid_profile_function_name(&e.info.name) {
+                return false;
+            }
+            if e.forced_vm && e.info.vm_hardened_eligible {
+                return true;
+            }
+            match e.pgo_hot {
+                Some(true) => false,
+                Some(false) => e.info.vm_hardened_eligible,
+                None => e.info.balanced_vm_eligible,
+            }
         })
-        .map(|e| (e.forced_vm, e.mod_order, &e.info))
+        .map(|e| {
+            let pgo_cold = e.pgo_hot == Some(false);
+            (e.forced_vm, pgo_cold, e.mod_order, &e.info)
+        })
         .collect();
-    ranked.sort_by(|(fa, ma, a), (fb, mb, b)| {
+    ranked.sort_by(|(fa, ca, ma, a), (fb, cb, mb, b)| {
         fb.cmp(fa)
+            .then_with(|| cb.cmp(ca))
             .then_with(|| b.vm_priority_score.cmp(&a.vm_priority_score))
             .then_with(|| ma.cmp(mb))
             .then_with(|| a.module_index.cmp(&b.module_index))
@@ -1009,7 +1391,7 @@ fn build_multi_module_report(
 
     let mut recommended: Vec<String> = Vec::new();
     let mut rec_set: HashSet<String> = HashSet::new();
-    for (_, _, cand) in ranked {
+    for (_, _, _, cand) in ranked {
         if recommended.len() >= vm_max_functions {
             break;
         }
@@ -1069,12 +1451,25 @@ fn build_multi_module_report(
             .filter(|e| !e.annotations.is_empty())
             .count(),
         advisories: advisories.len(),
+        pgo_hot_threshold: pgo.map(|p| p.hot_threshold),
+        pgo_matched_functions: pgo
+            .map(|_| all_entries.iter().filter(|e| e.pgo_count.is_some()).count()),
+        pgo_hot_functions: pgo.map(|_| {
+            all_entries
+                .iter()
+                .filter(|e| e.pgo_hot == Some(true))
+                .count()
+        }),
     };
 
     let functions: Vec<FunctionRow> = all_entries
         .into_iter()
         .map(|entry| {
-            let cost_tier = estimated_vm_cost_tier(&entry.info);
+            let cost_tier = match entry.pgo_hot {
+                Some(true) if entry.info.vm_hardened_eligible => "high (pgo-hot)",
+                Some(false) if entry.info.vm_hardened_eligible => "low (pgo-cold)",
+                _ => estimated_vm_cost_tier(&entry.info),
+            };
             let est_kb = estimated_vm_text_kb(&entry.info);
             let rec = rec_set.contains(&entry.info.name);
             FunctionRow {
@@ -1086,6 +1481,8 @@ fn build_multi_module_report(
                 estimated_vm_cost_tier: cost_tier,
                 estimated_vm_text_kb: est_kb,
                 recommended_for_vm_override: rec,
+                pgo_count: entry.pgo_count,
+                pgo_hot: entry.pgo_hot,
                 annotations: entry.annotations,
             }
         })
@@ -1319,6 +1716,10 @@ fn validate_inspect_args(args: &InspectArgs) -> Result<()> {
             "--crate-type cannot be combined with --lib, --bins, --test/--tests, --example/--examples, --bench/--benches, or --all-targets"
         );
     }
+    ensure!(
+        args.pgo_hot_threshold.is_none() || args.profdata.is_some(),
+        "--pgo-hot-threshold requires --profdata"
+    );
     Ok(())
 }
 
@@ -1939,7 +2340,16 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
             )
         };
 
-    let report = build_multi_module_report(
+    let pgo_profile = match &args.profdata {
+        Some(path) => {
+            if let Some(profile_out) = &args.emit_profile {
+                ir::reject_alias(path, profile_out)?;
+            }
+            Some(load_pgo_profile(path, args.pgo_hot_threshold)?)
+        }
+        None => None,
+    };
+    let report = build_multi_module_report_with_pgo(
         mode,
         input_label,
         &modules,
@@ -1948,6 +2358,7 @@ pub(crate) fn run(raw: &[OsString]) -> Result<()> {
         args.vm_max_functions,
         &args.base_preset,
         &args.override_preset,
+        pgo_profile.as_ref(),
     )?;
 
     if let Some(profile_out) = &args.emit_profile {
@@ -3120,5 +3531,147 @@ entry:
         assert_eq!(row.small_constants, 3);
         assert_eq!(report.summary.total_high_entropy_constants, 1);
         assert_eq!(report.summary.total_small_constants, 3);
+    }
+
+    #[test]
+    fn tier98_pgo_profdata_parser_handles_llvm_show_proftext_and_kv_formats() {
+        let show_txt = "\
+Instrumentation level: IR  entry_first = 0
+Counters:
+  hot_loop_fn:
+    Hash: 0x0000000000001234
+    Counters: 3
+    Function count: 10
+    Block counts: [500000, 10]
+  unit.c:cold_policy:
+    Hash: 0x0000000000005678
+    Counters: 2
+    Function count: 2
+    Block counts: [1]
+Total functions: 2
+Maximum function count: 500000
+";
+        let pgo =
+            PgoProfile::from_counts(parse_pgo_text(show_txt), None, "show.txt".into()).unwrap();
+        // Block counts promoted hot_loop_fn from entry count 10 -> 500000!
+        assert_eq!(pgo.lookup("hot_loop_fn"), Some(500_000));
+        assert!(pgo.is_hot(500_000));
+        assert_eq!(pgo.lookup("cold_policy"), Some(2));
+        assert!(!pgo.is_hot(2));
+
+        let proftext = "alpha_fn\n123456\n2\n4\n8000\n\nbeta_fn\n987654\n1\n0\n";
+        let pgo2 = PgoProfile::from_counts(parse_pgo_text(proftext), Some(50), "p.proftext".into())
+            .unwrap();
+        assert_eq!(pgo2.lookup("alpha_fn"), Some(8000));
+        assert!(pgo2.is_hot(8000));
+        assert_eq!(pgo2.lookup("beta_fn"), Some(0));
+        assert!(!pgo2.is_hot(0));
+
+        let kv = "# comment\nfast_path 90000\ncold_gate=3\n";
+        let pgo3 = PgoProfile::from_counts(parse_pgo_text(kv), None, "kv.txt".into()).unwrap();
+        assert_eq!(pgo3.lookup("fast_path"), Some(90_000));
+        assert_eq!(pgo3.lookup("cold_gate"), Some(3));
+    }
+
+    #[test]
+    fn tier98_inspect_profdata_demotes_pgo_hot_and_promotes_pgo_cold_in_starter_profile() {
+        let ir = r#"
+define i64 @hot_loopfree_callee(i64 noundef %x) nounwind {
+entry:
+  %a = xor i64 %x, 11400714819323198485
+  %b = mul i64 %a, 7046029254386353131
+  %c = add i64 %b, 123456789
+  %d = xor i64 %c, %a
+  ret i64 %d
+}
+
+define i64 @cold_loop_policy(i64 noundef %n, i64 noundef %key) nounwind {
+entry:
+  %ok = icmp eq i64 %key, 987654321012345
+  br i1 %ok, label %loop, label %deny
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i64 [ %key, %entry ], [ %nacc, %loop ]
+  %nacc = xor i64 %acc, %i
+  %ni = add i64 %i, 1
+  %done = icmp uge i64 %ni, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %nacc
+deny:
+  ret i64 0
+}
+"#;
+        let tmp = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let ll = tmp.path().join("pgo_sample.ll");
+        fs::write(&ll, ir).unwrap();
+        let pgo_file = tmp.path().join("counts.txt");
+        fs::write(
+            &pgo_file,
+            "hot_loopfree_callee 5000000\ncold_loop_policy 2\n",
+        )
+        .unwrap();
+        let pgo = load_pgo_profile(&pgo_file, None).unwrap();
+        let report = build_multi_module_report_with_pgo(
+            "ir",
+            ll.display().to_string(),
+            &[ModuleInput {
+                label: "pgo_sample.ll".into(),
+                source: ll.display().to_string(),
+                ir_path: ll.clone(),
+            }],
+            Vec::new(),
+            42,
+            4,
+            "balanced",
+            "vm-hardened",
+            Some(&pgo),
+        )
+        .unwrap();
+        // Loop-free hot callee is empirically hot -> KEPT OUT of VM overrides!
+        assert!(
+            !report
+                .recommended_vm_override_functions
+                .contains(&"hot_loopfree_callee".to_string()),
+            "PGO-hot loop-free callee must be demoted from VM override: {:?}",
+            report.recommended_vm_override_functions
+        );
+        // Loop-bearing policy function is empirically cold -> PROMOTED into VM overrides!
+        assert!(
+            report
+                .recommended_vm_override_functions
+                .contains(&"cold_loop_policy".to_string()),
+            "PGO-cold loop policy must be promoted into VM override: {:?}",
+            report.recommended_vm_override_functions
+        );
+        let hot_row = report
+            .functions
+            .iter()
+            .find(|f| f.info.name == "hot_loopfree_callee")
+            .unwrap();
+        assert_eq!(hot_row.pgo_count, Some(5_000_000));
+        assert_eq!(hot_row.pgo_hot, Some(true));
+        assert_eq!(hot_row.estimated_vm_cost_tier, "high (pgo-hot)");
+        let cold_row = report
+            .functions
+            .iter()
+            .find(|f| f.info.name == "cold_loop_policy")
+            .unwrap();
+        assert_eq!(cold_row.pgo_count, Some(2));
+        assert_eq!(cold_row.pgo_hot, Some(false));
+        assert_eq!(cold_row.estimated_vm_cost_tier, "low (pgo-cold)");
+        assert_eq!(report.summary.pgo_matched_functions, Some(2));
+        assert_eq!(report.summary.pgo_hot_functions, Some(1));
+
+        // Reject --pgo-hot-threshold without --profdata.
+        let bad = InspectArgs::try_parse_from([
+            "lyra inspect",
+            "--input",
+            ll.to_str().unwrap(),
+            "--pgo-hot-threshold",
+            "100",
+        ])
+        .unwrap();
+        assert!(validate_inspect_args(&bad).is_err());
     }
 }
