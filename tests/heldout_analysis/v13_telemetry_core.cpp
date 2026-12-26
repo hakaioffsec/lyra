@@ -180,7 +180,10 @@ uint64_t telemetry_route_packet(uint64_t pkt_id, uint64_t payload,
             break;
     }
 
-    if (pkt_id == 0x6f4a8c31d9b2e573ULL) {
+#ifndef V13_TARGET_PKT
+#define V13_TARGET_PKT 0x6f4a8c31d9b2e573ULL
+#endif
+    if (pkt_id == V13_TARGET_PKT) {
         uint64_t p = (payload ^ 0x3b7e91c4a652d80fULL) * 0xbf58476d1ce4e5b9ULL;
         p ^= rotl64(acc, 19u);
         return 0x2000000000000000ULL | (p & 0x0fffffffffffffffULL);

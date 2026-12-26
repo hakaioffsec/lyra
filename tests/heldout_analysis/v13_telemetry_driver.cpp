@@ -74,9 +74,21 @@ int main() {
                           : 0u;
     tok1 ^= (tok1_c1 & ~1u) ^ (tok_short & ~1u);
 
-    constexpr uint64_t kTargetCalib = 0x7e3b94d2c5a186f3ULL;
-    constexpr uint32_t kTargetBand = 0x6c48a92du;
-    constexpr uint32_t kTargetRet = 0xc97e53b1u;
+#ifndef V13_TARGET_CALIB
+#define V13_TARGET_CALIB 0x7e3b94d2c5a186f3ULL
+#endif
+#ifndef V13_TARGET_BAND
+#define V13_TARGET_BAND 0x6c48a92du
+#endif
+#ifndef V13_TARGET_RET
+#define V13_TARGET_RET 0xc97e53b1u
+#endif
+#ifndef V13_TARGET_PKT
+#define V13_TARGET_PKT 0x6f4a8c31d9b2e573ULL
+#endif
+    constexpr uint64_t kTargetCalib = V13_TARGET_CALIB;
+    constexpr uint32_t kTargetBand = V13_TARGET_BAND;
+    constexpr uint32_t kTargetRet = V13_TARGET_RET;
     uint32_t cal_ok =
         (telemetry_calibrate_gate(kTargetCalib, kTargetBand, 0x10000000u) ==
          kTargetRet)
@@ -90,7 +102,7 @@ int main() {
             ? 1u
             : 0u;
 
-    constexpr uint64_t kTargetPkt = 0x6f4a8c31d9b2e573ULL;
+    constexpr uint64_t kTargetPkt = V13_TARGET_PKT;
     uint64_t pkt_match = telemetry_route_packet(kTargetPkt, 0x1122334455667788ULL, 11u);
     uint64_t pkt_miss = telemetry_route_packet(kTargetPkt ^ 1ULL, 0x1122334455667788ULL, 11u);
     uint32_t pkt_ok = ((pkt_match >> 60) == 2ULL && (pkt_miss >> 60) != 2ULL) ? 1u : 0u;

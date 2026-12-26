@@ -68,6 +68,12 @@ class AuditFingerprintUnitTests(unittest.TestCase):
         self.assertEqual(rep["opaque_zero_variants_observed"], ["v2"])
         self.assertEqual(rep["tfunc_variants_observed"], ["v4"])
 
+    def test_ks_shl16_x86_distinguishes_ks_xor_from_byte_packing_or(self):
+        ks_legacy = "\timull\t%eax, %eax\n\tshll\t$0x10, %eax\n\txorl\t%eax, %ecx\n"
+        byte_pack = "\tmovzbl\t0x8(%rdx,%r8,2), %r10d\n\tshll\t$0x10, %r10d\n\torq\t%r9, %r10\n"
+        self.assertIsNotNone(af.KS_SHL16_X86_RE.search(ks_legacy))
+        self.assertIsNone(af.KS_SHL16_X86_RE.search(byte_pack))
+
 
 if __name__ == "__main__":
     unittest.main()

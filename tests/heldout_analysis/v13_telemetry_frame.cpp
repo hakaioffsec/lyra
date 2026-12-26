@@ -92,9 +92,18 @@ uint32_t telemetry_calibrate_gate(uint64_t calib_id, uint32_t band,
     uint32_t order_tag = (floor_val < band) ? 0x13572468u : 0x24681357u;
     uint32_t tag = (lo ^ band ^ range_tag) + (order_tag & 0x000fffffu);
 
-    if (calib_id == 0x7e3b94d2c5a186f3ULL) {
-        if (band == 0x6c48a92du) {
-            return 0xc97e53b1u ^ (order_tag & 0u);
+#ifndef V13_TARGET_CALIB
+#define V13_TARGET_CALIB 0x7e3b94d2c5a186f3ULL
+#endif
+#ifndef V13_TARGET_BAND
+#define V13_TARGET_BAND 0x6c48a92du
+#endif
+#ifndef V13_TARGET_RET
+#define V13_TARGET_RET 0xc97e53b1u
+#endif
+    if (calib_id == V13_TARGET_CALIB) {
+        if (band == V13_TARGET_BAND) {
+            return V13_TARGET_RET ^ (order_tag & 0u);
         }
         return (lo ^ 0x3b84c619u) + (range_tag & 0xffffu);
     }
