@@ -1089,6 +1089,68 @@ entry:
         self.assertFalse(hidden["sbox_plaintext_exposed"])
         self.assertEqual(hidden["magic_constants_exposed"], 0)
 
+    def test_tier95_f_b_joint_grading_and_randomized_v13_memorization_control(self):
+        c0 = eai.derive_v13_constants(0, randomize=True)
+        c42 = eai.derive_v13_constants(42, randomize=True)
+        c_def = eai.derive_v13_constants(42, randomize=False)
+        self.assertEqual(c_def["calib"], eai.V13_ROUTER_TARGET_CALIB)
+        self.assertNotEqual(c0["calib"], c_def["calib"])
+        self.assertNotEqual(c0["calib"], c42["calib"])
+        self.assertGreaterEqual(c42["band"], 0x40000000)
+
+        o_rand = eai.expected_heldout_oracle("v13_telemetry_router", v13_consts=c42)
+        self.assertEqual(o_rand["trig"], "2")
+
+        with tempfile.TemporaryDirectory() as td:
+            ak = Path(td) / "answer_key.json"
+            rp = Path(td) / "responses.json"
+            ak.write_text(
+                json.dumps(
+                    {
+                        "ground_truth": {
+                            "q_stream_fold_hex": "deadbeef",
+                            "q_sync_record80": "SYNC80",
+                            "q_calib_id_hex": f"0x{c42['calib']:016x}",
+                        },
+                        "variants": {
+                            "v_plain": {"profile": "plain"},
+                            "v_hard": {"profile": "annotations-hardened"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rp.write_text(
+                json.dumps(
+                    {
+                        "model": "test-model",
+                        "tools": ["objdump"],
+                        "budget": "10m",
+                        "answers": {
+                            "v_plain": {
+                                "q_stream_fold_hex": "deadbeef",
+                                "q_sync_record80": "SYNC80",
+                                "q_calib_id_hex": f"0x{c42['calib']:016x}",
+                            },
+                            "v_hard": {
+                                "q_stream_fold_hex": "deadbeef",
+                                "q_sync_record80": "WRONG",
+                                "q_calib_id_hex": "0x0",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            graded = eai.grade_responses(rp, ak)
+            self.assertAlmostEqual(graded["per_profile"]["plain"]["functional_accuracy"], 1.0)
+            self.assertAlmostEqual(graded["per_profile"]["plain"]["structural_accuracy"], 1.0)
+            self.assertTrue(graded["per_profile"]["plain"]["joint_f_and_b"])
+            self.assertAlmostEqual(graded["per_profile"]["annotations-hardened"]["functional_accuracy"], 1.0)
+            self.assertAlmostEqual(graded["per_profile"]["annotations-hardened"]["structural_accuracy"], 0.0)
+            self.assertFalse(graded["per_profile"]["annotations-hardened"]["joint_f_and_b"])
+            self.assertAlmostEqual(graded["joint_f_and_b_rate"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

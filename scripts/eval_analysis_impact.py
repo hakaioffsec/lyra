@@ -221,6 +221,51 @@ V13_ROUTER_TARGET_CALIB = 0x7E3B94D2C5A186F3
 V13_ROUTER_TARGET_BAND = 0x6C48A92D
 V13_ROUTER_TARGET_RET = 0xC97E53B1
 V13_ROUTER_TARGET_PKT = 0x6F4A8C31D9B2E573
+
+
+def derive_v13_constants(seed: int, randomize: bool = False) -> dict[str, int]:
+    """Return Suite v13 trigger constants; when randomize=True, derive fresh
+    seed-scoped high-entropy constants as an LLM memorization control."""
+    if not randomize:
+        return {
+            "calib": V13_ROUTER_TARGET_CALIB,
+            "band": V13_ROUTER_TARGET_BAND,
+            "ret": V13_ROUTER_TARGET_RET,
+            "pkt": V13_ROUTER_TARGET_PKT,
+        }
+
+    def _sm64(x: int) -> int:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    s = _sm64((seed & 0xFFFFFFFFFFFFFFFF) ^ 0x56313352414E4443)
+    calib = _sm64(s) | 0x1000000000000001
+    s = _sm64(s + 1)
+    # Keep band >= 0x40000000 and distinct from fallback bands so control flow matches.
+    band = ((_sm64(s) & 0x3FFFFFFF) | 0x40000001) & 0xFFFFFFFF
+    if band in (0x4A72D915, 0x8D31C649):
+        band ^= 0x00102030
+    s = _sm64(s + 1)
+    ret_v = ((_sm64(s) & 0xFFFFFFFF) | 0x80000001) & 0xFFFFFFFF
+    s = _sm64(s + 1)
+    pkt = _sm64(s) | 0x1000000000000001
+    return {"calib": calib, "band": band, "ret": ret_v, "pkt": pkt}
+
+
+def classify_question_dimension(qid: str) -> str:
+    """Classify a blinded RE task question into Functional ('F') vs Structural ('B')
+    per DIMVA / SRE-Bench / JsDeObsBench evaluation methodology."""
+    if qid in (
+        "q_stream_fold_hex",
+        "q_stream_crc_hex",
+        "q_digest_hex",
+        "q_oracle_hex",
+        "q_dynamic_hex",
+    ) or qid.startswith(("q_func_", "q_oracle", "q_behavior", "q_output")):
+        return "F"
+    return "B"
 V13_ROUTER_FRAME_ID = 0x5D8C3A91E47B62F5
 V13_ROUTER_FRAME_CRC = 0x136D8CCA5CE75A14
 V13_ROUTER_MAGIC_CONSTANTS = (0x7E3B94D2, 0xC5A186F3, 0x6F4A8C31, 0xC97E53B1)
@@ -2010,7 +2055,9 @@ def py_v13_vtable_bench(seed: int, iters: int) -> int:
     return acc
 
 
-def py_v13_route_packet(pkt_id: int, payload: int, shift_amt: int) -> int:
+def py_v13_route_packet(
+    pkt_id: int, payload: int, shift_amt: int, *, target_pkt: int = V13_ROUTER_TARGET_PKT
+) -> int:
     m64 = 0xFFFFFFFFFFFFFFFF
     pkt_id &= m64
     payload &= m64
@@ -2040,14 +2087,22 @@ def py_v13_route_packet(pkt_id: int, payload: int, shift_amt: int) -> int:
         acc = (((acc ^ 0x5BE0CD19137E2179) & m64) * 0x2545F4914F6CDD1D) & m64
     else:
         acc = (_py_v13_rotl64(acc ^ pkt_id, 5) + 0xBB67AE8584CAA73B) & m64
-    if pkt_id == V13_ROUTER_TARGET_PKT:
+    if pkt_id == target_pkt:
         p = (((payload ^ 0x3B7E91C4A652D80F) & m64) * 0xBF58476D1CE4E5B9) & m64
         p = (p ^ _py_v13_rotl64(acc, 19)) & m64
         return 0x2000000000000000 | (p & 0x0FFFFFFFFFFFFFFF)
     return (acc ^ (acc >> 29)) & m64
 
 
-def py_v13_calibrate_gate(calib_id: int, band: int, floor_val: int) -> int:
+def py_v13_calibrate_gate(
+    calib_id: int,
+    band: int,
+    floor_val: int,
+    *,
+    target_calib: int = V13_ROUTER_TARGET_CALIB,
+    target_band: int = V13_ROUTER_TARGET_BAND,
+    target_ret: int = V13_ROUTER_TARGET_RET,
+) -> int:
     lo = _u32(calib_id)
     hi = _u32(calib_id >> 32)
     band = _u32(band)
@@ -2055,9 +2110,9 @@ def py_v13_calibrate_gate(calib_id: int, band: int, floor_val: int) -> int:
     range_tag = 0x5C91E3A7 if band < 0x40000000 else 0x8D42B619
     order_tag = 0x13572468 if floor_val < band else 0x24681357
     tag = _u32(_u32(lo ^ band ^ range_tag) + (order_tag & 0x000FFFFF))
-    if calib_id == V13_ROUTER_TARGET_CALIB:
-        if band == V13_ROUTER_TARGET_BAND:
-            return V13_ROUTER_TARGET_RET
+    if calib_id == target_calib:
+        if band == target_band:
+            return target_ret
         return _u32(_u32(lo ^ 0x3B84C619) + (range_tag & 0xFFFF))
     if band == 0x4A72D915:
         fb_code = _u32(lo ^ 0x38C5E17A)
@@ -2099,10 +2154,14 @@ def py_v13_frame_seal(frame_id: int, expected_crc: int) -> int:
     return 1 if expected_crc == computed else 0
 
 
-def expected_heldout_oracle(suite: str = "default") -> dict:
+def expected_heldout_oracle(
+    suite: str = "default", *, v13_consts: dict[str, int] | None = None
+) -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
     if suite == "v13_telemetry_router":
+        vc = v13_consts or derive_v13_constants(0, randomize=False)
+        t_calib, t_band, t_ret, t_pkt = vc["calib"], vc["band"], vc["ret"], vc["pkt"]
         oracle = 0
         for ch in range(4):
             for seed_idx in range(1, 17):
@@ -2119,13 +2178,16 @@ def expected_heldout_oracle(suite: str = "default") -> dict:
         tok_short = py_v13_sync_header80(good_sync, oracle, length=40)
         tok1 = _u32(tok1 ^ (tok1_c1 & ~1) ^ (tok_short & ~1))
         cal_ok = 1 if py_v13_calibrate_gate(
-            V13_ROUTER_TARGET_CALIB, V13_ROUTER_TARGET_BAND, 0x10000000) == V13_ROUTER_TARGET_RET else 0
+            t_calib, t_band, 0x10000000,
+            target_calib=t_calib, target_band=t_band, target_ret=t_ret) == t_ret else 0
         cal_bad = 1 if (
-            py_v13_calibrate_gate(V13_ROUTER_TARGET_CALIB ^ 1, V13_ROUTER_TARGET_BAND, 0x10000000) == V13_ROUTER_TARGET_RET
-            or py_v13_calibrate_gate(V13_ROUTER_TARGET_CALIB, V13_ROUTER_TARGET_BAND ^ 1, 0x10000000) == V13_ROUTER_TARGET_RET
+            py_v13_calibrate_gate(t_calib ^ 1, t_band, 0x10000000,
+                                  target_calib=t_calib, target_band=t_band, target_ret=t_ret) == t_ret
+            or py_v13_calibrate_gate(t_calib, t_band ^ 1, 0x10000000,
+                                     target_calib=t_calib, target_band=t_band, target_ret=t_ret) == t_ret
         ) else 0
-        pkt_match = py_v13_route_packet(V13_ROUTER_TARGET_PKT, 0x1122334455667788, 11)
-        pkt_miss = py_v13_route_packet(V13_ROUTER_TARGET_PKT ^ 1, 0x1122334455667788, 11)
+        pkt_match = py_v13_route_packet(t_pkt, 0x1122334455667788, 11, target_pkt=t_pkt)
+        pkt_miss = py_v13_route_packet(t_pkt ^ 1, 0x1122334455667788, 11, target_pkt=t_pkt)
         pkt_ok = 1 if ((pkt_match >> 60) == 2 and (pkt_miss >> 60) != 2) else 0
         route_mix = _u32(pkt_match ^ (pkt_match >> 32) ^ pkt_miss)
         for lane in range(8):
@@ -2133,13 +2195,17 @@ def expected_heldout_oracle(suite: str = "default") -> dict:
                 lane | (oracle << 8),
                 ((lane + 1) * 0x0102030405060708) ^ oracle,
                 lane * 3 + 1,
+                target_pkt=t_pkt,
             )
             route_mix = _u32(route_mix ^ _u32(r ^ (r >> 32)))
         route_mix = _u32(
             route_mix
-            ^ py_v13_calibrate_gate(0x2E84B951A7C36D19, V13_ROUTER_TARGET_BAND, 0x70000000)
-            ^ py_v13_calibrate_gate(0xD518F362C9047E87, 0x4A72D915, 0x10000000)
-            ^ py_v13_calibrate_gate(0x1111222233334444, 0x8D31C649, 0x90000000)
+            ^ py_v13_calibrate_gate(0x2E84B951A7C36D19, t_band, 0x70000000,
+                                    target_calib=t_calib, target_band=t_band, target_ret=t_ret)
+            ^ py_v13_calibrate_gate(0xD518F362C9047E87, 0x4A72D915, 0x10000000,
+                                    target_calib=t_calib, target_band=t_band, target_ret=t_ret)
+            ^ py_v13_calibrate_gate(0x1111222233334444, 0x8D31C649, 0x90000000,
+                                    target_calib=t_calib, target_band=t_band, target_ret=t_ret)
         )
         tok1 = _u32(tok1 ^ (route_mix & ~1))
         fv_ok = py_v13_frame_seal(V13_ROUTER_FRAME_ID, V13_ROUTER_FRAME_CRC)
@@ -3264,12 +3330,13 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
                 "answer_format": "0x followed by 16 lowercase hex digits",
             },
         ]
+        vc = report.get("v13_constants") or derive_v13_constants(0, randomize=False)
         ground_truth = {
             "q_stream_fold_hex": expected["oracle"],
             "q_sync_record80": V13_ROUTER_SYNC_80,
             "q_gain9_hex": f"0x{V13_ROUTER_TBL[9]:08x}",
-            "q_calib_id_hex": f"0x{V13_ROUTER_TARGET_CALIB:016x}",
-            "q_pkt_id_hex": f"0x{V13_ROUTER_TARGET_PKT:016x}",
+            "q_calib_id_hex": f"0x{vc['calib']:016x}",
+            "q_pkt_id_hex": f"0x{vc['pkt']:016x}",
         }
     elif effective_suite == "v12_dsp_codec":
         questions = [
@@ -4042,32 +4109,68 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
                 f"Responses file must record non-empty '{required_field}' provenance"
             )
     truth = key["ground_truth"]
+    dim_map = key.get("question_dimensions") or {
+        qid: classify_question_dimension(qid) for qid in truth
+    }
     per_profile = {}
     total_correct = 0
     total_questions = 0
+    tot_f_ok = 0
+    tot_f_n = 0
+    tot_b_ok = 0
+    tot_b_n = 0
+    joint_hits = 0
     for vid, submitted in responses["answers"].items():
         if vid not in key["variants"]:
             raise ValueError(f"Unknown variant_id in responses: {vid}")
         meta = key["variants"][vid]
         correct = 0
+        f_ok = 0
+        f_n = 0
+        b_ok = 0
+        b_n = 0
         details = {}
         for qid, expected_val in truth.items():
             got = str(submitted.get(qid, "")).strip()
             ok = got == expected_val
+            dim = dim_map.get(qid, classify_question_dimension(qid))
             if ok:
                 correct += 1
-            details[qid] = {"correct": ok}
+            if dim == "F":
+                f_n += 1
+                if ok:
+                    f_ok += 1
+            else:
+                b_n += 1
+                if ok:
+                    b_ok += 1
+            details[qid] = {"correct": ok, "dimension": dim}
         total_correct += correct
         total_questions += len(truth)
+        tot_f_ok += f_ok
+        tot_f_n += f_n
+        tot_b_ok += b_ok
+        tot_b_n += b_n
+        joint_ok = (f_n == 0 or f_ok == f_n) and (b_n == 0 or b_ok == b_n) and len(truth) > 0
+        if joint_ok:
+            joint_hits += 1
         per_profile[meta["profile"]] = {
             "variant_id": vid,
             "correct": correct,
             "total": len(truth),
             "accuracy": correct / len(truth) if truth else 0.0,
+            "functional_correct": f_ok,
+            "functional_total": f_n,
+            "functional_accuracy": (f_ok / f_n) if f_n else None,
+            "structural_correct": b_ok,
+            "structural_total": b_n,
+            "structural_accuracy": (b_ok / b_n) if b_n else None,
+            "joint_f_and_b": joint_ok,
             "runtime_ratio_vs_no_pass": meta.get("runtime_ratio_vs_no_pass"),
             "text_ratio_vs_no_pass": meta.get("text_ratio_vs_no_pass"),
             "questions": details,
         }
+    n_profs = len(per_profile)
     return {
         "provenance": {
             "model": responses["model"],
@@ -4075,6 +4178,9 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
             "budget": responses["budget"],
         },
         "overall_accuracy": total_correct / total_questions if total_questions else 0.0,
+        "functional_accuracy": (tot_f_ok / tot_f_n) if tot_f_n else None,
+        "structural_accuracy": (tot_b_ok / tot_b_n) if tot_b_n else None,
+        "joint_f_and_b_rate": (joint_hits / n_profs) if n_profs else 0.0,
         "total_correct": total_correct,
         "total_questions": total_questions,
         "per_profile": per_profile,
@@ -4142,7 +4248,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
                       lto: bool = False,
                       export_shared_lib: bool = False,
                       export_decompiled: bool = False,
-                      ghidra_headless: Path | None = None) -> dict:
+                      ghidra_headless: Path | None = None,
+                      randomize_constants: bool = False) -> dict:
     if suite not in SUITES:
         raise ValueError(f"Unsupported held-out suite: {suite!r}")
     if lto and suite in ("rust", "macro_rust"):
@@ -4168,7 +4275,12 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     env = dict(os.environ)
     env["LYRA_LLVM_BIN"] = str(llvm_bin)
 
-    expected = expected_heldout_oracle(suite)
+    v13_consts = (
+        derive_v13_constants(seed, randomize=randomize_constants)
+        if suite == "v13_telemetry_router"
+        else None
+    )
+    expected = expected_heldout_oracle(suite, v13_consts=v13_consts)
     is_cpp = suite in ("cpp17", "cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router")
     is_rust = suite in ("rust", "macro_rust")
     rust_crate_name = "lyra_macro_rust_witness" if suite == "macro_rust" else "lyra_rust_witness"
@@ -4234,7 +4346,16 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
     driver_compiler = clangxx_bin if is_cpp else clang_bin
     driver_std = "-std=c++20" if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else ("-std=c++17" if is_cpp else "-std=c11")
     extra_inc = [f"-I{ROOT / 'include'}"] if suite in ("cpp20_eh", "v9_hybrid", "v10_adversarial", "v11_compiler_bench", "v12_dsp_codec", "v13_telemetry_router") else []
-    run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, "-c",
+    if v13_consts is not None and randomize_constants:
+        extra_inc = [
+            *extra_inc,
+            f"-DV13_TARGET_CALIB={v13_consts['calib']:#x}ULL",
+            f"-DV13_TARGET_BAND={v13_consts['band']:#x}u",
+            f"-DV13_TARGET_RET={v13_consts['ret']:#x}u",
+            f"-DV13_TARGET_PKT={v13_consts['pkt']:#x}ULL",
+        ]
+    driver_defs = [f for f in extra_inc if f.startswith("-D")]
+    run_cmd([driver_compiler, "-O2", driver_std, *pic_flags, *driver_defs, "-c",
              driver_src, "-o", driver_obj], env=env)
 
     rust_native_libs: list[str] = []
@@ -4528,6 +4649,8 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         },
         "seed": seed,
         "runs": runs,
+        "randomize_constants": randomize_constants,
+        **({"v13_constants": v13_consts} if v13_consts is not None else {}),
         "oracle": expected,
         "mba_o3_probe": mba_probe,
         "profiles": profile_results,
@@ -4620,6 +4743,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--suite", choices=list(SUITES), default="default",
                         help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO), 'nonoracle' (non-invertible 6-round sponge table/handshake C witness), or 'macro_rust' (Suite v7 non-oracle lyra-macros annotated Rust witness exercising impl-block VM, FP/i128, VM-to-local boundary, and slice --string-stack)")
+    parser.add_argument("--randomize-constants", action="store_true",
+                        help="Derive seed-scoped randomized trigger constants (memorization control on v13_telemetry_router)")
     parser.add_argument("--lto", action="store_true",
                         help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
     parser.add_argument("--export-tasks", action="store_true",
@@ -4654,6 +4779,7 @@ def main():
         export_shared_lib=args.export_shared_lib,
         export_decompiled=args.export_decompiled,
         ghidra_headless=ghidra_bin,
+        randomize_constants=args.randomize_constants,
     )
     print(format_markdown_summary(report))
     return 0

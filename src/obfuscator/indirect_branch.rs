@@ -90,7 +90,9 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
     let mut total_fns = 0usize;
     let mut total_uncond = 0usize;
     let mut total_cond = 0usize;
+    let mut total_dispatched = 0usize;
     let mut counts = coverage::enabled().then(Counts::with_function_tracking);
+    let mut disp_pool: Vec<BranchDispatcher<'ctx>> = Vec::new();
 
     let functions: Vec<FunctionValue<'ctx>> = module.get_functions().collect();
     for function in &functions {
@@ -109,11 +111,19 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             continue;
         }
 
-        match transform_function(context, module, function, &mut rng, counts.as_mut()) {
+        match transform_function_with_pool(
+            context,
+            module,
+            function,
+            &mut rng,
+            counts.as_mut(),
+            Some(&mut disp_pool),
+        ) {
             Ok(Some(stats)) => {
                 total_fns += 1;
                 total_uncond += stats.uncond;
                 total_cond += stats.cond;
+                total_dispatched += stats.dispatched;
                 if let Some(counts) = counts.as_mut() {
                     counts.record_function(&function.get_name().to_string_lossy());
                 }
@@ -142,6 +152,7 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         target: "lyra::pass",
         uncond = total_uncond,
         cond = total_cond,
+        dispatched = total_dispatched,
         switches = switch_stats.transformed,
         br_fns = total_fns,
         sw_fns = switch_stats.functions,
@@ -154,8 +165,8 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             "branch_terminators",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"switches_considered\":{},\"switches_transformed\":{},\"switch_cases\":{},\"switch_instructions_added\":{},\"switch_table_entries\":{},",
-                switch_stats.considered, switch_stats.transformed, switch_stats.cases,
+                "\"dispatched_branches\":{},\"switches_considered\":{},\"switches_transformed\":{},\"switch_cases\":{},\"switch_instructions_added\":{},\"switch_table_entries\":{},",
+                total_dispatched, switch_stats.considered, switch_stats.transformed, switch_stats.cases,
                 switch_stats.instructions_added, switch_stats.table_entries,
             ),
         );
@@ -167,14 +178,152 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
 struct Stats {
     uncond: usize,
     cond: usize,
+    dispatched: usize,
 }
 
+/// Tier 95: CFI/unwind-safe IR branch-target resolver (`internal fastcc noinline
+/// nounwind willreturn "lyra.runtime"`). Decodes a polymorphic `TFunctionU32`
+/// slot and returns the target `blockaddress` cleanly via `ret` (zero
+/// return-address mutation — Intel CET, ARM64 PAC/BTI, DWARF, and SEH safe).
+struct BranchDispatcher<'ctx> {
+    func: FunctionValue<'ctx>,
+    tf: TFunctionU32,
+}
+
+fn create_branch_dispatcher<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    rng: &mut impl RngExt,
+    ib_kind: u32,
+    synth_icmp_kind: u32,
+    avoid_variant: Option<u8>,
+) -> Result<BranchDispatcher<'ctx>> {
+    let mut tf = TFunctionU32::random(rng);
+    if let Some(av) = avoid_variant {
+        for _ in 0..8 {
+            if tf.variant != av {
+                break;
+            }
+            tf = TFunctionU32::random(rng);
+        }
+    }
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let i32_ty = context.i32_type();
+    let fn_ty = ptr_ty.fn_type(
+        &[
+            ptr_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+            i32_ty.into(),
+        ],
+        false,
+    );
+    let suffix: u32 = rng.random();
+    let name = format!("__lyra_ib_disp_{suffix:08x}");
+    let func = module.add_function(&name, fn_ty, Some(Linkage::Internal));
+    func.set_call_conventions(llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
+    for attr in ["noinline", "nounwind", "willreturn"] {
+        let kind = Attribute::get_named_enum_kind_id(attr);
+        func.add_attribute(
+            AttributeLoc::Function,
+            context.create_enum_attribute(kind, 0),
+        );
+    }
+    func.add_attribute(
+        AttributeLoc::Function,
+        context.create_string_attribute("lyra.runtime", ""),
+    );
+    let ro_kind = Attribute::get_named_enum_kind_id("readonly");
+    func.add_attribute(
+        AttributeLoc::Param(0),
+        context.create_enum_attribute(ro_kind, 0),
+    );
+
+    let entry = context.append_basic_block(func, "ib_disp_entry");
+    let b = context.create_builder();
+    b.position_at_end(entry);
+    let tbl_ptr = func
+        .get_nth_param(0)
+        .context("missing dispatcher tbl param")?
+        .into_pointer_value();
+    let sel_v = func
+        .get_nth_param(1)
+        .context("missing dispatcher sel param")?
+        .into_int_value();
+    let unmask_v = func
+        .get_nth_param(2)
+        .context("missing dispatcher unmask param")?
+        .into_int_value();
+    let n_blocks_v = func
+        .get_nth_param(3)
+        .context("missing dispatcher n_blocks param")?
+        .into_int_value();
+    let decoy_idx_v = func
+        .get_nth_param(4)
+        .context("missing dispatcher decoy_idx param")?
+        .into_int_value();
+
+    let ib_md = context.metadata_node(&[]);
+    let mark = |val: IntValue<'ctx>| {
+        if let Some(inst) = val.as_instruction() {
+            let _ = inst.set_metadata(ib_md, ib_kind);
+        }
+    };
+    let enc = b
+        .build_xor(sel_v, unmask_v, "ib_enc")
+        .map_err(|e| anyhow::anyhow!("build_xor: {e:?}"))?;
+    mark(enc);
+    let mut dec = Decoder::new(context, ib_kind, c"ib_opaque", "ib_idx");
+    let decoded = dec.emit_tfunc_u32_decode_at(&b, enc, tf)?;
+    let is_oob = b
+        .build_int_compare(IntPredicate::UGE, decoded, n_blocks_v, "ib_oob")
+        .map_err(|e| anyhow::anyhow!("build_int_compare: {e:?}"))?;
+    mark(is_oob);
+    if let Some(inst) = is_oob.as_instruction() {
+        let _ = inst.set_metadata(ib_md, synth_icmp_kind);
+    }
+    let safe_idx = b
+        .build_select(is_oob, decoy_idx_v, decoded, "ib_safe")
+        .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+        .into_int_value();
+    mark(safe_idx);
+    let gep = unsafe { b.build_in_bounds_gep(ptr_ty, tbl_ptr, &[safe_idx], "ib_gep") }
+        .map_err(|e| anyhow::anyhow!("build_in_bounds_gep: {e:?}"))?;
+    let addr = b
+        .build_load(ptr_ty, gep, "ib_addr")
+        .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
+    b.build_return(Some(&addr))
+        .map_err(|e| anyhow::anyhow!("build_return: {e:?}"))?;
+    Ok(BranchDispatcher { func, tf })
+}
+
+#[cfg(test)]
 fn transform_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     function: &FunctionValue<'ctx>,
     rng: &mut impl RngExt,
+    counts: Option<&mut Counts>,
+) -> Result<Option<Stats>> {
+    let mut local_pool = Vec::new();
+    transform_function_with_pool(
+        context,
+        module,
+        function,
+        rng,
+        counts,
+        Some(&mut local_pool),
+    )
+}
+
+fn transform_function_with_pool<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    function: &FunctionValue<'ctx>,
+    rng: &mut impl RngExt,
     mut counts: Option<&mut Counts>,
+    mut disp_pool: Option<&mut Vec<BranchDispatcher<'ctx>>>,
 ) -> Result<Option<Stats>> {
     // This is the unchanged legacy `br` path. The switch path runs afterward
     // with its own tables and seed stream.
@@ -500,7 +649,36 @@ fn transform_function<'ctx>(
         }
     }
 
+    // Collect hot-loop blocks once so cold conditional branches can route
+    // through CFI/unwind-safe `@__lyra_ib_disp_*` helpers while hot loops stay
+    // inline with zero call/ret overhead.
+    let hot_loop_blocks = if can_barrier && !cond_brs.is_empty() {
+        crate::obfuscator::advanced_mba::collect_hot_loop_blocks(function)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let fn_allows_dispatcher = disp_pool.is_some()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("memory"),
+            )
+            .is_none()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("readnone"),
+            )
+            .is_none()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("optnone"),
+            )
+            .is_none();
+
     // Rewrite conditional branches.
+    let mut disp_cursor = 0usize;
     for (parent_bb, old_term, cond_iv, true_dest, false_dest) in cond_brs {
         let Some(&t_idx) = idx_of.get(&bb_key(true_dest)) else {
             continue;
@@ -512,6 +690,102 @@ fn transform_function<'ctx>(
         delete_instruction(old_term);
 
         builder.position_at_end(parent_bb);
+        let use_dispatcher = fn_allows_dispatcher
+            && can_barrier
+            && decoy_bb.is_some()
+            && !hot_loop_blocks.contains(&bb_key(parent_bb));
+
+        if let (true, Some(dec), Some(decoy), Some(pool)) = (
+            use_dispatcher,
+            decoder.as_mut(),
+            decoy_bb,
+            disp_pool.as_deref_mut(),
+        ) {
+            if pool.is_empty() || (pool.len() < 2 && disp_cursor > 0) {
+                let avoid = pool.first().map(|d| d.tf.variant);
+                let helper = create_branch_dispatcher(
+                    context,
+                    module,
+                    rng,
+                    ib_kind,
+                    synth_icmp_kind,
+                    avoid,
+                )?;
+                pool.push(helper);
+            }
+            let disp = &pool[disp_cursor % pool.len()];
+            disp_cursor += 1;
+            let tf = disp.tf;
+            let decoy_idx = idx_of[&bb_key(decoy)];
+            let t_raw = tf.encode(t_idx);
+            let f_raw = tf.encode(f_idx);
+            let (salt_t, salt_f) = loop {
+                let st = rng.random::<u32>() | 1;
+                let sf = rng.random::<u32>() | 1;
+                if st == sf {
+                    continue;
+                }
+                if tf.decode(t_raw ^ st ^ sf) >= n_blocks && tf.decode(f_raw ^ sf ^ st) >= n_blocks
+                {
+                    break (st, sf);
+                }
+            };
+            let t_enc = i32_ty.const_int(u64::from(t_raw ^ salt_t), false);
+            let f_enc = i32_ty.const_int(u64::from(f_raw ^ salt_f), false);
+            let selected = builder
+                .build_select(cond_iv, t_enc, f_enc, "ib_sel")
+                .map_err(|e| anyhow::anyhow!("build_select: {e:?}"))?
+                .into_int_value();
+            mark_ib(selected);
+
+            let cond_ext = builder
+                .build_int_z_extend(cond_iv, i32_ty, "ib_cext")
+                .map_err(|e| anyhow::anyhow!("build_int_z_extend: {e:?}"))?;
+            mark_ib(cond_ext);
+            let salt_diff = i32_ty.const_int(u64::from(salt_t.wrapping_sub(salt_f)), false);
+            let scaled = builder
+                .build_int_mul(cond_ext, salt_diff, "ib_cscale")
+                .map_err(|e| anyhow::anyhow!("build_int_mul: {e:?}"))?;
+            mark_ib(scaled);
+            let unmask_raw = builder
+                .build_int_add(
+                    scaled,
+                    i32_ty.const_int(u64::from(salt_f), false),
+                    "ib_cmask",
+                )
+                .map_err(|e| anyhow::anyhow!("build_int_add: {e:?}"))?;
+            mark_ib(unmask_raw);
+            let unmask = dec.emit_barrier_at(&builder, unmask_raw)?;
+
+            let call = builder
+                .build_call(
+                    disp.func,
+                    &[
+                        table_gv.as_pointer_value().into(),
+                        selected.into(),
+                        unmask.into(),
+                        i32_ty.const_int(u64::from(n_blocks), false).into(),
+                        i32_ty.const_int(u64::from(decoy_idx), false).into(),
+                    ],
+                    "ib_addr",
+                )
+                .map_err(|e| anyhow::anyhow!("build_call branch dispatcher: {e:?}"))?;
+            call.set_call_convention(llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
+            let addr = call
+                .try_as_basic_value()
+                .basic()
+                .context("branch dispatcher returned void")?;
+            builder
+                .build_indirect_branch(addr, &[true_dest, false_dest, decoy])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+            stats.cond += 1;
+            stats.dispatched += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.transformed += 1;
+            }
+            continue;
+        }
+
         let (idx_val, include_decoy) = if let (Some(dec), Some(decoy)) =
             (decoder.as_mut(), decoy_bb)
         {
@@ -1524,5 +1798,116 @@ mod tests {
                 .unwrap();
             assert!(!obj.as_slice().is_empty());
         }
+    }
+
+    #[test]
+    fn tier95_cfi_safe_ir_branch_dispatcher_routes_cold_branches_and_keeps_hot_loops_inline() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i32 @cold_multi(i32 noundef %a, i32 noundef %b) {
+            entry:
+              %c1 = icmp sgt i32 %a, %b
+              br i1 %c1, label %t1, label %f1
+            t1:
+              %c2 = icmp slt i32 %a, 100
+              br i1 %c2, label %t2, label %f2
+            t2:
+              %r1 = add i32 %a, %b
+              ret i32 %r1
+            f2:
+              %r2 = sub i32 %a, %b
+              ret i32 %r2
+            f1:
+              %r3 = xor i32 %a, %b
+              ret i32 %r3
+            }
+
+            define i32 @hot_loop_inline(i32 noundef %n) {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+              %acc = phi i32 [ 1, %entry ], [ %nacc, %loop ]
+              %nacc = add i32 %acc, %i
+              %ni = add i32 %i, 1
+              %done = icmp sge i32 %ni, %n
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret i32 %nacc
+            }
+        "#;
+        let context = Context::create();
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let mut module = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes,
+                "t95-ib-disp",
+            ))
+            .unwrap();
+        crate::obfuscator::util::set_native_test_target(&module);
+        apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+
+        let text = module.print_to_string().to_string();
+        assert!(
+            text.contains("define internal fastcc ptr @__lyra_ib_disp_"),
+            "expected CFI/unwind-safe IR branch dispatcher helper:\n{text}"
+        );
+        let cold_ir = module
+            .get_function("cold_multi")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            cold_ir.contains("call fastcc ptr @__lyra_ib_disp_"),
+            "cold conditional branches must route through IR branch dispatcher:\n{cold_ir}"
+        );
+        let loop_ir = module
+            .get_function("hot_loop_inline")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !loop_ir.contains("__lyra_ib_disp_"),
+            "hot-loop branches must stay inline with zero call overhead:\n{loop_ir}"
+        );
+
+        // Verify opaque_symbols cleanly renames the dispatcher helper.
+        crate::obfuscator::opaque_symbols::apply(&context, &mut module).unwrap();
+        module.verify().unwrap();
+        let renamed_text = module.print_to_string().to_string();
+        assert!(
+            !renamed_text.contains("__lyra_ib_disp_"),
+            "opaque-symbols must neutralize __lyra_ib_disp_:\n{renamed_text}"
+        );
+
+        // Verify MCJIT exact execution parity.
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f_cold = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn(i32, i32) -> i32>("cold_multi")
+                .unwrap()
+        };
+        for (a, b) in [(50i32, 10i32), (150, 10), (5, 10), (-3, -3)] {
+            let exp = if a > b {
+                if a < 100 {
+                    a.wrapping_add(b)
+                } else {
+                    a.wrapping_sub(b)
+                }
+            } else {
+                a ^ b
+            };
+            assert_eq!(unsafe { f_cold.call(a, b) }, exp);
+        }
+        let f_loop = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("hot_loop_inline")
+                .unwrap()
+        };
+        assert_eq!(unsafe { f_loop.call(10) }, 1 + 45);
     }
 }

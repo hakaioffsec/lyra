@@ -47,7 +47,9 @@ VM_STRIDE64_X86_RE = re.compile(r"\bshl[lq]?\s+\$0x6,|\bshl\s+[re][a-z0-9]+,\s*6
 VM_TAG1023_AARCH64_RE = re.compile(r"\b(?:and|tst)\s+[wx]\d+,\s*[wx]\d+,\s*#0x3ff\b")
 VM_TAG1023_X86_RE = re.compile(r"\b(?:and|test)[lq]?\s+\$0x3ff,|\b(?:and|test)\s+[re][a-z0-9]+,\s*0x3ff\b")
 KS_SHL16_AARCH64_RE = re.compile(r"\beor\s+w\d+,\s*w\d+,\s*w\d+,\s*lsl\s+#16\b")
-KS_SHL16_X86_RE = re.compile(r"\bshl[lq]?\s+\$0x10,|\bshl\s+e[a-z0-9]+,\s*16\b")
+KS_SHL16_X86_RE = re.compile(
+    r"\b(?:shll\s+\$0x10,\s*(%[a-z0-9]+)\n[^\n]*\bxorl\s+\1,|\bshl\s+(e[a-z0-9]+|r\d+d),\s*16\n[^\n]*\bxor\s+[^\n]*\2\b)"
+)
 TRAP_LANDMARK_RE = re.compile(r"\b(?:brk\s+#|ud2\b)")
 
 
@@ -190,7 +192,11 @@ def audit_binary(
         if has_step17 and has_limb8 and has_mul_loop:
             rsa65537_helper_hits.append(fname)
 
-        is_vm_fn = any(h in fname for h in vm_symbol_hints) if vm_symbol_hints else ("br\tx" in body or "jmpq\t*" in body)
+        is_vm_fn = (
+            any(h in fname for h in vm_symbol_hints)
+            if vm_symbol_hints
+            else ("br\tx" in body or "jmpq\t*" in body or "jmp\t*" in body)
+        )
         if is_vm_fn:
             if VM_STRIDE64_AARCH64_RE.search(body) or VM_STRIDE64_X86_RE.search(body):
                 vm_stride64_hits.append(fname)
@@ -374,6 +380,48 @@ def compile_and_audit(
                 vm_symbol_hints=("telemetry_route_packet", "telemetry_accumulate_window"),
             )
 
+            # 4 & 5. Windows x86_64-pc-windows-msvc & aarch64-pc-windows-msvc PE/COFF objects.
+            coff_reps: dict[str, dict[str, Any]] = {}
+            for coff_label, coff_triple in (
+                ("win_x64_coff", "x86_64-pc-windows-msvc"),
+                ("win_arm64_coff", "aarch64-pc-windows-msvc"),
+            ):
+                c_in = sdir / f"{coff_label}.in.ll"
+                c_out = sdir / f"{coff_label}.out.ll"
+                c_obj = sdir / f"{coff_label}.obj"
+                run_tool(
+                    [
+                        str(llvm_bin / "clang++"),
+                        "-target", coff_triple,
+                        "-O2", "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                        "-DLYRA_USE_ANNOTATIONS", f"-I{ROOT / 'include'}",
+                        "-S", "-emit-llvm", str(bench_src), "-o", str(c_in),
+                    ],
+                    env=env,
+                )
+                run_tool(
+                    [
+                        str(lyra_bin), "ir",
+                        "--input", str(c_in), "--output", str(c_out),
+                        "--preset", "vm-hardened", "--strict-annotations",
+                        "--seed", str(seed),
+                    ],
+                    env=env,
+                )
+                run_tool(
+                    [
+                        str(llvm_bin / "llc"),
+                        "-filetype=obj", "-O2",
+                        str(c_out), "-o", str(c_obj),
+                    ],
+                    env=env,
+                )
+                coff_reps[coff_label] = audit_binary(
+                    c_obj,
+                    llvm_bin,
+                    vm_symbol_hints=("td_arx_mix", "td_tier_policy", "td_state_crc", "td_auth_gate", "td_dense_dispatch"),
+                )
+
             all_pf_lens.update(vm_ir_rep["pf_table_word_counts"])
             all_pf_lens.update(nvm_ir_rep["pf_table_word_counts"])
             all_vm_strides.update(vm_ir_rep["vm_record_word_strides"])
@@ -390,6 +438,7 @@ def compile_and_audit(
                 "non_vm_elf": nvm_bin_rep,
                 "non_vm_ir": nvm_ir_rep,
                 "v13_host_obj": v13_bin_rep,
+                **coff_reps,
             }
 
         results["cross_seed"] = {
@@ -420,13 +469,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Concise summary table
     print(
-        f"{'Seed':>4s} {'Target':<12s} {'LyraLk':>6s} {'HexSym':>6s} {'RSA65537':>8s} "
+        f"{'Seed':>4s} {'Target':<14s} {'LyraLk':>6s} {'HexSym':>6s} {'RSA65537':>8s} "
         f"{'Strd64':>6s} {'Tag1023':>7s} {'Shl16':>5s} {'Traps':>5s} {'SplitTbl':>8s}"
     )
-    print("-" * 82)
+    print("-" * 84)
     hard_failures: list[str] = []
     for seed_s, sdata in rep["seeds"].items():
-        for label in ("vm_elf", "non_vm_elf", "v13_host_obj"):
+        for label in ("vm_elf", "non_vm_elf", "v13_host_obj", "win_x64_coff", "win_arm64_coff"):
             d = sdata[label]
             leaks = len(d["lyra_symbol_leaks"]) + len(d["lyra_disasm_leaks"])
             hex_s = d["synthetic_hex_symbols"]
@@ -441,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                 + d["stride2_512b_xor_pairs"]
             )
             print(
-                f"{seed_s:>4s} {label:<12s} {leaks:>6d} {hex_s:>6d} {rsa_h:>8d} "
+                f"{seed_s:>4s} {label:<14s} {leaks:>6d} {hex_s:>6d} {rsa_h:>8d} "
                 f"{st64:>6d} {t1023:>7d} {s16:>5d} {traps:>5d} {sp256:>8d}"
             )
             if leaks > 0:
@@ -456,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
                 hard_failures.append(f"seed {seed_s} {label}: fixed 64B VM stride={d['vm_fixed_stride64_fns']}")
             if s16 > 0:
                 hard_failures.append(f"seed {seed_s} {label}: fixed << 16 KS shift={d['vm_fixed_ks_shl16_fns']}")
-            if label == "vm_elf" and traps > 0:
+            if label in ("vm_elf", "win_x64_coff", "win_arm64_coff") and traps > 0:
                 hard_failures.append(f"seed {seed_s} {label}: VM crash-oracle trap landmarks={d['vm_trap_landmark_fns']}")
 
     cs = rep["cross_seed"]

@@ -9,6 +9,7 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ### Added
 
+- **CFI/unwind-safe IR branch dispatchers, `F`/`B`/`F ∩ B` evaluation methodology + `--randomize-constants` memorization controls, & cross-format PE/COFF+ELF+Mach-O strict anti-fingerprint audit (`--indirect-branch`, `scripts/eval_analysis_impact.py`, `scripts/audit_fingerprint.py`)**: routed cold non-loop conditional `--indirect-branch` sites through private `internal fastcc noinline` polymorphic `TFunctionU32` address-resolver helpers (zero return-address mutation — Intel CET / ARM64 PAC+BTI / DWARF / SEH safe, hot loops kept inline, `"dispatched_branches"` coverage, neutralized by `--opaque-symbols`); upgraded `eval_analysis_impact.py` `grade_responses()` with separate Functional (`F`), Structural (`B`), and joint (`F ∩ B`) recovery metrics plus `--randomize-constants` seed-scoped memorization controls on Suite v13; extended `audit_fingerprint.py --strict` across `ELF AArch64`, `Mach-O ARM64`, `PE/COFF x86-64`, and `PE/COFF ARM64` (`0/15` strict hits).
 - **Kerckhoffs anti-fingerprinting audit harness (`scripts/audit_fingerprint.py`, `scripts/test_audit_fingerprint.py`)**: added red-team binary/IR audit verifying zero `lyra` token leaks, zero `^[sd]_[0-9a-f]{8}$` synthetic hex symbols, zero fixed RSA-65537 `cmp #17`/`#18` + `264 B`/`328 B` helpers, zero fixed `64 B` VM strides or `<< 16` Klimov–Shamir shifts, zero adjacent/stride-2 `256 B` split tables, and cross-seed structural polymorphism
 
 ### Changed
