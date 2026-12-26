@@ -1602,8 +1602,12 @@ mod tests {
                 "missing cond-coupled key barrier:\n{text}"
             );
             assert!(
-                text.contains("@llvm.trap"),
-                "missing trap in lyra.flatten.invalid:\n{text}"
+                !text.contains("@llvm.trap"),
+                "Tier 96 scalar keyed_policy must use silent data-bound return, not @llvm.trap:\n{text}"
+            );
+            assert!(
+                text.contains("lyra.flatten.inv_b"),
+                "missing silent integrity barrier in lyra.flatten.invalid:\n{text}"
             );
             let engine = module
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
@@ -1770,5 +1774,109 @@ done:
         ] {
             assert_eq!(unsafe { of.call(x, y) }, unsafe { pf.call(x, y) });
         }
+    }
+
+    #[test]
+    fn tier96_flatten_keyed_silent_scalar_and_fail_closed_pointer_returns() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define void @k_void(i32 noundef %a, ptr %out) {
+            entry:
+              %c = icmp sgt i32 %a, 5
+              br i1 %c, label %t, label %f
+            t:
+              %v1 = add i32 %a, 11
+              store i32 %v1, ptr %out, align 4
+              br label %exit
+            f:
+              %v2 = sub i32 %a, 7
+              store i32 %v2, ptr %out, align 4
+              br label %exit
+            exit:
+              ret void
+            }
+
+            define double @k_double(i32 noundef %a, double %x) {
+            entry:
+              %c = icmp sgt i32 %a, 0
+              br i1 %c, label %t, label %f
+            t:
+              %v1 = fadd double %x, 1.5
+              br label %exit
+            f:
+              %v2 = fsub double %x, 2.25
+              br label %exit
+            exit:
+              %r = phi double [ %v1, %t ], [ %v2, %f ]
+              ret double %r
+            }
+
+            define ptr @k_ptr(i32 noundef %a, ptr %p1, ptr %p2) {
+            entry:
+              %c = icmp eq i32 %a, 0
+              br i1 %c, label %t, label %f
+            t:
+              br label %exit
+            f:
+              br label %exit
+            exit:
+              %r = phi ptr [ %p1, %t ], [ %p2, %f ]
+              ret ptr %r
+            }
+        "#;
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform_with_all_options(
+            &mut module,
+            &mut StdRng::seed_from_u64(42),
+            true,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.keyed_functions, 3);
+        let void_ir = module
+            .get_function("k_void")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !void_ir.contains("@llvm.trap"),
+            "k_void should be silent:\n{void_ir}"
+        );
+        let dbl_ir = module
+            .get_function("k_double")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !dbl_ir.contains("@llvm.trap"),
+            "k_double should be silent:\n{dbl_ir}"
+        );
+        assert!(
+            dbl_ir.contains("lyra.flatten.inv_b"),
+            "k_double missing silent barrier:\n{dbl_ir}"
+        );
+        let ptr_ir = module
+            .get_function("k_ptr")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            ptr_ir.contains("@llvm.trap"),
+            "k_ptr must remain fail-closed:\n{ptr_ir}"
+        );
+        let engine = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f_dbl = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn(i32, f64) -> f64>("k_double")
+                .unwrap()
+        };
+        assert_eq!(unsafe { f_dbl.call(1, 3.0) }, 4.5);
+        assert_eq!(unsafe { f_dbl.call(-1, 3.0) }, 0.75);
     }
 }

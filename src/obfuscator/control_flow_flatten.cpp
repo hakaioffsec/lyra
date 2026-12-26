@@ -579,10 +579,44 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       }
     }
   }
+  auto IsSilentScalarRetType = [](Type *Ty) -> bool {
+    if (Ty->isVoidTy() || Ty->isFloatTy() || Ty->isDoubleTy())
+      return true;
+    if (auto *IT = dyn_cast<IntegerType>(Ty))
+      return IT->getBitWidth() >= 1u && IT->getBitWidth() <= 128u;
+    if (auto *ST = dyn_cast<StructType>(Ty)) {
+      if (ST->isOpaque() || ST->getNumElements() == 0 ||
+          ST->getNumElements() > 8)
+        return false;
+      for (Type *ET : ST->elements()) {
+        if (ET->isFloatTy() || ET->isDoubleTy())
+          continue;
+        if (auto *IT = dyn_cast<IntegerType>(ET)) {
+          if (IT->getBitWidth() >= 1u && IT->getBitWidth() <= 128u)
+            continue;
+        }
+        return false;
+      }
+      return true;
+    }
+    if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+      if (AT->getNumElements() == 0 || AT->getNumElements() > 8)
+        return false;
+      Type *ET = AT->getElementType();
+      if (ET->isFloatTy() || ET->isDoubleTy())
+        return true;
+      if (auto *IT = dyn_cast<IntegerType>(ET))
+        return IT->getBitWidth() >= 1u && IT->getBitWidth() <= 128u;
+      return false;
+    }
+    return false;
+  };
+  const bool UseSilentInvalid =
+      Keyed && IsSilentScalarRetType(F->getReturnType());
   const unsigned PlannedDispatchers =
       Distributed ? (PlannedCases < 6 ? 2u : 3u) : 1u;
   if (Keyed)
-    GrowthBound += 11 + 4 * DynKeyArgs.size() +
+    GrowthBound += 11 + (UseSilentInvalid ? 24u : 2u) + 4 * DynKeyArgs.size() +
                    9 * (Transfers + CriticalEdges) + 5 * CondBranches +
                    (Distributed ? 4 * (PlannedDispatchers - 1) : 0);
   if (Distributed)
@@ -736,12 +770,114 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
   {
     IRBuilder<> InvalidBuilder(Invalid);
-    if (Keyed) {
-      Function *TrapFn =
-          Intrinsic::getOrInsertDeclaration(F->getParent(), Intrinsic::trap);
-      InvalidBuilder.CreateCall(TrapFn);
+    if (UseSilentInvalid) {
+      // Tier 96: Silent data-bound integrity perturbation for void, scalar
+      // integer, float/double, and flat scalar-aggregate returns (eliminating
+      // crash-oracle `@llvm.trap()` / `brk` / `ud2` landmarks on non-VM
+      // flattened functions while keeping pointer/non-scalar returns fail-closed).
+      Type *RetTy = F->getReturnType();
+      if (RetTy->isVoidTy()) {
+        InvalidBuilder.CreateRetVoid();
+      } else {
+        uint64_t CorruptRng = Seed ^ 0x91C0B4E73A55D219ULL;
+        auto NextCorrupt = [&]() -> uint64_t {
+          CorruptRng += 0x9E3779B97F4A7C15ULL;
+          uint64_t Z = CorruptRng;
+          Z = (Z ^ (Z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+          Z = (Z ^ (Z >> 27)) * 0x94D049BB133111EBULL;
+          return Z ^ (Z >> 31);
+        };
+        Value *KCur =
+            InvalidBuilder.CreateLoad(StateType, Key, "lyra.flatten.inv_k");
+        Value *SCur =
+            InvalidBuilder.CreateLoad(StateType, State, "lyra.flatten.inv_s");
+        Value *Mix0 = MarkFlatten(
+            InvalidBuilder.CreateXor(KCur, SCur, "lyra.flatten.inv_m"));
+        Value *SaltV = ConstantInt::get(
+            StateType, static_cast<uint32_t>(NextCorrupt()) | 1u);
+        Value *Mix1 = MarkFlatten(
+            InvalidBuilder.CreateXor(Mix0, SaltV, "lyra.flatten.inv_x"));
+        Value *Noise32 = MakeBarrier(InvalidBuilder, Mix1, "lyra.flatten.inv_b");
+        auto PerturbScalar = [&](Type *STy, uint32_t StepSalt) -> Value * {
+          Value *Base32 =
+              StepSalt == 0u
+                  ? Noise32
+                  : MarkFlatten(InvalidBuilder.CreateXor(
+                        Noise32, ConstantInt::get(StateType, StepSalt),
+                        "lyra.flatten.inv_e"));
+          if (auto *IT = dyn_cast<IntegerType>(STy)) {
+            unsigned W = IT->getBitWidth();
+            if (W == 32u)
+              return Base32;
+            if (W < 32u)
+              return MarkFlatten(InvalidBuilder.CreateTrunc(Base32, IT));
+            Value *Z0 = MarkFlatten(InvalidBuilder.CreateZExt(Base32, IT));
+            if (W <= 64u) {
+              Value *Hi = MarkFlatten(InvalidBuilder.CreateShl(
+                  Z0, ConstantInt::get(IT, W - 32u)));
+              uint64_t Odd = NextCorrupt() | 1ULL;
+              Value *Lo = MarkFlatten(InvalidBuilder.CreateMul(
+                  Z0, ConstantInt::get(IT, Odd)));
+              return MarkFlatten(InvalidBuilder.CreateXor(Hi, Lo));
+            }
+            // 65..128-bit integer: replicate across high/low halves.
+            Value *Acc = Z0;
+            for (unsigned Shift = 32u; Shift < W; Shift += 32u) {
+              Value *Sh = MarkFlatten(InvalidBuilder.CreateShl(
+                  Z0, ConstantInt::get(IT, Shift)));
+              Acc = MarkFlatten(InvalidBuilder.CreateXor(Acc, Sh));
+            }
+            return Acc;
+          }
+          if (STy->isFloatTy()) {
+            Value *FMask = MarkFlatten(InvalidBuilder.CreateAnd(
+                Base32, ConstantInt::get(StateType, 0x3FFFFFFFu)));
+            Value *FBits = MarkFlatten(InvalidBuilder.CreateOr(
+                FMask, ConstantInt::get(StateType, 0x3F800000u)));
+            return MarkFlatten(InvalidBuilder.CreateBitCast(FBits, STy));
+          }
+          // double
+          Type *I64Ty = Type::getInt64Ty(Context);
+          Value *Z64 = MarkFlatten(InvalidBuilder.CreateZExt(Base32, I64Ty));
+          Value *Hi = MarkFlatten(
+              InvalidBuilder.CreateShl(Z64, ConstantInt::get(I64Ty, 32)));
+          Value *Raw64 = MarkFlatten(InvalidBuilder.CreateOr(Hi, Z64));
+          Value *DMask = MarkFlatten(InvalidBuilder.CreateAnd(
+              Raw64, ConstantInt::get(I64Ty, 0x3FFFFFFFFFFFFFFFULL)));
+          Value *DBits = MarkFlatten(InvalidBuilder.CreateOr(
+              DMask, ConstantInt::get(I64Ty, 0x3FF0000000000000ULL)));
+          return MarkFlatten(InvalidBuilder.CreateBitCast(DBits, STy));
+        };
+        Value *RetVal = nullptr;
+        if (auto *ST = dyn_cast<StructType>(RetTy)) {
+          RetVal = PoisonValue::get(ST);
+          for (unsigned I = 0; I != ST->getNumElements(); ++I) {
+            Value *El = PerturbScalar(
+                ST->getElementType(I),
+                I == 0u ? 0u : (static_cast<uint32_t>(NextCorrupt()) | 1u));
+            RetVal = InvalidBuilder.CreateInsertValue(RetVal, El, {I});
+          }
+        } else if (auto *AT = dyn_cast<ArrayType>(RetTy)) {
+          RetVal = PoisonValue::get(AT);
+          for (unsigned I = 0; I != AT->getNumElements(); ++I) {
+            Value *El = PerturbScalar(
+                AT->getElementType(),
+                I == 0u ? 0u : (static_cast<uint32_t>(NextCorrupt()) | 1u));
+            RetVal = InvalidBuilder.CreateInsertValue(RetVal, El, {I});
+          }
+        } else {
+          RetVal = PerturbScalar(RetTy, 0u);
+        }
+        InvalidBuilder.CreateRet(RetVal);
+      }
+    } else {
+      if (Keyed) {
+        Function *TrapFn =
+            Intrinsic::getOrInsertDeclaration(F->getParent(), Intrinsic::trap);
+        InvalidBuilder.CreateCall(TrapFn);
+      }
+      InvalidBuilder.CreateUnreachable();
     }
-    InvalidBuilder.CreateUnreachable();
   }
   for (unsigned D = 0; D != DispatchCount; ++D) {
     IRBuilder<> DispatchBuilder(Dispatches[D]);

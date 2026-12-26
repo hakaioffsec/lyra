@@ -125,7 +125,7 @@ constexpr unsigned MaxSuperinstructionHandlers = 8;
 constexpr unsigned MaxSuperinstructionHandlersOpaque = 24;
 constexpr unsigned MaxSuperDagOps = 26;
 constexpr unsigned MaxSuperDagInputs = RecordWords - 2;
-constexpr unsigned MaxSuperDagHandlers = 16;
+constexpr unsigned MaxSuperDagHandlers = 20;
 constexpr unsigned MaxSuperDags = 64;
 constexpr unsigned MaxDiversifiedOps = 8;
 constexpr unsigned MaxDiversifiedOpsOpaque = 24;
@@ -4315,6 +4315,24 @@ struct Plan {
       }
       if (HasWidthCast && MinW < MaxW)
         return true;
+      // Tier 97A: Prioritize >= 4-external-input multi-op clusters (hitting
+      // Syntia's >= 4-input arity cliff) alongside mixed-width and branch DAGs.
+      SmallPtrSet<const Instruction *, 24> CSet(Cluster.begin(), Cluster.end());
+      SmallPtrSet<const Value *, 24> ExtVals;
+      for (const Instruction *Inst : Cluster) {
+        for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
+          if (fixedOperand(*Inst, O) || fixedDagShiftOperand(*Inst, O) ||
+              foldedConstICmpOperand(*Inst, O, FoldConstICmp))
+            continue;
+          Value *V = Inst->getOperand(O);
+          if (auto *VI = dyn_cast<Instruction>(V); VI && CSet.contains(VI))
+            continue;
+          if (!isa<ConstantInt>(V))
+            ExtVals.insert(V);
+        }
+      }
+      if (ExtVals.size() >= 4u && Cluster.size() >= 3u)
+        return true;
       if (HasCmp) {
         for (const User *Usr : Root->users())
           if (isa<ReturnInst, CondBrInst>(Usr))
@@ -4377,7 +4395,7 @@ struct Plan {
                               : Root);
         const unsigned AnchorPos = InstOrder.lookup(Anchor);
         const unsigned MaxOutputs =
-            RetUser ? 0u : (BrUser ? (InLoopBB ? 3u : 0u) : (InLoopBB ? 3u : 1u));
+            RetUser ? 0u : (BrUser ? (InLoopBB ? 3u : 2u) : 3u);
         const unsigned MaxWordsAvail =
             BrUser ? (RecordWords - 3u) : (RecordWords - 1u);
         const unsigned BaseMaxOps =

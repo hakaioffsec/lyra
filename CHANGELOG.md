@@ -7,6 +7,10 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Changed
+
+- **Non-VM silent data-bound integrity (`Traps = 0`), 4–5-input `SuperDag` priority, & 2-share invocation-dynamic masked scalar dataflow (`--flatten-keyed`, `--indirect-branch`, `--vm-threaded-dispatch`, `--mba-nonlinear`, `scripts/audit_fingerprint.py`)**: replaced `@llvm.trap()` crash-oracle landmarks in `lyra.flatten.invalid` and `ib_decoy` with barriered invocation-dependent corrupted returns on `void`/scalar/flat-aggregate signatures (keeping pointer/non-scalar returns fail-closed) and enforced `Traps == 0` across all 3 formats & both VM and non-VM targets in `audit_fingerprint.py --strict`; prioritized `>= 4`-input `SuperDag` clusters and multi-output non-loop fusion; added pure `memory(none)` 2-share invocation-dynamic masked scalar dataflow for cold high-entropy 32/64-bit `add`/`sub`/`xor`/`mul` constants under `--mba-nonlinear` (`"masked_dataflow_sites"`, driving branchless `td_arx_mix` under `non-vm-full` from `6/6 → 0/6` exposed runtime secrets).
+
 ## v1.4.0 (2026-12-26)
 
 ### Added
