@@ -2777,7 +2777,8 @@ def _extract_arm64_imm32s(disasm_lower: str) -> set[int]:
 
 
 def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
-                       suite: str = "default") -> dict:
+                       suite: str = "default",
+                       v13_consts: dict | None = None) -> dict:
     """Detect whether canary strings, SBOX prefix, or magic constants remain exposed."""
     disasm_lower = disassembly.lower()
     arm64_imms = _extract_arm64_imm32s(disasm_lower)
@@ -2813,7 +2814,15 @@ def scan_raw_artifacts(raw_bytes: bytes, disassembly: str,
         elif suite == "v13_telemetry_router":
             token_str = V13_ROUTER_SYNC_80
             table = V13_ROUTER_TBL
-            magic_list = V13_ROUTER_MAGIC_CONSTANTS
+            if v13_consts is not None:
+                magic_list = (
+                    (v13_consts["calib"] >> 32) & 0xFFFFFFFF,
+                    v13_consts["calib"] & 0xFFFFFFFF,
+                    (v13_consts["pkt"] >> 32) & 0xFFFFFFFF,
+                    v13_consts["pkt"] & 0xFFFFFFFF,
+                )
+            else:
+                magic_list = V13_ROUTER_MAGIC_CONSTANTS
         elif suite == "cpp17":
             token_str = CPP17_AUTH_TOKEN
             table = CPP17_TBL
@@ -4565,8 +4574,23 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
         reloc_dump_path.write_text("\n".join(reloc_parts), encoding="utf-8")
 
         obj_bytes = b"".join(obj_bytes_parts)
-        static_recovery = scan_raw_artifacts(obj_bytes, disasm_out, suite=suite)
+        static_recovery = scan_raw_artifacts(
+            obj_bytes, disasm_out, suite=suite, v13_consts=v13_consts,
+        )
         structural = parse_disassembly_metrics(disasm_out, target_symbols=witness_syms)
+        readobj_bin = llvm_bin / ("llvm-readobj.exe" if os.name == "nt" else "llvm-readobj")
+        linked_anomalous_sections: list[str] = []
+        if readobj_bin.is_file():
+            sec_out, _, _ = run_cmd([readobj_bin, "--sections", str(exe_path)], env=env)
+            for line in sec_out.splitlines():
+                m_sec = re.match(r"^\s*Name:\s*([^\s(]+)", line)
+                if m_sec:
+                    sname = m_sec.group(1).strip()
+                    if re.search(r"(?:\.lyra(?:\.|$)|__lyra_)", sname, re.IGNORECASE) and not re.search(
+                        r"(?:\.text\.lyra\.preinit\b|__lyra_preinit\b)", sname, re.IGNORECASE
+                    ):
+                        linked_anomalous_sections.append(sname)
+            linked_anomalous_sections = sorted(set(linked_anomalous_sections))
 
         ns_samples = []
         for _ in range(runs):
@@ -4598,6 +4622,7 @@ def evaluate_profiles(lyra_bin: Path, llvm_bin: Path, out_dir: Path,
             "compile_seconds": round(compile_s, 4),
             "object_bytes": len(obj_bytes),
             "executable_bytes": exe_path.stat().st_size,
+            "linked_anomalous_lyra_sections": linked_anomalous_sections,
             "sections": size_info,
             "runtime_ns_samples": ns_samples,
             "runtime_ns_median": int(statistics.median(ns_samples)),
@@ -4745,8 +4770,8 @@ def main():
                         help="Held-out fixture suite: 'default' (5-question baseline), 'coupled' (4-round non-triangular Feistel), 'protocol' (Suite v2 C fixture), 'rust' (Cargo staticlib Rust witness linked to native executable), 'cpp17' (idiomatic C++17 vtable/RAII/EH/STL fixture), 'multitu' (2-TU C witness testing cross-TU boundaries and full-LTO IPO), 'nonoracle' (non-invertible 6-round sponge table/handshake C witness), or 'macro_rust' (Suite v7 non-oracle lyra-macros annotated Rust witness exercising impl-block VM, FP/i128, VM-to-local boundary, and slice --string-stack)")
     parser.add_argument("--randomize-constants", action="store_true",
                         help="Derive seed-scoped randomized trigger constants (memorization control on v13_telemetry_router)")
-    parser.add_argument("--lto", action="store_true",
-                        help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects")
+    parser.add_argument("--lto", "--full-lto", dest="lto", action="store_true",
+                        help="Compile C/C++ witness with -flto=full and link via --full-lto-link prepared LLD, evaluating post-LTO native objects and linked binary metadata")
     parser.add_argument("--export-tasks", action="store_true",
                         help="Export label-blinded analysis task packets and private answer key")
     parser.add_argument("--export-shared-lib", action="store_true",
