@@ -191,6 +191,11 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("barrel shifts", notes_v130)
         self.assertIn("auth_forgery_blocked", notes_v130)
         self.assertIn("SHA256SUMS.txt", notes_v130)
+        notes_v140 = pr.extract_release_notes("v1.4.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("audit_fingerprint.py", notes_v140)
+        self.assertIn("dispatched_branches", notes_v140)
+        self.assertIn("SuperDag", notes_v140)
+        self.assertIn("SHA256SUMS.txt", notes_v140)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
