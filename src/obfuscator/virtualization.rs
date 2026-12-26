@@ -15858,4 +15858,188 @@ entry:
             assert!(!obj.as_slice().is_empty(), "{triple_str}");
         }
     }
+
+    #[test]
+    fn tier93_94_mixed_width_superdag_one_to_many_and_implicit_flow_entry() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @t93_mixed_width_dag(i64 noundef %x, i32 noundef %y, i16 noundef %z) noinline {
+entry:
+  %t1 = trunc i64 %x to i32
+  %m1 = add i32 %t1, %y
+  %x1 = xor i32 %m1, 2654435761
+  %s1 = sext i16 %z to i32
+  %m2 = sub i32 %x1, %s1
+  %e1 = zext i32 %m2 to i64
+  %h0 = xor i64 %e1, %x
+  %h1 = mul i64 %h0, 6364136223846793005
+  %t2 = trunc i64 %h1 to i16
+  %e2 = sext i16 %t2 to i64
+  %out = add i64 %h1, %e2
+  ret i64 %out
+}
+
+define i64 @t93_repeated_dag_one_to_many(ptr noundef %slot, i64 noundef %a, i64 noundef %b, i64 noundef %c) noinline {
+entry:
+  %l0 = add i64 %a, %b
+  %l1 = xor i64 %l0, %c
+  %l2 = add i64 %l1, %a
+  store i64 %l2, ptr %slot, align 8
+  %ld = load i64, ptr %slot, align 8
+  %r0 = add i64 %ld, %c
+  %r1 = xor i64 %r0, %b
+  %r2 = add i64 %r1, %ld
+  store i64 %r2, ptr %slot, align 8
+  %out = load i64, ptr %slot, align 8
+  ret i64 %out
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_budget_and_forced(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            4,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 2);
+        assert!(
+            stats.diversified_variants >= 1,
+            "expected Tier 93 one-to-many polymorphic SuperDag variant split, got {}",
+            stats.diversified_variants
+        );
+        obf.verify().unwrap();
+
+        let mix_ir = obf
+            .get_function("t93_mixed_width_dag")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            mix_ir.contains("vm.mtrunc.bar")
+                && mix_ir.contains("vm.mzext.bar")
+                && mix_ir.contains("vm.msext.bar"),
+            "expected Tier 93 mixed-width masked re-masking across trunc/zext/sext:\n{mix_ir}"
+        );
+        assert!(
+            mix_ir.contains("vm.if.nib") && mix_ir.contains("vm.if.phi"),
+            "expected Tier 94 cold-entry implicit-flow nibble propagation:\n{mix_ir}"
+        );
+        assert!(
+            !mix_ir.contains("@llvm.trap"),
+            "silent integrity must stay trap-free:\n{mix_ir}"
+        );
+
+        let p_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let o_eng = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let pm = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(u64, u32, i16) -> u64>("t93_mixed_width_dag")
+                .unwrap()
+        };
+        let om = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(u64, u32, i16) -> u64>("t93_mixed_width_dag")
+                .unwrap()
+        };
+        for x in [0u64, 1, 0x0f, 0x15, 0xdead_beef_cafe_bab7, u64::MAX] {
+            for y in [0u32, 42, 0x8000_0001, u32::MAX] {
+                for z in [0i16, -1, i16::MIN, i16::MAX, 1234] {
+                    assert_eq!(
+                        unsafe { om.call(x, y, z) },
+                        unsafe { pm.call(x, y, z) },
+                        "mixed-width mismatch x={x:#x} y={y:#x} z={z}"
+                    );
+                }
+            }
+        }
+        let pr = unsafe {
+            p_eng
+                .get_function::<unsafe extern "C" fn(*mut u64, u64, u64, u64) -> u64>(
+                    "t93_repeated_dag_one_to_many",
+                )
+                .unwrap()
+        };
+        let or = unsafe {
+            o_eng
+                .get_function::<unsafe extern "C" fn(*mut u64, u64, u64, u64) -> u64>(
+                    "t93_repeated_dag_one_to_many",
+                )
+                .unwrap()
+        };
+        for (a, b, c) in [
+            (0u64, 0u64, 0u64),
+            (1, 2, 10),
+            (1, 2, 11),
+            (0xdead_beef, 0xcafe_babe, 99),
+            (u64::MAX, 7, 3),
+        ] {
+            let (mut ps, mut os) = (0u64, 0u64);
+            assert_eq!(unsafe { or.call(&mut os, a, b, c) }, unsafe {
+                pr.call(&mut ps, a, b, c)
+            });
+            assert_eq!(os, ps);
+        }
+
+        // Cross-target ELF / Mach-O / Windows x64 & ARM64 MSVC COFF lowering.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            transform_with_budget_and_forced(
+                &mut m,
+                &mut StdRng::seed_from_u64(13),
+                None,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                4,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            m.verify().unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "{triple_str}");
+        }
+    }
 }

@@ -2104,7 +2104,17 @@ struct CopySite {
   MemCpyInst *Call;
   uint64_t StartOffset;
   uint64_t Length;
+  AllocaInst *EphemeralAlloca = nullptr;
+  int64_t EphemeralOffset = 0;
+  SmallVector<Instruction *, 4> WipeBefore;
 };
+
+static bool functionHasWindowsEhPads(const Function &F) {
+  for (const BasicBlock &BB : F)
+    if (BB.isEHPad() && !isa<LandingPadInst>(BB.getFirstNonPHIIt()))
+      return true;
+  return false;
+}
 
 struct Policy {
   Module &M;
@@ -2124,6 +2134,7 @@ struct Policy {
   SmallVector<SelectAccess, 16> TopoSelects;
   DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
   DenseMap<Function *, std::unique_ptr<LoopInfo>> LIs;
+  bool WantIndexedMode = false;
   bool UseIndexed = false;
   bool IndexedByteBacked = false;
   bool UseSelectGroup = false;
@@ -2255,8 +2266,98 @@ struct Policy {
       return 8;
     if (Copies.size() == ArrayCopies)
       return 9;
-    Copies.push_back({&C, uint64_t(Offset), N});
+    CopySite Site{&C, uint64_t(Offset), N, nullptr, 0, {}};
     uint64_t Charge = N ? 6 * chunks(N) - 1 : 0;
+    // Tier 94: Ephemeral per-call volatile zeroizing for `--array-encode-indexed`
+    // copies into static entry-block stack buffers (normal & EH unwind paths).
+    if (WantIndexedMode && N > 0) {
+      Function *F = C.getFunction();
+      int64_t DestOff = 0;
+      Value *DestBase = GetPointerBaseWithConstantOffset(
+          C.getRawDest(), DestOff, M.getDataLayout());
+      if (auto *AI = dyn_cast_or_null<AllocaInst>(DestBase);
+          AI && AI->isStaticAlloca() && AI->getParent() == &F->getEntryBlock() &&
+          AI->getAddressSpace() == 0 && DestOff >= 0 &&
+          F->getMemoryEffects() == MemoryEffects::unknown() &&
+          !F->hasFnAttribute(Attribute::Speculatable) &&
+          !F->hasFnAttribute(Attribute::Naked) &&
+          !F->hasFnAttribute(Attribute::ReturnsTwice) &&
+          !F->hasFnAttribute(Attribute::Convergent)) {
+        auto AllocSz = AI->getAllocationSize(M.getDataLayout());
+        bool HasMustTail = false;
+        bool HasInvoke = false;
+        for (const BasicBlock &BB : *F) {
+          for (const Instruction &Inst : BB) {
+            if (const auto *CB = dyn_cast<CallBase>(&Inst)) {
+              if (CB->isMustTailCall())
+                HasMustTail = true;
+              if (isa<InvokeInst>(CB))
+                HasInvoke = true;
+            }
+          }
+        }
+        if (AllocSz && !AllocSz->isScalable() &&
+            AllocSz->getFixedValue() >= static_cast<uint64_t>(DestOff) + N &&
+            !HasMustTail) {
+          // Prefer `llvm.lifetime.end` hooks on `AI` (automatically cover both
+          // normal and EH cleanup paths); otherwise fall back to `ret`/`resume`
+          // exits (fail-closed if Windows MSVC EH has invokes without lifetime.end).
+          SmallVector<Instruction *, 4> LifetimeEnds;
+          bool LifetimeTooMany = false;
+          SmallVector<const Value *, 8> Work{AI};
+          SmallPtrSet<const Value *, 16> Seen{AI};
+          while (!Work.empty() && !LifetimeTooMany) {
+            const Value *V = Work.pop_back_val();
+            for (const User *U : V->users()) {
+              if (const auto *II = dyn_cast<IntrinsicInst>(U)) {
+                if (II->getIntrinsicID() == Intrinsic::lifetime_end) {
+                  if (LifetimeEnds.size() >= 4) {
+                    LifetimeTooMany = true;
+                    break;
+                  }
+                  LifetimeEnds.push_back(const_cast<IntrinsicInst *>(II));
+                }
+              } else if (isa<BitCastInst>(U) || isa<GetElementPtrInst>(U)) {
+                if (Seen.insert(U).second)
+                  Work.push_back(U);
+              }
+            }
+          }
+          SmallVector<Instruction *, 4> WipePts;
+          if (!LifetimeTooMany && !LifetimeEnds.empty()) {
+            WipePts = std::move(LifetimeEnds);
+          } else if (LifetimeEnds.empty() &&
+                     !(functionHasWindowsEhPads(*F) && HasInvoke)) {
+            bool ExitsOk = true;
+            for (BasicBlock &BB : *F) {
+              Instruction *T = BB.getTerminator();
+              if (isa<ReturnInst, ResumeInst>(T)) {
+                if (WipePts.size() >= 4) {
+                  ExitsOk = false;
+                  break;
+                }
+                WipePts.push_back(T);
+              }
+            }
+            if (!ExitsOk)
+              WipePts.clear();
+          }
+          if (!WipePts.empty()) {
+            uint64_t PerSite = DestOff != 0 ? 2u : 1u;
+            uint64_t WipeCharge = PerSite * WipePts.size();
+            if (FunctionUsed.lookup(F) + PendingGrowth[F] + Charge + WipeCharge <=
+                    FunctionGrowth &&
+                Used[5] + Growth + Charge + WipeCharge <= ModuleGrowth) {
+              Site.EphemeralAlloca = AI;
+              Site.EphemeralOffset = DestOff;
+              Site.WipeBefore = std::move(WipePts);
+              Charge += WipeCharge;
+            }
+          }
+        }
+      }
+    }
+    Copies.push_back(std::move(Site));
     PendingGrowth[C.getFunction()] += Charge;
     Growth += Charge;
     return 0;
@@ -2608,6 +2709,7 @@ struct Policy {
     GroupSelects.clear();
     TopoSelects.clear();
     Bytes = Growth = 0;
+    WantIndexedMode = WantIndexed;
     UseIndexed = false;
     IndexedByteBacked = false;
     UseSelectGroup = false;
@@ -2782,6 +2884,7 @@ struct Policy {
         Loads.empty() && !Copies.empty() && M.getDataLayout().isLittleEndian();
     uint64_t Mask = uint64_t(Key) * UINT64_C(0x0101010101010101);
     int64_t Instructions = 0;
+    int64_t EphemeralZeroized = 0;
     for (LoadInst *L : Loads) {
       IRBuilder<> B(L);
       auto *Cipher = cast<LoadInst>(L->clone());
@@ -2840,6 +2943,29 @@ struct Policy {
           Offset += Width;
         }
       }
+      if (Site.EphemeralAlloca && !Site.WipeBefore.empty()) {
+        for (Instruction *InsertBefore : Site.WipeBefore) {
+          IRBuilder<NoFolder> WB(InsertBefore);
+          WB.SetCurrentDebugLocation(InsertBefore->getDebugLoc());
+          Value *WipePtr = Site.EphemeralAlloca;
+          if (Site.EphemeralOffset != 0) {
+            auto *WIdx = ConstantInt::get(
+                M.getDataLayout().getIndexType(WipePtr->getType()),
+                Site.EphemeralOffset);
+            WipePtr = WB.CreateGEP(WB.getInt8Ty(), WipePtr, WIdx,
+                                   "array.ephemeral.ptr");
+            cast<Instruction>(WipePtr)->setMetadata(Marker, Generated);
+            ++Instructions;
+          }
+          auto *WipeCall = WB.CreateMemSetInline(
+              WipePtr, Align(1), WB.getInt8(0),
+              ConstantInt::get(WB.getInt64Ty(), Site.Length),
+              /*IsVolatile=*/true);
+          WipeCall->setMetadata(Marker, Generated);
+          ++Instructions;
+        }
+        ++EphemeralZeroized;
+      }
       Call->eraseFromParent();
       --Instructions;
     }
@@ -2869,6 +2995,7 @@ struct Policy {
     Added[1] = Loads.size();
     Added[2] = Copies.size();
     Added[3] = Instructions;
+    Added[4] = EphemeralZeroized;
     Global = nullptr;
     return true;
   }
@@ -3330,6 +3457,7 @@ struct Policy {
     Added[1] = Loads.size();
     Added[2] = Copies.size();
     Added[3] = Instructions;
+    Added[4] = 0;
     Global = nullptr;
     UseIndexed = false;
     IndexedByteBacked = false;
@@ -3979,6 +4107,7 @@ struct Policy {
     Added[1] = Loads.size();
     Added[2] = 0;
     Added[3] = Instructions;
+    Added[4] = 0;
     Global = nullptr;
     UseIndexed = false;
     IndexedByteBacked = false;

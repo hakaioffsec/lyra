@@ -4291,7 +4291,19 @@ struct Plan {
         [&](const SmallVectorImpl<Instruction *> &Cluster,
             const Instruction *Root) -> bool {
       bool HasCmp = false;
+      bool HasWidthCast = false;
+      unsigned MinW = 128u;
+      unsigned MaxW = 0u;
       for (const Instruction *Inst : Cluster) {
+        if (auto *IT = dyn_cast<IntegerType>(Inst->getType())) {
+          unsigned W = IT->getBitWidth();
+          if (W >= 8u) {
+            MinW = std::min(MinW, W);
+            MaxW = std::max(MaxW, W);
+          }
+        }
+        if (isa<TruncInst, ZExtInst, SExtInst>(Inst))
+          HasWidthCast = true;
         if (const auto *Cmp = dyn_cast<ICmpInst>(Inst)) {
           HasCmp = true;
           ICmpInst::Predicate Pred = Cmp->getPredicate();
@@ -4301,6 +4313,8 @@ struct Plan {
             return true;
         }
       }
+      if (HasWidthCast && MinW < MaxW)
+        return true;
       if (HasCmp) {
         for (const User *Usr : Root->users())
           if (isa<ReturnInst, CondBrInst>(Usr))
@@ -4568,27 +4582,83 @@ struct Plan {
               LoopBlocks.contains(Inst->getParent()))
             Desc.Ops[I].InLoop = true;
         }
+        // Tier 93: Mixed-width SuperDag dual-width MBA diversification (breaks
+        // GAMBA's mixed-width simplification cliff in TraceLift). If a DAG
+        // contains width transitions (`trunc`/`zext`/`sext`) and diversifiable
+        // binary ops at distinct widths, diversify one narrow + one wide op.
+        bool DagHasWidthCast = false;
+        for (const DagOp &Op : Desc.Ops)
+          if (isa<TruncInst, ZExtInst, SExtInst>(Op.Inst))
+            DagHasWidthCast = true;
         SmallVector<size_t, 2> ChosenDiv;
         if (!DivCandidates.empty()) {
-          // Diversifying the output-facing binary op per SuperDag preserves
-          // nonlinear masked coverage on every DAG handler while avoiding
-          // redundant double quadratic/cubic MBA expansion inside multi-op DAGs.
-          ChosenDiv.push_back(DivCandidates.back());
+          size_t LastIdx = DivCandidates.back();
+          ChosenDiv.push_back(LastIdx);
+          if (EnableThreadedDispatch && DagHasWidthCast &&
+              DivCandidates.size() >= 2) {
+            unsigned LastW = cast<IntegerType>(Desc.Ops[LastIdx].Inst->getType())
+                                 ->getBitWidth();
+            for (size_t CandIdx : DivCandidates) {
+              unsigned CW =
+                  cast<IntegerType>(Desc.Ops[CandIdx].Inst->getType())
+                      ->getBitWidth();
+              if (CW != LastW) {
+                ChosenDiv.push_back(CandIdx);
+                break;
+              }
+            }
+          }
         }
         for (size_t Idx : ChosenDiv)
           Desc.Ops[Idx].Diversify = true;
 
-        auto FindMatchingHandler = [&]() -> unsigned {
-          for (unsigned H = 0; H != Handlers.size(); ++H) {
-            if (Handlers[H].K == DagKind && Handlers[H].InLoop == InLoopBB &&
-                Handlers[H].InHotLoop == InHotLoopBB &&
-                sameSuperDag(Handlers[H].Dag, Desc, FoldConstICmp))
-              return H;
+        auto FindMatchingHandlers = [&]() -> SmallVector<unsigned, 2> {
+          SmallVector<unsigned, 2> Matches;
+          for (unsigned HI = 0; HI != Handlers.size(); ++HI) {
+            if (Handlers[HI].K == DagKind && Handlers[HI].InLoop == InLoopBB &&
+                Handlers[HI].InHotLoop == InHotLoopBB &&
+                sameSuperDag(Handlers[HI].Dag, Desc, FoldConstICmp))
+              Matches.push_back(HI);
           }
-          return static_cast<unsigned>(Handlers.size());
+          return Matches;
         };
-        unsigned H = FindMatchingHandler();
-        if (H == Handlers.size()) {
+        SmallVector<unsigned, 2> Matches = FindMatchingHandlers();
+        unsigned H = Matches.empty() ? static_cast<unsigned>(Handlers.size())
+                                     : Matches[0];
+        // Tier 93: Bounded one-to-many polymorphic SuperDag handler splitting
+        // (up to 2 distinct algebraic variants per repeated shape under
+        // --vm-threaded-dispatch while staying inside the <=22 inline-VReg cap).
+        if (Matches.size() == 1 && EnableThreadedDispatch &&
+            EnableHandlerDiversify && !ChosenDiv.empty() &&
+            Handlers.size() < 22 && SuperDagHandlerCount < MaxSuperDagHandlers &&
+            DiversifiedOps + ChosenDiv.size() <= maxDiversifiedOps() &&
+            (!DagHasIntegrity ||
+             IntegrityCheckHandlers < MaxIntegrityCheckHandlers)) {
+          Handler NewH{};
+          NewH.K = DagKind;
+          NewH.Source = Root;
+          NewH.Ty = Root->getType();
+          NewH.DiversifyFirst = true;
+          NewH.Variant = 1;
+          NewH.PrimaryHandler = Matches[0];
+          NewH.CheckIntegrity = DagHasIntegrity;
+          NewH.InLoop = InLoopBB;
+          NewH.InHotLoop = InHotLoopBB;
+          NewH.Dag = std::move(Desc);
+          H = static_cast<unsigned>(Handlers.size());
+          Handlers.push_back(std::move(NewH));
+          ++SuperDagHandlerCount;
+          ++SuperinstructionHandlers;
+          if (DagHasIntegrity)
+            ++IntegrityCheckHandlers;
+          DiversifiedOps += static_cast<unsigned>(ChosenDiv.size());
+          ++DiversifiedHandlers;
+          ++DiversifiedVariants;
+        } else if (Matches.size() >= 2) {
+          unsigned &Cursor = VariantCursor[Matches[0]];
+          H = Matches[Cursor % Matches.size()];
+          ++Cursor;
+        } else if (H == Handlers.size()) {
           if (SuperDagHandlerCount >= MaxSuperDagHandlers)
             continue;
           if (DagHasIntegrity &&
@@ -4596,7 +4666,9 @@ struct Plan {
             for (DagOp &Op : Desc.Ops)
               Op.CheckIntegrity = false;
             DagHasIntegrity = false;
-            H = FindMatchingHandler();
+            Matches = FindMatchingHandlers();
+            H = Matches.empty() ? static_cast<unsigned>(Handlers.size())
+                                : Matches[0];
           }
           unsigned OpsNeeded = static_cast<unsigned>(ChosenDiv.size());
           if (H == Handlers.size() && OpsNeeded > 0 &&
@@ -4607,7 +4679,9 @@ struct Plan {
             for (size_t K = Allow; K < ChosenDiv.size(); ++K)
               Desc.Ops[ChosenDiv[K]].Diversify = false;
             OpsNeeded = Allow < OpsNeeded ? Allow : OpsNeeded;
-            H = FindMatchingHandler();
+            Matches = FindMatchingHandlers();
+            H = Matches.empty() ? static_cast<unsigned>(Handlers.size())
+                                : Matches[0];
           }
           if (H == Handlers.size()) {
             Handler NewH{};
@@ -4762,7 +4836,8 @@ struct Plan {
           OpInHotLoop =
               EnableOpaqueDispatch && HotLoopBlocks.contains(I.getParent());
         }
-        auto FindSuperMatch = [&]() -> unsigned {
+        auto FindSuperMatches = [&]() -> SmallVector<unsigned, 2> {
+          SmallVector<unsigned, 2> Matches;
           for (unsigned E = 0; E != Handlers.size(); ++E) {
             const Handler &Old = Handlers[E];
             if (Old.K == K && Old.Forward == Forward &&
@@ -4774,12 +4849,48 @@ struct Plan {
                 sameOperation(*Old.Source, I, FoldConstICmp) &&
                 ((K == Kind::SuperBranch && EnableOpaqueDispatch) ||
                  sameOperation(*Old.Second, *Second, FoldConstICmp)))
-              return E;
+              Matches.push_back(E);
           }
-          return static_cast<unsigned>(Handlers.size());
+          return Matches;
         };
-        unsigned H = FindSuperMatch();
-        if (H == Handlers.size()) {
+        auto FindSuperMatch = [&]() -> unsigned {
+          auto M = FindSuperMatches();
+          return M.empty() ? static_cast<unsigned>(Handlers.size()) : M[0];
+        };
+        SmallVector<unsigned, 2> SuperMatches = FindSuperMatches();
+        unsigned H = SuperMatches.empty()
+                         ? static_cast<unsigned>(Handlers.size())
+                         : SuperMatches[0];
+        unsigned SuperOpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
+        if (K == Kind::SuperBinary && SuperMatches.size() == 1 &&
+            EnableThreadedDispatch && EnableHandlerDiversify &&
+            SuperOpsNeeded > 0 && Handlers.size() < 22 &&
+            SuperinstructionHandlers - SuperDagHandlerCount < MaxSuperHdl &&
+            DiversifiedOps + SuperOpsNeeded <= maxDiversifiedOps()) {
+          Handler NewH{};
+          NewH.K = K;
+          NewH.Source = &I;
+          NewH.Second = Second;
+          NewH.Forward = Forward;
+          NewH.DiversifyFirst = DivFirst;
+          NewH.DiversifySecond = DivSecond;
+          NewH.Variant = 1;
+          NewH.PrimaryHandler = SuperMatches[0];
+          NewH.CubicICmp = CubicCmp;
+          NewH.CheckIntegrity = CheckInt;
+          NewH.InLoop = OpInLoop;
+          NewH.InHotLoop = OpInHotLoop;
+          H = static_cast<unsigned>(Handlers.size());
+          Handlers.push_back(std::move(NewH));
+          ++SuperinstructionHandlers;
+          DiversifiedOps += SuperOpsNeeded;
+          ++DiversifiedHandlers;
+          ++DiversifiedVariants;
+        } else if (SuperMatches.size() >= 2) {
+          unsigned &Cursor = VariantCursor[SuperMatches[0]];
+          H = SuperMatches[Cursor % SuperMatches.size()];
+          ++Cursor;
+        } else if (H == Handlers.size()) {
           if (SuperinstructionHandlers - SuperDagHandlerCount >= MaxSuperHdl)
             continue;
           if (CheckInt && IntegrityCheckHandlers >= MaxIntegrityCheckHandlers) {
@@ -11752,21 +11863,53 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {B.CreateAShr(X.A, Amt, "vm.mashr.v"),
               B.CreateAShr(X.B, Amt, "vm.mashr.m"), false};
     }
-    case Instruction::Trunc:
-      return {B.CreateTrunc(Ops[0].A, DstTy, "vm.mtrunc.a"),
-              B.CreateTrunc(Ops[0].B, DstTy, "vm.mtrunc.b"), Ops[0].IsAdd};
+    case Instruction::Trunc: {
+      Value *TA = B.CreateTrunc(Ops[0].A, DstTy, "vm.mtrunc.a");
+      Value *TB = B.CreateTrunc(Ops[0].B, DstTy, "vm.mtrunc.b");
+      if (UseThreadedDispatch && CanBarrier &&
+          cast<IntegerType>(DstTy)->getBitWidth() >= 2) {
+        // Tier 93: Re-mask across width truncation via a pure tied-register
+        // barrier so GAMBA/mixed-width simplifiers cannot cancel masks across
+        // width boundaries.
+        Value *M = NextDynMask(MaskState, DstTy);
+        Value *BarA = MaskBarrier(TA, "vm.mtrunc.bar");
+        if (Ops[0].IsAdd)
+          return {B.CreateAdd(BarA, M, "vm.mtrunc.ra"),
+                  B.CreateSub(TB, M, "vm.mtrunc.rb"), true};
+        return {B.CreateXor(BarA, M, "vm.mtrunc.ra"),
+                B.CreateXor(TB, M, "vm.mtrunc.rb"), false};
+      }
+      return {TA, TB, Ops[0].IsAdd};
+    }
     case Instruction::Freeze:
       return {B.CreateFreeze(Ops[0].A, "vm.mfrz.a"),
               B.CreateFreeze(Ops[0].B, "vm.mfrz.b"), Ops[0].IsAdd};
     case Instruction::ZExt: {
       MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
-      return {B.CreateZExt(X.A, DstTy, "vm.mzext.v"),
-              B.CreateZExt(X.B, DstTy, "vm.mzext.m"), false};
+      Value *ZA = B.CreateZExt(X.A, DstTy, "vm.mzext.v");
+      Value *ZB = B.CreateZExt(X.B, DstTy, "vm.mzext.m");
+      if (UseThreadedDispatch && CanBarrier) {
+        // Tier 93: Mask all zero-extended upper bits [SrcW..DstW) with live
+        // dynamic full-width mask `M` across MaskBarrier so upper bits never
+        // leak plaintext zero patterns to GAMBA/bit-taint analyzers.
+        Value *M = NextDynMask(MaskState, DstTy);
+        return {B.CreateXor(MaskBarrier(ZA, "vm.mzext.bar"), M, "vm.mzext.ra"),
+                B.CreateXor(ZB, M, "vm.mzext.rb"), false};
+      }
+      return {ZA, ZB, false};
     }
     case Instruction::SExt: {
       MaskedVal X = EnsureBool(Ops[0], MaskState, CompactLoop);
-      return {B.CreateSExt(X.A, DstTy, "vm.msext.v"),
-              B.CreateSExt(X.B, DstTy, "vm.msext.m"), false};
+      Value *SA = B.CreateSExt(X.A, DstTy, "vm.msext.v");
+      Value *SB = B.CreateSExt(X.B, DstTy, "vm.msext.m");
+      if (UseThreadedDispatch && CanBarrier) {
+        // Tier 93: Mask all sign-extended upper bits [SrcW..DstW) with live
+        // dynamic full-width mask `M` across MaskBarrier.
+        Value *M = NextDynMask(MaskState, DstTy);
+        return {B.CreateXor(MaskBarrier(SA, "vm.msext.bar"), M, "vm.msext.ra"),
+                B.CreateXor(SB, M, "vm.msext.rb"), false};
+      }
+      return {SA, SB, false};
     }
     case Instruction::ICmp: {
       auto *Cmp = cast<ICmpInst>(Inst);
@@ -12387,12 +12530,109 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(ExitBB);
     }
   }
+  // Tier 94: Bounded cold-entry implicit-flow anti-taint nibble propagation
+  // (Tigress AntiTaintAnalysis). Reconstructs the low 4 bits of the first
+  // `noundef` scalar integer argument via two 4-way private `indirectbr`
+  // crumb-dispatch tables whose arms carry zero data-flow use of the argument
+  // (combining only nonlinear `RegSalt` + blinded constants). Pure SSA PHIs +
+  // immutable `.rodata` tables: 100% `memory(none)` / Itanium / MSVC EH safe,
+  // zero loop cost, and breaks straight-line data-flow VTIL generalization.
+  bool EmittedImplicitFlowArg = false;
+  auto EmitImplicitNibbleProp = [&](Value *ArgV) -> Value * {
+    auto *ITy = cast<IntegerType>(ArgV->getType());
+    unsigned AW = ITy->getBitWidth();
+    uint64_t WMask = AW == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << AW) - 1);
+    Type *PtrTy = PointerType::get(C, 0);
+    Type *IfIdxTy = M.getDataLayout().getIndexType(PtrTy);
+    Value *SaltTy = TruncOrSame(RegSaltVal, ITy, "vm.if.salt");
+    auto PropCrumb = [&](unsigned ShiftBits) -> Value * {
+      uint64_t OddM = (nextRandom(ThreadSeed) | UINT64_C(1)) & WMask;
+      if (OddM == 1u)
+        OddM = 3u & WMask;
+      uint64_t BaseSalt = (nextRandom(ThreadSeed) | UINT64_C(1)) & WMask;
+      unsigned ShR = AW >= 16 ? (5u + static_cast<unsigned>(nextRandom(ThreadSeed) % (AW - 7u))) : 3u;
+      Value *Shifted = ShiftBits == 0u
+                           ? ArgV
+                           : B.CreateLShr(ArgV, ConstantInt::get(ITy, ShiftBits),
+                                          "vm.if.sh");
+      Value *Crumb = B.CreateAnd(Shifted, ConstantInt::get(ITy, 3u), "vm.if.c");
+      Value *CrumbIdx =
+          B.CreateZExtOrTrunc(Crumb, IfIdxTy, "vm.if.idx");
+      BasicBlock *JoinBB = BasicBlock::Create(C, "vm.if.join", &T);
+      SmallVector<BasicBlock *, 4> ArmBBs;
+      SmallVector<Constant *, 4> ArmAddrs;
+      for (unsigned J = 0; J != 4u; ++J) {
+        BasicBlock *Arm = BasicBlock::Create(C, "vm.if.arm", &T);
+        ArmBBs.push_back(Arm);
+        ArmAddrs.push_back(BlockAddress::get(&T, Arm));
+      }
+      ArrayType *TblTy = ArrayType::get(PtrTy, 4u);
+      auto *IfTbl = new GlobalVariable(
+          M, TblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+          ConstantArray::get(TblTy, ArmAddrs),
+          P.Name + ".lyra.vm.if." + std::to_string(ShiftBits));
+      IfTbl->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+      IfTbl->setAlignment(M.getDataLayout().getPointerABIAlignment(0));
+      Out.ExtraGlobals.push_back(IfTbl);
+      Value *AddrPtr = B.CreateInBoundsGEP(
+          TblTy, IfTbl, {ConstantInt::get(IfIdxTy, 0), CrumbIdx}, "vm.if.ap");
+      Value *Target = B.CreateLoad(PtrTy, AddrPtr, "vm.if.tgt");
+      IndirectBrInst *IB = B.CreateIndirectBr(Target, 4u);
+      for (BasicBlock *Arm : ArmBBs)
+        IB->addDestination(Arm);
+      PHINode *Phi = nullptr;
+      {
+        IRBuilder<> JB(JoinBB);
+        Phi = JB.CreatePHI(ITy, 4u, "vm.if.phi");
+      }
+      for (unsigned J = 0; J != 4u; ++J) {
+        B.SetInsertPoint(ArmBBs[J]);
+        Value *Xr = B.CreateXor(
+            SaltTy, B.CreateLShr(SaltTy, ConstantInt::get(ITy, ShR), "vm.if.sr"),
+            "vm.if.xr");
+        Value *Nl = B.CreateMul(Xr, ConstantInt::get(ITy, OddM), "vm.if.nl");
+        uint64_t ArmConst = (BaseSalt ^ (static_cast<uint64_t>(J) << ShiftBits)) & WMask;
+        Value *CVal = emitBlindedInt(B, ITy, ArmConst, ThreadSeed, "vm.if.op",
+                                     "vm.if.cval");
+        Value *ArmOut = B.CreateXor(Nl, CVal, "vm.if.out");
+        Phi->addIncoming(ArmOut, ArmBBs[J]);
+        B.CreateBr(JoinBB);
+      }
+      B.SetInsertPoint(JoinBB);
+      Value *XrJ = B.CreateXor(
+          SaltTy, B.CreateLShr(SaltTy, ConstantInt::get(ITy, ShR), "vm.if.jsr"),
+          "vm.if.jxr");
+      Value *NlJ = B.CreateMul(XrJ, ConstantInt::get(ITy, OddM), "vm.if.jnl");
+      Value *UnmBase = emitBlindedInt(B, ITy, BaseSalt, ThreadSeed, "vm.if.uop",
+                                      "vm.if.ubase");
+      Value *Unm = MaskBarrier(B.CreateXor(NlJ, UnmBase, "vm.if.unm"),
+                               "vm.if.ubar");
+      return B.CreateXor(Phi, Unm, "vm.if.crumb");
+    };
+    Value *LoC = PropCrumb(0u);
+    Value *HiC = PropCrumb(2u);
+    Value *ImpNib = B.CreateOr(LoC, HiC, "vm.if.nib");
+    Value *HiBits =
+        B.CreateAnd(ArgV, ConstantInt::get(ITy, (~UINT64_C(0xF)) & WMask),
+                    "vm.if.hi");
+    return B.CreateOr(HiBits, ImpNib, "vm.if.arg");
+  };
   for (Argument &A : F.args())
     if (!safeFlatAggregateType(A.getType(), P.EnableOpaqueDispatch) &&
-        !(P.EnableOpaqueDispatch && A.getType()->isIntegerTy(128)))
-      Initialize(&A, T.getArg(A.getArgNo()),
-                 /*TableSplitArg=*/F.hasParamAttribute(A.getArgNo(),
-                                                       Attribute::NoUndef));
+        !(P.EnableOpaqueDispatch && A.getType()->isIntegerTy(128))) {
+      bool IsNoUndef = F.hasParamAttribute(A.getArgNo(), Attribute::NoUndef);
+      Value *ArgIn = T.getArg(A.getArgNo());
+      if (!EmittedImplicitFlowArg && UseThreadedDispatch && UseRegMask &&
+          CanBarrier && InlineAllVRegAccess && IsNoUndef &&
+          A.getType()->isIntegerTy()) {
+        unsigned AW = cast<IntegerType>(A.getType())->getBitWidth();
+        if (AW >= 8 && AW <= 64) {
+          ArgIn = EmitImplicitNibbleProp(ArgIn);
+          EmittedImplicitFlowArg = true;
+        }
+      }
+      Initialize(&A, ArgIn, /*TableSplitArg=*/IsNoUndef);
+    }
   for (ExtractValueInst *AE : P.ArgExtracts) {
     auto *Arg = cast<Argument>(AE->getAggregateOperand());
     Value *Field = B.CreateExtractValue(T.getArg(Arg->getArgNo()),
@@ -13667,11 +13907,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               IsTermBranchCmp
                   ? &BranchDarkProof
                   : (isa<ICmpInst>(Op.Inst) ? &IntDarkProofs[Idx] : nullptr);
+          const std::array<int64_t, 16> *DagAvoid =
+              (Op.Diversify && H.Variant > 0 && HasCoeffs[H.PrimaryHandler])
+                  ? &HandlerCoeffs[H.PrimaryHandler]
+                  : nullptr;
+          std::array<int64_t, 16> *DagOutC =
+              (Op.Diversify && !HasCoeffs[HIdx]) ? &HandlerCoeffs[HIdx]
+                                                 : nullptr;
           IntVals.push_back(EmitMaskedInst(
               Op.Inst, OpArgs, Op.Diversify, Op.CubicICmp, MaskState, DivSeed,
-              nullptr, nullptr, Op.CheckIntegrity, &DagTagDelta32, OpCompact,
+              DagAvoid, DagOutC, Op.CheckIntegrity, &DagTagDelta32, OpCompact,
               EmitDarkOut, CondDarkPtr, CondCmpPtr, CondCmpArgRef,
               &DagFlipCorrupt64));
+          if (DagOutC)
+            HasCoeffs[HIdx] = true;
         }
         if (H.K == Kind::SuperDagBranch) {
           Value *Cond = UnmaskShare(IntVals.back());

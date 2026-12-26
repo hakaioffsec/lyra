@@ -1772,6 +1772,7 @@ def parse_opt_ir_metrics_and_z3(
     secrets: list[int],
     solve_timeout_ms: int = 3000,
     run_z3: bool = True,
+    alt_eval_pairs: list[tuple[list[int], int]] | None = None,
 ) -> dict[str, Any]:
     """Parse straight-line post-`opt -O3` LLVM IR, verify concrete parity, scan secrets, and run Z3."""
     # Extract body lines inside define ... { ... }
@@ -1790,6 +1791,7 @@ def parse_opt_ir_metrics_and_z3(
             body.append(s)
 
     post_opt_insns = len(body)
+    mixed_width_cast_ops = 0
 
     # Parse any embedded immutable .rodata lookup tables emitted by Mode B lifting
     ro_tables: dict[str, bytes] = {}
@@ -1940,6 +1942,7 @@ def parse_opt_ir_metrics_and_z3(
 
         m = CAST_RE.match(ln)
         if m:
+            mixed_width_cast_ops += 1
             dst, op, sws, src_tok, dws = m.groups()
             sw, dw = int(sws), int(dws)
             sz, sc = get_bv(src_tok, sw)
@@ -2126,7 +2129,28 @@ def parse_opt_ir_metrics_and_z3(
     z3_status = "skipped"
     z3_ms = 0.0
     lifted_simba_4pt: str | None = None
+    lifted_generalizes: bool | None = None
     if run_z3 and opt_parity_ok and ret_expr is not None:
+        # Section 13 (Tier 94): Cross-input generalization test — evaluate the
+        # single-trace lifted Z3 expression on alternate inputs and check
+        # whether it agrees with the real binary's outputs. Implicit-flow
+        # propagation breaks single-trace generalization even on branchless code.
+        if alt_eval_pairs:
+            gen_ok = True
+            for alt_a, expected_alt_r in alt_eval_pairs:
+                try:
+                    subs = [
+                        (z3_args[i], z3.BitVecVal(alt_a[i] & MASK64, 64))
+                        for i in range(min(len(z3_args), len(alt_a)))
+                    ]
+                    val = z3.simplify(z3.substitute(ret_expr, subs))
+                    if not isinstance(val, z3.BitVecNumRef) or (val.as_long() & MASK64) != (expected_alt_r & MASK64):
+                        gen_ok = False
+                        break
+                except Exception:
+                    gen_ok = False
+                    break
+            lifted_generalizes = gen_ok
         # Section 15: 4-point (0 / -1) SiMBA linear-MBA recovery probe on the lifted whole-function expression
         if len(z3_args) in (1, 2):
             try:
@@ -2169,12 +2193,14 @@ def parse_opt_ir_metrics_and_z3(
 
     return {
         "post_vtil_opt_insns": post_opt_insns,
+        "mixed_width_cast_ops": mixed_width_cast_ops,
         "unparsed_opt_insns": unparsed,
         "opt_semantic_parity": opt_parity_ok,
         "exposed_secrets": exposed_secrets,
         "exposed_secret_count": len(exposed_secrets),
         "lifted_simba_4pt_recovered": lifted_simba_4pt is not None,
         "lifted_simba_4pt_kind": lifted_simba_4pt,
+        "lifted_generalizes_to_alt_inputs": lifted_generalizes,
         "z3_ast_nodes": z3_nodes,
         "z3_solve_status": z3_status,
         "z3_solve_ms": round(z3_ms, 2),
@@ -2762,12 +2788,21 @@ def evaluate_profile(
             raise RuntimeError(f"opt -O3 failed on {profile_name}/{tname}:\n{oproc.stderr}")
         ll_opt = ll_opt_path.read_text(encoding="utf-8")
 
+        alt_eval_pairs: list[tuple[list[int], int]] = []
+        for ai, a_args in enumerate(spec.get("alt_args", [])):
+            if plain_oracles is not None and ai < len(plain_oracles[tname].get("alt_rets", [])):
+                alt_eval_pairs.append((a_args, plain_oracles[tname]["alt_rets"][ai]))
+            else:
+                atr0 = execute_and_trace(elf, fn_addr, a_args)
+                if not atr0["trapped"]:
+                    alt_eval_pairs.append((a_args, atr0["ret"]))
         opt_z3 = parse_opt_ir_metrics_and_z3(
             ll_opt,
             spec["args"],
             tr["ret"],
             spec["secrets"],
             solve_timeout_ms=solve_timeout_ms,
+            alt_eval_pairs=alt_eval_pairs,
         )
 
         # Attack 3: Backward Taint Slicing + Section 15 Forward∩Backward Input Slice
@@ -2920,8 +2955,10 @@ def evaluate_profile(
             "opt_semantic_parity": opt_z3["opt_semantic_parity"],
             "exposed_secret_count": opt_z3["exposed_secret_count"],
             "exposed_secrets": opt_z3["exposed_secrets"],
+            "mixed_width_cast_ops": opt_z3["mixed_width_cast_ops"],
             "lifted_simba_4pt_recovered": opt_z3["lifted_simba_4pt_recovered"],
             "lifted_simba_4pt_kind": opt_z3["lifted_simba_4pt_kind"],
+            "lifted_generalizes_to_alt_inputs": opt_z3["lifted_generalizes_to_alt_inputs"],
             "taint_slice_trace_insns": len(slice_steps),
             "taint_slice_pct": taint_pct,
             "taint_slice_ssa_nodes": len(slice_nodes),
