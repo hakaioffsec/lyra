@@ -60,6 +60,89 @@ struct EncryptedString<'ctx> {
     field_idx: Option<u32>,
     /// True when the global is an explicitly selected wide i16/i32 array.
     is_wide: bool,
+    /// Polymorphic decoder cluster index (`0..=3`).
+    cluster: u8,
+}
+
+#[derive(Clone, Copy)]
+struct PolyClusterSpec {
+    sched_mul: u32,
+    len_key: u32,
+    odd_mul: u8,
+    odd_inv: u8,
+    family: u8,
+    reverse: bool,
+    dec_perm: [usize; 4],
+    lazy_perm: [usize; 5],
+}
+
+const CTOR_DEC_PERMS: [[usize; 4]; 4] = [
+    // Logical indices: 0=ptr, 1=enc_len, 2=seed, 3=step.
+    // None puts ptr in arg 0 (rdi) with enc_len in arg 1 (rsi).
+    [2, 3, 0, 1],
+    [3, 0, 2, 1],
+    [1, 3, 2, 0],
+    [2, 0, 1, 3],
+];
+
+const LAZY_DEC_PERMS: [[usize; 5]; 4] = [
+    // Logical indices: 0=state_ptr, 1=ptr, 2=enc_len, 3=seed, 4=step.
+    [3, 0, 4, 1, 2],
+    [4, 2, 0, 3, 1],
+    [2, 4, 1, 0, 3],
+    [3, 1, 0, 2, 4],
+];
+
+fn mod_inv_odd_u8(a: u8) -> u8 {
+    let mut x = 1u8;
+    for _ in 0..4 {
+        x = x.wrapping_mul(2u8.wrapping_sub(a.wrapping_mul(x)));
+    }
+    x
+}
+
+fn build_poly_cluster_specs(module: &Module<'_>) -> [PolyClusterSpec; 4] {
+    let mut crng = seed::for_pass(
+        "string_encryption_poly_clusters",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let base_family = crng.random::<u8>() & 3;
+    let mut specs = [PolyClusterSpec {
+        sched_mul: 1,
+        len_key: 1,
+        odd_mul: 1,
+        odd_inv: 1,
+        family: 0,
+        reverse: false,
+        dec_perm: CTOR_DEC_PERMS[0],
+        lazy_perm: LAZY_DEC_PERMS[0],
+    }; 4];
+    for (idx, spec) in specs.iter_mut().enumerate() {
+        let mut sm = crng.random::<u32>() | 1;
+        while sm == KEY_SCHEDULE_MUL || sm <= 0xFFFF {
+            sm = crng.random::<u32>() | 1;
+        }
+        let mut lk = crng.random::<u32>();
+        if lk == 0 {
+            lk = 0x5A3C_91E7 ^ (idx as u32 + 1);
+        }
+        let mut om = (crng.random::<u8>() | 1) & 0xFF;
+        if om == 1 {
+            om = 0x2B;
+        }
+        *spec = PolyClusterSpec {
+            sched_mul: sm,
+            len_key: lk,
+            odd_mul: om,
+            odd_inv: mod_inv_odd_u8(om),
+            family: (base_family + idx as u8) & 3,
+            reverse: (idx & 1) == 1,
+            dec_perm: CTOR_DEC_PERMS[idx],
+            lazy_perm: LAZY_DEC_PERMS[idx],
+        };
+    }
+    specs
 }
 
 const KEY_SCHEDULE_MUL: u32 = 0x9E37_79B1;
@@ -75,30 +158,61 @@ fn draw_key_schedule(rng: &mut impl Rng) -> (u32, u32) {
     (seed, step)
 }
 
-fn schedule_byte_masks(index: u32, seed: u32, step: u32) -> (u8, u8) {
+fn schedule_byte_masks_with_mul(index: u32, seed: u32, step: u32, sched_mul: u32) -> (u8, u8) {
     let state = seed.wrapping_add(index.wrapping_mul(step));
     let mixed = state ^ (state >> 7) ^ (state >> 15);
     let xor_mask = (mixed & 0xFF) as u8;
-    let add_mask = ((state.wrapping_mul(KEY_SCHEDULE_MUL) >> 11) & 0xFF) as u8;
+    let add_mask = ((state.wrapping_mul(sched_mul) >> 11) & 0xFF) as u8;
     (xor_mask, add_mask)
 }
 
+fn schedule_byte_masks(index: u32, seed: u32, step: u32) -> (u8, u8) {
+    schedule_byte_masks_with_mul(index, seed, step, KEY_SCHEDULE_MUL)
+}
+
+#[cfg(test)]
 fn encrypt_scheduled_byte(plain: u8, index: u32, seed: u32, step: u32) -> u8 {
     let (xor_mask, add_mask) = schedule_byte_masks(index, seed, step);
     plain.wrapping_add(add_mask) ^ xor_mask
 }
 
-fn decrypt_scheduled_byte(cipher: u8, index: u32, seed: u32, step: u32) -> u8 {
-    let (xor_mask, add_mask) = schedule_byte_masks(index, seed, step);
-    (cipher ^ xor_mask).wrapping_sub(add_mask)
+fn select_cluster(key_seed: u32, key_step: u32) -> u8 {
+    (((key_seed ^ key_step.rotate_left(7)) as usize) & 3) as u8
 }
 
-fn emit_schedule_masks<'ctx>(
+fn encrypt_cluster_byte(plain: u8, index: u32, seed: u32, step: u32, spec: &PolyClusterSpec) -> u8 {
+    let (xmask, amask) = schedule_byte_masks_with_mul(index, seed, step, spec.sched_mul);
+    encode_stack_byte_family(plain, xmask, amask, spec.odd_mul, spec.family)
+}
+
+fn decrypt_cluster_byte(
+    cipher: u8,
+    index: u32,
+    seed: u32,
+    step: u32,
+    spec: &PolyClusterSpec,
+) -> u8 {
+    let (xmask, amask) = schedule_byte_masks_with_mul(index, seed, step, spec.sched_mul);
+    match spec.family & 3 {
+        0 => cipher.wrapping_sub(amask).wrapping_mul(spec.odd_inv) ^ xmask,
+        1 => (cipher ^ xmask)
+            .wrapping_mul(spec.odd_inv)
+            .wrapping_sub(amask),
+        2 => (cipher.wrapping_sub(amask).wrapping_mul(spec.odd_inv) ^ xmask).rotate_right(3),
+        _ => {
+            let t = xmask.wrapping_mul(xmask.wrapping_mul(2).wrapping_add(1)) ^ amask;
+            cipher.wrapping_sub(xmask).wrapping_mul(spec.odd_inv) ^ t
+        }
+    }
+}
+
+fn emit_schedule_masks_with_mul<'ctx>(
     context: &'ctx Context,
     builder: &inkwell::builder::Builder<'ctx>,
     idx: inkwell::values::IntValue<'ctx>,
     seed: inkwell::values::IntValue<'ctx>,
     step: inkwell::values::IntValue<'ctx>,
+    sched_mul: u32,
 ) -> Result<(
     inkwell::values::IntValue<'ctx>,
     inkwell::values::IntValue<'ctx>,
@@ -129,7 +243,7 @@ fn emit_schedule_masks<'ctx>(
     let m2 = builder
         .build_int_mul(
             state,
-            i32_ty.const_int(u64::from(KEY_SCHEDULE_MUL), false),
+            i32_ty.const_int(u64::from(sched_mul), false),
             "ks_m2",
         )
         .context("key schedule mul2 failed")?;
@@ -142,21 +256,17 @@ fn emit_schedule_masks<'ctx>(
     Ok((xmask, amask))
 }
 
-fn emit_scheduled_decrypt_byte<'ctx>(
+fn emit_schedule_masks<'ctx>(
     context: &'ctx Context,
     builder: &inkwell::builder::Builder<'ctx>,
-    cipher_byte: inkwell::values::IntValue<'ctx>,
     idx: inkwell::values::IntValue<'ctx>,
     seed: inkwell::values::IntValue<'ctx>,
     step: inkwell::values::IntValue<'ctx>,
-) -> Result<inkwell::values::IntValue<'ctx>> {
-    let (xmask, amask) = emit_schedule_masks(context, builder, idx, seed, step)?;
-    let unx = builder
-        .build_xor(cipher_byte, xmask, "ks_unx")
-        .context("key schedule unxor failed")?;
-    builder
-        .build_int_sub(unx, amask, "ks_plain")
-        .context("key schedule unadd failed")
+) -> Result<(
+    inkwell::values::IntValue<'ctx>,
+    inkwell::values::IntValue<'ctx>,
+)> {
+    emit_schedule_masks_with_mul(context, builder, idx, seed, step, KEY_SCHEDULE_MUL)
 }
 
 const MAX_LAZY_STRINGS: usize = 32;
@@ -235,6 +345,7 @@ pub fn apply_with_mode<'ctx>(
         module.get_name().to_str().unwrap_or("module"),
         module.get_source_file_name().to_str().unwrap_or(""),
     );
+    let cluster_specs = build_poly_cluster_specs(module);
 
     for global in all_globals {
         if let Some(counts) = counts.as_mut() {
@@ -298,7 +409,7 @@ pub fn apply_with_mode<'ctx>(
             // C-style: the initializer IS a const byte array
             BasicValueEnum::ArrayValue(arr) => {
                 if let Some(candidate) = wide_plan.iter().find(|plan| plan.global == global) {
-                    let record = encrypt_wide_global(context, candidate, &mut rng);
+                    let record = encrypt_wide_global(context, candidate, &mut rng, &cluster_specs);
                     wide_bytes += record.len;
                     if candidate.element_bytes == 2 {
                         wide16_count += 1;
@@ -317,9 +428,15 @@ pub fn apply_with_mode<'ctx>(
                         if let Some(counts) = counts.as_mut() {
                             counts.eligible += 1;
                         }
-                        if let Some(rec) =
-                            encrypt_array_global(context, global, &arr, bytes, None, &mut rng)?
-                        {
+                        if let Some(rec) = encrypt_array_global(
+                            context,
+                            global,
+                            &arr,
+                            bytes,
+                            None,
+                            &mut rng,
+                            &cluster_specs,
+                        )? {
                             encrypted.push(rec);
                             array_count += 1;
                             if let Some(counts) = counts.as_mut() {
@@ -352,7 +469,8 @@ pub fn apply_with_mode<'ctx>(
                     continue;
                 }
                 let has_ptr_reloc = struct_contains_pointer_relocation(stru.as_value_ref());
-                let mut field_records: Vec<(u32, Vec<u8>, u32, u32, ArrayValue<'ctx>)> = Vec::new();
+                let mut field_records: Vec<(u32, Vec<u8>, u32, u32, u8, ArrayValue<'ctx>)> =
+                    Vec::new();
 
                 for i in 0..stru.count_fields() {
                     let Some(field) = stru.get_field_at_index(i) else {
@@ -369,12 +487,16 @@ pub fn apply_with_mode<'ctx>(
                     }
 
                     let (key_seed, key_step) = draw_key_schedule(&mut rng);
+                    let cluster = select_cluster(key_seed, key_step);
+                    let spec = &cluster_specs[cluster as usize];
                     let ciphertext: Vec<u8> = bytes
                         .iter()
                         .enumerate()
-                        .map(|(idx, &b)| encrypt_scheduled_byte(b, idx as u32, key_seed, key_step))
+                        .map(|(idx, &b)| {
+                            encrypt_cluster_byte(b, idx as u32, key_seed, key_step, spec)
+                        })
                         .collect();
-                    field_records.push((i, ciphertext, key_seed, key_step, arr));
+                    field_records.push((i, ciphertext, key_seed, key_step, cluster, arr));
                 }
 
                 if field_records.is_empty() {
@@ -387,7 +509,7 @@ pub fn apply_with_mode<'ctx>(
                 // Rebuild the struct initializer with ciphertext arrays in
                 // place of the plaintext array fields.
                 let mut new_fields: Vec<BasicValueEnum<'ctx>> = stru.get_fields().collect();
-                for (idx, ciphertext, _seed, _step, _arr) in &field_records {
+                for (idx, ciphertext, _seed, _step, _cluster, _arr) in &field_records {
                     let new_arr = context.const_string(ciphertext, false);
                     new_fields[*idx as usize] = BasicValueEnum::ArrayValue(new_arr);
                 }
@@ -401,7 +523,7 @@ pub fn apply_with_mode<'ctx>(
                 }
 
                 // Emit encryption records (no static key globals)
-                for (idx, _ciphertext, key_seed, key_step, arr) in field_records {
+                for (idx, _ciphertext, key_seed, key_step, cluster, arr) in field_records {
                     let len = arr.get_type().len() as u32;
                     encrypted.push(EncryptedString {
                         global,
@@ -410,6 +532,7 @@ pub fn apply_with_mode<'ctx>(
                         len,
                         field_idx: Some(idx),
                         is_wide: false,
+                        cluster,
                     });
                     struct_count += 1;
                 }
@@ -562,26 +685,78 @@ pub fn apply_with_mode<'ctx>(
             &masked_dec_name,
             stack_zero_fn,
             &stack_records,
+            &cluster_specs,
             &mut rng,
         )?;
     }
 
     if !lazy_records.is_empty() || !ctor_records.is_empty() {
-        // Shared decryptor: void decrypt(i8* ptr, i32 len, i8* key)
-        let dec_name = format!("__lyra_dec_strings_{:08x}__", rng.random::<u32>());
-        let decrypt_fn = build_decrypt_function(context, module, &dec_name)?;
+        // Emit 1..=4 polymorphic per-cluster decoders (distinct seeded
+        // multipliers, 4 algebraic cipher families, XOR-masked lengths, and
+        // permuted signatures) so no single decoder chokepoint or `(rdi=ptr,
+        // rsi=len)` register pair exists.
+        let dec_tag = rng.random::<u32>();
+        let mut used_dec = [false; 4];
+        let mut used_lazy = [false; 4];
+        for (rec, _) in &lazy_records {
+            used_dec[rec.cluster as usize] = true;
+            used_lazy[rec.cluster as usize] = true;
+        }
+        for rec in &ctor_records {
+            used_dec[rec.cluster as usize] = true;
+        }
+
+        let mut decrypt_fns: [Option<FunctionValue<'ctx>>; 4] = [None; 4];
+        for k in 0..4usize {
+            if !used_dec[k] {
+                continue;
+            }
+            let dec_name = if k == 0 {
+                format!("__lyra_dec_strings_{dec_tag:08x}__")
+            } else {
+                format!("__lyra_dec_strings_{dec_tag:08x}_{k}__")
+            };
+            let f = build_poly_decrypt_function(context, module, &dec_name, &cluster_specs[k])?;
+            if used_lazy[k] {
+                mark_runtime_helper(context, f);
+            }
+            decrypt_fns[k] = Some(f);
+        }
 
         if !lazy_records.is_empty() {
-            mark_runtime_helper(context, decrypt_fn);
-            let lazy_name = format!("__lyra_lazy_dec_{:08x}__", rng.random::<u32>());
-            let lazy_fn = build_lazy_decrypt_function(context, module, &lazy_name, decrypt_fn)?;
-            emit_lazy_calls(context, module, lazy_fn, &lazy_records)?;
+            let lazy_tag = rng.random::<u32>();
+            let mut lazy_fns: [Option<FunctionValue<'ctx>>; 4] = [None; 4];
+            for k in 0..4usize {
+                if !used_lazy[k] {
+                    continue;
+                }
+                let lazy_name = if k == 0 {
+                    format!("__lyra_lazy_dec_{lazy_tag:08x}__")
+                } else {
+                    format!("__lyra_lazy_dec_{lazy_tag:08x}_{k}__")
+                };
+                let dec_fn = decrypt_fns[k].expect("lazy cluster decoder must exist");
+                lazy_fns[k] = Some(build_lazy_decrypt_function(
+                    context,
+                    module,
+                    &lazy_name,
+                    dec_fn,
+                    &cluster_specs[k],
+                )?);
+            }
+            emit_lazy_calls(context, module, &lazy_fns, &cluster_specs, &lazy_records)?;
         }
 
         if !ctor_records.is_empty() {
-            // Stub: void lyra_decrypt_strings_stub() that calls decrypt(...) for each
             let stub_name = format!("lyra_decrypt_strings_stub_{:08x}", rng.random::<u32>());
-            let stub_fn = build_ctor_stub(context, module, &stub_name, decrypt_fn, &ctor_records)?;
+            let stub_fn = build_ctor_stub(
+                context,
+                module,
+                &stub_name,
+                &decrypt_fns,
+                &cluster_specs,
+                &ctor_records,
+            )?;
 
             // Append into @llvm.global_ctors (priority 0 => runs very early)
             append_to_global_ctors(context, module, stub_fn, 0)?;
@@ -1191,6 +1366,7 @@ fn encrypt_wide_global<'ctx>(
     context: &'ctx Context,
     candidate: &WideCandidate<'ctx>,
     rng: &mut impl Rng,
+    cluster_specs: &[PolyClusterSpec; 4],
 ) -> EncryptedString<'ctx> {
     use llvm_sys::core::{LLVMConstIntGetZExtValue, LLVMGetAggregateElement};
 
@@ -1201,6 +1377,8 @@ fn encrypt_wide_global<'ctx>(
         .into_int_type();
     let units = candidate.len / candidate.element_bytes;
     let (key_seed, key_step) = draw_key_schedule(rng);
+    let cluster = select_cluster(key_seed, key_step);
+    let spec = &cluster_specs[cluster as usize];
     let mut ciphertext = Vec::with_capacity(units as usize);
     for index in 0..units {
         let raw_value = unsafe {
@@ -1215,7 +1393,7 @@ fn encrypt_wide_global<'ctx>(
         for byte in 0..candidate.element_bytes {
             let plain_byte = ((raw_value >> (byte * 8)) & 0xFF) as u8;
             let byte_index = index * candidate.element_bytes + byte;
-            let enc_byte = encrypt_scheduled_byte(plain_byte, byte_index, key_seed, key_step);
+            let enc_byte = encrypt_cluster_byte(plain_byte, byte_index, key_seed, key_step, spec);
             enc_value |= u64::from(enc_byte) << (byte * 8);
         }
         ciphertext.push(int_type.const_int(enc_value, false));
@@ -1234,6 +1412,7 @@ fn encrypt_wide_global<'ctx>(
         len: candidate.len,
         field_idx: None,
         is_wide: true,
+        cluster,
     }
 }
 
@@ -1255,6 +1434,7 @@ fn encrypt_array_global<'ctx>(
     bytes: &[u8],
     field_idx: Option<u32>,
     rng: &mut impl Rng,
+    cluster_specs: &[PolyClusterSpec; 4],
 ) -> Result<Option<EncryptedString<'ctx>>> {
     let len = arr.get_type().len() as u32;
     if len as usize != bytes.len() {
@@ -1263,10 +1443,12 @@ fn encrypt_array_global<'ctx>(
     }
 
     let (key_seed, key_step) = draw_key_schedule(rng);
+    let cluster = select_cluster(key_seed, key_step);
+    let spec = &cluster_specs[cluster as usize];
     let ciphertext: Vec<u8> = bytes
         .iter()
         .enumerate()
-        .map(|(idx, &b)| encrypt_scheduled_byte(b, idx as u32, key_seed, key_step))
+        .map(|(idx, &b)| encrypt_cluster_byte(b, idx as u32, key_seed, key_step, spec))
         .collect();
 
     // Overwrite the global's initializer with the ciphertext.
@@ -1281,6 +1463,7 @@ fn encrypt_array_global<'ctx>(
         len,
         field_idx,
         is_wide: false,
+        cluster,
     }))
 }
 
@@ -1288,21 +1471,36 @@ fn encrypt_array_global<'ctx>(
 // Runtime code: decrypt function + ctor stub + llvm.global_ctors append
 // -----------------------------------------------------------------------------
 
-fn build_decrypt_function<'ctx>(
+fn build_poly_decrypt_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     name: &str,
+    spec: &PolyClusterSpec,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
     let ptr_ty = context.ptr_type(AddressSpace::default());
 
-    let fn_ty = context.void_type().fn_type(
-        &[ptr_ty.into(), i32_ty.into(), i32_ty.into(), i32_ty.into()],
-        false,
-    );
+    let logical_tys: [inkwell::types::BasicMetadataTypeEnum<'ctx>; 4] =
+        [ptr_ty.into(), i32_ty.into(), i32_ty.into(), i32_ty.into()];
+    let mut param_tys = Vec::with_capacity(4);
+    for &logical_idx in &spec.dec_perm {
+        param_tys.push(logical_tys[logical_idx]);
+    }
+    let fn_ty = context.void_type().fn_type(&param_tys, false);
     let f = module.add_function(name, fn_ty, None);
     f.set_linkage(Linkage::Internal);
+
+    let find_param = |logical: usize| -> u32 {
+        spec.dec_perm
+            .iter()
+            .position(|&x| x == logical)
+            .expect("valid perm") as u32
+    };
+    let ptr_param = f.get_nth_param(find_param(0)).unwrap().into_pointer_value();
+    let enc_len_param = f.get_nth_param(find_param(1)).unwrap().into_int_value();
+    let seed_param = f.get_nth_param(find_param(2)).unwrap().into_int_value();
+    let step_param = f.get_nth_param(find_param(3)).unwrap().into_int_value();
 
     let entry = context.append_basic_block(f, "entry");
     let loop_head = context.append_basic_block(f, "loop_head");
@@ -1310,12 +1508,14 @@ fn build_decrypt_function<'ctx>(
     let loop_exit = context.append_basic_block(f, "loop_exit");
 
     let builder = context.create_builder();
-
-    // entry:
-    //   %idx = alloca i32
-    //   store i32 0, i32* %idx
-    //   br label %loop_head
     builder.position_at_end(entry);
+    let real_len = builder
+        .build_xor(
+            enc_len_param,
+            i32_ty.const_int(u64::from(spec.len_key), false),
+            "rlen",
+        )
+        .context("xor len_key failed")?;
     let idx_ptr = builder
         .build_alloca(i32_ty, "idx")
         .context("alloca idx failed")?;
@@ -1326,41 +1526,34 @@ fn build_decrypt_function<'ctx>(
         .build_unconditional_branch(loop_head)
         .context("br loop_head failed")?;
 
-    // loop_head:
-    //   %cur = load i32, i32* %idx
-    //   %cond = icmp ult i32 %cur, %len
-    //   br i1 %cond, label %loop_body, label %loop_exit
     builder.position_at_end(loop_head);
     let cur = builder
         .build_load(i32_ty, idx_ptr, "cur")
         .context("load idx failed")?
         .into_int_value();
-    let len_param = f.get_nth_param(1).unwrap().into_int_value();
     let cond = builder
-        .build_int_compare(inkwell::IntPredicate::ULT, cur, len_param, "cond")
+        .build_int_compare(inkwell::IntPredicate::ULT, cur, real_len, "cond")
         .context("icmp failed")?;
     builder
         .build_conditional_branch(cond, loop_body, loop_exit)
         .context("br cond failed")?;
 
-    // loop_body:
-    //   %src_p = gep i8, i8* %ptr, i32 %cur
-    //   %ch = load i8, i8* %src_p
-    //   %key_p = gep i8, i8* %key, i32 %cur
-    //   %k = load i8, i8* %key_p
-    //   %x = xor i8 %ch, %k
-    //   store i8 %x, i8* %src_p
-    //   %nxt = add i32 %cur, 1
-    //   store i32 %nxt, i32* %idx
-    //   br label %loop_head
     builder.position_at_end(loop_body);
-    let ptr_param = f.get_nth_param(0).unwrap().into_pointer_value();
-    let seed_param = f.get_nth_param(2).unwrap().into_int_value();
-    let step_param = f.get_nth_param(3).unwrap().into_int_value();
+    let one = i32_ty.const_int(1, false);
+    let byte_idx = if spec.reverse {
+        let last = builder
+            .build_int_sub(real_len, one, "last")
+            .context("sub last failed")?;
+        builder
+            .build_int_sub(last, cur, "rev_i")
+            .context("sub rev_i failed")?
+    } else {
+        cur
+    };
 
     let src_gep = unsafe {
         builder
-            .build_gep(i8_ty, ptr_param, &[cur], "src_p")
+            .build_gep(i8_ty, ptr_param, &[byte_idx], "src_p")
             .context("gep src failed")?
     };
     let ch = builder
@@ -1368,10 +1561,19 @@ fn build_decrypt_function<'ctx>(
         .context("load ch failed")?
         .into_int_value();
 
-    let x = emit_scheduled_decrypt_byte(context, &builder, ch, cur, seed_param, step_param)?;
+    let (xmask, amask) = emit_schedule_masks_with_mul(
+        context,
+        &builder,
+        byte_idx,
+        seed_param,
+        step_param,
+        spec.sched_mul,
+    )?;
+    let odd_inv = i8_ty.const_int(u64::from(spec.odd_inv), false);
+    let x =
+        emit_stack_decrypt_byte_family(context, &builder, ch, xmask, amask, odd_inv, spec.family)?;
     builder.build_store(src_gep, x).context("store x failed")?;
 
-    let one = i32_ty.const_int(1, false);
     let nxt = builder
         .build_int_add(cur, one, "nxt")
         .context("add 1 failed")?;
@@ -1382,7 +1584,6 @@ fn build_decrypt_function<'ctx>(
         .build_unconditional_branch(loop_head)
         .context("br loop_head 2 failed")?;
 
-    // loop_exit: ret void
     builder.position_at_end(loop_exit);
     builder.build_return(None).context("ret void failed")?;
 
@@ -1393,7 +1594,8 @@ fn build_ctor_stub<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     name: &str,
-    decrypt_fn: FunctionValue<'ctx>,
+    decrypt_fns: &[Option<FunctionValue<'ctx>>; 4],
+    cluster_specs: &[PolyClusterSpec; 4],
     strings: &[EncryptedString<'ctx>],
 ) -> Result<FunctionValue<'ctx>> {
     let i32_ty = context.i32_type();
@@ -1408,10 +1610,7 @@ fn build_ctor_stub<'ctx>(
     builder.position_at_end(entry);
 
     for s in strings {
-        // Resolve data pointer: either `@global` (array global) or
-        // `getelementptr %Struct, ptr @global, i32 0, i32 field_idx`.
         let data_ptr = if let Some(field_idx) = s.field_idx {
-            // Build struct GEP
             let gp = s.global.as_pointer_value();
             let struct_ty = match s.global.get_value_type() {
                 inkwell::types::AnyTypeEnum::StructType(st) => st,
@@ -1429,21 +1628,23 @@ fn build_ctor_stub<'ctx>(
             s.global.as_pointer_value()
         };
 
+        let k = s.cluster as usize;
+        let spec = &cluster_specs[k];
+        let decrypt_fn = decrypt_fns[k].expect("ctor cluster decoder must exist");
         let seed_val = i32_ty.const_int(u64::from(s.key_seed), false);
         let step_val = i32_ty.const_int(u64::from(s.key_step), false);
-        let len_val = i32_ty.const_int(s.len as u64, false);
+        let enc_len_val = i32_ty.const_int(u64::from(s.len ^ spec.len_key), false);
+        let logical: [inkwell::values::BasicMetadataValueEnum<'ctx>; 4] = [
+            data_ptr.into(),
+            enc_len_val.into(),
+            seed_val.into(),
+            step_val.into(),
+        ];
+        let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            spec.dec_perm.iter().map(|&idx| logical[idx]).collect();
 
         builder
-            .build_call(
-                decrypt_fn,
-                &[
-                    data_ptr.into(),
-                    len_val.into(),
-                    seed_val.into(),
-                    step_val.into(),
-                ],
-                "",
-            )
+            .build_call(decrypt_fn, &args, "")
             .map_err(|e| anyhow::anyhow!("build_call failed: {e:?}"))?;
     }
 
@@ -2776,6 +2977,7 @@ fn reencode_stack_global_permuted<'ctx>(
     context: &'ctx Context,
     rec: &EncryptedString<'ctx>,
     perm: StackPermParams,
+    cluster_specs: &[PolyClusterSpec; 4],
 ) -> Result<()> {
     let init = rec
         .global
@@ -2790,10 +2992,11 @@ fn reencode_stack_global_permuted<'ctx>(
         old_cipher.len() == rec.len as usize,
         "stack string global length mismatch"
     );
+    let spec = &cluster_specs[rec.cluster as usize];
     let plain: Vec<u8> = old_cipher
         .iter()
         .enumerate()
-        .map(|(i, &c)| decrypt_scheduled_byte(c, i as u32, rec.key_seed, rec.key_step))
+        .map(|(i, &c)| decrypt_cluster_byte(c, i as u32, rec.key_seed, rec.key_step, spec))
         .collect();
     let len = rec.len;
     let mut new_cipher = vec![0u8; len as usize];
@@ -4658,6 +4861,7 @@ fn emit_stack_sites<'ctx>(
     masked_dec_name: &str,
     stack_zero_fn: FunctionValue<'ctx>,
     records: &[(EncryptedString<'ctx>, Vec<StackSite<'ctx>>)],
+    cluster_specs: &[PolyClusterSpec; 4],
     rng: &mut impl RngExt,
 ) -> Result<()> {
     use inkwell::types::AsTypeRef;
@@ -4798,7 +5002,7 @@ fn emit_stack_sites<'ctx>(
     }
     // Re-encode every stack string global with its assigned cluster family!
     for (rec_idx, (rec, _)) in records.iter().enumerate() {
-        reencode_stack_global_permuted(context, rec, perms[rec_idx])?;
+        reencode_stack_global_permuted(context, rec, perms[rec_idx], cluster_specs)?;
     }
 
     // Emit Layer 1B functions first (consuming all their LocalReadFunction sites).
@@ -5187,25 +5391,32 @@ fn build_lazy_decrypt_function<'ctx>(
     module: &mut Module<'ctx>,
     name: &str,
     decrypt_fn: FunctionValue<'ctx>,
+    spec: &PolyClusterSpec,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
     let ptr_ty = context.ptr_type(AddressSpace::default());
 
-    let fn_ty = context.void_type().fn_type(
-        &[
-            ptr_ty.into(),
-            ptr_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-        ],
-        false,
-    );
+    let logical_tys: [inkwell::types::BasicMetadataTypeEnum<'ctx>; 5] = [
+        ptr_ty.into(),
+        ptr_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+    ];
+    let param_tys: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
+        spec.lazy_perm.iter().map(|&i| logical_tys[i]).collect();
+    let fn_ty = context.void_type().fn_type(&param_tys, false);
     let f = module.add_function(name, fn_ty, None);
     f.set_linkage(Linkage::Internal);
     mark_runtime_helper(context, f);
 
+    let find_param = |logical: usize| -> u32 {
+        spec.lazy_perm
+            .iter()
+            .position(|&x| x == logical)
+            .expect("valid lazy perm") as u32
+    };
     let entry = context.append_basic_block(f, "entry");
     let try_claim = context.append_basic_block(f, "try_claim");
     let decrypt_bb = context.append_basic_block(f, "decrypt");
@@ -5213,11 +5424,11 @@ fn build_lazy_decrypt_function<'ctx>(
     let exit = context.append_basic_block(f, "exit");
 
     let builder = context.create_builder();
-    let state_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
-    let buf_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
-    let len_val = f.get_nth_param(2).unwrap().into_int_value();
-    let seed_val = f.get_nth_param(3).unwrap().into_int_value();
-    let step_val = f.get_nth_param(4).unwrap().into_int_value();
+    let state_ptr = f.get_nth_param(find_param(0)).unwrap().into_pointer_value();
+    let buf_ptr = f.get_nth_param(find_param(1)).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(find_param(2)).unwrap().into_int_value();
+    let seed_val = f.get_nth_param(find_param(3)).unwrap().into_int_value();
+    let step_val = f.get_nth_param(find_param(4)).unwrap().into_int_value();
     let zero = i8_ty.const_zero();
     let one = i8_ty.const_int(1, false);
     let two = i8_ty.const_int(2, false);
@@ -5262,17 +5473,16 @@ fn build_lazy_decrypt_function<'ctx>(
 
     // Winner decrypts bytes in place, then publishes state = 2 with release ordering.
     builder.position_at_end(decrypt_bb);
+    let dec_logical: [inkwell::values::BasicMetadataValueEnum<'ctx>; 4] = [
+        buf_ptr.into(),
+        len_val.into(),
+        seed_val.into(),
+        step_val.into(),
+    ];
+    let dec_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+        spec.dec_perm.iter().map(|&i| dec_logical[i]).collect();
     builder
-        .build_call(
-            decrypt_fn,
-            &[
-                buf_ptr.into(),
-                len_val.into(),
-                seed_val.into(),
-                step_val.into(),
-            ],
-            "",
-        )
+        .build_call(decrypt_fn, &dec_args, "")
         .context("lazy decrypt call failed")?;
     let rel_store = builder
         .build_store(state_ptr, two)
@@ -5314,18 +5524,22 @@ fn build_lazy_decrypt_function<'ctx>(
 fn emit_lazy_calls<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
-    lazy_fn: FunctionValue<'ctx>,
+    lazy_fns: &[Option<FunctionValue<'ctx>>; 4],
+    cluster_specs: &[PolyClusterSpec; 4],
     records: &[(EncryptedString<'ctx>, Vec<InstructionValue<'ctx>>)],
 ) -> Result<()> {
     let i32_ty = context.i32_type();
     let builder = context.create_builder();
     for (rec, sites) in records {
+        let k = rec.cluster as usize;
+        let spec = &cluster_specs[k];
+        let lazy_fn = lazy_fns[k].expect("lazy cluster helper must exist");
         let state_global =
             create_state_global(context, module, &rec.global, rec.field_idx.unwrap_or(0));
         let state_ptr = state_global.as_pointer_value();
         let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
         let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
-        let len_val = i32_ty.const_int(rec.len as u64, false);
+        let enc_len_val = i32_ty.const_int(u64::from(rec.len ^ spec.len_key), false);
         for site in sites {
             builder.position_before(site);
             let data_ptr = if let Some(field_idx) = rec.field_idx {
@@ -5345,18 +5559,17 @@ fn emit_lazy_calls<'ctx>(
             } else {
                 rec.global.as_pointer_value()
             };
+            let logical: [inkwell::values::BasicMetadataValueEnum<'ctx>; 5] = [
+                state_ptr.into(),
+                data_ptr.into(),
+                enc_len_val.into(),
+                seed_val.into(),
+                step_val.into(),
+            ];
+            let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                spec.lazy_perm.iter().map(|&i| logical[i]).collect();
             builder
-                .build_call(
-                    lazy_fn,
-                    &[
-                        state_ptr.into(),
-                        data_ptr.into(),
-                        len_val.into(),
-                        seed_val.into(),
-                        step_val.into(),
-                    ],
-                    "",
-                )
+                .build_call(lazy_fn, &args, "")
                 .context("emit lazy decrypt call failed")?;
         }
     }
@@ -7779,5 +7992,90 @@ entry:
                 .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
             assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
         }
+    }
+
+    #[test]
+    fn polymorphic_ctor_and_lazy_string_clusters_hide_mul_and_permute_args_with_exact_mcjit() {
+        let context = Context::create();
+        let mut ir = String::new();
+        for i in 0..16u32 {
+            let s = format!("port_record_{i:02}_alpha\0");
+            ir.push_str(&format!(
+                "@.str.{i} = private unnamed_addr constant [{} x i8] c\"{}\", align 1\n",
+                s.len(),
+                s.replace('\0', "\\00")
+            ));
+        }
+        ir.push_str("define i32 @sum_all() {\nentry:\n");
+        let mut prev = String::from("0");
+        for i in 0..16u32 {
+            ir.push_str(&format!(
+                "  %p{i} = getelementptr inbounds [22 x i8], ptr @.str.{i}, i64 0, i64 12\n\
+                 %b{i} = load i8, ptr %p{i}, align 1\n\
+                 %z{i} = zext i8 %b{i} to i32\n\
+                 %a{i} = add i32 {prev}, %z{i}\n"
+            ));
+            prev = format!("%a{i}");
+        }
+        ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+
+        let plain = parse(&context, &ir);
+        let mut obf = parse(&context, &ir);
+        apply_with_mode(&context, &mut obf, &[], true, false).unwrap();
+        obf.verify().unwrap();
+
+        let obf_ir = obf.print_to_string().to_string();
+        assert!(
+            !obf_ir.contains("2654435761") && !obf_ir.contains("-1640531535"),
+            "polymorphic ctor/lazy string decoders must not contain hardcoded 0x9E3779B1:\n{obf_ir}"
+        );
+        let dec_sigs: std::collections::HashSet<String> = obf
+            .get_functions()
+            .filter(|f| {
+                f.get_name()
+                    .to_string_lossy()
+                    .starts_with("__lyra_dec_strings_")
+            })
+            .map(|f| {
+                f.print_to_string()
+                    .to_string()
+                    .lines()
+                    .find(|l| l.starts_with("define "))
+                    .unwrap_or("")
+                    .split('(')
+                    .nth(1)
+                    .unwrap_or("")
+                    .split(')')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            dec_sigs.len() >= 3,
+            "expected >=3 distinct polymorphic decoder signatures across 16 strings, got {dec_sigs:?}"
+        );
+        for sig in &dec_sigs {
+            assert!(
+                !sig.starts_with("ptr %0, i32 %1"),
+                "no polymorphic cluster may expose legacy (ptr, len) in (rdi, rsi): {sig}"
+            );
+        }
+
+        let ee_p = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_o = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe {
+            ee_p.get_function::<unsafe extern "C" fn() -> i32>("sum_all")
+                .unwrap()
+        };
+        let fo = unsafe {
+            ee_o.get_function::<unsafe extern "C" fn() -> i32>("sum_all")
+                .unwrap()
+        };
+        assert_eq!(unsafe { fp.call() }, unsafe { fo.call() });
     }
 }

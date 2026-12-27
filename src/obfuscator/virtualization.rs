@@ -18128,4 +18128,156 @@ done:
             assert_eq!(unsafe { od.call(d, x, y) }, unsafe { pd.call(d, x, y) });
         }
     }
+
+    #[test]
+    fn keyed_polymorphic_vm_read_helpers_and_hop_gate_eliminate_plain_xor_and_caller_id() {
+        let context = Context::create();
+        let mut ir = String::new();
+        for k in 0..6u32 {
+            ir.push_str(&format!(
+                "define internal fastcc i32 @stub_rule_{k}(i32 noundef %a, i32 noundef %b, i32 noundef %c) noinline {{\n\
+                 entry:\n\
+                   %t0 = mul i32 %a, {m}\n\
+                   %t1 = add i32 %t0, %b\n\
+                   %t2 = xor i32 %t1, %c\n\
+                   %t3 = sub i32 %t2, {s}\n\
+                   %t4 = and i32 %t3, 65535\n\
+                   %t5 = add i32 %t4, %a\n\
+                   %t6 = xor i32 %t5, %b\n\
+                   ret i32 %t6\n\
+                 }}\n",
+                m = 3 + k * 2,
+                s = 17 + k * 13
+            ));
+        }
+        ir.push_str("define i32 @entry_driver(i32 noundef %a, i32 noundef %b, i32 noundef %c) \"lyra.no_vm\" {\nentry:\n");
+        let mut prev = String::from("0");
+        for k in 0..6u32 {
+            ir.push_str(&format!(
+                "  %r{k} = call fastcc i32 @stub_rule_{k}(i32 noundef %a, i32 noundef %b, i32 noundef %c)\n\
+                   %acc{k} = add i32 {prev}, %r{k}\n"
+            ));
+            prev = format!("%acc{k}");
+        }
+        ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+
+        let orig = parse(&context, &ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 8,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        assert_eq!(stats.shared_engine_functions, 6);
+
+        let out_ir = obf.print_to_string().to_string();
+        // Verify polymorphic keyed read helpers exist and twist outputs with TKey.
+        let read_variants: Vec<String> = obf
+            .get_functions()
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("__lyra_vm_read_32"))
+            .collect();
+        assert!(
+            read_variants.len() >= 2,
+            "expected polymorphic keyed __lyra_vm_read_32 variants, got {read_variants:?}"
+        );
+        let read0_ir = obf
+            .get_function("__lyra_vm_read_32")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            read0_ir.contains("vm.tk.o0") && read0_ir.contains("vm.tk.o1"),
+            "read helper must twist returned shares with live transport key:\n{read0_ir}"
+        );
+        // Verify single shared __rt_hop_* non-tail trampoline fronts __rt_disp_*.
+        let hop_fns: Vec<String> = obf
+            .get_functions()
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("__rt_hop_"))
+            .collect();
+        assert_eq!(
+            hop_fns.len(),
+            1,
+            "expected 1 __rt_hop_* gate, got {hop_fns:?}"
+        );
+        let hop_ir = obf
+            .get_function(&hop_fns[0])
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            hop_ir.contains("notail call fastcc i64 @__rt_disp_"),
+            "__rt_hop_* must non-tail call __rt_disp_* to normalize [rsp]:\n{hop_ir}"
+        );
+        // Every thin stub must call __rt_hop_* rather than __rt_disp_* directly.
+        for k in 0..6u32 {
+            let stub_ir = obf
+                .get_function(&format!("stub_rule_{k}"))
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                stub_ir.contains(&format!("@{}", hop_fns[0])) && !stub_ir.contains("@__rt_disp_"),
+                "stub_rule_{k} must call __rt_hop_* rather than __rt_disp_* directly:\n{stub_ir}"
+            );
+        }
+        assert!(out_ir.contains("lyra.vm.entry_stub"));
+
+        // Verify all 6 stubs merge into ONE 6-member group in function_merge!
+        crate::obfuscator::function_merge::apply(&context, &mut obf).unwrap();
+        let merged_count = obf
+            .get_functions()
+            .filter(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.merge")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            merged_count, 1,
+            "all 6 lyra.vm.entry_stub wrappers should collapse into 1 merged dispatcher"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("entry_driver")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("entry_driver")
+                .unwrap()
+        };
+        for &(a, b, c) in &[(0u32, 0u32, 0u32), (7, 13, 29), (12345, 67890, 54321)] {
+            assert_eq!(unsafe { od.call(a, b, c) }, unsafe { pd.call(a, b, c) });
+        }
+    }
 }

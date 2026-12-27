@@ -61,7 +61,9 @@ constexpr unsigned kMinInstructions = 2;
 constexpr unsigned kMaxInstructions = 128;
 constexpr unsigned kMinGroupMembers = 2;
 constexpr unsigned kMaxGroupMembers = 4;
+constexpr unsigned kMaxStubGroupMembers = 8;
 constexpr unsigned kMaxGroups = 4;
+constexpr unsigned kMaxStubGroups = 6;
 constexpr unsigned kMaxClonedInstructions = 1024;
 
 // Type-slot classification for heterogeneous signature unioning (zero bitcasts,
@@ -477,17 +479,24 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       std::swap(List[I], List[J]);
     }
     size_t Pos = 0;
+    const bool AllStubs =
+        !List.empty() &&
+        std::all_of(List.begin(), List.end(), [](const Candidate &C) {
+          return C.Fn->hasFnAttribute("lyra.vm.entry_stub");
+        });
+    const size_t GroupCap = AllStubs ? kMaxStubGroupMembers : kMaxGroupMembers;
+    const size_t MaxGrp = AllStubs ? kMaxStubGroups : kMaxGroups;
     while (Pos + kMinGroupMembers <= List.size()) {
-      if (Groups.size() >= kMaxGroups) {
+      if (Groups.size() >= MaxGrp) {
         Skip(ModuleBudget, List.size() - Pos);
         Pos = List.size();
         break;
       }
       size_t Remaining = List.size() - Pos;
-      size_t Take = std::min<size_t>(Remaining, kMaxGroupMembers);
-      // Avoid stranding a single orphan if Remaining == 5 (split 3 + 2).
-      if (Remaining == kMaxGroupMembers + 1)
-        Take = kMaxGroupMembers - 1;
+      size_t Take = std::min<size_t>(Remaining, GroupCap);
+      // Avoid stranding a single orphan if Remaining == GroupCap + 1.
+      if (Remaining == GroupCap + 1)
+        Take = GroupCap - 1;
       Group G;
       unsigned Cost = 0;
       for (size_t K = 0; K < Take; ++K) {
@@ -583,7 +592,12 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
         for (size_t Start = 0; Start < List.size(); ++Start) {
           if (Used[Start])
             continue;
-          if (Groups.size() >= kMaxGroups) {
+          const bool SeedIsStub =
+              List[Start].Fn->hasFnAttribute("lyra.vm.entry_stub");
+          const size_t HeteroGroupCap =
+              SeedIsStub ? kMaxStubGroupMembers : kMaxGroupMembers;
+          const size_t HeteroMaxGrp = SeedIsStub ? kMaxStubGroups : kMaxGroups;
+          if (Groups.size() >= HeteroMaxGrp) {
             unsigned Left = 0;
             for (size_t K = Start; K < List.size(); ++K)
               Left += !Used[K];
@@ -594,10 +608,10 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
           G.Heterogeneous = true;
           G.Members.push_back(List[Start]);
           unsigned Cost = List[Start].Insts;
-          SmallVector<size_t, kMaxGroupMembers> Picked;
+          SmallVector<size_t, kMaxStubGroupMembers> Picked;
           Picked.push_back(Start);
           for (size_t Next = Start + 1;
-               Next < List.size() && G.Members.size() < kMaxGroupMembers;
+               Next < List.size() && G.Members.size() < HeteroGroupCap;
                ++Next) {
             if (Used[Next])
               continue;

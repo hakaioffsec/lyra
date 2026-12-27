@@ -6996,12 +6996,84 @@ static StructType *getVmPoolCtxType(LLVMContext &C) {
 // Shared per-module fastcc bijective-storage register read helper:
 // performs permuted Storage/Nonce loads, Feistel un-blinding, nonlinear mask
 // derivation, un-affine decode, and inverse rotation for a `{V, XorM}` Boolean
-// share using the caller's per-pool stack context `%pctx`.
-// 2 register arguments + 2-word register return on all targets.
-static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
-                                         bool &CreatedNew) {
-  CreatedNew = false;
+// Exact modular inverse of odd `A` modulo `2^Bits` (Bits in {8,16,32,64}).
+static uint64_t vmReadModInvOdd(uint64_t A, unsigned Bits) {
+  uint64_t X = 1;
+  for (unsigned K = 0; K != 6; ++K)
+    X *= UINT64_C(2) - A * X;
+  uint64_t Mask = Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
+  return X & Mask;
+}
+
+static uint64_t vmReadVariantMul(unsigned Variant, unsigned Bits) {
+  uint64_t Mask = Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
+  static constexpr uint64_t kMuls[3] = {
+      UINT64_C(0x517cc1b727220a95),
+      UINT64_C(0x94d049bb133111eb),
+      UINT64_C(0xbf58476d1ce4e5b9),
+  };
+  return (kMuls[Variant % 3] | UINT64_C(1)) & Mask;
+}
+
+static uint64_t vmReadVariantAdd(unsigned Bits) {
+  uint64_t Mask = Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
+  return UINT64_C(0x6c62272e07bb0143) & Mask;
+}
+
+static unsigned vmReadVariantRot(unsigned Variant, unsigned Bits) {
+  if (Variant % 3 == 0)
+    return Bits == 8 ? 3u : Bits == 16 ? 5u : Bits == 32 ? 11u : 23u;
+  return Bits == 8 ? 5u : Bits == 16 ? 9u : Bits == 32 ? 17u : 37u;
+}
+
+static std::string vmReadHelperName(unsigned Bits, unsigned Variant) {
   std::string Name = "__lyra_vm_read_" + std::to_string(Bits);
+  if (Variant % 3 != 0)
+    Name += "_v" + std::to_string(Variant % 3);
+  return Name;
+}
+
+static std::string vmReadFieldHelperName(unsigned Bits, unsigned Variant) {
+  std::string Name = "__lyra_vm_read_f_" + std::to_string(Bits);
+  if (Variant % 3 != 0)
+    Name += "_v" + std::to_string(Variant % 3);
+  return Name;
+}
+
+// Compute the live per-invocation, per-PC transport key shared between
+// `@__lyra_vm_read_f_{W}[_v{V}]` and its call site so returned `(rax, rdx)`
+// shares NEVER satisfy `rax ^ rdx == plaintext` (nor `+/-`) at helper `ret`.
+static Value *emitVmFieldTransportKey(IRBuilder<> &B, unsigned Bits,
+                                      unsigned Variant, Value *KeyPc32,
+                                      Value *FieldIdx32, Value *BaseKey32,
+                                      Value *RegSaltN) {
+  LLVMContext &C = B.getContext();
+  const bool Wide = Bits > 32;
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  IntegerType *MTy = Type::getIntNTy(C, Bits);
+  static constexpr uint64_t kMulA[3] = {
+      UINT64_C(0x7f4a7c15), UINT64_C(0x6b2f8d41), UINT64_C(0x5c3a81e7)};
+  static constexpr uint64_t kMulB[3] = {
+      UINT64_C(0x3d7a592f), UINT64_C(0x4c93f1a7), UINT64_C(0x8a4e2d93)};
+  Value *K = Wide ? B.CreateZExt(KeyPc32, NTy, "vm.tk.k") : KeyPc32;
+  Value *F = Wide ? B.CreateZExt(FieldIdx32, NTy, "vm.tk.f") : FieldIdx32;
+  Value *Bk = Wide ? B.CreateZExt(BaseKey32, NTy, "vm.tk.b") : BaseKey32;
+  Value *P0 = B.CreateMul(K, ConstantInt::get(NTy, kMulA[Variant % 3]), "vm.tk.p0");
+  Value *P1 = B.CreateMul(F, ConstantInt::get(NTy, kMulB[Variant % 3]), "vm.tk.p1");
+  Value *Mix = B.CreateXor(B.CreateXor(B.CreateAdd(P0, P1, "vm.tk.s"), Bk, "vm.tk.xb"),
+                           RegSaltN, "vm.tk.x");
+  return Mix->getType() == MTy ? Mix : B.CreateTrunc(Mix, MTy, "vm.tk.t");
+}
+
+// share using the caller's per-pool stack context `%pctx`.
+// 3 register arguments + 2-word register return on all targets.
+// Variant 0..2 apply distinct live-keyed return encodings so no breakpoint on
+// `ret` observes `rax ^ rdx == plaintext` (nor `rax +/- rdx == plaintext`).
+static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
+                                         unsigned Variant, bool &CreatedNew) {
+  CreatedNew = false;
+  Variant %= 3;
+  std::string Name = vmReadHelperName(Bits, Variant);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
 
@@ -7014,7 +7086,8 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   PointerType *PtrTy = PointerType::getUnqual(C);
   StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {MTy, MTy});
-  FunctionType *FT = FunctionType::get(RetTy, {PtrTy, I32}, /*isVarArg=*/false);
+  FunctionType *FT =
+      FunctionType::get(RetTy, {PtrTy, I32, MTy}, /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
   Fn->setCallingConv(CallingConv::Fast);
@@ -7032,6 +7105,7 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   IRBuilder<> B(Entry);
   Value *PCtx = Fn->getArg(0);
   Value *Index = Fn->getArg(1);
+  Value *TKey = Fn->getArg(2);
 
   auto LoadCtxField = [&](unsigned FieldIdx, Type *Ty,
                           const char *FName) -> Value * {
@@ -7116,30 +7190,62 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
   Value *V = B.CreateCall(FshrFn, {V0, V0, Rot}, "vm.rm.rdec");
 
-  Value *R0 = B.CreateInsertValue(PoisonValue::get(RetTy), V, {0}, "vm.rd.r0");
-  Value *R1 = B.CreateInsertValue(R0, XorM, {1}, "vm.rd.r1");
+  // Apply variant-specific live-keyed transport twist before returning `{R0, R1}`
+  // so `rax ^ rdx` / `rax +/- rdx` at `ret` is uniform per-invocation noise.
+  Value *Out0 = nullptr;
+  Value *Out1 = nullptr;
+  Function *FshlFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+  if (Variant == 0) {
+    Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(0, Bits));
+    Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(0, Bits));
+    Value *VT = B.CreateXor(V, TKey, "vm.tk.v0");
+    Out0 = B.CreateCall(FshlFn, {VT, VT, RotC}, "vm.tk.o0");
+    Out1 = B.CreateAdd(XorM, B.CreateMul(TKey, MulC, "vm.tk.m0"), "vm.tk.o1");
+  } else if (Variant == 1) {
+    Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(1, Bits));
+    Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(1, Bits));
+    Out0 = B.CreateMul(B.CreateXor(V, TKey, "vm.tk.v1"), MulC, "vm.tk.o0");
+    Value *BT = B.CreateAdd(XorM, TKey, "vm.tk.b1");
+    Out1 = B.CreateCall(FshlFn, {BT, BT, RotC}, "vm.tk.o1");
+  } else {
+    // Variant 2: swap returned slots + distinct affine/XOR twist.
+    Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(2, Bits));
+    Value *AddC = ConstantInt::get(MTy, vmReadVariantAdd(Bits));
+    Out0 = B.CreateXor(XorM, B.CreateMul(TKey, MulC, "vm.tk.m2"), "vm.tk.o0");
+    Out1 = B.CreateSub(B.CreateAdd(V, TKey, "vm.tk.v2"), AddC, "vm.tk.o1");
+  }
+
+  Value *R0 = B.CreateInsertValue(PoisonValue::get(RetTy), Out0, {0}, "vm.rd.r0");
+  Value *R1 = B.CreateInsertValue(R0, Out1, {1}, "vm.rd.r1");
   B.CreateRet(R1);
   CreatedNew = true;
   return Fn;
 }
 
 // Shared per-module fastcc fused bytecode-field decode + masked register read
-// helper (`@__lyra_vm_read_f_{8,16,32,64}`): loads and decrypts bytecode word
-// `RowPtr[FieldIdx]` using `PoolCtx`'s `(BaseKey, FieldStride)` and tail-calls
-// `@__lyra_vm_read_{W}(PCtx, Index)` (4 register args on all targets including
-// Windows x64, zero duplicated read-unblinding body).
+// helper (`@__lyra_vm_read_f_{8,16,32,64}[_v{1,2}]`): loads and decrypts
+// bytecode word `RowPtr[FieldIdx]` using `PoolCtx`'s `(BaseKey, FieldStride)`,
+// derives live per-PC transport key from `RCtx[4]` (`RegSalt`), and tail-calls
+// `@__lyra_vm_read_{W}[_v{1,2}](PCtx, Index, TKey)` (4 register args on all
+// targets including Windows x64).
 static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
+                                              unsigned Variant,
                                               bool &CreatedNew,
                                               bool &ReadCreatedNew) {
   CreatedNew = false;
   ReadCreatedNew = false;
-  std::string Name = "__lyra_vm_read_f_" + std::to_string(Bits);
+  Variant %= 3;
+  std::string Name = vmReadFieldHelperName(Bits, Variant);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
 
   LLVMContext &C = M.getContext();
+  const bool Wide = Bits > 32;
   IntegerType *I32 = Type::getInt32Ty(C);
+  IntegerType *I64 = Type::getInt64Ty(C);
   IntegerType *MTy = Type::getIntNTy(C, Bits);
+  IntegerType *NTy = Wide ? I64 : I32;
   PointerType *PtrTy = PointerType::getUnqual(C);
   StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {MTy, MTy});
@@ -7159,7 +7265,7 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
                      Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
   }
 
-  Function *ReadFn = getOrCreateVmReadHelper(M, Bits, ReadCreatedNew);
+  Function *ReadFn = getOrCreateVmReadHelper(M, Bits, Variant, ReadCreatedNew);
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
@@ -7181,11 +7287,21 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
       B.CreateInBoundsGEP(PoolCtxTy, PCtx,
                           {ConstantInt::get(I32, 0), ConstantInt::get(I32, 7)}),
       "vm.rf.fs");
+  Value *RCtxPtr = B.CreateLoad(
+      PtrTy,
+      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)}),
+      "vm.rf.rctx");
+  Value *RegSaltN = B.CreateLoad(
+      NTy, B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, 4)}),
+      "vm.rf.salt");
+  Value *TKey = emitVmFieldTransportKey(B, Bits, Variant, KeyPc, FieldIdx,
+                                        BaseKey, RegSaltN);
   Value *Slot = B.CreateAdd(
       KeyPc, B.CreateMul(FieldIdx, FieldStride, "vm.rf.off"), "vm.rf.slot");
   Value *Mask = B.CreateXor(Slot, BaseKey, "vm.rf.mk");
   Value *Idx = B.CreateXor(Word, Mask, "vm.rf.idx");
-  CallInst *Call = B.CreateCall(ReadFn, {PCtx, Idx}, "vm.rf.rd");
+  CallInst *Call = B.CreateCall(ReadFn, {PCtx, Idx, TKey}, "vm.rf.rd");
   Call->setCallingConv(CallingConv::Fast);
   Call->setTailCall(true);
   B.CreateRet(Call);
@@ -9575,6 +9691,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // (for W in {8,16,32,64}; without rotl for other W > 1; x ^ B_1 for W == 1).
   // NonceStorage[SlotKey & Mask] holds (BNT + SlotKey) ^ H(X), where
   // SlotKey = (PhysIndex * RegMul + RegAdd) ^ RegSalt.
+  auto MaskBarrier = [&](Value *V, const char *Name) -> Value * {
+    if (!CanBarrier)
+      return V;
+    auto *ITy = dyn_cast<IntegerType>(V->getType());
+    if (!ITy)
+      return V;
+    unsigned W = ITy->getBitWidth();
+    if (!(W == 8 || W == 16 || W == 32 || W == 64))
+      return V;
+    FunctionType *BarTy = FunctionType::get(ITy, {ITy}, false);
+    InlineAsm *Bar =
+        InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
+    CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Name);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(Attribute::WillReturn);
+    return CI;
+  };
   // Returns Boolean share {V, XorM} with V ^ XorM == x directly, with zero A2B
   // loops, issuing X*AffAInv in parallel with H(X) and keeping fshr after sub
   // so no msub->eor register-read fingerprint appears in lowered machine code.
@@ -9588,16 +9722,66 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
     // through the shared per-module `@__lyra_vm_read_{W}` helper to cut IR
     // growth and `.text` duplication without weakening per-invocation keys.
+    auto UntwistVmRead = [&](Value *Raw0, Value *Raw1, Value *TKey,
+                             unsigned Variant) -> std::pair<Value *, Value *> {
+      Function *FshrFn =
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+      if (Variant == 0) {
+        Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(0, W));
+        Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(0, W));
+        Value *A = B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.rm.rdec");
+        Value *B0 =
+            B.CreateSub(Raw1, B.CreateMul(TKey, MulC, "vm.tk.um0"), "vm.tk.ub0");
+        Value *BB = B.CreateXor(B0, TKey, "vm.aff.b");
+        return {A, BB};
+      }
+      if (Variant == 1) {
+        Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(1, W));
+        Value *MulInvC = ConstantInt::get(
+            MTy, vmReadModInvOdd(vmReadVariantMul(1, W), W));
+        Value *A = B.CreateMul(Raw0, MulInvC, "vm.rm.rdec");
+        Value *B0 = B.CreateSub(
+            B.CreateCall(FshrFn, {Raw1, Raw1, RotC}, "vm.tk.ur1"), TKey,
+            "vm.tk.ub1");
+        Value *BB = B.CreateXor(B0, TKey, "vm.aff.b");
+        return {A, BB};
+      }
+      Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(2, W));
+      Value *AddC = ConstantInt::get(MTy, vmReadVariantAdd(W));
+      Value *A =
+          B.CreateSub(B.CreateAdd(Raw1, AddC, "vm.tk.ua2"), TKey, "vm.rm.rdec");
+      Value *BB =
+          B.CreateXor(Raw0, B.CreateMul(TKey, MulC, "vm.tk.um2"), "vm.aff.b");
+      return {A, BB};
+    };
     if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
         !CurrentHandlerInLoop && (W == 8 || W == 16 || W == 32 || W == 64)) {
+      unsigned Variant = M.getFunction(vmReadHelperName(W, 0))
+                             ? static_cast<unsigned>(nextRandom(ThreadSeed) % 3)
+                             : 0u;
       bool CreatedNew = false;
-      Function *ReadFn = getOrCreateVmReadHelper(M, W, CreatedNew);
+      Function *ReadFn = getOrCreateVmReadHelper(M, W, Variant, CreatedNew);
       if (CreatedNew)
         Out.CreatedVmHelpers.push_back(ReadFn);
-      CallInst *Res = B.CreateCall(ReadFn, {GetPoolCtx(N), Index}, "vm.rd");
+      uint64_t SiteNonce = (nextRandom(ThreadSeed) | UINT64_C(1)) &
+                           (Wide ? ~UINT64_C(0) : UINT64_C(0xffffffff));
+      Value *SaltN = Wide ? RegSaltVal : RegSalt32;
+      Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.tk.ix") : Index;
+      Value *TKeyN = B.CreateXor(
+          B.CreateAdd(B.CreateMul(IdxN,
+                                  ConstantInt::get(SaltN->getType(),
+                                                   vmReadVariantMul(Variant, Wide ? 64 : 32)),
+                                  "vm.tk.im"),
+                      ConstantInt::get(SaltN->getType(), SiteNonce),
+                      "vm.tk.ia"),
+          SaltN, "vm.tk.ix2");
+      Value *TKey = TruncOrSame(TKeyN, MTy, "vm.tk.t");
+      CallInst *Res =
+          B.CreateCall(ReadFn, {GetPoolCtx(N), Index, TKey}, "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
-      return {B.CreateExtractValue(Res, {0}, "vm.rm.rdec"),
-              B.CreateExtractValue(Res, {1}, "vm.aff.b")};
+      return UntwistVmRead(B.CreateExtractValue(Res, {0}, "vm.rd.o0"),
+                           B.CreateExtractValue(Res, {1}, "vm.rd.o1"), TKey,
+                           Variant);
     }
     EmittedInlineRead = true;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
@@ -9976,24 +10160,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PHINode *AddUsePcPhi = nullptr;
     PHINode *AddOverridePcPhi = nullptr;
     bool HasLoopWriter = false;
-  };
-  auto MaskBarrier = [&](Value *V, const char *Name) -> Value * {
-    if (!CanBarrier)
-      return V;
-    auto *ITy = dyn_cast<IntegerType>(V->getType());
-    if (!ITy)
-      return V;
-    unsigned W = ITy->getBitWidth();
-    if (!(W == 8 || W == 16 || W == 32 || W == 64))
-      return V;
-    FunctionType *BarTy = FunctionType::get(ITy, {ITy}, false);
-    InlineAsm *Bar =
-        InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
-    CallInst *CI = B.CreateCall(BarTy, Bar, {V}, Name);
-    CI->setDoesNotAccessMemory();
-    CI->setDoesNotThrow();
-    CI->addFnAttr(Attribute::WillReturn);
-    return CI;
   };
   SmallVector<CommitTarget, 16> CommitTargets(P.Pools.size());
   auto CommitBlind = [&](Type *Ty, Value *Idx, Value *PreIdxMul = nullptr,
@@ -13496,24 +13662,62 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
         DispatchRowPtr && !CurrentHandlerInLoop &&
         (W == 8 || W == 16 || W == 32 || W == 64)) {
+      unsigned Variant = M.getFunction(vmReadFieldHelperName(W, 0))
+                             ? static_cast<unsigned>(nextRandom(ThreadSeed) % 3)
+                             : 0u;
       bool CreatedNew = false;
       bool ReadCreatedNew = false;
-      Function *FReadFn =
-          getOrCreateVmReadFieldHelper(M, W, CreatedNew, ReadCreatedNew);
+      Function *FReadFn = getOrCreateVmReadFieldHelper(
+          M, W, Variant, CreatedNew, ReadCreatedNew);
       if (ReadCreatedNew) {
-        if (Function *ReadFn = M.getFunction("__lyra_vm_read_" + std::to_string(W)))
+        if (Function *ReadFn = M.getFunction(vmReadHelperName(W, Variant)))
           Out.CreatedVmHelpers.push_back(ReadFn);
       }
       if (CreatedNew)
         Out.CreatedVmHelpers.push_back(FReadFn);
+      Value *KeyPc32 = DispatchPcKey ? DispatchPcKey : B.getInt32(0);
+      Value *FieldIdx32 = B.getInt32(FieldIdx);
+      Value *BaseK32 = (P.EnableKeyedBytecode && BaseKeyVal)
+                           ? BaseKeyVal
+                           : ConstantInt::get(I32, 0);
+      Value *SaltN = (W > 32) ? RegSaltVal : RegSalt32;
+      Value *TKey = emitVmFieldTransportKey(B, W, Variant, KeyPc32, FieldIdx32,
+                                            BaseK32, SaltN);
       CallInst *Res = B.CreateCall(
-          FReadFn,
-          {GetPoolCtx(N), DispatchRowPtr, B.getInt32(FieldIdx),
-           DispatchPcKey ? DispatchPcKey : B.getInt32(0)},
+          FReadFn, {GetPoolCtx(N), DispatchRowPtr, FieldIdx32, KeyPc32},
           "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
-      return {B.CreateExtractValue(Res, {0}, "vm.rm.rdec"),
-              B.CreateExtractValue(Res, {1}, "vm.aff.b")};
+      Value *Raw0 = B.CreateExtractValue(Res, {0}, "vm.rd.o0");
+      Value *Raw1 = B.CreateExtractValue(Res, {1}, "vm.rd.o1");
+      Function *FshrFn =
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+      if (Variant == 0) {
+        Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(0, W));
+        Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(0, W));
+        Value *A = B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.rm.rdec");
+        Value *B0 =
+            B.CreateSub(Raw1, B.CreateMul(TKey, MulC, "vm.tk.um0"), "vm.tk.ub0");
+        Value *BB = B.CreateXor(B0, TKey, "vm.aff.b");
+        return {A, BB};
+      }
+      if (Variant == 1) {
+        Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(1, W));
+        Value *MulInvC = ConstantInt::get(
+            MTy, vmReadModInvOdd(vmReadVariantMul(1, W), W));
+        Value *A = B.CreateMul(Raw0, MulInvC, "vm.rm.rdec");
+        Value *B0 = B.CreateSub(
+            B.CreateCall(FshrFn, {Raw1, Raw1, RotC}, "vm.tk.ur1"), TKey,
+            "vm.tk.ub1");
+        Value *BB = B.CreateXor(B0, TKey, "vm.aff.b");
+        return {A, BB};
+      }
+      Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(2, W));
+      Value *AddC = ConstantInt::get(MTy, vmReadVariantAdd(W));
+      Value *A =
+          B.CreateSub(B.CreateAdd(Raw1, AddC, "vm.tk.ua2"), TKey, "vm.rm.rdec");
+      Value *BB =
+          B.CreateXor(Raw0, B.CreateMul(TKey, MulC, "vm.tk.um2"), "vm.aff.b");
+      return {A, BB};
     }
     return ReadAff(Ty, Field(FieldIdx));
   };
@@ -20890,6 +21094,35 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     while (!F->empty())
       F->begin()->eraseFromParent();
   }
+  // Emit a single non-tail return-address barrier trampoline (`__rt_hop_*`) so
+  // every thin entry stub enters `Engine` from ONE identical return address
+  // (`[rsp]` at `Engine` entry no longer separates individual source rules).
+  const uint32_t HopTokXor = static_cast<uint32_t>(NextRng() | 1u);
+  const uint64_t HopTagXor = NextRng() | UINT64_C(1);
+  char HopNameBuf[48];
+  std::snprintf(HopNameBuf, sizeof(HopNameBuf), "__rt_hop_%08x",
+                static_cast<uint32_t>(NextRng()));
+  Function *HopGate = Function::Create(
+      Engine->getFunctionType(), GlobalValue::InternalLinkage, HopNameBuf, M);
+  HopGate->setCallingConv(CallingConv::Fast);
+  HopGate->addFnAttr(Attribute::NoInline);
+  HopGate->addFnAttr("lyra.runtime");
+  HopGate->addFnAttr("lyra.vm.shared_engine_gate");
+  if (Engine->doesNotThrow())
+    HopGate->addFnAttr(Attribute::NoUnwind);
+  {
+    BasicBlock *HBB = BasicBlock::Create(C, "entry", HopGate);
+    IRBuilder<> HB(HBB);
+    Value *DecTok =
+        HB.CreateXor(HopGate->getArg(0), HB.getInt32(HopTokXor), "hop.tok");
+    CallInst *EC =
+        HB.CreateCall(Engine, {DecTok, HopGate->getArg(1), HopGate->getArg(2)});
+    EC->setCallingConv(CallingConv::Fast);
+    EC->setTailCallKind(CallInst::TCK_NoTail);
+    Value *HopRet = HB.CreateXor(EC, ConstantInt::get(I64, HopTagXor), "hop.t");
+    HB.CreateRet(HopRet);
+  }
+
   uint64_t DeletedInternal = 0;
   for (size_t I = 0; I != Cluster.size(); ++I) {
     Function *F = Cluster[I];
@@ -20941,9 +21174,9 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     }
 
     Value *TokVal = emitSharedScalarBarrier(
-        SB, SB.getInt32(EncodeTok(static_cast<uint32_t>(I))), CanBarrier,
-        "vs.tok");
-    CallInst *EngCall = SB.CreateCall(Engine, {TokVal, StubSalt, IoFrame});
+        SB, SB.getInt32(EncodeTok(static_cast<uint32_t>(I)) ^ HopTokXor),
+        CanBarrier, "vs.tok");
+    CallInst *EngCall = SB.CreateCall(HopGate, {TokVal, StubSalt, IoFrame});
     EngCall->setCallingConv(CallingConv::Fast);
 
     Type *RTy = F->getReturnType();
@@ -20965,8 +21198,10 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
                                     {SB.getInt32(0), SB.getInt32(19)}),
           "vs.rb");
       Value *ExpTag = SB.CreateXor(
-          SB.CreateMul(StubSalt, ConstantInt::get(I64, OutTagMul)),
-          ConstantInt::get(I64, OutTagSalt), "vs.etag");
+          SB.CreateXor(
+              SB.CreateMul(StubSalt, ConstantInt::get(I64, OutTagMul)),
+              ConstantInt::get(I64, OutTagSalt), "vs.etag0"),
+          ConstantInt::get(I64, HopTagXor), "vs.etag");
       Value *TagDelta = SB.CreateXor(EngCall, ExpTag, "vs.td");
       Value *Ret64 = SB.CreateXor(SB.CreateXor(RA, RB, "vs.ret64"), TagDelta,
                                   "vs.retf");
@@ -21135,6 +21370,19 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
     BasicBlock *OrigEntry = &NewF->getEntryBlock();
     BasicBlock *CtxEntry =
         BasicBlock::Create(C, "vm.ctx.entry", NewF, OrigEntry);
+    // Hoist static entry-block allocas from OrigEntry into CtxEntry so they
+    // remain static entry allocas (no dynamic stack adjustment, and eligible
+    // for downstream `--function-merge` stub collapsing).
+    SmallVector<AllocaInst *, 8> OrigAllocas;
+    for (Instruction &Inst : *OrigEntry) {
+      if (auto *AI = dyn_cast<AllocaInst>(&Inst)) {
+        if (isa<ConstantInt>(AI->getArraySize()) && !AI->isUsedWithInAlloca() &&
+            !AI->isSwiftError())
+          OrigAllocas.push_back(AI);
+      }
+    }
+    for (AllocaInst *AI : OrigAllocas)
+      AI->moveBefore(*CtxEntry, CtxEntry->end());
     IRBuilder<> CB(CtxEntry);
     Argument *CtxArg = NewF->getArg(OldF->arg_size());
     uint64_t BlindMask = NextRng() | 1u;
@@ -21183,7 +21431,9 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
         for (Instruction &Inst : BB) {
           if (auto *CI = dyn_cast<CallInst>(&Inst)) {
             if (Function *Cal = CI->getCalledFunction();
-                Cal && Cal->hasFnAttribute("lyra.vm.shared_engine") &&
+                Cal &&
+                (Cal->hasFnAttribute("lyra.vm.shared_engine") ||
+                 Cal->hasFnAttribute("lyra.vm.shared_engine_gate")) &&
                 CI->arg_size() == 3) {
               IRBuilder<> EB2(CI);
               Value *OrigSalt = CI->getArgOperand(1);
