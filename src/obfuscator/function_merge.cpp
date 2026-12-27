@@ -56,15 +56,19 @@ struct MergeStats {
 };
 
 constexpr unsigned kMaxParams = 6;
+constexpr unsigned kMaxStubParams = 10;
 constexpr unsigned kMaxMergedParams = 8;
+constexpr unsigned kMaxStubMergedParams = 12;
 constexpr unsigned kMinInstructions = 2;
 constexpr unsigned kMaxInstructions = 128;
+constexpr unsigned kMaxStubInstructions = 256;
 constexpr unsigned kMinGroupMembers = 2;
 constexpr unsigned kMaxGroupMembers = 4;
 constexpr unsigned kMaxStubGroupMembers = 8;
 constexpr unsigned kMaxGroups = 4;
 constexpr unsigned kMaxStubGroups = 6;
 constexpr unsigned kMaxClonedInstructions = 1024;
+constexpr unsigned kMaxStubClonedInstructions = 3072;
 
 // Type-slot classification for heterogeneous signature unioning (zero bitcasts,
 // zero ptrtoint/inttoptr).
@@ -168,7 +172,8 @@ bool hasAbiParamAttr(const AttributeSet &Attrs, bool AllowExtAttrs = false) {
 bool supportedSignature(const Function &F, const DataLayout &DL) {
   const bool IsVmStub = F.hasFnAttribute("lyra.vm.entry_stub");
   const FunctionType *FT = F.getFunctionType();
-  if (FT->isVarArg() || FT->getNumParams() > kMaxParams)
+  const unsigned ParamLimit = IsVmStub ? kMaxStubParams : kMaxParams;
+  if (FT->isVarArg() || FT->getNumParams() > ParamLimit)
     return false;
   if (!supportedValueType(FT->getReturnType(), true, DL, IsVmStub))
     return false;
@@ -426,6 +431,7 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
 
   // Ordered deterministically by signature string, then original module order.
   std::map<std::string, std::vector<Candidate>> Buckets;
+  std::vector<Candidate> StubHeteroCandidates;
   for (Function &F : *M) {
     if (F.isDeclaration())
       continue;
@@ -452,7 +458,10 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       Skip(UnsupportedSignature);
       continue;
     }
-    if (Insts < kMinInstructions || Insts > kMaxInstructions) {
+    const bool IsVmStub = F.hasFnAttribute("lyra.vm.entry_stub");
+    const unsigned InstLimit =
+        IsVmStub ? kMaxStubInstructions : kMaxInstructions;
+    if (Insts < kMinInstructions || Insts > InstLimit) {
       Skip(InstructionCount);
       continue;
     }
@@ -463,7 +472,10 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     }
     if (Stats)
       ++Stats->eligible;
-    Buckets[signatureKey(F)].push_back(Candidate{&F, Insts});
+    if (IsVmStub && EnableHeterogeneous != 0)
+      StubHeteroCandidates.push_back(Candidate{&F, Insts});
+    else
+      Buckets[signatureKey(F)].push_back(Candidate{&F, Insts});
   }
 
   // Build deterministic seeded merge groups from buckets with >= 2 peers.
@@ -475,6 +487,122 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
   std::vector<Group> Groups;
   std::vector<Candidate> Orphans;
   uint64_t TotalClonedInsts = 0;
+  uint64_t StubClonedInsts = 0;
+
+  auto unionSlotTotal = [](const std::vector<Candidate> &Members,
+                           const Candidate &Extra) -> unsigned {
+    unsigned MaxSlots[kTypeSlotCount] = {};
+    auto account = [&](const Function *F) {
+      unsigned Local[kTypeSlotCount] = {};
+      bool AllowNarrow = F->hasFnAttribute("lyra.vm.entry_stub");
+      for (Type *PT : F->getFunctionType()->params()) {
+        int Cls = typeSlotClass(PT, AllowNarrow);
+        if (Cls >= 0)
+          ++Local[Cls];
+      }
+      for (unsigned I = 0; I != kTypeSlotCount; ++I)
+        MaxSlots[I] = std::max(MaxSlots[I], Local[I]);
+    };
+    for (const Candidate &M : Members)
+      account(M.Fn);
+    account(Extra.Fn);
+    unsigned Sum = 0;
+    for (unsigned I = 0; I != kTypeSlotCount; ++I)
+      Sum += MaxSlots[I];
+    return Sum;
+  };
+
+  // Prioritize collapsing internal shared-VM `lyra.vm.entry_stub` wrappers
+  // directly into heterogeneous 8-member super-dispatchers (using dedicated
+  // stub budgets so entangled stubs never starve behind small helper groups).
+  if (EnableHeterogeneous != 0 && !StubHeteroCandidates.empty()) {
+    std::map<std::pair<unsigned, std::string>,
+             std::map<std::string, std::vector<Candidate>>>
+        StubByCCRet;
+    for (const Candidate &C : StubHeteroCandidates) {
+      unsigned CC = static_cast<unsigned>(C.Fn->getCallingConv());
+      StubByCCRet[{CC, personalityTag(*C.Fn)}][returnTypeKey(*C.Fn)].push_back(
+          C);
+    }
+    for (auto &[CCPers, RetBuckets] : StubByCCRet) {
+      std::string VoidKey =
+          std::to_string(CCPers.first) + ":" + CCPers.second + ":void";
+      auto VoidIt = RetBuckets.find(VoidKey);
+      if (VoidIt != RetBuckets.end() && !VoidIt->second.empty()) {
+        for (auto &[RKey, List] : RetBuckets) {
+          if (RKey == VoidKey || List.size() >= kMaxStubGroupMembers)
+            continue;
+          while (!VoidIt->second.empty() &&
+                 List.size() < kMaxStubGroupMembers) {
+            Candidate VoidCand = VoidIt->second.back();
+            if (unionSlotTotal(List, VoidCand) > kMaxStubMergedParams)
+              break;
+            VoidIt->second.pop_back();
+            List.push_back(VoidCand);
+          }
+        }
+      }
+      for (auto &[RKey, List] : RetBuckets) {
+        if (List.size() < kMinGroupMembers) {
+          for (const Candidate &C : List)
+            Orphans.push_back(C);
+          continue;
+        }
+        for (size_t I = List.size() - 1; I > 0; --I) {
+          size_t J = static_cast<size_t>(nextRandom(Seed) % (I + 1));
+          std::swap(List[I], List[J]);
+        }
+        std::vector<bool> Used(List.size(), false);
+        for (size_t Start = 0; Start < List.size(); ++Start) {
+          if (Used[Start])
+            continue;
+          if (Groups.size() >= kMaxStubGroups) {
+            unsigned Left = 0;
+            for (size_t K = Start; K < List.size(); ++K)
+              Left += !Used[K];
+            Skip(ModuleBudget, Left);
+            break;
+          }
+          // Avoid stranding 1 leftover stub when remaining == cap + 1.
+          size_t Rem = 0;
+          for (size_t K = Start; K < List.size(); ++K)
+            Rem += !Used[K];
+          size_t TargetCap =
+              Rem == kMaxStubGroupMembers + 1 ? kMaxStubGroupMembers - 1
+                                              : kMaxStubGroupMembers;
+          Group G;
+          G.Heterogeneous = true;
+          G.Members.push_back(List[Start]);
+          unsigned Cost = List[Start].Insts;
+          SmallVector<size_t, kMaxStubGroupMembers> Picked;
+          Picked.push_back(Start);
+          for (size_t Next = Start + 1;
+               Next < List.size() && G.Members.size() < TargetCap; ++Next) {
+            if (Used[Next])
+              continue;
+            if (StubClonedInsts + Cost + List[Next].Insts >
+                kMaxStubClonedInstructions)
+              continue;
+            if (unionSlotTotal(G.Members, List[Next]) > kMaxStubMergedParams)
+              continue;
+            G.Members.push_back(List[Next]);
+            Cost += List[Next].Insts;
+            Picked.push_back(Next);
+          }
+          if (G.Members.size() >= kMinGroupMembers) {
+            for (size_t Idx : Picked)
+              Used[Idx] = true;
+            G.TotalInsts = Cost;
+            StubClonedInsts += Cost;
+            Groups.push_back(std::move(G));
+          } else {
+            Used[Start] = true;
+            Orphans.push_back(List[Start]);
+          }
+        }
+      }
+    }
+  }
 
   for (auto &[Key, List] : Buckets) {
     if (List.size() < kMinGroupMembers) {
@@ -550,29 +678,6 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       unsigned CC = static_cast<unsigned>(C.Fn->getCallingConv());
       ByCCRet[{CC, personalityTag(*C.Fn)}][returnTypeKey(*C.Fn)].push_back(C);
     }
-
-    auto unionSlotTotal = [](const std::vector<Candidate> &Members,
-                             const Candidate &Extra) -> unsigned {
-      unsigned MaxSlots[kTypeSlotCount] = {};
-      auto account = [&](const Function *F) {
-        unsigned Local[kTypeSlotCount] = {};
-        bool AllowNarrow = F->hasFnAttribute("lyra.vm.entry_stub");
-        for (Type *PT : F->getFunctionType()->params()) {
-          int Cls = typeSlotClass(PT, AllowNarrow);
-          if (Cls >= 0)
-            ++Local[Cls];
-        }
-        for (unsigned I = 0; I != kTypeSlotCount; ++I)
-          MaxSlots[I] = std::max(MaxSlots[I], Local[I]);
-      };
-      for (const Candidate &M : Members)
-        account(M.Fn);
-      account(Extra.Fn);
-      unsigned Sum = 0;
-      for (unsigned I = 0; I != kTypeSlotCount; ++I)
-        Sum += MaxSlots[I];
-      return Sum;
-    };
 
     for (auto &[CCPers, RetBuckets] : ByCCRet) {
       std::string VoidKey =
