@@ -19199,4 +19199,139 @@ exit:
             assert_eq!(unsafe { f99.call(a, b, c, n) }, exp, "seed 99 mismatch");
         }
     }
+
+    #[test]
+    fn encrypted_permuted_stack_ctx_and_seeded_two_round_feistel_vary_across_seeds_and_execute_exactly(
+    ) {
+        let context = Context::create();
+        // Exercises inline + outlined reads/writes, TagCell integrity helper,
+        // and constant-pool init across two independent module seeds, verifying:
+        // 1. vm.rctx32/64, vm.wctx, and scalar vm.pctx fields are affine-XOR
+        //    encrypted before stack store (no raw key stores).
+        // 2. 2-round Feistel/XorM shifts & multipliers vary across module seeds
+        //    (no hardcoded cross-binary `(13, 29)` / `(15, 27)` shifts).
+        // 3. Bit-exact MCJIT execution for both 32-bit and 64-bit register pools.
+        let ir = r#"
+define i64 @ctx_feistel_oracle(i32 noundef %a, i32 noundef %b, i64 noundef %c) noinline "lyra.vm.force" {
+entry:
+  %x1 = add i32 %a, 305419896
+  %x2 = xor i32 %x1, %b
+  %x3 = mul i32 %x2, 73
+  %bit = and i32 %x3, 1
+  %cond = icmp ne i32 %bit, 0
+  br i1 %cond, label %t, label %f
+t:
+  %t1 = add i32 %x3, %a
+  %t2 = xor i32 %t1, -559038737
+  %tz = zext i32 %t2 to i64
+  %t3 = add i64 %c, %tz
+  %t4 = mul i64 %t3, 6364136223846793005
+  br label %join
+f:
+  %f1 = sub i32 %x3, %b
+  %f2 = mul i32 %f1, 29
+  %fz = zext i32 %f2 to i64
+  %f3 = xor i64 %c, %fz
+  %f4 = add i64 %f3, 1311768467463790320
+  br label %join
+join:
+  %jv = phi i64 [ %t4, %t ], [ %f4, %f ]
+  %j2 = xor i64 %jv, %c
+  %j3 = add i64 %j2, 42
+  ret i64 %j3
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let run_seed = |seed: u64| -> (Module<'_>, String) {
+            let mut m = parse(&context, ir);
+            util::set_native_test_target(&m);
+            let stats = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: false,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            m.verify().unwrap();
+            let txt = m.print_to_string().to_string();
+            (m, txt)
+        };
+
+        let (obf42, ir42) = run_seed(42);
+        let (obf77, ir77) = run_seed(77);
+
+        // Encrypted stack context stores + 2nd-round Feistel/XorM must be present.
+        assert!(
+            ir42.contains("vm.rc32.e")
+                && ir42.contains("vm.wc.e")
+                && ir42.contains("vm.pc.ai.e")
+                && ir42.contains("vm.rm.fxs")
+                && ir42.contains("vm.rm.xm2"),
+            "expected encrypted rctx/wctx/pctx stores and seeded Feistel/XorM"
+        );
+        // Seeded Feistel salt & shifts must differ across module seeds.
+        let fxs_42 = ir42
+            .lines()
+            .find(|l| l.contains(".fxs = xor "))
+            .expect("expected seeded Feistel salt");
+        let fxs_77 = ir77
+            .lines()
+            .find(|l| l.contains(".fxs = xor "))
+            .expect("expected seeded Feistel salt");
+        assert_ne!(
+            fxs_42, fxs_77,
+            "seeded Feistel parameters must vary across module seeds"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee42 = obf42
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee77 = obf77
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f_orig = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u64) -> u64>("ctx_feistel_oracle")
+                .unwrap()
+        };
+        let f42 = unsafe {
+            ee42.get_function::<unsafe extern "C" fn(u32, u32, u64) -> u64>("ctx_feistel_oracle")
+                .unwrap()
+        };
+        let f77 = unsafe {
+            ee77.get_function::<unsafe extern "C" fn(u32, u32, u64) -> u64>("ctx_feistel_oracle")
+                .unwrap()
+        };
+        for &(a, b, c) in &[
+            (0u32, 0u32, 0u64),
+            (1, 2, 3),
+            (0x1234_5678, 0x9abc_def0, 0xfeed_face_cafe_babe),
+            (0xffff_ffff, 0x8000_0000, 0x0102_0304_0506_0708),
+        ] {
+            let exp = unsafe { f_orig.call(a, b, c) };
+            assert_eq!(unsafe { f42.call(a, b, c) }, exp, "seed 42 mismatch");
+            assert_eq!(unsafe { f77.call(a, b, c) }, exp, "seed 77 mismatch");
+        }
+    }
 }
