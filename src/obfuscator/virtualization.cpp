@@ -7008,16 +7008,16 @@ static uint64_t vmReadModInvOdd(uint64_t A, unsigned Bits) {
 static uint64_t vmReadVariantMul(unsigned Variant, unsigned Bits) {
   uint64_t Mask = Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
   static constexpr uint64_t kMuls[3] = {
-      UINT64_C(0x517cc1b727220a95),
-      UINT64_C(0x94d049bb133111eb),
-      UINT64_C(0xbf58476d1ce4e5b9),
+      UINT64_C(0x2d6b9a4f71c3e85b),
+      UINT64_C(0x7c41d3e95a8f2b67),
+      UINT64_C(0x49b2f7c183d65e3d),
   };
   return (kMuls[Variant % 3] | UINT64_C(1)) & Mask;
 }
 
 static uint64_t vmReadVariantAdd(unsigned Bits) {
   uint64_t Mask = Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
-  return UINT64_C(0x6c62272e07bb0143) & Mask;
+  return UINT64_C(0x38a5e19c64b72d19) & Mask;
 }
 
 static unsigned vmReadVariantRot(unsigned Variant, unsigned Bits) {
@@ -7052,7 +7052,7 @@ static Value *emitVmFieldTransportKey(IRBuilder<> &B, unsigned Bits,
   IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   static constexpr uint64_t kMulA[3] = {
-      UINT64_C(0x7f4a7c15), UINT64_C(0x6b2f8d41), UINT64_C(0x5c3a81e7)};
+      UINT64_C(0x73c1a92d), UINT64_C(0x6b2f8d41), UINT64_C(0x5c3a81e7)};
   static constexpr uint64_t kMulB[3] = {
       UINT64_C(0x3d7a592f), UINT64_C(0x4c93f1a7), UINT64_C(0x8a4e2d93)};
   Value *K = Wide ? B.CreateZExt(KeyPc32, NTy, "vm.tk.k") : KeyPc32;
