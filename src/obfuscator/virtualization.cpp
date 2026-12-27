@@ -10555,6 +10555,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                : Base;
   };
   auto NextDynMask = [&](Value *&MaskState, Type *Ty) -> Value * {
+    if (!MaskState)
+      MaskState = InitDynMaskState();
     MaskState = B.CreateAdd(
         MaskState, ConstantInt::get(I64, nextRandom(OpaqueSeed) | UINT64_C(1)),
         "vm.msk.st");
@@ -11092,9 +11094,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         L = B.CreateXor(PA, RB, "vm.eq.l");
         R = B.CreateXor(QA, LB, "vm.eq.r");
       } else {
-        Value *DummyState = nullptr;
-        MaskedVal LM = ToAdd(LHS, DummyState);
-        MaskedVal RM = ToAdd(RHS, DummyState);
+        MaskedVal LM = ToAdd(LHS, MaskState);
+        MaskedVal RM = ToAdd(RHS, MaskState);
         Value *LU = B.CreateFreeze(LM.A, "vm.eq.laf");
         Value *LW = B.CreateFreeze(LM.B, "vm.eq.lbf");
         Value *RU = B.CreateFreeze(RM.A, "vm.eq.raf");

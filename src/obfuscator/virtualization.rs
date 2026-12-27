@@ -18659,4 +18659,105 @@ entry:
         assert_eq!(unsafe { pc.call(bad1.as_ptr()) }, 0);
         assert_eq!(unsafe { pc.call(bad2.as_ptr()) }, 0);
     }
+
+    #[test]
+    fn in_loop_mixed_add_bool_share_eq_under_threaded_dispatch_does_not_crash() {
+        let context = Context::create();
+        // Regression for NextDynMask null MaskState crash: in-loop i16/i32 equality comparing
+        // an additive-share producer (`add`) with a Boolean-share operand (`xor`) under
+        // threaded dispatch + superinstructions triggers Tier 24 lean loop equality -> ToAdd ->
+        // NextDynMask. Must not crash and must execute identically under MCJIT.
+        let ir = r#"
+define i32 @loop_mixed_eq(i32 noundef %n, i16 noundef %seed, i16 noundef %target) noinline "lyra.vm.force" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc.next, %latch ]
+  %i16 = trunc i32 %i to i16
+  %sum = add i16 %seed, %i16
+  %x = xor i16 %target, %i16
+  %hit16 = icmp eq i16 %sum, %x
+  %acc1 = select i1 %hit16, i32 7, i32 1
+  %sum32 = add i32 %acc, %acc1
+  %hit32 = icmp eq i32 %sum32, 13
+  br i1 %hit32, label %bonus, label %latch
+
+bonus:
+  %b = add i32 %sum32, 100
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %sum32, %loop ], [ %b, %bonus ]
+  %i.next = add i32 %i, 1
+  %done = icmp eq i32 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i32 %acc.next
+}
+"#;
+
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: true,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let of = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u16, u16) -> u32>("loop_mixed_eq")
+                .unwrap()
+        };
+        let pf = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u16, u16) -> u32>("loop_mixed_eq")
+                .unwrap()
+        };
+        for &(n, seed, target) in &[
+            (1u32, 0u16, 0u16),
+            (8, 3, 3),
+            (20, 5, 19),
+            (32, 0x1234, 0x1234),
+            (25, 0xffff, 1),
+        ] {
+            assert_eq!(
+                unsafe { of.call(n, seed, target) },
+                unsafe { pf.call(n, seed, target) },
+                "mismatch at ({n}, {seed}, {target})"
+            );
+        }
+    }
 }
