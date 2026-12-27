@@ -22212,6 +22212,19 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
 
   uint64_t Rng = Seed ^ UINT64_C(0x4354584b4559564d);
   auto NextRng = [&]() -> uint64_t { return nextRandom(Rng); };
+  unsigned ArgEncMDKind = C.getMDKindID("lyra.arg_encode");
+  MDNode *ArgEncMD = MDNode::get(C, {});
+  auto MarkRange = [&](BasicBlock *BB, Instruction *AfterInst,
+                       Instruction *StopInst, Instruction *SkipInst = nullptr) {
+    Instruction *Cur = AfterInst ? AfterInst->getNextNode()
+                                 : (BB->empty() ? nullptr : &BB->front());
+    while (Cur && Cur != StopInst) {
+      if (Cur != SkipInst && !isa<AllocaInst>(Cur) && !Cur->isTerminator())
+        Cur->setMetadata(ArgEncMDKind, ArgEncMD);
+      Cur = Cur->getNextNode();
+    }
+  };
+
   uint32_t EntFns = 0;
   uint32_t EntCalls = 0;
 
@@ -22366,6 +22379,7 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
     }
 
     CB.CreateBr(OrigEntry);
+    MarkRange(CtxEntry, nullptr, CtxEntry->getTerminator());
 
     // Encode scalar integer return values with CtxKey + silent CtxDelta fold.
     Type *RTy = NewF->getReturnType();
@@ -22379,6 +22393,7 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
         if (&BB == CtxEntry)
           continue;
         if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+          Instruction *PrevRet = RI->getPrevNode();
           IRBuilder<> RB(RI);
           Value *RV = RI->getReturnValue();
           Value *DeltaR = emitNarrowFromI64(RB, DeltaMix, RTy, "ctx.dr");
@@ -22391,6 +22406,7 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
                            ConstantInt::get(RTy, RMul), "ctx.rmul"),
               RCtxMixT, "ctx.renc");
           RI->setOperand(0, EncR);
+          MarkRange(&BB, PrevRet, RI);
         }
       }
     }
@@ -22403,6 +22419,8 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
 
     for (CallInst *CI : OldCalls) {
       Function *Caller = CI->getFunction();
+      BasicBlock *CallerBB = CI->getParent();
+      Instruction *PrevCall = CI->getPrevNode();
       IRBuilder<> KB(CI);
 
       // Find a live caller integer value to entangle the CtxKey transport.
@@ -22468,6 +22486,7 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
         }
         CI->replaceAllUsesWith(DecodedRet);
       }
+      MarkRange(CallerBB, PrevCall, CI, NewCI);
       CI->eraseFromParent();
       ++EntCalls;
     }
