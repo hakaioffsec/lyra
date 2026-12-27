@@ -18128,4 +18128,318 @@ done:
             assert_eq!(unsafe { od.call(d, x, y) }, unsafe { pd.call(d, x, y) });
         }
     }
+
+    #[test]
+    fn keyed_polymorphic_vm_read_helpers_and_hop_gate_eliminate_plain_xor_and_caller_id() {
+        let context = Context::create();
+        let mut ir = String::new();
+        for k in 0..6u32 {
+            ir.push_str(&format!(
+                "define internal fastcc i32 @stub_rule_{k}(i32 noundef %a, i32 noundef %b, i32 noundef %c) noinline {{\n\
+                 entry:\n\
+                   %t0 = mul i32 %a, {m}\n\
+                   %t1 = add i32 %t0, %b\n\
+                   %t2 = xor i32 %t1, %c\n\
+                   %t3 = sub i32 %t2, {s}\n\
+                   %t4 = and i32 %t3, 65535\n\
+                   %t5 = add i32 %t4, %a\n\
+                   %t6 = xor i32 %t5, %b\n\
+                   ret i32 %t6\n\
+                 }}\n",
+                m = 3 + k * 2,
+                s = 17 + k * 13
+            ));
+        }
+        ir.push_str("define i32 @entry_driver(i32 noundef %a, i32 noundef %b, i32 noundef %c) \"lyra.no_vm\" {\nentry:\n");
+        let mut prev = String::from("0");
+        for k in 0..6u32 {
+            ir.push_str(&format!(
+                "  %r{k} = call fastcc i32 @stub_rule_{k}(i32 noundef %a, i32 noundef %b, i32 noundef %c)\n\
+                   %acc{k} = add i32 {prev}, %r{k}\n"
+            ));
+            prev = format!("%acc{k}");
+        }
+        ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+
+        let orig = parse(&context, &ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 8,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        assert_eq!(stats.shared_engine_functions, 6);
+
+        let out_ir = obf.print_to_string().to_string();
+        // Verify polymorphic keyed read helpers exist and twist outputs with TKey.
+        let read_variants: Vec<String> = obf
+            .get_functions()
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("__lyra_vm_read_32"))
+            .collect();
+        assert!(
+            read_variants.len() >= 2,
+            "expected polymorphic keyed __lyra_vm_read_32 variants, got {read_variants:?}"
+        );
+        let read0_ir = obf
+            .get_function("__lyra_vm_read_32")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            read0_ir.contains("vm.tk.o0") && read0_ir.contains("vm.tk.o1"),
+            "read helper must twist returned shares with live transport key:\n{read0_ir}"
+        );
+        // Verify single shared __rt_hop_* non-tail trampoline fronts __rt_disp_*.
+        let hop_fns: Vec<String> = obf
+            .get_functions()
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("__rt_hop_"))
+            .collect();
+        assert_eq!(
+            hop_fns.len(),
+            1,
+            "expected 1 __rt_hop_* gate, got {hop_fns:?}"
+        );
+        let hop_ir = obf
+            .get_function(&hop_fns[0])
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            hop_ir.contains("notail call fastcc i64 @__rt_disp_"),
+            "__rt_hop_* must non-tail call __rt_disp_* to normalize [rsp]:\n{hop_ir}"
+        );
+        // Every thin stub must call __rt_hop_* rather than __rt_disp_* directly.
+        for k in 0..6u32 {
+            let stub_ir = obf
+                .get_function(&format!("stub_rule_{k}"))
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                stub_ir.contains(&format!("@{}", hop_fns[0])) && !stub_ir.contains("@__rt_disp_"),
+                "stub_rule_{k} must call __rt_hop_* rather than __rt_disp_* directly:\n{stub_ir}"
+            );
+        }
+        assert!(out_ir.contains("lyra.vm.entry_stub"));
+
+        // Verify all 6 stubs merge into ONE 6-member group in function_merge!
+        crate::obfuscator::function_merge::apply(&context, &mut obf).unwrap();
+        let merged_count = obf
+            .get_functions()
+            .filter(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.merge")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            merged_count, 1,
+            "all 6 lyra.vm.entry_stub wrappers should collapse into 1 merged dispatcher"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("entry_driver")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("entry_driver")
+                .unwrap()
+        };
+        for &(a, b, c) in &[(0u32, 0u32, 0u32), (7, 13, 29), (12345, 67890, 54321)] {
+            assert_eq!(unsafe { od.call(a, b, c) }, unsafe { pd.call(a, b, c) });
+        }
+    }
+
+    #[test]
+    fn masked_scaled_vm_div_rem_switchdense_and_narrow_int_entry_stub_merge_execute_exactly() {
+        let context = Context::create();
+        let ir = r#"
+define internal fastcc noundef zeroext i1 @rule_bool_a(i32 noundef %t, i8 noundef %sea) noinline {
+entry:
+  %mod720 = urem i32 %t, 720
+  %ok0 = icmp uge i32 %mod720, 50
+  %ok1 = icmp ult i32 %mod720, 670
+  %ok = and i1 %ok0, %ok1
+  %s32 = zext i8 %sea to i32
+  switch i32 %s32, label %sw_def [
+    i32 0, label %sw_0
+    i32 1, label %sw_1
+    i32 2, label %sw_2
+  ]
+sw_0:
+  ret i1 %ok
+sw_1:
+  %q = udiv i32 %t, 100
+  %c = icmp ugt i32 %q, 3
+  %r1 = and i1 %ok, %c
+  ret i1 %r1
+sw_2:
+  ret i1 false
+sw_def:
+  ret i1 %ok
+}
+
+define internal fastcc noundef i32 @rule_div_b(i32 noundef %fare, i32 noundef %signed_adj, i1 noundef zeroext %flag) noinline {
+entry:
+  %q = udiv i32 %fare, 100
+  %r = urem i32 %fare, 1440
+  %sq = sdiv i32 %signed_adj, 7
+  %sr = srem i32 %signed_adj, 7
+  %s0 = add i32 %q, %r
+  %s1 = add i32 %sq, %sr
+  %sum = add i32 %s0, %s1
+  %res = select i1 %flag, i32 %sum, i32 %s0
+  ret i32 %res
+}
+
+define internal fastcc noundef i8 @rule_enum_c(i32 noundef %x, i16 noundef %y) noinline {
+entry:
+  %y32 = zext i16 %y to i32
+  %m = add i32 %x, %y32
+  %d = urem i32 %m, 10
+  %b = trunc i32 %d to i8
+  ret i8 %b
+}
+
+define i32 @driver_narrow(i32 noundef %t, i32 noundef %s, i32 noundef %sea_raw) "lyra.no_vm" {
+entry:
+  %sea = trunc i32 %sea_raw to i8
+  %ok = call fastcc noundef zeroext i1 @rule_bool_a(i32 noundef %t, i8 noundef %sea)
+  %f = call fastcc noundef i32 @rule_div_b(i32 noundef %t, i32 noundef %s, i1 noundef zeroext %ok)
+  %y16 = trunc i32 %f to i16
+  %e = call fastcc noundef i8 @rule_enum_c(i32 noundef %f, i16 noundef %y16)
+  %ez = zext i8 %e to i32
+  %out = add i32 %f, %ez
+  ret i32 %out
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 8,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        assert_eq!(stats.shared_engine_functions, 3);
+
+        // Verify scaled i64 division/remainder and zero-plaintext masked SwitchDense!
+        let disp_fn = obf
+            .get_functions()
+            .find(|f| f.get_name().to_string_lossy().starts_with("__rt_disp_"))
+            .expect("expected shared VM engine");
+        let disp_ir = disp_fn.print_to_string().to_string();
+        assert!(
+            disp_ir.contains("vm.div.dsb") && disp_ir.contains("udiv i64"),
+            "expected masked scaled i64 udiv inside shared VM engine:\n{disp_ir}"
+        );
+        assert!(
+            disp_ir.contains("sdiv i64")
+                && !disp_ir.contains("udiv i32")
+                && !disp_ir.contains("urem i32"),
+            "32-bit udiv/urem must be promoted to live-scaled i64 division:\n{disp_ir}"
+        );
+        assert!(
+            disp_ir.contains("vm.swd.rm16") && !disp_ir.contains("%vm.swd.ok = icmp ult i32"),
+            "SwitchDense bounds check must use masked EmitMaskedValOrdCmp:\n{disp_ir}"
+        );
+
+        // Verify all 3 narrow-integer CtxKey-entangled VM entry stubs merge into 1 dispatcher!
+        crate::obfuscator::function_merge::apply_with_options(&context, &mut obf, true).unwrap();
+        let merged_count = obf
+            .get_functions()
+            .filter(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.merge")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            merged_count, 1,
+            "all 3 narrow-int (i1/i8/i16) VM entry stubs must collapse into 1 heterogeneous merged dispatcher"
+        );
+        obf.verify().unwrap();
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, i32, u32) -> u32>("driver_narrow")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, i32, u32) -> u32>("driver_narrow")
+                .unwrap()
+        };
+        for &(t, s, sea) in &[
+            (0u32, 0i32, 0u32),
+            (33625, -12345, 1),
+            (600, -7, 0),
+            (1440, 77777, 2),
+            (u32::MAX, i32::MIN + 1, 3),
+            (719, -1, 1),
+        ] {
+            assert_eq!(
+                unsafe { od.call(t, s, sea) },
+                unsafe { pd.call(t, s, sea) },
+                "mismatch at ({t}, {s}, {sea})"
+            );
+        }
+    }
 }
