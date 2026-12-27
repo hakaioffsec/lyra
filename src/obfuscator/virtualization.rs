@@ -18874,5 +18874,86 @@ join:
                 "mismatch at ({a:#x}, {b:#x}, {c:#x}, {d:#x})"
             );
         }
+
+        // Cross-seed check: distinct module seeds must emit distinct helper
+        // multipliers/adds/rotations across read, write, and a2b helpers while
+        // preserving exact MCJIT execution and helper-seed synchronization.
+        let mut obf_seed99 = parse(&context, ir);
+        util::set_native_test_target(&obf_seed99);
+        let stats99 = transform_with_config(
+            &mut obf_seed99,
+            &mut StdRng::seed_from_u64(99),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: false,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats99.functions, 1);
+        obf_seed99.verify().unwrap();
+        let ir99 = obf_seed99.print_to_string().to_string();
+        assert!(ir_out.contains("vm.rk.e") && ir99.contains("vm.rk.e"));
+        assert!(ir_out.contains("!lyra.vm.helper_seed") && ir99.contains("!lyra.vm.helper_seed"));
+        let extract_fn = |src: &str, name: &str| -> String {
+            let pat = format!(" @{name}(");
+            let mut off = 0;
+            while let Some(pos) = src[off..].find(&pat) {
+                let abs = off + pos;
+                let line_start = src[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                if src[line_start..abs].starts_with("define ") {
+                    let end = src[line_start..]
+                        .find("\n}\n")
+                        .expect("expected helper end")
+                        + line_start;
+                    return src[line_start..end].to_string();
+                }
+                off = abs + pat.len();
+            }
+            panic!("expected VM helper definition for @{name}");
+        };
+        assert_ne!(
+            extract_fn(&ir_out, "__lyra_vm_read_32"),
+            extract_fn(&ir99, "__lyra_vm_read_32"),
+            "different module seeds must emit distinct @__lyra_vm_read_32 constants"
+        );
+        assert_ne!(
+            extract_fn(&ir_out, "__lyra_vm_write_32"),
+            extract_fn(&ir99, "__lyra_vm_write_32"),
+            "different module seeds must emit distinct @__lyra_vm_write_32 constants"
+        );
+        assert_ne!(
+            extract_fn(&ir_out, "__lyra_vm_a2b_32"),
+            extract_fn(&ir99, "__lyra_vm_a2b_32"),
+            "different module seeds must emit distinct @__lyra_vm_a2b_32 constants"
+        );
+        let ee99 = obf_seed99
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let pf99 = unsafe {
+            ee99.get_function::<unsafe extern "C" fn(u32, u32, u32, u32) -> u32>("rw_a2b_oracle")
+                .unwrap()
+        };
+        for &(a, b, c, d) in &[
+            (1u32, 2u32, 3u32, 4u32),
+            (0x12345678, 0x9abcdef0, 0xdeadbeef, 0xcafebabe),
+        ] {
+            assert_eq!(unsafe { of.call(a, b, c, d) }, unsafe {
+                pf99.call(a, b, c, d)
+            });
+        }
     }
 }
