@@ -7,6 +7,7 @@
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -27,9 +28,11 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/CodeExtractor.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "loop_analysis.h"
 #include "point_function.h"
+#include "startup_analysis.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -2190,7 +2193,11 @@ struct Plan {
   bool EnableHandlerNonlinear = false;
   bool EnableOpaqueDispatch = false;
   bool EnableThreadedDispatch = false;
+  bool IsSharedEngine = false;
   bool FoldConstICmp = false;
+
+  unsigned maxRecords() const { return IsSharedEngine ? 2048u : MaxRecords; }
+  unsigned maxRegisters() const { return IsSharedEngine ? 512u : MaxRegisters; }
   uint64_t KeyedBytecodeWords = 0;
   uint64_t BlindedVmConstants = 0;
   uint64_t NonlinearDiversifiedHandlers = 0;
@@ -2346,8 +2353,10 @@ struct Plan {
     }
   }
   Register allocate(Type *T) {
-    const unsigned Limit =
-        EnableOpaqueDispatch ? MaxPreColorRegisters : MaxRegisters;
+    const unsigned Limit = IsSharedEngine
+                               ? 1024u
+                               : (EnableOpaqueDispatch ? MaxPreColorRegisters
+                                                       : MaxRegisters);
     if (Slots == Limit) {
       Failure = RegisterBudget;
       return {0, 0};
@@ -5465,7 +5474,7 @@ struct Plan {
       }
       if (Moves.empty()) {
         if (InlineCurrent) {
-          if (1 > MaxRecords - Records.size())
+          if (1 > maxRecords() - Records.size())
             return BytecodeBudget;
           unsigned R = append(handler(Kind::Jump));
           Edges.push_back({From, To, R, 2, false});
@@ -5489,7 +5498,7 @@ struct Plan {
       }
       OutStartPC = static_cast<unsigned>(Records.size());
       if (Moves.size() == 2) {
-        if (1 > MaxRecords - Records.size())
+        if (1 > maxRecords() - Records.size())
           return BytecodeBudget;
         unsigned LastR =
             copy2Jump(Moves[0].Ty, Moves[0].Src, Moves[0].Dst, Moves[1].Ty,
@@ -5501,7 +5510,7 @@ struct Plan {
         return Success;
       }
       if (Moves.size() == 3) {
-        if (1 > MaxRecords - Records.size())
+        if (1 > maxRecords() - Records.size())
           return BytecodeBudget;
         unsigned LastR = copy3Jump(
             Moves[0].Ty, Moves[0].Src, Moves[0].Dst, Moves[1].Ty, Moves[1].Src,
@@ -5514,7 +5523,7 @@ struct Plan {
       }
       if (!HasConflict) {
         unsigned RecordsNeeded = static_cast<unsigned>((Moves.size() + 2) / 3);
-        if (RecordsNeeded > MaxRecords - Records.size())
+        if (RecordsNeeded > maxRecords() - Records.size())
           return BytecodeBudget;
         size_t I = 0;
         while (I + 3 < Moves.size()) {
@@ -5548,7 +5557,7 @@ struct Plan {
         return Success;
       }
       unsigned Needed = static_cast<unsigned>(Moves.size() * 2);
-      if (Needed > MaxRecords - Records.size())
+      if (Needed > maxRecords() - Records.size())
         return BytecodeBudget;
       for (const PhiMove &M : Moves) {
         auto It = Scratch.find(M.Phi);
@@ -5592,7 +5601,7 @@ struct Plan {
           continue;
         auto *S = dyn_cast<SwitchInst>(&I);
         unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
-        if (Needed > MaxRecords - Records.size())
+        if (Needed > maxRecords() - Records.size())
           return BytecodeBudget;
         auto DagIt = DagRoots.find(&I);
         auto DagBrIt = DagBranchRoots.find(&I);
@@ -5990,7 +5999,7 @@ struct Plan {
         (void)P;
         Needed += 2;
       }
-      if (Needed > MaxRecords - Records.size())
+      if (Needed > maxRecords() - Records.size())
         return BytecodeBudget;
       Records[E.RecordIndex].Words[E.Word] = Records.size();
       // Each edge first snapshots every incoming value. Only then may a PHI
@@ -6005,7 +6014,7 @@ struct Plan {
         return Failure;
     }
     compactRegisters();
-    if (Slots > MaxRegisters)
+    if (Slots > maxRegisters())
       return RegisterBudget;
     return Success;
   }
@@ -6335,8 +6344,8 @@ struct Plan {
         break;
       }
     }
-    return !Records.empty() && Records.size() <= MaxRecords &&
-           Slots <= MaxRegisters && DiversifiedOps <= maxDiversifiedOps();
+    return !Records.empty() && Records.size() <= maxRecords() &&
+           Slots <= maxRegisters() && DiversifiedOps <= maxDiversifiedOps();
   }
 };
 
@@ -7938,7 +7947,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   const uint32_t HandlerTableLen = UseIndirectDispatch ? (NumHandlers + 1) : 0;
   const bool UseThreadedDispatch =
       P.EnableThreadedDispatch && UseIndirectDispatch &&
-      P.Handlers.size() <= 32;
+      P.Handlers.size() <= (P.IsSharedEngine ? 128u : 32u);
   const bool InlineAllVRegAccess =
       UseThreadedDispatch && P.Handlers.size() <= 24;
   // Tier 92: Invocation-dynamic + merge-safe cross-record path-entangled VPC
@@ -13440,7 +13449,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return false;
   };
   const bool UseSilentIntegrity =
-      UseThreadedDispatch && !F.hasFnAttribute(Attribute::NoReturn) &&
+      (UseThreadedDispatch || P.EnableOpaqueDispatch) &&
+      !F.hasFnAttribute(Attribute::NoReturn) &&
       isSilentScalarReturnType(F.getReturnType());
   B.SetInsertPoint(Invalid);
   if (UseSilentIntegrity) {
@@ -18347,12 +18357,16 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                      /*AllowMsvcDemote=*/EnableOpaqueDispatch != 0) ||
       !pred_empty(&F->getEntryBlock()) || !F->getEntryBlock().phis().empty())
     return Skip(UnsafeFunction);
+  const bool IsSharedPre = F->hasFnAttribute("lyra.vm.shared_engine_pre");
   const unsigned MaxBlocks =
-      EnableOpaqueDispatch ? MaxBlocksOpaque : MaxBlocksLegacy;
+      IsSharedPre ? 256u
+                  : (EnableOpaqueDispatch ? MaxBlocksOpaque : MaxBlocksLegacy);
   if (F->size() > MaxBlocks)
     return Skip(BlockBudget);
   const uint64_t MaxInsts =
-      EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
+      IsSharedPre
+          ? 2048u
+          : (EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy);
   const uint64_t RawBefore = F->getInstructionCount();
   uint64_t Before = RawBefore;
   if (EnableOpaqueDispatch) {
@@ -18374,7 +18388,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     Transformed += Other.hasFnAttribute("lyra.vm");
   // Bound cumulative virtualized functions per module (default 4, max 16),
   // even for direct callers of this C ABI.
-  if (Transformed >= MaxFunctions)
+  if (!IsSharedPre && Transformed >= MaxFunctions)
     return Skip(ModuleBudget);
 
   SmallPtrSet<BasicBlock *, 32> Reachable;
@@ -18497,6 +18511,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
          EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F->getName(),
          NeedAggInfo ? &AggInfo : nullptr);
   P.EnableThreadedDispatch = EnableThreadedDispatch != 0;
+  P.IsSharedEngine = IsSharedPre;
   P.computeLoopBlocks();
   P.computeDeadSkipped();
   if (EnableHandlerDiversify)
@@ -18518,8 +18533,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   buildCandidate(P, Seed, C);
   uint64_t After = C.Body->getInstructionCount();
   uint64_t Added = After > Before ? After - Before : 0;
-  const uint64_t MaxAdded = EnableThreadedDispatch ? 16384
-                          : (EnableOpaqueDispatch ? 8192 : 4096);
+  const uint64_t MaxAdded = IsSharedPre
+                                ? 65536u
+                                : (EnableThreadedDispatch
+                                       ? 16384u
+                                       : (EnableOpaqueDispatch ? 8192u : 4096u));
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
   if (C.ThreadedDispatchInvalid || verifyFunction(*C.Body, &errs()))
@@ -19145,5 +19163,1226 @@ extern "C" int32_t lyra_outline_hot_loops_for_vm(LLVMValueRef FnRef,
   }
 
   *OutOutlined = OutlinedCount;
+  return 0;
+}
+
+// ============================================================================
+// Upgrade 1: Shared Multi-Function / Inter-Procedural VM Engine
+// (`--vm-shared-engine`) + Upgrade 2B: Caller-Entangled `CtxKey` Boundaries
+// ============================================================================
+
+struct SharedEngineStats {
+  uint64_t shared_engines = 0;
+  uint64_t shared_engine_functions = 0;
+  uint64_t vcall_sites = 0;
+  uint64_t deleted_internal_vm_callees = 0;
+};
+
+static bool hasUnsupportedClusterParamAttr(const AttributeList &AL,
+                                           unsigned NumParams) {
+  auto Bad = [](AttributeSet AS) {
+    return AS.hasAttribute(Attribute::ByVal) ||
+           AS.hasAttribute(Attribute::StructRet) ||
+           AS.hasAttribute(Attribute::InAlloca) ||
+           AS.hasAttribute(Attribute::Preallocated) ||
+           AS.hasAttribute(Attribute::SwiftSelf) ||
+           AS.hasAttribute(Attribute::SwiftError) ||
+           AS.hasAttribute(Attribute::SwiftAsync) ||
+           AS.hasAttribute(Attribute::Nest);
+  };
+  if (Bad(AL.getRetAttrs()))
+    return true;
+  for (unsigned I = 0; I != NumParams; ++I)
+    if (Bad(AL.getParamAttrs(I)))
+      return true;
+  return false;
+}
+
+static bool isSharedClusterMemberEligible(Function &F, bool AllowFP) {
+  if (F.isDeclaration() || F.empty() || F.isVarArg() || F.hasPersonalityFn())
+    return false;
+  if (F.hasFnAttribute("lyra.vm") || F.hasFnAttribute("lyra.no_vm") ||
+      F.hasFnAttribute("lyra.no_obfuscate") ||
+      F.hasFnAttribute("lyra.runtime") ||
+      F.hasFnAttribute("lyra.hot_loop_outline"))
+    return false;
+  if (unsafeFunction(F, AllowFP, /*AllowMsvcDemote=*/false))
+    return false;
+  if (!pred_empty(&F.getEntryBlock()) || !F.getEntryBlock().phis().empty())
+    return false;
+  if (F.arg_size() > 6)
+    return false;
+  if (hasUnsupportedClusterParamAttr(F.getAttributes(), F.arg_size()))
+    return false;
+  Type *RTy = F.getReturnType();
+  if (!RTy->isVoidTy() && !safeType(RTy, AllowFP))
+    return false;
+  for (const Argument &A : F.args())
+    if (!safeType(A.getType(), AllowFP))
+      return false;
+  // Require every block reachable with ordinary non-EH terminators.
+  SmallPtrSet<BasicBlock *, 32> Reach;
+  SmallVector<BasicBlock *, 32> Work{&F.getEntryBlock()};
+  while (!Work.empty()) {
+    BasicBlock *BB = Work.pop_back_val();
+    if (!Reach.insert(BB).second)
+      continue;
+    Instruction *Term = BB->getTerminator();
+    if (!Term || !isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst,
+                      UnreachableInst>(Term))
+      return false;
+    for (BasicBlock *S : successors(BB))
+      Work.push_back(S);
+  }
+  return Reach.size() == F.size();
+}
+
+static Value *emitWidenToI64(IRBuilder<> &B, Value *V, const Twine &Name) {
+  Type *I64 = B.getInt64Ty();
+  Type *Ty = V->getType();
+  if (Ty == I64)
+    return V;
+  if (Ty->isIntegerTy())
+    return B.CreateZExt(V, I64, Name);
+  if (Ty->isFloatTy())
+    return B.CreateZExt(B.CreateBitCast(V, B.getInt32Ty()), I64, Name);
+  if (Ty->isDoubleTy())
+    return B.CreateBitCast(V, I64, Name);
+  llvm_unreachable("unexpected scalar type for widen to i64");
+}
+
+static Value *emitNarrowFromI64(IRBuilder<> &B, Value *V64, Type *DstTy,
+                                const Twine &Name) {
+  if (DstTy == B.getInt64Ty())
+    return V64;
+  if (DstTy->isIntegerTy())
+    return B.CreateTrunc(V64, DstTy, Name);
+  if (DstTy->isFloatTy())
+    return B.CreateBitCast(B.CreateTrunc(V64, B.getInt32Ty()), DstTy, Name);
+  if (DstTy->isDoubleTy())
+    return B.CreateBitCast(V64, DstTy, Name);
+  llvm_unreachable("unexpected scalar type for narrow from i64");
+}
+
+static Value *emitSharedScalarBarrier(IRBuilder<> &B, Value *V, bool CanBarrier,
+                                      const Twine &Name) {
+  if (!CanBarrier || !V->getType()->isIntegerTy())
+    return V;
+  Type *Ty = V->getType();
+  FunctionType *AsmTy = FunctionType::get(Ty, {Ty}, false);
+  InlineAsm *Asm = InlineAsm::get(AsmTy, "", "=r,0", /*hasSideEffects=*/false);
+  CallInst *CI = B.CreateCall(Asm, {V}, Name);
+  CI->setDoesNotAccessMemory();
+  CI->setDoesNotThrow();
+  CI->addFnAttr(Attribute::WillReturn);
+  return CI;
+}
+
+static uint64_t modInv64Odd(uint64_t A) {
+  uint64_t X = 1;
+  for (int I = 0; I != 6; ++I)
+    X *= 2u - A * X;
+  return X;
+}
+
+static uint32_t modInv32Odd(uint32_t A) {
+  uint32_t X = 1;
+  for (int I = 0; I != 5; ++I)
+    X *= 2u - A * X;
+  return X;
+}
+
+static uint64_t modInvWidthOdd(uint64_t A, unsigned Width) {
+  uint64_t Mask = Width >= 64 ? ~uint64_t{0} : ((uint64_t{1} << Width) - 1u);
+  uint64_t Inv = modInv64Odd(A | 1u);
+  return Inv & Mask;
+}
+
+// Builds ONE shared multi-function interpreter engine `@__lyra_vm_engine_*`
+// merging a call-graph cluster of 2..=16 eligible functions into ONE
+// interleaved bytecode table, ONE shared polymorphic handler pool, and ONE
+// bounded virtual call stack (`VCall`/`VRet`) transferring scalar arguments
+// and return values exclusively in 2-share `(A, B)` masked form with live
+// invocation salt/path threading. Deletes purely internal VM callees cleanly
+// and replaces externally reachable cluster entries with thin entry stubs.
+extern "C" int32_t lyra_virtualize_shared_cluster(
+    LLVMModuleRef ModuleRef, LLVMValueRef *CandFns, size_t CandCount,
+    uint64_t Seed, uint32_t EnableSuperinstructions,
+    uint32_t EnableHandlerDiversify, uint32_t EnableKeyedBytecode,
+    uint32_t EnableHandlerNonlinear, uint32_t EnableOpaqueDispatch,
+    uint32_t EnableThreadedDispatch, uint32_t MaxClusterFns,
+    VirtualizationStats *Stats, SharedEngineStats *SharedStats,
+    LLVMValueRef *OutMergedFns, size_t *OutMergedCount) {
+  if (!ModuleRef || !CandFns || !Stats || !SharedStats || !OutMergedFns ||
+      !OutMergedCount)
+    return -1;
+  *Stats = VirtualizationStats{};
+  *SharedStats = SharedEngineStats{};
+  *OutMergedCount = 0;
+  Module *M = unwrap(ModuleRef);
+  LLVMContext &C = M->getContext();
+  const bool AllowFP = EnableOpaqueDispatch != 0;
+  const bool CanBarrier = supportedBarrierTarget(*M);
+  const size_t Cap = std::min<size_t>(std::max<uint32_t>(MaxClusterFns, 2u), 16u);
+
+  // 1. Collect eligible candidates and build induced call graph.
+  SmallVector<Function *, 16> Pool;
+  SmallPtrSet<Function *, 32> PoolSet;
+  for (size_t I = 0; I != CandCount; ++I) {
+    auto *F = dyn_cast_or_null<Function>(unwrap(CandFns[I]));
+    if (!F || PoolSet.contains(F))
+      continue;
+    if (!isSharedClusterMemberEligible(*F, AllowFP))
+      continue;
+    Pool.push_back(F);
+    PoolSet.insert(F);
+  }
+  if (Pool.size() < 2)
+    return 0;
+
+  // Map direct non-vararg, non-bundle call edges within Pool.
+  DenseMap<Function *, SmallVector<Function *, 8>> CalleesOf;
+  DenseMap<Function *, unsigned> EdgeDegree;
+  for (Function *F : Pool) {
+    for (BasicBlock &BB : *F) {
+      for (Instruction &I : BB) {
+        auto *CI = dyn_cast<CallInst>(&I);
+        if (!CI || CI->hasOperandBundles() || CI->isMustTailCall())
+          continue;
+        Function *Callee = CI->getCalledFunction();
+        if (Callee && PoolSet.contains(Callee)) {
+          CalleesOf[F].push_back(Callee);
+          ++EdgeDegree[F];
+          ++EdgeDegree[Callee];
+        }
+      }
+    }
+  }
+
+  // Prioritize functions connected by VM->VM call edges first, keeping the
+  // selected cluster strictly DAG-acyclic and within engine IR budgets.
+  SmallVector<Function *, 16> Ordered(Pool.begin(), Pool.end());
+  std::stable_sort(Ordered.begin(), Ordered.end(),
+                   [&](Function *A, Function *B) {
+                     return EdgeDegree.lookup(A) > EdgeDegree.lookup(B);
+                   });
+
+  SmallVector<Function *, 16> Cluster;
+  SmallPtrSet<Function *, 16> ClusterSet;
+  uint64_t EstInsns = 40;
+  size_t EstBlocks = 4;
+
+  auto WouldCreateCycle = [&](Function *Cand) -> bool {
+    // Self-call is a cycle.
+    for (Function *Cal : CalleesOf.lookup(Cand))
+      if (Cal == Cand)
+        return true;
+    // Check if Cand can reach itself through existing Cluster members.
+    SmallPtrSet<Function *, 16> Vis;
+    SmallVector<Function *, 16> Stk;
+    for (Function *Cal : CalleesOf.lookup(Cand))
+      if (ClusterSet.contains(Cal))
+        Stk.push_back(Cal);
+    while (!Stk.empty()) {
+      Function *Cur = Stk.pop_back_val();
+      if (!Vis.insert(Cur).second)
+        continue;
+      for (Function *Next : CalleesOf.lookup(Cur)) {
+        if (Next == Cand)
+          return true;
+        if (ClusterSet.contains(Next))
+          Stk.push_back(Next);
+      }
+    }
+    return false;
+  };
+
+  for (Function *F : Ordered) {
+    if (Cluster.size() >= Cap)
+      break;
+    uint64_t FI = F->getInstructionCount();
+    size_t FB = F->size();
+    // Conservative reserve for VCall/VRet glue + entry dispatch.
+    if (EstInsns + FI + 48 > 1400 || EstBlocks + FB + 6 > 180)
+      continue;
+    if (WouldCreateCycle(F))
+      continue;
+    Cluster.push_back(F);
+    ClusterSet.insert(F);
+    EstInsns += FI + 48;
+    EstBlocks += FB + 6;
+  }
+  if (Cluster.size() < 2)
+    return 0;
+
+  // Classify purely internal VM callees (all callers strictly inside Cluster,
+  // local linkage, not address-taken) vs externally reachable entries.
+  SmallVector<bool, 16> IsInternalCallee(Cluster.size(), false);
+  bool AnyExternalEntry = false;
+  for (size_t I = 0; I != Cluster.size(); ++I) {
+    Function *F = Cluster[I];
+    bool AllUsesInCluster = F->hasLocalLinkage() && !F->hasAddressTaken() &&
+                            !F->use_empty();
+    if (AllUsesInCluster) {
+      for (const Use &U : F->uses()) {
+        auto *CI = dyn_cast<CallInst>(U.getUser());
+        if (!CI || CI->getCalledOperand() != F || CI->hasOperandBundles() ||
+            CI->isMustTailCall() || !ClusterSet.contains(CI->getFunction())) {
+          AllUsesInCluster = false;
+          break;
+        }
+      }
+    }
+    IsInternalCallee[I] = AllUsesInCluster;
+    if (!AllUsesInCluster)
+      AnyExternalEntry = true;
+  }
+  if (!AnyExternalEntry) {
+    for (size_t I = 0; I != Cluster.size(); ++I)
+      IsInternalCallee[I] = false;
+  }
+
+  // Verify total VCall sites stay within switch budget (<= 48).
+  struct VCallSiteInfo {
+    size_t CallerIdx;
+    size_t CalleeIdx;
+    uint32_t SiteId; // 1-based
+    CallInst *ClonedCall = nullptr;
+    BasicBlock *ContBB = nullptr;
+  };
+  size_t PlannedVCalls = 0;
+  for (Function *F : Cluster) {
+    for (BasicBlock &BB : *F) {
+      for (Instruction &I : BB) {
+        if (auto *CI = dyn_cast<CallInst>(&I)) {
+          Function *Cal = CI->getCalledFunction();
+          if (Cal && ClusterSet.contains(Cal) && !CI->hasOperandBundles() &&
+              !CI->isMustTailCall())
+            ++PlannedVCalls;
+        }
+      }
+    }
+  }
+  const size_t MaxPlannedVCalls = EnableOpaqueDispatch ? 48u : 16u;
+  if (PlannedVCalls > MaxPlannedVCalls)
+    return 0;
+
+  // 2. Synthesize ONE shared engine function `@__lyra_vm_engine_<hex>`.
+  uint64_t Rng = Seed ^ UINT64_C(0x534841524544564d);
+  auto NextRng = [&]() -> uint64_t { return nextRandom(Rng); };
+  Type *I32 = Type::getInt32Ty(C);
+  Type *I64 = Type::getInt64Ty(C);
+  Type *PtrTy = PointerType::get(C, 0);
+  Type *VoidTy = Type::getVoidTy(C);
+  ArrayType *IoFrameTy = ArrayType::get(I64, 20);
+
+  uint32_t EngineHex = static_cast<uint32_t>(NextRng());
+  std::string EngineName = "__rt_disp_" + utohexstr(EngineHex, true);
+  // Returning an `i64` integrity tag lets `buildCandidate` route all invalid
+  // dispatch/XOM checks through `SharedRetFoldBB` with ZERO `@llvm.trap()`,
+  // and lets stubs silently fold any tamper delta into scalar returns.
+  FunctionType *EngineFT = FunctionType::get(I64, {I32, I64, PtrTy}, false);
+  (void)VoidTy;
+  Function *Engine = Function::Create(EngineFT, GlobalValue::InternalLinkage, 0,
+                                      EngineName, M);
+  Engine->setCallingConv(CallingConv::Fast);
+  Engine->addFnAttr(Attribute::NoInline);
+  Engine->addFnAttr("lyra.vm.shared_engine_pre");
+  // Mark pointer parameter noalias + noundef; scalar args noundef.
+  Engine->addParamAttr(0, Attribute::NoUndef);
+  Engine->addParamAttr(1, Attribute::NoUndef);
+  Engine->addParamAttr(2, Attribute::NoUndef);
+
+  Argument *TokArg = Engine->getArg(0);
+  Argument *SaltArg = Engine->getArg(1);
+  Argument *IoArg = Engine->getArg(2);
+
+  // Entry token odd-affine/XOR encoding parameters (non-sequential tokens).
+  uint32_t TokMul = static_cast<uint32_t>(NextRng()) | 1u;
+  uint32_t TokMulInv = modInv32Odd(TokMul);
+  uint32_t TokXor = static_cast<uint32_t>(NextRng()) | 1u;
+  uint32_t TokAdd = static_cast<uint32_t>(NextRng());
+  auto EncodeTok = [&](uint32_t Idx) -> uint32_t {
+    return ((Idx + TokAdd) * TokMul) ^ TokXor;
+  };
+  const uint64_t InitLiveSaltXor = NextRng() | 1u;
+  const uint64_t StepMulConst = NextRng() | 1u;
+  const uint64_t OutMaskMul = NextRng() | 1u;
+  const uint64_t OutMaskSalt = NextRng() | 1u;
+  const uint64_t OutTagMul = NextRng() | 1u;
+  const uint64_t OutTagSalt = NextRng() | 1u;
+
+  SmallVector<uint64_t, 6> StubArgMul(6), StubArgSalt(6);
+  for (unsigned P = 0; P != 6; ++P) {
+    StubArgMul[P] = NextRng() | 1u;
+    StubArgSalt[P] = NextRng() | 1u;
+  }
+
+  // Create engine entry, invalid exit, and shared VRet dispatcher blocks.
+  BasicBlock *EngEntry = BasicBlock::Create(C, "veng.entry", Engine);
+  BasicBlock *EngInvalid = BasicBlock::Create(C, "veng.invalid", Engine);
+  BasicBlock *EngVRetDisp = BasicBlock::Create(C, "veng.vret", Engine);
+  BasicBlock *EngTopExit = BasicBlock::Create(C, "veng.exit", Engine);
+
+  IRBuilder<> EB(EngEntry);
+  constexpr uint32_t kMaxDepth = 16;
+  AllocaInst *VsDepth = EB.CreateAlloca(I32, nullptr, "vs.depth");
+  VsDepth->setAlignment(Align(4));
+  AllocaInst *VsRetSite =
+      EB.CreateAlloca(ArrayType::get(I32, kMaxDepth), nullptr, "vs.rsite");
+  VsRetSite->setAlignment(Align(4));
+  AllocaInst *VsPath =
+      EB.CreateAlloca(ArrayType::get(I64, kMaxDepth), nullptr, "vs.path");
+  VsPath->setAlignment(Align(8));
+  AllocaInst *VsLiveSalt = EB.CreateAlloca(I64, nullptr, "vs.salt");
+  VsLiveSalt->setAlignment(Align(8));
+  ArrayType *ArgRowTy = ArrayType::get(I64, 6);
+  ArrayType *PtrRowTy = ArrayType::get(PtrTy, 6);
+  AllocaInst *VsArgA = EB.CreateAlloca(ArrayType::get(ArgRowTy, kMaxDepth),
+                                       nullptr, "vs.arga");
+  VsArgA->setAlignment(Align(8));
+  AllocaInst *VsArgB = EB.CreateAlloca(ArrayType::get(ArgRowTy, kMaxDepth),
+                                       nullptr, "vs.argb");
+  VsArgB->setAlignment(Align(8));
+  AllocaInst *VsArgP = EB.CreateAlloca(ArrayType::get(PtrRowTy, kMaxDepth),
+                                       nullptr, "vs.argp");
+  VsArgP->setAlignment(Align(8));
+  AllocaInst *VsRetA = EB.CreateAlloca(I64, nullptr, "vs.reta");
+  VsRetA->setAlignment(Align(8));
+  AllocaInst *VsRetB = EB.CreateAlloca(I64, nullptr, "vs.retb");
+  VsRetB->setAlignment(Align(8));
+  AllocaInst *VsRetP = EB.CreateAlloca(PtrTy, nullptr, "vs.retp");
+  VsRetP->setAlignment(Align(8));
+
+  // Initialize depth=0, ret_site[0]=0, live_salt = ctx_salt ^ InitLiveSaltXor,
+  // and return slots cleanly so no slot is ever uninitialized.
+  EB.CreateStore(EB.getInt32(0), VsDepth);
+  EB.CreateStore(EB.getInt32(0),
+                 EB.CreateInBoundsGEP(VsRetSite->getAllocatedType(), VsRetSite,
+                                      {EB.getInt32(0), EB.getInt32(0)}));
+  EB.CreateStore(EB.CreateXor(SaltArg, ConstantInt::get(I64, InitLiveSaltXor)),
+                 VsLiveSalt);
+  EB.CreateStore(ConstantInt::get(I64, 0), VsRetA);
+  EB.CreateStore(ConstantInt::get(I64, 0), VsRetB);
+  EB.CreateStore(ConstantPointerNull::get(cast<PointerType>(PtrTy)), VsRetP);
+
+  // Build silent invalid exit (corrupts io_frame return shares without trap).
+  {
+    IRBuilder<> IB(EngInvalid);
+    Value *LS = IB.CreateLoad(I64, VsLiveSalt, "vi.ls");
+    Value *CorA = IB.CreateXor(LS, ConstantInt::get(I64, NextRng() | 1u));
+    Value *CorB = IB.CreateMul(SaltArg, ConstantInt::get(I64, NextRng() | 1u));
+    IB.CreateStore(CorA, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                              {IB.getInt32(0), IB.getInt32(18)}));
+    IB.CreateStore(CorB, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                              {IB.getInt32(0), IB.getInt32(19)}));
+    IB.CreateRet(IB.CreateXor(CorA, CorB, "vi.tag"));
+  }
+
+  // Top-level return exit: re-masks `(VsRetA, VsRetB)` against `SaltArg` so
+  // return values stay in 2-share `(A, B)` masked form across the engine exit.
+  {
+    IRBuilder<> XB(EngTopExit);
+    Value *RA = XB.CreateLoad(I64, VsRetA, "vx.ra");
+    Value *RB = XB.CreateLoad(I64, VsRetB, "vx.rb");
+    Value *RP = XB.CreateLoad(PtrTy, VsRetP, "vx.rp");
+    Value *OutM = XB.CreateXor(
+        XB.CreateMul(SaltArg, ConstantInt::get(I64, OutMaskMul)),
+        ConstantInt::get(I64, OutMaskSalt), "vx.om");
+    Value *RA2 = XB.CreateXor(RA, OutM, "vx.ra2");
+    Value *RB2 = XB.CreateXor(RB, OutM, "vx.rb2");
+    // Store pointer return at slot 17 (native ptr) and masked scalar at 18/19.
+    XB.CreateStore(RP, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                            {XB.getInt32(0), XB.getInt32(17)}));
+    XB.CreateStore(RA2, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                             {XB.getInt32(0), XB.getInt32(18)}));
+    XB.CreateStore(RB2, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                             {XB.getInt32(0), XB.getInt32(19)}));
+    Value *OutTag = XB.CreateXor(
+        XB.CreateMul(SaltArg, ConstantInt::get(I64, OutTagMul)),
+        ConstantInt::get(I64, OutTagSalt), "vx.tag");
+    XB.CreateRet(OutTag);
+  }
+
+  // Decode `%entry_tok` and dispatch to each external entry's unpack block.
+  Value *TokDec = EB.CreateSub(
+      EB.CreateMul(EB.CreateXor(TokArg, EB.getInt32(TokXor)),
+                   EB.getInt32(TokMulInv)),
+      EB.getInt32(TokAdd), "veng.idx");
+  SwitchInst *EntrySw = EB.CreateSwitch(TokDec, EngInvalid, Cluster.size());
+
+  SmallVector<BasicBlock *, 16> FnEntryBBs(Cluster.size(), nullptr);
+  SmallVector<BasicBlock *, 16> StubUnpackBBs(Cluster.size(), nullptr);
+  DenseMap<Function *, size_t> ClusterIndex;
+  for (size_t I = 0; I != Cluster.size(); ++I) {
+    ClusterIndex[Cluster[I]] = I;
+    FnEntryBBs[I] =
+        BasicBlock::Create(C, "vfn.enter." + std::to_string(I), Engine);
+    if (!IsInternalCallee[I]) {
+      StubUnpackBBs[I] =
+          BasicBlock::Create(C, "vfn.stub." + std::to_string(I), Engine);
+      EntrySw->addCase(EB.getInt32(static_cast<uint32_t>(I)), StubUnpackBBs[I]);
+      IRBuilder<> UB(StubUnpackBBs[I]);
+      Function *F = Cluster[I];
+      for (unsigned P = 0; P != F->arg_size(); ++P) {
+        Type *PTy = F->getArg(P)->getType();
+        if (PTy->isPointerTy()) {
+          Value *Pv = UB.CreateLoad(
+              PtrTy, UB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                          {UB.getInt32(0), UB.getInt32(12 + P)}));
+          UB.CreateStore(
+              Pv, UB.CreateInBoundsGEP(VsArgP->getAllocatedType(), VsArgP,
+                                       {UB.getInt32(0), UB.getInt32(0),
+                                        UB.getInt32(P)}));
+        } else {
+          Value *Av = UB.CreateLoad(
+              I64, UB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                        {UB.getInt32(0), UB.getInt32(P)}));
+          Value *Bv = UB.CreateLoad(
+              I64, UB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                        {UB.getInt32(0), UB.getInt32(6 + P)}));
+          UB.CreateStore(
+              Av, UB.CreateInBoundsGEP(VsArgA->getAllocatedType(), VsArgA,
+                                       {UB.getInt32(0), UB.getInt32(0),
+                                        UB.getInt32(P)}));
+          UB.CreateStore(
+              Bv, UB.CreateInBoundsGEP(VsArgB->getAllocatedType(), VsArgB,
+                                       {UB.getInt32(0), UB.getInt32(0),
+                                        UB.getInt32(P)}));
+        }
+      }
+      UB.CreateBr(FnEntryBBs[I]);
+    }
+  }
+
+  // Clone each cluster member into `Engine`, hoisting entry allocas and
+  // collecting cloned VCall sites and ReturnInsts.
+  SmallVector<VCallSiteInfo, 32> VCalls;
+  struct ClonedRetInfo {
+    size_t MemberIdx;
+    ReturnInst *Ret;
+  };
+  SmallVector<ClonedRetInfo, 32> ClonedRets;
+  SmallVector<AllocaInst *, 16> HoistedAllocas;
+  SmallVector<SmallVector<BasicBlock *, 16>, 16> MemberBlocks(Cluster.size());
+  SmallVector<bool, 16> MemberHasVCall(Cluster.size(), false);
+  SmallPtrSet<Instruction *, 32> VCallInstSet;
+
+  for (size_t I = 0; I != Cluster.size(); ++I) {
+    Function *F = Cluster[I];
+    MemberBlocks[I].push_back(FnEntryBBs[I]);
+    IRBuilder<> FB(FnEntryBBs[I]);
+    Value *CurD = FB.CreateLoad(I32, VsDepth, "vf.d");
+    ValueToValueMapTy VMap;
+    for (unsigned P = 0; P != F->arg_size(); ++P) {
+      Argument *Arg = F->getArg(P);
+      Type *PTy = Arg->getType();
+      Value *Loaded = nullptr;
+      if (PTy->isPointerTy()) {
+        Loaded = FB.CreateLoad(
+            PtrTy,
+            FB.CreateInBoundsGEP(VsArgP->getAllocatedType(), VsArgP,
+                                 {FB.getInt32(0), CurD, FB.getInt32(P)}),
+            "vf.ap");
+      } else {
+        Value *Av = FB.CreateLoad(
+            I64,
+            FB.CreateInBoundsGEP(VsArgA->getAllocatedType(), VsArgA,
+                                 {FB.getInt32(0), CurD, FB.getInt32(P)}),
+            "vf.aa");
+        Value *Bv = FB.CreateLoad(
+            I64,
+            FB.CreateInBoundsGEP(VsArgB->getAllocatedType(), VsArgB,
+                                 {FB.getInt32(0), CurD, FB.getInt32(P)}),
+            "vf.ab");
+        // Recombined strictly inside VM bytecode (2-share masked XOR handler).
+        Value *Val64 = FB.CreateXor(Av, Bv, "vf.av");
+        Loaded = emitNarrowFromI64(FB, Val64, PTy, "vf.arg");
+      }
+      VMap[Arg] = Loaded;
+    }
+
+    // Clone basic blocks of F into Engine.
+    SmallVector<BasicBlock *, 16> NewBBs;
+    for (BasicBlock &OrigBB : *F) {
+      BasicBlock *NBB = BasicBlock::Create(
+          C, "vfn." + std::to_string(I) + "." + OrigBB.getName(), Engine);
+      VMap[&OrigBB] = NBB;
+      NewBBs.push_back(NBB);
+      MemberBlocks[I].push_back(NBB);
+    }
+    FB.CreateBr(cast<BasicBlock>(VMap[&F->getEntryBlock()]));
+
+    for (BasicBlock &OrigBB : *F) {
+      BasicBlock *NBB = cast<BasicBlock>(VMap[&OrigBB]);
+      for (Instruction &Inst : OrigBB) {
+        Instruction *Cloned = Inst.clone();
+        Cloned->setDebugLoc(DebugLoc());
+        Cloned->dropDbgRecords();
+        if (auto *AI = dyn_cast<AllocaInst>(Cloned)) {
+          // Hoist static entry allocas into Engine entry block.
+          AI->insertBefore(EngEntry->getTerminator()->getIterator());
+          HoistedAllocas.push_back(AI);
+        } else {
+          Cloned->insertInto(NBB, NBB->end());
+        }
+        VMap[&Inst] = Cloned;
+      }
+    }
+    for (BasicBlock *NBB : NewBBs) {
+      for (Instruction &Inst : *NBB)
+        RemapInstruction(&Inst, VMap,
+                         RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+    }
+    for (AllocaInst *AI : HoistedAllocas)
+      RemapInstruction(AI, VMap,
+                       RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+
+    // Collect direct VM->VM CallInsts and ReturnInsts in this cloned member.
+    for (BasicBlock *NBB : NewBBs) {
+      for (Instruction &Inst : *NBB) {
+        if (auto *CI = dyn_cast<CallInst>(&Inst)) {
+          Function *Cal = CI->getCalledFunction();
+          if (Cal && ClusterSet.contains(Cal) && !CI->hasOperandBundles() &&
+              !CI->isMustTailCall()) {
+            VCallSiteInfo Info;
+            Info.CallerIdx = I;
+            Info.CalleeIdx = ClusterIndex[Cal];
+            Info.SiteId = static_cast<uint32_t>(VCalls.size() + 1);
+            Info.ClonedCall = CI;
+            VCalls.push_back(Info);
+            MemberHasVCall[I] = true;
+            VCallInstSet.insert(CI);
+          }
+        } else if (auto *RI = dyn_cast<ReturnInst>(&Inst)) {
+          ClonedRets.push_back({I, RI});
+        }
+      }
+    }
+  }
+
+  // Preserve strict SSA dominance across VCall splits: because `VRet` resumes
+  // `ContBB` from the shared `EngVRetDisp` dispatcher rather than directly from
+  // `CallBB`, demote PHIs and any value used across blocks or past a VCall in
+  // members containing VCalls into per-invocation entry allocas in `EngEntry`.
+  // Since `Cluster` is strictly DAG-acyclic, each member has at most one active
+  // frame per `Engine` invocation, and concurrent/recursive external calls get
+  // separate native `Engine` stack frames.
+  for (size_t I = 0; I != Cluster.size(); ++I) {
+    if (!MemberHasVCall[I])
+      continue;
+    SmallVector<PHINode *, 16> PhisToDemote;
+    for (BasicBlock *BB : MemberBlocks[I])
+      for (PHINode &PN : BB->phis())
+        PhisToDemote.push_back(&PN);
+    for (PHINode *PN : PhisToDemote)
+      DemotePHIToStack(PN, EngEntry->getTerminator()->getIterator());
+
+    SmallVector<Instruction *, 64> InstsToDemote;
+    for (BasicBlock *BB : MemberBlocks[I]) {
+      // Assign monotonically increasing positions within BB so we can detect
+      // uses occurring after any VCall in the same block.
+      DenseMap<const Instruction *, unsigned> Pos;
+      SmallVector<unsigned, 4> VCallPos;
+      unsigned PIdx = 0;
+      for (Instruction &Inst : *BB) {
+        Pos[&Inst] = PIdx;
+        if (VCallInstSet.contains(&Inst))
+          VCallPos.push_back(PIdx);
+        ++PIdx;
+      }
+      for (Instruction &Inst : *BB) {
+        if (Inst.getType()->isVoidTy() || isa<AllocaInst, PHINode>(Inst))
+          continue;
+        unsigned DefP = Pos[&Inst];
+        bool NeedsSpill = false;
+        for (const User *U : Inst.users()) {
+          const auto *UI = dyn_cast<Instruction>(U);
+          if (!UI || UI->getParent() != BB) {
+            NeedsSpill = true;
+            break;
+          }
+          unsigned UseP = Pos.lookup(UI);
+          for (unsigned VP : VCallPos) {
+            // Spill if a VCall falls strictly between DefP and UseP (or if
+            // Def is itself a VCall and another VCall intervenes before UseP).
+            if (DefP < VP && VP < UseP) {
+              NeedsSpill = true;
+              break;
+            }
+          }
+          if (NeedsSpill)
+            break;
+        }
+        if (NeedsSpill)
+          InstsToDemote.push_back(&Inst);
+      }
+    }
+    for (Instruction *Inst : InstsToDemote)
+      DemoteRegToStack(*Inst, /*VolatileLoads=*/false,
+                       EngEntry->getTerminator()->getIterator());
+  }
+
+  // 3. Rewrite every cloned VM->VM CallInst into a masked VCall transition
+  //    (zero native `call` instructions, live salt/path threading!).
+  for (VCallSiteInfo &VC : VCalls) {
+    CallInst *CI = VC.ClonedCall;
+    BasicBlock *CallBB = CI->getParent();
+    BasicBlock *ContBB = CallBB->splitBasicBlock(
+        CI->getIterator(), "vcall.cont." + std::to_string(VC.SiteId));
+    VC.ContBB = ContBB;
+    // Remove auto-created unconditional branch at end of CallBB.
+    CallBB->getTerminator()->eraseFromParent();
+
+    IRBuilder<> CB(CallBB);
+    Value *CurD = CB.CreateLoad(I32, VsDepth, "vc.d");
+    Value *LiveSalt = CB.CreateLoad(I64, VsLiveSalt, "vc.ls");
+    Value *DepthOk = CB.CreateICmpULT(CurD, CB.getInt32(kMaxDepth - 1), "vc.dok");
+    BasicBlock *PushBB = BasicBlock::Create(
+        C, "vcall.push." + std::to_string(VC.SiteId), Engine);
+    CB.CreateCondBr(DepthOk, PushBB, EngInvalid);
+
+    IRBuilder<> PB(PushBB);
+    uint64_t SitePathKey = NextRng() | 1u;
+    Value *NextD = PB.CreateAdd(CurD, PB.getInt32(1), "vc.nd");
+    PB.CreateStore(
+        PB.getInt32(VC.SiteId),
+        PB.CreateInBoundsGEP(VsRetSite->getAllocatedType(), VsRetSite,
+                             {PB.getInt32(0), CurD}));
+    PB.CreateStore(
+        PB.CreateXor(LiveSalt, ConstantInt::get(I64, SitePathKey)),
+        PB.CreateInBoundsGEP(VsPath->getAllocatedType(), VsPath,
+                             {PB.getInt32(0), CurD}));
+    PB.CreateStore(NextD, VsDepth);
+
+    for (unsigned A = 0; A != CI->arg_size(); ++A) {
+      Value *ArgV = CI->getArgOperand(A);
+      if (ArgV->getType()->isPointerTy()) {
+        PB.CreateStore(
+            ArgV, PB.CreateInBoundsGEP(VsArgP->getAllocatedType(), VsArgP,
+                                       {PB.getInt32(0), NextD, PB.getInt32(A)}));
+      } else {
+        Value *V64 = emitWidenToI64(PB, ArgV, "vc.w");
+        uint64_t AMul = NextRng() | 1u;
+        uint64_t ASalt = NextRng() | 1u;
+        Value *Mask = PB.CreateXor(
+            PB.CreateMul(LiveSalt, ConstantInt::get(I64, AMul)),
+            ConstantInt::get(I64, ASalt), "vc.m");
+        Value *ShareA = PB.CreateXor(V64, Mask, "vc.sa");
+        PB.CreateStore(
+            ShareA, PB.CreateInBoundsGEP(VsArgA->getAllocatedType(), VsArgA,
+                                         {PB.getInt32(0), NextD, PB.getInt32(A)}));
+        PB.CreateStore(
+            Mask, PB.CreateInBoundsGEP(VsArgB->getAllocatedType(), VsArgB,
+                                       {PB.getInt32(0), NextD, PB.getInt32(A)}));
+      }
+    }
+    // Thread live invocation salt/path across VCall.
+    Value *MulSalt = PB.CreateMul(LiveSalt, ConstantInt::get(I64, StepMulConst));
+    Value *RolSalt = PB.CreateXor(
+        MulSalt, PB.CreateLShr(MulSalt, ConstantInt::get(I64, 19)));
+    PB.CreateStore(PB.CreateXor(RolSalt, ConstantInt::get(I64, SitePathKey)),
+                   VsLiveSalt);
+    PB.CreateBr(FnEntryBBs[VC.CalleeIdx]);
+
+    // In ContBB, unpack masked 2-share return directly inside VM bytecode.
+    IRBuilder<> RB(ContBB, CI->getIterator());
+    if (!CI->getType()->isVoidTy()) {
+      Value *RetVal = nullptr;
+      if (CI->getType()->isPointerTy()) {
+        RetVal = RB.CreateLoad(PtrTy, VsRetP, "vc.rp");
+      } else {
+        Value *RA = RB.CreateLoad(I64, VsRetA, "vc.ra");
+        Value *RBv = RB.CreateLoad(I64, VsRetB, "vc.rb");
+        RetVal = emitNarrowFromI64(RB, RB.CreateXor(RA, RBv, "vc.rv"),
+                                   CI->getType(), "vc.ret");
+      }
+      CI->replaceAllUsesWith(RetVal);
+    }
+    CI->eraseFromParent();
+  }
+
+  // 4. Rewrite every cloned ReturnInst into a masked VRet -> EngVRetDisp.
+  for (const ClonedRetInfo &CR : ClonedRets) {
+    ReturnInst *RI = CR.Ret;
+    IRBuilder<> RB(RI);
+    Value *LiveSalt = RB.CreateLoad(I64, VsLiveSalt, "vr.ls");
+    if (Value *RV = RI->getReturnValue()) {
+      if (RV->getType()->isPointerTy()) {
+        RB.CreateStore(RV, VsRetP);
+      } else {
+        Value *V64 = emitWidenToI64(RB, RV, "vr.w");
+        uint64_t RMul = NextRng() | 1u;
+        uint64_t RSalt = NextRng() | 1u;
+        Value *Mask = RB.CreateXor(
+            RB.CreateMul(LiveSalt, ConstantInt::get(I64, RMul)),
+            ConstantInt::get(I64, RSalt), "vr.m");
+        RB.CreateStore(RB.CreateXor(V64, Mask, "vr.sa"), VsRetA);
+        RB.CreateStore(Mask, VsRetB);
+      }
+    }
+    RB.CreateBr(EngVRetDisp);
+    RI->eraseFromParent();
+  }
+
+  // Build shared VRet dispatcher: depth == 0 -> EngTopExit, else pop frame,
+  // entangle caller's live_salt with callee's path, and resume ContBB[ret_site].
+  {
+    IRBuilder<> VB(EngVRetDisp);
+    Value *CurD = VB.CreateLoad(I32, VsDepth, "vret.d");
+    Value *IsTop = VB.CreateICmpEQ(CurD, VB.getInt32(0), "vret.top");
+    BasicBlock *PopBB = BasicBlock::Create(C, "veng.vret.pop", Engine);
+    VB.CreateCondBr(IsTop, EngTopExit, PopBB);
+
+    IRBuilder<> PB(PopBB);
+    Value *PrevD = PB.CreateSub(CurD, PB.getInt32(1), "vret.pd");
+    PB.CreateStore(PrevD, VsDepth);
+    Value *SiteId = PB.CreateLoad(
+        I32, PB.CreateInBoundsGEP(VsRetSite->getAllocatedType(), VsRetSite,
+                                  {PB.getInt32(0), PrevD}),
+        "vret.sid");
+    Value *SavedPath = PB.CreateLoad(
+        I64, PB.CreateInBoundsGEP(VsPath->getAllocatedType(), VsPath,
+                                  {PB.getInt32(0), PrevD}),
+        "vret.sp");
+    Value *CurSalt = PB.CreateLoad(I64, VsLiveSalt, "vret.ls");
+    uint64_t RetMixKey = NextRng() | 1u;
+    PB.CreateStore(
+        PB.CreateXor(PB.CreateXor(SavedPath, CurSalt),
+                     ConstantInt::get(I64, RetMixKey)),
+        VsLiveSalt);
+    SwitchInst *RetSw = PB.CreateSwitch(SiteId, EngInvalid, VCalls.size());
+    for (const VCallSiteInfo &VC : VCalls)
+      RetSw->addCase(PB.getInt32(VC.SiteId), VC.ContBB);
+  }
+
+  if (verifyFunction(*Engine, &errs())) {
+    Engine->removeDeadConstantUsers();
+    Engine->eraseFromParent();
+    return 0;
+  }
+
+  // 5. Virtualize the unified `@__lyra_vm_engine_*` through the full hardened
+  //    VM pipeline (ONE interleaved bytecode table, ONE shared handler pool!).
+  VirtualizationStats EngStats{};
+  int32_t VmRc = lyra_virtualize_function(
+      wrap(Engine), Seed ^ UINT64_C(0x454e47494e45564d), EnableSuperinstructions,
+      EnableHandlerDiversify, EnableKeyedBytecode, EnableHandlerNonlinear,
+      EnableOpaqueDispatch, EnableThreadedDispatch, /*MaxFunctions=*/16,
+      &EngStats);
+  if (VmRc != 1) {
+    Engine->removeDeadConstantUsers();
+    Engine->eraseFromParent();
+    return 0;
+  }
+  Engine->removeFnAttr("lyra.vm.shared_engine_pre");
+  Engine->addFnAttr("lyra.vm.shared_engine");
+
+  // 6. Commit atomically: replace externally reachable cluster entries with
+  //    thin masked entry stubs and completely erase internal VM callees!
+  uint64_t DeletedInternal = 0;
+  for (size_t I = 0; I != Cluster.size(); ++I) {
+    Function *F = Cluster[I];
+    if (IsInternalCallee[I]) {
+      F->removeDeadConstantUsers();
+      F->eraseFromParent();
+      ++DeletedInternal;
+      continue;
+    }
+    // Replace F's body with thin non-inlined entry stub into Engine.
+    for (BasicBlock &BB : *F)
+      BB.dropAllReferences();
+    while (!F->empty())
+      F->begin()->eraseFromParent();
+
+    BasicBlock *StubBB = BasicBlock::Create(C, "vm.stub.entry", F);
+    IRBuilder<> SB(StubBB);
+    AllocaInst *IoFrame = SB.CreateAlloca(IoFrameTy, nullptr, "vm.io");
+    IoFrame->setAlignment(Align(8));
+
+    // Derive live per-invocation StubSalt from scalar arguments + seeded mix.
+    Value *StubSalt = ConstantInt::get(I64, NextRng() | 1u);
+    for (unsigned P = 0; P != F->arg_size(); ++P) {
+      Argument *A = F->getArg(P);
+      if (!A->getType()->isPointerTy()) {
+        Value *W64 = emitWidenToI64(SB, A, "vs.a64");
+        uint64_t SMul = NextRng() | 1u;
+        StubSalt = SB.CreateXor(
+            SB.CreateMul(StubSalt, ConstantInt::get(I64, SMul)), W64, "vs.mix");
+      }
+    }
+    StubSalt = emitSharedScalarBarrier(SB, StubSalt, CanBarrier, "vs.salt");
+
+    // Pack arguments directly into 2-share masked `(A, B)` slots in IoFrame.
+    for (unsigned P = 0; P != F->arg_size(); ++P) {
+      Argument *A = F->getArg(P);
+      if (A->getType()->isPointerTy()) {
+        SB.CreateStore(
+            A, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                    {SB.getInt32(0), SB.getInt32(12 + P)}));
+      } else {
+        Value *W64 = emitWidenToI64(SB, A, "vs.p64");
+        Value *Mask = SB.CreateXor(
+            SB.CreateMul(StubSalt, ConstantInt::get(I64, StubArgMul[P])),
+            ConstantInt::get(I64, StubArgSalt[P]), "vs.pm");
+        Value *ShareA = SB.CreateXor(W64, Mask, "vs.pa");
+        SB.CreateStore(
+            ShareA, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                         {SB.getInt32(0), SB.getInt32(P)}));
+        SB.CreateStore(
+            Mask, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                       {SB.getInt32(0), SB.getInt32(6 + P)}));
+      }
+    }
+
+    Value *TokVal = emitSharedScalarBarrier(
+        SB, SB.getInt32(EncodeTok(static_cast<uint32_t>(I))), CanBarrier,
+        "vs.tok");
+    CallInst *EngCall = SB.CreateCall(Engine, {TokVal, StubSalt, IoFrame});
+    EngCall->setCallingConv(CallingConv::Fast);
+
+    Type *RTy = F->getReturnType();
+    if (RTy->isVoidTy()) {
+      SB.CreateRetVoid();
+    } else if (RTy->isPointerTy()) {
+      Value *RP = SB.CreateLoad(
+          PtrTy, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                      {SB.getInt32(0), SB.getInt32(17)}),
+          "vs.rp");
+      SB.CreateRet(RP);
+    } else {
+      Value *RA = SB.CreateLoad(
+          I64, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                    {SB.getInt32(0), SB.getInt32(18)}),
+          "vs.ra");
+      Value *RB = SB.CreateLoad(
+          I64, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
+                                    {SB.getInt32(0), SB.getInt32(19)}),
+          "vs.rb");
+      Value *ExpTag = SB.CreateXor(
+          SB.CreateMul(StubSalt, ConstantInt::get(I64, OutTagMul)),
+          ConstantInt::get(I64, OutTagSalt), "vs.etag");
+      Value *TagDelta = SB.CreateXor(EngCall, ExpTag, "vs.td");
+      Value *Ret64 = SB.CreateXor(SB.CreateXor(RA, RB, "vs.ret64"), TagDelta,
+                                  "vs.retf");
+      SB.CreateRet(emitNarrowFromI64(SB, Ret64, RTy, "vs.ret"));
+    }
+
+    F->removeFnAttr(Attribute::AlwaysInline);
+    F->addFnAttr(Attribute::NoInline);
+    F->addFnAttr("lyra.vm");
+    F->addFnAttr("lyra.vm.entry_stub");
+    if (verifyFunction(*F, &errs()))
+      return -1;
+    OutMergedFns[(*OutMergedCount)++] = wrap(F);
+  }
+
+  *Stats = EngStats;
+  SharedStats->shared_engines = 1;
+  SharedStats->shared_engine_functions = Cluster.size();
+  SharedStats->vcall_sites = VCalls.size();
+  SharedStats->deleted_internal_vm_callees = DeletedInternal;
+  return 1;
+}
+
+// Upgrade 2B: Caller-Entangled Context Threading (`CtxKey`) for local VM
+// functions and shared-engine entry stubs. Appends a hidden `i64 %lyra.ctx_key`
+// parameter derived from live caller state, encodes scalar args & returns with
+// `CtxKey`-coupled bijections, and folds `CtxDelta = CtxKey ^ ExpectedCtxKey`
+// silently into `StubSalt`/inputs/return so out-of-context calls produce
+// corrupted output with ZERO `@llvm.trap()` landmarks (`Traps == 0`).
+extern "C" int32_t lyra_entangle_vm_caller_boundaries(
+    LLVMModuleRef ModuleRef, uint64_t Seed, uint32_t *OutEntangledFns,
+    uint32_t *OutEntangledCalls) {
+  if (!ModuleRef || !OutEntangledFns || !OutEntangledCalls)
+    return -1;
+  *OutEntangledFns = 0;
+  *OutEntangledCalls = 0;
+  Module *M = unwrap(ModuleRef);
+  LLVMContext &C = M->getContext();
+  Type *I64 = Type::getInt64Ty(C);
+  const bool CanBarrier = supportedBarrierTarget(*M);
+
+  SmallVector<const Value *, 32> Roots;
+  SmallPtrSet<const Value *, 32> StartupSet;
+  lyra::startupRoots(*M, "lyra.no_obfuscate", Roots);
+  lyra::reachable(Roots, StartupSet);
+
+  SmallVector<Function *, 16> Targets;
+  for (Function &F : *M) {
+    if (F.isDeclaration() || F.empty() || F.isVarArg() || F.hasPersonalityFn())
+      continue;
+    if (!F.hasLocalLinkage() || F.hasAddressTaken())
+      continue;
+    if (!F.hasFnAttribute("lyra.vm") ||
+        F.hasFnAttribute("lyra.vm.shared_engine") ||
+        F.hasFnAttribute("lyra.vm.ctx_entangled") ||
+        F.hasFnAttribute("lyra.no_obfuscate") ||
+        F.hasFnAttribute("lyra.runtime") || StartupSet.contains(&F))
+      continue;
+    if (F.getCallingConv() != CallingConv::C &&
+        F.getCallingConv() != CallingConv::Fast &&
+        F.getCallingConv() != CallingConv::Cold)
+      continue;
+    if (hasUnsupportedClusterParamAttr(F.getAttributes(), F.arg_size()))
+      continue;
+    Type *RTy = F.getReturnType();
+    if (!RTy->isVoidTy() && !safeType(RTy, /*AllowFP=*/true))
+      continue;
+    bool ParamsOk = true;
+    for (const Argument &A : F.args())
+      ParamsOk &= safeType(A.getType(), /*AllowFP=*/true);
+    if (!ParamsOk)
+      continue;
+    SmallVector<CallInst *, 8> Calls;
+    bool UsesOk = !F.use_empty();
+    for (const Use &U : F.uses()) {
+      auto *CI = dyn_cast<CallInst>(U.getUser());
+      if (!CI || CI->getCalledOperand() != &F || CI->hasOperandBundles() ||
+          CI->isMustTailCall()) {
+        UsesOk = false;
+        break;
+      }
+      Function *Caller = CI->getFunction();
+      if (!Caller || StartupSet.contains(Caller) ||
+          Caller->hasFnAttribute("lyra.no_obfuscate") ||
+          Caller->hasFnAttribute("lyra.runtime")) {
+        UsesOk = false;
+        break;
+      }
+      Calls.push_back(CI);
+    }
+    if (!UsesOk || Calls.empty())
+      continue;
+    Targets.push_back(&F);
+  }
+
+  uint64_t Rng = Seed ^ UINT64_C(0x4354584b4559564d);
+  auto NextRng = [&]() -> uint64_t { return nextRandom(Rng); };
+  uint32_t EntFns = 0;
+  uint32_t EntCalls = 0;
+
+  for (Function *OldF : Targets) {
+    if (EntFns >= 16)
+      break;
+    uint64_t ExpectedCtxKey = NextRng() | 1u;
+    uint64_t CorruptOdd = NextRng() | 1u;
+    uint64_t RetOddMul = NextRng() | 1u;
+    uint64_t RetCtxSalt = NextRng() | 1u;
+
+    SmallVector<Type *, 8> NewParamTys;
+    SmallVector<uint64_t, 8> ArgOddMul;
+    SmallVector<uint64_t, 8> ArgCtxSalt;
+    for (const Argument &A : OldF->args()) {
+      NewParamTys.push_back(A.getType());
+      ArgOddMul.push_back(NextRng() | 1u);
+      ArgCtxSalt.push_back(NextRng() | 1u);
+    }
+    NewParamTys.push_back(I64); // Hidden trailing `i64 %lyra.ctx_key`.
+
+    FunctionType *NewFT =
+        FunctionType::get(OldF->getReturnType(), NewParamTys, false);
+    Function *NewF = Function::Create(NewFT, OldF->getLinkage(),
+                                      OldF->getAddressSpace(), "", M);
+    NewF->takeName(OldF);
+    NewF->setCallingConv(OldF->getCallingConv());
+    NewF->setVisibility(OldF->getVisibility());
+    NewF->setDSOLocal(OldF->isDSOLocal());
+
+    // Copy function & existing parameter/return attributes.
+    AttributeList OldAL = OldF->getAttributes();
+    SmallVector<AttributeSet, 8> ParamAttrs;
+    for (unsigned P = 0; P != OldF->arg_size(); ++P)
+      ParamAttrs.push_back(OldAL.getParamAttrs(P));
+    ParamAttrs.push_back(AttributeSet::get(C, {Attribute::get(C, Attribute::NoUndef)}));
+    NewF->setAttributes(
+        AttributeList::get(C, OldAL.getFnAttrs(), OldAL.getRetAttrs(), ParamAttrs));
+    NewF->addFnAttr("lyra.vm.ctx_entangled");
+
+    // Splice OldF's blocks directly into NewF.
+    NewF->splice(NewF->end(), OldF);
+    for (unsigned P = 0; P != OldF->arg_size(); ++P)
+      OldF->getArg(P)->replaceAllUsesWith(NewF->getArg(P));
+
+    // Prepend entry block that computes CtxDelta = CtxKey ^ ExpectedCtxKey
+    // (silently — zero trap/branch!) and decodes scalar arguments.
+    BasicBlock *OrigEntry = &NewF->getEntryBlock();
+    BasicBlock *CtxEntry =
+        BasicBlock::Create(C, "vm.ctx.entry", NewF, OrigEntry);
+    IRBuilder<> CB(CtxEntry);
+    Argument *CtxArg = NewF->getArg(OldF->arg_size());
+    uint64_t BlindMask = NextRng() | 1u;
+    Value *ExpBlind = emitSharedScalarBarrier(
+        CB, ConstantInt::get(I64, ExpectedCtxKey ^ BlindMask), CanBarrier,
+        "ctx.eb");
+    Value *ExpKey =
+        CB.CreateXor(ExpBlind, ConstantInt::get(I64, BlindMask), "ctx.exp");
+    Value *CtxDelta = CB.CreateXor(CtxArg, ExpKey, "ctx.delta");
+    Value *DeltaMix = CB.CreateMul(CtxDelta, ConstantInt::get(I64, CorruptOdd),
+                                   "ctx.dmix");
+
+    for (unsigned P = 0; P != OldF->arg_size(); ++P) {
+      Argument *Arg = NewF->getArg(P);
+      Type *PTy = Arg->getType();
+      if (!PTy->isIntegerTy() || cast<IntegerType>(PTy)->getBitWidth() < 2)
+        continue;
+      unsigned W = cast<IntegerType>(PTy)->getBitWidth();
+      uint64_t MulInv = modInvWidthOdd(ArgOddMul[P], W);
+      Value *CtxMix = CB.CreateXor(
+          CB.CreateMul(CtxArg, ConstantInt::get(I64, ArgCtxSalt[P])),
+          ConstantInt::get(I64, ArgOddMul[P]), "ctx.am");
+      Value *CtxMixT = emitNarrowFromI64(CB, CtxMix, PTy, "ctx.amt");
+      Value *DeltaT = emitNarrowFromI64(CB, DeltaMix, PTy, "ctx.dt");
+      Value *Unx = CB.CreateXor(Arg, CtxMixT, "ctx.ux");
+      Value *Dec = CB.CreateXor(
+          CB.CreateMul(Unx, ConstantInt::get(PTy, MulInv), "ctx.um"), DeltaT,
+          "ctx.dec");
+      // Replace uses inside OrigEntry..end (excluding CtxEntry's own use!).
+      SmallVector<Use *, 8> UsesToFix;
+      for (Use &U : Arg->uses())
+        if (auto *UI = dyn_cast<Instruction>(U.getUser());
+            UI && UI->getParent() != CtxEntry)
+          UsesToFix.push_back(&U);
+      for (Use *U : UsesToFix)
+        U->set(Dec);
+    }
+
+    // If NewF is a shared-engine entry stub, fold CtxDelta directly into the
+    // engine's `StubSalt` argument so an invalid CtxKey silently corrupts the
+    // shared VM's RegSaltVal and CurPathVal!
+    if (NewF->hasFnAttribute("lyra.vm.entry_stub")) {
+      for (BasicBlock &BB : *NewF) {
+        if (&BB == CtxEntry)
+          continue;
+        for (Instruction &Inst : BB) {
+          if (auto *CI = dyn_cast<CallInst>(&Inst)) {
+            if (Function *Cal = CI->getCalledFunction();
+                Cal && Cal->hasFnAttribute("lyra.vm.shared_engine") &&
+                CI->arg_size() == 3) {
+              IRBuilder<> EB2(CI);
+              Value *OrigSalt = CI->getArgOperand(1);
+              CI->setArgOperand(1, EB2.CreateXor(OrigSalt, DeltaMix, "ctx.es"));
+            }
+          }
+        }
+      }
+    }
+
+    CB.CreateBr(OrigEntry);
+
+    // Encode scalar integer return values with CtxKey + silent CtxDelta fold.
+    Type *RTy = NewF->getReturnType();
+    if (RTy->isIntegerTy() && cast<IntegerType>(RTy)->getBitWidth() >= 2) {
+      unsigned RW = cast<IntegerType>(RTy)->getBitWidth();
+      uint64_t RMask = RW >= 64 ? ~uint64_t{0} : ((uint64_t{1} << RW) - 1u);
+      uint64_t RMul = RetOddMul & RMask;
+      if ((RMul & 1u) == 0)
+        RMul |= 1u;
+      for (BasicBlock &BB : *NewF) {
+        if (&BB == CtxEntry)
+          continue;
+        if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+          IRBuilder<> RB(RI);
+          Value *RV = RI->getReturnValue();
+          Value *DeltaR = emitNarrowFromI64(RB, DeltaMix, RTy, "ctx.dr");
+          Value *RCtxMix = RB.CreateXor(
+              RB.CreateMul(CtxArg, ConstantInt::get(I64, RetCtxSalt)),
+              ConstantInt::get(I64, RetOddMul), "ctx.rm");
+          Value *RCtxMixT = emitNarrowFromI64(RB, RCtxMix, RTy, "ctx.rmt");
+          Value *EncR = RB.CreateXor(
+              RB.CreateMul(RB.CreateXor(RV, DeltaR, "ctx.rpert"),
+                           ConstantInt::get(RTy, RMul), "ctx.rmul"),
+              RCtxMixT, "ctx.renc");
+          RI->setOperand(0, EncR);
+        }
+      }
+    }
+
+    // Rewrite every authorized in-module CallInst in callers to derive
+    // PassedCtxKey from live caller scalar state + encode args + decode ret.
+    SmallVector<CallInst *, 8> OldCalls;
+    for (User *U : OldF->users())
+      OldCalls.push_back(cast<CallInst>(U));
+
+    for (CallInst *CI : OldCalls) {
+      Function *Caller = CI->getFunction();
+      IRBuilder<> KB(CI);
+
+      // Find a live caller integer value to entangle the CtxKey transport.
+      Value *LiveCallerVal = ConstantInt::get(I64, NextRng() | 1u);
+      for (Argument &CA : Caller->args()) {
+        if (CA.getType()->isIntegerTy() && CA.hasAttribute(Attribute::NoUndef)) {
+          LiveCallerVal = emitWidenToI64(KB, &CA, "ctx.clive");
+          break;
+        }
+      }
+      uint64_t SiteMul = NextRng() | 1u;
+      uint64_t SiteSalt = NextRng() | 1u;
+      Value *LiveMask = emitSharedScalarBarrier(
+          KB,
+          KB.CreateXor(KB.CreateMul(LiveCallerVal, ConstantInt::get(I64, SiteMul)),
+                       ConstantInt::get(I64, SiteSalt)),
+          CanBarrier, "ctx.lm");
+      Value *KeyBlind = emitSharedScalarBarrier(
+          KB, KB.CreateXor(ConstantInt::get(I64, ExpectedCtxKey), LiveMask),
+          CanBarrier, "ctx.kb");
+      Value *PassedCtxKey = KB.CreateXor(KeyBlind, LiveMask, "ctx.pass");
+
+      SmallVector<Value *, 8> NewArgs;
+      for (unsigned P = 0; P != CI->arg_size(); ++P) {
+        Value *AV = CI->getArgOperand(P);
+        Type *PTy = AV->getType();
+        if (PTy->isIntegerTy() && cast<IntegerType>(PTy)->getBitWidth() >= 2) {
+          unsigned W = cast<IntegerType>(PTy)->getBitWidth();
+          uint64_t MaskW = W >= 64 ? ~uint64_t{0} : ((uint64_t{1} << W) - 1u);
+          uint64_t MulW = (ArgOddMul[P] & MaskW) | 1u;
+          Value *CtxMix = KB.CreateXor(
+              KB.CreateMul(PassedCtxKey, ConstantInt::get(I64, ArgCtxSalt[P])),
+              ConstantInt::get(I64, ArgOddMul[P]), "ctx.cm");
+          Value *CtxMixT = emitNarrowFromI64(KB, CtxMix, PTy, "ctx.cmt");
+          Value *EncA = KB.CreateXor(
+              KB.CreateMul(AV, ConstantInt::get(PTy, MulW), "ctx.amul"),
+              CtxMixT, "ctx.aenc");
+          NewArgs.push_back(EncA);
+        } else {
+          NewArgs.push_back(AV);
+        }
+      }
+      NewArgs.push_back(PassedCtxKey);
+
+      CallInst *NewCI = KB.CreateCall(NewF, NewArgs);
+      NewCI->setCallingConv(CI->getCallingConv());
+      NewCI->setTailCallKind(CallInst::TCK_None);
+      NewCI->setDebugLoc(CI->getDebugLoc());
+
+      if (!RTy->isVoidTy()) {
+        Value *DecodedRet = NewCI;
+        if (RTy->isIntegerTy() && cast<IntegerType>(RTy)->getBitWidth() >= 2) {
+          unsigned RW = cast<IntegerType>(RTy)->getBitWidth();
+          uint64_t RMask = RW >= 64 ? ~uint64_t{0} : ((uint64_t{1} << RW) - 1u);
+          uint64_t RMul = (RetOddMul & RMask) | 1u;
+          uint64_t RMulInv = modInvWidthOdd(RMul, RW);
+          Value *RCtxMix = KB.CreateXor(
+              KB.CreateMul(PassedCtxKey, ConstantInt::get(I64, RetCtxSalt)),
+              ConstantInt::get(I64, RetOddMul), "ctx.crm");
+          Value *RCtxMixT = emitNarrowFromI64(KB, RCtxMix, RTy, "ctx.crmt");
+          DecodedRet = KB.CreateMul(KB.CreateXor(NewCI, RCtxMixT, "ctx.crux"),
+                                    ConstantInt::get(RTy, RMulInv), "ctx.crdec");
+        }
+        CI->replaceAllUsesWith(DecodedRet);
+      }
+      CI->eraseFromParent();
+      ++EntCalls;
+    }
+
+    OldF->removeDeadConstantUsers();
+    OldF->eraseFromParent();
+    if (verifyFunction(*NewF, &errs()))
+      return -1;
+    ++EntFns;
+  }
+
+  *OutEntangledFns = EntFns;
+  *OutEntangledCalls = EntCalls;
   return 0;
 }

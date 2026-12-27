@@ -285,6 +285,9 @@ pub(crate) struct PassOptions {
     /// Outline eligible hot inner natural loops into native noinline helpers before VM selection so cold outer policy logic can be virtualized at native inner-loop speed; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_outline_loops: bool,
+    /// Merge eligible VM functions into one shared multi-function interpreter engine with VM-internal masked VCall/VRet, threaded live state, and caller-entangled CtxKey boundaries; requires --virtualize.
+    #[arg(long)]
+    pub(crate) vm_shared_engine: bool,
     /// Maximum eligible functions virtualized per module (1..=16, default 4); requires --virtualize.
     #[arg(long, value_name = "N")]
     pub(crate) vm_max_functions: Option<usize>,
@@ -454,6 +457,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_outline_loops || self.virtualize,
             "--vm-outline-loops requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.vm_shared_engine || self.virtualize,
+            "--vm-shared-engine requires --virtualize"
         );
         if let Some(max_fns) = self.vm_max_functions {
             anyhow::ensure!(self.virtualize, "--vm-max-functions requires --virtualize");
@@ -713,7 +720,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 42] {
+    fn switches(&self) -> [(bool, &'static str); 43] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -730,6 +737,7 @@ impl PassOptions {
             (self.vm_threaded_dispatch, "--vm-threaded-dispatch"),
             (self.vm_skip_loops, "--vm-skip-loops"),
             (self.vm_outline_loops, "--vm-outline-loops"),
+            (self.vm_shared_engine, "--vm-shared-engine"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (
@@ -838,6 +846,7 @@ impl PassOptions {
             "vm-threaded-dispatch" => self.vm_threaded_dispatch = true,
             "vm-skip-loops" => self.vm_skip_loops = true,
             "vm-outline-loops" => self.vm_outline_loops = true,
+            "vm-shared-engine" => self.vm_shared_engine = true,
             "function-clone" => self.function_clone = true,
             "function-merge" => self.function_merge = true,
             "function-merge-heterogeneous" => self.function_merge_heterogeneous = true,
@@ -881,6 +890,20 @@ impl PassOptions {
                 anyhow::bail!("`import-obfuscate` must be configured at the CLI/profile top level")
             }
             other => anyhow::bail!("unknown pass `{other}`"),
+        }
+        Ok(())
+    }
+
+    /// Upgrade `self` additively with all passes from `preset` without
+    /// downgrading stronger already-enabled non-VM or MBA/string passes.
+    pub(crate) fn upgrade_from_preset(&mut self, preset: Preset) -> Result<()> {
+        for &pass in preset.passes() {
+            match pass {
+                "mba" if self.mba_advanced || self.mba_nonlinear => continue,
+                "mba-advanced" if self.mba_nonlinear => continue,
+                "string-lazy" if self.string_stack => continue,
+                _ => self.enable_layer_pass_with_upgrade(pass)?,
+            }
         }
         Ok(())
     }
@@ -1239,16 +1262,26 @@ fn apply_single_layer_pipeline(
     }
     if passes.virtualize {
         obfuscator
-            .apply_virtualization_with_outline(
-                passes.vm_superinstructions,
-                passes.vm_handler_diversify,
-                passes.vm_keyed_bytecode,
-                passes.vm_handler_nonlinear,
-                passes.vm_opaque_dispatch,
-                passes.vm_threaded_dispatch,
-                passes.vm_skip_loops,
-                passes.vm_outline_loops,
-                passes.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS),
+            .apply_virtualization_configured(
+                crate::obfuscator::virtualization::VmConfig {
+                    superinstructions: passes.vm_superinstructions,
+                    handler_diversify: passes.vm_handler_diversify,
+                    keyed_bytecode: passes.vm_keyed_bytecode,
+                    handler_nonlinear: passes.vm_handler_nonlinear,
+                    opaque_dispatch: passes.vm_opaque_dispatch,
+                    threaded_dispatch: passes.vm_threaded_dispatch,
+                    skip_loops: passes.vm_skip_loops,
+                    outline_loops: passes.vm_outline_loops,
+                    shared_engine: passes.vm_shared_engine,
+                    max_functions: passes
+                        .vm_max_functions
+                        .unwrap_or(if passes.vm_shared_engine {
+                            crate::obfuscator::virtualization::MAX_SHARED_ENGINE_FUNCTIONS
+                        } else {
+                            DEFAULT_MAX_FUNCTIONS
+                        }),
+                },
+                &HashSet::new(),
             )
             .context("VM virtualization failed")?;
     }
@@ -1757,17 +1790,25 @@ fn apply_layered_pipeline(
             } else {
                 base_max
             };
+            let effective_max = if p.vm_shared_engine {
+                effective_max.max(crate::obfuscator::virtualization::MAX_SHARED_ENGINE_FUNCTIONS)
+            } else {
+                effective_max
+            };
             let report = obf
-                .apply_virtualization_with_forced_and_outline(
-                    p.vm_superinstructions,
-                    p.vm_handler_diversify,
-                    p.vm_keyed_bytecode,
-                    p.vm_handler_nonlinear,
-                    p.vm_opaque_dispatch,
-                    p.vm_threaded_dispatch,
-                    p.vm_skip_loops,
-                    p.vm_outline_loops,
-                    effective_max,
+                .apply_virtualization_configured(
+                    crate::obfuscator::virtualization::VmConfig {
+                        superinstructions: p.vm_superinstructions,
+                        handler_diversify: p.vm_handler_diversify,
+                        keyed_bytecode: p.vm_keyed_bytecode,
+                        handler_nonlinear: p.vm_handler_nonlinear,
+                        opaque_dispatch: p.vm_opaque_dispatch,
+                        threaded_dispatch: p.vm_threaded_dispatch,
+                        skip_loops: p.vm_skip_loops,
+                        outline_loops: p.vm_outline_loops,
+                        shared_engine: p.vm_shared_engine,
+                        max_functions: effective_max,
+                    },
                     &layer_forced,
                 )
                 .context("VM virtualization failed")?;

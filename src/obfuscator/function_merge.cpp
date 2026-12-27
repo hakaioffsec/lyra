@@ -11,6 +11,7 @@
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -174,7 +175,8 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
       F.hasSection() || F.hasGC() || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.no_obfuscate") ||
-      F.hasFnAttribute("lyra.no_merge") || F.hasFnAttribute("lyra.vm") ||
+      F.hasFnAttribute("lyra.no_merge") ||
+      (F.hasFnAttribute("lyra.vm") && !F.hasFnAttribute("lyra.vm.entry_stub")) ||
       F.hasFnAttribute("lyra.runtime") || F.hasFnAttribute("lyra.merge") ||
       F.getName().contains(".lyra_clone"))
     return true;
@@ -241,8 +243,16 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
           return true;
       }
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
-        if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice) ||
-            CB->isConvergent() ||
+        bool PureLyraBarrier = false;
+        if (CB->isInlineAsm()) {
+          if (const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
+            PureLyraBarrier = IA->getAsmString().empty() &&
+                              IA->getConstraintString() == "=r,0" &&
+                              !IA->hasSideEffects();
+          }
+        }
+        if ((CB->isInlineAsm() && !PureLyraBarrier) ||
+            CB->hasFnAttr(Attribute::ReturnsTwice) || CB->isConvergent() ||
             (CB->hasOperandBundles() &&
              (!IsFuncletPers || !hasOnlyFuncletOrNoBundles(*CB))))
           return true;
@@ -310,7 +320,8 @@ Reason checkCallUses(const Function &F,
         StartupExcluded.contains(Caller) ||
         Caller->hasFnAttribute("lyra.no_obfuscate") ||
         Caller->hasFnAttribute("lyra.no_merge") ||
-        Caller->hasFnAttribute("lyra.vm") ||
+        (Caller->hasFnAttribute("lyra.vm") &&
+         !Caller->hasFnAttribute("lyra.vm.entry_stub")) ||
         Caller->hasFnAttribute("lyra.runtime") || Caller->hasComdat() ||
         (!Caller->hasLocalLinkage() && !Caller->hasExternalLinkage()))
       return UnsupportedUse;

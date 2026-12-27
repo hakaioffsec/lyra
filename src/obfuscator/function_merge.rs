@@ -149,7 +149,28 @@ fn transform_with_options(
     let excluded: Vec<LLVMValueRef> = module
         .get_functions()
         .filter(|function| {
-            function.count_basic_blocks() != 0 && util::should_skip_function_allowing_eh(function)
+            if function.count_basic_blocks() == 0 {
+                return false;
+            }
+            // Upgrade 2C: allow thin shared-engine VM entry stubs (`lyra.vm.entry_stub`)
+            // into multi-entry function merging while keeping standalone `lyra.vm`
+            // interpreter bodies excluded.
+            if function
+                .get_string_attribute(
+                    inkwell::attributes::AttributeLoc::Function,
+                    "lyra.vm.entry_stub",
+                )
+                .is_some()
+                && function
+                    .get_string_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        "lyra.no_obfuscate",
+                    )
+                    .is_none()
+            {
+                return false;
+            }
+            util::should_skip_function_allowing_eh(function)
         })
         .map(|function| function.as_value_ref())
         .collect();
@@ -879,6 +900,99 @@ mod tests {
                 .write_to_memory_buffer(&umod, inkwell::targets::FileType::Object)
                 .unwrap();
             assert!(!obj.as_slice().is_empty());
+        }
+    }
+
+    #[test]
+    fn upgrade2_function_merge_merges_vm_entry_stubs_while_skipping_standalone_vm_bodies() {
+        let context = Context::create();
+        let ir = r#"
+define internal i64 @vm_stub_one(i64 %a, i64 %b) "lyra.vm" "lyra.vm.entry_stub" noinline {
+entry:
+  %t0 = mul i64 %a, 3
+  %t1 = add i64 %t0, %b
+  %t2 = xor i64 %t1, 17
+  ret i64 %t2
+}
+
+define internal i64 @vm_stub_two(i64 %a, i64 %b) "lyra.vm" "lyra.vm.entry_stub" noinline {
+entry:
+  %t0 = mul i64 %a, 5
+  %t1 = sub i64 %t0, %b
+  %t2 = xor i64 %t1, 41
+  ret i64 %t2
+}
+
+define internal i64 @heavy_vm_a(i64 %a, i64 %b) "lyra.vm" noinline {
+entry:
+  %r = add i64 %a, %b
+  %r2 = xor i64 %r, 99
+  ret i64 %r2
+}
+
+define internal i64 @heavy_vm_b(i64 %a, i64 %b) "lyra.vm" noinline {
+entry:
+  %r = sub i64 %a, %b
+  %r2 = xor i64 %r, 77
+  ret i64 %r2
+}
+
+define i64 @driver(i64 %x, i64 %y) {
+entry:
+  %s1 = call i64 @vm_stub_one(i64 %x, i64 %y)
+  %s2 = call i64 @vm_stub_two(i64 %x, i64 %y)
+  %h1 = call i64 @heavy_vm_a(i64 %x, i64 %y)
+  %h2 = call i64 @heavy_vm_b(i64 %x, i64 %y)
+  %a0 = add i64 %s1, %s2
+  %a1 = xor i64 %h1, %h2
+  %out = add i64 %a0, %a1
+  ret i64 %out
+}
+"#;
+        let orig = parse(&context, ir);
+        super::super::util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        let stats =
+            transform_with_options(&mut obf, &mut StdRng::seed_from_u64(42), None, true).unwrap();
+        assert_eq!(
+            stats.groups_created, 1,
+            "expected exactly 1 merged stub group: {stats:?}"
+        );
+        assert_eq!(
+            stats.functions_merged, 2,
+            "expected both thin entry stubs merged: {stats:?}"
+        );
+        assert!(obf.get_function("vm_stub_one").is_none());
+        assert!(obf.get_function("vm_stub_two").is_none());
+        assert!(
+            obf.get_function("heavy_vm_a").is_some(),
+            "standalone lyra.vm body must NOT merge"
+        );
+        assert!(
+            obf.get_function("heavy_vm_b").is_some(),
+            "standalone lyra.vm body must NOT merge"
+        );
+        obf.verify().unwrap();
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(i64, i64) -> i64>("driver")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(i64, i64) -> i64>("driver")
+                .unwrap()
+        };
+        for &(x, y) in &[(0i64, 0i64), (7, 13), (-5, 42), (1000, -333)] {
+            assert_eq!(unsafe { od.call(x, y) }, unsafe { pd.call(x, y) });
         }
     }
 }
