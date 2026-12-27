@@ -81,62 +81,12 @@ impl<'ctx> Obfuscator<'ctx> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_virtualization_with_outline(
+    pub(crate) fn apply_virtualization_configured(
         &mut self,
-        superinstructions: bool,
-        handler_diversify: bool,
-        keyed_bytecode: bool,
-        handler_nonlinear: bool,
-        opaque_dispatch: bool,
-        threaded_dispatch: bool,
-        skip_loops: bool,
-        outline_loops: bool,
-        max_functions: usize,
-    ) -> Result<()> {
-        let _ = self.apply_virtualization_with_forced_and_outline(
-            superinstructions,
-            handler_diversify,
-            keyed_bytecode,
-            handler_nonlinear,
-            opaque_dispatch,
-            threaded_dispatch,
-            skip_loops,
-            outline_loops,
-            max_functions,
-            &HashSet::new(),
-        )?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_virtualization_with_forced_and_outline(
-        &mut self,
-        superinstructions: bool,
-        handler_diversify: bool,
-        keyed_bytecode: bool,
-        handler_nonlinear: bool,
-        opaque_dispatch: bool,
-        threaded_dispatch: bool,
-        skip_loops: bool,
-        outline_loops: bool,
-        max_functions: usize,
+        config: virtualization::VmConfig,
         forced_vm: &HashSet<LLVMValueRef>,
     ) -> Result<HashMap<LLVMValueRef, Option<&'static str>>> {
-        virtualization::apply_with_forced_and_outline(
-            self.context,
-            &mut self.module,
-            superinstructions,
-            handler_diversify,
-            keyed_bytecode,
-            handler_nonlinear,
-            opaque_dispatch,
-            threaded_dispatch,
-            skip_loops,
-            outline_loops,
-            max_functions,
-            forced_vm,
-        )
+        virtualization::apply_configured(self.context, &mut self.module, config, forced_vm)
     }
 
     pub fn apply_function_clone(&mut self) -> Result<()> {

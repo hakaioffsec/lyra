@@ -79,6 +79,7 @@ pub(crate) struct FunctionAnnotation {
     pub(crate) forced_vm: bool,
     pub(crate) strict: bool,
     pub(crate) replace_base_preset: Option<Preset>,
+    pub(crate) upgrade_preset: Option<Preset>,
     pub(crate) clear_vm_skip_loops: bool,
     pub(crate) added_passes: Vec<String>,
     pub(crate) vm_max_functions: Option<usize>,
@@ -88,6 +89,7 @@ impl FunctionAnnotation {
     pub(crate) fn has_pass_directives(&self) -> bool {
         !self.no_obfuscate
             && (self.replace_base_preset.is_some()
+                || self.upgrade_preset.is_some()
                 || !self.added_passes.is_empty()
                 || self.forced_vm
                 || self.vm_max_functions.is_some())
@@ -100,6 +102,9 @@ impl FunctionAnnotation {
         self.forced_vm
             || self.added_passes.iter().any(|p| p == "virtualize")
             || self.replace_base_preset.is_some_and(|preset| {
+                PassOptions::from_preset_for_layer(preset).is_ok_and(|opts| opts.virtualize)
+            })
+            || self.upgrade_preset.is_some_and(|preset| {
                 PassOptions::from_preset_for_layer(preset).is_ok_and(|opts| opts.virtualize)
             })
     }
@@ -119,8 +124,13 @@ impl FunctionAnnotation {
 
     /// Resolve effective per-function pass options relative to `base`.
     ///
-    /// - Preset-replacing annotations (`preset=...`, `vm=hardened`, `vm=balanced`)
-    ///   start from that preset.
+    /// - Explicit preset-replacing annotations (`preset=...`) start from that
+    ///   preset.
+    /// - VM upgrade annotations (`vm=hardened`, `vm=balanced`) start from `base`
+    ///   and add/upgrade all passes from that preset without stripping stronger
+    ///   base non-VM passes (e.g. `max-nonlinear`'s `--arg-encode`, `--arg-pack`,
+    ///   `--function-merge`, `--indirect-call`, `--indirect-branch`,
+    ///   `--control-flow-flatten`, or `--mba-nonlinear`).
     /// - Additive annotations (`vm`, `vm=basic`, `pass=...`, shorthands) start
     ///   from `base` (excluding top-level `import-obfuscate`) and add/upgrade
     ///   the requested passes cleanly.
@@ -135,6 +145,10 @@ impl FunctionAnnotation {
         } else {
             base.clone_for_annotation_layer()
         };
+        if let Some(upgrade) = self.upgrade_preset {
+            opts.upgrade_from_preset(upgrade)
+                .map_err(|err| anyhow::anyhow!("function `{}` annotation: {err}", self.name))?;
+        }
         opts.strict_annotations = base.strict_annotations || self.strict;
 
         if self.clear_vm_skip_loops {
@@ -234,6 +248,7 @@ pub(crate) fn extract_and_strip(module: &mut Module<'_>) -> Result<ModuleAnnotat
                 forced_vm: false,
                 strict: false,
                 replace_base_preset: None,
+                upgrade_preset: None,
                 clear_vm_skip_loops: false,
                 added_passes: Vec::new(),
                 vm_max_functions: None,
@@ -262,6 +277,7 @@ pub(crate) fn extract_and_strip(module: &mut Module<'_>) -> Result<ModuleAnnotat
             ensure!(
                 !ann.forced_vm
                     && ann.replace_base_preset.is_none()
+                    && ann.upgrade_preset.is_none()
                     && ann.added_passes.is_empty()
                     && ann.vm_max_functions.is_none()
                     && !ann.strict,
@@ -334,12 +350,26 @@ fn apply_directive(
         "vm=hardened" => {
             ann.forced_vm = true;
             ann.clear_vm_skip_loops = true;
-            set_preset(ann, Preset::VmHardened)?;
+            if let Some(prev) = ann.upgrade_preset {
+                ensure!(
+                    prev == Preset::VmHardened,
+                    "function `{}` specifies conflicting VM presets in Lyra annotations",
+                    ann.name
+                );
+            }
+            ann.upgrade_preset = Some(Preset::VmHardened);
         }
         "vm=balanced" => {
             ann.forced_vm = true;
             ann.clear_vm_skip_loops = true;
-            set_preset(ann, Preset::BalancedVm)?;
+            if let Some(prev) = ann.upgrade_preset {
+                ensure!(
+                    prev == Preset::BalancedVm,
+                    "function `{}` specifies conflicting VM presets in Lyra annotations",
+                    ann.name
+                );
+            }
+            ann.upgrade_preset = Some(Preset::BalancedVm);
         }
         "vm=basic" => {
             ann.forced_vm = true;
@@ -1015,5 +1045,78 @@ entry:
                 "annotated small/narrow literal `{lit}` left plaintext:\n{out}"
             );
         }
+    }
+
+    #[test]
+    fn upgrade2_vm_hardened_annotation_retains_max_nonlinear_passes() {
+        let base = PassOptions::from_preset_for_layer(Preset::MaxNonlinear).unwrap();
+        assert!(base.arg_encode);
+        assert!(base.arg_pack);
+        assert!(base.function_merge);
+        assert!(base.indirect_call);
+        assert!(base.indirect_branch);
+        assert!(base.control_flow_flatten);
+        assert!(base.mba_nonlinear);
+
+        let ann = FunctionAnnotation {
+            fn_ref: std::ptr::null_mut(),
+            name: "f".to_owned(),
+            raw_specs: vec!["vm=hardened".to_owned()],
+            no_obfuscate: false,
+            forced_vm: true,
+            strict: false,
+            replace_base_preset: None,
+            upgrade_preset: Some(Preset::VmHardened),
+            clear_vm_skip_loops: true,
+            added_passes: Vec::new(),
+            vm_max_functions: None,
+        };
+        let eff = ann.resolve_pass_options(&base).unwrap();
+        // Must retain every max-nonlinear pass rather than downgrading to vm-hardened!
+        assert!(eff.virtualize);
+        assert!(eff.vm_opaque_dispatch);
+        assert!(eff.vm_threaded_dispatch);
+        assert!(eff.arg_encode, "vm(hardened) must NOT strip --arg-encode");
+        assert!(eff.arg_pack, "vm(hardened) must NOT strip --arg-pack");
+        assert!(
+            eff.function_merge,
+            "vm(hardened) must NOT strip --function-merge"
+        );
+        assert!(
+            eff.indirect_call,
+            "vm(hardened) must NOT strip --indirect-call"
+        );
+        assert!(
+            eff.indirect_branch,
+            "vm(hardened) must NOT strip --indirect-branch"
+        );
+        assert!(
+            eff.control_flow_flatten,
+            "vm(hardened) must NOT strip --control-flow-flatten"
+        );
+        assert!(
+            eff.mba_nonlinear,
+            "vm(hardened) must NOT downgrade --mba-nonlinear to --mba-advanced"
+        );
+        assert!(!eff.mba_advanced, "mba_nonlinear must remain exclusive");
+
+        // Explicit `preset=balanced` MUST still retain full replacement semantics.
+        let explicit_ann = FunctionAnnotation {
+            fn_ref: std::ptr::null_mut(),
+            name: "g".to_owned(),
+            raw_specs: vec!["preset=balanced".to_owned()],
+            no_obfuscate: false,
+            forced_vm: false,
+            strict: false,
+            replace_base_preset: Some(Preset::Balanced),
+            upgrade_preset: None,
+            clear_vm_skip_loops: false,
+            added_passes: Vec::new(),
+            vm_max_functions: None,
+        };
+        let replaced = explicit_ann.resolve_pass_options(&base).unwrap();
+        assert!(!replaced.virtualize);
+        assert!(!replaced.mba_nonlinear);
+        assert!(replaced.mba_advanced);
     }
 }
