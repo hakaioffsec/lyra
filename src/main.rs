@@ -1633,6 +1633,7 @@ mod tests {
             "--vm-shared-engine",
             "--vm-inline-callees",
             "--vm-outline-islands",
+            "--vm-stack-bytecode",
             "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
@@ -1669,6 +1670,7 @@ mod tests {
                 && parsed.vm_shared_engine
                 && parsed.vm_inline_callees
                 && parsed.vm_outline_islands
+                && parsed.vm_stack_bytecode
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
