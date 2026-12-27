@@ -18018,4 +18018,114 @@ entry:
             assert_eq!(unsafe { od.call(v, x, y) }, unsafe { pd.call(v, x, y) });
         }
     }
+
+    #[test]
+    fn shared_engine_gates_rsa512_dyneq_when_member_called_from_hot_loop_or_recursion() {
+        let context = Context::create();
+        let ir = r#"
+define internal fastcc i32 @rule_cmp_a(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %m0 = mul i32 %a, 2654435761
+  %m1 = xor i32 %m0, %b
+  %eq = icmp eq i32 %m1, %b
+  %c = icmp eq i32 %m0, 305419896
+  %sel0 = select i1 %eq, i32 11, i32 23
+  %sel1 = select i1 %c, i32 99, i32 %sel0
+  %out = add i32 %sel1, %a
+  ret i32 %out
+}
+
+define internal fastcc i32 @rule_cmp_b(i32 noundef %x, i32 noundef %y) noinline {
+entry:
+  %r = call fastcc i32 @rule_cmp_a(i32 noundef %x, i32 noundef %y)
+  %m = xor i32 %r, 131071
+  %eq = icmp eq i32 %m, %y
+  %sel = select i1 %eq, i32 %r, i32 %m
+  ret i32 %sel
+}
+
+; Recursive DFS caller (call-graph cycle) invoking @rule_cmp_b.
+define i32 @dfs_driver(i32 noundef %depth, i32 noundef %x, i32 noundef %y) "lyra.no_vm" {
+entry:
+  %v = call fastcc i32 @rule_cmp_b(i32 noundef %x, i32 noundef %y)
+  %stop = icmp ule i32 %depth, 0
+  br i1 %stop, label %done, label %rec
+rec:
+  %d1 = sub i32 %depth, 1
+  %sub = call i32 @dfs_driver(i32 noundef %d1, i32 noundef %v, i32 noundef %y)
+  %sum = add i32 %v, %sub
+  ret i32 %sum
+done:
+  ret i32 %v
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let forced_vm: HashSet<LLVMValueRef> = obf
+            .get_functions()
+            .filter(|f| f.get_name().to_string_lossy().starts_with("rule_"))
+            .map(|f| f.as_value_ref())
+            .collect();
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 8,
+            },
+            &forced_vm,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(stats.shared_engines, 1);
+        assert_eq!(stats.shared_engine_functions, 2);
+        let out_ir = obf.print_to_string().to_string();
+        assert!(
+            !out_ir.contains("@__lyra_pf_dyneq_spn")
+                && !out_ir.contains("@__lyra_pf_dyneq")
+                && !out_ir.contains("@__lyra_pf_check"),
+            "shared VM engine reached from recursive DFS must not invoke RSA-512 point functions:\n{out_ir}"
+        );
+        assert!(
+            !out_ir.contains("lyra.pf.hot_callee"),
+            "temporary lyra.pf.hot_callee attribute must never leak into output IR"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("dfs_driver")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("dfs_driver")
+                .unwrap()
+        };
+        for &(d, x, y) in &[(0u32, 1u32, 2u32), (3, 7, 19), (5, 1234, 5678)] {
+            assert_eq!(unsafe { od.call(d, x, y) }, unsafe { pd.call(d, x, y) });
+        }
+    }
 }

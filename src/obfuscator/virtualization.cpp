@@ -2219,6 +2219,7 @@ struct Plan {
   bool EnableThreadedDispatch = false;
   bool EnableStackBytecode = false;
   bool IsSharedEngine = false;
+  bool IsHotForPointFunc = false;
   bool FoldConstICmp = false;
   SmallVector<MaskedTableDesc, 4> MaskedTables;
   DenseMap<const Instruction *, MaskedTableSite> MaskedTableRoots;
@@ -2282,8 +2283,22 @@ struct Plan {
         EnableKeyedBytecode(EnableKeyedBytecode),
         EnableHandlerNonlinear(EnableHandlerNonlinear),
         EnableOpaqueDispatch(EnableOpaqueDispatch),
+        IsHotForPointFunc(false),
         FoldConstICmp(EnableOpaqueDispatch &&
                       supportedBarrierTarget(*F.getParent())) {
+    if (EnableOpaqueDispatch) {
+      if (F.hasFnAttribute("lyra.pf.hot_callee") ||
+          F.hasFnAttribute("lyra.hot_loop_callee")) {
+        IsHotForPointFunc = true;
+      } else if (const Module *M = F.getParent()) {
+        SmallPtrSet<const Function *, 32> PfHotCallees;
+        lyra::collectPointFunctionHotCallees(*M, PfHotCallees);
+        if (PfHotCallees.contains(&F))
+          IsHotForPointFunc = true;
+      }
+      if (IsHotForPointFunc)
+        FoldConstICmp = false;
+    }
     if (Mode == EhMode::MsvcEH)
       classifyEhMode(F, EnableOpaqueDispatch, &MsvcLayout);
   }
@@ -10408,7 +10423,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   unsigned VmDynEqSites = 0;
   constexpr unsigned MaxVmDynEqSitesPerFunc = 4;
   auto IsVmHomDynEqEligible = [&](const ICmpInst *Cmp) -> bool {
-    if (VmDynEqSites >= MaxVmDynEqSitesPerFunc)
+    if (P.IsHotForPointFunc || VmDynEqSites >= MaxVmDynEqSitesPerFunc)
       return false;
     auto HasNonlinearOrigin = [](const Value *Start) -> bool {
       SmallVector<std::pair<const Value *, unsigned>, 16> Work{{Start, 4}};
@@ -20812,12 +20827,49 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
 
   // 5. Virtualize the unified `@__lyra_vm_engine_*` through the full hardened
   //    VM pipeline (ONE interleaved bytecode table, ONE shared handler pool!).
+  //    Because `Engine` has zero users until step 6 rewrites the stubs, propagate
+  //    interprocedural hot-loop / recursive-cycle status from `Cluster` members
+  //    onto `Engine` so shared handlers never invoke RSA-512 point functions on
+  //    hot inner-loop calls.
+  bool ClusterHotForPointFunc = false;
+  {
+    SmallPtrSet<const Function *, 32> PfHotCallees;
+    lyra::collectPointFunctionHotCallees(*M, PfHotCallees);
+    for (Function *Member : Cluster) {
+      if (Member->hasFnAttribute("lyra.pf.hot_callee") ||
+          Member->hasFnAttribute("lyra.hot_loop_callee") ||
+          PfHotCallees.contains(Member)) {
+        ClusterHotForPointFunc = true;
+        break;
+      }
+      for (const User *U : Member->users()) {
+        const auto *CB = dyn_cast<CallBase>(U);
+        if (!CB || CB->getCalledOperand()->stripPointerCasts() != Member)
+          continue;
+        auto *Caller = const_cast<Function *>(CB->getFunction());
+        if (!Caller || Caller->isDeclaration())
+          continue;
+        DominatorTree DT(*Caller);
+        LoopInfo LI(DT);
+        if (LI.getLoopFor(CB->getParent()) != nullptr) {
+          ClusterHotForPointFunc = true;
+          break;
+        }
+      }
+      if (ClusterHotForPointFunc)
+        break;
+    }
+  }
+  if (ClusterHotForPointFunc)
+    Engine->addFnAttr("lyra.pf.hot_callee");
+
   VirtualizationStats EngStats{};
   int32_t VmRc = lyra_virtualize_function(
       wrap(Engine), Seed ^ UINT64_C(0x454e47494e45564d), EnableSuperinstructions,
       EnableHandlerDiversify, EnableKeyedBytecode, EnableHandlerNonlinear,
       EnableOpaqueDispatch, EnableThreadedDispatch, /*EnableInlineCallees=*/1,
       EnableStackBytecode, /*MaxFunctions=*/16, &EngStats);
+  Engine->removeFnAttr("lyra.pf.hot_callee");
   if (VmRc != 1) {
     Engine->removeDeadConstantUsers();
     Engine->eraseFromParent();

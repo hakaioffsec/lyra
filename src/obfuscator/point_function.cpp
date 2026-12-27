@@ -2321,12 +2321,16 @@ extern "C" uint32_t lyra_mark_hot_loop_callees(LLVMModuleRef ModuleRef) {
   Module &M = *unwrap(ModuleRef);
   SmallPtrSet<const Function *, 32> HotCallees;
   lyra::collectHotLoopCallees(M, HotCallees);
+  SmallPtrSet<const Function *, 32> PfHotCallees;
+  lyra::collectPointFunctionHotCallees(M, PfHotCallees);
   uint32_t Marked = 0;
   for (Function &F : M) {
     if (HotCallees.contains(&F) && !F.hasFnAttribute("lyra.hot_loop_callee")) {
       F.addFnAttr("lyra.hot_loop_callee");
       ++Marked;
     }
+    if (PfHotCallees.contains(&F) && !F.hasFnAttribute("lyra.pf.hot_callee"))
+      F.addFnAttr("lyra.pf.hot_callee");
   }
   return Marked;
 }
@@ -2338,6 +2342,8 @@ extern "C" void lyra_unmark_hot_loop_callees(LLVMModuleRef ModuleRef) {
   for (Function &F : M) {
     if (F.hasFnAttribute("lyra.hot_loop_callee"))
       F.removeFnAttr("lyra.hot_loop_callee");
+    if (F.hasFnAttribute("lyra.pf.hot_callee"))
+      F.removeFnAttr("lyra.pf.hot_callee");
   }
 }
 
@@ -2405,8 +2411,8 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
   lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
-  SmallPtrSet<const Function *, 32> HotLoopCallees;
-  lyra::collectHotLoopCallees(M, HotLoopCallees);
+  SmallPtrSet<const Function *, 32> PfHotCallees;
+  lyra::collectPointFunctionHotCallees(M, PfHotCallees);
 
   SmallVector<Function *, 32> Functions;
   for (Function &F : M)
@@ -2421,8 +2427,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     Function &F = *FPtr;
     if (shouldSkipFunction(F, StartupSet) ||
         (!F.hasFnAttribute("lyra.vm.force") &&
-         (F.hasFnAttribute("lyra.hot_loop_callee") ||
-          HotLoopCallees.contains(&F))))
+         (F.hasFnAttribute("lyra.pf.hot_callee") ||
+          F.hasFnAttribute("lyra.hot_loop_callee") ||
+          PfHotCallees.contains(&F))))
       continue;
     SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
     bool HasWinEH = false;
@@ -2789,8 +2796,8 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
   lyra::startupRoots(M, "lyra.no_constant_blind_icmp", Roots);
   lyra::reachable(Roots, StartupSet);
 
-  SmallPtrSet<const Function *, 32> HotLoopCallees;
-  lyra::collectHotLoopCallees(M, HotLoopCallees);
+  SmallPtrSet<const Function *, 32> PfHotCallees;
+  lyra::collectPointFunctionHotCallees(M, PfHotCallees);
 
   SmallVector<Function *, 32> Functions;
   for (Function &F : M)
@@ -2807,8 +2814,9 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
       continue;
     const bool CalledFromHotLoop =
         !F.hasFnAttribute("lyra.vm.force") &&
-        (F.hasFnAttribute("lyra.hot_loop_callee") ||
-         HotLoopCallees.contains(&F));
+        (F.hasFnAttribute("lyra.pf.hot_callee") ||
+         F.hasFnAttribute("lyra.hot_loop_callee") ||
+         PfHotCallees.contains(&F));
     SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
     bool HasWinEH = false;
     if (!collectWindowsEntryBlocks(F, WinEntryBlocks, HasWinEH))
