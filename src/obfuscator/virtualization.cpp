@@ -9675,8 +9675,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // per pool, invoked every 16 dispatches inside vm.dispatch so any mid-
   // execution forgery of either Storage or NonceStorage (or slot swapping)
   // corrupts dispatch.
-  auto EmitTagDelta = [&](bool Compact = true,
-                          bool ForceInline = false) -> Value * {
+  auto EmitTagDelta = [&](bool Compact = true, bool ForceInline = false,
+                          bool AlwaysFull = false) -> Value * {
+    BasicBlock *SkipFromBB = nullptr;
+    BasicBlock *DoneJoinBB = nullptr;
+    if (P.IsSharedEngine && !AlwaysFull && RegSaltVal) {
+      SkipFromBB = B.GetInsertBlock();
+      BasicBlock *FullBB = BasicBlock::Create(C, "vm.tag.full", &T);
+      DoneJoinBB = BasicBlock::Create(C, "vm.tag.sdone", &T);
+      Value *Sample =
+          B.CreateAnd(RegSaltVal, ConstantInt::get(I64, 31), "vm.tag.samp");
+      Value *DoFull =
+          B.CreateICmpEQ(Sample, ConstantInt::get(I64, 0), "vm.tag.sgo");
+      B.CreateCondBr(DoFull, FullBB, DoneJoinBB);
+      B.SetInsertPoint(FullBB);
+    }
     Value *Acc = ConstantInt::get(I64, 0);
     bool UseTagHelper =
         !ForceInline && EmittedInlineTag && ReadCtxInitAnchor != nullptr;
@@ -9801,9 +9814,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       EmittedInlineTag = true;
     Value *Diff = B.CreateSub(Acc, CurTagVal, "vm.tag.diff");
     Value *Prod = B.CreateMul(Diff, TagMulVal, "vm.tag.av");
-    return B.CreateXor(
+    Value *Delta = B.CreateXor(
         Prod, B.CreateLShr(Prod, ConstantInt::get(I64, 23), "vm.tag.sh"),
         "vm.tag.delta");
+    if (DoneJoinBB) {
+      BasicBlock *FullEndBB = B.GetInsertBlock();
+      B.CreateBr(DoneJoinBB);
+      B.SetInsertPoint(DoneJoinBB);
+      PHINode *DPhi = B.CreatePHI(I64, 2, "vm.tag.sphi");
+      DPhi->addIncoming(ConstantInt::get(I64, 0), SkipFromBB);
+      DPhi->addIncoming(Delta, FullEndBB);
+      return DPhi;
+    }
+    return Delta;
   };
   auto FoldDelta = [&](Value *Delta, Type *Ty) -> Value * {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
@@ -13680,7 +13703,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     SmallPtrSet<const BasicBlock *, 16> PreCheckBlocks;
     for (const BasicBlock &ExistingBB : T)
       PreCheckBlocks.insert(&ExistingBB);
-    Value *Delta = EmitTagDelta(/*Compact=*/true);
+    Value *Delta = EmitTagDelta(/*Compact=*/true, /*ForceInline=*/false,
+                                /*AlwaysFull=*/true);
     for (const BasicBlock &MaybeNewBB : T)
       if (!PreCheckBlocks.contains(&MaybeNewBB))
         DispatchOnlyBlocks.insert(&MaybeNewBB);
@@ -16449,22 +16473,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   if (SharedRetTagBB) {
     B.SetInsertPoint(SharedRetTagBB);
     CurTagVal = SharedRetTagCurPhi;
-    if (P.IsSharedEngine && RegSaltVal) {
-      // Shared multi-function engines hold merged register pools across up to
-      // 16 functions; scanning every slot on every short leaf return dominates
-      // runtime. Sample full-pool return verification unpredictably using the
-      // per-invocation live RegSalt (~1 in 32 invocations) while long runs
-      // still trigger full periodic checks via TagCheckPhase in vm.dispatch.
-      BasicBlock *FullTagBB = BasicBlock::Create(C, "vm.ret.tagfull", &T);
-      Value *Sample =
-          B.CreateAnd(RegSaltVal, ConstantInt::get(I64, 31), "vm.ret.tagsamp");
-      Value *DoFull = B.CreateICmpEQ(Sample, ConstantInt::get(I64, 0),
-                                     "vm.ret.taggo");
-      B.CreateCondBr(DoFull, FullTagBB, SharedRetFoldBB);
-      SharedRetValPhi->addIncoming(SharedRetTagValPhi, SharedRetTagBB);
-      SharedRetDeltaPhi->addIncoming(ConstantInt::get(I64, 0), SharedRetTagBB);
-      B.SetInsertPoint(FullTagBB);
-    }
     Value *ComputedDelta = EmitTagDelta(/*Compact=*/true, /*ForceInline=*/true);
     BasicBlock *TagExitBB = B.GetInsertBlock();
     SharedRetValPhi->addIncoming(SharedRetTagValPhi, TagExitBB);
