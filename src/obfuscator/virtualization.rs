@@ -13866,9 +13866,9 @@ entry:
             .print_to_string()
             .to_string();
         assert!(
-            small_ir.contains("@__lyra_vm_read_f_32(")
-                && small_ir.contains("@__lyra_vm_a2b_32(")
-                && small_ir.contains("@__lyra_vm_write_32(")
+            small_ir.contains("@__lyra_vm_read_f_32")
+                && small_ir.contains("@__lyra_vm_a2b_32")
+                && small_ir.contains("@__lyra_vm_write_32")
                 && small_ir.contains("%vm.pctx = alloca ")
                 && small_ir.contains("call void @llvm.memset.inline.p0.i64(ptr align 8 %vm.pctx"),
             "small bounded loop must outline via PoolCtx + @__lyra_vm_read_f_32 + @__lyra_vm_a2b_32 + @__lyra_vm_write_32 and volatile-wipe vm.pctx:\n{small_ir}"
@@ -18757,6 +18757,121 @@ exit:
                 unsafe { of.call(n, seed, target) },
                 unsafe { pf.call(n, seed, target) },
                 "mismatch at ({n}, {seed}, {target})"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_polymorphic_vm_read_write_and_a2b_helpers_eliminate_coexistence_and_execute_exactly() {
+        let context = Context::create();
+        let ir = r#"
+define i32 @rw_a2b_oracle(i32 noundef %a, i32 noundef %b, i32 noundef %c, i32 noundef %d) noinline "lyra.vm.force" {
+entry:
+  %s1 = add i32 %a, %b
+  %x1 = xor i32 %s1, %c
+  %bit = and i32 %d, 1
+  %cond = icmp ne i32 %bit, 0
+  br i1 %cond, label %left, label %right
+left:
+  %l1 = mul i32 %x1, 73
+  %l2 = add i32 %l1, %d
+  %l3 = xor i32 %l2, %a
+  %l4 = sub i32 %l3, %b
+  %l5 = add i32 %l4, %c
+  %l6 = or i32 %l5, %d
+  br label %join
+right:
+  %r1 = mul i32 %x1, 19
+  %r2 = sub i32 %r1, %d
+  %r3 = xor i32 %r2, %b
+  %r4 = add i32 %r3, %a
+  %r5 = and i32 %r4, 2147483647
+  %r6 = add i32 %r5, %c
+  br label %join
+join:
+  %jv = phi i32 [ %l6, %left ], [ %r6, %right ]
+  %j1 = mul i32 %jv, 31
+  %j2 = add i32 %j1, %s1
+  %out = xor i32 %j2, %x1
+  ret i32 %out
+}
+"#;
+
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: false,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            ir_out.contains("define internal fastcc { i32, i32 } @__lyra_vm_read_32(")
+                && ir_out.contains("vm.rm.bnt.ord"),
+            "expected zero-coexistence scheduling fence in @__lyra_vm_read_32"
+        );
+        assert!(
+            ir_out.contains("define internal fastcc { i64, i64 } @__lyra_vm_write_32(")
+                && ir_out.contains("vm.ww.ord")
+                && ir_out.contains("vm.ww.r1b"),
+            "expected keyed split-rotation write helper @__lyra_vm_write_32"
+        );
+        assert!(
+            ir_out.contains("define internal fastcc i32 @__lyra_vm_a2b_32(i32 ")
+                && ir_out.contains("vm.a2b.ks"),
+            "expected keyed 4-arg A2B helper @__lyra_vm_a2b_32"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let of = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32, u32) -> u32>("rw_a2b_oracle")
+                .unwrap()
+        };
+        let pf = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32, u32) -> u32>("rw_a2b_oracle")
+                .unwrap()
+        };
+        for &(a, b, c, d) in &[
+            (0u32, 0, 0, 0),
+            (1, 2, 3, 4),
+            (0x12345678, 0x9abcdef0, 0xdeadbeef, 0xcafebabe),
+            (u32::MAX, 1, u32::MAX, 0x80000000),
+        ] {
+            assert_eq!(
+                unsafe { of.call(a, b, c, d) },
+                unsafe { pf.call(a, b, c, d) },
+                "mismatch at ({a:#x}, {b:#x}, {c:#x}, {d:#x})"
             );
         }
     }
