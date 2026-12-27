@@ -759,6 +759,111 @@ inline void collectHotLoopCallees(
   }
 }
 
+// Transitive hot-loop AND recursive-cycle callee discovery for expensive
+// RSA-512 point-function gating (`__lyra_pf_check`, `__lyra_pf_memeq`,
+// `__lyra_pf_dyneq_spn`). Unlike `collectHotLoopCallees`, this intentionally
+// includes `"lyra.vm.force"` functions (forcing virtualization must not force
+// 512-bit modular exponentiation into an inner loop) and functions participating
+// in or reachable from recursive call-graph cycles (e.g. recursive DFS).
+inline void collectPointFunctionHotCallees(
+    const llvm::Module &M,
+    llvm::SmallPtrSetImpl<const llvm::Function *> &HotCallees) {
+  VtableSlotIndex Idx(M);
+  llvm::DenseMap<const llvm::Function *,
+                 llvm::SmallVector<const llvm::Function *, 8>>
+      Adj;
+  llvm::SmallVector<const llvm::Function *, 32> Worklist;
+  auto Enqueue = [&](const llvm::Function *Callee) {
+    if (!Callee || Callee->isDeclaration())
+      return;
+    if (HotCallees.insert(Callee).second)
+      Worklist.push_back(Callee);
+  };
+
+  for (const llvm::Function &Caller : M) {
+    if (Caller.isDeclaration())
+      continue;
+    auto &Edges = Adj[&Caller];
+    llvm::SmallPtrSet<const llvm::Function *, 8> SeenEdge;
+    bool CheckLoops = !Caller.hasFnAttribute("lyra.flatten.acyclic");
+    std::optional<llvm::DominatorTree> DT;
+    std::optional<llvm::LoopInfo> LI;
+    if (CheckLoops) {
+      DT.emplace(const_cast<llvm::Function &>(Caller));
+      LI.emplace(*DT);
+      if (LI->empty())
+        CheckLoops = false;
+    }
+    for (const llvm::BasicBlock &BB : Caller) {
+      bool InHot = CheckLoops && isHotLoopBlock(&BB, *LI);
+      for (const llvm::Instruction &I : BB) {
+        const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (!CB)
+          continue;
+        llvm::SmallVector<const llvm::Function *, 8> Targets;
+        bool ResolvedAny = false;
+        resolveCallTargets(CB, M, Idx, Targets, ResolvedAny);
+        for (const llvm::Function *Callee : Targets) {
+          if (!Callee || Callee->isDeclaration())
+            continue;
+          if (SeenEdge.insert(Callee).second)
+            Edges.push_back(Callee);
+          if (InHot)
+            Enqueue(Callee);
+        }
+      }
+    }
+  }
+
+  // Detect self- and mutual-recursion cycles via iterative 3-color DFS on the
+  // resolved module call graph. Every node on a cycle (and everything it
+  // transitively calls) executes repeatedly and must not incur RSA-512 cost.
+  llvm::DenseMap<const llvm::Function *, uint8_t> Color;
+  llvm::SmallVector<const llvm::Function *, 32> Stack;
+  llvm::SmallVector<std::pair<const llvm::Function *, size_t>, 32> Frames;
+  for (const llvm::Function &Root : M) {
+    if (Root.isDeclaration() || Color.lookup(&Root) != 0)
+      continue;
+    Color[&Root] = 1;
+    Stack.push_back(&Root);
+    Frames.push_back({&Root, 0});
+    while (!Frames.empty()) {
+      auto &[Cur, NextIdx] = Frames.back();
+      auto It = Adj.find(Cur);
+      if (It == Adj.end() || NextIdx >= It->second.size()) {
+        Color[Cur] = 2;
+        Stack.pop_back();
+        Frames.pop_back();
+        continue;
+      }
+      const llvm::Function *Dst = It->second[NextIdx++];
+      uint8_t DstColor = Color.lookup(Dst);
+      if (DstColor == 1) {
+        // Mark every function on the active cycle from `Dst` up to top of stack.
+        for (size_t K = Stack.size(); K != 0; --K) {
+          const llvm::Function *OnCycle = Stack[K - 1];
+          Enqueue(OnCycle);
+          if (OnCycle == Dst)
+            break;
+        }
+      } else if (DstColor == 0) {
+        Color[Dst] = 1;
+        Stack.push_back(Dst);
+        Frames.push_back({Dst, 0});
+      }
+    }
+  }
+
+  while (!Worklist.empty()) {
+    const llvm::Function *Cur = Worklist.pop_back_val();
+    auto It = Adj.find(Cur);
+    if (It == Adj.end())
+      continue;
+    for (const llvm::Function *Callee : It->second)
+      Enqueue(Callee);
+  }
+}
+
 // Collect defined functions whose hot loops contain at least one indirect
 // non-intrinsic, non-inline-asm call whose callee cannot be resolved by
 // bounded local/vtable provenance (for `lyra inspect` advisories).

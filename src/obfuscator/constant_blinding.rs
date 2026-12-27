@@ -5118,4 +5118,74 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn point_function_skips_recursive_cycle_and_transitive_callees() {
+        let context = Context::create();
+        let ir = r#"
+define internal i32 @rec_leaf(i32 noundef %x, i32 noundef %y) noinline {
+entry:
+  %m = mul i32 %x, 2654435761
+  %c0 = icmp eq i32 %m, 305419896
+  %c1 = icmp eq i32 %m, %y
+  %r0 = select i1 %c0, i32 7, i32 3
+  %r1 = select i1 %c1, i32 11, i32 %r0
+  ret i32 %r1
+}
+
+define i32 @rec_dfs(i32 noundef %d, i32 noundef %x, i32 noundef %y) {
+entry:
+  %v = call i32 @rec_leaf(i32 noundef %x, i32 noundef %y)
+  %c = icmp eq i32 %x, 1145141919
+  %v2 = select i1 %c, i32 42, i32 %v
+  %done = icmp ule i32 %d, 0
+  br i1 %done, label %ret_bb, label %go
+go:
+  %d1 = sub i32 %d, 1
+  %sub = call i32 @rec_dfs(i32 noundef %d1, i32 noundef %v2, i32 noundef %y)
+  %acc = add i32 %v2, %sub
+  ret i32 %acc
+ret_bb:
+  ret i32 %v2
+}
+
+define i32 @cold_check(i32 noundef %x) {
+entry:
+  %c = icmp eq i32 %x, 305419896
+  %r = zext i1 %c to i32
+  ret i32 %r
+}
+"#;
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(42)).unwrap();
+        assert_eq!(
+            stats.sites_transformed, 1,
+            "only cold_check should get RSA-512 (got {})",
+            stats.sites_transformed
+        );
+        assert_eq!(
+            stats.dyn_eq_sites_transformed, 0,
+            "rec_leaf must skip RSA-512 dyn_eq (got {})",
+            stats.dyn_eq_sites_transformed
+        );
+        let rec_ir = obf
+            .get_function("rec_dfs")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let leaf_ir = obf
+            .get_function("rec_leaf")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let cold_ir = obf
+            .get_function("cold_check")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(!rec_ir.contains("@__lyra_pf_check"));
+        assert!(!leaf_ir.contains("@__lyra_pf_check") && !leaf_ir.contains("@__lyra_pf_dyneq"));
+        assert!(cold_ir.contains("@__lyra_pf_check"));
+    }
 }
