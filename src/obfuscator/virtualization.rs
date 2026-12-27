@@ -35,6 +35,7 @@ pub(crate) struct VmConfig {
     pub(crate) shared_engine: bool,
     pub(crate) inline_callees: bool,
     pub(crate) outline_islands: bool,
+    pub(crate) stack_bytecode: bool,
     pub(crate) max_functions: usize,
 }
 const MAX_RECORDS: u64 = 512;
@@ -90,6 +91,11 @@ struct VirtualizationStats {
     table_reencode_sites: u64,
     inlined_vm_callees: u64,
     predicated_superdag_merges: u64,
+    rel_handler_tables: u64,
+    decoy_records: u64,
+    decoy_handlers: u64,
+    stack_bytecode_functions: u64,
+    masked_table_loads: u64,
 }
 
 #[repr(C)]
@@ -118,6 +124,7 @@ unsafe extern "C" {
         enable_opaque_dispatch: u32,
         enable_threaded_dispatch: u32,
         enable_inline_callees: u32,
+        enable_stack_bytecode: u32,
         max_functions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
@@ -153,6 +160,7 @@ unsafe extern "C" {
         handler_nonlinear: u32,
         opaque_dispatch: u32,
         threaded_dispatch: u32,
+        stack_bytecode: u32,
         max_cluster_fns: u32,
         stats: *mut VirtualizationStats,
         shared_stats: *mut SharedEngineStats,
@@ -387,6 +395,11 @@ struct Stats {
     inlined_vm_callees: u64,
     outlined_native_islands: u64,
     predicated_superdag_merges: u64,
+    rel_handler_tables: u64,
+    decoy_records: u64,
+    decoy_handlers: u64,
+    stack_bytecode_functions: u64,
+    masked_table_loads: u64,
 }
 
 #[cfg(test)]
@@ -455,6 +468,7 @@ pub(crate) fn apply_with_forced_and_outline<'ctx>(
             shared_engine: false,
             inline_callees: false,
             outline_islands: false,
+            stack_bytecode: false,
             max_functions,
         },
         forced_vm,
@@ -479,6 +493,7 @@ pub(crate) fn apply_configured<'ctx>(
         shared_engine,
         inline_callees: _,
         outline_islands: _,
+        stack_bytecode: _,
         max_functions,
     } = config;
     let upper_limit = if shared_engine {
@@ -520,7 +535,7 @@ pub(crate) fn apply_configured<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"outlined_hot_loops\":{},\"shared_engines\":{},\"shared_engine_functions\":{},\"vcall_sites\":{},\"deleted_internal_vm_callees\":{},\"ctx_entangled_functions\":{},\"ctx_entangled_calls\":{},\"inlined_vm_callees\":{},\"outlined_native_islands\":{},\"predicated_superdag_merges\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"outlined_hot_loops\":{},\"shared_engines\":{},\"shared_engine_functions\":{},\"vcall_sites\":{},\"deleted_internal_vm_callees\":{},\"ctx_entangled_functions\":{},\"ctx_entangled_calls\":{},\"inlined_vm_callees\":{},\"outlined_native_islands\":{},\"predicated_superdag_merges\":{},\"rel_handler_tables\":{},\"decoy_records\":{},\"decoy_handlers\":{},\"stack_bytecode_functions\":{},\"masked_table_loads\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -538,6 +553,8 @@ pub(crate) fn apply_configured<'ctx>(
                 stats.ctx_entangled_functions, stats.ctx_entangled_calls,
                 stats.inlined_vm_callees, stats.outlined_native_islands,
                 stats.predicated_superdag_merges,
+                stats.rel_handler_tables, stats.decoy_records, stats.decoy_handlers,
+                stats.stack_bytecode_functions, stats.masked_table_loads,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -984,6 +1001,7 @@ fn transform_with_budget_forced_and_outline(
             shared_engine: false,
             inline_callees: false,
             outline_islands: false,
+            stack_bytecode: false,
             max_functions,
         },
         forced_vm,
@@ -1011,6 +1029,7 @@ fn transform_with_config(
         shared_engine,
         inline_callees,
         outline_islands,
+        stack_bytecode,
         max_functions,
     } = config;
     let effective_inline = inline_callees || shared_engine;
@@ -1172,6 +1191,7 @@ fn transform_with_config(
                 u32::from(handler_nonlinear),
                 u32::from(opaque_dispatch),
                 u32::from(threaded_dispatch),
+                u32::from(stack_bytecode),
                 cluster_cap,
                 &mut eng_stats,
                 &mut sh_stats,
@@ -1234,6 +1254,11 @@ fn transform_with_config(
             total.deleted_internal_vm_callees += sh_stats.deleted_internal_vm_callees;
             total.inlined_vm_callees += eng_stats.inlined_vm_callees;
             total.predicated_superdag_merges += eng_stats.predicated_superdag_merges;
+            total.rel_handler_tables += eng_stats.rel_handler_tables;
+            total.decoy_records += eng_stats.decoy_records;
+            total.decoy_handlers += eng_stats.decoy_handlers;
+            total.stack_bytecode_functions += eng_stats.stack_bytecode_functions;
+            total.masked_table_loads += eng_stats.masked_table_loads;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.eligible += sh_stats.shared_engine_functions as usize;
                 counts.transformed += sh_stats.shared_engine_functions as usize;
@@ -1280,6 +1305,7 @@ fn transform_with_config(
                     u32::from(opaque_dispatch),
                     u32::from(threaded_dispatch),
                     u32::from(effective_inline),
+                    u32::from(stack_bytecode),
                     max_functions as u32,
                     &mut stats,
                 )
@@ -1429,6 +1455,11 @@ fn transform_with_config(
                 total.table_reencode_sites += stats.table_reencode_sites;
                 total.inlined_vm_callees += stats.inlined_vm_callees;
                 total.predicated_superdag_merges += stats.predicated_superdag_merges;
+                total.rel_handler_tables += stats.rel_handler_tables;
+                total.decoy_records += stats.decoy_records;
+                total.decoy_handlers += stats.decoy_handlers;
+                total.stack_bytecode_functions += stats.stack_bytecode_functions;
+                total.masked_table_loads += stats.masked_table_loads;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -1902,6 +1933,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -2838,6 +2870,7 @@ mod tests {
                     0,
                     0,
                     0,
+                    0,
                     4,
                     &mut stats,
                 )
@@ -2869,6 +2902,7 @@ mod tests {
                         nl,
                         od,
                         td,
+                        0,
                         0,
                         mf,
                         &mut stats,
@@ -3920,6 +3954,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         0,
@@ -16709,6 +16744,7 @@ entry:
                 shared_engine: true,
                 inline_callees: false,
                 outline_islands: false,
+                stack_bytecode: false,
                 max_functions: 16,
             },
             &HashSet::new(),
@@ -16847,6 +16883,7 @@ entry:
                     shared_engine: true,
                     inline_callees: false,
                     outline_islands: false,
+                    stack_bytecode: false,
                     max_functions: 16,
                 },
                 &HashSet::new(),
@@ -16914,6 +16951,7 @@ entry:
                 shared_engine: true,
                 inline_callees: false,
                 outline_islands: false,
+                stack_bytecode: false,
                 max_functions: 16,
             },
             &HashSet::new(),
@@ -17095,6 +17133,7 @@ entry:
                 shared_engine: false,
                 inline_callees: true,
                 outline_islands: true,
+                stack_bytecode: false,
                 max_functions: 4,
             },
             &HashSet::new(),
@@ -17215,6 +17254,7 @@ entry:
                     shared_engine: false,
                     inline_callees: true,
                     outline_islands: true,
+                    stack_bytecode: false,
                     max_functions: 4,
                 },
                 &HashSet::new(),
@@ -17300,6 +17340,7 @@ exit:
                 shared_engine: false,
                 inline_callees: false,
                 outline_islands: false,
+                stack_bytecode: false,
                 max_functions: 4,
             },
             &HashSet::new(),
@@ -17397,6 +17438,7 @@ exit:
                     shared_engine: false,
                     inline_callees: false,
                     outline_islands: false,
+                    stack_bytecode: false,
                     max_functions: 4,
                 },
                 &HashSet::new(),
@@ -17404,6 +17446,326 @@ exit:
             )
             .unwrap();
             assert!(s.predicated_superdag_merges >= 4, "triple={triple_str}");
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn upgrade5_pcr_handler_table_decoys_and_stack_bytecode_window_execute_across_all_5_targets() {
+        let context = Context::create();
+        let ir = r#"
+define i64 @keyed_policy_eval(i64 noundef %a, i64 noundef %b, i64 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i64 [ %a, %entry ], [ %nacc, %loop ]
+  %t0 = mul i64 %acc, 1664525
+  %t1 = xor i64 %t0, %b
+  %t2 = add i64 %t1, %i
+  %nacc = xor i64 %t2, 3735928559
+  %ni = add i64 %i, 1
+  %cont = icmp ult i64 %ni, %n
+  br i1 %cont, label %loop, label %done
+done:
+  ret i64 %nacc
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(stats.functions, 1, "stats={stats:?}");
+        assert_eq!(
+            stats.stack_bytecode_functions, 1,
+            "expected stack bytecode window: {stats:?}"
+        );
+        assert!(
+            stats.decoy_records >= 2 && stats.decoy_records <= 6,
+            "stats={stats:?}"
+        );
+        assert!(
+            stats.decoy_handlers >= 1 && stats.decoy_handlers <= 3,
+            "stats={stats:?}"
+        );
+        let obf_text = obf.print_to_string().to_string();
+        assert!(
+            obf_text.contains("llvm.memset.inline"),
+            "stack bytecode window must emit volatile llvm.memset.inline zeroization on exit"
+        );
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(
+                stats.rel_handler_tables, 1,
+                "ELF/Mach-O must emit PC-relative 32-bit encoded handler offset table"
+            );
+            assert!(
+                obf_text.contains("vm.hdl.off") && obf_text.contains("vm.rel.bias"),
+                "expected PC-relative 32-bit handler offset decode IR"
+            );
+        }
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let oe = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u64, u64, u64) -> u64>("keyed_policy_eval")
+                .unwrap()
+        };
+        let pe = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u64, u64, u64) -> u64>("keyed_policy_eval")
+                .unwrap()
+        };
+        for &(a, b, n) in &[
+            (0u64, 0u64, 1u64),
+            (1, 2, 5),
+            (0x1234, 0x5678, 16),
+            (u64::MAX, 7, 3),
+        ] {
+            assert_eq!(unsafe { oe.call(a, b, n) }, unsafe { pe.call(a, b, n) });
+        }
+
+        // 5-target native object lowering (ELF x64/ARM64 + Mach-O ARM64 use PCR 32-bit
+        // offset tables with zero pointer relocations; Windows x64/ARM64 COFF use safe fallback).
+        super::super::util::init_llvm_test_targets();
+        for (triple_str, expect_rel) in [
+            ("x86_64-unknown-linux-gnu", 1u64),
+            ("aarch64-unknown-linux-gnu", 1u64),
+            ("aarch64-apple-darwin", 1u64),
+            ("x86_64-pc-windows-msvc", 0u64),
+            ("aarch64-pc-windows-msvc", 0u64),
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let s = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(s.rel_handler_tables, expect_rel, "triple={triple_str}");
+            assert_eq!(s.stack_bytecode_functions, 1, "triple={triple_str}");
+            assert!(
+                s.decoy_records >= 2 && s.decoy_handlers >= 1,
+                "triple={triple_str}"
+            );
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn upgrade6a_vload_masked_table_decodes_sbox_directly_into_2share_masked_vm_registers() {
+        let context = Context::create();
+        let ir = r#"
+@secret_sbox = private unnamed_addr constant [16 x i32] [
+  i32 305419896, i32 2271560481, i32 559038737, i32 3405691582,
+  i32 3735928559, i32 3203399405, i32 19088743, i32 1146447479,
+  i32 287454020, i32 1432778632, i32 2576980377, i32 3141592653,
+  i32 2718281828, i32 1618033988, i32 987654321, i32 135792468
+], align 4
+
+define i32 @sbox_lookup_chain(i32 noundef %x, i32 noundef %y) {
+entry:
+  %idx0 = and i32 %x, 15
+  %p0 = getelementptr inbounds [16 x i32], ptr @secret_sbox, i32 0, i32 %idx0
+  %v0 = load i32, ptr %p0, align 4
+  %mix = xor i32 %v0, %y
+  %idx1 = and i32 %mix, 15
+  %p1 = getelementptr inbounds [16 x i32], ptr @secret_sbox, i32 0, i32 %idx1
+  %v1 = load i32, ptr %p1, align 4
+  %out = add i32 %v0, %v1
+  ret i32 %out
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: false,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(stats.functions, 1, "stats={stats:?}");
+        assert_eq!(
+            stats.masked_table_loads, 2,
+            "expected both @secret_sbox loads lowered via VLoadMaskedTable: {stats:?}"
+        );
+        // Verify original plaintext @secret_sbox has zero remaining uses in @sbox_lookup_chain!
+        let fn_ir = obf
+            .get_function("sbox_lookup_chain")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !fn_ir.contains("@secret_sbox"),
+            "virtualized function must not reference plaintext @secret_sbox:\n{fn_ir}"
+        );
+        assert!(
+            fn_ir.contains("vm.mt.sa") && fn_ir.contains("vm.mt.sb"),
+            "expected direct 2-share masked register commit in VLoadMaskedTable"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let os = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("sbox_lookup_chain")
+                .unwrap()
+        };
+        let ps = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("sbox_lookup_chain")
+                .unwrap()
+        };
+        for x in 0u32..32u32 {
+            for &y in &[0u32, 7, 13, 0xdead_beef] {
+                assert_eq!(
+                    unsafe { os.call(x, y) },
+                    unsafe { ps.call(x, y) },
+                    "x={x} y={y}"
+                );
+            }
+        }
+
+        // 5-target native object lowering check.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let s = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: false,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(s.masked_table_loads, 2, "triple={triple_str}");
             let obj = tm
                 .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
                 .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));

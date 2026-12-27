@@ -26,6 +26,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/CodeExtractor.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -77,6 +78,11 @@ struct VirtualizationStats {
   uint64_t table_reencode_sites;
   uint64_t inlined_vm_callees;
   uint64_t predicated_superdag_merges;
+  uint64_t rel_handler_tables;
+  uint64_t decoy_records;
+  uint64_t decoy_handlers;
+  uint64_t stack_bytecode_functions;
+  uint64_t masked_table_loads;
 };
 // Keep the layout and loop-class numbers in sync with virtualization.rs.
 enum LoopClass : uint32_t {
@@ -1895,7 +1901,18 @@ enum class Kind {
   Copy3Jump, Jump, Branch, SwitchCase, SwitchCasePf, SwitchDense, Return,
   Unreachable, SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore,
   SuperLoadImm, SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
-  SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet
+  SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet, VLoadMaskedTable
+};
+struct MaskedTableDesc {
+  GlobalVariable *OrigGV = nullptr;
+  IntegerType *ElemTy = nullptr;
+  SmallVector<uint64_t, 64> PlainEntries;
+};
+struct MaskedTableSite {
+  GetElementPtrInst *Gep = nullptr;
+  Value *IdxVal = nullptr;
+  unsigned TableId = 0;
+  unsigned HandlerIdx = 0;
 };
 struct DagOp {
   Instruction *Inst = nullptr;
@@ -2199,8 +2216,13 @@ struct Plan {
   bool EnableHandlerNonlinear = false;
   bool EnableOpaqueDispatch = false;
   bool EnableThreadedDispatch = false;
+  bool EnableStackBytecode = false;
   bool IsSharedEngine = false;
   bool FoldConstICmp = false;
+  SmallVector<MaskedTableDesc, 4> MaskedTables;
+  DenseMap<const Instruction *, MaskedTableSite> MaskedTableRoots;
+  SmallPtrSet<const Instruction *, 16> MaskedTableSkipped;
+  uint64_t MaskedTableLoadCount = 0;
 
   unsigned maxRecords() const { return IsSharedEngine ? 2048u : MaxRecords; }
   unsigned maxRegisters() const { return IsSharedEngine ? 512u : MaxRegisters; }
@@ -2650,6 +2672,11 @@ struct Plan {
           AddUse(H.Source->getOperand(1)->getType(), R.Words[3]);
         Succs[RIdx].push_back(R.Words[4]);
         Succs[RIdx].push_back(R.Words[5]);
+        break;
+      case Kind::VLoadMaskedTable:
+        SetDef(H.Ty, R.Words[1]);
+        AddUse(H.Ty2, R.Words[2]);
+        Succs[RIdx].push_back(static_cast<unsigned>(RIdx + 1));
         break;
       case Kind::SuperLoad:
         SetDef(H.PostCast ? H.PostCast->getType() : H.Second->getType(),
@@ -3190,6 +3217,10 @@ struct Plan {
         if (!foldedConstICmpOperand(*H.Source, 1, FoldConstICmp))
           R.Words[3] = MapSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
         break;
+      case Kind::VLoadMaskedTable:
+        R.Words[1] = MapSlot(H.Ty, R.Words[1]);
+        R.Words[2] = MapSlot(H.Ty2, R.Words[2]);
+        break;
       case Kind::SuperLoad:
         R.Words[1] = MapSlot(
             H.PostCast ? H.PostCast->getType() : H.Second->getType(),
@@ -3726,6 +3757,109 @@ struct Plan {
   // throw, volatile, or atomic operation intervenes between the earliest load
   // and the branch. Loaded values are immediately dynamic-masked before
   // entering masked nonlinear equality inside the branch handler.
+  // Upgrade 6A: Fold eligible constant local integer array loads into
+  // `Kind::VLoadMaskedTable` records decoded directly into 2-share `(A, B)`
+  // masked VM registers (never materializing a plaintext lookup table).
+  void selectMaskedTables() {
+    if (!EnableOpaqueDispatch)
+      return;
+    SmallVector<const Value *, 16> Roots;
+    SmallPtrSet<const Value *, 32> StartupSet;
+    lyra::startupRoots(*F.getParent(), "lyra.no_obfuscate", Roots);
+    lyra::reachable(Roots, StartupSet);
+    DenseMap<GlobalVariable *, unsigned> TableMap;
+    constexpr unsigned MaxTablesPerFn = 4;
+    constexpr unsigned MaxSitesPerFn = 16;
+
+    for (BasicBlock &BB : F) {
+      if (isMsvcNonEntry(BB))
+        continue;
+      for (Instruction &I : BB) {
+        if (MaskedTableRoots.size() >= MaxSitesPerFn)
+          return;
+        auto *Ld = dyn_cast<LoadInst>(&I);
+        if (!Ld || !Ld->isSimple() || Ld->hasMetadataOtherThanDebugLoc())
+          continue;
+        auto *ElemITy = dyn_cast<IntegerType>(Ld->getType());
+        if (!ElemITy)
+          continue;
+        unsigned EW = ElemITy->getBitWidth();
+        if (EW != 8 && EW != 16 && EW != 32 && EW != 64)
+          continue;
+        auto *Gep = dyn_cast<GetElementPtrInst>(Ld->getPointerOperand());
+        if (!Gep || !Gep->hasOneUse() || Gep->getParent() != &BB ||
+            Gep->hasMetadataOtherThanDebugLoc() || Gep->getNumIndices() != 2)
+          continue;
+        auto *GV = dyn_cast<GlobalVariable>(Gep->getPointerOperand());
+        if (!GV || !GV->hasLocalLinkage() || !GV->isConstant() ||
+            !GV->hasInitializer() || GV->isThreadLocal() || GV->hasComdat() ||
+            GV->hasSection() || GV->getAddressSpace() != 0 ||
+            GV->hasMetadata("lyra.array_encode") || StartupSet.contains(GV))
+          continue;
+        auto *CDA = dyn_cast<ConstantDataArray>(GV->getInitializer());
+        if (!CDA || CDA->getElementType() != ElemITy)
+          continue;
+        unsigned NumElems = CDA->getNumElements();
+        if (NumElems < 2 || NumElems > 256)
+          continue;
+        if (Gep->getSourceElementType() != CDA->getType())
+          continue;
+        auto *Idx0 = dyn_cast<ConstantInt>(Gep->getOperand(1));
+        if (!Idx0 || !Idx0->isZero())
+          continue;
+        Value *IdxV = Gep->getOperand(2);
+        auto *IdxITy = dyn_cast<IntegerType>(IdxV->getType());
+        if (!IdxITy || !safeType(IdxITy))
+          continue;
+        if (isa<UndefValue, PoisonValue>(IdxV))
+          continue;
+
+        unsigned TableId = 0;
+        auto It = TableMap.find(GV);
+        if (It != TableMap.end()) {
+          TableId = It->second;
+        } else {
+          if (MaskedTables.size() >= MaxTablesPerFn)
+            continue;
+          TableId = static_cast<unsigned>(MaskedTables.size());
+          MaskedTableDesc Desc;
+          Desc.OrigGV = GV;
+          Desc.ElemTy = ElemITy;
+          Desc.PlainEntries.reserve(NumElems);
+          for (unsigned K = 0; K != NumElems; ++K)
+            Desc.PlainEntries.push_back(CDA->getElementAsInteger(K));
+          MaskedTables.push_back(std::move(Desc));
+          TableMap[GV] = TableId;
+        }
+
+        // Reuse existing handler if same (ElemTy, IdxTy, TableId).
+        unsigned HIdx = Handlers.size();
+        for (unsigned H = 0; H != Handlers.size(); ++H) {
+          if (Handlers[H].K == Kind::VLoadMaskedTable &&
+              Handlers[H].Ty == ElemITy && Handlers[H].Ty2 == IdxITy &&
+              Handlers[H].Forward == TableId) {
+            HIdx = H;
+            break;
+          }
+        }
+        if (HIdx == Handlers.size()) {
+          Handler NewH;
+          NewH.K = Kind::VLoadMaskedTable;
+          NewH.Ty = ElemITy;
+          NewH.Ty2 = IdxITy;
+          NewH.Forward = TableId;
+          NewH.InLoop = LoopBlocks.contains(&BB);
+          NewH.InHotLoop = HotLoopBlocks.contains(&BB);
+          Handlers.push_back(NewH);
+        }
+        MaskedTableRoots[Ld] = {Gep, IdxV, TableId, HIdx};
+        MaskedTableSkipped.insert(Gep);
+        DagSkipped.insert(Gep);
+        DagSkipped.insert(Ld);
+      }
+    }
+  }
+
   void selectSuperLoadBranches() {
     if (!EnableOpaqueDispatch || !EnableKeyedBytecode)
       return;
@@ -3783,7 +3917,8 @@ struct Plan {
       auto CheckLoad = [&](Value *V) -> LoadInst * {
         auto *Ld = dyn_cast<LoadInst>(V);
         if (!Ld || Ld->getParent() != &BB || !Ld->hasOneUse() ||
-            DeadSkipped.contains(Ld) || LoadBranchSkipped.contains(Ld) ||
+            DeadSkipped.contains(Ld) || MaskedTableRoots.count(Ld) ||
+            MaskedTableSkipped.contains(Ld) || LoadBranchSkipped.contains(Ld) ||
             Ld->isVolatile() || Ld->isAtomic() || !Ld->getType()->isIntegerTy() ||
             !safeType(Ld->getType()) || Ld->getPointerAddressSpace() != 0)
           return nullptr;
@@ -3984,6 +4119,7 @@ struct Plan {
              (AggInfo && (AggInfo->GlueSkipped.contains(I) ||
                           AggInfo->ArgExtractSet.contains(I) ||
                           AggInfo->I128ArgParts.count(I))) ||
+             MaskedTableSkipped.contains(I) || MaskedTableRoots.count(I) ||
              LoadBranchSkipped.contains(I) ||
              LoadBranchRoots.count(I) || MemPostIncSkipped.contains(I) ||
              MemPostIncRoots.count(I) || FusionSkipped.contains(I) ||
@@ -5354,6 +5490,28 @@ struct Plan {
           }
           continue;
         }
+        if (MaskedTableSkipped.contains(&I))
+          continue;
+        if (auto MTIt = MaskedTableRoots.find(&I);
+            MTIt != MaskedTableRoots.end()) {
+          if (!safeType(I.getType(), AllowFP))
+            return UnsupportedType;
+          reg(&I);
+          if (Failure != Success)
+            return Failure;
+          Value *IdxV = MTIt->second.IdxVal;
+          if (auto *KC = dyn_cast<Constant>(IdxV)) {
+            SmallPtrSet<const Constant *, 16> Seen;
+            if (!safeConstant(KC, DL, Seen, AllowFP))
+              return UnsupportedInstruction;
+          } else if (!isa<Argument, Instruction>(IdxV)) {
+            return UnsupportedInstruction;
+          }
+          reg(IdxV);
+          if (Failure != Success)
+            return Failure;
+          continue;
+        }
         if (!I.getType()->isVoidTy()) {
           if (!safeType(I.getType(), AllowFP))
             return UnsupportedType;
@@ -5606,13 +5764,16 @@ struct Plan {
                          AggInfo->GlueSkipped.contains(&I) ||
                          AggInfo->I128ArgParts.count(&I))) ||
             FusionSeconds.contains(&I) || FusionSkipped.contains(&I) ||
-            DagSkipped.contains(&I) || LoadBranchSkipped.contains(&I) ||
+            MaskedTableSkipped.contains(&I) ||
+            (DagSkipped.contains(&I) && !MaskedTableRoots.count(&I)) ||
+            LoadBranchSkipped.contains(&I) ||
             MemPostIncSkipped.contains(&I))
           continue;
         auto *S = dyn_cast<SwitchInst>(&I);
         unsigned Needed = S && S->getNumCases() ? S->getNumCases() : 1;
         if (Needed > maxRecords() - Records.size())
           return BytecodeBudget;
+        auto MTableIt = MaskedTableRoots.find(&I);
         auto DagIt = DagRoots.find(&I);
         auto DagBrIt = DagBranchRoots.find(&I);
         auto DagRetIt = DagRetRoots.find(&I);
@@ -5620,7 +5781,14 @@ struct Plan {
         auto MemIncIt = MemPostIncRoots.find(&I);
         auto FusionSec = FusionAtSecond.find(&I);
         auto Fusion = FusionStarts.find(&I);
-        if (DagIt != DagRoots.end()) {
+        if (MTableIt != MaskedTableRoots.end()) {
+          const MaskedTableSite &Site = MTableIt->second;
+          unsigned R = append(Site.HandlerIdx);
+          Records[R].Words[1] = reg(&I).Index;
+          Records[R].Words[2] = reg(Site.IdxVal).Index;
+          Records[R].Words[3] = Site.TableId;
+          ++MaskedTableLoadCount;
+        } else if (DagIt != DagRoots.end()) {
           const DagSite &Site = DagIt->second;
           unsigned R = append(Site.HandlerIdx);
           if (Handlers[Site.HandlerIdx].DiversifyFirst)
@@ -6093,6 +6261,11 @@ struct Plan {
       case Kind::SuperLoad2Branch:
         if (!ValidReg(H.Ty2, R.Words[1]) || !ValidReg(H.Ty2, R.Words[3]) ||
             R.Words[5] >= Records.size() || R.Words[6] >= Records.size())
+          return false;
+        break;
+      case Kind::VLoadMaskedTable:
+        if (!ValidReg(H.Ty, R.Words[1]) || !ValidReg(H.Ty2, R.Words[2]) ||
+            R.Words[3] >= MaskedTables.size() || N + 1 == Records.size())
           return false;
         break;
       case Kind::SuperLoad:
@@ -6670,7 +6843,14 @@ struct Candidate {
   uint64_t ThreadedDispatchSites = 0;
   uint64_t DarkBoundBranches = 0;
   uint64_t TableReencodeSites = 0;
+  uint64_t RelHandlerTables = 0;
+  uint64_t DecoyRecords = 0;
+  uint64_t DecoyHandlers = 0;
+  uint64_t StackBytecodeFunctions = 0;
   bool ThreadedDispatchInvalid = false;
+  bool UseRelHandlerTable = false;
+  BasicBlock *RelAnchor = nullptr;
+  uint32_t RelOffBias = 0;
   GlobalVariable *Code = nullptr;
   GlobalVariable *NextTable = nullptr;
   GlobalVariable *HandlerTable = nullptr;
@@ -7902,7 +8082,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     SaltShift = kSaltShifts[nextRandom(GeoSeed) % 7u];
   }
   ArrayType *RecordTy = ArrayType::get(I32, PhysRecordWords);
-  ArrayType *CodeTy = ArrayType::get(RecordTy, P.Records.size());
+  // Wait to construct `CodeTy` until `PhysNumRecords` (including Upgrade 5B
+  // seeded decoy records) is computed below.
   for (unsigned N = 0; N != P.Handlers.size(); ++N) {
     uint32_t Op;
     bool Unique;
@@ -7926,8 +8107,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   }
 
   const uint32_t NumRecords = static_cast<uint32_t>(P.Records.size());
+  uint64_t DecoySeed = Seed ^ UINT64_C(0x4445434f59564d35);
+  const bool EnableDecoys = P.EnableOpaqueDispatch && P.EnableKeyedBytecode &&
+                            supportedBarrierTarget(M) && !P.Handlers.empty();
+  const uint32_t DecoyRecs =
+      EnableDecoys
+          ? std::min<uint32_t>(
+                2u + static_cast<uint32_t>(nextRandom(DecoySeed) % 5u),
+                P.maxRecords() > NumRecords ? (P.maxRecords() - NumRecords) : 0u)
+          : 0u;
+  const uint32_t PhysNumRecords = NumRecords + DecoyRecs;
+  ArrayType *CodeTy = ArrayType::get(RecordTy, PhysNumRecords);
   SmallVector<uint32_t, MaxRecords> LogToPhys(NumRecords);
-  SmallVector<uint32_t, MaxRecords> PhysToLog(NumRecords);
+  SmallVector<uint32_t, MaxRecords> PhysToLog(PhysNumRecords, UINT32_MAX);
   for (uint32_t I = 0; I != NumRecords; ++I) {
     LogToPhys[I] = I;
     PhysToLog[I] = I;
@@ -7954,7 +8146,31 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       P.EnableOpaqueDispatch && CanBarrier && !P.Handlers.empty();
   const bool UseRegMask = P.EnableOpaqueDispatch && CanBarrier;
   const uint32_t NumHandlers = static_cast<uint32_t>(P.Handlers.size());
-  const uint32_t HandlerTableLen = UseIndirectDispatch ? (NumHandlers + 1) : 0;
+  const uint32_t DecoyHdlCount =
+      (UseIndirectDispatch && EnableDecoys)
+          ? (1u + static_cast<uint32_t>(nextRandom(DecoySeed) % 3u))
+          : 0u;
+  const uint32_t HandlerTableLen =
+      UseIndirectDispatch ? (NumHandlers + 1u + DecoyHdlCount) : 0u;
+  SmallVector<uint32_t, 4> DecoyHandlerSlots(DecoyHdlCount, 0u);
+  const Triple TargetTT(M.getTargetTriple());
+  const bool UseRelHandlerTable =
+      UseIndirectDispatch && P.EnableOpaqueDispatch &&
+      (TargetTT.isOSBinFormatELF() || TargetTT.isOSBinFormatMachO()) &&
+      !M.getDataLayout().isBigEndian() &&
+      M.getDataLayout().getPointerSizeInBits(0) == 64;
+  const uint32_t RelOffBias =
+      UseRelHandlerTable
+          ? (static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u)
+          : 0u;
+  const bool UseStackBytecode =
+      P.EnableStackBytecode && P.EnableKeyedBytecode && PhysNumRecords <= 256u;
+  Out.UseRelHandlerTable = UseRelHandlerTable;
+  Out.RelOffBias = RelOffBias;
+  Out.RelHandlerTables = UseRelHandlerTable ? 1u : 0u;
+  Out.DecoyRecords = DecoyRecs;
+  Out.DecoyHandlers = DecoyHdlCount;
+  Out.StackBytecodeFunctions = UseStackBytecode ? 1u : 0u;
   const bool UseThreadedDispatch =
       P.EnableThreadedDispatch && UseIndirectDispatch &&
       P.Handlers.size() <= (P.IsSharedEngine ? 128u : 32u);
@@ -8088,14 +8304,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
 
   if (P.EnableOpaqueDispatch) {
-    for (uint32_t I = NumRecords; I > 1; --I) {
+    SmallVector<uint32_t, MaxRecords> PhysPerm(PhysNumRecords);
+    for (uint32_t I = 0; I != PhysNumRecords; ++I)
+      PhysPerm[I] = I;
+    for (uint32_t I = PhysNumRecords; I > 1; --I) {
       uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
-      std::swap(LogToPhys[I - 1], LogToPhys[J]);
+      std::swap(PhysPerm[I - 1], PhysPerm[J]);
     }
-    if (NumRecords > 1 && LogToPhys[0] == 0)
-      std::swap(LogToPhys[0], LogToPhys[1]);
-    for (uint32_t Log = 0; Log != NumRecords; ++Log)
-      PhysToLog[LogToPhys[Log]] = Log;
+    if (PhysNumRecords > 1 && PhysPerm[0] == 0)
+      std::swap(PhysPerm[0], PhysPerm[1]);
+    std::fill(PhysToLog.begin(), PhysToLog.end(), UINT32_MAX);
+    for (uint32_t Log = 0; Log != NumRecords; ++Log) {
+      LogToPhys[Log] = PhysPerm[Log];
+      PhysToLog[PhysPerm[Log]] = Log;
+    }
 
     PcMul = static_cast<uint32_t>(nextRandom(OpaqueSeed)) | 1u;
     if (PcMul == 1u)
@@ -8138,6 +8360,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         P.Handlers[HIdx].Opcode = EncodeOpcode(HandlerSlot[HIdx]);
       }
       InvalidSlot = SlotPerm[NumHandlers];
+      for (uint32_t D = 0; D != DecoyHdlCount; ++D)
+        DecoyHandlerSlots[D] = SlotPerm[NumHandlers + 1u + D];
     }
 
     if (UseRegMask) {
@@ -8261,6 +8485,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
         R.Words[4] = EncodeTargetPc(Log, R.Words[4]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
+        break;
+      case Kind::VLoadMaskedTable:
+        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
+        R.Words[2] = PermuteSlot(H.Ty2, R.Words[2]);
         break;
       case Kind::SuperLoad:
         R.Words[1] = PermuteSlot(
@@ -8482,12 +8710,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   SmallVector<Constant *, MaxRecords> Code;
   SmallVector<Constant *, MaxRecords> NextWords;
   std::vector<uint32_t> RawCodeWords;
-  RawCodeWords.reserve(static_cast<size_t>(NumRecords) * PhysRecordWords);
+  RawCodeWords.reserve(static_cast<size_t>(PhysNumRecords) * PhysRecordWords);
   SmallVector<uint32_t, MaxRecords> RawNextWords;
-  for (uint32_t PhysIdx = 0; PhysIdx != NumRecords; ++PhysIdx) {
+  for (uint32_t PhysIdx = 0; PhysIdx != PhysNumRecords; ++PhysIdx) {
     uint32_t LogIdx = PhysToLog[PhysIdx];
-    Record &R = P.Records[LogIdx];
-    R.Words[0] = P.Handlers[R.HandlerIndex].Opcode;
+    const bool IsDecoy = (LogIdx == UINT32_MAX);
+    std::array<uint32_t, RecordWords> DecoyWords{};
+    if (IsDecoy) {
+      // Realistic unreachable decoy record targeting a valid real/decoy handler
+      // slot with plausible masked register/target fields.
+      uint32_t TargetSlot =
+          DecoyHdlCount > 0 && (nextRandom(DecoySeed) & 1u)
+              ? DecoyHandlerSlots[nextRandom(DecoySeed) % DecoyHdlCount]
+              : HandlerSlot[nextRandom(DecoySeed) % NumHandlers];
+      DecoyWords[0] = EncodeOpcode(TargetSlot);
+      for (uint32_t F = 1; F != RecordWords; ++F)
+        DecoyWords[F] = static_cast<uint32_t>(nextRandom(DecoySeed));
+    } else {
+      P.Records[LogIdx].Words[0] =
+          P.Handlers[P.Records[LogIdx].HandlerIndex].Opcode;
+    }
+    const std::array<uint32_t, RecordWords> &RecWords =
+        IsDecoy ? DecoyWords : P.Records[LogIdx].Words;
     SmallVector<Constant *, 24> Words;
     Words.reserve(PhysRecordWords);
     for (uint32_t Pad = 0; Pad != RecordBaseOffset; ++Pad) {
@@ -8495,13 +8739,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (UsePathEntangledVpc && Pad + 1u == RecordBaseOffset) {
         uint32_t PMask =
             static_cast<uint32_t>(PhysIdx * PathKeyStride + PathKeyBase);
-        PW = RecordPathKey[LogIdx] ^ PMask;
+        uint32_t PK = IsDecoy ? (static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u)
+                              : RecordPathKey[LogIdx];
+        PW = PK ^ PMask;
       }
       RawCodeWords.push_back(PW);
       Words.push_back(ConstantInt::get(I32, PW));
     }
     for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
-      uint32_t W = R.Words[FieldIdx];
+      uint32_t W = RecWords[FieldIdx];
       if (P.EnableKeyedBytecode) {
         uint32_t SlotMask =
             static_cast<uint32_t>(PhysIdx * PcStride + FieldIdx * FieldStride) ^
@@ -8511,33 +8757,36 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       RawCodeWords.push_back(W);
       Words.push_back(ConstantInt::get(I32, W));
     }
-    for (uint32_t Pad = RecordBaseOffset + RecordWords; Pad != PhysRecordWords; ++Pad) {
+    for (uint32_t Pad = RecordBaseOffset + RecordWords; Pad != PhysRecordWords;
+         ++Pad) {
       uint32_t PW = static_cast<uint32_t>(nextRandom(GeoSeed));
       RawCodeWords.push_back(PW);
       Words.push_back(ConstantInt::get(I32, PW));
     }
     Code.push_back(ConstantArray::get(RecordTy, Words));
     if (P.EnableOpaqueDispatch) {
-      const Handler &H = P.Handlers[R.HandlerIndex];
-      bool HasFallthrough =
-          (H.K == Kind::SuperDag || H.K == Kind::SuperBinary ||
-           H.K == Kind::SuperSelect || H.K == Kind::SuperLoad ||
-           H.K == Kind::SuperStore || H.K == Kind::SuperLoadImm ||
-           H.K == Kind::SuperStoreImm || H.K == Kind::SuperGepCast ||
-           H.K == Kind::SuperMemPostInc || H.K == Kind::Operation ||
-           H.K == Kind::AggCall || H.K == Kind::Copy || H.K == Kind::Copy2 ||
-           H.K == Kind::Copy3);
-      uint32_t NextEnc =
-          H.K == Kind::CopyJump
-              ? R.Words[3]
-              : (H.K == Kind::Copy2Jump
-                     ? R.Words[5]
-                     : (H.K == Kind::Copy3Jump
-                            ? R.Words[7]
-                            : (HasFallthrough
-                                   ? EncodeTargetPc(LogIdx, LogIdx + 1)
-                                   : static_cast<uint32_t>(
-                                         nextRandom(OpaqueSeed)))));
+      uint32_t NextEnc = static_cast<uint32_t>(nextRandom(OpaqueSeed));
+      if (!IsDecoy) {
+        const Record &R = P.Records[LogIdx];
+        const Handler &H = P.Handlers[R.HandlerIndex];
+        bool HasFallthrough =
+            (H.K == Kind::SuperDag || H.K == Kind::SuperBinary ||
+             H.K == Kind::SuperSelect || H.K == Kind::SuperLoad ||
+             H.K == Kind::SuperStore || H.K == Kind::SuperLoadImm ||
+             H.K == Kind::SuperStoreImm || H.K == Kind::SuperGepCast ||
+             H.K == Kind::SuperMemPostInc || H.K == Kind::VLoadMaskedTable ||
+             H.K == Kind::Operation || H.K == Kind::AggCall ||
+             H.K == Kind::Copy || H.K == Kind::Copy2 || H.K == Kind::Copy3);
+        NextEnc = H.K == Kind::CopyJump
+                      ? R.Words[3]
+                      : (H.K == Kind::Copy2Jump
+                             ? R.Words[5]
+                             : (H.K == Kind::Copy3Jump
+                                    ? R.Words[7]
+                                    : (HasFallthrough
+                                           ? EncodeTargetPc(LogIdx, LogIdx + 1)
+                                           : NextEnc)));
+      }
       uint32_t NextMask =
           static_cast<uint32_t>(PhysIdx * PcStride + NextSalt) ^ BaseKey;
       uint32_t StoredNext = NextEnc ^ NextMask;
@@ -8555,7 +8804,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Out.Code->setAlignment(Align(4));
   ArrayType *NextTy = nullptr;
   if (P.EnableOpaqueDispatch) {
-    NextTy = ArrayType::get(I32, NumRecords);
+    NextTy = ArrayType::get(I32, PhysNumRecords);
     Out.NextTable = new GlobalVariable(
         M, NextTy, true, GlobalValue::PrivateLinkage,
         ConstantArray::get(NextTy, NextWords), P.Name + ".lyra.vm.next");
@@ -8565,12 +8814,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   ArrayType *HandlerTblTy = nullptr;
   if (UseIndirectDispatch) {
     Type *PtrTy = PointerType::get(C, 0);
-    HandlerTblTy = ArrayType::get(PtrTy, HandlerTableLen);
+    HandlerTblTy = UseRelHandlerTable ? ArrayType::get(I32, HandlerTableLen)
+                                      : ArrayType::get(PtrTy, HandlerTableLen);
     Out.HandlerTable = new GlobalVariable(
         M, HandlerTblTy, true, GlobalValue::PrivateLinkage, nullptr,
         P.Name + ".lyra.vm.handlers");
     Out.HandlerTable->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
-    Out.HandlerTable->setAlignment(M.getDataLayout().getPointerABIAlignment(0));
+    Out.HandlerTable->setAlignment(
+        UseRelHandlerTable ? Align(4)
+                           : M.getDataLayout().getPointerABIAlignment(0));
     Out.HandlerSlots.assign(HandlerTableLen, nullptr);
   }
   Out.Body = Function::Create(F.getFunctionType(), GlobalValue::InternalLinkage,
@@ -8585,6 +8837,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   BasicBlock *Entry = BasicBlock::Create(C, "vm.entry", &T);
   BasicBlock *Dispatch = BasicBlock::Create(C, "vm.dispatch", &T);
   BasicBlock *Invalid = BasicBlock::Create(C, "vm.invalid", &T);
+  if (UseRelHandlerTable)
+    Out.RelAnchor = Dispatch;
   IRBuilder<> B(Entry);
   IntegerType *I64 = B.getInt64Ty();
   AllocaInst *ThPhysSlot = nullptr;
@@ -8967,13 +9221,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         RuntimeChk =
             B.CreateMul(RRot, ConstantInt::get(I64, ChkMul), "vm.rchk.m");
       };
-      const uint32_t CodeSamples = std::min<uint32_t>(NumRecords, 6u);
+      const uint32_t CodeSamples = std::min<uint32_t>(PhysNumRecords, 6u);
       const uint32_t SampleStart =
-          static_cast<uint32_t>(nextRandom(ChkSeed) % NumRecords);
+          static_cast<uint32_t>(nextRandom(ChkSeed) % PhysNumRecords);
       const uint32_t SampleStep =
-          NumRecords <= 2u ? 1u : ((NumRecords / CodeSamples) | 1u);
+          PhysNumRecords <= 2u ? 1u : ((PhysNumRecords / CodeSamples) | 1u);
       for (uint32_t S = 0; S != CodeSamples; ++S) {
-        uint32_t PIdx = (SampleStart + S * SampleStep) % NumRecords;
+        uint32_t PIdx = (SampleStart + S * SampleStep) % PhysNumRecords;
         uint32_t WIdx =
             static_cast<uint32_t>(nextRandom(ChkSeed) % PhysRecordWords);
         uint32_t FlatIdx = PIdx * PhysRecordWords + WIdx;
@@ -12468,6 +12722,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *PathBaseVal = nullptr;
   Value *PathStrideVal = nullptr;
   Value *InitPathVal = nullptr;
+  Value *RelOffBiasVal =
+      UseRelHandlerTable
+          ? EmitI32Param(RelOffBias, "vm.rel.bias.op", "vm.rel.bias")
+          : nullptr;
+  AllocaInst *StackCodeAlloca = nullptr;
+  AllocaInst *StackNextAlloca = nullptr;
+  Value *StackCodeKey = nullptr;
+  Value *ActiveCodePtr = Out.Code;
+  Value *ActiveNextPtr = Out.NextTable;
   if (P.EnableKeyedBytecode) {
     BaseKeyVal = EmitI32Param(BaseKey, "vm.key.opaque", "vm.key.base");
     if (PoolCtxInitAnchor) {
@@ -12516,6 +12779,81 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.CreateStore(InitPathVal, ThPathSlot);
       InitPcVal = B.CreateXor(InitPcVal, DynVpcKey, "vm.pc.init.dyn");
     }
+  }
+  // Upgrade 5C (`--vm-stack-bytecode`): Unpack immutable `.rodata` bytecode
+  // (and `NextTable`) onto a per-invocation stack window re-keyed by live
+  // `RegSaltVal`, folding `StackCodeKey` into `BaseKeyVal` & `OpCombinedXorVal`
+  // for zero hot-path decode overhead, and volatile-zeroizing on every exit.
+  if (UseStackBytecode) {
+    IRBuilder<> AB(&T.getEntryBlock(), T.getEntryBlock().begin());
+    StackCodeAlloca = AB.CreateAlloca(CodeTy, nullptr, "vm.scode");
+    StackCodeAlloca->setAlignment(Align(16));
+    if (NextTy) {
+      StackNextAlloca = AB.CreateAlloca(NextTy, nullptr, "vm.snext");
+      StackNextAlloca->setAlignment(Align(16));
+    }
+    uint64_t SkMul = nextRandom(DecoySeed) | UINT64_C(1);
+    uint64_t SkSalt = nextRandom(DecoySeed) | UINT64_C(1);
+    Value *SkSrc =
+        RegSaltVal
+            ? B.CreateTrunc(
+                  B.CreateXor(B.CreateMul(RegSaltVal, ConstantInt::get(I64, SkMul)),
+                              ConstantInt::get(I64, SkSalt)),
+                  I32, "vm.sc.k0")
+            : B.CreateXor(BaseKeyVal,
+                          ConstantInt::get(I32, static_cast<uint32_t>(SkSalt)),
+                          "vm.sc.k0");
+    StackCodeKey = MaskBarrier(SkSrc, "vm.sc.key");
+    BaseKeyVal = B.CreateXor(BaseKeyVal, StackCodeKey, "vm.sc.bk");
+    if (PoolCtxInitAnchor)
+      if (auto *BKInst = dyn_cast_or_null<Instruction>(BaseKeyVal))
+        PoolCtxInitAnchor = BKInst;
+    if (OpCombinedXorVal)
+      OpCombinedXorVal = B.CreateXor(OpCombinedXorVal, StackCodeKey, "vm.sc.cx");
+
+    const uint32_t TotalCodeWords = PhysNumRecords * PhysRecordWords;
+    BasicBlock *ScPre = B.GetInsertBlock();
+    BasicBlock *ScLoop = BasicBlock::Create(C, "vm.sc.loop", &T);
+    BasicBlock *ScDone = BasicBlock::Create(C, "vm.sc.done", &T);
+    B.CreateBr(ScLoop);
+    B.SetInsertPoint(ScLoop);
+    PHINode *WI = B.CreatePHI(I32, 2, "vm.sc.i");
+    WI->addIncoming(B.getInt32(0), ScPre);
+    Value *SrcP = B.CreateInBoundsGEP(I32, Out.Code, WI, "vm.sc.sp");
+    Value *DstP = B.CreateInBoundsGEP(I32, StackCodeAlloca, WI, "vm.sc.dp");
+    LoadInst *RW = B.CreateLoad(I32, SrcP, "vm.sc.rw");
+    RW->setAlignment(Align(4));
+    StoreInst *SW = B.CreateStore(B.CreateXor(RW, StackCodeKey, "vm.sc.ew"), DstP);
+    SW->setAlignment(Align(4));
+    Value *WN = B.CreateAdd(WI, B.getInt32(1), "vm.sc.ni");
+    WI->addIncoming(WN, ScLoop);
+    B.CreateCondBr(B.CreateICmpULT(WN, B.getInt32(TotalCodeWords), "vm.sc.c"),
+                   ScLoop, ScDone);
+    B.SetInsertPoint(ScDone);
+
+    if (StackNextAlloca && Out.NextTable) {
+      BasicBlock *SnPre = B.GetInsertBlock();
+      BasicBlock *SnLoop = BasicBlock::Create(C, "vm.sn.loop", &T);
+      BasicBlock *SnDone = BasicBlock::Create(C, "vm.sn.done", &T);
+      B.CreateBr(SnLoop);
+      B.SetInsertPoint(SnLoop);
+      PHINode *NI = B.CreatePHI(I32, 2, "vm.sn.i");
+      NI->addIncoming(B.getInt32(0), SnPre);
+      Value *NSrc = B.CreateInBoundsGEP(I32, Out.NextTable, NI, "vm.sn.sp");
+      Value *NDst = B.CreateInBoundsGEP(I32, StackNextAlloca, NI, "vm.sn.dp");
+      LoadInst *NRW = B.CreateLoad(I32, NSrc, "vm.sn.rw");
+      NRW->setAlignment(Align(4));
+      StoreInst *NSW =
+          B.CreateStore(B.CreateXor(NRW, StackCodeKey, "vm.sn.ew"), NDst);
+      NSW->setAlignment(Align(4));
+      Value *NN = B.CreateAdd(NI, B.getInt32(1), "vm.sn.ni");
+      NI->addIncoming(NN, SnLoop);
+      B.CreateCondBr(B.CreateICmpULT(NN, B.getInt32(PhysNumRecords), "vm.sn.c"),
+                     SnLoop, SnDone);
+      B.SetInsertPoint(SnDone);
+      ActiveNextPtr = StackNextAlloca;
+    }
+    ActiveCodePtr = StackCodeAlloca;
   }
   if (UseRegMask) {
     CurTagVal = ConstantInt::get(I64, 0);
@@ -13030,15 +13368,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       // Mask out-of-range PhysSlot to 0 branchlessly via bitmask (`(0 - zext(ok)) & PhysSlot`)
       // rather than emitting a raw `cmp/csel` that a concolic branch-flipper could
       // toggle cleanly to execute record 0.
-      DispPcOk = B.CreateICmpULT(PhysSlot, B.getInt32(NumRecords), "vm.pc.ok");
+      DispPcOk = B.CreateICmpULT(PhysSlot, B.getInt32(PhysNumRecords), "vm.pc.ok");
       Value *DispMask = B.CreateSub(
           B.getInt32(0), B.CreateZExt(DispPcOk, I32, "vm.pc.okz"), "vm.pc.okm");
       PhysSlot = B.CreateAnd(PhysSlot, DispMask, "vm.pc.safe");
     }
   }
   Value *DispRowPtrOrig = B.CreateInBoundsGEP(
-      CodeTy, Out.Code, {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)},
-      "vm.row");
+      CodeTy, ActiveCodePtr,
+      {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)}, "vm.row");
   DispatchRowPtr = DispRowPtrOrig;
   auto ReadPathKeyAt = [&](Value *PhysIdx32, Value *RowPtrOrNull,
                            const char *Tag) -> Value * {
@@ -13050,16 +13388,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *PIdx =
           PIdxTy == I32 ? PhysIdx32 : B.CreateZExt(PhysIdx32, PIdxTy, Tag);
       PPtr = B.CreateInBoundsGEP(
-          CodeTy, Out.Code,
+          CodeTy, ActiveCodePtr,
           {ConstantInt::get(PIdxTy, 0), PIdx,
            ConstantInt::get(PIdxTy, RecordBaseOffset - 1u)},
           Tag);
     }
     LoadInst *PRaw = B.CreateLoad(I32, PPtr, Tag);
     PRaw->setAlignment(Align(4));
+    Value *PWord = StackCodeKey ? B.CreateXor(PRaw, StackCodeKey, Tag)
+                                : static_cast<Value *>(PRaw);
     Value *PMask = B.CreateAdd(B.CreateMul(PhysIdx32, PathStrideVal, Tag),
                                PathBaseVal, Tag);
-    return B.CreateXor(PRaw, PMask, Tag);
+    return B.CreateXor(PWord, PMask, Tag);
   };
   Value *DispNextPath = nullptr;
   if (UsePathEntangledVpc) {
@@ -13153,7 +13493,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   auto FallthroughNext = [&]() -> Value * {
     if (!P.EnableOpaqueDispatch)
       return B.CreateAdd(PC, B.getInt32(1), "vm.next");
-    Value *NextPtr = B.CreateInBoundsGEP(NextTy, Out.NextTable,
+    Value *NextPtr = B.CreateInBoundsGEP(NextTy, ActiveNextPtr,
                                          {B.getInt32(0), CurPhysSlot},
                                          "vm.next.ptr");
     Value *NextRaw = B.CreateLoad(I32, NextPtr, "vm.next.raw");
@@ -13231,12 +13571,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     // exit for scalar/void returns, trap for pointer/opaque returns) so
     // dark-branch key corruption on a concolic flip never reads OOB.
     Value *PcOk =
-        B.CreateICmpULT(NextPhys, B.getInt32(NumRecords), "vm.th.pcok");
+        B.CreateICmpULT(NextPhys, B.getInt32(PhysNumRecords), "vm.th.pcok");
     Value *PcOkMask = B.CreateSub(
         B.getInt32(0), B.CreateZExt(PcOk, I32, "vm.th.pcokz"), "vm.th.pcokm");
     Value *SafePhys = B.CreateAnd(NextPhys, PcOkMask, "vm.th.sphys");
     Value *NextRow = B.CreateInBoundsGEP(
-        CodeTy, Out.Code,
+        CodeTy, ActiveCodePtr,
         {B.getInt32(0), SafePhys, B.getInt32(RecordBaseOffset)}, "vm.th.row");
     Value *NextPcKey =
         P.EnableKeyedBytecode
@@ -13304,7 +13644,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *HdlPtr = B.CreateInBoundsGEP(
         HandlerTblTy, Out.HandlerTable, {ConstantInt::get(IdxTy, 0), SlotExt},
         "vm.th.hptr");
-    Value *TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.th.addr");
+    Value *TargetAddr = nullptr;
+    if (UseRelHandlerTable) {
+      LoadInst *RawOff = B.CreateLoad(I32, HdlPtr, "vm.th.off");
+      RawOff->setAlignment(Align(4));
+      Value *DecOff = B.CreateSub(RawOff, RelOffBiasVal, "vm.th.doff");
+      Value *OffExt =
+          IdxTy == I32 ? DecOff : B.CreateSExt(DecOff, IdxTy, "vm.th.sext");
+      TargetAddr = B.CreateGEP(B.getInt8Ty(), BlockAddress::get(&T, Dispatch),
+                               OffExt, "vm.th.addr");
+    } else {
+      TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.th.addr");
+    }
     IndirectBrInst *TIBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
     ThreadedIBrs.push_back(TIBr);
   };
@@ -13352,7 +13703,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *OpUnx = nullptr;
     if (OpCombinedXorVal) {
       Value *RawOpPtr = B.CreateInBoundsGEP(
-          CodeTy, Out.Code,
+          CodeTy, ActiveCodePtr,
           {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)},
           "vm.field");
       Value *RawOp = B.CreateLoad(I32, RawOpPtr, "vm.word");
@@ -13383,7 +13734,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *HdlPtr = B.CreateInBoundsGEP(HandlerTblTy, Out.HandlerTable,
                                         {ConstantInt::get(IdxTy, 0), SlotExt},
                                         "vm.hdl.ptr");
-    Value *TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.hdl.addr");
+    Value *TargetAddr = nullptr;
+    if (UseRelHandlerTable) {
+      LoadInst *RawOff = B.CreateLoad(I32, HdlPtr, "vm.hdl.off");
+      RawOff->setAlignment(Align(4));
+      Value *DecOff = B.CreateSub(RawOff, RelOffBiasVal, "vm.hdl.doff");
+      Value *OffExt =
+          IdxTy == I32 ? DecOff : B.CreateSExt(DecOff, IdxTy, "vm.hdl.sext");
+      TargetAddr = B.CreateGEP(B.getInt8Ty(), BlockAddress::get(&T, Dispatch),
+                               OffExt, "vm.hdl.addr");
+    } else {
+      TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.hdl.addr");
+    }
     if (UseThreadedDispatch) {
       B.CreateStore(PhysSlot, ThPhysSlot);
       B.CreateStore(DispRowPtrOrig, ThRowSlot);
@@ -13586,6 +13948,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                        H.K == Kind::SuperBinary ? "vm.super.binary" :
                        H.K == Kind::SuperBranch ? "vm.super.branch" :
                        H.K == Kind::SuperSelect ? "vm.super.select" :
+                       H.K == Kind::VLoadMaskedTable ? "vm.mload" :
                        H.K == Kind::SuperLoad ? "vm.super.load" :
                        H.K == Kind::SuperStore ? "vm.super.store" :
                        H.K == Kind::SuperLoadImm ? "vm.super.loadi" :
@@ -14570,6 +14933,115 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         continue;
       }
       break;
+    }
+    case Kind::VLoadMaskedTable: {
+      const MaskedTableDesc &Desc = P.MaskedTables[H.Forward];
+      IntegerType *ElemITy = Desc.ElemTy;
+      unsigned EW = ElemITy->getBitWidth();
+      uint64_t EMask = EW >= 64 ? ~uint64_t{0} : ((uint64_t{1} << EW) - 1u);
+      uint32_t OrigLen = static_cast<uint32_t>(Desc.PlainEntries.size());
+      uint32_t P2 = 2u;
+      while (P2 < OrigLen && P2 < 256u)
+        P2 <<= 1u;
+      uint32_t RowMask = P2 - 1u;
+
+      uint64_t TSeed = Seed ^ (uint64_t{H.Forward + 1u} * UINT64_C(0x9e3779b97f4a7c15)) ^
+                       UINT64_C(0x4d5441424c453641);
+      uint32_t RowMul = static_cast<uint32_t>(nextRandom(TSeed)) | 1u;
+      uint32_t RowAdd = static_cast<uint32_t>(nextRandom(TSeed));
+      uint32_t RowXor = static_cast<uint32_t>(nextRandom(TSeed));
+      uint64_t KeyMul = nextRandom(TSeed) | UINT64_C(1);
+      uint64_t KeySalt = nextRandom(TSeed) | UINT64_C(1);
+      uint64_t RowNonce = nextRandom(TSeed) | UINT64_C(1);
+      uint64_t OutMul = nextRandom(TSeed) | UINT64_C(1);
+      uint64_t OutSalt = nextRandom(TSeed) | UINT64_C(1);
+
+      // Build permuted, per-row nonlinear index-coupled encrypted `.rodata` table.
+      SmallVector<uint64_t, 64> EncRows(P2, 0u);
+      SmallVector<bool, 64> Filled(P2, false);
+      auto HostRowKey = [&](uint32_t PR) -> uint64_t {
+        uint64_t X = (uint64_t{PR} * KeyMul) ^ KeySalt;
+        uint64_t TVal = (X * (2u * X + 1u)) ^ (X >> 13u);
+        return (TVal ^ RowNonce) & EMask;
+      };
+      for (uint32_t K = 0; K != OrigLen; ++K) {
+        uint32_t PR = ((K * RowMul + RowAdd) ^ RowXor) & RowMask;
+        EncRows[PR] = (Desc.PlainEntries[K] ^ HostRowKey(PR)) & EMask;
+        Filled[PR] = true;
+      }
+      for (uint32_t PR = 0; PR != P2; ++PR) {
+        if (!Filled[PR])
+          EncRows[PR] = nextRandom(TSeed) & EMask;
+      }
+      SmallVector<Constant *, 64> ConstRows;
+      ConstRows.reserve(P2);
+      for (uint32_t PR = 0; PR != P2; ++PR)
+        ConstRows.push_back(ConstantInt::get(ElemITy, EncRows[PR]));
+      ArrayType *MTblTy = ArrayType::get(ElemITy, P2);
+      std::string MTName =
+          "__rt_mt_" + utohexstr(static_cast<uint32_t>(nextRandom(TSeed)), true);
+      auto *MTGV = new GlobalVariable(M, MTblTy, true, GlobalValue::PrivateLinkage,
+                                      ConstantArray::get(MTblTy, ConstRows), MTName);
+      MTGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+      MTGV->setAlignment(M.getDataLayout().getABITypeAlign(ElemITy));
+      Out.ExtraGlobals.push_back(MTGV);
+
+      Value *DstIdx = Field(1);
+      Value *RawIdx = ReadReg(H.Ty2, Field(2));
+      Value *Idx32 = RawIdx->getType() == I32
+                         ? RawIdx
+                         : (cast<IntegerType>(RawIdx->getType())->getBitWidth() < 32
+                                ? B.CreateZExt(RawIdx, I32, "vm.mt.iz")
+                                : B.CreateTrunc(RawIdx, I32, "vm.mt.it"));
+      Value *InB = B.CreateICmpULT(Idx32, B.getInt32(OrigLen), "vm.mt.ok");
+      Value *InBMask =
+          B.CreateSub(B.getInt32(0), B.CreateZExt(InB, I32, "vm.mt.okz"), "vm.mt.okm");
+      Value *SafeIdx = B.CreateAnd(Idx32, InBMask, "vm.mt.sidx");
+
+      Value *RMulV = MaskBarrier(B.getInt32(RowMul), "vm.mt.rm");
+      Value *RAddV = MaskBarrier(B.getInt32(RowAdd), "vm.mt.ra");
+      Value *RXorV = MaskBarrier(B.getInt32(RowXor), "vm.mt.rx");
+      Value *PR32 = B.CreateAnd(
+          B.CreateXor(B.CreateAdd(B.CreateMul(SafeIdx, RMulV, "vm.mt.p0"), RAddV,
+                                  "vm.mt.p1"),
+                      RXorV, "vm.mt.p2"),
+          B.getInt32(RowMask), "vm.mt.pr");
+      Type *PIdxTy = M.getDataLayout().getIndexType(PointerType::get(C, 0));
+      Value *PRIdx = PIdxTy == I32 ? PR32 : B.CreateZExt(PR32, PIdxTy, "vm.mt.pi");
+      Value *EPtr = B.CreateInBoundsGEP(
+          MTblTy, MTGV, {ConstantInt::get(PIdxTy, 0), PRIdx}, "vm.mt.ep");
+      LoadInst *EncVal = B.CreateLoad(ElemITy, EPtr, "vm.mt.ev");
+      EncVal->setAlignment(M.getDataLayout().getABITypeAlign(ElemITy));
+
+      Value *PR64 = B.CreateZExt(PR32, I64, "vm.mt.pr64");
+      Value *KMulV = MaskBarrier(ConstantInt::get(I64, KeyMul), "vm.mt.km");
+      Value *KSaltV = MaskBarrier(ConstantInt::get(I64, KeySalt), "vm.mt.ks");
+      Value *RNonceV = MaskBarrier(ConstantInt::get(I64, RowNonce), "vm.mt.rn");
+      Value *XV = B.CreateXor(B.CreateMul(PR64, KMulV, "vm.mt.x0"), KSaltV, "vm.mt.x1");
+      Value *TwoX1 = B.CreateAdd(B.CreateShl(XV, ConstantInt::get(I64, 1)),
+                                 ConstantInt::get(I64, 1), "vm.mt.2x1");
+      Value *TVal = B.CreateXor(B.CreateMul(XV, TwoX1, "vm.mt.t0"),
+                                B.CreateLShr(XV, ConstantInt::get(I64, 13)), "vm.mt.t1");
+      Value *RowKey64 = B.CreateXor(TVal, RNonceV, "vm.mt.rk64");
+      Value *RowKey = TruncOrSame(RowKey64, ElemITy, "vm.mt.rk");
+
+      if (IsMaskedPoolType(ElemITy) && RegSaltVal) {
+        Value *FreshM64 = MaskBarrier(
+            B.CreateXor(B.CreateMul(RegSaltVal, ConstantInt::get(I64, OutMul)),
+                        ConstantInt::get(I64, OutSalt)),
+            "vm.mt.fm");
+        Value *FreshM = TruncOrSame(FreshM64, ElemITy, "vm.mt.fmt");
+        Value *ShareA = B.CreateXor(EncVal, FreshM, "vm.mt.sa");
+        Value *ShareB = B.CreateXor(RowKey, FreshM, "vm.mt.sb");
+        EmitBoolCommitJump(ElemITy, DstIdx, ShareA, ShareB);
+        continue;
+      }
+      Value *PlainV = B.CreateXor(EncVal, RowKey, "vm.mt.pl");
+      if (WriteReg(ElemITy, DstIdx, PlainV))
+        continue;
+      EmitNextTransition(FallthroughNext(), CurNextDisp, CurStepVal, CurTagVal,
+                         /*AllowThreaded=*/true, /*PathEntangled=*/true);
+      continue;
     }
     case Kind::SuperLoad:
     case Kind::SuperStore: {
@@ -16160,19 +16632,82 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
                        /*AllowThreaded=*/true, /*PathEntangled=*/true);
   }
+  // Upgrade 5B: Emit cloned polymorphic decoy handlers into their permuted
+  // `Out.HandlerSlots` positions, routing silently into `Invalid` (`Traps == 0`).
+  for (uint32_t D = 0; D != DecoyHdlCount; ++D) {
+    BasicBlock *DBlock =
+        BasicBlock::Create(C, "vm.dh." + std::to_string(D), &T);
+    HandlerBlocks.push_back(DBlock);
+    IBr->addDestination(DBlock);
+    Out.HandlerSlots[DecoyHandlerSlots[D]] = DBlock;
+    B.SetInsertPoint(DBlock);
+    Value *DW0 =
+        UseThreadedDispatch && ThPhysSlot
+            ? static_cast<Value *>(B.CreateLoad(I32, ThPhysSlot, "vm.dh.p"))
+            : static_cast<Value *>(ConstantInt::get(
+                  I32, static_cast<uint32_t>(nextRandom(DecoySeed))));
+    Value *DMul = MaskBarrier(
+        B.getInt32(static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u), "vm.dh.m");
+    Value *DXor = MaskBarrier(
+        B.getInt32(static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u), "vm.dh.x");
+    Value *DMix = B.CreateXor(B.CreateMul(DW0, DMul, "vm.dh.a"), DXor, "vm.dh.b");
+    if (UseThreadedDispatch && ThStepSlot) {
+      Value *OS = B.CreateLoad(I64, ThStepSlot, "vm.dh.os");
+      B.CreateStore(B.CreateXor(OS, B.CreateZExt(DMix, I64, "vm.dh.z"), "vm.dh.ns"),
+                    ThStepSlot);
+    }
+    B.CreateBr(Invalid);
+  }
   for (IndirectBrInst *TIBr : ThreadedIBrs) {
     TIBr->addDestination(Invalid);
     for (BasicBlock *BB : HandlerBlocks)
       TIBr->addDestination(BB);
   }
   Out.ThreadedDispatchSites = ThreadedIBrs.size();
+  // Upgrade 5C: Unconditionally volatile-zeroize the stack bytecode window on
+  // EVERY function exit (`ReturnInst` / `ResumeInst`), preventing dead-store
+  // elimination and leaving zero bytecode on the stack after invocation.
+  if (UseStackBytecode && StackCodeAlloca) {
+    const uint64_t CodeBytes =
+        static_cast<uint64_t>(PhysNumRecords) * PhysRecordWords * 4u;
+    const uint64_t NextBytes = static_cast<uint64_t>(PhysNumRecords) * 4u;
+    Function *MemsetFn = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::memset_inline, {PointerType::get(C, 0), I64});
+    for (BasicBlock &BB : T) {
+      Instruction *Term = BB.getTerminator();
+      if (isa_and_nonnull<ReturnInst, ResumeInst>(Term)) {
+        IRBuilder<> ZB(Term);
+        ZB.CreateCall(MemsetFn,
+                      {StackCodeAlloca, ZB.getInt8(0),
+                       ConstantInt::get(I64, CodeBytes), ZB.getInt1(true)});
+        if (StackNextAlloca) {
+          ZB.CreateCall(MemsetFn,
+                        {StackNextAlloca, ZB.getInt8(0),
+                         ConstantInt::get(I64, NextBytes), ZB.getInt1(true)});
+        }
+      }
+    }
+  }
   if (UseIndirectDispatch) {
-    SmallVector<Constant *, 64> CandidateAddrs;
-    CandidateAddrs.reserve(HandlerTableLen);
-    for (BasicBlock *BB : Out.HandlerSlots)
-      CandidateAddrs.push_back(BlockAddress::get(&T, BB));
+    SmallVector<Constant *, 64> CandidateEntries;
+    CandidateEntries.reserve(HandlerTableLen);
+    if (UseRelHandlerTable) {
+      Constant *AnchorI64 =
+          ConstantExpr::getPtrToInt(BlockAddress::get(&T, Dispatch), I64);
+      for (BasicBlock *BB : Out.HandlerSlots) {
+        Constant *BBI64 =
+            ConstantExpr::getPtrToInt(BlockAddress::get(&T, BB), I64);
+        Constant *Diff32 =
+            ConstantExpr::getTrunc(ConstantExpr::getSub(BBI64, AnchorI64), I32);
+        CandidateEntries.push_back(
+            ConstantExpr::getAdd(Diff32, ConstantInt::get(I32, RelOffBias)));
+      }
+    } else {
+      for (BasicBlock *BB : Out.HandlerSlots)
+        CandidateEntries.push_back(BlockAddress::get(&T, BB));
+    }
     Out.HandlerTable->setInitializer(
-        ConstantArray::get(HandlerTblTy, CandidateAddrs));
+        ConstantArray::get(HandlerTblTy, CandidateEntries));
   }
   // Fail-closed invariant: under direct-threaded dispatch, handlers bypass
   // vm.dispatch via vm.th.go* edges. Any instruction outside DispatchOnlyBlocks
@@ -18569,6 +19104,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableOpaqueDispatch,
                                            uint32_t EnableThreadedDispatch,
                                            uint32_t EnableInlineCallees,
+                                           uint32_t EnableStackBytecode,
                                            uint32_t MaxFunctions,
                                            VirtualizationStats *Stats) {
   if (!Stats)
@@ -18578,10 +19114,12 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
       EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
       EnableHandlerNonlinear > 1 || EnableOpaqueDispatch > 1 ||
       EnableThreadedDispatch > 1 || EnableInlineCallees > 1 ||
+      EnableStackBytecode > 1 ||
       MaxFunctions == 0 || MaxFunctions > 16 ||
       (EnableHandlerNonlinear && !EnableHandlerDiversify) ||
       (EnableOpaqueDispatch && !EnableKeyedBytecode) ||
-      (EnableThreadedDispatch && !EnableOpaqueDispatch))
+      (EnableThreadedDispatch && !EnableOpaqueDispatch) ||
+      (EnableStackBytecode && !EnableKeyedBytecode))
     return -1;
   auto *F = dyn_cast<Function>(unwrap(FunctionRef));
   if (!F || !F->getParent() || F->isDeclaration())
@@ -18763,11 +19301,14 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
          EnableHandlerNonlinear != 0, EnableOpaqueDispatch != 0, F->getName(),
          NeedAggInfo ? &AggInfo : nullptr);
   P.EnableThreadedDispatch = EnableThreadedDispatch != 0;
+  P.EnableStackBytecode = EnableStackBytecode != 0;
   P.IsSharedEngine = IsSharedPre;
   P.computeLoopBlocks();
   P.computeDeadSkipped();
   if (EnableHandlerDiversify)
     P.computeDefined();
+  if (EnableOpaqueDispatch)
+    P.selectMaskedTables();
   if (EnableSuperinstructions) {
     if (EnableOpaqueDispatch) {
       P.selectSuperLoadBranches();
@@ -18819,12 +19360,39 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
     }
   }
   if (C.HandlerTable) {
-    SmallVector<Constant *, 64> FinalAddrs;
-    FinalAddrs.reserve(C.HandlerSlots.size());
-    for (BasicBlock *BB : C.HandlerSlots)
-      FinalAddrs.push_back(BlockAddress::get(F, BB));
+    SmallVector<Constant *, 64> FinalEntries;
+    FinalEntries.reserve(C.HandlerSlots.size());
+    if (C.UseRelHandlerTable && C.RelAnchor) {
+      BlockAddress *NewAnchor = BlockAddress::get(F, C.RelAnchor);
+      C.HandlerTable->setInitializer(nullptr);
+      for (BasicBlock &BB : *F) {
+        for (Instruction &Inst : BB) {
+          for (Use &U : Inst.operands()) {
+            if (auto *BA = dyn_cast<BlockAddress>(U.get());
+                BA && BA->getBasicBlock() == C.RelAnchor &&
+                BA != NewAnchor) {
+              U.set(NewAnchor);
+            }
+          }
+        }
+      }
+      Type *I32 = Type::getInt32Ty(F->getContext());
+      Type *I64 = Type::getInt64Ty(F->getContext());
+      Constant *AnchorI64 = ConstantExpr::getPtrToInt(NewAnchor, I64);
+      for (BasicBlock *BB : C.HandlerSlots) {
+        Constant *BBI64 =
+            ConstantExpr::getPtrToInt(BlockAddress::get(F, BB), I64);
+        Constant *Diff32 =
+            ConstantExpr::getTrunc(ConstantExpr::getSub(BBI64, AnchorI64), I32);
+        FinalEntries.push_back(
+            ConstantExpr::getAdd(Diff32, ConstantInt::get(I32, C.RelOffBias)));
+      }
+    } else {
+      for (BasicBlock *BB : C.HandlerSlots)
+        FinalEntries.push_back(BlockAddress::get(F, BB));
+    }
     auto *TblTy = cast<ArrayType>(C.HandlerTable->getValueType());
-    C.HandlerTable->setInitializer(ConstantArray::get(TblTy, FinalAddrs));
+    C.HandlerTable->setInitializer(ConstantArray::get(TblTy, FinalEntries));
   }
   C.Body->removeDeadConstantUsers();
   C.Body->eraseFromParent();
@@ -18883,6 +19451,11 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->table_reencode_sites = C.TableReencodeSites;
   Stats->inlined_vm_callees = InlinedCalleesCount;
   Stats->predicated_superdag_merges = PredicatedMergesCount;
+  Stats->rel_handler_tables = C.RelHandlerTables;
+  Stats->decoy_records = C.DecoyRecords;
+  Stats->decoy_handlers = C.DecoyHandlers;
+  Stats->stack_bytecode_functions = C.StackBytecodeFunctions;
+  Stats->masked_table_loads = P.MaskedTableLoadCount;
   return 1;
 }
 
@@ -19564,9 +20137,10 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     uint64_t Seed, uint32_t EnableSuperinstructions,
     uint32_t EnableHandlerDiversify, uint32_t EnableKeyedBytecode,
     uint32_t EnableHandlerNonlinear, uint32_t EnableOpaqueDispatch,
-    uint32_t EnableThreadedDispatch, uint32_t MaxClusterFns,
-    VirtualizationStats *Stats, SharedEngineStats *SharedStats,
-    LLVMValueRef *OutMergedFns, size_t *OutMergedCount) {
+    uint32_t EnableThreadedDispatch, uint32_t EnableStackBytecode,
+    uint32_t MaxClusterFns, VirtualizationStats *Stats,
+    SharedEngineStats *SharedStats, LLVMValueRef *OutMergedFns,
+    size_t *OutMergedCount) {
   if (!ModuleRef || !CandFns || !Stats || !SharedStats || !OutMergedFns ||
       !OutMergedCount)
     return -1;
@@ -20223,7 +20797,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
       wrap(Engine), Seed ^ UINT64_C(0x454e47494e45564d), EnableSuperinstructions,
       EnableHandlerDiversify, EnableKeyedBytecode, EnableHandlerNonlinear,
       EnableOpaqueDispatch, EnableThreadedDispatch, /*EnableInlineCallees=*/1,
-      /*MaxFunctions=*/16, &EngStats);
+      EnableStackBytecode, /*MaxFunctions=*/16, &EngStats);
   if (VmRc != 1) {
     Engine->removeDeadConstantUsers();
     Engine->eraseFromParent();

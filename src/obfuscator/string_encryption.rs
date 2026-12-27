@@ -2613,6 +2613,112 @@ struct StackPermParams {
     stride: u32,
     odd_mul: u8,
     odd_inv: u8,
+    family: u8,
+}
+
+const STACK_PARAM_PERMS: [[usize; 8]; 6] = [
+    [1, 2, 0, 7, 4, 3, 6, 5],
+    [2, 0, 4, 1, 5, 7, 3, 6],
+    [7, 3, 1, 0, 6, 2, 5, 4],
+    [4, 5, 0, 2, 1, 6, 7, 3],
+    [3, 1, 7, 5, 2, 0, 4, 6],
+    [0, 1, 2, 3, 4, 5, 6, 7],
+];
+
+fn encode_stack_byte_family(plain: u8, xmask: u8, amask: u8, odd_mul: u8, family: u8) -> u8 {
+    match family & 3 {
+        0 => (plain ^ xmask).wrapping_mul(odd_mul).wrapping_add(amask),
+        1 => plain.wrapping_add(amask).wrapping_mul(odd_mul) ^ xmask,
+        2 => (plain.rotate_left(3) ^ xmask)
+            .wrapping_mul(odd_mul)
+            .wrapping_add(amask),
+        _ => {
+            let t = xmask.wrapping_mul(xmask.wrapping_mul(2).wrapping_add(1)) ^ amask;
+            (plain ^ t).wrapping_mul(odd_mul).wrapping_add(xmask)
+        }
+    }
+}
+
+fn emit_stack_decrypt_byte_family<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    c_byte: inkwell::values::IntValue<'ctx>,
+    xmask: inkwell::values::IntValue<'ctx>,
+    amask: inkwell::values::IntValue<'ctx>,
+    odd_inv: inkwell::values::IntValue<'ctx>,
+    family: u8,
+) -> Result<inkwell::values::IntValue<'ctx>> {
+    let i8_ty = context.i8_type();
+    match family & 3 {
+        0 => {
+            let unadd = builder
+                .build_int_sub(c_byte, amask, "unadd")
+                .context("stack dec f0 unadd failed")?;
+            let unaff = builder
+                .build_int_mul(unadd, odd_inv, "unaff")
+                .context("stack dec f0 unaff failed")?;
+            builder
+                .build_xor(unaff, xmask, "p")
+                .context("stack dec f0 unxor failed")
+        }
+        1 => {
+            let unx = builder
+                .build_xor(c_byte, xmask, "unx")
+                .context("stack dec f1 unxor failed")?;
+            let unaff = builder
+                .build_int_mul(unx, odd_inv, "unaff")
+                .context("stack dec f1 unaff failed")?;
+            builder
+                .build_int_sub(unaff, amask, "p")
+                .context("stack dec f1 unadd failed")
+        }
+        2 => {
+            let unadd = builder
+                .build_int_sub(c_byte, amask, "unadd")
+                .context("stack dec f2 unadd failed")?;
+            let unaff = builder
+                .build_int_mul(unadd, odd_inv, "unaff")
+                .context("stack dec f2 unaff failed")?;
+            let unx = builder
+                .build_xor(unaff, xmask, "unx")
+                .context("stack dec f2 unxor failed")?;
+            let shr = builder
+                .build_right_shift(unx, i8_ty.const_int(3, false), false, "ror_r")
+                .context("stack dec f2 shr failed")?;
+            let shl = builder
+                .build_left_shift(unx, i8_ty.const_int(5, false), "ror_l")
+                .context("stack dec f2 shl failed")?;
+            builder
+                .build_or(shr, shl, "p")
+                .context("stack dec f2 ror failed")
+        }
+        _ => {
+            let two_x_plus_1 = builder
+                .build_int_add(
+                    builder
+                        .build_left_shift(xmask, i8_ty.const_int(1, false), "f3_2x")
+                        .context("stack dec f3 shl failed")?,
+                    i8_ty.const_int(1, false),
+                    "f3_2x1",
+                )
+                .context("stack dec f3 add1 failed")?;
+            let t_quad = builder
+                .build_int_mul(xmask, two_x_plus_1, "f3_q")
+                .context("stack dec f3 mul failed")?;
+            let t = builder
+                .build_xor(t_quad, amask, "f3_t")
+                .context("stack dec f3 t failed")?;
+            let unadd = builder
+                .build_int_sub(c_byte, xmask, "unadd")
+                .context("stack dec f3 unadd failed")?;
+            let unaff = builder
+                .build_int_mul(unadd, odd_inv, "unaff")
+                .context("stack dec f3 unaff failed")?;
+            builder
+                .build_xor(unaff, t, "p")
+                .context("stack dec f3 unxor failed")
+        }
+    }
 }
 
 fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
@@ -2662,6 +2768,7 @@ fn derive_stack_perm_params(len: u32, rng: &mut impl RngExt) -> StackPermParams 
         stride,
         odd_mul,
         odd_inv,
+        family: 0,
     }
 }
 
@@ -2693,9 +2800,8 @@ fn reencode_stack_global_permuted<'ctx>(
     let mut pos = perm.start;
     for slot in new_cipher.iter_mut() {
         let (xmask, amask) = schedule_byte_masks(pos, rec.key_seed, rec.key_step);
-        *slot = (plain[pos as usize] ^ xmask)
-            .wrapping_mul(perm.odd_mul)
-            .wrapping_add(amask);
+        *slot =
+            encode_stack_byte_family(plain[pos as usize], xmask, amask, perm.odd_mul, perm.family);
         pos += perm.stride;
         if pos >= len {
             pos -= len;
@@ -2707,27 +2813,105 @@ fn reencode_stack_global_permuted<'ctx>(
     Ok(())
 }
 
+struct PolymorphicStackDecoder<'ctx> {
+    func: FunctionValue<'ctx>,
+    family: u8,
+    perm: [usize; 8],
+}
+
+fn permute_stack_args<'ctx>(
+    canonical: [inkwell::values::BasicMetadataValueEnum<'ctx>; 8],
+    perm: [usize; 8],
+) -> [inkwell::values::BasicMetadataValueEnum<'ctx>; 8] {
+    [
+        canonical[perm[0]],
+        canonical[perm[1]],
+        canonical[perm[2]],
+        canonical[perm[3]],
+        canonical[perm[4]],
+        canonical[perm[5]],
+        canonical[perm[6]],
+        canonical[perm[7]],
+    ]
+}
+
+fn emit_inline_stack_decode<'ctx>(
+    context: &'ctx Context,
+    builder: &inkwell::builder::Builder<'ctx>,
+    dst_ptr: inkwell::values::PointerValue<'ctx>,
+    src_ptr: inkwell::values::PointerValue<'ctx>,
+    rec: &EncryptedString<'ctx>,
+    perm: StackPermParams,
+) -> Result<()> {
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let seed_val = i32_ty.const_int(u64::from(rec.key_seed), false);
+    let step_val = i32_ty.const_int(u64::from(rec.key_step), false);
+    let odd_inv = i8_ty.const_int(u64::from(perm.odd_inv), false);
+    let mut pos = perm.start;
+    for idx in 0..rec.len {
+        let idx_v = i32_ty.const_int(u64::from(idx), false);
+        let pos_v = i32_ty.const_int(u64::from(pos), false);
+        let s_gep = unsafe { builder.build_in_bounds_gep(i8_ty, src_ptr, &[idx_v], "is") }
+            .context("inline stack dec src gep failed")?;
+        let d_gep = unsafe { builder.build_in_bounds_gep(i8_ty, dst_ptr, &[pos_v], "id") }
+            .context("inline stack dec dst gep failed")?;
+        let c_byte = builder
+            .build_load(i8_ty, s_gep, "icb")
+            .context("inline stack dec load failed")?
+            .into_int_value();
+        let (xmask, amask) = emit_schedule_masks(context, builder, pos_v, seed_val, step_val)?;
+        let p_byte = emit_stack_decrypt_byte_family(
+            context,
+            builder,
+            c_byte,
+            xmask,
+            amask,
+            odd_inv,
+            perm.family,
+        )?;
+        builder
+            .build_store(d_gep, p_byte)
+            .context("inline stack dec store failed")?;
+        pos += perm.stride;
+        if pos >= rec.len {
+            pos -= rec.len;
+        }
+    }
+    Ok(())
+}
+
 fn build_stack_decrypt_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     name: &str,
+    family: u8,
+    perm: [usize; 8],
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
     let ptr_ty = context.ptr_type(AddressSpace::default());
-    let fn_ty = context.void_type().fn_type(
-        &[
-            ptr_ty.into(),
-            ptr_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i8_ty.into(),
-        ],
-        false,
-    );
+    let canonical_tys: [inkwell::types::BasicMetadataTypeEnum<'ctx>; 8] = [
+        ptr_ty.into(),
+        ptr_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+        i32_ty.into(),
+        i8_ty.into(),
+    ];
+    let permuted_tys = [
+        canonical_tys[perm[0]],
+        canonical_tys[perm[1]],
+        canonical_tys[perm[2]],
+        canonical_tys[perm[3]],
+        canonical_tys[perm[4]],
+        canonical_tys[perm[5]],
+        canonical_tys[perm[6]],
+        canonical_tys[perm[7]],
+    ];
+    let fn_ty = context.void_type().fn_type(&permuted_tys, false);
     let f = module.add_function(name, fn_ty, None);
     f.set_linkage(Linkage::Internal);
     mark_runtime_helper(context, f);
@@ -2746,14 +2930,18 @@ fn build_stack_decrypt_function<'ctx>(
     let exit_bb = context.append_basic_block(f, "exit");
 
     let builder = context.create_builder();
-    let dst_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
-    let src_ptr = f.get_nth_param(1).unwrap().into_pointer_value();
-    let len_val = f.get_nth_param(2).unwrap().into_int_value();
-    let seed_val = f.get_nth_param(3).unwrap().into_int_value();
-    let step_val = f.get_nth_param(4).unwrap().into_int_value();
-    let start_val = f.get_nth_param(5).unwrap().into_int_value();
-    let stride_val = f.get_nth_param(6).unwrap().into_int_value();
-    let odd_inv = f.get_nth_param(7).unwrap().into_int_value();
+    let mut inv_pos = [0u32; 8];
+    for (slot, &canon) in perm.iter().enumerate() {
+        inv_pos[canon] = slot as u32;
+    }
+    let dst_ptr = f.get_nth_param(inv_pos[0]).unwrap().into_pointer_value();
+    let src_ptr = f.get_nth_param(inv_pos[1]).unwrap().into_pointer_value();
+    let len_val = f.get_nth_param(inv_pos[2]).unwrap().into_int_value();
+    let seed_val = f.get_nth_param(inv_pos[3]).unwrap().into_int_value();
+    let step_val = f.get_nth_param(inv_pos[4]).unwrap().into_int_value();
+    let start_val = f.get_nth_param(inv_pos[5]).unwrap().into_int_value();
+    let stride_val = f.get_nth_param(inv_pos[6]).unwrap().into_int_value();
+    let odd_inv = f.get_nth_param(inv_pos[7]).unwrap().into_int_value();
 
     builder.position_at_end(entry);
     let idx_slot = builder
@@ -2798,15 +2986,8 @@ fn build_stack_decrypt_function<'ctx>(
         .context("stack dec load c failed")?
         .into_int_value();
     let (xmask, amask) = emit_schedule_masks(context, &builder, pos, seed_val, step_val)?;
-    let unadd = builder
-        .build_int_sub(c_byte, amask, "unadd")
-        .context("stack dec unadd failed")?;
-    let unaff = builder
-        .build_int_mul(unadd, odd_inv, "unaff")
-        .context("stack dec unaff failed")?;
-    let p_byte = builder
-        .build_xor(unaff, xmask, "p")
-        .context("stack dec unxor failed")?;
+    let p_byte =
+        emit_stack_decrypt_byte_family(context, &builder, c_byte, xmask, amask, odd_inv, family)?;
     builder
         .build_store(d_gep, p_byte)
         .context("stack dec store failed")?;
@@ -4488,13 +4669,12 @@ fn emit_stack_sites<'ctx>(
         LLVMSetTailCall,
     };
 
-    // Derive per-string physical permutation + odd affine multiplier and re-encode
-    // each stack string global into immutable permuted ciphertext (shared by Layer 1A & 1B).
+    // Derive per-string physical permutation + odd affine multiplier (re-encoding
+    // is finalized below once Layer 1B masked vs polymorphic Layer 1A clusters are
+    // assigned so each plain cluster uses its distinct key-schedule family!).
     let mut perms: Vec<StackPermParams> = Vec::with_capacity(records.len());
     for (rec, _sites) in records {
-        let perm = derive_stack_perm_params(rec.len, rng);
-        reencode_stack_global_permuted(context, rec, perm)?;
-        perms.push(perm);
+        perms.push(derive_stack_perm_params(rec.len, rng));
     }
 
     // Group LocalReadFunction sites per function and check Layer 1B eligibility
@@ -4560,11 +4740,66 @@ fn emit_stack_sites<'ctx>(
     } else {
         None
     };
-    let stack_dec_fn = if need_plain {
-        Some(build_stack_decrypt_function(context, module, dec_name)?)
-    } else {
-        None
-    };
+
+    // Upgrade 6B: Assign each plain stack-string record to one of 1..=4
+    // polymorphic decoder clusters, each with a distinct key-schedule family
+    // (`0..=3`) and a distinct permuted 8-parameter signature. Records used by
+    // Layer 1B (`masked_groups`) retain family 0 for the masked helper.
+    let plain_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, sites))| {
+            sites.iter().any(|site| {
+                site.kind != StackSiteKind::LocalReadFunction
+                    || !masked_groups.contains_key(&(site.func.as_value_ref() as usize))
+            })
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let num_clusters = plain_indices.len().clamp(1, 4);
+    let base_family = rng.random::<u8>() & 3;
+    let base_perm = (rng.random::<u32>() as usize) % STACK_PARAM_PERMS.len();
+    let mut cluster_of_rec: Vec<usize> = vec![0; records.len()];
+    let mut decoders: Vec<PolymorphicStackDecoder<'ctx>> = Vec::new();
+    if need_plain {
+        for c_idx in 0..num_clusters {
+            let family = (base_family.wrapping_add(c_idx as u8)) & 3;
+            let param_perm = STACK_PARAM_PERMS[(base_perm + c_idx) % STACK_PARAM_PERMS.len()];
+            let helper_name = if c_idx == 0 {
+                dec_name.to_owned()
+            } else {
+                format!("__lyra_stack_dec_{:08x}__", rng.random::<u32>())
+            };
+            let func =
+                build_stack_decrypt_function(context, module, &helper_name, family, param_perm)?;
+            decoders.push(PolymorphicStackDecoder {
+                func,
+                family,
+                perm: param_perm,
+            });
+        }
+        for (pos_i, &rec_idx) in plain_indices.iter().enumerate() {
+            let used_by_masked = records[rec_idx].1.iter().any(|site| {
+                site.kind == StackSiteKind::LocalReadFunction
+                    && masked_groups.contains_key(&(site.func.as_value_ref() as usize))
+            });
+            if used_by_masked {
+                // Keep family 0 compatible with masked Layer 1B; find/use cluster 0
+                // or match family 0 cleanly.
+                let c_idx = decoders.iter().position(|d| d.family == 0).unwrap_or(0);
+                cluster_of_rec[rec_idx] = c_idx;
+                perms[rec_idx].family = decoders[c_idx].family;
+            } else {
+                let c_idx = pos_i % num_clusters;
+                cluster_of_rec[rec_idx] = c_idx;
+                perms[rec_idx].family = decoders[c_idx].family;
+            }
+        }
+    }
+    // Re-encode every stack string global with its assigned cluster family!
+    for (rec_idx, (rec, _)) in records.iter().enumerate() {
+        reencode_stack_global_permuted(context, rec, perms[rec_idx])?;
+    }
 
     // Emit Layer 1B functions first (consuming all their LocalReadFunction sites).
     if let Some(mdec_fn) = masked_dec_fn {
@@ -4591,9 +4826,9 @@ fn emit_stack_sites<'ctx>(
         }
     }
 
-    let Some(stack_dec_fn) = stack_dec_fn else {
+    if decoders.is_empty() {
         return Ok(());
-    };
+    }
 
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -4611,6 +4846,8 @@ fn emit_stack_sites<'ctx>(
         let start_val = i32_ty.const_int(u64::from(perm.start), false);
         let stride_val = i32_ty.const_int(u64::from(perm.stride), false);
         let odd_inv_val = i8_ty.const_int(u64::from(perm.odd_inv), false);
+        let cluster_dec = &decoders[cluster_of_rec[rec_idx]];
+        let use_inline_short = records.len() >= 4 && rec.len <= 32;
 
         for site in sites {
             if site.kind == StackSiteKind::LocalReadFunction {
@@ -4643,11 +4880,31 @@ fn emit_stack_sites<'ctx>(
                     "stack string entry block missing non-alloca instruction"
                 );
                 let anchor_inst = unsafe { InstructionValue::new(dec_anchor) };
-                builder.position_before(&anchor_inst);
-                let dec_call = builder
-                    .build_call(
-                        stack_dec_fn,
-                        &[
+                let mut skip_insts: HashSet<usize> = HashSet::new();
+                if use_inline_short {
+                    let mut pre_existing: HashSet<usize> = HashSet::new();
+                    unsafe {
+                        let mut cur = LLVMGetFirstInstruction(entry.as_mut_ptr());
+                        while !cur.is_null() {
+                            pre_existing.insert(cur as usize);
+                            cur = LLVMGetNextInstruction(cur);
+                        }
+                    }
+                    builder.position_before(&anchor_inst);
+                    emit_inline_stack_decode(context, &builder, buf, cipher_ptr, rec, perm)?;
+                    unsafe {
+                        let mut cur = LLVMGetFirstInstruction(entry.as_mut_ptr());
+                        while !cur.is_null() {
+                            if !pre_existing.contains(&(cur as usize)) {
+                                skip_insts.insert(cur as usize);
+                            }
+                            cur = LLVMGetNextInstruction(cur);
+                        }
+                    }
+                } else {
+                    builder.position_before(&anchor_inst);
+                    let call_args = permute_stack_args(
+                        [
                             buf.into(),
                             cipher_ptr.into(),
                             len_val.into(),
@@ -4657,13 +4914,16 @@ fn emit_stack_sites<'ctx>(
                             stride_val.into(),
                             odd_inv_val.into(),
                         ],
-                        "",
-                    )
-                    .context("stack string decode call failed")?;
-                let dec_call_ref = dec_call.as_value_ref();
+                        cluster_dec.perm,
+                    );
+                    let dec_call = builder
+                        .build_call(cluster_dec.func, &call_args, "")
+                        .context("stack string decode call failed")?;
+                    skip_insts.insert(dec_call.as_value_ref() as usize);
+                }
 
                 // Replace all direct uses of the ciphertext global inside this function
-                // (skipping our own stack_dec_fn call) with the stack buffer.
+                // (skipping our own stack decode instructions) with the stack buffer.
                 let global_ref = rec.global.as_value_ref();
                 let buf_ref = buf.as_value_ref();
                 let mut returns: Vec<InstructionValue<'ctx>> = Vec::new();
@@ -4672,7 +4932,7 @@ fn emit_stack_sites<'ctx>(
                     while !bb.is_null() {
                         let mut inst = LLVMGetFirstInstruction(bb);
                         while !inst.is_null() {
-                            if inst != dec_call_ref {
+                            if !skip_insts.contains(&(inst as usize)) {
                                 let num_ops = LLVMGetNumOperands(inst) as u32;
                                 for op_idx in 0..num_ops {
                                     if LLVMGetOperand(inst, op_idx) == global_ref {
@@ -4734,21 +4994,21 @@ fn emit_stack_sites<'ctx>(
             }
 
             builder.position_before(&call_inst);
+            let call_args = permute_stack_args(
+                [
+                    buf.into(),
+                    cipher_ptr.into(),
+                    len_val.into(),
+                    seed_val.into(),
+                    step_val.into(),
+                    start_val.into(),
+                    stride_val.into(),
+                    odd_inv_val.into(),
+                ],
+                cluster_dec.perm,
+            );
             builder
-                .build_call(
-                    stack_dec_fn,
-                    &[
-                        buf.into(),
-                        cipher_ptr.into(),
-                        len_val.into(),
-                        seed_val.into(),
-                        step_val.into(),
-                        start_val.into(),
-                        stride_val.into(),
-                        odd_inv_val.into(),
-                    ],
-                    "",
-                )
+                .build_call(cluster_dec.func, &call_args, "")
                 .context("stack string decode call failed")?;
 
             for &idx in &site.arg_indices {
@@ -6628,7 +6888,11 @@ mod tests {
             .split("\n}\n")
             .next()
             .unwrap();
-        assert!(open_body.contains("__lyra_stack_dec_"));
+        assert!(
+            open_body.contains("__lyra_stack_dec_") || open_body.contains("lyra.str.stack"),
+            "open select must use Layer 1A stack decode (cluster helper or inline)"
+        );
+        assert!(open_body.contains("__lyra_stack_zero_"));
         assert!(!open_body.contains("__lyra_stack_dec_masked_"));
         // Permuted decode helpers must be division-free (no urem/udiv).
         assert!(!text.contains(" urem ") && !text.contains(" udiv "));
@@ -7352,6 +7616,168 @@ mod tests {
             let base = i32::from(b'a') + i32::from(b'h') + i32::from(b'c') + 0x14;
             assert_eq!(probe.call(0x1234_5678, 100), 142 + base);
             assert_eq!(probe.call(0x1234_5679, 100), base);
+        }
+    }
+
+    #[test]
+    fn upgrade6b_polymorphic_cluster_and_inline_stack_decoders_preserve_exact_semantics() {
+        let ir = r#"
+@s0 = private unnamed_addr constant [14 x i8] c"ALPHA_KEY_001\00", align 1
+@s1 = private unnamed_addr constant [14 x i8] c"BRAVO_KEY_002\00", align 1
+@s2 = private unnamed_addr constant [14 x i8] c"CHARLIE_K_003\00", align 1
+@s3 = private unnamed_addr constant [40 x i8] c"DELTA_LONG_SECRET_TOKEN_OVER_32_BYTES!!\00", align 1
+
+define internal i32 @sink_read(ptr readonly captures(none) %p, i32 %n) noinline nounwind {
+entry:
+  br label %lp
+lp:
+  %i = phi i32 [ 0, %entry ], [ %ni, %bd ]
+  %h = phi i32 [ 2166136261, %entry ], [ %nh, %bd ]
+  %done = icmp uge i32 %i, %n
+  br i1 %done, label %ex, label %bd
+bd:
+  %q = getelementptr inbounds i8, ptr %p, i32 %i
+  %b = load i8, ptr %q, align 1
+  %bz = zext i8 %b to i32
+  %x = xor i32 %h, %bz
+  %nh = mul i32 %x, 16777619
+  %ni = add i32 %i, 1
+  br label %lp
+ex:
+  ret i32 %h
+}
+
+define i32 @read_four_clusters() {
+entry:
+  %h0 = call i32 @sink_read(ptr @s0, i32 13)
+  %h1 = call i32 @sink_read(ptr @s1, i32 13)
+  %h2 = call i32 @sink_read(ptr @s2, i32 13)
+  %h3 = call i32 @sink_read(ptr @s3, i32 39)
+  %a0 = xor i32 %h0, %h1
+  %a1 = add i32 %h2, %h3
+  %out = xor i32 %a0, %a1
+  ret i32 %out
+}
+
+; Local-read caller (using i16 load so it takes Layer 1A rather than Layer 1B i8-masked)
+; exercising direct inline unrolled short-string stack decode (<=32B with >=3 records).
+define i32 @read_inline_short(i32 %idx) {
+entry:
+  %i = and i32 %idx, 6
+  %p = getelementptr inbounds i8, ptr @s0, i32 %i
+  %w = load i16, ptr %p, align 1
+  %z = zext i16 %w to i32
+  ret i32 %z
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        super::super::util::set_native_test_target(&plain);
+        let mut obf = parse(&context, ir);
+        super::super::util::set_native_test_target(&obf);
+        apply_with_mode(&context, &mut obf, &[], false, true).unwrap();
+        obf.verify().unwrap();
+
+        let text = obf.print_to_string().to_string();
+        for secret in [
+            "ALPHA_KEY_001",
+            "BRAVO_KEY_002",
+            "CHARLIE_K_003",
+            "DELTA_LONG_SECRET_TOKEN_OVER_32_BYTES!!",
+        ] {
+            assert!(!text.contains(secret), "plaintext leaked: {secret}");
+        }
+        // Verify 4 distinct polymorphic stack decoder helpers with distinct signatures!
+        let dec_fns: Vec<_> = obf
+            .get_functions()
+            .filter(|f| {
+                let n = f.get_name().to_string_lossy();
+                n.starts_with("__lyra_stack_dec_") && !n.starts_with("__lyra_stack_dec_masked_")
+            })
+            .collect();
+        assert_eq!(
+            dec_fns.len(),
+            4,
+            "expected 4 polymorphic per-cluster stack decoders, got {}",
+            dec_fns.len()
+        );
+        let unique_sigs: HashSet<String> = dec_fns
+            .iter()
+            .map(|f| f.get_type().print_to_string().to_string())
+            .collect();
+        assert_eq!(
+            unique_sigs.len(),
+            4,
+            "each polymorphic stack decoder cluster must have a distinct permuted parameter signature: {unique_sigs:?}"
+        );
+        // Verify @read_inline_short decoded inline without calling any @__lyra_stack_dec_ helper!
+        let inline_ir = obf
+            .get_function("read_inline_short")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !inline_ir.contains("call void @__lyra_stack_dec_"),
+            "short local-read stack string should decode inline without helper call:\n{inline_ir}"
+        );
+
+        let ee_plain = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            let pf = ee_plain
+                .get_function::<unsafe extern "C" fn() -> i32>("read_four_clusters")
+                .unwrap();
+            let of = ee_obf
+                .get_function::<unsafe extern "C" fn() -> i32>("read_four_clusters")
+                .unwrap();
+            assert_eq!(pf.call(), of.call());
+
+            let pi = ee_plain
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("read_inline_short")
+                .unwrap();
+            let oi = ee_obf
+                .get_function::<unsafe extern "C" fn(i32) -> i32>("read_inline_short")
+                .unwrap();
+            for k in 0..8 {
+                assert_eq!(pi.call(k), oi.call(k), "idx={k}");
+            }
+        }
+
+        // 5-target native lowering check.
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            apply_with_mode(&context, &mut m, &[], false, true).unwrap();
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
         }
     }
 }

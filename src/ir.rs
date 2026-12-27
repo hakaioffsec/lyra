@@ -294,6 +294,9 @@ pub(crate) struct PassOptions {
     /// Outline VM-unsupported non-entry native islands (varargs, unsupported intrinsics/vectors/complex aggregates) via CodeExtractor before VM selection so enclosing orchestrators can be virtualized; requires --virtualize.
     #[arg(long)]
     pub(crate) vm_outline_islands: bool,
+    /// Unpack VM bytecode onto a per-invocation re-keyed stack window volatile-zeroized on every exit; requires --vm-keyed-bytecode.
+    #[arg(long)]
+    pub(crate) vm_stack_bytecode: bool,
     /// Maximum eligible functions virtualized per module (1..=16, default 4); requires --virtualize.
     #[arg(long, value_name = "N")]
     pub(crate) vm_max_functions: Option<usize>,
@@ -475,6 +478,10 @@ impl PassOptions {
         anyhow::ensure!(
             !self.vm_outline_islands || self.virtualize,
             "--vm-outline-islands requires --virtualize"
+        );
+        anyhow::ensure!(
+            !self.vm_stack_bytecode || self.vm_keyed_bytecode,
+            "--vm-stack-bytecode requires --vm-keyed-bytecode"
         );
         if let Some(max_fns) = self.vm_max_functions {
             anyhow::ensure!(self.virtualize, "--vm-max-functions requires --virtualize");
@@ -734,7 +741,7 @@ impl PassOptions {
         Ok(())
     }
 
-    fn switches(&self) -> [(bool, &'static str); 45] {
+    fn switches(&self) -> [(bool, &'static str); 46] {
         [
             (self.import_obfuscate, "--import-obfuscate"),
             (self.array_encode, "--array-encode"),
@@ -754,6 +761,7 @@ impl PassOptions {
             (self.vm_shared_engine, "--vm-shared-engine"),
             (self.vm_inline_callees, "--vm-inline-callees"),
             (self.vm_outline_islands, "--vm-outline-islands"),
+            (self.vm_stack_bytecode, "--vm-stack-bytecode"),
             (self.function_clone, "--function-clone"),
             (self.function_merge, "--function-merge"),
             (
@@ -865,6 +873,7 @@ impl PassOptions {
             "vm-shared-engine" => self.vm_shared_engine = true,
             "vm-inline-callees" => self.vm_inline_callees = true,
             "vm-outline-islands" => self.vm_outline_islands = true,
+            "vm-stack-bytecode" => self.vm_stack_bytecode = true,
             "function-clone" => self.function_clone = true,
             "function-merge" => self.function_merge = true,
             "function-merge-heterogeneous" => self.function_merge_heterogeneous = true,
@@ -1293,6 +1302,7 @@ fn apply_single_layer_pipeline(
                     shared_engine: passes.vm_shared_engine,
                     inline_callees: passes.vm_inline_callees,
                     outline_islands: passes.vm_outline_islands,
+                    stack_bytecode: passes.vm_stack_bytecode,
                     max_functions: passes
                         .vm_max_functions
                         .unwrap_or(if passes.vm_shared_engine {
@@ -1829,6 +1839,7 @@ fn apply_layered_pipeline(
                         shared_engine: p.vm_shared_engine,
                         inline_callees: p.vm_inline_callees,
                         outline_islands: p.vm_outline_islands,
+                        stack_bytecode: p.vm_stack_bytecode,
                         max_functions: effective_max,
                     },
                     &layer_forced,
