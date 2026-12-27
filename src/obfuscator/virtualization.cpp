@@ -16419,7 +16419,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                  Twine("vm.swd.off") + Suffix);
         Value *Msk = B.CreateXor(
             B.CreateAdd(DispatchPcKey, Off, Twine("vm.swd.sl") + Suffix),
-            BaseKeyVal, Twine("vm.swd.mk") + Suffix);
+            EffBaseKey(), Twine("vm.swd.mk") + Suffix);
         return B.CreateXor(Raw, Msk, Twine("vm.next") + Suffix);
       };
       // Zero-plaintext 2-share masked SwitchDense bounds check: keeps the

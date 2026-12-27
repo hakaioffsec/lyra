@@ -18468,7 +18468,26 @@ entry:
   %s1 = add i32 %a, %b
   %s2 = xor i32 %c, %d
   %h = call fastcc i32 @rule_helper(i32 noundef %s1, i32 noundef %s2)
-  %t = add i32 %h, %e
+  %sel = and i32 %e, 3
+  switch i32 %sel, label %sw_def [
+    i32 0, label %sw_0
+    i32 1, label %sw_1
+    i32 2, label %sw_2
+  ]
+sw_0:
+  %r0 = add i32 %h, %e
+  br label %sw_done
+sw_1:
+  %r1 = sub i32 %h, %f
+  br label %sw_done
+sw_2:
+  %r2 = xor i32 %h, %e
+  br label %sw_done
+sw_def:
+  %rd = add i32 %h, 19
+  br label %sw_done
+sw_done:
+  %t = phi i32 [ %r0, %sw_0 ], [ %r1, %sw_1 ], [ %r2, %sw_2 ], [ %rd, %sw_def ]
   %u = sub i32 %t, %f
   ret i32 %u
 }
