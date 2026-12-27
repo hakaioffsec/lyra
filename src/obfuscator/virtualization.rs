@@ -33,6 +33,8 @@ pub(crate) struct VmConfig {
     pub(crate) skip_loops: bool,
     pub(crate) outline_loops: bool,
     pub(crate) shared_engine: bool,
+    pub(crate) inline_callees: bool,
+    pub(crate) outline_islands: bool,
     pub(crate) max_functions: usize,
 }
 const MAX_RECORDS: u64 = 512;
@@ -86,6 +88,8 @@ struct VirtualizationStats {
     threaded_dispatch_sites: u64,
     dark_bound_branches: u64,
     table_reencode_sites: u64,
+    inlined_vm_callees: u64,
+    predicated_superdag_merges: u64,
 }
 
 #[repr(C)]
@@ -113,6 +117,7 @@ unsafe extern "C" {
         enable_handler_nonlinear: u32,
         enable_opaque_dispatch: u32,
         enable_threaded_dispatch: u32,
+        enable_inline_callees: u32,
         max_functions: u32,
         stats: *mut VirtualizationStats,
     ) -> i32;
@@ -160,6 +165,14 @@ unsafe extern "C" {
         seed: u64,
         out_entangled_fns: *mut u32,
         out_entangled_calls: *mut u32,
+    ) -> i32;
+
+    fn lyra_outline_vm_native_islands(
+        function: LLVMValueRef,
+        seed: u64,
+        allow_fp: u32,
+        max_islands: u32,
+        out_outlined: *mut u32,
     ) -> i32;
 }
 
@@ -371,6 +384,9 @@ struct Stats {
     deleted_internal_vm_callees: u64,
     ctx_entangled_functions: u64,
     ctx_entangled_calls: u64,
+    inlined_vm_callees: u64,
+    outlined_native_islands: u64,
+    predicated_superdag_merges: u64,
 }
 
 #[cfg(test)]
@@ -437,6 +453,8 @@ pub(crate) fn apply_with_forced_and_outline<'ctx>(
             skip_loops,
             outline_loops,
             shared_engine: false,
+            inline_callees: false,
+            outline_islands: false,
             max_functions,
         },
         forced_vm,
@@ -459,6 +477,8 @@ pub(crate) fn apply_configured<'ctx>(
         skip_loops,
         outline_loops: _,
         shared_engine,
+        inline_callees: _,
+        outline_islands: _,
         max_functions,
     } = config;
     let upper_limit = if shared_engine {
@@ -500,7 +520,7 @@ pub(crate) fn apply_configured<'ctx>(
             .collect();
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"outlined_hot_loops\":{},\"shared_engines\":{},\"shared_engine_functions\":{},\"vcall_sites\":{},\"deleted_internal_vm_callees\":{},\"ctx_entangled_functions\":{},\"ctx_entangled_calls\":{},\"transformed_functions\":{},",
+                "\"complete\":true,\"bytecode_records\":{},\"register_slots\":{},\"handlers\":{},\"instructions_added\":{},\"switches\":{},\"switch_cases\":{},\"superinstructions\":{},\"superinstruction_handlers\":{},\"unfused_bytecode_records\":{},\"bswap_calls\":{},\"bitreverse_calls\":{},\"ctpop_calls\":{},\"diversified_handlers\":{},\"diversified_variants\":{},\"diversified_sites\":{},\"funnel_shift_calls\":{},\"minmax_calls\":{},\"abs_calls\":{},\"bit_scan_calls\":{},\"sat_arith_calls\":{},\"keyed_bytecode_words\":{},\"blinded_vm_constants\":{},\"nonlinear_diversified_handlers\":{},\"opaque_dispatch_functions\":{},\"threaded_dispatch_sites\":{},\"dark_bound_branches\":{},\"table_reencode_sites\":{},\"skipped_loop_functions\":{},\"outlined_hot_loops\":{},\"shared_engines\":{},\"shared_engine_functions\":{},\"vcall_sites\":{},\"deleted_internal_vm_callees\":{},\"ctx_entangled_functions\":{},\"ctx_entangled_calls\":{},\"inlined_vm_callees\":{},\"outlined_native_islands\":{},\"predicated_superdag_merges\":{},\"transformed_functions\":{},",
                 stats.bytecode_records, stats.register_slots, stats.handlers, stats.instructions_added,
                 stats.switches, stats.switch_cases, stats.superinstructions,
                 stats.superinstruction_handlers, stats.unfused_bytecode_records,
@@ -516,6 +536,8 @@ pub(crate) fn apply_configured<'ctx>(
                 stats.shared_engines, stats.shared_engine_functions, stats.vcall_sites,
                 stats.deleted_internal_vm_callees,
                 stats.ctx_entangled_functions, stats.ctx_entangled_calls,
+                stats.inlined_vm_callees, stats.outlined_native_islands,
+                stats.predicated_superdag_merges,
                 coverage::json_string_array(&transformed_names),
             ),
             Err(_) => "\"complete\":false,".to_owned(),
@@ -960,6 +982,8 @@ fn transform_with_budget_forced_and_outline(
             skip_loops,
             outline_loops,
             shared_engine: false,
+            inline_callees: false,
+            outline_islands: false,
             max_functions,
         },
         forced_vm,
@@ -985,8 +1009,12 @@ fn transform_with_config(
         skip_loops,
         outline_loops,
         shared_engine,
+        inline_callees,
+        outline_islands,
         max_functions,
     } = config;
+    let effective_inline = inline_callees || shared_engine;
+    let effective_outline_islands = outline_islands || shared_engine;
     let mut total = Stats::default();
     let _force_guard = crate::annotations::ForceVmGuard::apply(module, forced_vm);
     let ctor_dtor_fns = collect_ctor_dtor_functions(module);
@@ -1012,6 +1040,36 @@ fn transform_with_config(
             };
             ensure!(rc == 0, "VM hot-loop outlining bridge failed");
             total.outlined_hot_loops += u64::from(outlined);
+        }
+    }
+    if effective_outline_islands {
+        const MAX_MODULE_OUTLINED_ISLANDS: u64 = 16;
+        const MAX_FN_OUTLINED_ISLANDS: u32 = 4;
+        let orig_fns: Vec<FunctionValue<'_>> = module
+            .get_functions()
+            .filter(|f| f.count_basic_blocks() > 0)
+            .collect();
+        for f in orig_fns {
+            if total.outlined_native_islands >= MAX_MODULE_OUTLINED_ISLANDS {
+                break;
+            }
+            if is_excluded_internal_helper(&f, &ctor_dtor_fns) {
+                continue;
+            }
+            let remaining = (MAX_MODULE_OUTLINED_ISLANDS - total.outlined_native_islands)
+                .min(u64::from(MAX_FN_OUTLINED_ISLANDS)) as u32;
+            let mut outlined: u32 = 0;
+            let rc = unsafe {
+                lyra_outline_vm_native_islands(
+                    f.as_value_ref(),
+                    rng.random(),
+                    u32::from(opaque_dispatch),
+                    remaining,
+                    &mut outlined,
+                )
+            };
+            ensure!(rc == 0, "VM native-island outlining bridge failed");
+            total.outlined_native_islands += u64::from(outlined);
         }
     }
     let loop_hot_fns = if skip_loops {
@@ -1174,6 +1232,8 @@ fn transform_with_config(
             total.shared_engine_functions += sh_stats.shared_engine_functions;
             total.vcall_sites += sh_stats.vcall_sites;
             total.deleted_internal_vm_callees += sh_stats.deleted_internal_vm_callees;
+            total.inlined_vm_callees += eng_stats.inlined_vm_callees;
+            total.predicated_superdag_merges += eng_stats.predicated_superdag_merges;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.eligible += sh_stats.shared_engine_functions as usize;
                 counts.transformed += sh_stats.shared_engine_functions as usize;
@@ -1219,6 +1279,7 @@ fn transform_with_config(
                     u32::from(handler_nonlinear),
                     u32::from(opaque_dispatch),
                     u32::from(threaded_dispatch),
+                    u32::from(effective_inline),
                     max_functions as u32,
                     &mut stats,
                 )
@@ -1366,6 +1427,8 @@ fn transform_with_config(
                 total.threaded_dispatch_sites += stats.threaded_dispatch_sites;
                 total.dark_bound_branches += stats.dark_bound_branches;
                 total.table_reencode_sites += stats.table_reencode_sites;
+                total.inlined_vm_callees += stats.inlined_vm_callees;
+                total.predicated_superdag_merges += stats.predicated_superdag_merges;
                 if let Some(counts) = counts.as_deref_mut() {
                     counts.eligible += 1;
                     counts.transformed += 1;
@@ -1839,6 +1902,7 @@ mod tests {
                     lyra_virtualize_function(
                         module.get_function("candidate").unwrap().as_value_ref(),
                         42,
+                        0,
                         0,
                         0,
                         0,
@@ -2764,7 +2828,19 @@ mod tests {
         let mut stats = VirtualizationStats::default();
         assert_eq!(
             unsafe {
-                lyra_virtualize_function(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 4, &mut stats)
+                lyra_virtualize_function(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    4,
+                    &mut stats,
+                )
             },
             -1
         );
@@ -2793,6 +2869,7 @@ mod tests {
                         nl,
                         od,
                         td,
+                        0,
                         mf,
                         &mut stats,
                     )
@@ -3843,6 +3920,7 @@ mod tests {
                         module.get_function("candidate").unwrap().as_value_ref(),
                         seed,
                         u32::from(superinstructions),
+                        0,
                         0,
                         0,
                         0,
@@ -9931,9 +10009,9 @@ entry:
                 %y = xor i32 %x, 3
                 ret i32 %y
             }"#,
-            // >4 fields
-            r#"define i32 @five({ i32, i32, i32, i32, i32 } %a) {
-                %v = extractvalue { i32, i32, i32, i32, i32 } %a, 0
+            // >16 fields (over Upgrade 3's 16-field flat aggregate ceiling)
+            r#"define i32 @seventeen([17 x i32] %a) {
+                %v = extractvalue [17 x i32] %a, 0
                 %x = add i32 %v, 1
                 %y = xor i32 %x, 3
                 ret i32 %y
@@ -16629,6 +16707,8 @@ entry:
                 skip_loops: false,
                 outline_loops: false,
                 shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
                 max_functions: 16,
             },
             &HashSet::new(),
@@ -16765,6 +16845,8 @@ entry:
                     skip_loops: false,
                     outline_loops: false,
                     shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
                     max_functions: 16,
                 },
                 &HashSet::new(),
@@ -16830,6 +16912,8 @@ entry:
                 skip_loops: false,
                 outline_loops: false,
                 shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
                 max_functions: 16,
             },
             &HashSet::new(),
@@ -16919,5 +17003,411 @@ entry:
             corrupted_count, 3,
             "all out-of-context calls with wrong CtxKey must silently produce corrupted results"
         );
+    }
+
+    #[test]
+    fn upgrade3_orchestrator_inlines_callees_outlines_native_islands_and_virtualizes_wide_flat_aggregates(
+    ) {
+        let context = Context::create();
+        let ir = r#"
+; Wide 10-field flat struct (e.g. Rust Option/Result/config struct >4 fields)
+%WideCfg = type { i64, i64, i32, i32, i32, i32, i16, i16, i8, i8 }
+
+define internal i64 @small_score_helper(i64 noundef %a, i64 noundef %b) {
+entry:
+  %t0 = mul i64 %a, 2654435761
+  %t1 = xor i64 %t0, %b
+  %t2 = add i64 %t1, 777
+  ret i64 %t2
+}
+
+; External unsupported native sink (takes a wide 256-bit <4 x i64> vector,
+; which is outside VM's small-vector subset and forces native-island outlining).
+define i64 @ext_wide_vec_sink(<4 x i64> %v) noinline "lyra.no_vm" {
+entry:
+  %e0 = extractelement <4 x i64> %v, i32 0
+  %e1 = extractelement <4 x i64> %v, i32 1
+  %e2 = extractelement <4 x i64> %v, i32 2
+  %e3 = extractelement <4 x i64> %v, i32 3
+  %s0 = add i64 %e0, %e1
+  %s1 = xor i64 %e2, %e3
+  %out = add i64 %s0, %s1
+  ret i64 %out
+}
+
+define i64 @orchestrator_with_island(%WideCfg %cfg, i64 noundef %tag) {
+entry:
+  %f0 = extractvalue %WideCfg %cfg, 0
+  %f1 = extractvalue %WideCfg %cfg, 1
+  %f2 = extractvalue %WideCfg %cfg, 2
+  %f5 = extractvalue %WideCfg %cfg, 5
+  %f9 = extractvalue %WideCfg %cfg, 9
+  %z2 = zext i32 %f2 to i64
+  %z5 = zext i32 %f5 to i64
+  %z9 = zext i8 %f9 to i64
+  %sc = call i64 @small_score_helper(i64 %f0, i64 %f1)
+  %mix = add i64 %sc, %z2
+  %mix2 = xor i64 %mix, %z5
+  %need_island = icmp ugt i64 %tag, 10
+  br i1 %need_island, label %island, label %fast
+island:
+  %v0 = insertelement <4 x i64> zeroinitializer, i64 %mix2, i32 0
+  %v1 = insertelement <4 x i64> %v0, i64 %tag, i32 1
+  %v2 = insertelement <4 x i64> %v1, i64 %z9, i32 2
+  %v3 = insertelement <4 x i64> %v2, i64 42, i32 3
+  %sink = call i64 @ext_wide_vec_sink(<4 x i64> %v3)
+  br label %done
+fast:
+  %fval = xor i64 %mix2, %z9
+  br label %done
+done:
+  %res = phi i64 [ %sink, %island ], [ %fval, %fast ]
+  %fin = add i64 %res, %tag
+  ret i64 %fin
+}
+
+; Test direct wrapper taking pointer to %WideCfg for easy C-ABI MCJIT testing.
+define i64 @call_orch(ptr noundef %cfg_ptr, i64 noundef %tag) "lyra.no_vm" {
+entry:
+  %cfg = load %WideCfg, ptr %cfg_ptr, align 8
+  %r = call i64 @orchestrator_with_island(%WideCfg %cfg, i64 %tag)
+  ret i64 %r
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: true,
+                outline_islands: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            stats.outlined_native_islands >= 1,
+            "expected native island outlined: {stats:?}"
+        );
+        assert!(
+            stats.inlined_vm_callees >= 1,
+            "expected small_score_helper inlined into VM orchestrator: {stats:?}"
+        );
+        assert!(
+            obf.get_function("orchestrator_with_island")
+                .unwrap()
+                .get_string_attribute(AttributeLoc::Function, "lyra.vm")
+                .is_some(),
+            "orchestrator with 10-field flat struct & native island must virtualize!"
+        );
+        assert!(
+            obf.get_functions().any(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.vm.native_island")
+                    .is_some()
+                    && !f.get_name().to_string_lossy().contains("lyra")
+            }),
+            "outlined native island must have fingerprint-free symbol name"
+        );
+
+        #[repr(C)]
+        struct WideCfg {
+            f0: u64,
+            f1: u64,
+            f2: u32,
+            f3: u32,
+            f4: u32,
+            f5: u32,
+            f6: u16,
+            f7: u16,
+            f8: u8,
+            f9: u8,
+        }
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let oc = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(*const WideCfg, u64) -> u64>("call_orch")
+                .unwrap()
+        };
+        let pc = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(*const WideCfg, u64) -> u64>("call_orch")
+                .unwrap()
+        };
+        let cfg = WideCfg {
+            f0: 0x1122_3344_5566_7788,
+            f1: 0x99aa_bbcc_ddee_ff00,
+            f2: 12345,
+            f3: 67890,
+            f4: 111,
+            f5: 99999,
+            f6: 500,
+            f7: 600,
+            f8: 7,
+            f9: 213,
+        };
+        for &tag in &[0u64, 5, 10, 11, 42, 999_999] {
+            assert_eq!(
+                unsafe { oc.call(&cfg, tag) },
+                unsafe { pc.call(&cfg, tag) },
+                "tag={tag}"
+            );
+        }
+
+        // 5-target native lowering check.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let s = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: true,
+                    outline_islands: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                s.outlined_native_islands >= 1 && s.inlined_vm_callees >= 1,
+                "triple={triple_str}"
+            );
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn upgrade4_multiblock_predicated_superdag_collapses_elseif_chain_and_triangle_branchlessly() {
+        let context = Context::create();
+        // 4-branch cascading if / else-if / else-if / else (7 blocks!) followed
+        // by an asymmetric triangle guard (`if (r & 1) { r = r ^ 0x55aa; }`):
+        // ALL 9 blocks must collapse into ONE branchless 2-share masked SuperDag!
+        let ir = r#"
+define i64 @classify_policy_chain(i64 noundef %x, i64 noundef %y) {
+entry:
+  %c1 = icmp ult i64 %x, 10
+  br i1 %c1, label %arm1, label %chk2
+arm1:
+  %v1 = mul i64 %x, 3
+  %r1 = add i64 %v1, %y
+  br label %merge
+chk2:
+  %c2 = icmp ult i64 %x, 50
+  br i1 %c2, label %arm2, label %chk3
+arm2:
+  %v2 = xor i64 %x, %y
+  %r2 = add i64 %v2, 101
+  br label %merge
+chk3:
+  %c3 = icmp ult i64 %x, 200
+  br i1 %c3, label %arm3, label %arm4
+arm3:
+  %v3 = sub i64 %x, %y
+  %r3 = xor i64 %v3, 777
+  br label %merge
+arm4:
+  %v4 = add i64 %x, %y
+  %r4 = mul i64 %v4, 5
+  br label %merge
+merge:
+  %m = phi i64 [ %r1, %arm1 ], [ %r2, %arm2 ], [ %r3, %arm3 ], [ %r4, %arm4 ]
+  %odd_bit = and i64 %m, 1
+  %is_odd = icmp ne i64 %odd_bit, 0
+  br i1 %is_odd, label %tri_arm, label %exit
+tri_arm:
+  %tweaked = xor i64 %m, 21930
+  %tweaked2 = add i64 %tweaked, 13
+  br label %exit
+exit:
+  %fin = phi i64 [ %tweaked2, %tri_arm ], [ %m, %merge ]
+  ret i64 %fin
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(stats.functions, 1, "stats={stats:?}");
+        assert!(
+            stats.predicated_superdag_merges >= 4,
+            "expected all 4 multi-block merges (3 else-if + 1 triangle): {stats:?}"
+        );
+        // Zero conditional VM branch records remain — entire 9-block policy collapsed!
+        assert!(
+            stats.bytecode_records <= 4,
+            "expected entire 9-block chain collapsed into <=4 branchless SuperDag records: {stats:?}"
+        );
+        assert!(
+            stats.superinstructions >= 1,
+            "expected branchless predicated SuperDag fusion: {stats:?}"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Default)
+            .unwrap();
+        let oc = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("classify_policy_chain")
+                .unwrap()
+        };
+        let pc = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("classify_policy_chain")
+                .unwrap()
+        };
+        for &(x, y) in &[
+            (0u64, 0u64),
+            (5, 7),
+            (9, 2),
+            (10, 3),
+            (49, 100),
+            (50, 17),
+            (199, 55),
+            (200, 9),
+            (9999, 1234),
+            (u64::MAX, 42),
+        ] {
+            assert_eq!(
+                unsafe { oc.call(x, y) },
+                unsafe { pc.call(x, y) },
+                "x={x} y={y}"
+            );
+        }
+
+        // 5-target native lowering check.
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let s = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert!(s.predicated_superdag_merges >= 4, "triple={triple_str}");
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
     }
 }
