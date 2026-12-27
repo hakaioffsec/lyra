@@ -19978,8 +19978,17 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   Engine->removeFnAttr("lyra.vm.shared_engine_pre");
   Engine->addFnAttr("lyra.vm.shared_engine");
 
-  // 6. Commit atomically: replace externally reachable cluster entries with
-  //    thin masked entry stubs and completely erase internal VM callees!
+  // 6. Commit atomically in two passes: FIRST drop all references and erase
+  //    old basic blocks across every cluster member so internal VM callees
+  //    have zero remaining live uses before erasing them (preventing Use-list
+  //    UAF when callers appear later in `Cluster`), THEN erase internal callees
+  //    and emit thin masked entry stubs for externally reachable entries.
+  for (Function *F : Cluster) {
+    for (BasicBlock &BB : *F)
+      BB.dropAllReferences();
+    while (!F->empty())
+      F->begin()->eraseFromParent();
+  }
   uint64_t DeletedInternal = 0;
   for (size_t I = 0; I != Cluster.size(); ++I) {
     Function *F = Cluster[I];
@@ -19989,11 +19998,6 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
       ++DeletedInternal;
       continue;
     }
-    // Replace F's body with thin non-inlined entry stub into Engine.
-    for (BasicBlock &BB : *F)
-      BB.dropAllReferences();
-    while (!F->empty())
-      F->begin()->eraseFromParent();
 
     BasicBlock *StubBB = BasicBlock::Create(C, "vm.stub.entry", F);
     IRBuilder<> SB(StubBB);
