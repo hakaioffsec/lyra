@@ -6239,6 +6239,9 @@ struct Plan {
         Records[E.RecordIndex].Words[E.Word] = BlockPC.lookup(E.To);
         continue;
       }
+      CurrentMember = (IsSharedEngine && !MemberBcKeys.empty())
+                          ? readBlockMember(*E.From)
+                          : -1;
       if (EnableOpaqueDispatch) {
         CurrentLoopDepth = static_cast<uint8_t>(std::min(
             {BlockLoopDepth.lookup(E.From), BlockLoopDepth.lookup(E.To), 15u}));

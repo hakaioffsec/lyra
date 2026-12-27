@@ -1899,19 +1899,58 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // 7. Function merging (per-layer so distinct tiers never cross-merge).
-    run_per_layer(
-        obfuscator,
-        &mut layers,
-        &order,
-        /*adopt_new=*/ true,
-        /*skip_vm=*/ true,
-        |p| p.function_merge,
-        |obf, p, _, _, _| {
-            obf.apply_function_merge(p.function_merge_heterogeneous)
-                .context("Selective function merging failed")
-        },
-    )?;
+    // 7. Function merging: group layers sharing `function_merge_heterogeneous`
+    //    so cross-layer callers (e.g. base layer calling `#[lyra::vm]` entry
+    //    stubs) remain eligible while standalone non-stub `lyra.vm` bodies stay
+    //    excluded inside `function_merge`.
+    {
+        let mut groups: Vec<(bool, Vec<usize>)> = Vec::new();
+        for &idx in &order {
+            if layers[idx].0.function_merge {
+                let key = layers[idx].0.function_merge_heterogeneous;
+                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                    indices.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
+        }
+        for (heterogeneous, indices) in groups {
+            let before_live = live_defined_functions(&obfuscator.module);
+            let mut active = HashSet::new();
+            for &idx in &indices {
+                for &fn_ref in &layers[idx].1 {
+                    if before_live.contains(&fn_ref) {
+                        active.insert(fn_ref);
+                    }
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let guard = unsafe {
+                crate::selection::SelectionGuard::apply_selected(&obfuscator.module, &active)
+            };
+            obfuscator
+                .apply_function_merge(heterogeneous)
+                .context("Selective function merging failed")?;
+            drop(guard);
+            let after_live = live_defined_functions(&obfuscator.module);
+            for &idx in &indices {
+                layers[idx].1.retain(|fn_ref| after_live.contains(fn_ref));
+            }
+            let owner_idx = indices[0];
+            for function in obfuscator.module.get_functions() {
+                if function.count_basic_blocks() == 0 {
+                    continue;
+                }
+                let new_ref = function.as_value_ref();
+                if !before_live.contains(&new_ref) && !is_internal_synthesized(&function) {
+                    layers[owner_idx].1.insert(new_ref);
+                }
+            }
+        }
+    }
 
     // 8. Argument/return encoding (re-adopt functions replaced by --arg-pack
     //    into their owning layer so downstream passes and --opaque-symbols still
