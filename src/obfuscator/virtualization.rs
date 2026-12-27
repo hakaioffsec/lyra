@@ -18495,18 +18495,18 @@ sw_done:
 define internal fastcc zeroext i1 @rule_b(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
 entry:
   %h = call fastcc i32 @rule_helper(i32 noundef %x, i32 noundef %y)
+  %is_zero = icmp eq i32 %y, 0
+  br i1 %is_zero, label %join, label %mid
+mid:
   %odd = and i32 %z, 1
   %is_odd = icmp ne i32 %odd, 0
-  br i1 %is_odd, label %then, label %else
-then:
-  %t1 = add i32 %h, %z
-  br label %join
-else:
-  %e1 = xor i32 %h, %z
+  br i1 %is_odd, label %join, label %arm
+arm:
+  %a1 = add i32 %h, %z
+  %aok = icmp ugt i32 %a1, 50
   br label %join
 join:
-  %val = phi i32 [ %t1, %then ], [ %e1, %else ]
-  %ok = icmp ugt i32 %val, 50
+  %ok = phi i1 [ true, %entry ], [ false, %mid ], [ %aok, %arm ]
   ret i1 %ok
 }
 

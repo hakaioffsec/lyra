@@ -17545,6 +17545,14 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
           MsvcNonEntry.contains(M.MergeBB))
         continue;
       auto *CondBr = cast<CondBrInst>(BB.getTerminator());
+      MDNode *BaseMemberMD = CondBr->getMetadata("lyra.vm.member");
+      auto SameMember = [&](const BasicBlock *Other) -> bool {
+        const Instruction *T = Other ? Other->getTerminator() : nullptr;
+        return (T ? T->getMetadata("lyra.vm.member") : nullptr) == BaseMemberMD;
+      };
+      if (!SameMember(M.ThenBB) || (M.ElseBB && !SameMember(M.ElseBB)) ||
+          (M.MergePreds == 2 && !SameMember(M.MergeBB)))
+        continue;
       Value *Cond = CondBr->getCondition();
       auto SpliceArm = [&](BasicBlock *Arm) {
         for (Instruction &I : *Arm) {
@@ -17604,7 +17612,9 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
           M.ElseBB->eraseFromParent();
         M.MergeBB->eraseFromParent();
       } else {
-        IB.CreateBr(M.MergeBB);
+        auto *NewBr = IB.CreateBr(M.MergeBB);
+        if (BaseMemberMD)
+          NewBr->setMetadata("lyra.vm.member", BaseMemberMD);
         CondBr->eraseFromParent();
         M.ThenBB->eraseFromParent();
         if (M.ElseBB)
