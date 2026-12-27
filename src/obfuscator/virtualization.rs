@@ -17898,6 +17898,16 @@ entry:
         let mut obf = parse(&context, &ir);
         util::set_native_test_target(&obf);
 
+        // Pass all 16 rule functions in `forced_vm` (mirroring #[lyra::vm] on
+        // tideway::rules) to verify ForceVmGuard never dereferences erased
+        // internal VM callees on Drop.
+        let forced_vm: HashSet<LLVMValueRef> = obf
+            .get_functions()
+            .filter(|f| f.get_name().to_string_lossy().starts_with("rule_"))
+            .map(|f| f.as_value_ref())
+            .collect();
+        assert_eq!(forced_vm.len(), 16);
+
         let stats = transform_with_config(
             &mut obf,
             &mut StdRng::seed_from_u64(42),
@@ -17917,7 +17927,7 @@ entry:
                 stack_bytecode: true,
                 max_functions: 16,
             },
-            &HashSet::new(),
+            &forced_vm,
             None,
         )
         .unwrap();
