@@ -18956,4 +18956,90 @@ join:
             });
         }
     }
+
+    #[test]
+    fn caller_boundary_entanglement_marks_synthetic_ctx_constants_so_constant_blind_protects_user_literals(
+    ) {
+        let context = Context::create();
+        let ir = r#"
+define internal i32 @vm_leaf(i32 noundef %x, i32 noundef %k) noinline "lyra.vm.force" {
+entry:
+  %a = xor i32 %x, 123456789
+  %b = mul i32 %k, 987654321
+  %c = add i32 %a, %b
+  %d = xor i32 %c, %k
+  ret i32 %d
+}
+
+define i32 @caller_with_secret(i32 noundef %a, i32 noundef %b) noinline "lyra.no_vm" {
+entry:
+  %s0 = xor i32 %a, 1992598505
+  %s1 = xor i32 %b, -1251805129
+  %r0 = call i32 @vm_leaf(i32 %s0, i32 %s1)
+  %r1 = call i32 @vm_leaf(i32 %r0, i32 %s0)
+  %r2 = call i32 @vm_leaf(i32 %r1, i32 %s1)
+  %r3 = call i32 @vm_leaf(i32 %r2, i32 %r0)
+  %r4 = call i32 @vm_leaf(i32 %r3, i32 %r1)
+  ret i32 %r4
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: false,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+
+        crate::obfuscator::constant_blinding::apply(&context, &mut obf).unwrap();
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            !ir_out.contains("1992598505") && !ir_out.contains("-1251805129"),
+            "user crypto constants must be blinded instead of starved by synthetic ctx.* constants:\n{ir_out}"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let of = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("caller_with_secret")
+                .unwrap()
+        };
+        let pf = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32) -> u32>("caller_with_secret")
+                .unwrap()
+        };
+        for &(a, b) in &[(0u32, 0u32), (1, 2), (0xdead_beef, 0x1234_5678)] {
+            assert_eq!(unsafe { of.call(a, b) }, unsafe { pf.call(a, b) });
+        }
+    }
 }
