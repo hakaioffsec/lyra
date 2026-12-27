@@ -449,22 +449,31 @@ fn apply_directive(
 /// Temporarily attaches `"lyra.vm.force"` to explicitly forced-VM functions
 /// during virtualization or read-only inspection, stripping it unconditionally
 /// on drop so internal attributes never leak into transformed IR.
-pub(crate) struct ForceVmGuard<'ctx> {
-    functions: Vec<FunctionValue<'ctx>>,
+///
+/// Tracks `LLVMModuleRef` + `HashSet<LLVMValueRef>` and walks live module
+/// functions on drop so erasing internal VM callees during `--vm-shared-engine`
+/// never dereferences a freed `Function` pointer.
+pub(crate) struct ForceVmGuard {
+    module: llvm_sys::prelude::LLVMModuleRef,
+    added: HashSet<LLVMValueRef>,
 }
 
-impl<'ctx> ForceVmGuard<'ctx> {
-    pub(crate) fn apply(module: &Module<'ctx>, forced: &HashSet<LLVMValueRef>) -> Self {
+impl ForceVmGuard {
+    pub(crate) fn apply<'ctx>(module: &Module<'ctx>, forced: &HashSet<LLVMValueRef>) -> Self {
         let context = module.get_context();
-        let mut functions = Vec::new();
+        let mut added = HashSet::new();
         if forced.is_empty() {
-            return Self { functions };
+            return Self {
+                module: module.as_mut_ptr(),
+                added,
+            };
         }
         for function in module.get_functions() {
             if function.count_basic_blocks() == 0 {
                 continue;
             }
-            if forced.contains(&function.as_value_ref())
+            let fn_ref = function.as_value_ref();
+            if forced.contains(&fn_ref)
                 && function
                     .get_string_attribute(AttributeLoc::Function, FORCE_VM_ATTR)
                     .is_none()
@@ -473,17 +482,31 @@ impl<'ctx> ForceVmGuard<'ctx> {
                     AttributeLoc::Function,
                     context.create_string_attribute(FORCE_VM_ATTR, ""),
                 );
-                functions.push(function);
+                added.insert(fn_ref);
             }
         }
-        Self { functions }
+        Self {
+            module: module.as_mut_ptr(),
+            added,
+        }
     }
 }
 
-impl Drop for ForceVmGuard<'_> {
+impl Drop for ForceVmGuard {
     fn drop(&mut self) {
-        for function in &self.functions {
-            function.remove_string_attribute(AttributeLoc::Function, FORCE_VM_ATTR);
+        if self.added.is_empty() || self.module.is_null() {
+            return;
+        }
+        unsafe {
+            let mut cur = llvm_sys::core::LLVMGetFirstFunction(self.module);
+            while !cur.is_null() {
+                if self.added.contains(&cur) {
+                    if let Some(f) = FunctionValue::new(cur) {
+                        f.remove_string_attribute(AttributeLoc::Function, FORCE_VM_ATTR);
+                    }
+                }
+                cur = llvm_sys::core::LLVMGetNextFunction(cur);
+            }
         }
     }
 }

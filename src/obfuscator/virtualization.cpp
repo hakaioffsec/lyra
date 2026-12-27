@@ -3,6 +3,7 @@
 
 #include "llvm-c/Core.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -2382,7 +2383,7 @@ struct Plan {
   }
   Register allocate(Type *T) {
     const unsigned Limit = IsSharedEngine
-                               ? 1024u
+                               ? 2048u
                                : (EnableOpaqueDispatch ? MaxPreColorRegisters
                                                        : MaxRegisters);
     if (Slots == Limit) {
@@ -2569,25 +2570,18 @@ struct Plan {
   void compactRegisters() {
     if (!EnableOpaqueDispatch || Records.empty() || Pools.empty())
       return;
-    struct BitSet512 {
-      std::array<uint64_t, 8> W{{0, 0, 0, 0, 0, 0, 0, 0}};
-      bool test(unsigned Bit) const {
-        return ((W[Bit >> 6] >> (Bit & 63)) & 1u) != 0;
+    struct DynBitSet {
+      BitVector V;
+      explicit DynBitSet(unsigned Bits = 0) : V(Bits, false) {}
+      bool test(unsigned Bit) const { return Bit < V.size() && V.test(Bit); }
+      void set(unsigned Bit) { V.set(Bit); }
+      void clear(unsigned Bit) { V.reset(Bit); }
+      bool orWith(const DynBitSet &Other) {
+        BitVector Prev = V;
+        V |= Other.V;
+        return V != Prev;
       }
-      void set(unsigned Bit) { W[Bit >> 6] |= (UINT64_C(1) << (Bit & 63)); }
-      void clear(unsigned Bit) { W[Bit >> 6] &= ~(UINT64_C(1) << (Bit & 63)); }
-      bool orWith(const BitSet512 &Other) {
-        bool Changed = false;
-        for (unsigned I = 0; I != 8; ++I) {
-          uint64_t Next = W[I] | Other.W[I];
-          if (Next != W[I]) {
-            W[I] = Next;
-            Changed = true;
-          }
-        }
-        return Changed;
-      }
-      bool operator!=(const BitSet512 &Other) const { return W != Other.W; }
+      bool operator!=(const DynBitSet &Other) const { return V != Other.V; }
     };
     auto PoolOf = [&](Type *Ty) -> unsigned {
       unsigned N = 0;
@@ -2901,8 +2895,8 @@ struct Plan {
       if (N <= 1)
         continue;
 
-      BitSet512 IsConst{};
-      BitSet512 IsPinned{};
+      DynBitSet IsConst(N);
+      DynBitSet IsPinned(N);
       for (Constant *K : Constants) {
         Register Reg = Registers.lookup(K);
         if (Reg.Pool == PoolIdx) {
@@ -2934,29 +2928,29 @@ struct Plan {
           IsPinned.set(Reg.Index);
       }
 
-      std::vector<BitSet512> LiveIn(NumRecs);
-      std::vector<BitSet512> LiveOut(NumRecs);
+      std::vector<DynBitSet> LiveIn(NumRecs, DynBitSet(N));
+      std::vector<DynBitSet> LiveOut(NumRecs, DynBitSet(N));
       bool Changed = true;
       while (Changed) {
         Changed = false;
         for (size_t RI = NumRecs; RI != 0; --RI) {
           size_t RIdx = RI - 1;
-          BitSet512 OutSet{};
-          BitSet512 InSet{};
+          DynBitSet OutSet(N);
+          DynBitSet InSet(N);
           const Handler &H = Handlers[Records[RIdx].HandlerIndex];
           if (H.K == Kind::Invoke) {
             const auto *Inv = cast<InvokeInst>(H.Source);
             const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
             InvokeLayout L =
                 computeInvokeLayout(*Inv, LP, EnableOpaqueDispatch);
-            BitSet512 NormalOut = LiveIn[Succs[RIdx][0]];
+            DynBitSet NormalOut = LiveIn[Succs[RIdx][0]];
             OutSet.orWith(NormalOut);
             for (unsigned K = 0; K != L.RetCount; ++K)
               if (PoolOf(L.RetTypes[K]) == PoolIdx)
                 NormalOut.clear(Records[RIdx].Words[L.RetStart + K]);
             InSet = NormalOut;
             if (LP && Succs[RIdx].size() > 1) {
-              BitSet512 UnwindOut = LiveIn[Succs[RIdx][1]];
+              DynBitSet UnwindOut = LiveIn[Succs[RIdx][1]];
               OutSet.orWith(UnwindOut);
               for (unsigned K = 0; K != L.LpCount; ++K)
                 if (PoolOf(L.LpTypes[K]) == PoolIdx)
@@ -2974,7 +2968,7 @@ struct Plan {
                       if (!CR)
                         continue;
                       const BasicBlock *DestBB = CR->getSuccessor();
-                      BitSet512 CatchOut = LiveIn[BlockPC.lookup(DestBB)];
+                      DynBitSet CatchOut = LiveIn[BlockPC.lookup(DestBB)];
                       OutSet.orWith(CatchOut);
                       for (const BasicBlock *RB : Region) {
                         for (const Instruction &CI : *RB) {
@@ -3016,7 +3010,7 @@ struct Plan {
         }
       }
 
-      std::vector<BitSet512> Interfere(N);
+      std::vector<DynBitSet> Interfere(N, DynBitSet(N));
       auto AddEdge = [&](unsigned A, unsigned B) {
         if (A != B) {
           Interfere[A].set(B);
@@ -3144,7 +3138,7 @@ struct Plan {
       for (unsigned S = 0; S != N; ++S) {
         if (FindRep(S) != S || Color[S] >= 0)
           continue;
-        BitSet512 UsedColors{};
+        DynBitSet UsedColors(N);
         for (unsigned V = 0; V != N; ++V) {
           unsigned RV = FindRep(V);
           if (Interfere[S].test(RV) && Color[RV] >= 0)
@@ -8164,7 +8158,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           ? (static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u)
           : 0u;
   const bool UseStackBytecode =
-      P.EnableStackBytecode && P.EnableKeyedBytecode && PhysNumRecords <= 256u;
+      P.EnableStackBytecode && P.EnableKeyedBytecode &&
+      PhysNumRecords <= (P.IsSharedEngine ? 512u : 256u);
   Out.UseRelHandlerTable = UseRelHandlerTable;
   Out.RelOffBias = RelOffBias;
   Out.RelHandlerTables = UseRelHandlerTable ? 1u : 0u;
@@ -8413,7 +8408,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       TagMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (TagMul64 == 1)
         TagMul64 = 0xbf58476d1ce4e5b9ULL;
-      TagCheckPhase = 5u + (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 15u);
+      TagCheckPhase = (P.IsSharedEngine ? 64u : 5u) +
+                      (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 15u);
       for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx)
         TagPoolSalts[PoolIdx] = nextRandom(OpaqueSeed) | UINT64_C(1);
     }
@@ -9679,8 +9675,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // per pool, invoked every 16 dispatches inside vm.dispatch so any mid-
   // execution forgery of either Storage or NonceStorage (or slot swapping)
   // corrupts dispatch.
-  auto EmitTagDelta = [&](bool Compact = true,
-                          bool ForceInline = false) -> Value * {
+  auto EmitTagDelta = [&](bool Compact = true, bool ForceInline = false,
+                          bool AlwaysFull = false) -> Value * {
+    BasicBlock *SkipFromBB = nullptr;
+    BasicBlock *DoneJoinBB = nullptr;
+    if (P.IsSharedEngine && !AlwaysFull && RegSaltVal) {
+      SkipFromBB = B.GetInsertBlock();
+      BasicBlock *FullBB = BasicBlock::Create(C, "vm.tag.full", &T);
+      DoneJoinBB = BasicBlock::Create(C, "vm.tag.sdone", &T);
+      Value *Sample =
+          B.CreateAnd(RegSaltVal, ConstantInt::get(I64, 31), "vm.tag.samp");
+      Value *DoFull =
+          B.CreateICmpEQ(Sample, ConstantInt::get(I64, 0), "vm.tag.sgo");
+      B.CreateCondBr(DoFull, FullBB, DoneJoinBB);
+      B.SetInsertPoint(FullBB);
+    }
     Value *Acc = ConstantInt::get(I64, 0);
     bool UseTagHelper =
         !ForceInline && EmittedInlineTag && ReadCtxInitAnchor != nullptr;
@@ -9805,9 +9814,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       EmittedInlineTag = true;
     Value *Diff = B.CreateSub(Acc, CurTagVal, "vm.tag.diff");
     Value *Prod = B.CreateMul(Diff, TagMulVal, "vm.tag.av");
-    return B.CreateXor(
+    Value *Delta = B.CreateXor(
         Prod, B.CreateLShr(Prod, ConstantInt::get(I64, 23), "vm.tag.sh"),
         "vm.tag.delta");
+    if (DoneJoinBB) {
+      BasicBlock *FullEndBB = B.GetInsertBlock();
+      B.CreateBr(DoneJoinBB);
+      B.SetInsertPoint(DoneJoinBB);
+      PHINode *DPhi = B.CreatePHI(I64, 2, "vm.tag.sphi");
+      DPhi->addIncoming(ConstantInt::get(I64, 0), SkipFromBB);
+      DPhi->addIncoming(Delta, FullEndBB);
+      return DPhi;
+    }
+    return Delta;
   };
   auto FoldDelta = [&](Value *Delta, Type *Ty) -> Value * {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
@@ -13684,7 +13703,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     SmallPtrSet<const BasicBlock *, 16> PreCheckBlocks;
     for (const BasicBlock &ExistingBB : T)
       PreCheckBlocks.insert(&ExistingBB);
-    Value *Delta = EmitTagDelta(/*Compact=*/true);
+    Value *Delta = EmitTagDelta(/*Compact=*/true, /*ForceInline=*/false,
+                                /*AlwaysFull=*/true);
     for (const BasicBlock &MaybeNewBB : T)
       if (!PreCheckBlocks.contains(&MaybeNewBB))
         DispatchOnlyBlocks.insert(&MaybeNewBB);
@@ -20805,6 +20825,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   }
   Engine->removeFnAttr("lyra.vm.shared_engine_pre");
   Engine->addFnAttr("lyra.vm.shared_engine");
+  Engine->addFnAttr("lyra.vm.shared_members", std::to_string(Cluster.size()));
 
   // 6. Commit atomically in two passes: FIRST drop all references and erase
   //    old basic blocks across every cluster member so internal VM callees
@@ -21021,14 +21042,35 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
     NewF->setVisibility(OldF->getVisibility());
     NewF->setDSOLocal(OldF->isDSOLocal());
 
-    // Copy function & existing parameter/return attributes.
+    // Copy function & existing parameter/return attributes, stripping
+    // value-range constraints (`range(...)`) from bijectively encoded scalar
+    // integer parameters and returns so LLVM never assumes plaintext ranges on
+    // CtxKey-encoded values.
     AttributeList OldAL = OldF->getAttributes();
     SmallVector<AttributeSet, 8> ParamAttrs;
-    for (unsigned P = 0; P != OldF->arg_size(); ++P)
-      ParamAttrs.push_back(OldAL.getParamAttrs(P));
-    ParamAttrs.push_back(AttributeSet::get(C, {Attribute::get(C, Attribute::NoUndef)}));
+    for (unsigned P = 0; P != OldF->arg_size(); ++P) {
+      Type *PTy = OldF->getArg(P)->getType();
+      AttributeSet AS = OldAL.getParamAttrs(P);
+      if (PTy->isIntegerTy() && cast<IntegerType>(PTy)->getBitWidth() >= 2 &&
+          AS.hasAttribute(Attribute::Range)) {
+        AttrBuilder AB(C, AS);
+        AB.removeAttribute(Attribute::Range);
+        AS = AttributeSet::get(C, AB);
+      }
+      ParamAttrs.push_back(AS);
+    }
+    ParamAttrs.push_back(
+        AttributeSet::get(C, {Attribute::get(C, Attribute::NoUndef)}));
+    AttributeSet RetAttrs = OldAL.getRetAttrs();
+    if (OldF->getReturnType()->isIntegerTy() &&
+        cast<IntegerType>(OldF->getReturnType())->getBitWidth() >= 2 &&
+        RetAttrs.hasAttribute(Attribute::Range)) {
+      AttrBuilder RAB(C, RetAttrs);
+      RAB.removeAttribute(Attribute::Range);
+      RetAttrs = AttributeSet::get(C, RAB);
+    }
     NewF->setAttributes(
-        AttributeList::get(C, OldAL.getFnAttrs(), OldAL.getRetAttrs(), ParamAttrs));
+        AttributeList::get(C, OldAL.getFnAttrs(), RetAttrs, ParamAttrs));
     NewF->addFnAttr("lyra.vm.ctx_entangled");
 
     // Splice OldF's blocks directly into NewF.

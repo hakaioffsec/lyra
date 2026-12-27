@@ -1808,19 +1808,13 @@ fn apply_layered_pipeline(
             };
             let base_max = p.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS);
             let effective_max = if is_ann_layer && !explicit_max && !layer_forced.is_empty() {
-                let already_vm = obf
-                    .module
-                    .get_functions()
-                    .filter(|f| {
-                        f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
-                            .is_some()
-                    })
-                    .count();
+                let already_vm =
+                    crate::obfuscator::virtualization::count_virtualized_functions(&obf.module);
                 (already_vm + layer_forced.len()).clamp(base_max, MAX_VM_FUNCTIONS_LIMIT)
             } else {
                 base_max
             };
-            let effective_max = if p.vm_shared_engine {
+            let effective_max = if p.vm_shared_engine && !explicit_max {
                 effective_max.max(crate::obfuscator::virtualization::MAX_SHARED_ENGINE_FUNCTIONS)
             } else {
                 effective_max
@@ -1853,6 +1847,43 @@ fn apply_layered_pipeline(
             Ok(())
         },
     )?;
+
+    // Module-level caller-entangled CtxKey boundary pass after per-layer
+    // SelectionGuards have restored temporary `lyra.no_obfuscate` marks on
+    // non-annotated callers (preserving genuine user exclusions).
+    if layers
+        .iter()
+        .any(|(cfg, _, _, _)| cfg.virtualize && cfg.vm_shared_engine)
+    {
+        let name_to_layer: std::collections::HashMap<String, usize> = layers
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, (_, fns, _, _))| {
+                obfuscator
+                    .module
+                    .get_functions()
+                    .filter(move |f| fns.contains(&f.as_value_ref()))
+                    .map(move |f| (f.get_name().to_string_lossy().into_owned(), idx))
+            })
+            .collect();
+        let (ent_fns, _) = obfuscator
+            .entangle_vm_caller_boundaries()
+            .context("VM caller-entangled CtxKey pass failed")?;
+        if ent_fns > 0 {
+            let live = live_defined_functions(&obfuscator.module);
+            for (_, fns, _, _) in &mut layers {
+                fns.retain(|r| live.contains(r));
+            }
+            for f in obfuscator.module.get_functions() {
+                if f.count_basic_blocks() == 0 {
+                    continue;
+                }
+                if let Some(&idx) = name_to_layer.get(f.get_name().to_string_lossy().as_ref()) {
+                    layers[idx].1.insert(f.as_value_ref());
+                }
+            }
+        }
+    }
 
     // 6. Function cloning (per-layer so clones stay inside their layer).
     run_per_layer(
