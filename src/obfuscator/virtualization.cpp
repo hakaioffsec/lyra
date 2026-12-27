@@ -7237,7 +7237,6 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *RawB = B.CreateLoad(
       NTy, B.CreateInBoundsGEP(NTy, NoncePtr, {NIdx}, "vm.nslot"), "vm.rm.rb");
 
-  Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
   Value *XExt = MTy == NTy ? X : B.CreateZExt(X, NTy, "vm.rm.fx");
   Value *FM = B.CreateMul(XExt, FeistelMulN, "vm.rm.fm");
   Value *H = B.CreateXor(
@@ -7256,38 +7255,69 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
           "vm.rm.xm1"),
       SlotKey, "vm.rm.xm3");
   Value *XorM = TruncTo(XM1, MTy, "vm.aff.b");
+
+  Function *FshrFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+  Function *FshlFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+  const bool CanHelperBarrier = supportedBarrierTarget(M);
+  auto HelperBarrier = [&](Value *Val, const char *BName) -> Value * {
+    if (!CanHelperBarrier)
+      return Val;
+    FunctionType *AsmTy = FunctionType::get(MTy, {MTy}, false);
+    InlineAsm *Asm = InlineAsm::get(AsmTy, "", "=r,0", false);
+    CallInst *CI = B.CreateCall(Asm, {Val}, BName);
+    CI->setDoesNotThrow();
+    CI->setOnlyReadsMemory();
+    CI->addFnAttr(Attribute::WillReturn);
+    CI->setMemoryEffects(MemoryEffects::none());
+    return CI;
+  };
+
+  // Consume `XorM` into its live-keyed transport output BEFORE computing
+  // `Unmul`/`V0`/`V` (and fold `fshl(TKey, Rot)` into `V0` prior to `fshr`
+  // for variants 0/1) so un-keyed `(V, XorM)` never coexist in CPU registers
+  // at any instruction inside `__lyra_vm_read_*`.
+  Value *Out0 = nullptr;
+  Value *Out1 = nullptr;
   Value *AddM = TruncTo(
       B.CreateMul(B.CreateAdd(BNT, XorSaltN, "vm.rm.am0"), SlotKey, "vm.rm.mm"),
       MTy, "vm.rm.addm");
-  Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
   Value *Rot = TruncTo(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy, "vm.rm.rot");
-  Function *FshrFn =
-      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-  Value *V = B.CreateCall(FshrFn, {V0, V0, Rot}, "vm.rm.rdec");
-
-  // Apply variant-specific live-keyed transport twist before returning `{R0, R1}`
-  // so `rax ^ rdx` / `rax +/- rdx` at `ret` is uniform per-invocation noise.
-  Value *Out0 = nullptr;
-  Value *Out1 = nullptr;
-  Function *FshlFn =
-      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
   if (Variant == 0) {
     Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(0, Bits));
     Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(0, Bits));
-    Value *VT = B.CreateXor(V, TKey, "vm.tk.v0");
+    Out1 = HelperBarrier(
+        B.CreateAdd(XorM, B.CreateMul(TKey, MulC, "vm.tk.m0"), "vm.tk.o1"),
+        "vm.tk.o1b");
+    Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
+    Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
+    Value *TPre = B.CreateCall(FshlFn, {TKey, TKey, Rot}, "vm.tk.pre0");
+    Value *V0T = B.CreateXor(V0, TPre, "vm.tk.v0p");
+    Value *VT = B.CreateCall(FshrFn, {V0T, V0T, Rot}, "vm.rm.rdec");
     Out0 = B.CreateCall(FshlFn, {VT, VT, RotC}, "vm.tk.o0");
-    Out1 = B.CreateAdd(XorM, B.CreateMul(TKey, MulC, "vm.tk.m0"), "vm.tk.o1");
   } else if (Variant == 1) {
     Value *RotC = ConstantInt::get(MTy, vmReadVariantRot(1, Bits));
     Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(1, Bits));
-    Out0 = B.CreateMul(B.CreateXor(V, TKey, "vm.tk.v1"), MulC, "vm.tk.o0");
     Value *BT = B.CreateAdd(XorM, TKey, "vm.tk.b1");
-    Out1 = B.CreateCall(FshlFn, {BT, BT, RotC}, "vm.tk.o1");
+    Out1 = HelperBarrier(B.CreateCall(FshlFn, {BT, BT, RotC}, "vm.tk.o1"),
+                         "vm.tk.o1b");
+    Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
+    Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
+    Value *TPre = B.CreateCall(FshlFn, {TKey, TKey, Rot}, "vm.tk.pre1");
+    Value *V0T = B.CreateXor(V0, TPre, "vm.tk.v1p");
+    Value *VT = B.CreateCall(FshrFn, {V0T, V0T, Rot}, "vm.rm.rdec");
+    Out0 = B.CreateMul(VT, MulC, "vm.tk.o0");
   } else {
     // Variant 2: swap returned slots + distinct affine/XOR twist.
     Value *MulC = ConstantInt::get(MTy, vmReadVariantMul(2, Bits));
     Value *AddC = ConstantInt::get(MTy, vmReadVariantAdd(Bits));
-    Out0 = B.CreateXor(XorM, B.CreateMul(TKey, MulC, "vm.tk.m2"), "vm.tk.o0");
+    Out0 = HelperBarrier(
+        B.CreateXor(XorM, B.CreateMul(TKey, MulC, "vm.tk.m2"), "vm.tk.o0"),
+        "vm.tk.o0b");
+    Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
+    Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
+    Value *V = B.CreateCall(FshrFn, {V0, V0, Rot}, "vm.rm.rdec");
     Out1 = B.CreateSub(B.CreateAdd(V, TKey, "vm.tk.v2"), AddC, "vm.tk.o1");
   }
 
