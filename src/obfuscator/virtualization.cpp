@@ -1899,10 +1899,11 @@ struct Pool {
 };
 enum class Kind {
   Operation, AggCall, Invoke, Resume, Copy, CopyJump, Copy2, Copy2Jump, Copy3,
-  Copy3Jump, Jump, Branch, SwitchCase, SwitchCasePf, SwitchDense, Return,
-  Unreachable, SuperBinary, SuperBranch, SuperSelect, SuperLoad, SuperStore,
-  SuperLoadImm, SuperStoreImm, SuperGepCast, SuperMemPostInc, SuperLoadBranch,
-  SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet, VLoadMaskedTable
+  Copy3Jump, Jump, BcKeyJump, Branch, SwitchCase, SwitchCasePf, SwitchDense,
+  Return, Unreachable, SuperBinary, SuperBranch, SuperSelect, SuperLoad,
+  SuperStore, SuperLoadImm, SuperStoreImm, SuperGepCast, SuperMemPostInc,
+  SuperLoadBranch, SuperLoad2Branch, SuperDag, SuperDagBranch, SuperDagRet,
+  VLoadMaskedTable
 };
 struct MaskedTableDesc {
   GlobalVariable *OrigGV = nullptr;
@@ -2151,6 +2152,9 @@ struct Plan {
   std::vector<Handler> Handlers;
   std::vector<Record> Records;
   SmallVector<uint8_t, 64> RecordDepth;
+  SmallVector<int, 64> RecordMember;
+  SmallVector<uint32_t, 16> MemberBcKeys;
+  int CurrentMember = -1;
   uint8_t CurrentLoopDepth = 0;
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
@@ -2514,6 +2518,7 @@ struct Plan {
   unsigned append(unsigned H) {
     Records.push_back({H, {}});
     RecordDepth.push_back(CurrentLoopDepth);
+    RecordMember.push_back(CurrentMember);
     return Records.size() - 1;
   }
 
@@ -2817,6 +2822,9 @@ struct Plan {
         break;
       case Kind::Jump:
         Succs[RIdx].push_back(R.Words[2]);
+        break;
+      case Kind::BcKeyJump:
+        Succs[RIdx].push_back(R.Words[3]);
         break;
       case Kind::Branch:
         AddUse(I1Ty, R.Words[2]);
@@ -3369,6 +3377,7 @@ struct Plan {
         }
         break;
       case Kind::Jump:
+      case Kind::BcKeyJump:
       case Kind::Unreachable:
         break;
       case Kind::Branch:
@@ -3554,7 +3563,11 @@ struct Plan {
         return OldToNew[Res];
       };
       std::vector<Record> Compacted;
+      SmallVector<uint8_t, 64> CompactedDepth;
+      SmallVector<int, 64> CompactedMember;
       Compacted.reserve(NewCount);
+      CompactedDepth.reserve(NewCount);
+      CompactedMember.reserve(NewCount);
       for (size_t RIdx = 0; RIdx != NumRecs; ++RIdx) {
         if (RemoveRec[RIdx])
           continue;
@@ -3588,6 +3601,9 @@ struct Plan {
         case Kind::Jump:
           R.Words[2] = MapTarget(R.Words[2]);
           break;
+        case Kind::BcKeyJump:
+          R.Words[3] = MapTarget(R.Words[3]);
+          break;
         case Kind::Branch:
           R.Words[3] = MapTarget(R.Words[3]);
           R.Words[4] = MapTarget(R.Words[4]);
@@ -3611,10 +3627,16 @@ struct Plan {
           break;
         }
         Compacted.push_back(R);
+        if (RIdx < RecordDepth.size())
+          CompactedDepth.push_back(RecordDepth[RIdx]);
+        if (RIdx < RecordMember.size())
+          CompactedMember.push_back(RecordMember[RIdx]);
       }
       for (auto &Entry : BlockPC)
         Entry.second = MapTarget(Entry.second);
       Records = std::move(Compacted);
+      RecordDepth = std::move(CompactedDepth);
+      RecordMember = std::move(CompactedMember);
     }
 
     // Prune unused Copy*/Jump handlers so unused Copy2/Copy3 handlers do not
@@ -5556,6 +5578,17 @@ struct Plan {
           ++Switches;
           SwitchCases += S->getNumCases();
         } else if (auto *C = dyn_cast<CallInst>(&I)) {
+          if (IsSharedEngine && !MemberBcKeys.empty() &&
+              C->getCalledFunction() &&
+              C->getCalledFunction()->getName() == "__lyra_vm_bckey_op" &&
+              C->arg_size() == 2 && isa<ConstantInt>(C->getArgOperand(0)) &&
+              isa<ConstantInt>(C->getArgOperand(1))) {
+            auto NextIt = std::next(I.getIterator());
+            if (NextIt == BB.end() || !isa<UncondBrInst>(&*NextIt) ||
+                !cast<UncondBrInst>(&*NextIt)->getSuccessor()->phis().empty())
+              return UnsupportedInstruction;
+            continue;
+          }
           if (unsafeCall(*C, EnableOpaqueDispatch))
             return UnsupportedInstruction;
           switch (scalarIntegerIntrinsic(*C)) {
@@ -5760,13 +5793,41 @@ struct Plan {
       return Success;
     };
 
+    auto readBlockMember = [](const BasicBlock &BB) -> int {
+      const Instruction *Term = BB.getTerminator();
+      if (!Term)
+        return -1;
+      MDNode *MD = Term->getMetadata("lyra.vm.member");
+      if (!MD || MD->getNumOperands() != 1)
+        return -1;
+      if (auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(0)))
+        if (auto *CI = dyn_cast<ConstantInt>(CM->getValue()))
+          return static_cast<int>(CI->getSExtValue());
+      return -1;
+    };
+
     for (BasicBlock &BB : F) {
       if (isMsvcNonEntry(BB))
         continue;
+      CurrentMember =
+          (IsSharedEngine && !MemberBcKeys.empty()) ? readBlockMember(BB) : -1;
       CurrentLoopDepth =
           static_cast<uint8_t>(std::min(BlockLoopDepth.lookup(&BB), 15u));
       BlockPC[&BB] = Records.size();
+      uint32_t PendingBcKeyOp = ~uint32_t{0};
+      uint32_t PendingBcKeyImm = 0;
       for (Instruction &I : BB) {
+        if (IsSharedEngine && !MemberBcKeys.empty()) {
+          if (auto *BC = dyn_cast<CallInst>(&I);
+              BC && BC->getCalledFunction() &&
+              BC->getCalledFunction()->getName() == "__lyra_vm_bckey_op") {
+            PendingBcKeyOp = static_cast<uint32_t>(
+                cast<ConstantInt>(BC->getArgOperand(0))->getZExtValue());
+            PendingBcKeyImm = static_cast<uint32_t>(
+                cast<ConstantInt>(BC->getArgOperand(1))->getZExtValue());
+            continue;
+          }
+        }
         if (isa<PHINode, AllocaInst, LandingPadInst>(I) ||
             DeadSkipped.contains(&I) ||
             (AggInfo && (AggInfo->ArgExtractSet.contains(&I) ||
@@ -5940,7 +6001,14 @@ struct Plan {
             Edges.push_back({&BB, Branch->getSuccessor(1), R, 5});
           }
         } else if (auto *B = dyn_cast<UncondBrInst>(&I)) {
-          if (EnableOpaqueDispatch && !B->getSuccessor()->phis().empty()) {
+          if (PendingBcKeyOp != ~uint32_t{0}) {
+            unsigned R = append(handler(Kind::BcKeyJump));
+            Records[R].Words[1] = PendingBcKeyOp;
+            Records[R].Words[2] = PendingBcKeyImm;
+            Edges.push_back({&BB, B->getSuccessor(), R, 3});
+            PendingBcKeyOp = ~uint32_t{0};
+            PendingBcKeyImm = 0;
+          } else if (EnableOpaqueDispatch && !B->getSuccessor()->phis().empty()) {
             uint8_t SavedDepth = CurrentLoopDepth;
             CurrentLoopDepth = static_cast<uint8_t>(std::min(
                 {BlockLoopDepth.lookup(&BB),
@@ -6447,6 +6515,10 @@ struct Plan {
         break;
       case Kind::Jump:
         if (R.Words[2] >= Records.size())
+          return false;
+        break;
+      case Kind::BcKeyJump:
+        if (R.Words[1] > 3 || R.Words[3] >= Records.size())
           return false;
         break;
       case Kind::Branch:
@@ -8755,6 +8827,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       case Kind::Jump:
         R.Words[2] = EncodeTargetPc(Log, R.Words[2]);
         break;
+      case Kind::BcKeyJump:
+        R.Words[3] = EncodeTargetPc(Log, R.Words[3]);
+        break;
       case Kind::Branch:
         R.Words[2] = PermuteSlot(I1Ty, R.Words[2]);
         R.Words[3] = EncodeTargetPc(Log, R.Words[3]);
@@ -8873,12 +8948,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       RawCodeWords.push_back(PW);
       Words.push_back(ConstantInt::get(I32, PW));
     }
+    const bool UseMemberBcKeyBuild =
+        P.IsSharedEngine && P.EnableKeyedBytecode && !P.MemberBcKeys.empty();
+    uint32_t RecMemberKey = 0u;
+    if (UseMemberBcKeyBuild) {
+      if (IsDecoy) {
+        RecMemberKey =
+            P.MemberBcKeys[nextRandom(DecoySeed) % P.MemberBcKeys.size()];
+      } else if (LogIdx < P.RecordMember.size() && P.RecordMember[LogIdx] >= 0 &&
+                 static_cast<size_t>(P.RecordMember[LogIdx]) <
+                     P.MemberBcKeys.size()) {
+        RecMemberKey = P.MemberBcKeys[P.RecordMember[LogIdx]];
+      }
+    }
     for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
       uint32_t W = RecWords[FieldIdx];
       if (P.EnableKeyedBytecode) {
         uint32_t SlotMask =
             static_cast<uint32_t>(PhysIdx * PcStride + FieldIdx * FieldStride) ^
-            BaseKey;
+            BaseKey ^ RecMemberKey;
         W ^= SlotMask;
       }
       RawCodeWords.push_back(W);
@@ -8915,7 +9003,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                            : NextEnc)));
       }
       uint32_t NextMask =
-          static_cast<uint32_t>(PhysIdx * PcStride + NextSalt) ^ BaseKey;
+          static_cast<uint32_t>(PhysIdx * PcStride + NextSalt) ^ BaseKey ^
+          RecMemberKey;
       uint32_t StoredNext = NextEnc ^ NextMask;
       RawNextWords.push_back(StoredNext);
       NextWords.push_back(ConstantInt::get(I32, StoredNext));
@@ -8987,6 +9076,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     if (UsePathEntangledVpc)
       ThPathSlot = B.CreateAlloca(I32, nullptr, "vm.th.path.slot");
+  }
+  const bool UseMemberBcKey =
+      P.IsSharedEngine && P.EnableKeyedBytecode && !P.MemberBcKeys.empty() &&
+      T.arg_size() >= 4 && T.getArg(3)->getType()->isIntegerTy(32);
+  AllocaInst *BcKeySlot = nullptr;
+  AllocaInst *BcKeyStack = nullptr;
+  AllocaInst *BcKeyDepth = nullptr;
+  Instruction *BcKeyPoolUpdateAnchor = nullptr;
+  Value *BcKeyPoolUpdateVal = nullptr;
+  if (UseMemberBcKey) {
+    BcKeySlot = B.CreateAlloca(I32, nullptr, "vm.bck.cur");
+    BcKeySlot->setAlignment(Align(4));
+    BcKeyStack =
+        B.CreateAlloca(ArrayType::get(I32, 16), nullptr, "vm.bck.stk");
+    BcKeyStack->setAlignment(Align(4));
+    BcKeyDepth = B.CreateAlloca(I32, nullptr, "vm.bck.dep");
+    BcKeyDepth->setAlignment(Align(4));
+    B.CreateStore(B.getInt32(0), BcKeySlot);
+    B.CreateStore(B.getInt32(0), BcKeyDepth);
   }
   Value *CurPathVal = nullptr;
   SmallVector<IndirectBrInst *, 40> ThreadedIBrs;
@@ -13639,6 +13747,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     DispatchPcMix32 = DispPcMix32Orig;
     DispatchCommitMask64 = DispCommitMask64Orig;
   }
+  auto EffBaseKey = [&]() -> Value * {
+    if (!UseMemberBcKey || !BaseKeyVal)
+      return BaseKeyVal;
+    Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.ld");
+    return B.CreateXor(BaseKeyVal, CurK, "vm.bck.bk");
+  };
+  auto EffOpCombined = [&]() -> Value * {
+    if (!UseMemberBcKey || !OpCombinedXorVal)
+      return OpCombinedXorVal;
+    Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.ld");
+    return B.CreateXor(OpCombinedXorVal, CurK, "vm.bck.oc");
+  };
   auto Field = [&](unsigned N) -> Value * {
     Value *Ptr = N == 0 ? DispatchRowPtr
                         : B.CreateInBoundsGEP(I32, DispatchRowPtr,
@@ -13649,7 +13769,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           N == 0 ? DispatchPcKey
                  : B.CreateAdd(DispatchPcKey, B.getInt32(N * FieldStride),
                                "vm.key.slot");
-      Value *MaskVal = B.CreateXor(Slot, BaseKeyVal, "vm.key.mask");
+      Value *MaskVal = B.CreateXor(Slot, EffBaseKey(), "vm.key.mask");
       Word = B.CreateXor(Word, MaskVal, "vm.word.dec");
     }
     return Word;
@@ -13678,7 +13798,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *KeyPc32 = DispatchPcKey ? DispatchPcKey : B.getInt32(0);
       Value *FieldIdx32 = B.getInt32(FieldIdx);
       Value *BaseK32 = (P.EnableKeyedBytecode && BaseKeyVal)
-                           ? BaseKeyVal
+                           ? EffBaseKey()
                            : ConstantInt::get(I32, 0);
       Value *SaltN = (W > 32) ? RegSaltVal : RegSalt32;
       Value *TKey = emitVmFieldTransportKey(B, W, Variant, KeyPc32, FieldIdx32,
@@ -13736,7 +13856,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                          "vm.next.ptr");
     Value *NextRaw = B.CreateLoad(I32, NextPtr, "vm.next.raw");
     Value *NextSlot = B.CreateAdd(DispatchPcKey, NextSaltVal, "vm.next.slot");
-    Value *NextMask = B.CreateXor(NextSlot, BaseKeyVal, "vm.next.mask");
+    Value *NextMask = B.CreateXor(NextSlot, EffBaseKey(), "vm.next.mask");
     return B.CreateXor(NextRaw, NextMask, "vm.next");
   };
   auto SelectPC = [&](Value *Cond, Value *TruePC, Value *FalsePC) -> Value * {
@@ -13845,7 +13965,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *OpUnx = nullptr;
     if (OpCombinedXorVal) {
       Value *MixKey =
-          MaskBarrier(B.CreateXor(OpCombinedXorVal, SaltVal, "vm.th.sm"),
+          MaskBarrier(B.CreateXor(EffOpCombined(), SaltVal, "vm.th.sm"),
                       "vm.th.smb");
       Value *RowX = B.CreateXor(RawOp, NextPcKey, "vm.th.rx");
       OpUnx = B.CreateXor(B.CreateXor(RowX, SaltVal, "vm.th.rs"), MixKey,
@@ -13854,7 +13974,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *WordDec = RawOp;
       if (P.EnableKeyedBytecode && NextPcKey)
         WordDec = B.CreateXor(
-            RawOp, B.CreateXor(NextPcKey, BaseKeyVal, "vm.th.km"), "vm.th.wd");
+            RawOp, B.CreateXor(NextPcKey, EffBaseKey(), "vm.th.km"),
+            "vm.th.wd");
       Value *MixKey =
           MaskBarrier(B.CreateXor(OpXorVal, SaltVal, "vm.th.sm"), "vm.th.smb");
       OpUnx = B.CreateXor(B.CreateXor(WordDec, SaltVal, "vm.th.rs"), MixKey,
@@ -13946,7 +14067,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           {B.getInt32(0), PhysSlot, B.getInt32(RecordBaseOffset)},
           "vm.field");
       Value *RawOp = B.CreateLoad(I32, RawOpPtr, "vm.word");
-      Value *MaskVal = B.CreateXor(PcKey, OpCombinedXorVal, "vm.op.cmask");
+      Value *MaskVal = B.CreateXor(PcKey, EffOpCombined(), "vm.op.cmask");
       OpUnx = B.CreateXor(RawOp, MaskVal, "vm.op.unx");
       if (DispatchTagMask)
         OpUnx = B.CreateXor(OpUnx, DispatchTagMask, "vm.disp.tag");
@@ -14197,6 +14318,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                        H.K == Kind::SuperLoadBranch ? "vm.super.lbr" :
                        H.K == Kind::SuperLoad2Branch ? "vm.super.l2br" :
                        H.K == Kind::SwitchDense ? "vm.sw.dense" :
+                       H.K == Kind::BcKeyJump ? "vm.bck.jmp" :
                        H.K == Kind::Invoke ? "vm.invoke" :
                        H.K == Kind::Resume ? "vm.resume" :
                        (H.K == Kind::Operation && H.DiversifyFirst)
@@ -16029,6 +16151,65 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     case Kind::Jump:
       Next = Field(2);
       break;
+    case Kind::BcKeyJump: {
+      Value *OpKind = Field(1);
+      Value *Imm = Field(2);
+      Value *TargetPC = Field(3);
+      if (UseMemberBcKey) {
+        BasicBlock *LoadBB = BasicBlock::Create(C, "vm.bck.ent", &T);
+        BasicBlock *ClrBB = BasicBlock::Create(C, "vm.bck.clr", &T);
+        BasicBlock *PushBB = BasicBlock::Create(C, "vm.bck.push", &T);
+        BasicBlock *PopBB = BasicBlock::Create(C, "vm.bck.pop", &T);
+        BasicBlock *DoneBB = BasicBlock::Create(C, "vm.bck.done", &T);
+        SwitchInst *KSw = B.CreateSwitch(OpKind, ClrBB, 4);
+        KSw->addCase(B.getInt32(0), LoadBB);
+        KSw->addCase(B.getInt32(1), ClrBB);
+        KSw->addCase(B.getInt32(2), PushBB);
+        KSw->addCase(B.getInt32(3), PopBB);
+
+        B.SetInsertPoint(LoadBB);
+        Value *EntK = T.getArg(3);
+        B.CreateBr(DoneBB);
+
+        B.SetInsertPoint(ClrBB);
+        Value *ZeroK = B.getInt32(0);
+        B.CreateBr(DoneBB);
+
+        B.SetInsertPoint(PushBB);
+        Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.cur.ld");
+        Value *Dep = B.CreateLoad(I32, BcKeyDepth, "vm.bck.dep.ld");
+        Value *Idx = B.CreateAnd(Dep, B.getInt32(15), "vm.bck.idx");
+        Value *StkPtr = B.CreateInBoundsGEP(
+            BcKeyStack->getAllocatedType(), BcKeyStack,
+            {B.getInt32(0), Idx}, "vm.bck.sp");
+        B.CreateStore(CurK, StkPtr);
+        B.CreateStore(B.CreateAdd(Dep, B.getInt32(1), "vm.bck.dn"), BcKeyDepth);
+        Value *PushK = B.CreateXor(CurK, Imm, "vm.bck.px");
+        B.CreateBr(DoneBB);
+
+        B.SetInsertPoint(PopBB);
+        Value *PDep = B.CreateLoad(I32, BcKeyDepth, "vm.bck.pdep");
+        Value *NDep = B.CreateSub(PDep, B.getInt32(1), "vm.bck.nd");
+        B.CreateStore(NDep, BcKeyDepth);
+        Value *PIdx = B.CreateAnd(NDep, B.getInt32(15), "vm.bck.pidx");
+        Value *PStkPtr = B.CreateInBoundsGEP(
+            BcKeyStack->getAllocatedType(), BcKeyStack,
+            {B.getInt32(0), PIdx}, "vm.bck.psp");
+        Value *PopK = B.CreateLoad(I32, PStkPtr, "vm.bck.popk");
+        B.CreateBr(DoneBB);
+
+        B.SetInsertPoint(DoneBB);
+        PHINode *NewKPhi = B.CreatePHI(I32, 4, "vm.bck.new");
+        NewKPhi->addIncoming(EntK, LoadBB);
+        NewKPhi->addIncoming(ZeroK, ClrBB);
+        NewKPhi->addIncoming(PushK, PushBB);
+        NewKPhi->addIncoming(PopK, PopBB);
+        BcKeyPoolUpdateAnchor = B.CreateStore(NewKPhi, BcKeySlot);
+        BcKeyPoolUpdateVal = NewKPhi;
+      }
+      Next = TargetPC;
+      break;
+    }
     case Kind::Branch: {
       Value *TruePC = Field(3);
       Value *FalsePC = Field(4);
@@ -16910,6 +17091,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                ConstantInt::get(I64, PoolCtxBytes),
                                /*IsVolatile=*/true);
       }
+      if (BcKeySlot)
+        B.CreateMemSetInline(BcKeySlot, BcKeySlot->getAlign(), B.getInt8(0),
+                             ConstantInt::get(I64, 4), /*IsVolatile=*/true);
+      if (BcKeyStack)
+        B.CreateMemSetInline(BcKeyStack, BcKeyStack->getAlign(), B.getInt8(0),
+                             ConstantInt::get(I64, 64), /*IsVolatile=*/true);
     }
     if (OutRet)
       B.CreateRet(OutRet);
@@ -17050,6 +17237,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     ThStepSlot);
     }
     B.CreateBr(Invalid);
+  }
+  if (BcKeyPoolUpdateAnchor && BcKeyPoolUpdateVal && BaseKeyVal) {
+    IRBuilder<> PUB(BcKeyPoolUpdateAnchor->getParent(),
+                    std::next(BcKeyPoolUpdateAnchor->getIterator()));
+    Value *NewBase =
+        PUB.CreateXor(BaseKeyVal, BcKeyPoolUpdateVal, "vm.bck.pnb");
+    for (AllocaInst *PC : PoolCtx) {
+      if (!PC)
+        continue;
+      Value *Slot = PUB.CreateInBoundsGEP(
+          PoolCtxTy, PC, {PUB.getInt32(0), PUB.getInt32(6)}, "vm.bck.ps");
+      PUB.CreateStore(NewBase, Slot);
+    }
   }
   for (IndirectBrInst *TIBr : ThreadedIBrs) {
     TIBr->addDestination(Invalid);
@@ -19488,18 +19688,13 @@ Reason scalarizeFlatAggregates(Function &WorkF, bool EnableOpaqueDispatch,
 }
 } // namespace
 
-extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
-                                           uint64_t Seed,
-                                           uint32_t EnableSuperinstructions,
-                                           uint32_t EnableHandlerDiversify,
-                                           uint32_t EnableKeyedBytecode,
-                                           uint32_t EnableHandlerNonlinear,
-                                           uint32_t EnableOpaqueDispatch,
-                                           uint32_t EnableThreadedDispatch,
-                                           uint32_t EnableInlineCallees,
-                                           uint32_t EnableStackBytecode,
-                                           uint32_t MaxFunctions,
-                                           VirtualizationStats *Stats) {
+static int32_t lyra_virtualize_function_impl(
+    LLVMValueRef FunctionRef, uint64_t Seed, uint32_t EnableSuperinstructions,
+    uint32_t EnableHandlerDiversify, uint32_t EnableKeyedBytecode,
+    uint32_t EnableHandlerNonlinear, uint32_t EnableOpaqueDispatch,
+    uint32_t EnableThreadedDispatch, uint32_t EnableInlineCallees,
+    uint32_t EnableStackBytecode, uint32_t MaxFunctions,
+    ArrayRef<uint32_t> MemberBcKeys, VirtualizationStats *Stats) {
   if (!Stats)
     return -1;
   *Stats = {};
@@ -19696,6 +19891,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   P.EnableThreadedDispatch = EnableThreadedDispatch != 0;
   P.EnableStackBytecode = EnableStackBytecode != 0;
   P.IsSharedEngine = IsSharedPre;
+  if (IsSharedPre && EnableKeyedBytecode != 0 && !MemberBcKeys.empty())
+    P.MemberBcKeys.assign(MemberBcKeys.begin(), MemberBcKeys.end());
   P.computeLoopBlocks();
   P.computeDeadSkipped();
   if (EnableHandlerDiversify)
@@ -19850,6 +20047,25 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->stack_bytecode_functions = C.StackBytecodeFunctions;
   Stats->masked_table_loads = P.MaskedTableLoadCount;
   return 1;
+}
+
+extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
+                                           uint64_t Seed,
+                                           uint32_t EnableSuperinstructions,
+                                           uint32_t EnableHandlerDiversify,
+                                           uint32_t EnableKeyedBytecode,
+                                           uint32_t EnableHandlerNonlinear,
+                                           uint32_t EnableOpaqueDispatch,
+                                           uint32_t EnableThreadedDispatch,
+                                           uint32_t EnableInlineCallees,
+                                           uint32_t EnableStackBytecode,
+                                           uint32_t MaxFunctions,
+                                           VirtualizationStats *Stats) {
+  return lyra_virtualize_function_impl(
+      FunctionRef, Seed, EnableSuperinstructions, EnableHandlerDiversify,
+      EnableKeyedBytecode, EnableHandlerNonlinear, EnableOpaqueDispatch,
+      EnableThreadedDispatch, EnableInlineCallees, EnableStackBytecode,
+      MaxFunctions, {}, Stats);
 }
 
 struct FunctionLoopSummary {
@@ -20702,8 +20918,23 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   // Returning an `i64` integrity tag lets `buildCandidate` route all invalid
   // dispatch/XOM checks through `SharedRetFoldBB` with ZERO `@llvm.trap()`,
   // and lets stubs silently fold any tamper delta into scalar returns.
-  FunctionType *EngineFT = FunctionType::get(I64, {I32, I64, PtrTy}, false);
-  (void)VoidTy;
+  const bool UseSharedMemberKeys = EnableKeyedBytecode != 0;
+  SmallVector<uint32_t, 16> MemberBcKeys;
+  if (UseSharedMemberKeys) {
+    MemberBcKeys.reserve(Cluster.size());
+    for (size_t I = 0; I != Cluster.size(); ++I)
+      MemberBcKeys.push_back(static_cast<uint32_t>(NextRng() | 1u));
+  }
+  Function *BcKeyMarker = nullptr;
+  if (UseSharedMemberKeys) {
+    BcKeyMarker = Function::Create(
+        FunctionType::get(VoidTy, {I32, I32}, false),
+        GlobalValue::PrivateLinkage, "__lyra_vm_bckey_op", M);
+  }
+  SmallVector<Type *, 4> EngParamTys = {I32, I64, PtrTy};
+  if (UseSharedMemberKeys)
+    EngParamTys.push_back(I32);
+  FunctionType *EngineFT = FunctionType::get(I64, EngParamTys, false);
   Function *Engine = Function::Create(EngineFT, GlobalValue::InternalLinkage, 0,
                                       EngineName, M);
   Engine->setCallingConv(CallingConv::Fast);
@@ -20713,6 +20944,8 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   Engine->addParamAttr(0, Attribute::NoUndef);
   Engine->addParamAttr(1, Attribute::NoUndef);
   Engine->addParamAttr(2, Attribute::NoUndef);
+  if (UseSharedMemberKeys)
+    Engine->addParamAttr(3, Attribute::NoUndef);
 
   Argument *TokArg = Engine->getArg(0);
   Argument *SaltArg = Engine->getArg(1);
@@ -20872,6 +21105,8 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
                                         UB.getInt32(P)}));
         }
       }
+      if (BcKeyMarker)
+        UB.CreateCall(BcKeyMarker, {UB.getInt32(0), UB.getInt32(0)});
       UB.CreateBr(FnEntryBBs[I]);
     }
   }
@@ -21061,7 +21296,19 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     Value *DepthOk = CB.CreateICmpULT(CurD, CB.getInt32(kMaxDepth - 1), "vc.dok");
     BasicBlock *PushBB = BasicBlock::Create(
         C, "vcall.push." + std::to_string(VC.SiteId), Engine);
-    CB.CreateCondBr(DepthOk, PushBB, EngInvalid);
+    MemberBlocks[VC.CallerIdx].push_back(PushBB);
+    MemberBlocks[VC.CallerIdx].push_back(ContBB);
+    BasicBlock *OvfDest = EngInvalid;
+    if (BcKeyMarker) {
+      BasicBlock *OvfBB = BasicBlock::Create(
+          C, "vcall.ovf." + std::to_string(VC.SiteId), Engine);
+      MemberBlocks[VC.CallerIdx].push_back(OvfBB);
+      IRBuilder<> OB(OvfBB);
+      OB.CreateCall(BcKeyMarker, {OB.getInt32(1), OB.getInt32(0)});
+      OB.CreateBr(EngInvalid);
+      OvfDest = OvfBB;
+    }
+    CB.CreateCondBr(DepthOk, PushBB, OvfDest);
 
     IRBuilder<> PB(PushBB);
     uint64_t SitePathKey = NextRng() | 1u;
@@ -21104,6 +21351,11 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
         MulSalt, PB.CreateLShr(MulSalt, ConstantInt::get(I64, 19)));
     PB.CreateStore(PB.CreateXor(RolSalt, ConstantInt::get(I64, SitePathKey)),
                    VsLiveSalt);
+    if (BcKeyMarker) {
+      uint32_t KeyDelta =
+          MemberBcKeys[VC.CallerIdx] ^ MemberBcKeys[VC.CalleeIdx];
+      PB.CreateCall(BcKeyMarker, {PB.getInt32(2), PB.getInt32(KeyDelta)});
+    }
     PB.CreateBr(FnEntryBBs[VC.CalleeIdx]);
 
     // In ContBB, unpack masked 2-share return directly inside VM bytecode.
@@ -21142,6 +21394,8 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
         RB.CreateStore(Mask, VsRetB);
       }
     }
+    if (BcKeyMarker)
+      RB.CreateCall(BcKeyMarker, {RB.getInt32(1), RB.getInt32(0)});
     RB.CreateBr(EngVRetDisp);
     RI->eraseFromParent();
   }
@@ -21173,8 +21427,28 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
                      ConstantInt::get(I64, RetMixKey)),
         VsLiveSalt);
     SwitchInst *RetSw = PB.CreateSwitch(SiteId, EngInvalid, VCalls.size());
-    for (const VCallSiteInfo &VC : VCalls)
-      RetSw->addCase(PB.getInt32(VC.SiteId), VC.ContBB);
+    for (const VCallSiteInfo &VC : VCalls) {
+      if (BcKeyMarker) {
+        BasicBlock *PopKeyBB = BasicBlock::Create(
+            C, "vret.keypop." + std::to_string(VC.SiteId), Engine);
+        IRBuilder<> KB(PopKeyBB);
+        KB.CreateCall(BcKeyMarker, {KB.getInt32(3), KB.getInt32(0)});
+        KB.CreateBr(VC.ContBB);
+        RetSw->addCase(PB.getInt32(VC.SiteId), PopKeyBB);
+      } else {
+        RetSw->addCase(PB.getInt32(VC.SiteId), VC.ContBB);
+      }
+    }
+  }
+  if (UseSharedMemberKeys) {
+    for (size_t I = 0; I != Cluster.size(); ++I) {
+      MDNode *MemberMD = MDNode::get(
+          C, {ConstantAsMetadata::get(
+                 ConstantInt::get(I32, static_cast<uint32_t>(I)))});
+      for (BasicBlock *MBB : MemberBlocks[I])
+        if (Instruction *Term = MBB->getTerminator())
+          Term->setMetadata("lyra.vm.member", MemberMD);
+    }
   }
 
   if (verifyFunction(*Engine, &errs())) {
@@ -21222,12 +21496,16 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     Engine->addFnAttr("lyra.pf.hot_callee");
 
   VirtualizationStats EngStats{};
-  int32_t VmRc = lyra_virtualize_function(
+  int32_t VmRc = lyra_virtualize_function_impl(
       wrap(Engine), Seed ^ UINT64_C(0x454e47494e45564d), EnableSuperinstructions,
       EnableHandlerDiversify, EnableKeyedBytecode, EnableHandlerNonlinear,
       EnableOpaqueDispatch, EnableThreadedDispatch, /*EnableInlineCallees=*/1,
-      EnableStackBytecode, /*MaxFunctions=*/16, &EngStats);
+      EnableStackBytecode, /*MaxFunctions=*/16, MemberBcKeys, &EngStats);
   Engine->removeFnAttr("lyra.pf.hot_callee");
+  if (BcKeyMarker) {
+    BcKeyMarker->removeDeadConstantUsers();
+    BcKeyMarker->eraseFromParent();
+  }
   if (VmRc != 1) {
     Engine->removeDeadConstantUsers();
     Engine->eraseFromParent();
@@ -21252,6 +21530,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   // every thin entry stub enters `Engine` from ONE identical return address
   // (`[rsp]` at `Engine` entry no longer separates individual source rules).
   const uint32_t HopTokXor = static_cast<uint32_t>(NextRng() | 1u);
+  const uint32_t HopKeyXor = static_cast<uint32_t>(NextRng() | 1u);
   const uint64_t HopTagXor = NextRng() | UINT64_C(1);
   char HopNameBuf[48];
   std::snprintf(HopNameBuf, sizeof(HopNameBuf), "__rt_hop_%08x",
@@ -21269,8 +21548,12 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     IRBuilder<> HB(HBB);
     Value *DecTok =
         HB.CreateXor(HopGate->getArg(0), HB.getInt32(HopTokXor), "hop.tok");
-    CallInst *EC =
-        HB.CreateCall(Engine, {DecTok, HopGate->getArg(1), HopGate->getArg(2)});
+    SmallVector<Value *, 4> HopArgs = {DecTok, HopGate->getArg(1),
+                                       HopGate->getArg(2)};
+    if (UseSharedMemberKeys)
+      HopArgs.push_back(
+          HB.CreateXor(HopGate->getArg(3), HB.getInt32(HopKeyXor), "hop.bck"));
+    CallInst *EC = HB.CreateCall(Engine, HopArgs);
     EC->setCallingConv(CallingConv::Fast);
     EC->setTailCallKind(CallInst::TCK_NoTail);
     Value *HopRet = HB.CreateXor(EC, ConstantInt::get(I64, HopTagXor), "hop.t");
@@ -21330,7 +21613,13 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     Value *TokVal = emitSharedScalarBarrier(
         SB, SB.getInt32(EncodeTok(static_cast<uint32_t>(I)) ^ HopTokXor),
         CanBarrier, "vs.tok");
-    CallInst *EngCall = SB.CreateCall(HopGate, {TokVal, StubSalt, IoFrame});
+    SmallVector<Value *, 4> StubCallArgs = {TokVal, StubSalt, IoFrame};
+    if (UseSharedMemberKeys) {
+      Value *BcKeyVal = emitSharedScalarBarrier(
+          SB, SB.getInt32(MemberBcKeys[I] ^ HopKeyXor), CanBarrier, "vs.bck");
+      StubCallArgs.push_back(BcKeyVal);
+    }
+    CallInst *EngCall = SB.CreateCall(HopGate, StubCallArgs);
     EngCall->setCallingConv(CallingConv::Fast);
 
     Type *RTy = F->getReturnType();
@@ -21588,10 +21877,18 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
                 Cal &&
                 (Cal->hasFnAttribute("lyra.vm.shared_engine") ||
                  Cal->hasFnAttribute("lyra.vm.shared_engine_gate")) &&
-                CI->arg_size() == 3) {
+                CI->arg_size() >= 3) {
               IRBuilder<> EB2(CI);
               Value *OrigSalt = CI->getArgOperand(1);
               CI->setArgOperand(1, EB2.CreateXor(OrigSalt, DeltaMix, "ctx.es"));
+              if (CI->arg_size() >= 4 &&
+                  CI->getArgOperand(3)->getType()->isIntegerTy(32)) {
+                Value *OrigBcK = CI->getArgOperand(3);
+                Value *Delta32 = EB2.CreateTrunc(
+                    DeltaMix, Type::getInt32Ty(C), "ctx.bck.d");
+                CI->setArgOperand(
+                    3, EB2.CreateXor(OrigBcK, Delta32, "ctx.bck.x"));
+              }
             }
           }
         }

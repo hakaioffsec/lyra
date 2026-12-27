@@ -1583,9 +1583,11 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
 
     if (!collectBool(Root, WantTrue, 0) || Checks.empty() || Loads.empty())
       return false;
-    // Leave single scalar i32/i64/i128 constant compares for the scalar
-    // `__lyra_pf_check` pass; fold vector or multi-load byte-slice checks here.
-    if (Loads.size() == 1 && !isa<VectorType>(Loads[0]->getType()))
+    // Leave single scalar i32/i64 constant compares for the scalar
+    // `__lyra_pf_check` pass; fold vector, multi-load, and `-O2`-folded
+    // 16-byte `load i128` byte-slice checks here.
+    if (Loads.size() == 1 && !isa<VectorType>(Loads[0]->getType()) &&
+        !Loads[0]->getType()->isIntegerTy(128))
       return false;
 
     // Require a single common base pointer and contiguous offsets [0, N) with

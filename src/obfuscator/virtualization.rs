@@ -18442,4 +18442,192 @@ entry:
             );
         }
     }
+
+    #[test]
+    fn per_member_caller_keyed_shared_vm_i128_memeq_pf_and_entangled_6arg_stub_merge_execute_exactly(
+    ) {
+        let context = Context::create();
+        // Exercises all three Round-4 hardening upgrades in one native MCJIT oracle:
+        // 1) Shared VM engine with internal VCalls (`rule_a` -> `rule_helper`, `rule_b` -> `rule_helper`)
+        //    under per-member caller-keyed bytecode (`Kind::BcKeyJump` push/pop + 4-arg `__rt_disp_*`).
+        // 2) 6-arg + narrow-int entangled `lyra.vm.entry_stub` wrappers collapsing into 1 merged dispatcher.
+        // 3) `-O2`-folded 16-byte `load i128` + `icmp ne i128` receiving an RSA-512 `@__lyra_pf_memeq`
+        //    point function (raw 128-bit secret completely removed).
+        let ir = r#"
+define internal fastcc i32 @rule_helper(i32 noundef %x, i32 noundef %y) noinline "lyra.vm.force" {
+entry:
+  %a = mul i32 %x, 11
+  %b = xor i32 %a, %y
+  %c = urem i32 %b, 97
+  %d = add i32 %c, %y
+  ret i32 %d
+}
+
+define internal fastcc i32 @rule_a(i32 noundef %a, i32 noundef %b, i32 noundef %c, i32 noundef %d, i32 noundef %e, i32 noundef %f) noinline "lyra.vm.force" {
+entry:
+  %s1 = add i32 %a, %b
+  %s2 = xor i32 %c, %d
+  %h = call fastcc i32 @rule_helper(i32 noundef %s1, i32 noundef %s2)
+  %t = add i32 %h, %e
+  %u = sub i32 %t, %f
+  ret i32 %u
+}
+
+define internal fastcc zeroext i1 @rule_b(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
+entry:
+  %h = call fastcc i32 @rule_helper(i32 noundef %x, i32 noundef %y)
+  %sum = add i32 %h, %z
+  %ok = icmp ugt i32 %sum, 50
+  ret i1 %ok
+}
+
+define i32 @check_secret16(ptr noundef readonly %p) noinline "lyra.no_vm" {
+entry:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 44260544431220257738599735447312484182
+  %z = zext i1 %ne to i32
+  %eq = icmp eq i32 %z, 0
+  %res = zext i1 %eq to i32
+  ret i32 %res
+}
+
+define i32 @driver_r4(i32 %a, i32 %b, i32 %c, i32 %d, i32 %e, i32 %f) "lyra.no_vm" {
+entry:
+  %r1 = call fastcc i32 @rule_a(i32 noundef %a, i32 noundef %b, i32 noundef %c, i32 noundef %d, i32 noundef %e, i32 noundef %f)
+  %r2 = call fastcc zeroext i1 @rule_b(i32 noundef %a, i32 noundef %c, i32 noundef %e)
+  %r2z = zext i1 %r2 to i32
+  %out = xor i32 %r1, %r2z
+  ret i32 %out
+}
+"#;
+
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, ir);
+        util::set_native_test_target(&obf);
+
+        // Step 1: pre-pass RSA-512 memeq point function on 16-byte `load i128`.
+        let pf_stats = crate::obfuscator::constant_blinding::apply_memeq(&mut obf).unwrap();
+        assert_eq!(
+            pf_stats.sites_transformed, 1,
+            "16-byte load i128 + icmp ne i128 must receive an RSA-512 point function"
+        );
+        let post_pf_ir = obf.print_to_string().to_string();
+        assert!(
+            !post_pf_ir.contains("44260544431220257738599735447312484182"),
+            "raw 128-bit secret constant must be eliminated by RSA-512 point function"
+        );
+
+        // Step 2: Shared VM engine (per-member caller-keyed bytecode + internal VCalls + caller boundary entanglement).
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 3,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        assert_eq!(stats.shared_engine_functions, 3);
+        assert_eq!(stats.vcall_sites, 2);
+
+        let disp_fn = obf
+            .get_functions()
+            .find(|f| f.get_name().to_string_lossy().starts_with("__rt_disp_"))
+            .expect("missing shared VM dispatcher");
+        assert_eq!(
+            disp_fn.count_params(),
+            4,
+            "shared VM engine must take 4th `%entry_bckey` argument when keyed_bytecode is enabled"
+        );
+        let disp_ir = disp_fn.print_to_string().to_string();
+        assert!(
+            disp_ir.contains("vm.bck.jmp")
+                && disp_ir.contains("vm.bck.push")
+                && disp_ir.contains("vm.bck.pop"),
+            "expected per-member BcKeyJump handler with push/pop in shared VM engine:\n{disp_ir}"
+        );
+
+        // Step 3: Entangled 6-arg + narrow-int VM entry stubs must collapse into 1 heterogeneous merged dispatcher.
+        crate::obfuscator::function_merge::apply_with_options(&context, &mut obf, true).unwrap();
+        let merged_count = obf
+            .get_functions()
+            .filter(|f| {
+                f.get_string_attribute(AttributeLoc::Function, "lyra.merge")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            merged_count, 1,
+            "6-arg entangled stub + narrow-int i1 entangled stub must collapse into 1 merged dispatcher"
+        );
+        obf.verify().unwrap();
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> u32>(
+                    "driver_r4",
+                )
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> u32>(
+                    "driver_r4",
+                )
+                .unwrap()
+        };
+        for &(a, b, c, d, e, f) in &[
+            (0u32, 0, 0, 0, 0, 0),
+            (1, 2, 3, 4, 5, 6),
+            (100, 200, 300, 400, 500, 600),
+            (u32::MAX, 42, 77777, 13, 99999, 7),
+        ] {
+            assert_eq!(
+                unsafe { od.call(a, b, c, d, e, f) },
+                unsafe { pd.call(a, b, c, d, e, f) },
+                "driver_r4 mismatch at ({a},{b},{c},{d},{e},{f})"
+            );
+        }
+
+        let oc = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(*const u8) -> u32>("check_secret16")
+                .unwrap()
+        };
+        let pc = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(*const u8) -> u32>("check_secret16")
+                .unwrap()
+        };
+        let good = b"VG-9472-KESTREL!";
+        let bad1 = b"VG-9472-KESTREL?";
+        let bad2 = b"0000000000000000";
+        assert_eq!(unsafe { oc.call(good.as_ptr()) }, 1);
+        assert_eq!(unsafe { pc.call(good.as_ptr()) }, 1);
+        assert_eq!(unsafe { pc.call(bad1.as_ptr()) }, 0);
+        assert_eq!(unsafe { pc.call(bad2.as_ptr()) }, 0);
+    }
 }
