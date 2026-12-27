@@ -8408,7 +8408,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       TagMul64 = nextRandom(OpaqueSeed) | UINT64_C(1);
       if (TagMul64 == 1)
         TagMul64 = 0xbf58476d1ce4e5b9ULL;
-      TagCheckPhase = 5u + (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 15u);
+      TagCheckPhase = (P.IsSharedEngine ? 64u : 5u) +
+                      (static_cast<uint32_t>(nextRandom(OpaqueSeed)) & 15u);
       for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx)
         TagPoolSalts[PoolIdx] = nextRandom(OpaqueSeed) | UINT64_C(1);
     }
@@ -16448,6 +16449,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   if (SharedRetTagBB) {
     B.SetInsertPoint(SharedRetTagBB);
     CurTagVal = SharedRetTagCurPhi;
+    if (P.IsSharedEngine && RegSaltVal) {
+      // Shared multi-function engines hold merged register pools across up to
+      // 16 functions; scanning every slot on every short leaf return dominates
+      // runtime. Sample full-pool return verification unpredictably using the
+      // per-invocation live RegSalt (~1 in 32 invocations) while long runs
+      // still trigger full periodic checks via TagCheckPhase in vm.dispatch.
+      BasicBlock *FullTagBB = BasicBlock::Create(C, "vm.ret.tagfull", &T);
+      Value *Sample =
+          B.CreateAnd(RegSaltVal, ConstantInt::get(I64, 31), "vm.ret.tagsamp");
+      Value *DoFull = B.CreateICmpEQ(Sample, ConstantInt::get(I64, 0),
+                                     "vm.ret.taggo");
+      B.CreateCondBr(DoFull, FullTagBB, SharedRetFoldBB);
+      SharedRetValPhi->addIncoming(SharedRetTagValPhi, SharedRetTagBB);
+      SharedRetDeltaPhi->addIncoming(ConstantInt::get(I64, 0), SharedRetTagBB);
+      B.SetInsertPoint(FullTagBB);
+    }
     Value *ComputedDelta = EmitTagDelta(/*Compact=*/true, /*ForceInline=*/true);
     BasicBlock *TagExitBB = B.GetInsertBlock();
     SharedRetValPhi->addIncoming(SharedRetTagValPhi, TagExitBB);
