@@ -22,6 +22,33 @@ pub(crate) const DEFAULT_MAX_FUNCTIONS: usize = 4;
 pub(crate) const MAX_VM_FUNCTIONS_LIMIT: usize = 16;
 pub(crate) const MAX_SHARED_ENGINE_FUNCTIONS: usize = 16;
 
+/// Counts logical source functions already virtualized in `module`, accounting
+/// for shared multi-function engines (`lyra.vm.shared_members`, including
+/// erased internal VM callees) without double-counting their thin entry stubs.
+pub(crate) fn count_virtualized_functions(module: &Module<'_>) -> usize {
+    let mut count = 0usize;
+    for f in module.get_functions() {
+        if f.get_string_attribute(AttributeLoc::Function, "lyra.vm.entry_stub")
+            .is_some()
+        {
+            continue;
+        }
+        if let Some(attr) = f.get_string_attribute(AttributeLoc::Function, "lyra.vm.shared_members")
+        {
+            if let Ok(n) = attr.get_string_value().to_string_lossy().parse::<usize>() {
+                count += n;
+                continue;
+            }
+        }
+        if f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
+            .is_some()
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct VmConfig {
     pub(crate) superinstructions: bool,
@@ -1153,13 +1180,7 @@ fn transform_with_config(
         });
     }
 
-    let existing_vm = module
-        .get_functions()
-        .filter(|f| {
-            f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
-                .is_some()
-        })
-        .count();
+    let existing_vm = count_virtualized_functions(module);
     let max_blocks = if opaque_dispatch { 64usize } else { 32usize };
     let max_insts = if opaque_dispatch { 512usize } else { 128usize };
 
@@ -17951,6 +17972,11 @@ entry:
         assert_eq!(
             stats.ctx_entangled_functions, 12,
             "expected all 12 external stubs CtxKey-entangled: {stats:?}"
+        );
+        assert_eq!(
+            count_virtualized_functions(&obf),
+            16,
+            "shared engine + erased internal callees must count as all 16 logical VM functions"
         );
 
         // Verify `range(...)` was stripped from CtxKey-encoded scalar args/returns!

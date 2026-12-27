@@ -1808,19 +1808,13 @@ fn apply_layered_pipeline(
             };
             let base_max = p.vm_max_functions.unwrap_or(DEFAULT_MAX_FUNCTIONS);
             let effective_max = if is_ann_layer && !explicit_max && !layer_forced.is_empty() {
-                let already_vm = obf
-                    .module
-                    .get_functions()
-                    .filter(|f| {
-                        f.get_string_attribute(AttributeLoc::Function, "lyra.vm")
-                            .is_some()
-                    })
-                    .count();
+                let already_vm =
+                    crate::obfuscator::virtualization::count_virtualized_functions(&obf.module);
                 (already_vm + layer_forced.len()).clamp(base_max, MAX_VM_FUNCTIONS_LIMIT)
             } else {
                 base_max
             };
-            let effective_max = if p.vm_shared_engine {
+            let effective_max = if p.vm_shared_engine && !explicit_max {
                 effective_max.max(crate::obfuscator::virtualization::MAX_SHARED_ENGINE_FUNCTIONS)
             } else {
                 effective_max

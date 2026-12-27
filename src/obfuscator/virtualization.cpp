@@ -20800,6 +20800,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   }
   Engine->removeFnAttr("lyra.vm.shared_engine_pre");
   Engine->addFnAttr("lyra.vm.shared_engine");
+  Engine->addFnAttr("lyra.vm.shared_members", std::to_string(Cluster.size()));
 
   // 6. Commit atomically in two passes: FIRST drop all references and erase
   //    old basic blocks across every cluster member so internal VM callees
