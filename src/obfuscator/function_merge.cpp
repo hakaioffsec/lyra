@@ -69,8 +69,12 @@ constexpr unsigned kMaxClonedInstructions = 1024;
 // Type-slot classification for heterogeneous signature unioning (zero bitcasts,
 // zero ptrtoint/inttoptr).
 constexpr unsigned kTypeSlotCount = 5;
-int typeSlotClass(Type *T) {
-  if (T->isIntegerTy(32))
+bool isNarrowIntType(Type *T) {
+  return T->isIntegerTy(1) || T->isIntegerTy(8) || T->isIntegerTy(16);
+}
+
+int typeSlotClass(Type *T, bool AllowNarrowInt = false) {
+  if (T->isIntegerTy(32) || (AllowNarrowInt && isNarrowIntType(T)))
     return 0;
   if (T->isIntegerTy(64))
     return 1;
@@ -117,7 +121,14 @@ std::string returnTypeKey(const Function &F) {
   raw_string_ostream OS(Key);
   OS << static_cast<unsigned>(F.getCallingConv()) << ':' << personalityTag(F)
      << ':';
-  F.getReturnType()->print(OS);
+  // Promote narrow integer returns (i1/i8/i16) on internal VM entry stubs into
+  // the i32 return bucket so boolean and u32 rule stubs merge together cleanly.
+  if (F.hasFnAttribute("lyra.vm.entry_stub") &&
+      isNarrowIntType(F.getReturnType())) {
+    OS << "i32";
+  } else {
+    F.getReturnType()->print(OS);
+  }
   return Key;
 }
 
@@ -128,18 +139,19 @@ uint64_t nextRandom(uint64_t &State) {
   return Z ^ (Z >> 31);
 }
 
-bool supportedValueType(Type *T, bool AllowVoid, const DataLayout &DL) {
+bool supportedValueType(Type *T, bool AllowVoid, const DataLayout &DL,
+                        bool AllowNarrowInt = false) {
   if (AllowVoid && T->isVoidTy())
     return true;
   if (T->isIntegerTy(32) || T->isIntegerTy(64) || T->isFloatTy() ||
-      T->isDoubleTy())
+      T->isDoubleTy() || (AllowNarrowInt && isNarrowIntType(T)))
     return true;
   if (auto *PT = dyn_cast<PointerType>(T))
     return PT->getAddressSpace() == 0 && !DL.isNonIntegralPointerType(PT);
   return false;
 }
 
-bool hasAbiParamAttr(const AttributeSet &Attrs) {
+bool hasAbiParamAttr(const AttributeSet &Attrs, bool AllowExtAttrs = false) {
   return Attrs.hasAttribute(Attribute::ByVal) ||
          Attrs.hasAttribute(Attribute::StructRet) ||
          Attrs.hasAttribute(Attribute::InAlloca) ||
@@ -147,25 +159,26 @@ bool hasAbiParamAttr(const AttributeSet &Attrs) {
          Attrs.hasAttribute(Attribute::SwiftError) ||
          Attrs.hasAttribute(Attribute::SwiftAsync) ||
          Attrs.hasAttribute(Attribute::Nest) ||
-         Attrs.hasAttribute(Attribute::SExt) ||
-         Attrs.hasAttribute(Attribute::ZExt) ||
+         (!AllowExtAttrs && Attrs.hasAttribute(Attribute::SExt)) ||
+         (!AllowExtAttrs && Attrs.hasAttribute(Attribute::ZExt)) ||
          Attrs.hasAttribute(Attribute::InReg) ||
          Attrs.hasAttribute(Attribute::Returned);
 }
 
 bool supportedSignature(const Function &F, const DataLayout &DL) {
+  const bool IsVmStub = F.hasFnAttribute("lyra.vm.entry_stub");
   const FunctionType *FT = F.getFunctionType();
   if (FT->isVarArg() || FT->getNumParams() > kMaxParams)
     return false;
-  if (!supportedValueType(FT->getReturnType(), true, DL))
+  if (!supportedValueType(FT->getReturnType(), true, DL, IsVmStub))
     return false;
   const AttributeList &AL = F.getAttributes();
-  if (hasAbiParamAttr(AL.getRetAttrs()))
+  if (hasAbiParamAttr(AL.getRetAttrs(), IsVmStub))
     return false;
   for (unsigned I = 0; I != FT->getNumParams(); ++I) {
-    if (!supportedValueType(FT->getParamType(I), false, DL))
+    if (!supportedValueType(FT->getParamType(I), false, DL, IsVmStub))
       return false;
-    if (hasAbiParamAttr(AL.getParamAttrs(I)))
+    if (hasAbiParamAttr(AL.getParamAttrs(I), IsVmStub))
       return false;
   }
   return true;
@@ -543,8 +556,9 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       unsigned MaxSlots[kTypeSlotCount] = {};
       auto account = [&](const Function *F) {
         unsigned Local[kTypeSlotCount] = {};
+        bool AllowNarrow = F->hasFnAttribute("lyra.vm.entry_stub");
         for (Type *PT : F->getFunctionType()->params()) {
-          int Cls = typeSlotClass(PT);
+          int Cls = typeSlotClass(PT, AllowNarrow);
           if (Cls >= 0)
             ++Local[Cls];
         }
@@ -661,11 +675,15 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
     } else {
       unsigned MaxSlots[kTypeSlotCount] = {};
       for (const Candidate &C : G.Members) {
-        if (!C.Fn->getReturnType()->isVoidTy())
-          MergedRetTy = C.Fn->getReturnType();
+        bool AllowNarrow = C.Fn->hasFnAttribute("lyra.vm.entry_stub");
+        if (!C.Fn->getReturnType()->isVoidTy()) {
+          MergedRetTy = (AllowNarrow && isNarrowIntType(C.Fn->getReturnType()))
+                            ? static_cast<Type *>(I32Ty)
+                            : C.Fn->getReturnType();
+        }
         unsigned Local[kTypeSlotCount] = {};
         for (Type *PT : C.Fn->getFunctionType()->params()) {
-          int Cls = typeSlotClass(PT);
+          int Cls = typeSlotClass(PT, AllowNarrow);
           if (Cls < 0)
             return -1;
           ++Local[Cls];
@@ -717,6 +735,8 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       AllNoUnwind &= Member->doesNotThrow() && !Member->hasPersonalityFn();
       uint32_t Tag = nextUniqueTag(Seed, Tags);
 
+      bool AllowNarrow = Member->hasFnAttribute("lyra.vm.entry_stub");
+      BasicBlock *AdaptBB = nullptr;
       ValueToValueMapTy VMap;
       if (!G.Heterogeneous) {
         for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx) {
@@ -726,14 +746,23 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       } else {
         unsigned LocalUsed[kTypeSlotCount] = {};
         for (unsigned AIdx = 0; AIdx < Member->arg_size(); ++AIdx) {
-          int Cls = typeSlotClass(Member->getArg(AIdx)->getType());
+          Type *OrigArgTy = Member->getArg(AIdx)->getType();
+          int Cls = typeSlotClass(OrigArgTy, AllowNarrow);
           if (Cls < 0) {
             CloneOk = false;
             break;
           }
           unsigned Slot = SlotBase[Cls] + LocalUsed[Cls]++;
           MemberArgSlots[MIdx].push_back(Slot);
-          VMap[Member->getArg(AIdx)] = Merged->getArg(Slot);
+          Value *SlotArg = Merged->getArg(Slot);
+          if (OrigArgTy != SlotArg->getType()) {
+            if (!AdaptBB)
+              AdaptBB = BasicBlock::Create(
+                  Ctx, "lyra.merge.adapt." + std::to_string(MIdx), Merged);
+            IRBuilder<> AB(AdaptBB);
+            SlotArg = AB.CreateTrunc(SlotArg, OrigArgTy, "lyra.merge.tr");
+          }
+          VMap[Member->getArg(AIdx)] = SlotArg;
         }
         if (!CloneOk)
           break;
@@ -745,12 +774,22 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
                         CloneFunctionChangeType::LocalChangesOnly, Returns,
                         Suffix.c_str());
 
-      // Upgrade `ret void` inside void members merged with a non-void peer.
+      // Upgrade `ret void` or narrow integer returns (`i1`/`i8`/`i16`) into
+      // `MergedRetTy`.
       if (Member->getReturnType()->isVoidTy() && !MergedRetTy->isVoidTy()) {
         Value *NullRet = Constant::getNullValue(MergedRetTy);
         for (ReturnInst *RI : Returns) {
           ReturnInst::Create(Ctx, NullRet, RI->getIterator());
           RI->eraseFromParent();
+        }
+      } else if (Member->getReturnType() != MergedRetTy &&
+                 isNarrowIntType(Member->getReturnType()) &&
+                 MergedRetTy == I32Ty) {
+        for (ReturnInst *RI : Returns) {
+          IRBuilder<> RB(RI);
+          Value *Wide =
+              RB.CreateZExt(RI->getReturnValue(), MergedRetTy, "lyra.merge.rz");
+          RI->setOperand(0, Wide);
         }
       }
 
@@ -771,7 +810,13 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
       for (AllocaInst *AI : EntryAllocas)
         AI->moveBefore(Switch->getIterator());
 
-      Switch->addCase(ConstantInt::get(I32Ty, Tag), ClonedEntry);
+      BasicBlock *CaseTarget = ClonedEntry;
+      if (AdaptBB) {
+        IRBuilder<> AB(AdaptBB);
+        AB.CreateBr(ClonedEntry);
+        CaseTarget = AdaptBB;
+      }
+      Switch->addCase(ConstantInt::get(I32Ty, Tag), CaseTarget);
     }
 
     // Reset attributes and strip conflicting debug metadata from synthetic
@@ -816,8 +861,14 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
         Args[0] = ConstantInt::get(I32Ty, Tag);
         for (unsigned S = 1; S != MergedFT->getNumParams(); ++S)
           Args[S] = Constant::getNullValue(MergedFT->getParamType(S));
-        for (unsigned AIdx = 0; AIdx != Call->arg_size(); ++AIdx)
-          Args[MemberArgSlots[MIdx][AIdx]] = Call->getArgOperand(AIdx);
+        for (unsigned AIdx = 0; AIdx != Call->arg_size(); ++AIdx) {
+          unsigned Slot = MemberArgSlots[MIdx][AIdx];
+          Value *AV = Call->getArgOperand(AIdx);
+          Type *SlotTy = MergedFT->getParamType(Slot);
+          if (AV->getType() != SlotTy)
+            AV = B.CreateZExt(AV, SlotTy, "lyra.merge.az");
+          Args[Slot] = AV;
+        }
         SmallVector<OperandBundleDef, 1> Bundles;
         Call->getOperandBundlesAsDefs(Bundles);
         CallBase *NewCall = nullptr;
@@ -832,8 +883,18 @@ extern "C" int32_t lyra_merge_functions(LLVMModuleRef MRef, uint64_t Seed,
         if (AllNoUnwind && Call->doesNotThrow())
           NewCall->setDoesNotThrow();
         if (!Call->getType()->isVoidTy()) {
-          NewCall->takeName(Call);
-          Call->replaceAllUsesWith(NewCall);
+          Value *RepVal = NewCall;
+          if (RepVal->getType() != Call->getType()) {
+            if (auto *II = dyn_cast<InvokeInst>(NewCall)) {
+              IRBuilder<> NB(II->getNormalDest(),
+                             II->getNormalDest()->getFirstInsertionPt());
+              RepVal = NB.CreateTrunc(NewCall, Call->getType(), "lyra.merge.rt");
+            } else {
+              RepVal = B.CreateTrunc(NewCall, Call->getType(), "lyra.merge.rt");
+            }
+          }
+          RepVal->takeName(Call);
+          Call->replaceAllUsesWith(RepVal);
         }
         Call->eraseFromParent();
         ++CallsRewritten;

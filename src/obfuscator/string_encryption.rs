@@ -166,6 +166,7 @@ fn schedule_byte_masks_with_mul(index: u32, seed: u32, step: u32, sched_mul: u32
     (xor_mask, add_mask)
 }
 
+#[cfg(test)]
 fn schedule_byte_masks(index: u32, seed: u32, step: u32) -> (u8, u8) {
     schedule_byte_masks_with_mul(index, seed, step, KEY_SCHEDULE_MUL)
 }
@@ -254,19 +255,6 @@ fn emit_schedule_masks_with_mul<'ctx>(
         .build_int_truncate(m2s, i8_ty, "ks_am")
         .context("key schedule trunc amask failed")?;
     Ok((xmask, amask))
-}
-
-fn emit_schedule_masks<'ctx>(
-    context: &'ctx Context,
-    builder: &inkwell::builder::Builder<'ctx>,
-    idx: inkwell::values::IntValue<'ctx>,
-    seed: inkwell::values::IntValue<'ctx>,
-    step: inkwell::values::IntValue<'ctx>,
-) -> Result<(
-    inkwell::values::IntValue<'ctx>,
-    inkwell::values::IntValue<'ctx>,
-)> {
-    emit_schedule_masks_with_mul(context, builder, idx, seed, step, KEY_SCHEDULE_MUL)
 }
 
 const MAX_LAZY_STRINGS: usize = 32;
@@ -711,11 +699,10 @@ pub fn apply_with_mode<'ctx>(
             if !used_dec[k] {
                 continue;
             }
-            let dec_name = if k == 0 {
-                format!("__lyra_dec_strings_{dec_tag:08x}__")
-            } else {
-                format!("__lyra_dec_strings_{dec_tag:08x}_{k}__")
-            };
+            let dec_name = format!(
+                "__lyra_dec_strings_{:08x}__",
+                dec_tag.wrapping_add((k as u32).wrapping_mul(0x0101_0101))
+            );
             let f = build_poly_decrypt_function(context, module, &dec_name, &cluster_specs[k])?;
             if used_lazy[k] {
                 mark_runtime_helper(context, f);
@@ -730,11 +717,10 @@ pub fn apply_with_mode<'ctx>(
                 if !used_lazy[k] {
                     continue;
                 }
-                let lazy_name = if k == 0 {
-                    format!("__lyra_lazy_dec_{lazy_tag:08x}__")
-                } else {
-                    format!("__lyra_lazy_dec_{lazy_tag:08x}_{k}__")
-                };
+                let lazy_name = format!(
+                    "__lyra_lazy_dec_{:08x}__",
+                    lazy_tag.wrapping_add((k as u32).wrapping_mul(0x0101_0101))
+                );
                 let dec_fn = decrypt_fns[k].expect("lazy cluster decoder must exist");
                 lazy_fns[k] = Some(build_lazy_decrypt_function(
                     context,
@@ -3001,8 +2987,10 @@ fn reencode_stack_global_permuted<'ctx>(
     let len = rec.len;
     let mut new_cipher = vec![0u8; len as usize];
     let mut pos = perm.start;
+    let stack_sched_mul = cluster_specs[0].sched_mul;
     for slot in new_cipher.iter_mut() {
-        let (xmask, amask) = schedule_byte_masks(pos, rec.key_seed, rec.key_step);
+        let (xmask, amask) =
+            schedule_byte_masks_with_mul(pos, rec.key_seed, rec.key_step, stack_sched_mul);
         *slot =
             encode_stack_byte_family(plain[pos as usize], xmask, amask, perm.odd_mul, perm.family);
         pos += perm.stride;
@@ -3045,6 +3033,7 @@ fn emit_inline_stack_decode<'ctx>(
     src_ptr: inkwell::values::PointerValue<'ctx>,
     rec: &EncryptedString<'ctx>,
     perm: StackPermParams,
+    sched_mul: u32,
 ) -> Result<()> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3063,7 +3052,8 @@ fn emit_inline_stack_decode<'ctx>(
             .build_load(i8_ty, s_gep, "icb")
             .context("inline stack dec load failed")?
             .into_int_value();
-        let (xmask, amask) = emit_schedule_masks(context, builder, pos_v, seed_val, step_val)?;
+        let (xmask, amask) =
+            emit_schedule_masks_with_mul(context, builder, pos_v, seed_val, step_val, sched_mul)?;
         let p_byte = emit_stack_decrypt_byte_family(
             context,
             builder,
@@ -3090,6 +3080,7 @@ fn build_stack_decrypt_function<'ctx>(
     name: &str,
     family: u8,
     perm: [usize; 8],
+    sched_mul: u32,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3188,7 +3179,8 @@ fn build_stack_decrypt_function<'ctx>(
         .build_load(i8_ty, s_gep, "cb")
         .context("stack dec load c failed")?
         .into_int_value();
-    let (xmask, amask) = emit_schedule_masks(context, &builder, pos, seed_val, step_val)?;
+    let (xmask, amask) =
+        emit_schedule_masks_with_mul(context, &builder, pos, seed_val, step_val, sched_mul)?;
     let p_byte =
         emit_stack_decrypt_byte_family(context, &builder, c_byte, xmask, amask, odd_inv, family)?;
     builder
@@ -3233,6 +3225,7 @@ fn build_stack_decrypt_masked_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     name: &str,
+    sched_mul: u32,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3331,7 +3324,8 @@ fn build_stack_decrypt_masked_function<'ctx>(
         .build_load(i8_ty, s_gep, "cb")
         .context("masked stack dec load c failed")?
         .into_int_value();
-    let (xmask, amask) = emit_schedule_masks(context, &builder, pos, seed_val, step_val)?;
+    let (xmask, amask) =
+        emit_schedule_masks_with_mul(context, &builder, pos, seed_val, step_val, sched_mul)?;
     // Unwrap affine layer only: c_unaff == plain[pos] ^ xmask (plaintext never forms).
     let unadd = builder
         .build_int_sub(c_byte, amask, "unadd")
@@ -4935,11 +4929,13 @@ fn emit_stack_sites<'ctx>(
         })
     });
 
+    let stack_sched_mul = cluster_specs[0].sched_mul;
     let masked_dec_fn = if need_masked {
         Some(build_stack_decrypt_masked_function(
             context,
             module,
             masked_dec_name,
+            stack_sched_mul,
         )?)
     } else {
         None
@@ -4974,8 +4970,14 @@ fn emit_stack_sites<'ctx>(
             } else {
                 format!("__lyra_stack_dec_{:08x}__", rng.random::<u32>())
             };
-            let func =
-                build_stack_decrypt_function(context, module, &helper_name, family, param_perm)?;
+            let func = build_stack_decrypt_function(
+                context,
+                module,
+                &helper_name,
+                family,
+                param_perm,
+                stack_sched_mul,
+            )?;
             decoders.push(PolymorphicStackDecoder {
                 func,
                 family,
@@ -5095,7 +5097,15 @@ fn emit_stack_sites<'ctx>(
                         }
                     }
                     builder.position_before(&anchor_inst);
-                    emit_inline_stack_decode(context, &builder, buf, cipher_ptr, rec, perm)?;
+                    emit_inline_stack_decode(
+                        context,
+                        &builder,
+                        buf,
+                        cipher_ptr,
+                        rec,
+                        perm,
+                        stack_sched_mul,
+                    )?;
                     unsafe {
                         let mut cur = LLVMGetFirstInstruction(entry.as_mut_ptr());
                         while !cur.is_null() {
@@ -8077,5 +8087,15 @@ entry:
                 .unwrap()
         };
         assert_eq!(unsafe { fp.call() }, unsafe { fo.call() });
+
+        // Also confirm `--string-stack` eliminates hardcoded 0x9E3779B1 completely.
+        let mut obf_stack = parse(&context, &ir);
+        apply_with_mode(&context, &mut obf_stack, &[], false, true).unwrap();
+        obf_stack.verify().unwrap();
+        let stack_ir = obf_stack.print_to_string().to_string();
+        assert!(
+            !stack_ir.contains("2654435761") && !stack_ir.contains("-1640531535"),
+            "stack string decoders must not contain hardcoded 0x9E3779B1:\n{stack_ir}"
+        );
     }
 }

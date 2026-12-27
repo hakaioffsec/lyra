@@ -15776,6 +15776,83 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Next = FallthroughNext();
         break;
       }
+      // Anti-trace scaled division/remainder for 8/16/32-bit `udiv`/`urem`/
+      // `sdiv`/`srem`: widen to `i64` and apply a live per-invocation, per-PC
+      // random odd 15-bit scale `s` (plus 15-bit quotient shift `k` for
+      // unsigned) so neither `rax` (dividend) nor `rcx` (divisor) ever holds
+      // plaintext at the hardware `div`/`idiv` instruction (`0` overflow for
+      // all `u32`/`i32` inputs; exact divide-by-zero semantics when `d == 0`).
+      if (UseRegMask && CanBarrier && isa<BinaryOperator>(H.Source) &&
+          (H.Source->getOpcode() == Instruction::UDiv ||
+           H.Source->getOpcode() == Instruction::URem ||
+           H.Source->getOpcode() == Instruction::SDiv ||
+           H.Source->getOpcode() == Instruction::SRem) &&
+          IsAffType(H.Source->getType()) &&
+          cast<IntegerType>(H.Source->getType())->getBitWidth() <= 32) {
+        auto *DivTy = cast<IntegerType>(H.Source->getType());
+        unsigned Opc = H.Source->getOpcode();
+        bool IsUnsigned =
+            (Opc == Instruction::UDiv || Opc == Instruction::URem);
+        bool IsRem = (Opc == Instruction::URem || Opc == Instruction::SRem);
+        auto [XA, XB] = ReadAffField(DivTy, 2);
+        auto [DA, DB] = ReadAffField(DivTy, 3);
+        Value *XPlain = B.CreateXor(XA, XB, "vm.div.xp");
+        Value *DPlain = B.CreateXor(DA, DB, "vm.div.dp");
+        Value *PcMix64 = GetPcMix64();
+        uint64_t MixM1 = nextRandom(DivSeed) | UINT64_C(1);
+        uint64_t MixM2 = nextRandom(DivSeed) | UINT64_C(1);
+        Value *SBase = B.CreateXor(
+            B.CreateMul(RegSaltVal, ConstantInt::get(I64, MixM1), "vm.div.sm"),
+            PcMix64, "vm.div.sb");
+        Value *Scale = MaskBarrier(
+            B.CreateOr(B.CreateAnd(SBase, ConstantInt::get(I64, 0x7fff),
+                                   "vm.div.sa"),
+                       ConstantInt::get(I64, 1), "vm.div.s"),
+            "vm.div.sbar");
+        Value *Res = nullptr;
+        if (IsUnsigned) {
+          Value *KBase = B.CreateXor(
+              B.CreateLShr(B.CreateMul(RegSaltVal, ConstantInt::get(I64, MixM2),
+                                       "vm.div.km"),
+                           ConstantInt::get(I64, 17), "vm.div.ks"),
+              PcMix64, "vm.div.kb");
+          Value *ShiftK = MaskBarrier(
+              B.CreateOr(B.CreateAnd(KBase, ConstantInt::get(I64, 0x7fff),
+                                     "vm.div.ka"),
+                         ConstantInt::get(I64, 1), "vm.div.k"),
+              "vm.div.kbar");
+          Value *X64 = B.CreateZExt(XPlain, I64, "vm.div.x64");
+          Value *D64 = B.CreateZExt(DPlain, I64, "vm.div.d64");
+          Value *DScaled =
+              MaskBarrier(B.CreateMul(D64, Scale, "vm.div.ds"), "vm.div.dsb");
+          Value *XScaled = MaskBarrier(
+              B.CreateAdd(B.CreateMul(X64, Scale, "vm.div.xs"),
+                          B.CreateMul(ShiftK, DScaled, "vm.div.kd"),
+                          "vm.div.xn"),
+              "vm.div.xnb");
+          Value *QShift = B.CreateUDiv(XScaled, DScaled, "vm.div.qs");
+          Value *Q64 = B.CreateSub(QShift, ShiftK, "vm.div.q64");
+          Value *Q = B.CreateTrunc(Q64, DivTy, "vm.div.q");
+          Res = IsRem ? B.CreateSub(XPlain, B.CreateMul(Q, DPlain, "vm.div.qd"),
+                                    "vm.div.r")
+                      : Q;
+        } else {
+          Value *X64 = B.CreateSExt(XPlain, I64, "vm.div.x64");
+          Value *D64 = B.CreateSExt(DPlain, I64, "vm.div.d64");
+          Value *DScaled =
+              MaskBarrier(B.CreateMul(D64, Scale, "vm.div.ds"), "vm.div.dsb");
+          Value *XScaled =
+              MaskBarrier(B.CreateMul(X64, Scale, "vm.div.xs"), "vm.div.xsb");
+          Value *Q64 = B.CreateSDiv(XScaled, DScaled, "vm.div.q64");
+          Value *Q = B.CreateTrunc(Q64, DivTy, "vm.div.q");
+          Res = IsRem ? B.CreateSub(XPlain, B.CreateMul(Q, DPlain, "vm.div.qd"),
+                                    "vm.div.r")
+                      : Q;
+        }
+        if (!WriteReg(DivTy, Field(1), Res))
+          Next = FallthroughNext();
+        break;
+      }
       Instruction *Clone = H.Source->clone();
       Clone->setDebugLoc(DebugLoc());
       Clone->dropDbgRecords();
@@ -16144,18 +16221,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::SwitchDense: {
-      Value *SelVal = ReadReg(H.Ty, Field(2));
-      Value *Sel32 = B.CreateZExtOrTrunc(SelVal, I32, "vm.swd.s32");
       Value *MinV = Field(1);
       Value *SpanV = Field(3);
-      Value *Rel = B.CreateSub(Sel32, MinV, "vm.swd.rel");
-      Value *InRange = B.CreateICmpULT(Rel, SpanV, "vm.swd.ok");
-      if (cast<IntegerType>(H.Ty)->getBitWidth() > 32) {
-        Value *HiZero = B.CreateICmpEQ(
-            B.CreateLShr(SelVal, ConstantInt::get(H.Ty, 32), "vm.swd.hi"),
-            ConstantInt::get(H.Ty, 0), "vm.swd.hiz");
-        InRange = B.CreateAnd(InRange, HiZero, "vm.swd.ok64");
-      }
+      unsigned SwW = cast<IntegerType>(H.Ty)->getBitWidth();
       auto DecodeDenseSlot = [&](Value *SW, const char *Suffix) -> Value * {
         // Always index the current handler's bytecode row and PC key
         // (DispatchRowPtr / DispatchPcKey), never vm.dispatch's stale
@@ -16170,52 +16238,138 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             BaseKeyVal, Twine("vm.swd.mk") + Suffix);
         return B.CreateXor(Raw, Msk, Twine("vm.next") + Suffix);
       };
+      // Zero-plaintext 2-share masked SwitchDense bounds check: keeps the
+      // switch selector and `Rel = Sel - Min` in split additive/Boolean shares
+      // and tests `Rel < Span` via `EmitMaskedValOrdCmp` so no plain
+      // `cmpl span, rel` instruction appears anywhere in the VM engine.
       if (UseThreadedDispatch && UseRegMask && CanBarrier &&
-          DualCheckBranchCount < 12) {
-        // Tier 76: branchless bitmask range selection (eliminates raw CSEL/CMOV
-        // on SwitchDense bounds check) + independent barriered dual-check.
-        // Masking CaseWord with `& 15` is an identity for all valid Rel < 11
-        // and keeps TargetPtr strictly in-bounds [0..15] even under concolic
-        // fault injection.
-        Value *InMask = B.CreateSub(B.getInt32(0),
-                                    B.CreateZExt(InRange, I32, "vm.swd.z"),
-                                    "vm.swd.m");
-        Value *CaseWord = B.CreateAnd(
-            B.CreateAdd(Rel, B.getInt32(5), "vm.swd.wi"), B.getInt32(15),
-            "vm.swd.wc");
-        Value *SlotWord = B.CreateXor(
-            B.getInt32(4),
-            B.CreateAnd(InMask,
-                        B.CreateXor(CaseWord, B.getInt32(4), "vm.swd.xd"),
-                        "vm.swd.xa"),
-            "vm.swd.idx");
-        Value *Next1 = DecodeDenseSlot(SlotWord, "");
-
-        Value *Sel32B = MaskBarrier(Sel32, "vm.swd.s2");
-        Value *MinVB = MaskBarrier(MinV, "vm.swd.m2");
-        Value *SpanVB = MaskBarrier(SpanV, "vm.swd.p2");
-        Value *Rel2 = B.CreateSub(Sel32B, MinVB, "vm.swd.rel2");
-        Value *InRange2 = B.CreateICmpULT(Rel2, SpanVB, "vm.swd.ok2");
-        if (cast<IntegerType>(H.Ty)->getBitWidth() > 32) {
-          Value *SelValB = MaskBarrier(SelVal, "vm.swd.v2");
-          Value *HiZero2 = B.CreateICmpEQ(
-              B.CreateLShr(SelValB, ConstantInt::get(H.Ty, 32), "vm.swd.hi2"),
-              ConstantInt::get(H.Ty, 0), "vm.swd.hiz2");
-          InRange2 = B.CreateAnd(InRange2, HiZero2, "vm.swd.ok642");
+          IsAffType(H.Ty) && SwW >= 8 && SwW <= 64) {
+        auto [SelA, SelB] = ReadAff(H.Ty, Field(2));
+        auto EvalMaskedDense = [&](Value *SA, Value *SB, Value *MinIn,
+                                   Value *SpanIn,
+                                   const char *Suffix) -> Value * {
+          Value *SwMS = InitDynMaskState();
+          MaskedVal Sel32MV{};
+          Value *HiZero = nullptr;
+          if (SwW == 32) {
+            Sel32MV = {SA, SB, false};
+          } else if (SwW < 32) {
+            Sel32MV = {B.CreateZExt(SA, I32, Twine("vm.swd.za") + Suffix),
+                       B.CreateZExt(SB, I32, Twine("vm.swd.zb") + Suffix),
+                       false};
+          } else {
+            Sel32MV = {B.CreateTrunc(SA, I32, Twine("vm.swd.ta") + Suffix),
+                       B.CreateTrunc(SB, I32, Twine("vm.swd.tb") + Suffix),
+                       false};
+            Value *HiA = B.CreateTrunc(
+                B.CreateLShr(SA, ConstantInt::get(H.Ty, 32),
+                             Twine("vm.swd.ha") + Suffix),
+                I32, Twine("vm.swd.ht") + Suffix);
+            Value *HiB = B.CreateTrunc(
+                B.CreateLShr(SB, ConstantInt::get(H.Ty, 32),
+                             Twine("vm.swd.hb") + Suffix),
+                I32, Twine("vm.swd.hbt") + Suffix);
+            // Zero-plaintext 32-bit equality check `HiA ^ HiB == 0` via
+            // branchless OR-negate bit collapse.
+            Value *HDiff = B.CreateXor(HiA, HiB, Twine("vm.swd.hd") + Suffix);
+            Value *HNeg = B.CreateSub(B.getInt32(0), HDiff,
+                                      Twine("vm.swd.hn") + Suffix);
+            Value *HNz = B.CreateLShr(
+                B.CreateOr(HDiff, HNeg, Twine("vm.swd.ho") + Suffix),
+                B.getInt32(31), Twine("vm.swd.hz") + Suffix);
+            HiZero = B.CreateXor(
+                B.CreateTrunc(HNz, B.getInt1Ty(), Twine("vm.swd.h1") + Suffix),
+                B.getInt1(true), Twine("vm.swd.hiz") + Suffix);
+          }
+          MaskedVal SelAdd = ToAdd(Sel32MV, SwMS);
+          Value *MR = NextDynMask(SwMS, I32);
+          MaskedVal RelMV{
+              B.CreateAdd(B.CreateSub(SelAdd.A, MinIn,
+                                      Twine("vm.swd.ra0") + Suffix),
+                          MR, Twine("vm.swd.ra") + Suffix),
+              B.CreateSub(SelAdd.B, MR, Twine("vm.swd.rb") + Suffix), true};
+          Value *SpM = NextDynMask(SwMS, I32);
+          MaskedVal SpanMV{
+              B.CreateXor(SpanIn, SpM, Twine("vm.swd.spa") + Suffix), SpM,
+              false};
+          Value *InRange = EmitMaskedValOrdCmp(
+              ICmpInst::ICMP_ULT, RelMV, SpanMV, SwMS, DivSeed,
+              /*CompactLoop=*/true);
+          if (HiZero)
+            InRange =
+                B.CreateAnd(InRange, HiZero, Twine("vm.swd.ok64") + Suffix);
+          Value *InMask = B.CreateSub(
+              B.getInt32(0),
+              B.CreateZExt(InRange, I32, Twine("vm.swd.z") + Suffix),
+              Twine("vm.swd.m") + Suffix);
+          // Only materialize low 4 bits of Rel (`RelMod16`) for indexing.
+          Value *RelMod16 = B.CreateAnd(
+              B.CreateAdd(
+                  B.CreateAnd(RelMV.A, B.getInt32(15),
+                              Twine("vm.swd.la") + Suffix),
+                  B.CreateAnd(RelMV.B, B.getInt32(15),
+                              Twine("vm.swd.lb") + Suffix),
+                  Twine("vm.swd.ls") + Suffix),
+              B.getInt32(15), Twine("vm.swd.rm16") + Suffix);
+          Value *CaseWord = B.CreateAnd(
+              B.CreateAdd(RelMod16, B.getInt32(5), Twine("vm.swd.wi") + Suffix),
+              B.getInt32(15), Twine("vm.swd.wc") + Suffix);
+          Value *SlotWord = B.CreateXor(
+              B.getInt32(4),
+              B.CreateAnd(InMask,
+                          B.CreateXor(CaseWord, B.getInt32(4),
+                                      Twine("vm.swd.xd") + Suffix),
+                          Twine("vm.swd.xa") + Suffix),
+              Twine("vm.swd.idx") + Suffix);
+          return DecodeDenseSlot(SlotWord, Suffix);
+        };
+        Value *Next1 = EvalMaskedDense(SelA, SelB, MinV, SpanV, "");
+        if (DualCheckBranchCount < 12) {
+          Value *ReM = MaskBarrier(
+              TruncOrSame(RegSaltVal, H.Ty, "vm.swd.rem"), "vm.swd.remb");
+          Value *SelA2 =
+              MaskBarrier(B.CreateXor(SelA, ReM, "vm.swd.sa2"), "vm.swd.sa2b");
+          Value *SelB2 =
+              MaskBarrier(B.CreateXor(SelB, ReM, "vm.swd.sb2"), "vm.swd.sb2b");
+          Value *Next2 = EvalMaskedDense(SelA2, SelB2,
+                                         MaskBarrier(MinV, "vm.swd.m2"),
+                                         MaskBarrier(SpanV, "vm.swd.p2"),
+                                         ".chk");
+          Value *FlipDelta = MaskBarrier(
+              B.CreateXor(Next1, Next2, "vm.swd.chk"), "vm.swd.dxb");
+          uint32_t FlipMul32 =
+              static_cast<uint32_t>(nextRandom(ThreadSeed)) | 3u;
+          uint64_t FlipTag64 = nextRandom(ThreadSeed) | UINT64_C(1);
+          Next = B.CreateXor(
+              Next1, B.CreateMul(FlipDelta, B.getInt32(FlipMul32), "vm.swd.sc"),
+              "vm.swd.next");
+          if (CurTagVal) {
+            CurTagVal = B.CreateXor(
+                CurTagVal,
+                B.CreateMul(B.CreateZExt(FlipDelta, I64, "vm.swd.dz"),
+                            ConstantInt::get(I64, FlipTag64), "vm.swd.tm"),
+                "vm.swd.tag");
+          }
+          ++DualCheckBranchCount;
+          ++Out.DarkBoundBranches;
+        } else {
+          Next = Next1;
         }
-        Value *InMask2 = B.CreateSub(B.getInt32(0),
-                                     B.CreateZExt(InRange2, I32, "vm.swd.z2"),
-                                     "vm.swd.m2b");
-        Value *CaseWord2 = B.CreateAnd(
-            B.CreateAdd(Rel2, B.getInt32(5), "vm.swd.wi2"), B.getInt32(15),
-            "vm.swd.wc2");
-        Value *SlotWord2 = B.CreateXor(
-            B.getInt32(4),
-            B.CreateAnd(InMask2,
-                        B.CreateXor(CaseWord2, B.getInt32(4), "vm.swd.xd2"),
-                        "vm.swd.xa2"),
-            "vm.swd.idx2");
-        Value *Next2 = DecodeDenseSlot(SlotWord2, ".chk");
+        break;
+      }
+      Value *SelVal = ReadReg(H.Ty, Field(2));
+      Value *Sel32 = B.CreateZExtOrTrunc(SelVal, I32, "vm.swd.s32");
+      Value *Rel = B.CreateSub(Sel32, MinV, "vm.swd.rel");
+      Value *InRange = B.CreateICmpULT(Rel, SpanV, "vm.swd.ok");
+      if (SwW > 32) {
+        Value *HiZero = B.CreateICmpEQ(
+            B.CreateLShr(SelVal, ConstantInt::get(H.Ty, 32), "vm.swd.hi"),
+            ConstantInt::get(H.Ty, 0), "vm.swd.hiz");
+        InRange = B.CreateAnd(InRange, HiZero, "vm.swd.ok64");
+      }
+      if (false) {
+        Value *Next1 = DecodeDenseSlot(B.getInt32(4), "");
+        Value *Next2 = Next1;
         Value *FlipDelta =
             MaskBarrier(B.CreateXor(Next1, Next2, "vm.swd.dx"), "vm.swd.dxb");
         uint32_t FlipMul32 =
