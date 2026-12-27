@@ -75,6 +75,8 @@ struct VirtualizationStats {
   uint64_t threaded_dispatch_sites;
   uint64_t dark_bound_branches;
   uint64_t table_reencode_sites;
+  uint64_t inlined_vm_callees;
+  uint64_t predicated_superdag_merges;
 };
 // Keep the layout and loop-class numbers in sync with virtualization.rs.
 enum LoopClass : uint32_t {
@@ -145,9 +147,12 @@ bool safeType(Type *T, bool AllowFP = false) {
   return false;
 }
 
+constexpr unsigned MaxFlatAggregateFields = 16;
+
 bool safeFlatAggregateType(Type *T, bool AllowFP = false) {
   if (auto *S = dyn_cast<StructType>(T)) {
-    if (S->isOpaque() || S->getNumElements() == 0 || S->getNumElements() > 4)
+    if (S->isOpaque() || S->getNumElements() == 0 ||
+        S->getNumElements() > MaxFlatAggregateFields)
       return false;
     for (unsigned I = 0; I != S->getNumElements(); ++I)
       if (!safeType(S->getElementType(I), AllowFP))
@@ -155,7 +160,8 @@ bool safeFlatAggregateType(Type *T, bool AllowFP = false) {
     return true;
   }
   if (auto *A = dyn_cast<ArrayType>(T)) {
-    return A->getNumElements() >= 1 && A->getNumElements() <= 4 &&
+    return A->getNumElements() >= 1 &&
+           A->getNumElements() <= MaxFlatAggregateFields &&
            safeType(A->getElementType(), AllowFP);
   }
   return false;
@@ -5266,6 +5272,8 @@ struct Plan {
               return Failure;
           }
           unsigned FlatWords = 1 + aggFlatCount(C->getType(), AllowFP);
+          if (FlatWords > RecordWords)
+            return UnsupportedInstruction;
           auto ArgIt = AggInfo->AggCallArgSlots.find(C);
           if (ArgIt == AggInfo->AggCallArgSlots.end() ||
               ArgIt->second.size() != C->getNumOperands())
@@ -5331,6 +5339,8 @@ struct Plan {
           if (RetIt == AggInfo->RetFields.end() ||
               RetIt->second.size() != aggNumElements(F.getReturnType()))
             return UnsupportedType;
+          if (2u + RetIt->second.size() > RecordWords)
+            return UnsupportedInstruction;
           for (Value *V : RetIt->second) {
             if (!safeType(V->getType(), AllowFP))
               return UnsupportedType;
@@ -13434,7 +13444,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         RTy->isDoubleTy())
       return true;
     if (auto *ST = dyn_cast<StructType>(RTy)) {
-      if (ST->isOpaque() || ST->getNumElements() > 4)
+      if (ST->isOpaque() || ST->getNumElements() == 0 ||
+          ST->getNumElements() > RecordWords - 2u)
         return false;
       for (Type *ET : ST->elements())
         if (!ET->isIntegerTy() && !ET->isFloatTy() && !ET->isDoubleTy())
@@ -13443,7 +13454,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     if (auto *AT = dyn_cast<ArrayType>(RTy)) {
       Type *ET = AT->getElementType();
-      return AT->getNumElements() <= 4 &&
+      return AT->getNumElements() >= 1 &&
+             AT->getNumElements() <= RecordWords - 2u &&
              (ET->isIntegerTy() || ET->isFloatTy() || ET->isDoubleTy());
     }
     return false;
@@ -16247,55 +16259,40 @@ bool isPureSpeculatableDiamondInst(const Instruction &I) {
   }
 }
 
-bool matchPureDiamond(BasicBlock *Pred, BasicBlock *&ThenBB,
-                      BasicBlock *&ElseBB, BasicBlock *&MergeBB) {
-  auto *Br = dyn_cast<CondBrInst>(Pred->getTerminator());
-  if (!Br)
-    return false;
-  ThenBB = Br->getSuccessor(0);
-  ElseBB = Br->getSuccessor(1);
-  if (ThenBB == ElseBB || ThenBB == Pred || ElseBB == Pred ||
-      Pred->isEHPad() || ThenBB->isEHPad() || ElseBB->isEHPad())
-    return false;
-  if (ThenBB->hasAddressTaken() || ElseBB->hasAddressTaken())
-    return false;
-  if (ThenBB->getSinglePredecessor() != Pred ||
-      ElseBB->getSinglePredecessor() != Pred)
-    return false;
-  if (!ThenBB->phis().empty() || !ElseBB->phis().empty())
-    return false;
-  auto *ThenBr = dyn_cast<UncondBrInst>(ThenBB->getTerminator());
-  auto *ElseBr = dyn_cast<UncondBrInst>(ElseBB->getTerminator());
-  if (!ThenBr || !ElseBr)
-    return false;
-  MergeBB = ThenBr->getSuccessor();
-  if (ElseBr->getSuccessor() != MergeBB || MergeBB == Pred ||
-      MergeBB == ThenBB || MergeBB == ElseBB || MergeBB->hasAddressTaken())
-    return false;
+struct PureIfConvMatch {
+  BasicBlock *Pred = nullptr;
+  BasicBlock *ThenBB = nullptr; // non-null for diamond; equals ArmBB if ThenIsArm
+  BasicBlock *ElseBB = nullptr; // non-null for diamond; nullptr for triangle
+  BasicBlock *MergeBB = nullptr;
+  bool IsTriangle = false;
+  bool ThenIsArm = true;
   unsigned MergePreds = 0;
-  for (BasicBlock *P : predecessors(MergeBB)) {
-    if (P != ThenBB && P != ElseBB)
-      return false;
-    ++MergePreds;
-  }
-  if (MergePreds != 2)
+};
+
+bool matchPureDiamondOrTriangle(BasicBlock *Pred, PureIfConvMatch &Out) {
+  Out = PureIfConvMatch{};
+  auto *Br = dyn_cast<CondBrInst>(Pred->getTerminator());
+  if (!Br || Pred->isEHPad())
     return false;
-  unsigned NumPhis = 0;
-  for (const PHINode &Phi : MergeBB->phis()) {
-    if (!Phi.getType()->isIntegerTy() || !safeType(Phi.getType()) ||
-        Phi.getNumIncomingValues() != 2 || Phi.hasMetadataOtherThanDebugLoc())
-      return false;
-    ++NumPhis;
-  }
-  if (NumPhis == 0 || NumPhis > 4)
+  BasicBlock *Succ0 = Br->getSuccessor(0);
+  BasicBlock *Succ1 = Br->getSuccessor(1);
+  if (Succ0 == Succ1 || Succ0 == Pred || Succ1 == Pred)
     return false;
-  constexpr unsigned MaxArmInsts = 20;
-  auto CheckArm = [&](BasicBlock *Arm) -> bool {
-    unsigned Count = 0;
+
+  auto IsPureArm = [&](BasicBlock *Arm, BasicBlock *MergeBB,
+                       unsigned &OutCount) -> bool {
+    if (Arm->isEHPad() || Arm->hasAddressTaken() ||
+        Arm->getSinglePredecessor() != Pred || !Arm->phis().empty())
+      return false;
+    auto *UB = dyn_cast<UncondBrInst>(Arm->getTerminator());
+    if (!UB || UB->getSuccessor() != MergeBB)
+      return false;
+    constexpr unsigned MaxArmInsts = 28;
+    OutCount = 0;
     for (const Instruction &I : *Arm) {
       if (I.isTerminator())
         continue;
-      if (++Count > MaxArmInsts || !isPureSpeculatableDiamondInst(I))
+      if (++OutCount > MaxArmInsts || !isPureSpeculatableDiamondInst(I))
         return false;
       for (const User *U : I.users()) {
         const auto *UI = dyn_cast<Instruction>(U);
@@ -16310,45 +16307,115 @@ bool matchPureDiamond(BasicBlock *Pred, BasicBlock *&ThenBB,
     }
     return true;
   };
-  return CheckArm(ThenBB) && CheckArm(ElseBB);
+
+  auto CheckMergePhis = [&](BasicBlock *MergeBB, BasicBlock *IncA,
+                            BasicBlock *IncB, unsigned &OutPreds) -> bool {
+    if (MergeBB == Pred || MergeBB == IncA || MergeBB == IncB ||
+        MergeBB->isEHPad() || MergeBB->hasAddressTaken() ||
+        MergeBB == &Pred->getParent()->getEntryBlock())
+      return false;
+    OutPreds = 0;
+    unsigned CountA = 0, CountB = 0, CountPred = 0;
+    for (BasicBlock *P : predecessors(MergeBB)) {
+      ++OutPreds;
+      if (P == IncA)
+        ++CountA;
+      if (P == IncB)
+        ++CountB;
+      if (P == Pred)
+        ++CountPred;
+    }
+    if (OutPreds < 2 || OutPreds > 8 || CountA != 1 || CountB != 1)
+      return false;
+    // For partial diamond collapse (`IncA != Pred && IncB != Pred`), `Pred`
+    // must not already be a direct predecessor of `MergeBB`.
+    if (IncA != Pred && IncB != Pred && CountPred != 0)
+      return false;
+    unsigned NumPhis = 0;
+    for (const PHINode &Phi : MergeBB->phis()) {
+      if (!Phi.getType()->isIntegerTy() || !safeType(Phi.getType()) ||
+          Phi.getNumIncomingValues() != OutPreds ||
+          Phi.hasMetadataOtherThanDebugLoc())
+        return false;
+      ++NumPhis;
+    }
+    return NumPhis >= 1 && NumPhis <= 4;
+  };
+
+  // Case A: Symmetric diamond (`Pred -> {Succ0, Succ1} -> MergeBB`, with
+  // `MergePreds >= 2`, enabling bottom-up collapse of 2..=6 block else-if and
+  // nested diamond chains!).
+  if (auto *UB0 = dyn_cast<UncondBrInst>(Succ0->getTerminator())) {
+    BasicBlock *MergeBB = UB0->getSuccessor();
+    unsigned C0 = 0, C1 = 0, MP = 0;
+    if (IsPureArm(Succ0, MergeBB, C0) && IsPureArm(Succ1, MergeBB, C1) &&
+        C0 + C1 <= 28 && CheckMergePhis(MergeBB, Succ0, Succ1, MP)) {
+      Out.Pred = Pred;
+      Out.ThenBB = Succ0;
+      Out.ElseBB = Succ1;
+      Out.MergeBB = MergeBB;
+      Out.IsTriangle = false;
+      Out.MergePreds = MP;
+      return true;
+    }
+  }
+
+  // Case B: Asymmetric triangle (`Pred -> {Arm, MergeBB}` where `Arm -> MergeBB`).
+  for (bool ThenIsArm : {true, false}) {
+    BasicBlock *Arm = ThenIsArm ? Succ0 : Succ1;
+    BasicBlock *MergeBB = ThenIsArm ? Succ1 : Succ0;
+    unsigned CA = 0, MP = 0;
+    if (IsPureArm(Arm, MergeBB, CA) && CA <= 24 &&
+        CheckMergePhis(MergeBB, Arm, Pred, MP)) {
+      Out.Pred = Pred;
+      Out.ThenBB = Arm;
+      Out.ElseBB = nullptr;
+      Out.MergeBB = MergeBB;
+      Out.IsTriangle = true;
+      Out.ThenIsArm = ThenIsArm;
+      Out.MergePreds = MP;
+      return true;
+    }
+  }
+
+  return false;
 }
 
 bool hasPureDiamond(Function &F) {
   for (BasicBlock &BB : F) {
-    BasicBlock *ThenBB = nullptr;
-    BasicBlock *ElseBB = nullptr;
-    BasicBlock *MergeBB = nullptr;
-    if (matchPureDiamond(&BB, ThenBB, ElseBB, MergeBB))
+    PureIfConvMatch M;
+    if (matchPureDiamondOrTriangle(&BB, M))
       return true;
   }
   return false;
 }
 
-// Collapses pure, non-trapping, poison-free integer branch diamonds on a
-// temporary clone before VM DAG selection so split arms and merge PHIs fold
-// directly into masked SuperDags without spilling across VM branch records.
+// Collapses pure, non-trapping, poison-free integer branch diamonds,
+// asymmetric triangles, nested diamonds, and cascading 2..=6 block
+// if/else-if/match chains bottom-up on a temporary clone before VM DAG
+// selection so multi-block pure control flow folds directly into branchless
+// 2-share masked SuperDags with zero conditional VM branches.
 unsigned ifConvertPureDiamonds(Function &WorkF) {
   SmallPtrSet<const BasicBlock *, 32> MsvcNonEntry;
   collectMsvcNonEntryBlocks(WorkF, MsvcNonEntry);
-  constexpr unsigned MaxDiamonds = 8;
+  constexpr unsigned MaxConversions = 16;
   unsigned Converted = 0;
   bool Changed = true;
-  while (Changed && Converted < MaxDiamonds) {
+  while (Changed && Converted < MaxConversions) {
     Changed = false;
     for (BasicBlock &BB : WorkF) {
       if (MsvcNonEntry.contains(&BB))
         continue;
-      BasicBlock *ThenBB = nullptr;
-      BasicBlock *ElseBB = nullptr;
-      BasicBlock *MergeBB = nullptr;
-      if (!matchPureDiamond(&BB, ThenBB, ElseBB, MergeBB))
+      PureIfConvMatch M;
+      if (!matchPureDiamondOrTriangle(&BB, M))
         continue;
-      if (MsvcNonEntry.contains(ThenBB) || MsvcNonEntry.contains(ElseBB) ||
-          MsvcNonEntry.contains(MergeBB))
+      if (MsvcNonEntry.contains(M.ThenBB) ||
+          (M.ElseBB && MsvcNonEntry.contains(M.ElseBB)) ||
+          MsvcNonEntry.contains(M.MergeBB))
         continue;
       auto *CondBr = cast<CondBrInst>(BB.getTerminator());
       Value *Cond = CondBr->getCondition();
-      for (BasicBlock *Arm : {ThenBB, ElseBB}) {
+      auto SpliceArm = [&](BasicBlock *Arm) {
         for (Instruction &I : *Arm) {
           if (I.isTerminator())
             continue;
@@ -16358,34 +16425,203 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
         }
         BB.splice(CondBr->getIterator(), Arm, Arm->begin(),
                   Arm->getTerminator()->getIterator());
-      }
+      };
+      SpliceArm(M.ThenBB);
+      if (M.ElseBB)
+        SpliceArm(M.ElseBB);
+
       IRBuilder<> IB(CondBr);
       SmallVector<PHINode *, 4> Phis;
-      for (PHINode &Phi : MergeBB->phis())
+      for (PHINode &Phi : M.MergeBB->phis())
         Phis.push_back(&Phi);
       for (PHINode *Phi : Phis) {
-        Value *TV = Phi->getIncomingValueForBlock(ThenBB);
-        Value *FV = Phi->getIncomingValueForBlock(ElseBB);
+        Value *TV = nullptr;
+        Value *FV = nullptr;
+        if (!M.IsTriangle) {
+          TV = Phi->getIncomingValueForBlock(M.ThenBB);
+          FV = Phi->getIncomingValueForBlock(M.ElseBB);
+        } else {
+          Value *ArmV = Phi->getIncomingValueForBlock(M.ThenBB);
+          Value *PredV = Phi->getIncomingValueForBlock(&BB);
+          TV = M.ThenIsArm ? ArmV : PredV;
+          FV = M.ThenIsArm ? PredV : ArmV;
+        }
         Value *Sel = IB.CreateSelect(Cond, TV, FV, "vm.ifconv");
-        Phi->replaceAllUsesWith(Sel);
-        Phi->eraseFromParent();
+        if (M.MergePreds == 2) {
+          Phi->replaceAllUsesWith(Sel);
+          Phi->eraseFromParent();
+        } else if (!M.IsTriangle) {
+          Phi->removeIncomingValue(M.ThenBB, /*DeletePHIIfEmpty=*/false);
+          Phi->removeIncomingValue(M.ElseBB, /*DeletePHIIfEmpty=*/false);
+          Phi->addIncoming(Sel, &BB);
+        } else {
+          Phi->removeIncomingValue(M.ThenBB, /*DeletePHIIfEmpty=*/false);
+          Phi->setIncomingValueForBlock(&BB, Sel);
+        }
       }
-      CondBr->eraseFromParent();
-      SmallPtrSet<BasicBlock *, 4> UpdatedSuccs;
-      for (BasicBlock *Succ : successors(MergeBB)) {
-        if (UpdatedSuccs.insert(Succ).second)
-          Succ->replacePhiUsesWith(MergeBB, &BB);
+
+      if (M.MergePreds == 2) {
+        CondBr->eraseFromParent();
+        SmallPtrSet<BasicBlock *, 4> UpdatedSuccs;
+        for (BasicBlock *Succ : successors(M.MergeBB)) {
+          if (UpdatedSuccs.insert(Succ).second)
+            Succ->replacePhiUsesWith(M.MergeBB, &BB);
+        }
+        BB.splice(BB.end(), M.MergeBB);
+        M.ThenBB->eraseFromParent();
+        if (M.ElseBB)
+          M.ElseBB->eraseFromParent();
+        M.MergeBB->eraseFromParent();
+      } else {
+        IB.CreateBr(M.MergeBB);
+        CondBr->eraseFromParent();
+        M.ThenBB->eraseFromParent();
+        if (M.ElseBB)
+          M.ElseBB->eraseFromParent();
       }
-      BB.splice(BB.end(), MergeBB);
-      ThenBB->eraseFromParent();
-      ElseBB->eraseFromParent();
-      MergeBB->eraseFromParent();
       ++Converted;
       Changed = true;
       break;
     }
   }
   return Converted;
+}
+
+// Upgrade 3B: Bounded transactional inlining of small local non-recursive leaf
+// callees directly into `WorkF` before VM planning so orchestrator helpers
+// disappear into VM bytecode (and can fuse into multi-block SuperDags).
+static bool hasInlineableVmCallee(const Function &F, const Function &OrigF,
+                                  const SmallPtrSetImpl<const Value *> &StartupSet,
+                                  bool IsSharedPre) {
+  const uint64_t MaxWorkInsns = IsSharedPre ? 1600u : 450u;
+  const size_t MaxWorkBBs = IsSharedPre ? 220u : 56u;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      const auto *CI = dyn_cast<CallInst>(&I);
+      if (!CI || CI->hasOperandBundles() || CI->isMustTailCall())
+        continue;
+      const Function *Cal = CI->getCalledFunction();
+      if (!Cal || Cal == &F || Cal == &OrigF || Cal->isDeclaration() ||
+          Cal->empty() || !Cal->hasLocalLinkage() || Cal->isVarArg() ||
+          Cal->hasPersonalityFn() || Cal->hasSection() || Cal->hasComdat())
+        continue;
+      if (StartupSet.contains(Cal) || Cal->hasFnAttribute("lyra.vm") ||
+          Cal->hasFnAttribute("lyra.no_vm") ||
+          Cal->hasFnAttribute("lyra.no_obfuscate") ||
+          Cal->hasFnAttribute("lyra.runtime") ||
+          Cal->hasFnAttribute("lyra.hot_loop_outline") ||
+          Cal->hasFnAttribute("lyra.vm.native_island") ||
+          Cal->hasFnAttribute(Attribute::NoDuplicate) ||
+          Cal->hasFnAttribute(Attribute::ReturnsTwice) ||
+          Cal->hasFnAttribute(Attribute::Convergent) ||
+          Cal->hasFnAttribute(Attribute::Naked) ||
+          Cal->hasFnAttribute(Attribute::OptimizeNone))
+        continue;
+      if (Cal->size() > 4 || Cal->getInstructionCount() > 48)
+        continue;
+      if (F.getInstructionCount() + Cal->getInstructionCount() > MaxWorkInsns ||
+          F.size() + Cal->size() > MaxWorkBBs)
+        continue;
+      // Reject direct recursion or call back to OrigF.
+      bool Rec = false;
+      for (const BasicBlock &CBB : *Cal) {
+        for (const Instruction &CInst : CBB) {
+          if (const auto *CCI = dyn_cast<CallBase>(&CInst)) {
+            if (const Function *CC = CCI->getCalledFunction();
+                CC == Cal || CC == &OrigF || CC == &F) {
+              Rec = true;
+              break;
+            }
+          }
+        }
+        if (Rec)
+          break;
+      }
+      if (!Rec)
+        return true;
+    }
+  }
+  return false;
+}
+
+static uint64_t inlineSmallVmCallees(Function &WorkF, const Function &OrigF,
+                                     bool IsSharedPre) {
+  SmallVector<const Value *, 16> Roots;
+  SmallPtrSet<const Value *, 32> StartupSet;
+  lyra::startupRoots(*WorkF.getParent(), "lyra.no_obfuscate", Roots);
+  lyra::reachable(Roots, StartupSet);
+
+  const uint64_t MaxWorkInsns = IsSharedPre ? 1600u : 450u;
+  const size_t MaxWorkBBs = IsSharedPre ? 220u : 56u;
+  uint64_t Inlined = 0;
+  constexpr uint64_t MaxInlines = 4;
+  while (Inlined < MaxInlines) {
+    CallInst *TargetCI = nullptr;
+    for (BasicBlock &BB : WorkF) {
+      for (Instruction &I : BB) {
+        auto *CI = dyn_cast<CallInst>(&I);
+        if (!CI || CI->hasOperandBundles() || CI->isMustTailCall())
+          continue;
+        Function *Cal = CI->getCalledFunction();
+        if (!Cal || Cal == &WorkF || Cal == &OrigF || Cal->isDeclaration() ||
+            Cal->empty() || !Cal->hasLocalLinkage() || Cal->isVarArg() ||
+            Cal->hasPersonalityFn() || Cal->hasSection() || Cal->hasComdat())
+          continue;
+        if (StartupSet.contains(Cal) || Cal->hasFnAttribute("lyra.vm") ||
+            Cal->hasFnAttribute("lyra.no_vm") ||
+            Cal->hasFnAttribute("lyra.no_obfuscate") ||
+            Cal->hasFnAttribute("lyra.runtime") ||
+            Cal->hasFnAttribute("lyra.hot_loop_outline") ||
+            Cal->hasFnAttribute("lyra.vm.native_island") ||
+            Cal->hasFnAttribute(Attribute::NoDuplicate) ||
+            Cal->hasFnAttribute(Attribute::ReturnsTwice) ||
+            Cal->hasFnAttribute(Attribute::Convergent) ||
+            Cal->hasFnAttribute(Attribute::Naked) ||
+            Cal->hasFnAttribute(Attribute::OptimizeNone))
+          continue;
+        if (Cal->size() > 4 || Cal->getInstructionCount() > 48)
+          continue;
+        if (WorkF.getInstructionCount() + Cal->getInstructionCount() >
+                MaxWorkInsns ||
+            WorkF.size() + Cal->size() > MaxWorkBBs)
+          continue;
+        bool Rec = false;
+        for (const BasicBlock &CBB : *Cal) {
+          for (const Instruction &CInst : CBB) {
+            if (const auto *CCI = dyn_cast<CallBase>(&CInst)) {
+              if (const Function *CC = CCI->getCalledFunction();
+                  CC == Cal || CC == &OrigF || CC == &WorkF) {
+                Rec = true;
+                break;
+              }
+            }
+          }
+          if (Rec)
+            break;
+        }
+        if (Rec)
+          continue;
+        TargetCI = CI;
+        break;
+      }
+      if (TargetCI)
+        break;
+    }
+    if (!TargetCI)
+      break;
+    InlineFunctionInfo IFI;
+    InlineResult Res = InlineFunction(*TargetCI, IFI);
+    if (!Res.isSuccess())
+      break;
+    for (BasicBlock &BB : WorkF) {
+      for (Instruction &I : BB) {
+        I.setDebugLoc(DebugLoc());
+        I.dropDbgRecords();
+      }
+    }
+    ++Inlined;
+  }
+  return Inlined;
 }
 
 bool hasNormalizableScalarUndefOrPoison(const Instruction &I, bool AllowFP) {
@@ -18332,6 +18568,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                                            uint32_t EnableHandlerNonlinear,
                                            uint32_t EnableOpaqueDispatch,
                                            uint32_t EnableThreadedDispatch,
+                                           uint32_t EnableInlineCallees,
                                            uint32_t MaxFunctions,
                                            VirtualizationStats *Stats) {
   if (!Stats)
@@ -18340,7 +18577,7 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   if (!FunctionRef || EnableSuperinstructions > 1 ||
       EnableHandlerDiversify > 1 || EnableKeyedBytecode > 1 ||
       EnableHandlerNonlinear > 1 || EnableOpaqueDispatch > 1 ||
-      EnableThreadedDispatch > 1 ||
+      EnableThreadedDispatch > 1 || EnableInlineCallees > 1 ||
       MaxFunctions == 0 || MaxFunctions > 16 ||
       (EnableHandlerNonlinear && !EnableHandlerDiversify) ||
       (EnableOpaqueDispatch && !EnableKeyedBytecode) ||
@@ -18434,7 +18671,17 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
                         classifyEhMode(*F, true) == EhMode::Unsupported &&
                         hasDemotableMsvcFuncletCaptures(*F);
   bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(*F);
-  if (NeedMsvcDemote || NeedNorm ||
+  bool NeedInline = false;
+  if (EnableInlineCallees) {
+    SmallVector<const Value *, 16> Roots;
+    SmallPtrSet<const Value *, 32> StartupSet;
+    lyra::startupRoots(*F->getParent(), "lyra.no_obfuscate", Roots);
+    lyra::reachable(Roots, StartupSet);
+    NeedInline = hasInlineableVmCallee(*F, *F, StartupSet, IsSharedPre);
+  }
+  uint64_t InlinedCalleesCount = 0;
+  uint64_t PredicatedMergesCount = 0;
+  if (NeedMsvcDemote || NeedNorm || NeedInline ||
       (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*F))) {
     Function *WorkF = Function::Create(
         F->getFunctionType(), GlobalValue::InternalLinkage, F->getAddressSpace(),
@@ -18470,10 +18717,15 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
         return Skip(UnsafeFunction);
       NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
     }
+    if (NeedInline) {
+      InlinedCalleesCount = inlineSmallVmCallees(*WorkF, *F, IsSharedPre);
+      if (InlinedCalleesCount > 0 && EnableOpaqueDispatch)
+        NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
+    }
     if (NeedNorm)
       stripHintsAndExpects(*WorkF);
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
-      ifConvertPureDiamonds(*WorkF);
+      PredicatedMergesCount = ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
       Reason SwR = splitLargeSwitches(*WorkF);
       if (SwR != Success)
@@ -18629,6 +18881,8 @@ extern "C" int32_t lyra_virtualize_function(LLVMValueRef FunctionRef,
   Stats->threaded_dispatch_sites = C.ThreadedDispatchSites;
   Stats->dark_bound_branches = C.DarkBoundBranches;
   Stats->table_reencode_sites = C.TableReencodeSites;
+  Stats->inlined_vm_callees = InlinedCalleesCount;
+  Stats->predicated_superdag_merges = PredicatedMergesCount;
   return 1;
 }
 
@@ -19968,8 +20222,8 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   int32_t VmRc = lyra_virtualize_function(
       wrap(Engine), Seed ^ UINT64_C(0x454e47494e45564d), EnableSuperinstructions,
       EnableHandlerDiversify, EnableKeyedBytecode, EnableHandlerNonlinear,
-      EnableOpaqueDispatch, EnableThreadedDispatch, /*MaxFunctions=*/16,
-      &EngStats);
+      EnableOpaqueDispatch, EnableThreadedDispatch, /*EnableInlineCallees=*/1,
+      /*MaxFunctions=*/16, &EngStats);
   if (VmRc != 1) {
     Engine->removeDeadConstantUsers();
     Engine->eraseFromParent();
@@ -20388,5 +20642,196 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
 
   *OutEntangledFns = EntFns;
   *OutEntangledCalls = EntCalls;
+  return 0;
+}
+
+// Upgrade 3C: Generalized `CodeExtractor` native-island outlining for
+// orchestrator functions. Outlines eligible unsupported non-entry blocks
+// (containing vararg calls, unsupported intrinsics, complex `sret`/wide-agg
+// calls, unsupported vector/aggregate types, or non-barrier inline asm) into
+// internal fingerprint-free `noinline` helpers (`__rt_nat_*`, tagged
+// `lyra.no_vm` + `lyra.vm.native_island`) so enclosing orchestrator policy and
+// state-machine logic becomes VM-eligible.
+extern "C" int32_t lyra_outline_vm_native_islands(LLVMValueRef FnRef,
+                                                  uint64_t Seed,
+                                                  uint32_t AllowFP,
+                                                  uint32_t MaxIslands,
+                                                  uint32_t *OutOutlined) {
+  if (!FnRef || !OutOutlined)
+    return -1;
+  *OutOutlined = 0;
+  auto *F = unwrap<Function>(FnRef);
+  if (!F || F->isDeclaration() || F->empty() || MaxIslands == 0)
+    return 0;
+  if (F->hasPersonalityFn() || F->hasFnAttribute(Attribute::Naked) ||
+      F->hasFnAttribute(Attribute::OptimizeNone) ||
+      F->hasFnAttribute(Attribute::AlwaysInline) ||
+      F->hasFnAttribute(Attribute::ReturnsTwice) ||
+      F->hasFnAttribute(Attribute::Convergent) ||
+      F->hasFnAttribute("lyra.vm") || F->hasFnAttribute("lyra.no_vm") ||
+      F->hasFnAttribute("lyra.no_obfuscate") ||
+      F->hasFnAttribute("lyra.runtime") ||
+      F->hasFnAttribute("lyra.hot_loop_outline") ||
+      F->hasFnAttribute("lyra.vm.native_island"))
+    return 0;
+  for (const BasicBlock &BB : *F)
+    if (!BB.getTerminator())
+      return 0;
+
+  const DataLayout &DL = F->getDataLayout();
+  const bool FP = AllowFP != 0;
+  auto SafeBoundaryTy = [&](Type *Ty) -> bool {
+    if (!Ty || Ty->isTokenTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
+        Ty->isScalableTargetExtTy() || !Ty->isSized() ||
+        DL.getTypeAllocSize(Ty).isScalable())
+      return false;
+    if (Ty->isIntegerTy()) {
+      unsigned W = Ty->getIntegerBitWidth();
+      return W >= 1u && W <= 64u;
+    }
+    if (auto *PT = dyn_cast<PointerType>(Ty))
+      return PT->getAddressSpace() == 0;
+    return FP && (Ty->isFloatTy() || Ty->isDoubleTy());
+  };
+
+  auto InstUnsupportedByVm = [&](const Instruction &I) -> bool {
+    if (isa<PHINode>(&I) || I.isTerminator())
+      return false;
+    if (const auto *CI = dyn_cast<CallInst>(&I)) {
+      if (isIgnorableHintIntrinsic(*CI) || isTransparentExpectIntrinsic(*CI) ||
+          lyraPureScalarBarrier(*CI) ||
+          memoryTransferIntrinsic(*CI) != Intrinsic::not_intrinsic ||
+          overflowIntrinsic(*CI) != Intrinsic::not_intrinsic ||
+          scalarIntegerIntrinsic(*CI) != Intrinsic::not_intrinsic)
+        return false;
+      if (unsafeCall(*CI, FP))
+        return true;
+      Type *RTy = CI->getType();
+      if (!RTy->isVoidTy() && !safeType(RTy, FP) &&
+          !(FP && safeFlatAggregateType(RTy, FP)) &&
+          !(FP && RTy->isIntegerTy(128)))
+        return true;
+      for (const Use &U : CI->args()) {
+        Type *AT = U->getType();
+        if (!safeType(AT, FP) && !(FP && safeFlatAggregateType(AT, FP)) &&
+            !(FP && AT->isIntegerTy(128)))
+          return true;
+      }
+      return false;
+    }
+    Type *Ty = I.getType();
+    if (!Ty->isVoidTy() && !safeType(Ty, FP) &&
+        !(FP && (safeFlatAggregateType(Ty, FP) || Ty->isIntegerTy(128) ||
+                 safeSmallFixedVectorType(Ty, DL))))
+      return true;
+    for (const Use &U : I.operands()) {
+      if (isa<BasicBlock, Function>(U.get()))
+        continue;
+      Type *OT = U->getType();
+      if (!OT->isVoidTy() && !safeType(OT, FP) &&
+          !(FP && (safeFlatAggregateType(OT, FP) || OT->isIntegerTy(128) ||
+                   safeSmallFixedVectorType(OT, DL))))
+        return true;
+    }
+    if (!isa<PHINode, SwitchInst>(I) && I.getNumOperands() > MaxOperands)
+      return true;
+    return false;
+  };
+
+  auto BlockCanBeOutlinedIsland = [&](const BasicBlock &BB) -> bool {
+    if (&BB == &F->getEntryBlock() || BB.isEHPad() || BB.hasAddressTaken())
+      return false;
+    bool HasUnsupported = false;
+    unsigned Count = 0;
+    for (const Instruction &I : BB) {
+      if (I.isTerminator()) {
+        if (isa<IndirectBrInst, ReturnInst, ResumeInst, InvokeInst,
+                CatchSwitchInst, CatchReturnInst, CleanupReturnInst>(&I))
+          return false;
+        continue;
+      }
+      if (isa<PHINode>(&I))
+        continue;
+      ++Count;
+      if (isa<AllocaInst, VAArgInst, LandingPadInst, FuncletPadInst>(&I))
+        return false;
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isMustTailCall() || CB->cannotDuplicate() ||
+            CB->hasFnAttr(Attribute::ReturnsTwice) ||
+            CB->hasFnAttr(Attribute::Convergent) || CB->hasOperandBundles())
+          return false;
+      }
+      if (InstUnsupportedByVm(I))
+        HasUnsupported = true;
+    }
+    return HasUnsupported && Count >= 1 && Count <= 96;
+  };
+
+  uint64_t Rng = Seed ^ UINT64_C(0x4e415449534c414e);
+  uint32_t OutlinedCount = 0;
+  for (uint32_t Step = 0; Step < MaxIslands; ++Step) {
+    DominatorTree DT(*F);
+    BasicBlock *Chosen = nullptr;
+    for (BasicBlock &BB : *F) {
+      if (!BlockCanBeOutlinedIsland(BB))
+        continue;
+      // Ensure enough outer VM logic remains outside the native island.
+      unsigned OuterInsns = 0;
+      for (const BasicBlock &Other : *F) {
+        if (&Other == &BB)
+          continue;
+        for (const Instruction &I : Other)
+          if (!isa<PHINode>(&I) && !I.isTerminator())
+            ++OuterInsns;
+      }
+      if (OuterInsns < 4)
+        continue;
+
+      SmallVector<BasicBlock *, 2> Region{&BB};
+      CodeExtractor CE(Region, &DT, /*aggregateArgs=*/false, nullptr, nullptr,
+                       nullptr, /*allowVarArgs=*/false, /*allowAlloca=*/false,
+                       nullptr, {}, "rt_nat");
+      if (!CE.isEligible())
+        continue;
+      SetVector<Value *> Inputs, Outputs, Allocas;
+      CE.findInputsOutputs(Inputs, Outputs, Allocas);
+      if (Inputs.size() > 8 || Outputs.size() > 2)
+        continue;
+      bool TypesOK = true;
+      for (Value *V : Inputs)
+        TypesOK &= SafeBoundaryTy(V->getType()) && !V->isSwiftError();
+      for (Value *V : Outputs)
+        TypesOK &= SafeBoundaryTy(V->getType());
+      if (!TypesOK)
+        continue;
+      Chosen = &BB;
+      break;
+    }
+    if (!Chosen)
+      break;
+
+    SmallVector<BasicBlock *, 2> Region{Chosen};
+    CodeExtractor CE(Region, &DT, /*aggregateArgs=*/false, nullptr, nullptr,
+                     nullptr, /*allowVarArgs=*/false, /*allowAlloca=*/false,
+                     nullptr, {}, "rt_nat");
+    CodeExtractorAnalysisCache Cache(*F);
+    Function *Helper = CE.extractCodeRegion(Cache);
+    if (!Helper)
+      break;
+    uint32_t Tag = static_cast<uint32_t>(nextRandom(Rng));
+    Helper->setName("__rt_nat_" + utohexstr(Tag, true));
+    Helper->setLinkage(GlobalValue::InternalLinkage);
+    Helper->setPersonalityFn(nullptr);
+    Helper->removeFnAttr(Attribute::AlwaysInline);
+    Helper->removeFnAttr(Attribute::InlineHint);
+    Helper->addFnAttr(Attribute::NoInline);
+    Helper->addFnAttr("lyra.no_vm");
+    Helper->addFnAttr("lyra.vm.native_island");
+    if (verifyFunction(*Helper, &errs()) || verifyFunction(*F, &errs()))
+      return -1;
+    ++OutlinedCount;
+  }
+
+  *OutOutlined = OutlinedCount;
   return 0;
 }

@@ -1631,6 +1631,8 @@ mod tests {
             "--vm-skip-loops",
             "--vm-outline-loops",
             "--vm-shared-engine",
+            "--vm-inline-callees",
+            "--vm-outline-islands",
             "--arg-encode",
             "--control-flow-flatten",
             "--flatten-keyed",
@@ -1665,6 +1667,8 @@ mod tests {
                 && parsed.vm_skip_loops
                 && parsed.vm_outline_loops
                 && parsed.vm_shared_engine
+                && parsed.vm_inline_callees
+                && parsed.vm_outline_islands
                 && parsed.arg_encode
                 && parsed.control_flow_flatten
                 && parsed.flatten_keyed
