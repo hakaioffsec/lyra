@@ -19042,4 +19042,161 @@ entry:
             assert_eq!(unsafe { of.call(a, b) }, unsafe { pf.call(a, b) });
         }
     }
+
+    #[test]
+    fn polymorphic_multi_lane_commit_blocks_and_seeded_commit_mask_execute_exactly() {
+        let context = Context::create();
+        let ir = r#"
+define i64 @poly_commit_oracle(i32 noundef %a, i32 noundef %b, i64 noundef %c, i32 noundef %n) noinline "lyra.vm.force" {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %x = phi i32 [ %a, %entry ], [ %x.next, %latch ]
+  %y = phi i32 [ %b, %entry ], [ %y.next, %latch ]
+  %acc = phi i64 [ %c, %entry ], [ %acc.next, %latch ]
+  %t1 = add i32 %x, %y
+  %t2 = xor i32 %t1, %i
+  %t3 = mul i32 %t2, 37
+  %t4 = sub i32 %t3, %x
+  %t5 = or i32 %t4, 5
+  %t6 = and i32 %t5, 2147483647
+  %t7 = shl i32 %t6, 3
+  %t8 = lshr i32 %t4, 2
+  %t9 = xor i32 %t7, %t8
+  %t10 = add i32 %t9, %y
+  %t11 = mul i32 %t10, 19
+  %z1 = zext i32 %t11 to i64
+  %z2 = add i64 %acc, %z1
+  %z3 = xor i64 %z2, %c
+  %z4 = mul i64 %z3, 6364136223846793005
+  %z5 = sub i64 %z4, %z1
+  %bit = and i32 %t11, 1
+  %cond = icmp ne i32 %bit, 0
+  br i1 %cond, label %odd, label %even
+
+odd:
+  %xo = add i32 %t11, 13
+  %ao = xor i64 %z5, 1311768467463790320
+  br label %latch
+
+even:
+  %xe = sub i32 %t11, 7
+  %ae = add i64 %z5, 81985529216486895
+  br label %latch
+
+latch:
+  %x.next = phi i32 [ %xo, %odd ], [ %xe, %even ]
+  %acc.next = phi i64 [ %ao, %odd ], [ %ae, %even ]
+  %y.next = add i32 %y, %t3
+  %i.next = add i32 %i, 1
+  %done = icmp eq i32 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %fin = zext i32 %x.next to i64
+  %out = xor i64 %acc.next, %fin
+  ret i64 %out
+}
+"#;
+        let orig = parse(&context, ir);
+        util::set_native_test_target(&orig);
+        let run_seed = |seed: u64| -> (Module<'_>, String) {
+            let mut m = parse(&context, ir);
+            util::set_native_test_target(&m);
+            let stats = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: false,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            m.verify().unwrap();
+            let txt = m.print_to_string().to_string();
+            (m, txt)
+        };
+
+        let (obf42, ir42) = run_seed(42);
+        let (obf99, ir99) = run_seed(99);
+
+        for lane in 1..=4 {
+            assert!(
+                ir42.contains(&format!(".v{lane}:")),
+                "expected polymorphic commit lane .v{lane} in IR"
+            );
+        }
+        assert!(
+            ir42.contains("vm.cm.ord") && ir42.contains("vm.cm.r1b"),
+            "expected split-rotation zero-coexistence fence in inline commit blocks"
+        );
+        let csalt42 = ir42
+            .lines()
+            .find(|l| l.contains(".csalt = xor "))
+            .expect("expected seeded csalt");
+        let csalt99 = ir99
+            .lines()
+            .find(|l| l.contains(".csalt = xor "))
+            .expect("expected seeded csalt");
+        assert_ne!(
+            csalt42, csalt99,
+            "CommitMaskSalt64 must vary across module seeds"
+        );
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee42 = obf42
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee99 = obf99
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f_orig = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u64, u32) -> u64>(
+                    "poly_commit_oracle",
+                )
+                .unwrap()
+        };
+        let f42 = unsafe {
+            ee42.get_function::<unsafe extern "C" fn(u32, u32, u64, u32) -> u64>(
+                "poly_commit_oracle",
+            )
+            .unwrap()
+        };
+        let f99 = unsafe {
+            ee99.get_function::<unsafe extern "C" fn(u32, u32, u64, u32) -> u64>(
+                "poly_commit_oracle",
+            )
+            .unwrap()
+        };
+        for &(a, b, c, n) in &[
+            (1u32, 2u32, 3u64, 1u32),
+            (0x1234_5678, 0x9abc_def0, 0xfeed_face_cafe_babe, 7),
+            (0xffff_ffff, 0, 0x0102_0304_0506_0708, 12),
+            (42, 99, 0, 5),
+        ] {
+            let exp = unsafe { f_orig.call(a, b, c, n) };
+            assert_eq!(unsafe { f42.call(a, b, c, n) }, exp, "seed 42 mismatch");
+            assert_eq!(unsafe { f99.call(a, b, c, n) }, exp, "seed 99 mismatch");
+        }
+    }
 }

@@ -10095,6 +10095,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *DispatchPcMix64 = nullptr;
   Value *DispatchPcMix32 = nullptr;
   Value *DispatchCommitMask64 = nullptr;
+  // Independent per-function/engine seed stream for commit-mask avalanche and
+  // polymorphic multi-lane commit blocks (leaves all legacy VM opcode/bytecode
+  // and MBA seed streams untouched).
+  uint64_t CommitLaneSeed =
+      (Seed ^ UINT64_C(0x564d434d4c414e45)) + UINT64_C(0x9e3779b97f4a7c15);
+  unsigned CommitMaskShift =
+      13u + static_cast<unsigned>(nextRandom(CommitLaneSeed) % 19u);
+  uint64_t CommitMaskSaltRaw = nextRandom(CommitLaneSeed) | UINT64_C(1);
+  Value *CommitMaskSalt64 = ConstantInt::get(I64, CommitMaskSaltRaw);
   std::function<Value *()> FallthroughNextFn;
   std::function<Value *(Value *, Value *, Value *)> SelectPCFn;
   std::function<void(Value *, Value *, Value *, Value *, bool, bool)> EmitNextTransition;
@@ -10113,20 +10122,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return DispatchPcMix32;
     return B.CreateXor(DispatchPcKey, RegSaltShr32, "vm.disp.pm32");
   };
+  auto ComputeCommitMask64 = [&](Value *CntVal, Value *PcMix64,
+                                 const char *Pfx) -> Value * {
+    Value *Cnt64 =
+        B.CreateXor(B.CreateZExt(CntVal, I64, std::string(Pfx) + ".c64"),
+                    CommitMaskSalt64, std::string(Pfx) + ".csalt");
+    Value *CntMix64 = B.CreateMul(
+        B.CreateXor(Cnt64, PcMix64, std::string(Pfx) + ".cx"), RegStepMulVal,
+        std::string(Pfx) + ".cm");
+    return B.CreateXor(
+        CntMix64,
+        B.CreateLShr(CntMix64, ConstantInt::get(I64, CommitMaskShift),
+                     std::string(Pfx) + ".cs"),
+        std::string(Pfx) + ".cb64");
+  };
   auto GetCommitMask64 = [&]() -> Value * {
     if (!UseRegMask || !DispatchPcKey || !DispatchCntVal)
       return nullptr;
     if (DispatchCommitMask64)
       return DispatchCommitMask64;
-    Value *PcMix64 = GetPcMix64();
-    Value *CntMix64 = B.CreateMul(
-        B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.disp.c64"), PcMix64,
-                    "vm.disp.cx"),
-        RegStepMulVal, "vm.disp.cm");
-    return B.CreateXor(
-        CntMix64,
-        B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
-        "vm.disp.cb64");
+    return ComputeCommitMask64(DispatchCntVal, GetPcMix64(), "vm.disp");
   };
   // Nonlinear decoupled Boolean + Additive per-write slot masks derived from
   // `(BNT, SlotKey)` without extra memory:
@@ -10521,7 +10536,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                           Value *CurStep, bool AdvanceStep,
                           Value *PreSlotKey = nullptr, Value *AddM = nullptr,
                           Value **TagAccInOut = nullptr,
-                          Value *PreRot = nullptr) {
+                          Value *PreRot = nullptr,
+                          bool PreRotated = false) {
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
@@ -10563,7 +10579,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           "vm.rm.step.next");
     }
     Value *VRot = V;
-    if (W == 8 || W == 16 || W == 32 || W == 64) {
+    if (!PreRotated && (W == 8 || W == 16 || W == 32 || W == 64)) {
       Value *Rot = PreRot
                        ? PreRot
                        : TruncOrSame(B.CreateXor(BiasedBNT, SlotKey, "vm.rm.rk"),
@@ -10612,11 +10628,37 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurTagVal = B.CreateAdd(CurTag, DT, "vm.tag.next");
     }
   };
-  // Shared per-pool runtime commit merge blocks (`vm.commit.<pool>` and
-  // `vm.commit.add.<pool>`): factors BeginWriteB, Kogge-Stone A2B conversion,
-  // FinishWriteX, and FallthroughNext out of every writing handler, cutting
-  // IR and .text growth while keeping Step and Tag live in CPU registers.
-  struct CommitTarget {
+  // Polymorphic multi-lane per-pool runtime commit merge blocks:
+  // - Up to 5 Boolean commit lanes (`vm.commit.<pool>` + `.v1`..`.v4`,
+  //   exceeding x86-64's 4 hardware debug registers DR0..DR3 for even a single
+  //   bit-width) with distinct per-lane seeded algebraic transport encodings
+  //   (rotations, odd modular multiplications, affine shifts, swapped A/B PHIs)
+  //   and split-rotation zero-coexistence inline commits.
+  // - Up to 3 Additive commit lanes (`vm.commit.add.<pool>` + `.v1`..`.v2`)
+  //   with distinct per-lane odd-sum additive share keying so `AddUPhi + AddWPhi`
+  //   at block entry never exposes plaintext or `Plaintext + CB`.
+  static constexpr unsigned kMaxBoolCommitLanes = 5;
+  static constexpr unsigned kMaxAddCommitLanes = 3;
+  auto CommitModInvOdd = [](uint64_t A, unsigned W) -> uint64_t {
+    uint64_t Odd = A | UINT64_C(1);
+    uint64_t X = 1;
+    for (int I = 0; I < 6; ++I)
+      X *= UINT64_C(2) - Odd * X;
+    if (W < 64)
+      X &= (UINT64_C(1) << W) - UINT64_C(1);
+    return X;
+  };
+  auto CommitRotAmt = [&](unsigned W) -> unsigned {
+    if (W <= 8) {
+      static constexpr unsigned kR8[4] = {1, 3, 5, 7};
+      return kR8[nextRandom(CommitLaneSeed) % 4];
+    }
+    unsigned R = 1u + static_cast<unsigned>(nextRandom(CommitLaneSeed) % (W - 1));
+    if (R == W / 2)
+      R = (R + 1u) % W;
+    return R ? R : 1u;
+  };
+  struct BoolCommitLane {
     BasicBlock *BB = nullptr;
     PHINode *IdxPhi = nullptr;
     PHINode *APhi = nullptr;
@@ -10625,6 +10667,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PHINode *TagPhi = nullptr;
     PHINode *UsePcPhi = nullptr;
     PHINode *OverridePcPhi = nullptr;
+    bool HasLoopWriter = false;
+    bool PolyInit = false;
+    unsigned Mode = 0;
+    uint64_t MulA = 1;
+    uint64_t MulB = 1;
+    uint64_t AddA = 0;
+    uint64_t AddB = 0;
+    uint64_t OddMul = 1;
+    uint64_t InvOddMul = 1;
+    unsigned RotA = 1;
+    unsigned RotB = 1;
+  };
+  struct AddCommitLane {
     BasicBlock *AddBB = nullptr;
     PHINode *AddIdxPhi = nullptr;
     PHINode *AddUPhi = nullptr;
@@ -10634,8 +10689,56 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     PHINode *AddUsePcPhi = nullptr;
     PHINode *AddOverridePcPhi = nullptr;
     bool HasLoopWriter = false;
+    bool PolyInit = false;
+    uint64_t MulU = 1;
+    uint64_t MulW = 2;
+    uint64_t BiasU = 0;
+    uint64_t BiasW = 0;
+  };
+  struct CommitTarget {
+    std::array<BoolCommitLane, kMaxBoolCommitLanes> BoolLanes;
+    std::array<AddCommitLane, kMaxAddCommitLanes> AddLanes;
+    unsigned NextBoolLane = 0;
+    unsigned NextAddLane = 0;
   };
   SmallVector<CommitTarget, 16> CommitTargets(P.Pools.size());
+  unsigned PendingCommitInstEst = 0;
+  const uint64_t MaxCommitBudgetLimit =
+      P.IsSharedEngine ? UINT64_C(24000)
+                       : (UseRegMask ? UINT64_C(7400) : UINT64_C(3500));
+  auto InitBoolLaneParams = [&](BoolCommitLane &Lane, unsigned LaneIdx,
+                                unsigned W) {
+    if (Lane.PolyInit)
+      return;
+    Lane.PolyInit = true;
+    Lane.Mode = LaneIdx % kMaxBoolCommitLanes;
+    uint64_t Mask = (W >= 64) ? ~UINT64_C(0)
+                              : ((UINT64_C(1) << W) - UINT64_C(1));
+    Lane.MulA = ((nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask) | UINT64_C(1);
+    Lane.MulB = ((nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask) | UINT64_C(1);
+    Lane.AddA = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
+    Lane.AddB = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
+    Lane.OddMul =
+        (((nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask) | UINT64_C(3));
+    if (Lane.OddMul == 1)
+      Lane.OddMul = 3 & Mask;
+    Lane.InvOddMul = CommitModInvOdd(Lane.OddMul, W);
+    Lane.RotA = CommitRotAmt(W);
+    Lane.RotB = CommitRotAmt(W);
+  };
+  auto InitAddLaneParams = [&](AddCommitLane &ALane, unsigned W) {
+    if (ALane.PolyInit)
+      return;
+    ALane.PolyInit = true;
+    uint64_t Mask = (W >= 64) ? ~UINT64_C(0)
+                              : ((UINT64_C(1) << W) - UINT64_C(1));
+    ALane.MulU = ((nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask) | UINT64_C(1);
+    ALane.MulW = ((nextRandom(CommitLaneSeed) & ~UINT64_C(1)) & Mask);
+    if (ALane.MulW == 0)
+      ALane.MulW = UINT64_C(2) & Mask;
+    ALane.BiasU = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
+    ALane.BiasW = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
+  };
   auto CommitBlind = [&](Type *Ty, Value *Idx, Value *PreIdxMul = nullptr,
                          Value *PreCM64 = nullptr) -> Value * {
     Value *CM64 = PreCM64 ? PreCM64 : GetCommitMask64();
@@ -10657,6 +10760,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *M = B.CreateXor(CM32, IdxMix, "vm.cb.m");
     return TruncOrSame(M, MTy, "vm.cb.t");
   };
+  auto LaneKeyA = [&](const BoolCommitLane &Lane, IntegerType *MTy,
+                      Value *CB) -> Value * {
+    return B.CreateAdd(
+        B.CreateMul(CB, ConstantInt::get(MTy, Lane.MulA), "vm.cl.ma"),
+        ConstantInt::get(MTy, Lane.AddA), "vm.cl.ka");
+  };
+  auto LaneKeyB = [&](const BoolCommitLane &Lane, IntegerType *MTy,
+                      Value *CB) -> Value * {
+    return B.CreateAdd(
+        B.CreateMul(CB, ConstantInt::get(MTy, Lane.MulB), "vm.cl.mb"),
+        ConstantInt::get(MTy, Lane.AddB), "vm.cl.kb");
+  };
   auto EmitBoolCommitJump = [&](Type *Ty, Value *Index, Value *ShareA,
                                 Value *ShareB, Value *UsePc = nullptr,
                                 Value *OverridePc = nullptr,
@@ -10676,49 +10791,126 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
+    unsigned W = MTy->getBitWidth();
+    bool FullPoly =
+        UseRegMask && (W == 8 || W == 16 || W == 32 || W == 64);
     CommitTarget &CT = CommitTargets[N];
-    CT.HasLoopWriter |= CurrentHandlerInLoop;
-    if (!CT.BB) {
-      CT.BB = BasicBlock::Create(C, "vm.commit." + std::to_string(N), &T);
-      IRBuilder<> CB(CT.BB);
-      CT.IdxPhi = CB.CreatePHI(I32, 8, "vm.cm.idx");
-      CT.APhi = CB.CreatePHI(MTy, 8, "vm.cm.a");
-      CT.BPhi = CB.CreatePHI(MTy, 8, "vm.cm.b");
-      CT.StepPhi = CB.CreatePHI(I64, 8, "vm.cm.step");
-      CT.TagPhi = CB.CreatePHI(I64, 8, "vm.cm.tag");
+    unsigned LaneCap = 1;
+    if (FullPoly) {
+      if (P.Handlers.size() >= 10)
+        LaneCap = kMaxBoolCommitLanes;
+      else if (P.Handlers.size() >= 5)
+        LaneCap = 3;
     }
-    if (UsePc && !CT.UsePcPhi) {
-      IRBuilder<> CB(CT.BB, CT.BB->begin());
-      CT.UsePcPhi = CB.CreatePHI(B.getInt1Ty(), 8, "vm.cm.upc");
-      CT.OverridePcPhi = CB.CreatePHI(I32, 8, "vm.cm.opc");
-      for (unsigned K = 0; K != CT.IdxPhi->getNumIncomingValues(); ++K) {
-        BasicBlock *PrevBB = CT.IdxPhi->getIncomingBlock(K);
-        CT.UsePcPhi->addIncoming(B.getInt1(false), PrevBB);
-        CT.OverridePcPhi->addIncoming(B.getInt32(0), PrevBB);
+    unsigned LaneIdx = (LaneCap > 1) ? (CT.NextBoolLane++ % LaneCap) : 0u;
+    if (LaneIdx > 0 && !CT.BoolLanes[LaneIdx].BB) {
+      unsigned EstAdd = CurrentHandlerInLoop ? 75u : 40u;
+      if (T.getInstructionCount() + PendingCommitInstEst + EstAdd >=
+          MaxCommitBudgetLimit)
+        LaneIdx = 0u;
+    }
+    BoolCommitLane &Lane = CT.BoolLanes[LaneIdx];
+    InitBoolLaneParams(Lane, LaneIdx, W);
+    Lane.HasLoopWriter |= CurrentHandlerInLoop;
+    if (!Lane.BB) {
+      PendingCommitInstEst += CurrentHandlerInLoop ? 75u : 40u;
+      std::string BBName = "vm.commit." + std::to_string(N);
+      if (LaneIdx > 0)
+        BBName += ".v" + std::to_string(LaneIdx);
+      Lane.BB = BasicBlock::Create(C, BBName, &T);
+      IRBuilder<> CB(Lane.BB);
+      Lane.IdxPhi = CB.CreatePHI(I32, 8, "vm.cm.idx");
+      Lane.APhi = CB.CreatePHI(MTy, 8, "vm.cm.a");
+      Lane.BPhi = CB.CreatePHI(MTy, 8, "vm.cm.b");
+      Lane.StepPhi = CB.CreatePHI(I64, 8, "vm.cm.step");
+      Lane.TagPhi = CB.CreatePHI(I64, 8, "vm.cm.tag");
+    }
+    if (UsePc && !Lane.UsePcPhi) {
+      IRBuilder<> CB(Lane.BB, Lane.BB->begin());
+      Lane.UsePcPhi = CB.CreatePHI(B.getInt1Ty(), 8, "vm.cm.upc");
+      Lane.OverridePcPhi = CB.CreatePHI(I32, 8, "vm.cm.opc");
+      for (unsigned K = 0; K != Lane.IdxPhi->getNumIncomingValues(); ++K) {
+        BasicBlock *PrevBB = Lane.IdxPhi->getIncomingBlock(K);
+        Lane.UsePcPhi->addIncoming(B.getInt1(false), PrevBB);
+        Lane.OverridePcPhi->addIncoming(B.getInt32(0), PrevBB);
       }
     }
     Value *InA = ShareA;
-    if (Value *CB = PreCB ? PreCB : CommitBlind(Ty, Index))
-      InA = B.CreateXor(ShareA, CB, "vm.cb.a");
-    BasicBlock *FromBB = B.GetInsertBlock();
-    CT.IdxPhi->addIncoming(Index, FromBB);
-    CT.APhi->addIncoming(InA, FromBB);
-    CT.BPhi->addIncoming(ShareB, FromBB);
-    CT.StepPhi->addIncoming(CurStepVal, FromBB);
-    CT.TagPhi->addIncoming(CurTagVal, FromBB);
-    if (CT.UsePcPhi) {
-      CT.UsePcPhi->addIncoming(UsePc ? UsePc : B.getInt1(false), FromBB);
-      CT.OverridePcPhi->addIncoming(OverridePc ? OverridePc : B.getInt32(0),
-                                    FromBB);
+    Value *InB = ShareB;
+    if (Value *CB = PreCB ? PreCB : CommitBlind(Ty, Index)) {
+      if (!FullPoly) {
+        InA = B.CreateXor(ShareA, CB, "vm.cb.a");
+      } else {
+        Value *KA = LaneKeyA(Lane, MTy, CB);
+        Value *KB = LaneKeyB(Lane, MTy, CB);
+        Function *FshlFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+        Function *FshrFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+        switch (Lane.Mode) {
+        case 0: {
+          Value *XA = B.CreateXor(ShareA, KA, "vm.cb.a");
+          InA = B.CreateCall(
+              FshlFn, {XA, XA, ConstantInt::get(MTy, Lane.RotA)}, "vm.cb.ra");
+          InB = B.CreateAdd(ShareB, KB, "vm.cb.b");
+          break;
+        }
+        case 1: {
+          InA = B.CreateMul(B.CreateXor(ShareA, KA, "vm.cb.a"),
+                            ConstantInt::get(MTy, Lane.OddMul), "vm.cb.ma");
+          Value *XB = B.CreateXor(ShareB, KB, "vm.cb.b");
+          InB = B.CreateCall(
+              FshrFn, {XB, XB, ConstantInt::get(MTy, Lane.RotB)}, "vm.cb.rb");
+          break;
+        }
+        case 2: {
+          InA = B.CreateXor(B.CreateSub(ShareB, KB, "vm.cb.sb"),
+                            ConstantInt::get(MTy, Lane.AddA), "vm.cb.a");
+          InB = B.CreateAdd(B.CreateXor(ShareA, KA, "vm.cb.xa"),
+                            ConstantInt::get(MTy, Lane.AddB), "vm.cb.b");
+          break;
+        }
+        case 3: {
+          InA = B.CreateXor(
+              B.CreateAdd(ShareA, ConstantInt::get(MTy, Lane.AddA), "vm.cb.aa"),
+              KA, "vm.cb.a");
+          InB = B.CreateMul(B.CreateXor(ShareB, KB, "vm.cb.xb"),
+                            ConstantInt::get(MTy, Lane.OddMul), "vm.cb.b");
+          break;
+        }
+        default: {
+          Value *SB = B.CreateAdd(ShareB, KB, "vm.cb.sb");
+          InA = B.CreateCall(
+              FshlFn, {SB, SB, ConstantInt::get(MTy, Lane.RotB)}, "vm.cb.a");
+          Value *SA = B.CreateMul(ShareA, ConstantInt::get(MTy, Lane.OddMul),
+                                  "vm.cb.ma");
+          InB = B.CreateSub(B.CreateXor(SA, KA, "vm.cb.xa"),
+                            ConstantInt::get(MTy, Lane.AddB), "vm.cb.b");
+          break;
+        }
+        }
+      }
     }
-    B.CreateBr(CT.BB);
+    BasicBlock *FromBB = B.GetInsertBlock();
+    Lane.IdxPhi->addIncoming(Index, FromBB);
+    Lane.APhi->addIncoming(InA, FromBB);
+    Lane.BPhi->addIncoming(InB, FromBB);
+    Lane.StepPhi->addIncoming(CurStepVal, FromBB);
+    Lane.TagPhi->addIncoming(CurTagVal, FromBB);
+    if (Lane.UsePcPhi) {
+      Lane.UsePcPhi->addIncoming(UsePc ? UsePc : B.getInt1(false), FromBB);
+      Lane.OverridePcPhi->addIncoming(OverridePc ? OverridePc : B.getInt32(0),
+                                      FromBB);
+    }
+    B.CreateBr(Lane.BB);
   };
   std::function<void(Type *, Value *, Value *, Value *, Value *, Value *)>
       InlineAddCommitFn;
   auto EmitAddCommitJump = [&](Type *Ty, Value *Index, Value *ShareU,
                                Value *ShareW, Value *UsePc = nullptr,
                                Value *OverridePc = nullptr) {
-    if (cast<IntegerType>(Ty)->getBitWidth() == 1) {
+    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    if (W == 1) {
       EmitBoolCommitJump(Ty, Index, ShareU, ShareW, UsePc, OverridePc);
       return;
     }
@@ -10728,42 +10920,65 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     unsigned N = PoolIndex(Ty);
     CommitTarget &CT = CommitTargets[N];
-    CT.HasLoopWriter |= CurrentHandlerInLoop;
-    if (!CT.AddBB) {
-      CT.AddBB =
-          BasicBlock::Create(C, "vm.commit.add." + std::to_string(N), &T);
-      IRBuilder<> CB(CT.AddBB);
-      CT.AddIdxPhi = CB.CreatePHI(I32, 8, "vm.cma.idx");
-      CT.AddUPhi = CB.CreatePHI(Ty, 8, "vm.cma.u");
-      CT.AddWPhi = CB.CreatePHI(Ty, 8, "vm.cma.w");
-      CT.AddStepPhi = CB.CreatePHI(I64, 8, "vm.cma.step");
-      CT.AddTagPhi = CB.CreatePHI(I64, 8, "vm.cma.tag");
+    unsigned AddLaneCap =
+        (UseRegMask && P.Handlers.size() >= 8) ? kMaxAddCommitLanes : 1u;
+    unsigned ALaneIdx =
+        (AddLaneCap > 1) ? (CT.NextAddLane++ % AddLaneCap) : 0u;
+    if (ALaneIdx > 0 && !CT.AddLanes[ALaneIdx].AddBB) {
+      if (T.getInstructionCount() + PendingCommitInstEst + 80u >=
+          MaxCommitBudgetLimit)
+        ALaneIdx = 0u;
     }
-    if (UsePc && !CT.AddUsePcPhi) {
-      IRBuilder<> CB(CT.AddBB, CT.AddBB->begin());
-      CT.AddUsePcPhi = CB.CreatePHI(B.getInt1Ty(), 8, "vm.cma.upc");
-      CT.AddOverridePcPhi = CB.CreatePHI(I32, 8, "vm.cma.opc");
-      for (unsigned K = 0; K != CT.AddIdxPhi->getNumIncomingValues(); ++K) {
-        BasicBlock *PrevBB = CT.AddIdxPhi->getIncomingBlock(K);
-        CT.AddUsePcPhi->addIncoming(B.getInt1(false), PrevBB);
-        CT.AddOverridePcPhi->addIncoming(B.getInt32(0), PrevBB);
+    AddCommitLane &ALane = CT.AddLanes[ALaneIdx];
+    InitAddLaneParams(ALane, W);
+    ALane.HasLoopWriter |= CurrentHandlerInLoop;
+    if (!ALane.AddBB) {
+      PendingCommitInstEst += 80u;
+      std::string BBName = "vm.commit.add." + std::to_string(N);
+      if (ALaneIdx > 0)
+        BBName += ".v" + std::to_string(ALaneIdx);
+      ALane.AddBB = BasicBlock::Create(C, BBName, &T);
+      IRBuilder<> CB(ALane.AddBB);
+      ALane.AddIdxPhi = CB.CreatePHI(I32, 8, "vm.cma.idx");
+      ALane.AddUPhi = CB.CreatePHI(Ty, 8, "vm.cma.u");
+      ALane.AddWPhi = CB.CreatePHI(Ty, 8, "vm.cma.w");
+      ALane.AddStepPhi = CB.CreatePHI(I64, 8, "vm.cma.step");
+      ALane.AddTagPhi = CB.CreatePHI(I64, 8, "vm.cma.tag");
+    }
+    if (UsePc && !ALane.AddUsePcPhi) {
+      IRBuilder<> CB(ALane.AddBB, ALane.AddBB->begin());
+      ALane.AddUsePcPhi = CB.CreatePHI(B.getInt1Ty(), 8, "vm.cma.upc");
+      ALane.AddOverridePcPhi = CB.CreatePHI(I32, 8, "vm.cma.opc");
+      for (unsigned K = 0; K != ALane.AddIdxPhi->getNumIncomingValues(); ++K) {
+        BasicBlock *PrevBB = ALane.AddIdxPhi->getIncomingBlock(K);
+        ALane.AddUsePcPhi->addIncoming(B.getInt1(false), PrevBB);
+        ALane.AddOverridePcPhi->addIncoming(B.getInt32(0), PrevBB);
       }
     }
     Value *InU = ShareU;
-    if (Value *CB = CommitBlind(Ty, Index))
-      InU = B.CreateAdd(ShareU, CB, "vm.cba.u");
-    BasicBlock *FromBB = B.GetInsertBlock();
-    CT.AddIdxPhi->addIncoming(Index, FromBB);
-    CT.AddUPhi->addIncoming(InU, FromBB);
-    CT.AddWPhi->addIncoming(ShareW, FromBB);
-    CT.AddStepPhi->addIncoming(CurStepVal, FromBB);
-    CT.AddTagPhi->addIncoming(CurTagVal, FromBB);
-    if (CT.AddUsePcPhi) {
-      CT.AddUsePcPhi->addIncoming(UsePc ? UsePc : B.getInt1(false), FromBB);
-      CT.AddOverridePcPhi->addIncoming(OverridePc ? OverridePc : B.getInt32(0),
-                                       FromBB);
+    Value *InW = ShareW;
+    if (Value *CB = CommitBlind(Ty, Index)) {
+      Value *KU = B.CreateAdd(
+          B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulU), "vm.cba.mu"),
+          ConstantInt::get(Ty, ALane.BiasU), "vm.cba.ku");
+      Value *KW = B.CreateAdd(
+          B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulW), "vm.cba.mw"),
+          ConstantInt::get(Ty, ALane.BiasW), "vm.cba.kw");
+      InU = B.CreateAdd(ShareU, KU, "vm.cba.u");
+      InW = B.CreateAdd(ShareW, KW, "vm.cba.w");
     }
-    B.CreateBr(CT.AddBB);
+    BasicBlock *FromBB = B.GetInsertBlock();
+    ALane.AddIdxPhi->addIncoming(Index, FromBB);
+    ALane.AddUPhi->addIncoming(InU, FromBB);
+    ALane.AddWPhi->addIncoming(InW, FromBB);
+    ALane.AddStepPhi->addIncoming(CurStepVal, FromBB);
+    ALane.AddTagPhi->addIncoming(CurTagVal, FromBB);
+    if (ALane.AddUsePcPhi) {
+      ALane.AddUsePcPhi->addIncoming(UsePc ? UsePc : B.getInt1(false), FromBB);
+      ALane.AddOverridePcPhi->addIncoming(
+          OverridePc ? OverridePc : B.getInt32(0), FromBB);
+    }
+    B.CreateBr(ALane.AddBB);
   };
   auto ReadReg = [&](Type *Ty, Value *Index) -> Value * {
     if (!IsMaskedPoolType(Ty))
@@ -14193,14 +14408,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                   RegSaltShrVal, "vm.disp.pm64");
     DispPcMix32Orig = B.CreateTrunc(DispPcMix64Orig, I32, "vm.disp.pm32");
     if (DispatchCntVal) {
-      Value *CntMix64 = B.CreateMul(
-          B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.disp.c64"),
-                      DispPcMix64Orig, "vm.disp.cx"),
-          RegStepMulVal, "vm.disp.cm");
-      DispCommitMask64Orig = B.CreateXor(
-          CntMix64,
-          B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.disp.cs"),
-          "vm.disp.cb64");
+      DispCommitMask64Orig =
+          ComputeCommitMask64(DispatchCntVal, DispPcMix64Orig, "vm.disp");
     }
     DispatchPcMix64 = DispPcMix64Orig;
     DispatchPcMix32 = DispPcMix32Orig;
@@ -14817,14 +15026,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               B.CreateZExt(DispatchPcKey, I64, "vm.th.pc64"), RegSaltShrVal,
               "vm.th.pm64");
           DispatchPcMix32 = B.CreateTrunc(DispatchPcMix64, I32, "vm.th.pm32");
-          Value *CntMix64 = B.CreateMul(
-              B.CreateXor(B.CreateZExt(DispatchCntVal, I64, "vm.th.c64"),
-                          DispatchPcMix64, "vm.th.cx"),
-              RegStepMulVal, "vm.th.cm");
-          DispatchCommitMask64 = B.CreateXor(
-              CntMix64,
-              B.CreateLShr(CntMix64, ConstantInt::get(I64, 21), "vm.th.cs"),
-              "vm.th.cb64");
+          DispatchCommitMask64 =
+              ComputeCommitMask64(DispatchCntVal, DispatchPcMix64, "vm.th");
         }
       }
     } else {
@@ -17566,10 +17769,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
     CommitTarget &CT = CommitTargets[PoolIdx];
     Type *Ty = P.Pools[PoolIdx].Ty;
-    if (CT.AddBB) {
-      B.SetInsertPoint(CT.AddBB);
-      CurStepVal = CT.AddStepPhi;
-      CurTagVal = CT.AddTagPhi;
+    if (!IsMaskedPoolType(Ty))
+      continue;
+    IntegerType *MTy = MaskIntTy(Ty);
+    unsigned WBits = MTy->getBitWidth();
+    bool FullPoly =
+        UseRegMask && (WBits == 8 || WBits == 16 || WBits == 32 || WBits == 64);
+    for (unsigned ALaneIdx = 0; ALaneIdx != kMaxAddCommitLanes; ++ALaneIdx) {
+      AddCommitLane &ALane = CT.AddLanes[ALaneIdx];
+      if (!ALane.AddBB)
+        continue;
+      B.SetInsertPoint(ALane.AddBB);
+      CurStepVal = ALane.AddStepPhi;
+      CurTagVal = ALane.AddTagPhi;
       if (UseThreadedDispatch) {
         CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.cma.phys");
         DispatchRowPtr =
@@ -17593,84 +17805,197 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         DispatchCommitMask64 = DispCommitMask64Orig;
       }
       Value *Mix = TruncOrSame(GetPcMix64(), Ty, "vm.cma.mix");
-      Value *UIn = CT.AddUPhi;
-      Value *WIn = CT.AddWPhi;
-      Value *CB = CommitBlind(Ty, CT.AddIdxPhi);
+      Value *UIn = ALane.AddUPhi;
+      Value *WIn = ALane.AddWPhi;
+      Value *CB = CommitBlind(Ty, ALane.AddIdxPhi);
       if (CB) {
+        Value *KU = B.CreateAdd(
+            B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulU), "vm.cma.mu"),
+            ConstantInt::get(Ty, ALane.BiasU), "vm.cma.ku");
+        Value *KW = B.CreateAdd(
+            B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulW), "vm.cma.mw"),
+            ConstantInt::get(Ty, ALane.BiasW), "vm.cma.kw");
         UIn = MaskBarrier(B.CreateAdd(UIn, Mix, "vm.cma.re1"), "vm.cma.re1b");
-        UIn = B.CreateSub(UIn, CB, "vm.cma.u2");
+        UIn = B.CreateSub(UIn, KU, "vm.cma.u2");
         WIn = MaskBarrier(B.CreateSub(WIn, Mix, "vm.cma.w2"), "vm.cma.w2b");
+        WIn = B.CreateSub(WIn, KW, "vm.cma.w3");
       }
       Value *MOut = B.CreateXor(WIn, Mix, "vm.cma.m");
-      CurrentHandlerInLoop = CT.HasLoopWriter;
+      CurrentHandlerInLoop = ALane.HasLoopWriter;
       MaskedVal BoolOut =
-          ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/CT.HasLoopWriter,
+          ToBoolWithMask({UIn, WIn, true}, MOut, /*Unroll=*/ALane.HasLoopWriter,
                          /*BarrierMasked=*/false,
-                         /*ForceInline=*/CT.HasLoopWriter);
+                         /*ForceInline=*/ALane.HasLoopWriter);
       CurrentHandlerInLoop = false;
-      EmitBoolCommitJump(Ty, CT.AddIdxPhi, BoolOut.A, BoolOut.B,
-                         CT.AddUsePcPhi, CT.AddOverridePcPhi, CB);
+      EmitBoolCommitJump(Ty, ALane.AddIdxPhi, BoolOut.A, BoolOut.B,
+                         ALane.AddUsePcPhi, ALane.AddOverridePcPhi, CB);
     }
-    if (!CT.BB)
-      continue;
-    B.SetInsertPoint(CT.BB);
-    CurStepVal = CT.StepPhi;
-    CurTagVal = CT.TagPhi;
-    if (UseThreadedDispatch) {
-      CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.cm.phys");
-      DispatchRowPtr =
-          B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.cm.row");
-      DispatchPcKey = ThPcKeySlot
-                          ? B.CreateLoad(I32, ThPcKeySlot, "vm.cm.pck")
-                          : nullptr;
-      DispatchCntVal =
-          ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cm.dc") : nullptr;
-      CurNextDisp = DispatchCntVal
-                        ? B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.cm.dn")
-                        : nullptr;
-      if (UsePathEntangledVpc)
-        CurPathVal = B.CreateLoad(I32, ThPathSlot, "vm.cm.path");
-      DispatchPcMix64 = nullptr;
-      DispatchPcMix32 = nullptr;
-      DispatchCommitMask64 = nullptr;
-    } else {
-      CurPhysSlot = PhysSlot;
-      DispatchPcKey = PcKey;
-      DispatchCntVal = DispCnt;
-      CurNextDisp = NextDisp;
-      DispatchPcMix64 = DispPcMix64Orig;
-      DispatchPcMix32 = DispPcMix32Orig;
-      DispatchCommitMask64 = DispCommitMask64Orig;
+    for (unsigned LaneIdx = 0; LaneIdx != kMaxBoolCommitLanes; ++LaneIdx) {
+      BoolCommitLane &Lane = CT.BoolLanes[LaneIdx];
+      if (!Lane.BB)
+        continue;
+      B.SetInsertPoint(Lane.BB);
+      CurStepVal = Lane.StepPhi;
+      CurTagVal = Lane.TagPhi;
+      if (UseThreadedDispatch) {
+        CurPhysSlot = B.CreateLoad(I32, ThPhysSlot, "vm.cm.phys");
+        DispatchRowPtr =
+            B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.cm.row");
+        DispatchPcKey = ThPcKeySlot
+                            ? B.CreateLoad(I32, ThPcKeySlot, "vm.cm.pck")
+                            : nullptr;
+        DispatchCntVal =
+            ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cm.dc") : nullptr;
+        CurNextDisp =
+            DispatchCntVal
+                ? B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.cm.dn")
+                : nullptr;
+        if (UsePathEntangledVpc)
+          CurPathVal = B.CreateLoad(I32, ThPathSlot, "vm.cm.path");
+        DispatchPcMix64 = nullptr;
+        DispatchPcMix32 = nullptr;
+        DispatchCommitMask64 = nullptr;
+      } else {
+        CurPhysSlot = PhysSlot;
+        DispatchPcKey = PcKey;
+        DispatchCntVal = DispCnt;
+        CurNextDisp = NextDisp;
+        DispatchPcMix64 = DispPcMix64Orig;
+        DispatchPcMix32 = DispPcMix32Orig;
+        DispatchCommitMask64 = DispCommitMask64Orig;
+      }
+      auto UntwistLaneA = [&](Value *RawA, Value *RawB, Value *CB) -> Value * {
+        if (!CB || !FullPoly)
+          return RawA;
+        Value *KA = LaneKeyA(Lane, MTy, CB);
+        Function *FshrFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+        switch (Lane.Mode) {
+        case 0:
+          return B.CreateXor(
+              B.CreateCall(FshrFn,
+                           {RawA, RawA, ConstantInt::get(MTy, Lane.RotA)},
+                           "vm.cm.ua0"),
+              KA, "vm.cm.ua");
+        case 1:
+          return B.CreateXor(
+              B.CreateMul(RawA, ConstantInt::get(MTy, Lane.InvOddMul),
+                          "vm.cm.ua1"),
+              KA, "vm.cm.ua");
+        case 2:
+          return B.CreateXor(
+              B.CreateSub(RawB, ConstantInt::get(MTy, Lane.AddB), "vm.cm.ua2"),
+              KA, "vm.cm.ua");
+        case 3:
+          return B.CreateSub(B.CreateXor(RawA, KA, "vm.cm.ua3"),
+                             ConstantInt::get(MTy, Lane.AddA), "vm.cm.ua");
+        default:
+          return B.CreateMul(
+              B.CreateXor(B.CreateAdd(RawB, ConstantInt::get(MTy, Lane.AddB),
+                                      "vm.cm.ua4"),
+                          KA, "vm.cm.ua4x"),
+              ConstantInt::get(MTy, Lane.InvOddMul), "vm.cm.ua");
+        }
+      };
+      auto UntwistLaneB = [&](Value *RawA, Value *RawB, Value *CB) -> Value * {
+        if (!CB)
+          return RawB;
+        if (!FullPoly)
+          return B.CreateXor(RawB, CB, "vm.cm.bwadj");
+        Value *KB = LaneKeyB(Lane, MTy, CB);
+        Function *FshlFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+        Function *FshrFn =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+        switch (Lane.Mode) {
+        case 0:
+          return B.CreateSub(RawB, KB, "vm.cm.bwadj");
+        case 1:
+          return B.CreateXor(
+              B.CreateCall(FshlFn,
+                           {RawB, RawB, ConstantInt::get(MTy, Lane.RotB)},
+                           "vm.cm.ub1"),
+              KB, "vm.cm.bwadj");
+        case 2:
+          return B.CreateAdd(
+              B.CreateXor(RawA, ConstantInt::get(MTy, Lane.AddA), "vm.cm.ub2"),
+              KB, "vm.cm.bwadj");
+        case 3:
+          return B.CreateXor(
+              B.CreateMul(RawB, ConstantInt::get(MTy, Lane.InvOddMul),
+                          "vm.cm.ub3"),
+              KB, "vm.cm.bwadj");
+        default:
+          return B.CreateSub(
+              B.CreateCall(FshrFn,
+                           {RawA, RawA, ConstantInt::get(MTy, Lane.RotB)},
+                           "vm.cm.ub4"),
+              KB, "vm.cm.bwadj");
+        }
+      };
+      CurrentHandlerInLoop = Lane.HasLoopWriter;
+      bool OutlinedCommit = false;
+      if (EmittedInlineCommit && !Lane.HasLoopWriter) {
+        Value *CB = CommitBlind(Ty, Lane.IdxPhi);
+        Value *UA = MaskBarrier(UntwistLaneA(Lane.APhi, Lane.BPhi, CB),
+                                "vm.cm.m1b");
+        Value *UB = MaskBarrier(UntwistLaneB(Lane.APhi, Lane.BPhi, CB),
+                                "vm.cm.m2b");
+        OutlinedCommit = OutlinedWriteShares(Ty, Lane.IdxPhi, UA, UB);
+      }
+      if (!OutlinedCommit) {
+        EmittedInlineCommit = true;
+        AffWrite W = BeginWriteB(Ty, Lane.IdxPhi, /*IsInit=*/false);
+        Value *CB = CommitBlind(Ty, Lane.IdxPhi, W.IdxMul);
+        Value *UA = UntwistLaneA(Lane.APhi, Lane.BPhi, CB);
+        // Barrier M1 = ShareA ^ W.BW before touching ShareB so backend
+        // DAGCombiner/scheduling never reassociates ShareA ^ ShareB into
+        // plaintext V before applying W.BW.
+        Value *M1 =
+            MaskBarrier(B.CreateXor(UA, W.BW, "vm.cm.m1"), "vm.cm.m1b");
+        if (FullPoly && W.Rot) {
+          // Split rotation across a zero-instruction =r,0,r scheduling fence:
+          //   rol((ShareA ^ W.BW) ^ ShareB, Rot)
+          //     == rol(ShareA ^ W.BW, Rot) ^ rol(ShareB, Rot)
+          // so W.BW is dead before ShareB is untwisted and unrotated
+          // Plaintext ^ W.BW never materializes at any PC.
+          Function *FshlFn =
+              Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+          Value *M1Rot = MaskBarrier(
+              B.CreateCall(FshlFn, {M1, M1, W.Rot}, "vm.cm.r1"), "vm.cm.r1b");
+          bool Swapped = (Lane.Mode == 2 || Lane.Mode == 4);
+          Value *RawBSrc = Swapped ? Lane.APhi : Lane.BPhi;
+          FunctionType *OrdFT = FunctionType::get(MTy, {MTy, MTy}, false);
+          InlineAsm *OrdIA = InlineAsm::get(OrdFT, "", "=r,0,r", false);
+          CallInst *OrdCI = B.CreateCall(OrdIA, {RawBSrc, M1Rot}, "vm.cm.ord");
+          OrdCI->addFnAttr(Attribute::NoUnwind);
+          OrdCI->addFnAttr(Attribute::WillReturn);
+          OrdCI->setDoesNotAccessMemory();
+          Value *OrdA = Swapped ? static_cast<Value *>(OrdCI)
+                                : static_cast<Value *>(Lane.APhi);
+          Value *OrdB = Swapped ? static_cast<Value *>(Lane.BPhi)
+                                : static_cast<Value *>(OrdCI);
+          Value *UB = MaskBarrier(UntwistLaneB(OrdA, OrdB, CB), "vm.cm.m2b");
+          Value *M2Rot = B.CreateCall(FshlFn, {UB, UB, W.Rot}, "vm.cm.r2");
+          Value *VRot = B.CreateXor(M1Rot, M2Rot, "vm.rm.renc");
+          FinishWriteX(Ty, Lane.IdxPhi, VRot, W.BiasedBNT, W.CurStep,
+                       /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot,
+                       /*PreRotated=*/true);
+        } else {
+          Value *M2 =
+              MaskBarrier(UntwistLaneB(Lane.APhi, Lane.BPhi, CB), "vm.cm.m2b");
+          Value *EncV = B.CreateXor(M1, M2, "vm.reg.enc");
+          FinishWriteX(Ty, Lane.IdxPhi, EncV, W.BiasedBNT, W.CurStep,
+                       /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
+        }
+      }
+      CurrentHandlerInLoop = false;
+      Value *Next = FallthroughNext();
+      if (Lane.UsePcPhi)
+        Next = SelectPC(Lane.UsePcPhi, Lane.OverridePcPhi, Next);
+      EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
+                         /*AllowThreaded=*/true, /*PathEntangled=*/true);
     }
-    CurrentHandlerInLoop = CT.HasLoopWriter;
-    bool OutlinedCommit = false;
-    if (EmittedInlineCommit && !CT.HasLoopWriter) {
-      Value *M2 = CT.BPhi;
-      if (Value *CB = CommitBlind(Ty, CT.IdxPhi))
-        M2 = MaskBarrier(B.CreateXor(CT.BPhi, CB, "vm.cm.bwadj"), "vm.cm.m2b");
-      OutlinedCommit = OutlinedWriteShares(Ty, CT.IdxPhi, CT.APhi, M2);
-    }
-    if (!OutlinedCommit) {
-      EmittedInlineCommit = true;
-      AffWrite W = BeginWriteB(Ty, CT.IdxPhi, /*IsInit=*/false);
-      // Barrier M1 = APhi ^ W.BW and M2 = BPhi ^ CB separately so backend
-      // instruction scheduling / DAGCombiner can never reassociate
-      // ((APhi ^ BPhi) ^ CB) into plaintext V before applying W.BW.
-      Value *M1 =
-          MaskBarrier(B.CreateXor(CT.APhi, W.BW, "vm.cm.m1"), "vm.cm.m1b");
-      Value *M2 = CT.BPhi;
-      if (Value *CB = CommitBlind(Ty, CT.IdxPhi, W.IdxMul))
-        M2 = MaskBarrier(B.CreateXor(CT.BPhi, CB, "vm.cm.bwadj"), "vm.cm.m2b");
-      Value *EncV = B.CreateXor(M1, M2, "vm.reg.enc");
-      FinishWriteX(Ty, CT.IdxPhi, EncV, W.BiasedBNT, W.CurStep,
-                   /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
-    }
-    CurrentHandlerInLoop = false;
-    Value *Next = FallthroughNext();
-    if (CT.UsePcPhi)
-      Next = SelectPC(CT.UsePcPhi, CT.OverridePcPhi, Next);
-    EmitNextTransition(Next, CurNextDisp, CurStepVal, CurTagVal,
-                       /*AllowThreaded=*/true, /*PathEntangled=*/true);
   }
   // Upgrade 5B: Emit cloned polymorphic decoy handlers into their permuted
   // `Out.HandlerSlots` positions, routing silently into `Invalid` (`Traps == 0`).
