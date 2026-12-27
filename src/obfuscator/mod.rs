@@ -89,6 +89,10 @@ impl<'ctx> Obfuscator<'ctx> {
         virtualization::apply_configured(self.context, &mut self.module, config, forced_vm)
     }
 
+    pub fn entangle_vm_caller_boundaries(&mut self) -> Result<(u64, u64)> {
+        virtualization::entangle_caller_boundaries(&mut self.module)
+    }
+
     pub fn apply_function_clone(&mut self) -> Result<()> {
         function_clone::apply(self.context, &mut self.module)?;
         Ok(())

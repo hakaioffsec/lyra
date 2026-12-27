@@ -1164,104 +1164,127 @@ fn transform_with_config(
     let max_insts = if opaque_dispatch { 512usize } else { 128usize };
 
     // Upgrade 1: When `--vm-shared-engine` is enabled, merge connected clusters
-    // of eligible candidates into ONE shared multi-function interpreter engine
-    // with VM-internal masked VCall/VRet, threaded live state, deleted internal
-    // VM callees, and thin non-inlined entry stubs before falling back to
-    // standalone per-function virtualization for any remaining eligible singles.
+    // of eligible candidates into shared multi-function interpreter engines
+    // (1..=2 engines per module, gracefully halving cluster size if a full
+    // 16-function cluster hits any engine budget) with VM-internal masked
+    // VCall/VRet, threaded live state, deleted internal VM callees, and thin
+    // non-inlined entry stubs before falling back to standalone virtualization.
     let mut shared_handled: HashSet<LLVMValueRef> = HashSet::new();
     if shared_engine && candidates.len() >= 2 && existing_vm < max_functions {
-        let mut cand_refs: Vec<LLVMValueRef> = candidates
-            .iter()
-            .map(|(_, _, _, f)| f.as_value_ref())
-            .collect();
-        let mut eng_stats = VirtualizationStats::default();
-        let mut sh_stats = SharedEngineStats::default();
-        let mut merged_stubs = vec![std::ptr::null_mut(); cand_refs.len()];
-        let mut merged_count: usize = 0;
-        let cluster_cap = (max_functions - existing_vm).min(MAX_SHARED_ENGINE_FUNCTIONS) as u32;
-        let rc = unsafe {
-            lyra_virtualize_shared_cluster(
-                module.as_mut_ptr(),
-                cand_refs.as_mut_ptr(),
-                cand_refs.len(),
-                rng.random(),
-                u32::from(superinstructions),
-                u32::from(handler_diversify),
-                u32::from(keyed_bytecode),
-                u32::from(handler_nonlinear),
-                u32::from(opaque_dispatch),
-                u32::from(threaded_dispatch),
-                u32::from(stack_bytecode),
-                cluster_cap,
-                &mut eng_stats,
-                &mut sh_stats,
-                merged_stubs.as_mut_ptr(),
-                &mut merged_count,
-            )
-        };
-        ensure!(rc >= 0, "shared VM cluster virtualization bridge failed");
-        if rc == 1 && sh_stats.shared_engines > 0 {
-            // Track every cluster member (both retained entry stubs and erased
-            // internal callees) so the standalone loop does not re-touch them.
-            let live_set: HashSet<LLVMValueRef> =
-                module.get_functions().map(|f| f.as_value_ref()).collect();
-            for &r in &merged_stubs[..merged_count] {
-                shared_handled.insert(r);
-                if let Some(out) = outcomes.as_deref_mut() {
-                    out.insert(r, None);
-                }
+        for _eng_round in 0..2 {
+            let remaining_budget = max_functions.saturating_sub(existing_vm + total.functions);
+            if remaining_budget < 2 {
+                break;
             }
-            for &r in &cand_refs {
-                if !live_set.contains(&r) {
-                    // Deleted internal VM callee!
-                    shared_handled.insert(r);
-                    if let Some(out) = outcomes.as_deref_mut() {
-                        out.insert(r, None);
+            let mut cand_refs: Vec<LLVMValueRef> = candidates
+                .iter()
+                .map(|(_, _, _, f)| f.as_value_ref())
+                .filter(|r| !shared_handled.contains(r))
+                .collect();
+            if cand_refs.len() < 2 {
+                break;
+            }
+            let mut try_cap = remaining_budget
+                .min(cand_refs.len())
+                .min(MAX_SHARED_ENGINE_FUNCTIONS) as u32;
+            let mut built = false;
+            while try_cap >= 2 {
+                let mut eng_stats = VirtualizationStats::default();
+                let mut sh_stats = SharedEngineStats::default();
+                let mut merged_stubs = vec![std::ptr::null_mut(); cand_refs.len()];
+                let mut merged_count: usize = 0;
+                let rc = unsafe {
+                    lyra_virtualize_shared_cluster(
+                        module.as_mut_ptr(),
+                        cand_refs.as_mut_ptr(),
+                        cand_refs.len(),
+                        rng.random(),
+                        u32::from(superinstructions),
+                        u32::from(handler_diversify),
+                        u32::from(keyed_bytecode),
+                        u32::from(handler_nonlinear),
+                        u32::from(opaque_dispatch),
+                        u32::from(threaded_dispatch),
+                        u32::from(stack_bytecode),
+                        try_cap,
+                        &mut eng_stats,
+                        &mut sh_stats,
+                        merged_stubs.as_mut_ptr(),
+                        &mut merged_count,
+                    )
+                };
+                ensure!(rc >= 0, "shared VM cluster virtualization bridge failed");
+                if rc == 1 && sh_stats.shared_engines > 0 {
+                    let live_set: HashSet<LLVMValueRef> =
+                        module.get_functions().map(|f| f.as_value_ref()).collect();
+                    for &r in &merged_stubs[..merged_count] {
+                        shared_handled.insert(r);
+                        if let Some(out) = outcomes.as_deref_mut() {
+                            out.insert(r, None);
+                        }
                     }
+                    for &r in &cand_refs {
+                        if !live_set.contains(&r) {
+                            shared_handled.insert(r);
+                            if let Some(out) = outcomes.as_deref_mut() {
+                                out.insert(r, None);
+                            }
+                        }
+                    }
+                    total.functions += sh_stats.shared_engine_functions as usize;
+                    total.bytecode_records += eng_stats.bytecode_records;
+                    total.register_slots += eng_stats.register_slots;
+                    total.handlers += eng_stats.handlers;
+                    total.instructions_added += eng_stats.instructions_added;
+                    total.switches += eng_stats.switches;
+                    total.switch_cases += eng_stats.switch_cases;
+                    total.superinstructions += eng_stats.superinstructions;
+                    total.superinstruction_handlers += eng_stats.superinstruction_handlers;
+                    total.unfused_bytecode_records += eng_stats.unfused_bytecode_records;
+                    total.bswap_calls += eng_stats.bswap_calls;
+                    total.bitreverse_calls += eng_stats.bitreverse_calls;
+                    total.ctpop_calls += eng_stats.ctpop_calls;
+                    total.diversified_handlers += eng_stats.diversified_handlers;
+                    total.diversified_variants += eng_stats.diversified_variants;
+                    total.diversified_sites += eng_stats.diversified_sites;
+                    total.funnel_shift_calls += eng_stats.funnel_shift_calls;
+                    total.minmax_calls += eng_stats.minmax_calls;
+                    total.abs_calls += eng_stats.abs_calls;
+                    total.bit_scan_calls += eng_stats.bit_scan_calls;
+                    total.sat_arith_calls += eng_stats.sat_arith_calls;
+                    total.keyed_bytecode_words += eng_stats.keyed_bytecode_words;
+                    total.blinded_vm_constants += eng_stats.blinded_vm_constants;
+                    total.nonlinear_diversified_handlers +=
+                        eng_stats.nonlinear_diversified_handlers;
+                    total.opaque_dispatch_functions += eng_stats.opaque_dispatch_functions;
+                    total.threaded_dispatch_sites += eng_stats.threaded_dispatch_sites;
+                    total.dark_bound_branches += eng_stats.dark_bound_branches;
+                    total.table_reencode_sites += eng_stats.table_reencode_sites;
+                    total.shared_engines += sh_stats.shared_engines;
+                    total.shared_engine_functions += sh_stats.shared_engine_functions;
+                    total.vcall_sites += sh_stats.vcall_sites;
+                    total.deleted_internal_vm_callees += sh_stats.deleted_internal_vm_callees;
+                    total.inlined_vm_callees += eng_stats.inlined_vm_callees;
+                    total.predicated_superdag_merges += eng_stats.predicated_superdag_merges;
+                    total.rel_handler_tables += eng_stats.rel_handler_tables;
+                    total.decoy_records += eng_stats.decoy_records;
+                    total.decoy_handlers += eng_stats.decoy_handlers;
+                    total.stack_bytecode_functions += eng_stats.stack_bytecode_functions;
+                    total.masked_table_loads += eng_stats.masked_table_loads;
+                    if let Some(counts) = counts.as_deref_mut() {
+                        counts.eligible += sh_stats.shared_engine_functions as usize;
+                        counts.transformed += sh_stats.shared_engine_functions as usize;
+                    }
+                    built = true;
+                    break;
                 }
+                if try_cap <= 2 {
+                    break;
+                }
+                try_cap = (try_cap / 2).max(2);
             }
-            total.functions += sh_stats.shared_engine_functions as usize;
-            total.bytecode_records += eng_stats.bytecode_records;
-            total.register_slots += eng_stats.register_slots;
-            total.handlers += eng_stats.handlers;
-            total.instructions_added += eng_stats.instructions_added;
-            total.switches += eng_stats.switches;
-            total.switch_cases += eng_stats.switch_cases;
-            total.superinstructions += eng_stats.superinstructions;
-            total.superinstruction_handlers += eng_stats.superinstruction_handlers;
-            total.unfused_bytecode_records += eng_stats.unfused_bytecode_records;
-            total.bswap_calls += eng_stats.bswap_calls;
-            total.bitreverse_calls += eng_stats.bitreverse_calls;
-            total.ctpop_calls += eng_stats.ctpop_calls;
-            total.diversified_handlers += eng_stats.diversified_handlers;
-            total.diversified_variants += eng_stats.diversified_variants;
-            total.diversified_sites += eng_stats.diversified_sites;
-            total.funnel_shift_calls += eng_stats.funnel_shift_calls;
-            total.minmax_calls += eng_stats.minmax_calls;
-            total.abs_calls += eng_stats.abs_calls;
-            total.bit_scan_calls += eng_stats.bit_scan_calls;
-            total.sat_arith_calls += eng_stats.sat_arith_calls;
-            total.keyed_bytecode_words += eng_stats.keyed_bytecode_words;
-            total.blinded_vm_constants += eng_stats.blinded_vm_constants;
-            total.nonlinear_diversified_handlers += eng_stats.nonlinear_diversified_handlers;
-            total.opaque_dispatch_functions += eng_stats.opaque_dispatch_functions;
-            total.threaded_dispatch_sites += eng_stats.threaded_dispatch_sites;
-            total.dark_bound_branches += eng_stats.dark_bound_branches;
-            total.table_reencode_sites += eng_stats.table_reencode_sites;
-            total.shared_engines += sh_stats.shared_engines;
-            total.shared_engine_functions += sh_stats.shared_engine_functions;
-            total.vcall_sites += sh_stats.vcall_sites;
-            total.deleted_internal_vm_callees += sh_stats.deleted_internal_vm_callees;
-            total.inlined_vm_callees += eng_stats.inlined_vm_callees;
-            total.predicated_superdag_merges += eng_stats.predicated_superdag_merges;
-            total.rel_handler_tables += eng_stats.rel_handler_tables;
-            total.decoy_records += eng_stats.decoy_records;
-            total.decoy_handlers += eng_stats.decoy_handlers;
-            total.stack_bytecode_functions += eng_stats.stack_bytecode_functions;
-            total.masked_table_loads += eng_stats.masked_table_loads;
-            if let Some(counts) = counts.as_deref_mut() {
-                counts.eligible += sh_stats.shared_engine_functions as usize;
-                counts.transformed += sh_stats.shared_engine_functions as usize;
+            if !built {
+                break;
             }
         }
     }
@@ -1496,6 +1519,41 @@ fn transform_with_config(
         .verify()
         .map_err(|error| anyhow::anyhow!("virtualize verification failed: {error}"))?;
     Ok(total)
+}
+
+/// Module-level caller-entangled `CtxKey` boundary pass invoked after
+/// annotation-layer `SelectionGuard`s have restored temporary `lyra.no_obfuscate`
+/// markers on non-annotated callers. Idempotent via `lyra.vm.ctx_entangled`.
+pub(crate) fn entangle_caller_boundaries<'ctx>(module: &mut Module<'ctx>) -> Result<(u64, u64)> {
+    let mut rng = seed::for_pass(
+        "virtualization_ctx_key",
+        module.get_name().to_str().unwrap_or("module"),
+        module.get_source_file_name().to_str().unwrap_or(""),
+    );
+    let mut ent_fns: u32 = 0;
+    let mut ent_calls: u32 = 0;
+    let rc = unsafe {
+        lyra_entangle_vm_caller_boundaries(
+            module.as_mut_ptr(),
+            rng.random(),
+            &mut ent_fns,
+            &mut ent_calls,
+        )
+    };
+    ensure!(rc == 0, "VM caller-entangled CtxKey bridge failed");
+    if ent_fns > 0 {
+        module.verify().map_err(|error| {
+            anyhow::anyhow!("VM CtxKey entanglement verification failed: {error}")
+        })?;
+        tracing::info!(
+            target: "lyra::pass",
+            functions = ent_fns,
+            calls = ent_calls,
+            "virtualize: entangled {} VM caller boundary function(s)",
+            ent_fns
+        );
+    }
+    Ok((u64::from(ent_fns), u64::from(ent_calls)))
 }
 
 #[cfg(test)]
@@ -17770,6 +17828,158 @@ entry:
                 .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
                 .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
             assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn tideway_scale_16fn_shared_engine_colors_registers_and_strips_range_on_ctxkey() {
+        let context = Context::create();
+        let mut ir = String::new();
+        // 4 purely internal VM callees + 12 externally-called local rule functions
+        // (with Rust-style `noundef range(i32 1, 4)` param & `range(i32 0, 401)` ret attrs).
+        ir.push_str(r#"
+define internal fastcc noundef i32 @rule_in0(i32 noundef range(i32 1, 4) %v, i32 noundef %x) noinline {
+entry:
+  %t0 = mul i32 %x, 42
+  %t1 = add i32 %t0, %v
+  %t2 = xor i32 %t1, 185
+  %t3 = urem i32 %t2, 300
+  ret i32 %t3
+}
+define internal fastcc noundef i32 @rule_in1(i32 noundef range(i32 1, 4) %v, i32 noundef %x) noinline {
+entry:
+  %r0 = call fastcc noundef i32 @rule_in0(i32 noundef %v, i32 noundef %x)
+  %t1 = mul i32 %r0, 3
+  %t2 = add i32 %t1, 17
+  %t3 = urem i32 %t2, 350
+  ret i32 %t3
+}
+define internal fastcc noundef i32 @rule_in2(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %t0 = add i32 %a, %b
+  %t1 = mul i32 %t0, 7
+  %t2 = xor i32 %t1, 91
+  %t3 = urem i32 %t2, 250
+  ret i32 %t3
+}
+define internal fastcc noundef zeroext i1 @rule_in3(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %t0 = add i32 %a, %b
+  %t1 = urem i32 %t0, 720
+  %c0 = icmp uge i32 %t1, 50
+  %c1 = icmp ult i32 %t1, 670
+  %ok = and i1 %c0, %c1
+  ret i1 %ok
+}
+"#);
+        for k in 0..12u32 {
+            let call_line = match k {
+                0 => "  %sub = call fastcc noundef i32 @rule_in1(i32 noundef %v, i32 noundef %x)\n",
+                1 => "  %sub0 = call fastcc noundef i32 @rule_in2(i32 noundef %x, i32 noundef %y)\n  %ok = call fastcc noundef zeroext i1 @rule_in3(i32 noundef %sub0, i32 noundef %v)\n  %sub = select i1 %ok, i32 %sub0, i32 400\n",
+                _ => "  %sub = mul i32 %x, 5\n",
+            };
+            ir.push_str(&format!(
+                "define internal fastcc noundef range(i32 0, 401) i32 @rule_ext_{k}(i32 noundef range(i32 1, 4) %v, i32 noundef %x, i32 noundef %y) noinline {{\nentry:\n{call_line}  %a0 = add i32 %sub, %y\n  %a1 = xor i32 %a0, {salt}\n  %a2 = add i32 %a1, %v\n  %res = urem i32 %a2, 401\n  ret i32 %res\n}}\n",
+                salt = 100 + k * 37
+            ));
+        }
+        ir.push_str("define i32 @router_driver(i32 noundef %v_raw, i32 noundef %x, i32 noundef %y) \"lyra.no_vm\" {\nentry:\n  %vm = urem i32 %v_raw, 3\n  %v = add i32 %vm, 1\n");
+        let mut prev = String::from("0");
+        for k in 0..12u32 {
+            ir.push_str(&format!(
+                "  %r{k} = call fastcc noundef i32 @rule_ext_{k}(i32 noundef %v, i32 noundef %x, i32 noundef %y)\n  %acc{k} = add i32 {prev}, %r{k}\n"
+            ));
+            prev = format!("%acc{k}");
+        }
+        ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+
+        let orig = parse(&context, &ir);
+        util::set_native_test_target(&orig);
+        let mut obf = parse(&context, &ir);
+        util::set_native_test_target(&obf);
+
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: true,
+                outline_islands: true,
+                stack_bytecode: true,
+                max_functions: 16,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            stats.shared_engines >= 1,
+            "expected shared engine on 16-fn cluster: {stats:?}"
+        );
+        assert_eq!(
+            stats.shared_engine_functions, 16,
+            "expected all 16 fns in shared engine(s): {stats:?}"
+        );
+        assert!(
+            stats.vcall_sites >= 4,
+            "expected VM->VM VCall sites: {stats:?}"
+        );
+        assert_eq!(
+            stats.deleted_internal_vm_callees, 4,
+            "expected all 4 internal callees erased: {stats:?}"
+        );
+        assert_eq!(
+            stats.ctx_entangled_functions, 12,
+            "expected all 12 external stubs CtxKey-entangled: {stats:?}"
+        );
+
+        // Verify `range(...)` was stripped from CtxKey-encoded scalar args/returns!
+        for k in 0..12u32 {
+            let fn_ir = obf
+                .get_function(&format!("rule_ext_{k}"))
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            let header = fn_ir.lines().next().unwrap_or("");
+            assert!(
+                !header.contains("range("),
+                "CtxKey-encoded rule_ext_{k} must strip range() attr from encoded args/ret:\n{header}"
+            );
+        }
+
+        let ee_orig = orig
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let od = unsafe {
+            ee_orig
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("router_driver")
+                .unwrap()
+        };
+        let pd = unsafe {
+            ee_obf
+                .get_function::<unsafe extern "C" fn(u32, u32, u32) -> u32>("router_driver")
+                .unwrap()
+        };
+        for &(v, x, y) in &[
+            (0u32, 0u32, 0u32),
+            (1, 10, 20),
+            (2, 777, 999),
+            (5, 12345, 67890),
+        ] {
+            assert_eq!(unsafe { od.call(v, x, y) }, unsafe { pd.call(v, x, y) });
         }
     }
 }
