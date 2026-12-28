@@ -3909,9 +3909,18 @@ struct Plan {
             Value *ZOp = NextUser->getOperand(0) == Bar
                              ? NextUser->getOperand(1)
                              : NextUser->getOperand(0);
-            if (auto *ZI = dyn_cast<Instruction>(ZOp);
-                ZI && ZI->getName().starts_with("lyra.z") &&
-                ZI->hasMetadata("lyra.array_encode")) {
+            auto IsArrayOpaqueZero = [&](Value *V) -> bool {
+              auto *ZI = dyn_cast<Instruction>(V);
+              if (!ZI)
+                return false;
+              if (ZI->getName().starts_with("lyra.z") &&
+                  ZI->hasMetadata("lyra.array_encode"))
+                return true;
+              if (auto *RL = dyn_cast<LoadInst>(ZI))
+                return RL->getPointerOperand()->getName().starts_with("lyra.z");
+              return false;
+            };
+            if (IsArrayOpaqueZero(ZOp)) {
               ArrMix = NextUser;
               XorSrc = NextUser;
               NextUser = dyn_cast<BinaryOperator>(*NextUser->user_begin());
