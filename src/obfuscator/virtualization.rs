@@ -19641,4 +19641,142 @@ join:
             );
         }
     }
+
+    #[test]
+    fn encrypted_dctx_encoded_thphys_and_seeded_effkey_shifts_execute_and_vary_across_seeds() {
+        let ir = r#"
+define internal i32 @dctx_sub1(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
+entry:
+  %a = add i32 %x, %y
+  %b = xor i32 %a, %z
+  %c = mul i32 %b, 37
+  %d = lshr i32 %c, 3
+  %e = sub i32 %d, %x
+  %f = or i32 %e, %y
+  %g = add i32 %f, %z
+  ret i32 %g
+}
+
+define internal i32 @dctx_sub2(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
+entry:
+  %a = sub i32 %x, %z
+  %b = mul i32 %a, 29
+  %c = and i32 %b, 1073741823
+  %d = add i32 %c, %y
+  %e = shl i32 %d, 2
+  %f = xor i32 %e, %x
+  ret i32 %f
+}
+
+define i32 @dctx_oracle(i32 noundef %a, i32 noundef %b, i32 noundef %c, i32 noundef %d) noinline "lyra.vm.force" {
+entry:
+  %h1 = call i32 @dctx_sub1(i32 %a, i32 %b, i32 %c)
+  %h2 = call i32 @dctx_sub2(i32 %h1, i32 %d, i32 %a)
+  %sel = and i32 %h2, 3
+  switch i32 %sel, label %s3 [
+    i32 0, label %s0
+    i32 1, label %s1
+    i32 2, label %s2
+  ]
+s0:
+  %x0 = add i32 %h2, %b
+  %x1 = xor i32 %x0, %c
+  br label %done
+s1:
+  %y0 = sub i32 %h2, %c
+  %y1 = add i32 %y0, %d
+  br label %done
+s2:
+  %z0 = mul i32 %h2, 13
+  %z1 = xor i32 %z0, %a
+  br label %done
+s3:
+  %w0 = lshr i32 %h2, 4
+  %w1 = add i32 %w0, %b
+  br label %done
+done:
+  %r = phi i32 [ %x1, %s0 ], [ %y1, %s1 ], [ %z1, %s2 ], [ %w1, %s3 ]
+  %out = xor i32 %r, %h1
+  ret i32 %out
+}
+"#;
+        let run_seed = |seed: u64| -> String {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: false,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 3);
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("%vm.dctx = alloca [8 x i32]")
+                    && ir_out.contains("vm.thp.enc")
+                    && ir_out.contains("vm.thp.dec")
+                    && ir_out.contains("vm.thk.enc")
+                    && ir_out.contains("vm.dc.oc"),
+                "expected encrypted vm.dctx and encoded ThPhysSlot/ThPcKeySlot"
+            );
+            assert!(
+                !ir_out.contains("%vm.rk.sh = lshr i32 %vm.rk.a, 15"),
+                "hardcoded lshr i32 15 fingerprint must not appear in emitVmReadEffectiveKey"
+            );
+            assert!(
+                !ir_out.contains("%vm.msk.sh = lshr i64 %vm.msk.st, 17"),
+                "hardcoded lshr i64 17 fingerprint must not appear in NextDynMask"
+            );
+
+            type OracleFn = unsafe extern "C" fn(i32, i32, i32, i32) -> i32;
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<OracleFn>("dctx_oracle") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<OracleFn>("dctx_oracle") }.unwrap();
+            for &(a, b, c, d) in &[
+                (0, 0, 0, 0),
+                (1, 2, 3, 4),
+                (-42, 999, 0x1234_5678, -0x0102_0304),
+                (i32::MAX, i32::MIN, 0x55aa_33cc, 77),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(a, b, c, d) },
+                    unsafe { fp.call(a, b, c, d) },
+                    "dctx/thphys/seeded-shift parity mismatch at seed {seed} for ({a},{b},{c},{d})"
+                );
+            }
+            ir_out
+        };
+        let ir1 = run_seed(11);
+        let ir2 = run_seed(97);
+        assert_ne!(
+            ir1, ir2,
+            "vm.dctx and seeded shift schedules must vary across seeds"
+        );
+    }
 }
