@@ -1778,7 +1778,7 @@ entry:
         assert_eq!(stats.functions_transformed, 1);
         assert_eq!(stats.sites_transformed, 2);
         let text = obf.print_to_string().to_string();
-        assert!(text.contains("define internal i1 @__lyra_pf_check("));
+        assert!(text.contains("define internal i64 @__lyra_pf_check("));
         assert!(text.contains("pf_nonvm.lyra.pf.cb.0"));
         assert!(text.contains("pf_nonvm.lyra.pf.cb.1"));
         assert!(!text.contains("pf_nonvm.lyra.pf.cb.2"));
@@ -5187,5 +5187,61 @@ entry:
         assert!(!rec_ir.contains("@__lyra_pf_check"));
         assert!(!leaf_ir.contains("@__lyra_pf_check") && !leaf_ir.contains("@__lyra_pf_dyneq"));
         assert!(cold_ir.contains("@__lyra_pf_check"));
+    }
+
+    #[test]
+    fn keyed_token_pf_check_and_memeq_scrub_ret_and_execute_exactly() {
+        let ir = r#"
+@target_str = private unnamed_addr constant [16 x i8] c"LYRA-KEYED-TOK-1", align 1
+declare i32 @bcmp(ptr nocapture readonly, ptr nocapture readonly, i64)
+
+define i32 @check_both(i64 %x, ptr %buf) {
+entry:
+  %c1 = icmp eq i64 %x, 8019374808596678003
+  %bc = call i32 @bcmp(ptr %buf, ptr @target_str, i64 16)
+  %c2 = icmp eq i32 %bc, 0
+  %r1 = zext i1 %c1 to i32
+  %r2 = zext i1 %c2 to i32
+  %s2 = shl i32 %r2, 1
+  %out = or i32 %r1, %s2
+  ret i32 %out
+}
+"#;
+        type CheckFn = unsafe extern "C" fn(i64, *const u8) -> i32;
+        for &seed in &[13u64, 42u64] {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_icmp(&mut obf, &mut StdRng::seed_from_u64(seed)).unwrap();
+            assert!(stats.sites_transformed >= 1);
+            let mstats = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(seed)).unwrap();
+            assert!(mstats.sites_transformed >= 1);
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("define internal i64 @__lyra_pf_check(")
+                    && text.contains("define internal i64 @__lyra_pf_memeq(")
+                    && text.contains("pf.ret.scrub"),
+                "expected keyed i64 token returns with ret scrubber in both PF helpers:\n{text}"
+            );
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<CheckFn>("check_both") }.unwrap();
+            let good_buf = b"LYRA-KEYED-TOK-1";
+            let bad_buf = b"LYRA-KEYED-TOK-2";
+            assert_eq!(
+                unsafe { fo.call(8019374808596678003, good_buf.as_ptr()) },
+                3
+            );
+            assert_eq!(unsafe { fo.call(8019374808596678003, bad_buf.as_ptr()) }, 1);
+            assert_eq!(
+                unsafe { fo.call(8019374808596678004, good_buf.as_ptr()) },
+                2
+            );
+            assert_eq!(unsafe { fo.call(0, bad_buf.as_ptr()) }, 0);
+        }
     }
 }

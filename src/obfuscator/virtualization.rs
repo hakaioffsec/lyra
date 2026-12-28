@@ -6467,7 +6467,7 @@ ret_neg:
             "small constants must retain fast Klimov-Shamir folding"
         );
         assert!(
-            ir42a.contains("define internal i1 @__lyra_pf_check("),
+            ir42a.contains("define internal i64 @__lyra_pf_check("),
             "missing shared internal RSA point-function helper"
         );
         for leaked in [

@@ -270,10 +270,22 @@ static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
         GI->setMetadata("lyra.constant_blind_icmp", MarkerNode);
       Ptr = Gep;
     }
-    CallInst *Eq = B.CreateCall(
-        MemEqFn, {Ptr, ConstantInt::get(I64, Len), ParamGV}, "pf.mem.eq");
-    Eq->setCallingConv(MemEqFn->getCallingConv());
-    Eq->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+    Instruction *PrevMem = B.GetInsertBlock()->empty()
+                               ? nullptr
+                               : &B.GetInsertBlock()->back();
+    Value *Eq = lyra::pfCallAndDecodeToken(
+        B, MemEqFn, {Ptr, ConstantInt::get(I64, Len), ParamGV}, Ptr,
+        Seed ^ (static_cast<uint64_t>(Idx) * UINT64_C(0x9e3779b97f4a7c15)),
+        /*CanBarrier=*/true, "pf.mem.eq");
+    Instruction *MemStart = PrevMem ? PrevMem->getNextNode()
+                                    : (B.GetInsertBlock()->empty()
+                                           ? nullptr
+                                           : &B.GetInsertBlock()->front());
+    for (Instruction *Cur = MemStart; Cur; Cur = Cur->getNextNode()) {
+      Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      if (Cur == dyn_cast<Instruction>(Eq))
+        break;
+    }
     if (!Acc) {
       Acc = Eq;
     } else {
@@ -543,8 +555,9 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
     *OutL0 = L0;
   if (OutExpectL0)
     *OutExpectL0 = (TargetConst & Mask) ^ P0;
-  CallInst *Eq = B.CreateCall(PfFn, {L0, ParamGV}, "pf.eq");
-  Eq->setCallingConv(PfFn->getCallingConv());
+  Value *Eq = lyra::pfCallAndDecodeToken(B, PfFn, {L0, ParamGV}, L0,
+                                         Key ^ P0, /*CanBarrier=*/true,
+                                         "pf.eq");
 
   // Mark every inserted instruction so plain constant-blinding skips them.
   Instruction *Start = Anchor ? Anchor->getNextNode()
@@ -553,7 +566,7 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
                                      : &B.GetInsertBlock()->front());
   for (Instruction *Cur = Start; Cur; Cur = Cur->getNextNode()) {
     Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    if (Cur == Eq)
+    if (Cur == dyn_cast<Instruction>(Eq))
       break;
   }
   return Eq;
@@ -712,10 +725,11 @@ static void rewriteMultiWordOrTree(Module &M, Function *MemEqFn,
                                              B.getInt32(SlotIdx++), "pf.mw.p"));
     }
   }
-  CallInst *CallEq = B.CreateCall(
-      MemEqFn, {WordsAlloca, ConstantInt::get(I64, OS.TotalWords * 8), ParamGV},
+  Value *CallEq = lyra::pfCallAndDecodeToken(
+      B, MemEqFn,
+      {WordsAlloca, ConstantInt::get(I64, OS.TotalWords * 8), ParamGV},
+      WordsAlloca, Seed ^ UINT64_C(0x4d574f5254524545), /*CanBarrier=*/true,
       "pf.mw.eq");
-  CallEq->setCallingConv(MemEqFn->getCallingConv());
   for (Instruction *Cur = OS.Cmp->getPrevNode(); Cur && Cur != Prev;
        Cur = Cur->getPrevNode()) {
     Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);

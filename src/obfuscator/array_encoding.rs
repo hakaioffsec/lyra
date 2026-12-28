@@ -3397,6 +3397,10 @@ entry:
                 .unwrap()
                 .print_to_string()
                 .to_string();
+            assert!(
+                fn_ir.contains("array.cm.mk") && fn_ir.contains("array.unm"),
+                "expected per-call argument-masked hoisted array keys:\n{fn_ir}"
+            );
             distinct_ir.insert(fn_ir);
             let plain_ee = plain
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
