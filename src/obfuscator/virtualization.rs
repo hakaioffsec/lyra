@@ -20051,4 +20051,179 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn per_member_hot_block_switch_pf_eliminated_row_slot_and_fisher_yates_poly_vload_execute_exactly(
+    ) {
+        type DispatchFn = unsafe extern "C" fn(u64, u32) -> u32;
+        type LoopFn = unsafe extern "C" fn(u32, u32) -> u32;
+        let ir = r#"
+@SECRET_LUT = internal unnamed_addr constant [16 x i32] [
+  i32 -1707254159, i32 797229497, i32 -417635283, i32 1285425747,
+  i32 -1251805129, i32 491235781, i32 -2082074053, i32 1621708175,
+  i32 -730057195, i32 998369703, i32 -249197493, i32 1992598505,
+  i32 240745315, i32 -1460460335, i32 1387696359, i32 -921811037
+], align 16
+
+define internal fastcc i32 @hot_lut_leaf(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %i0 = and i32 %a, 15
+  %i1 = and i32 %b, 15
+  %z0 = zext nneg i32 %i0 to i64
+  %z1 = zext nneg i32 %i1 to i64
+  %p0 = getelementptr inbounds nuw [4 x i8], ptr @SECRET_LUT, i64 %z0
+  %p1 = getelementptr inbounds nuw [4 x i8], ptr @SECRET_LUT, i64 %z1
+  %v0 = load i32, ptr %p0, align 4
+  %v1 = load i32, ptr %p1, align 4
+  %m = mul i32 %v0, 666066193
+  %x = xor i32 %m, %v1
+  %r = add i32 %x, %a
+  ret i32 %r
+}
+
+define i32 @loop_caller(i32 noundef %x, i32 noundef %y) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ %x, %entry ], [ %nacc, %loop ]
+  %t = xor i32 %acc, %i
+  %step = call fastcc i32 @hot_lut_leaf(i32 noundef %t, i32 noundef %y)
+  %nacc = add i32 %step, %acc
+  %ni = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %ni, 4
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %nacc
+}
+
+define i32 @cold_key_dispatch(i64 noundef %k, i32 noundef %sub) noinline {
+entry:
+  %lo = trunc i64 %k to i32
+  %hs = lshr i64 %k, 32
+  %hi = trunc i64 %hs to i32
+  switch i64 %k, label %def [
+    i64 -7187999375440681141, label %s0
+    i64 3061765929672859737, label %s1
+    i64 -1938680365920208095, label %s2
+  ]
+s0:
+  switch i32 %sub, label %s0d [
+    i32 1797096675, label %s0a
+    i32 1118396183, label %s0b
+  ]
+s0a:
+  ret i32 -414409949
+s0b:
+  %r0b = call fastcc i32 @hot_lut_leaf(i32 noundef %lo, i32 noundef %sub)
+  ret i32 %r0b
+s0d:
+  %x0d = xor i32 %lo, %sub
+  ret i32 %x0d
+s1:
+  %r1 = call fastcc i32 @hot_lut_leaf(i32 noundef %hi, i32 noundef %lo)
+  ret i32 %r1
+s2:
+  %a2 = add i32 %lo, %hi
+  %x2 = xor i32 %a2, %sub
+  ret i32 %x2
+def:
+  %xd = xor i32 %lo, %hi
+  %rd = add i32 %xd, %sub
+  ret i32 %rd
+}
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: true,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 8,
+        };
+        // Exercise 4 distinct seeds to cover all 4 VLoadMaskedTable cipher families.
+        for &seed in &[0_u64, 1, 42, 99] {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                cfg,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                stats.shared_engines >= 1 && stats.shared_engine_functions >= 3,
+                "expected unified shared engine across cold dispatch + hot loop cluster (seed {seed})"
+            );
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("vm.pf.swp") && ir_out.contains("vm.pf.sw.eq"),
+                "cold shared-engine member switches must emit RSA-512 SwitchCasePf despite hot sibling member (seed {seed})"
+            );
+            assert!(
+                ir_out.contains("vm.dk.sw.pc"),
+                "SwitchCasePf must bind MatchPC via Tier 71 dark-branch one-way hash (seed {seed})"
+            );
+            assert!(
+                !ir_out.contains("vm.th.row.slot"),
+                "raw bytecode record pointer stack slot vm.th.row.slot must be eliminated (seed {seed})"
+            );
+            assert!(
+                ir_out.contains("vm.thpt.enc") && ir_out.contains("vm.dc.dynx"),
+                "ThPathSlot and DCtx slots 0..5 must be encrypted with live ThPhysMask (seed {seed})"
+            );
+            assert!(
+                ir_out.contains("@__rt_mp_") && ir_out.contains("@__rt_mt_"),
+                "VLoadMaskedTable must emit masked Fisher-Yates permutation table __rt_mp_* and __rt_mt_* (seed {seed})"
+            );
+
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let dp = unsafe { plain_ee.get_function::<DispatchFn>("cold_key_dispatch") }.unwrap();
+            let do_ = unsafe { obf_ee.get_function::<DispatchFn>("cold_key_dispatch") }.unwrap();
+            let lp = unsafe { plain_ee.get_function::<LoopFn>("loop_caller") }.unwrap();
+            let lo = unsafe { obf_ee.get_function::<LoopFn>("loop_caller") }.unwrap();
+
+            for &(k, sub) in &[
+                (0x9c3f_18a6_d520_e74b_u64, 0x6b1d_84e3_u32),
+                (0x9c3f_18a6_d520_e74b_u64, 0x42a9_5f17_u32),
+                (0x9c3f_18a6_d520_e74b_u64, 0x1111_2222_u32),
+                (0x2a7d_93e4_1f8b_6059_u64, 0x0000_0042_u32),
+                (0xe518_6c7a_904d_3b21_u64, 0xdead_beef_u32),
+                (0x1234_5678_9abc_def0_u64, 0x0000_0007_u32),
+            ] {
+                assert_eq!(
+                    unsafe { do_.call(k, sub) },
+                    unsafe { dp.call(k, sub) },
+                    "cold_key_dispatch parity mismatch at seed {seed} for ({k:#x},{sub:#x})"
+                );
+            }
+            for &(x, y) in &[(0_u32, 0_u32), (0x1234_5678, 0x9abc_def0), (u32::MAX, 13)] {
+                assert_eq!(
+                    unsafe { lo.call(x, y) },
+                    unsafe { lp.call(x, y) },
+                    "loop_caller parity mismatch at seed {seed} for ({x:#x},{y:#x})"
+                );
+            }
+        }
+    }
 }
