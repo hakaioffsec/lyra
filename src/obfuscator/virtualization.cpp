@@ -7166,6 +7166,9 @@ struct VmHelperParams {
   uint64_t RCtxInvMul32[8] = {};
   uint64_t RCtxInvMul64[8] = {};
   uint64_t RCtxAdd[8] = {};
+  uint64_t RCtxDynMul[8] = {};
+  uint64_t ReadSplitSalt[kVmReadVariants] = {};
+  uint64_t ReadSplitMul[kVmReadVariants] = {};
 
   unsigned WCtxPerm[6] = {0, 1, 2, 3, 4, 5};
   uint64_t WCtxXor[6] = {};
@@ -7462,6 +7465,11 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     P.RCtxInvMul32[K] = modInvOddBits(P.RCtxMul[K], 32);
     P.RCtxInvMul64[K] = modInvOddBits(P.RCtxMul[K], 64);
     P.RCtxAdd[K] = genNonTrivialOdd64(CS);
+    P.RCtxDynMul[K] = genNonTrivialOdd64(CS);
+  }
+  for (unsigned V = 0; V != kVmReadVariants; ++V) {
+    P.ReadSplitSalt[V] = genNonTrivialOdd64(CS);
+    P.ReadSplitMul[V] = genNonTrivialOdd64(CS);
   }
   for (unsigned K = 0; K != 6; ++K)
     P.WCtxPerm[K] = K;
@@ -7584,17 +7592,32 @@ static Value *emitVmDecodeScalar(IRBuilder<> &B, Value *Enc, uint64_t XorC,
   return B.CreateMul(X, ConstantInt::get(ITy, InvMulC & Mask), Name);
 }
 
-static Value *emitVmLoadRCtxKey(IRBuilder<> &B, Value *RCtxPtr,
+static Value *emitVmLoadRCtxRaw(IRBuilder<> &B, Value *RCtxPtr,
                                 IntegerType *NTy, unsigned LogicalSlot,
                                 const VmHelperParams &HP, const char *Name) {
   unsigned Phys = HP.RCtxPerm[LogicalSlot];
   Value *Ptr = B.CreateInBoundsGEP(
-      NTy, RCtxPtr, {ConstantInt::get(Type::getInt32Ty(B.getContext()), Phys)});
+      NTy, RCtxPtr,
+      {ConstantInt::get(Type::getInt32Ty(B.getContext()), Phys)});
   Value *Enc = B.CreateLoad(NTy, Ptr, std::string(Name) + ".enc");
   uint64_t Inv = (NTy->getBitWidth() > 32) ? HP.RCtxInvMul64[LogicalSlot]
                                            : HP.RCtxInvMul32[LogicalSlot];
   return emitVmDecodeScalar(B, Enc, HP.RCtxXor[LogicalSlot], Inv,
                             HP.RCtxAdd[LogicalSlot], Name);
+}
+
+static Value *emitVmLoadRCtxKey(IRBuilder<> &B, Value *RCtxPtr,
+                                IntegerType *NTy, unsigned LogicalSlot,
+                                const VmHelperParams &HP, const char *Name) {
+  Value *Val = emitVmLoadRCtxRaw(B, RCtxPtr, NTy, LogicalSlot, HP, Name);
+  if (LogicalSlot != 4u) {
+    uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+    Value *RS = emitVmLoadRCtxRaw(B, RCtxPtr, NTy, 4u, HP, "vm.rc.rs");
+    Value *DM = B.CreateMul(RS, ConstantInt::get(NTy, HP.RCtxDynMul[LogicalSlot] & Mask),
+                            "vm.rc.dm");
+    Val = B.CreateXor(Val, DM, std::string(Name) + ".dyn");
+  }
+  return Val;
 }
 
 static Value *emitVmLoadWCtxKey(IRBuilder<> &B, Value *WCtxPtr,
@@ -8540,12 +8563,21 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *EffKey = emitVmReadEffectiveKey(B, Bits, Variant, TKey, RegSaltN,
                                          BaseKey32, HP);
 
-  // Stage 1 (XorM does NOT exist in any register yet): unblind `X` directly
-  // into `VT = (Plaintext ^ XorM) ^ EffKey` (folding `fshl(EffKey, Rot)` prior
-  // to `fshr` on ALL 6 variants so un-keyed `V` is never materialized).
+  // Stage 1 (split-XorM zero-materialization): fold `PartA = SlotKey ^ SplitR`
+  // into `EffKey` prior to `fshr` so `VT == (Plaintext ^ XM2 ^ SplitR) ^ EffKey`.
+  // `XorM == XM2 ^ SlotKey` NEVER materializes at any PC, breaking 2-hook
+  // `(V0, XorM)` helper instrumentation across all 6 reader variants.
+  uint64_t NMask = VmHelperParams::maskBits(NTy->getBitWidth());
+  Value *SplitSaltV = ConstantInt::get(NTy, HP.ReadSplitSalt[Variant] & NMask);
+  Value *SplitMulV = ConstantInt::get(NTy, HP.ReadSplitMul[Variant] & NMask);
+  Value *SplitR1N = B.CreateMul(B.CreateXor(BNT, SplitSaltV, "vm.rm.sx1"),
+                                SplitMulV, "vm.rm.sr1");
+  Value *PartA = B.CreateXor(TruncTo(SlotKey, MTy, "vm.rm.skt"),
+                             TruncTo(SplitR1N, MTy, "vm.rm.sr1t"), "vm.rm.pa");
+  Value *EffKeyA = B.CreateXor(EffKey, PartA, "vm.tk.epa");
   Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
   Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
-  Value *TPre = B.CreateCall(FshlFn, {EffKey, EffKey, Rot}, "vm.tk.pre");
+  Value *TPre = B.CreateCall(FshlFn, {EffKeyA, EffKeyA, Rot}, "vm.tk.pre");
   Value *V0T = B.CreateXor(V0, TPre, "vm.tk.v0p");
   Value *VT = B.CreateCall(FshrFn, {V0T, V0T, Rot}, "vm.rm.rdec");
 
@@ -8589,12 +8621,15 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
     KeyedValOut = Out1;
   }
 
-  // Stage 2 (strictly AFTER Stage 1 destroys `V0`/`VT`): compute `XorM` and
-  // immediately mask it with `EffKey`.
+  // Stage 2 (strictly AFTER Stage 1 destroys `V0`/`VT`/`SlotKey`): compute
+  // `PartB = XM2 ^ SplitR` (never `XorM`) and immediately mask with `EffKey`.
   Value *BNTAfter = OrderAfter(BNT, KeyedValOut, "vm.rm.bnt.ord");
-  Value *XM1 =
-      emitVmXorM(B, BNTAfter, XorSaltN, XorMul1N, SlotKey, Wide, HP, "vm.rm");
-  Value *XorM = TruncTo(XM1, MTy, "vm.aff.b");
+  Value *XM2 =
+      emitVmXorMPartA(B, BNTAfter, XorSaltN, XorMul1N, Wide, HP, "vm.rm");
+  Value *SplitR2N = B.CreateMul(B.CreateXor(BNTAfter, SplitSaltV, "vm.rm.sx2"),
+                                SplitMulV, "vm.rm.sr2");
+  Value *XorM = B.CreateXor(TruncTo(XM2, MTy, "vm.rm.xm2t"),
+                            TruncTo(SplitR2N, MTy, "vm.rm.sr2t"), "vm.rm.pb");
 
   if (Variant == 0) {
     Value *MulC = ConstantInt::get(MTy, HP.readMul(0, Bits));
@@ -11078,8 +11113,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *Slot = SB.CreateInBoundsGEP(
             ReadCtx32->getAllocatedType(), ReadCtx32,
             {SB.getInt32(0), SB.getInt32(Phys)});
+        Value *Plain = Keys[K];
+        if (K != 4u) {
+          Value *DM = SB.CreateMul(
+              Keys[4],
+              SB.getInt32(static_cast<uint32_t>(HP.RCtxDynMul[K])),
+              "vm.rc32.dm");
+          Plain = SB.CreateXor(Plain, DM, "vm.rc32.dx");
+        }
         Value *Enc = emitVmEncodeScalar(
-            SB, Keys[K], HP.RCtxXor[K], HP.RCtxMul[K],
+            SB, Plain, HP.RCtxXor[K], HP.RCtxMul[K],
             HP.RCtxAdd[K], "vm.rc32");
         SB.CreateStore(Enc, Slot);
       }
@@ -11102,8 +11145,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Slot = SB.CreateInBoundsGEP(
           ReadCtx64->getAllocatedType(), ReadCtx64,
           {SB.getInt32(0), SB.getInt32(Phys)});
+      Value *Plain = Keys[K];
+      if (K != 4u) {
+        Value *DM = SB.CreateMul(
+            Keys[4], ConstantInt::get(I64, HP.RCtxDynMul[K]), "vm.rc64.dm");
+        Plain = SB.CreateXor(Plain, DM, "vm.rc64.dx");
+      }
       Value *Enc = emitVmEncodeScalar(
-          SB, Keys[K], HP.RCtxXor[K], HP.RCtxMul[K],
+          SB, Plain, HP.RCtxXor[K], HP.RCtxMul[K],
           HP.RCtxAdd[K], "vm.rc64");
       SB.CreateStore(Enc, Slot);
     }
@@ -15095,6 +15144,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   if ((ThPathMulC & 0xffu) == 1u)
     ThPathMulC ^= 0x62u;
   uint32_t ThPathAddC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
+  uint32_t ThDispMulC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
+  if ((ThDispMulC & 0xffu) == 1u)
+    ThDispMulC ^= 0x4cu;
+  uint32_t ThDispAddC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
+  uint64_t ThStepMulC = nextRandom(ThreadSeed) | UINT64_C(1);
+  if ((ThStepMulC & 0xffu) == 1u)
+    ThStepMulC ^= 0x58u;
+  uint64_t ThStepAddC = nextRandom(ThreadSeed) | UINT64_C(1);
+  uint64_t ThTagMulC = nextRandom(ThreadSeed) | UINT64_C(1);
+  if ((ThTagMulC & 0xffu) == 1u)
+    ThTagMulC ^= 0x74u;
+  uint64_t ThTagAddC = nextRandom(ThreadSeed) | UINT64_C(1);
   const bool UseEncryptedDCtx =
       UseThreadedDispatch && P.EnableOpaqueDispatch && P.EnableKeyedBytecode &&
       !InlineAllVRegAccess && (P.IsSharedEngine || P.Records.size() <= 40);
@@ -15144,9 +15205,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return emitVmLoadDCtxKey(B, DecodeCtx, Slot, HP, Name);
     return Fallback;
   };
-  auto StoreThPhys = [&](Value *PhysVal) {
+  auto StoreThPhys = [&](Value *PhysVal, Value *CachedPM = nullptr) {
     if (DecodeCtx) {
-      Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thp.m");
+      Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thp.m");
       Value *Enc = B.CreateAdd(
           B.CreateMul(B.CreateXor(PhysVal, PM, "vm.thp.x"),
                       B.getInt32(ThPhysMulC), "vm.thp.mul"),
@@ -15156,22 +15217,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.CreateStore(PhysVal, ThPhysSlot);
     }
   };
-  auto LoadThPhys = [&](const char *Name) -> Value * {
+  auto LoadThPhys = [&](const char *Name,
+                        Value *CachedPM = nullptr) -> Value * {
     Value *Raw = B.CreateLoad(I32, ThPhysSlot, Name);
     if (!DecodeCtx)
       return Raw;
-    Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thp.m");
+    Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thp.m");
     Value *Dec = B.CreateXor(
         B.CreateMul(B.CreateSub(Raw, B.getInt32(ThPhysAddC), "vm.thp.s"),
                     B.getInt32(ThPhysInvMulC), "vm.thp.i"),
         PM, "vm.thp.dec");
     return Dec;
   };
-  auto StoreThPcKey = [&](Value *PkVal) {
+  auto StoreThPcKey = [&](Value *PkVal, Value *CachedPM = nullptr) {
     if (!ThPcKeySlot || !PkVal)
       return;
     if (DecodeCtx) {
-      Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thk.m");
+      Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thk.m");
       Value *Enc = B.CreateXor(
           PkVal, B.CreateMul(PM, B.getInt32(ThPcKeyMulC), "vm.thk.km"),
           "vm.thk.enc");
@@ -15180,22 +15242,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.CreateStore(PkVal, ThPcKeySlot);
     }
   };
-  auto LoadThPcKey = [&](const char *Name) -> Value * {
+  auto LoadThPcKey = [&](const char *Name,
+                         Value *CachedPM = nullptr) -> Value * {
     if (!ThPcKeySlot)
       return nullptr;
     Value *Raw = B.CreateLoad(I32, ThPcKeySlot, Name);
     if (!DecodeCtx)
       return Raw;
-    Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thk.m");
+    Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thk.m");
     return B.CreateXor(
         Raw, B.CreateMul(PM, B.getInt32(ThPcKeyMulC), "vm.thk.km"),
         "vm.thk.dec");
   };
-  auto StoreThPath = [&](Value *PathVal) {
+  auto StoreThPath = [&](Value *PathVal, Value *CachedPM = nullptr) {
     if (!ThPathSlot || !PathVal)
       return;
     if (DecodeCtx) {
-      Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
+      Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
       Value *Mask = B.CreateAdd(
           B.CreateMul(PM, B.getInt32(ThPathMulC), "vm.thpt.km"),
           B.getInt32(ThPathAddC), "vm.thpt.ka");
@@ -15204,17 +15267,112 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.CreateStore(PathVal, ThPathSlot);
     }
   };
-  auto LoadThPath = [&](const char *Name) -> Value * {
+  auto LoadThPath = [&](const char *Name,
+                        Value *CachedPM = nullptr) -> Value * {
     if (!ThPathSlot)
       return nullptr;
     Value *Raw = B.CreateLoad(I32, ThPathSlot, Name);
     if (!DecodeCtx)
       return Raw;
-    Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
+    Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
     Value *Mask = B.CreateAdd(
         B.CreateMul(PM, B.getInt32(ThPathMulC), "vm.thpt.km"),
         B.getInt32(ThPathAddC), "vm.thpt.ka");
     return B.CreateXor(Raw, Mask, "vm.thpt.dec");
+  };
+  auto StoreThDisp = [&](Value *DispVal, Value *CachedPM = nullptr) {
+    if (!ThDispSlot || !DispVal)
+      return;
+    if (DecodeCtx) {
+      Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thdc.m");
+      Value *Mask = B.CreateAdd(
+          B.CreateMul(PM, B.getInt32(ThDispMulC), "vm.thdc.km"),
+          B.getInt32(ThDispAddC), "vm.thdc.ka");
+      B.CreateStore(B.CreateXor(DispVal, Mask, "vm.thdc.enc"), ThDispSlot);
+    } else {
+      B.CreateStore(DispVal, ThDispSlot);
+    }
+  };
+  auto LoadThDisp = [&](const char *Name,
+                        Value *CachedPM = nullptr) -> Value * {
+    if (!ThDispSlot)
+      return nullptr;
+    Value *Raw = B.CreateLoad(I32, ThDispSlot, Name);
+    if (!DecodeCtx)
+      return Raw;
+    Value *PM = CachedPM ? CachedPM : LoadDCtx(6, B.getInt32(0), "vm.thdc.m");
+    Value *Mask = B.CreateAdd(
+        B.CreateMul(PM, B.getInt32(ThDispMulC), "vm.thdc.km"),
+        B.getInt32(ThDispAddC), "vm.thdc.ka");
+    return B.CreateXor(Raw, Mask, "vm.thdc.dec");
+  };
+  auto StoreThStep = [&](Value *StepVal, Value *CachedPM64 = nullptr) {
+    if (!ThStepSlot || !StepVal)
+      return;
+    if (DecodeCtx) {
+      Value *PM64 =
+          CachedPM64
+              ? CachedPM64
+              : B.CreateZExt(LoadDCtx(6, B.getInt32(0), "vm.thst.m"), I64,
+                             "vm.thst.m64");
+      Value *Mask = B.CreateAdd(
+          B.CreateMul(PM64, ConstantInt::get(I64, ThStepMulC), "vm.thst.km"),
+          ConstantInt::get(I64, ThStepAddC), "vm.thst.ka");
+      B.CreateStore(B.CreateXor(StepVal, Mask, "vm.thst.enc"), ThStepSlot);
+    } else {
+      B.CreateStore(StepVal, ThStepSlot);
+    }
+  };
+  auto LoadThStep = [&](const char *Name,
+                        Value *CachedPM64 = nullptr) -> Value * {
+    if (!ThStepSlot)
+      return nullptr;
+    Value *Raw = B.CreateLoad(I64, ThStepSlot, Name);
+    if (!DecodeCtx)
+      return Raw;
+    Value *PM64 =
+        CachedPM64
+            ? CachedPM64
+            : B.CreateZExt(LoadDCtx(6, B.getInt32(0), "vm.thst.m"), I64,
+                           "vm.thst.m64");
+    Value *Mask = B.CreateAdd(
+        B.CreateMul(PM64, ConstantInt::get(I64, ThStepMulC), "vm.thst.km"),
+        ConstantInt::get(I64, ThStepAddC), "vm.thst.ka");
+    return B.CreateXor(Raw, Mask, "vm.thst.dec");
+  };
+  auto StoreThTag = [&](Value *TagVal, Value *CachedPM64 = nullptr) {
+    if (!ThTagSlot || !TagVal)
+      return;
+    if (DecodeCtx) {
+      Value *PM64 =
+          CachedPM64
+              ? CachedPM64
+              : B.CreateZExt(LoadDCtx(6, B.getInt32(0), "vm.thtg.m"), I64,
+                             "vm.thtg.m64");
+      Value *Mask = B.CreateAdd(
+          B.CreateMul(PM64, ConstantInt::get(I64, ThTagMulC), "vm.thtg.km"),
+          ConstantInt::get(I64, ThTagAddC), "vm.thtg.ka");
+      B.CreateStore(B.CreateXor(TagVal, Mask, "vm.thtg.enc"), ThTagSlot);
+    } else {
+      B.CreateStore(TagVal, ThTagSlot);
+    }
+  };
+  auto LoadThTag = [&](const char *Name,
+                       Value *CachedPM64 = nullptr) -> Value * {
+    if (!ThTagSlot)
+      return nullptr;
+    Value *Raw = B.CreateLoad(I64, ThTagSlot, Name);
+    if (!DecodeCtx)
+      return Raw;
+    Value *PM64 =
+        CachedPM64
+            ? CachedPM64
+            : B.CreateZExt(LoadDCtx(6, B.getInt32(0), "vm.thtg.m"), I64,
+                           "vm.thtg.m64");
+    Value *Mask = B.CreateAdd(
+        B.CreateMul(PM64, ConstantInt::get(I64, ThTagMulC), "vm.thtg.km"),
+        ConstantInt::get(I64, ThTagAddC), "vm.thtg.ka");
+    return B.CreateXor(Raw, Mask, "vm.thtg.dec");
   };
   auto DeriveRowFromPhys = [&](Value *PhysVal, const char *Name) -> Value * {
     return B.CreateInBoundsGEP(
@@ -15980,19 +16138,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             ? B.CreateMul(SafePhys, LoadDCtx(4, PcStrideVal, "vm.dc.pcs"),
                           "vm.th.pck")
             : nullptr;
-    StoreThPhys(SafePhys);
-    StoreThPcKey(NextPcKey);
+    Value *NextPM = DecodeCtx ? LoadDCtx(6, B.getInt32(0), "vm.th.npm") : nullptr;
+    Value *NextPM64 =
+        (NextPM && UseRegMask) ? B.CreateZExt(NextPM, I64, "vm.th.npm64") : nullptr;
+    StoreThPhys(SafePhys, NextPM);
+    StoreThPcKey(NextPcKey, NextPM);
     if (UseRegMask) {
-      B.CreateStore(NextDispVal, ThDispSlot);
-      B.CreateStore(NextStepVal, ThStepSlot);
-      B.CreateStore(NextTagVal, ThTagSlot);
+      StoreThDisp(NextDispVal, NextPM);
+      StoreThStep(NextStepVal, NextPM64);
+      StoreThTag(NextTagVal, NextPM64);
     }
     if (UsePathEntangledVpc) {
       Value *OldPK = ReadPathKeyAt(CurPhysSlot, DispatchRowPtr, "vm.th.pold");
       Value *NewPK = ReadPathKeyAt(SafePhys, NextRow, "vm.th.pnew");
       Value *NextPathVal = B.CreateXor(
           B.CreateXor(CurPathVal, OldPK, "vm.th.pu0"), NewPK, "vm.th.pu1");
-      StoreThPath(NextPathVal);
+      StoreThPath(NextPathVal, NextPM);
     }
     // Polymorphic per-handler-tail opcode decode with a unique seeded 32-bit
     // salt across a pure register barrier so LLVM BranchFolding/TailMerge
@@ -16153,15 +16314,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       TargetAddr = B.CreateLoad(PtrTy, HdlPtr, "vm.hdl.addr");
     }
     if (UseThreadedDispatch) {
-      StoreThPhys(PhysSlot);
-      StoreThPcKey(PcKey);
+      Value *DispPM =
+          DecodeCtx ? LoadDCtx(6, B.getInt32(0), "vm.th.dpm") : nullptr;
+      Value *DispPM64 = (DispPM && UseRegMask)
+                            ? B.CreateZExt(DispPM, I64, "vm.th.dpm64")
+                            : nullptr;
+      StoreThPhys(PhysSlot, DispPM);
+      StoreThPcKey(PcKey, DispPM);
       if (UseRegMask) {
-        B.CreateStore(DispCnt, ThDispSlot);
-        B.CreateStore(StepPhi, ThStepSlot);
-        B.CreateStore(TagPhi, ThTagSlot);
+        StoreThDisp(DispCnt, DispPM);
+        StoreThStep(StepPhi, DispPM64);
+        StoreThTag(TagPhi, DispPM64);
       }
       if (UsePathEntangledVpc && DispNextPath)
-        StoreThPath(DispNextPath);
+        StoreThPath(DispNextPath, DispPM);
     }
     IBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
     IBr->addDestination(Invalid);
@@ -16233,13 +16399,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   B.SetInsertPoint(Invalid);
   if (UseSilentIntegrity) {
     Value *S0 = ThStepSlot
-                    ? static_cast<Value *>(
-                          B.CreateLoad(I64, ThStepSlot, "vm.si.s"))
+                    ? LoadThStep("vm.si.s")
                     : (RegSaltVal ? RegSaltVal
                                   : ConstantInt::get(I64, nextRandom(ThreadSeed)));
     Value *S1 = ThTagSlot
-                    ? static_cast<Value *>(
-                          B.CreateLoad(I64, ThTagSlot, "vm.si.t"))
+                    ? LoadThTag("vm.si.t")
                     : ConstantInt::get(I64, nextRandom(ThreadSeed));
     Value *S2 = ThPhysSlot
                     ? B.CreateZExt(B.CreateLoad(I32, ThPhysSlot, "vm.si.p"),
@@ -16380,16 +16544,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     B.SetInsertPoint(Block);
     if (UseThreadedDispatch) {
-      CurPhysSlot = LoadThPhys("vm.th.phys.ld");
+      Value *EntryPM =
+          DecodeCtx ? LoadDCtx(6, B.getInt32(0), "vm.th.epm") : nullptr;
+      Value *EntryPM64 = (EntryPM && UseRegMask)
+                             ? B.CreateZExt(EntryPM, I64, "vm.th.epm64")
+                             : nullptr;
+      CurPhysSlot = LoadThPhys("vm.th.phys.ld", EntryPM);
       DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.th.row.ld");
-      DispatchPcKey = LoadThPcKey("vm.th.pck.ld");
+      DispatchPcKey = LoadThPcKey("vm.th.pck.ld", EntryPM);
       if (UsePathEntangledVpc)
-        CurPathVal = LoadThPath("vm.th.path.ld");
+        CurPathVal = LoadThPath("vm.th.path.ld", EntryPM);
       if (UseRegMask) {
-        DispatchCntVal = B.CreateLoad(I32, ThDispSlot, "vm.th.dc.ld");
+        DispatchCntVal = LoadThDisp("vm.th.dc.ld", EntryPM);
         CurNextDisp = B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.th.dn");
-        CurStepVal = B.CreateLoad(I64, ThStepSlot, "vm.th.st.ld");
-        CurTagVal = B.CreateLoad(I64, ThTagSlot, "vm.th.tg.ld");
+        CurStepVal = LoadThStep("vm.th.st.ld", EntryPM64);
+        CurTagVal = LoadThTag("vm.th.tg.ld", EntryPM64);
         DispatchPcMix64 = nullptr;
         DispatchPcMix32 = nullptr;
         DispatchCommitMask64 = nullptr;
@@ -19387,13 +19556,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurStepVal = ALane.AddStepPhi;
       CurTagVal = ALane.AddTagPhi;
       if (UseThreadedDispatch) {
-        CurPhysSlot = LoadThPhys("vm.cma.phys");
+        Value *CmPM =
+            DecodeCtx ? LoadDCtx(6, B.getInt32(0), "vm.cma.pm") : nullptr;
+        CurPhysSlot = LoadThPhys("vm.cma.phys", CmPM);
         DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.cma.row");
-        DispatchPcKey = LoadThPcKey("vm.cma.pck");
-        DispatchCntVal =
-            ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cma.dc") : nullptr;
+        DispatchPcKey = LoadThPcKey("vm.cma.pck", CmPM);
+        DispatchCntVal = ThDispSlot ? LoadThDisp("vm.cma.dc", CmPM) : nullptr;
         if (UsePathEntangledVpc)
-          CurPathVal = LoadThPath("vm.cma.path");
+          CurPathVal = LoadThPath("vm.cma.path", CmPM);
         DispatchPcMix64 = nullptr;
         DispatchPcMix32 = nullptr;
         DispatchCommitMask64 = nullptr;
@@ -19439,17 +19609,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurStepVal = Lane.StepPhi;
       CurTagVal = Lane.TagPhi;
       if (UseThreadedDispatch) {
-        CurPhysSlot = LoadThPhys("vm.cm.phys");
+        Value *CmPM =
+            DecodeCtx ? LoadDCtx(6, B.getInt32(0), "vm.cm.pm") : nullptr;
+        CurPhysSlot = LoadThPhys("vm.cm.phys", CmPM);
         DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.cm.row");
-        DispatchPcKey = LoadThPcKey("vm.cm.pck");
-        DispatchCntVal =
-            ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cm.dc") : nullptr;
+        DispatchPcKey = LoadThPcKey("vm.cm.pck", CmPM);
+        DispatchCntVal = ThDispSlot ? LoadThDisp("vm.cm.dc", CmPM) : nullptr;
         CurNextDisp =
             DispatchCntVal
                 ? B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.cm.dn")
                 : nullptr;
         if (UsePathEntangledVpc)
-          CurPathVal = LoadThPath("vm.cm.path");
+          CurPathVal = LoadThPath("vm.cm.path", CmPM);
         DispatchPcMix64 = nullptr;
         DispatchPcMix32 = nullptr;
         DispatchCommitMask64 = nullptr;
@@ -19643,9 +19814,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.getInt32(static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u), "vm.dh.x");
     Value *DMix = B.CreateXor(B.CreateMul(DW0, DMul, "vm.dh.a"), DXor, "vm.dh.b");
     if (UseThreadedDispatch && ThStepSlot) {
-      Value *OS = B.CreateLoad(I64, ThStepSlot, "vm.dh.os");
-      B.CreateStore(B.CreateXor(OS, B.CreateZExt(DMix, I64, "vm.dh.z"), "vm.dh.ns"),
-                    ThStepSlot);
+      Value *OS = LoadThStep("vm.dh.os");
+      StoreThStep(
+          B.CreateXor(OS, B.CreateZExt(DMix, I64, "vm.dh.z"), "vm.dh.ns"));
     }
     B.CreateBr(Invalid);
   }
@@ -23725,6 +23896,11 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   // Since `Cluster` is strictly DAG-acyclic, each member has at most one active
   // frame per `Engine` invocation, and concurrent/recursive external calls get
   // separate native `Engine` stack frames.
+  SmallPtrSet<AllocaInst *, 32> PreDemoteAllocas;
+  for (Instruction &Inst : *EngEntry)
+    if (auto *AI = dyn_cast<AllocaInst>(&Inst))
+      PreDemoteAllocas.insert(AI);
+
   for (size_t I = 0; I != Cluster.size(); ++I) {
     if (!MemberHasVCall[I])
       continue;
@@ -23778,6 +23954,70 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     for (Instruction *Inst : InstsToDemote)
       DemoteRegToStack(*Inst, /*VolatileLoads=*/false,
                        EngEntry->getTerminator()->getIterator());
+  }
+
+  // Mask every private scalar i32/i64 stack alloca created by VCall/PHI
+  // demotion with live per-invocation `SaltArg` (`Engine->getArg(1)`) XOR a
+  // unique seeded slot constant so `Kind::Store` never writes plaintext
+  // loop/cross-VCall intermediates onto the stack frame.
+  {
+    Value *EngSalt64 = Engine->getArg(1);
+    unsigned MaskedDemoteCount = 0;
+    for (Instruction &Inst : *EngEntry) {
+      auto *AI = dyn_cast<AllocaInst>(&Inst);
+      if (!AI || PreDemoteAllocas.contains(AI) || MaskedDemoteCount >= 32u)
+        continue;
+      auto *ITy = dyn_cast<IntegerType>(AI->getAllocatedType());
+      if (!ITy || (ITy->getBitWidth() != 32 && ITy->getBitWidth() != 64))
+        continue;
+      SmallVector<LoadInst *, 8> Loads;
+      SmallVector<StoreInst *, 8> Stores;
+      bool Safe = true;
+      for (User *U : AI->users()) {
+        if (auto *LI = dyn_cast<LoadInst>(U)) {
+          if (LI->getType() != ITy || LI->isVolatile() || LI->isAtomic()) {
+            Safe = false;
+            break;
+          }
+          Loads.push_back(LI);
+        } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+          if (SI->getPointerOperand() != AI ||
+              SI->getValueOperand()->getType() != ITy || SI->isVolatile() ||
+              SI->isAtomic()) {
+            Safe = false;
+            break;
+          }
+          Stores.push_back(SI);
+        } else {
+          Safe = false;
+          break;
+        }
+      }
+      if (!Safe || Loads.empty() || Stores.empty())
+        continue;
+      uint64_t SlotXor = NextRng() | UINT64_C(1);
+      auto EmitMask = [&](IRBuilder<> &MB) -> Value * {
+        Value *SV = ITy->getBitWidth() == 64
+                        ? EngSalt64
+                        : MB.CreateTrunc(EngSalt64, ITy, "vd.st");
+        uint64_t WMask = ITy->getBitWidth() == 64 ? ~UINT64_C(0)
+                                                  : UINT64_C(0xffffffff);
+        return MB.CreateXor(SV, ConstantInt::get(ITy, SlotXor & WMask),
+                            "vd.mk");
+      };
+      for (StoreInst *SI : Stores) {
+        IRBuilder<> SB(SI);
+        Value *Key = EmitMask(SB);
+        SI->setOperand(0, SB.CreateXor(SI->getValueOperand(), Key, "vd.enc"));
+      }
+      for (LoadInst *LI : Loads) {
+        IRBuilder<> LB(LI->getParent(), std::next(LI->getIterator()));
+        Value *Key = EmitMask(LB);
+        Value *Dec = LB.CreateXor(LI, Key, "vd.dec");
+        LI->replaceUsesWithIf(Dec, [&](Use &U) { return U.getUser() != Dec; });
+      }
+      ++MaskedDemoteCount;
+    }
   }
 
   // 3. Rewrite every cloned VM->VM CallInst into a masked VCall transition

@@ -20226,4 +20226,107 @@ def:
             }
         }
     }
+
+    #[test]
+    fn masked_vcall_demoted_allocas_read_split_xorm_encoded_th_slots_and_live_rctx_execute_exactly()
+    {
+        type LoopFn = unsafe extern "C" fn(u32, u32) -> u32;
+        let ir = r#"
+define internal fastcc i32 @step_leaf(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %m = mul i32 %a, 1547338215
+  %x = xor i32 %m, %b
+  %s = add i32 %x, 1285425747
+  ret i32 %s
+}
+
+define i32 @vcall_loop_acc(i32 noundef %x, i32 noundef %y) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %a = phi i32 [ %x, %entry ], [ %na, %loop ]
+  %b = phi i32 [ %y, %entry ], [ %nb, %loop ]
+  %k = xor i32 %a, %i
+  %t = call fastcc i32 @step_leaf(i32 noundef %k, i32 noundef %b)
+  %na = add i32 %t, %a
+  %nb = xor i32 %b, %na
+  %ni = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %ni, 5
+  br i1 %done, label %exit, label %loop
+exit:
+  %r = xor i32 %na, %nb
+  ret i32 %r
+}
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: true,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 8,
+        };
+        for &seed in &[7u64, 42u64] {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                cfg,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert!(stats.shared_engines >= 1 && stats.vcall_sites >= 1);
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("vm.rm.pa") && ir_out.contains("vm.rm.pb"),
+                "read helpers must split XorM across Stage 1/Stage 2 without materializing XorM (seed {seed})"
+            );
+            assert!(
+                ir_out.contains("vm.thdc.enc")
+                    && ir_out.contains("vm.thst.enc")
+                    && ir_out.contains("vm.thtg.enc"),
+                "ThDispSlot, ThStepSlot, and ThTagSlot must be encoded with live ThPhysMask (seed {seed})"
+            );
+            assert!(
+                ir_out.contains("vm.rc32.dx") && ir_out.contains("vm.rc.dm"),
+                "vm.rctx non-salt slots must be live-coupled to RegSalt (seed {seed})"
+            );
+
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<LoopFn>("vcall_loop_acc") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<LoopFn>("vcall_loop_acc") }.unwrap();
+            for &(x, y) in &[
+                (0_u32, 0_u32),
+                (1, 2),
+                (0x1234_5678, 0x9abc_def0),
+                (u32::MAX, 0x55aa_aa55),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(x, y) },
+                    unsafe { fp.call(x, y) },
+                    "PR #226 parity mismatch at seed {seed} for ({x:#x},{y:#x})"
+                );
+            }
+        }
+    }
 }
