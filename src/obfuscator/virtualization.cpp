@@ -3902,28 +3902,27 @@ struct Plan {
           if (NextUser && NextUser->getParent() == &BB &&
               NextUser->hasOneUse() && NextUser->hasMetadata("lyra.array_encode") &&
               HasOnlyBenignTableMD(NextUser) &&
-              NextUser->getName().starts_with("decode.mix") &&
               (NextUser->getOpcode() == Instruction::Add ||
                NextUser->getOpcode() == Instruction::Sub ||
                NextUser->getOpcode() == Instruction::Xor)) {
             Value *ZOp = NextUser->getOperand(0) == Bar
                              ? NextUser->getOperand(1)
                              : NextUser->getOperand(0);
-            auto IsArrayOpaqueZero = [&](Value *V) -> bool {
-              auto *ZI = dyn_cast<Instruction>(V);
-              if (!ZI)
-                return false;
-              if (ZI->getName().starts_with("lyra.z") &&
-                  ZI->hasMetadata("lyra.array_encode"))
-                return true;
-              if (auto *RL = dyn_cast<LoadInst>(ZI))
-                return RL->getPointerOperand()->getName().starts_with("lyra.z");
-              return false;
-            };
-            if (IsArrayOpaqueZero(ZOp)) {
-              ArrMix = NextUser;
-              XorSrc = NextUser;
-              NextUser = dyn_cast<BinaryOperator>(*NextUser->user_begin());
+            auto *FollowXor = dyn_cast<BinaryOperator>(*NextUser->user_begin());
+            if (isa<Instruction>(ZOp) && FollowXor &&
+                FollowXor->getParent() == &BB &&
+                FollowXor->getOpcode() == Instruction::Xor &&
+                FollowXor->getType() == ElemITy &&
+                FollowXor->hasMetadata("lyra.array_encode") &&
+                HasOnlyBenignTableMD(FollowXor)) {
+              Value *FOther = FollowXor->getOperand(0) == NextUser
+                                  ? FollowXor->getOperand(1)
+                                  : FollowXor->getOperand(0);
+              if (isa<ConstantInt>(FOther)) {
+                ArrMix = NextUser;
+                XorSrc = NextUser;
+                NextUser = FollowXor;
+              }
             }
           }
           auto *XorI = NextUser;
