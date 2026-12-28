@@ -7031,6 +7031,54 @@ struct VmHelperParams {
   uint64_t A2BMulB[3] = {};
   uint64_t A2BMulM[3] = {};
 
+  // Permuted + affine-XOR encrypted stack context layouts (`vm.rctx32`,
+  // `vm.rctx64`, `vm.wctx`, and scalar fields `vm.pctx[4..7]`), eliminating
+  // plaintext contiguous key rings from passive `process_vm_readv` snapshots.
+  unsigned RCtxPerm[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  uint64_t RCtxXor[8] = {};
+  uint64_t RCtxMul[8] = {};
+  uint64_t RCtxInvMul32[8] = {};
+  uint64_t RCtxInvMul64[8] = {};
+  uint64_t RCtxAdd[8] = {};
+
+  unsigned WCtxPerm[6] = {0, 1, 2, 3, 4, 5};
+  uint64_t WCtxXor[6] = {};
+  uint64_t WCtxMul[6] = {};
+  uint64_t WCtxInvMul64[6] = {};
+  uint64_t WCtxAdd[6] = {};
+
+  uint64_t PCtxXor[4] = {};
+  uint64_t PCtxMul[4] = {};
+  uint64_t PCtxInvMul32[4] = {};
+  uint64_t PCtxInvMul64[4] = {};
+  uint64_t PCtxAdd[4] = {};
+
+  // Per-module seeded 2-round nonlinear Feistel / XorM shifts & multipliers
+  // plus seeded NonceBias / Rot / AddM algebra (eliminating hardcoded
+  // `(13, 29)` / `(15, 27)` shifts and fixed offline register decoders).
+  unsigned FeistelSh32 = 13;
+  unsigned FeistelSh64 = 29;
+  unsigned FeistelSh2_32 = 11;
+  unsigned FeistelSh2_64 = 23;
+  uint64_t FeistelSalt = 0;
+  uint64_t FeistelMul2 = 1;
+
+  unsigned XorSh32 = 15;
+  unsigned XorSh64 = 27;
+  unsigned XorSh2_32 = 11;
+  unsigned XorSh2_64 = 21;
+  uint64_t XorMul2 = 1;
+
+  unsigned NonceBiasMode = 0;
+  uint64_t NonceBiasSalt = 0;
+  uint64_t NonceBiasMul = 1;
+  uint64_t NonceBiasInv32 = 1;
+  uint64_t NonceBiasInv64 = 1;
+
+  uint64_t RotSalt = 0;
+  unsigned AddMMode = 0;
+  uint64_t AddMSalt = 0;
+
   static uint64_t maskBits(unsigned Bits) {
     return Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
   }
@@ -7084,6 +7132,16 @@ struct VmHelperParams {
     return (A2BMulM[V % 3] | UINT64_C(1)) & maskBits(Bits);
   }
 };
+
+static uint64_t modInvOddBits(uint64_t A, unsigned Bits) {
+  uint64_t Odd = A | UINT64_C(1);
+  uint64_t X = 1;
+  for (int I = 0; I < 6; ++I)
+    X *= UINT64_C(2) - Odd * X;
+  if (Bits < 64)
+    X &= (UINT64_C(1) << Bits) - UINT64_C(1);
+  return X;
+}
 
 static uint64_t genNonTrivialOdd64(uint64_t &S) {
   uint64_t V = nextRandom(S) | UINT64_C(1);
@@ -7164,7 +7222,248 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
       P.WriteRot[V][Wi] = genNonTrivialRot(S, kWidths[Wi]);
     }
   }
+  // Derive encrypted/permuted stack-context parameters & 2-round Feistel/XorM
+  // parameters from an independent sub-stream of `BaseSeed`.
+  uint64_t CS = BaseSeed ^ UINT64_C(0x6c8e9cf570932bd5);
+  for (unsigned K = 0; K != 8; ++K)
+    P.RCtxPerm[K] = K;
+  for (unsigned K = 7; K > 0; --K) {
+    unsigned J = static_cast<unsigned>(nextRandom(CS) % (K + 1));
+    std::swap(P.RCtxPerm[K], P.RCtxPerm[J]);
+  }
+  for (unsigned K = 0; K != 8; ++K) {
+    P.RCtxXor[K] = genNonTrivialOdd64(CS);
+    P.RCtxMul[K] = genNonTrivialOdd64(CS);
+    P.RCtxInvMul32[K] = modInvOddBits(P.RCtxMul[K], 32);
+    P.RCtxInvMul64[K] = modInvOddBits(P.RCtxMul[K], 64);
+    P.RCtxAdd[K] = genNonTrivialOdd64(CS);
+  }
+  for (unsigned K = 0; K != 6; ++K)
+    P.WCtxPerm[K] = K;
+  for (unsigned K = 5; K > 0; --K) {
+    unsigned J = static_cast<unsigned>(nextRandom(CS) % (K + 1));
+    std::swap(P.WCtxPerm[K], P.WCtxPerm[J]);
+  }
+  for (unsigned K = 0; K != 6; ++K) {
+    P.WCtxXor[K] = genNonTrivialOdd64(CS);
+    P.WCtxMul[K] = genNonTrivialOdd64(CS);
+    P.WCtxInvMul64[K] = modInvOddBits(P.WCtxMul[K], 64);
+    P.WCtxAdd[K] = genNonTrivialOdd64(CS);
+  }
+  for (unsigned K = 0; K != 4; ++K) {
+    P.PCtxXor[K] = genNonTrivialOdd64(CS);
+    P.PCtxMul[K] = genNonTrivialOdd64(CS);
+    P.PCtxInvMul32[K] = modInvOddBits(P.PCtxMul[K], 32);
+    P.PCtxInvMul64[K] = modInvOddBits(P.PCtxMul[K], 64);
+    P.PCtxAdd[K] = genNonTrivialOdd64(CS);
+  }
+  P.FeistelSh32 = 11u + static_cast<unsigned>(nextRandom(CS) % 9u);
+  P.FeistelSh2_32 = 9u + static_cast<unsigned>(nextRandom(CS) % 9u);
+  if (P.FeistelSh2_32 == P.FeistelSh32)
+    P.FeistelSh2_32 = (P.FeistelSh2_32 == 17u) ? 9u : (P.FeistelSh2_32 + 1u);
+  P.FeistelSh64 = 23u + static_cast<unsigned>(nextRandom(CS) % 13u);
+  P.FeistelSh2_64 = 19u + static_cast<unsigned>(nextRandom(CS) % 15u);
+  if (P.FeistelSh2_64 == P.FeistelSh64)
+    P.FeistelSh2_64 = (P.FeistelSh2_64 == 33u) ? 19u : (P.FeistelSh2_64 + 1u);
+  P.FeistelSalt = genNonTrivialOdd64(CS);
+  P.FeistelMul2 = genNonTrivialOdd64(CS);
+
+  P.XorSh32 = 11u + static_cast<unsigned>(nextRandom(CS) % 9u);
+  P.XorSh2_32 = 9u + static_cast<unsigned>(nextRandom(CS) % 9u);
+  if (P.XorSh2_32 == P.XorSh32)
+    P.XorSh2_32 = (P.XorSh2_32 == 17u) ? 9u : (P.XorSh2_32 + 1u);
+  P.XorSh64 = 23u + static_cast<unsigned>(nextRandom(CS) % 13u);
+  P.XorSh2_64 = 19u + static_cast<unsigned>(nextRandom(CS) % 15u);
+  if (P.XorSh2_64 == P.XorSh64)
+    P.XorSh2_64 = (P.XorSh2_64 == 33u) ? 19u : (P.XorSh2_64 + 1u);
+  P.XorMul2 = genNonTrivialOdd64(CS);
+
+  P.NonceBiasMode = static_cast<unsigned>(nextRandom(CS) % 3u);
+  P.NonceBiasSalt = genNonTrivialOdd64(CS);
+  P.NonceBiasMul = genNonTrivialOdd64(CS);
+  P.NonceBiasInv32 = modInvOddBits(P.NonceBiasMul, 32);
+  P.NonceBiasInv64 = modInvOddBits(P.NonceBiasMul, 64);
+
+  P.RotSalt = genNonTrivialOdd64(CS);
+  P.AddMMode = static_cast<unsigned>(nextRandom(CS) % 3u);
+  P.AddMSalt = genNonTrivialOdd64(CS);
   return P;
+}
+
+static Value *emitVmEncodeScalar(IRBuilder<> &B, Value *Raw, uint64_t XorC,
+                                 uint64_t MulC, uint64_t /*AddC*/,
+                                 const char *Pfx) {
+  auto *ITy = cast<IntegerType>(Raw->getType());
+  uint64_t Mask = VmHelperParams::maskBits(ITy->getBitWidth());
+  Value *M = B.CreateMul(Raw, ConstantInt::get(ITy, MulC & Mask),
+                         std::string(Pfx) + ".m");
+  return B.CreateXor(M, ConstantInt::get(ITy, XorC & Mask),
+                     std::string(Pfx) + ".e");
+}
+
+static Value *emitVmDecodeScalar(IRBuilder<> &B, Value *Enc, uint64_t XorC,
+                                 uint64_t InvMulC, uint64_t /*AddC*/,
+                                 const char *Name) {
+  auto *ITy = cast<IntegerType>(Enc->getType());
+  uint64_t Mask = VmHelperParams::maskBits(ITy->getBitWidth());
+  Value *X = B.CreateXor(Enc, ConstantInt::get(ITy, XorC & Mask),
+                         std::string(Name) + ".x");
+  return B.CreateMul(X, ConstantInt::get(ITy, InvMulC & Mask), Name);
+}
+
+static Value *emitVmLoadRCtxKey(IRBuilder<> &B, Value *RCtxPtr,
+                                IntegerType *NTy, unsigned LogicalSlot,
+                                const VmHelperParams &HP, const char *Name) {
+  unsigned Phys = HP.RCtxPerm[LogicalSlot];
+  Value *Ptr = B.CreateInBoundsGEP(
+      NTy, RCtxPtr, {ConstantInt::get(Type::getInt32Ty(B.getContext()), Phys)});
+  Value *Enc = B.CreateLoad(NTy, Ptr, std::string(Name) + ".enc");
+  uint64_t Inv = (NTy->getBitWidth() > 32) ? HP.RCtxInvMul64[LogicalSlot]
+                                           : HP.RCtxInvMul32[LogicalSlot];
+  return emitVmDecodeScalar(B, Enc, HP.RCtxXor[LogicalSlot], Inv,
+                            HP.RCtxAdd[LogicalSlot], Name);
+}
+
+static Value *emitVmLoadWCtxKey(IRBuilder<> &B, Value *WCtxPtr,
+                                unsigned LogicalSlot, const VmHelperParams &HP,
+                                const char *Name) {
+  LLVMContext &C = B.getContext();
+  IntegerType *I64 = Type::getInt64Ty(C);
+  unsigned Phys = HP.WCtxPerm[LogicalSlot];
+  Value *Ptr = B.CreateInBoundsGEP(
+      I64, WCtxPtr, {ConstantInt::get(Type::getInt32Ty(C), Phys)});
+  Value *Enc = B.CreateLoad(I64, Ptr, std::string(Name) + ".enc");
+  return emitVmDecodeScalar(B, Enc, HP.WCtxXor[LogicalSlot],
+                            HP.WCtxInvMul64[LogicalSlot],
+                            HP.WCtxAdd[LogicalSlot], Name);
+}
+
+static Value *emitVmLoadPCtxScalar(IRBuilder<> &B, StructType *PoolCtxTy,
+                                   Value *PCtx, unsigned FieldIdx,
+                                   IntegerType *ITy, const VmHelperParams &HP,
+                                   const char *Name) {
+  LLVMContext &C = B.getContext();
+  IntegerType *I32 = Type::getInt32Ty(C);
+  Value *Ptr = B.CreateInBoundsGEP(
+      PoolCtxTy, PCtx,
+      {ConstantInt::get(I32, 0), ConstantInt::get(I32, FieldIdx)});
+  Value *Enc = B.CreateLoad(ITy, Ptr, std::string(Name) + ".enc");
+  unsigned SIdx = FieldIdx - 4u;
+  uint64_t Inv = (ITy->getBitWidth() > 32) ? HP.PCtxInvMul64[SIdx]
+                                           : HP.PCtxInvMul32[SIdx];
+  return emitVmDecodeScalar(B, Enc, HP.PCtxXor[SIdx], Inv, HP.PCtxAdd[SIdx],
+                            Name);
+}
+
+static Value *emitVmFeistelHash(IRBuilder<> &B, Value *X, Value *FeistelMulN,
+                                bool Wide, const VmHelperParams &HP,
+                                const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+  Value *XExt = X->getType() == NTy ? X : B.CreateZExt(X, NTy, std::string(Pfx) + ".fx");
+  Value *XS = B.CreateXor(XExt, ConstantInt::get(NTy, HP.FeistelSalt & Mask),
+                          std::string(Pfx) + ".fxs");
+  Value *FM1 = B.CreateMul(XS, FeistelMulN, std::string(Pfx) + ".fm");
+  return B.CreateXor(
+      FM1,
+      B.CreateLShr(FM1, ConstantInt::get(NTy, Wide ? HP.FeistelSh64 : HP.FeistelSh32),
+                   std::string(Pfx) + ".fs"),
+      std::string(Pfx) + ".fh");
+}
+
+static Value *emitVmXorM(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
+                         Value *XorMul1N, Value *SlotKey, bool Wide,
+                         const VmHelperParams &HP, const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+  Value *XM0 = B.CreateMul(B.CreateXor(BNT, XorSaltN, std::string(Pfx) + ".xmsx"),
+                           XorMul1N, std::string(Pfx) + ".xm0");
+  Value *XM1 = B.CreateXor(
+      XM0,
+      B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? HP.XorSh64 : HP.XorSh32),
+                   std::string(Pfx) + ".xm1s"),
+      std::string(Pfx) + ".xm1");
+  Value *XM2 = B.CreateAdd(XM1, ConstantInt::get(NTy, HP.XorMul2 & Mask),
+                           std::string(Pfx) + ".xm2");
+  return B.CreateXor(XM2, SlotKey, std::string(Pfx) + ".xm3");
+}
+
+static Value *emitVmAddM(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
+                         Value *SlotKey, IntegerType *MTy, bool Wide,
+                         const VmHelperParams &HP, const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  Value *Mix = nullptr;
+  if (HP.AddMMode == 0) {
+    Mix = B.CreateMul(B.CreateAdd(BNT, XorSaltN, std::string(Pfx) + ".am0"),
+                      SlotKey, std::string(Pfx) + ".mm");
+  } else if (HP.AddMMode == 1) {
+    Mix = B.CreateMul(B.CreateSub(BNT, XorSaltN, std::string(Pfx) + ".am0"),
+                      SlotKey, std::string(Pfx) + ".mm");
+  } else {
+    Value *OddSk = B.CreateOr(SlotKey, ConstantInt::get(NTy, 1),
+                              std::string(Pfx) + ".amo");
+    Mix = B.CreateMul(B.CreateXor(BNT, XorSaltN, std::string(Pfx) + ".am0"),
+                      OddSk, std::string(Pfx) + ".mm");
+  }
+  return Mix->getType() == MTy ? Mix : B.CreateTrunc(Mix, MTy, std::string(Pfx) + ".addm");
+}
+
+static Value *emitVmRot(IRBuilder<> &B, Value *BNT, Value *SlotKey,
+                        IntegerType *MTy, bool Wide, const VmHelperParams &HP,
+                        const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+  Value *RK = B.CreateAdd(
+      B.CreateXor(BNT, SlotKey, std::string(Pfx) + ".rk"),
+      ConstantInt::get(NTy, HP.RotSalt & Mask), std::string(Pfx) + ".rks");
+  return RK->getType() == MTy ? RK : B.CreateTrunc(RK, MTy, std::string(Pfx) + ".rot");
+}
+
+static Value *emitVmBiasedBNT(IRBuilder<> &B, Value *BNT, Value *SlotKey,
+                              bool Wide, const VmHelperParams &HP,
+                              const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+  if (HP.NonceBiasMode == 0) {
+    Value *T = B.CreateXor(BNT, ConstantInt::get(NTy, HP.NonceBiasSalt & Mask),
+                           std::string(Pfx) + ".nbx");
+    return B.CreateAdd(T, SlotKey, std::string(Pfx) + ".badd");
+  }
+  if (HP.NonceBiasMode == 1) {
+    Value *T = B.CreateAdd(BNT, ConstantInt::get(NTy, HP.NonceBiasSalt & Mask),
+                           std::string(Pfx) + ".nba");
+    return B.CreateXor(T, SlotKey, std::string(Pfx) + ".badd");
+  }
+  Value *T = B.CreateMul(BNT, ConstantInt::get(NTy, HP.NonceBiasMul & Mask),
+                         std::string(Pfx) + ".nbm");
+  return B.CreateAdd(T, SlotKey, std::string(Pfx) + ".badd");
+}
+
+static Value *emitVmUnbiasBNT(IRBuilder<> &B, Value *Unh, Value *SlotKey,
+                              bool Wide, const VmHelperParams &HP,
+                              const char *Pfx) {
+  LLVMContext &C = B.getContext();
+  IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
+  uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
+  if (HP.NonceBiasMode == 0) {
+    Value *T = B.CreateSub(Unh, SlotKey, std::string(Pfx) + ".nbs");
+    return B.CreateXor(T, ConstantInt::get(NTy, HP.NonceBiasSalt & Mask),
+                       std::string(Pfx) + ".bnt");
+  }
+  if (HP.NonceBiasMode == 1) {
+    Value *T = B.CreateXor(Unh, SlotKey, std::string(Pfx) + ".nbu");
+    return B.CreateSub(T, ConstantInt::get(NTy, HP.NonceBiasSalt & Mask),
+                       std::string(Pfx) + ".bnt");
+  }
+  uint64_t Inv = Wide ? HP.NonceBiasInv64 : HP.NonceBiasInv32;
+  Value *T = B.CreateSub(Unh, SlotKey, std::string(Pfx) + ".nbs");
+  return B.CreateMul(T, ConstantInt::get(NTy, Inv & Mask),
+                     std::string(Pfx) + ".bnt");
 }
 
 static void persistVmHelperSeed(Module &M, uint64_t HelperSeed) {
@@ -7417,24 +7716,20 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *StorPtr = LoadCtxField(0, PtrTy, "vm.rm.stor");
   Value *NoncePtr = LoadCtxField(1, PtrTy, "vm.rm.nonce");
   Value *RCtxPtr = LoadCtxField(2, PtrTy, "vm.rm.rctx");
-  Value *AffInv =
-      TruncTo(LoadCtxField(4, I64, "vm.rm.ai64"), MTy, "vm.rm.ai");
-  Value *Mask = LoadCtxField(5, I32, "vm.rm.mask");
+  Value *AffInv = TruncTo(
+      emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 4, I64, HP, "vm.rm.ai64"), MTy,
+      "vm.rm.ai");
+  Value *Mask =
+      emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 5, I32, HP, "vm.rm.mask");
 
-  auto LoadKey = [&](unsigned Slot, const char *KName) -> Value * {
-    Value *Ptr =
-        B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, Slot)});
-    return B.CreateLoad(NTy, Ptr, KName);
-  };
-
-  Value *StorMulN = LoadKey(0, "vm.rm.k.stm");
-  Value *SaltShrN = LoadKey(1, "vm.rm.k.s13");
-  Value *RegAddN = LoadKey(2, "vm.rm.k.add");
-  Value *RegMulN = LoadKey(3, "vm.rm.k.mul");
-  Value *RegSaltN = LoadKey(4, "vm.rm.k.salt");
-  Value *FeistelMulN = LoadKey(5, "vm.rm.k.fm");
-  Value *XorSaltN = LoadKey(6, "vm.rm.k.xms");
-  Value *XorMul1N = LoadKey(7, "vm.rm.k.xm1");
+  Value *StorMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 0, HP, "vm.rm.k.stm");
+  Value *SaltShrN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 1, HP, "vm.rm.k.s13");
+  Value *RegAddN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 2, HP, "vm.rm.k.add");
+  Value *RegMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 3, HP, "vm.rm.k.mul");
+  Value *RegSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 4, HP, "vm.rm.k.salt");
+  Value *FeistelMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 5, HP, "vm.rm.k.fm");
+  Value *XorSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 6, HP, "vm.rm.k.xms");
+  Value *XorMul1N = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 7, HP, "vm.rm.k.xm1");
 
   Value *StorMul32 = TruncTo(StorMulN, I32, "vm.rm.stm32");
   Value *SaltShr32 = TruncTo(SaltShrN, I32, "vm.rm.s13.32");
@@ -7458,13 +7753,9 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *RawB = B.CreateLoad(
       NTy, B.CreateInBoundsGEP(NTy, NoncePtr, {NIdx}, "vm.nslot"), "vm.rm.rb");
 
-  Value *XExt = MTy == NTy ? X : B.CreateZExt(X, NTy, "vm.rm.fx");
-  Value *FM = B.CreateMul(XExt, FeistelMulN, "vm.rm.fm");
-  Value *H = B.CreateXor(
-      FM, B.CreateLShr(FM, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.rm.fs"),
-      "vm.rm.fh");
-  Value *BNT = B.CreateSub(B.CreateXor(RawB, H, "vm.rm.bunh"), SlotKey,
-                           "vm.rm.bnt");
+  Value *H = emitVmFeistelHash(B, X, FeistelMulN, Wide, HP, "vm.rm");
+  Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
+  Value *BNT = emitVmUnbiasBNT(B, Unh, SlotKey, Wide, HP, "vm.rm");
 
   Function *FshrFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
@@ -7502,10 +7793,8 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
     return CI;
   };
 
-  Value *AddM = TruncTo(
-      B.CreateMul(B.CreateAdd(BNT, XorSaltN, "vm.rm.am0"), SlotKey, "vm.rm.mm"),
-      MTy, "vm.rm.addm");
-  Value *Rot = TruncTo(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy, "vm.rm.rot");
+  Value *AddM = emitVmAddM(B, BNT, XorSaltN, SlotKey, MTy, Wide, HP, "vm.rm");
+  Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.rm");
 
   // Derive helper-effective transport key from incoming `TKey` + live stack
   // `RegSaltN` + per-module seeded affine constants.
@@ -7542,15 +7831,8 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   // Stage 2 (strictly AFTER Stage 1 destroys `V0`/`VT`): compute `XorM` and
   // immediately mask it with `EffKey`.
   Value *BNTAfter = OrderAfter(BNT, KeyedValOut, "vm.rm.bnt.ord");
-  Value *XM0 = B.CreateMul(B.CreateXor(BNTAfter, XorSaltN, "vm.rm.xmsx"),
-                           XorMul1N, "vm.rm.xm0");
-  Value *XM1 = B.CreateXor(
-      B.CreateXor(
-          XM0,
-          B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15),
-                       "vm.rm.xm1s"),
-          "vm.rm.xm1"),
-      SlotKey, "vm.rm.xm3");
+  Value *XM1 =
+      emitVmXorM(B, BNTAfter, XorSaltN, XorMul1N, SlotKey, Wide, HP, "vm.rm");
   Value *XorM = TruncTo(XM1, MTy, "vm.aff.b");
 
   if (Variant == 0) {
@@ -7629,24 +7911,16 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
   Value *Word = B.CreateLoad(
       I32, B.CreateInBoundsGEP(I32, RowPtr, {FieldIdx}, "vm.rf.wp"),
       "vm.rf.w");
-  Value *BaseKey = B.CreateLoad(
-      I32,
-      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 6)}),
-      "vm.rf.bk");
-  Value *FieldStride = B.CreateLoad(
-      I32,
-      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 7)}),
-      "vm.rf.fs");
+  Value *BaseKey =
+      emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 6, I32, HP, "vm.rf.bk");
+  Value *FieldStride =
+      emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 7, I32, HP, "vm.rf.fs");
   Value *RCtxPtr = B.CreateLoad(
       PtrTy,
       B.CreateInBoundsGEP(PoolCtxTy, PCtx,
                           {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)}),
       "vm.rf.rctx");
-  Value *RegSaltN = B.CreateLoad(
-      NTy, B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, 4)}),
-      "vm.rf.salt");
+  Value *RegSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 4, HP, "vm.rf.salt");
   Value *TKey = emitVmFieldTransportKey(B, Bits, Variant, KeyPc, FieldIdx,
                                         BaseKey, RegSaltN, HP);
   Value *Slot = B.CreateAdd(
@@ -7759,16 +8033,6 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   Value *RCtxPtr = LoadCtxPtr(2, "vm.ww.rctx");
   Value *WCtxPtr = LoadCtxPtr(3, "vm.ww.wctx");
 
-  auto LoadRKey = [&](unsigned Slot, const char *KName) -> Value * {
-    return B.CreateLoad(
-        NTy, B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, Slot)}),
-        KName);
-  };
-  auto LoadWKey = [&](unsigned Slot, const char *KName) -> Value * {
-    return B.CreateLoad(
-        I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, Slot)}),
-        KName);
-  };
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
   };
@@ -7791,20 +8055,28 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
     return TB.CreateMul(Val64, Fac, "vm.ww.term");
   };
 
-  Value *StorMul32 = TruncTo(LoadRKey(0, "vm.ww.stm"), I32, "vm.ww.stm32");
-  Value *SaltShr32 = TruncTo(LoadRKey(1, "vm.ww.s13"), I32, "vm.ww.s13.32");
-  Value *RegAddN = LoadRKey(2, "vm.ww.add");
-  Value *RegMulN = LoadRKey(3, "vm.ww.mul");
-  Value *RegSaltN = LoadRKey(4, "vm.ww.salt");
-  Value *FeistelMulN = LoadRKey(5, "vm.ww.fm");
-  Value *XorSaltN = LoadRKey(6, "vm.ww.xms");
-  Value *XorMul1N = LoadRKey(7, "vm.ww.xm1");
+  Value *StorMul32 =
+      TruncTo(emitVmLoadRCtxKey(B, RCtxPtr, NTy, 0, HP, "vm.ww.stm"), I32,
+              "vm.ww.stm32");
+  Value *SaltShr32 =
+      TruncTo(emitVmLoadRCtxKey(B, RCtxPtr, NTy, 1, HP, "vm.ww.s13"), I32,
+              "vm.ww.s13.32");
+  Value *RegAddN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 2, HP, "vm.ww.add");
+  Value *RegMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 3, HP, "vm.ww.mul");
+  Value *RegSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 4, HP, "vm.ww.salt");
+  Value *FeistelMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 5, HP, "vm.ww.fm");
+  Value *XorSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 6, HP, "vm.ww.xms");
+  Value *XorMul1N = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 7, HP, "vm.ww.xm1");
 
-  Value *AffA = TruncTo(LoadWKey(0, "vm.ww.affa"), MTy, "vm.ww.affa.ty");
-  Value *RegStepMul = LoadWKey(1, "vm.ww.smul");
-  Value *TagPoolSalt = LoadWKey(2, "vm.ww.nsalt");
-  Value *TagStorSalt = LoadWKey(3, "vm.ww.ssalt");
-  Value *Mask = TruncTo(LoadWKey(4, "vm.ww.mask"), I32, "vm.ww.mask32");
+  Value *AffA =
+      TruncTo(emitVmLoadWCtxKey(B, WCtxPtr, 0, HP, "vm.ww.affa"), MTy,
+              "vm.ww.affa.ty");
+  Value *RegStepMul = emitVmLoadWCtxKey(B, WCtxPtr, 1, HP, "vm.ww.smul");
+  Value *TagPoolSalt = emitVmLoadWCtxKey(B, WCtxPtr, 2, HP, "vm.ww.nsalt");
+  Value *TagStorSalt = emitVmLoadWCtxKey(B, WCtxPtr, 3, HP, "vm.ww.ssalt");
+  Value *Mask =
+      TruncTo(emitVmLoadWCtxKey(B, WCtxPtr, 4, HP, "vm.ww.mask"), I32,
+              "vm.ww.mask32");
 
   Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.ww.idx") : Index;
   Value *SlotKey = B.CreateXor(
@@ -7864,21 +8136,11 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   OldTagPhi->addIncoming(OldTagSum, AdvBB);
   OldTagPhi->addIncoming(ConstantInt::get(I64, 0), InitBB);
 
-  Value *XM0 = B.CreateMul(B.CreateXor(BNT, XorSaltN, "vm.ww.xmsx"), XorMul1N,
-                           "vm.ww.xm0");
-  Value *XM1 = B.CreateXor(
-      B.CreateXor(
-          XM0,
-          B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15),
-                       "vm.ww.xm1s"),
-          "vm.ww.xm1"),
-      SlotKey, "vm.ww.xm3");
+  Value *XM1 = emitVmXorM(B, BNT, XorSaltN, XorMul1N, SlotKey, Wide, HP, "vm.ww");
   Value *XorM = TruncTo(XM1, MTy, "vm.ww.bw");
-  Value *AddM = TruncTo(
-      B.CreateMul(B.CreateAdd(BNT, XorSaltN, "vm.ww.am0"), SlotKey, "vm.ww.mm"),
-      MTy, "vm.ww.addm");
-  Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.ww.badd");
-  Value *Rot = TruncTo(B.CreateXor(BNT, SlotKey, "vm.ww.rk"), MTy, "vm.ww.rot");
+  Value *AddM = emitVmAddM(B, BNT, XorSaltN, SlotKey, MTy, Wide, HP, "vm.ww");
+  Value *BiasedBNT = emitVmBiasedBNT(B, BNT, SlotKey, Wide, HP, "vm.ww");
+  Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.ww");
 
   Function *FshlFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
@@ -7940,11 +8202,7 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
                                "vm.ww.x.frz");
   B.CreateStore(FrzX, SlotAddr);
 
-  Value *XExt = MTy == NTy ? FrzX : B.CreateZExt(FrzX, NTy, "vm.ww.fx");
-  Value *FM = B.CreateMul(XExt, FeistelMulN, "vm.ww.fmv");
-  Value *H = B.CreateXor(
-      FM, B.CreateLShr(FM, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.ww.fs"),
-      "vm.ww.fh");
+  Value *H = emitVmFeistelHash(B, FrzX, FeistelMulN, Wide, HP, "vm.ww");
   Value *StoredB =
       B.CreateFreeze(B.CreateXor(BiasedBNT, H, "vm.ww.sb"), "vm.ww.sb.frz");
   B.CreateStore(StoredB, NonceAddr);
@@ -7968,11 +8226,13 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
 // (`@__lyra_vm_tag_{8,16,32,64}`): scans `NonceStorage` and `Storage` for cold
 // periodic/secondary integrity checks (~80 B per width).
 static Function *getOrCreateVmTagHelper(Module &M, unsigned Bits,
+                                        const VmHelperParams &HP,
                                         bool &CreatedNew) {
   CreatedNew = false;
   std::string Name = "__lyra_vm_tag_" + std::to_string(Bits);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
+  persistVmHelperSeed(M, HP.Seed);
 
   LLVMContext &C = M.getContext();
   const bool Wide = Bits > 32;
@@ -8014,17 +8274,10 @@ static Function *getOrCreateVmTagHelper(Module &M, unsigned Bits,
   Value *NoncePtr = LoadCtxPtr(1, "vm.wt.nonce");
   Value *WCtxPtr = LoadCtxPtr(3, "vm.wt.wctx");
 
-  Value *TagPoolSalt = B.CreateLoad(
-      I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, 2)}),
-      "vm.wt.nsalt");
-  Value *TagStorSalt = B.CreateLoad(
-      I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, 3)}),
-      "vm.wt.ssalt");
+  Value *TagPoolSalt = emitVmLoadWCtxKey(B, WCtxPtr, 2, HP, "vm.wt.nsalt");
+  Value *TagStorSalt = emitVmLoadWCtxKey(B, WCtxPtr, 3, HP, "vm.wt.ssalt");
   Value *Mask = B.CreateTrunc(
-      B.CreateLoad(
-          I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, 4)}),
-          "vm.wt.mask64"),
-      I32, "vm.wt.mask");
+      emitVmLoadWCtxKey(B, WCtxPtr, 4, HP, "vm.wt.mask64"), I32, "vm.wt.mask");
   Value *NSize = B.CreateAdd(Mask, ConstantInt::get(I32, 1), "vm.wt.nsize");
   B.CreateBr(Loop);
 
@@ -8125,11 +8378,13 @@ static Function *getOrCreateVmZInitHelper(Module &M, unsigned Bits,
 // decode + masked register initialization loop in one `fastcc` call at VM
 // function entry (zero per-constant or hot-loop call overhead).
 static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
+                                          const VmHelperParams &HP,
                                           bool &CreatedNew) {
   CreatedNew = false;
   std::string Name = "__lyra_vm_cinit_" + std::to_string(Bits);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
+  persistVmHelperSeed(M, HP.Seed);
 
   LLVMContext &C = M.getContext();
   const bool Wide = Bits > 32;
@@ -8181,16 +8436,6 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
   };
-  auto LoadRKey = [&](unsigned Slot, const char *KName) -> Value * {
-    return B.CreateLoad(
-        NTy, B.CreateInBoundsGEP(NTy, RCtxPtr, {ConstantInt::get(I32, Slot)}),
-        KName);
-  };
-  auto LoadWKey = [&](unsigned Slot, const char *KName) -> Value * {
-    return B.CreateLoad(
-        I64, B.CreateInBoundsGEP(I64, WCtxPtr, {ConstantInt::get(I32, Slot)}),
-        KName);
-  };
   auto LoadMeta = [&](unsigned Slot, const char *MName) -> Value * {
     return B.CreateLoad(
         I64, B.CreateInBoundsGEP(I64, MetaPtr, {ConstantInt::get(I32, Slot)}),
@@ -8204,21 +8449,29 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   Value *NonceBase64 = LoadMeta(4, "vm.wc.nb64");
   Value *NonceStride64 = LoadMeta(5, "vm.wc.ns64");
 
-  Value *StorMul32 = TruncTo(LoadRKey(0, "vm.wc.stm"), I32, "vm.wc.stm32");
-  Value *SaltShr32 = TruncTo(LoadRKey(1, "vm.wc.s13"), I32, "vm.wc.s13.32");
-  Value *RegAddN = LoadRKey(2, "vm.wc.add");
+  Value *StorMul32 =
+      TruncTo(emitVmLoadRCtxKey(B, RCtxPtr, NTy, 0, HP, "vm.wc.stm"), I32,
+              "vm.wc.stm32");
+  Value *SaltShr32 =
+      TruncTo(emitVmLoadRCtxKey(B, RCtxPtr, NTy, 1, HP, "vm.wc.s13"), I32,
+              "vm.wc.s13.32");
+  Value *RegAddN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 2, HP, "vm.wc.add");
   Value *RegAdd32 = TruncTo(RegAddN, I32, "vm.wc.a32");
-  Value *RegMulN = LoadRKey(3, "vm.wc.mul");
-  Value *RegSaltN = LoadRKey(4, "vm.wc.salt");
-  Value *FeistelMulN = LoadRKey(5, "vm.wc.fm");
-  Value *XorSaltN = LoadRKey(6, "vm.wc.xms");
-  Value *XorMul1N = LoadRKey(7, "vm.wc.xm1");
+  Value *RegMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 3, HP, "vm.wc.mul");
+  Value *RegSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 4, HP, "vm.wc.salt");
+  Value *FeistelMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 5, HP, "vm.wc.fm");
+  Value *XorSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 6, HP, "vm.wc.xms");
+  Value *XorMul1N = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 7, HP, "vm.wc.xm1");
 
-  Value *AffA = TruncTo(LoadWKey(0, "vm.wc.affa"), MTy, "vm.wc.affa.ty");
-  Value *TagPoolSalt = LoadWKey(2, "vm.wc.nsalt");
-  Value *TagStorSalt = LoadWKey(3, "vm.wc.ssalt");
-  Value *Mask = TruncTo(LoadWKey(4, "vm.wc.mask"), I32, "vm.wc.mask32");
-  Value *RegSalt64 = LoadWKey(5, "vm.wc.rs64");
+  Value *AffA =
+      TruncTo(emitVmLoadWCtxKey(B, WCtxPtr, 0, HP, "vm.wc.affa"), MTy,
+              "vm.wc.affa.ty");
+  Value *TagPoolSalt = emitVmLoadWCtxKey(B, WCtxPtr, 2, HP, "vm.wc.nsalt");
+  Value *TagStorSalt = emitVmLoadWCtxKey(B, WCtxPtr, 3, HP, "vm.wc.ssalt");
+  Value *Mask =
+      TruncTo(emitVmLoadWCtxKey(B, WCtxPtr, 4, HP, "vm.wc.mask"), I32,
+              "vm.wc.mask32");
+  Value *RegSalt64 = emitVmLoadWCtxKey(B, WCtxPtr, 5, HP, "vm.wc.rs64");
   Value *ValStrideT = TruncTo(ValStride64, MTy, "vm.wc.vstr");
   Function *FshlFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
@@ -8256,20 +8509,11 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
                   "vm.wc.bias"),
       RegSaltN, "vm.wc.sk");
   Value *BNT = TruncTo(InitMix, NTy, "vm.wc.bnt");
-  Value *XM0 = B.CreateMul(B.CreateXor(BNT, XorSaltN, "vm.wc.xmsx"), XorMul1N,
-                           "vm.wc.xm0");
-  Value *XM1 = B.CreateXor(
-      B.CreateXor(
-          XM0,
-          B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15), "vm.wc.xm1s"),
-          "vm.wc.xm1"),
-      SlotKey, "vm.wc.xm3");
+  Value *XM1 = emitVmXorM(B, BNT, XorSaltN, XorMul1N, SlotKey, Wide, HP, "vm.wc");
   Value *BW = TruncTo(XM1, MTy, "vm.wc.bw");
-  Value *AddM = TruncTo(
-      B.CreateMul(B.CreateAdd(BNT, XorSaltN, "vm.wc.am0"), SlotKey, "vm.wc.mm"),
-      MTy, "vm.wc.addm");
-  Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.wc.badd");
-  Value *Rot = TruncTo(B.CreateXor(BNT, SlotKey, "vm.wc.rk"), MTy, "vm.wc.rot");
+  Value *AddM = emitVmAddM(B, BNT, XorSaltN, SlotKey, MTy, Wide, HP, "vm.wc");
+  Value *BiasedBNT = emitVmBiasedBNT(B, BNT, SlotKey, Wide, HP, "vm.wc");
+  Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.wc");
   Value *EncConst =
       B.CreateXor(B.CreateXor(EncC, BW, "vm.wc.c1"), EntryKey, "vm.wc.const");
   Value *VRot = B.CreateCall(FshlFn, {EncConst, EncConst, Rot}, "vm.wc.renc");
@@ -8283,11 +8527,7 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
           RegAdd32, "vm.wc.sx"),
       Mask, "vm.wc.sperm");
   B.CreateStore(FrzX, B.CreateInBoundsGEP(MTy, StorPtr, {SIdx}, "vm.wc.sp"));
-  Value *XExt = MTy == NTy ? FrzX : B.CreateZExt(FrzX, NTy, "vm.wc.fx");
-  Value *FM = B.CreateMul(XExt, FeistelMulN, "vm.wc.fmv");
-  Value *H = B.CreateXor(
-      FM, B.CreateLShr(FM, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.wc.fs"),
-      "vm.wc.fh");
+  Value *H = emitVmFeistelHash(B, FrzX, FeistelMulN, Wide, HP, "vm.wc");
   Value *StoredB =
       B.CreateFreeze(B.CreateXor(BiasedBNT, H, "vm.wc.sb"), "vm.wc.sb.frz");
   Value *NIdx = B.CreateAnd(TruncTo(SlotKey, I32, "vm.wc.k32"), Mask,
@@ -9924,10 +10164,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                         RegMul32,     RegSalt32,      FeistelMul32,
                         XorMaskSalt32, XorMaskMul1_32};
       for (unsigned K = 0; K != 8; ++K) {
+        unsigned Phys = HP.RCtxPerm[K];
         Value *Slot = SB.CreateInBoundsGEP(
             ReadCtx32->getAllocatedType(), ReadCtx32,
-            {SB.getInt32(0), SB.getInt32(K)});
-        SB.CreateStore(Keys[K], Slot);
+            {SB.getInt32(0), SB.getInt32(Phys)});
+        Value *Enc = emitVmEncodeScalar(
+            SB, Keys[K], HP.RCtxXor[K], HP.RCtxMul[K],
+            HP.RCtxAdd[K], "vm.rc32");
+        SB.CreateStore(Enc, Slot);
       }
       return ReadCtx32;
     }
@@ -9944,10 +10188,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         RegSaltVal,                    FeistelMulVal,
         XorMaskSaltVal,                XorMaskMul1Val};
     for (unsigned K = 0; K != 8; ++K) {
+      unsigned Phys = HP.RCtxPerm[K];
       Value *Slot = SB.CreateInBoundsGEP(
           ReadCtx64->getAllocatedType(), ReadCtx64,
-          {SB.getInt32(0), SB.getInt32(K)});
-      SB.CreateStore(Keys[K], Slot);
+          {SB.getInt32(0), SB.getInt32(Phys)});
+      Value *Enc = emitVmEncodeScalar(
+          SB, Keys[K], HP.RCtxXor[K], HP.RCtxMul[K],
+          HP.RCtxAdd[K], "vm.rc64");
+      SB.CreateStore(Enc, Slot);
     }
     return ReadCtx64;
   };
@@ -9966,9 +10214,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                       ConstantInt::get(I64, NoncePoolMask[PoolIdx]),
                       RegSaltVal};
     for (unsigned K = 0; K != 6; ++K) {
+      unsigned Phys = HP.WCtxPerm[K];
       Value *Slot = SB.CreateInBoundsGEP(Ctx->getAllocatedType(), Ctx,
-                                         {SB.getInt32(0), SB.getInt32(K)});
-      SB.CreateStore(Vals[K], Slot);
+                                         {SB.getInt32(0), SB.getInt32(Phys)});
+      Value *Enc = emitVmEncodeScalar(
+          SB, Vals[K], HP.WCtxXor[K], HP.WCtxMul[K],
+          HP.WCtxAdd[K], "vm.wc");
+      SB.CreateStore(Enc, Slot);
     }
     WriteCtx[PoolIdx] = Ctx;
     return Ctx;
@@ -9991,11 +10243,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         NonceStorage[PoolIdx],
         RC,
         WC,
-        AffAInvVal,
-        ConstantInt::get(I32, NoncePoolMask[PoolIdx]),
-        (P.EnableKeyedBytecode && BaseKeyVal) ? BaseKeyVal
-                                              : ConstantInt::get(I32, 0),
-        ConstantInt::get(I32, P.EnableKeyedBytecode ? FieldStride : 0u),
+        emitVmEncodeScalar(SB, AffAInvVal, HP.PCtxXor[0],
+                           HP.PCtxMul[0], HP.PCtxAdd[0],
+                           "vm.pc.ai"),
+        emitVmEncodeScalar(SB, ConstantInt::get(I32, NoncePoolMask[PoolIdx]),
+                           HP.PCtxXor[1], HP.PCtxMul[1],
+                           HP.PCtxAdd[1], "vm.pc.mk"),
+        emitVmEncodeScalar(SB,
+                           (P.EnableKeyedBytecode && BaseKeyVal)
+                               ? BaseKeyVal
+                               : ConstantInt::get(I32, 0),
+                           HP.PCtxXor[2], HP.PCtxMul[2],
+                           HP.PCtxAdd[2], "vm.pc.bk"),
+        emitVmEncodeScalar(
+            SB, ConstantInt::get(I32, P.EnableKeyedBytecode ? FieldStride : 0u),
+            HP.PCtxXor[3], HP.PCtxMul[3],
+            HP.PCtxAdd[3], "vm.pc.fs"),
     };
     for (unsigned K = 0; K != 8; ++K) {
       Value *Slot = SB.CreateInBoundsGEP(
@@ -10070,13 +10333,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                "vm.nslot");
   };
   auto ComputeFeistelHash = [&](Value *X, bool Wide) -> Value * {
-    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
-    Value *XExt = X->getType() == NTy ? X : B.CreateZExt(X, NTy, "vm.rm.fx");
-    Value *Prod =
-        B.CreateMul(XExt, Wide ? FeistelMulVal : FeistelMul32, "vm.rm.fm");
-    Value *Shr =
-        B.CreateLShr(Prod, ConstantInt::get(NTy, Wide ? 29 : 13), "vm.rm.fs");
-    return B.CreateXor(Prod, Shr, "vm.rm.fh");
+    return emitVmFeistelHash(B, X, Wide ? FeistelMulVal : FeistelMul32, Wide,
+                             HP, "vm.rm");
   };
   struct AffWrite {
     Value *BW;
@@ -10151,26 +10409,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // FinishWriteX never yields a 1-instruction `EncV ^ BNT` plaintext dump.
   auto DeriveSlotMasks = [&](Type *Ty, Value *BNT,
                              Value *SlotKey) -> std::pair<Value *, Value *> {
-    unsigned W = cast<IntegerType>(Ty)->getBitWidth();
+    auto *ITy = cast<IntegerType>(Ty);
+    unsigned W = ITy->getBitWidth();
     if (W == 1)
       return {TruncOrSame(BNT, Ty, "vm.aff.b"), nullptr};
     bool Wide = W > 32;
-    IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
     Value *Salt = Wide ? XorMaskSaltVal : XorMaskSalt32;
     Value *Mul1 = Wide ? XorMaskMul1Val : XorMaskMul1_32;
-    Value *XM0 = B.CreateMul(B.CreateXor(BNT, Salt, "vm.rm.xmsx"), Mul1,
-                             "vm.rm.xm0");
-    Value *XM1 = B.CreateXor(
-        B.CreateXor(
-            XM0,
-            B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? 27 : 15),
-                         "vm.rm.xm1s"),
-            "vm.rm.xm1"),
-        SlotKey, "vm.rm.xm3");
-    Value *Mix =
-        B.CreateMul(B.CreateAdd(BNT, Salt, "vm.rm.am0"), SlotKey, "vm.rm.mm");
-    return {TruncOrSame(XM1, Ty, "vm.aff.b"),
-            TruncOrSame(Mix, Ty, "vm.rm.addm")};
+    Value *XM1 = emitVmXorM(B, BNT, Salt, Mul1, SlotKey, Wide, HP,
+                            "vm.rm");
+    Value *AddM =
+        emitVmAddM(B, BNT, Salt, SlotKey, ITy, Wide, HP, "vm.rm");
+    return {TruncOrSame(XM1, Ty, "vm.aff.b"), AddM};
   };
   // Storage[StorageIndex] holds:
   //   X = (rotl(x ^ XorM, trunc(BNT ^ SlotKey)) + AddM) * AffA
@@ -10283,7 +10533,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Unmul = W > 1 ? B.CreateMul(X, AffAInv(MTy), "vm.rm.unmul") : X;
     Value *H = ComputeFeistelHash(X, Wide);
     Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
-    Value *BNT = B.CreateSub(Unh, SlotKey, "vm.rm.bnt");
+    Value *BNT = emitVmUnbiasBNT(B, Unh, SlotKey, Wide, HP, "vm.rm");
     auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
     Value *V = nullptr;
     if (InlineAllVRegAccess && W > 1) {
@@ -10306,8 +10556,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       V = W > 1 ? B.CreateSub(Unmul, AddM, "vm.rm.unadd") : Unmul;
     }
     if (W == 8 || W == 16 || W == 32 || W == 64) {
-      Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy,
-                               "vm.rm.rot");
+      Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.rm");
       Function *FshrFn =
           Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
       V = B.CreateCall(FshrFn, {V, V, Rot}, "vm.rm.rdec");
@@ -10339,13 +10588,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
     auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
-    // Precompute BiasedBNT = BNT + SlotKey and Rot = trunc(BNT ^ SlotKey) here
-    // so BNT itself is dead before EncV = (APhi ^ XorM) ^ BPhi and FinishWriteX.
-    Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
-    Value *Rot = (W == 8 || W == 16 || W == 32 || W == 64)
-                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), MTy,
-                                   "vm.rm.rot")
-                     : nullptr;
+    // Precompute seeded BiasedBNT and Rot here so BNT itself is dead before
+    // EncV/M1 and FinishWriteX.
+    Value *BiasedBNT =
+        emitVmBiasedBNT(B, BNT, SlotKey, Wide, HP, "vm.rm");
+    Value *Rot =
+        (W == 8 || W == 16 || W == 32 || W == 64)
+            ? emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.rm")
+            : nullptr;
     return {XorM, AddM, BiasedBNT, Rot, CurStep, SlotKey, IdxMul};
   };
   // Nonlinear, position-dependent, invocation-keyed slot integrity hash over
@@ -10388,7 +10638,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         unsigned W = MaskIntTy(P.Pools[PoolIdx].Ty)->getBitWidth();
         if (W == 8 || W == 16 || W == 32 || W == 64) {
           bool CreatedNew = false;
-          Function *TagFn = getOrCreateVmTagHelper(M, W, CreatedNew);
+          Function *TagFn =
+              getOrCreateVmTagHelper(M, W, HP, CreatedNew);
           if (CreatedNew)
             Out.CreatedVmHelpers.push_back(TagFn);
           CallInst *NextAcc = B.CreateCall(
@@ -10705,7 +10956,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   unsigned PendingCommitInstEst = 0;
   const uint64_t MaxCommitBudgetLimit =
       P.IsSharedEngine ? UINT64_C(24000)
-                       : (UseRegMask ? UINT64_C(7400) : UINT64_C(3500));
+                       : (UseRegMask ? UINT64_C(6600) : UINT64_C(3300));
   auto InitBoolLaneParams = [&](BoolCommitLane &Lane, unsigned LaneIdx,
                                 unsigned W) {
     if (Lane.PolyInit)
@@ -10797,14 +11048,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     CommitTarget &CT = CommitTargets[N];
     unsigned LaneCap = 1;
     if (FullPoly) {
-      if (P.Handlers.size() >= 10)
-        LaneCap = kMaxBoolCommitLanes;
-      else if (P.Handlers.size() >= 5)
+      if (P.IsSharedEngine || UseThreadedDispatch) {
+        if (P.Handlers.size() >= 10)
+          LaneCap = kMaxBoolCommitLanes;
+        else if (P.Handlers.size() >= 5)
+          LaneCap = 3;
+      } else if (P.Records.size() <= 96 && P.Handlers.size() >= 5) {
         LaneCap = 3;
+      }
     }
     unsigned LaneIdx = (LaneCap > 1) ? (CT.NextBoolLane++ % LaneCap) : 0u;
     if (LaneIdx > 0 && !CT.BoolLanes[LaneIdx].BB) {
-      unsigned EstAdd = CurrentHandlerInLoop ? 75u : 40u;
+      unsigned EstAdd = CurrentHandlerInLoop ? 95u : 50u;
       if (T.getInstructionCount() + PendingCommitInstEst + EstAdd >=
           MaxCommitBudgetLimit)
         LaneIdx = 0u;
@@ -10813,7 +11068,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     InitBoolLaneParams(Lane, LaneIdx, W);
     Lane.HasLoopWriter |= CurrentHandlerInLoop;
     if (!Lane.BB) {
-      PendingCommitInstEst += CurrentHandlerInLoop ? 75u : 40u;
+      PendingCommitInstEst += CurrentHandlerInLoop ? 95u : 50u;
       std::string BBName = "vm.commit." + std::to_string(N);
       if (LaneIdx > 0)
         BBName += ".v" + std::to_string(LaneIdx);
@@ -10921,7 +11176,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned N = PoolIndex(Ty);
     CommitTarget &CT = CommitTargets[N];
     unsigned AddLaneCap =
-        (UseRegMask && P.Handlers.size() >= 8) ? kMaxAddCommitLanes : 1u;
+        (UseRegMask && (P.IsSharedEngine || UseThreadedDispatch) &&
+         P.Handlers.size() >= 8)
+            ? kMaxAddCommitLanes
+            : 1u;
     unsigned ALaneIdx =
         (AddLaneCap > 1) ? (CT.NextAddLane++ % AddLaneCap) : 0u;
     if (ALaneIdx > 0 && !CT.AddLanes[ALaneIdx].AddBB) {
@@ -11629,10 +11887,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Unmul = B.CreateMul(X, AffAInv(Ty), "vm.rm.unmul");
     Value *H = ComputeFeistelHash(X, Wide);
     Value *Unh = B.CreateXor(RawB, H, "vm.rm.bunh");
-    Value *BNT = B.CreateSub(Unh, SlotKey, "vm.rm.bnt");
+    Value *BNT = emitVmUnbiasBNT(B, Unh, SlotKey, Wide, HP, "vm.rm");
     auto [XorM, AddM] = DeriveSlotMasks(Ty, BNT, SlotKey);
-    Value *Rot = TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), Ty,
-                             "vm.rm.rot");
+    Value *Rot = emitVmRot(B, BNT, SlotKey, cast<IntegerType>(Ty), Wide,
+                           HP, "vm.rm");
     Value *NegAddM = B.CreateSub(ConstantInt::get(Ty, 0), AddM, "vm.rm.nadd");
     Value *ReT = TruncOrSame(ReMask, Ty, "vm.rm.ret");
     Value *CombM = MaskBarrier(B.CreateXor(XorM, ReT, "vm.rm.cm"), "vm.rm.cmb");
@@ -14193,7 +14451,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (ReadCtxInitAnchor &&
         (Width == 8 || Width == 16 || Width == 32 || Width == 64)) {
       bool CreatedNew = false;
-      Function *CInitFn = getOrCreateVmCInitHelper(M, Width, CreatedNew);
+      Function *CInitFn = getOrCreateVmCInitHelper(M, Width, HP, CreatedNew);
       if (CreatedNew)
         Out.CreatedVmHelpers.push_back(CInitFn);
       ArrayType *MetaArrTy = ArrayType::get(I64, 6);
@@ -14266,11 +14524,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SlotKey = ComputeSlotKey(Wide, PhysIdx);
     Value *BNT = TruncOrSame(InitMix, NTy, "vm.rm.bnt");
     auto [BW, AddM] = DeriveSlotMasks(ITy, BNT, SlotKey);
-    Value *BiasedBNT = B.CreateAdd(BNT, SlotKey, "vm.rm.badd");
-    Value *Rot = (Width == 8 || Width == 16 || Width == 32 || Width == 64)
-                     ? TruncOrSame(B.CreateXor(BNT, SlotKey, "vm.rm.rk"), ITy,
-                                   "vm.rm.rot")
-                     : nullptr;
+    Value *BiasedBNT =
+        emitVmBiasedBNT(B, BNT, SlotKey, Wide, HP, "vm.rm");
+    Value *Rot =
+        (Width == 8 || Width == 16 || Width == 32 || Width == 64)
+            ? emitVmRot(B, BNT, SlotKey, ITy, Wide, HP, "vm.rm")
+            : nullptr;
     Value *EncConst = B.CreateXor(B.CreateXor(EncC, BW, "vm.msk.c1"),
                                   EntryKey, "vm.aff.const");
     FinishWriteX(PoolTy, PhysIdx, EncConst, BiasedBNT, nullptr,
@@ -18028,12 +18287,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     std::next(BcKeyPoolUpdateAnchor->getIterator()));
     Value *NewBase =
         PUB.CreateXor(BaseKeyVal, BcKeyPoolUpdateVal, "vm.bck.pnb");
+    Value *EncBase = emitVmEncodeScalar(PUB, NewBase, HP.PCtxXor[2],
+                                        HP.PCtxMul[2], HP.PCtxAdd[2],
+                                        "vm.bck.enc");
     for (AllocaInst *PC : PoolCtx) {
       if (!PC)
         continue;
       Value *Slot = PUB.CreateInBoundsGEP(
           PoolCtxTy, PC, {PUB.getInt32(0), PUB.getInt32(6)}, "vm.bck.ps");
-      PUB.CreateStore(NewBase, Slot);
+      PUB.CreateStore(EncBase, Slot);
     }
   }
   for (IndirectBrInst *TIBr : ThreadedIBrs) {
