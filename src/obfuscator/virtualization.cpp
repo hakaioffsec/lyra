@@ -7530,9 +7530,9 @@ static Value *emitVmFeistelHash(IRBuilder<> &B, Value *X, Value *FeistelMulN,
       std::string(Pfx) + ".fh");
 }
 
-static Value *emitVmXorM(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
-                         Value *XorMul1N, Value *SlotKey, bool Wide,
-                         const VmHelperParams &HP, const char *Pfx) {
+static Value *emitVmXorMPartA(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
+                              Value *XorMul1N, bool Wide,
+                              const VmHelperParams &HP, const char *Pfx) {
   LLVMContext &C = B.getContext();
   IntegerType *NTy = Wide ? Type::getInt64Ty(C) : Type::getInt32Ty(C);
   uint64_t Mask = VmHelperParams::maskBits(NTy->getBitWidth());
@@ -7543,8 +7543,14 @@ static Value *emitVmXorM(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
       B.CreateLShr(XM0, ConstantInt::get(NTy, Wide ? HP.XorSh64 : HP.XorSh32),
                    std::string(Pfx) + ".xm1s"),
       std::string(Pfx) + ".xm1");
-  Value *XM2 = B.CreateAdd(XM1, ConstantInt::get(NTy, HP.XorMul2 & Mask),
-                           std::string(Pfx) + ".xm2");
+  return B.CreateAdd(XM1, ConstantInt::get(NTy, HP.XorMul2 & Mask),
+                     std::string(Pfx) + ".xm2");
+}
+
+static Value *emitVmXorM(IRBuilder<> &B, Value *BNT, Value *XorSaltN,
+                         Value *XorMul1N, Value *SlotKey, bool Wide,
+                         const VmHelperParams &HP, const char *Pfx) {
+  Value *XM2 = emitVmXorMPartA(B, BNT, XorSaltN, XorMul1N, Wide, HP, Pfx);
   return B.CreateXor(XM2, SlotKey, std::string(Pfx) + ".xm3");
 }
 
@@ -8826,8 +8832,14 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   OldTagPhi->addIncoming(OldTagSum, AdvBB);
   OldTagPhi->addIncoming(ConstantInt::get(I64, 0), InitBB);
 
-  Value *XM1 = emitVmXorM(B, BNT, XorSaltN, XorMul1N, SlotKey, Wide, HP, "vm.ww");
-  Value *XorM = TruncTo(XM1, MTy, "vm.ww.bw");
+  // Split-XorM zero-materialization: XorM == XM2 ^ SlotKey is NEVER combined
+  // into a single register. PartA = XM2 ^ WTKey folds into ShareA before the
+  // =r,0,r scheduling fence; PartB = SlotKey ^ WTKey folds into ShareB after
+  // PartA is dead, so rol((ShareA^PartA) ^ (ShareB^PartB), Rot) ==
+  // rol(Plaintext ^ XorM, Rot) with zero XorM materialization at any PC.
+  Value *XMPartA =
+      TruncTo(emitVmXorMPartA(B, BNT, XorSaltN, XorMul1N, Wide, HP, "vm.ww"),
+              MTy, "vm.ww.bwa");
   Value *AddM = emitVmAddM(B, BNT, XorSaltN, SlotKey, MTy, Wide, HP, "vm.ww");
   Value *BiasedBNT = emitVmBiasedBNT(B, BNT, SlotKey, Wide, HP, "vm.ww");
   Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.ww");
@@ -8879,20 +8891,27 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
         AddC, "vm.ww.da5");
     break;
   }
-  Value *M1 = Barrier(B.CreateXor(DecA, XorM, "vm.ww.m1"), "vm.ww.m1b");
+  Value *PartA = B.CreateXor(XMPartA, WTKey, "vm.ww.pa");
+  Value *M1 = Barrier(B.CreateXor(DecA, PartA, "vm.ww.m1"), "vm.ww.m1b");
   Value *M1Rot =
       Barrier(B.CreateCall(FshlFn, {M1, M1, Rot}, "vm.ww.r1"), "vm.ww.r1b");
 
   Value *RawBAfter = RawB;
+  Value *SlotKeyMTy = TruncTo(SlotKey, MTy, "vm.ww.skm");
+  Value *SlotKeyAfter = SlotKeyMTy;
   if (CanBarrier) {
     FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
     InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
     CallInst *CI = B.CreateCall(OrdAsm, {RawB, M1Rot}, "vm.ww.ord");
     CI->setDoesNotThrow();
-    CI->setOnlyReadsMemory();
     CI->addFnAttr(Attribute::WillReturn);
     CI->setMemoryEffects(MemoryEffects::none());
     RawBAfter = CI;
+    CallInst *SKCI = B.CreateCall(OrdAsm, {SlotKeyMTy, M1Rot}, "vm.ww.sk.ord");
+    SKCI->setDoesNotThrow();
+    SKCI->addFnAttr(Attribute::WillReturn);
+    SKCI->setMemoryEffects(MemoryEffects::none());
+    SlotKeyAfter = SKCI;
   }
   Value *DecB = nullptr;
   switch (Variant) {
@@ -8925,7 +8944,9 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
         WTKey, "vm.ww.db5");
     break;
   }
-  Value *SBRot = B.CreateCall(FshlFn, {DecB, DecB, Rot}, "vm.ww.r2");
+  Value *PartB = B.CreateXor(SlotKeyAfter, WTKey, "vm.ww.pb");
+  Value *M2 = Barrier(B.CreateXor(DecB, PartB, "vm.ww.m2"), "vm.ww.m2b");
+  Value *SBRot = B.CreateCall(FshlFn, {M2, M2, Rot}, "vm.ww.r2");
   Value *VRot = B.CreateXor(M1Rot, SBRot, "vm.ww.renc");
   Value *VAdd = B.CreateAdd(VRot, AddM, "vm.ww.addv");
   Value *FrzX = B.CreateFreeze(B.CreateMul(VAdd, AffA, "vm.ww.mulv"),
@@ -11112,6 +11133,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *CurStep;
     Value *SlotKey;
     Value *IdxMul;
+    Value *BWPartA = nullptr;
   };
   Value *CurPhysSlot = nullptr;
   Value *CurNextDisp = nullptr;
@@ -11325,7 +11347,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // Allocates a fresh rolling offset BNT coupled to register-resident StepPhi,
   // per-slot SlotKey, and current dispatch PcKey; NonceStorage is committed in
   // FinishWriteX after X is known so H(X) nonlinearly couples Storage and Nonce.
-  auto BeginWriteB = [&](Type *Ty, Value *Index, bool IsInit) -> AffWrite {
+  auto BeginWriteB = [&](Type *Ty, Value *Index, bool IsInit,
+                         bool SplitXorM = false) -> AffWrite {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
@@ -11346,7 +11369,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *PcMix = Wide ? GetPcMix64() : GetPcMix32();
       BNT = B.CreateAdd(StepSlot, PcMix, "vm.rm.bnt");
     }
-    auto [XorM, AddM] = DeriveSlotMasks(MTy, BNT, SlotKey);
+    Value *XorM = nullptr;
+    Value *BWPartA = nullptr;
+    Value *AddM = nullptr;
+    if (SplitXorM && (W == 8 || W == 16 || W == 32 || W == 64)) {
+      Value *Salt = LoadRCtxKey(Wide, 6, Wide ? XorMaskSaltVal : XorMaskSalt32,
+                                "vm.rm.xs");
+      Value *Mul1 = LoadRCtxKey(Wide, 7, Wide ? XorMaskMul1Val : XorMaskMul1_32,
+                                "vm.rm.x1");
+      Value *XM2 = emitVmXorMPartA(B, BNT, Salt, Mul1, Wide, HP, "vm.rm");
+      BWPartA = TruncOrSame(XM2, MTy, "vm.aff.ba");
+      AddM = emitVmAddM(B, BNT, Salt, SlotKey, MTy, Wide, HP, "vm.rm");
+    } else {
+      auto [XM, AM] = DeriveSlotMasks(MTy, BNT, SlotKey);
+      XorM = XM;
+      AddM = AM;
+    }
     // Precompute seeded BiasedBNT and Rot here so BNT itself is dead before
     // EncV/M1 and FinishWriteX.
     Value *BiasedBNT =
@@ -11355,7 +11393,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         (W == 8 || W == 16 || W == 32 || W == 64)
             ? emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.rm")
             : nullptr;
-    return {XorM, AddM, BiasedBNT, Rot, CurStep, SlotKey, IdxMul};
+    return {XorM, AddM, BiasedBNT, Rot, CurStep, SlotKey, IdxMul, BWPartA};
   };
   // Nonlinear, position-dependent, invocation-keyed slot integrity hash over
   // BOTH NonceStorage and Storage:
@@ -19012,20 +19050,34 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       if (!OutlinedCommit) {
         EmittedInlineCommit = true;
-        AffWrite W = BeginWriteB(Ty, Lane.IdxPhi, /*IsInit=*/false);
+        const unsigned LaneBits = MTy->getBitWidth();
+        const bool UseSplitXorM = FullPoly && CanBarrier &&
+                                  (LaneBits == 8 || LaneBits == 16 ||
+                                   LaneBits == 32 || LaneBits == 64);
+        AffWrite W =
+            BeginWriteB(Ty, Lane.IdxPhi, /*IsInit=*/false, UseSplitXorM);
         Value *CB = CommitBlind(Ty, Lane.IdxPhi, W.IdxMul);
         Value *UA = UntwistLaneA(Lane.APhi, Lane.BPhi, CB);
-        // Barrier M1 = ShareA ^ W.BW before touching ShareB so backend
-        // DAGCombiner/scheduling never reassociates ShareA ^ ShareB into
-        // plaintext V before applying W.BW.
-        Value *M1 =
-            MaskBarrier(B.CreateXor(UA, W.BW, "vm.cm.m1"), "vm.cm.m1b");
-        if (FullPoly && W.Rot) {
-          // Split rotation across a zero-instruction =r,0,r scheduling fence:
-          //   rol((ShareA ^ W.BW) ^ ShareB, Rot)
-          //     == rol(ShareA ^ W.BW, Rot) ^ rol(ShareB, Rot)
-          // so W.BW is dead before ShareB is untwisted and unrotated
-          // Plaintext ^ W.BW never materializes at any PC.
+        if (UseSplitXorM && W.Rot && W.BWPartA) {
+          // Split-XorM + split-rotation commit across zero-instruction =r,0,r
+          // scheduling fences: XorM == BWPartA ^ SlotKey is NEVER combined into
+          // any register.
+          //   PartA = BWPartA ^ SplitR  (folded into ShareA before fence)
+          //   PartB = SlotKey ^ SplitR  (folded into ShareB after PartA is dead)
+          //   rol((ShareA ^ PartA) ^ (ShareB ^ PartB), Rot)
+          //     == rol(Plaintext ^ XorM, Rot)
+          // Defeats 2-breakpoint (XorM, VRot) register dumps completely.
+          Value *SplitR =
+              CB ? B.CreateMul(CB,
+                               ConstantInt::get(
+                                   MTy, ((Lane.MulA ^ Lane.MulB) | UINT64_C(1)) &
+                                            VmHelperParams::maskBits(LaneBits)),
+                               "vm.cm.sr")
+                 : ConstantInt::get(MTy, (Lane.AddA ^ Lane.AddB) &
+                                             VmHelperParams::maskBits(LaneBits));
+          Value *PartA = B.CreateXor(W.BWPartA, SplitR, "vm.cm.pa");
+          Value *M1 =
+              MaskBarrier(B.CreateXor(UA, PartA, "vm.cm.m1"), "vm.cm.m1b");
           Function *FshlFn =
               Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
           Value *M1Rot = MaskBarrier(
@@ -19038,17 +19090,31 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           OrdCI->addFnAttr(Attribute::NoUnwind);
           OrdCI->addFnAttr(Attribute::WillReturn);
           OrdCI->setDoesNotAccessMemory();
+          Value *SlotKeyMTy = TruncOrSame(W.SlotKey, MTy, "vm.cm.skm");
+          CallInst *SKOrd =
+              B.CreateCall(OrdIA, {SlotKeyMTy, M1Rot}, "vm.cm.sk.ord");
+          SKOrd->addFnAttr(Attribute::NoUnwind);
+          SKOrd->addFnAttr(Attribute::WillReturn);
+          SKOrd->setDoesNotAccessMemory();
           Value *OrdA = Swapped ? static_cast<Value *>(OrdCI)
                                 : static_cast<Value *>(Lane.APhi);
           Value *OrdB = Swapped ? static_cast<Value *>(Lane.BPhi)
                                 : static_cast<Value *>(OrdCI);
           Value *UB = MaskBarrier(UntwistLaneB(OrdA, OrdB, CB), "vm.cm.m2b");
-          Value *M2Rot = B.CreateCall(FshlFn, {UB, UB, W.Rot}, "vm.cm.r2");
+          Value *PartB = B.CreateXor(SKOrd, SplitR, "vm.cm.pb");
+          Value *M2 =
+              MaskBarrier(B.CreateXor(UB, PartB, "vm.cm.m2"), "vm.cm.m2x");
+          Value *M2Rot = B.CreateCall(FshlFn, {M2, M2, W.Rot}, "vm.cm.r2");
           Value *VRot = B.CreateXor(M1Rot, M2Rot, "vm.rm.renc");
           FinishWriteX(Ty, Lane.IdxPhi, VRot, W.BiasedBNT, W.CurStep,
                        /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot,
                        /*PreRotated=*/true);
         } else {
+          // Barrier M1 = ShareA ^ W.BW before touching ShareB so backend
+          // DAGCombiner/scheduling never reassociates ShareA ^ ShareB into
+          // plaintext V before applying W.BW.
+          Value *M1 =
+              MaskBarrier(B.CreateXor(UA, W.BW, "vm.cm.m1"), "vm.cm.m1b");
           Value *M2 =
               MaskBarrier(UntwistLaneB(Lane.APhi, Lane.BPhi, CB), "vm.cm.m2b");
           Value *EncV = B.CreateXor(M1, M2, "vm.reg.enc");
