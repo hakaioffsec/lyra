@@ -7013,18 +7013,21 @@ struct Candidate {
 // `@__lyra_vm_a2b_*`). Eliminates every fixed cross-binary helper multiplier,
 // additive bias, and rotation amount while keeping multi-layer annotated passes
 // on the same module synchronized via transactional `!lyra.vm.helper_seed`.
+static constexpr unsigned kVmReadVariants = 6u;
+
 struct VmHelperParams {
   uint64_t Seed = 0;
-  uint64_t ReadMul[3] = {};
-  uint64_t ReadAdd[3] = {};
-  unsigned ReadRot[3][4] = {};
-  uint64_t ReadSaltMul[3] = {};
-  uint64_t ReadSaltAdd[3] = {};
+  uint64_t ReadMul[kVmReadVariants] = {};
+  uint64_t ReadAdd[kVmReadVariants] = {};
+  unsigned ReadRot[kVmReadVariants][4] = {};
+  uint64_t ReadSaltMul[kVmReadVariants] = {};
+  uint64_t ReadSaltAdd[kVmReadVariants] = {};
+  uint64_t ReadBaseKeyMul[kVmReadVariants] = {};
   uint64_t WriteMul[3] = {};
   uint64_t WriteAdd[3] = {};
   unsigned WriteRot[3][4] = {};
-  uint64_t FieldKeyMulA[3] = {};
-  uint64_t FieldKeyMulB[3] = {};
+  uint64_t FieldKeyMulA[kVmReadVariants] = {};
+  uint64_t FieldKeyMulB[kVmReadVariants] = {};
   uint64_t WriteKeyMulIdx[3] = {};
   uint64_t WriteKeyMulBnt[3] = {};
   uint64_t A2BMulA[3] = {};
@@ -7086,19 +7089,22 @@ struct VmHelperParams {
     return Bits == 8 ? 0u : Bits == 16 ? 1u : Bits == 32 ? 2u : 3u;
   }
   uint64_t readMul(unsigned V, unsigned Bits) const {
-    return (ReadMul[V % 3] | UINT64_C(1)) & maskBits(Bits);
+    return (ReadMul[V % kVmReadVariants] | UINT64_C(1)) & maskBits(Bits);
   }
   uint64_t readAdd(unsigned V, unsigned Bits) const {
-    return ReadAdd[V % 3] & maskBits(Bits);
+    return ReadAdd[V % kVmReadVariants] & maskBits(Bits);
   }
   unsigned readRot(unsigned V, unsigned Bits) const {
-    return ReadRot[V % 3][widthIdx(Bits)];
+    return ReadRot[V % kVmReadVariants][widthIdx(Bits)];
   }
   uint64_t readSaltMul(unsigned V, unsigned Bits) const {
-    return (ReadSaltMul[V % 3] | UINT64_C(1)) & maskBits(Bits);
+    return (ReadSaltMul[V % kVmReadVariants] | UINT64_C(1)) & maskBits(Bits);
   }
   uint64_t readSaltAdd(unsigned V, unsigned Bits) const {
-    return ReadSaltAdd[V % 3] & maskBits(Bits);
+    return ReadSaltAdd[V % kVmReadVariants] & maskBits(Bits);
+  }
+  uint64_t readBaseKeyMul(unsigned V, unsigned Bits) const {
+    return (ReadBaseKeyMul[V % kVmReadVariants] | UINT64_C(1)) & maskBits(Bits);
   }
   uint64_t writeMul(unsigned V, unsigned Bits) const {
     return (WriteMul[V % 3] | UINT64_C(1)) & maskBits(Bits);
@@ -7110,10 +7116,10 @@ struct VmHelperParams {
     return WriteRot[V % 3][widthIdx(Bits)];
   }
   uint64_t fieldKeyMulA(unsigned V, unsigned Bits) const {
-    return (FieldKeyMulA[V % 3] | UINT64_C(1)) & maskBits(Bits);
+    return (FieldKeyMulA[V % kVmReadVariants] | UINT64_C(1)) & maskBits(Bits);
   }
   uint64_t fieldKeyMulB(unsigned V, unsigned Bits) const {
-    return (FieldKeyMulB[V % 3] | UINT64_C(1)) & maskBits(Bits);
+    return (FieldKeyMulB[V % kVmReadVariants] | UINT64_C(1)) & maskBits(Bits);
   }
   uint64_t writeKeyMulIdx(unsigned V, unsigned Bits) const {
     return (WriteKeyMulIdx[V % 3] | UINT64_C(1)) & maskBits(Bits);
@@ -7220,6 +7226,20 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     for (unsigned Wi = 0; Wi != 4; ++Wi) {
       P.ReadRot[V][Wi] = genNonTrivialRot(S, kWidths[Wi]);
       P.WriteRot[V][Wi] = genNonTrivialRot(S, kWidths[Wi]);
+    }
+  }
+  uint64_t R6S = BaseSeed ^ UINT64_C(0x94d049bb133111eb);
+  for (unsigned V = 0; V != kVmReadVariants; ++V) {
+    P.ReadBaseKeyMul[V] = genNonTrivialOdd64(R6S);
+    if (V >= 3) {
+      P.ReadMul[V] = genNonTrivialOdd64(R6S);
+      P.ReadAdd[V] = genNonTrivialOdd64(R6S);
+      P.ReadSaltMul[V] = genNonTrivialOdd64(R6S);
+      P.ReadSaltAdd[V] = genNonTrivialOdd64(R6S);
+      P.FieldKeyMulA[V] = genNonTrivialOdd64(R6S);
+      P.FieldKeyMulB[V] = genNonTrivialOdd64(R6S);
+      for (unsigned Wi = 0; Wi != 4; ++Wi)
+        P.ReadRot[V][Wi] = genNonTrivialRot(R6S, kWidths[Wi]);
     }
   }
   // Derive encrypted/permuted stack-context parameters & 2-round Feistel/XorM
@@ -7599,36 +7619,232 @@ static uint64_t vmReadModInvOdd(uint64_t A, unsigned Bits) {
 
 static std::string vmReadHelperName(unsigned Bits, unsigned Variant) {
   std::string Name = "__lyra_vm_read_" + std::to_string(Bits);
-  if (Variant % 3 != 0)
-    Name += "_v" + std::to_string(Variant % 3);
+  if (Variant % kVmReadVariants != 0)
+    Name += "_v" + std::to_string(Variant % kVmReadVariants);
   return Name;
 }
 
 static std::string vmReadFieldHelperName(unsigned Bits, unsigned Variant) {
   std::string Name = "__lyra_vm_read_f_" + std::to_string(Bits);
-  if (Variant % 3 != 0)
-    Name += "_v" + std::to_string(Variant % 3);
+  if (Variant % kVmReadVariants != 0)
+    Name += "_v" + std::to_string(Variant % kVmReadVariants);
   return Name;
 }
 
-// Mix the helper's incoming `TKeyArg` with live per-invocation `RegSaltN` and
-// per-module seeded affine constants inside BOTH `@__lyra_vm_read_*` and its
-// callers so capturing `r.rdx` at helper entry does NOT yield the effective key
-// used to encode `(Out0, Out1)`.
+// 6 distinct argument permutations for `@__lyra_vm_read_{W}[_v{0..5}]`:
+// Logical roles: 0 = PCtx (ptr), 1 = Index (i32), 2 = TKey (MTy).
+// Variant 0 preserves canonical `(PCtx, Index, TKey)`.
+static constexpr unsigned kVmReadArgPerm[kVmReadVariants][3] = {
+    {0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {1, 0, 2}, {2, 1, 0},
+};
+
+// 6 distinct argument permutations for `@__lyra_vm_read_f_{W}[_v{0..5}]`:
+// Logical roles: 0 = PCtx (ptr), 1 = RowPtr (ptr), 2 = FieldIdx (i32), 3 = KeyPc (i32).
+// Variant 0 preserves canonical `(PCtx, RowPtr, FieldIdx, KeyPc)`.
+static constexpr unsigned kVmReadFieldArgPerm[kVmReadVariants][4] = {
+    {0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0},
+    {1, 3, 0, 2}, {0, 3, 1, 2}, {2, 1, 0, 3},
+};
+
+static SmallVector<Value *, 3>
+permuteVmReadArgs(unsigned Variant, Value *PCtx, Value *Index, Value *TKey) {
+  Value *Logical[3] = {PCtx, Index, TKey};
+  const auto &P = kVmReadArgPerm[Variant % kVmReadVariants];
+  return {Logical[P[0]], Logical[P[1]], Logical[P[2]]};
+}
+
+static SmallVector<Value *, 4>
+permuteVmReadFieldArgs(unsigned Variant, Value *PCtx, Value *RowPtr,
+                       Value *FieldIdx, Value *KeyPc) {
+  Value *Logical[4] = {PCtx, RowPtr, FieldIdx, KeyPc};
+  const auto &P = kVmReadFieldArgPerm[Variant % kVmReadVariants];
+  return {Logical[P[0]], Logical[P[1]], Logical[P[2]], Logical[P[3]]};
+}
+
+// Mix the helper's incoming `TKeyArg` with live per-invocation `RegSaltN`,
+// runtime-entropic `BaseKey32` (loaded encrypted from `PoolCtx[6]`, containing
+// `StackCodeKey ^ MemberBcKey` and NEVER passed in any `@__lyra_vm_read_*`
+// entry register), and per-module seeded affine constants so capturing entry
+// registers alone does NOT yield the effective encoding key.
 static Value *emitVmReadEffectiveKey(IRBuilder<> &B, unsigned Bits,
                                      unsigned Variant, Value *TKeyArg,
-                                     Value *RegSaltN,
+                                     Value *RegSaltN, Value *BaseKey32,
                                      const VmHelperParams &HP) {
   LLVMContext &C = B.getContext();
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   Value *SaltM = RegSaltN->getType() == MTy
                      ? RegSaltN
                      : B.CreateTrunc(RegSaltN, MTy, "vm.rk.sm");
-  Value *X = B.CreateXor(TKeyArg, SaltM, "vm.rk.x");
+  Value *BkM = nullptr;
+  if (Bits > 32) {
+    Value *Bk64 = B.CreateZExt(BaseKey32, MTy, "vm.rk.bkz");
+    BkM = B.CreateXor(
+        Bk64,
+        B.CreateShl(Bk64, ConstantInt::get(MTy, 32), "vm.rk.bks"),
+        "vm.rk.bk64");
+  } else if (Bits == 32) {
+    BkM = BaseKey32;
+  } else {
+    BkM = B.CreateTrunc(BaseKey32, MTy, "vm.rk.bkt");
+  }
+  Value *BkMix = B.CreateMul(
+      BkM, ConstantInt::get(MTy, HP.readBaseKeyMul(Variant, Bits)),
+      "vm.rk.bkm");
+  Value *X = B.CreateXor(B.CreateXor(TKeyArg, SaltM, "vm.rk.x0"), BkMix,
+                         "vm.rk.x");
   Value *Mul = B.CreateMul(
       X, ConstantInt::get(MTy, HP.readSaltMul(Variant, Bits)), "vm.rk.m");
-  return B.CreateAdd(
-      Mul, ConstantInt::get(MTy, HP.readSaltAdd(Variant, Bits)), "vm.rk.e");
+  Value *Added = B.CreateAdd(
+      Mul, ConstantInt::get(MTy, HP.readSaltAdd(Variant, Bits)), "vm.rk.a");
+  if (Bits >= 16) {
+    unsigned Sh = Bits == 64 ? 29u : (Bits == 32 ? 15u : 7u);
+    return B.CreateXor(
+        Added, B.CreateLShr(Added, ConstantInt::get(MTy, Sh), "vm.rk.sh"),
+        "vm.rk.e");
+  }
+  return Added;
+}
+
+// Shared caller-side untwister matching all 6 polymorphic `@__lyra_vm_read_*`
+// return encodings (`Variant 0..5`).
+static std::pair<Value *, Value *>
+emitVmReadUntwist(IRBuilder<> &B, Module &M, Value *Raw0, Value *Raw1,
+                  Value *EffKey, unsigned W, unsigned Variant,
+                  const VmHelperParams &HP) {
+  Variant %= kVmReadVariants;
+  IntegerType *MTy = Type::getIntNTy(M.getContext(), W);
+  Function *FshrFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+  Function *FshlFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+  if (Variant == 0) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(0, W));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(0, W));
+    Value *A = B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.rm.rdec");
+    Value *B0 = B.CreateSub(Raw1, B.CreateMul(EffKey, MulC, "vm.tk.um0"),
+                            "vm.tk.ub0");
+    Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+    return {A, BB};
+  }
+  if (Variant == 1) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(1, W));
+    Value *MulInvC = ConstantInt::get(MTy, vmReadModInvOdd(HP.readMul(1, W), W));
+    Value *A = B.CreateMul(Raw0, MulInvC, "vm.rm.rdec");
+    Value *B0 = B.CreateSub(
+        B.CreateCall(FshrFn, {Raw1, Raw1, RotC}, "vm.tk.ur1"), EffKey,
+        "vm.tk.ub1");
+    Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+    return {A, BB};
+  }
+  if (Variant == 2) {
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(2, W));
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(2, W));
+    Value *A = B.CreateAdd(Raw1, AddC, "vm.rm.rdec");
+    Value *B0 = B.CreateXor(Raw0, B.CreateMul(EffKey, MulC, "vm.tk.um2"),
+                            "vm.tk.ub2");
+    Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+    return {A, BB};
+  }
+  if (Variant == 3) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(3, W));
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(3, W));
+    Value *MulInvC = ConstantInt::get(MTy, vmReadModInvOdd(HP.readMul(3, W), W));
+    Value *A = B.CreateSub(B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.tk.ur3"),
+                           AddC, "vm.rm.rdec");
+    Value *B0 = B.CreateXor(
+        B.CreateMul(B.CreateSub(Raw1, EffKey, "vm.tk.us3"), MulInvC,
+                    "vm.tk.um3"),
+        AddC, "vm.tk.ub3");
+    Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+    return {A, BB};
+  }
+  if (Variant == 4) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(4, W));
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(4, W));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(4, W));
+    Value *MulInvC = ConstantInt::get(MTy, vmReadModInvOdd(HP.readMul(4, W), W));
+    Value *A = B.CreateXor(B.CreateMul(Raw1, MulInvC, "vm.tk.um4"), AddC,
+                           "vm.rm.rdec");
+    Value *B0 = B.CreateAdd(
+        B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.tk.ur4"),
+        B.CreateMul(EffKey, MulC, "vm.tk.uk4"), "vm.tk.ub4");
+    Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+    return {A, BB};
+  }
+  // Variant 5 (SWAPPED)
+  Value *RotC = ConstantInt::get(MTy, HP.readRot(5, W));
+  Value *AddC = ConstantInt::get(MTy, HP.readAdd(5, W));
+  Value *MulC = ConstantInt::get(MTy, HP.readMul(5, W));
+  Value *MulInvC = ConstantInt::get(MTy, vmReadModInvOdd(HP.readMul(5, W), W));
+  Value *V5 =
+      B.CreateSub(Raw1, B.CreateMul(EffKey, MulC, "vm.tk.uk5"), "vm.tk.us5");
+  Value *A = B.CreateCall(FshlFn, {V5, V5, RotC}, "vm.rm.rdec");
+  Value *B0 = B.CreateSub(
+      B.CreateMul(B.CreateXor(Raw0, EffKey, "vm.tk.ux5"), MulInvC, "vm.tk.um5"),
+      AddC, "vm.tk.ub5");
+  Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
+  return {A, BB};
+}
+
+// Target-aware zero-overhead caller-saved scratch-register scrubber executed
+// immediately before `ret` in `@__lyra_vm_read_*`. Preserves the `{Out0, Out1}`
+// return pair in the target ABI return registers while zeroing every live dead
+// caller-saved scratch register holding `EffKey`, `XorM`, `VT`, or `EffKey*Mul`
+// so a single breakpoint at helper `ret` observes ONLY `{Out0, Out1}` noise.
+static std::pair<Value *, Value *>
+emitVmReadRetScrubber(IRBuilder<> &B, Module &M, Value *Out0, Value *Out1) {
+  if (!supportedBarrierTarget(M))
+    return {Out0, Out1};
+  Triple TT(M.getTargetTriple());
+  LLVMContext &C = M.getContext();
+  IntegerType *MTy = cast<IntegerType>(Out0->getType());
+  IntegerType *I64 = Type::getInt64Ty(C);
+  const unsigned Bits = MTy->getBitWidth();
+
+  const char *AsmStr = nullptr;
+  const char *Constraints = nullptr;
+  if (TT.getArch() == Triple::x86_64) {
+    if (TT.isOSWindows()) {
+      AsmStr = "xorl %ecx, %ecx\n\txorl %r8d, %r8d\n\txorl %r9d, %r9d\n\t"
+               "xorl %r10d, %r10d\n\txorl %r11d, %r11d";
+      Constraints =
+          "={rax},={rdx},{rax},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{flags}";
+    } else {
+      AsmStr = "xorl %ecx, %ecx\n\txorl %esi, %esi\n\txorl %edi, %edi\n\t"
+               "xorl %r8d, %r8d\n\txorl %r9d, %r9d\n\txorl %r10d, %r10d\n\t"
+               "xorl %r11d, %r11d";
+      Constraints =
+          "={rax},={rdx},{rax},{rdx},~{rcx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},~{flags}";
+    }
+  } else if (TT.isAArch64()) {
+    AsmStr = "mov x2, xzr\n\tmov x3, xzr\n\tmov x4, xzr\n\tmov x5, xzr\n\t"
+             "mov x6, xzr\n\tmov x7, xzr\n\tmov x8, xzr\n\tmov x9, xzr\n\t"
+             "mov x10, xzr\n\tmov x11, xzr\n\tmov x12, xzr\n\tmov x13, xzr\n\t"
+             "mov x14, xzr\n\tmov x15, xzr";
+    Constraints =
+        "={x0},={x1},{x0},{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},"
+        "~{x10},~{x11},~{x12},~{x13},~{x14},~{x15}";
+  } else {
+    return {Out0, Out1};
+  }
+
+  Value *In0 = Bits < 64 ? B.CreateZExt(Out0, I64, "vm.rd.sc0") : Out0;
+  Value *In1 = Bits < 64 ? B.CreateZExt(Out1, I64, "vm.rd.sc1") : Out1;
+  StructType *Pair64Ty = StructType::get(C, {I64, I64});
+  FunctionType *AsmTy = FunctionType::get(Pair64Ty, {I64, I64}, false);
+  InlineAsm *Asm = InlineAsm::get(AsmTy, AsmStr, Constraints, false);
+  CallInst *Sc = B.CreateCall(Asm, {In0, In1}, "vm.rd.scrub");
+  Sc->setDoesNotThrow();
+  Sc->setOnlyReadsMemory();
+  Sc->addFnAttr(Attribute::WillReturn);
+  Sc->setMemoryEffects(MemoryEffects::none());
+  Value *S0 = B.CreateExtractValue(Sc, {0}, "vm.rd.s0");
+  Value *S1 = B.CreateExtractValue(Sc, {1}, "vm.rd.s1");
+  if (Bits < 64) {
+    S0 = B.CreateTrunc(S0, MTy, "vm.rd.t0");
+    S1 = B.CreateTrunc(S1, MTy, "vm.rd.t1");
+  }
+  return {S0, S1};
 }
 
 // Compute the live per-invocation, per-PC transport key shared between
@@ -7666,7 +7882,7 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
                                          const VmHelperParams &HP,
                                          bool &CreatedNew) {
   CreatedNew = false;
-  Variant %= 3;
+  Variant %= kVmReadVariants;
   std::string Name = vmReadHelperName(Bits, Variant);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
@@ -7681,8 +7897,22 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   PointerType *PtrTy = PointerType::getUnqual(C);
   StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {MTy, MTy});
+  Type *LogicalTys[3] = {PtrTy, I32, MTy};
+  const auto &Perm = kVmReadArgPerm[Variant];
+  unsigned PCtxArgIdx = 0, IdxArgIdx = 1, TKeyArgIdx = 2;
+  Type *PermTys[3] = {};
+  for (unsigned Pos = 0; Pos != 3; ++Pos) {
+    PermTys[Pos] = LogicalTys[Perm[Pos]];
+    if (Perm[Pos] == 0)
+      PCtxArgIdx = Pos;
+    else if (Perm[Pos] == 1)
+      IdxArgIdx = Pos;
+    else
+      TKeyArgIdx = Pos;
+  }
   FunctionType *FT =
-      FunctionType::get(RetTy, {PtrTy, I32, MTy}, /*isVarArg=*/false);
+      FunctionType::get(RetTy, {PermTys[0], PermTys[1], PermTys[2]},
+                        /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
   Fn->setCallingConv(CallingConv::Fast);
@@ -7693,14 +7923,15 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   // argMemOnly) for full LLVM alias-analysis soundness.
   Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::readOnly()));
   Fn->addFnAttr("lyra.runtime");
-  Fn->addParamAttr(0, Attribute::ReadOnly);
-  Fn->addParamAttr(0, Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
+  Fn->addParamAttr(PCtxArgIdx, Attribute::ReadOnly);
+  Fn->addParamAttr(PCtxArgIdx,
+                   Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
-  Value *PCtx = Fn->getArg(0);
-  Value *Index = Fn->getArg(1);
-  Value *TKey = Fn->getArg(2);
+  Value *PCtx = Fn->getArg(PCtxArgIdx);
+  Value *Index = Fn->getArg(IdxArgIdx);
+  Value *TKey = Fn->getArg(TKeyArgIdx);
 
   auto LoadCtxField = [&](unsigned FieldIdx, Type *Ty,
                           const char *FName) -> Value * {
@@ -7721,6 +7952,8 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
       "vm.rm.ai");
   Value *Mask =
       emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 5, I32, HP, "vm.rm.mask");
+  Value *BaseKey32 =
+      emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 6, I32, HP, "vm.rm.bk");
 
   Value *StorMulN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 0, HP, "vm.rm.k.stm");
   Value *SaltShrN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 1, HP, "vm.rm.k.s13");
@@ -7797,13 +8030,14 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.rm");
 
   // Derive helper-effective transport key from incoming `TKey` + live stack
-  // `RegSaltN` + per-module seeded affine constants.
-  Value *EffKey =
-      emitVmReadEffectiveKey(B, Bits, Variant, TKey, RegSaltN, HP);
+  // `RegSaltN` + runtime-entropic `BaseKey32` (`PoolCtx[6]`) + per-module
+  // seeded affine constants.
+  Value *EffKey = emitVmReadEffectiveKey(B, Bits, Variant, TKey, RegSaltN,
+                                         BaseKey32, HP);
 
   // Stage 1 (XorM does NOT exist in any register yet): unblind `X` directly
   // into `VT = (Plaintext ^ XorM) ^ EffKey` (folding `fshl(EffKey, Rot)` prior
-  // to `fshr` on ALL 3 variants so un-keyed `V` is never materialized).
+  // to `fshr` on ALL 6 variants so un-keyed `V` is never materialized).
   Value *Unmul = B.CreateMul(X, AffInv, "vm.rm.unmul");
   Value *V0 = B.CreateSub(Unmul, AddM, "vm.rm.unadd");
   Value *TPre = B.CreateCall(FshlFn, {EffKey, EffKey, Rot}, "vm.tk.pre");
@@ -7822,9 +8056,31 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
     Value *MulC = ConstantInt::get(MTy, HP.readMul(1, Bits));
     Out0 = HelperBarrier(B.CreateMul(VT, MulC, "vm.tk.o0"), "vm.tk.o0b");
     KeyedValOut = Out0;
-  } else {
+  } else if (Variant == 2) {
     Value *AddC = ConstantInt::get(MTy, HP.readAdd(2, Bits));
     Out1 = HelperBarrier(B.CreateSub(VT, AddC, "vm.tk.o1"), "vm.tk.o1b");
+    KeyedValOut = Out1;
+  } else if (Variant == 3) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(3, Bits));
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(3, Bits));
+    Value *V3 = B.CreateAdd(VT, AddC, "vm.tk.v3");
+    Out0 = HelperBarrier(B.CreateCall(FshlFn, {V3, V3, RotC}, "vm.tk.o0"),
+                         "vm.tk.o0b");
+    KeyedValOut = Out0;
+  } else if (Variant == 4) {
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(4, Bits));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(4, Bits));
+    Out1 = HelperBarrier(
+        B.CreateMul(B.CreateXor(VT, AddC, "vm.tk.v4"), MulC, "vm.tk.o1"),
+        "vm.tk.o1b");
+    KeyedValOut = Out1;
+  } else {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(5, Bits));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(5, Bits));
+    Value *VR5 = B.CreateCall(FshrFn, {VT, VT, RotC}, "vm.tk.vr5");
+    Out1 = HelperBarrier(
+        B.CreateAdd(VR5, B.CreateMul(EffKey, MulC, "vm.tk.k5"), "vm.tk.o1"),
+        "vm.tk.o1b");
     KeyedValOut = Out1;
   }
 
@@ -7842,13 +8098,33 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
     Value *RotC = ConstantInt::get(MTy, HP.readRot(1, Bits));
     Value *BT = B.CreateAdd(XorM, EffKey, "vm.tk.b1");
     Out1 = B.CreateCall(FshlFn, {BT, BT, RotC}, "vm.tk.o1");
-  } else {
+  } else if (Variant == 2) {
     Value *MulC = ConstantInt::get(MTy, HP.readMul(2, Bits));
     Out0 = B.CreateXor(XorM, B.CreateMul(EffKey, MulC, "vm.tk.m2"), "vm.tk.o0");
+  } else if (Variant == 3) {
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(3, Bits));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(3, Bits));
+    Out1 = B.CreateAdd(
+        B.CreateMul(B.CreateXor(XorM, AddC, "vm.tk.x3"), MulC, "vm.tk.m3"),
+        EffKey, "vm.tk.o1");
+  } else if (Variant == 4) {
+    Value *RotC = ConstantInt::get(MTy, HP.readRot(4, Bits));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(4, Bits));
+    Value *B4 =
+        B.CreateSub(XorM, B.CreateMul(EffKey, MulC, "vm.tk.m4"), "vm.tk.b4");
+    Out0 = B.CreateCall(FshlFn, {B4, B4, RotC}, "vm.tk.o0");
+  } else {
+    Value *AddC = ConstantInt::get(MTy, HP.readAdd(5, Bits));
+    Value *MulC = ConstantInt::get(MTy, HP.readMul(5, Bits));
+    Out0 = B.CreateXor(
+        B.CreateMul(B.CreateAdd(XorM, AddC, "vm.tk.x5"), MulC, "vm.tk.m5"),
+        EffKey, "vm.tk.o0");
   }
 
-  Value *R0 = B.CreateInsertValue(PoisonValue::get(RetTy), Out0, {0}, "vm.rd.r0");
-  Value *R1 = B.CreateInsertValue(R0, Out1, {1}, "vm.rd.r1");
+  auto [Clean0, Clean1] = emitVmReadRetScrubber(B, M, Out0, Out1);
+  Value *R0 =
+      B.CreateInsertValue(PoisonValue::get(RetTy), Clean0, {0}, "vm.rd.r0");
+  Value *R1 = B.CreateInsertValue(R0, Clean1, {1}, "vm.rd.r1");
   B.CreateRet(R1);
   CreatedNew = true;
   return Fn;
@@ -7867,7 +8143,7 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
                                               bool &ReadCreatedNew) {
   CreatedNew = false;
   ReadCreatedNew = false;
-  Variant %= 3;
+  Variant %= kVmReadVariants;
   std::string Name = vmReadFieldHelperName(Bits, Variant);
   if (Function *Existing = M.getFunction(Name))
     return Existing;
@@ -7882,8 +8158,24 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
   PointerType *PtrTy = PointerType::getUnqual(C);
   StructType *PoolCtxTy = getVmPoolCtxType(C);
   StructType *RetTy = StructType::get(C, {MTy, MTy});
-  FunctionType *FT = FunctionType::get(RetTy, {PtrTy, PtrTy, I32, I32},
-                                       /*isVarArg=*/false);
+  Type *LogicalTys[4] = {PtrTy, PtrTy, I32, I32};
+  const auto &Perm = kVmReadFieldArgPerm[Variant];
+  unsigned PCtxPos = 0, RowPos = 1, FieldPos = 2, PcPos = 3;
+  Type *PermTys[4] = {};
+  for (unsigned Pos = 0; Pos != 4; ++Pos) {
+    PermTys[Pos] = LogicalTys[Perm[Pos]];
+    if (Perm[Pos] == 0)
+      PCtxPos = Pos;
+    else if (Perm[Pos] == 1)
+      RowPos = Pos;
+    else if (Perm[Pos] == 2)
+      FieldPos = Pos;
+    else
+      PcPos = Pos;
+  }
+  FunctionType *FT =
+      FunctionType::get(RetTy, {PermTys[0], PermTys[1], PermTys[2], PermTys[3]},
+                        /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
   Fn->setCallingConv(CallingConv::Fast);
@@ -7892,7 +8184,7 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
   Fn->addFnAttr(Attribute::WillReturn);
   Fn->addFnAttr(Attribute::getWithMemoryEffects(C, MemoryEffects::readOnly()));
   Fn->addFnAttr("lyra.runtime");
-  for (unsigned ArgIdx : {0u, 1u}) {
+  for (unsigned ArgIdx : {PCtxPos, RowPos}) {
     Fn->addParamAttr(ArgIdx, Attribute::ReadOnly);
     Fn->addParamAttr(ArgIdx,
                      Attribute::getWithCaptureInfo(C, CaptureInfo::none()));
@@ -7903,10 +8195,10 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
-  Value *PCtx = Fn->getArg(0);
-  Value *RowPtr = Fn->getArg(1);
-  Value *FieldIdx = Fn->getArg(2);
-  Value *KeyPc = Fn->getArg(3);
+  Value *PCtx = Fn->getArg(PCtxPos);
+  Value *RowPtr = Fn->getArg(RowPos);
+  Value *FieldIdx = Fn->getArg(FieldPos);
+  Value *KeyPc = Fn->getArg(PcPos);
 
   Value *Word = B.CreateLoad(
       I32, B.CreateInBoundsGEP(I32, RowPtr, {FieldIdx}, "vm.rf.wp"),
@@ -7927,7 +8219,8 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
       KeyPc, B.CreateMul(FieldIdx, FieldStride, "vm.rf.off"), "vm.rf.slot");
   Value *Mask = B.CreateXor(Slot, BaseKey, "vm.rf.mk");
   Value *Idx = B.CreateXor(Word, Mask, "vm.rf.idx");
-  CallInst *Call = B.CreateCall(ReadFn, {PCtx, Idx, TKey}, "vm.rf.rd");
+  CallInst *Call = B.CreateCall(
+      ReadFn, permuteVmReadArgs(Variant, PCtx, Idx, TKey), "vm.rf.rd");
   Call->setCallingConv(CallingConv::Fast);
   Call->setTailCall(true);
   B.CreateRet(Call);
@@ -10448,6 +10741,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // Returns Boolean share {V, XorM} with V ^ XorM == x directly, with zero A2B
   // loops, issuing X*AffAInv in parallel with H(X) and keeping fshr after sub
   // so no msub->eor register-read fingerprint appears in lowered machine code.
+  auto EffBaseKey = [&]() -> Value * {
+    if (!UseMemberBcKey || !BaseKeyVal)
+      return BaseKeyVal;
+    Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.ld");
+    return B.CreateXor(BaseKeyVal, CurK, "vm.bck.bk");
+  };
   auto ReadAff = [&](Type *Ty,
                      Value *Index) -> std::pair<Value *, Value *> {
     unsigned N = PoolIndex(Ty);
@@ -10456,45 +10755,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     bool Wide = W > 32;
     // Keep the first masked read inline so every virtualized function retains
     // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
-    // through the shared per-module `@__lyra_vm_read_{W}` helper to cut IR
-    // growth and `.text` duplication without weakening per-invocation keys.
-    auto UntwistVmRead = [&](Value *Raw0, Value *Raw1, Value *EffKey,
-                             unsigned Variant) -> std::pair<Value *, Value *> {
-      Function *FshrFn =
-          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-      if (Variant == 0) {
-        Value *RotC = ConstantInt::get(MTy, HP.readRot(0, W));
-        Value *MulC = ConstantInt::get(MTy, HP.readMul(0, W));
-        Value *A = B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.rm.rdec");
-        Value *B0 = B.CreateSub(Raw1, B.CreateMul(EffKey, MulC, "vm.tk.um0"),
-                                "vm.tk.ub0");
-        Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-        return {A, BB};
-      }
-      if (Variant == 1) {
-        Value *RotC = ConstantInt::get(MTy, HP.readRot(1, W));
-        Value *MulInvC = ConstantInt::get(
-            MTy, vmReadModInvOdd(HP.readMul(1, W), W));
-        Value *A = B.CreateMul(Raw0, MulInvC, "vm.rm.rdec");
-        Value *B0 = B.CreateSub(
-            B.CreateCall(FshrFn, {Raw1, Raw1, RotC}, "vm.tk.ur1"), EffKey,
-            "vm.tk.ub1");
-        Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-        return {A, BB};
-      }
-      Value *MulC = ConstantInt::get(MTy, HP.readMul(2, W));
-      Value *AddC = ConstantInt::get(MTy, HP.readAdd(2, W));
-      Value *A = B.CreateAdd(Raw1, AddC, "vm.rm.rdec");
-      Value *B0 = B.CreateXor(Raw0, B.CreateMul(EffKey, MulC, "vm.tk.um2"),
-                              "vm.tk.ub2");
-      Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-      return {A, BB};
-    };
+    // through 6 polymorphic permuted-arg `@__lyra_vm_read_{W}[_v{0..5}]`
+    // helpers (exceeding x86-64's 4 hardware debug registers) with runtime
+    // `PoolCtx[6]` BaseKey mixing and caller-saved scratch scrubbing at `ret`.
     if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
         !CurrentHandlerInLoop && (W == 8 || W == 16 || W == 32 || W == 64)) {
-      unsigned Variant = M.getFunction(vmReadHelperName(W, 0))
-                             ? static_cast<unsigned>(nextRandom(ThreadSeed) % 3)
-                             : 0u;
+      unsigned Variant =
+          M.getFunction(vmReadHelperName(W, 0))
+              ? static_cast<unsigned>(nextRandom(ThreadSeed) % kVmReadVariants)
+              : 0u;
       bool CreatedNew = false;
       Function *ReadFn =
           getOrCreateVmReadHelper(M, W, Variant, HP, CreatedNew);
@@ -10503,6 +10772,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       uint64_t SiteNonce = (nextRandom(ThreadSeed) | UINT64_C(1)) &
                            (Wide ? ~UINT64_C(0) : UINT64_C(0xffffffff));
       Value *SaltN = Wide ? RegSaltVal : RegSalt32;
+      Value *BaseK32 = (P.EnableKeyedBytecode && BaseKeyVal)
+                           ? EffBaseKey()
+                           : ConstantInt::get(I32, 0);
       Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.tk.ix") : Index;
       Value *TKeyN = B.CreateXor(
           B.CreateAdd(
@@ -10514,13 +10786,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               ConstantInt::get(SaltN->getType(), SiteNonce), "vm.tk.ia"),
           SaltN, "vm.tk.ix2");
       Value *TKey = TruncOrSame(TKeyN, MTy, "vm.tk.t");
-      CallInst *Res =
-          B.CreateCall(ReadFn, {GetPoolCtx(N), Index, TKey}, "vm.rd");
+      CallInst *Res = B.CreateCall(
+          ReadFn, permuteVmReadArgs(Variant, GetPoolCtx(N), Index, TKey),
+          "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
-      Value *EffKey = emitVmReadEffectiveKey(B, W, Variant, TKey, SaltN, HP);
-      return UntwistVmRead(B.CreateExtractValue(Res, {0}, "vm.rd.o0"),
-                           B.CreateExtractValue(Res, {1}, "vm.rd.o1"), EffKey,
-                           Variant);
+      Value *EffKey =
+          emitVmReadEffectiveKey(B, W, Variant, TKey, SaltN, BaseK32, HP);
+      return emitVmReadUntwist(B, M, B.CreateExtractValue(Res, {0}, "vm.rd.o0"),
+                               B.CreateExtractValue(Res, {1}, "vm.rd.o1"),
+                               EffKey, W, Variant, HP);
     }
     EmittedInlineRead = true;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
@@ -14674,12 +14948,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     DispatchPcMix32 = DispPcMix32Orig;
     DispatchCommitMask64 = DispCommitMask64Orig;
   }
-  auto EffBaseKey = [&]() -> Value * {
-    if (!UseMemberBcKey || !BaseKeyVal)
-      return BaseKeyVal;
-    Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.ld");
-    return B.CreateXor(BaseKeyVal, CurK, "vm.bck.bk");
-  };
   auto EffOpCombined = [&]() -> Value * {
     if (!UseMemberBcKey || !OpCombinedXorVal)
       return OpCombinedXorVal;
@@ -14709,9 +14977,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
         DispatchRowPtr && !CurrentHandlerInLoop &&
         (W == 8 || W == 16 || W == 32 || W == 64)) {
-      unsigned Variant = M.getFunction(vmReadFieldHelperName(W, 0))
-                             ? static_cast<unsigned>(nextRandom(ThreadSeed) % 3)
-                             : 0u;
+      unsigned Variant =
+          M.getFunction(vmReadFieldHelperName(W, 0))
+              ? static_cast<unsigned>(nextRandom(ThreadSeed) % kVmReadVariants)
+              : 0u;
       bool CreatedNew = false;
       bool ReadCreatedNew = false;
       Function *FReadFn = getOrCreateVmReadFieldHelper(
@@ -14731,41 +15000,16 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *TKey = emitVmFieldTransportKey(B, W, Variant, KeyPc32, FieldIdx32,
                                             BaseK32, SaltN, HP);
       CallInst *Res = B.CreateCall(
-          FReadFn, {GetPoolCtx(N), DispatchRowPtr, FieldIdx32, KeyPc32},
+          FReadFn,
+          permuteVmReadFieldArgs(Variant, GetPoolCtx(N), DispatchRowPtr,
+                                 FieldIdx32, KeyPc32),
           "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
       Value *Raw0 = B.CreateExtractValue(Res, {0}, "vm.rd.o0");
       Value *Raw1 = B.CreateExtractValue(Res, {1}, "vm.rd.o1");
-      Value *EffKey = emitVmReadEffectiveKey(B, W, Variant, TKey, SaltN, HP);
-      Function *FshrFn =
-          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-      if (Variant == 0) {
-        Value *RotC = ConstantInt::get(MTy, HP.readRot(0, W));
-        Value *MulC = ConstantInt::get(MTy, HP.readMul(0, W));
-        Value *A = B.CreateCall(FshrFn, {Raw0, Raw0, RotC}, "vm.rm.rdec");
-        Value *B0 = B.CreateSub(Raw1, B.CreateMul(EffKey, MulC, "vm.tk.um0"),
-                                "vm.tk.ub0");
-        Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-        return {A, BB};
-      }
-      if (Variant == 1) {
-        Value *RotC = ConstantInt::get(MTy, HP.readRot(1, W));
-        Value *MulInvC = ConstantInt::get(
-            MTy, vmReadModInvOdd(HP.readMul(1, W), W));
-        Value *A = B.CreateMul(Raw0, MulInvC, "vm.rm.rdec");
-        Value *B0 = B.CreateSub(
-            B.CreateCall(FshrFn, {Raw1, Raw1, RotC}, "vm.tk.ur1"), EffKey,
-            "vm.tk.ub1");
-        Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-        return {A, BB};
-      }
-      Value *MulC = ConstantInt::get(MTy, HP.readMul(2, W));
-      Value *AddC = ConstantInt::get(MTy, HP.readAdd(2, W));
-      Value *A = B.CreateAdd(Raw1, AddC, "vm.rm.rdec");
-      Value *B0 = B.CreateXor(Raw0, B.CreateMul(EffKey, MulC, "vm.tk.um2"),
-                              "vm.tk.ub2");
-      Value *BB = B.CreateXor(B0, EffKey, "vm.aff.b");
-      return {A, BB};
+      Value *EffKey =
+          emitVmReadEffectiveKey(B, W, Variant, TKey, SaltN, BaseK32, HP);
+      return emitVmReadUntwist(B, M, Raw0, Raw1, EffKey, W, Variant, HP);
     }
     return ReadAff(Ty, Field(FieldIdx));
   };

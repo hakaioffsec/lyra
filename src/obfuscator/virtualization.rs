@@ -19334,4 +19334,136 @@ join:
             assert_eq!(unsafe { f77.call(a, b, c) }, exp, "seed 77 mismatch");
         }
     }
+
+    #[test]
+    fn six_variant_permuted_arg_vm_read_helpers_basekey_effkey_and_ret_scrubber_execute_exactly() {
+        let ir = r#"
+define i64 @read_6v_oracle(i32 noundef %a, i32 noundef %b, i32 noundef %c, i64 noundef %d) noinline "lyra.vm.force" {
+entry:
+  %t0 = add i32 %a, %b
+  %t1 = xor i32 %t0, %c
+  %t2 = mul i32 %t1, 73
+  %t3 = sub i32 %t2, %a
+  %t4 = or i32 %t3, 17
+  %t5 = add i32 %t4, %b
+  %t6 = xor i32 %t5, %t0
+  %t7 = mul i32 %t6, 31
+  %t8 = sub i32 %t7, %c
+  %t9 = add i32 %t8, %t2
+  %ta = xor i32 %t9, %t4
+  %tb = mul i32 %ta, 19
+  %tc = add i32 %tb, %t6
+  %td = xor i32 %tc, %t8
+  %te = sub i32 %td, %t1
+  %tf = add i32 %te, %t3
+  %cmp = icmp ne i32 %a, %b
+  br i1 %cmp, label %hi, label %lo
+hi:
+  %h0 = mul i32 %tf, 13
+  %h1 = xor i32 %h0, %t5
+  %h2 = add i32 %h1, %t7
+  %h3 = sub i32 %h2, %t9
+  %h4 = xor i32 %h3, %tb
+  %h5 = add i32 %h4, %td
+  %hz = zext i32 %h5 to i64
+  %h6 = xor i64 %hz, %d
+  %h7 = mul i64 %h6, 97
+  %h8 = add i64 %h7, %d
+  br label %done
+lo:
+  %l0 = mul i32 %tf, 29
+  %l1 = add i32 %l0, %t6
+  %l2 = xor i32 %l1, %t8
+  %l3 = sub i32 %l2, %ta
+  %l4 = add i32 %l3, %tc
+  %l5 = xor i32 %l4, %te
+  %lz = zext i32 %l5 to i64
+  %l6 = add i64 %lz, %d
+  %l7 = xor i64 %l6, 123456789012345
+  %l8 = mul i64 %l7, 41
+  br label %done
+done:
+  %res = phi i64 [ %h8, %hi ], [ %l8, %lo ]
+  ret i64 %res
+}
+"#;
+        let ctx = Context::create();
+        let ref_mod = parse(&ctx, ir);
+        util::set_native_test_target(&ref_mod);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: false,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        let read_variants = (0..6)
+            .filter(|&v| {
+                let sym = if v == 0 {
+                    "@__lyra_vm_read_32(".to_string()
+                } else {
+                    format!("@__lyra_vm_read_32_v{v}(")
+                };
+                ir_out.contains(&sym)
+            })
+            .count();
+        assert!(
+            read_variants >= 5,
+            "expected >=5 polymorphic 32-bit reader variants (>4 x86-64 DRs), got {read_variants}"
+        );
+        assert!(
+            ir_out.contains("vm.rd.scrub") && ir_out.contains("vm.rk.bkm"),
+            "expected scratch-register ret scrubber (vm.rd.scrub) and PoolCtx[6] BaseKey EffKey mixing (vm.rk.bkm)"
+        );
+        if ir_out.contains("define internal fastcc { i32, i32 } @__lyra_vm_read_32_v1(") {
+            assert!(
+                ir_out.contains("define internal fastcc { i32, i32 } @__lyra_vm_read_32_v1(i32 "),
+                "v1 reader must permute its arguments so ptr %pctx is not arg 0"
+            );
+        }
+
+        type OracleFn = unsafe extern "C" fn(u32, u32, u32, u64) -> u64;
+        let ee_ref = ref_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let ee_obf = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f_ref = unsafe { ee_ref.get_function::<OracleFn>("read_6v_oracle") }.unwrap();
+        let f_obf = unsafe { ee_obf.get_function::<OracleFn>("read_6v_oracle") }.unwrap();
+        for &(a, b, c, d) in &[
+            (1u32, 2u32, 3u32, 0x0123_4567_89ab_cdef_u64),
+            (7u32, 7u32, 0xffff_ffff_u32, 0xdead_beef_cafe_babe_u64),
+            (0x8000_0001_u32, 0x7fff_fffe_u32, 0x1234_5678_u32, 0u64),
+            (0u32, 0u32, 0u32, u64::MAX),
+        ] {
+            assert_eq!(
+                unsafe { f_obf.call(a, b, c, d) },
+                unsafe { f_ref.call(a, b, c, d) },
+                "parity mismatch for ({a:#x}, {b:#x}, {c:#x}, {d:#x})"
+            );
+        }
+    }
 }
