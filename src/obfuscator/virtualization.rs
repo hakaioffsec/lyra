@@ -20654,5 +20654,62 @@ lo:
                 assert_eq!(unsafe { fo.call(a, b) }, unsafe { fp.call(a, b) });
             }
         }
+
+        // 3. Windows MSVC EH catchret bridge (`vm.inv.cret`) under encrypted
+        //    `vm.dctx` must decode `ThPathSlot` via `LoadThPath` (`vm.thpt.dec`),
+        //    never a raw unmasked load that corrupts path-entangled VPC on catch.
+        let msvc_eh_ir = r#"
+target triple = "x86_64-pc-windows-msvc"
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+declare i32 @__CxxFrameHandler3(...)
+declare i32 @maybe_throw(i32)
+
+define i32 @msvc_eh_dctx(i32 %x) personality ptr @__CxxFrameHandler3 {
+entry:
+  %r = invoke i32 @maybe_throw(i32 %x)
+          to label %ok unwind label %cs
+ok:
+  %a = xor i32 %r, 4951
+  br label %done
+cs:
+  %sw = catchswitch within none [label %cp] unwind to caller
+cp:
+  %pad = catchpad within %sw [ptr null, i32 64, ptr null]
+  %cval = add i32 %x, 978
+  catchret from %pad to label %done
+done:
+  %out = phi i32 [ %a, %ok ], [ %cval, %cp ]
+  %res = add i32 %out, 1
+  ret i32 %res
+}
+"#;
+        let eh_ctx = Context::create();
+        let mut eh_mod = parse(&eh_ctx, msvc_eh_ir);
+        let eh_stats = transform_with_config(
+            &mut eh_mod,
+            &mut StdRng::seed_from_u64(46),
+            None,
+            standalone_cfg,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(eh_stats.functions, 1);
+        eh_mod.verify().unwrap();
+        let eh_out = eh_mod.print_to_string().to_string();
+        assert!(
+            eh_out.contains("%vm.dctx = alloca [8 x i32]"),
+            "MSVC EH threaded VM function must emit encrypted vm.dctx"
+        );
+        let cret_block = eh_out
+            .split("vm.inv.cret:")
+            .nth(1)
+            .and_then(|s| s.split("\n\n").next())
+            .expect("expected vm.inv.cret bridge block in MSVC EH VM IR");
+        assert!(
+            cret_block.contains("vm.thpt.dec"),
+            "vm.inv.cret must decode ThPathSlot through LoadThPath (vm.thpt.dec):\n{cret_block}"
+        );
     }
 }

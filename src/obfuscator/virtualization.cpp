@@ -16601,8 +16601,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     ? LoadThTag("vm.si.t")
                     : ConstantInt::get(I64, nextRandom(ThreadSeed));
     Value *S2 = ThPhysSlot
-                    ? B.CreateZExt(B.CreateLoad(I32, ThPhysSlot, "vm.si.p"),
-                                   I64, "vm.si.p64")
+                    ? B.CreateZExt(LoadThPhys("vm.si.p"), I64, "vm.si.p64")
                     : ConstantInt::get(I64, 0);
     uint64_t SilentMul = nextRandom(ThreadSeed) | UINT64_C(1);
     uint64_t SilentXor = nextRandom(ThreadSeed) | UINT64_C(1);
@@ -19525,8 +19524,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                          : LogDestPC;
                 if (UsePathEntangledVpc) {
                   CurPhysSlot = LoadThPhys("vm.eh.phys.ld");
-                  CurPathVal =
-                      B.CreateLoad(I32, ThPathSlot, "vm.eh.path.ld");
+                  CurPathVal = LoadThPath("vm.eh.path.ld");
                 }
                 EmitNextTransition(B.getInt32(EncDestPC), CurNextDisp,
                                    CurStepVal, CurTagVal,
