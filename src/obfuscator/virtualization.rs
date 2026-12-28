@@ -19466,4 +19466,179 @@ done:
             );
         }
     }
+
+    #[test]
+    fn six_variant_a2b_and_write_helpers_scrub_ret_and_eliminate_plaintext_key_spills() {
+        let ir = r#"
+define internal i32 @a2b_write_6v_sub(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
+entry:
+  %m0 = mul i32 %x, 37
+  %a0 = add i32 %m0, %y
+  %s0 = ashr i32 %a0, 3
+  %x0 = xor i32 %s0, %z
+  %b0 = sub i32 %x0, %x
+  %k0 = and i32 %b0, 1073741823
+  %m1 = mul i32 %k0, 19
+  %a1 = add i32 %m1, %z
+  %s1 = shl i32 %a1, 2
+  %o1 = or i32 %s1, %y
+  %r1 = sub i32 %o1, %m0
+  ret i32 %r1
+}
+
+define internal i32 @a2b_write_6v_sub2(i32 noundef %x, i32 noundef %y, i32 noundef %z) noinline "lyra.vm.force" {
+entry:
+  %p0 = add i32 %x, %z
+  %q0 = lshr i32 %p0, 4
+  %r0 = mul i32 %q0, 29
+  %s0 = sub i32 %r0, %y
+  %t0 = and i32 %s0, 536870911
+  %u0 = add i32 %t0, %x
+  %v0 = shl i32 %u0, 1
+  %w0 = xor i32 %v0, %z
+  %z0 = sub i32 %w0, %p0
+  ret i32 %z0
+}
+
+define i32 @a2b_write_6v_oracle(i32 noundef %a, i32 noundef %b, i32 noundef %c, i32 noundef %d) noinline "lyra.vm.force" {
+entry:
+  %t0 = add i32 %a, %b
+  %t1 = and i32 %t0, %c
+  %t2 = add i32 %t1, %d
+  %t3 = lshr i32 %t2, 3
+  %t4 = sub i32 %t3, %a
+  %t5 = or i32 %t4, %b
+  %h1 = call i32 @a2b_write_6v_sub(i32 %t5, i32 %c, i32 %d)
+  %h2 = call i32 @a2b_write_6v_sub2(i32 %h1, i32 %a, i32 %b)
+  %s0 = and i32 %h2, 3
+  switch i32 %s0, label %c3 [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+  ]
+c0:
+  %a0 = add i32 %h2, %b
+  %a1 = lshr i32 %a0, 4
+  %a2 = add i32 %a1, %c
+  %a3 = and i32 %a2, 2147483647
+  %a4 = sub i32 %a3, %d
+  %a5 = or i32 %a4, %t0
+  br label %join
+c1:
+  %b0 = sub i32 %h2, %c
+  %b1 = lshr i32 %b0, 5
+  %b2 = add i32 %b1, %a
+  %b3 = and i32 %b2, 1073741823
+  %b4 = add i32 %b3, %d
+  %b5 = or i32 %b4, %t1
+  br label %join
+c2:
+  %d0 = add i32 %h2, %d
+  %d1 = lshr i32 %d0, 2
+  %d2 = sub i32 %d1, %b
+  %d3 = and i32 %d2, 536870911
+  %d4 = add i32 %d3, %c
+  %d5 = or i32 %d4, %t2
+  br label %join
+c3:
+  %e0 = sub i32 %h2, %a
+  %e1 = lshr i32 %e0, 6
+  %e2 = add i32 %e1, %b
+  %e3 = and i32 %e2, 268435455
+  %e4 = sub i32 %e3, %c
+  %e5 = or i32 %e4, %t3
+  br label %join
+join:
+  %j = phi i32 [ %a5, %c0 ], [ %b5, %c1 ], [ %d5, %c2 ], [ %e5, %c3 ]
+  %f0 = add i32 %j, %t4
+  %f1 = lshr i32 %f0, 1
+  %f2 = add i32 %f1, %d
+  %f3 = and i32 %f2, 134217727
+  %f4 = sub i32 %f3, %b
+  ret i32 %f4
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(42),
+            None,
+            VmConfig {
+                superinstructions: false,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: true,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            },
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.functions, 3);
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            ir_out.contains("@__lyra_vm_a2b_32(")
+                && ir_out.contains("vm.a2b.g.ord")
+                && ir_out.contains("vm.a2b.scrub"),
+            "expected zero-coexistence fence and ret scratch scrubber in @__lyra_vm_a2b_32"
+        );
+        assert!(
+            ir_out.contains("@__lyra_vm_write_32(") && ir_out.contains("vm.rd.scrub"),
+            "expected ret scratch scrubber in @__lyra_vm_write_32"
+        );
+        assert!(
+            ir_out.contains("vm.sperm.sm") && ir_out.contains("vm.aff.a.ld"),
+            "expected on-demand encrypted-stack key reload in threaded VM body"
+        );
+
+        let a2b_variants = ["", "_v1", "_v2", "_v3", "_v4", "_v5"]
+            .iter()
+            .filter(|sfx| ir_out.contains(&format!("@__lyra_vm_a2b_32{sfx}(")))
+            .count();
+        let write_variants = ["", "_v1", "_v2", "_v3", "_v4", "_v5"]
+            .iter()
+            .filter(|sfx| ir_out.contains(&format!("@__lyra_vm_write_32{sfx}(")))
+            .count();
+        assert!(
+            a2b_variants >= 3 && write_variants >= 3,
+            "expected multiple polymorphic A2B ({a2b_variants}) and write ({write_variants}) helper variants"
+        );
+
+        type OracleFn = unsafe extern "C" fn(i32, i32, i32, i32) -> i32;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<OracleFn>("a2b_write_6v_oracle") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<OracleFn>("a2b_write_6v_oracle") }.unwrap();
+        for &(a, b, c, d) in &[
+            (0, 0, 0, 0),
+            (1, 2, 3, 4),
+            (-12345, 67890, 0x1357_2468_u32 as i32, -999_999),
+            (i32::MAX, i32::MIN, 0x55aa_55aa_u32 as i32, 42),
+            (0x76c4_a3e9_u32 as i32, 0xb562_f837_u32 as i32, 17, 251),
+        ] {
+            assert_eq!(
+                unsafe { fo.call(a, b, c, d) },
+                unsafe { fp.call(a, b, c, d) },
+                "6-variant A2B/write + encrypted-reload mismatch on ({a},{b},{c},{d})"
+            );
+        }
+    }
 }
