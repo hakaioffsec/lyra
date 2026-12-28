@@ -3888,6 +3888,7 @@ struct Plan {
         // XOR table completely.
         Instruction *RootInst = Ld;
         CallInst *ArrBar = nullptr;
+        BinaryOperator *ArrMix = nullptr;
         uint64_t LegacyXorMask = 0;
         if (GV->hasMetadata("lyra.array_encode")) {
           if (!Ld->hasOneUse())
@@ -3896,13 +3897,33 @@ struct Plan {
           if (!Bar || Bar->getParent() != &BB || !Bar->hasOneUse() ||
               !lyraPureScalarBarrier(*Bar) || !HasOnlyBenignTableMD(Bar))
             continue;
-          auto *XorI = dyn_cast<BinaryOperator>(*Bar->user_begin());
+          Instruction *XorSrc = Bar;
+          auto *NextUser = dyn_cast<BinaryOperator>(*Bar->user_begin());
+          if (NextUser && NextUser->getParent() == &BB &&
+              NextUser->hasOneUse() && NextUser->hasMetadata("lyra.array_encode") &&
+              HasOnlyBenignTableMD(NextUser) &&
+              NextUser->getName().starts_with("decode.mix") &&
+              (NextUser->getOpcode() == Instruction::Add ||
+               NextUser->getOpcode() == Instruction::Sub ||
+               NextUser->getOpcode() == Instruction::Xor)) {
+            Value *ZOp = NextUser->getOperand(0) == Bar
+                             ? NextUser->getOperand(1)
+                             : NextUser->getOperand(0);
+            if (auto *ZI = dyn_cast<Instruction>(ZOp);
+                ZI && ZI->getName().starts_with("lyra.z") &&
+                ZI->hasMetadata("lyra.array_encode")) {
+              ArrMix = NextUser;
+              XorSrc = NextUser;
+              NextUser = dyn_cast<BinaryOperator>(*NextUser->user_begin());
+            }
+          }
+          auto *XorI = NextUser;
           if (!XorI || XorI->getParent() != &BB ||
               XorI->getOpcode() != Instruction::Xor ||
               XorI->getType() != ElemITy || !HasOnlyBenignTableMD(XorI))
             continue;
-          Value *Other =
-              XorI->getOperand(0) == Bar ? XorI->getOperand(1) : XorI->getOperand(0);
+          Value *Other = XorI->getOperand(0) == XorSrc ? XorI->getOperand(1)
+                                                       : XorI->getOperand(0);
           auto *MaskCI = dyn_cast<ConstantInt>(Other);
           if (!MaskCI)
             continue;
@@ -3959,6 +3980,10 @@ struct Plan {
           MaskedTableSkipped.insert(ArrBar);
           DagSkipped.insert(Ld);
           DagSkipped.insert(ArrBar);
+          if (ArrMix) {
+            MaskedTableSkipped.insert(ArrMix);
+            DagSkipped.insert(ArrMix);
+          }
         }
         DagSkipped.insert(RootInst);
       }
