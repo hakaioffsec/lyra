@@ -3798,9 +3798,28 @@ struct Plan {
     SmallPtrSet<const Value *, 32> StartupSet;
     lyra::startupRoots(*F.getParent(), "lyra.no_obfuscate", Roots);
     lyra::reachable(Roots, StartupSet);
+    const DataLayout &DL = F.getDataLayout();
+    const LLVMContext &Ctx = F.getContext();
+    unsigned TbaaID = Ctx.getMDKindID("tbaa");
+    unsigned AliasScopeID = Ctx.getMDKindID("alias.scope");
+    unsigned NoAliasID = Ctx.getMDKindID("noalias");
+    unsigned InvariantLoadID = Ctx.getMDKindID("invariant.load");
+    unsigned ArrayEncID = Ctx.getMDKindID("lyra.array_encode");
+    auto HasOnlyBenignTableMD = [&](const Instruction *Inst) -> bool {
+      SmallVector<std::pair<unsigned, MDNode *>, 4> MD;
+      Inst->getAllMetadataOtherThanDebugLoc(MD);
+      for (const auto &Entry : MD) {
+        if (Entry.first != TbaaID && Entry.first != AliasScopeID &&
+            Entry.first != NoAliasID && Entry.first != InvariantLoadID &&
+            Entry.first != ArrayEncID)
+          return false;
+      }
+      return true;
+    };
+
     DenseMap<GlobalVariable *, unsigned> TableMap;
     constexpr unsigned MaxTablesPerFn = 4;
-    constexpr unsigned MaxSitesPerFn = 16;
+    constexpr unsigned MaxSitesPerFn = 32;
 
     for (BasicBlock &BB : F) {
       if (isMsvcNonEntry(BB))
@@ -3809,7 +3828,7 @@ struct Plan {
         if (MaskedTableRoots.size() >= MaxSitesPerFn)
           return;
         auto *Ld = dyn_cast<LoadInst>(&I);
-        if (!Ld || !Ld->isSimple() || Ld->hasMetadataOtherThanDebugLoc())
+        if (!Ld || !Ld->isSimple() || !HasOnlyBenignTableMD(Ld))
           continue;
         auto *ElemITy = dyn_cast<IntegerType>(Ld->getType());
         if (!ElemITy)
@@ -3817,15 +3836,16 @@ struct Plan {
         unsigned EW = ElemITy->getBitWidth();
         if (EW != 8 && EW != 16 && EW != 32 && EW != 64)
           continue;
+        unsigned ElemBytes = EW / 8;
         auto *Gep = dyn_cast<GetElementPtrInst>(Ld->getPointerOperand());
         if (!Gep || !Gep->hasOneUse() || Gep->getParent() != &BB ||
-            Gep->hasMetadataOtherThanDebugLoc() || Gep->getNumIndices() != 2)
+            !HasOnlyBenignTableMD(Gep))
           continue;
         auto *GV = dyn_cast<GlobalVariable>(Gep->getPointerOperand());
         if (!GV || !GV->hasLocalLinkage() || !GV->isConstant() ||
             !GV->hasInitializer() || GV->isThreadLocal() || GV->hasComdat() ||
             GV->hasSection() || GV->getAddressSpace() != 0 ||
-            GV->hasMetadata("lyra.array_encode") || StartupSet.contains(GV))
+            StartupSet.contains(GV))
           continue;
         auto *CDA = dyn_cast<ConstantDataArray>(GV->getInitializer());
         if (!CDA || CDA->getElementType() != ElemITy)
@@ -3833,17 +3853,92 @@ struct Plan {
         unsigned NumElems = CDA->getNumElements();
         if (NumElems < 2 || NumElems > 256)
           continue;
-        if (Gep->getSourceElementType() != CDA->getType())
+
+        // Accept both canonical 2-index `[N x iW]` GEPs (`0, %idx`) and
+        // Clang opaque-pointer 1-index `[ElemBytes x i8]` / `iW` GEPs (`%idx`)
+        // whose source element stride matches `ElemBytes` exactly.
+        Value *IdxV = nullptr;
+        if (Gep->getNumIndices() == 2) {
+          if (Gep->getSourceElementType() != CDA->getType())
+            continue;
+          auto *Idx0 = dyn_cast<ConstantInt>(Gep->getOperand(1));
+          if (!Idx0 || !Idx0->isZero())
+            continue;
+          IdxV = Gep->getOperand(2);
+        } else if (Gep->getNumIndices() == 1) {
+          TypeSize SrcSize = DL.getTypeAllocSize(Gep->getSourceElementType());
+          if (SrcSize.isScalable() || SrcSize.getFixedValue() != ElemBytes)
+            continue;
+          IdxV = Gep->getOperand(1);
+        } else {
           continue;
-        auto *Idx0 = dyn_cast<ConstantInt>(Gep->getOperand(1));
-        if (!Idx0 || !Idx0->isZero())
-          continue;
-        Value *IdxV = Gep->getOperand(2);
+        }
         auto *IdxITy = dyn_cast<IntegerType>(IdxV->getType());
         if (!IdxITy || !safeType(IdxITy))
           continue;
         if (isa<UndefValue, PoisonValue>(IdxV))
           continue;
+
+        // When `array-encode` previously fell back to a legacy single-byte-XOR
+        // scalar mask (`load -> barrier -> xor ConstMask`) on a table read
+        // inside a VM-eligible function, upgrade the whole chain into
+        // `VLoadMaskedTable` (per-row nonlinear quadratic Feistel + Fisher-Yates
+        // row permutation + 2-share masked decode), recovering the exact
+        // plaintext entries at compile time and eliminating the repeating-byte
+        // XOR table completely.
+        Instruction *RootInst = Ld;
+        CallInst *ArrBar = nullptr;
+        BinaryOperator *ArrMix = nullptr;
+        uint64_t LegacyXorMask = 0;
+        if (GV->hasMetadata("lyra.array_encode")) {
+          if (!Ld->hasOneUse())
+            continue;
+          auto *Bar = dyn_cast<CallInst>(*Ld->user_begin());
+          if (!Bar || Bar->getParent() != &BB || !Bar->hasOneUse() ||
+              !lyraPureScalarBarrier(*Bar) || !HasOnlyBenignTableMD(Bar))
+            continue;
+          Instruction *XorSrc = Bar;
+          auto *NextUser = dyn_cast<BinaryOperator>(*Bar->user_begin());
+          if (NextUser && NextUser->getParent() == &BB &&
+              NextUser->hasOneUse() && NextUser->hasMetadata("lyra.array_encode") &&
+              HasOnlyBenignTableMD(NextUser) &&
+              (NextUser->getOpcode() == Instruction::Add ||
+               NextUser->getOpcode() == Instruction::Sub ||
+               NextUser->getOpcode() == Instruction::Xor)) {
+            Value *ZOp = NextUser->getOperand(0) == Bar
+                             ? NextUser->getOperand(1)
+                             : NextUser->getOperand(0);
+            auto *FollowXor = dyn_cast<BinaryOperator>(*NextUser->user_begin());
+            if (isa<Instruction>(ZOp) && FollowXor &&
+                FollowXor->getParent() == &BB &&
+                FollowXor->getOpcode() == Instruction::Xor &&
+                FollowXor->getType() == ElemITy &&
+                FollowXor->hasMetadata("lyra.array_encode") &&
+                HasOnlyBenignTableMD(FollowXor)) {
+              Value *FOther = FollowXor->getOperand(0) == NextUser
+                                  ? FollowXor->getOperand(1)
+                                  : FollowXor->getOperand(0);
+              if (isa<ConstantInt>(FOther)) {
+                ArrMix = NextUser;
+                XorSrc = NextUser;
+                NextUser = FollowXor;
+              }
+            }
+          }
+          auto *XorI = NextUser;
+          if (!XorI || XorI->getParent() != &BB ||
+              XorI->getOpcode() != Instruction::Xor ||
+              XorI->getType() != ElemITy || !HasOnlyBenignTableMD(XorI))
+            continue;
+          Value *Other = XorI->getOperand(0) == XorSrc ? XorI->getOperand(1)
+                                                       : XorI->getOperand(0);
+          auto *MaskCI = dyn_cast<ConstantInt>(Other);
+          if (!MaskCI)
+            continue;
+          LegacyXorMask = MaskCI->getZExtValue();
+          ArrBar = Bar;
+          RootInst = XorI;
+        }
 
         unsigned TableId = 0;
         auto It = TableMap.find(GV);
@@ -3857,8 +3952,10 @@ struct Plan {
           Desc.OrigGV = GV;
           Desc.ElemTy = ElemITy;
           Desc.PlainEntries.reserve(NumElems);
+          uint64_t EMask = EW >= 64 ? ~uint64_t{0} : ((uint64_t{1} << EW) - 1u);
           for (unsigned K = 0; K != NumElems; ++K)
-            Desc.PlainEntries.push_back(CDA->getElementAsInteger(K));
+            Desc.PlainEntries.push_back(
+                (CDA->getElementAsInteger(K) ^ LegacyXorMask) & EMask);
           MaskedTables.push_back(std::move(Desc));
           TableMap[GV] = TableId;
         }
@@ -3883,10 +3980,20 @@ struct Plan {
           NewH.InHotLoop = HotLoopBlocks.contains(&BB);
           Handlers.push_back(NewH);
         }
-        MaskedTableRoots[Ld] = {Gep, IdxV, TableId, HIdx};
+        MaskedTableRoots[RootInst] = {Gep, IdxV, TableId, HIdx};
         MaskedTableSkipped.insert(Gep);
         DagSkipped.insert(Gep);
-        DagSkipped.insert(Ld);
+        if (ArrBar) {
+          MaskedTableSkipped.insert(Ld);
+          MaskedTableSkipped.insert(ArrBar);
+          DagSkipped.insert(Ld);
+          DagSkipped.insert(ArrBar);
+          if (ArrMix) {
+            MaskedTableSkipped.insert(ArrMix);
+            DagSkipped.insert(ArrMix);
+          }
+        }
+        DagSkipped.insert(RootInst);
       }
     }
   }
@@ -13954,6 +14061,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         MaskBarrier(B.CreateNot(UnmaskShare(RhsMV), "vm.dchk.nr"), "vm.dchk.nrb");
     return B.CreateICmp(ICmpInst::getSwappedPredicate(Pred), NL, NR, Tag);
   };
+  auto EmitZeroCostOrderFence = [&](Value *KeepVal, Value *DepVal,
+                                    const char *Name) -> Value * {
+    if (!CanBarrier || !KeepVal || !DepVal)
+      return KeepVal;
+    auto *FT = FunctionType::get(KeepVal->getType(),
+                                 {KeepVal->getType(), DepVal->getType()}, false);
+    InlineAsm *OrdIA = InlineAsm::get(FT, "", "=r,0,r", false);
+    CallInst *CI = B.CreateCall(OrdIA, {KeepVal, DepVal}, Name);
+    CI->setDoesNotThrow();
+    CI->setDoesNotAccessMemory();
+    CI->addFnAttr(Attribute::WillReturn);
+    return CI;
+  };
+  const uint64_t PairBlindGrowthCeiling =
+      P.IsSharedEngine ? UINT64_C(46000) : UINT64_C(14800);
+  unsigned DynMulBlindSites = 0;
+  auto EmitDynamicOddInv = [&](Value *OddS, unsigned W,
+                               const char *Pfx) -> Value * {
+    Type *Ty = OddS->getType();
+    Value *Two = ConstantInt::get(Ty, 2);
+    Value *Inv = OddS;
+    unsigned Steps = W <= 8 ? 2u : (W <= 16 ? 3u : (W <= 32 ? 4u : 5u));
+    for (unsigned Step = 0; Step != Steps; ++Step) {
+      Value *Prod = B.CreateMul(OddS, Inv, std::string(Pfx) + ".p");
+      Value *Diff = B.CreateSub(Two, Prod, std::string(Pfx) + ".d");
+      Inv = B.CreateMul(Inv, Diff, std::string(Pfx) + ".i");
+    }
+    return Inv;
+  };
   auto EmitMaskedInst =
       [&](Instruction *Inst, ArrayRef<MaskedVal> Ops, bool Diversify,
           bool CubicICmp, Value *&MaskState, uint64_t &DivSeedRef,
@@ -13964,7 +14100,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           const DarkProof *CondDark = nullptr,
           const ICmpInst *CondCmpInst = nullptr,
           ArrayRef<MaskedVal> CondCmpArgs = {},
-          Value **OutFlipCorrupt64 = nullptr) -> MaskedVal {
+          Value **OutFlipCorrupt64 = nullptr,
+          bool PairBlinded = false) -> MaskedVal {
     Type *DstTy = Inst->getType();
     unsigned Opc = Inst->getOpcode();
     switch (Opc) {
@@ -14066,13 +14203,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return {U, W, true};
     }
     case Instruction::Mul: {
-      // Cross-share regrouping: U = (X.A*Y.A + X.B*Y.B) + R,
-      // W = (X.A*Y.B + X.B*Y.A) - R. Zero extra multiplications, and neither
-      // share contains a common factor (`X.A*(Y.A+Y.B)`), preventing VTIL +
-      // `opt -O3` from factoring out `Y.A + Y.B == C` and exposing secret
-      // multiplicative constants.
+      // Dynamic odd multiplicative re-blinding + cross-share regrouping:
+      // draw a live odd `S` (`S * S_inv == 1 mod 2^W`), scale `X' = S * X` and
+      // `Y' = S_inv * Y` across a zero-instruction `=r,0,r` scheduling fence so
+      // neither operand exists as a plaintext pair `(A + B)` when the 4
+      // cross-share multiplies execute, and `(S*L)*(S_inv*R) == L*R mod 2^W`.
       MaskedVal X = ToAdd(Ops[0], MaskState);
       MaskedVal Y = ToAdd(Ops[1], MaskState);
+      unsigned MW = cast<IntegerType>(DstTy)->getBitWidth();
+      if (!PairBlinded && UseRegMask && CanBarrier &&
+          (UseThreadedDispatch || P.IsSharedEngine) &&
+          (MW == 8 || MW == 16 || MW == 32 || MW == 64) &&
+          DynMulBlindSites < (P.IsSharedEngine ? 12u : 4u) &&
+          T.getInstructionCount() < PairBlindGrowthCeiling) {
+        ++DynMulBlindSites;
+        Value *OddS = MaskBarrier(
+            B.CreateOr(NextDynMask(MaskState, DstTy),
+                       ConstantInt::get(DstTy, 1), "vm.ms.s"),
+            "vm.ms.sb");
+        Value *OddInv = EmitDynamicOddInv(OddS, MW, "vm.ms.inv");
+        Value *SXA = MaskBarrier(B.CreateMul(X.A, OddS, "vm.ms.xa"), "vm.ms.xab");
+        Value *SXB = MaskBarrier(B.CreateMul(X.B, OddS, "vm.ms.xb"), "vm.ms.xbb");
+        Value *InvOrd = EmitZeroCostOrderFence(OddInv, SXB, "vm.ms.ord");
+        Value *SYA =
+            MaskBarrier(B.CreateMul(Y.A, InvOrd, "vm.ms.ya"), "vm.ms.yab");
+        Value *SYB =
+            MaskBarrier(B.CreateMul(Y.B, InvOrd, "vm.ms.yb"), "vm.ms.ybb");
+        X = {SXA, SXB, true};
+        Y = {SYA, SYB, true};
+      }
       Value *R = NextDynMask(MaskState, DstTy);
       Value *U = B.CreateAdd(
           B.CreateAdd(B.CreateMul(X.A, Y.A, "vm.mmul.uu"),
@@ -17107,13 +17266,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       uint64_t RowNonce = nextRandom(TSeed) | UINT64_C(1);
       uint64_t OutMul = nextRandom(TSeed) | UINT64_C(1);
       uint64_t OutSalt = nextRandom(TSeed) | UINT64_C(1);
+      unsigned RowShift = 9u + static_cast<unsigned>(nextRandom(TSeed) % 15u);
 
       // Build permuted, per-row nonlinear index-coupled encrypted `.rodata` table.
       SmallVector<uint64_t, 64> EncRows(P2, 0u);
       SmallVector<bool, 64> Filled(P2, false);
       auto HostRowKey = [&](uint32_t PR) -> uint64_t {
         uint64_t X = (uint64_t{PR} * KeyMul) ^ KeySalt;
-        uint64_t TVal = (X * (2u * X + 1u)) ^ (X >> 13u);
+        uint64_t TVal = (X * (2u * X + 1u)) ^ (X >> RowShift);
         return (TVal ^ RowNonce) & EMask;
       };
       for (uint32_t K = 0; K != OrigLen; ++K) {
@@ -17172,8 +17332,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *XV = B.CreateXor(B.CreateMul(PR64, KMulV, "vm.mt.x0"), KSaltV, "vm.mt.x1");
       Value *TwoX1 = B.CreateAdd(B.CreateShl(XV, ConstantInt::get(I64, 1)),
                                  ConstantInt::get(I64, 1), "vm.mt.2x1");
-      Value *TVal = B.CreateXor(B.CreateMul(XV, TwoX1, "vm.mt.t0"),
-                                B.CreateLShr(XV, ConstantInt::get(I64, 13)), "vm.mt.t1");
+      Value *TVal =
+          B.CreateXor(B.CreateMul(XV, TwoX1, "vm.mt.t0"),
+                      B.CreateLShr(XV, ConstantInt::get(I64, RowShift)), "vm.mt.t1");
       Value *RowKey64 = B.CreateXor(TVal, RNonceV, "vm.mt.rk64");
       Value *RowKey = TruncOrSame(RowKey64, ElemITy, "vm.mt.rk");
 
@@ -17579,11 +17740,85 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (CanEmitMaskedOperation(H.Source)) {
         Value *MaskState = InitDynMaskState();
         SmallVector<MaskedVal, 4> OpArgs;
-        for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
-          if (!fixedOperand(*H.Source, O)) {
-            auto [VO, BO] =
-                ReadAffField(H.Source->getOperand(O)->getType(), 2 + O);
-            OpArgs.push_back({VO, BO, false});
+        unsigned BinOpc = H.Source->getOpcode();
+        bool PairBlinded = false;
+        auto *DstITy = dyn_cast<IntegerType>(H.Source->getType());
+        unsigned BinW = DstITy ? DstITy->getBitWidth() : 0u;
+        bool CanPairBlind =
+            UseRegMask && CanBarrier &&
+            (UseThreadedDispatch || P.IsSharedEngine) &&
+            T.getInstructionCount() < PairBlindGrowthCeiling &&
+            H.Source->getNumOperands() == 2 &&
+            !fixedOperand(*H.Source, 0) && !fixedOperand(*H.Source, 1) &&
+            DstITy && (BinW == 8 || BinW == 16 || BinW == 32 || BinW == 64) &&
+            H.Source->getOperand(0)->getType() == DstITy &&
+            H.Source->getOperand(1)->getType() == DstITy &&
+            (BinOpc == Instruction::Xor || BinOpc == Instruction::Add ||
+             BinOpc == Instruction::Sub || BinOpc == Instruction::Mul);
+        if (CanPairBlind) {
+          // Cross-blind Op0 BEFORE Op1 is read so no single PC ever holds
+          // both operands in recoverable `(ShareA ^ ShareB)` / `(U + W)` form:
+          //   Xor: (L ^ M) ^ (R ^ M) == L ^ R
+          //   Add: (L + M) + (R - M) == L + R
+          //   Sub: (L + M) - (R + M) == L - R
+          //   Mul: (S * L) * (S^-1 * R) == L * R  (odd live S mod 2^W)
+          auto [V0, B0] = ReadAffField(DstITy, 2);
+          if (BinOpc == Instruction::Xor) {
+            Value *PairM =
+                MaskBarrier(NextDynMask(MaskState, DstITy), "vm.xop.pm");
+            Value *V0p =
+                MaskBarrier(B.CreateXor(V0, PairM, "vm.xop.l0"), "vm.xop.l0b");
+            Value *PairOrd = EmitZeroCostOrderFence(PairM, V0p, "vm.xop.ord");
+            auto [V1, B1] = ReadAffField(DstITy, 3);
+            Value *V1p = MaskBarrier(B.CreateXor(V1, PairOrd, "vm.xop.r0"),
+                                     "vm.xop.r0b");
+            OpArgs.push_back({V0p, B0, false});
+            OpArgs.push_back({V1p, B1, false});
+          } else if (BinOpc == Instruction::Add || BinOpc == Instruction::Sub) {
+            MaskedVal X0 = ToAdd({V0, B0, false}, MaskState);
+            Value *PairM =
+                MaskBarrier(NextDynMask(MaskState, DstITy), "vm.aop.pm");
+            Value *X0A = MaskBarrier(B.CreateAdd(X0.A, PairM, "vm.aop.l0"),
+                                     "vm.aop.l0b");
+            Value *PairOrd = EmitZeroCostOrderFence(PairM, X0A, "vm.aop.ord");
+            auto [V1, B1] = ReadAffField(DstITy, 3);
+            MaskedVal Y0 = ToAdd({V1, B1, false}, MaskState);
+            Value *Y0A = MaskBarrier(
+                BinOpc == Instruction::Add
+                    ? B.CreateSub(Y0.A, PairOrd, "vm.aop.r0")
+                    : B.CreateAdd(Y0.A, PairOrd, "vm.aop.r0"),
+                "vm.aop.r0b");
+            OpArgs.push_back({X0A, X0.B, true});
+            OpArgs.push_back({Y0A, Y0.B, true});
+          } else {
+            MaskedVal X0 = ToAdd({V0, B0, false}, MaskState);
+            Value *OddS = MaskBarrier(
+                B.CreateOr(NextDynMask(MaskState, DstITy),
+                           ConstantInt::get(DstITy, 1), "vm.mop.s"),
+                "vm.mop.sb");
+            Value *OddInv = EmitDynamicOddInv(OddS, BinW, "vm.mop.inv");
+            Value *SXA =
+                MaskBarrier(B.CreateMul(X0.A, OddS, "vm.mop.l0"), "vm.mop.l0b");
+            Value *SXB =
+                MaskBarrier(B.CreateMul(X0.B, OddS, "vm.mop.l1"), "vm.mop.l1b");
+            Value *InvOrd = EmitZeroCostOrderFence(OddInv, SXB, "vm.mop.ord");
+            auto [V1, B1] = ReadAffField(DstITy, 3);
+            MaskedVal Y0 = ToAdd({V1, B1, false}, MaskState);
+            Value *SYA = MaskBarrier(B.CreateMul(Y0.A, InvOrd, "vm.mop.r0"),
+                                     "vm.mop.r0b");
+            Value *SYB = MaskBarrier(B.CreateMul(Y0.B, InvOrd, "vm.mop.r1"),
+                                     "vm.mop.r1b");
+            OpArgs.push_back({SXA, SXB, true});
+            OpArgs.push_back({SYA, SYB, true});
+          }
+          PairBlinded = true;
+        } else {
+          for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
+            if (!fixedOperand(*H.Source, O)) {
+              auto [VO, BO] =
+                  ReadAffField(H.Source->getOperand(O)->getType(), 2 + O);
+              OpArgs.push_back({VO, BO, false});
+            }
           }
         }
         const std::array<int64_t, 16> *Avoid =
@@ -17592,7 +17827,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 : nullptr;
         MaskedVal Res = EmitMaskedInst(
             H.Source, OpArgs, H.DiversifyFirst, false, MaskState, DivSeed,
-            Avoid, H.DiversifyFirst ? &HandlerCoeffs[HIdx] : nullptr);
+            Avoid, H.DiversifyFirst ? &HandlerCoeffs[HIdx] : nullptr,
+            /*CheckIntegrity=*/false, /*SharedTagDelta32=*/nullptr,
+            /*CompactLoop=*/false, /*OutDark=*/nullptr, /*CondDark=*/nullptr,
+            /*CondCmpInst=*/nullptr, /*CondCmpArgs=*/{},
+            /*OutFlipCorrupt64=*/nullptr, PairBlinded);
         if (H.DiversifyFirst)
           HasCoeffs[HIdx] = true;
         unsigned Opc = H.Source->getOpcode();
@@ -21954,6 +22193,17 @@ static int32_t lyra_virtualize_function_impl(
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
   C.ExtraGlobals.clear();
+  // Erase any local constant lookup table superseded completely by
+  // `Kind::VLoadMaskedTable` so no legacy plaintext or repeating-byte-XOR
+  // copy lingers in `.rodata`/`.rdata`.
+  for (const MaskedTableDesc &Desc : P.MaskedTables) {
+    if (Desc.OrigGV && Desc.OrigGV->hasLocalLinkage() &&
+        Desc.OrigGV->isConstant()) {
+      Desc.OrigGV->removeDeadConstantUsers();
+      if (Desc.OrigGV->use_empty())
+        Desc.OrigGV->eraseFromParent();
+    }
+  }
   if (verifyFunction(*F, &errs()))
     return -1;
   F->removeFnAttr(Attribute::AlwaysInline);
@@ -22926,10 +23176,38 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   const uint64_t OutTagSalt = NextRng() | 1u;
 
   SmallVector<uint64_t, 6> StubArgMul(6), StubArgSalt(6);
+  SmallVector<uint64_t, 6> IoMulA(6), IoInvMulA(6), IoAddA(6);
+  SmallVector<uint64_t, 6> IoMulB(6), IoInvMulB(6), IoAddB(6), IoSaltMul(6);
   for (unsigned P = 0; P != 6; ++P) {
     StubArgMul[P] = NextRng() | 1u;
     StubArgSalt[P] = NextRng() | 1u;
+    IoMulA[P] = genNonTrivialOdd64(Rng);
+    IoInvMulA[P] = modInvOddBits(IoMulA[P], 64);
+    IoAddA[P] = NextRng() | 1u;
+    IoMulB[P] = genNonTrivialOdd64(Rng);
+    IoInvMulB[P] = modInvOddBits(IoMulB[P], 64);
+    IoAddB[P] = NextRng() | 1u;
+    IoSaltMul[P] = genNonTrivialOdd64(Rng);
   }
+  const uint64_t IoRetMulA = genNonTrivialOdd64(Rng);
+  const uint64_t IoRetInvMulA = modInvOddBits(IoRetMulA, 64);
+  const uint64_t IoRetAddA = NextRng() | 1u;
+  const uint64_t IoRetMulB = genNonTrivialOdd64(Rng);
+  const uint64_t IoRetInvMulB = modInvOddBits(IoRetMulB, 64);
+  const uint64_t IoRetAddB = NextRng() | 1u;
+  const uint64_t IoRetSaltMul = genNonTrivialOdd64(Rng);
+
+  // Permute all 14 scalar IoFrame slots `{0..11, 18, 19}` (pointer slots stay
+  // at `12..17`) so neither a fixed `+48` input stride nor fixed slots `18/19`
+  // return pair exist across engine boundaries.
+  std::array<uint32_t, 14> IoScalarSlot = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19};
+  for (unsigned K = 13; K != 0; --K) {
+    unsigned J = static_cast<unsigned>(NextRng() % (K + 1));
+    std::swap(IoScalarSlot[K], IoScalarSlot[J]);
+  }
+  if (IoScalarSlot[6] == IoScalarSlot[0] + 6)
+    std::swap(IoScalarSlot[6], IoScalarSlot[12]);
 
   // Create engine entry, invalid exit, and shared VRet dispatcher blocks.
   BasicBlock *EngEntry = BasicBlock::Create(C, "veng.entry", Engine);
@@ -22985,15 +23263,18 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     Value *LS = IB.CreateLoad(I64, VsLiveSalt, "vi.ls");
     Value *CorA = IB.CreateXor(LS, ConstantInt::get(I64, NextRng() | 1u));
     Value *CorB = IB.CreateMul(SaltArg, ConstantInt::get(I64, NextRng() | 1u));
-    IB.CreateStore(CorA, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                              {IB.getInt32(0), IB.getInt32(18)}));
-    IB.CreateStore(CorB, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                              {IB.getInt32(0), IB.getInt32(19)}));
+    IB.CreateStore(
+        CorA, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                   {IB.getInt32(0), IB.getInt32(IoScalarSlot[12])}));
+    IB.CreateStore(
+        CorB, IB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                                   {IB.getInt32(0), IB.getInt32(IoScalarSlot[13])}));
     IB.CreateRet(IB.CreateXor(CorA, CorB, "vi.tag"));
   }
 
-  // Top-level return exit: re-masks `(VsRetA, VsRetB)` against `SaltArg` so
-  // return values stay in 2-share `(A, B)` masked form across the engine exit.
+  // Top-level return exit: re-masks `(VsRetA, VsRetB)` against `SaltArg` and
+  // affine-keys both halves into permuted scalar slots `IoScalarSlot[12..13]`
+  // so no pair of IoFrame words XORs to the return value.
   {
     IRBuilder<> XB(EngTopExit);
     Value *RA = XB.CreateLoad(I64, VsRetA, "vx.ra");
@@ -23004,13 +23285,26 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
         ConstantInt::get(I64, OutMaskSalt), "vx.om");
     Value *RA2 = XB.CreateXor(RA, OutM, "vx.ra2");
     Value *RB2 = XB.CreateXor(RB, OutM, "vx.rb2");
-    // Store pointer return at slot 17 (native ptr) and masked scalar at 18/19.
+    Value *RetEncA = XB.CreateAdd(
+        XB.CreateMul(RA2, ConstantInt::get(I64, IoRetMulA), "vx.ea0"),
+        ConstantInt::get(I64, IoRetAddA), "vx.ea");
+    Value *RetBKey = XB.CreateAdd(
+        XB.CreateMul(SaltArg, ConstantInt::get(I64, IoRetSaltMul), "vx.bk0"),
+        ConstantInt::get(I64, IoRetAddB), "vx.bk");
+    Value *RetEncB = XB.CreateXor(
+        XB.CreateMul(RB2, ConstantInt::get(I64, IoRetMulB), "vx.eb0"),
+        RetBKey, "vx.eb");
+    // Store pointer return at slot 17 (native ptr) and keyed scalar at permuted slots.
     XB.CreateStore(RP, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
                                             {XB.getInt32(0), XB.getInt32(17)}));
-    XB.CreateStore(RA2, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                             {XB.getInt32(0), XB.getInt32(18)}));
-    XB.CreateStore(RB2, XB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                             {XB.getInt32(0), XB.getInt32(19)}));
+    XB.CreateStore(
+        RetEncA,
+        XB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                             {XB.getInt32(0), XB.getInt32(IoScalarSlot[12])}));
+    XB.CreateStore(
+        RetEncB,
+        XB.CreateInBoundsGEP(IoFrameTy, IoArg,
+                             {XB.getInt32(0), XB.getInt32(IoScalarSlot[13])}));
     Value *OutTag = XB.CreateXor(
         XB.CreateMul(SaltArg, ConstantInt::get(I64, OutTagMul)),
         ConstantInt::get(I64, OutTagSalt), "vx.tag");
@@ -23048,12 +23342,26 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
                                        {UB.getInt32(0), UB.getInt32(0),
                                         UB.getInt32(P)}));
         } else {
-          Value *Av = UB.CreateLoad(
-              I64, UB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                        {UB.getInt32(0), UB.getInt32(P)}));
-          Value *Bv = UB.CreateLoad(
-              I64, UB.CreateInBoundsGEP(IoFrameTy, IoArg,
-                                        {UB.getInt32(0), UB.getInt32(6 + P)}));
+          Value *EncAv = UB.CreateLoad(
+              I64, UB.CreateInBoundsGEP(
+                       IoFrameTy, IoArg,
+                       {UB.getInt32(0), UB.getInt32(IoScalarSlot[P])}),
+              "vu.ea");
+          Value *EncBv = UB.CreateLoad(
+              I64, UB.CreateInBoundsGEP(
+                       IoFrameTy, IoArg,
+                       {UB.getInt32(0), UB.getInt32(IoScalarSlot[6 + P])}),
+              "vu.eb");
+          Value *Av = UB.CreateMul(
+              UB.CreateSub(EncAv, ConstantInt::get(I64, IoAddA[P]), "vu.da0"),
+              ConstantInt::get(I64, IoInvMulA[P]), "vu.da");
+          Value *BKey = UB.CreateAdd(
+              UB.CreateMul(SaltArg, ConstantInt::get(I64, IoSaltMul[P]),
+                           "vu.bk0"),
+              ConstantInt::get(I64, IoAddB[P]), "vu.bk");
+          Value *Bv = UB.CreateMul(
+              UB.CreateXor(EncBv, BKey, "vu.db0"),
+              ConstantInt::get(I64, IoInvMulB[P]), "vu.db");
           UB.CreateStore(
               Av, UB.CreateInBoundsGEP(VsArgA->getAllocatedType(), VsArgA,
                                        {UB.getInt32(0), UB.getInt32(0),
@@ -23479,11 +23787,23 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   //    have zero remaining live uses before erasing them (preventing Use-list
   //    UAF when callers appear later in `Cluster`), THEN erase internal callees
   //    and emit thin masked entry stubs for externally reachable entries.
+  SmallPtrSet<GlobalVariable *, 8> ClusterTableGVs;
   for (Function *F : Cluster) {
+    for (BasicBlock &BB : *F)
+      for (Instruction &Inst : BB)
+        for (Value *Op : Inst.operands())
+          if (auto *GV = dyn_cast<GlobalVariable>(Op->stripPointerCasts()))
+            if (GV->hasLocalLinkage() && GV->isConstant())
+              ClusterTableGVs.insert(GV);
     for (BasicBlock &BB : *F)
       BB.dropAllReferences();
     while (!F->empty())
       F->begin()->eraseFromParent();
+  }
+  for (GlobalVariable *GV : ClusterTableGVs) {
+    GV->removeDeadConstantUsers();
+    if (GV->use_empty())
+      GV->eraseFromParent();
   }
   // Emit a single non-tail return-address barrier trampoline (`__rt_hop_*`) so
   // every thin entry stub enters `Engine` from ONE identical return address
@@ -23560,12 +23880,26 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
             SB.CreateMul(StubSalt, ConstantInt::get(I64, StubArgMul[P])),
             ConstantInt::get(I64, StubArgSalt[P]), "vs.pm");
         Value *ShareA = SB.CreateXor(W64, Mask, "vs.pa");
+        Value *EncA = SB.CreateAdd(
+            SB.CreateMul(ShareA, ConstantInt::get(I64, IoMulA[P]), "vs.ea0"),
+            ConstantInt::get(I64, IoAddA[P]), "vs.ea");
+        Value *BKey = SB.CreateAdd(
+            SB.CreateMul(StubSalt, ConstantInt::get(I64, IoSaltMul[P]),
+                         "vs.bk0"),
+            ConstantInt::get(I64, IoAddB[P]), "vs.bk");
+        Value *EncB = SB.CreateXor(
+            SB.CreateMul(Mask, ConstantInt::get(I64, IoMulB[P]), "vs.eb0"),
+            BKey, "vs.eb");
         SB.CreateStore(
-            ShareA, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
-                                         {SB.getInt32(0), SB.getInt32(P)}));
+            EncA,
+            SB.CreateInBoundsGEP(
+                IoFrameTy, IoFrame,
+                {SB.getInt32(0), SB.getInt32(IoScalarSlot[P])}));
         SB.CreateStore(
-            Mask, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
-                                       {SB.getInt32(0), SB.getInt32(6 + P)}));
+            EncB,
+            SB.CreateInBoundsGEP(
+                IoFrameTy, IoFrame,
+                {SB.getInt32(0), SB.getInt32(IoScalarSlot[6 + P])}));
       }
     }
 
@@ -23591,14 +23925,27 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
           "vs.rp");
       SB.CreateRet(RP);
     } else {
-      Value *RA = SB.CreateLoad(
-          I64, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
-                                    {SB.getInt32(0), SB.getInt32(18)}),
-          "vs.ra");
-      Value *RB = SB.CreateLoad(
-          I64, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
-                                    {SB.getInt32(0), SB.getInt32(19)}),
-          "vs.rb");
+      Value *EncRA = SB.CreateLoad(
+          I64,
+          SB.CreateInBoundsGEP(
+              IoFrameTy, IoFrame,
+              {SB.getInt32(0), SB.getInt32(IoScalarSlot[12])}),
+          "vs.era");
+      Value *EncRB = SB.CreateLoad(
+          I64,
+          SB.CreateInBoundsGEP(
+              IoFrameTy, IoFrame,
+              {SB.getInt32(0), SB.getInt32(IoScalarSlot[13])}),
+          "vs.erb");
+      Value *RA = SB.CreateMul(
+          SB.CreateSub(EncRA, ConstantInt::get(I64, IoRetAddA), "vs.ra0"),
+          ConstantInt::get(I64, IoRetInvMulA), "vs.ra");
+      Value *RBKey = SB.CreateAdd(
+          SB.CreateMul(StubSalt, ConstantInt::get(I64, IoRetSaltMul), "vs.rbk0"),
+          ConstantInt::get(I64, IoRetAddB), "vs.rbk");
+      Value *RB = SB.CreateMul(
+          SB.CreateXor(EncRB, RBKey, "vs.rb0"),
+          ConstantInt::get(I64, IoRetInvMulB), "vs.rb");
       Value *ExpTag = SB.CreateXor(
           SB.CreateXor(
               SB.CreateMul(StubSalt, ConstantInt::get(I64, OutTagMul)),

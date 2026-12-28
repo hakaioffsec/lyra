@@ -19907,4 +19907,148 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn permuted_ioframe_cross_blinded_mul_ops_and_clang_one_index_tbaa_array_upgrade_execute_exactly(
+    ) {
+        type OracleFn = unsafe extern "C" fn(u32, u32, u32) -> u32;
+        let ir = r#"
+@LEGACY_LUT = internal unnamed_addr constant [16 x i32] [
+  i32 -1707254159, i32 797229497, i32 -417635283, i32 1285425747,
+  i32 -1251805129, i32 491235781, i32 -2082073989, i32 1621708175,
+  i32 -730057195, i32 998369703, i32 -249197493, i32 1992598505,
+  i32 240745315, i32 -1460460335, i32 1387696359, i32 -921811037
+], align 16
+
+define i32 @lut_mix_entry(i32 %x, i32 %y, i32 %z) noinline {
+entry:
+  %a0 = xor i32 %x, 1992598505
+  %b0 = add i32 %y, 1285425747
+  %c0 = mul i32 %z, 1547338215
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %a = phi i32 [ %a0, %entry ], [ %anext, %loop ]
+  %b = phi i32 [ %b0, %entry ], [ %bnext, %loop ]
+  %c = phi i32 [ %c0, %entry ], [ %cnext, %loop ]
+  %k0 = xor i32 %a, %i
+  %idx0 = and i32 %k0, 15
+  %idx0_64 = zext nneg i32 %idx0 to i64
+  %gep0 = getelementptr inbounds nuw [4 x i8], ptr @LEGACY_LUT, i64 %idx0_64
+  %u = load i32, ptr %gep0, align 4, !tbaa !0
+  %k1 = add i32 %b, %i
+  %idx1 = and i32 %k1, 15
+  %idx1_64 = zext nneg i32 %idx1 to i64
+  %gep1 = getelementptr inbounds nuw [4 x i8], ptr @LEGACY_LUT, i64 %idx1_64
+  %v = load i32, ptr %gep1, align 4, !tbaa !0
+  %p = mul i32 %a, %u
+  %q = sub i32 %c, %v
+  %anext = xor i32 %p, %q
+  %bnext = add i32 %b, %anext
+  %cnext = xor i32 %c, %bnext
+  %inext = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %inext, 6
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %r0 = xor i32 %anext, %bnext
+  %r1 = add i32 %r0, %cnext
+  ret i32 %r1
+}
+
+define i32 @lut_mix_peer(i32 %x, i32 %y, i32 %z) noinline {
+entry:
+  %t0 = call i32 @lut_mix_entry(i32 %x, i32 %y, i32 %z)
+  %t1 = mul i32 %t0, 666066193
+  %t2 = xor i32 %t1, %x
+  %t3 = sub i32 %t2, %y
+  %t4 = add i32 %t3, %z
+  ret i32 %t4
+}
+
+!0 = !{!1, !1, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"omnipotent char", !3, i64 0}
+!3 = !{!"Simple C/C++ TBAA"}
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: true,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 8,
+        };
+        for &seed in &[7u64, 42u64] {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            // Run non-indexed array-encode first (simulating legacy single-byte
+            // XOR fallback), then verify `virtualize` upgrades the 1-index TBAA
+            // loads into `VLoadMaskedTable` (`__rt_mt_*`) and erases `@LEGACY_LUT`.
+            crate::obfuscator::array_encoding::apply(&ctx, &mut obf).unwrap();
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                cfg,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2);
+            assert!(
+                stats.masked_table_loads >= 2,
+                "1-index [4 x i8] TBAA legacy array-encoded loads must upgrade into VLoadMaskedTable"
+            );
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                !ir_out.contains("@LEGACY_LUT"),
+                "superseded single-byte-XOR @LEGACY_LUT must be erased once VLoadMaskedTable replaces all uses"
+            );
+            assert!(
+                ir_out.contains("@__rt_mt_"),
+                "upgraded VLoadMaskedTable must emit per-row Feistel __rt_mt_* table"
+            );
+            assert!(
+                ir_out.contains("vs.ea") && ir_out.contains("vs.eb") && ir_out.contains("vs.era"),
+                "shared engine IoFrame must affine-key both shares of inputs and returns"
+            );
+            assert!(
+                ir_out.contains("vm.mop.ord") || ir_out.contains("vm.ms.ord"),
+                "masked Mul must apply live dynamic odd (S, S^-1) re-blinding across =r,0,r fence"
+            );
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<OracleFn>("lut_mix_peer") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<OracleFn>("lut_mix_peer") }.unwrap();
+            for &(x, y, z) in &[
+                (0, 0, 0),
+                (1, 2, 3),
+                (0x00ab_cdef, 0x1234_5678, 0x9abc_def0),
+                (u32::MAX, 0x8000_0001, 0x5555_aaaa),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(x, y, z) },
+                    unsafe { fp.call(x, y, z) },
+                    "PR #224 parity mismatch at seed {seed} for ({x:#x},{y:#x},{z:#x})"
+                );
+            }
+        }
+    }
 }
