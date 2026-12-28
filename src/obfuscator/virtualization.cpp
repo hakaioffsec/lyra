@@ -10746,7 +10746,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Value *M1 = B.CreateXor(P0, SB, "vm.rm.salt.x1");
         Value *Prod = B.CreateMul(M1, ConstantInt::get(I64, RegMixMul64),
                                   "vm.rm.salt.mul");
-        Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
+        Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, HP.DynMaskSh),
                                   "vm.rm.salt.shr");
         Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
         return;
@@ -10754,10 +10754,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Mixed = B.CreateXor(Salt, Ext, "vm.rm.salt.xor");
       Value *Prod = B.CreateMul(Mixed, ConstantInt::get(I64, RegMixMul64),
                                 "vm.rm.salt.mul");
-      Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, 17),
+      Value *Shr = B.CreateLShr(Prod, ConstantInt::get(I64, HP.DynMaskSh),
                                 "vm.rm.salt.shr");
       Salt = B.CreateXor(Prod, Shr, "vm.rm.salt");
     };
+    bool MixedIntArg = false;
     for (Argument &A : F.args()) {
       if (A.getType()->isIntegerTy(128)) {
         Value *ArgV = T.getArg(A.getArgNo());
@@ -10766,15 +10767,30 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             B.CreateLShr(ArgV, ConstantInt::get(A.getType(), 64),
                          "vm.rm.i128.sh"),
             I64, "vm.rm.i128.hi"));
+        MixedIntArg = true;
       } else if (A.getType()->isIntegerTy()) {
         MixSaltInt(T.getArg(A.getArgNo()));
+        MixedIntArg = true;
       } else if (safeFlatAggregateType(A.getType(), P.EnableOpaqueDispatch)) {
         for (unsigned I = 0; I != aggNumElements(A.getType()); ++I) {
           if (aggElementType(A.getType(), I)->isIntegerTy()) {
             Value *Elem = B.CreateExtractValue(T.getArg(A.getArgNo()), {I},
                                                "vm.rm.aarg");
             MixSaltInt(Elem);
+            MixedIntArg = true;
           }
+        }
+      }
+    }
+    if (!MixedIntArg) {
+      // Read-only pointer-address entropy fallback for pointer-only functions
+      // (never converted back to a pointer) so static trace-free emulators
+      // (e.g. Pushan/angr) see symbolic RegSaltVal and StackCodeKey even when
+      // a virtualized function takes no scalar integer arguments.
+      for (Argument &A : F.args()) {
+        if (A.getType()->isPointerTy()) {
+          MixSaltInt(B.CreatePtrToInt(T.getArg(A.getArgNo()), I64, "vm.rm.parg"));
+          break;
         }
       }
     }
@@ -13504,11 +13520,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               B.CreateXor(ActualKey, ExpectVal, "vm.dk.d"), "vm.dk.db");
           OutDark->MatchIsTrue = (Cmp->getPredicate() == ICmpInst::ICMP_EQ);
         }
-        CallInst *Eq = B.CreateCall(PfFn, {L0, ParamGV}, "vm.pf.eq");
-        Eq->setCallingConv(PfFn->getCallingConv());
+        Value *RkEnt = CurTagVal ? B.CreateXor(L0, CurTagVal, "vm.pf.rke") : L0;
+        Value *Eq = lyra::pfCallAndDecodeToken(
+            B, PfFn, {L0, ParamGV}, RkEnt, nextRandom(DivSeedRef), CanBarrier,
+            "vm.pf.eq");
         return Cmp->getPredicate() == ICmpInst::ICMP_NE
                    ? B.CreateXor(Eq, B.getInt1(true), "vm.pf.ne")
-                   : static_cast<Value *>(Eq);
+                   : Eq;
       }
     }
     if ((CompactLoop || CI->isZero()) &&
@@ -18145,8 +18163,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         L0 = B.CreateXor(B.CreateZExt(Masked32, I64, "vm.pf.sw.z"), P0Hi,
                          "vm.pf.sw.l0");
       }
-      CallInst *Matches = B.CreateCall(SwPfFn, {L0, ParamPtr}, "vm.pf.sw.eq");
-      Matches->setCallingConv(SwPfFn->getCallingConv());
+      Value *SwRkEnt =
+          CurTagVal ? B.CreateXor(L0, CurTagVal, "vm.pf.sw.rke") : L0;
+      Value *Matches = lyra::pfCallAndDecodeToken(
+          B, SwPfFn, {L0, ParamPtr}, SwRkEnt, nextRandom(ThreadSeed),
+          CanBarrier, "vm.pf.sw.eq");
       Value *MatchPC = Field(5);
       Value *MissPC = Field(6);
       if (UseThreadedDispatch && SwDarkExpTbl && SwDarkKeyVal) {
