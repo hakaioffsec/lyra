@@ -492,6 +492,7 @@ struct IndexedPlan {
   unsigned RotV = 3;
   unsigned RotA = 1;
   unsigned RotB = 2;
+  unsigned ElemCipherFamily = 0;
   bool HasPerm = false;
   bool IsPow2 = false;
   uint64_t PermXor = 0;
@@ -524,14 +525,97 @@ struct IndexedPlan {
     uint64_t XMask3 = ((Bias64 * M2) ^ (Bias64 >> KsSh3)) & MaskW;
     uint64_t Bias = Bias64 & MaskW;
     uint64_t U0 = (Plain ^ XMask1 ^ XMask2) & MaskW;
-    uint64_t U1 = ((U0 * Key.Mul) + Bias) & MaskW;
     unsigned Half = ElemBits / 2;
-    uint64_t U1Sq = (U1 * U1) & MaskW;
-    uint64_t U1Q = (U1Sq * (QMul & MaskW)) & MaskW;
-    uint64_t U2 = (U1 ^ ((U1Q << Half) & MaskW)) & MaskW;
-    return (rotlW(U2, ElemBits, RotV, MaskW) ^ XMask3) & MaskW;
+    auto QuadInv = [&](uint64_t T) -> uint64_t {
+      uint64_t Sq = (T * T) & MaskW;
+      uint64_t Q = (Sq * (QMul & MaskW)) & MaskW;
+      return (T ^ ((Q << Half) & MaskW)) & MaskW;
+    };
+    switch (ElemCipherFamily & 3u) {
+    case 0: {
+      uint64_t U1 = ((U0 * Key.Mul) + Bias) & MaskW;
+      uint64_t U2 = QuadInv(U1);
+      return (rotlW(U2, ElemBits, RotV, MaskW) ^ XMask3) & MaskW;
+    }
+    case 1: {
+      uint64_t U1 = ((U0 ^ Bias) * Key.Mul) & MaskW;
+      uint64_t U2 = rotlW(U1, ElemBits, RotV, MaskW);
+      uint64_t U3 = QuadInv(U2);
+      return (U3 + XMask3) & MaskW;
+    }
+    case 2: {
+      uint64_t U1 = rotlW((U0 + Bias) & MaskW, ElemBits, ElemBits - (RotV % ElemBits), MaskW);
+      uint64_t U2 = QuadInv(U1);
+      return (((U2 * Key.Mul) & MaskW) ^ XMask3) & MaskW;
+    }
+    default: {
+      uint64_t U1 = (U0 * Key.Mul) & MaskW;
+      uint64_t U2 = QuadInv(U1);
+      uint64_t U3 = rotlW((U2 + Bias) & MaskW, ElemBits, RotV, MaskW);
+      return (U3 - XMask3) & MaskW;
+    }
+    }
   }
 };
+
+static Value *emitArrayElementDecode(IRBuilder<NoFolder> &B, Value *OpaqueCipher,
+                                     Value *XMask3, Value *Bias, Value *QMul,
+                                     Value *MulInv, Type *ElemTy,
+                                     unsigned ElemBits, unsigned RotV,
+                                     unsigned Family, int64_t &Instructions) {
+  unsigned HalfW = ElemBits / 2;
+  auto EmitRotR = [&](Value *V) -> Value * {
+    Value *RoR =
+        B.CreateLShr(V, ConstantInt::get(ElemTy, RotV), "array.dec.rr");
+    Value *RoL = B.CreateShl(
+        V, ConstantInt::get(ElemTy, ElemBits - RotV), "array.dec.rl");
+    return B.CreateOr(RoR, RoL, "array.dec.u2");
+  };
+  auto EmitRotL = [&](Value *V) -> Value * {
+    Value *RoL =
+        B.CreateShl(V, ConstantInt::get(ElemTy, RotV), "array.dec.rl");
+    Value *RoR = B.CreateLShr(
+        V, ConstantInt::get(ElemTy, ElemBits - RotV), "array.dec.rr");
+    return B.CreateOr(RoL, RoR, "array.dec.u2");
+  };
+  auto EmitQuadInv = [&](Value *T) -> Value * {
+    Value *Sq = B.CreateMul(T, T, "array.dec.sq");
+    Value *Q = B.CreateMul(Sq, QMul, "array.dec.qm");
+    Value *Sh = B.CreateShl(Q, ConstantInt::get(ElemTy, HalfW), "array.dec.sh");
+    return B.CreateXor(T, Sh, "array.dec.u1");
+  };
+  Instructions += 10;
+  switch (Family & 3u) {
+  case 0: {
+    Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
+    Value *U2 = EmitRotR(R0);
+    Value *U1 = EmitQuadInv(U2);
+    Value *Unb = B.CreateSub(U1, Bias, "array.unb");
+    return B.CreateMul(Unb, MulInv, "array.s0");
+  }
+  case 1: {
+    Value *U3 = B.CreateSub(OpaqueCipher, XMask3, "array.dec.r0");
+    Value *U2 = EmitQuadInv(U3);
+    Value *U1 = EmitRotR(U2);
+    Value *Um = B.CreateMul(U1, MulInv, "array.unb");
+    return B.CreateXor(Um, Bias, "array.s0");
+  }
+  case 2: {
+    Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
+    Value *U2 = B.CreateMul(R0, MulInv, "array.unb");
+    Value *U1 = EmitQuadInv(U2);
+    Value *Rot = EmitRotL(U1);
+    return B.CreateSub(Rot, Bias, "array.s0");
+  }
+  default: {
+    Value *R0 = B.CreateAdd(OpaqueCipher, XMask3, "array.dec.r0");
+    Value *Ur = EmitRotR(R0);
+    Value *U2 = B.CreateSub(Ur, Bias, "array.unb");
+    Value *U1 = EmitQuadInv(U2);
+    return B.CreateMul(U1, MulInv, "array.s0");
+  }
+  }
+}
 
 IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
                               unsigned ElemBits, bool AllowPerm,
@@ -572,6 +656,7 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
     P.RotV = SharedShape->RotV;
     P.RotA = SharedShape->RotA;
     P.RotB = SharedShape->RotB;
+    P.ElemCipherFamily = SharedShape->ElemCipherFamily;
   } else {
     for (unsigned I = 0; I != 10; ++I) {
       P.KeyShifts[I] = 11u + static_cast<unsigned>(
@@ -596,6 +681,8 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
         1 + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x44)) % (Half - 1));
     P.RotB =
         Half + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x55)) % Half);
+    P.ElemCipherFamily =
+        static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7306)) & UINT64_C(3));
   }
 
   if (AllowPerm && ElemCount >= 2) {
@@ -3375,22 +3462,9 @@ struct Policy {
         Instructions += 4;
       }
 
-      unsigned HalfW = IndexedElemBits / 2;
-      Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
-      Value *RoR =
-          B.CreateLShr(R0, ConstantInt::get(ElemTy, Plan.RotV), "array.dec.rr");
-      Value *RoL = B.CreateShl(
-          R0, ConstantInt::get(ElemTy, IndexedElemBits - Plan.RotV),
-          "array.dec.rl");
-      Value *U2 = B.CreateOr(RoR, RoL, "array.dec.u2");
-      Value *U2Sq = B.CreateMul(U2, U2, "array.dec.sq");
-      Value *U2Q = B.CreateMul(U2Sq, FK.QMul, "array.dec.qm");
-      Value *U2Sh =
-          B.CreateShl(U2Q, ConstantInt::get(ElemTy, HalfW), "array.dec.sh");
-      Value *U1 = B.CreateXor(U2, U2Sh, "array.dec.u1");
-      Value *Unb = B.CreateSub(U1, Bias, "array.unb");
-      Value *S0 = B.CreateMul(Unb, FK.MulInv, "array.s0");
-      Instructions += 10;
+      Value *S0 = emitArrayElementDecode(
+          B, OpaqueCipher, XMask3, Bias, FK.QMul, FK.MulInv, ElemTy,
+          IndexedElemBits, Plan.RotV, Plan.ElemCipherFamily, Instructions);
       LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, Plan.RotA, Plan.RotB};
     }
 
@@ -4017,22 +4091,10 @@ struct Policy {
         Instructions += 4;
       }
 
-      unsigned HalfW = IndexedElemBits / 2;
-      Value *R0 = B.CreateXor(OpaqueCipher, XMask3, "array.dec.r0");
-      Value *RoR = B.CreateLShr(
-          R0, ConstantInt::get(ElemTy, GroupRefPlan.RotV), "array.dec.rr");
-      Value *RoL = B.CreateShl(
-          R0, ConstantInt::get(ElemTy, IndexedElemBits - GroupRefPlan.RotV),
-          "array.dec.rl");
-      Value *U2 = B.CreateOr(RoR, RoL, "array.dec.u2");
-      Value *U2Sq = B.CreateMul(U2, U2, "array.dec.sq");
-      Value *U2Q = B.CreateMul(U2Sq, UK.QMul, "array.dec.qm");
-      Value *U2Sh =
-          B.CreateShl(U2Q, ConstantInt::get(ElemTy, HalfW), "array.dec.sh");
-      Value *U1 = B.CreateXor(U2, U2Sh, "array.dec.u1");
-      Value *Unb = B.CreateSub(U1, Bias, "array.unb");
-      Value *S0 = B.CreateMul(Unb, UK.MulInv, "array.s0");
-      Instructions += 10;
+      Value *S0 = emitArrayElementDecode(
+          B, OpaqueCipher, XMask3, Bias, UK.QMul, UK.MulInv, ElemTy,
+          IndexedElemBits, GroupRefPlan.RotV, GroupRefPlan.ElemCipherFamily,
+          Instructions);
       LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, GroupRefPlan.RotA,
                                   GroupRefPlan.RotB};
     }

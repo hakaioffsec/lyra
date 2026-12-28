@@ -71,6 +71,10 @@ struct PolyClusterSpec {
     odd_mul: u8,
     odd_inv: u8,
     family: u8,
+    sh1: u32,
+    sh2: u32,
+    sh_add: u32,
+    rot: u8,
     reverse: bool,
     dec_perm: [usize; 4],
     lazy_perm: [usize; 5],
@@ -114,13 +118,17 @@ fn build_poly_cluster_specs(module: &Module<'_>) -> [PolyClusterSpec; 4] {
         odd_mul: 1,
         odd_inv: 1,
         family: 0,
+        sh1: 7,
+        sh2: 15,
+        sh_add: 11,
+        rot: 3,
         reverse: false,
         dec_perm: CTOR_DEC_PERMS[0],
         lazy_perm: LAZY_DEC_PERMS[0],
     }; 4];
     for (idx, spec) in specs.iter_mut().enumerate() {
         let mut sm = crng.random::<u32>() | 1;
-        while sm == KEY_SCHEDULE_MUL || sm <= 0xFFFF {
+        while sm == KEY_SCHEDULE_MUL || sm == 0x27D4_EB2D || sm <= 0xFFFF {
             sm = crng.random::<u32>() | 1;
         }
         let mut lk = crng.random::<u32>();
@@ -131,12 +139,20 @@ fn build_poly_cluster_specs(module: &Module<'_>) -> [PolyClusterSpec; 4] {
         if om == 1 {
             om = 0x2B;
         }
+        let sh1 = 5u32 + (crng.random::<u32>() % 7u32);
+        let sh2 = 13u32 + (crng.random::<u32>() % 9u32);
+        let sh_add = 8u32 + (crng.random::<u32>() % 9u32);
+        let rot = 1u8 + (crng.random::<u8>() % 7u8);
         *spec = PolyClusterSpec {
             sched_mul: sm,
             len_key: lk,
             odd_mul: om,
             odd_inv: mod_inv_odd_u8(om),
             family: (base_family + idx as u8) & 3,
+            sh1,
+            sh2,
+            sh_add,
+            rot,
             reverse: (idx & 1) == 1,
             dec_perm: CTOR_DEC_PERMS[idx],
             lazy_perm: LAZY_DEC_PERMS[idx],
@@ -158,17 +174,25 @@ fn draw_key_schedule(rng: &mut impl Rng) -> (u32, u32) {
     (seed, step)
 }
 
-fn schedule_byte_masks_with_mul(index: u32, seed: u32, step: u32, sched_mul: u32) -> (u8, u8) {
+fn schedule_byte_masks_with_params(
+    index: u32,
+    seed: u32,
+    step: u32,
+    sched_mul: u32,
+    sh1: u32,
+    sh2: u32,
+    sh_add: u32,
+) -> (u8, u8) {
     let state = seed.wrapping_add(index.wrapping_mul(step));
-    let mixed = state ^ (state >> 7) ^ (state >> 15);
+    let mixed = state ^ (state >> sh1) ^ (state >> sh2);
     let xor_mask = (mixed & 0xFF) as u8;
-    let add_mask = ((state.wrapping_mul(sched_mul) >> 11) & 0xFF) as u8;
+    let add_mask = ((state.wrapping_mul(sched_mul) >> sh_add) & 0xFF) as u8;
     (xor_mask, add_mask)
 }
 
 #[cfg(test)]
 fn schedule_byte_masks(index: u32, seed: u32, step: u32) -> (u8, u8) {
-    schedule_byte_masks_with_mul(index, seed, step, KEY_SCHEDULE_MUL)
+    schedule_byte_masks_with_params(index, seed, step, KEY_SCHEDULE_MUL, 7, 15, 11)
 }
 
 #[cfg(test)]
@@ -182,8 +206,16 @@ fn select_cluster(key_seed: u32, key_step: u32) -> u8 {
 }
 
 fn encrypt_cluster_byte(plain: u8, index: u32, seed: u32, step: u32, spec: &PolyClusterSpec) -> u8 {
-    let (xmask, amask) = schedule_byte_masks_with_mul(index, seed, step, spec.sched_mul);
-    encode_stack_byte_family(plain, xmask, amask, spec.odd_mul, spec.family)
+    let (xmask, amask) = schedule_byte_masks_with_params(
+        index,
+        seed,
+        step,
+        spec.sched_mul,
+        spec.sh1,
+        spec.sh2,
+        spec.sh_add,
+    );
+    encode_stack_byte_family(plain, xmask, amask, spec.odd_mul, spec.family, spec.rot)
 }
 
 fn decrypt_cluster_byte(
@@ -193,13 +225,22 @@ fn decrypt_cluster_byte(
     step: u32,
     spec: &PolyClusterSpec,
 ) -> u8 {
-    let (xmask, amask) = schedule_byte_masks_with_mul(index, seed, step, spec.sched_mul);
+    let (xmask, amask) = schedule_byte_masks_with_params(
+        index,
+        seed,
+        step,
+        spec.sched_mul,
+        spec.sh1,
+        spec.sh2,
+        spec.sh_add,
+    );
     match spec.family & 3 {
         0 => cipher.wrapping_sub(amask).wrapping_mul(spec.odd_inv) ^ xmask,
         1 => (cipher ^ xmask)
             .wrapping_mul(spec.odd_inv)
             .wrapping_sub(amask),
-        2 => (cipher.wrapping_sub(amask).wrapping_mul(spec.odd_inv) ^ xmask).rotate_right(3),
+        2 => (cipher.wrapping_sub(amask).wrapping_mul(spec.odd_inv) ^ xmask)
+            .rotate_right(u32::from(spec.rot)),
         _ => {
             let t = xmask.wrapping_mul(xmask.wrapping_mul(2).wrapping_add(1)) ^ amask;
             cipher.wrapping_sub(xmask).wrapping_mul(spec.odd_inv) ^ t
@@ -207,13 +248,16 @@ fn decrypt_cluster_byte(
     }
 }
 
-fn emit_schedule_masks_with_mul<'ctx>(
+fn emit_schedule_masks_with_params<'ctx>(
     context: &'ctx Context,
     builder: &inkwell::builder::Builder<'ctx>,
     idx: inkwell::values::IntValue<'ctx>,
     seed: inkwell::values::IntValue<'ctx>,
     step: inkwell::values::IntValue<'ctx>,
     sched_mul: u32,
+    sh1: u32,
+    sh2: u32,
+    sh_add: u32,
 ) -> Result<(
     inkwell::values::IntValue<'ctx>,
     inkwell::values::IntValue<'ctx>,
@@ -226,17 +270,27 @@ fn emit_schedule_masks_with_mul<'ctx>(
     let state = builder
         .build_int_add(seed, mul, "ks_st")
         .context("key schedule add failed")?;
-    let s7 = builder
-        .build_right_shift(state, i32_ty.const_int(7, false), false, "ks_s7")
-        .context("key schedule shr7 failed")?;
+    let s1 = builder
+        .build_right_shift(
+            state,
+            i32_ty.const_int(u64::from(sh1), false),
+            false,
+            "ks_s1",
+        )
+        .context("key schedule shr1 failed")?;
     let x1 = builder
-        .build_xor(state, s7, "ks_x1")
+        .build_xor(state, s1, "ks_x1")
         .context("key schedule xor1 failed")?;
-    let s15 = builder
-        .build_right_shift(state, i32_ty.const_int(15, false), false, "ks_s15")
-        .context("key schedule shr15 failed")?;
+    let s2 = builder
+        .build_right_shift(
+            state,
+            i32_ty.const_int(u64::from(sh2), false),
+            false,
+            "ks_s2",
+        )
+        .context("key schedule shr2 failed")?;
     let x2 = builder
-        .build_xor(x1, s15, "ks_x2")
+        .build_xor(x1, s2, "ks_x2")
         .context("key schedule xor2 failed")?;
     let xmask = builder
         .build_int_truncate(x2, i8_ty, "ks_xm")
@@ -249,8 +303,13 @@ fn emit_schedule_masks_with_mul<'ctx>(
         )
         .context("key schedule mul2 failed")?;
     let m2s = builder
-        .build_right_shift(m2, i32_ty.const_int(11, false), false, "ks_m2s")
-        .context("key schedule shr11 failed")?;
+        .build_right_shift(
+            m2,
+            i32_ty.const_int(u64::from(sh_add), false),
+            false,
+            "ks_m2s",
+        )
+        .context("key schedule shr_add failed")?;
     let amask = builder
         .build_int_truncate(m2s, i8_ty, "ks_am")
         .context("key schedule trunc amask failed")?;
@@ -1547,17 +1606,28 @@ fn build_poly_decrypt_function<'ctx>(
         .context("load ch failed")?
         .into_int_value();
 
-    let (xmask, amask) = emit_schedule_masks_with_mul(
+    let (xmask, amask) = emit_schedule_masks_with_params(
         context,
         &builder,
         byte_idx,
         seed_param,
         step_param,
         spec.sched_mul,
+        spec.sh1,
+        spec.sh2,
+        spec.sh_add,
     )?;
     let odd_inv = i8_ty.const_int(u64::from(spec.odd_inv), false);
-    let x =
-        emit_stack_decrypt_byte_family(context, &builder, ch, xmask, amask, odd_inv, spec.family)?;
+    let x = emit_stack_decrypt_byte_family(
+        context,
+        &builder,
+        ch,
+        xmask,
+        amask,
+        odd_inv,
+        spec.family,
+        spec.rot,
+    )?;
     builder.build_store(src_gep, x).context("store x failed")?;
 
     let nxt = builder
@@ -2812,11 +2882,18 @@ const STACK_PARAM_PERMS: [[usize; 8]; 6] = [
     [0, 1, 2, 3, 4, 5, 6, 7],
 ];
 
-fn encode_stack_byte_family(plain: u8, xmask: u8, amask: u8, odd_mul: u8, family: u8) -> u8 {
+fn encode_stack_byte_family(
+    plain: u8,
+    xmask: u8,
+    amask: u8,
+    odd_mul: u8,
+    family: u8,
+    rot: u8,
+) -> u8 {
     match family & 3 {
         0 => (plain ^ xmask).wrapping_mul(odd_mul).wrapping_add(amask),
         1 => plain.wrapping_add(amask).wrapping_mul(odd_mul) ^ xmask,
-        2 => (plain.rotate_left(3) ^ xmask)
+        2 => (plain.rotate_left(u32::from(rot)) ^ xmask)
             .wrapping_mul(odd_mul)
             .wrapping_add(amask),
         _ => {
@@ -2834,6 +2911,7 @@ fn emit_stack_decrypt_byte_family<'ctx>(
     amask: inkwell::values::IntValue<'ctx>,
     odd_inv: inkwell::values::IntValue<'ctx>,
     family: u8,
+    rot: u8,
 ) -> Result<inkwell::values::IntValue<'ctx>> {
     let i8_ty = context.i8_type();
     match family & 3 {
@@ -2860,6 +2938,7 @@ fn emit_stack_decrypt_byte_family<'ctx>(
                 .context("stack dec f1 unadd failed")
         }
         2 => {
+            let r = u64::from((rot & 7).max(1));
             let unadd = builder
                 .build_int_sub(c_byte, amask, "unadd")
                 .context("stack dec f2 unadd failed")?;
@@ -2870,10 +2949,10 @@ fn emit_stack_decrypt_byte_family<'ctx>(
                 .build_xor(unaff, xmask, "unx")
                 .context("stack dec f2 unxor failed")?;
             let shr = builder
-                .build_right_shift(unx, i8_ty.const_int(3, false), false, "ror_r")
+                .build_right_shift(unx, i8_ty.const_int(r, false), false, "ror_r")
                 .context("stack dec f2 shr failed")?;
             let shl = builder
-                .build_left_shift(unx, i8_ty.const_int(5, false), "ror_l")
+                .build_left_shift(unx, i8_ty.const_int(8 - r, false), "ror_l")
                 .context("stack dec f2 shl failed")?;
             builder
                 .build_or(shr, shl, "p")
@@ -2987,12 +3066,25 @@ fn reencode_stack_global_permuted<'ctx>(
     let len = rec.len;
     let mut new_cipher = vec![0u8; len as usize];
     let mut pos = perm.start;
-    let stack_sched_mul = cluster_specs[0].sched_mul;
+    let stack_spec = &cluster_specs[0];
     for slot in new_cipher.iter_mut() {
-        let (xmask, amask) =
-            schedule_byte_masks_with_mul(pos, rec.key_seed, rec.key_step, stack_sched_mul);
-        *slot =
-            encode_stack_byte_family(plain[pos as usize], xmask, amask, perm.odd_mul, perm.family);
+        let (xmask, amask) = schedule_byte_masks_with_params(
+            pos,
+            rec.key_seed,
+            rec.key_step,
+            stack_spec.sched_mul,
+            stack_spec.sh1,
+            stack_spec.sh2,
+            stack_spec.sh_add,
+        );
+        *slot = encode_stack_byte_family(
+            plain[pos as usize],
+            xmask,
+            amask,
+            perm.odd_mul,
+            perm.family,
+            stack_spec.rot,
+        );
         pos += perm.stride;
         if pos >= len {
             pos -= len;
@@ -3033,7 +3125,7 @@ fn emit_inline_stack_decode<'ctx>(
     src_ptr: inkwell::values::PointerValue<'ctx>,
     rec: &EncryptedString<'ctx>,
     perm: StackPermParams,
-    sched_mul: u32,
+    stack_spec: &PolyClusterSpec,
 ) -> Result<()> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3052,8 +3144,17 @@ fn emit_inline_stack_decode<'ctx>(
             .build_load(i8_ty, s_gep, "icb")
             .context("inline stack dec load failed")?
             .into_int_value();
-        let (xmask, amask) =
-            emit_schedule_masks_with_mul(context, builder, pos_v, seed_val, step_val, sched_mul)?;
+        let (xmask, amask) = emit_schedule_masks_with_params(
+            context,
+            builder,
+            pos_v,
+            seed_val,
+            step_val,
+            stack_spec.sched_mul,
+            stack_spec.sh1,
+            stack_spec.sh2,
+            stack_spec.sh_add,
+        )?;
         let p_byte = emit_stack_decrypt_byte_family(
             context,
             builder,
@@ -3062,6 +3163,7 @@ fn emit_inline_stack_decode<'ctx>(
             amask,
             odd_inv,
             perm.family,
+            stack_spec.rot,
         )?;
         builder
             .build_store(d_gep, p_byte)
@@ -3080,7 +3182,7 @@ fn build_stack_decrypt_function<'ctx>(
     name: &str,
     family: u8,
     perm: [usize; 8],
-    sched_mul: u32,
+    stack_spec: &PolyClusterSpec,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3179,10 +3281,27 @@ fn build_stack_decrypt_function<'ctx>(
         .build_load(i8_ty, s_gep, "cb")
         .context("stack dec load c failed")?
         .into_int_value();
-    let (xmask, amask) =
-        emit_schedule_masks_with_mul(context, &builder, pos, seed_val, step_val, sched_mul)?;
-    let p_byte =
-        emit_stack_decrypt_byte_family(context, &builder, c_byte, xmask, amask, odd_inv, family)?;
+    let (xmask, amask) = emit_schedule_masks_with_params(
+        context,
+        &builder,
+        pos,
+        seed_val,
+        step_val,
+        stack_spec.sched_mul,
+        stack_spec.sh1,
+        stack_spec.sh2,
+        stack_spec.sh_add,
+    )?;
+    let p_byte = emit_stack_decrypt_byte_family(
+        context,
+        &builder,
+        c_byte,
+        xmask,
+        amask,
+        odd_inv,
+        family,
+        stack_spec.rot,
+    )?;
     builder
         .build_store(d_gep, p_byte)
         .context("stack dec store failed")?;
@@ -3219,13 +3338,12 @@ fn build_stack_decrypt_function<'ctx>(
     Ok(f)
 }
 
-const STACK_DYN_MUL: u32 = 0x27D4_EB2D;
-
 fn build_stack_decrypt_masked_function<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     name: &str,
-    sched_mul: u32,
+    stack_spec: &PolyClusterSpec,
+    dyn_spec: &PolyClusterSpec,
 ) -> Result<FunctionValue<'ctx>> {
     let i8_ty = context.i8_type();
     let i32_ty = context.i32_type();
@@ -3324,8 +3442,17 @@ fn build_stack_decrypt_masked_function<'ctx>(
         .build_load(i8_ty, s_gep, "cb")
         .context("masked stack dec load c failed")?
         .into_int_value();
-    let (xmask, amask) =
-        emit_schedule_masks_with_mul(context, &builder, pos, seed_val, step_val, sched_mul)?;
+    let (xmask, amask) = emit_schedule_masks_with_params(
+        context,
+        &builder,
+        pos,
+        seed_val,
+        step_val,
+        stack_spec.sched_mul,
+        stack_spec.sh1,
+        stack_spec.sh2,
+        stack_spec.sh_add,
+    )?;
     // Unwrap affine layer only: c_unaff == plain[pos] ^ xmask (plaintext never forms).
     let unadd = builder
         .build_int_sub(c_byte, amask, "unadd")
@@ -3334,28 +3461,39 @@ fn build_stack_decrypt_masked_function<'ctx>(
         .build_int_mul(unadd, odd_inv, "c_unaff")
         .context("masked stack dec unaff failed")?;
 
-    // Fresh per-call dynamic mask r = dyn_mask(pos, dyn_seed).
+    // Fresh per-call dynamic mask r = dyn_mask(pos, dyn_seed) using per-module
+    // seeded multiplier and shifts (zero hardcoded 0x27D4_EB2D / 11 / 19).
     let dm_mul = builder
         .build_int_mul(
             pos,
-            i32_ty.const_int(u64::from(STACK_DYN_MUL), false),
+            i32_ty.const_int(u64::from(dyn_spec.sched_mul), false),
             "dm_mul",
         )
         .context("masked stack dec dm mul failed")?;
     let dm_st = builder
         .build_int_add(dyn_seed, dm_mul, "dm_st")
         .context("masked stack dec dm add failed")?;
-    let dm_s11 = builder
-        .build_right_shift(dm_st, i32_ty.const_int(11, false), false, "dm_s11")
-        .context("masked stack dec dm shr11 failed")?;
+    let dm_s1 = builder
+        .build_right_shift(
+            dm_st,
+            i32_ty.const_int(u64::from(dyn_spec.sh_add), false),
+            false,
+            "dm_s1",
+        )
+        .context("masked stack dec dm shr1 failed")?;
     let dm_x1 = builder
-        .build_xor(dm_st, dm_s11, "dm_x1")
+        .build_xor(dm_st, dm_s1, "dm_x1")
         .context("masked stack dec dm xor1 failed")?;
-    let dm_s19 = builder
-        .build_right_shift(dm_x1, i32_ty.const_int(19, false), false, "dm_s19")
-        .context("masked stack dec dm shr19 failed")?;
+    let dm_s2 = builder
+        .build_right_shift(
+            dm_x1,
+            i32_ty.const_int(u64::from(dyn_spec.sh2), false),
+            false,
+            "dm_s2",
+        )
+        .context("masked stack dec dm shr2 failed")?;
     let dm_x2 = builder
-        .build_xor(dm_x1, dm_s19, "dm_x2")
+        .build_xor(dm_x1, dm_s2, "dm_x2")
         .context("masked stack dec dm xor2 failed")?;
     let r_byte = builder
         .build_int_truncate(dm_x2, i8_ty, "r_byte")
@@ -4929,13 +5067,15 @@ fn emit_stack_sites<'ctx>(
         })
     });
 
-    let stack_sched_mul = cluster_specs[0].sched_mul;
+    let stack_spec = &cluster_specs[0];
+    let dyn_spec = &cluster_specs[1];
     let masked_dec_fn = if need_masked {
         Some(build_stack_decrypt_masked_function(
             context,
             module,
             masked_dec_name,
-            stack_sched_mul,
+            stack_spec,
+            dyn_spec,
         )?)
     } else {
         None
@@ -4976,7 +5116,7 @@ fn emit_stack_sites<'ctx>(
                 &helper_name,
                 family,
                 param_perm,
-                stack_sched_mul,
+                stack_spec,
             )?;
             decoders.push(PolymorphicStackDecoder {
                 func,
@@ -5098,13 +5238,7 @@ fn emit_stack_sites<'ctx>(
                     }
                     builder.position_before(&anchor_inst);
                     emit_inline_stack_decode(
-                        context,
-                        &builder,
-                        buf,
-                        cipher_ptr,
-                        rec,
-                        perm,
-                        stack_sched_mul,
+                        context, &builder, buf, cipher_ptr, rec, perm, stack_spec,
                     )?;
                     unsafe {
                         let mut cur = LLVMGetFirstInstruction(entry.as_mut_ptr());

@@ -19779,4 +19779,132 @@ done:
             "vm.dctx and seeded shift schedules must vary across seeds"
         );
     }
+
+    #[test]
+    fn split_xorm_zero_materialization_commits_execute_exactly() {
+        let ir = r#"
+define internal i32 @split_xorm_sub(i32 noundef %x, i32 noundef %y, i32 noundef %c) noinline "lyra.vm.force" {
+entry:
+  %a = mul i32 %x, 37
+  %b = xor i32 %a, %y
+  %d = add i32 %b, %c
+  %e = lshr i32 %d, 5
+  %f = sub i32 %d, %e
+  %g = or i32 %f, 1
+  ret i32 %g
+}
+
+define i64 @split_xorm_oracle(i32 noundef %a, i32 noundef %b, i32 noundef %c) noinline "lyra.vm.force" {
+entry:
+  %h = call i32 @split_xorm_sub(i32 %a, i32 %b, i32 %c)
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %x = phi i32 [ %h, %entry ], [ %x.next, %latch ]
+  %y = phi i32 [ %b, %entry ], [ %y.next, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc.next, %latch ]
+  %t0 = mul i32 %x, 31
+  %t1 = xor i32 %t0, %y
+  %t2 = add i32 %t1, %c
+  %t3 = sub i32 %t2, %i
+  %t4 = and i32 %t3, 1
+  %cond = icmp ne i32 %t4, 0
+  br i1 %cond, label %odd, label %even
+
+odd:
+  %xo = xor i32 %t3, 19937
+  %xoz = zext i32 %xo to i64
+  %ao = add i64 %acc, %xoz
+  br label %latch
+
+even:
+  %xe = add i32 %t3, 65537
+  %xez = zext i32 %xe to i64
+  %ae = xor i64 %acc, %xez
+  br label %latch
+
+latch:
+  %x.next = phi i32 [ %xo, %odd ], [ %xe, %even ]
+  %acc.next = phi i64 [ %ao, %odd ], [ %ae, %even ]
+  %y.next = add i32 %y, %t3
+  %i.next = add i32 %i, 1
+  %done = icmp eq i32 %i.next, 14
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %xz = zext i32 %x.next to i64
+  %yz = zext i32 %y.next to i64
+  %r0 = xor i64 %acc.next, %xz
+  %r1 = add i64 %r0, %yz
+  ret i64 %r1
+}
+"#;
+        type OracleFn = unsafe extern "C" fn(i32, i32, i32) -> i64;
+        for &seed in &[7u64, 42u64] {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: false,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2);
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("vm.cm.pa")
+                    && ir_out.contains("vm.cm.sk.ord")
+                    && ir_out.contains("vm.cm.pb"),
+                "inline vm.commit must split XorM across =r,0,r fences without materializing XorM"
+            );
+            assert!(
+                ir_out.contains("vm.ww.pa")
+                    && ir_out.contains("vm.ww.sk.ord")
+                    && ir_out.contains("vm.ww.pb"),
+                "@__lyra_vm_write_* must split XorM across =r,0,r fences without materializing XorM"
+            );
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<OracleFn>("split_xorm_oracle") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<OracleFn>("split_xorm_oracle") }.unwrap();
+            for &(a, b, c) in &[
+                (0, 0, 0),
+                (1, 2, 3),
+                (-12345, 67890, 0x55aa_1234),
+                (i32::MAX, i32::MIN, -1),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(a, b, c) },
+                    unsafe { fp.call(a, b, c) },
+                    "split-XorM commit parity mismatch at seed {seed} for ({a},{b},{c})"
+                );
+            }
+        }
+    }
 }

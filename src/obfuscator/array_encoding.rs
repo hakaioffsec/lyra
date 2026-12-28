@@ -3360,4 +3360,63 @@ lpad:
             ((b'0' as u64) ^ (b'f' as u64)) + 100
         );
     }
+
+    #[test]
+    fn polymorphic_four_family_element_cipher_executes_exactly_across_seeds() {
+        let ir = r#"
+@lut32 = private unnamed_addr constant [16 x i32] [
+  i32 1942070601, i32 -1974588013, i32 408121658, i32 -1528558161,
+  i32 829945872, i32 1506771793, i32 1894066811, i32 -123456789,
+  i32 305419896, i32 -19088744, i32 1737075661, i32 987654321,
+  i32 -559038737, i32 1356598014, i32 -889275714, i32 287454020
+], align 16
+
+define i32 @lut_mix(i32 %x, i32 %idx) {
+entry:
+  %m = and i32 %idx, 15
+  %z = zext i32 %m to i64
+  %p = getelementptr inbounds [16 x i32], ptr @lut32, i64 0, i64 %z
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %v, %x
+  ret i32 %r
+}
+"#;
+        type MixFn = unsafe extern "C" fn(i32, i32) -> i32;
+        let mut distinct_ir = std::collections::HashSet::new();
+        for seed in 0u64..16 {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let (counts, _added) = run_mode(&ctx, &mut obf, seed, true);
+            assert_eq!(counts.transformed, 1);
+            obf.verify().unwrap();
+            let fn_ir = obf
+                .get_function("lut_mix")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            distinct_ir.insert(fn_ir);
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<MixFn>("lut_mix") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<MixFn>("lut_mix") }.unwrap();
+            for idx in 0..16 {
+                assert_eq!(
+                    unsafe { fo.call(0x1357_9bdf, idx) },
+                    unsafe { fp.call(0x1357_9bdf, idx) },
+                    "array cipher family mismatch at seed {seed}, idx {idx}"
+                );
+            }
+        }
+        assert!(
+            distinct_ir.len() >= 4,
+            "expected polymorphic element cipher to vary across seeds"
+        );
+    }
 }
