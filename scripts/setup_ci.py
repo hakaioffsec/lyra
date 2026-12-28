@@ -139,6 +139,9 @@ def install_macos() -> Path:
     export("HOMEBREW_NO_AUTO_UPDATE", "1")
     export("HOMEBREW_NO_INSTALL_FROM_API", "1")
     export("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")
+    # Bottle SHA256 digests are pinned by MACOS_CORE_REVISION; older bottles
+    # (e.g. z3 5.4.1) may lack newer Homebrew provenance attestations.
+    export("HOMEBREW_NO_VERIFY_ATTESTATIONS", "1")
     core = Path(run("brew", "--repository", capture=True)) / "Library/Taps/homebrew/homebrew-core"
     pin_homebrew_core(core, MACOS_CORE_URL, MACOS_CORE_REVISION)
     formulae = ("llvm", "lld")

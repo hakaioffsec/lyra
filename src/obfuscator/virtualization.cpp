@@ -1809,6 +1809,10 @@ bool foldedConstICmpOperand(const Instruction &I, unsigned Operand,
                             bool FoldConstICmp) {
   if (!FoldConstICmp)
     return false;
+  if (const BasicBlock *PBB = I.getParent())
+    if (const Instruction *Term = PBB->getTerminator())
+      if (Term->getMetadata("lyra.pf.hot_block"))
+        return false;
   const auto *Cmp = dyn_cast<ICmpInst>(&I);
   if (!Cmp || Operand >= 2)
     return false;
@@ -2158,7 +2162,8 @@ struct Plan {
   uint8_t CurrentLoopDepth = 0;
   DenseMap<BasicBlock *, uint32_t> BlockPC;
   std::vector<Edge> Edges;
-  SmallVector<SwitchPfEntry, 8> SwitchPfEntries;
+  SmallVector<SwitchPfEntry, 16> SwitchPfEntries;
+  SmallPtrSet<const BasicBlock *, 32> HotMemberBlocks;
   struct FusionSite {
     unsigned HandlerIdx = 0;
     Instruction *First = nullptr;
@@ -2311,6 +2316,9 @@ struct Plan {
     DominatorTree DT(F);
     LoopInfo LI(DT);
     for (const BasicBlock &BB : F) {
+      if (const Instruction *Term = BB.getTerminator())
+        if (Term->getMetadata("lyra.pf.hot_block"))
+          HotMemberBlocks.insert(&BB);
       unsigned Depth = LI.getLoopDepth(&BB);
       if (Depth > 0) {
         LoopBlocks.insert(&BB);
@@ -6142,7 +6150,8 @@ struct Plan {
           } else {
             Type *Ty = S->getCondition()->getType();
             Register Selector = reg(S->getCondition());
-            bool LoopFree = !LoopBlocks.contains(&BB);
+            bool LoopFree =
+                !LoopBlocks.contains(&BB) && !HotMemberBlocks.contains(&BB);
             auto *SelITy = dyn_cast<IntegerType>(Ty);
             unsigned SelW = SelITy ? SelITy->getBitWidth() : 0;
             bool EmitDense = false;
@@ -6183,7 +6192,7 @@ struct Plan {
                 uint64_t Bits = Case.getCaseValue()->getValue().getZExtValue();
                 if (FoldConstICmp && LoopFree && (SelW == 32 || SelW == 64) &&
                     lyra::pfEligibleConstant(SelW, Bits) &&
-                    SwitchPfEntries.size() < 8) {
+                    SwitchPfEntries.size() < 16) {
                   unsigned PfIdx =
                       static_cast<unsigned>(SwitchPfEntries.size());
                   SwitchPfEntries.push_back({Bits, SelW});
@@ -7164,6 +7173,8 @@ struct VmHelperParams {
   uint64_t WCtxInvMul64[6] = {};
   uint64_t WCtxAdd[6] = {};
 
+  unsigned PCtxPtrPerm[4] = {0, 1, 2, 3};
+  unsigned PCtxI32Perm[3] = {0, 1, 2};
   uint64_t PCtxXor[4] = {};
   uint64_t PCtxMul[4] = {};
   uint64_t PCtxInvMul32[4] = {};
@@ -7215,6 +7226,7 @@ struct VmHelperParams {
   uint64_t DCtxMul[8] = {};
   uint64_t DCtxInvMul32[8] = {};
   uint64_t DCtxAdd[8] = {};
+  uint32_t DCtxDynMul[6] = {};
 
   static uint64_t maskBits(unsigned Bits) {
     return Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
@@ -7463,6 +7475,14 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     P.WCtxInvMul64[K] = modInvOddBits(P.WCtxMul[K], 64);
     P.WCtxAdd[K] = genNonTrivialOdd64(CS);
   }
+  for (unsigned K = 0; K != 4; ++K)
+    P.PCtxPtrPerm[K] = K;
+  for (unsigned K = 3; K != 0; --K)
+    std::swap(P.PCtxPtrPerm[K], P.PCtxPtrPerm[nextRandom(CS) % (K + 1)]);
+  for (unsigned K = 0; K != 3; ++K)
+    P.PCtxI32Perm[K] = K;
+  for (unsigned K = 2; K != 0; --K)
+    std::swap(P.PCtxI32Perm[K], P.PCtxI32Perm[nextRandom(CS) % (K + 1)]);
   for (unsigned K = 0; K != 4; ++K) {
     P.PCtxXor[K] = genNonTrivialOdd64(CS);
     P.PCtxMul[K] = genNonTrivialOdd64(CS);
@@ -7538,6 +7558,8 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     P.DCtxInvMul32[K] = modInvOddBits(P.DCtxMul[K], 32);
     P.DCtxAdd[K] = genNonTrivialOdd64(DS);
   }
+  for (unsigned K = 0; K != 6; ++K)
+    P.DCtxDynMul[K] = static_cast<uint32_t>(genNonTrivialOdd64(DS));
   return P;
 }
 
@@ -7589,7 +7611,7 @@ static Value *emitVmLoadWCtxKey(IRBuilder<> &B, Value *WCtxPtr,
                             HP.WCtxAdd[LogicalSlot], Name);
 }
 
-static Value *emitVmLoadDCtxKey(IRBuilder<> &B, Value *DCtxPtr,
+static Value *emitVmLoadDCtxRaw(IRBuilder<> &B, Value *DCtxPtr,
                                 unsigned LogicalSlot,
                                 const VmHelperParams &HP, const char *Name) {
   LLVMContext &C = B.getContext();
@@ -7603,15 +7625,52 @@ static Value *emitVmLoadDCtxKey(IRBuilder<> &B, Value *DCtxPtr,
                             HP.DCtxAdd[LogicalSlot], Name);
 }
 
+static Value *emitVmLoadDCtxKey(IRBuilder<> &B, Value *DCtxPtr,
+                                unsigned LogicalSlot,
+                                const VmHelperParams &HP, const char *Name) {
+  Value *Val = emitVmLoadDCtxRaw(B, DCtxPtr, LogicalSlot, HP, Name);
+  if (LogicalSlot < 6u) {
+    IntegerType *I32 = Type::getInt32Ty(B.getContext());
+    Value *PM = emitVmLoadDCtxRaw(B, DCtxPtr, 6u, HP, "vm.dc.pm");
+    Value *DM = B.CreateMul(PM, ConstantInt::get(I32, HP.DCtxDynMul[LogicalSlot]),
+                            "vm.dc.dm");
+    Val = B.CreateXor(Val, DM, std::string(Name) + ".dyn");
+  }
+  return Val;
+}
+
+static unsigned vmPCtxPhysField(unsigned LogicalFieldIdx,
+                                const VmHelperParams &HP) {
+  if (LogicalFieldIdx < 4u)
+    return HP.PCtxPtrPerm[LogicalFieldIdx];
+  if (LogicalFieldIdx == 4u)
+    return 4u;
+  return 5u + HP.PCtxI32Perm[LogicalFieldIdx - 5u];
+}
+
+static Value *emitVmLoadPCtxPtr(IRBuilder<> &B, StructType *PoolCtxTy,
+                                Value *PCtx, unsigned LogicalPtrIdx,
+                                const VmHelperParams &HP, const char *Name) {
+  LLVMContext &C = B.getContext();
+  IntegerType *I32 = Type::getInt32Ty(C);
+  PointerType *PtrTy = PointerType::getUnqual(C);
+  unsigned PhysIdx = vmPCtxPhysField(LogicalPtrIdx, HP);
+  Value *Ptr = B.CreateInBoundsGEP(
+      PoolCtxTy, PCtx,
+      {ConstantInt::get(I32, 0), ConstantInt::get(I32, PhysIdx)});
+  return B.CreateLoad(PtrTy, Ptr, Name);
+}
+
 static Value *emitVmLoadPCtxScalar(IRBuilder<> &B, StructType *PoolCtxTy,
                                    Value *PCtx, unsigned FieldIdx,
                                    IntegerType *ITy, const VmHelperParams &HP,
                                    const char *Name) {
   LLVMContext &C = B.getContext();
   IntegerType *I32 = Type::getInt32Ty(C);
+  unsigned PhysIdx = vmPCtxPhysField(FieldIdx, HP);
   Value *Ptr = B.CreateInBoundsGEP(
       PoolCtxTy, PCtx,
-      {ConstantInt::get(I32, 0), ConstantInt::get(I32, FieldIdx)});
+      {ConstantInt::get(I32, 0), ConstantInt::get(I32, PhysIdx)});
   Value *Enc = B.CreateLoad(ITy, Ptr, std::string(Name) + ".enc");
   unsigned SIdx = FieldIdx - 4u;
   uint64_t Inv = (ITy->getBitWidth() > 32) ? HP.PCtxInvMul64[SIdx]
@@ -8387,20 +8446,12 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   Value *Index = Fn->getArg(IdxArgIdx);
   Value *TKey = Fn->getArg(TKeyArgIdx);
 
-  auto LoadCtxField = [&](unsigned FieldIdx, Type *Ty,
-                          const char *FName) -> Value * {
-    Value *Ptr = B.CreateInBoundsGEP(
-        PoolCtxTy, PCtx,
-        {ConstantInt::get(I32, 0), ConstantInt::get(I32, FieldIdx)});
-    return B.CreateLoad(Ty, Ptr, FName);
-  };
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
   };
-
-  Value *StorPtr = LoadCtxField(0, PtrTy, "vm.rm.stor");
-  Value *NoncePtr = LoadCtxField(1, PtrTy, "vm.rm.nonce");
-  Value *RCtxPtr = LoadCtxField(2, PtrTy, "vm.rm.rctx");
+  Value *StorPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 0, HP, "vm.rm.stor");
+  Value *NoncePtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 1, HP, "vm.rm.nonce");
+  Value *RCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 2, HP, "vm.rm.rctx");
   Value *AffInv = TruncTo(
       emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 4, I64, HP, "vm.rm.ai64"), MTy,
       "vm.rm.ai");
@@ -8661,11 +8712,7 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
       emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 6, I32, HP, "vm.rf.bk");
   Value *FieldStride =
       emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 7, I32, HP, "vm.rf.fs");
-  Value *RCtxPtr = B.CreateLoad(
-      PtrTy,
-      B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)}),
-      "vm.rf.rctx");
+  Value *RCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 2, HP, "vm.rf.rctx");
   Value *RegSaltN = emitVmLoadRCtxKey(B, RCtxPtr, NTy, 4, HP, "vm.rf.salt");
   Value *TKey = emitVmFieldTransportKey(B, Bits, Variant, KeyPc, FieldIdx,
                                         BaseKey, RegSaltN, HP);
@@ -8823,18 +8870,10 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   Value *CurTag = Fn->getArg(6);
   Value *AdvanceStep = Fn->getArg(7);
 
-  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
-    return B.CreateLoad(
-        PtrTy,
-        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                            {ConstantInt::get(I32, 0),
-                             ConstantInt::get(I32, FieldIdx)}),
-        PName);
-  };
-  Value *StorPtr = LoadCtxPtr(0, "vm.ww.stor");
-  Value *NoncePtr = LoadCtxPtr(1, "vm.ww.nonce");
-  Value *RCtxPtr = LoadCtxPtr(2, "vm.ww.rctx");
-  Value *WCtxPtr = LoadCtxPtr(3, "vm.ww.wctx");
+  Value *StorPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 0, HP, "vm.ww.stor");
+  Value *NoncePtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 1, HP, "vm.ww.nonce");
+  Value *RCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 2, HP, "vm.ww.rctx");
+  Value *WCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 3, HP, "vm.ww.wctx");
 
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
@@ -9122,17 +9161,9 @@ static Function *getOrCreateVmTagHelper(Module &M, unsigned Bits,
   IRBuilder<> B(Entry);
   Value *PCtx = Fn->getArg(0);
   Value *AccIn = Fn->getArg(1);
-  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
-    return B.CreateLoad(
-        PtrTy,
-        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                            {ConstantInt::get(I32, 0),
-                             ConstantInt::get(I32, FieldIdx)}),
-        PName);
-  };
-  Value *StorPtr = LoadCtxPtr(0, "vm.wt.stor");
-  Value *NoncePtr = LoadCtxPtr(1, "vm.wt.nonce");
-  Value *WCtxPtr = LoadCtxPtr(3, "vm.wt.wctx");
+  Value *StorPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 0, HP, "vm.wt.stor");
+  Value *NoncePtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 1, HP, "vm.wt.nonce");
+  Value *WCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 3, HP, "vm.wt.wctx");
 
   Value *TagPoolSalt = emitVmLoadWCtxKey(B, WCtxPtr, 2, HP, "vm.wt.nsalt");
   Value *TagStorSalt = emitVmLoadWCtxKey(B, WCtxPtr, 3, HP, "vm.wt.ssalt");
@@ -9280,18 +9311,10 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   Value *ValArrPtr = Fn->getArg(2);
   Value *MetaPtr = Fn->getArg(3);
   Value *CurTagIn = Fn->getArg(4);
-  auto LoadCtxPtr = [&](unsigned FieldIdx, const char *PName) -> Value * {
-    return B.CreateLoad(
-        PtrTy,
-        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
-                            {ConstantInt::get(I32, 0),
-                             ConstantInt::get(I32, FieldIdx)}),
-        PName);
-  };
-  Value *StorPtr = LoadCtxPtr(0, "vm.wc.stor");
-  Value *NoncePtr = LoadCtxPtr(1, "vm.wc.nonce");
-  Value *RCtxPtr = LoadCtxPtr(2, "vm.wc.rctx");
-  Value *WCtxPtr = LoadCtxPtr(3, "vm.wc.wctx");
+  Value *StorPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 0, HP, "vm.wc.stor");
+  Value *NoncePtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 1, HP, "vm.wc.nonce");
+  Value *RCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 2, HP, "vm.wc.rctx");
+  Value *WCtxPtr = emitVmLoadPCtxPtr(B, PoolCtxTy, PCtx, 3, HP, "vm.wc.wctx");
 
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
     return V->getType() == Dst ? V : B.CreateTrunc(V, Dst, N);
@@ -9850,11 +9873,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   SmallVector<uint32_t, MaxRecords> RecordPathKey(NumRecords, 0u);
   uint32_t PathKeyBase = 0u;
   uint32_t PathKeyStride = 0u;
+  uint32_t PathKeyMul2 = 1u;
+  uint32_t PathKeyMul3 = 1u;
+  unsigned PathKeySh = 13u;
   if (UsePathEntangledVpc) {
     for (uint32_t I = 0; I != NumRecords; ++I)
       RecordPathKey[I] = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
     PathKeyBase = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
     PathKeyStride = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
+    PathKeyMul2 = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
+    if ((PathKeyMul2 & 0xffu) == 1u)
+      PathKeyMul2 ^= 0x36u;
+    PathKeyMul3 = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
+    if ((PathKeyMul3 & 0xffu) == 1u)
+      PathKeyMul3 ^= 0x5au;
+    PathKeySh = 11u + static_cast<unsigned>(nextRandom(PathSeed) % 11u);
   }
   SmallVector<uint32_t, 64> HandlerSlot(NumHandlers, 0);
   uint32_t InvalidSlot = 0;
@@ -10402,8 +10435,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     for (uint32_t Pad = 0; Pad != RecordBaseOffset; ++Pad) {
       uint32_t PW = static_cast<uint32_t>(nextRandom(GeoSeed));
       if (UsePathEntangledVpc && Pad + 1u == RecordBaseOffset) {
+        uint32_t T0 = static_cast<uint32_t>(
+            ((PhysIdx * PathKeyStride) ^ PathKeyBase) * PathKeyMul2);
         uint32_t PMask =
-            static_cast<uint32_t>(PhysIdx * PathKeyStride + PathKeyBase);
+            static_cast<uint32_t>((T0 ^ (T0 >> PathKeySh)) * PathKeyMul3);
         uint32_t PK = IsDecoy ? (static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u)
                               : RecordPathKey[LogIdx];
         PW = PK ^ PMask;
@@ -10522,7 +10557,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   IntegerType *I64 = B.getInt64Ty();
   AllocaInst *DecodeCtx = nullptr;
   AllocaInst *ThPhysSlot = nullptr;
-  AllocaInst *ThRowSlot = nullptr;
   AllocaInst *ThPcKeySlot = nullptr;
   AllocaInst *ThDispSlot = nullptr;
   AllocaInst *ThStepSlot = nullptr;
@@ -10530,7 +10564,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   AllocaInst *ThPathSlot = nullptr;
   if (UseThreadedDispatch) {
     ThPhysSlot = B.CreateAlloca(I32, nullptr, "vm.th.phys.slot");
-    ThRowSlot = B.CreateAlloca(PointerType::get(C, 0), nullptr, "vm.th.row.slot");
     if (P.EnableKeyedBytecode)
       ThPcKeySlot = B.CreateAlloca(I32, nullptr, "vm.th.pck.slot");
     if (UseRegMask) {
@@ -10640,9 +10673,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         SwDarkSalt = nextRandom(ThreadSeed) | UINT64_C(1);
         SwDarkKey = nextRandom(ThreadSeed) | UINT64_C(1);
       }
-      SmallVector<Constant *, 8> SwParamPtrs;
-      SmallVector<Constant *, 8> SwP0Vals;
-      SmallVector<Constant *, 8> SwDarkExpVals;
+      SmallVector<Constant *, 16> SwParamPtrs;
+      SmallVector<Constant *, 16> SwP0Vals;
+      SmallVector<Constant *, 16> SwDarkExpVals;
       SwParamPtrs.reserve(P.SwitchPfEntries.size());
       SwP0Vals.reserve(P.SwitchPfEntries.size());
       if (UseThreadedDispatch)
@@ -11138,8 +11171,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             HP.PCtxAdd[3], "vm.pc.fs"),
     };
     for (unsigned K = 0; K != 8; ++K) {
+      unsigned PhysK = vmPCtxPhysField(K, HP);
       Value *Slot = SB.CreateInBoundsGEP(
-          PoolCtxTy, PC, {SB.getInt32(0), SB.getInt32(K)});
+          PoolCtxTy, PC, {SB.getInt32(0), SB.getInt32(PhysK)});
       SB.CreateStore(Fields[K], Slot);
     }
     PoolCtx[PoolIdx] = PC;
@@ -12518,7 +12552,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   unsigned VmDynEqSites = 0;
   constexpr unsigned MaxVmDynEqSitesPerFunc = 4;
   auto IsVmHomDynEqEligible = [&](const ICmpInst *Cmp) -> bool {
-    if (P.IsHotForPointFunc || VmDynEqSites >= MaxVmDynEqSitesPerFunc)
+    if (P.IsHotForPointFunc ||
+        (Cmp && P.HotMemberBlocks.contains(Cmp->getParent())) ||
+        VmDynEqSites >= MaxVmDynEqSitesPerFunc)
       return false;
     auto HasNonlinearOrigin = [](const Value *Start) -> bool {
       SmallVector<std::pair<const Value *, unsigned>, 16> Work{{Start, 4}};
@@ -14903,6 +14939,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *InvocDynKeyVal = nullptr;
   Value *PathBaseVal = nullptr;
   Value *PathStrideVal = nullptr;
+  Value *PathMul2Val = nullptr;
+  Value *PathMul3Val = nullptr;
   Value *InitPathVal = nullptr;
   Value *RelOffBiasVal =
       UseRelHandlerTable
@@ -14955,10 +14993,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           EmitI32Param(PathKeyBase, "vm.path.base.op", "vm.path.base");
       PathStrideVal =
           EmitI32Param(PathKeyStride, "vm.path.stride.op", "vm.path.stride");
+      PathMul2Val =
+          EmitI32Param(PathKeyMul2, "vm.path.m2.op", "vm.path.m2");
+      PathMul3Val =
+          EmitI32Param(PathKeyMul3, "vm.path.m3.op", "vm.path.m3");
       InitPathVal = B.CreateXor(
           EmitI32Param(RecordPathKey[0], "vm.path.init.op", "vm.path.init.c"),
           DynVpcKey, "vm.path.init");
-      B.CreateStore(InitPathVal, ThPathSlot);
       InitPcVal = B.CreateXor(InitPcVal, DynVpcKey, "vm.pc.init.dyn");
     }
   }
@@ -15050,6 +15091,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint32_t ThPcKeyMulC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
   if ((ThPcKeyMulC & 0xffu) == 1u)
     ThPcKeyMulC ^= 0x3cu;
+  uint32_t ThPathMulC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
+  if ((ThPathMulC & 0xffu) == 1u)
+    ThPathMulC ^= 0x62u;
+  uint32_t ThPathAddC = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
   const bool UseEncryptedDCtx =
       UseThreadedDispatch && P.EnableOpaqueDispatch && P.EnableKeyedBytecode &&
       !InlineAllVRegAccess && (P.IsSharedEngine || P.Records.size() <= 40);
@@ -15082,7 +15127,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       unsigned Phys = HP.DCtxPerm[K];
       Value *Slot = B.CreateInBoundsGEP(DecodeCtx->getAllocatedType(), DecodeCtx,
                                         {B.getInt32(0), B.getInt32(Phys)});
-      Value *Enc = emitVmEncodeScalar(B, DCtxVals[K], HP.DCtxXor[K],
+      Value *Plain = DCtxVals[K];
+      if (K < 6u) {
+        Value *DynM = B.CreateMul(ThPhysMaskInit, B.getInt32(HP.DCtxDynMul[K]),
+                                  "vm.dc.dynm");
+        Plain = B.CreateXor(Plain, DynM, "vm.dc.dynx");
+      }
+      Value *Enc = emitVmEncodeScalar(B, Plain, HP.DCtxXor[K],
                                       HP.DCtxMul[K], HP.DCtxAdd[K], "vm.dc");
       B.CreateStore(Enc, Slot);
     }
@@ -15140,6 +15191,38 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Raw, B.CreateMul(PM, B.getInt32(ThPcKeyMulC), "vm.thk.km"),
         "vm.thk.dec");
   };
+  auto StoreThPath = [&](Value *PathVal) {
+    if (!ThPathSlot || !PathVal)
+      return;
+    if (DecodeCtx) {
+      Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
+      Value *Mask = B.CreateAdd(
+          B.CreateMul(PM, B.getInt32(ThPathMulC), "vm.thpt.km"),
+          B.getInt32(ThPathAddC), "vm.thpt.ka");
+      B.CreateStore(B.CreateXor(PathVal, Mask, "vm.thpt.enc"), ThPathSlot);
+    } else {
+      B.CreateStore(PathVal, ThPathSlot);
+    }
+  };
+  auto LoadThPath = [&](const char *Name) -> Value * {
+    if (!ThPathSlot)
+      return nullptr;
+    Value *Raw = B.CreateLoad(I32, ThPathSlot, Name);
+    if (!DecodeCtx)
+      return Raw;
+    Value *PM = LoadDCtx(6, B.getInt32(0), "vm.thpt.m");
+    Value *Mask = B.CreateAdd(
+        B.CreateMul(PM, B.getInt32(ThPathMulC), "vm.thpt.km"),
+        B.getInt32(ThPathAddC), "vm.thpt.ka");
+    return B.CreateXor(Raw, Mask, "vm.thpt.dec");
+  };
+  auto DeriveRowFromPhys = [&](Value *PhysVal, const char *Name) -> Value * {
+    return B.CreateInBoundsGEP(
+        CodeTy, ActiveCodePtr,
+        {B.getInt32(0), PhysVal, B.getInt32(RecordBaseOffset)}, Name);
+  };
+  if (UsePathEntangledVpc && InitPathVal)
+    StoreThPath(InitPathVal);
   if (UseRegMask) {
     CurTagVal = ConstantInt::get(I64, 0);
     for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
@@ -15685,8 +15768,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         StackCodeKey
             ? B.CreateXor(PRaw, LoadDCtx(7, StackCodeKey, "vm.dc.sck"), Tag)
             : static_cast<Value *>(PRaw);
-    Value *PMask = B.CreateAdd(B.CreateMul(PhysIdx32, PathStrideVal, Tag),
-                               PathBaseVal, Tag);
+    Value *T0 = B.CreateMul(
+        B.CreateXor(B.CreateMul(PhysIdx32, PathStrideVal, Tag), PathBaseVal,
+                    Tag),
+        PathMul2Val, Tag);
+    Value *PMask = B.CreateMul(
+        B.CreateXor(T0, B.CreateLShr(T0, B.getInt32(PathKeySh)), Tag),
+        PathMul3Val, Tag);
     return B.CreateXor(PWord, PMask, Tag);
   };
   Value *DispNextPath = nullptr;
@@ -15893,7 +15981,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                           "vm.th.pck")
             : nullptr;
     StoreThPhys(SafePhys);
-    B.CreateStore(NextRow, ThRowSlot);
     StoreThPcKey(NextPcKey);
     if (UseRegMask) {
       B.CreateStore(NextDispVal, ThDispSlot);
@@ -15905,7 +15992,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *NewPK = ReadPathKeyAt(SafePhys, NextRow, "vm.th.pnew");
       Value *NextPathVal = B.CreateXor(
           B.CreateXor(CurPathVal, OldPK, "vm.th.pu0"), NewPK, "vm.th.pu1");
-      B.CreateStore(NextPathVal, ThPathSlot);
+      StoreThPath(NextPathVal);
     }
     // Polymorphic per-handler-tail opcode decode with a unique seeded 32-bit
     // salt across a pure register barrier so LLVM BranchFolding/TailMerge
@@ -16067,7 +16154,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     if (UseThreadedDispatch) {
       StoreThPhys(PhysSlot);
-      B.CreateStore(DispRowPtrOrig, ThRowSlot);
       StoreThPcKey(PcKey);
       if (UseRegMask) {
         B.CreateStore(DispCnt, ThDispSlot);
@@ -16075,7 +16161,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         B.CreateStore(TagPhi, ThTagSlot);
       }
       if (UsePathEntangledVpc && DispNextPath)
-        B.CreateStore(DispNextPath, ThPathSlot);
+        StoreThPath(DispNextPath);
     }
     IBr = B.CreateIndirectBr(TargetAddr, HandlerTableLen);
     IBr->addDestination(Invalid);
@@ -16295,11 +16381,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     B.SetInsertPoint(Block);
     if (UseThreadedDispatch) {
       CurPhysSlot = LoadThPhys("vm.th.phys.ld");
-      DispatchRowPtr =
-          B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.th.row.ld");
+      DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.th.row.ld");
       DispatchPcKey = LoadThPcKey("vm.th.pck.ld");
       if (UsePathEntangledVpc)
-        CurPathVal = B.CreateLoad(I32, ThPathSlot, "vm.th.path.ld");
+        CurPathVal = LoadThPath("vm.th.path.ld");
       if (UseRegMask) {
         DispatchCntVal = B.CreateLoad(I32, ThDispSlot, "vm.th.dc.ld");
         CurNextDisp = B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.th.dn");
@@ -17249,6 +17334,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       const MaskedTableDesc &Desc = P.MaskedTables[H.Forward];
       IntegerType *ElemITy = Desc.ElemTy;
       unsigned EW = ElemITy->getBitWidth();
+      unsigned ElemW = EW;
       uint64_t EMask = EW >= 64 ? ~uint64_t{0} : ((uint64_t{1} << EW) - 1u);
       uint32_t OrigLen = static_cast<uint32_t>(Desc.PlainEntries.size());
       uint32_t P2 = 2u;
@@ -17258,27 +17344,96 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
       uint64_t TSeed = Seed ^ (uint64_t{H.Forward + 1u} * UINT64_C(0x9e3779b97f4a7c15)) ^
                        UINT64_C(0x4d5441424c453641);
-      uint32_t RowMul = static_cast<uint32_t>(nextRandom(TSeed)) | 1u;
-      uint32_t RowAdd = static_cast<uint32_t>(nextRandom(TSeed));
-      uint32_t RowXor = static_cast<uint32_t>(nextRandom(TSeed));
+      uint32_t PermMul = static_cast<uint32_t>(nextRandom(TSeed)) | 1u;
+      uint32_t PermAdd = static_cast<uint32_t>(nextRandom(TSeed));
+      uint32_t PermSalt = static_cast<uint32_t>(nextRandom(TSeed));
       uint64_t KeyMul = nextRandom(TSeed) | UINT64_C(1);
       uint64_t KeySalt = nextRandom(TSeed) | UINT64_C(1);
       uint64_t RowNonce = nextRandom(TSeed) | UINT64_C(1);
       uint64_t OutMul = nextRandom(TSeed) | UINT64_C(1);
       uint64_t OutSalt = nextRandom(TSeed) | UINT64_C(1);
       unsigned RowShift = 9u + static_cast<unsigned>(nextRandom(TSeed) % 15u);
+      unsigned TblFamily =
+          static_cast<unsigned>((nextRandom(TSeed) + H.Forward) % 4u);
+      unsigned ElemRot =
+          ElemW >= 8 ? (1u + static_cast<unsigned>(nextRandom(TSeed) % (ElemW - 1u)))
+                     : 0u;
+      uint64_t ElemMul = (nextRandom(TSeed) | UINT64_C(1)) & EMask;
+      if ((ElemMul & 0xffu) == 1u)
+        ElemMul = (ElemMul ^ 0x2au) & EMask;
+      if (ElemMul == 0)
+        ElemMul = 3u & EMask;
+      uint64_t ElemMulInv = modInvOddBits(ElemMul, ElemW) & EMask;
+      uint64_t KeyMulB = nextRandom(TSeed) | UINT64_C(1);
+      uint64_t KeySaltB = nextRandom(TSeed) | UINT64_C(1);
+      unsigned RowShiftB = 7u + static_cast<unsigned>(nextRandom(TSeed) % 17u);
 
-      // Build permuted, per-row nonlinear index-coupled encrypted `.rodata` table.
-      SmallVector<uint64_t, 64> EncRows(P2, 0u);
-      SmallVector<bool, 64> Filled(P2, false);
+      // True seeded Fisher-Yates permutation table (masked at rest in `.rodata`)
+      // + 4-family polymorphic bijective element cipher with zero-plaintext
+      // 2-share masked commit.
+      SmallVector<uint32_t, 64> Perm(P2, 0u);
+      for (uint32_t K = 0; K != P2; ++K)
+        Perm[K] = K;
+      for (uint32_t K = P2; K > 1u; --K)
+        std::swap(Perm[K - 1u], Perm[static_cast<uint32_t>(nextRandom(TSeed) % K)]);
+
+      IntegerType *I16 = Type::getInt16Ty(C);
+      SmallVector<Constant *, 64> ConstPerm;
+      ConstPerm.reserve(P2);
+      for (uint32_t K = 0; K != P2; ++K) {
+        uint32_t PM = ((K * PermMul + PermAdd) ^ PermSalt) & 0xffffu;
+        ConstPerm.push_back(ConstantInt::get(I16, (Perm[K] ^ PM) & 0xffffu));
+      }
+      ArrayType *PermTblTy = ArrayType::get(I16, P2);
+      std::string PTName =
+          "__rt_mp_" + utohexstr(static_cast<uint32_t>(nextRandom(TSeed)), true);
+      auto *PermGV = new GlobalVariable(M, PermTblTy, true, GlobalValue::PrivateLinkage,
+                                        ConstantArray::get(PermTblTy, ConstPerm), PTName);
+      PermGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+      PermGV->setAlignment(Align(2));
+      Out.ExtraGlobals.push_back(PermGV);
+
       auto HostRowKey = [&](uint32_t PR) -> uint64_t {
         uint64_t X = (uint64_t{PR} * KeyMul) ^ KeySalt;
         uint64_t TVal = (X * (2u * X + 1u)) ^ (X >> RowShift);
         return (TVal ^ RowNonce) & EMask;
       };
+      auto HostRowKeyB = [&](uint32_t LogK) -> uint64_t {
+        uint64_t Y = (uint64_t{LogK} * KeyMulB) ^ KeySaltB;
+        uint64_t U = (Y * (2u * Y + 1u)) ^ (Y >> RowShiftB);
+        return U & EMask;
+      };
+      auto HostRol = [&](uint64_t V, unsigned R) -> uint64_t {
+        if (R == 0 || ElemW <= 1)
+          return V & EMask;
+        V &= EMask;
+        return ((V << R) | (V >> (ElemW - R))) & EMask;
+      };
+      auto HostRor = [&](uint64_t V, unsigned R) -> uint64_t {
+        if (R == 0 || ElemW <= 1)
+          return V & EMask;
+        V &= EMask;
+        return ((V >> R) | (V << (ElemW - R))) & EMask;
+      };
+
+      SmallVector<uint64_t, 64> EncRows(P2, 0u);
+      SmallVector<bool, 64> Filled(P2, false);
       for (uint32_t K = 0; K != OrigLen; ++K) {
-        uint32_t PR = ((K * RowMul + RowAdd) ^ RowXor) & RowMask;
-        EncRows[PR] = (Desc.PlainEntries[K] ^ HostRowKey(PR)) & EMask;
+        uint32_t PR = Perm[K] & RowMask;
+        uint64_t Plain = Desc.PlainEntries[K] & EMask;
+        uint64_t RK = HostRowKey(PR);
+        uint64_t Enc = 0u;
+        if (TblFamily == 0u) {
+          Enc = (Plain ^ RK) & EMask;
+        } else if (TblFamily == 1u) {
+          Enc = (HostRor(Plain, ElemRot) ^ RK) & EMask;
+        } else if (TblFamily == 2u) {
+          uint64_t RKB = HostRowKeyB(K);
+          Enc = (HostRol(Plain ^ RK, ElemRot) ^ RKB) & EMask;
+        } else {
+          Enc = ((Plain * ElemMul) + RK) & EMask;
+        }
+        EncRows[PR] = Enc;
         Filled[PR] = true;
       }
       for (uint32_t PR = 0; PR != P2; ++PR) {
@@ -17310,15 +17465,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           B.CreateSub(B.getInt32(0), B.CreateZExt(InB, I32, "vm.mt.okz"), "vm.mt.okm");
       Value *SafeIdx = B.CreateAnd(Idx32, InBMask, "vm.mt.sidx");
 
-      Value *RMulV = MaskBarrier(B.getInt32(RowMul), "vm.mt.rm");
-      Value *RAddV = MaskBarrier(B.getInt32(RowAdd), "vm.mt.ra");
-      Value *RXorV = MaskBarrier(B.getInt32(RowXor), "vm.mt.rx");
-      Value *PR32 = B.CreateAnd(
-          B.CreateXor(B.CreateAdd(B.CreateMul(SafeIdx, RMulV, "vm.mt.p0"), RAddV,
-                                  "vm.mt.p1"),
-                      RXorV, "vm.mt.p2"),
-          B.getInt32(RowMask), "vm.mt.pr");
       Type *PIdxTy = M.getDataLayout().getIndexType(PointerType::get(C, 0));
+      Value *KIdx =
+          PIdxTy == I32 ? SafeIdx : B.CreateZExt(SafeIdx, PIdxTy, "vm.mt.ki");
+      Value *PPtr = B.CreateInBoundsGEP(
+          PermTblTy, PermGV, {ConstantInt::get(PIdxTy, 0), KIdx}, "vm.mt.pp");
+      LoadInst *RawPerm16 = B.CreateLoad(I16, PPtr, "vm.mt.pe");
+      RawPerm16->setAlignment(Align(2));
+      Value *PMulV = MaskBarrier(B.getInt32(PermMul), "vm.mt.rm");
+      Value *PAddV = MaskBarrier(B.getInt32(PermAdd), "vm.mt.ra");
+      Value *PSaltV = MaskBarrier(B.getInt32(PermSalt), "vm.mt.rx");
+      Value *PMask32 = B.CreateXor(
+          B.CreateAdd(B.CreateMul(SafeIdx, PMulV, "vm.mt.p0"), PAddV, "vm.mt.p1"),
+          PSaltV, "vm.mt.p2");
+      Value *PR32 = B.CreateAnd(
+          B.CreateXor(B.CreateZExt(RawPerm16, I32, "vm.mt.pz"), PMask32, "vm.mt.px"),
+          B.getInt32(RowMask), "vm.mt.pr");
       Value *PRIdx = PIdxTy == I32 ? PR32 : B.CreateZExt(PR32, PIdxTy, "vm.mt.pi");
       Value *EPtr = B.CreateInBoundsGEP(
           MTblTy, MTGV, {ConstantInt::get(PIdxTy, 0), PRIdx}, "vm.mt.ep");
@@ -17338,18 +17500,91 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *RowKey64 = B.CreateXor(TVal, RNonceV, "vm.mt.rk64");
       Value *RowKey = TruncOrSame(RowKey64, ElemITy, "vm.mt.rk");
 
+      auto EmitRotL = [&](Value *V, unsigned R, const char *N) -> Value * {
+        if (R == 0 || ElemW <= 1)
+          return V;
+        return B.CreateOr(B.CreateShl(V, ConstantInt::get(ElemITy, R)),
+                          B.CreateLShr(V, ConstantInt::get(ElemITy, ElemW - R)),
+                          N);
+      };
+      auto EmitRotR = [&](Value *V, unsigned R, const char *N) -> Value * {
+        if (R == 0 || ElemW <= 1)
+          return V;
+        return B.CreateOr(B.CreateLShr(V, ConstantInt::get(ElemITy, R)),
+                          B.CreateShl(V, ConstantInt::get(ElemITy, ElemW - R)),
+                          N);
+      };
+
       if (IsMaskedPoolType(ElemITy) && RegSaltVal) {
         Value *FreshM64 = MaskBarrier(
             B.CreateXor(B.CreateMul(RegSaltVal, ConstantInt::get(I64, OutMul)),
                         ConstantInt::get(I64, OutSalt)),
             "vm.mt.fm");
         Value *FreshM = TruncOrSame(FreshM64, ElemITy, "vm.mt.fmt");
-        Value *ShareA = B.CreateXor(EncVal, FreshM, "vm.mt.sa");
-        Value *ShareB = B.CreateXor(RowKey, FreshM, "vm.mt.sb");
-        EmitBoolCommitJump(ElemITy, DstIdx, ShareA, ShareB);
+        if (TblFamily == 0u) {
+          Value *ShareA = B.CreateXor(EncVal, FreshM, "vm.mt.sa");
+          Value *ShareB = B.CreateXor(RowKey, FreshM, "vm.mt.sb");
+          EmitBoolCommitJump(ElemITy, DstIdx, ShareA, ShareB);
+          continue;
+        }
+        if (TblFamily == 1u) {
+          Value *EncR = EmitRotL(EncVal, ElemRot, "vm.mt.er");
+          Value *KeyR = EmitRotL(RowKey, ElemRot, "vm.mt.kr");
+          Value *ShareA = B.CreateXor(EncR, FreshM, "vm.mt.sa");
+          Value *ShareB = B.CreateXor(KeyR, FreshM, "vm.mt.sb");
+          EmitBoolCommitJump(ElemITy, DstIdx, ShareA, ShareB);
+          continue;
+        }
+        if (TblFamily == 2u) {
+          Value *K64 = B.CreateZExt(SafeIdx, I64, "vm.mt.k64");
+          Value *KMulBV = MaskBarrier(ConstantInt::get(I64, KeyMulB), "vm.mt.kmb");
+          Value *KSaltBV = MaskBarrier(ConstantInt::get(I64, KeySaltB), "vm.mt.ksb");
+          Value *YV = B.CreateXor(B.CreateMul(K64, KMulBV, "vm.mt.y0"), KSaltBV, "vm.mt.y1");
+          Value *TwoY1 = B.CreateAdd(B.CreateShl(YV, ConstantInt::get(I64, 1)),
+                                     ConstantInt::get(I64, 1), "vm.mt.2y1");
+          Value *RKB64 = B.CreateXor(
+              B.CreateMul(YV, TwoY1, "vm.mt.u0"),
+              B.CreateLShr(YV, ConstantInt::get(I64, RowShiftB)), "vm.mt.u1");
+          Value *RowKeyB = TruncOrSame(RKB64, ElemITy, "vm.mt.rkb");
+          Value *EncR = EmitRotR(EncVal, ElemRot, "vm.mt.er");
+          Value *KeyBR = EmitRotR(RowKeyB, ElemRot, "vm.mt.kbr");
+          Value *ShareA = B.CreateXor(EncR, FreshM, "vm.mt.sa");
+          Value *ShareB = B.CreateXor(B.CreateXor(KeyBR, RowKey, "vm.mt.kc"),
+                                      FreshM, "vm.mt.sb");
+          EmitBoolCommitJump(ElemITy, DstIdx, ShareA, ShareB);
+          continue;
+        }
+        Value *InvV = MaskBarrier(ConstantInt::get(ElemITy, ElemMulInv), "vm.mt.iv");
+        Value *ShareU = B.CreateAdd(B.CreateMul(EncVal, InvV, "vm.mt.eu"),
+                                    FreshM, "vm.mt.su");
+        Value *ShareW = B.CreateSub(
+            B.CreateSub(ConstantInt::get(ElemITy, 0),
+                        B.CreateMul(RowKey, InvV, "vm.mt.ku"), "vm.mt.nk"),
+            FreshM, "vm.mt.sw");
+        EmitAddCommitJump(ElemITy, DstIdx, ShareU, ShareW);
         continue;
       }
-      Value *PlainV = B.CreateXor(EncVal, RowKey, "vm.mt.pl");
+      Value *PlainV = nullptr;
+      if (TblFamily == 0u) {
+        PlainV = B.CreateXor(EncVal, RowKey, "vm.mt.pl");
+      } else if (TblFamily == 1u) {
+        PlainV = EmitRotL(B.CreateXor(EncVal, RowKey, "vm.mt.px"), ElemRot, "vm.mt.pl");
+      } else if (TblFamily == 2u) {
+        Value *K64 = B.CreateZExt(SafeIdx, I64, "vm.mt.k64");
+        Value *YV = B.CreateXor(B.CreateMul(K64, ConstantInt::get(I64, KeyMulB)),
+                                ConstantInt::get(I64, KeySaltB));
+        Value *RKB64 = B.CreateXor(
+            B.CreateMul(YV, B.CreateAdd(B.CreateShl(YV, ConstantInt::get(I64, 1)),
+                                        ConstantInt::get(I64, 1))),
+            B.CreateLShr(YV, ConstantInt::get(I64, RowShiftB)));
+        Value *RowKeyB = TruncOrSame(RKB64, ElemITy, "vm.mt.rkb");
+        PlainV = B.CreateXor(
+            EmitRotR(B.CreateXor(EncVal, RowKeyB, "vm.mt.px"), ElemRot, "vm.mt.prr"),
+            RowKey, "vm.mt.pl");
+      } else {
+        PlainV = B.CreateMul(B.CreateSub(EncVal, RowKey, "vm.mt.ps"),
+                             ConstantInt::get(ElemITy, ElemMulInv), "vm.mt.pl");
+      }
       if (WriteReg(ElemITy, DstIdx, PlainV))
         continue;
       EmitNextTransition(FallthroughNext(), CurNextDisp, CurStepVal, CurTagVal,
@@ -19153,13 +19388,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurTagVal = ALane.AddTagPhi;
       if (UseThreadedDispatch) {
         CurPhysSlot = LoadThPhys("vm.cma.phys");
-        DispatchRowPtr =
-            B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.cma.row");
+        DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.cma.row");
         DispatchPcKey = LoadThPcKey("vm.cma.pck");
         DispatchCntVal =
             ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cma.dc") : nullptr;
         if (UsePathEntangledVpc)
-          CurPathVal = B.CreateLoad(I32, ThPathSlot, "vm.cma.path");
+          CurPathVal = LoadThPath("vm.cma.path");
         DispatchPcMix64 = nullptr;
         DispatchPcMix32 = nullptr;
         DispatchCommitMask64 = nullptr;
@@ -19206,8 +19440,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurTagVal = Lane.TagPhi;
       if (UseThreadedDispatch) {
         CurPhysSlot = LoadThPhys("vm.cm.phys");
-        DispatchRowPtr =
-            B.CreateLoad(PointerType::get(C, 0), ThRowSlot, "vm.cm.row");
+        DispatchRowPtr = DeriveRowFromPhys(CurPhysSlot, "vm.cm.row");
         DispatchPcKey = LoadThPcKey("vm.cm.pck");
         DispatchCntVal =
             ThDispSlot ? B.CreateLoad(I32, ThDispSlot, "vm.cm.dc") : nullptr;
@@ -19216,7 +19449,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 ? B.CreateAdd(DispatchCntVal, B.getInt32(1), "vm.cm.dn")
                 : nullptr;
         if (UsePathEntangledVpc)
-          CurPathVal = B.CreateLoad(I32, ThPathSlot, "vm.cm.path");
+          CurPathVal = LoadThPath("vm.cm.path");
         DispatchPcMix64 = nullptr;
         DispatchPcMix32 = nullptr;
         DispatchCommitMask64 = nullptr;
@@ -19427,8 +19660,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     for (AllocaInst *PC : PoolCtx) {
       if (!PC)
         continue;
+      unsigned BasePhys = vmPCtxPhysField(6u, HP);
       Value *Slot = PUB.CreateInBoundsGEP(
-          PoolCtxTy, PC, {PUB.getInt32(0), PUB.getInt32(6)}, "vm.bck.ps");
+          PoolCtxTy, PC, {PUB.getInt32(0), PUB.getInt32(BasePhys)}, "vm.bck.ps");
       PUB.CreateStore(EncBase, Slot);
     }
   }
@@ -23730,37 +23964,48 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   //    interprocedural hot-loop / recursive-cycle status from `Cluster` members
   //    onto `Engine` so shared handlers never invoke RSA-512 point functions on
   //    hot inner-loop calls.
-  bool ClusterHotForPointFunc = false;
+  SmallVector<bool, 8> MemberIsHot(Cluster.size(), false);
+  bool AllMembersHot = !Cluster.empty();
   {
     SmallPtrSet<const Function *, 32> PfHotCallees;
     lyra::collectPointFunctionHotCallees(*M, PfHotCallees);
-    for (Function *Member : Cluster) {
-      if (Member->hasFnAttribute("lyra.pf.hot_callee") ||
-          Member->hasFnAttribute("lyra.hot_loop_callee") ||
-          PfHotCallees.contains(Member)) {
-        ClusterHotForPointFunc = true;
-        break;
-      }
-      for (const User *U : Member->users()) {
-        const auto *CB = dyn_cast<CallBase>(U);
-        if (!CB || CB->getCalledOperand()->stripPointerCasts() != Member)
-          continue;
-        auto *Caller = const_cast<Function *>(CB->getFunction());
-        if (!Caller || Caller->isDeclaration())
-          continue;
-        DominatorTree DT(*Caller);
-        LoopInfo LI(DT);
-        if (LI.getLoopFor(CB->getParent()) != nullptr) {
-          ClusterHotForPointFunc = true;
-          break;
+    for (size_t I = 0; I != Cluster.size(); ++I) {
+      Function *Member = Cluster[I];
+      bool Hot = Member->hasFnAttribute("lyra.pf.hot_callee") ||
+                 Member->hasFnAttribute("lyra.hot_loop_callee") ||
+                 PfHotCallees.contains(Member);
+      if (!Hot) {
+        for (const User *U : Member->users()) {
+          const auto *CB = dyn_cast<CallBase>(U);
+          if (!CB || CB->getCalledOperand()->stripPointerCasts() != Member)
+            continue;
+          auto *Caller = const_cast<Function *>(CB->getFunction());
+          if (!Caller || Caller->isDeclaration())
+            continue;
+          DominatorTree DT(*Caller);
+          LoopInfo LI(DT);
+          if (LI.getLoopFor(CB->getParent()) != nullptr) {
+            Hot = true;
+            break;
+          }
         }
       }
-      if (ClusterHotForPointFunc)
-        break;
+      MemberIsHot[I] = Hot;
+      AllMembersHot &= Hot;
     }
   }
-  if (ClusterHotForPointFunc)
+  if (AllMembersHot) {
     Engine->addFnAttr("lyra.pf.hot_callee");
+  } else {
+    MDNode *HotBlockMD = MDNode::get(C, {});
+    for (size_t I = 0; I != Cluster.size(); ++I) {
+      if (!MemberIsHot[I])
+        continue;
+      for (BasicBlock *MBB : MemberBlocks[I])
+        if (Instruction *Term = MBB->getTerminator())
+          Term->setMetadata("lyra.pf.hot_block", HotBlockMD);
+    }
+  }
 
   VirtualizationStats EngStats{};
   int32_t VmRc = lyra_virtualize_function_impl(
