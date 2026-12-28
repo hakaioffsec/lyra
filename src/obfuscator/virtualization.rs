@@ -20329,4 +20329,330 @@ exit:
             }
         }
     }
+
+    #[test]
+    fn virtualize_folded_const_icmp_never_merges_with_two_var_icmp() {
+        // Regression for held-out Rust `core::str::trim_start_matches("0x")`
+        // miscompilation: a 2-variable `icmp eq i64 %a, %b` planned before a
+        // 1-constant `icmp eq i64 %x, -1` previously passed asymmetric
+        // `sameOperation` / `sameSuperDagOp` and silently dropped the folded
+        // `-1` operand (leaving Words[3] == 0 -> slot 0 = `%a`!).
+        let ir = r#"
+define i64 @mixed_icmp_probe(i64 %a, i64 %b, i64 %x, i64 %y) {
+entry:
+  %v1 = icmp eq i64 %a, %b
+  %c1 = icmp eq i64 %x, -1
+  %c2 = icmp eq i64 %y, 0
+  %m1 = select i1 %v1, i64 100, i64 0
+  %m2 = select i1 %c1, i64 20, i64 0
+  %m3 = select i1 %c2, i64 3, i64 0
+  %s1 = add i64 %m1, %m2
+  %s2 = add i64 %s1, %m3
+  br i1 %c1, label %t, label %f
+t:
+  %r1 = add i64 %s2, 7
+  ret i64 %r1
+f:
+  %r2 = xor i64 %s2, %a
+  ret i64 %r2
+}
+"#;
+        type ProbeFn = unsafe extern "C" fn(i64, i64, i64, i64) -> i64;
+        for &super_on in &[false, true] {
+            let cfg = VmConfig {
+                superinstructions: super_on,
+                handler_diversify: super_on,
+                keyed_bytecode: true,
+                handler_nonlinear: super_on,
+                opaque_dispatch: true,
+                threaded_dispatch: super_on,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: false,
+                max_functions: 4,
+            };
+            for &seed in &[0u64, 1u64, 77u64] {
+                let ctx = Context::create();
+                let plain = parse(&ctx, ir);
+                util::set_native_test_target(&plain);
+                let mut obf = parse(&ctx, ir);
+                util::set_native_test_target(&obf);
+                let stats = transform_with_config(
+                    &mut obf,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    cfg,
+                    &HashSet::new(),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 1);
+                obf.verify().unwrap();
+                let plain_ee = plain
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                let obf_ee = obf
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                let fp = unsafe { plain_ee.get_function::<ProbeFn>("mixed_icmp_probe") }.unwrap();
+                let fo = unsafe { obf_ee.get_function::<ProbeFn>("mixed_icmp_probe") }.unwrap();
+                for &(a, b, x, y) in &[
+                    (2_i64, 3, -1, 0),
+                    (2, 2, -1, 1),
+                    (0, 0, 0, 0),
+                    (5, 5, 5, -1),
+                    (-1, 2, 2, 0),
+                    (-1, -1, -1, 0),
+                ] {
+                    assert_eq!(
+                        unsafe { fo.call(a, b, x, y) },
+                        unsafe { fp.call(a, b, x, y) },
+                        "folded-const icmp mismatch (super={super_on}, seed={seed}) for ({a},{b},{x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn virtualize_unused_record_words_randomized_and_inline_dctx_enabled() {
+        // 1. Standalone small threaded function (`Handlers <= 24`, `Records <= 40`,
+        //    so `InlineAllVRegAccess == true`): must STILL emit encrypted `vm.dctx`
+        //    (preventing plaintext stack spills of OpCombinedXor/OpAdd/OpMulInv).
+        // 2. Shared 2-member VM engine: unused trailing bytecode record words must
+        //    carry uniform seeded noise before SlotMask XOR so static mode
+        //    analysis across fields 1..15 cannot recover `BaseKey ^ MemberBcKey`.
+        let ir = r#"
+define i32 @small_standalone(i32 %a, i32 %b) {
+entry:
+  %x = add i32 %a, %b
+  %y = xor i32 %x, 12345
+  %c = icmp eq i32 %y, 999
+  br i1 %c, label %hit, label %miss
+hit:
+  %r1 = mul i32 %x, 3
+  ret i32 %r1
+miss:
+  %r2 = sub i32 %y, %a
+  ret i32 %r2
+}
+"#;
+        type SmallFn = unsafe extern "C" fn(i32, i32) -> i32;
+        let standalone_cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: false,
+            inline_callees: false,
+            outline_islands: false,
+            stack_bytecode: false,
+            max_functions: 4,
+        };
+        {
+            let ctx = Context::create();
+            let plain = parse(&ctx, ir);
+            util::set_native_test_target(&plain);
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(133),
+                None,
+                standalone_cfg,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("%vm.dctx = alloca [8 x i32]") && ir_out.contains("vm.dc.dynx"),
+                "small InlineAllVRegAccess threaded VM function must emit encrypted vm.dctx"
+            );
+            let plain_ee = plain
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fp = unsafe { plain_ee.get_function::<SmallFn>("small_standalone") }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<SmallFn>("small_standalone") }.unwrap();
+            for &(a, b) in &[(0, 0), (10, 20), (12345 ^ 999, 0), (-7, 42)] {
+                assert_eq!(unsafe { fo.call(a, b) }, unsafe { fp.call(a, b) });
+            }
+        }
+
+        let shared_ir = r#"
+define i32 @shared_m0(i32 %a, i32 %b) {
+entry:
+  %s = add i32 %a, %b
+  %t = xor i32 %s, 77
+  %c = icmp ugt i32 %t, 10
+  br i1 %c, label %hi, label %lo
+hi:
+  %r1 = mul i32 %t, 5
+  ret i32 %r1
+lo:
+  %r2 = sub i32 %t, %b
+  ret i32 %r2
+}
+
+define i32 @shared_m1(i32 %a, i32 %b) {
+entry:
+  %p = sub i32 %a, %b
+  %q = xor i32 %p, 333
+  %c = icmp eq i32 %q, 42
+  br i1 %c, label %hi, label %lo
+hi:
+  %r1 = add i32 %q, 99
+  ret i32 %r1
+lo:
+  %r2 = mul i32 %q, 7
+  ret i32 %r2
+}
+"#;
+        let shared_cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: false,
+            outline_islands: false,
+            stack_bytecode: false,
+            max_functions: 8,
+        };
+        let ctx = Context::create();
+        let plain = parse(&ctx, shared_ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, shared_ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(133),
+            None,
+            shared_cfg,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        obf.verify().unwrap();
+        let ir_out = obf.print_to_string().to_string();
+        // Extract exact `PcStride` (blinded in `vm.entry`) and `FieldStride`
+        // (from `Field(1)`'s `vm.key.slot` add) and run the exact Keyguard
+        // Step 69 attack: `Counter(W[base+k] ^ (phys*PcStride + k*FieldStride))`
+        // across fields 1..15 of every row. Zero-padded unused words previously
+        // yielded frequency 9..14 per row; randomized unused words must stay <= 3.
+        let lines: Vec<&str> = ir_out.lines().collect();
+        let pc_stride_a: u32 = lines
+            .iter()
+            .find_map(|l| {
+                if !l.contains("%vm.pc.stride.opaque = call i32 asm") {
+                    return None;
+                }
+                let start = l.rfind("(i32 ")? + 5;
+                let end = l[start..].find(')')? + start;
+                l[start..end].trim().parse::<i32>().ok().map(|v| v as u32)
+            })
+            .expect("expected blinded vm.pc.stride.opaque in shared VM IR");
+        let pc_stride_b: u32 = lines
+            .iter()
+            .find_map(|l| {
+                let marker = "%vm.pc.stride = xor i32 %vm.pc.stride.opaque, ";
+                let pos = l.find(marker)?;
+                l[pos + marker.len()..]
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .map(|v| v as u32)
+            })
+            .expect("expected blinded vm.pc.stride xor in shared VM IR");
+        let pc_stride = pc_stride_a ^ pc_stride_b;
+        let field_stride: u32 = lines
+            .windows(4)
+            .find_map(|w| {
+                if !w[0].contains("getelementptr inbounds i32, ptr ")
+                    || !w[0].trim_end().ends_with(", i32 1")
+                {
+                    return None;
+                }
+                let add_line = w
+                    .iter()
+                    .find(|l| l.contains("vm.key.slot") && l.contains(" = add i32 "))?;
+                let pos = add_line.rfind(", ")? + 2;
+                add_line[pos..].trim().parse::<i32>().ok().map(|v| v as u32)
+            })
+            .expect("expected Field(1) keyed field stride in shared VM IR");
+        let bc_line = lines
+            .iter()
+            .find(|l| l.contains(".lyra.vm.bytecode ="))
+            .expect("expected shared VM bytecode global");
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for seg in bc_line.split(" x i32] [").skip(1) {
+            if let Some(end) = seg.find(']') {
+                let vals: Vec<u32> = seg[..end]
+                    .split(',')
+                    .filter_map(|tok| tok.trim().strip_prefix("i32 ")?.parse::<i32>().ok())
+                    .map(|v| v as u32)
+                    .collect();
+                if vals.len() >= 16 {
+                    rows.push(vals);
+                }
+            }
+        }
+        assert!(rows.len() >= 8, "expected shared VM bytecode rows");
+        let mut worst_freq = 0usize;
+        let mut worst_top22_freq = 0usize;
+        for (phys, row) in rows.iter().enumerate() {
+            let kpc = (phys as u32).wrapping_mul(pc_stride);
+            let max_base = row.len().saturating_sub(16);
+            for base in 0..=max_base {
+                let mut counts = std::collections::HashMap::<u32, usize>::new();
+                let mut top22 = std::collections::HashMap::<u32, usize>::new();
+                for k in 1u32..16 {
+                    let v = row[base + k as usize] ^ kpc.wrapping_add(k.wrapping_mul(field_stride));
+                    *counts.entry(v).or_insert(0) += 1;
+                    *top22.entry(v & !0x3ffu32).or_insert(0) += 1;
+                }
+                if let Some(&mx) = counts.values().max() {
+                    worst_freq = worst_freq.max(mx);
+                }
+                if let Some(&mx) = top22.values().max() {
+                    worst_top22_freq = worst_top22_freq.max(mx);
+                }
+            }
+        }
+        assert!(
+            worst_freq <= 2 && worst_top22_freq <= 2,
+            "VM bytecode words leaked BaseKey^MemberBcKey (full freq={worst_freq}, top22 freq={worst_top22_freq})"
+        );
+
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for name in ["shared_m0", "shared_m1"] {
+            let fp = unsafe { plain_ee.get_function::<SmallFn>(name) }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<SmallFn>(name) }.unwrap();
+            for &(a, b) in &[(0, 0), (15, 3), (42 ^ 333, 0), (-10, 25)] {
+                assert_eq!(unsafe { fo.call(a, b) }, unsafe { fp.call(a, b) });
+            }
+        }
+    }
 }
