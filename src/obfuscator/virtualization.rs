@@ -1190,6 +1190,10 @@ fn transform_with_config(
     // 16-function cluster hits any engine budget) with VM-internal masked
     // VCall/VRet, threaded live state, deleted internal VM callees, and thin
     // non-inlined entry stubs before falling back to standalone virtualization.
+    // Snapshot real source hot-loop callees before VM engine #1 converts
+    // acyclic callers into synthetic `vm.dispatch` interpreter loops so
+    // VM engine #2 never loses RSA-512 point functions when called from VM #1.
+    let _scoped_hot_guard = crate::obfuscator::advanced_mba::ScopedHotLoopCalleeGuard::mark(module);
     let mut shared_handled: HashSet<LLVMValueRef> = HashSet::new();
     if shared_engine && candidates.len() >= 2 && existing_vm < max_functions {
         for _eng_round in 0..2 {
@@ -20981,6 +20985,163 @@ join:
                 unsafe { fo.call(hit.as_ptr(), 8, sel) },
                 unsafe { fp.call(hit.as_ptr(), 8, sel) },
                 "short-len mismatch at sel={sel}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_shared_engine_retains_rsa512_pf_when_called_from_acyclic_first_shared_engine() {
+        // Regression: when acyclic VM engine #1 (e.g. dispatch_a + dispatch_b)
+        // calls VM engine #2 (e.g. auth_gate + commit_gate), VM engine #1's
+        // synthetic `vm.dispatch` interpreter loop must NOT falsely taint VM #2
+        // as a hot-loop callee and disable RSA-512 `@__lyra_pf_check` on VM #2's
+        // secret constant comparisons.
+        let ir = r#"
+define internal i32 @auth_gate(i64 %cred, i32 %pin) noinline {
+entry:
+  %c0 = icmp eq i64 %cred, -8485031844329749066
+  %c1 = icmp eq i32 %pin, -1849366741
+  %both = and i1 %c0, %c1
+  br i1 %both, label %ok, label %no
+ok:
+  ret i32 1534066883
+no:
+  %lo = trunc i64 %cred to i32
+  %x = xor i32 %lo, %pin
+  %y = add i32 %x, 19
+  ret i32 %y
+}
+
+define internal i32 @commit_gate(i32 %acc, i32 %tag) noinline {
+entry:
+  %hit = icmp eq i32 %tag, 2118916515
+  br i1 %hit, label %ok, label %no
+ok:
+  %r = xor i32 %acc, -92143375
+  ret i32 %r
+no:
+  %x = add i32 %acc, %tag
+  %y = xor i32 %x, 305419896
+  ret i32 %y
+}
+
+define internal i32 @helper_a(i32 %a, i32 %b) noinline {
+entry:
+  %m0 = xor i32 %a, 1431655765
+  %m1 = add i32 %m0, %b
+  %m2 = mul i32 %m1, 2246822519
+  %m3 = lshr i32 %m2, 13
+  %m4 = xor i32 %m2, %m3
+  ret i32 %m4
+}
+
+define internal i32 @helper_b(i32 %a, i32 %b) noinline {
+entry:
+  %h = call i32 @helper_a(i32 %a, i32 %b)
+  %x = add i32 %h, %a
+  %y = xor i32 %x, 73244475
+  ret i32 %y
+}
+
+define internal i32 @dispatch_inner(i32 %mode, i64 %cred, i32 %pin, i32 %tag) noinline {
+entry:
+  %is_a = icmp eq i32 %mode, 0
+  br i1 %is_a, label %do_a, label %do_b
+do_a:
+  %ra = call i32 @auth_gate(i64 %cred, i32 %pin)
+  %ha = call i32 @helper_b(i32 %ra, i32 %tag)
+  ret i32 %ha
+do_b:
+  %hb = call i32 @helper_b(i32 %pin, i32 %tag)
+  %rc = call i32 @commit_gate(i32 %hb, i32 %tag)
+  ret i32 %rc
+}
+
+define i32 @dispatch_outer(i32 %mode, i64 %cred, i32 %pin, i32 %tag) {
+entry:
+  %r = call i32 @dispatch_inner(i32 %mode, i64 %cred, i32 %pin, i32 %tag)
+  %s = xor i32 %r, 1140071481
+  ret i32 %s
+}
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            handler_nonlinear: true,
+            keyed_bytecode: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: false,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 6,
+        };
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(607),
+            None,
+            cfg,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            stats.shared_engines >= 1,
+            "expected shared engine virtualization"
+        );
+        obf.verify().unwrap();
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            !ir_out.contains("lyra.pf.hot_callee") && !ir_out.contains("lyra.hot_loop_callee"),
+            "temporary hot-loop attributes must never leak into output IR"
+        );
+        // Every non-trivial secret comparison (cred, pin, tag) must go through
+        // RSA-512 `@__lyra_pf_check` (never falling back to plaintext/dyneq!).
+        let pf_calls = ir_out.matches("@__lyra_pf_check(").count();
+        assert!(
+            pf_calls >= 3,
+            "expected >=3 RSA-512 @__lyra_pf_check calls across auth_gate & commit_gate, got {pf_calls}"
+        );
+        for lit in ["-8485031844329749066", "-1849366741", "2118916515"] {
+            assert!(
+                !ir_out.contains(lit),
+                "secret constant {lit} must not appear in plaintext IR"
+            );
+        }
+
+        type DispatchFn = unsafe extern "C" fn(i32, i64, i32, i32) -> i32;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<DispatchFn>("dispatch_outer") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<DispatchFn>("dispatch_outer") }.unwrap();
+        for &(m, c, p, t) in &[
+            (
+                0,
+                0x8a3f_1c7e_42d9_05b6_u64 as i64,
+                0x91c4_e72b_u32 as i32,
+                17,
+            ),
+            (0, 0x8a3f_1c7e_42d9_05b6_u64 as i64, 123, 17),
+            (0, 0, 0, 0),
+            (1, 0, 5, 0x7e4c_19a3_u32 as i32),
+            (1, 0, 5, 99),
+        ] {
+            assert_eq!(
+                unsafe { fo.call(m, c, p, t) },
+                unsafe { fp.call(m, c, p, t) },
+                "mismatch at ({m}, {c:#x}, {p:#x}, {t:#x})"
             );
         }
     }

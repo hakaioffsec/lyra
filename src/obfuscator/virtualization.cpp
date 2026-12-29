@@ -24474,7 +24474,9 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
           if (!CB || CB->getCalledOperand()->stripPointerCasts() != Member)
             continue;
           auto *Caller = const_cast<Function *>(CB->getFunction());
-          if (!Caller || Caller->isDeclaration())
+          if (!Caller || Caller->isDeclaration() ||
+              Caller->hasFnAttribute("lyra.vm") ||
+              Caller->hasFnAttribute("lyra.flatten.acyclic"))
             continue;
           DominatorTree DT(*Caller);
           LoopInfo LI(DT);
