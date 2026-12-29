@@ -20712,4 +20712,120 @@ done:
             "vm.inv.cret must decode ThPathSlot through LoadThPath (vm.thpt.dec):\n{cret_block}"
         );
     }
+
+    #[test]
+    fn shared_engine_strips_diassignid_and_leaves_no_private_bckey_decl() {
+        // Regression for LLVM 23 debug-info IR (`-g`) containing `!DIAssignID`
+        // + `#dbg_assign` records: cloning member bodies into a shared VM engine
+        // must strip `!DIAssignID` so `verifyModule` never fails with
+        // `DVRAssign not in same function as inst`, and temporary
+        // `@__lyra_vm_bckey_op` must use ExternalLinkage and be erased cleanly.
+        let ir = r#"
+define i32 @dbg_m0(i32 %a, i32 %b) !dbg !7 {
+entry:
+  %slot = alloca i32, align 4, !DIAssignID !11
+  #dbg_assign(i32 %a, !10, !DIExpression(), !11, ptr %slot, !DIExpression(), !12)
+  store i32 %a, ptr %slot, align 4, !DIAssignID !13
+  %v = load i32, ptr %slot, align 4
+  %s = add i32 %v, %b
+  %x = xor i32 %s, 77
+  %c = icmp ugt i32 %x, 10
+  br i1 %c, label %hi, label %lo
+hi:
+  %r1 = mul i32 %x, 3
+  ret i32 %r1
+lo:
+  %r2 = sub i32 %x, %b
+  ret i32 %r2
+}
+
+define i32 @dbg_m1(i32 %a, i32 %b) !dbg !14 {
+entry:
+  %slot = alloca i32, align 4, !DIAssignID !16
+  #dbg_assign(i32 %b, !15, !DIExpression(), !16, ptr %slot, !DIExpression(), !17)
+  store i32 %b, ptr %slot, align 4, !DIAssignID !18
+  %v = load i32, ptr %slot, align 4
+  %d = sub i32 %a, %v
+  %x = xor i32 %d, 199
+  %c = icmp eq i32 %x, 42
+  br i1 %c, label %hi, label %lo
+hi:
+  %r1 = add i32 %x, 55
+  ret i32 %r1
+lo:
+  %r2 = mul i32 %x, 5
+  ret i32 %r2
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3, !4}
+!0 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "dbg.cpp", directory: "/tmp")
+!3 = !{i32 7, !"Dwarf Version", i32 5}
+!4 = !{i32 2, !"Debug Info Version", i32 3}
+!7 = distinct !DISubprogram(name: "dbg_m0", scope: !1, file: !1, line: 1, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!8 = !DISubroutineType(types: !9)
+!9 = !{null}
+!10 = !DILocalVariable(name: "slot", scope: !7, file: !1, line: 2, type: !19)
+!11 = distinct !DIAssignID()
+!12 = !DILocation(line: 2, column: 1, scope: !7)
+!13 = distinct !DIAssignID()
+!14 = distinct !DISubprogram(name: "dbg_m1", scope: !1, file: !1, line: 10, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!15 = !DILocalVariable(name: "slot", scope: !14, file: !1, line: 11, type: !19)
+!16 = distinct !DIAssignID()
+!17 = !DILocation(line: 11, column: 1, scope: !14)
+!18 = distinct !DIAssignID()
+!19 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            keyed_bytecode: true,
+            handler_nonlinear: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: false,
+            outline_islands: false,
+            stack_bytecode: false,
+            max_functions: 8,
+        };
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(211),
+            None,
+            cfg,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        obf.verify().unwrap();
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            !ir_out.contains("__lyra_vm_bckey_op"),
+            "temporary __lyra_vm_bckey_op declaration must not survive shared-engine build"
+        );
+        type FnTy = unsafe extern "C" fn(i32, i32) -> i32;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        for name in ["dbg_m0", "dbg_m1"] {
+            let fp = unsafe { plain_ee.get_function::<FnTy>(name) }.unwrap();
+            let fo = unsafe { obf_ee.get_function::<FnTy>(name) }.unwrap();
+            for &(a, b) in &[(0, 0), (15, 3), (42 ^ 199, 0), (-7, 25)] {
+                assert_eq!(unsafe { fo.call(a, b) }, unsafe { fp.call(a, b) });
+            }
+        }
+    }
 }

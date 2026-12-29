@@ -5244,4 +5244,144 @@ entry:
             assert_eq!(unsafe { fo.call(0, bad_buf.as_ptr()) }, 0);
         }
     }
+
+    #[test]
+    fn memeq_pf_binds_gated_outputs_with_preimage_otp_against_token_forcing() {
+        // Covers all 3 memeq_pf site shapes:
+        //  1) `memcmp`/`bcmp` -> `icmp eq 0` -> `select` (C/C++ `gk_check_grant`)
+        //  2) `-O2`-folded `load i128` + `icmp eq i128` -> `select` (Rust `sealbox` `override`)
+        //  3) `memcmp` -> `br` -> `ret` (branch-gated secret payload)
+        // Verifies:
+        //  - Plaintext gated payloads (`0x7f4ca913`, `0x8c2e51d7`, `0x5e3a19c2`) NEVER appear in IR.
+        //  - True preimages return exact payloads via MCJIT.
+        //  - Simulating Unicorn/Karyo token-forcing (patching `@__lyra_pf_memeq` to always return
+        //    its match token!) on wrong input bytes returns pseudorandom garbage, NEVER the payload.
+        let ir = r#"
+@k_grant = private unnamed_addr constant [16 x i8] c"gk64-3m8z-q5nx-1", align 1
+@k_branch = private unnamed_addr constant [16 x i8] c"BR-99K7-X2QP-44!", align 1
+declare i32 @bcmp(ptr nocapture readonly, ptr nocapture readonly, i64)
+
+define i32 @check_i128_override(ptr readonly %buf) noinline {
+entry:
+  %v = load i128, ptr %buf, align 1
+  %eq = icmp eq i128 %v, 74702494056336459292909865931736891987
+  %res = select i1 %eq, i32 2135730451, i32 0
+  ret i32 %res
+}
+
+define i32 @check_memcmp_select(ptr readonly %buf) noinline {
+entry:
+  %c = call i32 @bcmp(ptr %buf, ptr @k_grant, i64 16)
+  %eq = icmp eq i32 %c, 0
+  %res = select i1 %eq, i32 -1943121449, i32 0
+  ret i32 %res
+}
+
+define i32 @check_memcmp_branch(ptr readonly %buf) noinline {
+entry:
+  %c = call i32 @bcmp(ptr %buf, ptr @k_branch, i64 16)
+  %eq = icmp eq i32 %c, 0
+  br i1 %eq, label %ok, label %deny
+ok:
+  ret i32 1580865986
+deny:
+  ret i32 0
+}
+"#;
+        type CheckPtrFn = unsafe extern "C" fn(*const u8) -> i32;
+        for &seed in &[77u64, 211u64] {
+            let ctx = Context::create();
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let mstats = transform_memeq(&mut obf, &mut StdRng::seed_from_u64(seed)).unwrap();
+            assert_eq!(mstats.sites_transformed, 3);
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("pf.mdk.ld")
+                    && text.contains("pf.dk.bar")
+                    && text.contains("pf.dk.bind"),
+                "expected preimage-bound dark OTP on all memeq_pf consumers (seed {seed}):\n{text}"
+            );
+            // None of the literal gated secret payloads may remain in IR!
+            for literal in ["2135730451", "-1943121449", "2351845847", "1580865986"] {
+                assert!(
+                    !text.contains(literal),
+                    "gated secret payload {literal} leaked in plaintext IR (seed {seed})"
+                );
+            }
+            // Verify exact MCJIT semantics on true & wrong preimages.
+            let ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let f_i128 = unsafe { ee.get_function::<CheckPtrFn>("check_i128_override") }.unwrap();
+            let f_sel = unsafe { ee.get_function::<CheckPtrFn>("check_memcmp_select") }.unwrap();
+            let f_br = unsafe { ee.get_function::<CheckPtrFn>("check_memcmp_branch") }.unwrap();
+            let master = b"SBX-94K2-M7VQ-38";
+            let grant = b"gk64-3m8z-q5nx-1";
+            let br_sec = b"BR-99K7-X2QP-44!";
+            let wrong = b"WRONG-PREIMAGE!!";
+            assert_eq!(
+                unsafe { f_i128.call(master.as_ptr()) },
+                0x7f4c_a913_u32 as i32
+            );
+            assert_eq!(unsafe { f_i128.call(wrong.as_ptr()) }, 0);
+            assert_eq!(
+                unsafe { f_sel.call(grant.as_ptr()) },
+                0x8c2e_51d7_u32 as i32
+            );
+            assert_eq!(unsafe { f_sel.call(wrong.as_ptr()) }, 0);
+            assert_eq!(
+                unsafe { f_br.call(br_sec.as_ptr()) },
+                0x5e3a_19c2_u32 as i32
+            );
+            assert_eq!(unsafe { f_br.call(wrong.as_ptr()) }, 0);
+
+            // Simulate Unicorn/Karyo attacker forcing `@__lyra_pf_memeq` to ALWAYS match:
+            // rewrite every `pf.mem.eq` / `pf.bt.eq` comparison result to `i1 true` and
+            // re-execute on wrong inputs — none of the 3 gated secrets may be recovered!
+            let forced_ir = text
+                .replace("icmp eq i64 %pf.mem.eq", "icmp eq i64 0, 0 ; orig: ")
+                .replace("icmp eq i64 %pf.bt.eq", "icmp eq i64 0, 0 ; orig: ");
+            // Use robust line-level replacement of the token decode icmp (`= icmp eq i64 %..., %...`)
+            let mut patched_lines = Vec::new();
+            for line in text.lines() {
+                if let Some((lhs, rhs)) = line.split_once(" = icmp eq i64 ") {
+                    if rhs.contains("pf.mem.eq")
+                        || rhs.contains("pf.bt.eq")
+                        || lhs.contains("pf.mem.eq")
+                    {
+                        patched_lines.push(format!("{lhs} = icmp eq i64 0, 0"));
+                        continue;
+                    }
+                }
+                patched_lines.push(line.to_string());
+            }
+            let _ = forced_ir;
+            let forced_ctx = Context::create();
+            let forced_mod = parse(&forced_ctx, &patched_lines.join("\n"));
+            forced_mod.verify().unwrap();
+            let fee = forced_mod
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let ff_i128 = unsafe { fee.get_function::<CheckPtrFn>("check_i128_override") }.unwrap();
+            let ff_sel = unsafe { fee.get_function::<CheckPtrFn>("check_memcmp_select") }.unwrap();
+            let ff_br = unsafe { fee.get_function::<CheckPtrFn>("check_memcmp_branch") }.unwrap();
+            assert_ne!(
+                unsafe { ff_i128.call(wrong.as_ptr()) },
+                0x7f4c_a913_u32 as i32,
+                "forcing @__lyra_pf_memeq must NOT reveal 0x7f4ca913 on wrong input!"
+            );
+            assert_ne!(
+                unsafe { ff_sel.call(wrong.as_ptr()) },
+                0x8c2e_51d7_u32 as i32,
+                "forcing @__lyra_pf_memeq must NOT reveal 0x8c2e51d7 on wrong input!"
+            );
+            assert_ne!(
+                unsafe { ff_br.call(wrong.as_ptr()) },
+                0x5e3a_19c2_u32 as i32,
+                "forcing @__lyra_pf_memeq must NOT reveal 0x5e3a19c2 on wrong input!"
+            );
+        }
+    }
 }
