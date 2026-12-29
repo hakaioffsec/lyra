@@ -20345,6 +20345,7 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
         continue;
       auto *CondBr = cast<CondBrInst>(BB.getTerminator());
       MDNode *BaseMemberMD = CondBr->getMetadata("lyra.vm.member");
+      MDNode *BaseHotMD = CondBr->getMetadata("lyra.pf.hot_block");
       auto SameMember = [&](const BasicBlock *Other) -> bool {
         const Instruction *T = Other ? Other->getTerminator() : nullptr;
         return (T ? T->getMetadata("lyra.vm.member") : nullptr) == BaseMemberMD;
@@ -20414,6 +20415,8 @@ unsigned ifConvertPureDiamonds(Function &WorkF) {
         auto *NewBr = IB.CreateBr(M.MergeBB);
         if (BaseMemberMD)
           NewBr->setMetadata("lyra.vm.member", BaseMemberMD);
+        if (BaseHotMD)
+          NewBr->setMetadata("lyra.pf.hot_block", BaseHotMD);
         CondBr->eraseFromParent();
         M.ThenBB->eraseFromParent();
         if (M.ElseBB)
@@ -20549,14 +20552,45 @@ static uint64_t inlineSmallVmCallees(Function &WorkF, const Function &OrigF,
     }
     if (!TargetCI)
       break;
+    BasicBlock *CallerBB = TargetCI->getParent();
+    MDNode *CallerMemberMD = nullptr;
+    MDNode *CallerHotMD = nullptr;
+    if (Instruction *CallerTerm = CallerBB->getTerminator()) {
+      CallerMemberMD = CallerTerm->getMetadata("lyra.vm.member");
+      CallerHotMD = CallerTerm->getMetadata("lyra.pf.hot_block");
+    }
+    SmallPtrSet<const BasicBlock *, 32> ExistingBBs;
+    if (CallerMemberMD || CallerHotMD) {
+      for (const BasicBlock &BB : WorkF)
+        ExistingBBs.insert(&BB);
+    }
     InlineFunctionInfo IFI;
     InlineResult Res = InlineFunction(*TargetCI, IFI);
     if (!Res.isSuccess())
       break;
+    // Propagate shared-engine member-key and hot-block metadata to both the
+    // split caller terminator and every newly cloned callee basic block so
+    // per-member bytecode keys stay synchronized across inlined branches.
+    if (CallerMemberMD || CallerHotMD) {
+      auto TagTerm = [&](BasicBlock &BB) {
+        if (Instruction *Term = BB.getTerminator()) {
+          if (CallerMemberMD && !Term->getMetadata("lyra.vm.member"))
+            Term->setMetadata("lyra.vm.member", CallerMemberMD);
+          if (CallerHotMD && !Term->getMetadata("lyra.pf.hot_block"))
+            Term->setMetadata("lyra.pf.hot_block", CallerHotMD);
+        }
+      };
+      TagTerm(*CallerBB);
+      for (BasicBlock &BB : WorkF) {
+        if (!ExistingBBs.contains(&BB))
+          TagTerm(BB);
+      }
+    }
     for (BasicBlock &BB : WorkF) {
       for (Instruction &I : BB) {
         I.setDebugLoc(DebugLoc());
         I.dropDbgRecords();
+        I.setMetadata(LLVMContext::MD_DIAssignID, nullptr);
       }
     }
     ++Inlined;
@@ -20817,6 +20851,8 @@ Reason splitLargeSwitches(Function &WorkF) {
     BasicBlock *OrigBB = S->getParent();
     BasicBlock *DefaultBB = S->getDefaultDest();
     Value *Cond = S->getCondition();
+    MDNode *SwMemberMD = S->getMetadata("lyra.vm.member");
+    MDNode *SwHotMD = S->getMetadata("lyra.pf.hot_block");
     SmallVector<std::pair<ConstantInt *, BasicBlock *>, 64> Cases;
     Cases.reserve(S->getNumCases());
     for (auto C : S->cases())
@@ -20850,6 +20886,10 @@ Reason splitLargeSwitches(Function &WorkF) {
             IRBuilder<> B(CurBB);
             SwitchInst *Leaf = B.CreateSwitch(
                 Cond, DefaultBB, static_cast<unsigned>(Hi - Lo));
+            if (SwMemberMD)
+              Leaf->setMetadata("lyra.vm.member", SwMemberMD);
+            if (SwHotMD)
+              Leaf->setMetadata("lyra.pf.hot_block", SwHotMD);
             for (size_t K = Lo; K != Hi; ++K)
               Leaf->addCase(Cases[K].first, Cases[K].second);
             for (BasicBlock *Succ : successors(CurBB)) {
@@ -20868,7 +20908,11 @@ Reason splitLargeSwitches(Function &WorkF) {
               BasicBlock::Create(WorkF.getContext(), "vm.sw.hi", &WorkF);
           IRBuilder<> B(CurBB);
           Value *IsLo = B.CreateICmpULT(Cond, Cases[Mid].first, "vm.sw.cmp");
-          B.CreateCondBr(IsLo, LoBB, HiBB);
+          auto *SplitBr = B.CreateCondBr(IsLo, LoBB, HiBB);
+          if (SwMemberMD)
+            SplitBr->setMetadata("lyra.vm.member", SwMemberMD);
+          if (SwHotMD)
+            SplitBr->setMetadata("lyra.pf.hot_block", SwHotMD);
           EmitSubtree(LoBB, Lo, Mid);
           EmitSubtree(HiBB, Mid, Hi);
         };

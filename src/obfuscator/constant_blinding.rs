@@ -5384,4 +5384,62 @@ deny:
             );
         }
     }
+
+    #[test]
+    fn memeq_pf_elevates_zext_icmp_ne_i128_and_strips_return_range_attr() {
+        // Exact Clang 23 `-O2` lowering of `std::memcmp(s, "pb64-2w8m-k5cz-9", 16) == 0`
+        // with LLVM `range(i32 -933293145, 1)` on the return attribute and caller.
+        let ir = r#"
+define noundef range(i32 -933293145, 1) i32 @check_clang_zext_i128(ptr readonly %p, i64 %len) noinline {
+entry:
+  %ok = icmp eq i64 %len, 16
+  br i1 %ok, label %chk, label %done
+chk:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 76002131432466281519247681186868650608
+  %z = zext i1 %ne to i32
+  %eq = icmp eq i32 %z, 0
+  %sel = select i1 %eq, i32 -933293145, i32 0
+  br label %done
+done:
+  %r = phi i32 [ 0, %entry ], [ %sel, %chk ]
+  ret i32 %r
+}
+
+define i32 @call_check(ptr readonly %p, i64 %len) {
+entry:
+  %r = call noundef range(i32 -933293145, 1) i32 @check_clang_zext_i128(ptr %p, i64 %len)
+  ret i32 %r
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(607);
+        let memeq_stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(memeq_stats.sites_transformed, 1);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        assert!(
+            !ir_out.contains("-933293145") && !ir_out.contains("3361674151"),
+            "0xc85f13a7 must be OTP-folded and stripped from range(...) attrs:\n{ir_out}"
+        );
+        assert!(
+            !ir_out.contains("76002131432466281519247681186868650608"),
+            "16-byte secret i128 immediate must be eliminated from IR"
+        );
+        assert!(ir_out.contains("pf.mdk.ld") && ir_out.contains("pf.dk.bind"));
+
+        type CallFn = unsafe extern "C" fn(*const u8, u64) -> i32;
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f = unsafe { ee.get_function::<CallFn>("call_check") }.unwrap();
+        let hit = *b"pb64-2w8m-k5cz-9";
+        let miss = *b"wrong-admin-0000";
+        assert_eq!(unsafe { f.call(hit.as_ptr(), 16) }, 0xc85f_13a7_u32 as i32);
+        assert_eq!(unsafe { f.call(miss.as_ptr(), 16) }, 0);
+        assert_eq!(unsafe { f.call(hit.as_ptr(), 8) }, 0);
+    }
 }

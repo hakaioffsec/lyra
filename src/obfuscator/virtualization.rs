@@ -20828,4 +20828,160 @@ lo:
             }
         }
     }
+
+    #[test]
+    fn shared_engine_propagates_member_bckey_across_inlined_multiblock_callee_and_split_switch() {
+        // Regression for shared-engine SIGSEGV when a member calls:
+        //  (1) a multi-block local callee with i128 comparison inlined via
+        //      `inlineSmallVmCallees` (previously lost `lyra.vm.member` -> bck=0),
+        //  (2) an 18-case switch split via `splitLargeSwitches` (previously
+        //      created `vm.sw.lo`/`vm.sw.hi` blocks without `lyra.vm.member`).
+        let ir = r#"
+define internal i32 @leaf_i128(ptr readonly %p, i64 %len) noinline {
+entry:
+  %ok = icmp eq i64 %len, 16
+  br i1 %ok, label %check, label %done
+check:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 76002131432466281519247681186868650608
+  %z = zext i1 %ne to i32
+  %eq = icmp eq i32 %z, 0
+  %sel = select i1 %eq, i32 -933293145, i32 7
+  br label %done
+done:
+  %r = phi i32 [ 0, %entry ], [ %sel, %check ]
+  ret i32 %r
+}
+
+define internal i32 @member_inner(ptr readonly %p, i64 %len, i32 %sel) noinline "lyra.vm.force" {
+entry:
+  %leaf = call i32 @leaf_i128(ptr %p, i64 %len)
+  %m0 = xor i32 %leaf, 305419896
+  %m1 = add i32 %m0, %sel
+  %m2 = mul i32 %m1, 2246822519
+  %m3 = lshr i32 %m2, 13
+  %m4 = xor i32 %m2, %m3
+  %m5 = add i32 %m4, %leaf
+  %m6 = mul i32 %m5, 3266489917
+  %m7 = lshr i32 %m6, 16
+  %m8 = xor i32 %m6, %m7
+  ret i32 %m8
+}
+
+define i32 @entry_outer(ptr readonly %p, i64 %len, i32 %sel) "lyra.vm.force" {
+entry:
+  %a = call i32 @member_inner(ptr %p, i64 %len, i32 %sel)
+  switch i32 %sel, label %def [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+    i32 3, label %c3
+    i32 4, label %c4
+    i32 5, label %c5
+    i32 6, label %c6
+    i32 7, label %c7
+    i32 8, label %c8
+    i32 9, label %c9
+    i32 10, label %c10
+    i32 11, label %c11
+    i32 12, label %c12
+    i32 13, label %c13
+    i32 14, label %c14
+    i32 15, label %c15
+    i32 16, label %c16
+    i32 17, label %c17
+  ]
+c0:  br label %join
+c1:  br label %join
+c2:  br label %join
+c3:  br label %join
+c4:  br label %join
+c5:  br label %join
+c6:  br label %join
+c7:  br label %join
+c8:  br label %join
+c9:  br label %join
+c10: br label %join
+c11: br label %join
+c12: br label %join
+c13: br label %join
+c14: br label %join
+c15: br label %join
+c16: br label %join
+c17: br label %join
+def: br label %join
+join:
+  %tag = phi i32 [ 10, %c0 ], [ 20, %c1 ], [ 30, %c2 ], [ 40, %c3 ],
+                 [ 50, %c4 ], [ 60, %c5 ], [ 70, %c6 ], [ 80, %c7 ],
+                 [ 90, %c8 ], [ 100, %c9 ], [ 110, %c10 ], [ 120, %c11 ],
+                 [ 130, %c12 ], [ 140, %c13 ], [ 150, %c14 ], [ 160, %c15 ],
+                 [ 170, %c16 ], [ 180, %c17 ], [ 999, %def ]
+  %out = xor i32 %a, %tag
+  ret i32 %out
+}
+"#;
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            handler_nonlinear: true,
+            keyed_bytecode: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: true,
+            inline_callees: true,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 2,
+        };
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let stats = transform_with_config(
+            &mut obf,
+            &mut StdRng::seed_from_u64(607),
+            None,
+            cfg,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.shared_engines, 1);
+        assert!(
+            stats.inlined_vm_callees >= 1,
+            "expected leaf_i128 to be inlined into shared engine"
+        );
+        obf.verify().unwrap();
+        type EntryFn = unsafe extern "C" fn(*const u8, u64, i32) -> i32;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<EntryFn>("entry_outer") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<EntryFn>("entry_outer") }.unwrap();
+        let hit = *b"pb64-2w8m-k5cz-9";
+        let miss = *b"wrong-admin-0000";
+        for sel in [0, 1, 8, 9, 16, 17, 42] {
+            assert_eq!(
+                unsafe { fo.call(hit.as_ptr(), 16, sel) },
+                unsafe { fp.call(hit.as_ptr(), 16, sel) },
+                "hit mismatch at sel={sel}"
+            );
+            assert_eq!(
+                unsafe { fo.call(miss.as_ptr(), 16, sel) },
+                unsafe { fp.call(miss.as_ptr(), 16, sel) },
+                "miss mismatch at sel={sel}"
+            );
+            assert_eq!(
+                unsafe { fo.call(hit.as_ptr(), 8, sel) },
+                unsafe { fp.call(hit.as_ptr(), 8, sel) },
+                "short-len mismatch at sel={sel}"
+            );
+        }
+    }
 }
