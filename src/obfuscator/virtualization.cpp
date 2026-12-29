@@ -10897,16 +10897,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         const SwitchPfEntry &E = P.SwitchPfEntries[I];
         uint64_t Mask = E.Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
         uint64_t P0 = 0;
+        uint64_t ExpectMid = 0;
         SmallVector<uint64_t, 48> Table;
-        lyra::pfBuildParams(SwPfFn, E.TargetBits & Mask, SwitchPfSeed, P0, Table);
+        lyra::pfBuildParams(SwPfFn, E.TargetBits & Mask, SwitchPfSeed, P0,
+                            Table, UseThreadedDispatch ? &ExpectMid : nullptr);
         GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
             M, P.Name + ".lyra.pf.sw." + std::to_string(I), Table);
         Out.ExtraGlobals.push_back(ParamGV);
         SwParamPtrs.push_back(ParamGV);
         SwP0Vals.push_back(ConstantInt::get(I64, P0 ^ SwP0Key));
         if (UseThreadedDispatch) {
-          uint64_t ExpectL0 = (E.TargetBits & Mask) ^ P0;
-          uint64_t ExpHash = evalDarkBranchKey64(ExpectL0, SwDarkSalt);
+          uint64_t ExpHash = evalDarkBranchKey64(ExpectMid, SwDarkSalt);
           SwDarkExpVals.push_back(ConstantInt::get(I64, ExpHash ^ SwDarkKey));
         }
         ++Out.TrapdoorSites;
@@ -13851,8 +13852,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (CreatedPf)
           Out.CreatedPfHelper = PfFn;
         uint64_t P0 = 0;
+        uint64_t ExpectMid = 0;
         SmallVector<uint64_t, 48> Table;
-        lyra::pfBuildParams(PfFn, CI->getZExtValue() & Mask, DivSeedRef, P0, Table);
+        lyra::pfBuildParams(PfFn, CI->getZExtValue() & Mask, DivSeedRef, P0,
+                            Table,
+                            (UseThreadedDispatch && OutDark) ? &ExpectMid
+                                                             : nullptr);
         GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
             M, P.Name + ".lyra.pf." + std::to_string(Out.TrapdoorSites),
             Table);
@@ -13884,24 +13889,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         if (P.EnableKeyedBytecode && CanBarrier)
           ++P.BlindedVmConstants;
-        if (UseThreadedDispatch && OutDark) {
-          // Tier 71 dark-branch one-way preimage binding: compute Delta64
-          // directly from L0 = (X & Mask) ^ P0 so flipping `Eq` or `CSEL`
-          // without knowing C scrambles the Match PC into InvalidSlot + tag.
+        Value *RkEnt = CurTagVal ? B.CreateXor(L0, CurTagVal, "vm.pf.rke") : L0;
+        Value *ActualMid = nullptr;
+        Value *Eq = lyra::pfCallAndDecodeToken(
+            B, PfFn, {L0, ParamGV}, RkEnt, nextRandom(DivSeedRef), CanBarrier,
+            "vm.pf.eq",
+            (UseThreadedDispatch && OutDark) ? &ActualMid : nullptr);
+        if (UseThreadedDispatch && OutDark && ActualMid) {
+          // Tier 71+ dark-branch preimage binding driven by the RSA-512
+          // midpoint state Mont(Pad^(e-1) mod N) so neither ParamGV.Target nor
+          // a fast offline 32-bit hash scan can bypass RSA-512.
           uint64_t DarkSalt = nextRandom(ThreadSeed) | UINT64_C(1);
-          uint64_t ExpectL0 = (CI->getZExtValue() & Mask) ^ P0;
-          uint64_t ExpectKey = evalDarkBranchKey64(ExpectL0, DarkSalt);
-          Value *ActualKey = emitDarkBranchKey64(B, L0, DarkSalt);
+          uint64_t ExpectKey = evalDarkBranchKey64(ExpectMid, DarkSalt);
+          Value *ActualKey = emitDarkBranchKey64(B, ActualMid, DarkSalt);
           Value *ExpectVal = emitBlindedInt(B, I64, ExpectKey, ThreadSeed,
                                             "vm.dk.exp.op", "vm.dk.exp");
           OutDark->Delta64 = MaskBarrier(
               B.CreateXor(ActualKey, ExpectVal, "vm.dk.d"), "vm.dk.db");
           OutDark->MatchIsTrue = (Cmp->getPredicate() == ICmpInst::ICMP_EQ);
         }
-        Value *RkEnt = CurTagVal ? B.CreateXor(L0, CurTagVal, "vm.pf.rke") : L0;
-        Value *Eq = lyra::pfCallAndDecodeToken(
-            B, PfFn, {L0, ParamGV}, RkEnt, nextRandom(DivSeedRef), CanBarrier,
-            "vm.pf.eq");
         return Cmp->getPredicate() == ICmpInst::ICMP_NE
                    ? B.CreateXor(Eq, B.getInt1(true), "vm.pf.ne")
                    : Eq;
@@ -19003,19 +19009,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       }
       Value *SwRkEnt =
           CurTagVal ? B.CreateXor(L0, CurTagVal, "vm.pf.sw.rke") : L0;
+      const bool WantSwDark = UseThreadedDispatch && SwDarkExpTbl && SwDarkKeyVal;
+      Value *SwActualMid = nullptr;
       Value *Matches = lyra::pfCallAndDecodeToken(
           B, SwPfFn, {L0, ParamPtr}, SwRkEnt, nextRandom(ThreadSeed),
-          CanBarrier, "vm.pf.sw.eq");
+          CanBarrier, "vm.pf.sw.eq", WantSwDark ? &SwActualMid : nullptr);
       Value *MatchPC = Field(5);
       Value *MissPC = Field(6);
-      if (UseThreadedDispatch && SwDarkExpTbl && SwDarkKeyVal) {
+      if (WantSwDark && SwActualMid) {
         Value *EncExp = B.CreateLoad(
             I64,
             B.CreateInBoundsGEP(SwDarkExpTblTy, SwDarkExpTbl,
                                 {B.getInt32(0), PfIdx}, "vm.dk.sw.gep"),
             "vm.dk.sw.enc");
         Value *ExpHash = B.CreateXor(EncExp, SwDarkKeyVal, "vm.dk.sw.exp");
-        Value *ActHash = emitDarkBranchKey64(B, L0, SwDarkSalt);
+        Value *ActHash = emitDarkBranchKey64(B, SwActualMid, SwDarkSalt);
         Value *DarkDelta64 = MaskBarrier(
             B.CreateXor(ActHash, ExpHash, "vm.dk.sw.d"), "vm.dk.sw.db");
         Value *DarkDelta32 = B.CreateTrunc(DarkDelta64, I32, "vm.dk.sw.d32");

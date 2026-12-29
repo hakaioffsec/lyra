@@ -913,6 +913,16 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                 splitMix64(Seed ^ 0x44495354464c4154ULL) % DispatchCount)
           : 0u;
   uint32_t Index = 0;
+  SmallDenseMap<BasicBlock *, unsigned, 128> OrigPredCount;
+  for (BasicBlock &BB : *F) {
+    if (Synthetic.contains(&BB))
+      continue;
+    Instruction *Term = BB.getTerminator();
+    if (!Term)
+      continue;
+    for (unsigned S = 0, E = Term->getNumSuccessors(); S != E; ++S)
+      OrigPredCount[Term->getSuccessor(S)] += 1;
+  }
   SmallDenseMap<BasicBlock *, ConstantInt *, 128> IDs;
   SmallDenseMap<BasicBlock *, unsigned, 128> Buckets;
   SmallDenseSet<uint32_t, 128> ValidIDs;
@@ -928,6 +938,13 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Buckets.insert({&BB, Bucket});
     ValidIDs.insert(RawID);
     Switches[Bucket]->addCase(ID, &BB);
+    if (Instruction *Term = BB.getTerminator()) {
+      if (isa<ReturnInst>(Term)) {
+        Term->setMetadata(
+            "lyra.cff.state",
+            MDNode::get(Context, {ConstantAsMetadata::get(ID)}));
+      }
+    }
   }
   uint64_t KeyedTransitions = 0;
   for (BasicBlock &BB : *F) {
@@ -974,10 +991,29 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
           break;
       }
       Value *Cond = Conditional->getCondition();
-      Value *SaltedNext = MarkFlatten(Builder.CreateSelect(
+      auto *SaltedSel = cast<SelectInst>(MarkFlatten(Builder.CreateSelect(
           Cond, ConstantInt::get(StateType, TrueRaw ^ TrueSalt),
           ConstantInt::get(StateType, FalseRaw ^ FalseSalt),
-          "lyra.flatten.next"));
+          "lyra.flatten.next")));
+      BasicBlock *TrueSucc = Term->getSuccessor(0);
+      BasicBlock *FalseSucc = Term->getSuccessor(1);
+      if (TrueSucc != FalseSucc) {
+        if (TrueSucc != &Entry && OrigPredCount.lookup(TrueSucc) == 1) {
+          SaltedSel->setMetadata(
+              "lyra.cff.unique_true",
+              MDNode::get(Context,
+                          {ConstantAsMetadata::get(
+                              ConstantInt::get(StateType, TrueRaw))}));
+        }
+        if (FalseSucc != &Entry && OrigPredCount.lookup(FalseSucc) == 1) {
+          SaltedSel->setMetadata(
+              "lyra.cff.unique_false",
+              MDNode::get(Context,
+                          {ConstantAsMetadata::get(
+                              ConstantInt::get(StateType, FalseRaw))}));
+        }
+      }
+      Value *SaltedNext = SaltedSel;
       Value *PrevKey =
           Builder.CreateLoad(StateType, Key, "lyra.flatten.k.prev");
       Value *MulKey = MarkFlatten(Builder.CreateMul(
@@ -1002,10 +1038,28 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Next = EmitKsInvolution(Builder, PlainEnc, "lyra.flatten.next.enc");
       ++KeyedTransitions;
     } else {
-      if (Conditional)
-        Next = MarkFlatten(Builder.CreateSelect(
+      if (Conditional) {
+        auto *UnkeyedSel = cast<SelectInst>(MarkFlatten(Builder.CreateSelect(
             Conditional->getCondition(), Next, IDs.lookup(Term->getSuccessor(1)),
-            "lyra.flatten.next"));
+            "lyra.flatten.next")));
+        BasicBlock *TrueSucc = Term->getSuccessor(0);
+        BasicBlock *FalseSucc = Term->getSuccessor(1);
+        if (TrueSucc != FalseSucc) {
+          if (TrueSucc != &Entry && OrigPredCount.lookup(TrueSucc) == 1) {
+            UnkeyedSel->setMetadata(
+                "lyra.cff.unique_true",
+                MDNode::get(Context,
+                            {ConstantAsMetadata::get(IDs.lookup(TrueSucc))}));
+          }
+          if (FalseSucc != &Entry && OrigPredCount.lookup(FalseSucc) == 1) {
+            UnkeyedSel->setMetadata(
+                "lyra.cff.unique_false",
+                MDNode::get(Context,
+                            {ConstantAsMetadata::get(IDs.lookup(FalseSucc))}));
+          }
+        }
+        Next = UnkeyedSel;
+      }
       else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
         // Reuse the selector SSA value: do not reevaluate, freeze or spill it
         // per case. Successors already include any critical-edge helper blocks.
@@ -1036,7 +1090,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         ++KeyedTransitions;
       }
     }
-    MarkFlatten(Builder.CreateStore(Next, State));
+    auto *StateStore = cast<StoreInst>(MarkFlatten(Builder.CreateStore(Next, State)));
+    if (ConstantInt *MyID = IDs.lookup(&BB)) {
+      StateStore->setMetadata(
+          "lyra.cff.state",
+          MDNode::get(Context, {ConstantAsMetadata::get(MyID)}));
+    }
     // IRBuilder retains the old terminator's debug location, but none of its
     // loop, profile or edge metadata is valid on the new dispatcher edge.
     Builder.CreateBr(Dispatches[TargetDispatch]);
