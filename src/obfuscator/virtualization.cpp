@@ -23752,7 +23752,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
   if (UseSharedMemberKeys) {
     BcKeyMarker = Function::Create(
         FunctionType::get(VoidTy, {I32, I32}, false),
-        GlobalValue::PrivateLinkage, "__lyra_vm_bckey_op", M);
+        GlobalValue::ExternalLinkage, "__lyra_vm_bckey_op", M);
   }
   SmallVector<Type *, 4> EngParamTys = {I32, I64, PtrTy};
   if (UseSharedMemberKeys)
@@ -24056,6 +24056,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
         Instruction *Cloned = Inst.clone();
         Cloned->setDebugLoc(DebugLoc());
         Cloned->dropDbgRecords();
+        Cloned->setMetadata(LLVMContext::MD_DIAssignID, nullptr);
         if (auto *AI = dyn_cast<AllocaInst>(Cloned)) {
           // Hoist static entry allocas into Engine entry block.
           AI->insertBefore(EngEntry->getTerminator()->getIterator());
@@ -24463,14 +24464,19 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
       EnableOpaqueDispatch, EnableThreadedDispatch, /*EnableInlineCallees=*/1,
       EnableStackBytecode, /*MaxFunctions=*/16, MemberBcKeys, &EngStats);
   Engine->removeFnAttr("lyra.pf.hot_callee");
+  if (VmRc != 1) {
+    Engine->dropAllReferences();
+    Engine->removeDeadConstantUsers();
+    Engine->eraseFromParent();
+    if (BcKeyMarker) {
+      BcKeyMarker->removeDeadConstantUsers();
+      BcKeyMarker->eraseFromParent();
+    }
+    return 0;
+  }
   if (BcKeyMarker) {
     BcKeyMarker->removeDeadConstantUsers();
     BcKeyMarker->eraseFromParent();
-  }
-  if (VmRc != 1) {
-    Engine->removeDeadConstantUsers();
-    Engine->eraseFromParent();
-    return 0;
   }
   Engine->removeFnAttr("lyra.vm.shared_engine_pre");
   Engine->addFnAttr("lyra.vm.shared_engine");
