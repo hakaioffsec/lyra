@@ -1856,9 +1856,13 @@ bool sameMemInstForSuper(const Instruction &A, const Instruction &B) {
     const auto &BG = cast<GetElementPtrInst>(B);
     if (AG->getSourceElementType() != BG.getSourceElementType())
       return false;
-    for (unsigned N = 0; N != AG->getNumOperands(); ++N)
-      if (fixedOperand(*AG, N) && AG->getOperand(N) != BG.getOperand(N))
+    for (unsigned N = 0; N != AG->getNumOperands(); ++N) {
+      bool FixedA = fixedOperand(*AG, N);
+      bool FixedB = fixedOperand(BG, N);
+      if (FixedA != FixedB ||
+          (FixedA && AG->getOperand(N) != BG.getOperand(N)))
         return false;
+    }
     return true;
   }
   return true;
@@ -1886,10 +1890,14 @@ bool sameOperation(const Instruction &A, const Instruction &B,
         AC->getTailCallKind() != BC.getTailCallKind())
       return false;
   }
-  for (unsigned N = 0; N != A.getNumOperands(); ++N)
-    if ((fixedOperand(A, N) || foldedConstICmpOperand(A, N, FoldConstICmp)) &&
-        A.getOperand(N) != B.getOperand(N))
+  for (unsigned N = 0; N != A.getNumOperands(); ++N) {
+    bool FixedA =
+        fixedOperand(A, N) || foldedConstICmpOperand(A, N, FoldConstICmp);
+    bool FixedB =
+        fixedOperand(B, N) || foldedConstICmpOperand(B, N, FoldConstICmp);
+    if (FixedA != FixedB || (FixedA && A.getOperand(N) != B.getOperand(N)))
       return false;
+  }
   return true;
 }
 
@@ -1972,10 +1980,14 @@ bool sameSuperDagOp(const Instruction &A, const Instruction &B,
          AC->getFunctionType() != BC.getFunctionType()))
       return false;
   }
-  for (unsigned N = 0; N != A.getNumOperands(); ++N)
-    if ((fixedOperand(A, N) || foldedConstICmpOperand(A, N, FoldConstICmp)) &&
-        A.getOperand(N) != B.getOperand(N))
+  for (unsigned N = 0; N != A.getNumOperands(); ++N) {
+    bool FixedA =
+        fixedOperand(A, N) || foldedConstICmpOperand(A, N, FoldConstICmp);
+    bool FixedB =
+        fixedOperand(B, N) || foldedConstICmpOperand(B, N, FoldConstICmp);
+    if (FixedA != FixedB || (FixedA && A.getOperand(N) != B.getOperand(N)))
       return false;
+  }
   return true;
 }
 
@@ -8466,7 +8478,8 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
   Value *PCtx = Fn->getArg(PCtxArgIdx);
-  Value *Index = Fn->getArg(IdxArgIdx);
+  Value *Index = B.CreateAnd(Fn->getArg(IdxArgIdx), B.getInt32(0x3ffu),
+                             "vm.sidx");
   Value *TKey = Fn->getArg(TKeyArgIdx);
 
   auto TruncTo = [&](Value *V, IntegerType *Dst, const char *N) -> Value * {
@@ -8897,7 +8910,8 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
 
   IRBuilder<> B(Entry);
   Value *PCtx = Fn->getArg(0);
-  Value *Index = Fn->getArg(1);
+  Value *RawIndex = Fn->getArg(1);
+  Value *Index = B.CreateAnd(RawIndex, B.getInt32(0x3ffu), "vm.sidx");
   Value *ShareA = Fn->getArg(2);
   Value *ShareB = Fn->getArg(3);
   Value *BntIn64 = Fn->getArg(4);
@@ -9030,7 +9044,7 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   Function *FshrFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
   Value *WTKey =
-      emitVmWriteTransportKey(B, Bits, Variant, Index, BntIn64, RegSaltN, HP);
+      emitVmWriteTransportKey(B, Bits, Variant, RawIndex, BntIn64, RegSaltN, HP);
 
   // Untwist `ShareA` (leaving `ShareB` keyed until `XorM` is dead), combine
   // with `XorM`, and rotate BEFORE untwisting `ShareB`:
@@ -9976,6 +9990,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return (Pred == ICmpInst::ICMP_EQ || Pred == ICmpInst::ICMP_NE) &&
            IsAffType(Cmp->getOperand(0)->getType());
   };
+  uint64_t PadNoiseSeed =
+      (P.EnableKeyedBytecode && P.EnableOpaqueDispatch)
+          ? (Seed ^ UINT64_C(0x9e3779b97f4a7c15)) * UINT64_C(0xbf58476d1ce4e5b9)
+          : UINT64_C(0);
   auto PermuteSlot = [&](Type *Ty, uint32_t LogSlot) -> uint32_t {
     if (!UseRegMask)
       return LogSlot;
@@ -9983,6 +10001,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     while (P.Pools[N].Ty != Ty)
       ++N;
     return RegLogToPhys[N][LogSlot];
+  };
+  // Packs 22 bits of independent seeded random noise into bits 10..31 of every
+  // bytecode register-slot word (all VM pools have <= 512 slots, masked with
+  // `& 0x3ff` at runtime). Eliminates the shared top-27-bit zero prefix across
+  // used register-slot fields so neither unused words nor small-slot prefixes
+  // leak `BaseKey ^ MemberBcKey` statically from `.rdata`.
+  auto EncodeRecordSlot = [&](Type *Ty, uint32_t LogSlot) -> uint32_t {
+    uint32_t Phys = PermuteSlot(Ty, LogSlot);
+    if (P.EnableKeyedBytecode && P.EnableOpaqueDispatch) {
+      uint32_t HighNoise =
+          static_cast<uint32_t>(nextRandom(PadNoiseSeed)) & ~UINT32_C(0x3ff);
+      return HighNoise | (Phys & UINT32_C(0x3ff));
+    }
+    return Phys;
   };
   // Tier 82 + Tier 90: Polymorphic 4-variant nonlinear 32-bit T-function bijection
   // for PC and handler-slot decoding under --vm-threaded-dispatch:
@@ -10031,6 +10063,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     uint32_t A = static_cast<uint32_t>(RawOp * OpMul + OpAdd);
     return EncodeNl32Host(A, OpNlKind, OpTQuad, OpNlShift) ^ OpXor;
   };
+
+  // Exact bitmask of words (0..15) actually read by each logical record's
+  // handler. Unused trailing record words are filled with uniform seeded
+  // 32-bit random noise before SlotMask XOR so static frequency attacks
+  // (`Counter(W[k] ^ (i*PcStride + k*FieldStride)).most_common(1)`) cannot
+  // recover `BaseKey ^ MemberBcKey` from zero-padded unused fields.
+  std::vector<uint16_t> RecordUsedMask(NumRecords, 1u);
 
   if (P.EnableOpaqueDispatch) {
     SmallVector<uint32_t, MaxRecords> PhysPerm(PhysNumRecords);
@@ -10152,151 +10191,229 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     for (uint32_t Log = 0; Log != NumRecords; ++Log) {
       Record &R = P.Records[Log];
       const Handler &H = P.Handlers[R.HandlerIndex];
+      uint16_t Used = 1u;
+      auto MarkUsed = [&](unsigned Idx) {
+        if (Idx < RecordWords)
+          Used |= static_cast<uint16_t>(1u << Idx);
+      };
       switch (H.K) {
       case Kind::SuperDag: {
         size_t M = H.Dag.OutputTypes.size();
-        for (size_t J = 0; J != M; ++J)
-          R.Words[1 + J] = PermuteSlot(H.Dag.OutputTypes[J], R.Words[1 + J]);
-        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
+        for (size_t J = 0; J != M; ++J) {
+          R.Words[1 + J] =
+              EncodeRecordSlot(H.Dag.OutputTypes[J], R.Words[1 + J]);
+          MarkUsed(1 + J);
+        }
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K) {
           R.Words[1 + M + K] =
-              PermuteSlot(H.Dag.InputTypes[K], R.Words[1 + M + K]);
+              EncodeRecordSlot(H.Dag.InputTypes[K], R.Words[1 + M + K]);
+          MarkUsed(1 + M + K);
+        }
         break;
       }
       case Kind::SuperDagBranch: {
         size_t M = H.Dag.OutputTypes.size();
         size_t KLen = H.Dag.InputTypes.size();
-        for (size_t J = 0; J != M; ++J)
-          R.Words[1 + J] = PermuteSlot(H.Dag.OutputTypes[J], R.Words[1 + J]);
-        for (size_t K = 0; K != KLen; ++K)
+        for (size_t J = 0; J != M; ++J) {
+          R.Words[1 + J] =
+              EncodeRecordSlot(H.Dag.OutputTypes[J], R.Words[1 + J]);
+          MarkUsed(1 + J);
+        }
+        for (size_t K = 0; K != KLen; ++K) {
           R.Words[1 + M + K] =
-              PermuteSlot(H.Dag.InputTypes[K], R.Words[1 + M + K]);
+              EncodeRecordSlot(H.Dag.InputTypes[K], R.Words[1 + M + K]);
+          MarkUsed(1 + M + K);
+        }
         R.Words[1 + M + KLen] = EncodeTargetPc(Log, R.Words[1 + M + KLen]);
         R.Words[2 + M + KLen] = EncodeTargetPc(Log, R.Words[2 + M + KLen]);
+        MarkUsed(1 + M + KLen);
+        MarkUsed(2 + M + KLen);
         break;
       }
       case Kind::SuperDagRet: {
-        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K)
-          R.Words[1 + K] = PermuteSlot(H.Dag.InputTypes[K], R.Words[1 + K]);
+        for (size_t K = 0; K != H.Dag.InputTypes.size(); ++K) {
+          R.Words[1 + K] =
+              EncodeRecordSlot(H.Dag.InputTypes[K], R.Words[1 + K]);
+          MarkUsed(1 + K);
+        }
         break;
       }
       case Kind::SuperLoadBranch:
-        R.Words[1] = PermuteSlot(H.Ty2, R.Words[1]);
-        if (!foldedConstICmpOperand(*H.Source, 1 - H.Forward, P.FoldConstICmp))
-          R.Words[3] = PermuteSlot(H.Ty, R.Words[3]);
+        R.Words[1] = EncodeRecordSlot(H.Ty2, R.Words[1]);
+        MarkUsed(1);
+        MarkUsed(2);
+        if (!foldedConstICmpOperand(*H.Source, 1 - H.Forward,
+                                    P.FoldConstICmp)) {
+          R.Words[3] = EncodeRecordSlot(H.Ty, R.Words[3]);
+          MarkUsed(3);
+        }
         R.Words[4] = EncodeTargetPc(Log, R.Words[4]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
+        MarkUsed(4);
+        MarkUsed(5);
         break;
       case Kind::SuperLoad2Branch:
-        R.Words[1] = PermuteSlot(H.Ty2, R.Words[1]);
-        R.Words[3] = PermuteSlot(H.Ty2, R.Words[3]);
+        R.Words[1] = EncodeRecordSlot(H.Ty2, R.Words[1]);
+        R.Words[3] = EncodeRecordSlot(H.Ty2, R.Words[3]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
         R.Words[6] = EncodeTargetPc(Log, R.Words[6]);
+        for (unsigned K = 1; K <= 6; ++K)
+          MarkUsed(K);
         break;
       case Kind::SuperBinary:
-        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
-        R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
-        R.Words[4] =
-            PermuteSlot(H.Second->getOperand(1 - H.Forward)->getType(), R.Words[4]);
+        R.Words[1] = EncodeRecordSlot(H.Second->getType(), R.Words[1]);
+        R.Words[2] =
+            EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        R.Words[3] =
+            EncodeRecordSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        R.Words[4] = EncodeRecordSlot(
+            H.Second->getOperand(1 - H.Forward)->getType(), R.Words[4]);
+        for (unsigned K = 1; K <= 4; ++K)
+          MarkUsed(K);
         break;
       case Kind::SuperSelect:
-        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
-        if (!foldedConstICmpOperand(*H.Source, 0, P.FoldConstICmp))
-          R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
-        if (!foldedConstICmpOperand(*H.Source, 1, P.FoldConstICmp))
-          R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
-        R.Words[4] = PermuteSlot(H.Second->getType(), R.Words[4]);
-        R.Words[5] = PermuteSlot(H.Second->getType(), R.Words[5]);
+        R.Words[1] = EncodeRecordSlot(H.Second->getType(), R.Words[1]);
+        MarkUsed(1);
+        if (!foldedConstICmpOperand(*H.Source, 0, P.FoldConstICmp)) {
+          R.Words[2] =
+              EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+          MarkUsed(2);
+        }
+        if (!foldedConstICmpOperand(*H.Source, 1, P.FoldConstICmp)) {
+          R.Words[3] =
+              EncodeRecordSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+          MarkUsed(3);
+        }
+        R.Words[4] = EncodeRecordSlot(H.Second->getType(), R.Words[4]);
+        R.Words[5] = EncodeRecordSlot(H.Second->getType(), R.Words[5]);
+        MarkUsed(4);
+        MarkUsed(5);
         break;
       case Kind::SuperBranch:
-        if (!foldedConstICmpOperand(*H.Source, 0, P.FoldConstICmp))
-          R.Words[2] = PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
-        if (!foldedConstICmpOperand(*H.Source, 1, P.FoldConstICmp))
-          R.Words[3] = PermuteSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+        if (!foldedConstICmpOperand(*H.Source, 0, P.FoldConstICmp)) {
+          R.Words[2] =
+              EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+          MarkUsed(2);
+        }
+        if (!foldedConstICmpOperand(*H.Source, 1, P.FoldConstICmp)) {
+          R.Words[3] =
+              EncodeRecordSlot(H.Source->getOperand(1)->getType(), R.Words[3]);
+          MarkUsed(3);
+        }
         R.Words[4] = EncodeTargetPc(Log, R.Words[4]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
+        MarkUsed(4);
+        MarkUsed(5);
         break;
       case Kind::VLoadMaskedTable:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty2, R.Words[2]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty2, R.Words[2]);
+        MarkUsed(1);
+        MarkUsed(2);
         break;
       case Kind::SuperLoad:
-        R.Words[1] = PermuteSlot(
+        R.Words[1] = EncodeRecordSlot(
             H.PostCast ? H.PostCast->getType() : H.Second->getType(),
             R.Words[1]);
+        MarkUsed(1);
         if (H.PreBinOp) {
           R.Words[2] =
-              PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+              EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
           R.Words[3] =
-              PermuteSlot(H.PreBinOp->getOperand(0)->getType(), R.Words[3]);
+              EncodeRecordSlot(H.PreBinOp->getOperand(0)->getType(), R.Words[3]);
           R.Words[4] =
-              PermuteSlot(H.PreBinOp->getOperand(1)->getType(), R.Words[4]);
+              EncodeRecordSlot(H.PreBinOp->getOperand(1)->getType(), R.Words[4]);
+          MarkUsed(2);
+          MarkUsed(3);
+          MarkUsed(4);
         } else {
           for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
             if (!fixedOperand(*H.Source, O)) {
               Type *OpTy = (O == 1 && H.PreCast)
                                ? H.PreCast->getOperand(0)->getType()
                                : H.Source->getOperand(O)->getType();
-              R.Words[2 + O] = PermuteSlot(OpTy, R.Words[2 + O]);
+              R.Words[2 + O] = EncodeRecordSlot(OpTy, R.Words[2 + O]);
+              MarkUsed(2 + O);
             }
         }
         break;
       case Kind::SuperStore:
-        R.Words[1] = PermuteSlot(
+        R.Words[1] = EncodeRecordSlot(
             cast<StoreInst>(H.Second)->getValueOperand()->getType(),
             R.Words[1]);
+        MarkUsed(1);
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
           if (!fixedOperand(*H.Source, O)) {
             Type *OpTy = (O == 1 && H.PreCast)
                              ? H.PreCast->getOperand(0)->getType()
                              : H.Source->getOperand(O)->getType();
-            R.Words[2 + O] = PermuteSlot(OpTy, R.Words[2 + O]);
+            R.Words[2 + O] = EncodeRecordSlot(OpTy, R.Words[2 + O]);
+            MarkUsed(2 + O);
           }
         break;
       case Kind::SuperLoadImm:
-        R.Words[1] = PermuteSlot(
+        R.Words[1] = EncodeRecordSlot(
             H.PostCast ? H.PostCast->getType() : H.Second->getType(),
             R.Words[1]);
         R.Words[2] =
-            PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+            EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::SuperStoreImm:
-        R.Words[1] = PermuteSlot(
+        R.Words[1] = EncodeRecordSlot(
             cast<StoreInst>(H.Second)->getValueOperand()->getType(),
             R.Words[1]);
         R.Words[2] =
-            PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+            EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[2]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::SuperGepCast:
-        R.Words[1] = PermuteSlot(H.Second->getType(), R.Words[1]);
+        R.Words[1] = EncodeRecordSlot(H.Second->getType(), R.Words[1]);
         R.Words[2] =
-            PermuteSlot(H.Second->getOperand(0)->getType(), R.Words[2]);
+            EncodeRecordSlot(H.Second->getOperand(0)->getType(), R.Words[2]);
         R.Words[3] =
-            PermuteSlot(H.Source->getOperand(0)->getType(), R.Words[3]);
+            EncodeRecordSlot(H.Source->getOperand(0)->getType(), R.Words[3]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::SuperMemPostInc:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty2, R.Words[2]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty2, R.Words[2]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::Operation:
-        if (!H.Source->getType()->isVoidTy())
-          R.Words[1] = PermuteSlot(H.Source->getType(), R.Words[1]);
+        if (!H.Source->getType()->isVoidTy()) {
+          R.Words[1] = EncodeRecordSlot(H.Source->getType(), R.Words[1]);
+          MarkUsed(1);
+        }
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O)
           if (!fixedCallOperand(*H.Source, O, P.EnableOpaqueDispatch) &&
-              !foldedConstICmpOperand(*H.Source, O, P.FoldConstICmp))
-            R.Words[2 + O] =
-                PermuteSlot(H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+              !foldedConstICmpOperand(*H.Source, O, P.FoldConstICmp)) {
+            R.Words[2 + O] = EncodeRecordSlot(
+                H.Source->getOperand(O)->getType(), R.Words[2 + O]);
+            MarkUsed(2 + O);
+          }
         break;
       case Kind::AggCall: {
         unsigned DstCount =
             aggFlatCount(H.Source->getType(), P.EnableOpaqueDispatch);
         if (safeFlatAggregateType(H.Source->getType(),
                                   P.EnableOpaqueDispatch)) {
-          for (unsigned K = 0; K != DstCount; ++K)
-            R.Words[1 + K] = PermuteSlot(
+          for (unsigned K = 0; K != DstCount; ++K) {
+            R.Words[1 + K] = EncodeRecordSlot(
                 aggElementType(H.Source->getType(), K), R.Words[1 + K]);
+            MarkUsed(1 + K);
+          }
         } else if (DstCount == 1) {
-          R.Words[1] = PermuteSlot(H.Source->getType(), R.Words[1]);
+          R.Words[1] = EncodeRecordSlot(H.Source->getType(), R.Words[1]);
+          MarkUsed(1);
         }
         unsigned WordPos = 1 + DstCount;
         for (unsigned O = 0; O != H.Source->getNumOperands(); ++O) {
@@ -10306,68 +10423,90 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           if (safeFlatAggregateType(OpTy, P.EnableOpaqueDispatch)) {
             for (unsigned K = 0; K != aggNumElements(OpTy); ++K) {
               R.Words[WordPos] =
-                  PermuteSlot(aggElementType(OpTy, K), R.Words[WordPos]);
+                  EncodeRecordSlot(aggElementType(OpTy, K), R.Words[WordPos]);
+              MarkUsed(WordPos);
               ++WordPos;
             }
           } else {
-            R.Words[WordPos] = PermuteSlot(OpTy, R.Words[WordPos]);
+            R.Words[WordPos] = EncodeRecordSlot(OpTy, R.Words[WordPos]);
+            MarkUsed(WordPos);
             ++WordPos;
           }
         }
         break;
       }
       case Kind::Copy:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+        MarkUsed(1);
+        MarkUsed(2);
         break;
       case Kind::CopyJump:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
         R.Words[3] = EncodeTargetPc(Log, R.Words[3]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::Copy2:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
-        R.Words[3] = PermuteSlot(H.Ty2, R.Words[3]);
-        R.Words[4] = PermuteSlot(H.Ty2, R.Words[4]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+        R.Words[3] = EncodeRecordSlot(H.Ty2, R.Words[3]);
+        R.Words[4] = EncodeRecordSlot(H.Ty2, R.Words[4]);
+        for (unsigned K = 1; K <= 4; ++K)
+          MarkUsed(K);
         break;
       case Kind::Copy2Jump:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
-        R.Words[3] = PermuteSlot(H.Ty2, R.Words[3]);
-        R.Words[4] = PermuteSlot(H.Ty2, R.Words[4]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+        R.Words[3] = EncodeRecordSlot(H.Ty2, R.Words[3]);
+        R.Words[4] = EncodeRecordSlot(H.Ty2, R.Words[4]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
+        for (unsigned K = 1; K <= 5; ++K)
+          MarkUsed(K);
         break;
       case Kind::Copy3:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
-        R.Words[3] = PermuteSlot(H.Ty2, R.Words[3]);
-        R.Words[4] = PermuteSlot(H.Ty2, R.Words[4]);
-        R.Words[5] = PermuteSlot(H.Ty3, R.Words[5]);
-        R.Words[6] = PermuteSlot(H.Ty3, R.Words[6]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+        R.Words[3] = EncodeRecordSlot(H.Ty2, R.Words[3]);
+        R.Words[4] = EncodeRecordSlot(H.Ty2, R.Words[4]);
+        R.Words[5] = EncodeRecordSlot(H.Ty3, R.Words[5]);
+        R.Words[6] = EncodeRecordSlot(H.Ty3, R.Words[6]);
+        for (unsigned K = 1; K <= 6; ++K)
+          MarkUsed(K);
         break;
       case Kind::Copy3Jump:
-        R.Words[1] = PermuteSlot(H.Ty, R.Words[1]);
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
-        R.Words[3] = PermuteSlot(H.Ty2, R.Words[3]);
-        R.Words[4] = PermuteSlot(H.Ty2, R.Words[4]);
-        R.Words[5] = PermuteSlot(H.Ty3, R.Words[5]);
-        R.Words[6] = PermuteSlot(H.Ty3, R.Words[6]);
+        R.Words[1] = EncodeRecordSlot(H.Ty, R.Words[1]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+        R.Words[3] = EncodeRecordSlot(H.Ty2, R.Words[3]);
+        R.Words[4] = EncodeRecordSlot(H.Ty2, R.Words[4]);
+        R.Words[5] = EncodeRecordSlot(H.Ty3, R.Words[5]);
+        R.Words[6] = EncodeRecordSlot(H.Ty3, R.Words[6]);
         R.Words[7] = EncodeTargetPc(Log, R.Words[7]);
+        for (unsigned K = 1; K <= 7; ++K)
+          MarkUsed(K);
         break;
       case Kind::Jump:
         R.Words[2] = EncodeTargetPc(Log, R.Words[2]);
+        MarkUsed(2);
         break;
       case Kind::BcKeyJump:
         R.Words[3] = EncodeTargetPc(Log, R.Words[3]);
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
         break;
       case Kind::Branch:
-        R.Words[2] = PermuteSlot(I1Ty, R.Words[2]);
+        R.Words[2] = EncodeRecordSlot(I1Ty, R.Words[2]);
         R.Words[3] = EncodeTargetPc(Log, R.Words[3]);
         R.Words[4] = EncodeTargetPc(Log, R.Words[4]);
+        MarkUsed(2);
+        MarkUsed(3);
+        MarkUsed(4);
         break;
       case Kind::SwitchCase:
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
         if (IsAffType(H.Ty)) {
           unsigned W = cast<IntegerType>(H.Ty)->getBitWidth();
           uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
@@ -10379,29 +10518,46 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
         R.Words[6] = EncodeTargetPc(Log, R.Words[6]);
+        for (unsigned K = 2; K <= 6; ++K)
+          MarkUsed(K);
         break;
       case Kind::SwitchCasePf:
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
         R.Words[5] = EncodeTargetPc(Log, R.Words[5]);
         R.Words[6] = EncodeTargetPc(Log, R.Words[6]);
+        MarkUsed(2);
+        MarkUsed(3);
+        MarkUsed(5);
+        MarkUsed(6);
         break;
       case Kind::SwitchDense:
-        R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+        R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
         R.Words[4] = EncodeTargetPc(Log, R.Words[4]);
-        for (uint32_t K = 0; K != R.Words[3]; ++K)
+        MarkUsed(1);
+        MarkUsed(2);
+        MarkUsed(3);
+        MarkUsed(4);
+        for (uint32_t K = 0; K != R.Words[3]; ++K) {
           R.Words[5 + K] = EncodeTargetPc(Log, R.Words[5 + K]);
+          MarkUsed(5 + K);
+        }
         break;
       case Kind::Return:
         if (safeFlatAggregateType(H.Ty, P.EnableOpaqueDispatch)) {
-          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K) {
             R.Words[2 + K] =
-                PermuteSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+                EncodeRecordSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+            MarkUsed(2 + K);
+          }
         } else if (P.EnableOpaqueDispatch && H.Ty->isIntegerTy(128)) {
           Type *I64Ty = Type::getInt64Ty(C);
-          R.Words[2] = PermuteSlot(I64Ty, R.Words[2]);
-          R.Words[3] = PermuteSlot(I64Ty, R.Words[3]);
+          R.Words[2] = EncodeRecordSlot(I64Ty, R.Words[2]);
+          R.Words[3] = EncodeRecordSlot(I64Ty, R.Words[3]);
+          MarkUsed(2);
+          MarkUsed(3);
         } else if (!H.Ty->isVoidTy()) {
-          R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+          R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+          MarkUsed(2);
         }
         break;
       case Kind::Invoke: {
@@ -10409,34 +10565,49 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         const auto *LP = dyn_cast_or_null<LandingPadInst>(H.Second);
         InvokeLayout L = computeInvokeLayout(*Inv, LP, P.EnableOpaqueDispatch);
         R.Words[1] = EncodeTargetPc(Log, R.Words[1]);
-        if (LP)
+        MarkUsed(1);
+        if (LP) {
           R.Words[2] = EncodeTargetPc(Log, R.Words[2]);
-        for (unsigned K = 0; K != L.RetCount; ++K)
+          MarkUsed(2);
+        }
+        for (unsigned K = 0; K != L.RetCount; ++K) {
           R.Words[L.RetStart + K] =
-              PermuteSlot(L.RetTypes[K], R.Words[L.RetStart + K]);
-        for (unsigned K = 0; K != L.LpCount; ++K)
+              EncodeRecordSlot(L.RetTypes[K], R.Words[L.RetStart + K]);
+          MarkUsed(L.RetStart + K);
+        }
+        for (unsigned K = 0; K != L.LpCount; ++K) {
           R.Words[L.LpStart + K] =
-              PermuteSlot(L.LpTypes[K], R.Words[L.LpStart + K]);
-        if (L.CalleeWord != 0)
-          R.Words[L.CalleeWord] = PermuteSlot(
+              EncodeRecordSlot(L.LpTypes[K], R.Words[L.LpStart + K]);
+          MarkUsed(L.LpStart + K);
+        }
+        if (L.CalleeWord != 0) {
+          R.Words[L.CalleeWord] = EncodeRecordSlot(
               Inv->getCalledOperand()->getType(), R.Words[L.CalleeWord]);
-        for (unsigned K = 0; K != L.ArgTypes.size(); ++K)
+          MarkUsed(L.CalleeWord);
+        }
+        for (unsigned K = 0; K != L.ArgTypes.size(); ++K) {
           R.Words[L.ArgsStart + K] =
-              PermuteSlot(L.ArgTypes[K], R.Words[L.ArgsStart + K]);
+              EncodeRecordSlot(L.ArgTypes[K], R.Words[L.ArgsStart + K]);
+          MarkUsed(L.ArgsStart + K);
+        }
         break;
       }
       case Kind::Resume:
         if (safeFlatAggregateType(H.Ty, P.EnableOpaqueDispatch)) {
-          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K)
+          for (unsigned K = 0; K != aggNumElements(H.Ty); ++K) {
             R.Words[2 + K] =
-                PermuteSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+                EncodeRecordSlot(aggElementType(H.Ty, K), R.Words[2 + K]);
+            MarkUsed(2 + K);
+          }
         } else {
-          R.Words[2] = PermuteSlot(H.Ty, R.Words[2]);
+          R.Words[2] = EncodeRecordSlot(H.Ty, R.Words[2]);
+          MarkUsed(2);
         }
         break;
       case Kind::Unreachable:
         break;
       }
+      RecordUsedMask[Log] = Used;
     }
   }
 
@@ -10496,6 +10667,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     for (uint32_t FieldIdx = 0; FieldIdx != RecordWords; ++FieldIdx) {
       uint32_t W = RecWords[FieldIdx];
+      if (!IsDecoy && P.EnableKeyedBytecode && P.EnableOpaqueDispatch &&
+          FieldIdx > 0 && !(RecordUsedMask[LogIdx] & (1u << FieldIdx))) {
+        W = static_cast<uint32_t>(nextRandom(PadNoiseSeed));
+      }
       if (P.EnableKeyedBytecode) {
         uint32_t SlotMask =
             static_cast<uint32_t>(PhysIdx * PcStride + FieldIdx * FieldStride) ^
@@ -10673,8 +10848,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto Address = [&](Type *Ty, Value *Index) -> Value * {
     unsigned N = PoolIndex(Ty);
+    Value *CleanIdx = (P.EnableKeyedBytecode && P.EnableOpaqueDispatch)
+                          ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.sidx")
+                          : Index;
     return B.CreateInBoundsGEP(Storage[N]->getAllocatedType(), Storage[N],
-                              {B.getInt32(0), Index}, "vm.slot");
+                               {B.getInt32(0), CleanIdx}, "vm.slot");
   };
   Value *RegSaltVal = nullptr;
   Value *RegSaltShrVal = nullptr;
@@ -11282,7 +11460,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto ComputeSlotKey = [&](bool Wide, Value *PhysIndex,
                             Value **OutTerm = nullptr) -> Value * {
-    Value *Idx = Wide ? B.CreateZExt(PhysIndex, I64, "vm.rm.idx") : PhysIndex;
+    Value *CleanPhys =
+        (P.EnableKeyedBytecode && P.EnableOpaqueDispatch)
+            ? B.CreateAnd(PhysIndex, B.getInt32(0x3ffu), "vm.sidx")
+            : PhysIndex;
+    Value *Idx = Wide ? B.CreateZExt(CleanPhys, I64, "vm.rm.idx") : CleanPhys;
     Value *RM = LoadRCtxKey(Wide, 3, Wide ? RegMulVal : RegMul32, "vm.rm.m");
     Value *RA = LoadRCtxKey(Wide, 2, Wide ? RegAddVal : RegAdd32, "vm.rm.a");
     Value *RS = LoadRCtxKey(Wide, 4, Wide ? RegSaltVal : RegSalt32, "vm.rm.s");
@@ -11313,11 +11495,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     uint32_t Mask = NoncePoolMask[PoolIdx];
     if (Mask == 0)
       return B.getInt32(0);
+    Value *CleanPhys =
+        (P.EnableKeyedBytecode && P.EnableOpaqueDispatch)
+            ? B.CreateAnd(PhysIndex, B.getInt32(0x3ffu), "vm.sidx")
+            : PhysIndex;
     Value *SM = LoadRCtxKey(false, 0, StorMul32, "vm.sperm.sm");
     Value *SS = LoadRCtxKey(false, 1, RegSaltShr32, "vm.sperm.ss");
     Value *RA = LoadRCtxKey(false, 2, RegAdd32, "vm.sperm.ra");
     Value *Mix = B.CreateXor(
-        B.CreateAdd(B.CreateMul(PhysIndex, SM, "vm.sperm.m"), SS, "vm.sperm.a"),
+        B.CreateAdd(B.CreateMul(CleanPhys, SM, "vm.sperm.m"), SS, "vm.sperm.a"),
         RA, "vm.sperm.x");
     return B.CreateAnd(Mix, B.getInt32(Mask), "vm.sperm");
   };
@@ -15158,7 +15344,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   uint64_t ThTagAddC = nextRandom(ThreadSeed) | UINT64_C(1);
   const bool UseEncryptedDCtx =
       UseThreadedDispatch && P.EnableOpaqueDispatch && P.EnableKeyedBytecode &&
-      !InlineAllVRegAccess && (P.IsSharedEngine || P.Records.size() <= 40);
+      (P.IsSharedEngine || P.Records.size() <= 40);
   if (UseEncryptedDCtx) {
     IRBuilder<> DAB(&T.getEntryBlock(), T.getEntryBlock().begin());
     DecodeCtx = DAB.CreateAlloca(ArrayType::get(I32, 8), nullptr, "vm.dctx");
@@ -15978,7 +16164,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *CurK = B.CreateLoad(I32, BcKeySlot, "vm.bck.ld");
     return B.CreateXor(OC, CurK, "vm.bck.oc");
   };
+  std::vector<uint16_t> EmittedHandlerFieldMask(P.Handlers.size(), 1u);
+  unsigned CurEmitHandlerIdx = UINT32_MAX;
   auto Field = [&](unsigned N) -> Value * {
+    if (CurEmitHandlerIdx < EmittedHandlerFieldMask.size() && N < RecordWords)
+      EmittedHandlerFieldMask[CurEmitHandlerIdx] |=
+          static_cast<uint16_t>(1u << N);
     Value *Ptr = N == 0 ? DispatchRowPtr
                         : B.CreateInBoundsGEP(I32, DispatchRowPtr,
                                               {B.getInt32(N)}, "vm.field");
@@ -15995,6 +16186,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   auto ReadAffField = [&](Type *Ty,
                           unsigned FieldIdx) -> std::pair<Value *, Value *> {
+    if (CurEmitHandlerIdx < EmittedHandlerFieldMask.size() &&
+        FieldIdx < RecordWords)
+      EmittedHandlerFieldMask[CurEmitHandlerIdx] |=
+          static_cast<uint16_t>(1u << FieldIdx);
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
@@ -16406,8 +16601,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     ? LoadThTag("vm.si.t")
                     : ConstantInt::get(I64, nextRandom(ThreadSeed));
     Value *S2 = ThPhysSlot
-                    ? B.CreateZExt(B.CreateLoad(I32, ThPhysSlot, "vm.si.p"),
-                                   I64, "vm.si.p64")
+                    ? B.CreateZExt(LoadThPhys("vm.si.p"), I64, "vm.si.p64")
                     : ConstantInt::get(I64, 0);
     uint64_t SilentMul = nextRandom(ThreadSeed) | UINT64_C(1);
     uint64_t SilentXor = nextRandom(ThreadSeed) | UINT64_C(1);
@@ -16509,6 +16703,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
 
   for (unsigned HIdx = 0; HIdx != P.Handlers.size(); ++HIdx) {
     const Handler &H = P.Handlers[HIdx];
+    CurEmitHandlerIdx = HIdx;
     CurrentHandlerInLoop = H.InHotLoop;
     const char *Name = H.K == Kind::SuperDag ? "vm.super.dag" :
                        H.K == Kind::SuperDagBranch ? "vm.super.dagbr" :
@@ -19329,8 +19524,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                          : LogDestPC;
                 if (UsePathEntangledVpc) {
                   CurPhysSlot = LoadThPhys("vm.eh.phys.ld");
-                  CurPathVal =
-                      B.CreateLoad(I32, ThPathSlot, "vm.eh.path.ld");
+                  CurPathVal = LoadThPath("vm.eh.path.ld");
                 }
                 EmitNextTransition(B.getInt32(EncDestPC), CurNextDisp,
                                    CurStepVal, CurTagVal,
@@ -19533,11 +19727,26 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (BcKeyStack)
         B.CreateMemSetInline(BcKeyStack, BcKeyStack->getAlign(), B.getInt8(0),
                              ConstantInt::get(I64, 64), /*IsVolatile=*/true);
+      if (DecodeCtx)
+        B.CreateMemSetInline(DecodeCtx, DecodeCtx->getAlign(), B.getInt8(0),
+                             ConstantInt::get(I64, 32), /*IsVolatile=*/true);
     }
     if (OutRet)
       B.CreateRet(OutRet);
     else
       B.CreateRetVoid();
+  }
+  if (P.EnableKeyedBytecode && P.EnableOpaqueDispatch) {
+    for (uint32_t Log = 0; Log != NumRecords; ++Log) {
+      const uint16_t Emitted =
+          EmittedHandlerFieldMask[P.Records[Log].HandlerIndex];
+      assert((Emitted & ~RecordUsedMask[Log]) == 0 &&
+             "RecordUsedMask missed a field read by its VM handler");
+      if ((Emitted & ~RecordUsedMask[Log]) != 0) {
+        Out.ThreadedDispatchInvalid = true;
+        return;
+      }
+    }
   }
   for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
     CommitTarget &CT = CommitTargets[PoolIdx];
