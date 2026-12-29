@@ -476,7 +476,8 @@ static bool isNonVmDarkBindableConst(const Instruction &I, unsigned OpIdx,
   if (U <= 15u || (S >= -16 && S <= 15))
     return false;
   if (isa<PHINode>(&I) || isa<SwitchInst>(&I) || isa<AllocaInst>(&I) ||
-      isa<GetElementPtrInst>(&I) || isa<IntrinsicInst>(&I))
+      isa<GetElementPtrInst>(&I) || isa<IntrinsicInst>(&I) ||
+      isa<ICmpInst>(&I))
     return false;
   if (const auto *CB = dyn_cast<CallBase>(&I)) {
     if (CB->isInlineAsm() || OpIdx >= CB->arg_size() ||

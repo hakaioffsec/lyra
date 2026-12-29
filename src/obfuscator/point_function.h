@@ -536,6 +536,7 @@ struct PfLayout {
   uint64_t MatchToken = UINT64_C(0x51a7c93d82b4d6e3);
   uint64_t MissToken = UINT64_C(0x9e21b47f3c8d6a15);
   uint64_t MidMask = UINT64_C(0x73c5a18e49b2f60d);
+  uint64_t MidMul = UINT64_C(0xd1b54a32d192ed03);
 };
 
 inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
@@ -610,6 +611,9 @@ inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
   if (L.MissToken == L.MatchToken)
     L.MissToken ^= UINT64_C(0x55a3c9e17b2d4f08);
   L.MidMask = Rng.nextU64() | UINT64_C(1);
+  L.MidMul = Rng.nextU64() | UINT64_C(1);
+  if (L.MidMul == UINT64_C(1) || L.MidMul == UINT64_C(0x9e3779b97f4a7c15))
+    L.MidMul ^= UINT64_C(0x632be59bd9b4e018);
   return L;
 }
 
@@ -623,11 +627,12 @@ inline void pfAttachLayout(llvm::Function *Fn, const PfLayout &L) {
   auto M64 = [&](uint64_t V) -> llvm::Metadata * {
     return llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I64, V));
   };
-  llvm::Metadata *Vals[12] = {
+  llvm::Metadata *Vals[13] = {
       M32(L.Exp),        M32(L.TotalSteps), M32(L.MulBaseMask),
       M32(L.TableWords), M32(L.OffN),       M32(L.OffNinv),
       M32(L.OffR2),      M32(L.OffPadK),    M32(L.OffTarget),
       M64(L.MatchToken), M64(L.MissToken),  M64(L.MidMask),
+      M64(L.MidMul),
   };
   Fn->setMetadata("lyra.pf.cfg", llvm::MDNode::get(C, Vals));
 }
@@ -638,7 +643,7 @@ inline PfLayout pfReadLayout(const llvm::Function *Fn) {
     return L;
   llvm::MDNode *MD = Fn->getMetadata("lyra.pf.cfg");
   if (!MD || (MD->getNumOperands() != 9 && MD->getNumOperands() != 11 &&
-              MD->getNumOperands() != 12))
+              MD->getNumOperands() != 12 && MD->getNumOperands() != 13))
     return L;
   auto R64 = [&](unsigned Idx) -> uint64_t {
     if (auto *CM = llvm::dyn_cast<llvm::ConstantAsMetadata>(MD->getOperand(Idx)))
@@ -659,8 +664,11 @@ inline PfLayout pfReadLayout(const llvm::Function *Fn) {
     L.MatchToken = R64(9);
     L.MissToken = R64(10);
   }
-  if (MD->getNumOperands() == 12) {
+  if (MD->getNumOperands() >= 12) {
     L.MidMask = R64(11);
+  }
+  if (MD->getNumOperands() == 13) {
+    L.MidMul = R64(12);
   }
   return L;
 }
@@ -888,7 +896,8 @@ pfMontExpSchedule(const std::array<uint64_t, kPfLimbs> &Pad,
                   const std::array<uint64_t, kPfLimbs> &N, uint64_t Ninv,
                   const std::array<uint64_t, kPfLimbs> &R2,
                   uint32_t TotalSteps, uint32_t MulBaseMask,
-                  uint64_t *OutMidDigest = nullptr) {
+                  uint64_t *OutMidDigest = nullptr,
+                  uint64_t MidMul = UINT64_C(0xd1b54a32d192ed03)) {
   auto Base = pfMontMul<kPfLimbs>(Pad, R2, N, Ninv);
   auto Acc = Base;
   uint64_t MidDigest = 0u;
@@ -899,13 +908,13 @@ pfMontExpSchedule(const std::array<uint64_t, kPfLimbs> &Pad,
     else
       Acc = pfMontMul<kPfLimbs>(Acc, Acc, N, Ninv);
     if (Step == MidStep) {
-      // Snapshot Mont(Pad^(e - 1) mod N) right before the final multiply-by-Base.
-      // Because gcd(e - 1, e) == 1, recovering MidDigest from Target = Pad^e mod N
-      // is equivalent to inverting 512-bit RSA, yet testing any candidate x forces
-      // (TotalSteps - 1) full 512-bit Montgomery multiplications.
+      // Snapshot Mont(Pad^m mod N) at MidStep >= 13 (never stored in ParamGV).
+      // Recovering MidDigest from Target = Pad^e mod N requires RSA root
+      // inversion mod N, while testing any candidate x forces >= 13 full
+      // 512-bit Montgomery multiplications.
       uint64_t Fold = 0u;
       for (unsigned J = 0u; J != kPfLimbs; ++J)
-        Fold = (Fold * UINT64_C(0x9e3779b97f4a7c15)) ^ Acc[J];
+        Fold = (Fold * MidMul) ^ Acc[J];
       MidDigest = Fold;
     }
   }
@@ -946,7 +955,7 @@ inline void pfBuildParams(const llvm::Function *HelperFn, uint64_t TargetConst,
     PadK[I] = PadRng.nextU64() | (I == 0 ? UINT64_C(0) : UINT64_C(1));
   auto Pad = pfPad(TargetConst ^ OutP0, PadK);
   auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask,
-                                  OutMidDigest);
+                                  OutMidDigest, L.MidMul);
   OutTable.resize(L.TableWords);
   for (uint32_t W = 0; W != L.TableWords; ++W)
     OutTable[W] = PadRng.nextU64();
@@ -1010,7 +1019,7 @@ inline void pfBuildMemEqParams(const llvm::Function *HelperFn,
   for (size_t K = 0; K != Len && K != kPfMaxMemEqBytes; ++K)
     Pad[K >> 3] ^= static_cast<uint64_t>(Bytes[K]) << ((K & 7u) * 8u);
   auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask,
-                                  OutMidDigest);
+                                  OutMidDigest, L.MidMul);
   OutTable.resize(L.TableWords);
   for (uint32_t W = 0; W != L.TableWords; ++W)
     OutTable[W] = PadRng.nextU64();
@@ -1305,7 +1314,7 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
   llvm::Value *MAcc =
       B.CreateLoad(I64, Idx64Ptr(Acc, MidJ, "pf.ma.p"), "pf.ma");
   llvm::Value *MidNext = B.CreateXor(
-      B.CreateMul(MidFold, llvm::ConstantInt::get(I64, UINT64_C(0x9e3779b97f4a7c15)),
+      B.CreateMul(MidFold, llvm::ConstantInt::get(I64, Layout.MidMul),
                   "pf.mmul"),
       MAcc, "pf.mfn");
   llvm::Value *MidJNext = B.CreateAdd(MidJ, B.getInt32(1), "pf.mj.n");
