@@ -1287,6 +1287,9 @@ fn apply_single_layer_pipeline(
             )
             .context("String encryption failed")?;
     }
+    // Snapshot genuine source hot-loop callees BEFORE virtualization turns
+    // acyclic callers into synthetic VM interpreter loops (`lyra.vm`).
+    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
     if passes.virtualize {
         obfuscator
             .apply_virtualization_configured(
@@ -1369,7 +1372,7 @@ fn apply_single_layer_pipeline(
             .apply_indirect_global(passes.indirect_global_extended)
             .context("Indirect global access failed")?;
     }
-    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
+    _hot_loop_guard.refresh();
     if passes.indirect_call {
         obfuscator
             .apply_indirect_call()
@@ -1785,6 +1788,10 @@ fn apply_layered_pipeline(
         },
     )?;
 
+    // Snapshot genuine source hot-loop callees BEFORE virtualization turns
+    // acyclic callers into synthetic VM interpreter loops (`lyra.vm`).
+    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
+
     // 5. VM virtualization (per-layer, explicit overrides and source annotations
     //    before base so explicitly targeted functions receive priority).
     let mut vm_outcomes: std::collections::HashMap<LLVMValueRef, Option<&'static str>> =
@@ -2127,11 +2134,10 @@ fn apply_layered_pipeline(
         },
     )?;
 
-    // Snapshot transitive hot-loop callees on the intact call graph before
-    // `--indirect-call` rewrites direct calls into table loads, matching the
-    // single-layer pipeline. The RAII guard unconditionally strips temporary
-    // `lyra.hot_loop_callee` markers before opaque-symbols or early error exit.
-    let _hot_loop_guard = obfuscator::advanced_mba::HotLoopCalleeGuard::mark(&obfuscator.module);
+    // Refresh transitive hot-loop callees after clone/merge/outline/flatten
+    // (skipping synthetic `lyra.vm` and `lyra.flatten.acyclic` loops) before
+    // `--indirect-call` rewrites direct calls into table loads.
+    _hot_loop_guard.refresh();
 
     // 16. Indirect call.
     run_grouped(

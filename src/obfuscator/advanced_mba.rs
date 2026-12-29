@@ -61,12 +61,92 @@ impl HotLoopCalleeGuard {
         }
         Self { module: raw }
     }
+
+    pub(crate) fn refresh(&self) {
+        unsafe {
+            lyra_mark_hot_loop_callees(self.module);
+        }
+    }
 }
 
 impl Drop for HotLoopCalleeGuard {
     fn drop(&mut self) {
         unsafe {
             lyra_unmark_hot_loop_callees(self.module);
+        }
+    }
+}
+
+/// Nesting-safe hot-loop snapshot guard for standalone `virtualize` calls:
+/// snapshots pre-existing `lyra.hot_loop_callee` / `lyra.pf.hot_callee` marks
+/// (such as from an outer `ir.rs` guard), runs `lyra_mark_hot_loop_callees`
+/// on the intact pre-VM call graph, and on drop removes only marks it added.
+pub(crate) struct ScopedHotLoopCalleeGuard {
+    module: LLVMModuleRef,
+    pre_hot: HashSet<LLVMValueRef>,
+    pre_pf: HashSet<LLVMValueRef>,
+}
+
+impl ScopedHotLoopCalleeGuard {
+    pub(crate) fn mark(module: &Module<'_>) -> Self {
+        let mut pre_hot = HashSet::new();
+        let mut pre_pf = HashSet::new();
+        for f in module.get_functions() {
+            let r = f.as_value_ref();
+            if f.get_string_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                "lyra.hot_loop_callee",
+            )
+            .is_some()
+            {
+                pre_hot.insert(r);
+            }
+            if f.get_string_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                "lyra.pf.hot_callee",
+            )
+            .is_some()
+            {
+                pre_pf.insert(r);
+            }
+        }
+        let raw = module.as_mut_ptr();
+        unsafe {
+            lyra_mark_hot_loop_callees(raw);
+        }
+        Self {
+            module: raw,
+            pre_hot,
+            pre_pf,
+        }
+    }
+}
+
+impl Drop for ScopedHotLoopCalleeGuard {
+    fn drop(&mut self) {
+        const HOT_ATTR: &[u8] = b"lyra.hot_loop_callee";
+        const PF_ATTR: &[u8] = b"lyra.pf.hot_callee";
+        unsafe {
+            let mut cur = llvm_sys::core::LLVMGetFirstFunction(self.module);
+            while !cur.is_null() {
+                if !self.pre_hot.contains(&cur) {
+                    llvm_sys::core::LLVMRemoveStringAttributeAtIndex(
+                        cur,
+                        llvm_sys::LLVMAttributeFunctionIndex,
+                        HOT_ATTR.as_ptr().cast(),
+                        HOT_ATTR.len() as u32,
+                    );
+                }
+                if !self.pre_pf.contains(&cur) {
+                    llvm_sys::core::LLVMRemoveStringAttributeAtIndex(
+                        cur,
+                        llvm_sys::LLVMAttributeFunctionIndex,
+                        PF_ATTR.as_ptr().cast(),
+                        PF_ATTR.len() as u32,
+                    );
+                }
+                cur = llvm_sys::core::LLVMGetNextFunction(cur);
+            }
         }
     }
 }
