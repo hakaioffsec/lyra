@@ -21145,4 +21145,149 @@ entry:
             );
         }
     }
+
+    #[test]
+    fn vm_gated_cval_constants_are_otp_encrypted_under_preimage_across_branch_nested_phi_and_select(
+    ) {
+        // Weakness #2 regression: constants used inside RSA-512 gated VM
+        // branches (direct argument reuse like `pb_step0(nonce, MAGIC)`,
+        // conjunctive `and` gates, nested `if (node == N0) if (zone == Z0)`,
+        // merge-PHI payloads, and direct `select` arms) must be OTP-encrypted
+        // under the gate preimage before VM constant-pool (`cval`) emission so
+        // dumping the VM constant pool never exposes gated payloads or reused
+        // magic constants.
+        let ir = r#"
+define internal i32 @mix_helper(i32 %a, i32 %b) noinline {
+entry:
+  %x = xor i32 %a, %b
+  %y = mul i32 %x, 1664525
+  %z = add i32 %y, 1013904223
+  ret i32 %z
+}
+
+define range(i32 0, 2147483647) i32 @gated_vm_eval(i32 %magic, i64 %node, i32 %zone, i32 %nonce) {
+entry:
+  %c_m = icmp eq i32 %magic, 1865256513
+  br i1 %c_m, label %magic_hit, label %check_nested
+
+magic_hit:
+  ; Reuses MAGIC (0x6f2d8e41 = 1865256513) as a helper arg + returns gated payload 0x5b7000c3 (1534066883)
+  %h = call i32 @mix_helper(i32 %nonce, i32 1865256513)
+  %out_m = xor i32 %h, 1534066883
+  ret i32 %out_m
+
+check_nested:
+  %c_n = icmp eq i64 %node, 7875267972684529780
+  br i1 %c_n, label %node_hit, label %check_sel
+
+node_hit:
+  %c_z = icmp eq i32 %zone, -1800052357
+  br i1 %c_z, label %both_hit, label %node_only
+
+both_hit:
+  ; Nested-gate merge-PHI payload 0x3104008a (822345866)
+  br label %merge_ret
+
+node_only:
+  ; Outer-gate merge-PHI payload 0x420800f4 (1107820788)
+  br label %merge_ret
+
+merge_ret:
+  %pv = phi i32 [ 822345866, %both_hit ], [ 1107820788, %node_only ]
+  ret i32 %pv
+
+check_sel:
+  ; Conjunctive `and` gate feeding direct `select` payload 0x2a9100e7 (714146023)
+  %ca = icmp eq i64 %node, -5177066779966154142
+  %cb = icmp eq i32 %zone, 797025869
+  %both = and i1 %ca, %cb
+  %sv = select i1 %both, i32 714146023, i32 %nonce
+  ret i32 %sv
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        util::set_native_test_target(&obf);
+
+        let cfg = VmConfig {
+            superinstructions: true,
+            handler_diversify: true,
+            handler_nonlinear: true,
+            keyed_bytecode: true,
+            opaque_dispatch: true,
+            threaded_dispatch: true,
+            skip_loops: false,
+            outline_loops: false,
+            shared_engine: false,
+            inline_callees: false,
+            outline_islands: false,
+            stack_bytecode: true,
+            max_functions: 4,
+        };
+        let mut rng = StdRng::seed_from_u64(707);
+        let stats =
+            transform_with_config(&mut obf, &mut rng, None, cfg, &HashSet::new(), None).unwrap();
+        assert!(stats.functions >= 1);
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        // None of the gated payloads or reused MAGIC may appear in plaintext in
+        // IR or the VM's `.lyra.vm.cval` constant pools!
+        for lit in [
+            "1865256513",           // 0x6f2d8e41 (reused MAGIC arg!)
+            "1534066883",           // 0x5b7000c3 (magic_hit payload)
+            "822345866",            // 0x3104008a (nested both_hit PHI payload)
+            "1107820788",           // 0x420800f4 (outer node_only PHI payload)
+            "714146023",            // 0x2a9100e7 (conjunctive select payload)
+            "7875267972684529780",  // 0x6d4a91e83b5c2074 (node0)
+            "-1800052357",          // 0x94c2e17b (zone0)
+            "-5177066779966154142", // 0xb8275e109c43da62 (node1)
+            "797025869",            // 0x2f81a64d (zone1)
+        ] {
+            assert!(
+                !ir_out.contains(lit),
+                "gated secret/payload {lit} must not appear in plaintext VM IR or cval pool"
+            );
+        }
+        assert!(
+            !ir_out.contains("range(i32 0, 2147483647)"),
+            "return range(...) attr must be stripped when gated return constants are OTP-bound"
+        );
+
+        type EvalFn = unsafe extern "C" fn(i32, i64, i32, i32) -> i32;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<EvalFn>("gated_vm_eval") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<EvalFn>("gated_vm_eval") }.unwrap();
+        for &(m, n, z, nonce) in &[
+            (0x6f2d_8e41_u32 as i32, 0, 0, 42),
+            (
+                0,
+                0x6d4a_91e8_3b5c_2074_u64 as i64,
+                0x94c2_e17b_u32 as i32,
+                7,
+            ),
+            (0, 0x6d4a_91e8_3b5c_2074_u64 as i64, 123, 7),
+            (
+                0,
+                0xb827_5e10_9c43_da62_u64 as i64,
+                0x2f81_a64d_u32 as i32,
+                99,
+            ),
+            (0, 0xb827_5e10_9c43_da62_u64 as i64, 1, 99),
+            (1, 2, 3, 12345),
+        ] {
+            assert_eq!(
+                unsafe { fo.call(m, n, z, nonce) },
+                unsafe { fp.call(m, n, z, nonce) },
+                "VM OTP mismatch at ({m:#x}, {n:#x}, {z:#x}, {nonce})"
+            );
+        }
+    }
 }

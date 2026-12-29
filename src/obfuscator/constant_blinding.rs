@@ -5442,4 +5442,83 @@ entry:
         assert_eq!(unsafe { f.call(miss.as_ptr(), 16) }, 0);
         assert_eq!(unsafe { f.call(hit.as_ptr(), 8) }, 0);
     }
+
+    #[test]
+    fn hot_loop_i128_memcmp_fold_uses_fast_blinded_xor_without_rsa_or_plaintext_leak() {
+        // Weakness #1 regression: when a function is called from an unbounded
+        // hot loop (e.g., CLI argv/server frame loop), RSA-512 memeq_pf is
+        // intentionally skipped for latency safety, yet Clang -O2 folds 16-byte
+        // memcmp into `load i128; icmp ne i128 %v, <16B-secret>`. The fast O(1)
+        // hot-loop i128 fallback must blind both 64-bit halves behind tied-reg
+        // barriers so the 16-byte secret never leaks verbatim in IR or .text.
+        let ir = r#"
+define internal i32 @hot_check_16b(ptr readonly %p, i64 %len) noinline {
+entry:
+  %len_ok = icmp eq i64 %len, 16
+  br i1 %len_ok, label %chk, label %done
+chk:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 76002131432466281519247681186868650608
+  %sel = select i1 %ne, i32 0, i32 1
+  br label %done
+done:
+  %res = phi i32 [ %sel, %chk ], [ 0, %entry ]
+  ret i32 %res
+}
+
+define i32 @hot_dispatch_loop(ptr readonly %p, i64 %len, i64 %n) {
+entry:
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+  %r = call i32 @hot_check_16b(ptr %p, i64 %len)
+  %acc2 = add i32 %acc, %r
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  %out = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+  ret i32 %out
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(701);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 1);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        // Fast blinded path: NO RSA-512 helper in hot loop, NO plaintext i128
+        // or plaintext 64-bit halves in IR!
+        assert!(
+            !ir_out.contains("@__lyra_pf_memeq"),
+            "hot-loop callee must NOT incur RSA-512 memeq_pf:\n{ir_out}"
+        );
+        assert!(
+            !ir_out.contains("76002131432466281519247681186868650608"),
+            "16-byte secret i128 literal must be eliminated from IR"
+        );
+        // 0x6d3877322d343662 (lo) and 0x392d7a63356b2d6d (hi)
+        assert!(
+            !ir_out.contains("7870173355521013346") && !ir_out.contains("4120084699560553837"),
+            "plaintext 64-bit halves must be XOR-blinded behind barriers"
+        );
+        assert!(ir_out.contains("pf.i128.lob") && ir_out.contains("pf.i128.hib"));
+
+        type LoopFn = unsafe extern "C" fn(*const u8, u64, u64) -> i32;
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let f = unsafe { ee.get_function::<LoopFn>("hot_dispatch_loop") }.unwrap();
+        let hit = *b"pb64-2w8m-k5cz-9";
+        let miss = *b"pb64-2w8m-k5cz-0";
+        assert_eq!(unsafe { f.call(hit.as_ptr(), 16, 5) }, 5);
+        assert_eq!(unsafe { f.call(miss.as_ptr(), 16, 5) }, 0);
+        assert_eq!(unsafe { f.call(hit.as_ptr(), 8, 5) }, 0);
+        assert_eq!(unsafe { f.call(hit.as_ptr(), 16, 0) }, 0);
+    }
 }

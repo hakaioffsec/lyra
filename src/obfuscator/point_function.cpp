@@ -2705,16 +2705,128 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
 
   SmallPtrSet<GlobalVariable *, 16> CandidateDeadGlobals;
   unsigned ModuleSites = 0;
+  unsigned HotI128ModuleSites = 0;
+  uint64_t HotI128Seed = Seed ^ UINT64_C(0x69313238686f7421);
+  constexpr unsigned kMaxHotI128PerFunc = 8;
+  constexpr unsigned kMaxHotI128PerModule = 64;
+
+  auto blindHotI128InFunction = [&](Function &F,
+                                    const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks,
+                                    bool HasWinEH, const LoopInfo &LI,
+                                    bool WholeFuncHot) -> unsigned {
+    if (HotI128ModuleSites >= kMaxHotI128PerModule)
+      return 0;
+    SmallVector<ICmpInst *, 8> Work;
+    for (BasicBlock &BB : F) {
+      if (!WholeFuncHot && LI.getLoopFor(&BB) == nullptr)
+        continue;
+      if (HasWinEH && !WinEntryBlocks.contains(&BB))
+        continue;
+      for (Instruction &I : BB) {
+        if (Work.size() >= kMaxHotI128PerFunc ||
+            HotI128ModuleSites + Work.size() >= kMaxHotI128PerModule)
+          break;
+        auto *Cmp = dyn_cast<ICmpInst>(&I);
+        if (!Cmp || hasSkipMetadata(*Cmp))
+          continue;
+        ICmpInst::Predicate Pred = Cmp->getPredicate();
+        if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+          continue;
+        auto *ITy = dyn_cast<IntegerType>(Cmp->getOperand(0)->getType());
+        if (!ITy || ITy->getBitWidth() != 128)
+          continue;
+        auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+        if ((C0 != nullptr) == (C1 != nullptr))
+          continue;
+        ConstantInt *CI = C0 ? C0 : C1;
+        Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
+        if (isa<Constant>(Var))
+          continue;
+        const APInt &Val = CI->getValue();
+        if (Val.isZero() || Val.isAllOnes() || Val.getActiveBits() <= 16)
+          continue;
+        Work.push_back(Cmp);
+      }
+    }
+    if (Work.empty())
+      return 0;
+    uint64_t BeforeInsts = F.getInstructionCount();
+    FunctionType *BarTy = FunctionType::get(I64, {I64}, false);
+    InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", false);
+    for (ICmpInst *Cmp : Work) {
+      auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+      ConstantInt *CI = C0 ? C0 : cast<ConstantInt>(Cmp->getOperand(1));
+      Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
+      uint64_t Lo = CI->getValue().extractBitsAsZExtValue(64, 0);
+      uint64_t Hi = CI->getValue().extractBitsAsZExtValue(64, 64);
+      auto nextHotKey = [&]() -> uint64_t {
+        HotI128Seed += UINT64_C(0x9e3779b97f4a7c15);
+        uint64_t Z = HotI128Seed;
+        Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
+        return Z ^ (Z >> 31);
+      };
+      uint64_t KLo = nextHotKey();
+      if (KLo == 0)
+        KLo = UINT64_C(0x9e3779b97f4a7c15);
+      uint64_t KHi = nextHotKey();
+      if (KHi == 0)
+        KHi = UINT64_C(0xbf58476d1ce4e5b9);
+
+      IRBuilder<> B(Cmp);
+      B.SetCurrentDebugLocation(Cmp->getDebugLoc());
+      auto mark = [&](Value *V) -> Value * {
+        if (auto *Inst = dyn_cast<Instruction>(V))
+          Inst->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        return V;
+      };
+      Value *VLo = mark(B.CreateTrunc(Var, I64, "pf.i128.lo"));
+      Value *VSh = mark(B.CreateLShr(Var, ConstantInt::get(Var->getType(), 64),
+                                     "pf.i128.sh"));
+      Value *VHi = mark(B.CreateTrunc(VSh, I64, "pf.i128.hi"));
+
+      CallInst *LoBar =
+          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, Lo ^ KLo)}, "pf.i128.lob");
+      LoBar->setDoesNotAccessMemory();
+      LoBar->setDoesNotThrow();
+      LoBar->addFnAttr(Attribute::WillReturn);
+      LoBar->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Value *LoDec = mark(B.CreateXor(LoBar, ConstantInt::get(I64, KLo), "pf.i128.lod"));
+
+      CallInst *HiBar =
+          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, Hi ^ KHi)}, "pf.i128.hib");
+      HiBar->setDoesNotAccessMemory();
+      HiBar->setDoesNotThrow();
+      HiBar->addFnAttr(Attribute::WillReturn);
+      HiBar->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+      Value *HiDec = mark(B.CreateXor(HiBar, ConstantInt::get(I64, KHi), "pf.i128.hid"));
+
+      Value *DLo = mark(B.CreateXor(VLo, LoDec, "pf.i128.dlo"));
+      Value *DHi = mark(B.CreateXor(VHi, HiDec, "pf.i128.dhi"));
+      Value *DOr = mark(B.CreateOr(DLo, DHi, "pf.i128.dor"));
+      Value *Res = mark(B.CreateICmp(Cmp->getPredicate(), DOr,
+                                     ConstantInt::get(I64, 0), "pf.i128.eq"));
+      Cmp->replaceAllUsesWith(Res);
+      Cmp->eraseFromParent();
+      ++HotI128ModuleSites;
+    }
+    if (verifyFunction(F, &errs()))
+      return 0;
+    uint64_t AfterInsts = F.getInstructionCount();
+    Stats->functions_transformed += 1;
+    Stats->sites_transformed += Work.size();
+    Stats->instructions_added +=
+        AfterInsts > BeforeInsts ? AfterInsts - BeforeInsts : 0;
+    return static_cast<unsigned>(Work.size());
+  };
 
   for (Function *FPtr : Functions) {
-    if (ModuleSites >= kMaxSitesPerModule)
+    if (ModuleSites >= kMaxSitesPerModule &&
+        HotI128ModuleSites >= kMaxHotI128PerModule)
       break;
     Function &F = *FPtr;
-    if (shouldSkipFunction(F, StartupSet) ||
-        (!F.hasFnAttribute("lyra.vm.force") &&
-         (F.hasFnAttribute("lyra.pf.hot_callee") ||
-          F.hasFnAttribute("lyra.hot_loop_callee") ||
-          PfHotCallees.contains(&F))))
+    if (shouldSkipFunction(F, StartupSet))
       continue;
     SmallPtrSet<BasicBlock *, 16> WinEntryBlocks;
     bool HasWinEH = false;
@@ -2723,6 +2835,22 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
 
     DominatorTree DT(F);
     LoopInfo LI(DT);
+
+    bool IsHotFunc = !F.hasFnAttribute("lyra.vm.force") &&
+                     (F.hasFnAttribute("lyra.pf.hot_callee") ||
+                      F.hasFnAttribute("lyra.hot_loop_callee") ||
+                      PfHotCallees.contains(&F));
+    if (IsHotFunc) {
+      blindHotI128InFunction(F, WinEntryBlocks, HasWinEH, LI,
+                             /*WholeFuncHot=*/true);
+      continue;
+    }
+    // Also blind i128 constant compares inside in-function loops (which RSA-512
+    // memeq_pf intentionally skips for latency safety) before scanning cold BBs.
+    blindHotI128InFunction(F, WinEntryBlocks, HasWinEH, LI,
+                           /*WholeFuncHot=*/false);
+    if (ModuleSites >= kMaxSitesPerModule)
+      continue;
 
     struct MemEqSite {
       CallInst *Call;

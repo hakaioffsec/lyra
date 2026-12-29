@@ -22652,7 +22652,458 @@ static int32_t lyra_virtualize_function_impl(
   bool NeedMsvcDemote = EnableOpaqueDispatch &&
                         classifyEhMode(*F, true) == EhMode::Unsupported &&
                         hasDemotableMsvcFuncletCaptures(*F);
+  auto isBindableVmPayloadConst = [](const ConstantInt *CI) -> bool {
+    if (!CI)
+      return false;
+    unsigned W = CI->getBitWidth();
+    if (W < 8 || W > 64)
+      return false;
+    if (CI->isZero() || CI->getValue().isAllOnes())
+      return false;
+    return CI->getZExtValue() > 15;
+  };
+  auto isBindableVmConstUse = [&](const Use &U, const ConstantInt *CI) -> bool {
+    if (!isBindableVmPayloadConst(CI))
+      return false;
+    const auto *UserInst = dyn_cast<Instruction>(U.getUser());
+    if (!UserInst)
+      return false;
+    unsigned OpIdx = U.getOperandNo();
+    if (isa<ReturnInst>(UserInst) || isa<PHINode>(UserInst) ||
+        isa<CastInst>(UserInst))
+      return true;
+    if (const auto *SI = dyn_cast<StoreInst>(UserInst))
+      return OpIdx == 0;
+    if (const auto *Sel = dyn_cast<SelectInst>(UserInst))
+      return OpIdx == 1 || OpIdx == 2;
+    if (const auto *BO = dyn_cast<BinaryOperator>(UserInst)) {
+      switch (BO->getOpcode()) {
+      case Instruction::Add:
+      case Instruction::Sub:
+      case Instruction::Mul:
+      case Instruction::Xor:
+      case Instruction::And:
+      case Instruction::Or:
+        return true;
+      case Instruction::Shl:
+      case Instruction::LShr:
+      case Instruction::AShr:
+        return OpIdx == 0;
+      default:
+        return false;
+      }
+    }
+    if (const auto *CB = dyn_cast<CallBase>(UserInst)) {
+      if (CB->isInlineAsm())
+        return false;
+      Function *Callee = CB->getCalledFunction();
+      if (Callee && (Callee->isIntrinsic() ||
+                     Callee->hasFnAttribute("lyra.vm") ||
+                     Callee->getName() == "__lyra_vm_bckey_op"))
+        return false;
+      if (OpIdx >= CB->arg_size())
+        return false;
+      if (CB->paramHasAttr(OpIdx, Attribute::ImmArg))
+        return false;
+      return true;
+    }
+    return false;
+  };
+  auto extractPfConjuncts = [](const Value *Cond, bool WantTrue,
+                               SmallVectorImpl<std::pair<Value *, ConstantInt *>> &Out) -> bool {
+    Out.clear();
+    auto rec = [&](auto &Self, const Value *V, bool CurWant, unsigned Depth) -> bool {
+      if (Depth > 4 || Out.size() >= 4)
+        return false;
+      if (const auto *Cmp = dyn_cast<ICmpInst>(V)) {
+        ICmpInst::Predicate P = Cmp->getPredicate();
+        bool MatchesEq = (P == ICmpInst::ICMP_EQ && CurWant) ||
+                         (P == ICmpInst::ICMP_NE && !CurWant);
+        if (!MatchesEq)
+          return false;
+        auto *ITy = dyn_cast<IntegerType>(Cmp->getOperand(0)->getType());
+        if (!ITy)
+          return false;
+        unsigned W = ITy->getBitWidth();
+        if (W != 32 && W != 64)
+          return false;
+        auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        ConstantInt *CI = C0 ? C0 : C1;
+        Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
+        if (isa<Constant>(Var) || isa<UndefValue>(Var))
+          return false;
+        if (!lyra::pfEligibleConstant(W, CI->getZExtValue()))
+          return false;
+        Out.push_back({Var, CI});
+        return true;
+      }
+      if (const auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if (CurWant && BO->getOpcode() == Instruction::And) {
+          bool L = Self(Self, BO->getOperand(0), true, Depth + 1);
+          bool R = Self(Self, BO->getOperand(1), true, Depth + 1);
+          return L || R;
+        }
+        if (!CurWant && BO->getOpcode() == Instruction::Or) {
+          bool L = Self(Self, BO->getOperand(0), false, Depth + 1);
+          bool R = Self(Self, BO->getOperand(1), false, Depth + 1);
+          return L || R;
+        }
+      }
+      return false;
+    };
+    return rec(rec, Cond, WantTrue, 0) && !Out.empty();
+  };
+  auto hasBindableGatedVmConst = [&](const Function &Fn) -> bool {
+    if (!EnableOpaqueDispatch || !EnableKeyedBytecode)
+      return false;
+    if (!Fn.hasFnAttribute("lyra.vm.force") &&
+        (Fn.hasFnAttribute("lyra.pf.hot_callee") ||
+         Fn.hasFnAttribute("lyra.hot_loop_callee")))
+      return false;
+    SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+    for (const BasicBlock &BB : Fn) {
+      if (const auto *BI = dyn_cast<CondBrInst>(BB.getTerminator())) {
+        if ((!BI->getMetadata("lyra.pf.hot_block")) &&
+            (extractPfConjuncts(BI->getCondition(), true, Conj) ||
+             extractPfConjuncts(BI->getCondition(), false, Conj)))
+          return true;
+      }
+      for (const Instruction &I : BB) {
+        if (const auto *Sel = dyn_cast<SelectInst>(&I)) {
+          if ((isBindableVmPayloadConst(dyn_cast<ConstantInt>(Sel->getTrueValue())) &&
+               extractPfConjuncts(Sel->getCondition(), true, Conj)) ||
+              (isBindableVmPayloadConst(dyn_cast<ConstantInt>(Sel->getFalseValue())) &&
+               extractPfConjuncts(Sel->getCondition(), false, Conj)))
+            return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto evalVmPreimageHash64 = [](uint64_t X, uint64_t Salt) -> uint64_t {
+    uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
+    uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
+    uint64_t H0 = X ^ Salt;
+    uint64_t H1 = H0 * M1;
+    H1 ^= (H1 >> 29);
+    uint64_t H2 = (H1 * M2) ^ (H1 * H1);
+    H2 ^= (H2 >> 31);
+    uint64_t H3 = H2 * M3;
+    H3 ^= (H2 >> 27);
+    return H3 ^ (H3 >> 33);
+  };
+  auto emitVmPreimageHash64 = [](IRBuilder<> &B, Value *Var,
+                                 uint64_t Salt) -> Value * {
+    Type *I64 = Type::getInt64Ty(B.getContext());
+    uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
+    uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
+    Value *X64 = Var->getType()->getIntegerBitWidth() == 64
+                     ? Var
+                     : B.CreateZExt(Var, I64, "vm.otp.z");
+    Value *H0 = B.CreateXor(X64, ConstantInt::get(I64, Salt), "vm.otp.h0");
+    Value *H1 = B.CreateMul(H0, ConstantInt::get(I64, M1), "vm.otp.h1");
+    H1 = B.CreateXor(H1, B.CreateLShr(H1, ConstantInt::get(I64, 29), "vm.otp.s1"),
+                     "vm.otp.x1");
+    Value *H2 = B.CreateXor(B.CreateMul(H1, ConstantInt::get(I64, M2), "vm.otp.m2"),
+                            B.CreateMul(H1, H1, "vm.otp.sq"), "vm.otp.h2");
+    H2 = B.CreateXor(H2, B.CreateLShr(H2, ConstantInt::get(I64, 31), "vm.otp.s2"),
+                     "vm.otp.x2");
+    Value *H3 = B.CreateMul(H2, ConstantInt::get(I64, M3), "vm.otp.m3");
+    H3 = B.CreateXor(H3, B.CreateLShr(H2, ConstantInt::get(I64, 27), "vm.otp.s3"),
+                     "vm.otp.x3");
+    return B.CreateXor(H3, B.CreateLShr(H3, ConstantInt::get(I64, 33), "vm.otp.s4"),
+                       "vm.otp.out");
+  };
+  auto bindGatedVmConstants = [&](Function &WorkF, uint64_t OtpSeed,
+                                  bool &OutBoundReturn) -> unsigned {
+    OutBoundReturn = false;
+    if (!EnableOpaqueDispatch || !EnableKeyedBytecode)
+      return 0;
+    if (!WorkF.hasFnAttribute("lyra.vm.force") &&
+        (WorkF.hasFnAttribute("lyra.pf.hot_callee") ||
+         WorkF.hasFnAttribute("lyra.hot_loop_callee")))
+      return 0;
+
+    DominatorTree DT(WorkF);
+    LoopInfo LI(DT);
+
+    struct BranchGate {
+      BasicBlock *CondBB;
+      BasicBlock *MatchBB;
+      SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+      int ParentGateIdx = -1;
+      Value *KeyVal = nullptr;
+      uint64_t ExpectKey = 0;
+    };
+    SmallVector<BranchGate, 16> Gates;
+    DenseMap<BasicBlock *, int> MatchBBToGate;
+    constexpr unsigned kMaxGates = 16;
+
+    // Collect single-predecessor RSA-512 match edges in dominator tree order so
+    // nested gates automatically find their enclosing outer gate.
+    SmallVector<DomTreeNode *, 64> Worklist;
+    if (auto *Root = DT.getRootNode())
+      Worklist.push_back(Root);
+    SmallVector<BasicBlock *, 64> DomOrder;
+    while (!Worklist.empty()) {
+      DomTreeNode *N = Worklist.pop_back_val();
+      DomOrder.push_back(N->getBlock());
+      for (DomTreeNode *Child : N->children())
+        Worklist.push_back(Child);
+    }
+
+    for (BasicBlock *BB : DomOrder) {
+      if (Gates.size() >= kMaxGates)
+        break;
+      if (LI.getLoopFor(BB) != nullptr)
+        continue;
+      auto *BI = dyn_cast<CondBrInst>(BB->getTerminator());
+      if (!BI || BI->getMetadata("lyra.pf.hot_block"))
+        continue;
+      for (bool WantTrue : {true, false}) {
+        BasicBlock *MatchBB = WantTrue ? BI->getSuccessor(0) : BI->getSuccessor(1);
+        if (!MatchBB || MatchBB == BB || MatchBB->getSinglePredecessor() != BB ||
+            MatchBB->isEHPad() || MatchBBToGate.contains(MatchBB))
+          continue;
+        SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+        if (!extractPfConjuncts(BI->getCondition(), WantTrue, Conj))
+          continue;
+        bool AllDom = true;
+        for (const auto &KV : Conj) {
+          if (auto *Inst = dyn_cast<Instruction>(KV.first)) {
+            if (!DT.dominates(Inst, MatchBB)) {
+              AllDom = false;
+              break;
+            }
+          }
+        }
+        if (!AllDom)
+          continue;
+        BranchGate G;
+        G.CondBB = BB;
+        G.MatchBB = MatchBB;
+        G.Conj = std::move(Conj);
+        // Find tightest enclosing outer gate dominating CondBB.
+        for (int GI = static_cast<int>(Gates.size()) - 1; GI >= 0; --GI) {
+          if (DT.dominates(Gates[GI].MatchBB, BB)) {
+            G.ParentGateIdx = GI;
+            break;
+          }
+        }
+        int Idx = static_cast<int>(Gates.size());
+        Gates.push_back(std::move(G));
+        MatchBBToGate[MatchBB] = Idx;
+        break;
+      }
+    }
+
+    auto findTightestGateForBB = [&](const BasicBlock *BB) -> int {
+      int Best = -1;
+      for (int GI = 0; GI < static_cast<int>(Gates.size()); ++GI) {
+        if (DT.dominates(Gates[GI].MatchBB, BB)) {
+          if (Best < 0 || DT.dominates(Gates[Best].MatchBB, Gates[GI].MatchBB))
+            Best = GI;
+        }
+      }
+      return Best;
+    };
+
+    // Collect bindable uses per branch gate (including PHI incoming edges whose
+    // predecessor block is dominated by MatchBB!).
+    SmallVector<SmallVector<Use *, 16>, 16> GateUses(Gates.size());
+    SmallVector<SmallVector<std::pair<PHINode *, unsigned>, 8>, 16> GatePhiUses(
+        Gates.size());
+    unsigned TotalBound = 0;
+    constexpr unsigned kMaxBoundPerGate = 16;
+
+    for (BasicBlock &BB : WorkF) {
+      int GIdx = findTightestGateForBB(&BB);
+      for (Instruction &I : BB) {
+        if (auto *PN = dyn_cast<PHINode>(&I)) {
+          for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K) {
+            auto *CI = dyn_cast<ConstantInt>(PN->getIncomingValue(K));
+            if (!isBindableVmPayloadConst(CI))
+              continue;
+            BasicBlock *IncBB = PN->getIncomingBlock(K);
+            if (!IncBB || isa<CatchSwitchInst>(IncBB->getTerminator()))
+              continue;
+            int PGIdx = findTightestGateForBB(IncBB);
+            if (PGIdx >= 0 &&
+                GateUses[PGIdx].size() + GatePhiUses[PGIdx].size() <
+                    kMaxBoundPerGate) {
+              GatePhiUses[PGIdx].push_back({PN, K});
+            }
+          }
+          continue;
+        }
+        if (GIdx < 0)
+          continue;
+        for (Use &U : I.operands()) {
+          if (GateUses[GIdx].size() + GatePhiUses[GIdx].size() >=
+              kMaxBoundPerGate)
+            break;
+          auto *CI = dyn_cast<ConstantInt>(U.get());
+          if (!isBindableVmConstUse(U, CI))
+            continue;
+          GateUses[GIdx].push_back(&U);
+        }
+      }
+    }
+
+    // Mark gates that actually need key materialization (either directly or
+    // because a nested child gate chains from them).
+    SmallVector<bool, 16> GateNeeded(Gates.size(), false);
+    for (int GI = static_cast<int>(Gates.size()) - 1; GI >= 0; --GI) {
+      if (!GateUses[GI].empty() || !GatePhiUses[GI].empty())
+        GateNeeded[GI] = true;
+      if (GateNeeded[GI] && Gates[GI].ParentGateIdx >= 0)
+        GateNeeded[Gates[GI].ParentGateIdx] = true;
+    }
+
+    // Materialize keys in dominator order (parents always precede children).
+    for (int GI = 0; GI < static_cast<int>(Gates.size()); ++GI) {
+      if (!GateNeeded[GI])
+        continue;
+      BranchGate &G = Gates[GI];
+      auto InsPt = G.MatchBB->getFirstInsertionPt();
+      if (InsPt == G.MatchBB->end()) {
+        GateNeeded[GI] = false;
+        continue;
+      }
+      IRBuilder<> B(&*InsPt);
+      Value *CurKey = nullptr;
+      uint64_t CurExp = 0;
+      for (const auto &KV : G.Conj) {
+        uint64_t Salt = nextRandom(OtpSeed) | UINT64_C(1);
+        Value *H = emitVmPreimageHash64(B, KV.first, Salt);
+        uint64_t ExpH = evalVmPreimageHash64(KV.second->getZExtValue(), Salt);
+        CurKey = CurKey ? B.CreateXor(CurKey, H, "vm.otp.c") : H;
+        CurExp ^= ExpH;
+      }
+      if (G.ParentGateIdx >= 0 && Gates[G.ParentGateIdx].KeyVal) {
+        CurKey = B.CreateXor(CurKey, Gates[G.ParentGateIdx].KeyVal, "vm.otp.ch");
+        CurExp ^= Gates[G.ParentGateIdx].ExpectKey;
+      }
+      G.KeyVal = CurKey;
+      G.ExpectKey = CurExp;
+
+      // Materialize one trunc(KeyVal) per integer bit-width inside MatchBB.
+      DenseMap<unsigned, Value *> KeyByWidth;
+      auto getKeyForWidth = [&](unsigned W) -> Value * {
+        if (W == 64)
+          return G.KeyVal;
+        auto It = KeyByWidth.find(W);
+        if (It != KeyByWidth.end())
+          return It->second;
+        IRBuilder<> KB(cast<Instruction>(G.KeyVal)->getNextNode());
+        Value *Tr = KB.CreateTrunc(G.KeyVal, IntegerType::get(WorkF.getContext(), W),
+                                   "vm.otp.tr");
+        KeyByWidth[W] = Tr;
+        return Tr;
+      };
+
+      for (Use *U : GateUses[GI]) {
+        auto *CI = cast<ConstantInt>(U->get());
+        auto *UserInst = cast<Instruction>(U->getUser());
+        unsigned W = CI->getBitWidth();
+        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+        uint64_t Enc = (CI->getZExtValue() ^ G.ExpectKey) & Mask;
+        IRBuilder<> UB(UserInst);
+        Value *Dec = UB.CreateXor(getKeyForWidth(W),
+                                  ConstantInt::get(CI->getType(), Enc),
+                                  "vm.otp.dec");
+        if (auto *BO = dyn_cast<BinaryOperator>(UserInst)) {
+          BO->setHasNoSignedWrap(false);
+          BO->setHasNoUnsignedWrap(false);
+        }
+        if (isa<ReturnInst>(UserInst))
+          OutBoundReturn = true;
+        U->set(Dec);
+        ++TotalBound;
+      }
+      for (const auto &PU : GatePhiUses[GI]) {
+        PHINode *PN = PU.first;
+        unsigned Idx = PU.second;
+        auto *CI = cast<ConstantInt>(PN->getIncomingValue(Idx));
+        BasicBlock *IncBB = PN->getIncomingBlock(Idx);
+        unsigned W = CI->getBitWidth();
+        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+        uint64_t Enc = (CI->getZExtValue() ^ G.ExpectKey) & Mask;
+        IRBuilder<> PB(IncBB->getTerminator());
+        Value *Dec = PB.CreateXor(getKeyForWidth(W),
+                                  ConstantInt::get(CI->getType(), Enc),
+                                  "vm.otp.pdec");
+        PN->setIncomingValue(Idx, Dec);
+        for (const User *PhiUser : PN->users()) {
+          if (isa<ReturnInst>(PhiUser))
+            OutBoundReturn = true;
+        }
+        ++TotalBound;
+      }
+    }
+
+    // Also handle direct `select i1 %cond, K, Fallback` on RSA-512 conditions.
+    unsigned SelectGates = 0;
+    SmallVector<SelectInst *, 16> Selects;
+    for (BasicBlock &BB : WorkF) {
+      if (LI.getLoopFor(&BB) != nullptr ||
+          (BB.getTerminator() &&
+           BB.getTerminator()->getMetadata("lyra.pf.hot_block")))
+        continue;
+      for (Instruction &I : BB) {
+        if (auto *Sel = dyn_cast<SelectInst>(&I))
+          Selects.push_back(Sel);
+      }
+    }
+    for (SelectInst *Sel : Selects) {
+      if (SelectGates >= 8)
+        break;
+      for (bool WantTrue : {true, false}) {
+        unsigned OpIdx = WantTrue ? 1u : 2u;
+        auto *CI = dyn_cast<ConstantInt>(Sel->getOperand(OpIdx));
+        if (!isBindableVmPayloadConst(CI))
+          continue;
+        SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+        if (!extractPfConjuncts(Sel->getCondition(), WantTrue, Conj))
+          continue;
+        IRBuilder<> SB(Sel);
+        Value *CurKey = nullptr;
+        uint64_t CurExp = 0;
+        for (const auto &KV : Conj) {
+          uint64_t Salt = nextRandom(OtpSeed) | UINT64_C(1);
+          Value *H = emitVmPreimageHash64(SB, KV.first, Salt);
+          uint64_t ExpH = evalVmPreimageHash64(KV.second->getZExtValue(), Salt);
+          CurKey = CurKey ? SB.CreateXor(CurKey, H, "vm.otp.sc") : H;
+          CurExp ^= ExpH;
+        }
+        unsigned W = CI->getBitWidth();
+        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+        uint64_t Enc = (CI->getZExtValue() ^ CurExp) & Mask;
+        Value *KVal =
+            W == 64 ? CurKey : SB.CreateTrunc(CurKey, CI->getType(), "vm.otp.str");
+        Value *Dec = SB.CreateXor(KVal, ConstantInt::get(CI->getType(), Enc),
+                                  "vm.otp.sdec");
+        Sel->setOperand(OpIdx, Dec);
+        for (const User *SU : Sel->users()) {
+          if (isa<ReturnInst>(SU))
+            OutBoundReturn = true;
+        }
+        ++TotalBound;
+        ++SelectGates;
+        break;
+      }
+    }
+    return TotalBound;
+  };
+
   bool NeedNorm = EnableOpaqueDispatch && needsPreNormalization(*F);
+  bool NeedVmOtpBind = hasBindableGatedVmConst(*F);
+  bool BoundVmReturn = false;
   bool NeedInline = false;
   if (EnableInlineCallees) {
     SmallVector<const Value *, 16> Roots;
@@ -22663,7 +23114,7 @@ static int32_t lyra_virtualize_function_impl(
   }
   uint64_t InlinedCalleesCount = 0;
   uint64_t PredicatedMergesCount = 0;
-  if (NeedMsvcDemote || NeedNorm || NeedInline ||
+  if (NeedMsvcDemote || NeedNorm || NeedInline || NeedVmOtpBind ||
       (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*F))) {
     Function *WorkF = Function::Create(
         F->getFunctionType(), GlobalValue::InternalLinkage, F->getAddressSpace(),
@@ -22735,6 +23186,10 @@ static int32_t lyra_virtualize_function_impl(
                     !AggInfo.AggCallArgSlots.empty() ||
                     !AggInfo.InvokeRetSlots.empty() ||
                     !AggInfo.InvokeArgSlots.empty();
+    }
+    if (NeedVmOtpBind || InlinedCalleesCount > 0) {
+      uint64_t OtpSeed = Seed ^ UINT64_C(0x766d6f74706b6579);
+      bindGatedVmConstants(*WorkF, OtpSeed, BoundVmReturn);
     }
     if (verifyFunction(*WorkF, &errs()))
       return -1;
@@ -22851,6 +23306,13 @@ static int32_t lyra_virtualize_function_impl(
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
   C.ExtraGlobals.clear();
+  if (BoundVmReturn) {
+    F->removeRetAttr(Attribute::Range);
+    for (User *U : F->users()) {
+      if (auto *CB = dyn_cast<CallBase>(U))
+        CB->removeRetAttr(Attribute::Range);
+    }
+  }
   // Erase any local constant lookup table superseded completely by
   // `Kind::VLoadMaskedTable` so no legacy plaintext or repeating-byte-XOR
   // copy lingers in `.rodata`/`.rdata`.
@@ -24703,6 +25165,11 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
       SB.CreateRet(emitNarrowFromI64(SB, Ret64, RTy, "vs.ret"));
     }
 
+    F->removeRetAttr(Attribute::Range);
+    for (User *FU : F->users()) {
+      if (auto *CB = dyn_cast<CallBase>(FU))
+        CB->removeRetAttr(Attribute::Range);
+    }
     F->removeFnAttr(Attribute::AlwaysInline);
     F->addFnAttr(Attribute::NoInline);
     F->addFnAttr("lyra.vm");
