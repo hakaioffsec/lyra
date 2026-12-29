@@ -724,6 +724,22 @@ static bool attachNonVmDarkConsumerCoupling(
       }
     }
   }
+  if (Coupled) {
+    // Strip IR-level `range(...)` return attributes from the dark-bound
+    // function and its direct call sites so Clang `-O2` return-value ranges
+    // (e.g. `range(i32 SECRET, 1)`) never leak gated payloads into bitcode/LTO.
+    if (auto *CondI = dyn_cast<Instruction>(CondRoot)) {
+      if (Function *F = CondI->getFunction()) {
+        F->removeRetAttr(Attribute::Range);
+        for (User *FU : F->users()) {
+          if (auto *CB = dyn_cast<CallBase>(FU)) {
+            if (CB->getCalledOperand()->stripPointerCasts() == F)
+              CB->removeRetAttr(Attribute::Range);
+          }
+        }
+      }
+    }
+  }
   return Coupled;
 }
 
@@ -1300,12 +1316,32 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
   // Only fold at the maximal boolean root inside `BB` so partial subtrees are
   // never split out from a larger contiguous comparison.
   if (Root->hasOneUse()) {
-    if (auto *U = dyn_cast<BinaryOperator>(*Root->user_begin())) {
+    User *SoleU = *Root->user_begin();
+    if (auto *U = dyn_cast<BinaryOperator>(SoleU)) {
       if (U->getParent() == BB && U->getType()->isIntegerTy(1) &&
           (U->getOpcode() == Instruction::And ||
            U->getOpcode() == Instruction::Or) &&
           !hasSkipMetadata(*U))
         return false;
+    }
+    // Also defer `icmp ne i128 %load, C -> zext i1 to i32 -> icmp eq/ne i32, 0`
+    // (Clang -O2 lowering of `memcmp(s, k, 16) == 0`) so the outer `icmp` acts
+    // as the single maximal root directly feeding `select`/`br` dark binding.
+    if (auto *Ext = dyn_cast<CastInst>(SoleU)) {
+      if ((isa<ZExtInst>(Ext) || isa<SExtInst>(Ext)) &&
+          Ext->getParent() == BB && !hasSkipMetadata(*Ext) &&
+          Ext->hasOneUse()) {
+        if (auto *OuterCmp = dyn_cast<ICmpInst>(*Ext->user_begin())) {
+          auto OP = OuterCmp->getPredicate();
+          if (OuterCmp->getParent() == BB && !hasSkipMetadata(*OuterCmp) &&
+              (OP == ICmpInst::ICMP_EQ || OP == ICmpInst::ICMP_NE)) {
+            auto *C0 = dyn_cast<ConstantInt>(OuterCmp->getOperand(0));
+            auto *C1 = dyn_cast<ConstantInt>(OuterCmp->getOperand(1));
+            if (((C0 && C0->isZero()) || (C1 && C1->isZero())))
+              return false;
+          }
+        }
+      }
     }
   }
 
@@ -1665,10 +1701,15 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       return AnyCheck;
     };
 
+    std::function<bool(Value *, bool, unsigned)> collectBool;
     std::function<bool(Value *, unsigned)> collectScalarDiffZero =
         [&](Value *V, unsigned Depth) -> bool {
       if (!V || Depth > 160)
         return false;
+      if (V->getType()->isIntegerTy(1)) {
+        if (auto *Cmp = dyn_cast<ICmpInst>(V))
+          return collectBool(Cmp, /*CurWantTrue=*/false, Depth + 1);
+      }
       if (auto *Frz = dyn_cast<FreezeInst>(V)) {
         if (!recordInst(Frz))
           return false;
@@ -1738,8 +1779,7 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       return false;
     };
 
-    std::function<bool(Value *, bool, unsigned)> collectBool =
-        [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
+    collectBool = [&](Value *V, bool CurWantTrue, unsigned Depth) -> bool {
       if (!V || Depth > 160)
         return false;
       auto *Inst = dyn_cast<Instruction>(V);
