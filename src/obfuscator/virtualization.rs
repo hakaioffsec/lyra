@@ -21437,4 +21437,129 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn vm_gated_constants_use_rsa_midpoint_with_per_constant_domain_separation() {
+        // Two sibling 64-bit constants under the SAME branch gate (`dept == 0x6b2c91d3`)
+        // whose XOR (`0x3333_3333_0000_0000`) and difference (`0x1110_eeef_0000_0000`)
+        // would cancel under a shared two-time pad, plus a nested branch constant
+        // and a select constant. All must be derived from @__lyra_pf_mid64 (RSA-512
+        // midpoint) with independent per-use domain separation.
+        let ir = r#"
+define i64 @multi_const_gate(i32 %dept, i32 %tier, i32 %flag) #0 {
+entry:
+  %d_ok = icmp eq i32 %dept, 1798083027
+  br i1 %d_ok, label %dept_hit, label %miss
+
+dept_hit:
+  %sel = select i1 %d_ok, i64 -7383523446158068958, i64 0
+  %f_nz = icmp ne i32 %flag, 0
+  br i1 %f_nz, label %branch_a, label %branch_b
+
+branch_a:
+  %a1 = xor i64 %sel, 1229782938247303441
+  %t_ok = icmp eq i32 %tier, 1327400615
+  br i1 %t_ok, label %tier_hit, label %done_a
+
+tier_hit:
+  %t1 = add i64 %a1, 6148914691236517205
+  ret i64 %t1
+
+done_a:
+  ret i64 %a1
+
+branch_b:
+  %b1 = add i64 %sel, 2459565876494606882
+  ret i64 %b1
+
+miss:
+  ret i64 7
+}
+
+attributes #0 = { "lyra.vm.force" }
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type GateFn = unsafe extern "C" fn(i32, i32, i32) -> i64;
+        let fp = unsafe { plain_ee.get_function::<GateFn>("multi_const_gate") }.unwrap();
+
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let cfg = VmConfig {
+            superinstructions: true,
+            opaque_dispatch: true,
+            keyed_bytecode: true,
+            handler_diversify: true,
+            handler_nonlinear: true,
+            threaded_dispatch: true,
+            stack_bytecode: true,
+            shared_engine: false,
+            max_functions: 4,
+            ..VmConfig::default()
+        };
+        let mut rng = StdRng::seed_from_u64(907);
+        let stats =
+            transform_with_config(&mut obf, &mut rng, None, cfg, &HashSet::new(), None).unwrap();
+        assert_eq!(stats.functions, 1);
+        obf.verify().unwrap();
+
+        let ir_out = obf.print_to_string().to_string();
+        assert!(
+            ir_out.contains("define internal i64 @__lyra_pf_mid64("),
+            "VM OTP must derive keys through RSA-512 midpoint helper @__lyra_pf_mid64"
+        );
+        assert!(
+            ir_out.contains(".lyra.vm.otppf."),
+            "VM OTP must emit dedicated RSA-512 parameter tables"
+        );
+        for leaked in [
+            "1798083027",
+            "1327400615",
+            "-7383523446158068958",
+            "1229782938247303441",
+            "2459565876494606882",
+            "6148914691236517205",
+            "3689348814741910323",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "gated secret or two-time-pad cancellation {leaked} leaked in VM IR"
+            );
+        }
+
+        // Verify opaque_symbols renames __lyra_pf_mid64 and all .lyra.vm.otppf.* globals cleanly.
+        {
+            let mut renamed = obf.clone();
+            super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
+            renamed.verify().unwrap();
+            let clean = renamed.print_to_string().to_string();
+            assert!(!clean.contains("__lyra_pf_mid64"));
+            assert!(!clean.contains(".lyra.vm.otppf."));
+            assert!(!clean.contains("__lyra_"));
+        }
+
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fo = unsafe { obf_ee.get_function::<GateFn>("multi_const_gate") }.unwrap();
+        for &(dept, tier, flag) in &[
+            (1798083027, 1327400615, 1),
+            (1798083027, 1327400615, 0),
+            (1798083027, 0, 1),
+            (1798083027, 1327400614, 1),
+            (1798083026, 1327400615, 1),
+            (0, 0, 0),
+            (-1, -1, 1),
+        ] {
+            assert_eq!(
+                unsafe { fo.call(dept, tier, flag) },
+                unsafe { fp.call(dept, tier, flag) },
+                "multi_const_gate mismatch at ({dept:#x}, {tier:#x}, {flag})"
+            );
+        }
+    }
 }
