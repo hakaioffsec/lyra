@@ -6921,4 +6921,171 @@ entry:
             assert_eq!(unsafe { o_int.call(x) }, unsafe { p_int.call(x) });
         }
     }
+
+    #[test]
+    fn memeq_pf_dark_key_binds_through_zext_freeze_and_critical_edge_phis() {
+        // Regressions surfaced by live blind testing (`idiomauth` Linux):
+        // 1) `zext i1 -> freeze i32 -> icmp eq i32, 0 -> select i1, TOK, 0`
+        //    (Clang `-O2` libstdc++ `std::string` SSO/heap compare) plus direct `freeze i1`.
+        // 2) Critical match edge `br i1 %eq, label %merge, label %miss` directly into a
+        //    multi-predecessor merge block with `phi i32 [ TOK, %cmp_bb ]` (plus a sibling
+        //    non-integer `ptr` PHI to prove all PHIs rewrite cleanly), across `i128`
+        //    (`std::string_view`) and chained `strncmp` + `strcmp`.
+        let sso_lo = u64::from_le_bytes(*b"sso-11b-");
+        let sso_hi = u64::from_le_bytes(*b"-11b-k7x");
+        let ir = format!(
+            r#"
+@.str.pref = private unnamed_addr constant [11 x i8] c"pref-7x4z-\00", align 1
+@.str.tail = private unnamed_addr constant [7 x i8] c"tail99\00", align 1
+
+declare i32 @strncmp(ptr, ptr, i64)
+declare i32 @strcmp(ptr, ptr)
+
+define range(i32 0, 1100146084) i32 @check_zext_freeze_select(ptr readonly %p) noinline {{
+entry:
+  %lo = load i64, ptr %p, align 1
+  %x0 = xor i64 %lo, {sso_lo}
+  %p3 = getelementptr i8, ptr %p, i64 3
+  %hi = load i64, ptr %p3, align 1
+  %x1 = xor i64 %hi, {sso_hi}
+  %or = or i64 %x0, %x1
+  %ne = icmp ne i64 %or, 0
+  %ext = zext i1 %ne to i32
+  %frz = freeze i32 %ext
+  %eq = icmp eq i32 %frz, 0
+  %eq_f = freeze i1 %eq
+  %tok = select i1 %eq_f, i32 1100146083, i32 0
+  ret i32 %tok
+}}
+
+define range(i32 0, 1672742854) i32 @check_critical_edge_i128_and_ptr_phi(ptr readonly %p, i64 %len) noinline {{
+entry:
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %merge, label %check_len
+
+check_len:
+  %len_ok = icmp eq i64 %len, 16
+  br i1 %len_ok, label %cmp_bb, label %miss
+
+cmp_bb:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 44162780690261379780106968901243205235
+  %z = zext i1 %ne to i32
+  %eq = icmp eq i32 %z, 0
+  br i1 %eq, label %merge, label %miss
+
+miss:
+  br label %merge
+
+merge:
+  %keep_ptr = phi ptr [ null, %entry ], [ %p, %miss ], [ %p, %cmp_bb ]
+  %res = phi i32 [ 0, %entry ], [ 0, %miss ], [ 1672742853, %cmp_bb ]
+  %nonnull = icmp ne ptr %keep_ptr, null
+  %out = select i1 %nonnull, i32 %res, i32 0
+  ret i32 %out
+}}
+
+define range(i32 -2049562137, 1) i32 @check_critical_edge_strncmp_chain(ptr readonly %s) noinline {{
+entry:
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %merge, label %chk1
+
+chk1:
+  %c1 = call i32 @strncmp(ptr %s, ptr @.str.pref, i64 10)
+  %eq1 = icmp eq i32 %c1, 0
+  br i1 %eq1, label %chk2, label %miss
+
+chk2:
+  %p10 = getelementptr inbounds nuw i8, ptr %s, i64 10
+  %c2 = call i32 @strcmp(ptr %p10, ptr @.str.tail)
+  %eq2 = icmp eq i32 %c2, 0
+  br i1 %eq2, label %merge, label %miss
+
+miss:
+  br label %merge
+
+merge:
+  %res = phi i32 [ 0, %entry ], [ 0, %miss ], [ -2049562137, %chk2 ]
+  ret i32 %res
+}}
+"#
+        );
+        let ctx = Context::create();
+        let mut module = parse(&ctx, &ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(935);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 4);
+        assert_eq!(stats.functions_transformed, 3);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        for fn_name in [
+            "check_zext_freeze_select",
+            "check_critical_edge_i128_and_ptr_phi",
+            "check_critical_edge_strncmp_chain",
+        ] {
+            let fn_ir = module
+                .get_function(fn_name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("pf.dk.um") && fn_ir.contains("pf.dk.bind"),
+                "{fn_name} must dark-key bind its gated return token:\n{fn_ir}"
+            );
+            assert!(
+                !fn_ir.contains("range(i32"),
+                "{fn_name} must strip return range(...) attribute after dark-key binding:\n{fn_ir}"
+            );
+        }
+        assert!(
+            ir_out.contains("pf.dk.edge:"),
+            "critical match edges must split into dedicated pf.dk.edge landing blocks"
+        );
+        for leaked in [
+            "1100146083",
+            "1672742853",
+            "-2049562137",
+            "pref-7x4z-",
+            "tail99",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "dark-bound token or string {leaked} leaked in plaintext IR"
+            );
+        }
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type PtrFn = unsafe extern "C" fn(*const u8) -> i32;
+        type PtrLenFn = unsafe extern "C" fn(*const u8, u64) -> i32;
+        let f_frz = unsafe { ee.get_function::<PtrFn>("check_zext_freeze_select") }.unwrap();
+        let f_sv =
+            unsafe { ee.get_function::<PtrLenFn>("check_critical_edge_i128_and_ptr_phi") }.unwrap();
+        let f_nc =
+            unsafe { ee.get_function::<PtrFn>("check_critical_edge_strncmp_chain") }.unwrap();
+
+        let mut buf11 = *b"sso-11b-k7x";
+        assert_eq!(unsafe { f_frz.call(buf11.as_ptr()) }, 1100146083);
+        buf11[9] ^= 1;
+        assert_eq!(unsafe { f_frz.call(buf11.as_ptr()) }, 0);
+
+        let mut sv16 = 44162780690261379780106968901243205235u128.to_le_bytes();
+        assert_eq!(unsafe { f_sv.call(sv16.as_ptr(), 16) }, 1672742853);
+        assert_eq!(unsafe { f_sv.call(sv16.as_ptr(), 15) }, 0);
+        assert_eq!(unsafe { f_sv.call(std::ptr::null(), 16) }, 0);
+        sv16[12] ^= 1;
+        assert_eq!(unsafe { f_sv.call(sv16.as_ptr(), 16) }, 0);
+
+        assert_eq!(
+            unsafe { f_nc.call(b"pref-7x4z-tail99\0".as_ptr()) },
+            -2049562137
+        );
+        assert_eq!(unsafe { f_nc.call(b"pref-7x4z-tail98\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_nc.call(b"pref-7x4z-tail99X\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_nc.call(b"pref\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_nc.call(std::ptr::null()) }, 0);
+    }
 }

@@ -515,6 +515,14 @@ static void enqueueBoolCastIcmpWrappers(
     User *U, bool CurMatchIsTrue,
     SmallVectorImpl<std::pair<Value *, bool>> &Work,
     SmallPtrSetImpl<const Value *> &SeenCond) {
+  // Unwrap direct `freeze i1 %CondVal` wrappers without flipping polarity.
+  if (auto *Frz = dyn_cast<FreezeInst>(U)) {
+    if (Frz->getType()->isIntegerTy(1) && SeenCond.size() < 12 &&
+        SeenCond.insert(Frz).second) {
+      Work.push_back({Frz, CurMatchIsTrue});
+    }
+    return;
+  }
   // Walk LLVM's logical-AND (`select i1 %a, i1 %Cond, i1 false`) and
   // logical-OR (`select i1 %a, i1 true, i1 %Cond`) canonicalizations emitted
   // around `std::string_view` / `std::wstring_view` length + byte checks.
@@ -540,30 +548,42 @@ static void enqueueBoolCastIcmpWrappers(
   if (!Ext->getSrcTy()->isIntegerTy(1) || !Ext->getType()->isIntegerTy())
     return;
   const bool IsSExt = isa<SExtInst>(Ext);
+  // Step through `freeze iN (zext/sext i1 %CondVal to iN)` inserted by Clang
+  // `-O2` around libstdc++ `std::string` SSO/heap comparisons.
+  SmallVector<Value *, 4> ExtVals;
+  ExtVals.push_back(Ext);
   for (User *EU : Ext->users()) {
-    auto *Outer = dyn_cast<ICmpInst>(EU);
-    if (!Outer)
-      continue;
-    ICmpInst::Predicate P = Outer->getPredicate();
-    if (P != ICmpInst::ICMP_EQ && P != ICmpInst::ICMP_NE)
-      continue;
-    const ConstantInt *CI = nullptr;
-    if (Outer->getOperand(0) == Ext)
-      CI = dyn_cast<ConstantInt>(Outer->getOperand(1));
-    else if (Outer->getOperand(1) == Ext)
-      CI = dyn_cast<ConstantInt>(Outer->getOperand(0));
-    if (!CI)
-      continue;
-    bool Flip = false;
-    if (CI->isZero()) {
-      Flip = (P == ICmpInst::ICMP_EQ);
-    } else if ((!IsSExt && CI->isOne()) || (IsSExt && CI->isMinusOne())) {
-      Flip = (P == ICmpInst::ICMP_NE);
-    } else {
-      continue;
+    if (auto *Frz = dyn_cast<FreezeInst>(EU)) {
+      if (ExtVals.size() < 4)
+        ExtVals.push_back(Frz);
     }
-    if (SeenCond.size() < 12 && SeenCond.insert(Outer).second)
-      Work.push_back({Outer, Flip ? !CurMatchIsTrue : CurMatchIsTrue});
+  }
+  for (Value *EV : ExtVals) {
+    for (User *EU : EV->users()) {
+      auto *Outer = dyn_cast<ICmpInst>(EU);
+      if (!Outer)
+        continue;
+      ICmpInst::Predicate P = Outer->getPredicate();
+      if (P != ICmpInst::ICMP_EQ && P != ICmpInst::ICMP_NE)
+        continue;
+      const ConstantInt *CI = nullptr;
+      if (Outer->getOperand(0) == EV)
+        CI = dyn_cast<ConstantInt>(Outer->getOperand(1));
+      else if (Outer->getOperand(1) == EV)
+        CI = dyn_cast<ConstantInt>(Outer->getOperand(0));
+      if (!CI)
+        continue;
+      bool Flip = false;
+      if (CI->isZero()) {
+        Flip = (P == ICmpInst::ICMP_EQ);
+      } else if ((!IsSExt && CI->isOne()) || (IsSExt && CI->isMinusOne())) {
+        Flip = (P == ICmpInst::ICMP_NE);
+      } else {
+        continue;
+      }
+      if (SeenCond.size() < 12 && SeenCond.insert(Outer).second)
+        Work.push_back({Outer, Flip ? !CurMatchIsTrue : CurMatchIsTrue});
+    }
   }
 }
 
@@ -716,11 +736,28 @@ static bool hasNonVmDarkConsumers(
         BasicBlock *BrBB = Br->getParent();
         BasicBlock *MatchBB =
             CurMatchIsTrue ? Br->getSuccessor(0) : Br->getSuccessor(1);
-        if (!MatchBB || MatchBB == BrBB || MatchBB->isEHPad() ||
-            MatchBB->getUniquePredecessor() != BrBB)
+        BasicBlock *OtherBB =
+            CurMatchIsTrue ? Br->getSuccessor(1) : Br->getSuccessor(0);
+        if (!MatchBB || MatchBB == BrBB || MatchBB == OtherBB ||
+            MatchBB->isEHPad() || MatchBB->isLandingPad() ||
+            isa<CatchSwitchInst>(MatchBB->getTerminator()))
           continue;
-        if (HasWinEH && !WinEntryBlocks.contains(MatchBB))
+        if (HasWinEH && (!WinEntryBlocks.contains(BrBB) ||
+                         !WinEntryBlocks.contains(MatchBB)))
           continue;
+        if (MatchBB->getUniquePredecessor() != BrBB) {
+          // Critical match edge directly into a multi-predecessor merge block
+          // carrying an 8..64-bit integer PHI arriving from BrBB.
+          for (PHINode &PN : MatchBB->phis()) {
+            auto *ITy = dyn_cast<IntegerType>(PN.getType());
+            if (!ITy || ITy->getBitWidth() < 8 || ITy->getBitWidth() > 64)
+              continue;
+            for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K)
+              if (PN.getIncomingBlock(K) == BrBB)
+                return true;
+          }
+          continue;
+        }
         if (hasBindableConstInBlock(*MatchBB))
           return true;
         BasicBlock *CurBB = MatchBB;
@@ -770,7 +807,7 @@ static bool hasNonVmDarkConsumers(
 static bool attachNonVmDarkConsumerCoupling(
     Value *CondRoot, Value *MidDigest, uint64_t ExpectMid, bool MatchIsTrue,
     uint64_t Seed, unsigned SiteId, bool HasWinEH,
-    const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks, MDNode *MarkerNode) {
+    SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks, MDNode *MarkerNode) {
   if (!CondRoot || !MidDigest)
     return false;
   lyra::PfCsprng DkRng =
@@ -953,15 +990,63 @@ static bool attachNonVmDarkConsumerCoupling(
         BasicBlock *OtherBB =
             CurMatchIsTrue ? Br->getSuccessor(1) : Br->getSuccessor(0);
         if (!MatchBB || MatchBB == BrBB || MatchBB == OtherBB ||
-            MatchBB->isEHPad() || MatchBB->getUniquePredecessor() != BrBB)
+            MatchBB->isEHPad() || MatchBB->isLandingPad() ||
+            isa<CatchSwitchInst>(MatchBB->getTerminator()))
           continue;
-        if (HasWinEH && !WinEntryBlocks.contains(MatchBB))
+        if (HasWinEH && (!WinEntryBlocks.contains(BrBB) ||
+                         !WinEntryBlocks.contains(MatchBB)))
           continue;
+
+        Function *F = BrBB->getParent();
+        if (MatchBB->getUniquePredecessor() != BrBB) {
+          // Critical match edge directly into a multi-predecessor join block
+          // (e.g., `br i1 %eq, label %merge, label %miss` feeding
+          // `%res = phi i32 [ TOK, %BrBB ]`). Split into a dedicated
+          // single-predecessor `pf.dk.edge` landing block so `HBar` and
+          // `bindDarkValue` execute strictly on the match arm (zero reject cost).
+          if (auto *MidI = dyn_cast<Instruction>(CurMid)) {
+            DominatorTree EdgeDT(*F);
+            if (!EdgeDT.dominates(MidI, Br))
+              continue;
+          }
+          SmallVector<std::pair<PHINode *, unsigned>, 4> PhiEdges;
+          for (PHINode &PN : MatchBB->phis()) {
+            auto *ITy = dyn_cast<IntegerType>(PN.getType());
+            if (!ITy || ITy->getBitWidth() < 8 || ITy->getBitWidth() > 64)
+              continue;
+            for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K) {
+              if (PN.getIncomingBlock(K) == BrBB)
+                PhiEdges.push_back({&PN, K});
+            }
+          }
+          if (PhiEdges.empty())
+            continue;
+          BasicBlock *LandingBB = BasicBlock::Create(
+              F->getContext(), "pf.dk.edge", F, MatchBB);
+          if (HasWinEH && WinEntryBlocks.contains(BrBB))
+            WinEntryBlocks.insert(LandingBB);
+          Br->setSuccessor(CurMatchIsTrue ? 0 : 1, LandingBB);
+          for (PHINode &PN : MatchBB->phis()) {
+            for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K) {
+              if (PN.getIncomingBlock(K) == BrBB)
+                PN.setIncomingBlock(K, LandingBB);
+            }
+          }
+          IRBuilder<> LB(LandingBB);
+          Value *HBar = emitPfDarkHash64(LB, CurMid, DarkSalt, MarkerNode);
+          for (auto &[PN, K] : PhiEdges) {
+            PN->setIncomingValue(
+                K, bindDarkValue(LB, PN->getIncomingValue(K), HBar, ExpectHash,
+                                 DkRng, MarkerNode));
+          }
+          LB.CreateBr(MatchBB);
+          Coupled = true;
+          continue;
+        }
 
         // First bind non-trivial payload constants strictly dominated by
         // MatchBB (single-predecessor match region) using one shared `HBar`
         // placed at the start of MatchBB (zero cost on the reject path).
-        Function *F = BrBB->getParent();
         DominatorTree DomTree(*F);
         SmallVector<std::pair<Instruction *, unsigned>, 16> DomConsts;
         for (BasicBlock &DomBB : *F) {
@@ -1260,8 +1345,7 @@ static void rewriteMultiWordOrTree(
     Module &M, Function *MemEqFn, AllocaInst *WordsAlloca, const OrTreeSite &OS,
     uint64_t &Seed, const std::string &ParamName, MDNode *MarkerNode,
     unsigned SiteId, bool HasWinEH,
-    const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks,
-    unsigned &FuncDarkSites) {
+    SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks, unsigned &FuncDarkSites) {
   LLVMContext &C = M.getContext();
   IntegerType *I64 = Type::getInt64Ty(C);
   IntegerType *I128 = Type::getInt128Ty(C);
@@ -3101,7 +3185,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
   constexpr unsigned kMaxHotI128PerModule = 64;
 
   auto blindHotI128InFunction = [&](Function &F,
-                                    const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks,
+                                    SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks,
                                     bool HasWinEH, const LoopInfo &LI,
                                     bool WholeFuncHot) -> unsigned {
     if (HotI128ModuleSites >= kMaxHotI128PerModule)
