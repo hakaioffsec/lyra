@@ -21290,4 +21290,151 @@ check_sel:
             );
         }
     }
+
+    #[test]
+    fn vm_switch_and_critical_edge_phi_payloads_are_otp_encrypted_under_preimage() {
+        // Regression for macvault Target #5A: Clang -O2 lowers nested if/else-if
+        // chains into `switch i64` + inner `switch i32` / `br i1` with critical
+        // edges jumping directly into a shared merge-PHI block. bindGatedVmConstants
+        // must split eligible critical edges and encrypt both switch-dominated
+        // instructions and critical-edge PHI payloads in standalone and shared-engine
+        // VM modes so none appear in plaintext in `.lyra.vm.cval` pools.
+        let ir = r#"
+define internal i32 @sw_fallback(i32 %a, i32 %b) noinline {
+entry:
+  %x = xor i32 %a, %b
+  %y = add i32 %x, 305419896
+  ret i32 %y
+}
+
+define range(i32 0, 2147483647) i32 @switch_policy_eval(i64 %org_id, i32 %tier_key) {
+entry:
+  switch i64 %org_id, label %default_arm [
+    i64 8952753244355038486, label %org0
+    i64 3024250785255105975, label %org1
+    i64 -3163076824447726802, label %org2
+  ]
+
+org0:
+  switch i32 %tier_key, label %org0_miss [
+    i32 -1907744311, label %merge
+    i32 1065063634, label %org0_t1
+  ]
+
+org0_t1:
+  br label %merge
+
+org0_miss:
+  %m0 = call i32 @sw_fallback(i32 %tier_key, i32 270544960)
+  br label %merge
+
+org1:
+  %c_t2 = icmp eq i32 %tier_key, -988370889
+  br i1 %c_t2, label %merge, label %org1_miss
+
+org1_miss:
+  %m1 = call i32 @sw_fallback(i32 %tier_key, i32 540033104)
+  br label %merge
+
+org2:
+  %low = and i32 %tier_key, 255
+  %org2_v = xor i32 %low, 2102395105
+  br label %merge
+
+default_arm:
+  %lo32 = trunc i64 %org_id to i32
+  %md = call i32 @sw_fallback(i32 %lo32, i32 %tier_key)
+  br label %merge
+
+merge:
+  %res = phi i32 [ %md, %default_arm ], [ 2102395105, %org0_t1 ], [ %m0, %org0_miss ], [ 1661993143, %org0 ], [ %m1, %org1_miss ], [ %org2_v, %org2 ], [ 1676607671, %org1 ]
+  ret i32 %res
+}
+
+define i32 @sibling_vm_fn(i32 %x, i32 %y) {
+entry:
+  %a = xor i32 %x, 123456789
+  %b = mul i32 %a, %y
+  %c = add i32 %b, 987654321
+  ret i32 %c
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type EvalFn = unsafe extern "C" fn(i64, i32) -> i32;
+        let fp = unsafe { plain_ee.get_function::<EvalFn>("switch_policy_eval") }.unwrap();
+
+        for &shared in &[false, true] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let cfg = VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                handler_nonlinear: true,
+                keyed_bytecode: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: shared,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            };
+            let mut rng = StdRng::seed_from_u64(if shared { 713 } else { 711 });
+            let stats = transform_with_config(&mut obf, &mut rng, None, cfg, &HashSet::new(), None)
+                .unwrap();
+            assert!(stats.functions >= 1);
+            obf.verify().unwrap();
+
+            let ir_out = obf.print_to_string().to_string();
+            for lit in [
+                "1661993143",
+                "2102395105",
+                "1676607671",
+                "8952753244355038486",
+                "3024250785255105975",
+                "-3163076824447726802",
+                "-1907744311",
+                "1065063634",
+                "-988370889",
+                "270544960",
+                "540033104",
+            ] {
+                assert!(
+                    !ir_out.contains(lit),
+                    "shared={shared}: switch/critical-edge secret {lit} leaked in plaintext VM IR or cval pool"
+                );
+            }
+            assert!(
+                !ir_out.contains("range(i32 0, 2147483647)"),
+                "shared={shared}: return range(...) attr must be stripped"
+            );
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<EvalFn>("switch_policy_eval") }.unwrap();
+            for &(org, tier) in &[
+                (0x7c3e_91a4_5b82_0d16_u64 as i64, 0x8e4a_21c9_u32 as i32),
+                (0x7c3e_91a4_5b82_0d16_u64 as i64, 0x3f7b_94d2_u32 as i32),
+                (0x7c3e_91a4_5b82_0d16_u64 as i64, 0x1111_2222_u32 as i32),
+                (0x29f8_4c10_e6d3_a5b7_u64 as i64, 0xc516_a837_u32 as i32),
+                (0x29f8_4c10_e6d3_a5b7_u64 as i64, 0x3333_4444_u32 as i32),
+                (0xd41a_7e63_0985_cb2e_u64 as i64, 0x1234_5678_u32 as i32),
+                (0x1122_3344_5566_7788_u64 as i64, 0x99aa_bbcc_u32 as i32),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(org, tier) },
+                    unsafe { fp.call(org, tier) },
+                    "shared={shared}: switch_policy_eval mismatch at ({org:#x}, {tier:#x})"
+                );
+            }
+        }
+    }
 }
