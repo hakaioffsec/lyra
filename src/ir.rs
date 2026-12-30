@@ -1769,9 +1769,10 @@ fn apply_layered_pipeline(
         &order,
         |p| p.constant_blind_icmp.then_some(()),
         |obf, _| {
-            pre_memeq_stats = obf
+            let stats = obf
                 .apply_constant_blind_memeq()
                 .context("Constant-blind memeq failed")?;
+            pre_memeq_stats.add_assign(stats);
             Ok(())
         },
     )?;
