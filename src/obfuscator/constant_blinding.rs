@@ -1778,7 +1778,7 @@ entry:
         assert_eq!(stats.functions_transformed, 1);
         assert_eq!(stats.sites_transformed, 2);
         let text = obf.print_to_string().to_string();
-        assert!(text.contains("define internal i64 @__lyra_pf_check("));
+        assert!(text.contains("define internal { i64, i64 } @__lyra_pf_check("));
         assert!(text.contains("pf_nonvm.lyra.pf.cb.0"));
         assert!(text.contains("pf_nonvm.lyra.pf.cb.1"));
         assert!(!text.contains("pf_nonvm.lyra.pf.cb.2"));
@@ -5221,10 +5221,10 @@ entry:
             obf.verify().unwrap();
             let text = obf.print_to_string().to_string();
             assert!(
-                text.contains("define internal i64 @__lyra_pf_check(")
-                    && text.contains("define internal i64 @__lyra_pf_memeq(")
+                text.contains("define internal { i64, i64 } @__lyra_pf_check(")
+                    && text.contains("define internal { i64, i64 } @__lyra_pf_memeq(")
                     && text.contains("pf.ret.scrub"),
-                "expected keyed i64 token returns with ret scrubber in both PF helpers:\n{text}"
+                "expected keyed {{i64, i64}} token+midpoint returns with ret scrubber in both PF helpers:\n{text}"
             );
             let obf_ee = obf
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
@@ -5298,10 +5298,10 @@ deny:
             obf.verify().unwrap();
             let text = obf.print_to_string().to_string();
             assert!(
-                text.contains("pf.mdk.ld")
+                text.contains("pf.mid")
                     && text.contains("pf.dk.bar")
                     && text.contains("pf.dk.bind"),
-                "expected preimage-bound dark OTP on all memeq_pf consumers (seed {seed}):\n{text}"
+                "expected RSA-midpoint preimage-bound dark OTP on all memeq_pf consumers (seed {seed}):\n{text}"
             );
             // None of the literal gated secret payloads may remain in IR!
             for literal in ["2135730451", "-1943121449", "2351845847", "1580865986"] {
@@ -5429,7 +5429,7 @@ entry:
             !ir_out.contains("76002131432466281519247681186868650608"),
             "16-byte secret i128 immediate must be eliminated from IR"
         );
-        assert!(ir_out.contains("pf.mdk.ld") && ir_out.contains("pf.dk.bind"));
+        assert!(ir_out.contains("pf.mid") && ir_out.contains("pf.dk.bind"));
 
         type CallFn = unsafe extern "C" fn(*const u8, u64) -> i32;
         let ee = module
@@ -5520,5 +5520,158 @@ exit:
         assert_eq!(unsafe { f.call(miss.as_ptr(), 16, 5) }, 0);
         assert_eq!(unsafe { f.call(hit.as_ptr(), 8, 5) }, 0);
         assert_eq!(unsafe { f.call(hit.as_ptr(), 16, 0) }, 0);
+    }
+
+    #[test]
+    fn arm64_ortree_zext_icmp_and_nonvm_cff_dominated_payloads_use_rsa_midpoint_otp() {
+        let ir = r#"
+define i32 @arm64_ortree_license(ptr readonly %p, i64 %len) {
+entry:
+  %oklen = icmp eq i64 %len, 16
+  br i1 %oklen, label %chk, label %ret0
+chk:
+  %w0 = load i64, ptr %p, align 1
+  %x0 = xor i64 %w0, 3778864428652852846
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  %w1 = load i64, ptr %p8, align 1
+  %x1 = xor i64 %w1, 3687724032979381623
+  %orv = or i64 %x0, %x1
+  %ne = icmp ne i64 %orv, 0
+  %z = zext i1 %ne to i32
+  %eq0 = icmp eq i32 %z, 0
+  %tok = select i1 %eq0, i32 -729929288, i32 0
+  ret i32 %tok
+ret0:
+  ret i32 0
+}
+
+define i32 @nonvm_unflat_gate(i64 %acct, i32 %role, i32 %cv) {
+entry:
+  %c0 = icmp eq i64 %acct, -7255835826304958695
+  br i1 %c0, label %lvl1, label %miss
+lvl1:
+  %c1 = icmp eq i32 %role, 1814680707
+  br i1 %c1, label %hit, label %miss
+hit:
+  %x = xor i32 %cv, 1209008357
+  %y = add i32 %x, 4919
+  ret i32 %y
+miss:
+  %m = xor i32 %cv, 287454020
+  ret i32 %m
+}
+
+"#;
+        let cff_ir = r#"
+define i32 @nonvm_cff_gate(i64 %acct, i32 %role, i32 %cv) {
+entry:
+  %c0 = icmp eq i64 %acct, -7255835826304958695
+  br i1 %c0, label %lvl1, label %miss
+lvl1:
+  %c1 = icmp eq i32 %role, 1814680707
+  br i1 %c1, label %hit0, label %chk2
+chk2:
+  %c2 = icmp eq i32 %role, -747526050
+  br i1 %c2, label %hit1, label %miss
+hit0:
+  %x0 = xor i32 %cv, 1209008357
+  %y0 = add i32 %x0, 4919
+  ret i32 %y0
+hit1:
+  %x1 = xor i32 %cv, 1495269555
+  %y1 = add i32 %x1, 9838
+  ret i32 %y1
+miss:
+  %m = xor i32 %cv, 287454020
+  ret i32 %m
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mem_st = transform_memeq(&mut module, &mut StdRng::seed_from_u64(719)).unwrap();
+        assert_eq!(mem_st.sites_transformed, 1);
+        let icmp_st = transform_icmp(&mut module, &mut StdRng::seed_from_u64(719)).unwrap();
+        assert!(icmp_st.sites_transformed >= 2);
+        module.verify().unwrap();
+
+        let mut cff_mod = parse(&ctx, cff_ir);
+        util::set_native_test_target(&cff_mod);
+        let cff_outcomes = crate::obfuscator::control_flow_flatten::apply_with_report(
+            &ctx,
+            &mut cff_mod,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            cff_outcomes.values().filter(|v| v.is_none()).count(),
+            1,
+            "nonvm_cff_gate must be control-flow-flattened"
+        );
+        let cff_icmp_st = transform_icmp(&mut cff_mod, &mut StdRng::seed_from_u64(719)).unwrap();
+        assert!(cff_icmp_st.sites_transformed >= 3);
+        cff_mod.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        let cff_out = cff_mod.print_to_string().to_string();
+        assert!(ir_out.contains("pf.mid.v") && ir_out.contains("pf.mid.raw"));
+        assert!(cff_out.contains("pf.mid.v") && cff_out.contains("pf.cff.dk.ld"));
+        assert!(!cff_out.contains("lyra.cff.state"));
+        assert!(!cff_out.contains("lyra.cff.unique_"));
+        // Every gated payload constant (0xd47e29b8, 0x481000e5, 0x592000b3, 0x1337, 0x266e)
+        // must be OTP-encrypted and absent from BOTH unflattened & flattened static IR!
+        for secret_lit in [
+            ", -729929288",
+            ", 3565038008",
+            ", 1209008357",
+            ", 1495269555",
+            ", 4919\n",
+            ", 9838\n",
+        ] {
+            assert!(
+                !ir_out.contains(secret_lit),
+                "gated payload literal {secret_lit:?} leaked in unflattened IR"
+            );
+            assert!(
+                !cff_out.contains(secret_lit),
+                "gated payload literal {secret_lit:?} leaked in CFF IR"
+            );
+        }
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let cff_ee = cff_mod
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        unsafe {
+            type LicFn = unsafe extern "C" fn(*const u8, u64) -> i32;
+            type GateFn = unsafe extern "C" fn(u64, u32, u32) -> i32;
+            let lic = ee.get_function::<LicFn>("arm64_ortree_license").unwrap();
+            let unflat = ee.get_function::<GateFn>("nonvm_unflat_gate").unwrap();
+            let cff = cff_ee.get_function::<GateFn>("nonvm_cff_gate").unwrap();
+
+            let good_lic = *b"nv64-9q4w-h7xm-3";
+            let bad_lic = *b"nv64-9q4w-h7xm-4";
+            assert_eq!(lic.call(good_lic.as_ptr(), 16), 0xd47e_29b8_u32 as i32);
+            assert_eq!(lic.call(bad_lic.as_ptr(), 16), 0);
+
+            let acct0: u64 = 0x9b4e_17c2_508a_3f19;
+            let role0: u32 = 0x6c29_d483;
+            let role1: u32 = 0xd371_a85e;
+            for &cv in &[0u32, 42u32, 0xdead_beef] {
+                let exp0 = ((cv ^ 0x4810_00e5).wrapping_add(0x1337)) as i32;
+                let exp1 = ((cv ^ 0x5920_00b3).wrapping_add(0x266e)) as i32;
+                let expm = (cv ^ 0x1122_3344) as i32;
+                assert_eq!(unflat.call(acct0, role0, cv), exp0);
+                assert_eq!(unflat.call(acct0, 1, cv), expm);
+                assert_eq!(unflat.call(1, role0, cv), expm);
+                assert_eq!(cff.call(acct0, role0, cv), exp0);
+                assert_eq!(cff.call(acct0, role1, cv), exp1);
+                assert_eq!(cff.call(acct0, 1, cv), expm);
+                assert_eq!(cff.call(1, role0, cv), expm);
+            }
+        }
     }
 }

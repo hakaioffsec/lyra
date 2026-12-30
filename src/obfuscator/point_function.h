@@ -535,6 +535,8 @@ struct PfLayout {
   uint32_t OffTarget = 25u;
   uint64_t MatchToken = UINT64_C(0x51a7c93d82b4d6e3);
   uint64_t MissToken = UINT64_C(0x9e21b47f3c8d6a15);
+  uint64_t MidMask = UINT64_C(0x73c5a18e49b2f60d);
+  uint64_t MidMul = UINT64_C(0xd1b54a32d192ed03);
 };
 
 inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
@@ -608,6 +610,10 @@ inline PfLayout pfDeriveLayout(uint64_t Seed, uint64_t DomainTag) {
   L.MissToken = Rng.nextU64() | UINT64_C(1);
   if (L.MissToken == L.MatchToken)
     L.MissToken ^= UINT64_C(0x55a3c9e17b2d4f08);
+  L.MidMask = Rng.nextU64() | UINT64_C(1);
+  L.MidMul = Rng.nextU64() | UINT64_C(1);
+  if (L.MidMul == UINT64_C(1) || L.MidMul == UINT64_C(0x9e3779b97f4a7c15))
+    L.MidMul ^= UINT64_C(0x632be59bd9b4e018);
   return L;
 }
 
@@ -621,11 +627,12 @@ inline void pfAttachLayout(llvm::Function *Fn, const PfLayout &L) {
   auto M64 = [&](uint64_t V) -> llvm::Metadata * {
     return llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I64, V));
   };
-  llvm::Metadata *Vals[11] = {
+  llvm::Metadata *Vals[13] = {
       M32(L.Exp),        M32(L.TotalSteps), M32(L.MulBaseMask),
       M32(L.TableWords), M32(L.OffN),       M32(L.OffNinv),
       M32(L.OffR2),      M32(L.OffPadK),    M32(L.OffTarget),
-      M64(L.MatchToken), M64(L.MissToken),
+      M64(L.MatchToken), M64(L.MissToken),  M64(L.MidMask),
+      M64(L.MidMul),
   };
   Fn->setMetadata("lyra.pf.cfg", llvm::MDNode::get(C, Vals));
 }
@@ -635,7 +642,8 @@ inline PfLayout pfReadLayout(const llvm::Function *Fn) {
   if (!Fn)
     return L;
   llvm::MDNode *MD = Fn->getMetadata("lyra.pf.cfg");
-  if (!MD || (MD->getNumOperands() != 9 && MD->getNumOperands() != 11))
+  if (!MD || (MD->getNumOperands() != 9 && MD->getNumOperands() != 11 &&
+              MD->getNumOperands() != 12 && MD->getNumOperands() != 13))
     return L;
   auto R64 = [&](unsigned Idx) -> uint64_t {
     if (auto *CM = llvm::dyn_cast<llvm::ConstantAsMetadata>(MD->getOperand(Idx)))
@@ -652,9 +660,15 @@ inline PfLayout pfReadLayout(const llvm::Function *Fn) {
   L.OffR2 = static_cast<uint32_t>(R64(6));
   L.OffPadK = static_cast<uint32_t>(R64(7));
   L.OffTarget = static_cast<uint32_t>(R64(8));
-  if (MD->getNumOperands() == 11) {
+  if (MD->getNumOperands() >= 11) {
     L.MatchToken = R64(9);
     L.MissToken = R64(10);
+  }
+  if (MD->getNumOperands() >= 12) {
+    L.MidMask = R64(11);
+  }
+  if (MD->getNumOperands() == 13) {
+    L.MidMul = R64(12);
   }
   return L;
 }
@@ -732,12 +746,81 @@ inline llvm::Value *emitPfScalarRetScrubber(llvm::IRBuilder<> &B,
 // Emits a keyed `@__lyra_pf_check` or `@__lyra_pf_memeq` call returning `i1`
 // decoded from the returned 64-bit keyed token without exposing `MatchToken`
 // as an unblinded immediate or leaking a bare `0`/`1` boolean in `%eax`.
+inline llvm::Value *emitPfPairRetScrubber(llvm::IRBuilder<> &B,
+                                          llvm::Module &M,
+                                          llvm::Value *KeyedTok,
+                                          llvm::Value *KeyedMid) {
+  llvm::LLVMContext &C = M.getContext();
+  llvm::Type *I64 = KeyedTok->getType();
+  llvm::StructType *PairTy = llvm::StructType::get(C, {I64, I64});
+  std::string Triple = M.getTargetTriple().str();
+  const bool IsX86_64 = Triple.rfind("x86_64", 0) == 0 ||
+                        Triple.rfind("amd64", 0) == 0;
+  const bool IsArm64 = Triple.rfind("aarch64", 0) == 0 ||
+                       Triple.rfind("arm64", 0) == 0;
+  const bool IsWin = Triple.find("windows") != std::string::npos ||
+                     Triple.find("win32") != std::string::npos ||
+                     Triple.find("mingw") != std::string::npos;
+  if (IsX86_64 && !IsWin) {
+    const char *AsmStr = "xorl %ecx, %ecx\n\t"
+                         "xorl %esi, %esi\n\t"
+                         "xorl %edi, %edi\n\t"
+                         "xorl %r8d, %r8d\n\t"
+                         "xorl %r9d, %r9d\n\t"
+                         "xorl %r10d, %r10d\n\t"
+                         "xorl %r11d, %r11d";
+    const char *Constraints =
+        "={rax},={rdx},0,1,~{rcx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},~{cc}";
+    llvm::FunctionType *FT = llvm::FunctionType::get(PairTy, {I64, I64}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FT, AsmStr, Constraints, /*hasSideEffects=*/false);
+    llvm::CallInst *CI = B.CreateCall(FT, IA, {KeyedTok, KeyedMid}, "pf.ret.scrub");
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(llvm::Attribute::WillReturn);
+    return CI;
+  }
+  if (IsArm64) {
+    const char *AsmStr = "mov x2, xzr\n\t"
+                         "mov x3, xzr\n\t"
+                         "mov x4, xzr\n\t"
+                         "mov x5, xzr\n\t"
+                         "mov x6, xzr\n\t"
+                         "mov x7, xzr\n\t"
+                         "mov x8, xzr\n\t"
+                         "mov x9, xzr\n\t"
+                         "mov x10, xzr\n\t"
+                         "mov x11, xzr\n\t"
+                         "mov x12, xzr\n\t"
+                         "mov x13, xzr\n\t"
+                         "mov x14, xzr\n\t"
+                         "mov x15, xzr";
+    const char *Constraints =
+        "={x0},={x1},0,1,~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},"
+        "~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15}";
+    llvm::FunctionType *FT = llvm::FunctionType::get(PairTy, {I64, I64}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FT, AsmStr, Constraints, /*hasSideEffects=*/false);
+    llvm::CallInst *CI = B.CreateCall(FT, IA, {KeyedTok, KeyedMid}, "pf.ret.scrub");
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(llvm::Attribute::WillReturn);
+    return CI;
+  }
+  llvm::Value *ScrubTok =
+      IsX86_64 ? emitPfScalarRetScrubber(B, M, KeyedTok) : KeyedTok;
+  llvm::Value *P0 = B.CreateInsertValue(llvm::PoisonValue::get(PairTy),
+                                        ScrubTok, {0}, "pf.pair.0");
+  return B.CreateInsertValue(P0, KeyedMid, {1}, "pf.pair.1");
+}
+
 inline llvm::Value *pfCallAndDecodeToken(llvm::IRBuilder<> &B,
                                          llvm::Function *HelperFn,
                                          llvm::ArrayRef<llvm::Value *> BaseArgs,
                                          llvm::Value *LiveEntropy,
                                          uint64_t SiteSeed, bool CanBarrier,
-                                         const char *Name) {
+                                         const char *Name,
+                                         llvm::Value **OutMidDigest = nullptr) {
   llvm::LLVMContext &C = HelperFn->getContext();
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
   const PfLayout Layout = pfReadLayout(HelperFn);
@@ -745,6 +828,7 @@ inline llvm::Value *pfCallAndDecodeToken(llvm::IRBuilder<> &B,
   uint64_t MulC = Rng.nextU64() | UINT64_C(1);
   uint64_t SaltC = Rng.nextU64() | UINT64_C(1);
   uint64_t BlindC = Rng.nextU64() | UINT64_C(1);
+  uint64_t MidBlindC = Rng.nextU64() | UINT64_C(1);
   llvm::Value *Ent64 = LiveEntropy ? LiveEntropy : llvm::ConstantInt::get(I64, 0);
   if (Ent64->getType()->isPointerTy()) {
     Ent64 = B.CreatePtrToInt(Ent64, I64, "pf.rk.pi");
@@ -756,6 +840,7 @@ inline llvm::Value *pfCallAndDecodeToken(llvm::IRBuilder<> &B,
       llvm::ConstantInt::get(I64, SaltC), "pf.rk.x");
   llvm::Value *RetKey = RkMix;
   llvm::Value *MatchMaskVal = llvm::ConstantInt::get(I64, Layout.MatchToken);
+  llvm::Value *MidMaskVal = llvm::ConstantInt::get(I64, Layout.MidMask);
   if (CanBarrier) {
     llvm::FunctionType *BarTy = llvm::FunctionType::get(I64, {I64}, false);
     llvm::InlineAsm *Bar = llvm::InlineAsm::get(BarTy, "", "=r,0", false);
@@ -772,34 +857,76 @@ inline llvm::Value *pfCallAndDecodeToken(llvm::IRBuilder<> &B,
     MmBar->addFnAttr(llvm::Attribute::WillReturn);
     MatchMaskVal = B.CreateXor(MmBar, llvm::ConstantInt::get(I64, BlindC),
                                "pf.mm");
+    if (OutMidDigest) {
+      llvm::CallInst *MdBar = B.CreateCall(
+          BarTy, Bar, {llvm::ConstantInt::get(I64, Layout.MidMask ^ MidBlindC)},
+          "pf.mdm.b");
+      MdBar->setDoesNotAccessMemory();
+      MdBar->setDoesNotThrow();
+      MdBar->addFnAttr(llvm::Attribute::WillReturn);
+      MidMaskVal = B.CreateXor(MdBar, llvm::ConstantInt::get(I64, MidBlindC),
+                               "pf.mdm");
+    }
   }
   llvm::SmallVector<llvm::Value *, 4> CallArgs(BaseArgs.begin(), BaseArgs.end());
   CallArgs.push_back(RetKey);
-  llvm::CallInst *Tok = B.CreateCall(HelperFn, CallArgs, "pf.tok");
-  Tok->setCallingConv(HelperFn->getCallingConv());
+  llvm::CallInst *Pair = B.CreateCall(HelperFn, CallArgs, "pf.pair");
+  Pair->setCallingConv(HelperFn->getCallingConv());
+  llvm::Value *Tok = B.CreateExtractValue(Pair, {0}, "pf.tok");
+  if (OutMidDigest) {
+    llvm::Value *KeyedMid = B.CreateExtractValue(Pair, {1}, "pf.mid.k");
+    llvm::Value *Unkey = B.CreateXor(RetKey, MidMaskVal, "pf.mid.uk");
+    *OutMidDigest = B.CreateXor(KeyedMid, Unkey, "pf.mid");
+  }
   llvm::Value *ExpectTok = B.CreateXor(RetKey, MatchMaskVal, "pf.exp");
   return B.CreateICmpEQ(Tok, ExpectTok, Name);
+}
+
+inline uint32_t pfMidSnapshotStep(uint32_t TotalSteps) {
+  // Keep MidStep >= 13 full 512-bit Montgomery steps while avoiding 17 and 18
+  // so the helper never emits a legacy RSA-65537 `cmp #17`/`cmp #18` fingerprint.
+  uint32_t Mid = TotalSteps >= 3u ? (TotalSteps - 2u) : 1u;
+  if (Mid == 17u || Mid == 18u)
+    Mid = 15u;
+  return Mid;
 }
 
 inline std::array<uint64_t, kPfLimbs>
 pfMontExpSchedule(const std::array<uint64_t, kPfLimbs> &Pad,
                   const std::array<uint64_t, kPfLimbs> &N, uint64_t Ninv,
                   const std::array<uint64_t, kPfLimbs> &R2,
-                  uint32_t TotalSteps, uint32_t MulBaseMask) {
+                  uint32_t TotalSteps, uint32_t MulBaseMask,
+                  uint64_t *OutMidDigest = nullptr,
+                  uint64_t MidMul = UINT64_C(0xd1b54a32d192ed03)) {
   auto Base = pfMontMul<kPfLimbs>(Pad, R2, N, Ninv);
   auto Acc = Base;
+  uint64_t MidDigest = 0u;
+  const uint32_t MidStep = pfMidSnapshotStep(TotalSteps);
   for (uint32_t Step = 1u; Step != TotalSteps; ++Step) {
     if ((MulBaseMask >> Step) & 1u)
       Acc = pfMontMul<kPfLimbs>(Acc, Base, N, Ninv);
     else
       Acc = pfMontMul<kPfLimbs>(Acc, Acc, N, Ninv);
+    if (Step == MidStep) {
+      // Snapshot Mont(Pad^m mod N) at MidStep >= 13 (never stored in ParamGV).
+      // Recovering MidDigest from Target = Pad^e mod N requires RSA root
+      // inversion mod N, while testing any candidate x forces >= 13 full
+      // 512-bit Montgomery multiplications.
+      uint64_t Fold = 0u;
+      for (unsigned J = 0u; J != kPfLimbs; ++J)
+        Fold = (Fold * MidMul) ^ Acc[J];
+      MidDigest = Fold;
+    }
   }
+  if (OutMidDigest)
+    *OutMidDigest = MidDigest;
   return Acc;
 }
 
 inline void pfBuildParams(const llvm::Function *HelperFn, uint64_t TargetConst,
                           uint64_t &Seed, uint64_t &OutP0,
-                          llvm::SmallVectorImpl<uint64_t> &OutTable) {
+                          llvm::SmallVectorImpl<uint64_t> &OutTable,
+                          uint64_t *OutMidDigest = nullptr) {
   const PfLayout L = pfReadLayout(HelperFn);
   // Derive cryptographically independent 256-bit SHA-256 CSPRNG streams:
   // - PrimeRng binds TargetConst so even knowing caller Seed cannot reproduce
@@ -827,7 +954,8 @@ inline void pfBuildParams(const llvm::Function *HelperFn, uint64_t TargetConst,
   for (unsigned I = 0; I != kPfLimbs; ++I)
     PadK[I] = PadRng.nextU64() | (I == 0 ? UINT64_C(0) : UINT64_C(1));
   auto Pad = pfPad(TargetConst ^ OutP0, PadK);
-  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask);
+  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask,
+                                  OutMidDigest, L.MidMul);
   OutTable.resize(L.TableWords);
   for (uint32_t W = 0; W != L.TableWords; ++W)
     OutTable[W] = PadRng.nextU64();
@@ -848,7 +976,8 @@ inline void pfBuildParams(const llvm::Function *HelperFn, uint64_t TargetConst,
 // is strictly injective with mathematically zero false positives).
 inline void pfBuildMemEqParams(const llvm::Function *HelperFn,
                                const uint8_t *Bytes, size_t Len, uint64_t &Seed,
-                               llvm::SmallVectorImpl<uint64_t> &OutTable) {
+                               llvm::SmallVectorImpl<uint64_t> &OutTable,
+                               uint64_t *OutMidDigest = nullptr) {
   const PfLayout L = pfReadLayout(HelperFn);
   uint8_t DigMsg[16 + 8 + kPfMaxMemEqBytes] = {};
   static constexpr const char kDigDom[16] = "lyra.pf.mdig.v1";
@@ -889,7 +1018,8 @@ inline void pfBuildMemEqParams(const llvm::Function *HelperFn,
   std::array<uint64_t, kPfLimbs> Pad = PadK;
   for (size_t K = 0; K != Len && K != kPfMaxMemEqBytes; ++K)
     Pad[K >> 3] ^= static_cast<uint64_t>(Bytes[K]) << ((K & 7u) * 8u);
-  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask);
+  auto Target = pfMontExpSchedule(Pad, N, Ninv, R2, L.TotalSteps, L.MulBaseMask,
+                                  OutMidDigest, L.MidMul);
   OutTable.resize(L.TableWords);
   for (uint32_t W = 0; W != L.TableWords; ++W)
     OutTable[W] = PadRng.nextU64();
@@ -1143,8 +1273,19 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
   B.CreateCondBr(B.CreateICmpEQ(WbJNext, B.getInt32(kPfLimbs), "pf.wdone"),
                  BaseCheckBB, WbLoopBB);
 
+  llvm::AllocaInst *MidSlot = nullptr;
+  {
+    llvm::IRBuilder<> EB(&Fn->getEntryBlock(),
+                         Fn->getEntryBlock().getFirstInsertionPt());
+    MidSlot = EB.CreateAlloca(I64, nullptr, "pf.mid");
+    EB.CreateStore(llvm::ConstantInt::get(I64, 0), MidSlot);
+  }
+  auto *MidCheckBB = llvm::BasicBlock::Create(C, "pf.mid.chk", Fn);
+  auto *MidLoopBB = llvm::BasicBlock::Create(C, "pf.mid.loop", Fn);
+  auto *MidStoreBB = llvm::BasicBlock::Create(C, "pf.mid.st", Fn);
+
   B.SetInsertPoint(BaseCheckBB);
-  B.CreateCondBr(IsStep0, BaseCopyBB, ExpLatchBB);
+  B.CreateCondBr(IsStep0, BaseCopyBB, MidCheckBB);
 
   // On step 0, snapshot Base = Acc (= Pad * R mod N).
   B.SetInsertPoint(BaseCopyBB);
@@ -1157,6 +1298,34 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
   CpJ->addIncoming(CpNext, BaseCopyBB);
   B.CreateCondBr(B.CreateICmpEQ(CpNext, B.getInt32(kPfLimbs), "pf.cpdone"),
                  ExpLatchBB, BaseCopyBB);
+
+  // On step == TotalSteps - 2, snapshot 64-bit XOR-mul fold of
+  // Acc[0..7] = Mont(Pad^(e - 1) mod N) into MidSlot.
+  B.SetInsertPoint(MidCheckBB);
+  llvm::Value *IsMidStep = B.CreateICmpEQ(
+      Step, B.getInt32(pfMidSnapshotStep(Layout.TotalSteps)), "pf.is.mid");
+  B.CreateCondBr(IsMidStep, MidLoopBB, ExpLatchBB);
+
+  B.SetInsertPoint(MidLoopBB);
+  llvm::PHINode *MidJ = B.CreatePHI(I32, 2, "pf.mj");
+  llvm::PHINode *MidFold = B.CreatePHI(I64, 2, "pf.mfold");
+  MidJ->addIncoming(B.getInt32(0), MidCheckBB);
+  MidFold->addIncoming(llvm::ConstantInt::get(I64, 0), MidCheckBB);
+  llvm::Value *MAcc =
+      B.CreateLoad(I64, Idx64Ptr(Acc, MidJ, "pf.ma.p"), "pf.ma");
+  llvm::Value *MidNext = B.CreateXor(
+      B.CreateMul(MidFold, llvm::ConstantInt::get(I64, Layout.MidMul),
+                  "pf.mmul"),
+      MAcc, "pf.mfn");
+  llvm::Value *MidJNext = B.CreateAdd(MidJ, B.getInt32(1), "pf.mj.n");
+  MidJ->addIncoming(MidJNext, MidLoopBB);
+  MidFold->addIncoming(MidNext, MidLoopBB);
+  B.CreateCondBr(B.CreateICmpEQ(MidJNext, B.getInt32(kPfLimbs), "pf.mdone"),
+                 MidStoreBB, MidLoopBB);
+
+  B.SetInsertPoint(MidStoreBB);
+  B.CreateStore(MidNext, MidSlot);
+  B.CreateBr(ExpLatchBB);
 
   B.SetInsertPoint(ExpLatchBB);
   llvm::Value *StepNext = B.CreateAdd(Step, B.getInt32(1), "pf.step.n");
@@ -1193,8 +1362,15 @@ inline void emitPfMontVerifyBody(llvm::IRBuilder<> &B, llvm::LLVMContext &C,
       Eq, llvm::ConstantInt::get(I64, Layout.MatchToken),
       llvm::ConstantInt::get(I64, Layout.MissToken), "pf.tm");
   llvm::Value *KeyedTok = B.CreateXor(RetKeyArg, MaskSel, "pf.tok.raw");
-  llvm::Value *ScrubbedTok = emitPfScalarRetScrubber(B, *Fn->getParent(), KeyedTok);
-  B.CreateRet(ScrubbedTok);
+  llvm::Value *MidVal = B.CreateLoad(I64, MidSlot, "pf.mid.v");
+  llvm::Value *KeyedMid = B.CreateXor(
+      MidVal,
+      B.CreateXor(RetKeyArg, llvm::ConstantInt::get(I64, Layout.MidMask),
+                  "pf.mid.mk"),
+      "pf.mid.raw");
+  llvm::Value *ScrubbedPair =
+      emitPfPairRetScrubber(B, *Fn->getParent(), KeyedTok, KeyedMid);
+  B.CreateRet(ScrubbedPair);
 }
 
 inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
@@ -1209,8 +1385,9 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
   llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::StructType *PairTy = llvm::StructType::get(C, {I64, I64});
   llvm::FunctionType *FnTy =
-      llvm::FunctionType::get(I64, {I64, PtrTy, I64}, false);
+      llvm::FunctionType::get(PairTy, {I64, PtrTy, I64}, false);
   llvm::Function *Fn = llvm::Function::Create(
       FnTy, llvm::GlobalValue::InternalLinkage, kPfHelperName, &M);
   Fn->setCallingConv(llvm::CallingConv::C);
@@ -1325,8 +1502,9 @@ inline llvm::Function *getOrCreatePointFunctionMemEqHelper(llvm::Module &M,
   llvm::IntegerType *I32 = llvm::Type::getInt32Ty(C);
   llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
   llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::StructType *PairTy = llvm::StructType::get(C, {I64, I64});
   llvm::FunctionType *FnTy =
-      llvm::FunctionType::get(I64, {PtrTy, I64, PtrTy, I64}, false);
+      llvm::FunctionType::get(PairTy, {PtrTy, I64, PtrTy, I64}, false);
   llvm::Function *Fn = llvm::Function::Create(
       FnTy, llvm::GlobalValue::InternalLinkage, kPfMemEqHelperName, &M);
   Fn->setCallingConv(llvm::CallingConv::C);

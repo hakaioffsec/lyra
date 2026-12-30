@@ -231,7 +231,9 @@ static bool nonTrivialBytes(ArrayRef<uint8_t> Bytes) {
 static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
                                Value *VarBuf, ArrayRef<uint8_t> Bytes,
                                uint64_t &Seed, const std::string &BaseParamName,
-                               MDNode *MarkerNode) {
+                               MDNode *MarkerNode,
+                               Value **OutMidDigest = nullptr,
+                               uint64_t *OutExpectMid = nullptr) {
   LLVMContext &C = M.getContext();
   IntegerType *I8 = Type::getInt8Ty(C);
   IntegerType *I64 = Type::getInt64Ty(C);
@@ -252,11 +254,16 @@ static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
   }
 
   Value *Acc = nullptr;
+  Value *MidAcc = nullptr;
+  uint64_t ExpMidAcc = 0;
+  const bool WantMid = OutMidDigest != nullptr || OutExpectMid != nullptr;
   for (size_t Idx = 0; Idx != Chunks.size(); ++Idx) {
     const size_t Off = Chunks[Idx].first;
     const size_t Len = Chunks[Idx].second;
     SmallVector<uint64_t, 48> Table;
-    lyra::pfBuildMemEqParams(MemEqFn, Bytes.data() + Off, Len, Seed, Table);
+    uint64_t ChunkExpMid = 0;
+    lyra::pfBuildMemEqParams(MemEqFn, Bytes.data() + Off, Len, Seed, Table,
+                             WantMid ? &ChunkExpMid : nullptr);
     std::string Name =
         Chunks.size() == 1 ? BaseParamName
                            : (BaseParamName + ".c" + std::to_string(Idx));
@@ -270,13 +277,17 @@ static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
         GI->setMetadata("lyra.constant_blind_icmp", MarkerNode);
       Ptr = Gep;
     }
-    Instruction *PrevMem = B.GetInsertBlock()->empty()
-                               ? nullptr
-                               : &B.GetInsertBlock()->back();
+    Instruction *PrevMem =
+        B.GetInsertPoint() == B.GetInsertBlock()->end()
+            ? (B.GetInsertBlock()->empty() ? nullptr
+                                           : &B.GetInsertBlock()->back())
+            : B.GetInsertPoint()->getPrevNode();
+    Value *ChunkMid = nullptr;
     Value *Eq = lyra::pfCallAndDecodeToken(
         B, MemEqFn, {Ptr, ConstantInt::get(I64, Len), ParamGV}, Ptr,
         Seed ^ (static_cast<uint64_t>(Idx) * UINT64_C(0x9e3779b97f4a7c15)),
-        /*CanBarrier=*/true, "pf.mem.eq");
+        /*CanBarrier=*/true, "pf.mem.eq",
+        OutMidDigest ? &ChunkMid : nullptr);
     Instruction *MemStart = PrevMem ? PrevMem->getNextNode()
                                     : (B.GetInsertBlock()->empty()
                                            ? nullptr
@@ -288,13 +299,29 @@ static Value *emitChainedMemEq(Module &M, Function *MemEqFn, IRBuilder<> &B,
     }
     if (!Acc) {
       Acc = Eq;
+      MidAcc = ChunkMid;
+      ExpMidAcc = ChunkExpMid;
     } else {
       Value *Combined = B.CreateAnd(Acc, Eq, "pf.mem.and");
       if (auto *AI = dyn_cast<Instruction>(Combined))
         AI->setMetadata("lyra.constant_blind_icmp", MarkerNode);
       Acc = Combined;
+      if (OutMidDigest && MidAcc && ChunkMid) {
+        auto *M = cast<Instruction>(B.CreateMul(
+            MidAcc, ConstantInt::get(I64, UINT64_C(0xbf58476d1ce4e5b9)),
+            "pf.mid.m"));
+        M->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        auto *X = cast<Instruction>(B.CreateXor(M, ChunkMid, "pf.mid.x"));
+        X->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        MidAcc = X;
+      }
+      ExpMidAcc = (ExpMidAcc * UINT64_C(0xbf58476d1ce4e5b9)) ^ ChunkExpMid;
     }
   }
+  if (OutMidDigest)
+    *OutMidDigest = MidAcc;
+  if (OutExpectMid)
+    *OutExpectMid = ExpMidAcc;
   return Acc;
 }
 
@@ -397,96 +424,115 @@ static Value *bindDarkValue(IRBuilder<> &B, Value *Orig, Value *HBar,
   return X;
 }
 
-static uint64_t evalMemEqDarkL0(ArrayRef<uint8_t> Bytes, uint64_t Seed,
-                                unsigned SiteId) {
-  lyra::PfCsprng Rng =
-      lyra::PfCsprng::derive("lyra.pf.memdark.v1", Seed, SiteId, 0);
-  uint64_t Acc = Rng.nextU64() | UINT64_C(1);
-  auto Mix = [](uint64_t A, uint64_t Chunk, uint64_t Mul) -> uint64_t {
-    uint64_t X = (A ^ Chunk) * Mul;
-    return X ^ (X >> 29);
-  };
-  const size_t N = Bytes.size();
-  size_t Off = 0;
-  auto ReadLE = [&](size_t K) -> uint64_t {
-    uint64_t V = 0;
-    for (size_t I = 0; I != K; ++I)
-      V |= static_cast<uint64_t>(Bytes[Off + I]) << (8 * I);
-    return V;
-  };
-  while (Off + 8 <= N) {
-    Acc = Mix(Acc, ReadLE(8), Rng.nextU64() | UINT64_C(1));
-    Off += 8;
+// Walks `zext/sext i1 %CondVal to iN` -> `icmp eq/ne %ext, 0/1/-1` wrappers
+// emitted by ARM64 Clang/rustc for `memcmp`/slice equality, pushing each
+// effective boolean user into `Work` with exact match polarity.
+static void enqueueBoolCastIcmpWrappers(
+    User *U, bool CurMatchIsTrue,
+    SmallVectorImpl<std::pair<Value *, bool>> &Work,
+    SmallPtrSetImpl<const Value *> &SeenCond) {
+  auto *Ext = dyn_cast<CastInst>(U);
+  if (!Ext || (!isa<ZExtInst>(Ext) && !isa<SExtInst>(Ext)))
+    return;
+  if (!Ext->getSrcTy()->isIntegerTy(1) || !Ext->getType()->isIntegerTy())
+    return;
+  const bool IsSExt = isa<SExtInst>(Ext);
+  for (User *EU : Ext->users()) {
+    auto *Outer = dyn_cast<ICmpInst>(EU);
+    if (!Outer)
+      continue;
+    ICmpInst::Predicate P = Outer->getPredicate();
+    if (P != ICmpInst::ICMP_EQ && P != ICmpInst::ICMP_NE)
+      continue;
+    const ConstantInt *CI = nullptr;
+    if (Outer->getOperand(0) == Ext)
+      CI = dyn_cast<ConstantInt>(Outer->getOperand(1));
+    else if (Outer->getOperand(1) == Ext)
+      CI = dyn_cast<ConstantInt>(Outer->getOperand(0));
+    if (!CI)
+      continue;
+    bool Flip = false;
+    if (CI->isZero()) {
+      Flip = (P == ICmpInst::ICMP_EQ);
+    } else if ((!IsSExt && CI->isOne()) || (IsSExt && CI->isMinusOne())) {
+      Flip = (P == ICmpInst::ICMP_NE);
+    } else {
+      continue;
+    }
+    if (SeenCond.size() < 12 && SeenCond.insert(Outer).second)
+      Work.push_back({Outer, Flip ? !CurMatchIsTrue : CurMatchIsTrue});
   }
-  if (Off + 4 <= N) {
-    Acc = Mix(Acc, ReadLE(4), Rng.nextU64() | UINT64_C(1));
-    Off += 4;
-  }
-  if (Off + 2 <= N) {
-    Acc = Mix(Acc, ReadLE(2), Rng.nextU64() | UINT64_C(1));
-    Off += 2;
-  }
-  if (Off < N) {
-    Acc = Mix(Acc, ReadLE(1), Rng.nextU64() | UINT64_C(1));
-  }
-  return Acc;
 }
 
-static Value *emitMemEqDarkL0(IRBuilder<> &B, Value *BufPtr, size_t Len,
-                              uint64_t Seed, unsigned SiteId,
-                              MDNode *MarkerNode) {
-  LLVMContext &C = B.getContext();
-  IntegerType *I8 = Type::getInt8Ty(C);
-  IntegerType *I16 = Type::getInt16Ty(C);
-  IntegerType *I32 = Type::getInt32Ty(C);
-  IntegerType *I64 = Type::getInt64Ty(C);
-  lyra::PfCsprng Rng =
-      lyra::PfCsprng::derive("lyra.pf.memdark.v1", Seed, SiteId, 0);
-  Instruction *Anchor = B.GetInsertPoint() == B.GetInsertBlock()->end()
-                            ? (B.GetInsertBlock()->empty()
-                                   ? nullptr
-                                   : &B.GetInsertBlock()->back())
-                            : B.GetInsertPoint()->getPrevNode();
-  Value *Acc = ConstantInt::get(I64, Rng.nextU64() | UINT64_C(1));
-  auto EmitChunk = [&](size_t Off, IntegerType *ChunkTy) {
-    Value *Ptr =
-        Off == 0 ? BufPtr
-                 : B.CreateInBoundsGEP(I8, BufPtr, ConstantInt::get(I64, Off),
-                                       "pf.mdk.gep");
-    Value *Raw = B.CreateAlignedLoad(ChunkTy, Ptr, Align(1), "pf.mdk.ld");
-    Value *Chunk64 = ChunkTy == I64 ? Raw : B.CreateZExt(Raw, I64, "pf.mdk.z");
-    uint64_t Mul = Rng.nextU64() | UINT64_C(1);
-    Value *X = B.CreateMul(B.CreateXor(Acc, Chunk64, "pf.mdk.x0"),
-                           ConstantInt::get(I64, Mul), "pf.mdk.m");
-    Acc = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29), "pf.mdk.s"),
-                      "pf.mdk.a");
-  };
-  size_t Off = 0;
-  while (Off + 8 <= Len) {
-    EmitChunk(Off, I64);
-    Off += 8;
+static bool isNonVmDarkBindableConst(const Instruction &I, unsigned OpIdx,
+                                     const ConstantInt *CI) {
+  if (!CI)
+    return false;
+  unsigned W = CI->getBitWidth();
+  if (W < 8 || W > 64)
+    return false;
+  uint64_t U = CI->getZExtValue();
+  int64_t S = CI->getSExtValue();
+  if (U <= 15u || (S >= -16 && S <= 15))
+    return false;
+  if (isa<PHINode>(&I) || isa<SwitchInst>(&I) || isa<AllocaInst>(&I) ||
+      isa<GetElementPtrInst>(&I) || isa<IntrinsicInst>(&I) ||
+      isa<ICmpInst>(&I))
+    return false;
+  if (const auto *CB = dyn_cast<CallBase>(&I)) {
+    if (CB->isInlineAsm() || OpIdx >= CB->arg_size() ||
+        CB->paramHasAttr(OpIdx, Attribute::ImmArg))
+      return false;
   }
-  if (Off + 4 <= Len) {
-    EmitChunk(Off, I32);
-    Off += 4;
+  if (const auto *BO = dyn_cast<BinaryOperator>(&I)) {
+    unsigned Opc = BO->getOpcode();
+    if (OpIdx == 1 && (Opc == Instruction::Shl || Opc == Instruction::LShr ||
+                       Opc == Instruction::AShr))
+      return false;
   }
-  if (Off + 2 <= Len) {
-    EmitChunk(Off, I16);
-    Off += 2;
+  if (hasSkipMetadata(I) && !I.getName().starts_with("pf.dk.bind"))
+    return false;
+  return true;
+}
+
+static bool readCffStateMD(const Instruction &I, const char *Key,
+                           uint32_t &OutId) {
+  MDNode *MD = I.getMetadata(Key);
+  if (!MD || MD->getNumOperands() != 1)
+    return false;
+  if (auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(0))) {
+    if (auto *CI = dyn_cast<ConstantInt>(CM->getValue())) {
+      OutId = static_cast<uint32_t>(CI->getZExtValue());
+      return true;
+    }
   }
-  if (Off < Len) {
-    EmitChunk(Off, I8);
+  return false;
+}
+
+static BasicBlock *findUniqueCffStateBlock(Function &F, uint32_t TargetId) {
+  BasicBlock *Found = nullptr;
+  for (BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      uint32_t Id = 0;
+      if (readCffStateMD(I, "lyra.cff.state", Id) && Id == TargetId) {
+        if (Found && Found != &BB)
+          return nullptr;
+        Found = &BB;
+      }
+    }
   }
-  Instruction *Start = Anchor ? Anchor->getNextNode()
-                              : (B.GetInsertBlock()->empty()
-                                     ? nullptr
-                                     : &B.GetInsertBlock()->front());
-  for (Instruction *Cur = Start; Cur; Cur = Cur->getNextNode()) {
-    Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    if (Cur == Acc)
-      break;
+  return Found;
+}
+
+static bool hasBindableConstInBlock(const BasicBlock &BB) {
+  for (const Instruction &I : BB) {
+    for (unsigned K = 0, E = I.getNumOperands(); K != E; ++K) {
+      if (isNonVmDarkBindableConst(I, K,
+                                   dyn_cast<ConstantInt>(I.getOperand(K))))
+        return true;
+    }
   }
-  return Acc;
+  return false;
 }
 
 static bool hasNonVmDarkConsumers(
@@ -494,15 +540,16 @@ static bool hasNonVmDarkConsumers(
     const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks) {
   if (!CondRoot)
     return false;
-  SmallVector<std::pair<Value *, bool>, 8> Work;
-  SmallPtrSet<const Value *, 8> SeenCond;
+  SmallVector<std::pair<Value *, bool>, 12> Work;
+  SmallPtrSet<const Value *, 12> SeenCond;
   Work.push_back({CondRoot, MatchIsTrue});
   SeenCond.insert(CondRoot);
   while (!Work.empty()) {
     auto [CondVal, CurMatchIsTrue] = Work.pop_back_val();
     for (User *U : CondVal->users()) {
+      enqueueBoolCastIcmpWrappers(U, CurMatchIsTrue, Work, SeenCond);
       if (auto *BO = dyn_cast<BinaryOperator>(U)) {
-        if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 8) {
+        if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 12) {
           unsigned Opc = BO->getOpcode();
           if ((Opc == Instruction::And || Opc == Instruction::Or) &&
               BO->hasMetadata("lyra.opaque_synthetic") &&
@@ -546,6 +593,8 @@ static bool hasNonVmDarkConsumers(
           continue;
         if (HasWinEH && !WinEntryBlocks.contains(MatchBB))
           continue;
+        if (hasBindableConstInBlock(*MatchBB))
+          return true;
         BasicBlock *CurBB = MatchBB;
         SmallPtrSet<BasicBlock *, 8> Visited;
         Visited.insert(BrBB);
@@ -568,6 +617,8 @@ static bool hasNonVmDarkConsumers(
           if (NextBB->getUniquePredecessor() == CurBB) {
             if (HasWinEH && !WinEntryBlocks.contains(NextBB))
               break;
+            if (hasBindableConstInBlock(*NextBB))
+              return true;
             Visited.insert(NextBB);
             CurBB = NextBB;
             continue;
@@ -589,26 +640,27 @@ static bool hasNonVmDarkConsumers(
 }
 
 static bool attachNonVmDarkConsumerCoupling(
-    Value *CondRoot, Value *L0, uint64_t ExpectL0, bool MatchIsTrue,
+    Value *CondRoot, Value *MidDigest, uint64_t ExpectMid, bool MatchIsTrue,
     uint64_t Seed, unsigned SiteId, bool HasWinEH,
     const SmallPtrSetImpl<BasicBlock *> &WinEntryBlocks, MDNode *MarkerNode) {
-  if (!CondRoot || !L0)
+  if (!CondRoot || !MidDigest)
     return false;
   lyra::PfCsprng DkRng =
       lyra::PfCsprng::derive("lyra.pf.dark.v1", Seed, SiteId, 0);
   uint64_t DarkSalt = DkRng.nextU64() | UINT64_C(1);
-  uint64_t ExpectHash = evalPfDarkKey64(ExpectL0, DarkSalt);
+  uint64_t ExpectHash = evalPfDarkKey64(ExpectMid, DarkSalt);
   bool Coupled = false;
-  SmallVector<std::pair<Value *, bool>, 8> Work;
-  SmallPtrSet<const Value *, 8> SeenCond;
+  SmallVector<std::pair<Value *, bool>, 12> Work;
+  SmallPtrSet<const Value *, 12> SeenCond;
   Work.push_back({CondRoot, MatchIsTrue});
   SeenCond.insert(CondRoot);
   while (!Work.empty()) {
     auto [CondVal, CurMatchIsTrue] = Work.pop_back_val();
     SmallVector<User *, 4> Users(CondVal->users());
     for (User *U : Users) {
+      enqueueBoolCastIcmpWrappers(U, CurMatchIsTrue, Work, SeenCond);
       if (auto *BO = dyn_cast<BinaryOperator>(U)) {
-        if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 8) {
+        if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 12) {
           unsigned Opc = BO->getOpcode();
           if ((Opc == Instruction::And || Opc == Instruction::Or) &&
               BO->hasMetadata("lyra.opaque_synthetic") &&
@@ -642,12 +694,63 @@ static bool attachNonVmDarkConsumerCoupling(
           continue;
         unsigned MatchOp = CurMatchIsTrue ? 1 : 2;
         IRBuilder<> DB(Sel);
-        Value *HBar = emitPfDarkHash64(DB, L0, DarkSalt, MarkerNode);
+        Value *HBar = emitPfDarkHash64(DB, MidDigest, DarkSalt, MarkerNode);
         Value *CachedDelta = nullptr;
         Sel->setOperand(MatchOp,
                         bindDarkValue(DB, Sel->getOperand(MatchOp), HBar,
                                       ExpectHash, CachedDelta, MarkerNode));
         Coupled = true;
+
+        // If `Sel` is a CFF state selector whose match arm enters a
+        // unique-predecessor flattened block (`!lyra.cff.unique_{true,false}`),
+        // spill `HBar` to a per-site entry stack slot and OTP-encrypt all
+        // non-trivial payload constants inside that target CaseBB.
+        uint32_t TargetStateId = 0;
+        const char *UniqueKey =
+            CurMatchIsTrue ? "lyra.cff.unique_true" : "lyra.cff.unique_false";
+        if (readCffStateMD(*Sel, UniqueKey, TargetStateId)) {
+          Function *F = SelBB->getParent();
+          if (BasicBlock *CaseBB = findUniqueCffStateBlock(*F, TargetStateId)) {
+            if (CaseBB != SelBB &&
+                (!HasWinEH || WinEntryBlocks.contains(CaseBB))) {
+              SmallVector<std::pair<Instruction *, unsigned>, 16> Targets;
+              for (Instruction &CIInst : *CaseBB) {
+                for (unsigned K = 0, E = CIInst.getNumOperands(); K != E; ++K) {
+                  if (Targets.size() >= 16)
+                    break;
+                  if (isNonVmDarkBindableConst(
+                          CIInst, K,
+                          dyn_cast<ConstantInt>(CIInst.getOperand(K))))
+                    Targets.push_back({&CIInst, K});
+                }
+              }
+              if (!Targets.empty()) {
+                IntegerType *I64 = Type::getInt64Ty(F->getContext());
+                IRBuilder<> EB(&F->getEntryBlock(),
+                               F->getEntryBlock().getFirstInsertionPt());
+                AllocaInst *DkSlot =
+                    EB.CreateAlloca(I64, nullptr, "pf.cff.dk");
+                DkSlot->setAlignment(Align(8));
+                DkSlot->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+                auto *InitSt = EB.CreateStore(ConstantInt::get(I64, 0), DkSlot);
+                InitSt->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+                auto *SpillSt = DB.CreateStore(HBar, DkSlot);
+                SpillSt->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+                IRBuilder<> CB(CaseBB, CaseBB->getFirstInsertionPt());
+                auto *CaseH = CB.CreateLoad(I64, DkSlot, "pf.cff.dk.ld");
+                CaseH->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+                Value *CaseDelta = nullptr;
+                for (auto &[TargetI, OpIdx] : Targets) {
+                  IRBuilder<> TB(TargetI);
+                  TargetI->setOperand(
+                      OpIdx,
+                      bindDarkValue(TB, TargetI->getOperand(OpIdx), CaseH,
+                                    ExpectHash, CaseDelta, MarkerNode));
+                }
+              }
+            }
+          }
+        }
         continue;
       }
       if (auto *Br = dyn_cast<CondBrInst>(U)) {
@@ -656,11 +759,57 @@ static bool attachNonVmDarkConsumerCoupling(
         BasicBlock *BrBB = Br->getParent();
         BasicBlock *MatchBB =
             CurMatchIsTrue ? Br->getSuccessor(0) : Br->getSuccessor(1);
-        if (!MatchBB || MatchBB == BrBB || MatchBB->isEHPad() ||
-            MatchBB->getUniquePredecessor() != BrBB)
+        BasicBlock *OtherBB =
+            CurMatchIsTrue ? Br->getSuccessor(1) : Br->getSuccessor(0);
+        if (!MatchBB || MatchBB == BrBB || MatchBB == OtherBB ||
+            MatchBB->isEHPad() || MatchBB->getUniquePredecessor() != BrBB)
           continue;
         if (HasWinEH && !WinEntryBlocks.contains(MatchBB))
           continue;
+
+        // First bind non-trivial payload constants strictly dominated by
+        // MatchBB (single-predecessor match region) using one shared `HBar`
+        // placed at the start of MatchBB (zero cost on the reject path).
+        Function *F = BrBB->getParent();
+        DominatorTree DomTree(*F);
+        SmallVector<std::pair<Instruction *, unsigned>, 16> DomConsts;
+        for (BasicBlock &DomBB : *F) {
+          if (!DomTree.dominates(MatchBB, &DomBB))
+            continue;
+          if (HasWinEH && !WinEntryBlocks.contains(&DomBB))
+            continue;
+          for (Instruction &DomI : DomBB) {
+            if (isa<ReturnInst>(&DomI))
+              continue; // Handled below alongside dynamic return values.
+            for (unsigned K = 0, E = DomI.getNumOperands(); K != E; ++K) {
+              if (DomConsts.size() >= 16)
+                break;
+              if (isNonVmDarkBindableConst(
+                      DomI, K, dyn_cast<ConstantInt>(DomI.getOperand(K))))
+                DomConsts.push_back({&DomI, K});
+            }
+          }
+        }
+        Value *MatchHBar = nullptr;
+        Value *MatchDelta = nullptr;
+        auto getMatchHBar = [&]() -> Value * {
+          if (!MatchHBar) {
+            IRBuilder<> MB(MatchBB, MatchBB->getFirstInsertionPt());
+            MatchHBar = emitPfDarkHash64(MB, MidDigest, DarkSalt, MarkerNode);
+          }
+          return MatchHBar;
+        };
+        if (!DomConsts.empty()) {
+          Value *HBar = getMatchHBar();
+          for (auto &[DomI, OpIdx] : DomConsts) {
+            IRBuilder<> TB(DomI);
+            DomI->setOperand(
+                OpIdx, bindDarkValue(TB, DomI->getOperand(OpIdx), HBar,
+                                     ExpectHash, MatchDelta, MarkerNode));
+          }
+          Coupled = true;
+        }
+
         // Walk up to 4 single-predecessor fallthrough blocks strictly dominated
         // by MatchBB so we find either a direct `ret` or a join block's integer
         // PHIs (zero overhead on the un-matched reject path!).
@@ -674,11 +823,10 @@ static bool attachNonVmDarkConsumerCoupling(
             Value *RV = RI->getReturnValue();
             auto *ITy = RV ? dyn_cast<IntegerType>(RV->getType()) : nullptr;
             if (ITy && ITy->getBitWidth() >= 8 && ITy->getBitWidth() <= 64) {
+              Value *HBar = getMatchHBar();
               IRBuilder<> DB(RI);
-              Value *HBar = emitPfDarkHash64(DB, L0, DarkSalt, MarkerNode);
-              Value *CachedDelta = nullptr;
               RI->setOperand(0, bindDarkValue(DB, RV, HBar, ExpectHash,
-                                              CachedDelta, MarkerNode));
+                                              MatchDelta, MarkerNode));
               Coupled = true;
             }
             break;
@@ -709,13 +857,12 @@ static bool attachNonVmDarkConsumerCoupling(
             }
           }
           if (!PhiEdges.empty()) {
+            Value *HBar = getMatchHBar();
             IRBuilder<> DB(UB);
-            Value *HBar = emitPfDarkHash64(DB, L0, DarkSalt, MarkerNode);
-            Value *CachedDelta = nullptr;
             for (auto &[PN, K] : PhiEdges) {
               PN->setIncomingValue(
                   K, bindDarkValue(DB, PN->getIncomingValue(K), HBar,
-                                   ExpectHash, CachedDelta, MarkerNode));
+                                   ExpectHash, MatchDelta, MarkerNode));
             }
             Coupled = true;
           }
@@ -753,8 +900,10 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
   IntegerType *I64 = Type::getInt64Ty(C);
   uint64_t Mask = Width == 64 ? ~UINT64_C(0) : UINT64_C(0xffffffff);
   uint64_t P0 = 0;
+  uint64_t ExpectMid = 0;
   SmallVector<uint64_t, 48> Table;
-  lyra::pfBuildParams(PfFn, TargetConst & Mask, Seed, P0, Table);
+  lyra::pfBuildParams(PfFn, TargetConst & Mask, Seed, P0, Table,
+                      OutExpectL0 ? &ExpectMid : nullptr);
 
   GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
       M, F.getName() + ".lyra.pf.cb." + std::to_string(SiteId), Table);
@@ -783,13 +932,14 @@ static Value *emitScalarPfCheck(IRBuilder<> &B, Module &M, Function &F,
   Value *Var64 =
       Width == 64 ? VarFrz : B.CreateZExt(VarFrz, I64, "pf.var.zext");
   Value *L0 = B.CreateXor(Var64, P0Val, "pf.l0");
-  if (OutL0)
-    *OutL0 = L0;
-  if (OutExpectL0)
-    *OutExpectL0 = (TargetConst & Mask) ^ P0;
+  Value *MidDigest = nullptr;
   Value *Eq = lyra::pfCallAndDecodeToken(B, PfFn, {L0, ParamGV}, L0,
                                          Key ^ P0, /*CanBarrier=*/true,
-                                         "pf.eq");
+                                         "pf.eq", OutL0 ? &MidDigest : nullptr);
+  if (OutL0)
+    *OutL0 = MidDigest;
+  if (OutExpectL0)
+    *OutExpectL0 = ExpectMid;
 
   // Mark every inserted instruction so plain constant-blinding skips them.
   Instruction *Start = Anchor ? Anchor->getNextNode()
@@ -936,7 +1086,9 @@ static void rewriteMultiWordOrTree(
     }
   }
   SmallVector<uint64_t, 48> Table;
-  lyra::pfBuildMemEqParams(MemEqFn, TargetBytes.data(), TargetBytes.size(), Seed, Table);
+  uint64_t ExpectMid = 0;
+  lyra::pfBuildMemEqParams(MemEqFn, TargetBytes.data(), TargetBytes.size(),
+                           Seed, Table, &ExpectMid);
   GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(M, ParamName, Table);
 
   Instruction *Prev = OS.Cmp->getPrevNode();
@@ -958,26 +1110,25 @@ static void rewriteMultiWordOrTree(
                                              B.getInt32(SlotIdx++), "pf.mw.p"));
     }
   }
+  bool MatchIsTrue = OS.Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+  bool WantDark =
+      FuncDarkSites < 4 &&
+      hasNonVmDarkConsumers(OS.Cmp, MatchIsTrue, HasWinEH, WinEntryBlocks);
+  Value *MidDigest = nullptr;
   Value *CallEq = lyra::pfCallAndDecodeToken(
       B, MemEqFn,
       {WordsAlloca, ConstantInt::get(I64, OS.TotalWords * 8), ParamGV},
       WordsAlloca, Seed ^ UINT64_C(0x4d574f5254524545), /*CanBarrier=*/true,
-      "pf.mw.eq");
+      "pf.mw.eq", WantDark ? &MidDigest : nullptr);
   for (Instruction *Cur = OS.Cmp->getPrevNode(); Cur && Cur != Prev;
        Cur = Cur->getPrevNode()) {
     Cur->setMetadata("lyra.constant_blind_icmp", MarkerNode);
   }
-  bool MatchIsTrue = OS.Cmp->getPredicate() == ICmpInst::ICMP_EQ;
-  if (FuncDarkSites < 4 && M.getDataLayout().isLittleEndian() &&
-      hasNonVmDarkConsumers(OS.Cmp, MatchIsTrue, HasWinEH, WinEntryBlocks)) {
-    Value *DarkL0 = emitMemEqDarkL0(B, WordsAlloca, TargetBytes.size(), Seed,
-                                    SiteId, MarkerNode);
-    uint64_t ExpectL0 = evalMemEqDarkL0(TargetBytes, Seed, SiteId);
-    if (attachNonVmDarkConsumerCoupling(OS.Cmp, DarkL0, ExpectL0, MatchIsTrue,
-                                        Seed, SiteId, HasWinEH, WinEntryBlocks,
-                                        MarkerNode)) {
-      ++FuncDarkSites;
-    }
+  if (WantDark && MidDigest &&
+      attachNonVmDarkConsumerCoupling(OS.Cmp, MidDigest, ExpectMid, MatchIsTrue,
+                                      Seed, SiteId, HasWinEH, WinEntryBlocks,
+                                      MarkerNode)) {
+    ++FuncDarkSites;
   }
   Value *Res = CallEq;
   if (OS.Cmp->getPredicate() == ICmpInst::ICMP_NE) {
@@ -3098,28 +3249,40 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     uint64_t BeforeInsts = F.getInstructionCount();
     unsigned FuncSites = 0;
     unsigned FuncDarkSites = 0;
-    const bool LittleEndian = M.getDataLayout().isLittleEndian();
     for (const MemEqSite &S : Sites) {
       IRBuilder<> B(S.Call);
+      bool WantDark = false;
+      if (FuncDarkSites < 4) {
+        if (S.DirectBoolCall) {
+          WantDark = hasNonVmDarkConsumers(S.Call, !S.InvertResult, HasWinEH,
+                                           WinEntryBlocks);
+        } else {
+          for (ICmpInst *Cmp : S.Users) {
+            if (hasNonVmDarkConsumers(Cmp,
+                                      Cmp->getPredicate() == ICmpInst::ICMP_EQ,
+                                      HasWinEH, WinEntryBlocks)) {
+              WantDark = true;
+              break;
+            }
+          }
+        }
+      }
+      Value *MidDigest = nullptr;
+      uint64_t ExpectMid = 0;
       Value *Eq = emitChainedMemEq(
           M, MemEqFn, B, S.VarBuf, S.Bytes, Seed,
           (F.getName() + ".lyra.pf.mem." + std::to_string(ModuleSites)).str(),
-          MarkerNode);
+          MarkerNode, WantDark ? &MidDigest : nullptr,
+          WantDark ? &ExpectMid : nullptr);
 
       if (S.DirectBoolCall) {
         bool MatchIsTrue = !S.InvertResult;
-        if (FuncDarkSites < 4 && LittleEndian &&
-            hasNonVmDarkConsumers(S.Call, MatchIsTrue, HasWinEH,
-                                  WinEntryBlocks)) {
-          Value *DarkL0 = emitMemEqDarkL0(B, S.VarBuf, S.Bytes.size(), Seed,
-                                          ModuleSites, MarkerNode);
-          uint64_t ExpectL0 = evalMemEqDarkL0(S.Bytes, Seed, ModuleSites);
-          if (attachNonVmDarkConsumerCoupling(S.Call, DarkL0, ExpectL0,
-                                              MatchIsTrue, Seed, ModuleSites,
-                                              HasWinEH, WinEntryBlocks,
-                                              MarkerNode)) {
-            ++FuncDarkSites;
-          }
+        if (WantDark && MidDigest &&
+            attachNonVmDarkConsumerCoupling(S.Call, MidDigest, ExpectMid,
+                                            MatchIsTrue, Seed, ModuleSites,
+                                            HasWinEH, WinEntryBlocks,
+                                            MarkerNode)) {
+          ++FuncDarkSites;
         }
         Value *Rep = Eq;
         if (S.InvertResult) {
@@ -3130,29 +3293,11 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         }
         S.Call->replaceAllUsesWith(Rep);
       } else {
-        Value *DarkL0 = nullptr;
-        uint64_t ExpectL0 = 0;
-        if (FuncDarkSites < 4 && LittleEndian) {
-          bool AnyConsumer = false;
-          for (ICmpInst *Cmp : S.Users) {
-            if (hasNonVmDarkConsumers(Cmp,
-                                      Cmp->getPredicate() == ICmpInst::ICMP_EQ,
-                                      HasWinEH, WinEntryBlocks)) {
-              AnyConsumer = true;
-              break;
-            }
-          }
-          if (AnyConsumer) {
-            DarkL0 = emitMemEqDarkL0(B, S.VarBuf, S.Bytes.size(), Seed,
-                                     ModuleSites, MarkerNode);
-            ExpectL0 = evalMemEqDarkL0(S.Bytes, Seed, ModuleSites);
-          }
-        }
         bool SiteCoupled = false;
         for (ICmpInst *Cmp : S.Users) {
-          if (DarkL0 &&
+          if (WantDark && MidDigest &&
               attachNonVmDarkConsumerCoupling(
-                  Cmp, DarkL0, ExpectL0,
+                  Cmp, MidDigest, ExpectMid,
                   Cmp->getPredicate() == ICmpInst::ICMP_EQ, Seed, ModuleSites,
                   HasWinEH, WinEntryBlocks, MarkerNode)) {
             SiteCoupled = true;
@@ -3197,23 +3342,23 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     }
     for (const ConstByteTreeSite &BTS : ConstByteTreeSites) {
       IRBuilder<> B(BTS.Root);
+      bool MatchIsTrue = !BTS.Inverted;
+      bool WantDark = FuncDarkSites < 4 &&
+                      hasNonVmDarkConsumers(BTS.Root, MatchIsTrue, HasWinEH,
+                                            WinEntryBlocks);
+      Value *MidDigest = nullptr;
+      uint64_t ExpectMid = 0;
       Value *Eq = emitChainedMemEq(
           M, MemEqFn, B, BTS.BasePtr, BTS.Bytes, Seed,
           (F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites)).str(),
-          MarkerNode);
-      bool MatchIsTrue = !BTS.Inverted;
-      if (FuncDarkSites < 4 && LittleEndian &&
-          hasNonVmDarkConsumers(BTS.Root, MatchIsTrue, HasWinEH,
-                                WinEntryBlocks)) {
-        Value *DarkL0 = emitMemEqDarkL0(B, BTS.BasePtr, BTS.Bytes.size(), Seed,
-                                        ModuleSites, MarkerNode);
-        uint64_t ExpectL0 = evalMemEqDarkL0(BTS.Bytes, Seed, ModuleSites);
-        if (attachNonVmDarkConsumerCoupling(BTS.Root, DarkL0, ExpectL0,
-                                            MatchIsTrue, Seed, ModuleSites,
-                                            HasWinEH, WinEntryBlocks,
-                                            MarkerNode)) {
-          ++FuncDarkSites;
-        }
+          MarkerNode, WantDark ? &MidDigest : nullptr,
+          WantDark ? &ExpectMid : nullptr);
+      if (WantDark && MidDigest &&
+          attachNonVmDarkConsumerCoupling(BTS.Root, MidDigest, ExpectMid,
+                                          MatchIsTrue, Seed, ModuleSites,
+                                          HasWinEH, WinEntryBlocks,
+                                          MarkerNode)) {
+        ++FuncDarkSites;
       }
 
       Value *Rep = Eq;
@@ -3722,6 +3867,22 @@ extern "C" int32_t lyra_constant_blind_icmp_module(LLVMModuleRef ModuleRef,
     Stats->dyn_eq_sites_transformed += FuncDynEqSites;
     Stats->instructions_added +=
         AfterInsts > BeforeInsts ? AfterInsts - BeforeInsts : 0;
+  }
+
+  // Strip temporary CFF unique-successor annotations after stage-16 coupling.
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (I.hasMetadata("lyra.cff.state"))
+          I.setMetadata("lyra.cff.state", nullptr);
+        if (I.hasMetadata("lyra.cff.unique_true"))
+          I.setMetadata("lyra.cff.unique_true", nullptr);
+        if (I.hasMetadata("lyra.cff.unique_false"))
+          I.setMetadata("lyra.cff.unique_false", nullptr);
+      }
+    }
   }
 
   return 0;
