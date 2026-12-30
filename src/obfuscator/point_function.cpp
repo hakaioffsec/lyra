@@ -387,19 +387,28 @@ static Value *emitPfDarkHash64(IRBuilder<> &B, Value *L0, uint64_t Salt,
 }
 
 static Value *bindDarkValue(IRBuilder<> &B, Value *Orig, Value *HBar,
-                            uint64_t ExpectHash, Value *&CachedDelta,
+                            uint64_t ExpectHash, lyra::PfCsprng &Rng,
                             MDNode *MarkerNode) {
   auto *ITy = cast<IntegerType>(Orig->getType());
+  IntegerType *I64 = B.getInt64Ty();
   unsigned W = ITy->getBitWidth();
+  // Derive an independent per-use odd multiplier so consecutive XOR/ADD dark
+  // bindings (e.g. a constant operand inside MatchBB followed by a dynamic
+  // return/PHI binding) can never cancel HBar or ExpectHash under llc -O2.
+  uint64_t UseMul = Rng.nextU64() | (UINT64_C(1) << 62) | UINT64_C(1);
+  uint64_t ExpectUse = ExpectHash * UseMul;
+  auto *HUse = cast<Instruction>(
+      B.CreateMul(HBar, ConstantInt::get(I64, UseMul), "pf.dk.um"));
+  HUse->setMetadata("lyra.constant_blind_icmp", MarkerNode);
   if (const auto *CI = dyn_cast<ConstantInt>(Orig)) {
-    // One-time-pad fold: `trunc(HBar) ^ (trunc(ExpectHash) ^ C)` eliminates
-    // literal secret payloads (e.g. `0x7f4ca913`) from static IR, `.text`, and
-    // VM bytecode while evaluating to `C` iff `HBar == ExpectHash`.
+    // One-time-pad fold: `trunc(HBar * UseMul) ^ (trunc(ExpectHash * UseMul) ^ C)`
+    // eliminates literal secret payloads from static IR, `.text`, and VM
+    // bytecode while evaluating to `C` iff `HBar == ExpectHash`.
     uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
-    uint64_t Folded = (ExpectHash ^ CI->getZExtValue()) & Mask;
-    Value *HVal = HBar;
+    uint64_t Folded = (ExpectUse ^ CI->getZExtValue()) & Mask;
+    Value *HVal = HUse;
     if (W < 64) {
-      auto *Tr = cast<Instruction>(B.CreateTrunc(HBar, ITy, "pf.dk.tr"));
+      auto *Tr = cast<Instruction>(B.CreateTrunc(HUse, ITy, "pf.dk.tr"));
       Tr->setMetadata("lyra.constant_blind_icmp", MarkerNode);
       HVal = Tr;
     }
@@ -408,20 +417,16 @@ static Value *bindDarkValue(IRBuilder<> &B, Value *Orig, Value *HBar,
     X->setMetadata("lyra.constant_blind_icmp", MarkerNode);
     return X;
   }
-  if (!CachedDelta) {
-    auto *D = cast<Instruction>(
-        B.CreateXor(HBar, ConstantInt::get(B.getInt64Ty(), ExpectHash),
-                    "pf.dk.delta"));
-    D->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    CachedDelta = D;
-  }
-  Value *D = CachedDelta;
+  auto *D = cast<Instruction>(
+      B.CreateSub(HUse, ConstantInt::get(I64, ExpectUse), "pf.dk.delta"));
+  D->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+  Value *DW = D;
   if (W < 64) {
-    auto *Tr = cast<Instruction>(B.CreateTrunc(CachedDelta, ITy, "pf.dk.tr"));
+    auto *Tr = cast<Instruction>(B.CreateTrunc(D, ITy, "pf.dk.tr"));
     Tr->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    D = Tr;
+    DW = Tr;
   }
-  auto *X = cast<Instruction>(B.CreateXor(Orig, D, "pf.dk.bind"));
+  auto *X = cast<Instruction>(B.CreateAdd(Orig, DW, "pf.dk.bind"));
   X->setMetadata("lyra.constant_blind_icmp", MarkerNode);
   return X;
 }
@@ -697,10 +702,9 @@ static bool attachNonVmDarkConsumerCoupling(
         unsigned MatchOp = CurMatchIsTrue ? 1 : 2;
         IRBuilder<> DB(Sel);
         Value *HBar = emitPfDarkHash64(DB, MidDigest, DarkSalt, MarkerNode);
-        Value *CachedDelta = nullptr;
         Sel->setOperand(MatchOp,
                         bindDarkValue(DB, Sel->getOperand(MatchOp), HBar,
-                                      ExpectHash, CachedDelta, MarkerNode));
+                                      ExpectHash, DkRng, MarkerNode));
         Coupled = true;
 
         // If `Sel` is a CFF state selector whose match arm enters a
@@ -741,13 +745,12 @@ static bool attachNonVmDarkConsumerCoupling(
                 IRBuilder<> CB(CaseBB, CaseBB->getFirstInsertionPt());
                 auto *CaseH = CB.CreateLoad(I64, DkSlot, "pf.cff.dk.ld");
                 CaseH->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-                Value *CaseDelta = nullptr;
                 for (auto &[TargetI, OpIdx] : Targets) {
                   IRBuilder<> TB(TargetI);
                   TargetI->setOperand(
                       OpIdx,
                       bindDarkValue(TB, TargetI->getOperand(OpIdx), CaseH,
-                                    ExpectHash, CaseDelta, MarkerNode));
+                                    ExpectHash, DkRng, MarkerNode));
                 }
               }
             }
@@ -793,7 +796,6 @@ static bool attachNonVmDarkConsumerCoupling(
           }
         }
         Value *MatchHBar = nullptr;
-        Value *MatchDelta = nullptr;
         auto getMatchHBar = [&]() -> Value * {
           if (!MatchHBar) {
             IRBuilder<> MB(MatchBB, MatchBB->getFirstInsertionPt());
@@ -807,7 +809,7 @@ static bool attachNonVmDarkConsumerCoupling(
             IRBuilder<> TB(DomI);
             DomI->setOperand(
                 OpIdx, bindDarkValue(TB, DomI->getOperand(OpIdx), HBar,
-                                     ExpectHash, MatchDelta, MarkerNode));
+                                     ExpectHash, DkRng, MarkerNode));
           }
           Coupled = true;
         }
@@ -828,7 +830,7 @@ static bool attachNonVmDarkConsumerCoupling(
               Value *HBar = getMatchHBar();
               IRBuilder<> DB(RI);
               RI->setOperand(0, bindDarkValue(DB, RV, HBar, ExpectHash,
-                                              MatchDelta, MarkerNode));
+                                              DkRng, MarkerNode));
               Coupled = true;
             }
             break;
@@ -864,7 +866,7 @@ static bool attachNonVmDarkConsumerCoupling(
             for (auto &[PN, K] : PhiEdges) {
               PN->setIncomingValue(
                   K, bindDarkValue(DB, PN->getIncomingValue(K), HBar,
-                                   ExpectHash, MatchDelta, MarkerNode));
+                                   ExpectHash, DkRng, MarkerNode));
             }
             Coupled = true;
           }

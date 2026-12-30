@@ -5858,8 +5858,9 @@ entry:
             hot_fn_ir.contains("pf.i128.dm0")
                 && hot_fn_ir.contains("pf.i128.dm1")
                 && hot_fn_ir.contains("pf.i128.mid")
+                && hot_fn_ir.contains("pf.dk.um")
                 && hot_fn_ir.contains("pf.dk.bind"),
-            "hot_auth must emit Davies-Meyer hash + midpoint dark OTP binding:\n{hot_fn_ir}"
+            "hot_auth must emit Davies-Meyer hash + non-cancelling midpoint dark OTP binding:\n{hot_fn_ir}"
         );
         for leaked in [
             "44152497669518484228620654252064066628",
