@@ -22778,6 +22778,22 @@ static int32_t lyra_virtualize_function_impl(
             (extractPfConjuncts(BI->getCondition(), true, Conj) ||
              extractPfConjuncts(BI->getCondition(), false, Conj)))
           return true;
+      } else if (const auto *SI = dyn_cast<SwitchInst>(BB.getTerminator())) {
+        if (!SI->getMetadata("lyra.pf.hot_block")) {
+          const Value *Cond = SI->getCondition();
+          if (!isa<Constant>(Cond) && !isa<UndefValue>(Cond)) {
+            if (const auto *ITy = dyn_cast<IntegerType>(Cond->getType())) {
+              unsigned W = ITy->getBitWidth();
+              if (W == 32 || W == 64) {
+                for (auto Case : SI->cases()) {
+                  if (lyra::pfEligibleConstant(
+                          W, Case.getCaseValue()->getZExtValue()))
+                    return true;
+                }
+              }
+            }
+          }
+        }
       }
       for (const Instruction &I : BB) {
         if (const auto *Sel = dyn_cast<SelectInst>(&I)) {
@@ -22837,6 +22853,115 @@ static int32_t lyra_virtualize_function_impl(
          WorkF.hasFnAttribute("lyra.hot_loop_callee")))
       return 0;
 
+    constexpr unsigned kMaxGates = 24;
+
+    // Split critical match edges (CondBrInst or SwitchInst jumping directly
+    // into a multi-predecessor merge block that carries bindable PHI payload
+    // constants) into dedicated landing blocks so every match edge gets a
+    // single-predecessor MatchBB while preserving shared-engine member tags.
+    {
+      DominatorTree InitDT(WorkF);
+      LoopInfo InitLI(InitDT);
+      auto hasBindablePhiConstFrom = [&](BasicBlock *Dest,
+                                         BasicBlock *Pred) -> bool {
+        for (PHINode &PN : Dest->phis()) {
+          for (unsigned K = 0, E = PN.getNumIncomingValues(); K != E; ++K) {
+            if (PN.getIncomingBlock(K) == Pred &&
+                isBindableVmPayloadConst(
+                    dyn_cast<ConstantInt>(PN.getIncomingValue(K))))
+              return true;
+          }
+        }
+        return false;
+      };
+      auto splitEdgeToLanding = [&](BasicBlock *Src, BasicBlock *Dest,
+                                    MDNode *MemberMD) -> BasicBlock * {
+        BasicBlock *Landing = BasicBlock::Create(WorkF.getContext(),
+                                                 "vm.otp.edge", &WorkF, Dest);
+        UncondBrInst *LBr = UncondBrInst::Create(Dest, Landing);
+        if (MemberMD)
+          LBr->setMetadata("lyra.vm.member", MemberMD);
+        for (PHINode &PN : Dest->phis()) {
+          for (unsigned K = 0, E = PN.getNumIncomingValues(); K != E; ++K) {
+            if (PN.getIncomingBlock(K) == Src) {
+              PN.setIncomingBlock(K, Landing);
+              break;
+            }
+          }
+        }
+        return Landing;
+      };
+
+      SmallVector<BasicBlock *, 64> OrigBBs;
+      for (BasicBlock &BB : WorkF)
+        OrigBBs.push_back(&BB);
+      unsigned SplitCount = 0;
+      for (BasicBlock *BB : OrigBBs) {
+        if (SplitCount >= kMaxGates)
+          break;
+        if (InitLI.getLoopFor(BB) != nullptr)
+          continue;
+        Instruction *Term = BB->getTerminator();
+        if (!Term || Term->getMetadata("lyra.pf.hot_block"))
+          continue;
+        MDNode *MemberMD = Term->getMetadata("lyra.vm.member");
+        if (auto *BI = dyn_cast<CondBrInst>(Term)) {
+          BasicBlock *S0 = BI->getSuccessor(0);
+          BasicBlock *S1 = BI->getSuccessor(1);
+          if (S0 == S1)
+            continue;
+          for (bool WantTrue : {true, false}) {
+            if (SplitCount >= kMaxGates)
+              break;
+            BasicBlock *Dest = WantTrue ? S0 : S1;
+            if (!Dest || Dest == BB || Dest->getSinglePredecessor() != nullptr ||
+                Dest->isEHPad() || isa<CatchSwitchInst>(Dest->getTerminator()))
+              continue;
+            if (!hasBindablePhiConstFrom(Dest, BB))
+              continue;
+            SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+            if (!extractPfConjuncts(BI->getCondition(), WantTrue, Conj))
+              continue;
+            BasicBlock *Landing = splitEdgeToLanding(BB, Dest, MemberMD);
+            BI->setSuccessor(WantTrue ? 0 : 1, Landing);
+            ++SplitCount;
+            break;
+          }
+        } else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
+          Value *Cond = SI->getCondition();
+          if (isa<Constant>(Cond) || isa<UndefValue>(Cond))
+            continue;
+          auto *ITy = dyn_cast<IntegerType>(Cond->getType());
+          if (!ITy)
+            continue;
+          unsigned W = ITy->getBitWidth();
+          if (W != 32 && W != 64)
+            continue;
+          SmallVector<SwitchInst::CaseHandle, 16> CasesToSplit;
+          for (auto Case : SI->cases()) {
+            if (SplitCount + CasesToSplit.size() >= kMaxGates)
+              break;
+            BasicBlock *Dest = Case.getCaseSuccessor();
+            if (!Dest || Dest == BB || Dest == SI->getDefaultDest() ||
+                Dest->getSinglePredecessor() != nullptr || Dest->isEHPad() ||
+                isa<CatchSwitchInst>(Dest->getTerminator()))
+              continue;
+            if (!lyra::pfEligibleConstant(W, Case.getCaseValue()->getZExtValue()))
+              continue;
+            if (!hasBindablePhiConstFrom(Dest, BB))
+              continue;
+            CasesToSplit.push_back(Case);
+          }
+          for (auto Case : CasesToSplit) {
+            BasicBlock *Dest = Case.getCaseSuccessor();
+            BasicBlock *Landing = splitEdgeToLanding(BB, Dest, MemberMD);
+            Case.setSuccessor(Landing);
+            ++SplitCount;
+          }
+        }
+      }
+    }
+
     DominatorTree DT(WorkF);
     LoopInfo LI(DT);
 
@@ -22848,12 +22973,12 @@ static int32_t lyra_virtualize_function_impl(
       Value *KeyVal = nullptr;
       uint64_t ExpectKey = 0;
     };
-    SmallVector<BranchGate, 16> Gates;
+    SmallVector<BranchGate, 24> Gates;
     DenseMap<BasicBlock *, int> MatchBBToGate;
-    constexpr unsigned kMaxGates = 16;
 
-    // Collect single-predecessor RSA-512 match edges in dominator tree order so
-    // nested gates automatically find their enclosing outer gate.
+    // Collect single-predecessor RSA-512 match edges (CondBrInst & SwitchInst)
+    // in dominator tree order so nested gates automatically find their
+    // enclosing outer gate.
     SmallVector<DomTreeNode *, 64> Worklist;
     if (auto *Root = DT.getRootNode())
       Worklist.push_back(Root);
@@ -22870,43 +22995,88 @@ static int32_t lyra_virtualize_function_impl(
         break;
       if (LI.getLoopFor(BB) != nullptr)
         continue;
-      auto *BI = dyn_cast<CondBrInst>(BB->getTerminator());
-      if (!BI || BI->getMetadata("lyra.pf.hot_block"))
+      Instruction *Term = BB->getTerminator();
+      if (!Term || Term->getMetadata("lyra.pf.hot_block"))
         continue;
-      for (bool WantTrue : {true, false}) {
-        BasicBlock *MatchBB = WantTrue ? BI->getSuccessor(0) : BI->getSuccessor(1);
-        if (!MatchBB || MatchBB == BB || MatchBB->getSinglePredecessor() != BB ||
-            MatchBB->isEHPad() || MatchBBToGate.contains(MatchBB))
-          continue;
-        SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
-        if (!extractPfConjuncts(BI->getCondition(), WantTrue, Conj))
-          continue;
-        bool AllDom = true;
-        for (const auto &KV : Conj) {
-          if (auto *Inst = dyn_cast<Instruction>(KV.first)) {
-            if (!DT.dominates(Inst, MatchBB)) {
-              AllDom = false;
+      if (auto *BI = dyn_cast<CondBrInst>(Term)) {
+        for (bool WantTrue : {true, false}) {
+          BasicBlock *MatchBB = WantTrue ? BI->getSuccessor(0) : BI->getSuccessor(1);
+          if (!MatchBB || MatchBB == BB || MatchBB->getSinglePredecessor() != BB ||
+              MatchBB->isEHPad() || MatchBBToGate.contains(MatchBB))
+            continue;
+          SmallVector<std::pair<Value *, ConstantInt *>, 4> Conj;
+          if (!extractPfConjuncts(BI->getCondition(), WantTrue, Conj))
+            continue;
+          bool AllDom = true;
+          for (const auto &KV : Conj) {
+            if (auto *Inst = dyn_cast<Instruction>(KV.first)) {
+              if (!DT.dominates(Inst, MatchBB)) {
+                AllDom = false;
+                break;
+              }
+            }
+          }
+          if (!AllDom)
+            continue;
+          BranchGate G;
+          G.CondBB = BB;
+          G.MatchBB = MatchBB;
+          G.Conj = std::move(Conj);
+          // Find tightest enclosing outer gate dominating CondBB.
+          for (int GI = static_cast<int>(Gates.size()) - 1; GI >= 0; --GI) {
+            if (DT.dominates(Gates[GI].MatchBB, BB)) {
+              G.ParentGateIdx = GI;
               break;
             }
           }
+          int Idx = static_cast<int>(Gates.size());
+          Gates.push_back(std::move(G));
+          MatchBBToGate[MatchBB] = Idx;
+          break;
         }
-        if (!AllDom)
+      } else if (auto *SI = dyn_cast<SwitchInst>(Term)) {
+        Value *Cond = SI->getCondition();
+        if (isa<Constant>(Cond) || isa<UndefValue>(Cond))
           continue;
-        BranchGate G;
-        G.CondBB = BB;
-        G.MatchBB = MatchBB;
-        G.Conj = std::move(Conj);
-        // Find tightest enclosing outer gate dominating CondBB.
-        for (int GI = static_cast<int>(Gates.size()) - 1; GI >= 0; --GI) {
-          if (DT.dominates(Gates[GI].MatchBB, BB)) {
-            G.ParentGateIdx = GI;
+        auto *ITy = dyn_cast<IntegerType>(Cond->getType());
+        if (!ITy)
+          continue;
+        unsigned W = ITy->getBitWidth();
+        if (W != 32 && W != 64)
+          continue;
+        DenseMap<BasicBlock *, unsigned> EdgeCount;
+        EdgeCount[SI->getDefaultDest()] += 1;
+        for (auto Case : SI->cases())
+          EdgeCount[Case.getCaseSuccessor()] += 1;
+        for (auto Case : SI->cases()) {
+          if (Gates.size() >= kMaxGates)
             break;
+          ConstantInt *CaseVal = Case.getCaseValue();
+          BasicBlock *MatchBB = Case.getCaseSuccessor();
+          if (!MatchBB || MatchBB == BB || MatchBB == SI->getDefaultDest() ||
+              EdgeCount[MatchBB] != 1 || MatchBB->getSinglePredecessor() != BB ||
+              MatchBB->isEHPad() || MatchBBToGate.contains(MatchBB))
+            continue;
+          if (!lyra::pfEligibleConstant(W, CaseVal->getZExtValue()))
+            continue;
+          if (auto *Inst = dyn_cast<Instruction>(Cond)) {
+            if (!DT.dominates(Inst, MatchBB))
+              continue;
           }
+          BranchGate G;
+          G.CondBB = BB;
+          G.MatchBB = MatchBB;
+          G.Conj.push_back({Cond, CaseVal});
+          for (int GI = static_cast<int>(Gates.size()) - 1; GI >= 0; --GI) {
+            if (DT.dominates(Gates[GI].MatchBB, BB)) {
+              G.ParentGateIdx = GI;
+              break;
+            }
+          }
+          int Idx = static_cast<int>(Gates.size());
+          Gates.push_back(std::move(G));
+          MatchBBToGate[MatchBB] = Idx;
         }
-        int Idx = static_cast<int>(Gates.size());
-        Gates.push_back(std::move(G));
-        MatchBBToGate[MatchBB] = Idx;
-        break;
       }
     }
 

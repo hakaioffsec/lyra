@@ -46,6 +46,8 @@ struct PointFunctionStats {
   uint64_t sites_transformed;
   uint64_t instructions_added;
   uint64_t dyn_eq_sites_transformed;
+  uint64_t hot_i128_sites_transformed;
+  uint64_t hot_i128_functions_transformed;
 };
 
 constexpr unsigned kMaxSitesPerFunc = 8;
@@ -385,19 +387,28 @@ static Value *emitPfDarkHash64(IRBuilder<> &B, Value *L0, uint64_t Salt,
 }
 
 static Value *bindDarkValue(IRBuilder<> &B, Value *Orig, Value *HBar,
-                            uint64_t ExpectHash, Value *&CachedDelta,
+                            uint64_t ExpectHash, lyra::PfCsprng &Rng,
                             MDNode *MarkerNode) {
   auto *ITy = cast<IntegerType>(Orig->getType());
+  IntegerType *I64 = B.getInt64Ty();
   unsigned W = ITy->getBitWidth();
+  // Derive an independent per-use odd multiplier so consecutive XOR/ADD dark
+  // bindings (e.g. a constant operand inside MatchBB followed by a dynamic
+  // return/PHI binding) can never cancel HBar or ExpectHash under llc -O2.
+  uint64_t UseMul = Rng.nextU64() | (UINT64_C(1) << 62) | UINT64_C(1);
+  uint64_t ExpectUse = ExpectHash * UseMul;
+  auto *HUse = cast<Instruction>(
+      B.CreateMul(HBar, ConstantInt::get(I64, UseMul), "pf.dk.um"));
+  HUse->setMetadata("lyra.constant_blind_icmp", MarkerNode);
   if (const auto *CI = dyn_cast<ConstantInt>(Orig)) {
-    // One-time-pad fold: `trunc(HBar) ^ (trunc(ExpectHash) ^ C)` eliminates
-    // literal secret payloads (e.g. `0x7f4ca913`) from static IR, `.text`, and
-    // VM bytecode while evaluating to `C` iff `HBar == ExpectHash`.
+    // One-time-pad fold: `trunc(HBar * UseMul) ^ (trunc(ExpectHash * UseMul) ^ C)`
+    // eliminates literal secret payloads from static IR, `.text`, and VM
+    // bytecode while evaluating to `C` iff `HBar == ExpectHash`.
     uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
-    uint64_t Folded = (ExpectHash ^ CI->getZExtValue()) & Mask;
-    Value *HVal = HBar;
+    uint64_t Folded = (ExpectUse ^ CI->getZExtValue()) & Mask;
+    Value *HVal = HUse;
     if (W < 64) {
-      auto *Tr = cast<Instruction>(B.CreateTrunc(HBar, ITy, "pf.dk.tr"));
+      auto *Tr = cast<Instruction>(B.CreateTrunc(HUse, ITy, "pf.dk.tr"));
       Tr->setMetadata("lyra.constant_blind_icmp", MarkerNode);
       HVal = Tr;
     }
@@ -406,20 +417,16 @@ static Value *bindDarkValue(IRBuilder<> &B, Value *Orig, Value *HBar,
     X->setMetadata("lyra.constant_blind_icmp", MarkerNode);
     return X;
   }
-  if (!CachedDelta) {
-    auto *D = cast<Instruction>(
-        B.CreateXor(HBar, ConstantInt::get(B.getInt64Ty(), ExpectHash),
-                    "pf.dk.delta"));
-    D->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    CachedDelta = D;
-  }
-  Value *D = CachedDelta;
+  auto *D = cast<Instruction>(
+      B.CreateSub(HUse, ConstantInt::get(I64, ExpectUse), "pf.dk.delta"));
+  D->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+  Value *DW = D;
   if (W < 64) {
-    auto *Tr = cast<Instruction>(B.CreateTrunc(CachedDelta, ITy, "pf.dk.tr"));
+    auto *Tr = cast<Instruction>(B.CreateTrunc(D, ITy, "pf.dk.tr"));
     Tr->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-    D = Tr;
+    DW = Tr;
   }
-  auto *X = cast<Instruction>(B.CreateXor(Orig, D, "pf.dk.bind"));
+  auto *X = cast<Instruction>(B.CreateAdd(Orig, DW, "pf.dk.bind"));
   X->setMetadata("lyra.constant_blind_icmp", MarkerNode);
   return X;
 }
@@ -695,10 +702,9 @@ static bool attachNonVmDarkConsumerCoupling(
         unsigned MatchOp = CurMatchIsTrue ? 1 : 2;
         IRBuilder<> DB(Sel);
         Value *HBar = emitPfDarkHash64(DB, MidDigest, DarkSalt, MarkerNode);
-        Value *CachedDelta = nullptr;
         Sel->setOperand(MatchOp,
                         bindDarkValue(DB, Sel->getOperand(MatchOp), HBar,
-                                      ExpectHash, CachedDelta, MarkerNode));
+                                      ExpectHash, DkRng, MarkerNode));
         Coupled = true;
 
         // If `Sel` is a CFF state selector whose match arm enters a
@@ -739,13 +745,12 @@ static bool attachNonVmDarkConsumerCoupling(
                 IRBuilder<> CB(CaseBB, CaseBB->getFirstInsertionPt());
                 auto *CaseH = CB.CreateLoad(I64, DkSlot, "pf.cff.dk.ld");
                 CaseH->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-                Value *CaseDelta = nullptr;
                 for (auto &[TargetI, OpIdx] : Targets) {
                   IRBuilder<> TB(TargetI);
                   TargetI->setOperand(
                       OpIdx,
                       bindDarkValue(TB, TargetI->getOperand(OpIdx), CaseH,
-                                    ExpectHash, CaseDelta, MarkerNode));
+                                    ExpectHash, DkRng, MarkerNode));
                 }
               }
             }
@@ -791,7 +796,6 @@ static bool attachNonVmDarkConsumerCoupling(
           }
         }
         Value *MatchHBar = nullptr;
-        Value *MatchDelta = nullptr;
         auto getMatchHBar = [&]() -> Value * {
           if (!MatchHBar) {
             IRBuilder<> MB(MatchBB, MatchBB->getFirstInsertionPt());
@@ -805,7 +809,7 @@ static bool attachNonVmDarkConsumerCoupling(
             IRBuilder<> TB(DomI);
             DomI->setOperand(
                 OpIdx, bindDarkValue(TB, DomI->getOperand(OpIdx), HBar,
-                                     ExpectHash, MatchDelta, MarkerNode));
+                                     ExpectHash, DkRng, MarkerNode));
           }
           Coupled = true;
         }
@@ -826,7 +830,7 @@ static bool attachNonVmDarkConsumerCoupling(
               Value *HBar = getMatchHBar();
               IRBuilder<> DB(RI);
               RI->setOperand(0, bindDarkValue(DB, RV, HBar, ExpectHash,
-                                              MatchDelta, MarkerNode));
+                                              DkRng, MarkerNode));
               Coupled = true;
             }
             break;
@@ -862,7 +866,7 @@ static bool attachNonVmDarkConsumerCoupling(
             for (auto &[PN, K] : PhiEdges) {
               PN->setIncomingValue(
                   K, bindDarkValue(DB, PN->getIncomingValue(K), HBar,
-                                   ExpectHash, MatchDelta, MarkerNode));
+                                   ExpectHash, DkRng, MarkerNode));
             }
             Coupled = true;
           }
@@ -2903,27 +2907,78 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     if (Work.empty())
       return 0;
     uint64_t BeforeInsts = F.getInstructionCount();
+    unsigned FuncDarkSites = 0;
     FunctionType *BarTy = FunctionType::get(I64, {I64}, false);
     InlineAsm *Bar = InlineAsm::get(BarTy, "", "=r,0", false);
+    Function *Fshl64 = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I64});
+    static constexpr uint32_t kShiftPool[8] = {23, 25, 27, 29, 31, 33, 35, 37};
+    static constexpr uint32_t kRotPool[12] = {11, 13, 19, 21, 23, 29,
+                                              31, 37, 41, 43, 47, 53};
+    auto rotl64 = [](uint64_t V, uint32_t R) -> uint64_t {
+      return (V << R) | (V >> (64u - R));
+    };
+    auto nextHotKey = [&]() -> uint64_t {
+      HotI128Seed += UINT64_C(0x9e3779b97f4a7c15);
+      uint64_t Z = HotI128Seed;
+      Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+      Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
+      return Z ^ (Z >> 31);
+    };
+
     for (ICmpInst *Cmp : Work) {
       auto *C0 = dyn_cast<ConstantInt>(Cmp->getOperand(0));
       ConstantInt *CI = C0 ? C0 : cast<ConstantInt>(Cmp->getOperand(1));
       Value *Var = C0 ? Cmp->getOperand(1) : Cmp->getOperand(0);
       uint64_t Lo = CI->getValue().extractBitsAsZExtValue(64, 0);
       uint64_t Hi = CI->getValue().extractBitsAsZExtValue(64, 64);
-      auto nextHotKey = [&]() -> uint64_t {
-        HotI128Seed += UINT64_C(0x9e3779b97f4a7c15);
-        uint64_t Z = HotI128Seed;
-        Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
-        return Z ^ (Z >> 31);
-      };
-      uint64_t KLo = nextHotKey();
-      if (KLo == 0)
-        KLo = UINT64_C(0x9e3779b97f4a7c15);
-      uint64_t KHi = nextHotKey();
-      if (KHi == 0)
-        KHi = UINT64_C(0xbf58476d1ce4e5b9);
+
+      constexpr unsigned kHotRounds = 4;
+      uint64_t K0 = nextHotKey();
+      uint64_t K1 = nextHotKey();
+      uint64_t M0[kHotRounds], M1[kHotRounds], C0R[kHotRounds], C1R[kHotRounds];
+      uint32_t S0[kHotRounds], S1[kHotRounds], R0[kHotRounds], R1[kHotRounds];
+      for (unsigned R = 0; R != kHotRounds; ++R) {
+        M0[R] = nextHotKey() | (UINT64_C(1) << 62) | UINT64_C(1);
+        M1[R] = nextHotKey() | (UINT64_C(1) << 62) | UINT64_C(1);
+        C0R[R] = nextHotKey();
+        C1R[R] = nextHotKey();
+        uint64_t ShSel = nextHotKey();
+        S0[R] = kShiftPool[ShSel & 7u];
+        S1[R] = kShiftPool[(ShSel >> 8) & 7u];
+        R0[R] = kRotPool[(ShSel >> 16) % 12u];
+        R1[R] = kRotPool[(ShSel >> 32) % 12u];
+      }
+      uint64_t Msk0 = nextHotKey();
+      if (Msk0 == 0)
+        Msk0 = UINT64_C(0x51a7c93d82b4d6e3);
+      uint64_t Msk1 = nextHotKey();
+      if (Msk1 == 0)
+        Msk1 = UINT64_C(0x9e21b47f3c8d6a15);
+
+      // Compute expected 128-bit Davies-Meyer digest (T0, T1) = E_K(Lo, Hi) ^ (Lo, Hi)
+      // and midpoint state ExpectMid = EA_mid ^ EB_mid after round 2 (never stored
+      // in the binary, driving dark-branch OTP binding on gated match paths with
+      // zero overhead on the hot reject path).
+      uint64_t EA = Lo ^ K0;
+      uint64_t EB = Hi ^ K1;
+      uint64_t ExpectMid = 0;
+      for (unsigned R = 0; R != kHotRounds; ++R) {
+        EA = EA + EB;
+        EA = (EA ^ (EA >> S0[R])) * M0[R];
+        EA = rotl64(EA, R0[R]) ^ C0R[R];
+        EB = EB ^ EA;
+        EB = (EB ^ (EB >> S1[R])) * M1[R];
+        EB = rotl64(EB, R1[R]) ^ C1R[R];
+        if (R == 1)
+          ExpectMid = EA ^ EB;
+      }
+      uint64_t T0 = EA ^ Lo;
+      uint64_t T1 = EB ^ Hi;
+
+      const bool MatchIsTrue = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+      const bool WantDark =
+          FuncDarkSites < 4 &&
+          hasNonVmDarkConsumers(Cmp, MatchIsTrue, HasWinEH, WinEntryBlocks);
 
       IRBuilder<> B(Cmp);
       B.SetCurrentDebugLocation(Cmp->getDebugLoc());
@@ -2937,24 +2992,57 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
                                      "pf.i128.sh"));
       Value *VHi = mark(B.CreateTrunc(VSh, I64, "pf.i128.hi"));
 
+      Value *A = mark(B.CreateXor(VLo, ConstantInt::get(I64, K0), "pf.i128.a0"));
+      Value *BV = mark(B.CreateXor(VHi, ConstantInt::get(I64, K1), "pf.i128.b0"));
+      Value *MidVal = nullptr;
+      for (unsigned R = 0; R != kHotRounds; ++R) {
+        A = mark(B.CreateAdd(A, BV, "pf.i128.aa"));
+        Value *ASh = mark(B.CreateLShr(A, ConstantInt::get(I64, S0[R]), "pf.i128.as"));
+        A = mark(B.CreateXor(A, ASh, "pf.i128.ax"));
+        A = mark(B.CreateMul(A, ConstantInt::get(I64, M0[R]), "pf.i128.am"));
+        Value *ARot = mark(B.CreateCall(
+            Fshl64, {A, A, ConstantInt::get(I64, R0[R])}, "pf.i128.ar"));
+        A = mark(B.CreateXor(ARot, ConstantInt::get(I64, C0R[R]), "pf.i128.ac"));
+
+        BV = mark(B.CreateXor(BV, A, "pf.i128.bx"));
+        Value *BSh = mark(B.CreateLShr(BV, ConstantInt::get(I64, S1[R]), "pf.i128.bs"));
+        BV = mark(B.CreateXor(BV, BSh, "pf.i128.bxs"));
+        BV = mark(B.CreateMul(BV, ConstantInt::get(I64, M1[R]), "pf.i128.bm"));
+        Value *BRot = mark(B.CreateCall(
+            Fshl64, {BV, BV, ConstantInt::get(I64, R1[R])}, "pf.i128.br"));
+        BV = mark(B.CreateXor(BRot, ConstantInt::get(I64, C1R[R]), "pf.i128.bc"));
+        if (R == 1 && WantDark)
+          MidVal = mark(B.CreateXor(A, BV, "pf.i128.mid"));
+      }
+      Value *DM0 = mark(B.CreateXor(A, VLo, "pf.i128.dm0"));
+      Value *DM1 = mark(B.CreateXor(BV, VHi, "pf.i128.dm1"));
+
+      if (WantDark && MidVal &&
+          attachNonVmDarkConsumerCoupling(
+              Cmp, MidVal, ExpectMid, MatchIsTrue, Seed,
+              static_cast<unsigned>(0x128000u + HotI128ModuleSites), HasWinEH,
+              WinEntryBlocks, MarkerNode)) {
+        ++FuncDarkSites;
+      }
+
       CallInst *LoBar =
-          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, Lo ^ KLo)}, "pf.i128.lob");
+          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, T0 ^ Msk0)}, "pf.i128.lob");
       LoBar->setDoesNotAccessMemory();
       LoBar->setDoesNotThrow();
       LoBar->addFnAttr(Attribute::WillReturn);
       LoBar->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-      Value *LoDec = mark(B.CreateXor(LoBar, ConstantInt::get(I64, KLo), "pf.i128.lod"));
+      Value *LoDec = mark(B.CreateXor(LoBar, ConstantInt::get(I64, Msk0), "pf.i128.lod"));
 
       CallInst *HiBar =
-          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, Hi ^ KHi)}, "pf.i128.hib");
+          B.CreateCall(BarTy, Bar, {ConstantInt::get(I64, T1 ^ Msk1)}, "pf.i128.hib");
       HiBar->setDoesNotAccessMemory();
       HiBar->setDoesNotThrow();
       HiBar->addFnAttr(Attribute::WillReturn);
       HiBar->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-      Value *HiDec = mark(B.CreateXor(HiBar, ConstantInt::get(I64, KHi), "pf.i128.hid"));
+      Value *HiDec = mark(B.CreateXor(HiBar, ConstantInt::get(I64, Msk1), "pf.i128.hid"));
 
-      Value *DLo = mark(B.CreateXor(VLo, LoDec, "pf.i128.dlo"));
-      Value *DHi = mark(B.CreateXor(VHi, HiDec, "pf.i128.dhi"));
+      Value *DLo = mark(B.CreateXor(DM0, LoDec, "pf.i128.dlo"));
+      Value *DHi = mark(B.CreateXor(DM1, HiDec, "pf.i128.dhi"));
       Value *DOr = mark(B.CreateOr(DLo, DHi, "pf.i128.dor"));
       Value *Res = mark(B.CreateICmp(Cmp->getPredicate(), DOr,
                                      ConstantInt::get(I64, 0), "pf.i128.eq"));
@@ -2965,8 +3053,8 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     if (verifyFunction(F, &errs()))
       return 0;
     uint64_t AfterInsts = F.getInstructionCount();
-    Stats->functions_transformed += 1;
-    Stats->sites_transformed += Work.size();
+    Stats->hot_i128_functions_transformed += 1;
+    Stats->hot_i128_sites_transformed += Work.size();
     Stats->instructions_added +=
         AfterInsts > BeforeInsts ? AfterInsts - BeforeInsts : 0;
     return static_cast<unsigned>(Work.size());

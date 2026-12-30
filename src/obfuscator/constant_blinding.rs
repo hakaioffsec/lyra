@@ -41,6 +41,19 @@ pub struct PointFunctionStats {
     pub sites_transformed: u64,
     pub instructions_added: u64,
     pub dyn_eq_sites_transformed: u64,
+    pub hot_i128_sites_transformed: u64,
+    pub hot_i128_functions_transformed: u64,
+}
+
+impl PointFunctionStats {
+    pub fn add_assign(&mut self, other: Self) {
+        self.functions_transformed += other.functions_transformed;
+        self.sites_transformed += other.sites_transformed;
+        self.instructions_added += other.instructions_added;
+        self.dyn_eq_sites_transformed += other.dyn_eq_sites_transformed;
+        self.hot_i128_sites_transformed += other.hot_i128_sites_transformed;
+        self.hot_i128_functions_transformed += other.hot_i128_functions_transformed;
+    }
 }
 
 unsafe extern "C" {
@@ -357,6 +370,14 @@ pub fn apply_memeq<'ctx>(module: &mut Module<'ctx>) -> Result<PointFunctionStats
             stats.sites_transformed
         );
     }
+    if stats.hot_i128_sites_transformed > 0 {
+        tracing::info!(
+            target: "lyra::pass",
+            functions = stats.hot_i128_functions_transformed,
+            "constant-blind: protected {} hot-loop i128 equality site(s) via keyed 128-bit hash",
+            stats.hot_i128_sites_transformed
+        );
+    }
     Ok(stats)
 }
 
@@ -385,9 +406,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             module.get_source_file_name().to_str().unwrap_or(""),
         );
         transform_memeq(module, &mut memeq_rng).map(|stats| {
-            memeq_stats.functions_transformed += stats.functions_transformed;
-            memeq_stats.sites_transformed += stats.sites_transformed;
-            memeq_stats.instructions_added += stats.instructions_added;
+            memeq_stats.add_assign(stats);
         })
     } else {
         Ok(())
@@ -464,7 +483,8 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             && (fp_transformed > 0
                 || icmp_stats.sites_transformed > 0
                 || icmp_stats.dyn_eq_sites_transformed > 0
-                || memeq_stats.sites_transformed > 0)
+                || memeq_stats.sites_transformed > 0
+                || memeq_stats.hot_i128_sites_transformed > 0)
         {
             let fp_kind = context.get_kind_id(FP_MARKER);
             let icmp_kind = context.get_kind_id(ICMP_MARKER);
@@ -494,7 +514,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
             "constant_operands",
             module.get_name().to_str().unwrap_or("module"),
             &format!(
-                "\"complete\":{},\"functions_blinded\":{},\"tier3_transformed\":{},\"general_transformed\":{},\"phi_transformed\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"memeq_instructions_added\":{},",
+                "\"complete\":{},\"functions_blinded\":{},\"tier3_transformed\":{},\"general_transformed\":{},\"phi_transformed\":{},\"instructions_added\":{},\"fp_transformed\":{},\"fp_instructions_added\":{},\"icmp_transformed\":{},\"icmp_functions\":{},\"icmp_instructions_added\":{},\"dyn_eq_transformed\":{},\"memeq_transformed\":{},\"memeq_functions\":{},\"hot_i128_transformed\":{},\"hot_i128_functions\":{},\"memeq_instructions_added\":{},",
                 ok,
                 int_functions_blinded,
                 int_tier_stats.tier3,
@@ -514,6 +534,8 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
                 icmp_stats.dyn_eq_sites_transformed,
                 memeq_stats.sites_transformed,
                 memeq_stats.functions_transformed,
+                memeq_stats.hot_i128_sites_transformed,
+                memeq_stats.hot_i128_functions_transformed,
                 memeq_stats.instructions_added,
             ),
         );
@@ -529,6 +551,7 @@ pub fn apply_with_options_and_pre_memeq<'ctx>(
         icmp_pf = icmp_stats.sites_transformed,
         dyn_eq = icmp_stats.dyn_eq_sites_transformed,
         memeq_pf = memeq_stats.sites_transformed,
+        hot_i128 = memeq_stats.hot_i128_sites_transformed,
         "constant-blind: blinded {transformed} constant operand(s)"
     );
     Ok(())
@@ -543,7 +566,7 @@ fn transform_memeq<'ctx>(
     let rc =
         unsafe { lyra_constant_blind_memeq_module(module.as_mut_ptr(), pass_seed, &mut stats) };
     anyhow::ensure!(rc == 0, "point-function constant-blind-memeq bridge failed");
-    if stats.sites_transformed > 0 {
+    if stats.sites_transformed > 0 || stats.hot_i128_sites_transformed > 0 {
         util::verify_module(module)?;
     }
     Ok(stats)
@@ -557,7 +580,7 @@ fn transform_icmp<'ctx>(
     let pass_seed = rng.random::<u64>();
     let rc = unsafe { lyra_constant_blind_icmp_module(module.as_mut_ptr(), pass_seed, &mut stats) };
     anyhow::ensure!(rc == 0, "point-function constant-blind-icmp bridge failed");
-    if stats.sites_transformed > 0 {
+    if stats.sites_transformed > 0 || stats.hot_i128_sites_transformed > 0 {
         util::verify_module(module)?;
     }
     Ok(stats)
@@ -5488,12 +5511,22 @@ exit:
         util::set_native_test_target(&module);
         let mut rng = StdRng::seed_from_u64(701);
         let stats = transform_memeq(&mut module, &mut rng).unwrap();
-        assert_eq!(stats.sites_transformed, 1);
+        assert_eq!(
+            stats.sites_transformed, 0,
+            "hot-loop i128 compare must not be misreported as an RSA-512 site"
+        );
+        assert_eq!(
+            stats.functions_transformed, 0,
+            "hot-loop i128 function must not be misreported as an RSA-512 function"
+        );
+        assert_eq!(stats.hot_i128_sites_transformed, 1);
+        assert_eq!(stats.hot_i128_functions_transformed, 1);
         module.verify().unwrap();
 
         let ir_out = module.print_to_string().to_string();
-        // Fast blinded path: NO RSA-512 helper in hot loop, NO plaintext i128
-        // or plaintext 64-bit halves in IR!
+        // Fast non-invertible Davies-Meyer path: NO RSA-512 helper in hot loop,
+        // NO plaintext i128 or 64-bit halves, and NO static XOR pair recovering
+        // either 64-bit half from the barrier/mask pair!
         assert!(
             !ir_out.contains("@__lyra_pf_memeq"),
             "hot-loop callee must NOT incur RSA-512 memeq_pf:\n{ir_out}"
@@ -5505,9 +5538,42 @@ exit:
         // 0x6d3877322d343662 (lo) and 0x392d7a63356b2d6d (hi)
         assert!(
             !ir_out.contains("7870173355521013346") && !ir_out.contains("4120084699560553837"),
-            "plaintext 64-bit halves must be XOR-blinded behind barriers"
+            "plaintext 64-bit halves must not appear in IR"
         );
-        assert!(ir_out.contains("pf.i128.lob") && ir_out.contains("pf.i128.hib"));
+        assert!(
+            ir_out.contains("pf.i128.dm0")
+                && ir_out.contains("pf.i128.dm1")
+                && ir_out.contains("pf.i128.lob")
+                && ir_out.contains("pf.i128.hib"),
+            "expected Davies-Meyer feed-forward and digest barriers:\n{ir_out}"
+        );
+        // Verify no two i64 constants in hot_check_16b XOR to plaintext lo or hi!
+        let fn_ir = module
+            .get_function("hot_check_16b")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let mut i64_consts: Vec<u64> = Vec::new();
+        for tok in fn_ir.split(|c: char| !c.is_ascii_digit() && c != '-') {
+            if tok.len() >= 6 {
+                if let Ok(v) = tok.parse::<i64>() {
+                    i64_consts.push(v as u64);
+                }
+            }
+        }
+        let plain_lo = u64::from_le_bytes(*b"b64-2w8m");
+        let plain_hi = u64::from_le_bytes(*b"-k5cz-9\0");
+        let real_lo = u64::from_le_bytes(*b"pb64-2w8");
+        let real_hi = u64::from_le_bytes(*b"m-k5cz-9");
+        for &a in &i64_consts {
+            for &b in &i64_consts {
+                let x = a ^ b;
+                assert!(
+                    x != real_lo && x != real_hi && x != plain_lo && x != plain_hi,
+                    "hot-loop i128 hash must not expose any static XOR pair recovering plaintext secret"
+                );
+            }
+        }
 
         type LoopFn = unsafe extern "C" fn(*const u8, u64, u64) -> i32;
         let ee = module
@@ -5515,9 +5581,16 @@ exit:
             .unwrap();
         let f = unsafe { ee.get_function::<LoopFn>("hot_dispatch_loop") }.unwrap();
         let hit = *b"pb64-2w8m-k5cz-9";
-        let miss = *b"pb64-2w8m-k5cz-0";
         assert_eq!(unsafe { f.call(hit.as_ptr(), 16, 5) }, 5);
-        assert_eq!(unsafe { f.call(miss.as_ptr(), 16, 5) }, 0);
+        for byte_idx in 0..16 {
+            let mut flipped = hit;
+            flipped[byte_idx] ^= 1;
+            assert_eq!(
+                unsafe { f.call(flipped.as_ptr(), 16, 5) },
+                0,
+                "1-bit flip at byte {byte_idx} must fail Davies-Meyer match"
+            );
+        }
         assert_eq!(unsafe { f.call(hit.as_ptr(), 8, 5) }, 0);
         assert_eq!(unsafe { f.call(hit.as_ptr(), 16, 0) }, 0);
     }
@@ -5673,5 +5746,169 @@ miss:
                 assert_eq!(cff.call(1, role0, cv), expm);
             }
         }
+    }
+
+    #[test]
+    fn hot_loop_i128_davies_meyer_hash_binds_dark_payloads_and_splits_telemetry() {
+        // Mixed cold RSA-512 memeq_pf + hot-loop i128 Davies-Meyer regression:
+        // verifies clean telemetry split (`sites_transformed` / `functions_transformed`
+        // vs `hot_i128_sites_transformed` / `hot_i128_functions_transformed`),
+        // midpoint-coupled dark OTP on hot-loop match payloads (`HOT_GRANT` /
+        // `FAST_GRANT`) with zero overhead on reject paths, and exact MCJIT parity.
+        let ir = r#"
+define internal i32 @cold_admin(ptr readonly %p, i64 %len) noinline {
+entry:
+  %len_ok = icmp eq i64 %len, 16
+  br i1 %len_ok, label %chk, label %done
+chk:
+  %v = load i128, ptr %p, align 1
+  %ne = icmp ne i128 %v, 142525834978601371517550451520900525156
+  %z = zext i1 %ne to i32
+  %eq = icmp eq i32 %z, 0
+  %sel = select i1 %eq, i32 -779142555, i32 0
+  br label %done
+done:
+  %r = phi i32 [ 0, %entry ], [ %sel, %chk ]
+  ret i32 %r
+}
+
+define internal i32 @hot_auth(ptr readonly %p, i32 %mix) noinline {
+entry:
+  %v0 = load i128, ptr %p, align 1
+  %ne0 = icmp ne i128 %v0, 44152497669518484228620654252064066628
+  %z0 = zext i1 %ne0 to i32
+  %eq0 = icmp eq i32 %z0, 0
+  br i1 %eq0, label %hit0, label %chk1
+hit0:
+  %m0 = mul i32 %mix, 668265261
+  %o0 = xor i32 %m0, 1284630451
+  br label %done
+chk1:
+  %v1 = load i128, ptr %p, align 1
+  %ne1 = icmp ne i128 %v1, 46779718906589845434076217019338673220
+  %z1 = zext i1 %ne1 to i32
+  %eq1 = icmp eq i32 %z1, 0
+  br i1 %eq1, label %hit1, label %miss
+hit1:
+  %m1 = mul i32 %mix, -2048144789
+  %o1 = xor i32 %m1, 2116397257
+  br label %done
+miss:
+  %mm = and i32 %mix, 16777215
+  br label %done
+done:
+  %out = phi i32 [ %o0, %hit0 ], [ %o1, %hit1 ], [ %mm, %miss ]
+  ret i32 %out
+}
+
+define i32 @frame_loop(ptr readonly %p, i32 %seed, i64 %n) {
+entry:
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ %seed, %entry ], [ %acc2, %loop ]
+  %r = call i32 @hot_auth(ptr %p, i32 %acc)
+  %acc2 = xor i32 %acc, %r
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  %out = phi i32 [ %seed, %entry ], [ %acc2, %loop ]
+  ret i32 %out
+}
+
+define i32 @run_admin(ptr readonly %p, i64 %len) {
+entry:
+  %r = call i32 @cold_admin(ptr %p, i64 %len)
+  ret i32 %r
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(733);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 1, "only cold_admin uses RSA-512");
+        assert_eq!(
+            stats.functions_transformed, 1,
+            "only cold_admin counted as RSA-512 function"
+        );
+        assert_eq!(
+            stats.hot_i128_sites_transformed, 2,
+            "both hot_auth i128 compares counted as hot_i128"
+        );
+        assert_eq!(
+            stats.hot_i128_functions_transformed, 1,
+            "only hot_auth counted as hot_i128 function"
+        );
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        let hot_fn_ir = module
+            .get_function("hot_auth")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            !hot_fn_ir.contains("@__lyra_pf_memeq"),
+            "hot_auth must not call RSA-512 helper:\n{hot_fn_ir}"
+        );
+        assert!(
+            hot_fn_ir.contains("pf.i128.dm0")
+                && hot_fn_ir.contains("pf.i128.dm1")
+                && hot_fn_ir.contains("pf.i128.mid")
+                && hot_fn_ir.contains("pf.dk.um")
+                && hot_fn_ir.contains("pf.dk.bind"),
+            "hot_auth must emit Davies-Meyer hash + non-cancelling midpoint dark OTP binding:\n{hot_fn_ir}"
+        );
+        for leaked in [
+            "44152497669518484228620654252064066628",
+            "46779718906589845434076217019338673220",
+            "142525834978601371517550451520900525156",
+            "1284630451", // 0x4c91e7b3 HOT_GRANT
+            "2116397257", // 0x7e25a8c9 FAST_GRANT
+            "-779142555", // 0xd18f3a65 ADMIN_TOK
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "secret or gated payload {leaked} leaked in plaintext IR"
+            );
+        }
+
+        type LoopFn = unsafe extern "C" fn(*const u8, u32, u64) -> u32;
+        type AdminFn = unsafe extern "C" fn(*const u8, u64) -> u32;
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fl = unsafe { ee.get_function::<LoopFn>("frame_loop") }.unwrap();
+        let fa = unsafe { ee.get_function::<AdminFn>("run_admin") }.unwrap();
+
+        let k_hot = *b"DL-HOT-K9m2x4v7!";
+        let k_fast = *b"DL-FAST-8p3q6r1#";
+        let k_miss = *b"DL-MISS-00000000";
+        let k_adm = *b"dl-adm-6t8w-3z9k";
+        let expected_loop = |key: &[u8; 16], seed: u32, n: u64| -> u32 {
+            let mut acc = seed;
+            for _ in 0..n {
+                let r = if key == b"DL-HOT-K9m2x4v7!" {
+                    acc.wrapping_mul(0x27d4_eb2d) ^ 0x4c91_e7b3
+                } else if key == b"DL-FAST-8p3q6r1#" {
+                    acc.wrapping_mul(0x85eb_ca6b) ^ 0x7e25_a8c9
+                } else {
+                    acc & 0x00ff_ffff
+                };
+                acc ^= r;
+            }
+            acc
+        };
+        for key in [&k_hot, &k_fast, &k_miss] {
+            assert_eq!(
+                unsafe { fl.call(key.as_ptr(), 0x1234_5678, 7) },
+                expected_loop(key, 0x1234_5678, 7)
+            );
+        }
+        assert_eq!(unsafe { fa.call(k_adm.as_ptr(), 16) }, 0xd18f_3a65);
+        assert_eq!(unsafe { fa.call(k_miss.as_ptr(), 16) }, 0);
     }
 }
