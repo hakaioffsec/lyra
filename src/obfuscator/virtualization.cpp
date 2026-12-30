@@ -22643,6 +22643,9 @@ static int32_t lyra_virtualize_function_impl(
   struct TempWorkFunction {
     Function *Fn = nullptr;
     Function *CreatedDivRem = nullptr;
+    Function *CreatedOtpMidHelper = nullptr;
+    Function *CreatedOtpPfHelper = nullptr;
+    SmallVector<GlobalVariable *, 16> CreatedOtpGlobals;
     ~TempWorkFunction() {
       if (Fn) {
         Fn->removeDeadConstantUsers();
@@ -22652,6 +22655,27 @@ static int32_t lyra_virtualize_function_impl(
         CreatedDivRem->removeDeadConstantUsers();
         CreatedDivRem->eraseFromParent();
       }
+      if (CreatedOtpMidHelper && CreatedOtpMidHelper->use_empty()) {
+        CreatedOtpMidHelper->removeDeadConstantUsers();
+        CreatedOtpMidHelper->eraseFromParent();
+      }
+      if (CreatedOtpPfHelper && CreatedOtpPfHelper->use_empty()) {
+        CreatedOtpPfHelper->removeDeadConstantUsers();
+        CreatedOtpPfHelper->eraseFromParent();
+      }
+      for (GlobalVariable *GV : CreatedOtpGlobals) {
+        if (GV) {
+          GV->removeDeadConstantUsers();
+          if (GV->use_empty())
+            GV->eraseFromParent();
+        }
+      }
+    }
+    void commitHelpers() {
+      CreatedDivRem = nullptr;
+      CreatedOtpMidHelper = nullptr;
+      CreatedOtpPfHelper = nullptr;
+      CreatedOtpGlobals.clear();
     }
   } WorkGuard;
   Function *PlanF = F;
@@ -22680,9 +22704,9 @@ static int32_t lyra_virtualize_function_impl(
     if (isa<ReturnInst>(UserInst) || isa<PHINode>(UserInst) ||
         isa<CastInst>(UserInst))
       return true;
-    if (const auto *SI = dyn_cast<StoreInst>(UserInst))
+    if (isa<StoreInst>(UserInst))
       return OpIdx == 0;
-    if (const auto *Sel = dyn_cast<SelectInst>(UserInst))
+    if (isa<SelectInst>(UserInst))
       return OpIdx == 1 || OpIdx == 2;
     if (const auto *BO = dyn_cast<BinaryOperator>(UserInst)) {
       switch (BO->getOpcode()) {
@@ -22807,46 +22831,13 @@ static int32_t lyra_virtualize_function_impl(
     }
     return false;
   };
-  auto evalVmPreimageHash64 = [](uint64_t X, uint64_t Salt) -> uint64_t {
-    uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
-    uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
-    uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
-    uint64_t H0 = X ^ Salt;
-    uint64_t H1 = H0 * M1;
-    H1 ^= (H1 >> 29);
-    uint64_t H2 = (H1 * M2) ^ (H1 * H1);
-    H2 ^= (H2 >> 31);
-    uint64_t H3 = H2 * M3;
-    H3 ^= (H2 >> 27);
-    return H3 ^ (H3 >> 33);
-  };
-  auto emitVmPreimageHash64 = [](IRBuilder<> &B, Value *Var,
-                                 uint64_t Salt) -> Value * {
-    Type *I64 = Type::getInt64Ty(B.getContext());
-    uint64_t M1 = (Salt | UINT64_C(1)) ^ UINT64_C(0x9e3779b97f4a7c15);
-    uint64_t M2 = ((Salt >> 17) | UINT64_C(1)) ^ UINT64_C(0xbf58476d1ce4e5b9);
-    uint64_t M3 = ((Salt >> 33) | UINT64_C(1)) ^ UINT64_C(0x94d049bb133111eb);
-    Value *X64 = Var->getType()->getIntegerBitWidth() == 64
-                     ? Var
-                     : B.CreateZExt(Var, I64, "vm.otp.z");
-    Value *H0 = B.CreateXor(X64, ConstantInt::get(I64, Salt), "vm.otp.h0");
-    Value *H1 = B.CreateMul(H0, ConstantInt::get(I64, M1), "vm.otp.h1");
-    H1 = B.CreateXor(H1, B.CreateLShr(H1, ConstantInt::get(I64, 29), "vm.otp.s1"),
-                     "vm.otp.x1");
-    Value *H2 = B.CreateXor(B.CreateMul(H1, ConstantInt::get(I64, M2), "vm.otp.m2"),
-                            B.CreateMul(H1, H1, "vm.otp.sq"), "vm.otp.h2");
-    H2 = B.CreateXor(H2, B.CreateLShr(H2, ConstantInt::get(I64, 31), "vm.otp.s2"),
-                     "vm.otp.x2");
-    Value *H3 = B.CreateMul(H2, ConstantInt::get(I64, M3), "vm.otp.m3");
-    H3 = B.CreateXor(H3, B.CreateLShr(H2, ConstantInt::get(I64, 27), "vm.otp.s3"),
-                     "vm.otp.x3");
-    return B.CreateXor(H3, B.CreateLShr(H3, ConstantInt::get(I64, 33), "vm.otp.s4"),
-                       "vm.otp.out");
-  };
   auto bindGatedVmConstants = [&](Function &WorkF, uint64_t OtpSeed,
                                   bool &OutBoundReturn) -> unsigned {
     OutBoundReturn = false;
     if (!EnableOpaqueDispatch || !EnableKeyedBytecode)
+      return 0;
+    Module &M = *WorkF.getParent();
+    if (!supportedBarrierTarget(M))
       return 0;
     if (!WorkF.hasFnAttribute("lyra.vm.force") &&
         (WorkF.hasFnAttribute("lyra.pf.hot_callee") ||
@@ -22854,6 +22845,74 @@ static int32_t lyra_virtualize_function_impl(
       return 0;
 
     constexpr unsigned kMaxGates = 24;
+    Function *MidFn = nullptr;
+    Function *PfFn = nullptr;
+    unsigned OtpGlobalIdx = 0;
+    auto ensureMidHelper = [&]() -> bool {
+      if (MidFn && PfFn)
+        return true;
+      bool CreatedMid = false;
+      bool CreatedPf = false;
+      MidFn = lyra::getOrCreatePointFunctionMidHelper(M, Seed, CreatedMid,
+                                                      CreatedPf);
+      if (!MidFn)
+        return false;
+      PfFn = M.getFunction(lyra::kPfHelperName);
+      if (!PfFn)
+        return false;
+      if (CreatedMid)
+        WorkGuard.CreatedOtpMidHelper = MidFn;
+      if (CreatedPf)
+        WorkGuard.CreatedOtpPfHelper = PfFn;
+      return true;
+    };
+    auto emitRsaMid64 = [&](IRBuilder<> &B, Value *Var, ConstantInt *CaseVal,
+                            uint64_t &OutExpectMid) -> Value * {
+      if (!ensureMidHelper())
+        return nullptr;
+      Type *I64 = Type::getInt64Ty(B.getContext());
+      unsigned W = CaseVal->getBitWidth();
+      uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+      uint64_t P0 = 0;
+      uint64_t ExpectMid = 0;
+      SmallVector<uint64_t, 48> Table;
+      lyra::pfBuildParams(PfFn, CaseVal->getZExtValue() & Mask, OtpSeed, P0,
+                          Table, &ExpectMid);
+      GlobalVariable *ParamGV = lyra::pfCreateParamGlobal(
+          M,
+          (F->getName() + ".lyra.vm.otppf." + std::to_string(OtpGlobalIdx++))
+              .str(),
+          Table);
+      WorkGuard.CreatedOtpGlobals.push_back(ParamGV);
+      Value *X64 = Var->getType()->getIntegerBitWidth() == 64
+                       ? Var
+                       : B.CreateZExt(Var, I64, "vm.otp.z");
+      Value *L0 =
+          B.CreateXor(X64, ConstantInt::get(I64, P0), "vm.otp.l0");
+      CallInst *MidCall = B.CreateCall(MidFn, {L0, ParamGV}, "vm.otp.mid");
+      MidCall->setCallingConv(MidFn->getCallingConv());
+      MidCall->setMemoryEffects(MemoryEffects::none());
+      OutExpectMid = ExpectMid;
+      return MidCall;
+    };
+    auto emitDomainMaskedConst = [&](IRBuilder<> &B, Value *GateKeyVal,
+                                     uint64_t GateExpectKey, ConstantInt *CI,
+                                     const char *Name) -> Value * {
+      // Independent per-use nonlinear domain separation over the RSA-512
+      // midpoint digest prevents two-time-pad cancellation across sibling
+      // constants guarded by the same branch/switch gate.
+      unsigned W = CI->getBitWidth();
+      uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
+      uint64_t PerSalt = nextRandom(OtpSeed) | UINT64_C(1);
+      uint64_t PerMul = nextRandom(OtpSeed) | UINT64_C(1);
+      uint64_t PadExp = lyra::pfDomainMix64(GateExpectKey, PerSalt, PerMul);
+      Value *PadVal64 =
+          lyra::emitPfDomainMix64(B, GateKeyVal, PerSalt, PerMul);
+      Value *PadVal =
+          W == 64 ? PadVal64 : B.CreateTrunc(PadVal64, CI->getType(), "vm.otp.tr");
+      uint64_t Delta = (CI->getZExtValue() - PadExp) & Mask;
+      return B.CreateAdd(PadVal, ConstantInt::get(CI->getType(), Delta), Name);
+    };
 
     // Split critical match edges (CondBrInst or SwitchInst jumping directly
     // into a multi-predecessor merge block that carries bindable PHI payload
@@ -23156,45 +23215,49 @@ static int32_t lyra_virtualize_function_impl(
       IRBuilder<> B(&*InsPt);
       Value *CurKey = nullptr;
       uint64_t CurExp = 0;
+      bool FailedMid = false;
       for (const auto &KV : G.Conj) {
-        uint64_t Salt = nextRandom(OtpSeed) | UINT64_C(1);
-        Value *H = emitVmPreimageHash64(B, KV.first, Salt);
-        uint64_t ExpH = evalVmPreimageHash64(KV.second->getZExtValue(), Salt);
-        CurKey = CurKey ? B.CreateXor(CurKey, H, "vm.otp.c") : H;
-        CurExp ^= ExpH;
+        uint64_t ExpMid = 0;
+        Value *Mid = emitRsaMid64(B, KV.first, KV.second, ExpMid);
+        if (!Mid) {
+          FailedMid = true;
+          break;
+        }
+        if (CurKey) {
+          uint64_t CjSalt = nextRandom(OtpSeed) | UINT64_C(1);
+          uint64_t CjMul = nextRandom(OtpSeed) | UINT64_C(1);
+          Value *Mixed = lyra::emitPfDomainMix64(B, Mid, CjSalt, CjMul);
+          uint64_t ExpMixed = lyra::pfDomainMix64(ExpMid, CjSalt, CjMul);
+          CurKey = B.CreateXor(CurKey, Mixed, "vm.otp.c");
+          CurExp ^= ExpMixed;
+        } else {
+          CurKey = Mid;
+          CurExp = ExpMid;
+        }
+      }
+      if (FailedMid || !CurKey) {
+        GateNeeded[GI] = false;
+        continue;
       }
       if (G.ParentGateIdx >= 0 && Gates[G.ParentGateIdx].KeyVal) {
-        CurKey = B.CreateXor(CurKey, Gates[G.ParentGateIdx].KeyVal, "vm.otp.ch");
-        CurExp ^= Gates[G.ParentGateIdx].ExpectKey;
+        uint64_t ChSalt = nextRandom(OtpSeed) | UINT64_C(1);
+        uint64_t ChMul = nextRandom(OtpSeed) | UINT64_C(1);
+        Value *ParentMix = lyra::emitPfDomainMix64(
+            B, Gates[G.ParentGateIdx].KeyVal, ChSalt, ChMul);
+        uint64_t ParentExp = lyra::pfDomainMix64(
+            Gates[G.ParentGateIdx].ExpectKey, ChSalt, ChMul);
+        CurKey = B.CreateXor(CurKey, ParentMix, "vm.otp.ch");
+        CurExp ^= ParentExp;
       }
       G.KeyVal = CurKey;
       G.ExpectKey = CurExp;
 
-      // Materialize one trunc(KeyVal) per integer bit-width inside MatchBB.
-      DenseMap<unsigned, Value *> KeyByWidth;
-      auto getKeyForWidth = [&](unsigned W) -> Value * {
-        if (W == 64)
-          return G.KeyVal;
-        auto It = KeyByWidth.find(W);
-        if (It != KeyByWidth.end())
-          return It->second;
-        IRBuilder<> KB(cast<Instruction>(G.KeyVal)->getNextNode());
-        Value *Tr = KB.CreateTrunc(G.KeyVal, IntegerType::get(WorkF.getContext(), W),
-                                   "vm.otp.tr");
-        KeyByWidth[W] = Tr;
-        return Tr;
-      };
-
       for (Use *U : GateUses[GI]) {
         auto *CI = cast<ConstantInt>(U->get());
         auto *UserInst = cast<Instruction>(U->getUser());
-        unsigned W = CI->getBitWidth();
-        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
-        uint64_t Enc = (CI->getZExtValue() ^ G.ExpectKey) & Mask;
         IRBuilder<> UB(UserInst);
-        Value *Dec = UB.CreateXor(getKeyForWidth(W),
-                                  ConstantInt::get(CI->getType(), Enc),
-                                  "vm.otp.dec");
+        Value *Dec =
+            emitDomainMaskedConst(UB, G.KeyVal, G.ExpectKey, CI, "vm.otp.dec");
         if (auto *BO = dyn_cast<BinaryOperator>(UserInst)) {
           BO->setHasNoSignedWrap(false);
           BO->setHasNoUnsignedWrap(false);
@@ -23209,13 +23272,9 @@ static int32_t lyra_virtualize_function_impl(
         unsigned Idx = PU.second;
         auto *CI = cast<ConstantInt>(PN->getIncomingValue(Idx));
         BasicBlock *IncBB = PN->getIncomingBlock(Idx);
-        unsigned W = CI->getBitWidth();
-        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
-        uint64_t Enc = (CI->getZExtValue() ^ G.ExpectKey) & Mask;
         IRBuilder<> PB(IncBB->getTerminator());
-        Value *Dec = PB.CreateXor(getKeyForWidth(W),
-                                  ConstantInt::get(CI->getType(), Enc),
-                                  "vm.otp.pdec");
+        Value *Dec =
+            emitDomainMaskedConst(PB, G.KeyVal, G.ExpectKey, CI, "vm.otp.pdec");
         PN->setIncomingValue(Idx, Dec);
         for (const User *PhiUser : PN->users()) {
           if (isa<ReturnInst>(PhiUser))
@@ -23252,20 +23311,30 @@ static int32_t lyra_virtualize_function_impl(
         IRBuilder<> SB(Sel);
         Value *CurKey = nullptr;
         uint64_t CurExp = 0;
+        bool FailedMid = false;
         for (const auto &KV : Conj) {
-          uint64_t Salt = nextRandom(OtpSeed) | UINT64_C(1);
-          Value *H = emitVmPreimageHash64(SB, KV.first, Salt);
-          uint64_t ExpH = evalVmPreimageHash64(KV.second->getZExtValue(), Salt);
-          CurKey = CurKey ? SB.CreateXor(CurKey, H, "vm.otp.sc") : H;
-          CurExp ^= ExpH;
+          uint64_t ExpMid = 0;
+          Value *Mid = emitRsaMid64(SB, KV.first, KV.second, ExpMid);
+          if (!Mid) {
+            FailedMid = true;
+            break;
+          }
+          if (CurKey) {
+            uint64_t CjSalt = nextRandom(OtpSeed) | UINT64_C(1);
+            uint64_t CjMul = nextRandom(OtpSeed) | UINT64_C(1);
+            Value *Mixed = lyra::emitPfDomainMix64(SB, Mid, CjSalt, CjMul);
+            uint64_t ExpMixed = lyra::pfDomainMix64(ExpMid, CjSalt, CjMul);
+            CurKey = SB.CreateXor(CurKey, Mixed, "vm.otp.sc");
+            CurExp ^= ExpMixed;
+          } else {
+            CurKey = Mid;
+            CurExp = ExpMid;
+          }
         }
-        unsigned W = CI->getBitWidth();
-        uint64_t Mask = W == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1);
-        uint64_t Enc = (CI->getZExtValue() ^ CurExp) & Mask;
-        Value *KVal =
-            W == 64 ? CurKey : SB.CreateTrunc(CurKey, CI->getType(), "vm.otp.str");
-        Value *Dec = SB.CreateXor(KVal, ConstantInt::get(CI->getType(), Enc),
-                                  "vm.otp.sdec");
+        if (FailedMid || !CurKey)
+          break;
+        Value *Dec =
+            emitDomainMaskedConst(SB, CurKey, CurExp, CI, "vm.otp.sdec");
         Sel->setOperand(OpIdx, Dec);
         for (const User *SU : Sel->users()) {
           if (isa<ReturnInst>(SU))
@@ -23367,7 +23436,7 @@ static int32_t lyra_virtualize_function_impl(
     }
     if (NeedVmOtpBind || InlinedCalleesCount > 0) {
       uint64_t OtpSeed = Seed ^ UINT64_C(0x766d6f74706b6579);
-      bindGatedVmConstants(*WorkF, OtpSeed, BoundVmReturn);
+      (void)bindGatedVmConstants(*WorkF, OtpSeed, BoundVmReturn);
     }
     if (verifyFunction(*WorkF, &errs()))
       return -1;
@@ -23479,7 +23548,7 @@ static int32_t lyra_virtualize_function_impl(
   C.CreatedPfHelper = nullptr;
   C.CreatedDynEqHelper = nullptr;
   C.CreatedVmHelpers.clear();
-  WorkGuard.CreatedDivRem = nullptr;
+  WorkGuard.commitHelpers();
   C.Code = nullptr;
   C.NextTable = nullptr;
   C.HandlerTable = nullptr;
@@ -23770,6 +23839,9 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
   struct TempWorkFunction {
     Function *Fn = nullptr;
     Function *CreatedDivRem = nullptr;
+    Function *CreatedOtpMidHelper = nullptr;
+    Function *CreatedOtpPfHelper = nullptr;
+    SmallVector<GlobalVariable *, 16> CreatedOtpGlobals;
     ~TempWorkFunction() {
       if (Fn) {
         Fn->removeDeadConstantUsers();
@@ -23779,6 +23851,27 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
         CreatedDivRem->removeDeadConstantUsers();
         CreatedDivRem->eraseFromParent();
       }
+      if (CreatedOtpMidHelper && CreatedOtpMidHelper->use_empty()) {
+        CreatedOtpMidHelper->removeDeadConstantUsers();
+        CreatedOtpMidHelper->eraseFromParent();
+      }
+      if (CreatedOtpPfHelper && CreatedOtpPfHelper->use_empty()) {
+        CreatedOtpPfHelper->removeDeadConstantUsers();
+        CreatedOtpPfHelper->eraseFromParent();
+      }
+      for (GlobalVariable *GV : CreatedOtpGlobals) {
+        if (GV) {
+          GV->removeDeadConstantUsers();
+          if (GV->use_empty())
+            GV->eraseFromParent();
+        }
+      }
+    }
+    void commitHelpers() {
+      CreatedDivRem = nullptr;
+      CreatedOtpMidHelper = nullptr;
+      CreatedOtpPfHelper = nullptr;
+      CreatedOtpGlobals.clear();
     }
   } WorkGuard;
   Function *PlanF = &F;

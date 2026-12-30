@@ -45,6 +45,7 @@ constexpr unsigned kPfMinMemEqBytes = 4;
 constexpr unsigned kPfMaxMemEqBytes = 56;
 constexpr unsigned kPfMaxChainedMemEqBytes = 128;
 constexpr const char *kPfHelperName = "__lyra_pf_check";
+constexpr const char *kPfMidHelperName = "__lyra_pf_mid64";
 constexpr const char *kPfMemEqHelperName = "__lyra_pf_memeq";
 constexpr const char *kPfDynEqHelperName = "__lyra_pf_dyneq";
 constexpr const char *kPfDynEqSpnHelperName = "__lyra_pf_dyneq_spn";
@@ -1482,6 +1483,100 @@ inline llvm::Function *getOrCreatePointFunctionHelper(llvm::Module &M,
   }
   CreatedNew = true;
   return Fn;
+}
+
+// Scalar 64-bit RSA-512 midpoint wrapper:
+//   i64 @__lyra_pf_mid64(i64 %l0, ptr noalias nonnull readonly %params)
+// Returns only the intermediate 512-bit Montgomery exponentiation digest
+// R_mid = Mont(Pad^m mod N) so pre-VM IR (such as VM constant-hiding OTPs) can
+// bind gated constants to the RSA-512 midpoint without aggregate returns or
+// fast-hash preimage oracles.
+inline llvm::Function *getOrCreatePointFunctionMidHelper(
+    llvm::Module &M, uint64_t Seed, bool &CreatedNew, bool &CreatedPfHelper) {
+  CreatedPfHelper = false;
+  if (llvm::Function *Existing = M.getFunction(kPfMidHelperName)) {
+    CreatedNew = false;
+    return Existing;
+  }
+  llvm::Function *PfFn =
+      getOrCreatePointFunctionHelper(M, Seed, CreatedPfHelper);
+  if (!PfFn) {
+    CreatedNew = false;
+    return nullptr;
+  }
+  llvm::LLVMContext &C = M.getContext();
+  llvm::IntegerType *I64 = llvm::Type::getInt64Ty(C);
+  llvm::PointerType *PtrTy = llvm::PointerType::get(C, 0);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I64, {I64, PtrTy}, false);
+  llvm::Function *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage, kPfMidHelperName, &M);
+  Fn->setCallingConv(llvm::CallingConv::C);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  Fn->addFnAttr(llvm::Attribute::WillReturn);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+      C, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+  Fn->addFnAttr("lyra.runtime");
+  Fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+  Fn->addParamAttr(1, llvm::Attribute::NoAlias);
+  Fn->addParamAttr(1, llvm::Attribute::NonNull);
+
+  llvm::Argument *L0Arg = Fn->getArg(0);
+  llvm::Argument *ParamsArg = Fn->getArg(1);
+  L0Arg->setName("l0");
+  ParamsArg->setName("params");
+
+  const PfLayout Layout = pfReadLayout(PfFn);
+  auto *EntryBB = llvm::BasicBlock::Create(C, "pf.mid.entry", Fn);
+  llvm::IRBuilder<> B(EntryBB);
+  uint64_t RkSalt =
+      PfCsprng::derive("lyra.pf.mid64", Seed, 0, 0).nextU64();
+  llvm::Value *Rk =
+      B.CreateXor(L0Arg, llvm::ConstantInt::get(I64, RkSalt), "pf.mid.rk");
+  llvm::CallInst *Call =
+      B.CreateCall(PfFn, {L0Arg, ParamsArg, Rk}, "pf.mid.pair");
+  Call->setCallingConv(PfFn->getCallingConv());
+  llvm::Value *KeyedMid = B.CreateExtractValue(Call, {1}, "pf.mid.kval");
+  llvm::Value *Unmask = B.CreateXor(
+      Rk, llvm::ConstantInt::get(I64, Layout.MidMask), "pf.mid.unmk");
+  llvm::Value *Mid = B.CreateXor(KeyedMid, Unmask, "pf.mid.val");
+  B.CreateRet(Mid);
+
+  if (llvm::verifyFunction(*Fn, &llvm::errs())) {
+    Fn->eraseFromParent();
+    if (CreatedPfHelper && PfFn->use_empty()) {
+      PfFn->eraseFromParent();
+      CreatedPfHelper = false;
+    }
+    CreatedNew = false;
+    return nullptr;
+  }
+  CreatedNew = true;
+  return Fn;
+}
+
+// Per-use nonlinear domain-separation mixer over a 64-bit RSA-512 midpoint
+// key so no two constants under the same gate share a pad or cancel under XOR.
+inline uint64_t pfDomainMix64(uint64_t Key, uint64_t Salt, uint64_t OddMul) {
+  uint64_t M = OddMul | UINT64_C(1);
+  uint64_t T = (Key ^ Salt) * M;
+  return T ^ (T >> 31) ^ (T >> 17);
+}
+
+inline llvm::Value *emitPfDomainMix64(llvm::IRBuilder<> &B, llvm::Value *Key,
+                                      uint64_t Salt, uint64_t OddMul) {
+  llvm::Type *I64 = llvm::Type::getInt64Ty(B.getContext());
+  uint64_t M = OddMul | UINT64_C(1);
+  llvm::Value *X =
+      B.CreateXor(Key, llvm::ConstantInt::get(I64, Salt), "pf.dm.x");
+  llvm::Value *T =
+      B.CreateMul(X, llvm::ConstantInt::get(I64, M), "pf.dm.m");
+  llvm::Value *S1 =
+      B.CreateLShr(T, llvm::ConstantInt::get(I64, 31), "pf.dm.s1");
+  llvm::Value *S2 =
+      B.CreateLShr(T, llvm::ConstantInt::get(I64, 17), "pf.dm.s2");
+  return B.CreateXor(B.CreateXor(T, S1, "pf.dm.x1"), S2, "pf.dm.out");
 }
 
 // Exact byte-slice RSA-512 point-function helper:

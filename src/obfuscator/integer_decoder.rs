@@ -687,14 +687,12 @@ impl<'ctx> Decoder<'ctx> {
         Ok(decoded)
     }
 
-    /// Decode a runtime integer without consuming randomness. The caller owns
-    /// the encoding and supplies the exact key; literal consumers retain their
-    /// historical draw/adjustment sequence in `emit`.
-    pub(super) fn emit_value(
+    /// Wrap a runtime or constant integer in the register-only barrier (plus
+    /// optional opaque-zero mix) without emitting the final `xor` decoder.
+    pub(super) fn emit_opaque_operand(
         &mut self,
         before: InstructionValue<'ctx>,
         encoded: IntValue<'ctx>,
-        key: u64,
     ) -> Result<IntValue<'ctx>> {
         let ty = encoded.get_type();
         let zero_w = self.opaque_zero_for(before, ty.get_bit_width())?;
@@ -719,6 +717,22 @@ impl<'ctx> Decoder<'ctx> {
         } else {
             opaque
         };
+        Ok(xor_lhs)
+    }
+
+    /// Decode a runtime integer without consuming randomness. The caller owns
+    /// the encoding and supplies the exact key; literal consumers retain their
+    /// historical draw/adjustment sequence in `emit`.
+    pub(super) fn emit_value(
+        &mut self,
+        before: InstructionValue<'ctx>,
+        encoded: IntValue<'ctx>,
+        key: u64,
+    ) -> Result<IntValue<'ctx>> {
+        let ty = encoded.get_type();
+        let xor_lhs = self.emit_opaque_operand(before, encoded)?;
+        let dbg_kind = self.context.get_kind_id("dbg");
+        let before_dbg = unsafe { LLVMGetMetadata(before.as_value_ref(), dbg_kind) };
         let decoded =
             self.builder
                 .build_xor(xor_lhs, ty.const_int(key, false), self.decode_name)?;

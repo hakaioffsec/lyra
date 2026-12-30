@@ -8,6 +8,7 @@
 // `"lyra.runtime"` helper `__lyra_pf_check`.
 
 #include "llvm-c/Core.h"
+#include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -26,6 +27,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/CBindingWrapping.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 
 #include "loop_analysis.h"
 #include "point_function.h"
@@ -52,6 +54,7 @@ struct PointFunctionStats {
 
 constexpr unsigned kMaxSitesPerFunc = 8;
 constexpr unsigned kMaxSitesPerModule = 16;
+constexpr unsigned kMaxMemEqSitesPerModule = 24;
 constexpr unsigned kMaxSwitchCasesPerInst = 4;
 constexpr unsigned kMaxDynEqSitesPerFunc = 6;
 constexpr unsigned kMaxDynEqSitesPerModule = 16;
@@ -211,6 +214,80 @@ static bool extractConstantBytes(Value *V, const DataLayout &DL, uint64_t Len,
   if (!flattenConstantBytes(GV->getInitializer(), DL, 0, Full))
     return false;
   OutBytes.assign(Full.begin() + Start, Full.begin() + Start + Len);
+  OutGV = GV;
+  return true;
+}
+
+// Extracts NUL-terminated (or N-bounded) constant element bytes (`ElemBytes`
+// in {1, 2, 4}) from a constant global string/wide-string operand.
+static bool extractConstantStringBytes(
+    Value *V, const DataLayout &DL, unsigned ElemBytes, uint64_t MaxElems,
+    bool RequireNullTerm, bool RequireMatchingArrayElem,
+    SmallVectorImpl<uint8_t> &OutBytes, uint64_t &OutElemLen, bool &OutHitNull,
+    GlobalVariable *&OutGV) {
+  OutHitNull = false;
+  OutElemLen = 0;
+  if (ElemBytes != 1 && ElemBytes != 2 && ElemBytes != 4)
+    return false;
+  if (ElemBytes > 1 && !DL.isLittleEndian())
+    return false;
+  APInt Off(DL.getIndexSizeInBits(0), 0);
+  Value *Base =
+      V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/false);
+  auto *GV = dyn_cast<GlobalVariable>(Base);
+  if (!GV || !GV->isConstant() || !GV->hasDefinitiveInitializer() ||
+      GV->isThreadLocal() || GV->hasMetadata("lyra.no_obfuscate") ||
+      GV->hasMetadata("lyra.runtime"))
+    return false;
+  if (Off.isNegative())
+    return false;
+  if (RequireMatchingArrayElem) {
+    auto *ArrTy = dyn_cast<ArrayType>(GV->getValueType());
+    auto *ElemITy =
+        ArrTy ? dyn_cast<IntegerType>(ArrTy->getElementType()) : nullptr;
+    if (!ElemITy || ElemITy->getBitWidth() != ElemBytes * 8 ||
+        DL.getTypeAllocSize(ElemITy) != ElemBytes ||
+        DL.getTypeStoreSize(ElemITy) != ElemBytes)
+      return false;
+  }
+  uint64_t Start = Off.getZExtValue();
+  uint64_t AllocSize = DL.getTypeAllocSize(GV->getValueType());
+  if (Start > AllocSize || AllocSize > 4096 || (Start % ElemBytes) != 0)
+    return false;
+  uint64_t AvailElems = (AllocSize - Start) / ElemBytes;
+  if (AvailElems == 0)
+    return false;
+  SmallVector<uint8_t, 128> Full(static_cast<size_t>(AllocSize), 0);
+  if (!flattenConstantBytes(GV->getInitializer(), DL, 0, Full))
+    return false;
+
+  uint64_t ScanLim = std::min(AvailElems, MaxElems);
+  uint64_t ElemLen = 0;
+  bool HitNull = false;
+  while (ElemLen < ScanLim) {
+    bool AllZero = true;
+    size_t Pos = static_cast<size_t>(Start + ElemLen * ElemBytes);
+    for (unsigned B = 0; B != ElemBytes; ++B) {
+      if (Full[Pos + B] != 0) {
+        AllZero = false;
+        break;
+      }
+    }
+    if (AllZero) {
+      HitNull = true;
+      break;
+    }
+    ++ElemLen;
+  }
+  if (RequireNullTerm && !HitNull)
+    return false;
+  uint64_t ByteLen = ElemLen * ElemBytes;
+  if (ByteLen < lyra::kPfMinMemEqBytes ||
+      ByteLen > lyra::kPfMaxChainedMemEqBytes)
+    return false;
+  OutBytes.assign(Full.begin() + Start, Full.begin() + Start + ByteLen);
+  OutElemLen = ElemLen;
+  OutHitNull = HitNull;
   OutGV = GV;
   return true;
 }
@@ -438,6 +515,25 @@ static void enqueueBoolCastIcmpWrappers(
     User *U, bool CurMatchIsTrue,
     SmallVectorImpl<std::pair<Value *, bool>> &Work,
     SmallPtrSetImpl<const Value *> &SeenCond) {
+  // Walk LLVM's logical-AND (`select i1 %a, i1 %Cond, i1 false`) and
+  // logical-OR (`select i1 %a, i1 true, i1 %Cond`) canonicalizations emitted
+  // around `std::string_view` / `std::wstring_view` length + byte checks.
+  if (auto *Sel = dyn_cast<SelectInst>(U)) {
+    if (Sel->getType()->isIntegerTy(1) && SeenCond.size() < 12) {
+      auto isConstBool = [](const Value *V, bool Val) -> bool {
+        const auto *CI = dyn_cast<ConstantInt>(V);
+        return CI && CI->getBitWidth() == 1 && (CI->isOne() == Val);
+      };
+      if (CurMatchIsTrue && isConstBool(Sel->getFalseValue(), false) &&
+          SeenCond.insert(Sel).second) {
+        Work.push_back({Sel, true});
+      } else if (!CurMatchIsTrue && isConstBool(Sel->getTrueValue(), true) &&
+                 SeenCond.insert(Sel).second) {
+        Work.push_back({Sel, false});
+      }
+    }
+    return;
+  }
   auto *Ext = dyn_cast<CastInst>(U);
   if (!Ext || (!isa<ZExtInst>(Ext) && !isa<SExtInst>(Ext)))
     return;
@@ -555,6 +651,31 @@ static bool hasNonVmDarkConsumers(
     auto [CondVal, CurMatchIsTrue] = Work.pop_back_val();
     for (User *U : CondVal->users()) {
       enqueueBoolCastIcmpWrappers(U, CurMatchIsTrue, Work, SeenCond);
+      if (auto *PN = dyn_cast<PHINode>(U)) {
+        if (PN->getType()->isIntegerTy(1) && PN->getNumIncomingValues() >= 2 &&
+            !PN->getParent()->isEHPad() &&
+            (!HasWinEH || WinEntryBlocks.contains(PN->getParent())) &&
+            SeenCond.size() < 12) {
+          bool HasCondIn = false;
+          bool AllOthersMiss = true;
+          for (unsigned K = 0, E = PN->getNumIncomingValues(); K != E; ++K) {
+            Value *IV = PN->getIncomingValue(K);
+            if (IV == CondVal) {
+              HasCondIn = true;
+            } else {
+              auto *CI = dyn_cast<ConstantInt>(IV);
+              if (!CI || CI->isOne() == CurMatchIsTrue) {
+                AllOthersMiss = false;
+                break;
+              }
+            }
+          }
+          if (HasCondIn && AllOthersMiss && SeenCond.insert(PN).second) {
+            Work.push_back({PN, CurMatchIsTrue});
+            continue;
+          }
+        }
+      }
       if (auto *BO = dyn_cast<BinaryOperator>(U)) {
         if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 12) {
           unsigned Opc = BO->getOpcode();
@@ -659,19 +780,83 @@ static bool attachNonVmDarkConsumerCoupling(
   bool Coupled = false;
   SmallVector<std::pair<Value *, bool>, 12> Work;
   SmallPtrSet<const Value *, 12> SeenCond;
+  DenseMap<const Value *, Value *> MidForCond;
+  SmallVector<PHINode *, 4> SpeculativeMidPhis;
   Work.push_back({CondRoot, MatchIsTrue});
   SeenCond.insert(CondRoot);
+  MidForCond[CondRoot] = MidDigest;
   while (!Work.empty()) {
     auto [CondVal, CurMatchIsTrue] = Work.pop_back_val();
+    Value *CurMid = MidForCond.lookup(CondVal);
+    if (!CurMid)
+      CurMid = MidDigest;
     SmallVector<User *, 4> Users(CondVal->users());
     for (User *U : Users) {
+      size_t WorkBefore = Work.size();
       enqueueBoolCastIcmpWrappers(U, CurMatchIsTrue, Work, SeenCond);
+      for (size_t Wi = WorkBefore; Wi != Work.size(); ++Wi)
+        MidForCond.try_emplace(Work[Wi].first, CurMid);
+      if (auto *PN = dyn_cast<PHINode>(U)) {
+        if (PN->getType()->isIntegerTy(1) && PN->getNumIncomingValues() >= 2 &&
+            !PN->getParent()->isEHPad() &&
+            (!HasWinEH || WinEntryBlocks.contains(PN->getParent())) &&
+            SeenCond.size() < 12) {
+          bool HasCondIn = false;
+          bool AllOthersMiss = true;
+          for (unsigned K = 0, E = PN->getNumIncomingValues(); K != E; ++K) {
+            Value *IV = PN->getIncomingValue(K);
+            if (IV == CondVal) {
+              HasCondIn = true;
+            } else {
+              auto *CI = dyn_cast<ConstantInt>(IV);
+              if (!CI || CI->isOne() == CurMatchIsTrue) {
+                AllOthersMiss = false;
+                break;
+              }
+            }
+          }
+          if (HasCondIn && AllOthersMiss) {
+            bool MidDomOk = true;
+            if (auto *MidInst = dyn_cast<Instruction>(CurMid)) {
+              Function *F = PN->getParent()->getParent();
+              DominatorTree PhiDT(*F);
+              for (unsigned K = 0, E = PN->getNumIncomingValues(); K != E; ++K) {
+                if (PN->getIncomingValue(K) == CondVal) {
+                  BasicBlock *InBB = PN->getIncomingBlock(K);
+                  if (!PhiDT.dominates(MidInst, InBB->getTerminator())) {
+                    MidDomOk = false;
+                    break;
+                  }
+                }
+              }
+            }
+            if (MidDomOk && SeenCond.insert(PN).second) {
+              IntegerType *I64 = Type::getInt64Ty(PN->getContext());
+              PHINode *MidPhi = PHINode::Create(
+                  I64, PN->getNumIncomingValues(), "pf.dk.mid.phi",
+                  PN->getParent()->begin());
+              for (unsigned K = 0, E = PN->getNumIncomingValues(); K != E; ++K) {
+                Value *InMid = PN->getIncomingValue(K) == CondVal
+                                   ? CurMid
+                                   : ConstantInt::get(I64, 0);
+                MidPhi->addIncoming(InMid, PN->getIncomingBlock(K));
+              }
+              MidPhi->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+              SpeculativeMidPhis.push_back(MidPhi);
+              MidForCond[PN] = MidPhi;
+              Work.push_back({PN, CurMatchIsTrue});
+              continue;
+            }
+          }
+        }
+      }
       if (auto *BO = dyn_cast<BinaryOperator>(U)) {
         if (BO->getType()->isIntegerTy(1) && SeenCond.size() < 12) {
           unsigned Opc = BO->getOpcode();
           if ((Opc == Instruction::And || Opc == Instruction::Or) &&
               BO->hasMetadata("lyra.opaque_synthetic") &&
               SeenCond.insert(BO).second) {
+            MidForCond[BO] = CurMid;
             Work.push_back({BO, CurMatchIsTrue});
             continue;
           }
@@ -685,6 +870,7 @@ static bool attachNonVmDarkConsumerCoupling(
                (BO->getOperand(1) == CondVal &&
                 isConstTrue(BO->getOperand(0)))) &&
               SeenCond.insert(BO).second) {
+            MidForCond[BO] = CurMid;
             Work.push_back({BO, !CurMatchIsTrue});
             continue;
           }
@@ -701,7 +887,7 @@ static bool attachNonVmDarkConsumerCoupling(
           continue;
         unsigned MatchOp = CurMatchIsTrue ? 1 : 2;
         IRBuilder<> DB(Sel);
-        Value *HBar = emitPfDarkHash64(DB, MidDigest, DarkSalt, MarkerNode);
+        Value *HBar = emitPfDarkHash64(DB, CurMid, DarkSalt, MarkerNode);
         Sel->setOperand(MatchOp,
                         bindDarkValue(DB, Sel->getOperand(MatchOp), HBar,
                                       ExpectHash, DkRng, MarkerNode));
@@ -799,7 +985,7 @@ static bool attachNonVmDarkConsumerCoupling(
         auto getMatchHBar = [&]() -> Value * {
           if (!MatchHBar) {
             IRBuilder<> MB(MatchBB, MatchBB->getFirstInsertionPt());
-            MatchHBar = emitPfDarkHash64(MB, MidDigest, DarkSalt, MarkerNode);
+            MatchHBar = emitPfDarkHash64(MB, CurMid, DarkSalt, MarkerNode);
           }
           return MatchHBar;
         };
@@ -874,6 +1060,11 @@ static bool attachNonVmDarkConsumerCoupling(
         }
       }
     }
+  }
+  for (auto It = SpeculativeMidPhis.rbegin(); It != SpeculativeMidPhis.rend();
+       ++It) {
+    if ((*It)->use_empty())
+      (*It)->eraseFromParent();
   }
   if (Coupled) {
     // Strip IR-level `range(...)` return attributes from the dark-bound
@@ -1166,8 +1357,12 @@ static bool extractConstPtrOffset(Value *Ptr, const DataLayout &DL,
   if (!Ptr || !Ptr->getType()->isPointerTy())
     return false;
   APInt Off(DL.getIndexSizeInBits(0), 0);
+  // Allow non-inbounds GEPs (e.g. Clang ExpandMemCmp + whole-program-lto
+  // InstCombine `getelementptr i8, ptr %p, i64 8`); callers only fuse loads
+  // that already execute unconditionally in the same block or proven-valid
+  // contiguous spans.
   Value *Base =
-      Ptr->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/false);
+      Ptr->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
   if (!Base || Off.isNegative())
     return false;
   OutBase = Base;
@@ -1508,10 +1703,11 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
   struct LaneSrc {
     Value *Base = nullptr;
     uint64_t Off = 0;
+    unsigned ElemBytes = 1;
     bool Valid = false;
   };
   struct LaneChecks {
-    SmallVector<ByteCheck, 2> Checks;
+    SmallVector<ByteCheck, 4> Checks;
     bool Valid = false;
   };
 
@@ -1580,14 +1776,34 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       return true;
     };
 
+    auto vecElemBytes = [&](FixedVectorType *VT) -> unsigned {
+      if (!VT)
+        return 0;
+      auto *EITy = dyn_cast<IntegerType>(VT->getElementType());
+      if (!EITy)
+        return 0;
+      unsigned Bits = EITy->getBitWidth();
+      if (Bits == 8)
+        return 1;
+      if ((Bits == 16 || Bits == 32) && DL.isLittleEndian())
+        return Bits / 8;
+      return 0;
+    };
+
     std::function<bool(Value *, SmallVectorImpl<LaneSrc> &, unsigned)>
         extractByteVecSrc = [&](Value *V, SmallVectorImpl<LaneSrc> &OutLanes,
                                 unsigned Depth) -> bool {
       if (!V || Depth > 16)
         return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V)) {
+        if (!recordInst(Frz))
+          return false;
+        return extractByteVecSrc(Frz->getOperand(0), OutLanes, Depth + 1);
+      }
       auto *VT = dyn_cast<FixedVectorType>(V->getType());
-      if (!VT || !VT->getElementType()->isIntegerTy(8) ||
-          VT->getNumElements() > 32)
+      unsigned ElemBytes = vecElemBytes(VT);
+      if (!VT || ElemBytes == 0 || VT->getNumElements() > 32 ||
+          VT->getNumElements() * ElemBytes > 32)
         return false;
       unsigned K = VT->getNumElements();
       if (isa<UndefValue>(V)) {
@@ -1599,12 +1815,15 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
         uint64_t Off = 0;
         if (!recordLoad(LI, Base, Off))
           return false;
-        if (DL.getTypeStoreSize(VT) != K || DL.getTypeAllocSize(VT) != K)
+        uint64_t TotalBytes = static_cast<uint64_t>(K) * ElemBytes;
+        if (DL.getTypeStoreSize(VT) != TotalBytes ||
+            DL.getTypeAllocSize(VT) != TotalBytes)
           return false;
         OutLanes.clear();
         OutLanes.reserve(K);
         for (unsigned I = 0; I != K; ++I)
-          OutLanes.push_back({Base, Off + I, true});
+          OutLanes.push_back({Base, Off + static_cast<uint64_t>(I) * ElemBytes,
+                              ElemBytes, true});
         return true;
       }
       if (auto *SV = dyn_cast<ShuffleVectorInst>(V)) {
@@ -1630,15 +1849,21 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       return false;
     };
 
-    auto extractConstByteLane = [](Constant *C, unsigned Idx,
-                                   uint8_t &OutByte) -> bool {
+    auto appendConstLaneChecks = [](Constant *C, unsigned Idx,
+                                    const LaneSrc &Src,
+                                    SmallVectorImpl<ByteCheck> &OutChecks)
+        -> bool {
       Constant *Elem = C->getAggregateElement(Idx);
       if (!Elem)
         return false;
       auto *CI = dyn_cast<ConstantInt>(Elem);
-      if (!CI || !CI->getType()->isIntegerTy(8))
+      if (!CI || CI->getBitWidth() != Src.ElemBytes * 8)
         return false;
-      OutByte = static_cast<uint8_t>(CI->getZExtValue());
+      uint64_t V = CI->getZExtValue();
+      for (unsigned B = 0; B != Src.ElemBytes; ++B) {
+        OutChecks.push_back(
+            {Src.Base, Src.Off + B, static_cast<uint8_t>((V >> (8 * B)) & 0xff)});
+      }
       return true;
     };
 
@@ -1648,6 +1873,12 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
                                   unsigned Depth) -> bool {
       if (!V || Depth > 24)
         return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V)) {
+        if (!recordInst(Frz))
+          return false;
+        return collectVecBoolLanes(Frz->getOperand(0), VecWantEq, OutLanes,
+                                   Depth + 1);
+      }
       auto *VT = dyn_cast<FixedVectorType>(V->getType());
       if (!VT || !VT->getElementType()->isIntegerTy(1) ||
           VT->getNumElements() > 32)
@@ -1734,10 +1965,9 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
           return false;
         OutLanes.resize(K);
         for (unsigned I = 0; I != K; ++I) {
-          uint8_t ByteVal = 0;
-          if (Srcs[I].Valid && extractConstByteLane(ConstVec, I, ByteVal)) {
+          if (Srcs[I].Valid &&
+              appendConstLaneChecks(ConstVec, I, Srcs[I], OutLanes[I].Checks)) {
             OutLanes[I].Valid = true;
-            OutLanes[I].Checks.push_back({Srcs[I].Base, Srcs[I].Off, ByteVal});
           } else {
             OutLanes[I] = LaneChecks{};
           }
@@ -1753,9 +1983,15 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
                                   unsigned Depth) -> bool {
       if (!V || Depth > 24)
         return false;
+      if (auto *Frz = dyn_cast<FreezeInst>(V)) {
+        if (!recordInst(Frz))
+          return false;
+        return collectVecDiffLanes(Frz->getOperand(0), OutLanes, Depth + 1);
+      }
       auto *VT = dyn_cast<FixedVectorType>(V->getType());
-      if (!VT || !VT->getElementType()->isIntegerTy(8) ||
-          VT->getNumElements() > 32)
+      unsigned ElemBytes = vecElemBytes(VT);
+      if (!VT || ElemBytes == 0 || VT->getNumElements() > 32 ||
+          VT->getNumElements() * ElemBytes > 32)
         return false;
       unsigned K = VT->getNumElements();
       if (isa<UndefValue>(V)) {
@@ -1828,10 +2064,9 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
           return false;
         OutLanes.resize(K);
         for (unsigned I = 0; I != K; ++I) {
-          uint8_t ByteVal = 0;
-          if (Srcs[I].Valid && extractConstByteLane(ConstVec, I, ByteVal)) {
+          if (Srcs[I].Valid &&
+              appendConstLaneChecks(ConstVec, I, Srcs[I], OutLanes[I].Checks)) {
             OutLanes[I].Valid = true;
-            OutLanes[I].Checks.push_back({Srcs[I].Base, Srcs[I].Off, ByteVal});
           } else {
             OutLanes[I] = LaneChecks{};
           }
@@ -1882,7 +2117,7 @@ static bool matchConstByteTree(Instruction *Root, const DataLayout &DL,
       }
       if (auto *BC = dyn_cast<BitCastInst>(V)) {
         auto *VT = dyn_cast<FixedVectorType>(BC->getSrcTy());
-        if (VT && VT->getElementType()->isIntegerTy(8) &&
+        if (VT && vecElemBytes(VT) != 0 &&
             BC->getDestTy()->isIntegerTy() &&
             DL.getTypeSizeInBits(VT) == DL.getTypeSizeInBits(BC->getDestTy())) {
           if (!recordInst(BC))
@@ -3061,7 +3296,7 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
   };
 
   for (Function *FPtr : Functions) {
-    if (ModuleSites >= kMaxSitesPerModule &&
+    if (ModuleSites >= kMaxMemEqSitesPerModule &&
         HotI128ModuleSites >= kMaxHotI128PerModule)
       break;
     Function &F = *FPtr;
@@ -3088,8 +3323,11 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     // memeq_pf intentionally skips for latency safety) before scanning cold BBs.
     blindHotI128InFunction(F, WinEntryBlocks, HasWinEH, LI,
                            /*WholeFuncHot=*/false);
-    if (ModuleSites >= kMaxSitesPerModule)
+    if (ModuleSites >= kMaxMemEqSitesPerModule)
       continue;
+
+    const unsigned WcharBytes =
+        Triple(M.getTargetTriple()).isOSWindows() ? 2u : 4u;
 
     struct MemEqSite {
       CallInst *Call;
@@ -3102,21 +3340,420 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       SmallVector<Instruction *, 4> DeadWrappers;
       bool DirectBoolCall = false;
       bool InvertResult = false;
+      bool BoundedStrScan = false;
+      unsigned ScanElemBytes = 1;
+      uint64_t ScanElemLen = 0;
+      bool ScanRequireEndNull = false;
+    };
+    struct ShortCircuitChainSite {
+      BasicBlock *StartBB = nullptr;
+      BasicBlock *LastBB = nullptr;
+      BasicBlock *FailBB = nullptr;
+      SmallVector<BasicBlock *, 24> IntermBBs;
+      Value *BasePtr = nullptr;
+      LoadInst *FirstLoad = nullptr;
+      ICmpInst *LastCmp = nullptr;
+      bool LastCmpIsEq = true;
+      SmallVector<uint8_t, 64> Bytes;
+      SmallVector<Instruction *, 32> StartDeadInsts;
+      SmallVector<Instruction *, 16> LastDeadInsts;
     };
     SmallVector<MemEqSite, kMaxSitesPerFunc> Sites;
     SmallVector<OrTreeSite, kMaxSitesPerFunc> MultiWordOrSites;
     SmallVector<ConstByteTreeSite, kMaxSitesPerFunc> ConstByteTreeSites;
+    SmallVector<ShortCircuitChainSite, kMaxSitesPerFunc> ShortCircuitSites;
     SmallPtrSet<Instruction *, 32> ClaimedTreeInsts;
+    SmallPtrSet<BasicBlock *, 32> ClaimedChainBBs;
     unsigned PlannedFuncSites = 0;
 
+    // Helper: detect contiguous short-circuiting per-char comparison chains
+    // (such as MSVC C++20 `std::char_traits<wchar_t>::compare` lowering of
+    // `std::wstring == L"..."`) with a strict memory-safety proof.
+    auto tryMatchShortCircuitChain =
+        [&](BasicBlock *StartBB, ShortCircuitChainSite &Out) -> bool {
+      if (!StartBB || ClaimedChainBBs.contains(StartBB) ||
+          LI.getLoopFor(StartBB) != nullptr || !StartBB->phis().empty())
+        return false;
+      if (HasWinEH && !WinEntryBlocks.contains(StartBB))
+        return false;
+
+      auto sameBasePtr = [](Value *A, Value *B) -> bool {
+        if (A == B)
+          return true;
+        auto *SA = dyn_cast<SelectInst>(A);
+        auto *SB = dyn_cast<SelectInst>(B);
+        return SA && SB && SA->getCondition() == SB->getCondition() &&
+               SA->getTrueValue() == SB->getTrueValue() &&
+               SA->getFalseValue() == SB->getFalseValue();
+      };
+
+      auto extractBlockCharCmp = [&](BasicBlock *BB, bool AllowExtraPreInsts,
+                                     Value *&OutBase, uint64_t &OutOff,
+                                     unsigned &OutElemBytes, uint64_t &OutVal,
+                                     LoadInst *&OutLoad, ICmpInst *&OutCmp,
+                                     bool &OutIsEq,
+                                     SmallVectorImpl<Instruction *> &OutDead)
+          -> bool {
+        OutLoad = nullptr;
+        OutCmp = nullptr;
+        for (Instruction &Inst : *BB) {
+          if (isa<PHINode>(&Inst))
+            return false;
+          if (Inst.mayWriteToMemory() || Inst.mayThrow() ||
+              isa<CallBase>(&Inst))
+            return false;
+        }
+        // Locate the single non-volatile scalar i8/i16/i32 load + icmp eq/ne.
+        ICmpInst *FoundCmp = nullptr;
+        LoadInst *FoundLoad = nullptr;
+        bool FoundIsEq = true;
+        unsigned FoundElemBytes = 0;
+        if (auto *Br = dyn_cast<CondBrInst>(BB->getTerminator())) {
+          FoundCmp = dyn_cast<ICmpInst>(Br->getCondition());
+        } else if (isa<UncondBrInst>(BB->getTerminator())) {
+          for (Instruction &Inst : *BB) {
+            if (auto *Sel = dyn_cast<SelectInst>(&Inst)) {
+              if (auto *C = dyn_cast<ICmpInst>(Sel->getCondition())) {
+                if (C->getParent() == BB) {
+                  FoundCmp = C;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!FoundCmp || FoundCmp->getParent() != BB ||
+            hasSkipMetadata(*FoundCmp))
+          return false;
+        ICmpInst::Predicate Pred = FoundCmp->getPredicate();
+        if (Pred != ICmpInst::ICMP_EQ && Pred != ICmpInst::ICMP_NE)
+          return false;
+        FoundIsEq = (Pred == ICmpInst::ICMP_EQ);
+        auto *C0 = dyn_cast<ConstantInt>(FoundCmp->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(FoundCmp->getOperand(1));
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        ConstantInt *CI = C0 ? C0 : C1;
+        FoundLoad = dyn_cast<LoadInst>(C0 ? FoundCmp->getOperand(1)
+                                          : FoundCmp->getOperand(0));
+        if (!FoundLoad || FoundLoad->getParent() != BB ||
+            FoundLoad->isVolatile() || FoundLoad->isAtomic() ||
+            hasSkipMetadata(*FoundLoad))
+          return false;
+        auto *ITy = dyn_cast<IntegerType>(FoundLoad->getType());
+        if (!ITy)
+          return false;
+        unsigned Bits = ITy->getBitWidth();
+        if (Bits != 8 && !((Bits == 16 || Bits == 32) && DL.isLittleEndian()))
+          return false;
+        FoundElemBytes = Bits / 8;
+        if (DL.getTypeStoreSize(ITy) != FoundElemBytes ||
+            DL.getTypeAllocSize(ITy) != FoundElemBytes)
+          return false;
+        Value *Base = nullptr;
+        uint64_t Off = 0;
+        if (!extractConstPtrOffset(FoundLoad->getPointerOperand(), DL, Base,
+                                   Off))
+          return false;
+        if (!AllowExtraPreInsts) {
+          // Intermediate/last blocks must not compute unrelated live values.
+          SmallPtrSet<Instruction *, 8> AllowedInsts;
+          AllowedInsts.insert(FoundCmp);
+          AllowedInsts.insert(FoundLoad);
+          Value *PtrCur = FoundLoad->getPointerOperand();
+          for (unsigned S = 0; S != 4; ++S) {
+            auto *PI = dyn_cast<Instruction>(PtrCur);
+            if (!PI || PI->getParent() != BB)
+              break;
+            if (!isa<GetElementPtrInst>(PI) && !isa<CastInst>(PI) &&
+                !isa<SelectInst>(PI))
+              break;
+            AllowedInsts.insert(PI);
+            if (isa<SelectInst>(PI))
+              break;
+            PtrCur = PI->getOperand(0);
+          }
+          Instruction *Term = BB->getTerminator();
+          AllowedInsts.insert(Term);
+          if (isa<UncondBrInst>(Term)) {
+            for (User *CU : FoundCmp->users()) {
+              if (auto *Sel = dyn_cast<SelectInst>(CU)) {
+                if (Sel->getParent() == BB && Sel->getCondition() == FoundCmp)
+                  AllowedInsts.insert(Sel);
+              }
+            }
+          }
+          for (Instruction &Inst : *BB) {
+            if (!AllowedInsts.contains(&Inst))
+              return false;
+          }
+        }
+        OutBase = Base;
+        OutOff = Off;
+        OutElemBytes = FoundElemBytes;
+        OutVal = CI->getZExtValue();
+        OutLoad = FoundLoad;
+        OutCmp = FoundCmp;
+        OutIsEq = FoundIsEq;
+        OutDead.push_back(FoundCmp);
+        OutDead.push_back(FoundLoad);
+        Value *PtrCur = FoundLoad->getPointerOperand();
+        for (unsigned S = 0; S != 4; ++S) {
+          auto *PI = dyn_cast<Instruction>(PtrCur);
+          if (!PI || PI->getParent() != BB)
+            break;
+          if (!isa<GetElementPtrInst>(PI) && !isa<CastInst>(PI) &&
+              !isa<SelectInst>(PI))
+            break;
+          OutDead.push_back(PI);
+          if (isa<SelectInst>(PI))
+            break;
+          PtrCur = PI->getOperand(0);
+        }
+        return true;
+      };
+
+      Value *Base0 = nullptr;
+      uint64_t Off0 = 0;
+      unsigned ElemBytes = 0;
+      uint64_t Val0 = 0;
+      LoadInst *Load0 = nullptr;
+      ICmpInst *Cmp0 = nullptr;
+      bool IsEq0 = true;
+      SmallVector<Instruction *, 8> Dead0;
+      if (!extractBlockCharCmp(StartBB, /*AllowExtraPreInsts=*/true, Base0,
+                               Off0, ElemBytes, Val0, Load0, Cmp0, IsEq0,
+                               Dead0) ||
+          Off0 != 0)
+        return false;
+      auto *Br0 = dyn_cast<CondBrInst>(StartBB->getTerminator());
+      if (!Br0 || Br0->getCondition() != Cmp0)
+        return false;
+      BasicBlock *NextBB = IsEq0 ? Br0->getSuccessor(0) : Br0->getSuccessor(1);
+      BasicBlock *FailBB = IsEq0 ? Br0->getSuccessor(1) : Br0->getSuccessor(0);
+      if (!NextBB || !FailBB || NextBB == FailBB || NextBB == StartBB ||
+          FailBB == StartBB)
+        return false;
+
+      SmallVector<uint8_t, 64> Bytes;
+      auto appendElem = [&](uint64_t V) {
+        for (unsigned B = 0; B != ElemBytes; ++B)
+          Bytes.push_back(static_cast<uint8_t>((V >> (8 * B)) & 0xff));
+      };
+      appendElem(Val0);
+
+      SmallVector<BasicBlock *, 24> ChainBBs;
+      ChainBBs.push_back(StartBB);
+      SmallPtrSet<BasicBlock *, 24> InChain;
+      InChain.insert(StartBB);
+
+      BasicBlock *CurBB = NextBB;
+      BasicBlock *LastBB = nullptr;
+      ICmpInst *LastCmp = nullptr;
+      bool LastIsEq = true;
+      SmallVector<Instruction *, 16> LastDead;
+      uint64_t ExpectedIdx = 1;
+
+      while (CurBB && !InChain.contains(CurBB) &&
+             !ClaimedChainBBs.contains(CurBB) &&
+             LI.getLoopFor(CurBB) == nullptr && CurBB->phis().empty() &&
+             CurBB->getSinglePredecessor() == ChainBBs.back() &&
+             (!HasWinEH || WinEntryBlocks.contains(CurBB)) &&
+             Bytes.size() + ElemBytes <= lyra::kPfMaxChainedMemEqBytes) {
+        Value *CurBase = nullptr;
+        uint64_t CurOff = 0;
+        unsigned CurEB = 0;
+        uint64_t CurVal = 0;
+        LoadInst *CurLoad = nullptr;
+        ICmpInst *CurCmp = nullptr;
+        bool CurIsEq = true;
+        SmallVector<Instruction *, 8> CurDead;
+        if (!extractBlockCharCmp(CurBB, /*AllowExtraPreInsts=*/false, CurBase,
+                                 CurOff, CurEB, CurVal, CurLoad, CurCmp,
+                                 CurIsEq, CurDead))
+          break;
+        if (CurEB != ElemBytes || !sameBasePtr(CurBase, Base0) ||
+            CurOff != ExpectedIdx * ElemBytes)
+          break;
+
+        if (auto *Br = dyn_cast<CondBrInst>(CurBB->getTerminator())) {
+          if (Br->getCondition() != CurCmp)
+            break;
+          BasicBlock *CurNext =
+              CurIsEq ? Br->getSuccessor(0) : Br->getSuccessor(1);
+          BasicBlock *CurFail =
+              CurIsEq ? Br->getSuccessor(1) : Br->getSuccessor(0);
+          if (CurFail != FailBB || !CurNext || CurNext == FailBB)
+            break;
+          appendElem(CurVal);
+          ChainBBs.push_back(CurBB);
+          InChain.insert(CurBB);
+          LastBB = CurBB;
+          LastCmp = CurCmp;
+          LastIsEq = CurIsEq;
+          LastDead = std::move(CurDead);
+          ++ExpectedIdx;
+          CurBB = CurNext;
+          continue;
+        }
+        if (auto *UB = dyn_cast<UncondBrInst>(CurBB->getTerminator())) {
+          if (UB->getSuccessor() != FailBB)
+            break;
+          appendElem(CurVal);
+          ChainBBs.push_back(CurBB);
+          InChain.insert(CurBB);
+          LastBB = CurBB;
+          LastCmp = CurCmp;
+          LastIsEq = CurIsEq;
+          LastDead = std::move(CurDead);
+          ++ExpectedIdx;
+          break;
+        }
+        break;
+      }
+
+      if (ChainBBs.size() < 2 || !LastBB || !LastCmp ||
+          !nonTrivialBytes(Bytes))
+        return false;
+
+      // Ensure no intermediate block defines a value used outside the chain,
+      // and StartBB's dead load/cmp aren't used outside StartBB.
+      for (size_t I = 1; I + 1 < ChainBBs.size(); ++I) {
+        for (Instruction &Inst : *ChainBBs[I]) {
+          for (User *U : Inst.users()) {
+            auto *UI = dyn_cast<Instruction>(U);
+            if (!UI || !InChain.contains(UI->getParent()))
+              return false;
+          }
+        }
+      }
+      for (Instruction *DI : Dead0) {
+        for (User *U : DI->users()) {
+          auto *UI = dyn_cast<Instruction>(U);
+          if (!UI || UI->getParent() != StartBB)
+            return false;
+        }
+      }
+
+      // Strict memory-safety proof: Base0[0..Bytes.size()) must be provably
+      // dereferenceable before StartBB enters.
+      bool SafeToReadFull = isSafeToLoadUnconditionally(
+          Base0, Align(1), APInt(64, Bytes.size()), DL, Load0, nullptr, &DT);
+      if (!SafeToReadFull) {
+        if (BasicBlock *PredBB = StartBB->getSinglePredecessor()) {
+          if (auto *PBr = dyn_cast<CondBrInst>(PredBB->getTerminator())) {
+            bool WantPredTrue = (PBr->getSuccessor(0) == StartBB);
+            if (auto *PCmp = dyn_cast<ICmpInst>(PBr->getCondition())) {
+              ICmpInst::Predicate PP = PCmp->getPredicate();
+              bool MatchesEq =
+                  (WantPredTrue && PP == ICmpInst::ICMP_EQ) ||
+                  (!WantPredTrue && PP == ICmpInst::ICMP_NE);
+              if (MatchesEq) {
+                auto *PC0 = dyn_cast<ConstantInt>(PCmp->getOperand(0));
+                auto *PC1 = dyn_cast<ConstantInt>(PCmp->getOperand(1));
+                if ((PC0 != nullptr) != (PC1 != nullptr)) {
+                  ConstantInt *LenK = PC0 ? PC0 : PC1;
+                  Value *LenV = PC0 ? PCmp->getOperand(1) : PCmp->getOperand(0);
+                  if (LenK->getZExtValue() == ExpectedIdx) {
+                    // Case A: strlen/wcslen(Base0) == ExpectedIdx.
+                    if (auto *LenCall = dyn_cast<CallInst>(LenV)) {
+                      if (Function *LF = LenCall->getCalledFunction()) {
+                        StringRef LN = LF->getName();
+                        if (((ElemBytes == 1 && LN == "strlen") ||
+                             (ElemBytes == WcharBytes && LN == "wcslen")) &&
+                            LenCall->arg_size() == 1 &&
+                            sameBasePtr(LenCall->getArgOperand(0), Base0)) {
+                          SafeToReadFull = true;
+                        }
+                      }
+                    }
+                    // Case B: std::basic_string SSO `select(_, load(Obj), Obj)`
+                    // where Obj is an AllocaInst and LenV is loaded from Obj.
+                    if (!SafeToReadFull) {
+                      if (auto *LenLoad = dyn_cast<LoadInst>(LenV)) {
+                        Value *LenObj = nullptr;
+                        uint64_t LenOff = 0;
+                        if (extractConstPtrOffset(LenLoad->getPointerOperand(),
+                                                  DL, LenObj, LenOff)) {
+                          if (auto *ObjAlloca = dyn_cast<AllocaInst>(LenObj)) {
+                            if (auto *Sel = dyn_cast<SelectInst>(Base0)) {
+                              Value *TV = Sel->getTrueValue();
+                              Value *FV = Sel->getFalseValue();
+                              auto isObjOrPtrFromObj = [&](Value *P) -> bool {
+                                Value *PB = nullptr;
+                                uint64_t PO = 0;
+                                if (extractConstPtrOffset(P, DL, PB, PO) &&
+                                    PB == ObjAlloca)
+                                  return true;
+                                if (auto *PL = dyn_cast<LoadInst>(P)) {
+                                  if (extractConstPtrOffset(
+                                          PL->getPointerOperand(), DL, PB,
+                                          PO) &&
+                                      PB == ObjAlloca)
+                                    return true;
+                                }
+                                return false;
+                              };
+                              if (isObjOrPtrFromObj(TV) &&
+                                  isObjOrPtrFromObj(FV))
+                                SafeToReadFull = true;
+                            } else if (Base0 == ObjAlloca) {
+                              SafeToReadFull = true;
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!SafeToReadFull)
+        return false;
+
+      Out.StartBB = StartBB;
+      Out.LastBB = LastBB;
+      Out.FailBB = FailBB;
+      for (size_t I = 1; I + 1 < ChainBBs.size(); ++I)
+        Out.IntermBBs.push_back(ChainBBs[I]);
+      Out.BasePtr = Base0;
+      Out.FirstLoad = Load0;
+      Out.LastCmp = LastCmp;
+      Out.LastCmpIsEq = LastIsEq;
+      Out.Bytes = std::move(Bytes);
+      Out.StartDeadInsts = std::move(Dead0);
+      Out.LastDeadInsts = std::move(LastDead);
+      for (BasicBlock *CBB : ChainBBs)
+        ClaimedChainBBs.insert(CBB);
+      return true;
+    };
+
     for (BasicBlock &BB : F) {
-      if (LI.getLoopFor(&BB) != nullptr)
+      if (PlannedFuncSites >= kMaxSitesPerFunc ||
+          ModuleSites + PlannedFuncSites >= kMaxMemEqSitesPerModule)
+        break;
+      if (LI.getLoopFor(&BB) != nullptr || ClaimedChainBBs.contains(&BB))
+        continue;
+      if (HasWinEH && !WinEntryBlocks.contains(&BB))
+        continue;
+      ShortCircuitChainSite SCC;
+      if (tryMatchShortCircuitChain(&BB, SCC)) {
+        ShortCircuitSites.push_back(std::move(SCC));
+        ++PlannedFuncSites;
+      }
+    }
+
+    for (BasicBlock &BB : F) {
+      if (LI.getLoopFor(&BB) != nullptr || ClaimedChainBBs.contains(&BB))
         continue;
       if (HasWinEH && !WinEntryBlocks.contains(&BB))
         continue;
       for (Instruction &I : BB) {
         if (PlannedFuncSites >= kMaxSitesPerFunc ||
-            ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
+            ModuleSites + PlannedFuncSites >= kMaxMemEqSitesPerModule)
           break;
         if (ClaimedTreeInsts.contains(&I))
           continue;
@@ -3237,19 +3874,21 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         }
 
         StringRef CName = Callee->getName();
-        if (CName != "memcmp" && CName != "bcmp")
+        const bool IsRawMemCmp = (CName == "memcmp" || CName == "bcmp");
+        const bool IsStrCmp = (CName == "strcmp");
+        const bool IsStrNCmp = (CName == "strncmp");
+        const bool IsWcsCmp = (CName == "wcscmp");
+        const bool IsWMemCmp = (CName == "wmemcmp");
+        if (!IsRawMemCmp && !IsStrCmp && !IsStrNCmp && !IsWcsCmp && !IsWMemCmp)
           continue;
-        if (CI->arg_size() != 3 || !CI->getType()->isIntegerTy())
+        if (!CI->getType()->isIntegerTy())
+          continue;
+        const unsigned ExpectedArgs = (IsStrCmp || IsWcsCmp) ? 2u : 3u;
+        if (CI->arg_size() != ExpectedArgs)
           continue;
         Value *A0 = CI->getArgOperand(0);
         Value *A1 = CI->getArgOperand(1);
-        auto *LenCI = dyn_cast<ConstantInt>(CI->getArgOperand(2));
-        if (!A0->getType()->isPointerTy() || !A1->getType()->isPointerTy() ||
-            !LenCI)
-          continue;
-        uint64_t Len = LenCI->getZExtValue();
-        if (Len < lyra::kPfMinMemEqBytes ||
-            Len > lyra::kPfMaxChainedMemEqBytes)
+        if (!A0->getType()->isPointerTy() || !A1->getType()->isPointerTy())
           continue;
 
         SmallVector<ICmpInst *, 4> CmpUsers;
@@ -3292,21 +3931,112 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         if (!AllEqZero || CmpUsers.empty())
           continue;
 
-        SmallVector<uint8_t, 64> B0, B1;
-        GlobalVariable *GV0 = nullptr;
-        GlobalVariable *GV1 = nullptr;
-        bool IsC0 = extractConstantBytes(A0, DL, Len, B0, GV0);
-        bool IsC1 = extractConstantBytes(A1, DL, Len, B1, GV1);
-        if (IsC0 == IsC1)
-          continue;
-
         MemEqSite Site;
         Site.Call = CI;
-        Site.VarBuf = IsC0 ? A1 : A0;
-        Site.ConstArg = IsC0 ? A0 : A1;
-        Site.Len = Len;
-        Site.ConstGV = IsC0 ? GV0 : GV1;
-        Site.Bytes = IsC0 ? std::move(B0) : std::move(B1);
+        if (IsRawMemCmp) {
+          auto *LenCI = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+          if (!LenCI)
+            continue;
+          uint64_t Len = LenCI->getZExtValue();
+          if (Len < lyra::kPfMinMemEqBytes ||
+              Len > lyra::kPfMaxChainedMemEqBytes)
+            continue;
+          SmallVector<uint8_t, 64> B0, B1;
+          GlobalVariable *GV0 = nullptr;
+          GlobalVariable *GV1 = nullptr;
+          bool IsC0 = extractConstantBytes(A0, DL, Len, B0, GV0);
+          bool IsC1 = extractConstantBytes(A1, DL, Len, B1, GV1);
+          if (IsC0 == IsC1)
+            continue;
+          Site.VarBuf = IsC0 ? A1 : A0;
+          Site.ConstArg = IsC0 ? A0 : A1;
+          Site.Len = Len;
+          Site.ConstGV = IsC0 ? GV0 : GV1;
+          Site.Bytes = IsC0 ? std::move(B0) : std::move(B1);
+        } else if (IsWMemCmp) {
+          if (!DL.isLittleEndian())
+            continue;
+          auto *LenCI = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+          if (!LenCI)
+            continue;
+          uint64_t ElemN = LenCI->getZExtValue();
+          if (ElemN == 0 ||
+              ElemN > lyra::kPfMaxChainedMemEqBytes / WcharBytes)
+            continue;
+          uint64_t ByteLen = ElemN * WcharBytes;
+          if (ByteLen < lyra::kPfMinMemEqBytes ||
+              ByteLen > lyra::kPfMaxChainedMemEqBytes)
+            continue;
+          auto checkWArrayGV = [&](GlobalVariable *GV) -> bool {
+            if (!GV)
+              return false;
+            auto *ArrTy = dyn_cast<ArrayType>(GV->getValueType());
+            auto *EITy =
+                ArrTy ? dyn_cast<IntegerType>(ArrTy->getElementType()) : nullptr;
+            return EITy && EITy->getBitWidth() == WcharBytes * 8 &&
+                   DL.getTypeAllocSize(EITy) == WcharBytes &&
+                   DL.getTypeStoreSize(EITy) == WcharBytes;
+          };
+          SmallVector<uint8_t, 64> B0, B1;
+          GlobalVariable *GV0 = nullptr;
+          GlobalVariable *GV1 = nullptr;
+          bool IsC0 = extractConstantBytes(A0, DL, ByteLen, B0, GV0) &&
+                      checkWArrayGV(GV0);
+          bool IsC1 = extractConstantBytes(A1, DL, ByteLen, B1, GV1) &&
+                      checkWArrayGV(GV1);
+          if (IsC0 == IsC1)
+            continue;
+          Site.VarBuf = IsC0 ? A1 : A0;
+          Site.ConstArg = IsC0 ? A0 : A1;
+          Site.Len = ByteLen;
+          Site.ConstGV = IsC0 ? GV0 : GV1;
+          Site.Bytes = IsC0 ? std::move(B0) : std::move(B1);
+        } else {
+          // Bounded-scan NUL-safe string / wide-string equality (`strcmp`,
+          // `strncmp`, `wcscmp`).
+          unsigned ElemB = IsWcsCmp ? WcharBytes : 1u;
+          uint64_t MaxElems = lyra::kPfMaxChainedMemEqBytes / ElemB;
+          bool RequireNullTerm = (IsStrCmp || IsWcsCmp);
+          if (IsStrNCmp) {
+            auto *LenCI = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+            if (!LenCI)
+              continue;
+            uint64_t N = LenCI->getZExtValue();
+            if (N < lyra::kPfMinMemEqBytes ||
+                N > lyra::kPfMaxChainedMemEqBytes)
+              continue;
+            MaxElems = N;
+          }
+          SmallVector<uint8_t, 64> B0, B1;
+          uint64_t EL0 = 0, EL1 = 0;
+          bool HN0 = false, HN1 = false;
+          GlobalVariable *GV0 = nullptr;
+          GlobalVariable *GV1 = nullptr;
+          bool IsC0 = extractConstantStringBytes(
+              A0, DL, ElemB, MaxElems, RequireNullTerm,
+              /*RequireMatchingArrayElem=*/IsWcsCmp, B0, EL0, HN0, GV0);
+          bool IsC1 = extractConstantStringBytes(
+              A1, DL, ElemB, MaxElems, RequireNullTerm,
+              /*RequireMatchingArrayElem=*/IsWcsCmp, B1, EL1, HN1, GV1);
+          if (IsC0 == IsC1)
+            continue;
+          uint64_t ElemLen = IsC0 ? EL0 : EL1;
+          bool HitNull = IsC0 ? HN0 : HN1;
+          // For `strncmp(var, const, N)`: if const had no NUL in [0, N), require
+          // `ElemLen == N` (prefix check); if const had a NUL at L < N, require
+          // exact NUL terminator at `var[L]`.
+          if (IsStrNCmp && !HitNull && ElemLen != MaxElems)
+            continue;
+          Site.VarBuf = IsC0 ? A1 : A0;
+          Site.ConstArg = IsC0 ? A0 : A1;
+          Site.Len = ElemLen * ElemB;
+          Site.ConstGV = IsC0 ? GV0 : GV1;
+          Site.Bytes = IsC0 ? std::move(B0) : std::move(B1);
+          Site.BoundedStrScan = true;
+          Site.ScanElemBytes = ElemB;
+          Site.ScanElemLen = ElemLen;
+          Site.ScanRequireEndNull = RequireNullTerm || HitNull;
+        }
         if (!nonTrivialBytes(Site.Bytes))
           continue;
         Site.Users = std::move(CmpUsers);
@@ -3315,11 +4045,12 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         ++PlannedFuncSites;
       }
       if (PlannedFuncSites >= kMaxSitesPerFunc ||
-          ModuleSites + PlannedFuncSites >= kMaxSitesPerModule)
+          ModuleSites + PlannedFuncSites >= kMaxMemEqSitesPerModule)
         break;
     }
 
-    if (Sites.empty() && MultiWordOrSites.empty() && ConstByteTreeSites.empty())
+    if (Sites.empty() && MultiWordOrSites.empty() &&
+        ConstByteTreeSites.empty() && ShortCircuitSites.empty())
       continue;
 
     bool CreatedNew = false;
@@ -3337,8 +4068,105 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     uint64_t BeforeInsts = F.getInstructionCount();
     unsigned FuncSites = 0;
     unsigned FuncDarkSites = 0;
+
+    // 1) Rewrite multi-BB short-circuit char-compare chains before any block
+    // splitting from bounded string scans.
+    for (const ShortCircuitChainSite &SCC : ShortCircuitSites) {
+      IRBuilder<> B(SCC.FirstLoad);
+      bool WantDark = FuncDarkSites < 4 &&
+                      hasNonVmDarkConsumers(SCC.LastCmp, SCC.LastCmpIsEq,
+                                            HasWinEH, WinEntryBlocks);
+      Value *MidDigest = nullptr;
+      uint64_t ExpectMid = 0;
+      Value *Eq = emitChainedMemEq(
+          M, MemEqFn, B, SCC.BasePtr, SCC.Bytes, Seed,
+          (F.getName() + ".lyra.pf.memsc." + std::to_string(ModuleSites)).str(),
+          MarkerNode, WantDark ? &MidDigest : nullptr,
+          WantDark ? &ExpectMid : nullptr);
+      if (WantDark && MidDigest &&
+          attachNonVmDarkConsumerCoupling(SCC.LastCmp, MidDigest, ExpectMid,
+                                          SCC.LastCmpIsEq, Seed, ModuleSites,
+                                          HasWinEH, WinEntryBlocks,
+                                          MarkerNode)) {
+        ++FuncDarkSites;
+      }
+      Value *Rep = Eq;
+      if (!SCC.LastCmpIsEq) {
+        auto *Ne = cast<Instruction>(
+            B.CreateXor(Eq, B.getInt1(true), "pf.sc.ne"));
+        Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        Rep = Ne;
+      }
+      SCC.LastCmp->replaceAllUsesWith(Rep);
+
+      // Redirect StartBB directly to LastBB and prune FailBB incoming PHI edges
+      // for StartBB and intermediate blocks.
+      SCC.FailBB->removePredecessor(SCC.StartBB, /*KeepOneInputPHIs=*/true);
+      for (BasicBlock *IBB : SCC.IntermBBs)
+        SCC.FailBB->removePredecessor(IBB, /*KeepOneInputPHIs=*/true);
+
+      Instruction *OldStartTerm = SCC.StartBB->getTerminator();
+      IRBuilder<> TB(OldStartTerm);
+      TB.CreateBr(SCC.LastBB);
+      OldStartTerm->eraseFromParent();
+
+      for (BasicBlock *IBB : SCC.IntermBBs)
+        IBB->dropAllReferences();
+      for (BasicBlock *IBB : SCC.IntermBBs)
+        IBB->eraseFromParent();
+      eraseDeadTree(SCC.LastDeadInsts);
+      eraseDeadTree(SCC.StartDeadInsts);
+      ++ModuleSites;
+      ++FuncSites;
+    }
+
+    // 2) Rewrite OrTrees and single-BB ConstByteTrees before bounded string
+    // scans split basic blocks.
+    for (const OrTreeSite &OS : MultiWordOrSites) {
+      rewriteMultiWordOrTree(
+          M, MemEqFn, WordsAlloca, OS, Seed,
+          (F.getName() + ".lyra.pf.memmw." + std::to_string(ModuleSites)).str(),
+          MarkerNode, ModuleSites, HasWinEH, WinEntryBlocks, FuncDarkSites);
+      ++ModuleSites;
+      ++FuncSites;
+    }
+    for (const ConstByteTreeSite &BTS : ConstByteTreeSites) {
+      IRBuilder<> B(BTS.Root);
+      bool MatchIsTrue = !BTS.Inverted;
+      bool WantDark = FuncDarkSites < 4 &&
+                      hasNonVmDarkConsumers(BTS.Root, MatchIsTrue, HasWinEH,
+                                            WinEntryBlocks);
+      Value *MidDigest = nullptr;
+      uint64_t ExpectMid = 0;
+      Value *Eq = emitChainedMemEq(
+          M, MemEqFn, B, BTS.BasePtr, BTS.Bytes, Seed,
+          (F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites)).str(),
+          MarkerNode, WantDark ? &MidDigest : nullptr,
+          WantDark ? &ExpectMid : nullptr);
+      if (WantDark && MidDigest &&
+          attachNonVmDarkConsumerCoupling(BTS.Root, MidDigest, ExpectMid,
+                                          MatchIsTrue, Seed, ModuleSites,
+                                          HasWinEH, WinEntryBlocks,
+                                          MarkerNode)) {
+        ++FuncDarkSites;
+      }
+
+      Value *Rep = Eq;
+      if (BTS.Inverted) {
+        auto *Ne = cast<Instruction>(
+            B.CreateXor(Eq, B.getInt1(true), "pf.bt.ne"));
+        Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        Rep = Ne;
+      }
+      BTS.Root->replaceAllUsesWith(Rep);
+      eraseDeadTree(BTS.TreeInsts);
+      ++ModuleSites;
+      ++FuncSites;
+    }
+
+    // 3) Rewrite direct call sites (`memcmp`, `bcmp`, `wmemcmp`, local helpers,
+    // and OOB-safe bounded-scan `strcmp`, `strncmp`, `wcscmp`).
     for (const MemEqSite &S : Sites) {
-      IRBuilder<> B(S.Call);
       bool WantDark = false;
       if (FuncDarkSites < 4) {
         if (S.DirectBoolCall) {
@@ -3357,11 +4185,122 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       }
       Value *MidDigest = nullptr;
       uint64_t ExpectMid = 0;
-      Value *Eq = emitChainedMemEq(
-          M, MemEqFn, B, S.VarBuf, S.Bytes, Seed,
-          (F.getName() + ".lyra.pf.mem." + std::to_string(ModuleSites)).str(),
-          MarkerNode, WantDark ? &MidDigest : nullptr,
-          WantDark ? &ExpectMid : nullptr);
+      Value *Eq = nullptr;
+
+      if (!S.BoundedStrScan) {
+        IRBuilder<> B(S.Call);
+        Eq = emitChainedMemEq(
+            M, MemEqFn, B, S.VarBuf, S.Bytes, Seed,
+            (F.getName() + ".lyra.pf.mem." + std::to_string(ModuleSites)).str(),
+            MarkerNode, WantDark ? &MidDigest : nullptr,
+            WantDark ? &ExpectMid : nullptr);
+      } else {
+        // OOB-safe bounded NUL scan before RSA-512 `@__lyra_pf_memeq`:
+        // reads at most `min(strlen(var) + 1, ScanElemLen + (RequireEndNull?1:0))`
+        // elements so short buffers at page boundaries never fault.
+        BasicBlock *OrigBB = S.Call->getParent();
+        BasicBlock *MergeBB =
+            OrigBB->splitBasicBlock(S.Call, "pf.str.merge");
+        BasicBlock *ScanBB =
+            BasicBlock::Create(C, "pf.str.scan", &F, MergeBB);
+        BasicBlock *TermCheckBB =
+            S.ScanRequireEndNull
+                ? BasicBlock::Create(C, "pf.str.end", &F, MergeBB)
+                : nullptr;
+        BasicBlock *PfBB =
+            BasicBlock::Create(C, "pf.str.pf", &F, MergeBB);
+        if (HasWinEH && WinEntryBlocks.contains(OrigBB)) {
+          WinEntryBlocks.insert(MergeBB);
+          WinEntryBlocks.insert(ScanBB);
+          if (TermCheckBB)
+            WinEntryBlocks.insert(TermCheckBB);
+          WinEntryBlocks.insert(PfBB);
+        }
+
+        // Redirect OrigBB -> ScanBB.
+        OrigBB->getTerminator()->setSuccessor(0, ScanBB);
+
+        IntegerType *ElemTy = IntegerType::get(C, S.ScanElemBytes * 8);
+        Value *ZeroElem = ConstantInt::get(ElemTy, 0);
+        auto markInst = [&](Value *V) {
+          if (auto *Inst = dyn_cast<Instruction>(V))
+            Inst->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+        };
+
+        // ScanBB: loop idx = 0..ScanElemLen-1 checking VarBuf[idx] != 0.
+        IRBuilder<> SB(ScanBB);
+        PHINode *IdxPhi = SB.CreatePHI(I64, 2, "pf.str.i");
+        IdxPhi->addIncoming(ConstantInt::get(I64, 0), OrigBB);
+        markInst(IdxPhi);
+        Value *ElemPtr = SB.CreateGEP(ElemTy, S.VarBuf, IdxPhi, "pf.str.p");
+        markInst(ElemPtr);
+        LoadInst *Ch = SB.CreateLoad(ElemTy, ElemPtr, "pf.str.ch");
+        Ch->setAlignment(Align(1));
+        markInst(Ch);
+        Value *IsZero = SB.CreateICmpEQ(Ch, ZeroElem, "pf.str.z");
+        markInst(IsZero);
+        BasicBlock *StepBB =
+            BasicBlock::Create(C, "pf.str.step", &F,
+                               TermCheckBB ? TermCheckBB : PfBB);
+        if (HasWinEH && WinEntryBlocks.contains(OrigBB))
+          WinEntryBlocks.insert(StepBB);
+        SB.CreateCondBr(IsZero, MergeBB, StepBB);
+
+        IRBuilder<> StB(StepBB);
+        Value *NextIdx =
+            StB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "pf.str.in");
+        markInst(NextIdx);
+        IdxPhi->addIncoming(NextIdx, StepBB);
+        Value *ScanDone = StB.CreateICmpEQ(
+            NextIdx, ConstantInt::get(I64, S.ScanElemLen), "pf.str.done");
+        markInst(ScanDone);
+        StB.CreateCondBr(ScanDone, TermCheckBB ? TermCheckBB : PfBB, ScanBB);
+
+        if (TermCheckBB) {
+          IRBuilder<> EB(TermCheckBB);
+          Value *EndPtr = EB.CreateGEP(
+              ElemTy, S.VarBuf, ConstantInt::get(I64, S.ScanElemLen),
+              "pf.str.ep");
+          markInst(EndPtr);
+          LoadInst *EndCh = EB.CreateLoad(ElemTy, EndPtr, "pf.str.ech");
+          EndCh->setAlignment(Align(1));
+          markInst(EndCh);
+          Value *EndIsNull = EB.CreateICmpEQ(EndCh, ZeroElem, "pf.str.ez");
+          markInst(EndIsNull);
+          EB.CreateCondBr(EndIsNull, PfBB, MergeBB);
+        }
+
+        // PfBB: VarBuf[0..ScanElemLen) is proven valid and exact length.
+        IRBuilder<> PB(PfBB);
+        Value *PfMid = nullptr;
+        Value *PfEq = emitChainedMemEq(
+            M, MemEqFn, PB, S.VarBuf, S.Bytes, Seed,
+            (F.getName() + ".lyra.pf.str." + std::to_string(ModuleSites)).str(),
+            MarkerNode, WantDark ? &PfMid : nullptr,
+            WantDark ? &ExpectMid : nullptr);
+        PB.CreateBr(MergeBB);
+
+        // MergeBB: combine scan mismatch (false) with PfBB result.
+        IRBuilder<> MB(MergeBB, MergeBB->begin());
+        unsigned NumPreds = TermCheckBB ? 3u : 2u;
+        PHINode *EqPhi = MB.CreatePHI(Type::getInt1Ty(C), NumPreds, "pf.str.eq");
+        EqPhi->addIncoming(MB.getInt1(false), ScanBB);
+        if (TermCheckBB)
+          EqPhi->addIncoming(MB.getInt1(false), TermCheckBB);
+        EqPhi->addIncoming(PfEq, PfBB);
+        markInst(EqPhi);
+        Eq = EqPhi;
+
+        if (WantDark && PfMid) {
+          PHINode *MidPhi = MB.CreatePHI(I64, NumPreds, "pf.str.mid");
+          MidPhi->addIncoming(ConstantInt::get(I64, 0), ScanBB);
+          if (TermCheckBB)
+            MidPhi->addIncoming(ConstantInt::get(I64, 0), TermCheckBB);
+          MidPhi->addIncoming(PfMid, PfBB);
+          markInst(MidPhi);
+          MidDigest = MidPhi;
+        }
+      }
 
       if (S.DirectBoolCall) {
         bool MatchIsTrue = !S.InvertResult;
@@ -3374,8 +4313,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         }
         Value *Rep = Eq;
         if (S.InvertResult) {
+          IRBuilder<> NB(S.Call);
           auto *Ne = cast<Instruction>(
-              B.CreateXor(Eq, B.getInt1(true), "pf.mem.ne"));
+              NB.CreateXor(Eq, NB.getInt1(true), "pf.mem.ne"));
           Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
           Rep = Ne;
         }
@@ -3420,47 +4360,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       ++ModuleSites;
       ++FuncSites;
     }
-    for (const OrTreeSite &OS : MultiWordOrSites) {
-      rewriteMultiWordOrTree(
-          M, MemEqFn, WordsAlloca, OS, Seed,
-          (F.getName() + ".lyra.pf.memmw." + std::to_string(ModuleSites)).str(),
-          MarkerNode, ModuleSites, HasWinEH, WinEntryBlocks, FuncDarkSites);
-      ++ModuleSites;
-      ++FuncSites;
-    }
-    for (const ConstByteTreeSite &BTS : ConstByteTreeSites) {
-      IRBuilder<> B(BTS.Root);
-      bool MatchIsTrue = !BTS.Inverted;
-      bool WantDark = FuncDarkSites < 4 &&
-                      hasNonVmDarkConsumers(BTS.Root, MatchIsTrue, HasWinEH,
-                                            WinEntryBlocks);
-      Value *MidDigest = nullptr;
-      uint64_t ExpectMid = 0;
-      Value *Eq = emitChainedMemEq(
-          M, MemEqFn, B, BTS.BasePtr, BTS.Bytes, Seed,
-          (F.getName() + ".lyra.pf.membt." + std::to_string(ModuleSites)).str(),
-          MarkerNode, WantDark ? &MidDigest : nullptr,
-          WantDark ? &ExpectMid : nullptr);
-      if (WantDark && MidDigest &&
-          attachNonVmDarkConsumerCoupling(BTS.Root, MidDigest, ExpectMid,
-                                          MatchIsTrue, Seed, ModuleSites,
-                                          HasWinEH, WinEntryBlocks,
-                                          MarkerNode)) {
-        ++FuncDarkSites;
-      }
 
-      Value *Rep = Eq;
-      if (BTS.Inverted) {
-        auto *Ne = cast<Instruction>(
-            B.CreateXor(Eq, B.getInt1(true), "pf.bt.ne"));
-        Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
-        Rep = Ne;
-      }
-      BTS.Root->replaceAllUsesWith(Rep);
-      eraseDeadTree(BTS.TreeInsts);
-      ++ModuleSites;
-      ++FuncSites;
-    }
+    if (FuncSites > 0)
+      F.removeFnAttr(Attribute::Memory);
 
     if (verifyFunction(F, &errs()))
       return -1;

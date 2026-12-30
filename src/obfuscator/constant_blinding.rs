@@ -16,9 +16,11 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{AsTypeRef, FloatType, IntType};
-use inkwell::values::{AsValueRef, BasicValue, InstructionOpcode, InstructionValue, IntValue};
+use inkwell::values::{
+    AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue,
+};
 use llvm_sys::core::*;
-use llvm_sys::prelude::LLVMBasicBlockRef;
+use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_sys::LLVMTypeKind;
 use rand::RngExt;
 
@@ -235,13 +237,35 @@ pub(crate) fn literal_priority_for_function(
     base
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+enum FpSiteKind<'ctx> {
+    Scalar {
+        int_ty: IntType<'ctx>,
+        fp_ty: FloatType<'ctx>,
+        bits: u64,
+    },
+    Vector {
+        elem_int_ty: IntType<'ctx>,
+        int_vec_ty: LLVMTypeRef,
+        fp_vec_ty: LLVMTypeRef,
+        lanes: Vec<u64>,
+    },
+}
+
 struct FpSite<'ctx> {
     instruction: InstructionValue<'ctx>,
     index: u32,
-    int_ty: IntType<'ctx>,
-    fp_ty: FloatType<'ctx>,
-    bits: u64,
+    kind: FpSiteKind<'ctx>,
+    order: usize,
+}
+
+struct VecIntSite<'ctx> {
+    instruction: InstructionValue<'ctx>,
+    index: u32,
+    elem_int_ty: IntType<'ctx>,
+    vec_ty: LLVMTypeRef,
+    lanes: Vec<u64>,
+    fn_order: usize,
 }
 
 pub(crate) fn is_assume_only_instruction(inst: InstructionValue<'_>) -> bool {
@@ -329,6 +353,165 @@ fn allowed_fp(opcode: InstructionOpcode, index: u32) -> bool {
         Select => index == 1 || index == 2,
         FNeg | FPTrunc | FPExt | FPToUI | FPToSI | BitCast | Store | Return => index == 0,
         _ => false,
+    }
+}
+
+/// Pure arithmetic floating-point LLVM intrinsics whose constant operands can
+/// be safely register-blinded without violating immediate-argument or ABI
+/// contracts (`fmuladd`, `fma`, `minnum`, `maxnum`, `minimum`, `maximum`,
+/// `copysign`, `fabs`).
+fn allowed_fp_instruction(instruction: InstructionValue<'_>, index: u32) -> bool {
+    let opcode = instruction.get_opcode();
+    if allowed_fp(opcode, index) {
+        return true;
+    }
+    if opcode != InstructionOpcode::Call {
+        return false;
+    }
+    unsafe {
+        let called = LLVMGetCalledValue(instruction.as_value_ref());
+        if called.is_null() {
+            return false;
+        }
+        let mut len = 0usize;
+        let ptr = LLVMGetValueName2(called, &mut len);
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        let name = std::slice::from_raw_parts(ptr as *const u8, len);
+        if name.starts_with(b"llvm.fmuladd.") || name.starts_with(b"llvm.fma.") {
+            index < 3
+        } else if name.starts_with(b"llvm.minnum.")
+            || name.starts_with(b"llvm.maxnum.")
+            || name.starts_with(b"llvm.minimum.")
+            || name.starts_with(b"llvm.maximum.")
+            || name.starts_with(b"llvm.copysign.")
+        {
+            index < 2
+        } else if name.starts_with(b"llvm.fabs.") {
+            index == 0
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns true when an IEEE-754 f32/f64 bit pattern has a non-trivial
+/// mantissa (> 10 significant bits), distinguishing real algorithmic weights
+/// from simple dyadic fractions like `0.25`, `1.5`, `4.25`, or `-3.75`.
+fn is_high_entropy_fp_bits(bits: u64, is_f64: bool) -> bool {
+    let mantissa = if is_f64 {
+        bits & ((1u64 << 52) - 1)
+    } else {
+        bits & ((1u64 << 23) - 1)
+    };
+    if mantissa == 0 {
+        return false;
+    }
+    let sig = mantissa >> mantissa.trailing_zeros();
+    sig >= (1u64 << 10)
+}
+
+unsafe fn extract_const_fp_vector<'ctx>(
+    context: &'ctx Context,
+    operand: LLVMValueRef,
+) -> Option<(IntType<'ctx>, LLVMTypeRef, LLVMTypeRef, Vec<u64>, bool)> {
+    unsafe {
+        if LLVMIsAConstantDataVector(operand).is_null() && LLVMIsAConstantVector(operand).is_null()
+        {
+            return None;
+        }
+        let ty = LLVMTypeOf(operand);
+        if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVectorTypeKind {
+            return None;
+        }
+        let n = LLVMGetVectorSize(ty);
+        if !(2..=8).contains(&n) {
+            return None;
+        }
+        let elem_ty = LLVMGetElementType(ty);
+        let (elem_int_ty, is_f64, elem_bits) = match LLVMGetTypeKind(elem_ty) {
+            LLVMTypeKind::LLVMFloatTypeKind => (context.i32_type(), false, 32u32),
+            LLVMTypeKind::LLVMDoubleTypeKind => (context.i64_type(), true, 64u32),
+            _ => return None,
+        };
+        if n * elem_bits > 256 {
+            return None;
+        }
+        let mut lanes = Vec::with_capacity(n as usize);
+        let mut any_high = false;
+        let mut all_zero = true;
+        for i in 0..n {
+            let elem = LLVMGetAggregateElement(operand, i);
+            if elem.is_null() || LLVMIsAConstantFP(elem).is_null() {
+                return None;
+            }
+            let bc = LLVMConstBitCast(elem, elem_int_ty.as_type_ref());
+            if bc.is_null() || LLVMIsAConstantInt(bc).is_null() {
+                return None;
+            }
+            let bits = LLVMConstIntGetZExtValue(bc);
+            if bits != 0 {
+                all_zero = false;
+            }
+            if is_high_entropy_fp_bits(bits, is_f64) {
+                any_high = true;
+            }
+            lanes.push(bits);
+        }
+        if all_zero {
+            return None;
+        }
+        let int_vec_ty = LLVMVectorType(elem_int_ty.as_type_ref(), n);
+        Some((elem_int_ty, int_vec_ty, ty, lanes, any_high))
+    }
+}
+
+unsafe fn extract_const_int_vector<'ctx>(
+    context: &'ctx Context,
+    operand: LLVMValueRef,
+) -> Option<(IntType<'ctx>, LLVMTypeRef, Vec<u64>)> {
+    unsafe {
+        if LLVMIsAConstantDataVector(operand).is_null() && LLVMIsAConstantVector(operand).is_null()
+        {
+            return None;
+        }
+        let ty = LLVMTypeOf(operand);
+        if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVectorTypeKind {
+            return None;
+        }
+        let n = LLVMGetVectorSize(ty);
+        if !(2..=16).contains(&n) {
+            return None;
+        }
+        let elem_ty = LLVMGetElementType(ty);
+        if LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind {
+            return None;
+        }
+        let bits = LLVMGetIntTypeWidth(elem_ty);
+        let elem_int_ty = match bits {
+            8 => context.i8_type(),
+            16 => context.i16_type(),
+            32 => context.i32_type(),
+            64 => context.i64_type(),
+            _ => return None,
+        };
+        if n * bits > 256 {
+            return None;
+        }
+        let mut lanes = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let elem = LLVMGetAggregateElement(operand, i);
+            if elem.is_null() || LLVMIsAConstantInt(elem).is_null() {
+                return None;
+            }
+            lanes.push(LLVMConstIntGetZExtValue(elem));
+        }
+        // Skip uniform splats (all-zeros, all-ones, single repeated mask byte).
+        if lanes.iter().all(|&v| v == lanes[0]) {
+            return None;
+        }
+        Some((elem_int_ty, ty, lanes))
     }
 }
 
@@ -653,6 +836,8 @@ fn transform_inner<'ctx>(
     let module_used: usize = module.get_functions().map(|f| retained(f, marker)).sum();
     let mod_cap = MODULE_LIMIT.saturating_sub(module_used);
     let mut module_selected: Vec<Site<'ctx>> = Vec::new();
+    let mut vec_int_selected: Vec<VecIntSite<'ctx>> = Vec::new();
+    const VEC_INT_FN_LIMIT: usize = 8;
     for (fn_order, function) in module.get_functions().enumerate() {
         let function_used = retained(function, marker);
         let exclusion = exclusions.reason_allowing_eh(function);
@@ -680,6 +865,7 @@ fn transform_inner<'ctx>(
         let tier3_cap = TIER3_FUNCTION_LIMIT.saturating_sub(function_used);
         let mut selected_t3: Vec<Site<'ctx>> = Vec::new();
         let mut selected_gen: Vec<Site<'ctx>> = Vec::new();
+        let mut fn_vec_int_count = 0usize;
         let mut eligible_count = 0usize;
         let mut seen_phi_edges: HashSet<(usize, usize)> = HashSet::new();
         for block in function.get_basic_block_iter() {
@@ -704,6 +890,29 @@ fn transform_inner<'ctx>(
                     // metadata operands, which are not LLVM basic values.
                     let operand = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
                     if unsafe { LLVMIsAConstantInt(operand).is_null() } {
+                        if supported
+                            && exclusion.is_none()
+                            && !win_block_excluded
+                            && opcode != InstructionOpcode::Phi
+                            && allowed(opcode, index)
+                            && !is_assume_only_instruction(instruction)
+                            && fn_vec_int_count < VEC_INT_FN_LIMIT
+                            && vec_int_selected.len() < mod_cap
+                        {
+                            if let Some((elem_int_ty, vec_ty, lanes)) =
+                                unsafe { extract_const_int_vector(context, operand) }
+                            {
+                                vec_int_selected.push(VecIntSite {
+                                    instruction,
+                                    index,
+                                    elem_int_ty,
+                                    vec_ty,
+                                    lanes,
+                                    fn_order,
+                                });
+                                fn_vec_int_count += 1;
+                            }
+                        }
                         continue;
                     }
                     let mut insert_before = instruction;
@@ -929,6 +1138,86 @@ fn transform_inner<'ctx>(
             }
         }
     }
+    if !vec_int_selected.is_empty() {
+        let vec_builder = context.create_builder();
+        let vec_annotation = context.metadata_node(&[]);
+        let dbg_kind = context.get_kind_id("dbg");
+        let i32_ty = context.i32_type();
+        let remaining_vec_cap = mod_cap.saturating_sub(module_used + transformed);
+        for vsite in vec_int_selected.into_iter().take(remaining_vec_cap) {
+            let elem_bits = vsite.elem_int_ty.get_bit_width();
+            let mask = if elem_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << elem_bits) - 1
+            };
+            let mut opaque_vec = unsafe { LLVMGetPoison(vsite.vec_ty) };
+            let mut key_consts: Vec<LLVMValueRef> = Vec::with_capacity(vsite.lanes.len());
+            for (lane_idx, lane_bits) in vsite.lanes.iter().copied().enumerate() {
+                let mut key = rng.random::<u64>() & mask;
+                if key == 0 {
+                    key = 1;
+                }
+                let encoded = vsite.elem_int_ty.const_int((lane_bits ^ key) & mask, false);
+                let masked_lane = decoder.emit_opaque_operand(vsite.instruction, encoded)?;
+                key_consts.push(vsite.elem_int_ty.const_int(key, false).as_value_ref());
+                vec_builder.position_before(&vsite.instruction);
+                let idx_val = i32_ty.const_int(lane_idx as u64, false);
+                opaque_vec = unsafe {
+                    LLVMBuildInsertElement(
+                        vec_builder.as_mut_ptr(),
+                        opaque_vec,
+                        masked_lane.as_value_ref(),
+                        idx_val.as_value_ref(),
+                        c"blind.vi".as_ptr(),
+                    )
+                };
+                if !unsafe { LLVMIsAInstruction(opaque_vec) }.is_null() {
+                    let inst = unsafe { InstructionValue::new(opaque_vec) };
+                    inst.set_metadata(vec_annotation, marker)
+                        .map_err(|e| anyhow::anyhow!("set constant-blind vec metadata: {e}"))?;
+                }
+            }
+            let key_vec =
+                unsafe { LLVMConstVector(key_consts.as_mut_ptr(), key_consts.len() as u32) };
+            vec_builder.position_before(&vsite.instruction);
+            let decoded_vec = unsafe {
+                LLVMBuildXor(
+                    vec_builder.as_mut_ptr(),
+                    opaque_vec,
+                    key_vec,
+                    c"blind.decode".as_ptr(),
+                )
+            };
+            if !unsafe { LLVMIsAInstruction(decoded_vec) }.is_null() {
+                let dec_inst = unsafe { InstructionValue::new(decoded_vec) };
+                dec_inst
+                    .set_metadata(vec_annotation, marker)
+                    .map_err(|e| anyhow::anyhow!("set constant-blind vec xor metadata: {e}"))?;
+                let before_dbg =
+                    unsafe { LLVMGetMetadata(vsite.instruction.as_value_ref(), dbg_kind) };
+                if !before_dbg.is_null() {
+                    unsafe { LLVMSetMetadata(decoded_vec, dbg_kind, before_dbg) };
+                }
+            }
+            let basic_vec = unsafe { BasicValueEnum::new(decoded_vec) };
+            assert!(vsite.instruction.set_operand(vsite.index, basic_vec));
+            blinded_fn_orders.insert(vsite.fn_order);
+            transformed += 1;
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.considered += 1;
+                counts.eligible += 1;
+                counts.transformed += 1;
+                if let Some(parent_fn) = vsite
+                    .instruction
+                    .get_parent()
+                    .and_then(|bb| bb.get_parent())
+                {
+                    counts.record_function(&parent_fn.get_name().to_string_lossy());
+                }
+            }
+        }
+    }
     *extra_instructions_out = decoder.extra_instructions_added();
     *functions_blinded_out = blinded_fn_orders.len();
     util::verify_module(module)?;
@@ -990,7 +1279,12 @@ fn transform_fp_inner<'ctx>(
         } else {
             None
         };
-        let mut sites = Vec::new();
+        let mut sites_hi: Vec<FpSite<'ctx>> = Vec::new();
+        let mut sites_gen: Vec<FpSite<'ctx>> = Vec::new();
+        let mut fp_order = 0usize;
+        let gen_cap = FUNCTION_LIMIT.saturating_sub(function_used);
+        let hi_cap = TIER3_FUNCTION_LIMIT.saturating_sub(function_used);
+        let mut eligible_fp_in_fn = 0usize;
         for block in function.get_basic_block_iter() {
             let win_block_excluded = win_entry_blocks
                 .as_ref()
@@ -1008,21 +1302,31 @@ fn transform_fp_inner<'ctx>(
                 }
                 for index in 0..instruction.get_num_operands() {
                     let operand = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
-                    if unsafe { LLVMIsAConstantFP(operand).is_null() } {
+                    let is_scalar_fp = unsafe { !LLVMIsAConstantFP(operand).is_null() };
+                    let vec_fp = if !is_scalar_fp {
+                        unsafe { extract_const_fp_vector(context, operand) }
+                    } else {
+                        None
+                    };
+                    if !is_scalar_fp && vec_fp.is_none() {
                         continue;
                     }
                     if let Some(counts) = counts.as_deref_mut() {
                         counts.considered += 1;
                     }
-                    let ty_kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(operand)) };
-                    let types = match ty_kind {
-                        LLVMTypeKind::LLVMFloatTypeKind => {
-                            Some((context.i32_type(), context.f32_type()))
+                    let scalar_types = if is_scalar_fp {
+                        let ty_kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(operand)) };
+                        match ty_kind {
+                            LLVMTypeKind::LLVMFloatTypeKind => {
+                                Some((context.i32_type(), context.f32_type(), false))
+                            }
+                            LLVMTypeKind::LLVMDoubleTypeKind => {
+                                Some((context.i64_type(), context.f64_type(), true))
+                            }
+                            _ => None,
                         }
-                        LLVMTypeKind::LLVMDoubleTypeKind => {
-                            Some((context.i64_type(), context.f64_type()))
-                        }
-                        _ => None,
+                    } else {
+                        None
                     };
                     let reason = if !supported {
                         Some("unsupported_target")
@@ -1030,9 +1334,9 @@ fn transform_fp_inner<'ctx>(
                         Some(reason)
                     } else if win_block_excluded {
                         Some("eh_funclet")
-                    } else if !allowed_fp(instruction.get_opcode(), index) {
+                    } else if !allowed_fp_instruction(instruction, index) {
                         Some("unsupported_context")
-                    } else if types.is_none() {
+                    } else if is_scalar_fp && scalar_types.is_none() {
                         Some("unsupported_type")
                     } else {
                         None
@@ -1043,51 +1347,152 @@ fn transform_fp_inner<'ctx>(
                         }
                         continue;
                     }
-                    let (int_ty, fp_ty) = types.unwrap();
-                    let bitcast = unsafe { LLVMConstBitCast(operand, int_ty.as_type_ref()) };
-                    if unsafe { LLVMIsAConstantInt(bitcast).is_null() } {
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.skip("unsupported_constant", 1);
+                    let (kind, high_entropy) = if let Some((int_ty, fp_ty, is_f64)) = scalar_types {
+                        let bitcast = unsafe { LLVMConstBitCast(operand, int_ty.as_type_ref()) };
+                        if unsafe { LLVMIsAConstantInt(bitcast).is_null() } {
+                            if let Some(counts) = counts.as_deref_mut() {
+                                counts.skip("unsupported_constant", 1);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let bits = unsafe { LLVMConstIntGetZExtValue(bitcast) };
+                        let bits = unsafe { LLVMConstIntGetZExtValue(bitcast) };
+                        let hi = is_high_entropy_fp_bits(bits, is_f64);
+                        (
+                            FpSiteKind::Scalar {
+                                int_ty,
+                                fp_ty,
+                                bits,
+                            },
+                            hi,
+                        )
+                    } else {
+                        let (elem_int_ty, int_vec_ty, fp_vec_ty, lanes, any_hi) = vec_fp.unwrap();
+                        (
+                            FpSiteKind::Vector {
+                                elem_int_ty,
+                                int_vec_ty,
+                                fp_vec_ty,
+                                lanes,
+                            },
+                            any_hi,
+                        )
+                    };
                     if let Some(counts) = counts.as_deref_mut() {
                         counts.eligible += 1;
                     }
-                    if module_used + sites.len() >= MODULE_LIMIT {
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.skip("module_budget", 1);
+                    eligible_fp_in_fn += 1;
+                    let order = fp_order;
+                    fp_order += 1;
+                    let site = FpSite {
+                        instruction,
+                        index,
+                        kind,
+                        order,
+                    };
+                    if high_entropy {
+                        if sites_hi.len() < hi_cap {
+                            sites_hi.push(site);
                         }
-                    } else if function_used + sites.len() >= FUNCTION_LIMIT {
-                        if let Some(counts) = counts.as_deref_mut() {
-                            counts.skip("function_budget", 1);
-                        }
-                    } else {
-                        if sites.capacity() == 0 {
-                            sites.reserve_exact(FUNCTION_LIMIT);
-                        }
-                        sites.push(FpSite {
-                            instruction,
-                            index,
-                            int_ty,
-                            fp_ty,
-                            bits,
-                        });
+                    } else if sites_gen.len() < gen_cap {
+                        sites_gen.push(site);
                     }
                 }
             }
         }
+        let gen_take = gen_cap.saturating_sub(sites_hi.len());
+        let mut sites = sites_hi;
+        sites.extend(sites_gen.into_iter().take(gen_take));
+        sites.sort_by_key(|s| s.order);
+        let mod_rem = MODULE_LIMIT.saturating_sub(module_used);
+        let mod_skipped = sites.len().saturating_sub(mod_rem);
+        let fn_skipped = eligible_fp_in_fn.saturating_sub(sites.len());
+        if sites.len() > mod_rem {
+            sites.truncate(mod_rem);
+        }
+        if let Some(counts) = counts.as_deref_mut() {
+            if mod_rem == 0 {
+                if eligible_fp_in_fn > 0 {
+                    counts.skip("module_budget", eligible_fp_in_fn);
+                }
+            } else if sites.len() >= mod_rem {
+                let remaining_skipped = eligible_fp_in_fn.saturating_sub(sites.len());
+                if remaining_skipped > 0 {
+                    counts.skip("module_budget", remaining_skipped);
+                }
+            } else {
+                if fn_skipped > 0 {
+                    counts.skip("function_budget", fn_skipped);
+                }
+                if mod_skipped > 0 {
+                    counts.skip("module_budget", mod_skipped);
+                }
+            }
+        }
+        let i32_ty = context.i32_type();
         for site in sites {
-            let decoded_int = decoder.emit(site.instruction, site.int_ty, site.bits, rng)?;
-            builder.position_before(&site.instruction);
-            let decoded_fp = builder.build_bit_cast(decoded_int, site.fp_ty, "blind.fp.cast")?;
-            decoded_fp
-                .as_instruction_value()
-                .expect("non-constant bitcast")
-                .set_metadata(annotation, fp_marker)
-                .map_err(|e| anyhow::anyhow!("set constant-blind-fp metadata: {e}"))?;
-            assert!(site.instruction.set_operand(site.index, decoded_fp));
+            match site.kind {
+                FpSiteKind::Scalar {
+                    int_ty,
+                    fp_ty,
+                    bits,
+                } => {
+                    let decoded_int = decoder.emit(site.instruction, int_ty, bits, rng)?;
+                    builder.position_before(&site.instruction);
+                    let decoded_fp = builder.build_bit_cast(decoded_int, fp_ty, "blind.fp.cast")?;
+                    decoded_fp
+                        .as_instruction_value()
+                        .expect("non-constant bitcast")
+                        .set_metadata(annotation, fp_marker)
+                        .map_err(|e| anyhow::anyhow!("set constant-blind-fp metadata: {e}"))?;
+                    assert!(site.instruction.set_operand(site.index, decoded_fp));
+                }
+                FpSiteKind::Vector {
+                    elem_int_ty,
+                    int_vec_ty,
+                    fp_vec_ty,
+                    lanes,
+                } => {
+                    let mut vec_val = unsafe { LLVMGetPoison(int_vec_ty) };
+                    for (lane_idx, lane_bits) in lanes.iter().copied().enumerate() {
+                        let decoded_lane =
+                            decoder.emit(site.instruction, elem_int_ty, lane_bits, rng)?;
+                        builder.position_before(&site.instruction);
+                        let idx_val = i32_ty.const_int(lane_idx as u64, false);
+                        vec_val = unsafe {
+                            LLVMBuildInsertElement(
+                                builder.as_mut_ptr(),
+                                vec_val,
+                                decoded_lane.as_value_ref(),
+                                idx_val.as_value_ref(),
+                                c"blind.fp.vi".as_ptr(),
+                            )
+                        };
+                        if !unsafe { LLVMIsAInstruction(vec_val) }.is_null() {
+                            let inst = unsafe { InstructionValue::new(vec_val) };
+                            inst.set_metadata(annotation, fp_marker).map_err(|e| {
+                                anyhow::anyhow!("set constant-blind-fp vec metadata: {e}")
+                            })?;
+                        }
+                    }
+                    builder.position_before(&site.instruction);
+                    let cast_val = unsafe {
+                        LLVMBuildBitCast(
+                            builder.as_mut_ptr(),
+                            vec_val,
+                            fp_vec_ty,
+                            c"blind.fp.vcast".as_ptr(),
+                        )
+                    };
+                    if !unsafe { LLVMIsAInstruction(cast_val) }.is_null() {
+                        let inst = unsafe { InstructionValue::new(cast_val) };
+                        inst.set_metadata(annotation, fp_marker).map_err(|e| {
+                            anyhow::anyhow!("set constant-blind-fp vcast metadata: {e}")
+                        })?;
+                    }
+                    let basic_fp = unsafe { BasicValueEnum::new(cast_val) };
+                    assert!(site.instruction.set_operand(site.index, basic_fp));
+                }
+            }
             transformed += 1;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.transformed += 1;
@@ -5910,5 +6315,610 @@ entry:
         }
         assert_eq!(unsafe { fa.call(k_adm.as_ptr(), 16) }, 0xd18f_3a65);
         assert_eq!(unsafe { fa.call(k_miss.as_ptr(), 16) }, 0);
+    }
+
+    #[test]
+    fn memeq_pf_rewrites_strcmp_strncmp_wcscmp_and_wmemcmp_safely() {
+        let wchar_ty = if cfg!(windows) { "i16" } else { "i32" };
+        let wauth = [
+            b'W' as u32,
+            b'C' as u32,
+            b'S' as u32,
+            b'-' as u32,
+            b'K' as u32,
+            b'9' as u32,
+            b'm' as u32,
+            b'4' as u32,
+            b'q' as u32,
+            b'7' as u32,
+            0u32,
+        ];
+        let wmem = [
+            b'W' as u32,
+            b'M' as u32,
+            b'E' as u32,
+            b'M' as u32,
+            b'-' as u32,
+            b'7' as u32,
+            b'x' as u32,
+            b'3' as u32,
+        ];
+        let fmt_warr = |vals: &[u32]| -> String {
+            vals.iter()
+                .map(|v| format!("{wchar_ty} {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ir = format!(
+            r#"
+@.str.auth = private unnamed_addr constant [13 x i8] c"AUTH-STR-91x\00", align 1
+@.str.pfx  = private unnamed_addr constant [13 x i8] c"PFX-TOK-482q\00", align 1
+@.wstr.auth = private unnamed_addr constant [11 x {wchar_ty}] [{wauth_elems}], align 4
+@.wstr.mem  = private unnamed_addr constant [8 x {wchar_ty}] [{wmem_elems}], align 4
+
+declare i32 @strcmp(ptr, ptr)
+declare i32 @strncmp(ptr, ptr, i64)
+declare i32 @wcscmp(ptr, ptr)
+declare i32 @wmemcmp(ptr, ptr, i64)
+
+define i32 @check_strcmp(ptr %s) noinline {{
+entry:
+  %c = call i32 @strcmp(ptr %s, ptr @.str.auth)
+  %eq = icmp eq i32 %c, 0
+  %r = select i1 %eq, i32 1518222481, i32 0
+  ret i32 %r
+}}
+
+define i32 @check_strncmp(ptr %s) noinline {{
+entry:
+  %c = call i32 @strncmp(ptr %s, ptr @.str.pfx, i64 12)
+  %eq = icmp eq i32 %c, 0
+  %r = select i1 %eq, i32 1804553634, i32 0
+  ret i32 %r
+}}
+
+define i32 @check_wcscmp(ptr %s) noinline {{
+entry:
+  %c = call i32 @wcscmp(ptr %s, ptr @.wstr.auth)
+  %eq = icmp eq i32 %c, 0
+  %r = select i1 %eq, i32 2090884787, i32 0
+  ret i32 %r
+}}
+
+define i32 @check_wmemcmp(ptr %s) noinline {{
+entry:
+  %c = call i32 @wmemcmp(ptr %s, ptr @.wstr.mem, i64 8)
+  %eq = icmp eq i32 %c, 0
+  %r = select i1 %eq, i32 -1918800956, i32 0
+  ret i32 %r
+}}
+"#,
+            wauth_elems = fmt_warr(&wauth),
+            wmem_elems = fmt_warr(&wmem),
+        );
+        let ctx = Context::create();
+        let mut module = parse(&ctx, &ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(811);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 4);
+        assert_eq!(stats.functions_transformed, 4);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        assert!(ir_out.contains("@__lyra_pf_memeq"));
+        assert!(ir_out.contains("pf.str.scan"));
+        for leaked in [
+            "AUTH-STR-91x",
+            "PFX-TOK-482q",
+            "1518222481",
+            "1804553634",
+            "2090884787",
+            "-1918800956",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "strcmp/strncmp/wcscmp/wmemcmp secret {leaked} leaked in IR"
+            );
+        }
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type StrFn = unsafe extern "C" fn(*const u8) -> i32;
+        let f_strcmp = unsafe { ee.get_function::<StrFn>("check_strcmp") }.unwrap();
+        let f_strncmp = unsafe { ee.get_function::<StrFn>("check_strncmp") }.unwrap();
+        let f_wcscmp = unsafe { ee.get_function::<StrFn>("check_wcscmp") }.unwrap();
+        let f_wmemcmp = unsafe { ee.get_function::<StrFn>("check_wmemcmp") }.unwrap();
+
+        // strcmp: exact match vs extra char vs short NUL-terminated buffer vs mismatch
+        assert_eq!(
+            unsafe { f_strcmp.call(b"AUTH-STR-91x\0".as_ptr()) },
+            0x5a7e_3c91u32 as i32
+        );
+        assert_eq!(unsafe { f_strcmp.call(b"AUTH-STR-91xZ\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_strcmp.call(b"AUTH-STR-91y\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_strcmp.call(b"\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_strcmp.call(b"AU\0".as_ptr()) }, 0);
+
+        // strncmp(12): exact 12B prefix matches even with trailing non-NUL suffix; short NUL misses safely
+        assert_eq!(
+            unsafe { f_strncmp.call(b"PFX-TOK-482q\0".as_ptr()) },
+            0x6b8f_4da2u32 as i32
+        );
+        assert_eq!(
+            unsafe { f_strncmp.call(b"PFX-TOK-482qEXTRA\0".as_ptr()) },
+            0x6b8f_4da2u32 as i32
+        );
+        assert_eq!(unsafe { f_strncmp.call(b"PFX-TOK-482r\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_strncmp.call(b"PFX\0".as_ptr()) }, 0);
+        assert_eq!(unsafe { f_strncmp.call(b"\0".as_ptr()) }, 0);
+
+        // wcscmp & wmemcmp using host wchar_t layout
+        let to_wbytes = |vals: &[u32]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for &v in vals {
+                if cfg!(windows) {
+                    out.extend_from_slice(&(v as u16).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        };
+        let wauth_ok = to_wbytes(&wauth);
+        let mut wauth_long = wauth[..wauth.len() - 1].to_vec();
+        wauth_long.push(b'Z' as u32);
+        wauth_long.push(0);
+        let wauth_short = to_wbytes(&[b'W' as u32, b'C' as u32, 0]);
+        let wauth_empty = to_wbytes(&[0]);
+        let mut wauth_bad = wauth.to_vec();
+        wauth_bad[5] = b'8' as u32;
+        assert_eq!(
+            unsafe { f_wcscmp.call(wauth_ok.as_ptr()) },
+            0x7ca0_5eb3u32 as i32
+        );
+        assert_eq!(unsafe { f_wcscmp.call(to_wbytes(&wauth_long).as_ptr()) }, 0);
+        assert_eq!(unsafe { f_wcscmp.call(to_wbytes(&wauth_bad).as_ptr()) }, 0);
+        assert_eq!(unsafe { f_wcscmp.call(wauth_short.as_ptr()) }, 0);
+        assert_eq!(unsafe { f_wcscmp.call(wauth_empty.as_ptr()) }, 0);
+
+        let wmem_ok = to_wbytes(&wmem);
+        let mut wmem_bad = wmem.to_vec();
+        wmem_bad[7] = b'4' as u32;
+        assert_eq!(
+            unsafe { f_wmemcmp.call(wmem_ok.as_ptr()) },
+            0x8da1_6bc4u32 as i32
+        );
+        assert_eq!(unsafe { f_wmemcmp.call(to_wbytes(&wmem_bad).as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn memeq_pf_handles_non_inbounds_gep_and_wide_vector_freeze_select() {
+        // 1) Non-inbounds GEP lowered by full-LTO opt -O2 (matches wp_check_license).
+        // 2) Wide <8 x i16> + <4 x i16> + freeze + shufflevector + bitcast <8 x i1> to i8
+        //    + select i1 %len_eq, i1 %vec_eq, i1 false (matches MSVC std::wstring_view).
+        let ir = r#"
+define i32 @check_non_inbounds_gep(ptr readonly %p) noinline {
+entry:
+  %lo = load i64, ptr %p, align 1
+  %c0 = icmp eq i64 %lo, 3550131995676177751
+  %p8 = getelementptr i8, ptr %p, i64 8
+  %hi = load i64, ptr %p8, align 1
+  %c1 = icmp eq i64 %hi, 3977328203482838829
+  %ok = and i1 %c0, %c1
+  %r = select i1 %ok, i32 826366246, i32 0
+  ret i32 %r
+}
+
+define i32 @check_wide_vec_freeze(ptr readonly %p, i64 %len) noinline {
+entry:
+  %len_eq = icmp eq i64 %len, 12
+  br i1 %len_eq, label %cmp, label %done
+
+cmp:
+  %v0 = load <8 x i16>, ptr %p, align 2
+  %f0 = freeze <8 x i16> %v0
+  %m0 = icmp eq <8 x i16> %f0, <i16 87, i16 83, i16 86, i16 45, i16 55, i16 120, i16 51, i16 113>
+  %p16 = getelementptr inbounds nuw i8, ptr %p, i64 16
+  %v1 = load <4 x i16>, ptr %p16, align 2
+  %f1 = freeze <4 x i16> %v1
+  %m1 = icmp eq <4 x i16> %f1, <i16 45, i16 75, i16 57, i16 109>
+  %m1w = shufflevector <4 x i1> %m1, <4 x i1> <i1 true, i1 true, i1 true, i1 true>, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %both = and <8 x i1> %m0, %m1w
+  %bits = bitcast <8 x i1> %both to i8
+  %all = icmp eq i8 %bits, -1
+  %gated = select i1 %len_eq, i1 %all, i1 false
+  br label %done
+
+done:
+  %ok = phi i1 [ false, %entry ], [ %gated, %cmp ]
+  %r = select i1 %ok, i32 655894552, i32 0
+  ret i32 %r
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(823);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 2);
+        assert_eq!(stats.functions_transformed, 2);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        for leaked in [
+            "3550131995676177751",
+            "3977328203482838829",
+            "826366246",
+            "655894552",
+            "i16 87, i16 83, i16 86",
+            "i16 45, i16 75, i16 57, i16 109",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "non-inbounds/wide-vec secret {leaked} leaked in IR"
+            );
+        }
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type GepFn = unsafe extern "C" fn(*const u8) -> i32;
+        type WsvFn = unsafe extern "C" fn(*const u16, u64) -> i32;
+        let f_gep = unsafe { ee.get_function::<GepFn>("check_non_inbounds_gep") }.unwrap();
+        let f_wsv = unsafe { ee.get_function::<WsvFn>("check_wide_vec_freeze") }.unwrap();
+
+        let mut buf16 = [0u8; 16];
+        buf16[..8].copy_from_slice(&3550131995676177751u64.to_le_bytes());
+        buf16[8..].copy_from_slice(&3977328203482838829u64.to_le_bytes());
+        assert_eq!(unsafe { f_gep.call(buf16.as_ptr()) }, 826366246);
+        buf16[11] ^= 1;
+        assert_eq!(unsafe { f_gep.call(buf16.as_ptr()) }, 0);
+
+        let mut wbuf: [u16; 12] = [87, 83, 86, 45, 55, 120, 51, 113, 45, 75, 57, 109];
+        assert_eq!(unsafe { f_wsv.call(wbuf.as_ptr(), 12) }, 655894552);
+        // Short-circuit safety: wrong length with null pointer must never dereference.
+        assert_eq!(unsafe { f_wsv.call(std::ptr::null(), 5) }, 0);
+        wbuf[10] ^= 1;
+        assert_eq!(unsafe { f_wsv.call(wbuf.as_ptr(), 12) }, 0);
+    }
+
+    #[test]
+    fn memeq_pf_folds_proven_short_circuit_wide_chain_and_skips_unproven() {
+        // 1) MSVC std::wstring SSO/heap layout: local alloca holding 16B inline buffer/heap ptr,
+        //    length at +16, capacity at +24, dominating `icmp eq %len, 8`, followed by an 8-BB
+        //    short-circuit `select` + `load i16` + `icmp eq` chain -> must fold into RSA-512.
+        // 2) Unproven raw-pointer 8-BB short-circuit `i16` chain without dereferenceability or
+        //    length proof -> must be conservatively skipped to preserve memory safety.
+        let ir = r#"
+define i32 @check_sso_wstring_chain(ptr readonly %src, i64 %len, i64 %cap) noinline {
+entry:
+  %sso = alloca [32 x i8], align 8
+  %is_heap = icmp ugt i64 %cap, 7
+  br i1 %is_heap, label %store_heap, label %store_inline
+
+store_heap:
+  store ptr %src, ptr %sso, align 8
+  br label %setup_meta
+
+store_inline:
+  %v0 = load <8 x i16>, ptr %src, align 2
+  store <8 x i16> %v0, ptr %sso, align 8
+  br label %setup_meta
+
+setup_meta:
+  %lenp = getelementptr inbounds i8, ptr %sso, i64 16
+  store i64 %len, ptr %lenp, align 8
+  %capp = getelementptr inbounds i8, ptr %sso, i64 24
+  store i64 %cap, ptr %capp, align 8
+  %rd_len = load i64, ptr %lenp, align 8
+  %len_ok = icmp eq i64 %rd_len, 8
+  br i1 %len_ok, label %bb0, label %miss
+
+bb0:
+  %rd_cap = load i64, ptr %capp, align 8
+  %heap0 = icmp ugt i64 %rd_cap, 7
+  %hp0 = load ptr, ptr %sso, align 8
+  %base0 = select i1 %heap0, ptr %hp0, ptr %sso
+  %c0 = load i16, ptr %base0, align 2
+  %k0 = icmp eq i16 %c0, 87
+  br i1 %k0, label %bb1, label %miss
+
+bb1:
+  %base1 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p1 = getelementptr inbounds i8, ptr %base1, i64 2
+  %c1 = load i16, ptr %p1, align 2
+  %k1 = icmp eq i16 %c1, 83
+  br i1 %k1, label %bb2, label %miss
+
+bb2:
+  %base2 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p2 = getelementptr inbounds i8, ptr %base2, i64 4
+  %c2 = load i16, ptr %p2, align 2
+  %k2 = icmp eq i16 %c2, 79
+  br i1 %k2, label %bb3, label %miss
+
+bb3:
+  %base3 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p3 = getelementptr inbounds i8, ptr %base3, i64 6
+  %c3 = load i16, ptr %p3, align 2
+  %k3 = icmp eq i16 %c3, 45
+  br i1 %k3, label %bb4, label %miss
+
+bb4:
+  %base4 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p4 = getelementptr inbounds i8, ptr %base4, i64 8
+  %c4 = load i16, ptr %p4, align 2
+  %k4 = icmp eq i16 %c4, 57
+  br i1 %k4, label %bb5, label %miss
+
+bb5:
+  %base5 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p5 = getelementptr inbounds i8, ptr %base5, i64 10
+  %c5 = load i16, ptr %p5, align 2
+  %k5 = icmp eq i16 %c5, 113
+  br i1 %k5, label %bb6, label %miss
+
+bb6:
+  %base6 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p6 = getelementptr inbounds i8, ptr %base6, i64 12
+  %c6 = load i16, ptr %p6, align 2
+  %k6 = icmp eq i16 %c6, 52
+  br i1 %k6, label %bb7, label %miss
+
+bb7:
+  %base7 = select i1 %heap0, ptr %hp0, ptr %sso
+  %p7 = getelementptr inbounds i8, ptr %base7, i64 14
+  %c7 = load i16, ptr %p7, align 2
+  %k7 = icmp eq i16 %c7, 122
+  br i1 %k7, label %hit, label %miss
+
+hit:
+  ret i32 -1640531527
+
+miss:
+  ret i32 0
+}
+
+define i32 @check_unproven_chain(ptr readonly %p) noinline {
+entry:
+  %c0 = load i16, ptr %p, align 2
+  %k0 = icmp eq i16 %c0, 65
+  br i1 %k0, label %b1, label %miss
+b1:
+  %p1 = getelementptr inbounds i8, ptr %p, i64 2
+  %c1 = load i16, ptr %p1, align 2
+  %k1 = icmp eq i16 %c1, 66
+  br i1 %k1, label %b2, label %miss
+b2:
+  %p2 = getelementptr inbounds i8, ptr %p, i64 4
+  %c2 = load i16, ptr %p2, align 2
+  %k2 = icmp eq i16 %c2, 67
+  br i1 %k2, label %b3, label %miss
+b3:
+  %p3 = getelementptr inbounds i8, ptr %p, i64 6
+  %c3 = load i16, ptr %p3, align 2
+  %k3 = icmp eq i16 %c3, 68
+  br i1 %k3, label %hit, label %miss
+hit:
+  ret i32 305419896
+miss:
+  ret i32 0
+}
+"#;
+        let ctx = Context::create();
+        let mut module = parse(&ctx, ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(839);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 1);
+        assert_eq!(stats.functions_transformed, 1);
+        module.verify().unwrap();
+
+        let sso_ir = module
+            .get_function("check_sso_wstring_chain")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(sso_ir.contains("@__lyra_pf_memeq"));
+        assert!(!sso_ir.contains("-1640531527"));
+        let unproven_ir = module
+            .get_function("check_unproven_chain")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(!unproven_ir.contains("@__lyra_pf_memeq"));
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type SsoFn = unsafe extern "C" fn(*const u16, u64, u64) -> i32;
+        let f_sso = unsafe { ee.get_function::<SsoFn>("check_sso_wstring_chain") }.unwrap();
+        let mut wbuf: [u16; 8] = [87, 83, 79, 45, 57, 113, 52, 122];
+        // Both inline SSO (cap=7) and heap (cap=15) paths match and reject identically.
+        assert_eq!(
+            unsafe { f_sso.call(wbuf.as_ptr(), 8, 7) },
+            0x9e37_79b9u32 as i32
+        );
+        assert_eq!(
+            unsafe { f_sso.call(wbuf.as_ptr(), 8, 15) },
+            0x9e37_79b9u32 as i32
+        );
+        assert_eq!(unsafe { f_sso.call(wbuf.as_ptr(), 7, 7) }, 0);
+        wbuf[4] ^= 1;
+        assert_eq!(unsafe { f_sso.call(wbuf.as_ptr(), 8, 7) }, 0);
+        assert_eq!(unsafe { f_sso.call(wbuf.as_ptr(), 8, 15) }, 0);
+    }
+
+    #[test]
+    fn constant_blind_handles_fmuladd_fma_fp_vectors_and_int_vectors() {
+        let ir = r#"
+declare double @llvm.fmuladd.f64(double, double, double)
+declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
+
+define double @fp_fma_and_simd(double %x, <2 x double> %v, <4 x float> %fv) noinline {
+entry:
+  %a0 = call double @llvm.fmuladd.f64(double %x, double 0x3ff3be76c8b43958, double 0x3fe62e42fefa39ef)
+  %a1 = fmul double %a0, 0x3fd34413509f79ff
+  %a2 = fadd double %a1, 0x3fc5555555555555
+  %a3 = fmul double %a2, 0x3fb999999999999a
+  %a4 = fadd double %a3, 0x3fa745d1745d1746
+  %a5 = fmul double %a4, 0x3f9123456789abcd
+  %a6 = fadd double %a5, 0x3f823456789abcde
+  %a7 = fmul double %a6, 0x3f73456789abcdef
+  %a8 = fadd double %a7, 0x3f6456789abcdef1
+  %vd = call <2 x double> @llvm.fma.v2f64(<2 x double> %v, <2 x double> <double 0x3ff51eb851eb851f, double 0x3fe999999999999a>, <2 x double> <double 0x3fd5555555555555, double 0x3fc999999999999a>)
+  %vf = fmul <4 x float> %fv, <float 0x3fb99999a0000000, float 0x3fc5555560000000, float 0x3fd3441360000000, float 0x3fe62e4300000000>
+  %d0 = extractelement <2 x double> %vd, i32 0
+  %d1 = extractelement <2 x double> %vd, i32 1
+  %f0 = extractelement <4 x float> %vf, i32 0
+  %f3 = extractelement <4 x float> %vf, i32 3
+  %fd0 = fpext float %f0 to double
+  %fd3 = fpext float %f3 to double
+  %s0 = fadd double %a8, %d0
+  %s1 = fadd double %s0, %d1
+  %s2 = fadd double %s1, %fd0
+  %s3 = fadd double %s2, %fd3
+  ret double %s3
+}
+
+define i32 @int_simd_and_splat(<4 x i32> %a, <8 x i16> %b) noinline {
+entry:
+  %v0 = xor <4 x i32> %a, <i32 324508639, i32 610839776, i32 916255320, i32 1220490908>
+  %v1 = add <4 x i32> %v0, splat (i32 7)
+  %w0 = xor <8 x i16> %b, <i16 4660, i16 8738, i16 13107, i16 17476, i16 21845, i16 26214, i16 30583, i16 31234>
+  %e0 = extractelement <4 x i32> %v1, i32 0
+  %e3 = extractelement <4 x i32> %v1, i32 3
+  %we0 = extractelement <8 x i16> %w0, i32 0
+  %we7 = extractelement <8 x i16> %w0, i32 7
+  %wz0 = zext i16 %we0 to i32
+  %wz7 = zext i16 %we7 to i32
+  %r0 = add i32 %e0, %e3
+  %r1 = xor i32 %r0, %wz0
+  %r2 = add i32 %r1, %wz7
+  ret i32 %r2
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let marker = ctx.get_kind_id(MARKER);
+        let fp_marker = ctx.get_kind_id(FP_MARKER);
+
+        let int_t = transform(&ctx, &mut obf, &mut StdRng::seed_from_u64(501), None).unwrap();
+        let fp_t = transform_fp(&ctx, &mut obf, &mut StdRng::seed_from_u64(502), None).unwrap();
+        obf.verify().unwrap();
+
+        // 13 high-entropy FP sites (10 scalars including both fmuladd constants + 3 SIMD vectors)
+        // must all be blinded under TIER3_FUNCTION_LIMIT (24), with 1:1 retained_fp parity.
+        assert_eq!(fp_t, 13);
+        let retained_fp_total: usize = obf.get_functions().map(|f| retained_fp(f, fp_marker)).sum();
+        assert_eq!(retained_fp_total, fp_t);
+
+        // Both non-splat integer vectors must be blinded while splat (i32 7) is skipped,
+        // preserving exact 1:1 `retained(f, marker) == transformed` invariant.
+        assert_eq!(int_t, 2);
+        let retained_int_total: usize = obf.get_functions().map(|f| retained(f, marker)).sum();
+        assert_eq!(retained_int_total, int_t);
+
+        let ir_out = obf.print_to_string().to_string();
+        for leaked in [
+            "0x3FF3BE76C8B43958",
+            "0x3FE62E42FEFA39EF",
+            "0x3FF51EB851EB851F",
+            "0x3FD5555555555555",
+            "324508639",
+            "1220490908",
+            "i16 4660, i16 8738",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "FP/SIMD/int-vector secret {leaked} leaked in IR"
+            );
+        }
+        assert!(
+            ir_out.contains("splat (i32 7)"),
+            "uniform small integer splat must remain unblinded"
+        );
+
+        // Second pass must be idempotent for both int and FP blinding.
+        assert_eq!(
+            transform(&ctx, &mut obf, &mut StdRng::seed_from_u64(503), None).unwrap(),
+            0
+        );
+        assert_eq!(
+            transform_fp(&ctx, &mut obf, &mut StdRng::seed_from_u64(504), None).unwrap(),
+            0
+        );
+
+        // Execute wrapper via MCJIT to avoid SIMD ABI quirks across architectures.
+        let harness = r#"
+define i64 @run_fp_bits(double %x) {
+entry:
+  %v0 = insertelement <2 x double> poison, double %x, i32 0
+  %v1 = insertelement <2 x double> %v0, double 2.25, i32 1
+  %xf = fptrunc double %x to float
+  %f0 = insertelement <4 x float> poison, float %xf, i32 0
+  %f1 = insertelement <4 x float> %f0, float 1.25, i32 1
+  %f2 = insertelement <4 x float> %f1, float -0.5, i32 2
+  %f3 = insertelement <4 x float> %f2, float 3.5, i32 3
+  %r = call double @fp_fma_and_simd(double %x, <2 x double> %v1, <4 x float> %f3)
+  %b = bitcast double %r to i64
+  ret i64 %b
+}
+
+define i32 @run_int(i32 %x) {
+entry:
+  %a0 = insertelement <4 x i32> poison, i32 %x, i32 0
+  %a1 = insertelement <4 x i32> %a0, i32 11, i32 1
+  %a2 = insertelement <4 x i32> %a1, i32 22, i32 2
+  %a3 = insertelement <4 x i32> %a2, i32 %x, i32 3
+  %x16 = trunc i32 %x to i16
+  %b0 = insertelement <8 x i16> poison, i16 %x16, i32 0
+  %b1 = insertelement <8 x i16> %b0, i16 1, i32 1
+  %b2 = insertelement <8 x i16> %b1, i16 2, i32 2
+  %b3 = insertelement <8 x i16> %b2, i16 3, i32 3
+  %b4 = insertelement <8 x i16> %b3, i16 4, i32 4
+  %b5 = insertelement <8 x i16> %b4, i16 5, i32 5
+  %b6 = insertelement <8 x i16> %b5, i16 6, i32 6
+  %b7 = insertelement <8 x i16> %b6, i16 %x16, i32 7
+  %r = call i32 @int_simd_and_splat(<4 x i32> %a3, <8 x i16> %b7)
+  ret i32 %r
+}
+"#;
+        let full_ir = format!("{ir}\n{harness}");
+        let plain2 = parse(&ctx, &full_ir);
+        util::set_native_test_target(&plain2);
+        let mut obf2 = parse(&ctx, &full_ir);
+        util::set_native_test_target(&obf2);
+        transform(&ctx, &mut obf2, &mut StdRng::seed_from_u64(501), None).unwrap();
+        transform_fp(&ctx, &mut obf2, &mut StdRng::seed_from_u64(502), None).unwrap();
+        obf2.verify().unwrap();
+        drop(plain_ee);
+        let pe = plain2
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let oe = obf2
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type FpBitsFn = unsafe extern "C" fn(f64) -> u64;
+        type IntRunFn = unsafe extern "C" fn(i32) -> i32;
+        let p_fp = unsafe { pe.get_function::<FpBitsFn>("run_fp_bits") }.unwrap();
+        let o_fp = unsafe { oe.get_function::<FpBitsFn>("run_fp_bits") }.unwrap();
+        let p_int = unsafe { pe.get_function::<IntRunFn>("run_int") }.unwrap();
+        let o_int = unsafe { oe.get_function::<IntRunFn>("run_int") }.unwrap();
+        for &x in &[-3.25f64, 0.0, 1.5, 42.125] {
+            assert_eq!(unsafe { o_fp.call(x) }, unsafe { p_fp.call(x) });
+        }
+        for &x in &[-123456i32, 0, 1, 0x1234_5678] {
+            assert_eq!(unsafe { o_int.call(x) }, unsafe { p_int.call(x) });
+        }
     }
 }
