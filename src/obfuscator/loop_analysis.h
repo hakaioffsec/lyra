@@ -222,10 +222,14 @@ inline bool isHotLoopBlock(const llvm::BasicBlock *BB,
 }
 
 // Collects all basic blocks of F that reside inside hot loops.
+// Mirrors collectHotLoopCallees: originally loop-free flattened functions
+// (`lyra.flatten.acyclic`) and virtualized interpreter loops (`lyra.vm`)
+// carry synthetic dispatcher back-edges that are not source hot loops.
 inline void collectFunctionHotLoopBlocks(
     llvm::Function &F,
     llvm::SmallVectorImpl<llvm::BasicBlock *> &Out) {
-  if (F.isDeclaration())
+  if (F.isDeclaration() || F.hasFnAttribute("lyra.flatten.acyclic") ||
+      F.hasFnAttribute("lyra.vm"))
     return;
   llvm::DominatorTree DT(F);
   llvm::LoopInfo LI(DT);
