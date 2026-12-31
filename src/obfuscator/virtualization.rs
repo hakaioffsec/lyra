@@ -69,7 +69,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
-const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 16384;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 40960;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
@@ -19737,7 +19737,7 @@ done:
             obf.verify().unwrap();
             let ir_out = obf.print_to_string().to_string();
             assert!(
-                ir_out.contains("%vm.dctx = alloca [8 x i32]")
+                ir_out.contains("%vm.dctx = alloca [12 x i32]")
                     && ir_out.contains("vm.thp.enc")
                     && ir_out.contains("vm.thp.dec")
                     && ir_out.contains("vm.thk.enc")
@@ -20479,7 +20479,7 @@ miss:
             obf.verify().unwrap();
             let ir_out = obf.print_to_string().to_string();
             assert!(
-                ir_out.contains("%vm.dctx = alloca [8 x i32]") && ir_out.contains("vm.dc.dynx"),
+                ir_out.contains("%vm.dctx = alloca [12 x i32]") && ir_out.contains("vm.dc.dynx"),
                 "small InlineAllVRegAccess threaded VM function must emit encrypted vm.dctx"
             );
             let plain_ee = plain
@@ -20703,7 +20703,7 @@ done:
         eh_mod.verify().unwrap();
         let eh_out = eh_mod.print_to_string().to_string();
         assert!(
-            eh_out.contains("%vm.dctx = alloca [8 x i32]"),
+            eh_out.contains("%vm.dctx = alloca [12 x i32]"),
             "MSVC EH threaded VM function must emit encrypted vm.dctx"
         );
         let cret_block = eh_out
@@ -21560,6 +21560,562 @@ attributes #0 = { "lyra.vm.force" }
                 unsafe { fp.call(dept, tier, flag) },
                 "multi_const_gate mismatch at ({dept:#x}, {tier:#x}, {flag})"
             );
+        }
+    }
+
+    #[test]
+    fn large_single_fn_keeps_threaded_dispatch_split_path_key_nonlinear_bc_and_cbc_cinit() {
+        // Multi-width, multi-block kernel with >32 handlers and >40 records:
+        // exercises the lifted 128-handler UseThreadedDispatch cap, unlimited
+        // UseEncryptedDCtx ([12 x i32]), split 2-slot RecordPathKey folded
+        // nonlinearly into PcKey/FieldMask/NextTable, RodataChk-coupled
+        // CBC-chained polymorphic cinit + encrypted [8 x i64] cmeta, and
+        // rotated multi-key --vm-stack-bytecode (zero urem i32).
+        let ir = r#"
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i32 @llvm.bswap.i32(i32)
+declare i32 @llvm.bitreverse.i32(i32)
+declare i32 @llvm.ctpop.i32(i32)
+declare i32 @llvm.ctlz.i32(i32, i1)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i32 @llvm.umin.i32(i32, i32)
+declare i32 @llvm.umax.i32(i32, i32)
+declare i32 @llvm.smin.i32(i32, i32)
+declare i32 @llvm.smax.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.ssub.sat.i32(i32, i32)
+declare i32 @llvm.abs.i32(i32, i1)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+declare i64 @llvm.bswap.i64(i64)
+declare i64 @llvm.ctpop.i64(i64)
+declare i64 @llvm.umin.i64(i64, i64)
+declare i64 @llvm.smax.i64(i64, i64)
+declare i16 @llvm.bswap.i16(i16)
+declare i16 @llvm.uadd.sat.i16(i16, i16)
+declare i8 @llvm.usub.sat.i8(i8, i8)
+
+define i64 @large_single_cipher(i64 noundef %x, i64 noundef %k, i32 noundef %mode) "lyra.vm.force" {
+entry:
+  %buf = alloca [8 x i32], align 4
+  %xlo = trunc i64 %x to i32
+  %xhi64 = lshr i64 %x, 32
+  %xhi = trunc i64 %xhi64 to i32
+  %klo = trunc i64 %k to i32
+  %khi64 = lshr i64 %k, 32
+  %khi = trunc i64 %khi64 to i32
+  %g0 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 0
+  %g1 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 1
+  %g2 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 2
+  %g3 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 3
+  %g4 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 4
+  %g5 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 5
+  %g6 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 6
+  %g7 = getelementptr inbounds [8 x i32], ptr %buf, i64 0, i64 7
+  %b0 = trunc i32 %xlo to i8
+  %b1 = call i8 @llvm.usub.sat.i8(i8 %b0, i8 19)
+  %b2 = add i8 %b1, 91
+  %b3 = xor i8 %b2, -43
+  %b4 = mul i8 %b3, 13
+  %b4z = zext i8 %b4 to i32
+  store i32 %b4z, ptr %g0, align 4
+  %s0 = trunc i32 %xhi to i16
+  %s1 = call i16 @llvm.bswap.i16(i16 %s0)
+  %s2 = call i16 @llvm.uadd.sat.i16(i16 %s1, i16 21931)
+  %s3 = xor i16 %s2, -13895
+  %s4 = sext i16 %s3 to i32
+  store i32 %s4, ptr %g1, align 4
+  %p0 = xor i32 %klo, 1116352408
+  %q0 = xor i32 %khi, 1899447441
+  %d0 = or i32 %q0, 1
+  %u0 = udiv i32 %xlo, %d0
+  store i32 %u0, ptr %g2, align 4
+  %u1 = urem i32 %xhi, %d0
+  store i32 %u1, ptr %g3, align 4
+  %a0 = call i32 @llvm.fshl.i32(i32 %p0, i32 %p0, i32 7)
+  store i32 %a0, ptr %g4, align 4
+  %a1 = call i32 @llvm.fshr.i32(i32 %a0, i32 %a0, i32 11)
+  store i32 %a1, ptr %g5, align 4
+  %a2 = call i32 @llvm.bswap.i32(i32 %a1)
+  store i32 %a2, ptr %g6, align 4
+  %a3 = call i32 @llvm.bitreverse.i32(i32 %a2)
+  store i32 %a3, ptr %g7, align 4
+  %r0 = load i32, ptr %g0, align 4
+  %r1 = load i32, ptr %g1, align 4
+  %r2 = load i32, ptr %g2, align 4
+  %r3 = load i32, ptr %g3, align 4
+  %r4 = load i32, ptr %g4, align 4
+  %r5 = load i32, ptr %g5, align 4
+  %r6 = load i32, ptr %g6, align 4
+  %r7 = load i32, ptr %g7, align 4
+  %v0 = call i32 @llvm.ctpop.i32(i32 %r6)
+  store i32 %v0, ptr %g0, align 4
+  %v1 = call i32 @llvm.ctlz.i32(i32 %r7, i1 false)
+  store i32 %v1, ptr %g1, align 4
+  %v2 = call i32 @llvm.cttz.i32(i32 %r4, i1 false)
+  store i32 %v2, ptr %g2, align 4
+  %v3 = call i32 @llvm.umin.i32(i32 %r5, i32 %q0)
+  store i32 %v3, ptr %g3, align 4
+  %v4 = call i32 @llvm.umax.i32(i32 %r6, i32 %p0)
+  store i32 %v4, ptr %g4, align 4
+  %v5 = call i32 @llvm.smin.i32(i32 %r7, i32 %r1)
+  store i32 %v5, ptr %g5, align 4
+  %v6 = call i32 @llvm.smax.i32(i32 %v5, i32 %r2)
+  store i32 %v6, ptr %g6, align 4
+  %v7 = call i32 @llvm.uadd.sat.i32(i32 %v3, i32 %v4)
+  store i32 %v7, ptr %g7, align 4
+  %v8 = call i32 @llvm.usub.sat.i32(i32 %v7, i32 %v0)
+  store i32 %v8, ptr %g0, align 4
+  %v9 = call i32 @llvm.sadd.sat.i32(i32 %v6, i32 %v1)
+  store i32 %v9, ptr %g1, align 4
+  %v10 = call i32 @llvm.ssub.sat.i32(i32 %v9, i32 %v2)
+  store i32 %v10, ptr %g2, align 4
+  %v11 = call i32 @llvm.abs.i32(i32 %v10, i1 false)
+  store i32 %v11, ptr %g3, align 4
+  %m8 = xor i32 %v8, %v11
+  %m9 = add i32 %m8, %r3
+  %sel = and i32 %mode, 3
+  switch i32 %sel, label %c3 [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+  ]
+c0:
+  %l0 = load i32, ptr %g0, align 4
+  %c0a = mul i32 %l0, -1640531527
+  %c0b = xor i32 %c0a, %q0
+  %c0c = lshr i32 %c0b, 5
+  %c0d = add i32 %c0b, %c0c
+  br label %join
+c1:
+  %l1 = load i32, ptr %g1, align 4
+  %c1a = sub i32 %l1, -2048144789
+  %c1b = shl i32 %c1a, 4
+  %c1c = xor i32 %c1a, %c1b
+  %c1d = add i32 %c1c, %p0
+  br label %join
+c2:
+  %l2 = load i32, ptr %g2, align 4
+  %c2a = add i32 %l2, 608135816
+  %c2b = mul i32 %c2a, 16777619
+  %c2c = xor i32 %c2b, %m8
+  %c2d = sub i32 %c2c, %r0
+  br label %join
+c3:
+  %l3 = load i32, ptr %g3, align 4
+  %c3a = xor i32 %l3, 1367130551
+  %c3b = add i32 %c3a, %m9
+  %c3c = mul i32 %c3b, 73244475
+  %c3d = xor i32 %c3c, %r5
+  br label %join
+join:
+  %acc = phi i32 [ %c0d, %c0 ], [ %c1d, %c1 ], [ %c2d, %c2 ], [ %c3d, %c3 ]
+  %cmp = icmp ult i32 %acc, %q0
+  %adj = select i1 %cmp, i32 2654435761, i32 1013904223
+  %fin32 = xor i32 %acc, %adj
+  %w0 = zext i32 %fin32 to i64
+  %w1 = shl i64 %w0, 32
+  %w2 = zext i32 %m9 to i64
+  %w3 = or i64 %w1, %w2
+  %w4 = xor i64 %w3, %k
+  %w5 = call i64 @llvm.fshl.i64(i64 %w4, i64 %w4, i64 13)
+  %w6 = call i64 @llvm.fshr.i64(i64 %w5, i64 %w5, i64 19)
+  %w7 = call i64 @llvm.bswap.i64(i64 %w6)
+  %w8 = call i64 @llvm.ctpop.i64(i64 %w7)
+  %w9 = call i64 @llvm.umin.i64(i64 %w7, i64 %k)
+  %w10 = call i64 @llvm.smax.i64(i64 %w9, i64 %x)
+  %w11 = xor i64 %w10, %w8
+  %w12 = mul i64 %w11, -7046029254386353131
+  %w13 = add i64 %w12, 6364136223846793005
+  ret i64 %w13
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        type CipherFn = unsafe extern "C" fn(u64, u64, u32) -> u64;
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<CipherFn>("large_single_cipher") }.unwrap();
+
+        let mut seed_irs = Vec::new();
+        for seed in [0u64, 42u64] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let cfg = VmConfig {
+                superinstructions: true,
+                handler_diversify: true,
+                keyed_bytecode: true,
+                handler_nonlinear: true,
+                opaque_dispatch: true,
+                threaded_dispatch: true,
+                skip_loops: false,
+                outline_loops: false,
+                shared_engine: false,
+                inline_callees: false,
+                outline_islands: false,
+                stack_bytecode: true,
+                max_functions: 4,
+            };
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                cfg,
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(
+                stats.handlers > 32,
+                "fixture must exercise >32 single-fn handlers, got {}",
+                stats.handlers
+            );
+            assert!(
+                stats.bytecode_records > 40,
+                "fixture must exercise >40 single-fn records, got {}",
+                stats.bytecode_records
+            );
+            assert!(
+                stats.threaded_dispatch_sites > 0,
+                "single-fn VM with >32 handlers must retain direct-threaded dispatch"
+            );
+            assert_eq!(stats.stack_bytecode_functions, 1);
+            obf.verify().unwrap();
+
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("%vm.dctx = alloca [12 x i32]"),
+                "single-fn VM with >40 records must emit [12 x i32] encrypted vm.dctx"
+            );
+            assert!(
+                ir_out.contains("vm.pathb.base")
+                    && ir_out.contains("vm.key.pc.pk")
+                    && ir_out.contains("vm.key.pc.sq")
+                    && (ir_out.contains("vm.key.slot.sq") || ir_out.contains("vm.rf.slot.sq")),
+                "expected split 2-slot RecordPathKey and nonlinear PcKey/FieldMask in IR"
+            );
+            assert!(
+                ir_out.contains("vm.sc.rloop")
+                    && ir_out.contains("vm.sc.rot")
+                    && ir_out.contains("vm.sn.rot")
+                    && ir_out.contains("vm.sc.pka")
+                    && ir_out.contains("vm.sc.pkb")
+                    && ir_out.contains("vm.sn.delta"),
+                "expected rotated multi-key --vm-stack-bytecode in IR"
+            );
+            assert!(
+                !ir_out.contains("urem i32"),
+                "rotated stack bytecode must use Lemire fast-range, never urem i32"
+            );
+            assert!(
+                ir_out.contains("@__lyra_vm_cinit_d_")
+                    && ir_out.contains("vm.ci.sq")
+                    && ir_out.contains("vm.ci.rot")
+                    && ir_out.contains("[8 x i64]")
+                    && ir_out.contains("%vm.domctx = alloca [12 x i64]")
+                    && ir_out.contains("vm.rm.nxnb")
+                    && ir_out.contains("vm.wcd.sq2")
+                    && ir_out.contains("vm.dd.sq2"),
+                "expected RodataChk-coupled CBC-chained domain cinit, value-coupled step avalanche, and degree-4 vm.domctx"
+            );
+            assert!(
+                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 96, i1 true)")
+                    && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.dctx, i8 0, i64 48, i1 true)"),
+                "expected full volatile wipe of [12 x i64] vm.domctx (96B) and [12 x i32] vm.dctx (48B)"
+            );
+
+            // Verify opaque_symbols neutralizes all cinit/cmeta/dom/VM runtime names.
+            {
+                let mut renamed = obf.clone();
+                super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
+                renamed.verify().unwrap();
+                let clean = renamed.print_to_string().to_string();
+                assert!(!clean.contains("__lyra_vm_cinit_"));
+                assert!(!clean.contains("__lyra_vm_dom_"));
+                assert!(!clean.contains(".lyra.vm.cmeta."));
+                assert!(!clean.contains("__lyra_"));
+            }
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<CipherFn>("large_single_cipher") }.unwrap();
+            for &(x, k, mode) in &[
+                (0u64, 0u64, 0u32),
+                (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 0),
+                (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 1),
+                (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 2),
+                (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 3),
+                (u64::MAX, 1, 7),
+                (0xdead_beef_cafe_babe, 0x0123_4567_89ab_cdef, 2),
+                (0x8000_0000_0000_0001, 0xffff_0000_aaaa_5555, 1),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(x, k, mode) },
+                    unsafe { fp.call(x, k, mode) },
+                    "large_single_cipher parity mismatch seed={seed} x={x:#x} k={k:#x} mode={mode}"
+                );
+            }
+            seed_irs.push(ir_out);
+        }
+        assert_ne!(
+            seed_irs[0], seed_irs[1],
+            "hardened VM IR must vary across seeds"
+        );
+    }
+
+    #[test]
+    fn rotated_stack_bytecode_and_cbc_cinit_cross_lower_all_five_targets() {
+        let ir = r#"
+define i64 @xtarget_hard_vm(i64 noundef %a, i64 noundef %b, i32 noundef %sel) "lyra.vm.force" {
+entry:
+  %t0 = xor i64 %a, 7046029254386353131
+  %t1 = add i64 %t0, %b
+  %t2 = mul i64 %t1, 6364136223846793005
+  %m = and i32 %sel, 3
+  switch i32 %m, label %d3 [
+    i32 0, label %d0
+    i32 1, label %d1
+    i32 2, label %d2
+  ]
+d0:
+  %r0 = add i64 %t2, 11400714819323198485
+  br label %done
+d1:
+  %r1 = xor i64 %t2, 14029467366897019727
+  br label %done
+d2:
+  %r2 = sub i64 %t2, 1609587929392839161
+  br label %done
+d3:
+  %r3 = lshr i64 %t2, 17
+  %r3b = xor i64 %r3, %a
+  br label %done
+done:
+  %res = phi i64 [ %r0, %d0 ], [ %r1, %d1 ], [ %r2, %d2 ], [ %r3b, %d3 ]
+  ret i64 %res
+}
+"#;
+        let ctx = Context::create();
+        super::super::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let stats = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(77),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1, "triple={triple_str}");
+            assert!(stats.threaded_dispatch_sites > 0, "triple={triple_str}");
+            assert_eq!(stats.stack_bytecode_functions, 1, "triple={triple_str}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn slot_keyed_degree4_register_domain_and_value_coupled_step_execute_and_wipe() {
+        let ir = r#"
+define i64 @dom_i32_i64_loop(i64 noundef %x, i32 noundef %k) "lyra.vm.force" {
+entry:
+  %lo0 = trunc i64 %x to i32
+  %hi0 = lshr i64 %x, 32
+  %hi1 = trunc i64 %hi0 to i32
+  %a0 = xor i32 %lo0, 1779033703
+  %b0 = add i32 %hi1, %k
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %in, %merge ]
+  %a = phi i32 [ %a0, %entry ], [ %an, %merge ]
+  %b = phi i32 [ %b0, %entry ], [ %bn, %merge ]
+  %acc = phi i64 [ %x, %entry ], [ %accn, %merge ]
+  %m = and i32 %a, 3
+  switch i32 %m, label %c3 [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+  ]
+c0:
+  %s0 = mul i32 %a, 73244475
+  %t0 = xor i32 %s0, %b
+  br label %merge
+c1:
+  %s1 = add i32 %a, %b
+  %t1 = xor i32 %s1, -1640531527
+  br label %merge
+c2:
+  %s2 = sub i32 %a, %b
+  %t2 = mul i32 %s2, 374761393
+  br label %merge
+c3:
+  %s3 = lshr i32 %b, 5
+  %t3 = add i32 %s3, %a
+  br label %merge
+merge:
+  %tv = phi i32 [ %t0, %c0 ], [ %t1, %c1 ], [ %t2, %c2 ], [ %t3, %c3 ]
+  %an = xor i32 %b, %tv
+  %bn = add i32 %a, %i
+  %tve = zext i32 %tv to i64
+  %sh = shl i64 %acc, 7
+  %sr = lshr i64 %acc, 57
+  %rot = or i64 %sh, %sr
+  %accn = xor i64 %rot, %tve
+  %in = add i32 %i, 1
+  %done = icmp eq i32 %in, 6
+  br i1 %done, label %exit, label %loop
+exit:
+  %ae = zext i32 %an to i64
+  %be = zext i32 %bn to i64
+  %bsh = shl i64 %be, 32
+  %pack = or i64 %bsh, %ae
+  %out = xor i64 %accn, %pack
+  ret i64 %out
+}
+
+define double @dom_fp_mix(double noundef %x, float noundef %y, i32 noundef %n) "lyra.vm.force" {
+entry:
+  %yd = fpext float %y to double
+  %base = fadd double %x, %yd
+  %pos = icmp sgt i32 %n, 0
+  br i1 %pos, label %then, label %else
+then:
+  %p = fmul double %base, 1.5
+  %p2 = fadd double %p, 0.25
+  br label %done
+else:
+  %q = fsub double %base, 0.75
+  %q2 = fmul double %q, 2.0
+  br label %done
+done:
+  %res = phi double [ %p2, %then ], [ %q2, %else ]
+  ret double %res
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type IntFn = unsafe extern "C" fn(u64, u32) -> u64;
+        type FpFn = unsafe extern "C" fn(f64, f32, i32) -> f64;
+        let fp_int = unsafe { plain_ee.get_function::<IntFn>("dom_i32_i64_loop") }.unwrap();
+        let fp_fp = unsafe { plain_ee.get_function::<FpFn>("dom_fp_mix") }.unwrap();
+
+        for &(seed, shared_engine) in &[(0u64, false), (42u64, false), (42u64, true)] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed} shared={shared_engine}");
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            assert!(
+                ir_out.contains("%vm.domctx = alloca [12 x i64]")
+                    && (ir_out.contains("vm.rm.nxnb") || ir_out.contains("vm.ww.nxnb"))
+                    && ir_out.contains("vm.dd.sq2")
+                    && ir_out.contains("vm.dd.sm.ord")
+                    && ir_out.contains("vm.a2b.kmk")
+                    && (ir_out.contains("vm.de.sq2") || ir_out.contains("vm.dea.sq2")),
+                "missing degree-4 domain, zero-coexistence dom decode, K-blinded A2B, or value-coupled step (seed={seed} shared={shared_engine})"
+            );
+            assert!(
+                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 96, i1 true)"),
+                "missing 96B volatile wipe of vm.domctx (seed={seed} shared={shared_engine})"
+            );
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo_int = unsafe { obf_ee.get_function::<IntFn>("dom_i32_i64_loop") }.unwrap();
+            let fo_fp = unsafe { obf_ee.get_function::<FpFn>("dom_fp_mix") }.unwrap();
+            for &(x, k) in &[
+                (0u64, 0u32),
+                (0x1122_3344_5566_7788, 0x1234_5678),
+                (u64::MAX, u32::MAX),
+                (0xdead_beef_cafe_babe, 0x9e37_79b9),
+            ] {
+                assert_eq!(
+                    unsafe { fo_int.call(x, k) },
+                    unsafe { fp_int.call(x, k) },
+                    "dom_i32_i64_loop mismatch seed={seed} shared={shared_engine}"
+                );
+            }
+            for &(x, y, n) in &[(1.25f64, 2.5f32, 1), (-3.5f64, 0.75f32, -1), (0.0, 0.0, 0)] {
+                assert_eq!(
+                    unsafe { fo_fp.call(x, y, n) }.to_bits(),
+                    unsafe { fp_fp.call(x, y, n) }.to_bits(),
+                    "dom_fp_mix mismatch seed={seed} shared={shared_engine}"
+                );
+            }
         }
     }
 }
