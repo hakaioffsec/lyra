@@ -1765,6 +1765,79 @@ def simba_4pt_linear_probe(
     return None
 
 
+_IR_NON_CONST_RE = re.compile(
+    r"%[A-Za-z0-9_.$\\-]+|@[A-Za-z0-9_.$\\-]+|\bi\d+\b|\balign\s+\d+|!\d+|#\d+"
+)
+_MW_CAST_RE = re.compile(
+    r"^(%[A-Za-z0-9_.$\\-]+)\s*=\s*(?:zext|sext|trunc)\b.*?i\d+\s+(%[A-Za-z0-9_.$\\-]+)\s+to\s+i\d+"
+)
+_MW_ARITH_RE = re.compile(
+    r"^(%[A-Za-z0-9_.$\\-]+)\s*=\s*(?:add|sub|mul|xor|and|or|shl|lshr|ashr|tail\s+call\s+i\d+\s+@llvm\.fsh[lr]\.i\d+|call\s+i\d+\s+@llvm\.fsh[lr]\.i\d+)\b(.*)"
+)
+
+
+def analyze_mixed_width_subdags(body: list[str]) -> dict[str, int]:
+    """Count mixed-width cast-to-arithmetic / arithmetic-to-cast sub-DAG roots in lifted IR."""
+    cast_defs: dict[str, str] = {}
+    arith_defs: dict[str, list[str]] = {}
+    for ln in body:
+        cm = _MW_CAST_RE.match(ln)
+        if cm:
+            cast_defs[cm.group(1)] = cm.group(2)
+            continue
+        am = _MW_ARITH_RE.match(ln)
+        if am:
+            arith_defs[am.group(1)] = re.findall(r"%[A-Za-z0-9_.$\\-]+", am.group(2))
+    roots: set[str] = set()
+    edges = 0
+    for dst, src in cast_defs.items():
+        if src in arith_defs:
+            roots.add(dst)
+            edges += 1
+    for dst, uses in arith_defs.items():
+        for u in uses:
+            if u in cast_defs:
+                roots.add(dst)
+                edges += 1
+    return {
+        "mixed_width_subdag_roots": len(roots),
+        "mixed_width_cast_chains": edges,
+    }
+
+
+def summarize_vmpredator_and_tracelift(
+    *,
+    unique_br_sites: int,
+    br_total: int,
+    top_br_share_pct: float,
+    unique_handlers_traced: int,
+    handlers_gt_depth6: int,
+    value_only_frontier_blind: bool,
+    lifted_generalizes: bool | None,
+    tracelift_generalization_rate: float | None,
+) -> dict[str, Any]:
+    """Summarize Pushan/VMPredator handler-diversity landmarks and TraceLift causal-slice breaks."""
+    return {
+        "tracelift_causal_slice_break": bool(
+            value_only_frontier_blind or (lifted_generalizes is False)
+        ),
+        "tracelift_generalization_rate": tracelift_generalization_rate,
+        "pushan_static_dispatch_collapsed": bool(
+            unique_br_sites <= 1 and br_total > 0 and top_br_share_pct >= 90.0
+        ),
+        "vmpredator_handler_diversity_ratio": round(
+            unique_handlers_traced / max(1, br_total), 4
+        )
+        if br_total > 0
+        else 0.0,
+        "vmpredator_deep_handler_pct": round(
+            100.0 * handlers_gt_depth6 / max(1, unique_handlers_traced), 1
+        )
+        if unique_handlers_traced > 0
+        else 0.0,
+    }
+
+
 def parse_opt_ir_metrics_and_z3(
     ir_text: str,
     args_concrete: list[int],
@@ -1807,14 +1880,17 @@ def parse_opt_ir_metrics_and_z3(
 
     # Scan for exposed secret constants under 8-variant algebraic/XOR equivalences
     # (Section 12: raw, negation -v, bitwise-NOT ~v, top-bit-flip v^TOP, (-v)^TOP, (~v)^TOP
-    # across both 64-bit and 32-bit widths).
+    # across both 64-bit and 32-bit widths). Strip SSA/global identifiers, integer type
+    # tokens, alignment specifiers, and metadata/attribute tags first so register names
+    # like `%v1250` never produce false-positive secret hits.
     TOP64 = 1 << 63
     TOP32 = 1 << 31
     M32 = 0xFFFF_FFFF
     all_nums_64: set[int] = set()
     all_nums_32: set[int] = set()
     for ln in body:
-        for tok in re.findall(r"-?\d+", ln):
+        cleaned = _IR_NON_CONST_RE.sub(" ", ln)
+        for tok in re.findall(r"-?\d+", cleaned):
             v = int(tok)
             for cand in (
                 v & MASK64,
@@ -2130,13 +2206,15 @@ def parse_opt_ir_metrics_and_z3(
     z3_ms = 0.0
     lifted_simba_4pt: str | None = None
     lifted_generalizes: bool | None = None
+    tracelift_generalization_rate: float | None = None
+    mw_subdag = analyze_mixed_width_subdags(body)
     if run_z3 and opt_parity_ok and ret_expr is not None:
         # Section 13 (Tier 94): Cross-input generalization test — evaluate the
         # single-trace lifted Z3 expression on alternate inputs and check
         # whether it agrees with the real binary's outputs. Implicit-flow
         # propagation breaks single-trace generalization even on branchless code.
         if alt_eval_pairs:
-            gen_ok = True
+            gen_passed = 0
             for alt_a, expected_alt_r in alt_eval_pairs:
                 try:
                     subs = [
@@ -2144,13 +2222,12 @@ def parse_opt_ir_metrics_and_z3(
                         for i in range(min(len(z3_args), len(alt_a)))
                     ]
                     val = z3.simplify(z3.substitute(ret_expr, subs))
-                    if not isinstance(val, z3.BitVecNumRef) or (val.as_long() & MASK64) != (expected_alt_r & MASK64):
-                        gen_ok = False
-                        break
+                    if isinstance(val, z3.BitVecNumRef) and (val.as_long() & MASK64) == (expected_alt_r & MASK64):
+                        gen_passed += 1
                 except Exception:
-                    gen_ok = False
-                    break
-            lifted_generalizes = gen_ok
+                    pass
+            lifted_generalizes = gen_passed == len(alt_eval_pairs)
+            tracelift_generalization_rate = round(gen_passed / len(alt_eval_pairs), 4)
         # Section 15: 4-point (0 / -1) SiMBA linear-MBA recovery probe on the lifted whole-function expression
         if len(z3_args) in (1, 2):
             try:
@@ -2194,6 +2271,11 @@ def parse_opt_ir_metrics_and_z3(
     return {
         "post_vtil_opt_insns": post_opt_insns,
         "mixed_width_cast_ops": mixed_width_cast_ops,
+        "mixed_width_subdag_roots": mw_subdag["mixed_width_subdag_roots"],
+        "mixed_width_cast_chains": mw_subdag["mixed_width_cast_chains"],
+        "mixed_width_z3_resistant": bool(
+            mw_subdag["mixed_width_subdag_roots"] > 0 and z3_status == "unknown"
+        ),
         "unparsed_opt_insns": unparsed,
         "opt_semantic_parity": opt_parity_ok,
         "exposed_secrets": exposed_secrets,
@@ -2201,6 +2283,7 @@ def parse_opt_ir_metrics_and_z3(
         "lifted_simba_4pt_recovered": lifted_simba_4pt is not None,
         "lifted_simba_4pt_kind": lifted_simba_4pt,
         "lifted_generalizes_to_alt_inputs": lifted_generalizes,
+        "tracelift_generalization_rate": tracelift_generalization_rate,
         "z3_ast_nodes": z3_nodes,
         "z3_solve_status": z3_status,
         "z3_solve_ms": round(z3_ms, 2),
@@ -2935,6 +3018,16 @@ def evaluate_profile(
         plain_opt = plain_oracles[tname]["post_vtil_opt_insns"] if plain_oracles else opt_z3["post_vtil_opt_insns"]
         vtil_vs_plain = round(opt_z3["post_vtil_opt_insns"] / max(1, plain_opt), 2)
         vtil_collapse = round(raw_insns / max(1, opt_z3["post_vtil_opt_insns"]), 1)
+        vmp_tl = summarize_vmpredator_and_tracelift(
+            unique_br_sites=len(br_sites),
+            br_total=br_total,
+            top_br_share_pct=top_br_share,
+            unique_handlers_traced=synth_res.get("unique_handlers_traced", 0),
+            handlers_gt_depth6=synth_res.get("handlers_gt_depth6", 0),
+            value_only_frontier_blind=value_only_frontier_blind,
+            lifted_generalizes=opt_z3["lifted_generalizes_to_alt_inputs"],
+            tracelift_generalization_rate=opt_z3["tracelift_generalization_rate"],
+        )
 
         targets_out[tname] = {
             "ret": tr["ret"],
@@ -2956,6 +3049,9 @@ def evaluate_profile(
             "exposed_secret_count": opt_z3["exposed_secret_count"],
             "exposed_secrets": opt_z3["exposed_secrets"],
             "mixed_width_cast_ops": opt_z3["mixed_width_cast_ops"],
+            "mixed_width_subdag_roots": opt_z3["mixed_width_subdag_roots"],
+            "mixed_width_cast_chains": opt_z3["mixed_width_cast_chains"],
+            "mixed_width_z3_resistant": opt_z3["mixed_width_z3_resistant"],
             "lifted_simba_4pt_recovered": opt_z3["lifted_simba_4pt_recovered"],
             "lifted_simba_4pt_kind": opt_z3["lifted_simba_4pt_kind"],
             "lifted_generalizes_to_alt_inputs": opt_z3["lifted_generalizes_to_alt_inputs"],
@@ -2976,6 +3072,7 @@ def evaluate_profile(
             "z3_ast_nodes": opt_z3["z3_ast_nodes"],
             "z3_solve_status": opt_z3["z3_solve_status"],
             "z3_solve_ms": opt_z3["z3_solve_ms"],
+            **vmp_tl,
             **flip_res,
             **synth_res,
             **diff_res,
@@ -3035,20 +3132,22 @@ def default_profiles(seed: int, include_non_vm: bool = False) -> list[tuple[str,
 def print_summary(report: dict[str, Any]) -> None:
     print(
         f"{'Profile':14s} {'Target':15s} {'Raw':>6s} {'PostO3':>6s} {'vsPln':>6s} "
-        f"{'TopBR%':>6s} {'BLs':>5s} {'FwBw%':>5s} {'VOBl':>4s} {'Sec':>3s} {'Z3Nodes':>7s} "
-        f"{'Z3':>7s} {'Flip%':>5s} {'Syn':>5s} {'Smb':>3s} {'DSc':>3s}"
+        f"{'TopBR%':>6s} {'BLs':>5s} {'FwBw%':>5s} {'VOBl':>4s} {'TLBrk':>5s} {'MW':>3s} "
+        f"{'Sec':>3s} {'Z3Nodes':>7s} {'Z3':>7s} {'Flip%':>5s} {'Syn':>5s} {'Smb':>3s} {'DSc':>3s}"
     )
-    print("-" * 125)
+    print("-" * 136)
     for prof_name, pdata in report["profiles"].items():
         for tname, t in pdata["targets"].items():
             syn = f"{t['synthesized_handlers']}/{t['low_arity_pure_handlers']}"
             vobl = "BLND" if t.get("value_only_frontier_blind") else "ok"
+            tlbrk = "BRK" if t.get("tracelift_causal_slice_break") else "ok"
+            mw = t.get("mixed_width_subdag_roots", 0)
             smb = t.get("simba_4pt_handlers", 0)
             dsc = t.get("diff_secret_leaks", t["exposed_secret_count"])
             print(
                 f"{prof_name:14s} {tname:15s} {t['raw_trace_insns']:6d} {t['post_vtil_opt_insns']:6d} "
                 f"{t['post_vtil_vs_plain']:5.1f}x {t['top_br_share_pct']:5.1f}% {t['internal_bl_execs']:5d} "
-                f"{t.get('fwd_bwd_slice_pct', t['taint_slice_pct']):4.1f}% {vobl:>4s} "
+                f"{t.get('fwd_bwd_slice_pct', t['taint_slice_pct']):4.1f}% {vobl:>4s} {tlbrk:>5s} {mw:3d} "
                 f"{t['exposed_secret_count']:3d} {t['z3_ast_nodes']:7d} "
                 f"{t['z3_solve_status']:>7s} {t['branch_flip_resilience_pct']:4.1f}% "
                 f"{syn:>5s} {smb:3d} {dsc:3d}"
