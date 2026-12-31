@@ -196,6 +196,12 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("dispatched_branches", notes_v140)
         self.assertIn("SuperDag", notes_v140)
         self.assertIn("SHA256SUMS.txt", notes_v140)
+        notes_v150 = pr.extract_release_notes("v1.5.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("--whole-program-lto", notes_v150)
+        self.assertIn("--vm-shared-engine", notes_v150)
+        self.assertIn("R_mid", notes_v150)
+        self.assertIn("hot_i128", notes_v150)
+        self.assertIn("SHA256SUMS.txt", notes_v150)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
