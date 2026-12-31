@@ -22118,4 +22118,181 @@ done:
             }
         }
     }
+
+    #[test]
+    fn epoch_keyed_bnt_domain_per_slot_rel_jump_table_and_silent_integrity_folding_execute_exactly()
+    {
+        let ir = r#"
+define i64 @epoch_dom_rel_oracle(i64 noundef %a, i64 noundef %b, i32 noundef %n) "lyra.vm.force" {
+entry:
+  %init0 = xor i64 %a, 7046029254386353131
+  %init1 = add i64 %b, -7046029254386353131
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %in, %latch ]
+  %x = phi i64 [ %init0, %entry ], [ %xn, %latch ]
+  %y = phi i64 [ %init1, %entry ], [ %yn, %latch ]
+  %t32 = trunc i64 %x to i32
+  %sel = and i32 %t32, 3
+  switch i32 %sel, label %c3 [
+    i32 0, label %c0
+    i32 1, label %c1
+    i32 2, label %c2
+  ]
+c0:
+  %r0 = mul i64 %x, 6364136223846793005
+  %v0 = xor i64 %r0, %y
+  br label %latch
+c1:
+  %r1 = add i64 %x, %y
+  %s1 = lshr i64 %r1, 13
+  %v1 = xor i64 %r1, %s1
+  br label %latch
+c2:
+  %r2 = sub i64 %x, %y
+  %v2 = mul i64 %r2, 2862933555777941757
+  br label %latch
+c3:
+  %r3 = shl i64 %y, 9
+  %v3 = add i64 %x, %r3
+  br label %latch
+latch:
+  %v = phi i64 [ %v0, %c0 ], [ %v1, %c1 ], [ %v2, %c2 ], [ %v3, %c3 ]
+  %xn = xor i64 %y, %v
+  %yn = add i64 %x, 1442695040888963407
+  %in = add i32 %i, 1
+  %done = icmp uge i32 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  %out = xor i64 %xn, %yn
+  ret i64 %out
+}
+
+define i32 @epoch_dom_peer(i32 noundef %x, i32 noundef %y) "lyra.vm.force" {
+entry:
+  %m = mul i32 %x, 2654435761
+  %a = add i32 %m, %y
+  %c = icmp sgt i32 %a, 0
+  br i1 %c, label %pos, label %neg
+pos:
+  %p = xor i32 %a, 305419896
+  br label %done
+neg:
+  %q = sub i32 %y, %a
+  br label %done
+done:
+  %r = phi i32 [ %p, %pos ], [ %q, %neg ]
+  ret i32 %r
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type Oracle64 = unsafe extern "C" fn(u64, u64, u32) -> u64;
+        type Oracle32 = unsafe extern "C" fn(i32, i32) -> i32;
+        let fp64 = unsafe { plain_ee.get_function::<Oracle64>("epoch_dom_rel_oracle") }.unwrap();
+        let fp32 = unsafe { plain_ee.get_function::<Oracle32>("epoch_dom_peer") }.unwrap();
+
+        for &(seed, shared_engine) in &[(0u64, false), (42u64, false), (42u64, true)] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed} shared={shared_engine}");
+            assert!(
+                stats.threaded_dispatch_sites > 0,
+                "expected threaded dispatch sites (seed={seed} shared={shared_engine})"
+            );
+            obf.verify().unwrap();
+
+            let ir_out = obf.print_to_string().to_string();
+            // Pillar 1: Per-write BNT epoch-keyed domain across inline and outlined paths,
+            // zero legacy static __lyra_vm_dom_* helpers.
+            assert!(
+                !ir_out.contains("__lyra_vm_dom_"),
+                "legacy static __lyra_vm_dom_* helpers must be eliminated"
+            );
+            assert!(
+                ir_out.contains("vm.dd.lxe")
+                    && (ir_out.contains("vm.cmd.lxe") || ir_out.contains("vm.de.lxe")),
+                "expected BNT epoch-mixed domain slot parameters (seed={seed} shared={shared_engine})"
+            );
+            assert!(
+                !shared_engine
+                    || (ir_out.contains("vm.rm.dom")
+                        && ir_out.contains("vm.rmd.lxe")
+                        && ir_out.contains("vm.ww.dom")
+                        && ir_out.contains("vm.wwd.lxe")
+                        && ir_out.contains("vm.wwd.pa")
+                        && ir_out.contains("vm.wwd.sk.ord")
+                        && ir_out.contains("vm.wwd.pb")),
+                "shared-engine @__lyra_vm_read/@__lyra_vm_write must perform epoch-keyed domain + split-XorM via PoolCtx[8]"
+            );
+            // Pillar 2: Silent TagCell step folding on all targets + per-slot quadratic
+            // relative jump-table offsets & silent RodataDelta folding on ELF/Mach-O.
+            assert!(
+                ir_out.contains("vm.tag.stp"),
+                "expected silent TagCell step folding (seed={seed} shared={shared_engine})"
+            );
+            if !cfg!(target_os = "windows") {
+                assert!(
+                    ir_out.contains("vm.rel.smul")
+                        && ir_out.contains("vm.rel.sq")
+                        && ir_out.contains("vm.rel.bias.chk")
+                        && ir_out.contains("vm.hdl.sbias")
+                        && ir_out.contains("vm.th.sbias"),
+                    "expected per-slot quadratic relative jump-table offsets and silent RodataDelta folding (seed={seed} shared={shared_engine})"
+                );
+            }
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo64 = unsafe { obf_ee.get_function::<Oracle64>("epoch_dom_rel_oracle") }.unwrap();
+            let fo32 = unsafe { obf_ee.get_function::<Oracle32>("epoch_dom_peer") }.unwrap();
+            for &(a, b, n) in &[
+                (0u64, 0u64, 1u32),
+                (1, 2, 5),
+                (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 12),
+                (u64::MAX, 0xdead_beef_cafe_babe, 9),
+            ] {
+                assert_eq!(
+                    unsafe { fo64.call(a, b, n) },
+                    unsafe { fp64.call(a, b, n) },
+                    "epoch_dom_rel_oracle mismatch seed={seed} shared={shared_engine}"
+                );
+            }
+            for &(x, y) in &[(0, 0), (17, -9), (-123456, 789012), (i32::MAX, i32::MIN)] {
+                assert_eq!(
+                    unsafe { fo32.call(x, y) },
+                    unsafe { fp32.call(x, y) },
+                    "epoch_dom_peer mismatch seed={seed} shared={shared_engine}"
+                );
+            }
+        }
+    }
 }

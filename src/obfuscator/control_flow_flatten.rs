@@ -1879,4 +1879,107 @@ done:
         assert_eq!(unsafe { f_dbl.call(1, 3.0) }, 4.5);
         assert_eq!(unsafe { f_dbl.call(-1, 3.0) }, 0.75);
     }
+
+    #[test]
+    fn flatten_keyed_and_distributed_cross_block_pred_history_entanglement_execute_exactly() {
+        let ir = r#"
+define i64 @cff_pred_history_loop(i64 noundef %a, i32 noundef %n, i32 noundef %mode) {
+entry:
+  %m = and i32 %mode, 3
+  switch i32 %m, label %s3 [
+    i32 0, label %s0
+    i32 1, label %s1
+    i32 2, label %s2
+  ]
+s0:
+  %k0 = xor i64 %a, 11400714819323198485
+  br label %loop
+s1:
+  %k1 = add i64 %a, 6364136223846793005
+  br label %loop
+s2:
+  %k2 = mul i64 %a, 2862933555777941757
+  br label %loop
+s3:
+  %k3 = sub i64 %a, 1442695040888963407
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %s0 ], [ 0, %s1 ], [ 0, %s2 ], [ 0, %s3 ], [ %in, %latch ]
+  %acc = phi i64 [ %k0, %s0 ], [ %k1, %s1 ], [ %k2, %s2 ], [ %k3, %s3 ], [ %accn, %latch ]
+  %odd = and i64 %acc, 1
+  %is_odd = icmp ne i64 %odd, 0
+  br i1 %is_odd, label %branch_t, label %branch_f
+branch_t:
+  %t1 = mul i64 %acc, 3
+  %t2 = xor i64 %t1, 305419896
+  br label %latch
+branch_f:
+  %f1 = lshr i64 %acc, 1
+  %f2 = add i64 %f1, 1737075661
+  br label %latch
+latch:
+  %accn = phi i64 [ %t2, %branch_t ], [ %f2, %branch_f ]
+  %in = add i32 %i, 1
+  %done = icmp sge i32 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %accn
+}
+"#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let p_eng = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type OracleFn = unsafe extern "C" fn(u64, i32, i32) -> u64;
+        let pf = unsafe { p_eng.get_function::<OracleFn>("cff_pred_history_loop") }.unwrap();
+
+        for &(seed, distributed) in &[(0u64, false), (42u64, false), (42u64, true)] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_all_options(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                true,
+                distributed,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.keyed_functions, 1);
+            if distributed {
+                assert!(
+                    stats.dispatchers >= 2,
+                    "expected >=2 dispatchers in distributed mode"
+                );
+            }
+            obf.verify().unwrap();
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("lyra.flatten.pred")
+                    && text.contains("lyra.flatten.pmask")
+                    && text.contains("lyra.flatten.p.next")
+                    && text.contains("lyra.flatten.inv_mp"),
+                "expected cross-block pipelined path-history state in --flatten-keyed (seed={seed}, dist={distributed}):\n{text}"
+            );
+            let o_eng = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let of = unsafe { o_eng.get_function::<OracleFn>("cff_pred_history_loop") }.unwrap();
+            for &(a, n, mode) in &[
+                (0u64, 1i32, 0i32),
+                (1, 7, 1),
+                (0x1234_5678_9abc_def0, 12, 2),
+                (u64::MAX, 9, 3),
+                (0xdead_beef_cafe_babe, 15, 7),
+            ] {
+                assert_eq!(
+                    unsafe { of.call(a, n, mode) },
+                    unsafe { pf.call(a, n, mode) },
+                    "cff_pred_history_loop mismatch seed={seed}"
+                );
+            }
+        }
+    }
 }

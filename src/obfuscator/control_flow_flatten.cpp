@@ -616,12 +616,13 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   const unsigned PlannedDispatchers =
       Distributed ? (PlannedCases < 6 ? 2u : 3u) : 1u;
   if (Keyed)
-    GrowthBound += 11 + (UseSilentInvalid ? 24u : 2u) + 4 * DynKeyArgs.size() +
-                   9 * (Transfers + CriticalEdges) + 5 * CondBranches +
-                   (Distributed ? 4 * (PlannedDispatchers - 1) : 0);
+    GrowthBound += 18 + (UseSilentInvalid ? 26u : 2u) + 4 * DynKeyArgs.size() +
+                   15 * (Transfers + CriticalEdges) + 5 * CondBranches +
+                   7 * PlannedCases +
+                   (Distributed ? 10 * (PlannedDispatchers - 1) : 0);
   if (Distributed)
     GrowthBound += 5 * (PlannedDispatchers - 1);
-  const uint64_t MaxGrowth = Keyed ? 1024 : 512;
+  const uint64_t MaxGrowth = Keyed ? 1792 : 512;
   if (GrowthBound > MaxGrowth)
     return Skip(GrowthBudget);
 
@@ -679,6 +680,7 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   AllocaInst *State =
       EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.state");
   AllocaInst *Key = nullptr;
+  AllocaInst *Pred = nullptr;
   FunctionType *BarrierTy = nullptr;
   InlineAsm *Barrier = nullptr;
   uint32_t KeyMul = 0;
@@ -686,6 +688,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   uint32_t KsC = 0;
   uint32_t KsShift = 17;
   uint32_t KsPreOp = 0;
+  uint32_t PredMul = 1;
+  uint32_t PredAdd = 1;
+  uint32_t PredSh = 11;
+  uint32_t DispPredMul = 1;
+  uint32_t DispPredAdd = 1;
+  uint32_t DispPredRot = 7;
   uint64_t KeyRng = splitMix64(Seed ^ 0x243f6a8885a308d3ULL);
   unsigned FlattenMDKind = Context.getMDKindID("lyra.flatten");
   MDNode *FlattenMD = MDNode::get(Context, {});
@@ -707,14 +715,22 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     const uint64_t S2 = splitMix64(S1);
     const uint32_t InitKey = static_cast<uint32_t>(S1) | uint32_t{1};
     const uint64_t S3 = splitMix64(S2 ^ 0x517cc1b727220a95ULL);
+    const uint64_t S4 = splitMix64(S3 ^ 0x6a09e667f3bcc908ULL);
     KeyMul = (static_cast<uint32_t>(S1 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
     KeyAdd = static_cast<uint32_t>(S2) | uint32_t{1};
     KsC = static_cast<uint32_t>(S2 >> 32) | uint32_t{1};
     KsShift = 17u + static_cast<uint32_t>(S3 & 3u); // {17, 18, 19, 20}: 2*s >= 34 >= 32 -> exact involution
     KsPreOp = static_cast<uint32_t>((S3 >> 8) % 3u); // {Add, Sub, Xor}
+    PredMul = (static_cast<uint32_t>(S3 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
+    PredAdd = static_cast<uint32_t>(S4) | uint32_t{1};
+    PredSh = 11u + static_cast<uint32_t>((S3 >> 16) % 5u); // {11..15}, never 16
+    DispPredMul = (static_cast<uint32_t>(S4 >> 32) | uint32_t{1}) | uint32_t{0x00010001u};
+    DispPredAdd = static_cast<uint32_t>(splitMix64(S4)) | uint32_t{1};
+    DispPredRot = 5u + static_cast<uint32_t>((S4 >> 24) % 9u); // {5..13}
     BarrierTy = FunctionType::get(StateType, {StateType}, false);
     Barrier = InlineAsm::get(BarrierTy, "", "=r,0", /*hasSideEffects=*/false);
     Key = EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.key");
+    Pred = EntryBuilder.CreateAlloca(StateType, 0, nullptr, "lyra.flatten.pred");
     Value *InitKeyVal =
         MakeBarrier(EntryBuilder, ConstantInt::get(StateType, InitKey),
                     "lyra.flatten.key.init");
@@ -738,6 +754,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
           EntryBuilder.CreateXor(InitKeyVal, Scaled, "lyra.flatten.key.arg"));
     }
     MarkFlatten(EntryBuilder.CreateStore(InitKeyVal, Key));
+    Value *InitPredVal = MarkFlatten(EntryBuilder.CreateXor(
+        MarkFlatten(EntryBuilder.CreateMul(
+            InitKeyVal, ConstantInt::get(StateType, PredMul),
+            "lyra.flatten.pred.im")),
+        ConstantInt::get(StateType, PredAdd), "lyra.flatten.pred.init"));
+    MarkFlatten(EntryBuilder.CreateStore(InitPredVal, Pred));
   }
   const unsigned DispatchCount = Distributed ? (Cases < 6 ? 2u : 3u) : 1u;
   SmallVector<BasicBlock *, 3> Dispatches;
@@ -767,6 +789,21 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         Sq, ConstantInt::get(StateType, KsShift), "lyra.flatten.ks.hi"));
     return MarkFlatten(B.CreateXor(X, Hi, OutName));
   };
+  // Cross-block path-history mask derived purely from `Pred` (never mutates
+  // memory in Dispatches[D], keeping distributed dispatcher fallthrough exact).
+  auto EmitDispPredMask = [&](IRBuilder<> &B, Value *PVal,
+                              const char *OutName) -> Value * {
+    Function *FshlFn = Intrinsic::getOrInsertDeclaration(
+        F->getParent(), Intrinsic::fshl, {StateType});
+    Value *PM = MarkFlatten(B.CreateMul(
+        PVal, ConstantInt::get(StateType, DispPredMul), "lyra.flatten.pm.m"));
+    Value *PA = MarkFlatten(B.CreateXor(
+        PM, ConstantInt::get(StateType, DispPredAdd), "lyra.flatten.pm.a"));
+    Value *PR = MarkFlatten(B.CreateCall(
+        FshlFn, {PVal, PVal, ConstantInt::get(StateType, DispPredRot)},
+        "lyra.flatten.pm.r"));
+    return MarkFlatten(B.CreateXor(PA, PR, OutName));
+  };
   BasicBlock *Invalid = BasicBlock::Create(Context, "lyra.flatten.invalid", F);
   {
     IRBuilder<> InvalidBuilder(Invalid);
@@ -791,8 +828,12 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
             InvalidBuilder.CreateLoad(StateType, Key, "lyra.flatten.inv_k");
         Value *SCur =
             InvalidBuilder.CreateLoad(StateType, State, "lyra.flatten.inv_s");
-        Value *Mix0 = MarkFlatten(
-            InvalidBuilder.CreateXor(KCur, SCur, "lyra.flatten.inv_m"));
+        Value *PCur =
+            InvalidBuilder.CreateLoad(StateType, Pred, "lyra.flatten.inv_p");
+        Value *Mix0 = MarkFlatten(InvalidBuilder.CreateXor(
+            MarkFlatten(
+                InvalidBuilder.CreateXor(KCur, SCur, "lyra.flatten.inv_m")),
+            PCur, "lyra.flatten.inv_mp"));
         Value *SaltV = ConstantInt::get(
             StateType, static_cast<uint32_t>(NextCorrupt()) | 1u);
         Value *Mix1 = MarkFlatten(
@@ -888,8 +929,14 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Value *UnKs = EmitKsInvolution(DispatchBuilder, Opaque, "lyra.flatten.ks");
       Value *CurKey =
           DispatchBuilder.CreateLoad(StateType, Key, "lyra.flatten.cur_key");
+      Value *CurPred =
+          DispatchBuilder.CreateLoad(StateType, Pred, "lyra.flatten.cur_pred");
+      Value *PredMask =
+          EmitDispPredMask(DispatchBuilder, CurPred, "lyra.flatten.pmask");
+      Value *UnKey = MarkFlatten(
+          DispatchBuilder.CreateXor(UnKs, CurKey, "lyra.flatten.unk"));
       Current = MarkFlatten(
-          DispatchBuilder.CreateXor(UnKs, CurKey, "lyra.flatten.current"));
+          DispatchBuilder.CreateXor(UnKey, PredMask, "lyra.flatten.current"));
     }
     BasicBlock *DefaultDest =
         (D + 1 < DispatchCount) ? Dispatches[D + 1] : Invalid;
@@ -938,6 +985,28 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     Buckets.insert({&BB, Bucket});
     ValidIDs.insert(RawID);
     Switches[Bucket]->addCase(ID, &BB);
+    if (Keyed) {
+      // Cross-block path-history entanglement: every dispatched block folds
+      // its own unique seeded salt and current rolling `Key` into `Pred` once
+      // on entry, so subsequent transition encodings depend on the dynamic
+      // block trace rather than single-block local constants.
+      KeyRng = splitMix64(KeyRng + 0x9e3779b97f4a7c15ULL);
+      uint32_t BlockPredSalt = static_cast<uint32_t>(KeyRng) | uint32_t{1};
+      IRBuilder<> PredBuilder(&*BB.getFirstInsertionPt());
+      Value *OldPred =
+          PredBuilder.CreateLoad(StateType, Pred, "lyra.flatten.p.old");
+      Value *CurK =
+          PredBuilder.CreateLoad(StateType, Key, "lyra.flatten.p.k");
+      Value *MulP = MarkFlatten(PredBuilder.CreateMul(
+          OldPred, ConstantInt::get(StateType, PredMul), "lyra.flatten.p.m"));
+      Value *SaltP = MarkFlatten(PredBuilder.CreateXor(
+          MulP, ConstantInt::get(StateType, BlockPredSalt), "lyra.flatten.p.s"));
+      Value *ShK = MarkFlatten(PredBuilder.CreateLShr(
+          CurK, ConstantInt::get(StateType, PredSh), "lyra.flatten.p.ks"));
+      Value *NewPred = MarkFlatten(
+          PredBuilder.CreateXor(SaltP, ShK, "lyra.flatten.p.next"));
+      MarkFlatten(PredBuilder.CreateStore(NewPred, Pred));
+    }
     if (Instruction *Term = BB.getTerminator()) {
       if (isa<ReturnInst>(Term)) {
         Term->setMetadata(
@@ -1033,8 +1102,14 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
       Value *NextKey = MarkFlatten(
           Builder.CreateXor(BaseKey, KeyDelta, "lyra.flatten.k.next"));
       MarkFlatten(Builder.CreateStore(NextKey, Key));
-      Value *PlainEnc = MarkFlatten(
+      Value *CurPred =
+          Builder.CreateLoad(StateType, Pred, "lyra.flatten.p.cur");
+      Value *PredMask =
+          EmitDispPredMask(Builder, CurPred, "lyra.flatten.p.mask");
+      Value *PlainEnc0 = MarkFlatten(
           Builder.CreateXor(SaltedNext, BaseKey, "lyra.flatten.next.xor"));
+      Value *PlainEnc = MarkFlatten(
+          Builder.CreateXor(PlainEnc0, PredMask, "lyra.flatten.next.pxor"));
       Next = EmitKsInvolution(Builder, PlainEnc, "lyra.flatten.next.enc");
       ++KeyedTransitions;
     } else {
@@ -1084,8 +1159,14 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
         Value *NextKey = MarkFlatten(Builder.CreateXor(
             MulKey, ConstantInt::get(StateType, BlockKeyAdd), "lyra.flatten.k.next"));
         MarkFlatten(Builder.CreateStore(NextKey, Key));
-        Value *PlainEnc = MarkFlatten(
+        Value *CurPred =
+            Builder.CreateLoad(StateType, Pred, "lyra.flatten.p.cur");
+        Value *PredMask =
+            EmitDispPredMask(Builder, CurPred, "lyra.flatten.p.mask");
+        Value *PlainEnc0 = MarkFlatten(
             Builder.CreateXor(Next, NextKey, "lyra.flatten.next.xor"));
+        Value *PlainEnc = MarkFlatten(
+            Builder.CreateXor(PlainEnc0, PredMask, "lyra.flatten.next.pxor"));
         Next = EmitKsInvolution(Builder, PlainEnc, "lyra.flatten.next.enc");
         ++KeyedTransitions;
       }
