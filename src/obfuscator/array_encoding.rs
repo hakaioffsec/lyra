@@ -3423,4 +3423,246 @@ entry:
             "expected polymorphic element cipher to vary across seeds"
         );
     }
+
+    #[test]
+    fn target_f_closed_readonly_nocapture_call_sinks_ephemeral_stack_decode_and_zeroize() {
+        let ir = r#"
+@expected_key = private unnamed_addr constant [20 x i8] c"LYRA_EPHEMERAL_KEY20", align 4
+@cstring_key = private unnamed_addr constant [16 x i8] c"CSTRING_FOR_STR\00", align 1
+@captured_key = private unnamed_addr constant [16 x i8] c"CAPTURED_DO_SKIP", align 1
+@writable_key = private unnamed_addr constant [16 x i8] c"WRITABLE_DO_SKIP", align 1
+@throwing_key = private unnamed_addr constant [16 x i8] c"THROWING_DO_SKIP", align 1
+
+declare i32 @capture_sink(ptr readonly) nounwind
+declare i32 @write_sink(ptr captures(none)) nounwind
+declare i32 @may_throw_ro(ptr readonly captures(none))
+
+define i64 @ro_sum_slice(ptr readonly captures(none) %p, i64 %len) noinline nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]
+  %gep = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %gep, align 1
+  %z = zext i8 %b to i64
+  %acc2 = add i64 %acc, %z
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %len
+  br i1 %cond, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+
+define i64 @call_ephemeral_sinks(i64 %salt) nounwind {
+entry:
+  %s0 = tail call i64 @ro_sum_slice(ptr readonly captures(none) @expected_key, i64 20)
+  %off = getelementptr inbounds [20 x i8], ptr @expected_key, i64 0, i64 5
+  %s1 = call i64 @ro_sum_slice(ptr readonly captures(none) %off, i64 15)
+  %r = add i64 %s0, %s1
+  %out = xor i64 %r, %salt
+  ret i64 %out
+}
+
+define i32 @negative_controls() {
+entry:
+  %a = call i32 @capture_sink(ptr readonly @captured_key)
+  %b = call i32 @write_sink(ptr captures(none) @writable_key)
+  %c = call i32 @may_throw_ro(ptr readonly captures(none) @throwing_key)
+  %d = call i64 @ro_sum_slice(ptr readonly captures(none) @cstring_key, i64 16)
+  %d32 = trunc i64 %d to i32
+  %s = add i32 %a, %b
+  %t = add i32 %s, %c
+  %u = add i32 %t, %d32
+  ret i32 %u
+}
+"#;
+        type CallFn = unsafe extern "C" fn(u64) -> u64;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let mut obf = parse(&ctx, ir);
+        util::set_native_test_target(&obf);
+        let before = instruction_count(&obf);
+        let (counts, added) = run_mode(&ctx, &mut obf, 42, true);
+        assert_eq!(counts.transformed, 1, "only @expected_key should transform");
+        assert_eq!(added.copies, 2);
+        assert_eq!(added.ephemeral_zeroized_copies, 2);
+        assert_eq!(instruction_count(&obf) - before, added.instructions);
+        obf.verify().unwrap();
+
+        let full_ir = obf.print_to_string().to_string();
+        assert!(
+            !full_ir.contains("LYRA_EPHEMERAL_KEY20"),
+            "plaintext key bytes must not remain in @expected_key:\n{full_ir}"
+        );
+        // Negative controls (including NUL-terminated C strings owned by string-enc) must remain untouched.
+        assert!(full_ir.contains("CSTRING_FOR_STR"));
+        assert!(full_ir.contains("CAPTURED_DO_SKIP"));
+        assert!(full_ir.contains("WRITABLE_DO_SKIP"));
+        assert!(full_ir.contains("THROWING_DO_SKIP"));
+
+        let caller_ir = obf
+            .get_function("call_ephemeral_sinks")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            caller_ir.contains("array.stack.buf")
+                && caller_ir.contains("array.stack.arg")
+                && caller_ir.matches("llvm.memset.inline.p0.i64").count() == 2
+                && !caller_ir.contains("tail call i64 @ro_sum_slice"),
+            "expected entry-block stack decode, offset arg, tail-call clear, and volatile wipe:\n{caller_ir}"
+        );
+
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe { plain_ee.get_function::<CallFn>("call_ephemeral_sinks") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<CallFn>("call_ephemeral_sinks") }.unwrap();
+        for salt in [0u64, 1, 0x1234_5678_9abc_def0] {
+            assert_eq!(unsafe { fo.call(salt) }, unsafe { fp.call(salt) });
+        }
+    }
+
+    #[test]
+    fn target_f_ephemeral_copy_and_call_sinks_lower_cleanly_under_itanium_and_windows_msvc_eh() {
+        let itanium_ir = r#"
+target triple = "x86_64-unknown-linux-gnu"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+@itanium_key = private unnamed_addr constant [16 x i8] c"ITANIUM_EH_KEY16", align 1
+declare i32 @__gxx_personality_v0(...)
+declare i64 @may_throw_ro(ptr readonly captures(none))
+
+define i64 @invoke_itanium_ro() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i64 @may_throw_ro(ptr readonly captures(none) @itanium_key) to label %ok unwind label %lpad
+ok:
+  ret i64 %r
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+        let ctx = Context::create();
+        let mut imod = parse(&ctx, itanium_ir);
+        let before_i = instruction_count(&imod);
+        let (icounts, iadded) = run_mode(&ctx, &mut imod, 7, true);
+        assert_eq!(icounts.transformed, 1);
+        assert_eq!(iadded.ephemeral_zeroized_copies, 1);
+        assert_eq!(instruction_count(&imod) - before_i, iadded.instructions);
+        imod.verify().unwrap();
+        let ifn = imod
+            .get_function("invoke_itanium_ro")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            ifn.contains("array.stack.norm")
+                && ifn.matches("llvm.memset.inline.p0.i64").count() == 2,
+            "expected normal trampoline and landingpad volatile wipes:\n{ifn}"
+        );
+
+        let win_template = r#"
+@win_copy_key = private unnamed_addr constant [16 x i8] c"WIN_COPY_KEY_016", align 1
+@win_cp_key = private unnamed_addr constant [16 x i8] c"WIN_CPAD_KEY_016", align 1
+@win_cs_key = private unnamed_addr constant [16 x i8] c"WIN_CSWT_KEY_016", align 1
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
+declare i32 @__CxxFrameHandler3(...)
+declare i64 @win_may_throw(ptr)
+declare i64 @win_may_throw_ro(ptr readonly captures(none))
+
+define i64 @win_copy_cleanuppad() personality ptr @__CxxFrameHandler3 {
+entry:
+  %buf = alloca [16 x i8], align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %buf, ptr align 1 @win_copy_key, i64 16, i1 false)
+  %r = invoke i64 @win_may_throw(ptr %buf) to label %ok unwind label %ehcleanup
+ok:
+  ret i64 %r
+ehcleanup:
+  %cp = cleanuppad within none []
+  cleanupret from %cp unwind to caller
+}
+
+define i64 @win_call_cleanuppad() personality ptr @__CxxFrameHandler3 {
+entry:
+  %r = invoke i64 @win_may_throw_ro(ptr readonly captures(none) @win_cp_key) to label %ok unwind label %ehcleanup
+ok:
+  ret i64 %r
+ehcleanup:
+  %cp = cleanuppad within none []
+  cleanupret from %cp unwind to caller
+}
+
+define i64 @win_call_catchswitch() personality ptr @__CxxFrameHandler3 {
+entry:
+  %r = invoke i64 @win_may_throw_ro(ptr readonly captures(none) @win_cs_key) to label %ok unwind label %catch.dispatch
+ok:
+  ret i64 %r
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %caught
+caught:
+  ret i64 0
+}
+"#;
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for (triple, dl) in [
+            (
+                "x86_64-pc-windows-msvc",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+        ] {
+            let win_ir = format!(
+                "target triple = \"{triple}\"\ntarget datalayout = \"{dl}\"\n{win_template}"
+            );
+            let mut wmod = parse(&ctx, &win_ir);
+            let before_w = instruction_count(&wmod);
+            let (wcounts, wadded) = run_mode(&ctx, &mut wmod, 11, true);
+            assert_eq!(wcounts.transformed, 3, "triple={triple}");
+            assert_eq!(wadded.ephemeral_zeroized_copies, 3, "triple={triple}");
+            assert_eq!(
+                instruction_count(&wmod) - before_w,
+                wadded.instructions,
+                "exact instruction delta on {triple}"
+            );
+            wmod.verify().unwrap();
+            let wtext = wmod.print_to_string().to_string();
+            assert!(!wtext.contains("WIN_COPY_KEY_016"));
+            assert!(!wtext.contains("WIN_CPAD_KEY_016"));
+            assert!(!wtext.contains("WIN_CSWT_KEY_016"));
+            assert!(
+                wtext.contains("store volatile i64 0") && wtext.contains("array.stack.unwind"),
+                "expected volatile funclet zeroing and catchswitch cleanuppad trampoline on {triple}:\n{wtext}"
+            );
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::Default,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm.write_to_memory_buffer(&wmod, FileType::Object).unwrap();
+            assert!(
+                !obj.as_slice().is_empty(),
+                "COFF lowering failed on {triple}"
+            );
+        }
+    }
 }

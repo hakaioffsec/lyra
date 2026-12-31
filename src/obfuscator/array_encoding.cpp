@@ -2194,14 +2194,66 @@ struct CopySite {
   uint64_t Length;
   AllocaInst *EphemeralAlloca = nullptr;
   int64_t EphemeralOffset = 0;
-  SmallVector<Instruction *, 4> WipeBefore;
+  // (insert_before, use_volatile_stores_for_win_funclet)
+  SmallVector<std::pair<Instruction *, bool>, 4> WipeBefore;
 };
+
+enum class CallWipeKind {
+  NormalCall,
+  InvokeLandingPad,
+  InvokeCleanupPad,
+  InvokeCatchSwitch,
+};
+
+struct CallSite {
+  CallBase *Call = nullptr;
+  CallWipeKind Kind = CallWipeKind::NormalCall;
+  SmallVector<std::pair<unsigned, uint64_t>, 2> Args;
+};
+
+static bool isKnownReadOnlyNoCaptureArraySink(const CallBase &CB,
+                                              unsigned ArgNo) {
+  if (ArgNo > 1)
+    return false;
+  const Function *Callee = CB.getCalledFunction();
+  if (!Callee)
+    return false;
+  StringRef Name = Callee->getName();
+  if (Name.starts_with("\01"))
+    Name = Name.drop_front();
+  if (Name.starts_with("_"))
+    Name = Name.drop_front();
+  return Name == "memcmp" || Name == "bcmp" || Name == "timingsafe_memcmp" ||
+         Name == "timingsafe_bcmp" || Name == "CRYPTO_memcmp" ||
+         Name == "sodium_memcmp";
+}
 
 static bool functionHasWindowsEhPads(const Function &F) {
   for (const BasicBlock &BB : F)
     if (BB.isEHPad() && !isa<LandingPadInst>(BB.getFirstNonPHIIt()))
       return true;
   return false;
+}
+
+static bool functionSafeForEphemeralStack(const Function &F, bool &HasInvoke) {
+  if (F.getMemoryEffects() != MemoryEffects::unknown() ||
+      F.hasFnAttribute(Attribute::Speculatable) ||
+      F.hasFnAttribute(Attribute::Naked) ||
+      F.hasFnAttribute(Attribute::ReturnsTwice) ||
+      F.hasFnAttribute(Attribute::Convergent))
+    return false;
+  HasInvoke = false;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &Inst : BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&Inst)) {
+        if (CB->isMustTailCall())
+          return false;
+        if (isa<InvokeInst>(CB))
+          HasInvoke = true;
+      }
+    }
+  }
+  return true;
 }
 
 struct Policy {
@@ -2216,6 +2268,7 @@ struct Policy {
   SmallVector<LoadInst *, 32> Loads;
   SmallVector<IndexedLoad, 32> IndexedLoads;
   SmallVector<CopySite, 4> Copies;
+  SmallVector<CallSite, 4> CallSites;
   SmallSetVector<GlobalVariable *, 8> GroupGlobals;
   SmallVector<uint64_t, 8> GroupBytes;
   SmallSetVector<SelectInst *, 16> GroupSelects;
@@ -2358,41 +2411,26 @@ struct Policy {
       return 9;
     CopySite Site{&C, uint64_t(Offset), N, nullptr, 0, {}};
     uint64_t Charge = N ? 6 * chunks(N) - 1 : 0;
-    // Tier 94: Ephemeral per-call volatile zeroizing for `--array-encode-indexed`
-    // copies into static entry-block stack buffers (normal & EH unwind paths).
+    // Tier 94 + Target F: Ephemeral per-call volatile zeroizing for
+    // `--array-encode-indexed` copies into static entry-block stack buffers
+    // (normal, Itanium EH landingpad/resume, and Windows MSVC cleanuppad paths).
     if (WantIndexedMode && N > 0) {
       Function *F = C.getFunction();
       int64_t DestOff = 0;
       Value *DestBase = GetPointerBaseWithConstantOffset(
           C.getRawDest(), DestOff, M.getDataLayout());
+      bool HasInvoke = false;
       if (auto *AI = dyn_cast_or_null<AllocaInst>(DestBase);
           AI && AI->isStaticAlloca() && AI->getParent() == &F->getEntryBlock() &&
           AI->getAddressSpace() == 0 && DestOff >= 0 &&
-          F->getMemoryEffects() == MemoryEffects::unknown() &&
-          !F->hasFnAttribute(Attribute::Speculatable) &&
-          !F->hasFnAttribute(Attribute::Naked) &&
-          !F->hasFnAttribute(Attribute::ReturnsTwice) &&
-          !F->hasFnAttribute(Attribute::Convergent)) {
+          functionSafeForEphemeralStack(*F, HasInvoke)) {
         auto AllocSz = AI->getAllocationSize(M.getDataLayout());
-        bool HasMustTail = false;
-        bool HasInvoke = false;
-        for (const BasicBlock &BB : *F) {
-          for (const Instruction &Inst : BB) {
-            if (const auto *CB = dyn_cast<CallBase>(&Inst)) {
-              if (CB->isMustTailCall())
-                HasMustTail = true;
-              if (isa<InvokeInst>(CB))
-                HasInvoke = true;
-            }
-          }
-        }
         if (AllocSz && !AllocSz->isScalable() &&
-            AllocSz->getFixedValue() >= static_cast<uint64_t>(DestOff) + N &&
-            !HasMustTail) {
+            AllocSz->getFixedValue() >= static_cast<uint64_t>(DestOff) + N) {
           // Prefer `llvm.lifetime.end` hooks on `AI` (automatically cover both
-          // normal and EH cleanup paths); otherwise fall back to `ret`/`resume`
-          // exits (fail-closed if Windows MSVC EH has invokes without lifetime.end).
-          SmallVector<Instruction *, 4> LifetimeEnds;
+          // normal and EH cleanup paths); otherwise fall back to `ret`/`resume`/
+          // top-level Windows `cleanupret` exits.
+          SmallVector<std::pair<Instruction *, bool>, 4> LifetimeEnds;
           bool LifetimeTooMany = false;
           SmallVector<const Value *, 8> Work{AI};
           SmallPtrSet<const Value *, 16> Seen{AI};
@@ -2405,7 +2443,11 @@ struct Policy {
                     LifetimeTooMany = true;
                     break;
                   }
-                  LifetimeEnds.push_back(const_cast<IntrinsicInst *>(II));
+                  bool InWinPad =
+                      II->getParent()->isEHPad() &&
+                      !isa<LandingPadInst>(II->getParent()->getFirstNonPHIIt());
+                  LifetimeEnds.push_back(
+                      {const_cast<IntrinsicInst *>(II), InWinPad});
                 }
               } else if (isa<BitCastInst>(U) || isa<GetElementPtrInst>(U)) {
                 if (Seen.insert(U).second)
@@ -2413,11 +2455,12 @@ struct Policy {
               }
             }
           }
-          SmallVector<Instruction *, 4> WipePts;
+          SmallVector<std::pair<Instruction *, bool>, 4> WipePts;
           if (!LifetimeTooMany && !LifetimeEnds.empty()) {
             WipePts = std::move(LifetimeEnds);
-          } else if (LifetimeEnds.empty() &&
-                     !(functionHasWindowsEhPads(*F) && HasInvoke)) {
+          } else if (LifetimeEnds.empty()) {
+            bool WinEh = functionHasWindowsEhPads(*F);
+            bool SawWinCleanup = false;
             bool ExitsOk = true;
             for (BasicBlock &BB : *F) {
               Instruction *T = BB.getTerminator();
@@ -2426,15 +2469,28 @@ struct Policy {
                   ExitsOk = false;
                   break;
                 }
-                WipePts.push_back(T);
+                WipePts.push_back({T, false});
+              } else if (auto *CR = dyn_cast<CleanupReturnInst>(T)) {
+                // Only wipe inside top-level cleanuppads (`within none`).
+                if (isa<ConstantTokenNone>(CR->getCleanupPad()->getParentPad())) {
+                  if (WipePts.size() >= 4) {
+                    ExitsOk = false;
+                    break;
+                  }
+                  WipePts.push_back({T, true});
+                  SawWinCleanup = true;
+                }
               }
             }
-            if (!ExitsOk)
+            if (!ExitsOk || (WinEh && HasInvoke && !SawWinCleanup))
               WipePts.clear();
           }
           if (!WipePts.empty()) {
-            uint64_t PerSite = DestOff != 0 ? 2u : 1u;
-            uint64_t WipeCharge = PerSite * WipePts.size();
+            uint64_t WipeCharge = 0;
+            for (const auto &WP : WipePts) {
+              WipeCharge += (DestOff != 0 ? 1u : 0u) +
+                            (WP.second ? 2u * chunks(N) : 1u);
+            }
             if (FunctionUsed.lookup(F) + PendingGrowth[F] + Charge + WipeCharge <=
                     FunctionGrowth &&
                 Used[5] + Growth + Charge + WipeCharge <= ModuleGrowth) {
@@ -2449,6 +2505,91 @@ struct Policy {
     }
     Copies.push_back(std::move(Site));
     PendingGrowth[C.getFunction()] += Charge;
+    Growth += Charge;
+    return 0;
+  }
+
+  unsigned callSite(CallBase &CB, unsigned ArgNo, GlobalVariable &G) {
+    if (!WantIndexedMode || Bytes == 0 || Bytes > 64 || CB.isMustTailCall() ||
+        CB.isInlineAsm() || isa<IntrinsicInst>(&CB) ||
+        CB.getOperandBundle(LLVMContext::OB_funclet) ||
+        ArgNo >= CB.arg_size() ||
+        !ordinaryPointer(CB.getArgOperand(ArgNo)->getType()))
+      return 7;
+    // Leave NUL-terminated C string literals to `--string-enc` / `--string-stack`
+    // / `--string-lazy` so array call-sink decoding never steals string literals.
+    if (auto *CDA = dyn_cast<ConstantDataArray>(G.getInitializer());
+        CDA && CDA->isCString())
+      return 7;
+    int64_t Offset = 0;
+    Value *Base = GetPointerBaseWithConstantOffset(
+        CB.getArgOperand(ArgNo), Offset, M.getDataLayout());
+    if (Base != &G || Offset < 0 || uint64_t(Offset) >= Bytes)
+      return 7;
+    bool KnownSink = isKnownReadOnlyNoCaptureArraySink(CB, ArgNo);
+    bool ReadOnly = KnownSink || CB.onlyReadsMemory() || CB.onlyReadsMemory(ArgNo);
+    bool NoCapture = KnownSink || CB.doesNotCapture(ArgNo);
+    if (!ReadOnly || !NoCapture)
+      return 7;
+    Function *F = CB.getFunction();
+    bool HasInvoke = false;
+    if (!functionSafeForEphemeralStack(*F, HasInvoke))
+      return 7;
+    CallWipeKind Kind = CallWipeKind::NormalCall;
+    if (auto *CI = dyn_cast<CallInst>(&CB)) {
+      if (!(CI->doesNotThrow() || KnownSink) || !CI->getNextNode())
+        return 7;
+      Kind = CallWipeKind::NormalCall;
+    } else if (auto *II = dyn_cast<InvokeInst>(&CB)) {
+      BasicBlock *Unw = II->getUnwindDest();
+      Instruction *Pad = &*Unw->getFirstNonPHIIt();
+      if (isa<LandingPadInst>(Pad)) {
+        if (!Pad->getNextNode())
+          return 7;
+        Kind = CallWipeKind::InvokeLandingPad;
+      } else if (isa<CleanupPadInst>(Pad)) {
+        if (!Pad->getNextNode())
+          return 7;
+        Kind = CallWipeKind::InvokeCleanupPad;
+      } else if (auto *CS = dyn_cast<CatchSwitchInst>(Pad)) {
+        if (!isa<ConstantTokenNone>(CS->getParentPad()))
+          return 7;
+        Kind = CallWipeKind::InvokeCatchSwitch;
+      } else {
+        return 7;
+      }
+    } else {
+      return 7;
+    }
+    for (CallSite &Existing : CallSites) {
+      if (Existing.Call == &CB) {
+        if (Existing.Args.size() >= 4)
+          return 9;
+        Existing.Args.push_back({ArgNo, uint64_t(Offset)});
+        if (Offset != 0) {
+          PendingGrowth[F] += 1;
+          Growth += 1;
+        }
+        return 0;
+      }
+    }
+    if (Copies.size() + CallSites.size() >= ArrayCopies)
+      return 9;
+    uint64_t DecodeCharge = 1 + 6 * chunks(Bytes) + (Offset != 0 ? 1u : 0u);
+    uint64_t WipeCharge = 1;
+    if (Kind == CallWipeKind::InvokeLandingPad)
+      WipeCharge = 3;
+    else if (Kind == CallWipeKind::InvokeCleanupPad)
+      WipeCharge = 2 + 2 * chunks(Bytes);
+    else if (Kind == CallWipeKind::InvokeCatchSwitch)
+      WipeCharge = 4 + 2 * chunks(Bytes);
+    uint64_t Charge = DecodeCharge + WipeCharge;
+    CallSite Site;
+    Site.Call = &CB;
+    Site.Kind = Kind;
+    Site.Args.push_back({ArgNo, uint64_t(Offset)});
+    CallSites.push_back(std::move(Site));
+    PendingGrowth[F] += Charge;
     Growth += Charge;
     return 0;
   }
@@ -2517,6 +2658,7 @@ struct Policy {
     Loads.clear();
     IndexedLoads.clear();
     Copies.clear();
+    CallSites.clear();
     PendingGrowth.clear();
     GroupGlobals.clear();
     GroupBytes.clear();
@@ -2793,6 +2935,7 @@ struct Policy {
     Loads.clear();
     IndexedLoads.clear();
     Copies.clear();
+    CallSites.clear();
     PendingGrowth.clear();
     GroupGlobals.clear();
     GroupBytes.clear();
@@ -2850,6 +2993,9 @@ struct Policy {
             return 7;
           if (unsigned R = copy(*C, G))
             return R;
+        } else if (auto *CB = dyn_cast<CallBase>(User)) {
+          if (unsigned R = callSite(*CB, U.getOperandNo(), G))
+            return R;
         } else {
           if (isa<SelectInst>(User))
             SawSelect = true;
@@ -2857,14 +3003,14 @@ struct Policy {
         }
       }
     }
-    bool HasRead = !Loads.empty();
+    bool HasRead = !Loads.empty() || !CallSites.empty();
     for (const CopySite &Site : Copies)
       HasRead |= Site.Length != 0;
     if (!HasRead)
       return 10;
     unsigned ElemBits = 0;
     uint64_t ElemCount = 0;
-    if (WantIndexed && Copies.empty() && !Loads.empty() &&
+    if (WantIndexed && Copies.empty() && CallSites.empty() && !Loads.empty() &&
         flatElementArray(G.getValueType(), M.getDataLayout(), ElemBits, ElemCount)) {
       bool ByteBackedScalar = false;
       if (ElemBits == 8 && M.getDataLayout().isLittleEndian()) {
@@ -2952,7 +3098,8 @@ struct Policy {
     uint64_t MaxModG = UseIndexed ? IndexedModuleGrowth : ModuleGrowth;
     uint64_t MaxFnG = UseIndexed ? IndexedFunctionGrowth : FunctionGrowth;
     if (Used[1] == ArrayLimit || Used[2] + Bytes > ModuleBytes ||
-        Used[3] + Loads.size() > ModuleLoads || Used[4] + Copies.size() > ModuleCopies ||
+        Used[3] + Loads.size() > ModuleLoads ||
+        Used[4] + Copies.size() + CallSites.size() > ModuleCopies ||
         Used[5] + Growth > MaxModG)
       return 11;
     for (const auto &Entry : PendingGrowth)
@@ -2971,10 +3118,52 @@ struct Policy {
     MDNode *Scalar = kind(C, "scalar"), *Copy = kind(C, "copy"),
            *Generated = kind(C, "generated");
     bool PerByteCopyStream =
-        Loads.empty() && !Copies.empty() && M.getDataLayout().isLittleEndian();
+        Loads.empty() && (!Copies.empty() || !CallSites.empty()) &&
+        M.getDataLayout().isLittleEndian();
     uint64_t Mask = uint64_t(Key) * UINT64_C(0x0101010101010101);
     int64_t Instructions = 0;
     int64_t EphemeralZeroized = 0;
+    auto emitVolatileZero = [&](IRBuilder<NoFolder> &WB, Value *BasePtr,
+                                int64_t BaseOff, uint64_t Length,
+                                bool UseVolatileStores) {
+      Value *WipePtr = BasePtr;
+      if (BaseOff != 0) {
+        auto *WIdx = ConstantInt::get(
+            M.getDataLayout().getIndexType(WipePtr->getType()), BaseOff);
+        WipePtr = WB.CreateGEP(WB.getInt8Ty(), WipePtr, WIdx,
+                               "array.ephemeral.ptr");
+        cast<Instruction>(WipePtr)->setMetadata(Marker, Generated);
+        ++Instructions;
+      }
+      if (!UseVolatileStores) {
+        auto *WipeCall = WB.CreateMemSetInline(
+            WipePtr, Align(1), WB.getInt8(0),
+            ConstantInt::get(WB.getInt64Ty(), Length),
+            /*IsVolatile=*/true);
+        WipeCall->setMetadata(Marker, Generated);
+        ++Instructions;
+        return;
+      }
+      uint64_t Off = 0;
+      for (unsigned Width : {8, 4, 2, 1}) {
+        while (Length - Off >= Width) {
+          Value *Dst = WipePtr;
+          if (Off != 0) {
+            auto *Idx = ConstantInt::get(
+                M.getDataLayout().getIndexType(Dst->getType()), Off);
+            Dst = WB.CreateGEP(WB.getInt8Ty(), Dst, Idx, "array.wipe.ptr");
+            cast<Instruction>(Dst)->setMetadata(Marker, Generated);
+            ++Instructions;
+          }
+          auto *Zero = ConstantInt::get(WB.getIntNTy(Width * 8), 0);
+          auto *Store = WB.CreateAlignedStore(Zero, Dst, Align(1),
+                                              /*isVolatile=*/true);
+          Store->setMetadata(Marker, Generated);
+          ++Instructions;
+          Off += Width;
+        }
+      }
+    };
     for (LoadInst *L : Loads) {
       IRBuilder<> B(L);
       auto *Cipher = cast<LoadInst>(L->clone());
@@ -3034,30 +3223,136 @@ struct Policy {
         }
       }
       if (Site.EphemeralAlloca && !Site.WipeBefore.empty()) {
-        for (Instruction *InsertBefore : Site.WipeBefore) {
-          IRBuilder<NoFolder> WB(InsertBefore);
-          WB.SetCurrentDebugLocation(InsertBefore->getDebugLoc());
-          Value *WipePtr = Site.EphemeralAlloca;
-          if (Site.EphemeralOffset != 0) {
-            auto *WIdx = ConstantInt::get(
-                M.getDataLayout().getIndexType(WipePtr->getType()),
-                Site.EphemeralOffset);
-            WipePtr = WB.CreateGEP(WB.getInt8Ty(), WipePtr, WIdx,
-                                   "array.ephemeral.ptr");
-            cast<Instruction>(WipePtr)->setMetadata(Marker, Generated);
-            ++Instructions;
-          }
-          auto *WipeCall = WB.CreateMemSetInline(
-              WipePtr, Align(1), WB.getInt8(0),
-              ConstantInt::get(WB.getInt64Ty(), Site.Length),
-              /*IsVolatile=*/true);
-          WipeCall->setMetadata(Marker, Generated);
-          ++Instructions;
+        for (const auto &WP : Site.WipeBefore) {
+          IRBuilder<NoFolder> WB(WP.first);
+          WB.SetCurrentDebugLocation(WP.first->getDebugLoc());
+          emitVolatileZero(WB, Site.EphemeralAlloca, Site.EphemeralOffset,
+                           Site.Length, WP.second);
         }
         ++EphemeralZeroized;
       }
       Call->eraseFromParent();
       --Instructions;
+    }
+    for (const CallSite &Site : CallSites) {
+      CallBase *CB = Site.Call;
+      Function *F = CB->getFunction();
+      BasicBlock &Entry = F->getEntryBlock();
+      BasicBlock::iterator AllocaPt = Entry.begin();
+      while (AllocaPt != Entry.end() && isa<AllocaInst>(AllocaPt))
+        ++AllocaPt;
+      IRBuilder<NoFolder> EB(&Entry, AllocaPt);
+      EB.SetCurrentDebugLocation(CB->getDebugLoc());
+      Align BufAlign = std::max(Align(1), Global->getAlign().valueOrOne());
+      auto *Buf = EB.CreateAlloca(ArrayType::get(EB.getInt8Ty(), Bytes),
+                                  nullptr, "array.stack.buf");
+      Buf->setAlignment(BufAlign);
+      Buf->setMetadata(Marker, Generated);
+      ++Instructions;
+
+      IRBuilder<NoFolder> B(CB);
+      B.SetCurrentDebugLocation(CB->getDebugLoc());
+      uint64_t Offset = 0;
+      for (unsigned Width : {8, 4, 2, 1}) {
+        while (Bytes - Offset >= Width) {
+          Value *Source = Global;
+          Value *Dest = Buf;
+          if (Offset) {
+            auto *SIdx = ConstantInt::get(
+                M.getDataLayout().getIndexType(Source->getType()), Offset);
+            auto *DIdx = ConstantInt::get(
+                M.getDataLayout().getIndexType(Dest->getType()), Offset);
+            Source = B.CreateGEP(B.getInt8Ty(), Source, SIdx, "array.source");
+            Dest = B.CreateGEP(B.getInt8Ty(), Dest, DIdx, "array.dest");
+            cast<Instruction>(Source)->setMetadata(Marker, Generated);
+            cast<Instruction>(Dest)->setMetadata(Marker, Generated);
+            Instructions += 2;
+          }
+          auto *Load = B.CreateAlignedLoad(
+              B.getIntNTy(Width * 8), Source,
+              commonAlignment(BufAlign, Offset), "array.cipher");
+          Load->setMetadata(Marker, Copy);
+          uint64_t ChunkMask =
+              PerByteCopyStream ? copyChunkMask(Key, Offset, Width) : Mask;
+          LLVMValueRef Raw = Decoder(Opaque, wrap(CB), wrap(Load), ChunkMask);
+          if (!Raw)
+            return false;
+          auto *Plain = cast<Instruction>(unwrap(Raw));
+          Plain->setDebugLoc(CB->getDebugLoc());
+          if (auto *Barrier = dyn_cast<Instruction>(Plain->getOperand(0)))
+            Barrier->setDebugLoc(CB->getDebugLoc());
+          auto *Store = B.CreateAlignedStore(
+              Plain, Dest, commonAlignment(BufAlign, Offset));
+          Store->setMetadata(Marker, Generated);
+          Instructions += 4;
+          Offset += Width;
+        }
+      }
+
+      for (const auto &ArgEntry : Site.Args) {
+        Value *ArgPtr = Buf;
+        if (ArgEntry.second != 0) {
+          auto *AIdx = ConstantInt::get(
+              M.getDataLayout().getIndexType(ArgPtr->getType()),
+              ArgEntry.second);
+          ArgPtr = B.CreateGEP(B.getInt8Ty(), ArgPtr, AIdx, "array.stack.arg");
+          cast<Instruction>(ArgPtr)->setMetadata(Marker, Generated);
+          ++Instructions;
+        }
+        CB->setArgOperand(ArgEntry.first, ArgPtr);
+      }
+
+      if (Site.Kind == CallWipeKind::NormalCall) {
+        auto *CI = cast<CallInst>(CB);
+        CI->setTailCallKind(CallInst::TCK_None);
+        IRBuilder<NoFolder> WB(CI->getNextNode());
+        WB.SetCurrentDebugLocation(CI->getDebugLoc());
+        emitVolatileZero(WB, Buf, 0, Bytes, /*UseVolatileStores=*/false);
+      } else {
+        auto *II = cast<InvokeInst>(CB);
+        BasicBlock *InvokeBB = II->getParent();
+        BasicBlock *OrigNorm = II->getNormalDest();
+        BasicBlock *OrigUnw = II->getUnwindDest();
+        BasicBlock *NormTramp =
+            BasicBlock::Create(C, "array.stack.norm", F);
+        IRBuilder<NoFolder> NB(NormTramp);
+        NB.SetCurrentDebugLocation(II->getDebugLoc());
+        emitVolatileZero(NB, Buf, 0, Bytes, /*UseVolatileStores=*/false);
+        auto *Br = NB.CreateBr(OrigNorm);
+        Br->setMetadata(Marker, Generated);
+        ++Instructions;
+        II->setNormalDest(NormTramp);
+        OrigNorm->replacePhiUsesWith(InvokeBB, NormTramp);
+
+        if (Site.Kind == CallWipeKind::InvokeLandingPad) {
+          Instruction *AfterPad = OrigUnw->getFirstNonPHIIt()->getNextNode();
+          IRBuilder<NoFolder> UB(AfterPad);
+          UB.SetCurrentDebugLocation(AfterPad->getDebugLoc());
+          emitVolatileZero(UB, Buf, 0, Bytes, /*UseVolatileStores=*/false);
+        } else if (Site.Kind == CallWipeKind::InvokeCleanupPad) {
+          Instruction *AfterPad = OrigUnw->getFirstNonPHIIt()->getNextNode();
+          IRBuilder<NoFolder> UB(AfterPad);
+          UB.SetCurrentDebugLocation(AfterPad->getDebugLoc());
+          emitVolatileZero(UB, Buf, 0, Bytes, /*UseVolatileStores=*/true);
+        } else {
+          auto *CS = cast<CatchSwitchInst>(&*OrigUnw->getFirstNonPHIIt());
+          BasicBlock *UnwTramp =
+              BasicBlock::Create(C, "array.stack.unwind", F);
+          IRBuilder<NoFolder> UB(UnwTramp);
+          UB.SetCurrentDebugLocation(II->getDebugLoc());
+          auto *CP = UB.CreateCleanupPad(CS->getParentPad(), {},
+                                         "array.stack.cp");
+          CP->setMetadata(Marker, Generated);
+          ++Instructions;
+          emitVolatileZero(UB, Buf, 0, Bytes, /*UseVolatileStores=*/true);
+          auto *CR = UB.CreateCleanupRet(CP, OrigUnw);
+          CR->setMetadata(Marker, Generated);
+          ++Instructions;
+          II->setUnwindDest(UnwTramp);
+          OrigUnw->replacePhiUsesWith(InvokeBB, UnwTramp);
+        }
+      }
+      ++EphemeralZeroized;
     }
     // Commit the immutable initializer only after all decoder callbacks succeed.
     // On callback failure the Rust caller returns an error, never output IR.
@@ -3068,11 +3363,12 @@ struct Policy {
     } else {
       Global->setInitializer(encode(Global->getInitializer(), Key));
     }
-    Global->setMetadata(Marker, numbers(C, {1, Bytes, Loads.size(), Copies.size(), Growth}));
+    uint64_t TotalCopies = Copies.size() + CallSites.size();
+    Global->setMetadata(Marker, numbers(C, {1, Bytes, Loads.size(), TotalCopies, Growth}));
     ++Used[1];
     Used[2] += Bytes;
     Used[3] += Loads.size();
-    Used[4] += Copies.size();
+    Used[4] += TotalCopies;
     Used[5] += Growth;
     auto *N = M.getOrInsertNamedMetadata(Budget);
     N->clearOperands();
@@ -3083,7 +3379,7 @@ struct Policy {
     }
     Added[0] = Bytes;
     Added[1] = Loads.size();
-    Added[2] = Copies.size();
+    Added[2] = TotalCopies;
     Added[3] = Instructions;
     Added[4] = EphemeralZeroized;
     Global = nullptr;
