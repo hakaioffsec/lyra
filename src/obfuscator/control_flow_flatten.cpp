@@ -166,7 +166,8 @@ bool safeFlattenIntrinsic(const CallBase &CB, const Function &Callee) {
            CI->getArgOperand(3)->getType()->isIntegerTy(1) &&
            isa<ConstantInt>(CI->getArgOperand(3));
   }
-  case Intrinsic::memset: {
+  case Intrinsic::memset:
+  case Intrinsic::memset_inline: {
     if (!CI->getType()->isVoidTy() || CI->arg_size() != 4)
       return false;
     auto *Dst = dyn_cast<PointerType>(CI->getArgOperand(0)->getType());
