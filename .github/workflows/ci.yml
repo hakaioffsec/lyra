@@ -247,6 +247,7 @@ jobs:
               cmd = [
                   sys.executable, "scripts/ci_smoke.py",
                   "--suite", suite, "--lyra", str(lyra),
+                  "--jobs", "3" if suite == "clang" else "1",
                   "--prune-passed-intermediates",
                   "--clang-target", "x86_64-pc-windows-gnullvm",
                   "--mingw-prefix", prefix,
@@ -283,6 +284,7 @@ jobs:
               cmd = [
                   sys.executable, "scripts/ci_smoke.py",
                   "--suite", suite, "--lyra", str(lyra),
+                  "--jobs", "3" if suite == "clang" else "1",
                   "--prune-passed-intermediates",
                   "--clang-target", "x86_64-pc-windows-gnu",
                   "--mingw-prefix", prefix,
@@ -348,6 +350,7 @@ jobs:
               cmd = [
                   sys.executable, "scripts/ci_smoke.py",
                   "--suite", suite, "--lyra", str(lyra),
+                  "--jobs", "3" if suite == "clang" else "1",
                   "--prune-passed-intermediates",
                   "--clang-target", "aarch64-pc-windows-gnullvm",
                   "--mingw-prefix", prefix,

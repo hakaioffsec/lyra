@@ -36,10 +36,18 @@ class ClangSuite:
         self.driver = runner.llvm_bin / (("clang-cl" if self.msvc else "clang") + EXE)
         self.cxx = runner.llvm_bin / (("clang-cl" if self.msvc else "clang++") + EXE)
         self.reference = None
+        self.sdk = None
         # An ARM64 SDK driver can still emit x86-64 Mach-O for Rosetta.
         self.compiler_target = ("x86_64-apple-darwin"
                                 if sys.platform == "darwin" and platform.machine().lower() == "x86_64"
                                 else None)
+
+    def for_runner(self, runner):
+        """Return a thread-isolated view sharing immutable preflight/plain state."""
+        cloned = ClangSuite(runner)
+        cloned.reference = self.reference
+        cloned.sdk = self.sdk
+        return cloned
 
     def run(self, directory, label, argv, **kwargs):
         toolchain = self.runner.clang_toolchain
@@ -147,8 +155,10 @@ class ClangSuite:
         self.run(directory, "configure", command)
 
     def build(self, directory, build, label="build"):
-        # Default to two jobs, but respect the caller's CMake resource limit.
-        jobs = self.runner.env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "2"
+        # Default to two jobs when running serially, or one job per case when
+        # parallelized across runner workers to avoid CPU oversubscription.
+        default_jobs = "1" if getattr(self.runner, "_is_child", False) else "2"
+        jobs = self.runner.env.get("CMAKE_BUILD_PARALLEL_LEVEL") or default_jobs
         self.run(directory, label, ["cmake", "--build", build, "--parallel", jobs, "--verbose"])
 
     def execute(self, directory, build, *, label="runtime", expected=None):
@@ -861,8 +871,15 @@ def run_suite(runner, *, full=True):
             return
         if not runner.case("clang/plain", lambda directory: suite.project(directory, [], 0, launcher=False)):
             return
-        runner.case("clang/no-pass", lambda directory: suite.project(directory, [], 0))
-        runner.case("clang/selected/seed-42", lambda directory: suite.project(directory, SELECTED, 42, incremental=True))
+        tasks = []
+        weights = []
+
+        def add_case(name, fn, weight=10):
+            tasks.append(lambda r, n=name, f=fn: r.case(n, lambda directory, s=suite.for_runner(r): f(s, directory)))
+            weights.append(weight)
+
+        add_case("clang/no-pass", lambda s, d: s.project(d, [], 0), weight=15)
+        add_case("clang/selected/seed-42", lambda s, d: s.project(d, SELECTED, 42, incremental=True), weight=30)
         for profile, flags in (("native-composed", NATIVE_FLAGS),
                                ("native-advanced", NATIVE_ADVANCED_FLAGS),
                                ("all-eleven", FLAGS), ("all-eleven-advanced", ADVANCED_FLAGS),
@@ -879,14 +896,17 @@ def run_suite(runner, *, full=True):
                                ("vm-super", ["--virtualize", "--vm-superinstructions"]),
                                ("all-fourteen-array-super", [*FLAGS, "--indirect-global", "--gep-offset", "--array-encode", "--vm-superinstructions"]),
                                ("all-fourteen-array-advanced-super", [*ADVANCED_FLAGS, "--indirect-global", "--gep-offset", "--array-encode", "--vm-superinstructions"])):
+            weight = 25 if "all-fourteen" in profile or "all-thirteen" in profile else 18
             for seed in ((0, 1, 42) if full else (0,)):
-                runner.case(f"clang/{profile}/seed-{seed}",
-                            lambda directory, flags=flags, seed=seed: suite.project(directory, flags, seed))
-        runner.case("clang/driver-contract", suite.manual)
-        runner.case("clang/constructor-modes", suite.constructor_modes)
-        runner.case("clang/mapped-import", suite.imports)
-        runner.case("clang/compile-commands", suite.compile_commands)
-        runner.case("clang/shim-and-compile-link", suite.shim_and_compile_link)
+                add_case(f"clang/{profile}/seed-{seed}",
+                         lambda s, d, flags=flags, seed=seed: s.project(d, flags, seed),
+                         weight=weight)
+        add_case("clang/driver-contract", lambda s, d: s.manual(d), weight=30)
+        add_case("clang/constructor-modes", lambda s, d: s.constructor_modes(d), weight=15)
+        add_case("clang/mapped-import", lambda s, d: s.imports(d), weight=25)
+        add_case("clang/compile-commands", lambda s, d: s.compile_commands(d), weight=20)
+        add_case("clang/shim-and-compile-link", lambda s, d: s.shim_and_compile_link(d), weight=20)
+        runner.run_tasks(tasks, priority=lambda idx: weights[idx])
     finally:
         if old_error_mode is not None:
             set_error_mode(old_error_mode)
@@ -903,8 +923,11 @@ def main():
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true", help="use only seed 0 for the composed profile")
+    parser.add_argument("--jobs", type=int, default=1, help="maximum concurrent Clang smoke cases")
     clang_toolchain.add_arguments(parser)
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     toolchain = clang_toolchain.configuration(parser, args, "clang")
     output = args.output.resolve()
     if not args.output.is_absolute() or output.exists() or output.is_relative_to(FIXTURE):
@@ -915,7 +938,8 @@ def main():
     if not configured:
         parser.error("set LYRA_LLVM_BIN or pass --llvm-bin for the prepared LLVM 23.1.6 SDK")
     output.mkdir(parents=True)
-    runner = Runner(output, Path(configured).resolve(), args.lyra.resolve(), clang_toolchain=toolchain)
+    runner = Runner(output, Path(configured).resolve(), args.lyra.resolve(),
+                    clang_toolchain=toolchain, jobs=args.jobs)
     try:
         run_suite(runner, full=not args.smoke)
     finally:
