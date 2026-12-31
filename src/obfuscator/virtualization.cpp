@@ -138,11 +138,12 @@ constexpr unsigned MaxSuperinstructionHandlers = 8;
 constexpr unsigned MaxSuperinstructionHandlersOpaque = 24;
 constexpr unsigned MaxSuperDagOps = 26;
 constexpr unsigned MaxSuperDagInputs = RecordWords - 2;
-constexpr unsigned MaxSuperDagHandlers = 20;
+constexpr unsigned MaxSuperDagHandlers = 32;
 constexpr unsigned MaxSuperDags = 64;
 constexpr unsigned MaxDiversifiedOps = 8;
-constexpr unsigned MaxDiversifiedOpsOpaque = 24;
+constexpr unsigned MaxDiversifiedOpsOpaque = 36;
 constexpr unsigned MaxDiversifiedVariants = 2;
+constexpr unsigned MaxDiversifiedVariantsThreaded = 3;
 
 bool safeType(Type *T, bool AllowFP = false) {
   if (auto *I = dyn_cast<IntegerType>(T))
@@ -2515,14 +2516,17 @@ struct Plan {
       ++DiversifiedHandlers;
       return Handlers.size() - 1;
     }
-    if (Existing.size() < MaxDiversifiedVariants &&
+    const unsigned MaxVar =
+        EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                               : MaxDiversifiedVariants;
+    if (Existing.size() < MaxVar &&
         DiversifiedOps + 1 <= maxDiversifiedOps()) {
       Handler NewH{};
       NewH.K = Kind::Operation;
       NewH.Source = &I;
       NewH.DiversifyFirst = true;
       NewH.Variant = Existing.size();
-      NewH.PrimaryHandler = Existing[0];
+      NewH.PrimaryHandler = Existing.back();
       Handlers.push_back(std::move(NewH));
       ++DiversifiedOps;
       ++DiversifiedHandlers;
@@ -4822,6 +4826,68 @@ struct Plan {
           }
         };
         GrowUpward();
+        // Target C: Bounded sibling fusion inside the same basic block for
+        // threaded VMs so independent parallel legs (e.g. Feistel/MAC state
+        // updates sharing an external input) merge into >= 4-input multi-output
+        // SuperDags instead of staying separate 2-input clusters.
+        if (EnableThreadedDispatch && !BrUser && !RetUser &&
+            Cluster.size() >= 2 && Cluster.size() < MaxClusterOps &&
+            CountOutputsWith(nullptr) < MaxOutputs &&
+            ExternalInputCountWith(nullptr) < 6u) {
+          SmallPtrSet<const Value *, 24> BaseExt;
+          for (const Instruction *Inst : Cluster) {
+            for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
+              if (fixedOperand(*Inst, O) || fixedDagShiftOperand(*Inst, O) ||
+                  foldedConstICmpOperand(*Inst, O, FoldConstICmp))
+                continue;
+              Value *V = Inst->getOperand(O);
+              if (auto *VI = dyn_cast<Instruction>(V);
+                  VI && ClusterSet.contains(VI))
+                continue;
+              if (!isa<ConstantInt>(V))
+                BaseExt.insert(V);
+            }
+          }
+          if (!BaseExt.empty()) {
+            for (auto SIt = std::next(It); SIt != BB.rend(); ++SIt) {
+              Instruction *Sib = &*SIt;
+              if (ClusterSet.contains(Sib) || DeadSkipped.contains(Sib) ||
+                  DagSkipped.contains(Sib) || DagRoots.count(Sib) ||
+                  LoadBranchSkipped.contains(Sib) ||
+                  LoadBranchRoots.count(Sib) || FusionSkipped.contains(Sib) ||
+                  FusionAtSecond.count(Sib) || MemPostIncSkipped.contains(Sib) ||
+                  MemPostIncRoots.count(Sib) ||
+                  !isSuperDagNode(*Sib, DL, MetadataSeen))
+                continue;
+              bool SharesInput = false;
+              for (unsigned O = 0; O != Sib->getNumOperands(); ++O) {
+                if (fixedOperand(*Sib, O) || fixedDagShiftOperand(*Sib, O) ||
+                    foldedConstICmpOperand(*Sib, O, FoldConstICmp))
+                  continue;
+                if (BaseExt.contains(Sib->getOperand(O))) {
+                  SharesInput = true;
+                  break;
+                }
+              }
+              if (!SharesInput)
+                continue;
+              bool SibOutside = false;
+              if (!AllOutsideUsesAfterAnchor(Sib, SibOutside) || !SibOutside)
+                continue;
+              unsigned NextOuts = CountOutputsWith(Sib);
+              if (NextOuts > MaxOutputs)
+                continue;
+              unsigned NextExt = ExternalInputCountWith(Sib);
+              if (NextExt > MaxSuperDagInputs ||
+                  NextOuts + NextExt > MaxWordsAvail)
+                continue;
+              Cluster.push_back(Sib);
+              ClusterSet.insert(Sib);
+              GrowUpward();
+              break;
+            }
+          }
+        }
         if (Cluster.size() < 2)
           continue;
         // Leave bare 2-op `icmp + select` for homomorphic `SuperSelect`.
@@ -4922,17 +4988,30 @@ struct Plan {
         if (!DivCandidates.empty()) {
           size_t LastIdx = DivCandidates.back();
           ChosenDiv.push_back(LastIdx);
-          if (EnableThreadedDispatch && DagHasWidthCast &&
-              DivCandidates.size() >= 2) {
-            unsigned LastW = cast<IntegerType>(Desc.Ops[LastIdx].Inst->getType())
-                                 ->getBitWidth();
-            for (size_t CandIdx : DivCandidates) {
-              unsigned CW =
-                  cast<IntegerType>(Desc.Ops[CandIdx].Inst->getType())
+          if (EnableThreadedDispatch && DivCandidates.size() >= 2) {
+            if (DagHasWidthCast) {
+              unsigned LastW =
+                  cast<IntegerType>(Desc.Ops[LastIdx].Inst->getType())
                       ->getBitWidth();
-              if (CW != LastW) {
-                ChosenDiv.push_back(CandIdx);
-                break;
+              for (size_t CandIdx : DivCandidates) {
+                unsigned CW =
+                    cast<IntegerType>(Desc.Ops[CandIdx].Inst->getType())
+                        ->getBitWidth();
+                if (CW != LastW) {
+                  ChosenDiv.push_back(CandIdx);
+                  break;
+                }
+              }
+            }
+            // Target C: Also diversify a second distinct binary op in any
+            // >= 4-external-input SuperDag (pushing VMPredator AST depth > 6
+            // and defeating Syntia on wide same-width crypto/ARX clusters).
+            if (ChosenDiv.size() == 1 && ExtInputs.size() >= 4u) {
+              for (size_t CandIdx : DivCandidates) {
+                if (CandIdx != LastIdx) {
+                  ChosenDiv.push_back(CandIdx);
+                  break;
+                }
               }
             }
           }
@@ -4940,8 +5019,8 @@ struct Plan {
         for (size_t Idx : ChosenDiv)
           Desc.Ops[Idx].Diversify = true;
 
-        auto FindMatchingHandlers = [&]() -> SmallVector<unsigned, 2> {
-          SmallVector<unsigned, 2> Matches;
+        auto FindMatchingHandlers = [&]() -> SmallVector<unsigned, 4> {
+          SmallVector<unsigned, 4> Matches;
           for (unsigned HI = 0; HI != Handlers.size(); ++HI) {
             if (Handlers[HI].K == DagKind && Handlers[HI].InLoop == InLoopBB &&
                 Handlers[HI].InHotLoop == InHotLoopBB &&
@@ -4950,16 +5029,19 @@ struct Plan {
           }
           return Matches;
         };
-        SmallVector<unsigned, 2> Matches = FindMatchingHandlers();
+        SmallVector<unsigned, 4> Matches = FindMatchingHandlers();
         unsigned H = Matches.empty() ? static_cast<unsigned>(Handlers.size())
                                      : Matches[0];
-        // Tier 93 + v1.6: Bounded one-to-many polymorphic SuperDag handler
-        // splitting (up to 2 distinct algebraic variants per repeated shape
-        // under --vm-threaded-dispatch, bounded by MaxSuperDagHandlers &
-        // maxDiversifiedOps).
-        if (Matches.size() == 1 && EnableThreadedDispatch &&
-            EnableHandlerDiversify && !ChosenDiv.empty() &&
-            Handlers.size() < 48 && SuperDagHandlerCount < MaxSuperDagHandlers &&
+        // Target C: Bounded one-to-many polymorphic SuperDag handler splitting
+        // (up to 3 distinct algebraic variants per repeated shape across single-
+        // function and shared-engine threaded VMs up to 112 handlers).
+        const unsigned MaxDagVariants =
+            EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                                   : MaxDiversifiedVariants;
+        if (!Matches.empty() && Matches.size() < MaxDagVariants &&
+            EnableThreadedDispatch && EnableHandlerDiversify &&
+            !ChosenDiv.empty() && Handlers.size() < 112 &&
+            SuperDagHandlerCount < MaxSuperDagHandlers &&
             DiversifiedOps + ChosenDiv.size() <= maxDiversifiedOps() &&
             (!DagHasIntegrity ||
              IntegrityCheckHandlers < MaxIntegrityCheckHandlers)) {
@@ -4968,8 +5050,8 @@ struct Plan {
           NewH.Source = Root;
           NewH.Ty = Root->getType();
           NewH.DiversifyFirst = true;
-          NewH.Variant = 1;
-          NewH.PrimaryHandler = Matches[0];
+          NewH.Variant = static_cast<unsigned>(Matches.size());
+          NewH.PrimaryHandler = Matches.back();
           NewH.CheckIntegrity = DagHasIntegrity;
           NewH.InLoop = InLoopBB;
           NewH.InHotLoop = InHotLoopBB;
@@ -4983,7 +5065,7 @@ struct Plan {
           DiversifiedOps += static_cast<unsigned>(ChosenDiv.size());
           ++DiversifiedHandlers;
           ++DiversifiedVariants;
-        } else if (Matches.size() >= 2) {
+        } else if (Matches.size() >= MaxDagVariants) {
           unsigned &Cursor = VariantCursor[Matches[0]];
           H = Matches[Cursor % Matches.size()];
           ++Cursor;
@@ -5165,8 +5247,8 @@ struct Plan {
           OpInHotLoop =
               EnableOpaqueDispatch && HotLoopBlocks.contains(I.getParent());
         }
-        auto FindSuperMatches = [&]() -> SmallVector<unsigned, 2> {
-          SmallVector<unsigned, 2> Matches;
+        auto FindSuperMatches = [&]() -> SmallVector<unsigned, 4> {
+          SmallVector<unsigned, 4> Matches;
           for (unsigned E = 0; E != Handlers.size(); ++E) {
             const Handler &Old = Handlers[E];
             if (Old.K == K && Old.Forward == Forward &&
@@ -5186,14 +5268,18 @@ struct Plan {
           auto M = FindSuperMatches();
           return M.empty() ? static_cast<unsigned>(Handlers.size()) : M[0];
         };
-        SmallVector<unsigned, 2> SuperMatches = FindSuperMatches();
+        SmallVector<unsigned, 4> SuperMatches = FindSuperMatches();
         unsigned H = SuperMatches.empty()
                          ? static_cast<unsigned>(Handlers.size())
                          : SuperMatches[0];
         unsigned SuperOpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
-        if (K == Kind::SuperBinary && SuperMatches.size() == 1 &&
-            EnableThreadedDispatch && EnableHandlerDiversify &&
-            SuperOpsNeeded > 0 && Handlers.size() < 48 &&
+        const unsigned MaxSuperVar =
+            EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                                   : MaxDiversifiedVariants;
+        if (K == Kind::SuperBinary && !SuperMatches.empty() &&
+            SuperMatches.size() < MaxSuperVar && EnableThreadedDispatch &&
+            EnableHandlerDiversify && SuperOpsNeeded > 0 &&
+            Handlers.size() < 112 &&
             SuperinstructionHandlers - SuperDagHandlerCount < MaxSuperHdl &&
             DiversifiedOps + SuperOpsNeeded <= maxDiversifiedOps()) {
           Handler NewH{};
@@ -5203,8 +5289,8 @@ struct Plan {
           NewH.Forward = Forward;
           NewH.DiversifyFirst = DivFirst;
           NewH.DiversifySecond = DivSecond;
-          NewH.Variant = 1;
-          NewH.PrimaryHandler = SuperMatches[0];
+          NewH.Variant = static_cast<unsigned>(SuperMatches.size());
+          NewH.PrimaryHandler = SuperMatches.back();
           NewH.CubicICmp = CubicCmp;
           NewH.CheckIntegrity = CheckInt;
           NewH.InLoop = OpInLoop;
@@ -5215,7 +5301,7 @@ struct Plan {
           DiversifiedOps += SuperOpsNeeded;
           ++DiversifiedHandlers;
           ++DiversifiedVariants;
-        } else if (SuperMatches.size() >= 2) {
+        } else if (SuperMatches.size() >= MaxSuperVar) {
           unsigned &Cursor = VariantCursor[SuperMatches[0]];
           H = SuperMatches[Cursor % SuperMatches.size()];
           ++Cursor;

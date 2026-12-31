@@ -50,16 +50,16 @@ const MAX_REWRITES: usize = 8;
 const MAX_ICMP_REWRITES: usize = 4;
 const MAX_ORDERED_ICMP_REWRITES: usize = 4;
 const MAX_IMPLICIT_FLOW_FNS: usize = 8;
-const FUNCTION_GROWTH: usize = 256;
-const MODULE_GROWTH: usize = 2048;
+const FUNCTION_GROWTH: usize = 320;
+const MODULE_GROWTH: usize = 2560;
 // Worst case per site:
-// - up to 1 pre-mask instruction for high-entropy constant splitting
+// - up to 7 mixed-width barriered cast-masking ops OR 5 2-share ops
 // - up to 12 cached Boolean instructions
 // - up to 6 nonzero linear terms -> up to 6 muls + 4 adds (for two non-empty sums u, v)
 // - 10 instructions for P(u + v)
 // - 6 instructions for cubic Horner Q(z)
-// Total <= 39 new instructions replacing 1 original (net +38).
-const MAX_NEW: usize = 39;
+// Total <= 48 new instructions replacing 1 original (net +47).
+const MAX_NEW: usize = 48;
 const RESERVATION: usize = MAX_NEW - 1;
 // Worst case per cubic permutation icmp eq/ne site: 6 Horner ops per dynamic
 // operand (up to 12) + 1 replacement icmp replacing 1 original => net +12.
@@ -80,6 +80,7 @@ struct Stats {
     degree2_encodes: usize,
     degree3_inverses: usize,
     masked_dataflow_sites: usize,
+    mixed_width_sites: usize,
     implicit_flow_args: usize,
     icmp_cubic_encoded: usize,
     icmp_ordered_encoded: usize,
@@ -124,13 +125,14 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"masked_dataflow_sites\":{},\"implicit_flow_args\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"masked_dataflow_sites\":{},\"mixed_width_sites\":{},\"implicit_flow_args\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
                 stats.functions,
                 stats.instructions_added + stats.icmp_instructions_added,
                 stats.icmp_instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
                 stats.masked_dataflow_sites,
+                stats.mixed_width_sites,
                 stats.implicit_flow_args,
                 stats.icmp_cubic_encoded,
                 stats.icmp_ordered_encoded,
@@ -291,7 +293,20 @@ fn transform<'ctx>(
                     } else {
                         let is_cold = !is_hot_callee
                             && !super::advanced_mba::inst_in_hot_loop(inst, &hot_blocks);
-                        let want_dyn_mask = is_cold
+                        let has_mixed_cast = is_cold
+                            && can_mask_barrier
+                            && matches!(
+                                inst.get_opcode(),
+                                InstructionOpcode::Add
+                                    | InstructionOpcode::Sub
+                                    | InstructionOpcode::Xor
+                                    | InstructionOpcode::And
+                                    | InstructionOpcode::Or
+                            )
+                            && !super::advanced_mba::is_synthetic_pass_inst(context, inst)
+                            && (extract_mixed_width_cast(lhs, coeff_marker).is_some()
+                                || extract_mixed_width_cast(rhs, coeff_marker).is_some());
+                        let want_dyn_mask = (is_cold
                             && matches!(
                                 inst.get_opcode(),
                                 InstructionOpcode::Add
@@ -300,7 +315,8 @@ fn transform<'ctx>(
                                     | InstructionOpcode::Mul
                             )
                             && super::advanced_mba::has_high_entropy_const_operand(lhs, rhs)
-                            && !super::advanced_mba::is_synthetic_pass_inst(context, inst);
+                            && !super::advanced_mba::is_synthetic_pass_inst(context, inst))
+                            || has_mixed_cast;
                         let dyn_mask = if want_dyn_mask {
                             let cached = match dyn_mask_cache {
                                 Some(v) => v,
@@ -322,15 +338,25 @@ fn transform<'ctx>(
                         } else {
                             None
                         };
-                        if let Some((growth, used_masked)) =
-                            substitute(context, &builder, inst, lhs, rhs, dyn_mask, rng)?
-                        {
+                        if let Some((growth, used_masked, used_mixed)) = substitute(
+                            context,
+                            &builder,
+                            inst,
+                            lhs,
+                            rhs,
+                            dyn_mask,
+                            can_mask_barrier && has_mixed_cast,
+                            rng,
+                        )? {
                             function_growth += growth;
                             stats.instructions_added += growth;
                             stats.degree2_encodes += 1;
                             stats.degree3_inverses += 1;
                             if used_masked {
                                 stats.masked_dataflow_sites += 1;
+                            }
+                            if used_mixed {
+                                stats.mixed_width_sites += 1;
                             }
                             rewritten += 1;
                             if let Some(counts) = counts.as_deref_mut() {
@@ -1509,6 +1535,108 @@ fn synthesize_linear_compact(opcode: InstructionOpcode, rng: &mut impl RngExt) -
     fallback
 }
 
+/// Target C: Recognize a non-synthetic `zext`/`sext`/`trunc` operand whose
+/// source is a non-constant integer of a distinct width in `8..=64` so
+/// `--mba-nonlinear` can mask across the width transition (breaking GAMBA's
+/// mixed-width simplification cliff on non-VM cold sub-DAGs).
+fn extract_mixed_width_cast<'ctx>(
+    val: IntValue<'ctx>,
+    coeff_kind: u32,
+) -> Option<(InstructionOpcode, IntValue<'ctx>)> {
+    let cast_inst = val.as_instruction_value()?;
+    let opc = cast_inst.get_opcode();
+    if !matches!(
+        opc,
+        InstructionOpcode::ZExt | InstructionOpcode::SExt | InstructionOpcode::Trunc
+    ) {
+        return None;
+    }
+    if cast_inst.get_metadata(coeff_kind).is_some() {
+        return None;
+    }
+    let Operand::Value(BasicValueEnum::IntValue(src)) = cast_inst.get_operand(0)? else {
+        return None;
+    };
+    if src.is_constant_int() {
+        return None;
+    }
+    let src_w = src.get_type().get_bit_width();
+    let dst_w = val.get_type().get_bit_width();
+    if !(MIN_WIDTH..=MAX_WIDTH).contains(&src_w) || src_w == dst_w {
+        return None;
+    }
+    Some((opc, src))
+}
+
+/// Emit a pure `memory(none)` barriered masked width transition equivalent to
+/// `opc(src -> dst_ty)` using invocation-dynamic `m64`:
+/// - `zext(src ^ m_s) ^ zext(m_s) == zext(src)`
+/// - `sext(src ^ m_s) ^ sext(m_s) == sext(src)` (sign-bit distributes under XOR)
+/// - `trunc(bar(src ^ m_s)) ^ trunc(m_s) == trunc(src)`
+fn emit_masked_width_cast<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    opc: InstructionOpcode,
+    src: IntValue<'ctx>,
+    dst_ty: inkwell::types::IntType<'ctx>,
+    m64: IntValue<'ctx>,
+    coeff_kind: u32,
+    rng: &mut impl RngExt,
+) -> Result<IntValue<'ctx>> {
+    let src_ty = src.get_type();
+    let src_w = src_ty.get_bit_width();
+    let src_mask = width_mask(src_w);
+    let coeff_md = context.metadata_node(&[]);
+    let mark = |v: IntValue<'ctx>| {
+        if let Some(iv) = v.as_instruction_value() {
+            let _ = iv.set_metadata(coeff_md, coeff_kind);
+        }
+    };
+    let m_src_raw = if src_w < 64 {
+        let t = builder.build_int_truncate(m64, src_ty, "mw.ms")?;
+        mark(t);
+        t
+    } else {
+        m64
+    };
+    let salt = src_ty.const_int((rng.random::<u64>() | 1) & src_mask, false);
+    let m_src = builder.build_xor(m_src_raw, salt, "mw.m")?;
+    mark(m_src);
+    let masked_src = builder.build_xor(src, m_src, "mw.xs")?;
+    mark(masked_src);
+    let mut dec = Decoder::new(context, coeff_kind, c"mw.bar", "mw.b");
+    let (cast_masked, cast_m) = match opc {
+        InstructionOpcode::ZExt => {
+            let cm = builder.build_int_z_extend(masked_src, dst_ty, "mw.zm")?;
+            mark(cm);
+            let cm_bar = dec.emit_barrier_at(builder, cm)?;
+            let km = builder.build_int_z_extend(m_src, dst_ty, "mw.zk")?;
+            mark(km);
+            (cm_bar, km)
+        }
+        InstructionOpcode::SExt => {
+            let cm = builder.build_int_s_extend(masked_src, dst_ty, "mw.sm")?;
+            mark(cm);
+            let cm_bar = dec.emit_barrier_at(builder, cm)?;
+            let km = builder.build_int_s_extend(m_src, dst_ty, "mw.sk")?;
+            mark(km);
+            (cm_bar, km)
+        }
+        InstructionOpcode::Trunc => {
+            let ms_bar = dec.emit_barrier_at(builder, masked_src)?;
+            let cm = builder.build_int_truncate(ms_bar, dst_ty, "mw.tm")?;
+            mark(cm);
+            let km = builder.build_int_truncate(m_src, dst_ty, "mw.tk")?;
+            mark(km);
+            (cm, km)
+        }
+        _ => unreachable!(),
+    };
+    let out = builder.build_xor(cast_masked, cast_m, "mw.out")?;
+    mark(out);
+    Ok(out)
+}
+
 fn substitute<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
@@ -1516,8 +1644,9 @@ fn substitute<'ctx>(
     lhs: IntValue<'ctx>,
     rhs: IntValue<'ctx>,
     dyn_mask: Option<IntValue<'ctx>>,
+    allow_mixed_width: bool,
     rng: &mut impl RngExt,
-) -> Result<Option<(usize, bool)>> {
+) -> Result<Option<(usize, bool, bool)>> {
     let ty = lhs.get_type();
     let width = ty.get_bit_width();
     let mask_bits = width_mask(width);
@@ -1569,6 +1698,8 @@ fn substitute<'ctx>(
 
     let previous = inst.get_previous_instruction();
     builder.position_before(&inst);
+    let coeff_kind_pre = context.get_kind_id(COEFF_MARKER);
+    let mut used_mixed_width = false;
     let (mba_lhs, mba_rhs, pre_mask_inst) = if let (true, Some(m64)) = (use_2share, dyn_mask) {
         let m = if width < 64 {
             builder.build_int_truncate(m64, ty, "")?
@@ -1638,6 +1769,20 @@ fn substitute<'ctx>(
             _ => unreachable!(),
         };
         (t0, t1, None)
+    } else if let (true, Some(m64)) = (allow_mixed_width, dyn_mask) {
+        let mut nl = lhs;
+        let mut nr = rhs;
+        if let Some((opc, src)) = extract_mixed_width_cast(lhs, coeff_kind_pre) {
+            nl = emit_masked_width_cast(context, builder, opc, src, ty, m64, coeff_kind_pre, rng)?;
+            used_mixed_width = true;
+        } else if let Some((opc, src)) = extract_mixed_width_cast(rhs, coeff_kind_pre) {
+            nr = emit_masked_width_cast(context, builder, opc, src, ty, m64, coeff_kind_pre, rng)?;
+            used_mixed_width = true;
+        }
+        match super::advanced_mba::split_high_entropy_constant(builder, orig_opcode, nl, nr, rng)? {
+            Some((sl, sr, pre)) => (sl, sr, Some(pre)),
+            None => (nl, nr, None),
+        }
     } else {
         match super::advanced_mba::split_high_entropy_constant(builder, orig_opcode, lhs, rhs, rng)?
         {
@@ -1752,7 +1897,7 @@ fn substitute<'ctx>(
         llvm_sys::core::LLVMInstructionEraseFromParent(inst.as_value_ref());
     }
     builder.clear_insertion_position();
-    Ok(Some((count - 1, use_2share)))
+    Ok(Some((count - 1, use_2share, used_mixed_width)))
 }
 
 #[cfg(test)]
@@ -2838,6 +2983,67 @@ entry:
                 .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
                 .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
             assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
+    }
+
+    #[test]
+    fn target_c_mixed_width_masked_mba_subdags_execute_exactly() {
+        let ir = r#"
+            define i64 @mixed_width_mba(i8 noundef %a, i16 noundef %b, i64 noundef %c) {
+            entry:
+              %za = zext i8 %a to i64
+              %sb = sext i16 %b to i64
+              %t0 = add i64 %za, %c
+              %t1 = xor i64 %t0, %sb
+              %tc = trunc i64 %t1 to i32
+              %c32 = trunc i64 %c to i32
+              %t2 = sub i32 %tc, %c32
+              %z2 = zext i32 %t2 to i64
+              %res = xor i64 %t1, %z2
+              ret i64 %res
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type MixFn = unsafe extern "C" fn(u8, i16, u64) -> u64;
+        let fp = unsafe { plain_ee.get_function::<MixFn>("mixed_width_mba") }.unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats =
+                transform(&context, &mut obf, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert!(
+                stats.mixed_width_sites >= 3,
+                "seed={seed}: expected >=3 mixed-width masked MBA sites, got {}",
+                stats.mixed_width_sites
+            );
+            let text = obf.print_to_string().to_string();
+            assert!(
+                text.contains("mw.zm") && text.contains("mw.sm") && text.contains("mw.tm"),
+                "seed={seed}: expected zext/sext/trunc masked width transitions:\n{text}"
+            );
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<MixFn>("mixed_width_mba") }.unwrap();
+            for &(a, b, c) in &[
+                (0u8, 0i16, 0u64),
+                (0xFF, -1i16, u64::MAX),
+                (0x80, i16::MIN, 0x1234_5678_9abc_def0),
+                (0x7F, i16::MAX, 0xdead_beef_cafe_babe),
+                (42, -1337, 0x0102_0304_0506_0708),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(a, b, c) },
+                    unsafe { fp.call(a, b, c) },
+                    "mixed_width_mba mismatch seed={seed} a={a} b={b} c={c:#x}"
+                );
+            }
         }
     }
 }

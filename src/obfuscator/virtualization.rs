@@ -1380,14 +1380,14 @@ fn transform_with_config(
                 let max_superinstruction_handlers = if !superinstructions {
                     0
                 } else if opaque_dispatch {
-                    52
+                    64
                 } else {
                     8
                 };
                 let max_diversified_handlers = if !handler_diversify {
                     0
                 } else if opaque_dispatch {
-                    24
+                    36
                 } else {
                     8
                 };
@@ -1443,7 +1443,11 @@ fn transform_with_config(
                             <= intrinsic_record_bound
                         && stats.diversified_handlers <= max_diversified_handlers
                         && stats.diversified_handlers <= stats.handlers
-                        && stats.diversified_variants * 2 <= stats.diversified_handlers
+                        && if threaded_dispatch {
+                            stats.diversified_variants * 3 <= stats.diversified_handlers * 2
+                        } else {
+                            stats.diversified_variants * 2 <= stats.diversified_handlers
+                        }
                         && stats.diversified_sites <= stats.bytecode_records
                         && (stats.diversified_handlers == 0) == (stats.diversified_sites == 0)
                         && stats.keyed_bytecode_words
@@ -22402,6 +22406,114 @@ entry:
                     unsafe { fo_b.call(x, y) },
                     unsafe { fp_b.call(x, y) },
                     "if_dom_b mismatch seed={seed} shared={shared_engine} b0={b0}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_c_three_way_one_to_many_and_sibling_fused_4input_superdag_execute_exactly() {
+        let ir = r#"
+define i64 @target_c_one_to_many_and_siblings(i64 noundef %a, i64 noundef %b, i64 noundef %c, i64 noundef %d) "lyra.vm.force" {
+entry:
+  %sel = trunc i64 %a to i32
+  %m = and i32 %sel, 3
+  switch i32 %m, label %p3 [
+    i32 0, label %p0
+    i32 1, label %p1
+    i32 2, label %p2
+  ]
+p0:
+  %x0 = xor i64 %a, %b
+  %x1 = add i64 %x0, %c
+  %x2 = mul i64 %x1, 6364136223846793005
+  br label %done
+p1:
+  %y0 = xor i64 %b, %c
+  %y1 = add i64 %y0, %d
+  %y2 = mul i64 %y1, 6364136223846793005
+  br label %done
+p2:
+  %z0 = xor i64 %c, %d
+  %z1 = add i64 %z0, %a
+  %z2 = mul i64 %z1, 6364136223846793005
+  br label %done
+p3:
+  ; Two parallel sibling legs sharing %a -> sibling-fused >= 4-input multi-output SuperDag.
+  %leg1a = xor i64 %a, %b
+  %leg1b = add i64 %leg1a, %c
+  %leg2a = sub i64 %a, %c
+  %leg2b = xor i64 %leg2a, %d
+  %join = add i64 %leg1b, %leg2b
+  br label %done
+done:
+  %res = phi i64 [ %x2, %p0 ], [ %y2, %p1 ], [ %z2, %p2 ], [ %join, %p3 ]
+  ret i64 %res
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type QuadFn = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
+        let fp = unsafe { plain_ee.get_function::<QuadFn>("target_c_one_to_many_and_siblings") }
+            .unwrap();
+
+        for seed in [0u64, 42] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 1);
+            assert!(
+                stats.diversified_variants >= 2,
+                "seed={seed}: expected >=2 one-to-many handler variants (3-way splitting), got {}",
+                stats.diversified_variants
+            );
+            obf.verify().unwrap();
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<QuadFn>("target_c_one_to_many_and_siblings") }
+                .unwrap();
+            for &(a, b, c, d) in &[
+                (0u64, 0, 0, 0),
+                (1, 2, 3, 4),
+                (
+                    0x1122_3344_5566_7788,
+                    0x99aa_bbcc_ddee_ff00,
+                    0x0123_4567_89ab_cdef,
+                    0xfedc_ba98_7654_3210,
+                ),
+                (u64::MAX, 1, u64::MAX - 7, 0x8000_0000_0000_0001),
+            ] {
+                assert_eq!(
+                    unsafe { fo.call(a, b, c, d) },
+                    unsafe { fp.call(a, b, c, d) },
+                    "target_c mismatch seed={seed}"
                 );
             }
         }
