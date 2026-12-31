@@ -2107,7 +2107,8 @@ bool storage(GlobalVariable &G, const DataLayout &D, uint64_t &Bytes) {
       G.isExternallyInitialized() || G.getAddressSpace() != 0 ||
       G.hasDLLImportStorageClass() || G.getName().starts_with("llvm.") ||
       G.getName().starts_with("lyra.") || G.getName().starts_with("lyra_") ||
-      G.getName().starts_with("__lyra"))
+      G.getName().starts_with("__lyra") || G.getName().contains(".lyra.pf.") ||
+      G.getName().contains(".lyra.vm."))
     return false;
   SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
   SmallVector<StringRef, 32> Names;
@@ -2260,6 +2261,8 @@ struct Policy {
     for (const Function &F : M) {
       if (F.getMetadata("lyra.no_arrays"))
         Roots.push_back(&F);
+      if (F.hasFnAttribute("lyra.runtime"))
+        continue;
       for (const BasicBlock &BB : F)
         for (const Instruction &I : BB)
           if (const auto *Call = dyn_cast<CallBase>(&I))

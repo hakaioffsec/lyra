@@ -137,6 +137,12 @@ fn module_has_user_inline_asm(module: &Module<'_>) -> bool {
         return true;
     }
     for func in module.get_functions() {
+        if func
+            .get_string_attribute(AttributeLoc::Function, "lyra.runtime")
+            .is_some()
+        {
+            continue;
+        }
         for bb in func.get_basic_block_iter() {
             for inst in bb.get_instructions() {
                 let raw = inst.as_value_ref();

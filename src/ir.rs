@@ -1266,11 +1266,6 @@ fn apply_single_layer_pipeline(
             .apply_import_obfuscation(&passes.import_map)
             .context("Import obfuscation failed")?;
     }
-    if passes.array_encode {
-        obfuscator
-            .apply_array_encoding(passes.array_encode_indexed)
-            .context("Array encoding failed")?;
-    }
     let pre_memeq_stats = if passes.constant_blind_icmp {
         obfuscator
             .apply_constant_blind_memeq()
@@ -1278,6 +1273,11 @@ fn apply_single_layer_pipeline(
     } else {
         obfuscator::constant_blinding::PointFunctionStats::default()
     };
+    if passes.array_encode {
+        obfuscator
+            .apply_array_encoding(passes.array_encode_indexed)
+            .context("Array encoding failed")?;
+    }
     if passes.string_enc {
         obfuscator
             .apply_string_encryption(
@@ -1743,7 +1743,25 @@ fn apply_layered_pipeline(
         }
     }
 
-    // 2. Array encoding (mark explicitly forced-VM functions so array encoding
+    // 2. Pre-VM constant-blind memeq (before array encoding so constant arrays
+    //    used strictly as equality targets upgrade to one-way RSA-512 point
+    //    functions while lookup tables / S-boxes proceed to array encoding).
+    let mut pre_memeq_stats = obfuscator::constant_blinding::PointFunctionStats::default();
+    run_grouped(
+        obfuscator,
+        &layers,
+        &order,
+        |p| p.constant_blind_icmp.then_some(()),
+        |obf, _| {
+            let stats = obf
+                .apply_constant_blind_memeq()
+                .context("Constant-blind memeq failed")?;
+            pre_memeq_stats.add_assign(stats);
+            Ok(())
+        },
+    )?;
+
+    // 3. Array encoding (mark explicitly forced-VM functions so array encoding
     //    keeps their hoisted key schedule compact instead of duplicating native
     //    opaque-zero/MBA bloat into functions about to be virtualized).
     {
@@ -1760,22 +1778,6 @@ fn apply_layered_pipeline(
             },
         )?;
     }
-
-    // 3. Pre-VM constant-blind memeq.
-    let mut pre_memeq_stats = obfuscator::constant_blinding::PointFunctionStats::default();
-    run_grouped(
-        obfuscator,
-        &layers,
-        &order,
-        |p| p.constant_blind_icmp.then_some(()),
-        |obf, _| {
-            let stats = obf
-                .apply_constant_blind_memeq()
-                .context("Constant-blind memeq failed")?;
-            pre_memeq_stats.add_assign(stats);
-            Ok(())
-        },
-    )?;
 
     // 4. String encryption.
     run_grouped(
@@ -3638,6 +3640,100 @@ exit:
         assert!(
             !out_ir.contains("__lyra_pf_check") && !out_ir.contains("__lyra_pf_dyneq"),
             "hot_callee in layered mode must not receive 512-bit point functions:\n{out_ir}"
+        );
+    }
+
+    #[test]
+    fn memeq_loop_precedes_array_encode_and_preserves_lut() {
+        let ir = r#"
+            target triple = "x86_64-unknown-linux-gnu"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+            @EQ_KEY = internal unnamed_addr constant [16 x i16] [
+              i16 76, i16 121, i16 114, i16 97, i16 45, i16 80, i16 82, i16 50,
+              i16 51, i16 54, i16 45, i16 76, i16 111, i16 111, i16 112, i16 33
+            ], align 2
+            @SBOX_LUT = internal unnamed_addr constant [16 x i32] [
+              i32 287454020, i32 574908040, i32 862362060, i32 1149816080,
+              i32 1437270100, i32 1724724120, i32 2012178140, i32 229963216,
+              i32 517417236, i32 804871256, i32 1092325276, i32 1379779296,
+              i32 1667233316, i32 1954687336, i32 987654321, i32 1234567890
+            ], align 4
+
+            define i32 @check_eq_and_sbox(ptr readonly %p, i64 %n, i64 %idx) noinline {
+            entry:
+              %ok = icmp eq i64 %n, 16
+              br i1 %ok, label %loop, label %miss
+
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+              %diff = phi i32 [ 0, %entry ], [ %dnext, %loop ]
+              %vp = getelementptr inbounds nuw i8, ptr %p, i64 %i
+              %v = load i8, ptr %vp, align 1
+              %kp = getelementptr inbounds nuw [2 x i8], ptr @EQ_KEY, i64 %i
+              %k = load i16, ptr %kp, align 2
+              %vz = zext i8 %v to i16
+              %x = xor i16 %k, %vz
+              %xz = zext i16 %x to i32
+              %dnext = or i32 %diff, %xz
+              %inext = add nuw nsw i64 %i, 1
+              %done = icmp eq i64 %inext, 16
+              br i1 %done, label %exit, label %loop
+
+            exit:
+              %eq = icmp eq i32 %dnext, 0
+              %mi = and i64 %idx, 15
+              %sp = getelementptr inbounds nuw [16 x i32], ptr @SBOX_LUT, i64 0, i64 %mi
+              %sv = load i32, ptr %sp, align 4
+              %res = select i1 %eq, i32 %sv, i32 0
+              ret i32 %res
+
+            miss:
+              ret i32 0
+            }
+
+            define internal i32 @secret_helper(i32 %v) noinline {
+              %r = xor i32 %v, 1337
+              ret i32 %r
+            }
+        "#;
+        let dir = WorkDir::create(&std::env::temp_dir(), false).unwrap();
+        let input = dir.path().join("in.ll");
+        let output = dir.path().join("out.ll");
+        fs::write(&input, ir).unwrap();
+        let mut args = IrArgs::try_parse_from([
+            "ir",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--constant-blind",
+            "--constant-blind-icmp",
+            "--array-encode",
+            "--array-encode-indexed",
+            "--opaque-symbols",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        args.passes.resolve_profile(args.seed).unwrap();
+        process_file(&input, &output, &args.passes, false).unwrap();
+        let out_ir = fs::read_to_string(&output).unwrap().replace("\r\n", "\n");
+        assert!(
+            out_ir.contains("pf.dk.bind"),
+            "equality loop must upgrade to RSA-512 memeq_pf with dark-key binding before array-encode:\n{out_ir}"
+        );
+        assert!(
+            !out_ir.contains("@EQ_KEY"),
+            "dead equality-target global @EQ_KEY must be erased after memeq_pf:\n{out_ir}"
+        );
+        assert!(
+            out_ir.contains("lyra.array_encode") && !out_ir.contains("287454020"),
+            "sibling lookup table @SBOX_LUT must still be array-encoded after memeq_pf:\n{out_ir}"
+        );
+        assert!(
+            !out_ir.contains("@secret_helper") && !out_ir.contains("@__lyra_pf_memeq"),
+            "opaque-symbols must rename local user functions and lyra.runtime helpers despite RSA-512 mulq inline asm:\n{out_ir}"
         );
     }
 }
