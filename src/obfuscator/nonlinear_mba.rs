@@ -30,11 +30,12 @@ use anyhow::{ensure, Result};
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::builder::Builder;
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue, Operand,
+    PointerValue,
 };
-use inkwell::IntPredicate;
+use inkwell::{AddressSpace, IntPredicate};
 use rand::{seq::SliceRandom, RngExt};
 
 use super::coverage::{self, Counts};
@@ -48,6 +49,7 @@ pub(crate) const COEFF_MARKER: &str = "lyra.mba_coeff";
 const MAX_REWRITES: usize = 8;
 const MAX_ICMP_REWRITES: usize = 4;
 const MAX_ORDERED_ICMP_REWRITES: usize = 4;
+const MAX_IMPLICIT_FLOW_FNS: usize = 8;
 const FUNCTION_GROWTH: usize = 256;
 const MODULE_GROWTH: usize = 2048;
 // Worst case per site:
@@ -78,6 +80,7 @@ struct Stats {
     degree2_encodes: usize,
     degree3_inverses: usize,
     masked_dataflow_sites: usize,
+    implicit_flow_args: usize,
     icmp_cubic_encoded: usize,
     icmp_ordered_encoded: usize,
     icmp_instructions_added: usize,
@@ -121,13 +124,14 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
         }
         let extra = match &result {
             Ok(stats) => format!(
-                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"masked_dataflow_sites\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
+                "\"complete\":true,\"mode\":\"generated_nonlinear_poly\",\"functions\":{},\"instructions_added\":{},\"icmp_instructions_added\":{},\"degree2_encodes\":{},\"degree3_inverses\":{},\"masked_dataflow_sites\":{},\"implicit_flow_args\":{},\"icmp_cubic_encoded\":{},\"icmp_ordered_encoded\":{},",
                 stats.functions,
                 stats.instructions_added + stats.icmp_instructions_added,
                 stats.icmp_instructions_added,
                 stats.degree2_encodes,
                 stats.degree3_inverses,
                 stats.masked_dataflow_sites,
+                stats.implicit_flow_args,
                 stats.icmp_cubic_encoded,
                 stats.icmp_ordered_encoded,
             ),
@@ -411,6 +415,14 @@ fn transform<'ctx>(
         }
         stats.rewritten += rewritten;
         if rewritten != 0 || icmp_rewritten != 0 {
+            if can_mask_barrier
+                && !is_hot_callee
+                && stats.implicit_flow_args < MAX_IMPLICIT_FLOW_FNS
+            {
+                if emit_cold_implicit_flow_arg(context, module, &builder, &function, rng)? {
+                    stats.implicit_flow_args += 1;
+                }
+            }
             stats.functions += 1;
             if let Some(counts) = counts.as_deref_mut() {
                 counts.record_function(&function.get_name().to_string_lossy());
@@ -421,6 +433,317 @@ fn transform<'ctx>(
         .verify()
         .map_err(|error| anyhow::anyhow!("nonlinear MBA verification failed: {error}"))?;
     Ok(stats)
+}
+
+/// Target B: Bounded cold-entry anti-dynamic-taint implicit-flow propagation
+/// for cold non-VM functions under `--mba-nonlinear`. Reconstructs the low
+/// nibble (2 x 2-bit crumbs) of the first used `noundef` scalar `i32`/`i64`
+/// parameter via seeded non-identity mod-4 permuted private `indirectbr`
+/// `.rodata` tables whose arms carry zero data-flow use of the low bits
+/// (combining only an entry-barriered nonlinear salt derived from a distinct
+/// `noundef` parameter or upper bits `>= 8` + blinded arm constants).
+fn emit_cold_implicit_flow_arg<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    builder: &Builder<'ctx>,
+    function: &inkwell::values::FunctionValue<'ctx>,
+    rng: &mut impl RngExt,
+) -> Result<bool> {
+    if function.get_type().is_var_arg() || util::has_windows_eh_pads(function) {
+        return Ok(false);
+    }
+    for attr_name in [
+        "memory",
+        "readnone",
+        "optnone",
+        "speculatable",
+        "naked",
+        "returns_twice",
+        "convergent",
+    ] {
+        let kind = Attribute::get_named_enum_kind_id(attr_name);
+        if function
+            .get_enum_attribute(AttributeLoc::Function, kind)
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(old_entry) = function.get_first_basic_block() else {
+        return Ok(false);
+    };
+    if old_entry
+        .get_first_instruction()
+        .is_some_and(|i| i.get_opcode() == InstructionOpcode::Phi)
+    {
+        return Ok(false);
+    }
+    // Check that no instruction in the function is a `musttail` call, and that
+    // leading allocas in `old_entry` are strictly static (constant-size).
+    let mut static_allocas = Vec::new();
+    let mut in_leading_allocas = true;
+    for inst in old_entry.get_instructions() {
+        if inst.get_opcode() == InstructionOpcode::Alloca {
+            if in_leading_allocas {
+                let is_const_size = inst.get_operand(0).is_some_and(|op| {
+                    matches!(op, Operand::Value(BasicValueEnum::IntValue(iv)) if iv.is_constant_int())
+                });
+                if !is_const_size {
+                    return Ok(false);
+                }
+                static_allocas.push(inst);
+            }
+        } else {
+            in_leading_allocas = false;
+        }
+    }
+    for bb in function.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            if inst.get_opcode() == InstructionOpcode::Call {
+                let tail_kind = unsafe { llvm_sys::core::LLVMGetTailCallKind(inst.as_value_ref()) };
+                if tail_kind == llvm_sys::LLVMTailCallKind::LLVMTailCallKindMustTail {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    let noundef_attr = Attribute::get_named_enum_kind_id("noundef");
+    let mut noundef_ints: Vec<(u32, IntValue<'ctx>)> = Vec::new();
+    for (idx, param) in function.get_param_iter().enumerate() {
+        if let BasicValueEnum::IntValue(iv) = param {
+            let bw = iv.get_type().get_bit_width();
+            if (8..=64).contains(&bw)
+                && function
+                    .get_enum_attribute(AttributeLoc::Param(idx as u32), noundef_attr)
+                    .is_some()
+            {
+                noundef_ints.push((idx as u32, iv));
+            }
+        }
+    }
+    // Pick the first used 32/64-bit `noundef` scalar integer parameter.
+    let Some(&(param_idx, param)) = noundef_ints
+        .iter()
+        .find(|(_, iv)| matches!(iv.get_type().get_bit_width(), 32 | 64))
+    else {
+        return Ok(false);
+    };
+
+    // Collect every existing instruction operand that references `param`
+    // BEFORE emitting the implicit-flow entry blocks.
+    let param_raw = param.as_value_ref();
+    let mut param_uses: Vec<(InstructionValue<'ctx>, u32)> = Vec::new();
+    for bb in function.get_basic_block_iter() {
+        for inst in bb.get_instructions() {
+            for op_idx in 0..inst.get_num_operands() {
+                let raw_op = unsafe { llvm_sys::core::LLVMGetOperand(inst.as_value_ref(), op_idx) };
+                if raw_op == param_raw {
+                    if inst.get_opcode() == InstructionOpcode::Alloca {
+                        return Ok(false);
+                    }
+                    param_uses.push((inst, op_idx));
+                }
+            }
+        }
+    }
+    if param_uses.is_empty() {
+        return Ok(false);
+    }
+
+    let ty = param.get_type();
+    let width = ty.get_bit_width();
+    let wmask = width_mask(width);
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let i32_ty = context.i32_type();
+    let coeff_kind = context.get_kind_id(COEFF_MARKER);
+    let coeff_md = context.metadata_node(&[]);
+    let mark = |v: IntValue<'ctx>| {
+        if let Some(iv) = v.as_instruction_value() {
+            let _ = iv.set_metadata(coeff_md, coeff_kind);
+        }
+    };
+
+    let new_entry = context.prepend_basic_block(old_entry, "if.entry");
+    builder.position_at_end(new_entry);
+    // Keep all leading static allocas in the function's entry block.
+    for alloca in static_allocas {
+        unsafe {
+            llvm_sys::core::LLVMInstructionRemoveFromParent(alloca.as_value_ref());
+            llvm_sys::core::LLVMInsertIntoBuilder(builder.as_mut_ptr(), alloca.as_value_ref());
+        }
+    }
+
+    let mut dec = Decoder::new(context, coeff_kind, c"if.bar", "if.b");
+    // Derive an invocation-dynamic salt with ZERO data-flow from `param`'s
+    // low 4 bits: prefer a distinct `noundef` scalar parameter, otherwise
+    // shift `param` right by 8 bits so bits 0..7 are completely discarded.
+    let salt_raw = if let Some(&(_, other)) = noundef_ints.iter().find(|(i, _)| *i != param_idx) {
+        let ow = other.get_type().get_bit_width();
+        if ow < width {
+            let z = builder.build_int_z_extend(other, ty, "if.salt.z")?;
+            mark(z);
+            z
+        } else if ow > width {
+            let t = builder.build_int_truncate(other, ty, "if.salt.t")?;
+            mark(t);
+            t
+        } else {
+            other
+        }
+    } else {
+        let hi = builder.build_right_shift(param, ty.const_int(8, false), false, "if.salt.hi")?;
+        mark(hi);
+        hi
+    };
+    let s_mul = ty.const_int((rng.random::<u64>() | 1) & wmask, false);
+    let s_add = ty.const_int((rng.random::<u64>() | 1) & wmask, false);
+    let salt_m = builder.build_int_mul(salt_raw, s_mul, "if.salt.m")?;
+    mark(salt_m);
+    let salt_mix = builder.build_int_add(salt_m, s_add, "if.salt.a")?;
+    mark(salt_mix);
+    let salt_ty = dec.emit_barrier_at(builder, salt_mix)?;
+
+    // Build two seeded non-identity mod-4 permuted 4-way `indirectbr` crumbs
+    // reconstructing bits [0..2) and [2..4) with zero data-flow inside arms.
+    let tbl_ty = ptr_ty.array_type(4);
+    let tbl_tag: u64 = rng.random();
+    let mut prop_crumb = |shift_bits: u32| -> Result<IntValue<'ctx>> {
+        let mut odd_m = (rng.random::<u64>() | 1) & wmask;
+        if odd_m == 1 {
+            odd_m = 3 & wmask;
+        }
+        let base_salt = (rng.random::<u64>() | 1) & wmask;
+        let mut sh_r = 5u32 + (rng.random::<u32>() % (width - 7));
+        if sh_r == 16 {
+            sh_r = 17;
+        }
+        let odd2: u64 = if (rng.random::<u8>() & 1) != 0 { 3 } else { 1 };
+        let mut add2: u64 = u64::from(rng.random::<u8>() & 3);
+        if odd2 == 1 && add2 == 0 {
+            add2 = 1 + u64::from(rng.random::<u8>() % 3);
+        }
+
+        let shifted = if shift_bits == 0 {
+            param
+        } else {
+            let s = builder.build_right_shift(
+                param,
+                ty.const_int(u64::from(shift_bits), false),
+                false,
+                "if.sh",
+            )?;
+            mark(s);
+            s
+        };
+        let crumb = builder.build_and(shifted, ty.const_int(3, false), "if.c")?;
+        mark(crumb);
+        let perm_m = builder.build_int_mul(crumb, ty.const_int(odd2, false), "if.pm")?;
+        mark(perm_m);
+        let perm_a = builder.build_int_add(perm_m, ty.const_int(add2, false), "if.pa")?;
+        mark(perm_a);
+        let perm_c = builder.build_and(perm_a, ty.const_int(3, false), "if.perm")?;
+        mark(perm_c);
+        let idx32 = if width > 32 {
+            let t = builder.build_int_truncate(perm_c, i32_ty, "if.idx")?;
+            mark(t);
+            t
+        } else {
+            perm_c
+        };
+
+        let mut arms = Vec::with_capacity(4);
+        let mut arm_addrs: [Option<PointerValue<'ctx>>; 4] = [None; 4];
+        for j in 0u64..4 {
+            let arm = context.prepend_basic_block(old_entry, "if.arm");
+            let addr = unsafe { arm.get_address() }
+                .ok_or_else(|| anyhow::anyhow!("implicit-flow arm block address unavailable"))?;
+            let slot = ((j * odd2 + add2) & 3) as usize;
+            arm_addrs[slot] = Some(addr);
+            arms.push(arm);
+        }
+        let join_bb = context.prepend_basic_block(old_entry, "if.join");
+        let addrs_arr: [PointerValue<'ctx>; 4] = [
+            arm_addrs[0].unwrap(),
+            arm_addrs[1].unwrap(),
+            arm_addrs[2].unwrap(),
+            arm_addrs[3].unwrap(),
+        ];
+        let tbl_init = ptr_ty.const_array(&addrs_arr);
+        let tbl_name = format!("lyra_if_tbl.{tbl_tag:016x}.{shift_bits}");
+        let tbl_gv = module.add_global(tbl_ty, None, &tbl_name);
+        tbl_gv.set_linkage(Linkage::Private);
+        tbl_gv.set_initializer(&tbl_init);
+        tbl_gv.set_constant(true);
+        tbl_gv.set_unnamed_addr(true);
+
+        let gep = unsafe {
+            builder.build_in_bounds_gep(
+                tbl_ty,
+                tbl_gv.as_pointer_value(),
+                &[i32_ty.const_zero(), idx32],
+                "if.ap",
+            )?
+        };
+        let target = builder.build_load(ptr_ty, gep, "if.tgt")?;
+        builder.build_indirect_branch(target, &arms)?;
+
+        builder.position_at_end(join_bb);
+        let phi = builder.build_phi(ty, "if.phi")?;
+
+        let sh_r_v = ty.const_int(u64::from(sh_r), false);
+        let odd_m_v = ty.const_int(odd_m, false);
+        for (j, &arm) in arms.iter().enumerate() {
+            builder.position_at_end(arm);
+            let sr = builder.build_right_shift(salt_ty, sh_r_v, false, "if.sr")?;
+            mark(sr);
+            let xr = builder.build_xor(salt_ty, sr, "if.xr")?;
+            mark(xr);
+            let nl = builder.build_int_mul(xr, odd_m_v, "if.nl")?;
+            mark(nl);
+            let arm_const = (base_salt ^ ((j as u64) << shift_bits)) & wmask;
+            let cval = dec.emit_barrier_at(builder, ty.const_int(arm_const, false))?;
+            let arm_out = builder.build_xor(nl, cval, "if.out")?;
+            mark(arm_out);
+            phi.add_incoming(&[(&arm_out, arm)]);
+            builder.build_unconditional_branch(join_bb)?;
+        }
+
+        builder.position_at_end(join_bb);
+        let sr_j = builder.build_right_shift(salt_ty, sh_r_v, false, "if.jsr")?;
+        mark(sr_j);
+        let xr_j = builder.build_xor(salt_ty, sr_j, "if.jxr")?;
+        mark(xr_j);
+        let nl_j = builder.build_int_mul(xr_j, odd_m_v, "if.jnl")?;
+        mark(nl_j);
+        let unm_base = dec.emit_barrier_at(builder, ty.const_int(base_salt, false))?;
+        let unm_raw = builder.build_xor(nl_j, unm_base, "if.unm")?;
+        mark(unm_raw);
+        let unm = dec.emit_barrier_at(builder, unm_raw)?;
+        let crumb_val =
+            builder.build_xor(phi.as_basic_value().into_int_value(), unm, "if.crumb")?;
+        mark(crumb_val);
+        Ok(crumb_val)
+    };
+
+    let lo_c = prop_crumb(0)?;
+    let hi_c = prop_crumb(2)?;
+    let imp_nib = builder.build_or(lo_c, hi_c, "if.nib")?;
+    mark(imp_nib);
+    let hi_bits = builder.build_and(param, ty.const_int((!0xFu64) & wmask, false), "if.hi")?;
+    mark(hi_bits);
+    let reconstructed = builder.build_or(hi_bits, imp_nib, "if.arg")?;
+    mark(reconstructed);
+    builder.build_unconditional_branch(old_entry)?;
+    builder.clear_insertion_position();
+
+    let rec_raw = reconstructed.as_value_ref();
+    for (inst, op_idx) in param_uses {
+        unsafe {
+            llvm_sys::core::LLVMSetOperand(inst.as_value_ref(), op_idx, rec_raw);
+        }
+    }
+    Ok(true)
 }
 
 fn integer_operands(inst: InstructionValue<'_>) -> Result<(IntValue<'_>, IntValue<'_>)> {
@@ -2382,6 +2705,139 @@ entry:
                 let c = b ^ 0x85eb_ca77;
                 assert_eq!(unsafe { f32_fn.call(x) }, c, "seed={seed}");
             }
+        }
+    }
+
+    #[test]
+    fn target_b_cold_non_vm_implicit_flow_arg_propagation_executes_and_cross_lowers() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i64 @cold_policy_if(i64 noundef %a, i64 noundef %b) {
+            entry:
+              %slot = alloca i64, align 8
+              %x = xor i64 %a, -7046029254386353131
+              store i64 %x, ptr %slot, align 8
+              %lv = load i64, ptr %slot, align 8
+              %y = add i64 %lv, %b
+              %c = icmp ugt i64 %y, 100
+              br i1 %c, label %hi, label %lo
+            hi:
+              %r1 = mul i64 %y, 6364136223846793005
+              br label %done
+            lo:
+              %r2 = xor i64 %y, 2685821657736338717
+              br label %done
+            done:
+              %res = phi i64 [ %r1, %hi ], [ %r2, %lo ]
+              ret i64 %res
+            }
+
+            define i32 @pure_mem_none_skipped(i32 noundef %x) memory(none) {
+            entry:
+              %a = add i32 %x, 1942070601
+              ret i32 %a
+            }
+        "#;
+        let context = Context::create();
+        let plain = parse(&context, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let fp = unsafe {
+            plain_ee
+                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("cold_policy_if")
+                .unwrap()
+        };
+
+        for seed in [0u64, 42] {
+            let mut obf = parse(&context, ir);
+            util::set_native_test_target(&obf);
+            let stats =
+                transform(&context, &mut obf, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(
+                stats.implicit_flow_args, 1,
+                "only cold_policy_if (not memory(none) pure_mem_none_skipped) should get implicit-flow propagation"
+            );
+            let cold_ir = obf
+                .get_function("cold_policy_if")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                cold_ir.contains("indirectbr")
+                    && cold_ir.contains("if.perm")
+                    && cold_ir.contains("if.nib")
+                    && cold_ir.contains("if.phi"),
+                "expected permuted 4-way implicit-flow crumb dispatch in cold_policy_if:\n{cold_ir}"
+            );
+            let pure_ir = obf
+                .get_function("pure_mem_none_skipped")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                !pure_ir.contains("indirectbr"),
+                "memory(none) function must not get .rodata indirectbr table:\n{pure_ir}"
+            );
+            // Verify opaque_symbols scrubs all lyra_if_tbl.* globals and if.* blocks.
+            {
+                let mut clean = obf.clone();
+                super::super::opaque_symbols::apply(&context, &mut clean).unwrap();
+                clean.verify().unwrap();
+                let clean_ir = clean.print_to_string().to_string();
+                assert!(!clean_ir.contains("lyra_if_tbl"));
+            }
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe {
+                obf_ee
+                    .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("cold_policy_if")
+                    .unwrap()
+            };
+            // Sweep all 16 low-nibble values to verify every permuted crumb arm.
+            for nib in 0u64..16 {
+                let a = 0x1234_5678_9abc_de00u64 | nib;
+                let b = 0xfedc_ba98_7654_3210u64.wrapping_add(nib.wrapping_mul(17));
+                assert_eq!(
+                    unsafe { fo.call(a, b) },
+                    unsafe { fp.call(a, b) },
+                    "implicit-flow parity mismatch seed={seed} nib={nib}"
+                );
+            }
+        }
+
+        // Cross-target lowering across all 5 CI triples.
+        util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&context, ir);
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let stats = transform(&context, &mut m, &mut StdRng::seed_from_u64(77), None).unwrap();
+            assert_eq!(stats.implicit_flow_args, 1, "triple={triple_str}");
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
         }
     }
 }
