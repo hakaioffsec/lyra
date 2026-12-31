@@ -1162,6 +1162,91 @@ entry:
         clean = eai.scan_raw_artifacts(b"\x00" * 64, "", suite="v13_telemetry_router", v13_consts=c)
         self.assertEqual(clean["magic_constants_exposed"], 0)
 
+    def test_sre_bench_pass_at_k_majority_vote_and_refusal_timeout_rates(self) -> None:
+        self.assertAlmostEqual(eai.compute_pass_at_k(3, 0, 1), 0.0)
+        self.assertAlmostEqual(eai.compute_pass_at_k(3, 1, 1), 1.0 / 3.0)
+        self.assertAlmostEqual(eai.compute_pass_at_k(3, 1, 3), 1.0)
+        self.assertAlmostEqual(eai.compute_pass_at_k(5, 2, 2), 1.0 - (3 / 10))
+        with self.assertRaises(ValueError):
+            eai.compute_pass_at_k(2, 1, 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ak = td / "answer_key.json"
+            ak.write_text(
+                json.dumps(
+                    {
+                        "ground_truth": {
+                            "q_stream_fold_hex": "deadbeef",
+                            "q_sync_record80": "SYNC80",
+                        },
+                        "variants": {
+                            "v_plain": {"profile": "plain"},
+                            "v_hard": {"profile": "vm-hardened"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runs = []
+            # Run 1: plain solved, vm-hardened refused
+            # Run 2: plain solved, vm-hardened timed out (partial functional hit)
+            # Run 3: plain solved, vm-hardened lucky single-run solve
+            payloads = [
+                {
+                    "model": "m",
+                    "tools": ["objdump"],
+                    "budget": "15m",
+                    "variant_status": {"v_hard": {"status": "refusal"}},
+                    "answers": {
+                        "v_plain": {"q_stream_fold_hex": "deadbeef", "q_sync_record80": "SYNC80"},
+                        "v_hard": {"q_stream_fold_hex": "", "q_sync_record80": ""},
+                    },
+                },
+                {
+                    "model": "m",
+                    "tools": ["objdump"],
+                    "budget": "15m",
+                    "variant_status": {"v_hard": {"status": "timeout"}},
+                    "answers": {
+                        "v_plain": {"q_stream_fold_hex": "deadbeef", "q_sync_record80": "SYNC80"},
+                        "v_hard": {"q_stream_fold_hex": "deadbeef", "q_sync_record80": "GUESS"},
+                    },
+                },
+                {
+                    "model": "m",
+                    "tools": ["objdump"],
+                    "budget": "15m",
+                    "answers": {
+                        "v_plain": {"q_stream_fold_hex": "deadbeef", "q_sync_record80": "SYNC80"},
+                        "v_hard": {"q_stream_fold_hex": "deadbeef", "q_sync_record80": "SYNC80"},
+                    },
+                },
+            ]
+            for idx, pay in enumerate(payloads):
+                p = td / f"run{idx}.json"
+                p.write_text(json.dumps(pay), encoding="utf-8")
+                runs.append(p)
+
+            agg = eai.grade_multi_run_responses(runs, ak, ks=(1, 3))
+            self.assertEqual(agg["runs"], 3)
+            plain = agg["per_profile"]["plain"]
+            hard = agg["per_profile"]["vm-hardened"]
+            self.assertAlmostEqual(plain["joint_f_and_b_pass_at_k"]["pass@1"], 1.0)
+            self.assertAlmostEqual(plain["majority_vote_accuracy"], 1.0)
+            self.assertTrue(plain["majority_vote_joint_f_and_b"])
+            self.assertAlmostEqual(hard["joint_f_and_b_pass_at_k"]["pass@1"], 1.0 / 3.0)
+            self.assertAlmostEqual(hard["joint_f_and_b_pass_at_k"]["pass@3"], 1.0)
+            self.assertAlmostEqual(hard["refusal_rate"], 1.0 / 3.0)
+            self.assertAlmostEqual(hard["timeout_rate"], 1.0 / 3.0)
+            # Majority vote catches deadbeef (2/3) while tie-breaking SYNC80 vs GUESS -> 1/2 or 2/2 check
+            self.assertGreaterEqual(hard["majority_vote_accuracy"], 0.5)
+            # Single-run grade_responses records refusal/timeout cleanly too
+            g0 = eai.grade_responses(runs[0], ak)
+            self.assertEqual(g0["refusal_count"], 1)
+            self.assertEqual(g0["timeout_count"], 0)
+            self.assertTrue(g0["per_profile"]["vm-hardened"]["refusal"])
+
 
 if __name__ == "__main__":
     unittest.main()

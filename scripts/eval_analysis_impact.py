@@ -19,8 +19,10 @@ Scientific limit:
 """
 
 import argparse
+import collections
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -4108,6 +4110,37 @@ def export_blinded_tasks(report: dict, out_dir: Path, seed: int,
     }
 
 
+def compute_pass_at_k(n: int, c: int, k: int) -> float:
+    """Exact unbiased SRE-Bench / Codex pass@k estimator: 1 - C(n - c, k) / C(n, k)."""
+    if n <= 0 or k <= 0 or c <= 0:
+        return 0.0
+    if k > n:
+        raise ValueError(f"pass@k requires 1 <= k <= n (got k={k}, n={n})")
+    if n - c < k:
+        return 1.0
+    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
+
+
+def _extract_variant_status(
+    submitted: object, variant_status: object, vid: str
+) -> tuple[bool, bool]:
+    """Return (is_refusal, is_timeout) from optional variant/response status metadata."""
+    refusal = False
+    timeout = False
+    sources = []
+    if isinstance(variant_status, dict) and isinstance(variant_status.get(vid), dict):
+        sources.append(variant_status[vid])
+    if isinstance(submitted, dict):
+        sources.append(submitted)
+    for src in sources:
+        status = str(src.get("status", src.get("_status", ""))).strip().lower()
+        if status == "refusal" or bool(src.get("refusal", src.get("_refusal", False))):
+            refusal = True
+        if status == "timeout" or bool(src.get("timeout", src.get("_timeout", False))):
+            timeout = True
+    return refusal, timeout
+
+
 def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
     """Grade recorded analyst/LLM responses against a private blinded answer key."""
     responses = json.loads(responses_path.read_text(encoding="utf-8"))
@@ -4121,6 +4154,7 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
     dim_map = key.get("question_dimensions") or {
         qid: classify_question_dimension(qid) for qid in truth
     }
+    variant_status = responses.get("variant_status")
     per_profile = {}
     total_correct = 0
     total_questions = 0
@@ -4129,10 +4163,17 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
     tot_b_ok = 0
     tot_b_n = 0
     joint_hits = 0
+    refusal_count = 0
+    timeout_count = 0
     for vid, submitted in responses["answers"].items():
         if vid not in key["variants"]:
             raise ValueError(f"Unknown variant_id in responses: {vid}")
         meta = key["variants"][vid]
+        is_refusal, is_timeout = _extract_variant_status(submitted, variant_status, vid)
+        if is_refusal:
+            refusal_count += 1
+        if is_timeout:
+            timeout_count += 1
         correct = 0
         f_ok = 0
         f_n = 0
@@ -4175,6 +4216,8 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
             "structural_total": b_n,
             "structural_accuracy": (b_ok / b_n) if b_n else None,
             "joint_f_and_b": joint_ok,
+            "refusal": is_refusal,
+            "timeout": is_timeout,
             "runtime_ratio_vs_no_pass": meta.get("runtime_ratio_vs_no_pass"),
             "text_ratio_vs_no_pass": meta.get("text_ratio_vs_no_pass"),
             "questions": details,
@@ -4190,9 +4233,162 @@ def grade_responses(responses_path: Path, answer_key_path: Path) -> dict:
         "functional_accuracy": (tot_f_ok / tot_f_n) if tot_f_n else None,
         "structural_accuracy": (tot_b_ok / tot_b_n) if tot_b_n else None,
         "joint_f_and_b_rate": (joint_hits / n_profs) if n_profs else 0.0,
+        "refusal_count": refusal_count,
+        "timeout_count": timeout_count,
+        "refusal_rate": (refusal_count / n_profs) if n_profs else 0.0,
+        "timeout_rate": (timeout_count / n_profs) if n_profs else 0.0,
         "total_correct": total_correct,
         "total_questions": total_questions,
         "per_profile": per_profile,
+        "limitations": LIMITATIONS,
+    }
+
+
+def grade_multi_run_responses(
+    response_paths: list[Path],
+    answer_key_path: Path,
+    ks: tuple[int, ...] = (1, 3),
+) -> dict:
+    """Aggregate multi-run analyst/LLM responses with SRE-Bench pass@k, majority-vote consistency, and refusal/timeout rates."""
+    if not response_paths:
+        raise ValueError("grade_multi_run_responses requires at least one responses file")
+    key = json.loads(answer_key_path.read_text(encoding="utf-8"))
+    truth = key["ground_truth"]
+    dim_map = key.get("question_dimensions") or {
+        qid: classify_question_dimension(qid) for qid in truth
+    }
+    graded_runs = [grade_responses(p, answer_key_path) for p in response_paths]
+    raw_runs = [json.loads(p.read_text(encoding="utf-8")) for p in response_paths]
+    n_runs = len(graded_runs)
+    valid_ks = tuple(sorted({k for k in ks if 1 <= k <= n_runs} | {1}))
+
+    profiles: list[str] = []
+    for run in graded_runs:
+        for prof in run["per_profile"]:
+            if prof not in profiles:
+                profiles.append(prof)
+
+    per_profile_agg: dict[str, dict] = {}
+    for prof in profiles:
+        entries = [r["per_profile"][prof] for r in graded_runs if prof in r["per_profile"]]
+        n = len(entries)
+        vid = entries[0]["variant_id"]
+        joint_c = sum(1 for e in entries if e["joint_f_and_b"])
+        func_c = sum(
+            1
+            for e in entries
+            if e["functional_accuracy"] is not None and e["functional_accuracy"] >= 1.0
+        )
+        struct_c = sum(
+            1
+            for e in entries
+            if e["structural_accuracy"] is not None and e["structural_accuracy"] >= 1.0
+        )
+        refusals = sum(1 for e in entries if e["refusal"])
+        timeouts = sum(1 for e in entries if e["timeout"])
+        accs = [e["accuracy"] for e in entries]
+
+        # Per-question pass@k and plurality/majority vote across runs
+        q_pass_at_k: dict[int, list[float]] = {k: [] for k in valid_ks if k <= n}
+        maj_correct = 0
+        maj_f_ok = 0
+        maj_f_n = 0
+        maj_b_ok = 0
+        maj_b_n = 0
+        for qid, expected_val in truth.items():
+            q_c = sum(1 for e in entries if e["questions"][qid]["correct"])
+            for k in q_pass_at_k:
+                q_pass_at_k[k].append(compute_pass_at_k(n, q_c, k))
+            votes = collections.Counter(
+                str(raw["answers"].get(vid, {}).get(qid, "")).strip()
+                for raw in raw_runs
+                if vid in raw["answers"]
+            )
+            non_empty_votes = [(cnt, ans) for ans, cnt in votes.items() if ans]
+            maj_ans = (
+                sorted(non_empty_votes, key=lambda item: (-item[0], item[1]))[0][1]
+                if non_empty_votes
+                else ""
+            )
+            ok = maj_ans == expected_val
+            dim = dim_map.get(qid, classify_question_dimension(qid))
+            if ok:
+                maj_correct += 1
+            if dim == "F":
+                maj_f_n += 1
+                if ok:
+                    maj_f_ok += 1
+            else:
+                maj_b_n += 1
+                if ok:
+                    maj_b_ok += 1
+        maj_joint = (
+            (maj_f_n == 0 or maj_f_ok == maj_f_n)
+            and (maj_b_n == 0 or maj_b_ok == maj_b_n)
+            and len(truth) > 0
+        )
+        per_profile_agg[prof] = {
+            "variant_id": vid,
+            "runs": n,
+            "mean_accuracy": sum(accs) / n if n else 0.0,
+            "min_accuracy": min(accs) if accs else 0.0,
+            "max_accuracy": max(accs) if accs else 0.0,
+            "joint_f_and_b_solves": joint_c,
+            "joint_f_and_b_pass_at_k": {
+                f"pass@{k}": compute_pass_at_k(n, joint_c, k)
+                for k in valid_ks
+                if k <= n
+            },
+            "functional_pass_at_k": {
+                f"pass@{k}": compute_pass_at_k(n, func_c, k)
+                for k in valid_ks
+                if k <= n
+            },
+            "structural_pass_at_k": {
+                f"pass@{k}": compute_pass_at_k(n, struct_c, k)
+                for k in valid_ks
+                if k <= n
+            },
+            "question_mean_pass_at_k": {
+                f"pass@{k}": (sum(vals) / len(vals) if vals else 0.0)
+                for k, vals in q_pass_at_k.items()
+            },
+            "majority_vote_accuracy": (maj_correct / len(truth)) if truth else 0.0,
+            "majority_vote_joint_f_and_b": maj_joint,
+            "refusal_count": refusals,
+            "timeout_count": timeouts,
+            "refusal_rate": (refusals / n) if n else 0.0,
+            "timeout_rate": (timeouts / n) if n else 0.0,
+        }
+
+    overall_pass_at_k = {}
+    for k in valid_ks:
+        vals = [
+            p["joint_f_and_b_pass_at_k"][f"pass@{k}"]
+            for p in per_profile_agg.values()
+            if f"pass@{k}" in p["joint_f_and_b_pass_at_k"]
+        ]
+        if vals:
+            overall_pass_at_k[f"pass@{k}"] = sum(vals) / len(vals)
+
+    total_var_runs = sum(p["runs"] for p in per_profile_agg.values())
+    total_refusals = sum(p["refusal_count"] for p in per_profile_agg.values())
+    total_timeouts = sum(p["timeout_count"] for p in per_profile_agg.values())
+    return {
+        "runs": n_runs,
+        "provenance": [r["provenance"] for r in graded_runs],
+        "overall_mean_accuracy": sum(r["overall_accuracy"] for r in graded_runs) / n_runs,
+        "overall_joint_f_and_b_pass_at_k": overall_pass_at_k,
+        "overall_majority_vote_accuracy": (
+            sum(p["majority_vote_accuracy"] for p in per_profile_agg.values())
+            / len(per_profile_agg)
+            if per_profile_agg
+            else 0.0
+        ),
+        "overall_refusal_rate": (total_refusals / total_var_runs) if total_var_runs else 0.0,
+        "overall_timeout_rate": (total_timeouts / total_var_runs) if total_var_runs else 0.0,
+        "per_profile": per_profile_agg,
+        "per_run": graded_runs,
         "limitations": LIMITATIONS,
     }
 
@@ -4825,8 +5021,8 @@ def main():
                         help="With --export-tasks --export-shared-lib, run headless Ghidra DecompInterface on each blinded shared library and include variant-XX.decompiled.c")
     parser.add_argument("--ghidra-headless", type=str,
                         help="Explicit path to Ghidra analyzeHeadless (defaults to GHIDRA_HEADLESS, PATH, or Homebrew Cellar)")
-    parser.add_argument("--grade-responses", type=Path,
-                        help="Grade a recorded analyst/LLM responses JSON file")
+    parser.add_argument("--grade-responses", type=Path, nargs="+",
+                        help="Grade one recorded analyst/LLM responses JSON file (or multiple files for SRE-Bench pass@k and majority-vote consistency aggregation)")
     parser.add_argument("--answer-key", type=Path,
                         help="Private answer key JSON produced by --export-tasks")
     args = parser.parse_args()
@@ -4834,7 +5030,10 @@ def main():
     if args.grade_responses:
         if not args.answer_key:
             parser.error("--grade-responses requires --answer-key")
-        graded = grade_responses(args.grade_responses, args.answer_key)
+        if len(args.grade_responses) == 1:
+            graded = grade_responses(args.grade_responses[0], args.answer_key)
+        else:
+            graded = grade_multi_run_responses(args.grade_responses, args.answer_key)
         print(json.dumps(graded, indent=2))
         return 0
 

@@ -190,6 +190,81 @@ entry:
         verify_pts = [((0x12345678,), 9)] + [((i * 0x9E3779B9,), 0) for i in range(1, 9)]
         self.assertIsNone(self.etd.simba_4pt_linear_probe(fn, 1, 64, verify_points=verify_pts))
 
+    def test_secret_scan_ignores_ssa_register_names_and_detects_mixed_width_subdags(self):
+        # `%v1250` must NEVER trigger a false-positive hit for secret 1250,
+        # while an actual immediate `1250` MUST still be caught.
+        ir_clean = """
+define i64 @vtil_lifted(i64 %arg0, i64 %arg1) {
+entry:
+  %v1249 = xor i64 %arg0, %arg1
+  %v1250 = trunc i64 %v1249 to i32
+  %v1251 = add i32 %v1250, 7
+  %v1252 = zext i32 %v1251 to i64
+  %v1253 = xor i64 %v1252, %arg1
+  ret i64 %v1253
+}
+"""
+        a0, a1 = 0x1122334455667788, 0x0102030405060708
+        exp = ((((a0 ^ a1) + 7) & 0xFFFF_FFFF) ^ a1) & self.etd.MASK64
+        res = self.etd.parse_opt_ir_metrics_and_z3(
+            ir_clean,
+            [a0, a1],
+            exp,
+            [1250],
+            solve_timeout_ms=2000,
+            alt_eval_pairs=[([a0 + 1, a1], ((((a0 + 1) ^ a1) + 7) & 0xFFFF_FFFF) ^ a1)],
+        )
+        self.assertTrue(res["opt_semantic_parity"])
+        self.assertEqual(res["exposed_secret_count"], 0)
+        self.assertGreaterEqual(res["mixed_width_subdag_roots"], 3)
+        self.assertGreaterEqual(res["mixed_width_cast_chains"], 3)
+        self.assertTrue(res["lifted_generalizes_to_alt_inputs"])
+        self.assertEqual(res["tracelift_generalization_rate"], 1.0)
+
+        # Now provide an alt pair that diverges (modeling implicit-flow control break)
+        res_brk = self.etd.parse_opt_ir_metrics_and_z3(
+            ir_clean,
+            [a0, a1],
+            exp,
+            [1250],
+            solve_timeout_ms=2000,
+            alt_eval_pairs=[
+                ([a0 + 1, a1], ((((a0 + 1) ^ a1) + 7) & 0xFFFF_FFFF) ^ a1),
+                ([a0 + 2, a1], 0xDEADBEEF),
+            ],
+        )
+        self.assertFalse(res_brk["lifted_generalizes_to_alt_inputs"])
+        self.assertEqual(res_brk["tracelift_generalization_rate"], 0.5)
+
+    def test_vmpredator_and_tracelift_summary_metrics(self):
+        collapsed = self.etd.summarize_vmpredator_and_tracelift(
+            unique_br_sites=1,
+            br_total=200,
+            top_br_share_pct=100.0,
+            unique_handlers_traced=12,
+            handlers_gt_depth6=0,
+            value_only_frontier_blind=False,
+            lifted_generalizes=True,
+            tracelift_generalization_rate=1.0,
+        )
+        self.assertTrue(collapsed["pushan_static_dispatch_collapsed"])
+        self.assertFalse(collapsed["tracelift_causal_slice_break"])
+        self.assertEqual(collapsed["vmpredator_deep_handler_pct"], 0.0)
+
+        hardened = self.etd.summarize_vmpredator_and_tracelift(
+            unique_br_sites=48,
+            br_total=120,
+            top_br_share_pct=9.5,
+            unique_handlers_traced=40,
+            handlers_gt_depth6=32,
+            value_only_frontier_blind=True,
+            lifted_generalizes=False,
+            tracelift_generalization_rate=0.0,
+        )
+        self.assertFalse(hardened["pushan_static_dispatch_collapsed"])
+        self.assertTrue(hardened["tracelift_causal_slice_break"])
+        self.assertEqual(hardened["vmpredator_deep_handler_pct"], 80.0)
+
 
 if __name__ == "__main__":
     unittest.main()
