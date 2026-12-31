@@ -65,7 +65,8 @@ def digest(path):
 
 def _provider_digest(path):
     # Homebrew writes install-time epoch/CLI metadata into INSTALL_RECEIPT.json
-    # even when pouring the exact same pinned bottle; hash all stable fields.
+    # and sbom.spdx.json even when pouring the exact same pinned bottle; hash
+    # all stable content fields so private-SDK caches hit across clean runners.
     if path.name == "INSTALL_RECEIPT.json":
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -73,6 +74,22 @@ def _provider_digest(path):
             return digest(path)
         if isinstance(data, dict):
             normalized = {k: v for k, v in data.items() if k not in ("time", "homebrew_version")}
+            encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(encoded).hexdigest()
+    elif path.name == "sbom.spdx.json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return digest(path)
+        if isinstance(data, dict):
+            normalized = dict(data)
+            info = normalized.get("creationInfo")
+            if isinstance(info, dict):
+                stripped = {k: v for k, v in info.items() if k not in ("created", "creators")}
+                if stripped:
+                    normalized["creationInfo"] = stripped
+                else:
+                    normalized.pop("creationInfo", None)
             encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
             return hashlib.sha256(encoded).hexdigest()
     return digest(path)

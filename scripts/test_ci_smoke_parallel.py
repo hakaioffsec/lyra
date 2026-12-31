@@ -135,6 +135,98 @@ class CiSmokeParallelTests(unittest.TestCase):
             self.assertEqual(build_llvm._provider_digest(r1), build_llvm._provider_digest(r2))
             self.assertNotEqual(build_llvm._provider_digest(r1), build_llvm._provider_digest(r3))
 
+    def test_provider_digest_normalizes_homebrew_sbom_spdx_creation_info(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            s1 = root / "a" / "sbom.spdx.json"
+            s2 = root / "b" / "sbom.spdx.json"
+            s3 = root / "c" / "sbom.spdx.json"
+            for p in (s1, s2, s3):
+                p.parent.mkdir()
+            base = {
+                "SPDXID": "SPDXRef-DOCUMENT",
+                "spdxVersion": "SPDX-2.3",
+                "name": "SBOM-SPDX-llvm-23.1.6",
+                "packages": [{"name": "llvm", "versionInfo": "23.1.6"}],
+            }
+            s1.write_text(
+                json.dumps({**base, "creationInfo": {"created": "2026-12-01T00:00:00Z", "creators": ["Tool: brew@1"]}}),
+                encoding="utf-8",
+            )
+            s2.write_text(
+                json.dumps({**base, "creationInfo": {"created": "2026-12-31T23:59:59Z", "creators": ["Tool: brew@2"]}}),
+                encoding="utf-8",
+            )
+            s3.write_text(
+                json.dumps({
+                    **base,
+                    "packages": [{"name": "llvm", "versionInfo": "23.1.7"}],
+                    "creationInfo": {"created": "2026-12-01T00:00:00Z", "creators": ["Tool: brew@1"]},
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(build_llvm._provider_digest(s1), build_llvm._provider_digest(s2))
+            self.assertNotEqual(build_llvm._provider_digest(s1), build_llvm._provider_digest(s3))
+
+    def test_clang_smoke_nonpositive_jobs_rejected_without_creating_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "out-clang-0"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/clang_smoke.py"),
+                    "--jobs", "0",
+                    "--output", str(output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--jobs must be positive", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_clang_smoke_parallel_run_suite_preserves_order_and_shares_reference(self):
+        import clang_smoke
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "out-clang-par"
+            output.mkdir()
+            runner = ci_smoke.Runner(output, output, output / "lyra", jobs=4)
+            seen_refs = []
+
+            def fake_preflight(self, directory):
+                self.sdk = "/fake/sdk"
+
+            def fake_project(self, directory, flags, seed, *, launcher=True, incremental=False):
+                if not launcher:
+                    self.reference = b"clang native: 1 revision=7\n"
+                else:
+                    time.sleep(0.01 if seed == 0 else 0.0)
+                    seen_refs.append((self.reference, self.sdk, getattr(self.runner, "_is_child", False)))
+
+            with (
+                mock.patch.object(clang_smoke.ClangSuite, "preflight", fake_preflight),
+                mock.patch.object(clang_smoke.ClangSuite, "project", fake_project),
+                mock.patch.object(clang_smoke.ClangSuite, "manual", lambda self, d: None),
+                mock.patch.object(clang_smoke.ClangSuite, "constructor_modes", lambda self, d: None),
+                mock.patch.object(clang_smoke.ClangSuite, "imports", lambda self, d: None),
+                mock.patch.object(clang_smoke.ClangSuite, "compile_commands", lambda self, d: None),
+                mock.patch.object(clang_smoke.ClangSuite, "shim_and_compile_link", lambda self, d: None),
+            ):
+                clang_smoke.run_suite(runner, full=False)
+
+            names = [r["name"] for r in runner.report["results"]]
+            self.assertEqual(names[0], "clang/preflight")
+            self.assertEqual(names[1], "clang/plain")
+            self.assertEqual(names[2], "clang/no-pass")
+            self.assertEqual(names[-1], "clang/shim-and-compile-link")
+            self.assertTrue(all(r["status"] == "passed" for r in runner.report["results"]))
+            self.assertTrue(seen_refs)
+            self.assertTrue(all(ref == b"clang native: 1 revision=7\n" and sdk == "/fake/sdk" and is_c
+                                for ref, sdk, is_c in seen_refs))
+
 
 if __name__ == "__main__":
     unittest.main()
