@@ -3442,13 +3442,662 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
       SmallVector<Instruction *, 32> StartDeadInsts;
       SmallVector<Instruction *, 16> LastDeadInsts;
     };
+    struct MemEqLoopSite {
+      bool IsEarlyExit = false;
+      BasicBlock *HeaderBB = nullptr;
+      BasicBlock *LatchBB = nullptr;
+      BasicBlock *ExitBB = nullptr;
+      BasicBlock *MissBB = nullptr;
+      BasicBlock *HitBB = nullptr;
+      Value *VarBase = nullptr;
+      uint64_t VarByteOff = 0;
+      GlobalVariable *ConstGV = nullptr;
+      SmallVector<ICmpInst *, 4> ExitCmps;
+      SmallVector<PHINode *, 4> LcssaPhis;
+      SmallVector<uint8_t, 64> Bytes;
+    };
     SmallVector<MemEqSite, kMaxSitesPerFunc> Sites;
     SmallVector<OrTreeSite, kMaxSitesPerFunc> MultiWordOrSites;
     SmallVector<ConstByteTreeSite, kMaxSitesPerFunc> ConstByteTreeSites;
     SmallVector<ShortCircuitChainSite, kMaxSitesPerFunc> ShortCircuitSites;
+    SmallVector<MemEqLoopSite, kMaxSitesPerFunc> LoopSites;
     SmallPtrSet<Instruction *, 32> ClaimedTreeInsts;
     SmallPtrSet<BasicBlock *, 32> ClaimedChainBBs;
     unsigned PlannedFuncSites = 0;
+
+    auto sameBasePtr = [](Value *A, Value *B) -> bool {
+      if (A == B)
+        return true;
+      auto *SA = dyn_cast<SelectInst>(A);
+      auto *SB = dyn_cast<SelectInst>(B);
+      return SA && SB && SA->getCondition() == SB->getCondition() &&
+             SA->getTrueValue() == SB->getTrueValue() &&
+             SA->getFalseValue() == SB->getFalseValue();
+    };
+
+    // Strict memory-safety proof shared between short-circuit char chains and
+    // early-exit bounded comparison loops: Base0[0..TotalBytes) must be
+    // provably dereferenceable before EntryBB begins executing.
+    auto proveBufferDereferenceable =
+        [&](BasicBlock *EntryBB, BasicBlock *GuardPredBB, Value *Base0,
+            LoadInst *Load0, uint64_t ExpectedIdx, unsigned ElemBytes,
+            uint64_t TotalBytes) -> bool {
+      if (isSafeToLoadUnconditionally(Base0, Align(1), APInt(64, TotalBytes),
+                                      DL, Load0, nullptr, &DT))
+        return true;
+      // Walk through a trivial unconditional preheader forwarding block if any.
+      BasicBlock *CheckEntry = EntryBB;
+      BasicBlock *PredBB = GuardPredBB;
+      if (PredBB && isa<UncondBrInst>(PredBB->getTerminator()) &&
+          PredBB->getSinglePredecessor()) {
+        CheckEntry = PredBB;
+        PredBB = PredBB->getSinglePredecessor();
+      }
+      if (!PredBB)
+        return false;
+      auto *PBr = dyn_cast<CondBrInst>(PredBB->getTerminator());
+      if (!PBr)
+        return false;
+      bool WantPredTrue = (PBr->getSuccessor(0) == CheckEntry);
+      if (!WantPredTrue && PBr->getSuccessor(1) != CheckEntry)
+        return false;
+      auto *PCmp = dyn_cast<ICmpInst>(PBr->getCondition());
+      if (!PCmp)
+        return false;
+      ICmpInst::Predicate PP = PCmp->getPredicate();
+      bool MatchesEq = (WantPredTrue && PP == ICmpInst::ICMP_EQ) ||
+                       (!WantPredTrue && PP == ICmpInst::ICMP_NE);
+      if (!MatchesEq)
+        return false;
+      auto *PC0 = dyn_cast<ConstantInt>(PCmp->getOperand(0));
+      auto *PC1 = dyn_cast<ConstantInt>(PCmp->getOperand(1));
+      if ((PC0 != nullptr) == (PC1 != nullptr))
+        return false;
+      ConstantInt *LenK = PC0 ? PC0 : PC1;
+      Value *LenV = PC0 ? PCmp->getOperand(1) : PCmp->getOperand(0);
+      if (LenK->getZExtValue() != ExpectedIdx)
+        return false;
+      // Case A: strlen/wcslen(Base0) == ExpectedIdx.
+      if (auto *LenCall = dyn_cast<CallInst>(LenV)) {
+        if (Function *LF = LenCall->getCalledFunction()) {
+          StringRef LN = LF->getName();
+          if (((ElemBytes == 1 && LN == "strlen") ||
+               (ElemBytes == WcharBytes && LN == "wcslen")) &&
+              LenCall->arg_size() == 1 &&
+              sameBasePtr(LenCall->getArgOperand(0), Base0))
+            return true;
+        }
+      }
+      // Case B: std::basic_string SSO `select(_, load(Obj), Obj)` where Obj is
+      // an AllocaInst and LenV is loaded from Obj.
+      if (auto *LenLoad = dyn_cast<LoadInst>(LenV)) {
+        Value *LenObj = nullptr;
+        uint64_t LenOff = 0;
+        if (extractConstPtrOffset(LenLoad->getPointerOperand(), DL, LenObj,
+                                  LenOff)) {
+          if (auto *ObjAlloca = dyn_cast<AllocaInst>(LenObj)) {
+            if (auto *Sel = dyn_cast<SelectInst>(Base0)) {
+              Value *TV = Sel->getTrueValue();
+              Value *FV = Sel->getFalseValue();
+              auto isObjOrPtrFromObj = [&](Value *P) -> bool {
+                Value *PB = nullptr;
+                uint64_t PO = 0;
+                if (extractConstPtrOffset(P, DL, PB, PO) && PB == ObjAlloca)
+                  return true;
+                if (auto *PL = dyn_cast<LoadInst>(P)) {
+                  if (extractConstPtrOffset(PL->getPointerOperand(), DL, PB,
+                                            PO) &&
+                      PB == ObjAlloca)
+                    return true;
+                }
+                return false;
+              };
+              if (isObjOrPtrFromObj(TV) && isObjOrPtrFromObj(FV))
+                return true;
+            } else if (Base0 == ObjAlloca) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    // Helper: detect bounded constant-trip-count scalar i8/i16/i32 comparison
+    // loops against constant global arrays:
+    //   Idiom A: constant-time `diff |= (zext? var[i]) ^ CONST_GV[i]` (1-BB loop)
+    //   Idiom B: early-exit `if ((zext? var[i]) != CONST_GV[i]) break` (2-BB loop)
+    auto tryMatchConstMemEqLoop = [&](Loop *L, MemEqLoopSite &Out) -> bool {
+      if (!L || !L->isInnermost() || L->getParentLoop() != nullptr)
+        return false;
+      unsigned NumBBs = L->getBlocks().size();
+      if (NumBBs != 1 && NumBBs != 2)
+        return false;
+      BasicBlock *HeaderBB = L->getHeader();
+      BasicBlock *PreheaderBB = L->getLoopPredecessor();
+      BasicBlock *LatchBB = L->getLoopLatch();
+      if (!HeaderBB || !PreheaderBB || !LatchBB || !HeaderBB->hasNPredecessors(2))
+        return false;
+      if (ClaimedChainBBs.contains(HeaderBB) ||
+          (LatchBB != HeaderBB && ClaimedChainBBs.contains(LatchBB)))
+        return false;
+      if (HasWinEH && (!WinEntryBlocks.contains(HeaderBB) ||
+                       !WinEntryBlocks.contains(LatchBB)))
+        return false;
+
+      // Reject any loop containing side effects, calls, volatile ops, or EH.
+      for (BasicBlock *LBB : L->blocks()) {
+        if (LBB->isEHPad() || LBB->isLandingPad())
+          return false;
+        for (Instruction &Inst : *LBB) {
+          if (Inst.mayWriteToMemory() || Inst.mayThrow() ||
+              isa<CallBase>(&Inst))
+            return false;
+          if (auto *LIInst = dyn_cast<LoadInst>(&Inst)) {
+            if (LIInst->isVolatile() || LIInst->isAtomic())
+              return false;
+          }
+        }
+      }
+
+      auto matchIndexedLoad = [&](LoadInst *LD, PHINode *IdxPhi,
+                                  unsigned &OutElemBytes, Value *&OutBase,
+                                  uint64_t &OutConstOff) -> bool {
+        if (!LD || LD->isVolatile() || LD->isAtomic())
+          return false;
+        auto *ITy = dyn_cast<IntegerType>(LD->getType());
+        if (!ITy)
+          return false;
+        unsigned Bits = ITy->getBitWidth();
+        if (Bits != 8 && Bits != 16 && Bits != 32)
+          return false;
+        OutElemBytes = Bits / 8;
+        if (DL.getTypeStoreSize(ITy) != OutElemBytes ||
+            DL.getTypeAllocSize(ITy) != OutElemBytes)
+          return false;
+        auto *GEP = dyn_cast<GetElementPtrInst>(LD->getPointerOperand());
+        if (!GEP || !L->contains(GEP->getParent()))
+          return false;
+
+        auto isIdxOrExt = [&](Value *V) -> bool {
+          if (V == IdxPhi)
+            return true;
+          if (auto *ZI = dyn_cast<ZExtInst>(V))
+            return ZI->getOperand(0) == IdxPhi;
+          return false;
+        };
+
+        Value *BasePtr = nullptr;
+        if (GEP->getNumIndices() == 1) {
+          Value *IdxV = GEP->getOperand(1);
+          uint64_t Stride = DL.getTypeAllocSize(GEP->getSourceElementType());
+          if (isIdxOrExt(IdxV) && Stride == OutElemBytes) {
+            BasePtr = GEP->getPointerOperand();
+          } else if (Stride == 1) {
+            if (auto *BO = dyn_cast<BinaryOperator>(IdxV)) {
+              if (BO->getOpcode() == Instruction::Shl) {
+                if (auto *ShC = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+                  if (isIdxOrExt(BO->getOperand(0)) &&
+                      ShC->getZExtValue() <= 2 &&
+                      (UINT64_C(1) << ShC->getZExtValue()) == OutElemBytes) {
+                    BasePtr = GEP->getPointerOperand();
+                  }
+                }
+              }
+            }
+          }
+        } else if (GEP->getNumIndices() == 2) {
+          auto *C0 = dyn_cast<ConstantInt>(GEP->getOperand(1));
+          if (C0 && C0->isZero() && isIdxOrExt(GEP->getOperand(2))) {
+            if (auto *AT = dyn_cast<ArrayType>(GEP->getSourceElementType())) {
+              if (DL.getTypeAllocSize(AT->getElementType()) == OutElemBytes)
+                BasePtr = GEP->getPointerOperand();
+            }
+          }
+        }
+        if (!BasePtr)
+          return false;
+        if (auto *BI = dyn_cast<Instruction>(BasePtr)) {
+          if (L->contains(BI->getParent()))
+            return false;
+        }
+        Value *Root = nullptr;
+        uint64_t ConstOff = 0;
+        if (!extractConstPtrOffset(BasePtr, DL, Root, ConstOff))
+          return false;
+        if (auto *RI = dyn_cast<Instruction>(Root)) {
+          if (L->contains(RI->getParent()))
+            return false;
+        }
+        OutBase = Root;
+        OutConstOff = ConstOff;
+        return true;
+      };
+
+      auto extractConstArrayBytes =
+          [&](GlobalVariable *GV, uint64_t ConstOff, uint64_t Count,
+              unsigned GVElemBytes, unsigned VarElemBytes,
+              SmallVectorImpl<uint8_t> &OutBytes) -> bool {
+        if (!GV || !GV->hasDefinitiveInitializer() || !GV->isConstant() ||
+            GV->isExternallyInitialized() || VarElemBytes > GVElemBytes)
+          return false;
+        if (ConstOff % GVElemBytes != 0)
+          return false;
+        uint64_t StartIdx = ConstOff / GVElemBytes;
+        uint64_t MaxVarVal =
+            VarElemBytes == 4 ? UINT64_C(0xffffffff)
+                              : ((UINT64_C(1) << (VarElemBytes * 8)) - 1);
+        Constant *Init = GV->getInitializer();
+        if (auto *CDA = dyn_cast<ConstantDataArray>(Init)) {
+          auto *ETy = dyn_cast<IntegerType>(CDA->getElementType());
+          if (!ETy || ETy->getBitWidth() != GVElemBytes * 8)
+            return false;
+          if (StartIdx + Count > CDA->getNumElements())
+            return false;
+          OutBytes.clear();
+          OutBytes.reserve(Count * VarElemBytes);
+          for (uint64_t I = 0; I != Count; ++I) {
+            uint64_t Val = CDA->getElementAsInteger(StartIdx + I);
+            if (Val > MaxVarVal)
+              return false;
+            for (unsigned B = 0; B != VarElemBytes; ++B)
+              OutBytes.push_back(static_cast<uint8_t>((Val >> (8 * B)) & 0xff));
+          }
+          return true;
+        }
+        if (auto *CA = dyn_cast<ConstantArray>(Init)) {
+          auto *ETy = dyn_cast<IntegerType>(CA->getType()->getElementType());
+          if (!ETy || ETy->getBitWidth() != GVElemBytes * 8)
+            return false;
+          if (StartIdx + Count > CA->getNumOperands())
+            return false;
+          OutBytes.clear();
+          OutBytes.reserve(Count * VarElemBytes);
+          for (uint64_t I = 0; I != Count; ++I) {
+            auto *CI = dyn_cast<ConstantInt>(CA->getOperand(StartIdx + I));
+            if (!CI)
+              return false;
+            uint64_t Val = CI->getZExtValue();
+            if (Val > MaxVarVal)
+              return false;
+            for (unsigned B = 0; B != VarElemBytes; ++B)
+              OutBytes.push_back(static_cast<uint8_t>((Val >> (8 * B)) & 0xff));
+          }
+          return true;
+        }
+        return false;
+      };
+
+      auto matchConstTrip = [&](PHINode *IdxPhi, uint64_t &OutTrip,
+                                BasicBlock *&OutExitBB) -> bool {
+        auto *ITy = dyn_cast<IntegerType>(IdxPhi->getType());
+        if (!ITy || (ITy->getBitWidth() != 32 && ITy->getBitWidth() != 64))
+          return false;
+        auto *InitC =
+            dyn_cast<ConstantInt>(IdxPhi->getIncomingValueForBlock(PreheaderBB));
+        if (!InitC || !InitC->isZero())
+          return false;
+        auto *Inc = dyn_cast<BinaryOperator>(
+            IdxPhi->getIncomingValueForBlock(LatchBB));
+        if (!Inc || Inc->getParent() != LatchBB ||
+            Inc->getOpcode() != Instruction::Add)
+          return false;
+        Value *StepV = nullptr;
+        if (Inc->getOperand(0) == IdxPhi)
+          StepV = Inc->getOperand(1);
+        else if (Inc->getOperand(1) == IdxPhi)
+          StepV = Inc->getOperand(0);
+        auto *StepC = dyn_cast_or_null<ConstantInt>(StepV);
+        if (!StepC || !StepC->isOne())
+          return false;
+        auto *LBr = dyn_cast<CondBrInst>(LatchBB->getTerminator());
+        if (!LBr)
+          return false;
+        auto *TCmp = dyn_cast<ICmpInst>(LBr->getCondition());
+        if (!TCmp || TCmp->getParent() != LatchBB)
+          return false;
+        bool ExitOnTrue = false;
+        if (LBr->getSuccessor(1) == HeaderBB && LBr->getSuccessor(0) != HeaderBB) {
+          ExitOnTrue = true;
+          OutExitBB = LBr->getSuccessor(0);
+        } else if (LBr->getSuccessor(0) == HeaderBB &&
+                   LBr->getSuccessor(1) != HeaderBB) {
+          ExitOnTrue = false;
+          OutExitBB = LBr->getSuccessor(1);
+        } else {
+          return false;
+        }
+        auto *C0 = dyn_cast<ConstantInt>(TCmp->getOperand(0));
+        auto *C1 = dyn_cast<ConstantInt>(TCmp->getOperand(1));
+        if ((C0 != nullptr) == (C1 != nullptr))
+          return false;
+        ConstantInt *BoundC = C0 ? C0 : C1;
+        Value *LhsV = C0 ? TCmp->getOperand(1) : TCmp->getOperand(0);
+        ICmpInst::Predicate P =
+            C0 ? TCmp->getSwappedPredicate() : TCmp->getPredicate();
+        uint64_t K = BoundC->getZExtValue();
+        if (LhsV == Inc) {
+          if ((ExitOnTrue && P == ICmpInst::ICMP_EQ) ||
+              (!ExitOnTrue &&
+               (P == ICmpInst::ICMP_NE || P == ICmpInst::ICMP_ULT))) {
+            OutTrip = K;
+            return K >= 2 && K <= lyra::kPfMaxChainedMemEqBytes;
+          }
+        } else if (LhsV == IdxPhi) {
+          if ((ExitOnTrue && P == ICmpInst::ICMP_EQ) ||
+              (!ExitOnTrue &&
+               (P == ICmpInst::ICMP_NE || P == ICmpInst::ICMP_ULT))) {
+            OutTrip = K + 1;
+            return OutTrip >= 2 && OutTrip <= lyra::kPfMaxChainedMemEqBytes;
+          }
+        }
+        return false;
+      };
+
+      auto matchPairLoads = [&](Value *A, Value *B, PHINode *IdxPhi,
+                                Value *&OutVarBase, uint64_t &OutVarOff,
+                                unsigned &OutVarElemBytes, LoadInst *&OutVarLoad,
+                                GlobalVariable *&OutGV, uint64_t &OutGVOff,
+                                unsigned &OutGVElemBytes) -> bool {
+        auto unwrapZExt = [](Value *V) -> LoadInst * {
+          if (auto *LD = dyn_cast<LoadInst>(V))
+            return LD;
+          if (auto *ZI = dyn_cast<ZExtInst>(V))
+            return dyn_cast<LoadInst>(ZI->getOperand(0));
+          return nullptr;
+        };
+        LoadInst *LA = unwrapZExt(A);
+        LoadInst *LB = unwrapZExt(B);
+        if (!LA || !LB || LA == LB)
+          return false;
+        unsigned ElemA = 0, ElemB = 0;
+        Value *BaseA = nullptr, *BaseB = nullptr;
+        uint64_t OffA = 0, OffB = 0;
+        if (!matchIndexedLoad(LA, IdxPhi, ElemA, BaseA, OffA) ||
+            !matchIndexedLoad(LB, IdxPhi, ElemB, BaseB, OffB))
+          return false;
+        auto *GVA = dyn_cast<GlobalVariable>(BaseA);
+        auto *GVB = dyn_cast<GlobalVariable>(BaseB);
+        if ((GVA != nullptr) == (GVB != nullptr))
+          return false;
+        if (GVA) {
+          if (ElemB > ElemA)
+            return false;
+          OutVarBase = BaseB;
+          OutVarOff = OffB;
+          OutVarElemBytes = ElemB;
+          OutVarLoad = LB;
+          OutGV = GVA;
+          OutGVOff = OffA;
+          OutGVElemBytes = ElemA;
+        } else {
+          if (ElemA > ElemB)
+            return false;
+          OutVarBase = BaseA;
+          OutVarOff = OffA;
+          OutVarElemBytes = ElemA;
+          OutVarLoad = LA;
+          OutGV = GVB;
+          OutGVOff = OffB;
+          OutGVElemBytes = ElemB;
+        }
+        return true;
+      };
+
+      // --- Idiom A: Single-BB constant-time accumulator loop ---
+      if (NumBBs == 1 && LatchBB == HeaderBB) {
+        SmallVector<PHINode *, 4> Phis;
+        for (PHINode &PN : HeaderBB->phis())
+          Phis.push_back(&PN);
+        if (Phis.size() != 2)
+          return false;
+
+        PHINode *IdxPhi = nullptr;
+        PHINode *DiffPhi = nullptr;
+        uint64_t TripCount = 0;
+        BasicBlock *ExitBB = nullptr;
+        if (matchConstTrip(Phis[0], TripCount, ExitBB)) {
+          IdxPhi = Phis[0];
+          DiffPhi = Phis[1];
+        } else if (matchConstTrip(Phis[1], TripCount, ExitBB)) {
+          IdxPhi = Phis[1];
+          DiffPhi = Phis[0];
+        } else {
+          return false;
+        }
+        if (!ExitBB || ExitBB->isEHPad() || ExitBB->isLandingPad() ||
+            (HasWinEH && !WinEntryBlocks.contains(ExitBB)))
+          return false;
+
+        auto *DiffInit = dyn_cast<ConstantInt>(
+            DiffPhi->getIncomingValueForBlock(PreheaderBB));
+        if (!DiffInit || !DiffInit->isZero())
+          return false;
+        auto *DiffNext = dyn_cast<BinaryOperator>(
+            DiffPhi->getIncomingValueForBlock(HeaderBB));
+        if (!DiffNext || DiffNext->getParent() != HeaderBB ||
+            DiffNext->getOpcode() != Instruction::Or)
+          return false;
+        Value *ElemDiff = nullptr;
+        if (DiffNext->getOperand(0) == DiffPhi)
+          ElemDiff = DiffNext->getOperand(1);
+        else if (DiffNext->getOperand(1) == DiffPhi)
+          ElemDiff = DiffNext->getOperand(0);
+        else
+          return false;
+        if (auto *ZI = dyn_cast<ZExtInst>(ElemDiff))
+          ElemDiff = ZI->getOperand(0);
+
+        Value *OpA = nullptr;
+        Value *OpB = nullptr;
+        if (auto *BO = dyn_cast<BinaryOperator>(ElemDiff)) {
+          if (BO->getParent() != HeaderBB ||
+              (BO->getOpcode() != Instruction::Xor &&
+               BO->getOpcode() != Instruction::Sub))
+            return false;
+          OpA = BO->getOperand(0);
+          OpB = BO->getOperand(1);
+        } else if (auto *EC = dyn_cast<ICmpInst>(ElemDiff)) {
+          if (EC->getParent() != HeaderBB ||
+              EC->getPredicate() != ICmpInst::ICMP_NE)
+            return false;
+          OpA = EC->getOperand(0);
+          OpB = EC->getOperand(1);
+        } else {
+          return false;
+        }
+
+        Value *VarBase = nullptr;
+        uint64_t VarOff = 0;
+        unsigned VarElemBytes = 0, GVElemBytes = 0;
+        LoadInst *VarLoad = nullptr;
+        GlobalVariable *ConstGV = nullptr;
+        uint64_t GVOff = 0;
+        if (!matchPairLoads(OpA, OpB, IdxPhi, VarBase, VarOff, VarElemBytes,
+                            VarLoad, ConstGV, GVOff, GVElemBytes))
+          return false;
+
+        uint64_t TotalBytes = TripCount * VarElemBytes;
+        if (TotalBytes < lyra::kPfMinMemEqBytes ||
+            TotalBytes > lyra::kPfMaxChainedMemEqBytes)
+          return false;
+
+        SmallVector<uint8_t, 64> Bytes;
+        if (!extractConstArrayBytes(ConstGV, GVOff, TripCount, GVElemBytes,
+                                    VarElemBytes, Bytes) ||
+            !nonTrivialBytes(Bytes))
+          return false;
+
+        // Every instruction in HeaderBB except DiffNext must be internal to
+        // HeaderBB, and every external user of DiffNext must be `icmp eq/ne 0`
+        // (optionally via a single-entry LCSSA PHI in ExitBB).
+        SmallVector<ICmpInst *, 4> ExitCmps;
+        SmallVector<PHINode *, 4> LcssaPhis;
+        for (Instruction &Inst : *HeaderBB) {
+          for (User *U : Inst.users()) {
+            auto *UI = dyn_cast<Instruction>(U);
+            if (!UI)
+              return false;
+            if (UI->getParent() == HeaderBB)
+              continue;
+            if (&Inst != DiffNext)
+              return false;
+            auto checkCmpUser = [&](Instruction *CU) -> bool {
+              auto *ECmp = dyn_cast<ICmpInst>(CU);
+              if (!ECmp || hasSkipMetadata(*ECmp) ||
+                  ClaimedTreeInsts.contains(ECmp) ||
+                  LI.getLoopFor(ECmp->getParent()) != nullptr)
+                return false;
+              if (HasWinEH && !WinEntryBlocks.contains(ECmp->getParent()))
+                return false;
+              if (!DT.dominates(HeaderBB, ECmp->getParent()))
+                return false;
+              ICmpInst::Predicate P = ECmp->getPredicate();
+              if (P != ICmpInst::ICMP_EQ && P != ICmpInst::ICMP_NE)
+                return false;
+              auto *C0 = dyn_cast<ConstantInt>(ECmp->getOperand(0));
+              auto *C1 = dyn_cast<ConstantInt>(ECmp->getOperand(1));
+              if ((C0 != nullptr) == (C1 != nullptr))
+                return false;
+              ConstantInt *ZeroC = C0 ? C0 : C1;
+              if (!ZeroC->isZero())
+                return false;
+              ExitCmps.push_back(ECmp);
+              return true;
+            };
+            if (auto *LP = dyn_cast<PHINode>(UI)) {
+              if (LP->getParent() != ExitBB ||
+                  LP->getNumIncomingValues() != 1 ||
+                  LP->getIncomingBlock(0) != HeaderBB)
+                return false;
+              for (User *LU : LP->users()) {
+                auto *LUI = dyn_cast<Instruction>(LU);
+                if (!LUI || !checkCmpUser(LUI))
+                  return false;
+              }
+              LcssaPhis.push_back(LP);
+            } else if (!checkCmpUser(UI)) {
+              return false;
+            }
+          }
+        }
+        if (ExitCmps.empty())
+          return false;
+
+        Out.IsEarlyExit = false;
+        Out.HeaderBB = HeaderBB;
+        Out.ExitBB = ExitBB;
+        Out.VarBase = VarBase;
+        Out.VarByteOff = VarOff;
+        Out.ConstGV = ConstGV;
+        Out.ExitCmps = std::move(ExitCmps);
+        Out.LcssaPhis = std::move(LcssaPhis);
+        Out.Bytes = std::move(Bytes);
+        ClaimedChainBBs.insert(HeaderBB);
+        for (ICmpInst *EC : Out.ExitCmps)
+          ClaimedTreeInsts.insert(EC);
+        return true;
+      }
+
+      // --- Idiom B: 2-BB early-exit constant-trip-count loop ---
+      if (NumBBs == 2 && LatchBB != HeaderBB &&
+          LatchBB->getUniquePredecessor() == HeaderBB &&
+          LatchBB->phis().empty()) {
+        SmallVector<PHINode *, 2> Phis;
+        for (PHINode &PN : HeaderBB->phis())
+          Phis.push_back(&PN);
+        if (Phis.size() != 1)
+          return false;
+        PHINode *IdxPhi = Phis[0];
+        uint64_t TripCount = 0;
+        BasicBlock *HitBB = nullptr;
+        if (!matchConstTrip(IdxPhi, TripCount, HitBB))
+          return false;
+        auto *HBr = dyn_cast<CondBrInst>(HeaderBB->getTerminator());
+        if (!HBr)
+          return false;
+        auto *ElemCmp = dyn_cast<ICmpInst>(HBr->getCondition());
+        if (!ElemCmp || ElemCmp->getParent() != HeaderBB)
+          return false;
+        BasicBlock *MissBB = nullptr;
+        if (HBr->getSuccessor(0) == LatchBB &&
+            ElemCmp->getPredicate() == ICmpInst::ICMP_EQ) {
+          MissBB = HBr->getSuccessor(1);
+        } else if (HBr->getSuccessor(1) == LatchBB &&
+                   ElemCmp->getPredicate() == ICmpInst::ICMP_NE) {
+          MissBB = HBr->getSuccessor(0);
+        } else {
+          return false;
+        }
+        if (!HitBB || !MissBB || HitBB == HeaderBB || HitBB == LatchBB ||
+            MissBB == HeaderBB || MissBB == LatchBB || HitBB->isEHPad() ||
+            MissBB->isEHPad() || HitBB->isLandingPad() ||
+            MissBB->isLandingPad() ||
+            isa<CatchSwitchInst>(HitBB->getTerminator()) ||
+            isa<CatchSwitchInst>(MissBB->getTerminator()))
+          return false;
+        if (HasWinEH && (!WinEntryBlocks.contains(HitBB) ||
+                         !WinEntryBlocks.contains(MissBB)))
+          return false;
+
+        Value *VarBase = nullptr;
+        uint64_t VarOff = 0;
+        unsigned VarElemBytes = 0, GVElemBytes = 0;
+        LoadInst *VarLoad = nullptr;
+        GlobalVariable *ConstGV = nullptr;
+        uint64_t GVOff = 0;
+        if (!matchPairLoads(ElemCmp->getOperand(0), ElemCmp->getOperand(1),
+                            IdxPhi, VarBase, VarOff, VarElemBytes, VarLoad,
+                            ConstGV, GVOff, GVElemBytes))
+          return false;
+
+        uint64_t TotalBytes = TripCount * VarElemBytes;
+        if (TotalBytes < lyra::kPfMinMemEqBytes ||
+            TotalBytes > lyra::kPfMaxChainedMemEqBytes)
+          return false;
+
+        // No value computed inside HeaderBB or LatchBB may escape the loop.
+        for (BasicBlock *LBB : {HeaderBB, LatchBB}) {
+          for (Instruction &Inst : *LBB) {
+            for (User *U : Inst.users()) {
+              auto *UI = dyn_cast<Instruction>(U);
+              if (!UI ||
+                  (UI->getParent() != HeaderBB && UI->getParent() != LatchBB))
+                return false;
+            }
+          }
+        }
+
+        // Strict memory-safety proof: early-exit loops must prove Base[0..N)
+        // is dereferenceable before folding into unconditional full-span read.
+        if (VarOff != 0)
+          return false;
+        if (!proveBufferDereferenceable(HeaderBB, PreheaderBB, VarBase, VarLoad,
+                                        TripCount, VarElemBytes, TotalBytes))
+          return false;
+
+        SmallVector<uint8_t, 64> Bytes;
+        if (!extractConstArrayBytes(ConstGV, GVOff, TripCount, GVElemBytes,
+                                    VarElemBytes, Bytes) ||
+            !nonTrivialBytes(Bytes))
+          return false;
+
+        Out.IsEarlyExit = true;
+        Out.HeaderBB = HeaderBB;
+        Out.LatchBB = LatchBB;
+        Out.MissBB = MissBB;
+        Out.HitBB = HitBB;
+        Out.VarBase = VarBase;
+        Out.VarByteOff = 0;
+        Out.ConstGV = ConstGV;
+        Out.Bytes = std::move(Bytes);
+        ClaimedChainBBs.insert(HeaderBB);
+        ClaimedChainBBs.insert(LatchBB);
+        return true;
+      }
+
+      return false;
+    };
 
     // Helper: detect contiguous short-circuiting per-char comparison chains
     // (such as MSVC C++20 `std::char_traits<wchar_t>::compare` lowering of
@@ -3460,16 +4109,6 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         return false;
       if (HasWinEH && !WinEntryBlocks.contains(StartBB))
         return false;
-
-      auto sameBasePtr = [](Value *A, Value *B) -> bool {
-        if (A == B)
-          return true;
-        auto *SA = dyn_cast<SelectInst>(A);
-        auto *SB = dyn_cast<SelectInst>(B);
-        return SA && SB && SA->getCondition() == SB->getCondition() &&
-               SA->getTrueValue() == SB->getTrueValue() &&
-               SA->getFalseValue() == SB->getFalseValue();
-      };
 
       auto extractBlockCharCmp = [&](BasicBlock *BB, bool AllowExtraPreInsts,
                                      Value *&OutBase, uint64_t &OutOff,
@@ -3721,81 +4360,9 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
 
       // Strict memory-safety proof: Base0[0..Bytes.size()) must be provably
       // dereferenceable before StartBB enters.
-      bool SafeToReadFull = isSafeToLoadUnconditionally(
-          Base0, Align(1), APInt(64, Bytes.size()), DL, Load0, nullptr, &DT);
-      if (!SafeToReadFull) {
-        if (BasicBlock *PredBB = StartBB->getSinglePredecessor()) {
-          if (auto *PBr = dyn_cast<CondBrInst>(PredBB->getTerminator())) {
-            bool WantPredTrue = (PBr->getSuccessor(0) == StartBB);
-            if (auto *PCmp = dyn_cast<ICmpInst>(PBr->getCondition())) {
-              ICmpInst::Predicate PP = PCmp->getPredicate();
-              bool MatchesEq =
-                  (WantPredTrue && PP == ICmpInst::ICMP_EQ) ||
-                  (!WantPredTrue && PP == ICmpInst::ICMP_NE);
-              if (MatchesEq) {
-                auto *PC0 = dyn_cast<ConstantInt>(PCmp->getOperand(0));
-                auto *PC1 = dyn_cast<ConstantInt>(PCmp->getOperand(1));
-                if ((PC0 != nullptr) != (PC1 != nullptr)) {
-                  ConstantInt *LenK = PC0 ? PC0 : PC1;
-                  Value *LenV = PC0 ? PCmp->getOperand(1) : PCmp->getOperand(0);
-                  if (LenK->getZExtValue() == ExpectedIdx) {
-                    // Case A: strlen/wcslen(Base0) == ExpectedIdx.
-                    if (auto *LenCall = dyn_cast<CallInst>(LenV)) {
-                      if (Function *LF = LenCall->getCalledFunction()) {
-                        StringRef LN = LF->getName();
-                        if (((ElemBytes == 1 && LN == "strlen") ||
-                             (ElemBytes == WcharBytes && LN == "wcslen")) &&
-                            LenCall->arg_size() == 1 &&
-                            sameBasePtr(LenCall->getArgOperand(0), Base0)) {
-                          SafeToReadFull = true;
-                        }
-                      }
-                    }
-                    // Case B: std::basic_string SSO `select(_, load(Obj), Obj)`
-                    // where Obj is an AllocaInst and LenV is loaded from Obj.
-                    if (!SafeToReadFull) {
-                      if (auto *LenLoad = dyn_cast<LoadInst>(LenV)) {
-                        Value *LenObj = nullptr;
-                        uint64_t LenOff = 0;
-                        if (extractConstPtrOffset(LenLoad->getPointerOperand(),
-                                                  DL, LenObj, LenOff)) {
-                          if (auto *ObjAlloca = dyn_cast<AllocaInst>(LenObj)) {
-                            if (auto *Sel = dyn_cast<SelectInst>(Base0)) {
-                              Value *TV = Sel->getTrueValue();
-                              Value *FV = Sel->getFalseValue();
-                              auto isObjOrPtrFromObj = [&](Value *P) -> bool {
-                                Value *PB = nullptr;
-                                uint64_t PO = 0;
-                                if (extractConstPtrOffset(P, DL, PB, PO) &&
-                                    PB == ObjAlloca)
-                                  return true;
-                                if (auto *PL = dyn_cast<LoadInst>(P)) {
-                                  if (extractConstPtrOffset(
-                                          PL->getPointerOperand(), DL, PB,
-                                          PO) &&
-                                      PB == ObjAlloca)
-                                    return true;
-                                }
-                                return false;
-                              };
-                              if (isObjOrPtrFromObj(TV) &&
-                                  isObjOrPtrFromObj(FV))
-                                SafeToReadFull = true;
-                            } else if (Base0 == ObjAlloca) {
-                              SafeToReadFull = true;
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      if (!SafeToReadFull)
+      if (!proveBufferDereferenceable(StartBB, StartBB->getSinglePredecessor(),
+                                      Base0, Load0, ExpectedIdx, ElemBytes,
+                                      Bytes.size()))
         return false;
 
       Out.StartBB = StartBB;
@@ -3814,6 +4381,17 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
         ClaimedChainBBs.insert(CBB);
       return true;
     };
+
+    for (Loop *L : LI) {
+      if (PlannedFuncSites >= kMaxSitesPerFunc ||
+          ModuleSites + PlannedFuncSites >= kMaxMemEqSitesPerModule)
+        break;
+      MemEqLoopSite LS;
+      if (tryMatchConstMemEqLoop(L, LS)) {
+        LoopSites.push_back(std::move(LS));
+        ++PlannedFuncSites;
+      }
+    }
 
     for (BasicBlock &BB : F) {
       if (PlannedFuncSites >= kMaxSitesPerFunc ||
@@ -4134,7 +4712,8 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     }
 
     if (Sites.empty() && MultiWordOrSites.empty() &&
-        ConstByteTreeSites.empty() && ShortCircuitSites.empty())
+        ConstByteTreeSites.empty() && ShortCircuitSites.empty() &&
+        LoopSites.empty())
       continue;
 
     bool CreatedNew = false;
@@ -4152,6 +4731,158 @@ extern "C" int32_t lyra_constant_blind_memeq_module(LLVMModuleRef ModuleRef,
     uint64_t BeforeInsts = F.getInstructionCount();
     unsigned FuncSites = 0;
     unsigned FuncDarkSites = 0;
+
+    // 0) Rewrite bounded constant-trip-count comparison loops (constant-time
+    // XOR/OR accumulators and proven early-exit loops) into RSA-512 memeq_pf.
+    for (const MemEqLoopSite &LS : LoopSites) {
+      auto eraseBlockInsts = [](BasicBlock *BB,
+                                const SmallPtrSetImpl<Instruction *> &Keep) {
+        SmallVector<Instruction *, 16> Dead;
+        for (Instruction &Inst : *BB) {
+          if (!Keep.contains(&Inst))
+            Dead.push_back(&Inst);
+        }
+        for (Instruction *DI : Dead) {
+          if (!DI->getType()->isVoidTy() && !DI->use_empty())
+            DI->replaceAllUsesWith(PoisonValue::get(DI->getType()));
+        }
+        for (auto It = Dead.rbegin(); It != Dead.rend(); ++It)
+          (*It)->eraseFromParent();
+      };
+
+      if (!LS.IsEarlyExit) {
+        bool WantDark = false;
+        if (FuncDarkSites < 4) {
+          for (ICmpInst *EC : LS.ExitCmps) {
+            if (hasNonVmDarkConsumers(EC,
+                                      EC->getPredicate() == ICmpInst::ICMP_EQ,
+                                      HasWinEH, WinEntryBlocks)) {
+              WantDark = true;
+              break;
+            }
+          }
+        }
+        Instruction *OldTerm = LS.HeaderBB->getTerminator();
+        SmallPtrSet<Instruction *, 16> Keep;
+        Instruction *InsertAnchor = OldTerm;
+        Instruction *BeforePrev = InsertAnchor->getPrevNode();
+        IRBuilder<> B(InsertAnchor);
+        Value *BasePtr = LS.VarBase;
+        if (LS.VarByteOff != 0) {
+          auto *G = cast<Instruction>(B.CreateGEP(
+              Type::getInt8Ty(C), LS.VarBase,
+              ConstantInt::get(I64, LS.VarByteOff), "pf.lp.base"));
+          G->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+          BasePtr = G;
+        }
+        Value *MidDigest = nullptr;
+        uint64_t ExpectMid = 0;
+        Value *Eq = emitChainedMemEq(
+            M, MemEqFn, B, BasePtr, LS.Bytes, Seed,
+            (F.getName() + ".lyra.pf.memlp." + std::to_string(ModuleSites))
+                .str(),
+            MarkerNode, WantDark ? &MidDigest : nullptr,
+            WantDark ? &ExpectMid : nullptr);
+        for (Instruction *Cur = InsertAnchor->getPrevNode();
+             Cur && Cur != BeforePrev; Cur = Cur->getPrevNode())
+          Keep.insert(Cur);
+
+        UncondBrInst *NewBr = UncondBrInst::Create(LS.ExitBB, LS.HeaderBB);
+        Keep.insert(NewBr);
+        OldTerm->eraseFromParent();
+
+        bool SiteCoupled = false;
+        for (ICmpInst *EC : LS.ExitCmps) {
+          bool MatchIsTrue = EC->getPredicate() == ICmpInst::ICMP_EQ;
+          if (WantDark && MidDigest &&
+              attachNonVmDarkConsumerCoupling(EC, MidDigest, ExpectMid,
+                                              MatchIsTrue, Seed, ModuleSites,
+                                              HasWinEH, WinEntryBlocks,
+                                              MarkerNode)) {
+            SiteCoupled = true;
+          }
+          Value *Rep = Eq;
+          if (!MatchIsTrue) {
+            IRBuilder<> NB(EC);
+            auto *Ne = cast<Instruction>(
+                NB.CreateXor(Eq, NB.getInt1(true), "pf.lp.ne"));
+            Ne->setMetadata("lyra.constant_blind_icmp", MarkerNode);
+            Rep = Ne;
+          }
+          EC->replaceAllUsesWith(Rep);
+          EC->eraseFromParent();
+        }
+        if (SiteCoupled)
+          ++FuncDarkSites;
+        for (PHINode *LP : LS.LcssaPhis) {
+          if (LP->use_empty())
+            LP->eraseFromParent();
+        }
+        eraseBlockInsts(LS.HeaderBB, Keep);
+      } else {
+        // Idiom B: 2-BB early-exit loop (`HeaderBB -> LatchBB -> HitBB`).
+        bool WantDark = false;
+        if (FuncDarkSites < 4) {
+          if (LS.HitBB->getUniquePredecessor() == LS.LatchBB) {
+            if (hasBindableConstInBlock(*LS.HitBB) ||
+                isa<ReturnInst>(LS.HitBB->getTerminator()))
+              WantDark = true;
+          } else {
+            for (PHINode &PN : LS.HitBB->phis()) {
+              auto *ITy = dyn_cast<IntegerType>(PN.getType());
+              if (!ITy || ITy->getBitWidth() < 8 || ITy->getBitWidth() > 64)
+                continue;
+              for (unsigned K = 0; K != PN.getNumIncomingValues(); ++K) {
+                if (PN.getIncomingBlock(K) == LS.LatchBB)
+                  WantDark = true;
+              }
+            }
+          }
+        }
+        Instruction *OldHTerm = LS.HeaderBB->getTerminator();
+        SmallPtrSet<Instruction *, 16> KeepHeader;
+        Instruction *BeforePrev = OldHTerm->getPrevNode();
+        IRBuilder<> B(OldHTerm);
+        Value *MidDigest = nullptr;
+        uint64_t ExpectMid = 0;
+        Value *Eq = emitChainedMemEq(
+            M, MemEqFn, B, LS.VarBase, LS.Bytes, Seed,
+            (F.getName() + ".lyra.pf.memlp." + std::to_string(ModuleSites))
+                .str(),
+            MarkerNode, WantDark ? &MidDigest : nullptr,
+            WantDark ? &ExpectMid : nullptr);
+        for (Instruction *Cur = OldHTerm->getPrevNode();
+             Cur && Cur != BeforePrev; Cur = Cur->getPrevNode())
+          KeepHeader.insert(Cur);
+
+        // Collapse LatchBB backedge -> unconditional branch to HitBB.
+        Instruction *OldLTerm = LS.LatchBB->getTerminator();
+        UncondBrInst *NewLBr = UncondBrInst::Create(LS.HitBB, LS.LatchBB);
+        SmallPtrSet<Instruction *, 4> KeepLatch;
+        KeepLatch.insert(NewLBr);
+        OldLTerm->eraseFromParent();
+        eraseBlockInsts(LS.LatchBB, KeepLatch);
+
+        // Replace HeaderBB terminator with `br i1 %Eq, label %LatchBB, label %MissBB`.
+        CondBrInst *NewHBr =
+            CondBrInst::Create(Eq, LS.LatchBB, LS.MissBB, LS.HeaderBB);
+        KeepHeader.insert(NewHBr);
+        OldHTerm->eraseFromParent();
+        eraseBlockInsts(LS.HeaderBB, KeepHeader);
+
+        if (WantDark && MidDigest &&
+            attachNonVmDarkConsumerCoupling(Eq, MidDigest, ExpectMid, true,
+                                            Seed, ModuleSites, HasWinEH,
+                                            WinEntryBlocks, MarkerNode)) {
+          ++FuncDarkSites;
+        }
+      }
+
+      if (LS.ConstGV && LS.ConstGV->hasLocalLinkage())
+        CandidateDeadGlobals.insert(LS.ConstGV);
+      ++ModuleSites;
+      ++FuncSites;
+    }
 
     // 1) Rewrite multi-BB short-circuit char-compare chains before any block
     // splitting from bounded string scans.

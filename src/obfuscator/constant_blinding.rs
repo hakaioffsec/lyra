@@ -7088,4 +7088,238 @@ merge:
         assert_eq!(unsafe { f_nc.call(b"pref\0".as_ptr()) }, 0);
         assert_eq!(unsafe { f_nc.call(std::ptr::null()) }, 0);
     }
+
+    #[test]
+    fn memeq_pf_folds_constant_time_and_early_exit_comparison_loops() {
+        // 1) Constant-time i8 XOR-OR accumulator loop (32B).
+        // 2) Constant-time widening zext i8 -> i16 XOR-OR accumulator loop (17B vs [18 x i16]).
+        // 3) Proven early-exit 2-BB i16 comparison loop (dereferenceable(40)) with critical-edge
+        //    merge PHI -> dark-key bound via LatchBB.
+        // 4) Unproven early-exit 2-BB loop (no dereferenceability proof) -> skipped for memory safety.
+        // 5) Volatile-bounded constant-time loop -> skipped to preserve volatile semantics.
+        let u16_vals: Vec<u16> = b"W16-KEY-9f4c-2a7e\0".iter().map(|&b| b as u16).collect();
+        let u16_init = u16_vals
+            .iter()
+            .map(|v| format!("i16 {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let u16_20_vals: Vec<u16> = b"U16-CT-8k4m-2q7x-9v!".iter().map(|&b| b as u16).collect();
+        let u16_20_init = u16_20_vals
+            .iter()
+            .map(|v| format!("i16 {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ir = format!(
+            r#"
+@CT_KEY_32 = private unnamed_addr constant [32 x i8] c"CT-KEY-32-9q4w7e2r8t5y1u6i3o0p!#", align 1
+@WIDE_U16_KEY = internal unnamed_addr constant [18 x i16] [{u16_init}], align 2
+@U16_20_KEY = internal unnamed_addr constant [20 x i16] [{u16_20_init}], align 2
+@UNPROVEN_KEY = internal unnamed_addr constant [8 x i16] [i16 65, i16 66, i16 67, i16 68, i16 69, i16 70, i16 71, i16 72], align 2
+@VOL_KEY = internal unnamed_addr constant [8 x i8] c"VOL-1234", align 1
+
+define range(i32 0, 1100146084) i32 @ct_eq_u8_32(ptr readonly %p) noinline {{
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %diff = phi i32 [ 0, %entry ], [ %dnext, %loop ]
+  %vp = getelementptr inbounds nuw i8, ptr %p, i64 %i
+  %v = load i8, ptr %vp, align 1
+  %kp = getelementptr inbounds nuw i8, ptr @CT_KEY_32, i64 %i
+  %k = load i8, ptr %kp, align 1
+  %x = xor i8 %k, %v
+  %xz = zext i8 %x to i32
+  %dnext = or i32 %diff, %xz
+  %inext = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %inext, 32
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %eq = icmp eq i32 %dnext, 0
+  %res = select i1 %eq, i32 1100146083, i32 0
+  ret i32 %res
+}}
+
+define range(i32 -1763230984, 1) i32 @ct_eq_wide_u16_zext(ptr readonly %p) noinline {{
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %diff = phi i32 [ 0, %entry ], [ %dnext, %loop ]
+  %vp = getelementptr inbounds nuw i8, ptr %p, i64 %i
+  %v = load i8, ptr %vp, align 1
+  %kp = getelementptr inbounds nuw [2 x i8], ptr @WIDE_U16_KEY, i64 %i
+  %k = load i16, ptr %kp, align 2
+  %vz = zext i8 %v to i16
+  %x = xor i16 %k, %vz
+  %xz = zext i16 %x to i32
+  %dnext = or i32 %diff, %xz
+  %inext = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %inext, 17
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %eq = icmp eq i32 %dnext, 0
+  %res = select i1 %eq, i32 -1763230984, i32 0
+  ret i32 %res
+}}
+
+define range(i32 0, 1959074007) i32 @early_exit_u16_20(ptr readonly dereferenceable(40) %p, i64 %n) noinline nofree nosync {{
+entry:
+  %okn = icmp eq i64 %n, 20
+  br i1 %okn, label %hdr, label %done
+
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %vp = getelementptr inbounds nuw [2 x i8], ptr %p, i64 %i
+  %v = load i16, ptr %vp, align 2
+  %kp = getelementptr inbounds nuw [2 x i8], ptr @U16_20_KEY, i64 %i
+  %k = load i16, ptr %kp, align 2
+  %eq = icmp eq i16 %v, %k
+  br i1 %eq, label %latch, label %done
+
+latch:
+  %inext = add nuw nsw i64 %i, 1
+  %fin = icmp eq i64 %inext, 20
+  br i1 %fin, label %done, label %hdr
+
+done:
+  %res = phi i32 [ 0, %entry ], [ 1959074006, %latch ], [ 0, %hdr ]
+  ret i32 %res
+}}
+
+define i32 @early_exit_unproven(ptr readonly %p) noinline {{
+entry:
+  br label %hdr
+
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %vp = getelementptr inbounds nuw [2 x i8], ptr %p, i64 %i
+  %v = load i16, ptr %vp, align 2
+  %kp = getelementptr inbounds nuw [2 x i8], ptr @UNPROVEN_KEY, i64 %i
+  %k = load i16, ptr %kp, align 2
+  %eq = icmp eq i16 %v, %k
+  br i1 %eq, label %latch, label %done
+
+latch:
+  %inext = add nuw nsw i64 %i, 1
+  %fin = icmp eq i64 %inext, 8
+  br i1 %fin, label %done, label %hdr
+
+done:
+  %res = phi i32 [ 305419896, %latch ], [ 0, %hdr ]
+  ret i32 %res
+}}
+
+define i32 @ct_eq_volatile_bound(ptr readonly %p) noinline {{
+entry:
+  %slot = alloca i64, align 8
+  store volatile i64 8, ptr %slot, align 8
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %diff = phi i32 [ 0, %entry ], [ %dnext, %loop ]
+  %vp = getelementptr inbounds nuw i8, ptr %p, i64 %i
+  %v = load i8, ptr %vp, align 1
+  %kp = getelementptr inbounds nuw i8, ptr @VOL_KEY, i64 %i
+  %k = load i8, ptr %kp, align 1
+  %x = xor i8 %k, %v
+  %xz = zext i8 %x to i32
+  %dnext = or i32 %diff, %xz
+  %inext = add nuw nsw i64 %i, 1
+  %bound = load volatile i64, ptr %slot, align 8
+  %cont = icmp ult i64 %inext, %bound
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  %eq = icmp eq i32 %dnext, 0
+  %res = select i1 %eq, i32 42424242, i32 0
+  ret i32 %res
+}}
+"#
+        );
+        let ctx = Context::create();
+        let mut module = parse(&ctx, &ir);
+        util::set_native_test_target(&module);
+        let mut rng = StdRng::seed_from_u64(936);
+        let stats = transform_memeq(&mut module, &mut rng).unwrap();
+        assert_eq!(stats.sites_transformed, 3);
+        assert_eq!(stats.functions_transformed, 3);
+        module.verify().unwrap();
+
+        let ir_out = module.print_to_string().to_string();
+        for fn_name in ["ct_eq_u8_32", "ct_eq_wide_u16_zext", "early_exit_u16_20"] {
+            let fn_ir = module
+                .get_function(fn_name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                fn_ir.contains("@__lyra_pf_memeq")
+                    && fn_ir.contains("pf.dk.um")
+                    && fn_ir.contains("pf.dk.bind"),
+                "{fn_name} must fold into RSA-512 memeq_pf with dark-key binding:\n{fn_ir}"
+            );
+            assert!(
+                !fn_ir.contains("range(i32"),
+                "{fn_name} must strip return range(...) attr"
+            );
+        }
+        // Unproven early-exit and volatile-bounded loops must stay untransformed.
+        assert!(!module
+            .get_function("early_exit_unproven")
+            .unwrap()
+            .print_to_string()
+            .to_string()
+            .contains("@__lyra_pf_memeq"));
+        assert!(!module
+            .get_function("ct_eq_volatile_bound")
+            .unwrap()
+            .print_to_string()
+            .to_string()
+            .contains("@__lyra_pf_memeq"));
+        // Dead constant equality globals and plaintext tokens must vanish.
+        for leaked in [
+            "CT-KEY-32-9q4w7e2r8t5y1u6i3o0p!#",
+            "@CT_KEY_32",
+            "@WIDE_U16_KEY",
+            "@U16_20_KEY",
+            "1100146083",
+            "-1763230984",
+            "1959074006",
+        ] {
+            assert!(
+                !ir_out.contains(leaked),
+                "folded loop global or token {leaked} leaked in IR"
+            );
+        }
+
+        let ee = module
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type PtrFn = unsafe extern "C" fn(*const u8) -> i32;
+        type Ptr16LenFn = unsafe extern "C" fn(*const u16, u64) -> i32;
+        let f_u8 = unsafe { ee.get_function::<PtrFn>("ct_eq_u8_32") }.unwrap();
+        let f_u16z = unsafe { ee.get_function::<PtrFn>("ct_eq_wide_u16_zext") }.unwrap();
+        let f_ee = unsafe { ee.get_function::<Ptr16LenFn>("early_exit_u16_20") }.unwrap();
+
+        let mut b32 = *b"CT-KEY-32-9q4w7e2r8t5y1u6i3o0p!#";
+        assert_eq!(unsafe { f_u8.call(b32.as_ptr()) }, 1100146083);
+        b32[31] ^= 1;
+        assert_eq!(unsafe { f_u8.call(b32.as_ptr()) }, 0);
+
+        let mut b17 = *b"W16-KEY-9f4c-2a7e";
+        assert_eq!(unsafe { f_u16z.call(b17.as_ptr()) }, -1763230984);
+        b17[8] ^= 1;
+        assert_eq!(unsafe { f_u16z.call(b17.as_ptr()) }, 0);
+
+        let mut w20 = u16_20_vals.clone();
+        assert_eq!(unsafe { f_ee.call(w20.as_ptr(), 20) }, 1959074006);
+        assert_eq!(unsafe { f_ee.call(w20.as_ptr(), 19) }, 0);
+        w20[19] ^= 1;
+        assert_eq!(unsafe { f_ee.call(w20.as_ptr(), 20) }, 0);
+    }
 }
