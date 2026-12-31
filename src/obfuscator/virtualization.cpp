@@ -138,11 +138,12 @@ constexpr unsigned MaxSuperinstructionHandlers = 8;
 constexpr unsigned MaxSuperinstructionHandlersOpaque = 24;
 constexpr unsigned MaxSuperDagOps = 26;
 constexpr unsigned MaxSuperDagInputs = RecordWords - 2;
-constexpr unsigned MaxSuperDagHandlers = 20;
+constexpr unsigned MaxSuperDagHandlers = 32;
 constexpr unsigned MaxSuperDags = 64;
 constexpr unsigned MaxDiversifiedOps = 8;
-constexpr unsigned MaxDiversifiedOpsOpaque = 24;
+constexpr unsigned MaxDiversifiedOpsOpaque = 36;
 constexpr unsigned MaxDiversifiedVariants = 2;
+constexpr unsigned MaxDiversifiedVariantsThreaded = 3;
 
 bool safeType(Type *T, bool AllowFP = false) {
   if (auto *I = dyn_cast<IntegerType>(T))
@@ -2515,14 +2516,17 @@ struct Plan {
       ++DiversifiedHandlers;
       return Handlers.size() - 1;
     }
-    if (Existing.size() < MaxDiversifiedVariants &&
+    const unsigned MaxVar =
+        EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                               : MaxDiversifiedVariants;
+    if (Existing.size() < MaxVar &&
         DiversifiedOps + 1 <= maxDiversifiedOps()) {
       Handler NewH{};
       NewH.K = Kind::Operation;
       NewH.Source = &I;
       NewH.DiversifyFirst = true;
       NewH.Variant = Existing.size();
-      NewH.PrimaryHandler = Existing[0];
+      NewH.PrimaryHandler = Existing.back();
       Handlers.push_back(std::move(NewH));
       ++DiversifiedOps;
       ++DiversifiedHandlers;
@@ -4822,6 +4826,68 @@ struct Plan {
           }
         };
         GrowUpward();
+        // Target C: Bounded sibling fusion inside the same basic block for
+        // threaded VMs so independent parallel legs (e.g. Feistel/MAC state
+        // updates sharing an external input) merge into >= 4-input multi-output
+        // SuperDags instead of staying separate 2-input clusters.
+        if (EnableThreadedDispatch && !BrUser && !RetUser &&
+            Cluster.size() >= 2 && Cluster.size() < MaxClusterOps &&
+            CountOutputsWith(nullptr) < MaxOutputs &&
+            ExternalInputCountWith(nullptr) < 6u) {
+          SmallPtrSet<const Value *, 24> BaseExt;
+          for (const Instruction *Inst : Cluster) {
+            for (unsigned O = 0; O != Inst->getNumOperands(); ++O) {
+              if (fixedOperand(*Inst, O) || fixedDagShiftOperand(*Inst, O) ||
+                  foldedConstICmpOperand(*Inst, O, FoldConstICmp))
+                continue;
+              Value *V = Inst->getOperand(O);
+              if (auto *VI = dyn_cast<Instruction>(V);
+                  VI && ClusterSet.contains(VI))
+                continue;
+              if (!isa<ConstantInt>(V))
+                BaseExt.insert(V);
+            }
+          }
+          if (!BaseExt.empty()) {
+            for (auto SIt = std::next(It); SIt != BB.rend(); ++SIt) {
+              Instruction *Sib = &*SIt;
+              if (ClusterSet.contains(Sib) || DeadSkipped.contains(Sib) ||
+                  DagSkipped.contains(Sib) || DagRoots.count(Sib) ||
+                  LoadBranchSkipped.contains(Sib) ||
+                  LoadBranchRoots.count(Sib) || FusionSkipped.contains(Sib) ||
+                  FusionAtSecond.count(Sib) || MemPostIncSkipped.contains(Sib) ||
+                  MemPostIncRoots.count(Sib) ||
+                  !isSuperDagNode(*Sib, DL, MetadataSeen))
+                continue;
+              bool SharesInput = false;
+              for (unsigned O = 0; O != Sib->getNumOperands(); ++O) {
+                if (fixedOperand(*Sib, O) || fixedDagShiftOperand(*Sib, O) ||
+                    foldedConstICmpOperand(*Sib, O, FoldConstICmp))
+                  continue;
+                if (BaseExt.contains(Sib->getOperand(O))) {
+                  SharesInput = true;
+                  break;
+                }
+              }
+              if (!SharesInput)
+                continue;
+              bool SibOutside = false;
+              if (!AllOutsideUsesAfterAnchor(Sib, SibOutside) || !SibOutside)
+                continue;
+              unsigned NextOuts = CountOutputsWith(Sib);
+              if (NextOuts > MaxOutputs)
+                continue;
+              unsigned NextExt = ExternalInputCountWith(Sib);
+              if (NextExt > MaxSuperDagInputs ||
+                  NextOuts + NextExt > MaxWordsAvail)
+                continue;
+              Cluster.push_back(Sib);
+              ClusterSet.insert(Sib);
+              GrowUpward();
+              break;
+            }
+          }
+        }
         if (Cluster.size() < 2)
           continue;
         // Leave bare 2-op `icmp + select` for homomorphic `SuperSelect`.
@@ -4922,17 +4988,30 @@ struct Plan {
         if (!DivCandidates.empty()) {
           size_t LastIdx = DivCandidates.back();
           ChosenDiv.push_back(LastIdx);
-          if (EnableThreadedDispatch && DagHasWidthCast &&
-              DivCandidates.size() >= 2) {
-            unsigned LastW = cast<IntegerType>(Desc.Ops[LastIdx].Inst->getType())
-                                 ->getBitWidth();
-            for (size_t CandIdx : DivCandidates) {
-              unsigned CW =
-                  cast<IntegerType>(Desc.Ops[CandIdx].Inst->getType())
+          if (EnableThreadedDispatch && DivCandidates.size() >= 2) {
+            if (DagHasWidthCast) {
+              unsigned LastW =
+                  cast<IntegerType>(Desc.Ops[LastIdx].Inst->getType())
                       ->getBitWidth();
-              if (CW != LastW) {
-                ChosenDiv.push_back(CandIdx);
-                break;
+              for (size_t CandIdx : DivCandidates) {
+                unsigned CW =
+                    cast<IntegerType>(Desc.Ops[CandIdx].Inst->getType())
+                        ->getBitWidth();
+                if (CW != LastW) {
+                  ChosenDiv.push_back(CandIdx);
+                  break;
+                }
+              }
+            }
+            // Target C: Also diversify a second distinct binary op in any
+            // >= 4-external-input SuperDag (pushing VMPredator AST depth > 6
+            // and defeating Syntia on wide same-width crypto/ARX clusters).
+            if (ChosenDiv.size() == 1 && ExtInputs.size() >= 4u) {
+              for (size_t CandIdx : DivCandidates) {
+                if (CandIdx != LastIdx) {
+                  ChosenDiv.push_back(CandIdx);
+                  break;
+                }
               }
             }
           }
@@ -4940,8 +5019,8 @@ struct Plan {
         for (size_t Idx : ChosenDiv)
           Desc.Ops[Idx].Diversify = true;
 
-        auto FindMatchingHandlers = [&]() -> SmallVector<unsigned, 2> {
-          SmallVector<unsigned, 2> Matches;
+        auto FindMatchingHandlers = [&]() -> SmallVector<unsigned, 4> {
+          SmallVector<unsigned, 4> Matches;
           for (unsigned HI = 0; HI != Handlers.size(); ++HI) {
             if (Handlers[HI].K == DagKind && Handlers[HI].InLoop == InLoopBB &&
                 Handlers[HI].InHotLoop == InHotLoopBB &&
@@ -4950,16 +5029,19 @@ struct Plan {
           }
           return Matches;
         };
-        SmallVector<unsigned, 2> Matches = FindMatchingHandlers();
+        SmallVector<unsigned, 4> Matches = FindMatchingHandlers();
         unsigned H = Matches.empty() ? static_cast<unsigned>(Handlers.size())
                                      : Matches[0];
-        // Tier 93 + v1.6: Bounded one-to-many polymorphic SuperDag handler
-        // splitting (up to 2 distinct algebraic variants per repeated shape
-        // under --vm-threaded-dispatch, bounded by MaxSuperDagHandlers &
-        // maxDiversifiedOps).
-        if (Matches.size() == 1 && EnableThreadedDispatch &&
-            EnableHandlerDiversify && !ChosenDiv.empty() &&
-            Handlers.size() < 48 && SuperDagHandlerCount < MaxSuperDagHandlers &&
+        // Target C: Bounded one-to-many polymorphic SuperDag handler splitting
+        // (up to 3 distinct algebraic variants per repeated shape across single-
+        // function and shared-engine threaded VMs up to 112 handlers).
+        const unsigned MaxDagVariants =
+            EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                                   : MaxDiversifiedVariants;
+        if (!Matches.empty() && Matches.size() < MaxDagVariants &&
+            EnableThreadedDispatch && EnableHandlerDiversify &&
+            !ChosenDiv.empty() && Handlers.size() < 112 &&
+            SuperDagHandlerCount < MaxSuperDagHandlers &&
             DiversifiedOps + ChosenDiv.size() <= maxDiversifiedOps() &&
             (!DagHasIntegrity ||
              IntegrityCheckHandlers < MaxIntegrityCheckHandlers)) {
@@ -4968,8 +5050,8 @@ struct Plan {
           NewH.Source = Root;
           NewH.Ty = Root->getType();
           NewH.DiversifyFirst = true;
-          NewH.Variant = 1;
-          NewH.PrimaryHandler = Matches[0];
+          NewH.Variant = static_cast<unsigned>(Matches.size());
+          NewH.PrimaryHandler = Matches.back();
           NewH.CheckIntegrity = DagHasIntegrity;
           NewH.InLoop = InLoopBB;
           NewH.InHotLoop = InHotLoopBB;
@@ -4983,7 +5065,7 @@ struct Plan {
           DiversifiedOps += static_cast<unsigned>(ChosenDiv.size());
           ++DiversifiedHandlers;
           ++DiversifiedVariants;
-        } else if (Matches.size() >= 2) {
+        } else if (Matches.size() >= MaxDagVariants) {
           unsigned &Cursor = VariantCursor[Matches[0]];
           H = Matches[Cursor % Matches.size()];
           ++Cursor;
@@ -5165,8 +5247,8 @@ struct Plan {
           OpInHotLoop =
               EnableOpaqueDispatch && HotLoopBlocks.contains(I.getParent());
         }
-        auto FindSuperMatches = [&]() -> SmallVector<unsigned, 2> {
-          SmallVector<unsigned, 2> Matches;
+        auto FindSuperMatches = [&]() -> SmallVector<unsigned, 4> {
+          SmallVector<unsigned, 4> Matches;
           for (unsigned E = 0; E != Handlers.size(); ++E) {
             const Handler &Old = Handlers[E];
             if (Old.K == K && Old.Forward == Forward &&
@@ -5186,14 +5268,18 @@ struct Plan {
           auto M = FindSuperMatches();
           return M.empty() ? static_cast<unsigned>(Handlers.size()) : M[0];
         };
-        SmallVector<unsigned, 2> SuperMatches = FindSuperMatches();
+        SmallVector<unsigned, 4> SuperMatches = FindSuperMatches();
         unsigned H = SuperMatches.empty()
                          ? static_cast<unsigned>(Handlers.size())
                          : SuperMatches[0];
         unsigned SuperOpsNeeded = unsigned(DivFirst) + unsigned(DivSecond);
-        if (K == Kind::SuperBinary && SuperMatches.size() == 1 &&
-            EnableThreadedDispatch && EnableHandlerDiversify &&
-            SuperOpsNeeded > 0 && Handlers.size() < 48 &&
+        const unsigned MaxSuperVar =
+            EnableThreadedDispatch ? MaxDiversifiedVariantsThreaded
+                                   : MaxDiversifiedVariants;
+        if (K == Kind::SuperBinary && !SuperMatches.empty() &&
+            SuperMatches.size() < MaxSuperVar && EnableThreadedDispatch &&
+            EnableHandlerDiversify && SuperOpsNeeded > 0 &&
+            Handlers.size() < 112 &&
             SuperinstructionHandlers - SuperDagHandlerCount < MaxSuperHdl &&
             DiversifiedOps + SuperOpsNeeded <= maxDiversifiedOps()) {
           Handler NewH{};
@@ -5203,8 +5289,8 @@ struct Plan {
           NewH.Forward = Forward;
           NewH.DiversifyFirst = DivFirst;
           NewH.DiversifySecond = DivSecond;
-          NewH.Variant = 1;
-          NewH.PrimaryHandler = SuperMatches[0];
+          NewH.Variant = static_cast<unsigned>(SuperMatches.size());
+          NewH.PrimaryHandler = SuperMatches.back();
           NewH.CubicICmp = CubicCmp;
           NewH.CheckIntegrity = CheckInt;
           NewH.InLoop = OpInLoop;
@@ -5215,7 +5301,7 @@ struct Plan {
           DiversifiedOps += SuperOpsNeeded;
           ++DiversifiedHandlers;
           ++DiversifiedVariants;
-        } else if (SuperMatches.size() >= 2) {
+        } else if (SuperMatches.size() >= MaxSuperVar) {
           unsigned &Cursor = VariantCursor[SuperMatches[0]];
           H = SuperMatches[Cursor % SuperMatches.size()];
           ++Cursor;
@@ -7940,11 +8026,57 @@ struct VmDomSlotParams {
 
 static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
                              Value *CleanIdxW, Value *GuardW, Value *BaseW,
-                             Value *SaltW, const char *Pfx) {
+                             Value *SaltW, const VmHelperParams &HP,
+                             bool CanBarrier, uint64_t SiteTag,
+                             const char *Pfx) {
   IntegerType *MTy = Type::getIntNTy(B.getContext(), Bits);
-  // Derive all slot-key multipliers dynamically from vm.domctx scalars
-  // (BaseW/GuardW/SaltW) so zero shared 64-bit immediate constants exist across
-  // read/write helpers and commit lanes in .text.
+  uint64_t Mask = VmHelperParams::maskBits(Bits);
+  auto Mix64 = [](uint64_t Z) -> uint64_t {
+    Z += UINT64_C(0x9e3779b97f4a7c15);
+    Z = (Z ^ (Z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    Z = (Z ^ (Z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return Z ^ (Z >> 31);
+  };
+  // Derive dynamic slot-key multipliers from vm.domctx scalars AND split the
+  // per-slot static mask `(CleanIdxW * (DomMulMul|1)) ^ DomMulXor` into unique
+  // per-site barriered shares (`SiteQ1 + SiteQ2 == DomMulMul|1`,
+  // `SiteA ^ SiteB == DomMulXor`) so zero shared 64-bit immediates appear
+  // across read/write helpers and commit lanes in native .text while trace
+  // `opt -O3` on `cinit` folds `EncC ^ EntryKey ^ SlotK` into `(C ^ K_slot)`
+  // rather than exposing plaintext `C`.
+  uint64_t MulFull = (HP.DomMulMul | UINT64_C(1)) & Mask;
+  uint64_t XorFull = HP.DomMulXor & Mask;
+  uint64_t MixSeed = HP.DomInvXor ^
+                     (SiteTag * UINT64_C(0x9e3779b97f4a7c15)) ^
+                     (static_cast<uint64_t>(Bits) << 32);
+  uint64_t SiteQ1 = (Mix64(MixSeed) | UINT64_C(1)) & Mask;
+  uint64_t SiteQ2 = (MulFull - SiteQ1) & Mask;
+  uint64_t SiteA =
+      (Mix64(MixSeed ^ UINT64_C(0xbf58476d1ce4e5b9)) | UINT64_C(1)) & Mask;
+  uint64_t SiteB = (XorFull ^ SiteA) & Mask;
+  auto Bar = [&](Value *V, const char *Sfx) -> Value * {
+    if (!CanBarrier)
+      return V;
+    FunctionType *FT = FunctionType::get(MTy, {MTy}, false);
+    InlineAsm *IA = InlineAsm::get(FT, "", "=r,0", false);
+    CallInst *CI = B.CreateCall(FT, IA, {V}, std::string(Pfx) + Sfx);
+    CI->setDoesNotAccessMemory();
+    CI->setDoesNotThrow();
+    CI->addFnAttr(Attribute::WillReturn);
+    return CI;
+  };
+  Value *IdxBar = Bar(CleanIdxW, ".ib");
+  Value *SlotProd = B.CreateAdd(
+      B.CreateMul(CleanIdxW, ConstantInt::get(MTy, SiteQ1),
+                  std::string(Pfx) + ".sq1"),
+      B.CreateMul(IdxBar, ConstantInt::get(MTy, SiteQ2),
+                  std::string(Pfx) + ".sq2"),
+      std::string(Pfx) + ".sp");
+  Value *SlotStatic = B.CreateXor(
+      Bar(B.CreateXor(SlotProd, ConstantInt::get(MTy, SiteA),
+                      std::string(Pfx) + ".sa"),
+          ".sab"),
+      ConstantInt::get(MTy, SiteB), std::string(Pfx) + ".ss");
   Value *DynMulQ = B.CreateOr(BaseW, ConstantInt::get(MTy, 1),
                               std::string(Pfx) + ".dmq");
   Value *DynMulA = B.CreateOr(GuardW, ConstantInt::get(MTy, 1),
@@ -7953,9 +8085,11 @@ static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
       B.CreateMul(CleanIdxW, DynMulQ, std::string(Pfx) + ".ckm"), SaltW,
       std::string(Pfx) + ".cka");
   return B.CreateXor(
-      B.CreateXor(B.CreateMul(SM, DynMulA, std::string(Pfx) + ".km"), GuardW,
-                  std::string(Pfx) + ".sk0"),
-      SlotConstK, std::string(Pfx) + ".sk");
+      B.CreateXor(
+          B.CreateXor(B.CreateMul(SM, DynMulA, std::string(Pfx) + ".km"),
+                      GuardW, std::string(Pfx) + ".sk0"),
+          SlotConstK, std::string(Pfx) + ".sk1"),
+      SlotStatic, std::string(Pfx) + ".sk");
 }
 
 static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
@@ -9181,12 +9315,10 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
     Value *DomKeyedOut = EmitTwistStage1(VTDom, DomO0, DomO1);
     Value *SMOrd = OrderAfter(SP.SM, DomKeyedOut, "vm.rmd.sm.ord");
     Value *GuardOrd = OrderAfter(SP.GuardW, DomKeyedOut, "vm.rmd.gd.ord");
-    Value *PreRotOrd = OrderAfter(SP.PreRot, DomKeyedOut, "vm.rmd.pr.ord");
-    Value *SlotK = emitVmDomSlotK(B, Bits, SMOrd, SP.CleanIdxW, GuardOrd,
-                                  SP.BaseW, SP.SaltW, "vm.rmd");
-    Value *ShareBDom =
-        B.CreateCall(FshrFn, {SlotK, SlotK, PreRotOrd}, "vm.rmd.skrot");
-    EmitTwistStage2(ShareBDom, DomO0, DomO1);
+    Value *SlotK = emitVmDomSlotK(
+        B, Bits, SMOrd, SP.CleanIdxW, GuardOrd, SP.BaseW, SP.SaltW, HP,
+        CanHelperBarrier, UINT64_C(0x100) + Variant * 16u + Bits, "vm.rmd");
+    EmitTwistStage2(SlotK, DomO0, DomO1);
     B.CreateBr(RetBB);
 
     B.SetInsertPoint(PlainBB);
@@ -9689,15 +9821,15 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
     Value *DomGuard = emitVmLoadDomScalar(B, DomCtxPtr, 3, DomMask, HP, "vm.wwd.g");
     VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, Index, BNT, DomBase,
                                              DomSalt, DomGuard, HP, "vm.wwd");
-    Value *SlotK = emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW,
-                                  SP.BaseW, SP.SaltW, "vm.wwd");
+    Value *SlotK = emitVmDomSlotK(
+        B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW, SP.BaseW, SP.SaltW, HP,
+        CanBarrier, UINT64_C(0x200) + Variant * 16u + Bits, "vm.wwd");
     Value *D64 = emitVmLoadDomLane(B, DomCtxPtr, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.wwd.d");
     Value *D = TruncTo(D64, MTy, "vm.wwd.dt");
+    Value *TA = Barrier(B.CreateXor(DecA, SlotK, "vm.wwd.ta"), "vm.wwd.tab");
     Value *RA = Barrier(
-        B.CreateXor(B.CreateCall(FshlFn, {DecA, DecA, SP.PreRot}, "vm.wwd.ra"),
-                    SlotK, "vm.wwd.ta"),
-        "vm.wwd.tab");
+        B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wwd.ra"), "vm.wwd.rab");
     Value *RawBAfterDom = RawB;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
@@ -10243,8 +10375,10 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
     //   TA = (EncC ^ SlotK), T = (TA ^ EntryKey) == Plain ^ SlotK, Y = F(T).
     VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, PhysIdx, BNT, DomBase,
                                              DomSalt, DomGuard, HP, "vm.wcd");
-    Value *SlotK = emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW,
-                                  SP.BaseW, SP.SaltW, "vm.wcd");
+    Value *SlotK = emitVmDomSlotK(
+        B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW, SP.BaseW, SP.SaltW, HP,
+        supportedBarrierTarget(M), UINT64_C(0x300) + Variant * 16u + Bits,
+        "vm.wcd");
     Value *D64 = emitVmLoadDomLane(B, DomCtxPtr, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.wcd.d");
     Value *D = TruncTo(D64, MTy, "vm.wcd.dt");
@@ -10257,10 +10391,9 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
       CI->addFnAttr(Attribute::WillReturn);
       return CI;
     };
+    Value *TA = DomBar(B.CreateXor(EncC, SlotK, "vm.wcd.ta"), "vm.wcd.tab");
     Value *RA = DomBar(
-        B.CreateXor(B.CreateCall(FshlFn, {EncC, EncC, SP.PreRot}, "vm.wcd.ra"),
-                    SlotK, "vm.wcd.ta"),
-        "vm.wcd.tab");
+        B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wcd.ra"), "vm.wcd.rab");
     Value *RB = DomBar(
         B.CreateCall(FshlFn, {EntryKey, EntryKey, SP.PreRot}, "vm.wcd.rb"),
         "vm.wcd.rbb");
@@ -12666,17 +12799,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         emitVmDomSlotParams(B, W, Index, Epoch, DomBase, DomSalt, DomGuard, HP,
                             "vm.de");
     Value *SlotK = emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW,
-                                  SP.BaseW, SP.SaltW, "vm.de");
+                                  SP.BaseW, SP.SaltW, HP, CanBarrier,
+                                  nextRandom(ThreadSeed), "vm.de");
     Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.de.d");
     Value *D = TruncOrSame(D64, MTy, "vm.de.dt");
     Function *FshlFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+    Value *TA =
+        MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.de.ta"), "vm.de.tab");
     Value *RA = MaskBarrier(
-        B.CreateXor(B.CreateCall(FshlFn, {ShareA, ShareA, SP.PreRot},
-                                 "vm.de.ra"),
-                    SlotK, "vm.de.ta"),
-        "vm.de.tab");
+        B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra"), "vm.de.rab");
     Value *ShareBOrd = ShareB;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
@@ -12716,18 +12849,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *DInv = TruncOrSame(DInv64, MTy, "vm.dd.dit");
     Value *Y = B.CreateXor(RawA, RawB, "vm.dd.y");
     Value *T = emitVmDomInverseToT(B, M, W, Y, DInv, SP, HP, "vm.dd");
+    Function *FshlFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
     Function *FshrFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
     Value *OutM = B.CreateXor(
         TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"), MTy,
                     "vm.dd.mt"),
         ConstantInt::get(MTy, SiteC), "vm.dd.m");
-    Value *TX = B.CreateXor(T, OutM, "vm.dd.tx");
+    Value *OutMRot =
+        B.CreateCall(FshlFn, {OutM, OutM, SP.PreRot}, "vm.dd.mr");
+    Value *TX = B.CreateXor(T, OutMRot, "vm.dd.tx");
     Value *OutA = MaskBarrier(
         B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.dd.oa"), "vm.dd.oab");
     Value *SMOrd = SP.SM;
     Value *GuardOrd = SP.GuardW;
-    Value *PreRotOrd = SP.PreRot;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
@@ -12741,17 +12877,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       GOrd->addFnAttr(Attribute::WillReturn);
       GOrd->setMemoryEffects(MemoryEffects::none());
       GuardOrd = GOrd;
-      CallInst *POrd = B.CreateCall(OrdAsm, {SP.PreRot, OutA}, "vm.dd.pr.ord");
-      POrd->setDoesNotThrow();
-      POrd->addFnAttr(Attribute::WillReturn);
-      POrd->setMemoryEffects(MemoryEffects::none());
-      PreRotOrd = POrd;
     }
     Value *SlotK = emitVmDomSlotK(B, W, SMOrd, SP.CleanIdxW, GuardOrd,
-                                  SP.BaseW, SP.SaltW, "vm.dd");
-    Value *BX = B.CreateXor(SlotK, OutM, "vm.dd.bx");
-    Value *OutB = MaskBarrier(
-        B.CreateCall(FshrFn, {BX, BX, PreRotOrd}, "vm.dd.ob"), "vm.dd.obb");
+                                  SP.BaseW, SP.SaltW, HP, CanBarrier,
+                                  nextRandom(ThreadSeed), "vm.dd");
+    Value *OutB = MaskBarrier(B.CreateXor(SlotK, OutM, "vm.dd.bx"), "vm.dd.obb");
     return {OutA, OutB};
   };
   auto ReadAff = [&](Type *Ty,
@@ -13959,18 +14089,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         emitVmDomSlotParams(B, W, Index, Epoch, DomBase, DomSalt, DomGuard, HP,
                             "vm.dea");
     Value *SlotK = emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW,
-                                  SP.BaseW, SP.SaltW, "vm.dea");
+                                  SP.BaseW, SP.SaltW, HP, CanBarrier,
+                                  nextRandom(ThreadSeed), "vm.dea");
     Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.dea.d");
     Value *D = TruncOrSame(D64, MTy, "vm.dea.dt");
     Function *FshlFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
-    Function *FshrFn =
-        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-    Value *PreK =
-        B.CreateCall(FshrFn, {SlotK, SlotK, SP.PreRot}, "vm.dea.pk");
     MaskedVal BoolOut =
-        ToBoolWithMask({ShareU, ShareW, true}, PreK,
+        ToBoolWithMask({ShareU, ShareW, true}, SlotK,
                        /*Unroll=*/CurrentHandlerInLoop,
                        /*BarrierMasked=*/true,
                        /*ForceInline=*/CurrentHandlerInLoop);
@@ -21436,19 +21563,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           VmDomSlotParams SP =
               emitVmDomSlotParams(B, LaneBits, Lane.IdxPhi, W.BNT, DomBase,
                                   DomSalt, DomGuard, HP, "vm.cmd");
-          Value *SlotK = emitVmDomSlotK(B, LaneBits, SP.SM, SP.CleanIdxW,
-                                        SP.GuardW, SP.BaseW, SP.SaltW,
-                                        "vm.cmd");
+          Value *SlotK = emitVmDomSlotK(
+              B, LaneBits, SP.SM, SP.CleanIdxW, SP.GuardW, SP.BaseW, SP.SaltW,
+              HP, CanBarrier, nextRandom(ThreadSeed), "vm.cmd");
           Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                          DomMask, HP, "vm.cmd.d");
           Value *D = TruncOrSame(D64, MTy, "vm.cmd.dt");
           Function *DomFshl =
               Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+          Value *TA =
+              MaskBarrier(B.CreateXor(UA, SlotK, "vm.cmd.ta"), "vm.cmd.tab");
           Value *RA = MaskBarrier(
-              B.CreateXor(
-                  B.CreateCall(DomFshl, {UA, UA, SP.PreRot}, "vm.cmd.ra"),
-                  SlotK, "vm.cmd.ta"),
-              "vm.cmd.tab");
+              B.CreateCall(DomFshl, {TA, TA, SP.PreRot}, "vm.cmd.ra"),
+              "vm.cmd.rab");
           Value *OrdA = Lane.APhi;
           Value *OrdB = Lane.BPhi;
           if (CanBarrier) {
