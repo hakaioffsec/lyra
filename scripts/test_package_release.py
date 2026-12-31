@@ -202,6 +202,14 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("R_mid", notes_v150)
         self.assertIn("hot_i128", notes_v150)
         self.assertIn("SHA256SUMS.txt", notes_v150)
+        notes_v160 = pr.extract_release_notes("v1.6.0", pr.ROOT / "CHANGELOG.md")
+        self.assertIn("implicit_flow_args", notes_v160)
+        self.assertIn("mixed_width_sites", notes_v160)
+        self.assertIn("tracelift_causal_slice_break", notes_v160)
+        self.assertIn("grade_multi_run_responses", notes_v160)
+        self.assertIn("cleanuppad", notes_v160)
+        self.assertIn("sbom.spdx.json", notes_v160)
+        self.assertIn("SHA256SUMS.txt", notes_v160)
 
     def test_macros_version_parity_and_idempotent_publish_probe(self):
         root_meta, macros_meta = pr.validate_version_parity()
