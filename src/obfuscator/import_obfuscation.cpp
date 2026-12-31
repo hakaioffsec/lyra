@@ -209,8 +209,8 @@ struct Analysis {
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
-      if (restrictiveEffects(F.getAttributes()))
-        EffectRoots.push_back(&F);
+      bool RestrictsCallees = restrictiveEffects(F.getAttributes()) ||
+                              unsafeAttributes(F.getAttributes());
       bool Bad = unsafeAttributes(F.getAttributes()) || F.hasFnAttribute("lyra.vm") ||
                  F.hasFnAttribute("lyra.runtime") || F.isIntrinsic() || F.hasComdat() ||
                  (!F.hasLocalLinkage() && !F.hasExternalLinkage()) ||
@@ -228,8 +228,10 @@ struct Analysis {
                 Selected.contains(Callee->getName()))
               if (auto *Direct = dyn_cast<CallInst>(&I))
                 Calls[Callee].push_back(Direct);
-            if (Callee && Callee->getName().starts_with("llvm.coro."))
+            if (Callee && Callee->getName().starts_with("llvm.coro.")) {
               Bad = true;
+              RestrictsCallees = true;
+            }
             // A restrictive local call-site contract matters even when neither
             // endpoint function carries that attribute itself. An unresolved
             // indirect edge may reach any address-taken local definition.
@@ -242,10 +244,10 @@ struct Analysis {
             }
           }
         }
-      if (Bad) {
-        Unsafe.insert(&F);
+      if (RestrictsCallees)
         EffectRoots.push_back(&F);
-      }
+      if (Bad)
+        Unsafe.insert(&F);
     }
     if (RestrictiveIndirect)
       for (const Function &F : M)

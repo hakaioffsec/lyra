@@ -1183,6 +1183,35 @@ mod tests {
             0
         );
         assert_eq!(module.print_to_string().to_string(), before);
+
+        // An EH-pad or COMDAT outer caller (e.g., C++ `main()` with RAII
+        // destructors under `--whole-program-lto`) must NOT poison non-EH
+        // callees with `effect_contract`: direct imports inside the EH/COMDAT
+        // caller stay skipped, while non-EH callees remain eligible.
+        let lto_eh_body = format!(
+            "$grp = comdat any\n{BASIC}\n\
+             declare i32 @personality(...)\n\
+             define i32 @main_with_eh(i32 %x) personality ptr @personality {{\n\
+             entry:\n\
+               %v = invoke i32 @consumer(i32 %x) to label %ok unwind label %failed\n\
+             ok:\n\
+               ret i32 %v\n\
+             failed:\n\
+               %ex = landingpad {{ptr, i32}} cleanup\n\
+               resume {{ptr, i32}} %ex\n\
+             }}\n\
+             define linkonce_odr i32 @comdat_caller(i32 %x) comdat($grp) {{\n\
+               %v = call i32 @consumer(i32 %x)\n\
+               ret i32 %v\n\
+             }}"
+        );
+        let mut module = linux(&context, &lto_eh_body);
+        let report = run(&mut module, &maps(&["hidden=anchor"]), 42);
+        assert_eq!(
+            report.counts.transformed, 1,
+            "non-EH callee of EH-pad/COMDAT callers must remain import-obfuscation eligible"
+        );
+        assert_eq!(report.calls_rewritten, 1);
     }
 
     #[test]
