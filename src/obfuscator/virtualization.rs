@@ -22379,14 +22379,24 @@ entry:
                     && ir_out.contains("vm.if.phi"),
                 "expected multi-crumb permuted implicit-flow propagation (seed={seed} shared={shared_engine})"
             );
-            // Verify dynamic PreRot + dynamic vm.domctx multipliers (zero shared immediates).
+            // Verify dynamic PreRot (`T = rol(x ^ SlotK, PreRot)`), dynamic
+            // vm.domctx multipliers, and per-site barriered SlotStatic splits
+            // (zero shared 64-bit immediates and zero trace-O3 cinit constant leaks).
             assert!(
                 ir_out.contains("vm.dd.prot")
+                    && ir_out.contains("vm.dd.mr")
                     && ir_out.contains("vm.dd.dmk")
                     && ir_out.contains("vm.dd.dma")
                     && ir_out.contains("vm.dd.dmq")
-                    && (!shared_engine || (ir_out.contains("vm.rmd.prot") && ir_out.contains("vm.wwd.prot"))),
-                "expected dynamic PreRot and vm.domctx-derived multipliers (seed={seed} shared={shared_engine})"
+                    && ir_out.contains("vm.dd.sq1")
+                    && ir_out.contains("vm.dd.sq2")
+                    && ir_out.contains("vm.dd.ss")
+                    && (!shared_engine
+                        || (ir_out.contains("vm.rmd.prot")
+                            && ir_out.contains("vm.wwd.prot")
+                            && ir_out.contains("vm.rmd.ss")
+                            && ir_out.contains("vm.wwd.ss"))),
+                "expected dynamic PreRot, vm.domctx multipliers, and per-site SlotStatic splits (seed={seed} shared={shared_engine})"
             );
             let obf_ee = obf
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)

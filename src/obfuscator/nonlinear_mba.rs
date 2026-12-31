@@ -50,8 +50,8 @@ const MAX_REWRITES: usize = 8;
 const MAX_ICMP_REWRITES: usize = 4;
 const MAX_ORDERED_ICMP_REWRITES: usize = 4;
 const MAX_IMPLICIT_FLOW_FNS: usize = 8;
-const FUNCTION_GROWTH: usize = 320;
-const MODULE_GROWTH: usize = 2560;
+const FUNCTION_GROWTH: usize = 400;
+const MODULE_GROWTH: usize = 3200;
 // Worst case per site:
 // - up to 7 mixed-width barriered cast-masking ops OR 5 2-share ops
 // - up to 12 cached Boolean instructions
