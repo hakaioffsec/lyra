@@ -22295,4 +22295,115 @@ done:
             }
         }
     }
+
+    #[test]
+    fn target_b_shared_engine_implicit_flow_byte_nibble_and_dynamic_prerot_domain_execute_exactly()
+    {
+        let ir = r#"
+define i64 @if_dom_a(i64 noundef %x, i64 noundef %y) "lyra.vm.force" {
+entry:
+  %t0 = xor i64 %x, 7046029254386353131
+  %t1 = add i64 %t0, %y
+  %t2 = mul i64 %t1, 6364136223846793005
+  %c = icmp ugt i64 %t2, %x
+  br i1 %c, label %hi, label %lo
+hi:
+  %r0 = xor i64 %t2, %y
+  br label %done
+lo:
+  %r1 = sub i64 %t2, %x
+  br label %done
+done:
+  %res = phi i64 [ %r0, %hi ], [ %r1, %lo ]
+  ret i64 %res
+}
+
+define i64 @if_dom_b(i64 noundef %u, i64 noundef %v) "lyra.vm.force" {
+entry:
+  %a = add i64 %u, 11400714819323198485
+  %b = xor i64 %a, %v
+  %c = mul i64 %b, 2862933555777941757
+  %d = lshr i64 %c, 19
+  %e = xor i64 %c, %d
+  ret i64 %e
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type PairFn = unsafe extern "C" fn(u64, u64) -> u64;
+        let fp_a = unsafe { plain_ee.get_function::<PairFn>("if_dom_a") }.unwrap();
+        let fp_b = unsafe { plain_ee.get_function::<PairFn>("if_dom_b") }.unwrap();
+
+        for &(seed, shared_engine) in &[(0u64, false), (42u64, true)] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed} shared={shared_engine}");
+            obf.verify().unwrap();
+            let ir_out = obf.print_to_string().to_string();
+            // Verify permuted multi-crumb implicit flow fires on BOTH single-fn AND shared-engine!
+            assert!(
+                ir_out.contains("vm.if.perm")
+                    && ir_out.contains("vm.if.acc")
+                    && ir_out.contains("vm.if.nib")
+                    && ir_out.contains("vm.if.phi"),
+                "expected multi-crumb permuted implicit-flow propagation (seed={seed} shared={shared_engine})"
+            );
+            // Verify dynamic PreRot + dynamic vm.domctx multipliers (zero shared immediates).
+            assert!(
+                ir_out.contains("vm.dd.prot")
+                    && ir_out.contains("vm.dd.dmk")
+                    && ir_out.contains("vm.dd.dma")
+                    && ir_out.contains("vm.dd.dmq")
+                    && (!shared_engine || (ir_out.contains("vm.rmd.prot") && ir_out.contains("vm.wwd.prot"))),
+                "expected dynamic PreRot and vm.domctx-derived multipliers (seed={seed} shared={shared_engine})"
+            );
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo_a = unsafe { obf_ee.get_function::<PairFn>("if_dom_a") }.unwrap();
+            let fo_b = unsafe { obf_ee.get_function::<PairFn>("if_dom_b") }.unwrap();
+            // Sweep all 256 low-byte values on arg 0 and 16 low-nibble values on arg 1.
+            for b0 in 0u64..256 {
+                let x = 0x1122_3344_5566_7700u64 | b0;
+                let y = 0x99aa_bbcc_ddee_ff00u64 | (b0 & 0xF);
+                assert_eq!(
+                    unsafe { fo_a.call(x, y) },
+                    unsafe { fp_a.call(x, y) },
+                    "if_dom_a mismatch seed={seed} shared={shared_engine} b0={b0}"
+                );
+                assert_eq!(
+                    unsafe { fo_b.call(x, y) },
+                    unsafe { fp_b.call(x, y) },
+                    "if_dom_b mismatch seed={seed} shared={shared_engine} b0={b0}"
+                );
+            }
+        }
+    }
 }

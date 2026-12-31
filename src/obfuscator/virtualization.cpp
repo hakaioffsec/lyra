@@ -7281,10 +7281,6 @@ struct VmHelperParams {
   unsigned DomRot64 = 25u;
   unsigned DomSlotSh32 = 13u;
   unsigned DomSlotSh64 = 27u;
-  uint64_t DomSlotMulK = 1;
-  uint64_t DomSlotMulA = 1;
-  uint64_t DomSlotMulQ1 = 1;
-  uint64_t DomSlotMulQ2 = 1;
   unsigned DomMulBase = 0u;
   unsigned DomInvBase = 4u;
   unsigned DomScalarBase = 8u;
@@ -7695,10 +7691,6 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
   P.DomRot64 = kDomRot64[nextRandom(RDomS) % 8u];
   P.DomSlotSh32 = kDomSlotSh32[nextRandom(RDomS) % 5u];
   P.DomSlotSh64 = kDomSlotSh64[nextRandom(RDomS) % 5u];
-  P.DomSlotMulK = genNonTrivialOdd64(RDomS);
-  P.DomSlotMulA = genNonTrivialOdd64(RDomS);
-  P.DomSlotMulQ1 = genNonTrivialOdd64(RDomS);
-  P.DomSlotMulQ2 = genNonTrivialOdd64(RDomS);
   unsigned BlockOrder[3] = {0u, 4u, 8u};
   for (unsigned K = 2u; K != 0u; --K)
     std::swap(BlockOrder[K], BlockOrder[nextRandom(RDomS) % (K + 1u)]);
@@ -7936,29 +7928,33 @@ struct VmDomSlotParams {
   Value *SM = nullptr;
   Value *CleanIdxW = nullptr;
   Value *GuardW = nullptr;
+  Value *BaseW = nullptr;
+  Value *SaltW = nullptr;
   Value *SlotA = nullptr;
   Value *SlotQ1 = nullptr;
   Value *SlotQ2 = nullptr;
   Value *Rot = nullptr;
+  Value *PreRot = nullptr;
   Value *Lane32 = nullptr;
 };
 
 static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
-                             Value *CleanIdxW, Value *GuardW,
-                             const VmHelperParams &HP, const char *Pfx) {
+                             Value *CleanIdxW, Value *GuardW, Value *BaseW,
+                             Value *SaltW, const char *Pfx) {
   IntegerType *MTy = Type::getIntNTy(B.getContext(), Bits);
-  const uint64_t Mask = VmHelperParams::maskBits(Bits);
-  // Fold a per-slot seeded constant into SlotK so trace-level `opt -O3`
-  // reassociation of `cinit` (`EncC ^ EntryKey ^ SlotK`) collapses onto an
-  // opaque slot-keyed constant instead of exposing plaintext literals.
+  // Derive all slot-key multipliers dynamically from vm.domctx scalars
+  // (BaseW/GuardW/SaltW) so zero shared 64-bit immediate constants exist across
+  // read/write helpers and commit lanes in .text.
+  Value *DynMulQ = B.CreateOr(BaseW, ConstantInt::get(MTy, 1),
+                              std::string(Pfx) + ".dmq");
+  Value *DynMulA = B.CreateOr(GuardW, ConstantInt::get(MTy, 1),
+                              std::string(Pfx) + ".dma");
   Value *SlotConstK = B.CreateAdd(
-      B.CreateMul(CleanIdxW, ConstantInt::get(MTy, HP.DomSlotMulQ1 & Mask),
-                  std::string(Pfx) + ".ckm"),
-      ConstantInt::get(MTy, HP.DomMulXor & Mask), std::string(Pfx) + ".cka");
+      B.CreateMul(CleanIdxW, DynMulQ, std::string(Pfx) + ".ckm"), SaltW,
+      std::string(Pfx) + ".cka");
   return B.CreateXor(
-      B.CreateXor(B.CreateMul(SM, ConstantInt::get(MTy, HP.DomSlotMulA & Mask),
-                              std::string(Pfx) + ".km"),
-                  GuardW, std::string(Pfx) + ".sk0"),
+      B.CreateXor(B.CreateMul(SM, DynMulA, std::string(Pfx) + ".km"), GuardW,
+                  std::string(Pfx) + ".sk0"),
       SlotConstK, std::string(Pfx) + ".sk");
 }
 
@@ -7972,7 +7968,6 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
   IntegerType *I32 = Type::getInt32Ty(C);
   IntegerType *MTy = Type::getIntNTy(C, Bits);
   const bool Wide = Bits > 32;
-  const uint64_t Mask = VmHelperParams::maskBits(Bits);
   auto TruncW = [&](Value *V, const char *Sfx) -> Value * {
     return V->getType() == MTy ? V : B.CreateTrunc(V, MTy, std::string(Pfx) + Sfx);
   };
@@ -7984,10 +7979,9 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
           : B.CreateTrunc(Epoch, I32, std::string(Pfx) + ".ep32");
   Value *EpochW = TruncW(Epoch, ".epw");
   Value *Base32 = B.CreateTrunc(DomBase64, I32, std::string(Pfx) + ".b32");
-  // Couple lane selection AND all nonlinear slot parameters directly to the
-  // per-write value-coupled BNT epoch stored in NonceStorage[NIdx], so every
-  // write to the same logical register uses a fresh degree-4 bijection lane,
-  // rotation, SlotK, and quadratic coefficients.
+  // Couple lane selection, odd pre-rotation, and all nonlinear slot parameters
+  // directly to the per-write value-coupled BNT epoch using invocation-dynamic
+  // odd multipliers from vm.domctx (zero shared immediate constants in .text).
   Value *Lane32 = B.CreateAnd(
       B.CreateXor(B.CreateXor(CleanIdx32, Base32, std::string(Pfx) + ".lx"),
                   Epoch32, std::string(Pfx) + ".lxe"),
@@ -7997,31 +7991,31 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
   Value *BaseW = TruncW(DomBase64, ".bw");
   Value *SaltW = TruncW(DomSalt64, ".sw");
   Value *GuardW = TruncW(DomGuard64, ".gw");
-  Value *EpochMix = B.CreateMul(
-      EpochW, ConstantInt::get(MTy, HP.DomSlotMulA & Mask),
-      std::string(Pfx) + ".epm");
+  Value *DynMulK = B.CreateOr(SaltW, ConstantInt::get(MTy, 1),
+                              std::string(Pfx) + ".dmk");
+  Value *DynMulA = B.CreateOr(GuardW, ConstantInt::get(MTy, 1),
+                              std::string(Pfx) + ".dma");
+  Value *DynMulQ = B.CreateOr(BaseW, ConstantInt::get(MTy, 1),
+                              std::string(Pfx) + ".dmq");
+  Value *EpochMix = B.CreateMul(EpochW, DynMulA, std::string(Pfx) + ".epm");
   Value *S0 = B.CreateXor(
-      B.CreateXor(B.CreateMul(IdxW, ConstantInt::get(MTy, HP.DomSlotMulK & Mask),
-                              std::string(Pfx) + ".s0m"),
-                  BaseW, std::string(Pfx) + ".s0"),
+      B.CreateXor(B.CreateMul(IdxW, DynMulK, std::string(Pfx) + ".s0m"), BaseW,
+                  std::string(Pfx) + ".s0"),
       EpochMix, std::string(Pfx) + ".s0e");
   unsigned SlotSh = Wide ? HP.DomSlotSh64 : HP.DomSlotSh32;
   Value *SM = B.CreateXor(
       S0, B.CreateLShr(S0, ConstantInt::get(MTy, SlotSh), std::string(Pfx) + ".sr"),
       std::string(Pfx) + ".sm");
   Value *SlotA = B.CreateAdd(
-      B.CreateMul(B.CreateXor(SM, SaltW, std::string(Pfx) + ".ax"),
-                  ConstantInt::get(MTy, HP.DomSlotMulQ1 & Mask),
+      B.CreateMul(B.CreateXor(SM, SaltW, std::string(Pfx) + ".ax"), DynMulQ,
                   std::string(Pfx) + ".am"),
       BaseW, std::string(Pfx) + ".sa");
   Value *SlotQ1 = B.CreateOr(
-      B.CreateMul(B.CreateXor(SM, GuardW, std::string(Pfx) + ".q1x"),
-                  ConstantInt::get(MTy, HP.DomSlotMulQ2 & Mask),
+      B.CreateMul(B.CreateXor(SM, GuardW, std::string(Pfx) + ".q1x"), DynMulA,
                   std::string(Pfx) + ".q1m"),
       ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq1");
   Value *SlotQ2 = B.CreateOr(
-      B.CreateMul(B.CreateXor(SM, BaseW, std::string(Pfx) + ".q2x"),
-                  ConstantInt::get(MTy, HP.DomSlotMulK & Mask),
+      B.CreateMul(B.CreateXor(SM, BaseW, std::string(Pfx) + ".q2x"), DynMulK,
                   std::string(Pfx) + ".q2m"),
       ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq2");
   unsigned BaseRot = Wide ? HP.DomRot64 : HP.DomRot32;
@@ -8030,7 +8024,16 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
                   ConstantInt::get(MTy, 3u), std::string(Pfx) + ".ro");
   Value *Rot = B.CreateAdd(ConstantInt::get(MTy, BaseRot), RotOff,
                            std::string(Pfx) + ".rot");
-  return {SM, IdxW, GuardW, SlotA, SlotQ1, SlotQ2, Rot, Lane32};
+  // Per-write BNT-coupled odd pre-rotation (1..Bits-1, never 0): wraps
+  // T = rol(x, PreRot) ^ SlotK so 2-PC `T ^ SlotK` hooks never recover x.
+  Value *PreRot = B.CreateOr(
+      B.CreateAnd(B.CreateLShr(B.CreateXor(SM, GuardW, std::string(Pfx) + ".prx"),
+                               ConstantInt::get(MTy, 5),
+                               std::string(Pfx) + ".prs"),
+                  ConstantInt::get(MTy, Bits - 1u), std::string(Pfx) + ".prm"),
+      ConstantInt::get(MTy, 1u), std::string(Pfx) + ".prot");
+  return {SM, IdxW, GuardW, BaseW, SaltW, SlotA, SlotQ1, SlotQ2, Rot, PreRot,
+          Lane32};
 }
 
 // Forward degree-4 nonlinear bijection E_{W, idx}(x) starting from T == x ^ SlotK:
@@ -9170,13 +9173,20 @@ static Function *getOrCreateVmReadHelper(Module &M, unsigned Bits,
                                       DomMask, HP, "vm.rmd.di");
     Value *DInv = TruncTo(DInv64, MTy, "vm.rmd.dit");
     Value *T = emitVmDomInverseToT(B, M, Bits, Y, DInv, SP, HP, "vm.rmd");
-    Value *VTDom = HelperBarrier(B.CreateXor(T, EffKey, "vm.rmd.vt"), "vm.rmd.vtb");
+    Value *EffRot =
+        B.CreateCall(FshlFn, {EffKey, EffKey, SP.PreRot}, "vm.rmd.erot");
+    Value *TX = B.CreateXor(T, EffRot, "vm.rmd.tx");
+    Value *VTDom = HelperBarrier(
+        B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.rmd.vt"), "vm.rmd.vtb");
     Value *DomKeyedOut = EmitTwistStage1(VTDom, DomO0, DomO1);
     Value *SMOrd = OrderAfter(SP.SM, DomKeyedOut, "vm.rmd.sm.ord");
     Value *GuardOrd = OrderAfter(SP.GuardW, DomKeyedOut, "vm.rmd.gd.ord");
-    Value *SlotK = emitVmDomSlotK(B, Bits, SMOrd, SP.CleanIdxW, GuardOrd, HP,
-                                  "vm.rmd");
-    EmitTwistStage2(SlotK, DomO0, DomO1);
+    Value *PreRotOrd = OrderAfter(SP.PreRot, DomKeyedOut, "vm.rmd.pr.ord");
+    Value *SlotK = emitVmDomSlotK(B, Bits, SMOrd, SP.CleanIdxW, GuardOrd,
+                                  SP.BaseW, SP.SaltW, "vm.rmd");
+    Value *ShareBDom =
+        B.CreateCall(FshrFn, {SlotK, SlotK, PreRotOrd}, "vm.rmd.skrot");
+    EmitTwistStage2(ShareBDom, DomO0, DomO1);
     B.CreateBr(RetBB);
 
     B.SetInsertPoint(PlainBB);
@@ -9679,24 +9689,30 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
     Value *DomGuard = emitVmLoadDomScalar(B, DomCtxPtr, 3, DomMask, HP, "vm.wwd.g");
     VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, Index, BNT, DomBase,
                                              DomSalt, DomGuard, HP, "vm.wwd");
-    Value *SlotK =
-        emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW, HP, "vm.wwd");
+    Value *SlotK = emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW,
+                                  SP.BaseW, SP.SaltW, "vm.wwd");
     Value *D64 = emitVmLoadDomLane(B, DomCtxPtr, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.wwd.d");
     Value *D = TruncTo(D64, MTy, "vm.wwd.dt");
-    Value *TA = Barrier(B.CreateXor(DecA, SlotK, "vm.wwd.ta"), "vm.wwd.tab");
+    Value *RA = Barrier(
+        B.CreateXor(B.CreateCall(FshlFn, {DecA, DecA, SP.PreRot}, "vm.wwd.ra"),
+                    SlotK, "vm.wwd.ta"),
+        "vm.wwd.tab");
     Value *RawBAfterDom = RawB;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
-      CallInst *CI = B.CreateCall(OrdAsm, {RawB, TA}, "vm.wwd.ord");
+      CallInst *CI = B.CreateCall(OrdAsm, {RawB, RA}, "vm.wwd.ord");
       CI->setDoesNotThrow();
       CI->addFnAttr(Attribute::WillReturn);
       CI->setMemoryEffects(MemoryEffects::none());
       RawBAfterDom = CI;
     }
     Value *DecBDom = EmitUntwistB(RawBAfterDom);
-    Value *T = Barrier(B.CreateXor(TA, DecBDom, "vm.wwd.t"), "vm.wwd.tb");
+    Value *RB = Barrier(
+        B.CreateCall(FshlFn, {DecBDom, DecBDom, SP.PreRot}, "vm.wwd.rb"),
+        "vm.wwd.rbb");
+    Value *T = Barrier(B.CreateXor(RA, RB, "vm.wwd.t"), "vm.wwd.tb");
     Value *Y = emitVmDomForwardFromT(B, M, Bits, T, D, SP, HP, "vm.wwd");
     // Split-XorM + split-rotation commit over Y so XorM never materializes
     // even on the BNT epoch-keyed domain path.
@@ -10227,8 +10243,8 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
     //   TA = (EncC ^ SlotK), T = (TA ^ EntryKey) == Plain ^ SlotK, Y = F(T).
     VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, PhysIdx, BNT, DomBase,
                                              DomSalt, DomGuard, HP, "vm.wcd");
-    Value *SlotK =
-        emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW, HP, "vm.wcd");
+    Value *SlotK = emitVmDomSlotK(B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW,
+                                  SP.BaseW, SP.SaltW, "vm.wcd");
     Value *D64 = emitVmLoadDomLane(B, DomCtxPtr, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.wcd.d");
     Value *D = TruncTo(D64, MTy, "vm.wcd.dt");
@@ -10241,8 +10257,14 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
       CI->addFnAttr(Attribute::WillReturn);
       return CI;
     };
-    Value *TA = DomBar(B.CreateXor(EncC, SlotK, "vm.wcd.ta"), "vm.wcd.tab");
-    Value *T = DomBar(B.CreateXor(TA, EntryKey, "vm.wcd.t"), "vm.wcd.tb");
+    Value *RA = DomBar(
+        B.CreateXor(B.CreateCall(FshlFn, {EncC, EncC, SP.PreRot}, "vm.wcd.ra"),
+                    SlotK, "vm.wcd.ta"),
+        "vm.wcd.tab");
+    Value *RB = DomBar(
+        B.CreateCall(FshlFn, {EntryKey, EntryKey, SP.PreRot}, "vm.wcd.rb"),
+        "vm.wcd.rbb");
+    Value *T = DomBar(B.CreateXor(RA, RB, "vm.wcd.t"), "vm.wcd.tb");
     Value *Y = emitVmDomForwardFromT(B, M, Bits, T, D, SP, HP, "vm.wcd");
     EncConst = B.CreateXor(Y, BW, "vm.wc.const");
   } else {
@@ -12643,24 +12665,32 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     VmDomSlotParams SP =
         emitVmDomSlotParams(B, W, Index, Epoch, DomBase, DomSalt, DomGuard, HP,
                             "vm.de");
-    Value *SlotK =
-        emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW, HP, "vm.de");
+    Value *SlotK = emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW,
+                                  SP.BaseW, SP.SaltW, "vm.de");
     Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.de.d");
     Value *D = TruncOrSame(D64, MTy, "vm.de.dt");
-    Value *TA = MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.de.ta"),
-                            "vm.de.tab");
+    Function *FshlFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+    Value *RA = MaskBarrier(
+        B.CreateXor(B.CreateCall(FshlFn, {ShareA, ShareA, SP.PreRot},
+                                 "vm.de.ra"),
+                    SlotK, "vm.de.ta"),
+        "vm.de.tab");
     Value *ShareBOrd = ShareB;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
-      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, TA}, "vm.de.ord");
+      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, RA}, "vm.de.ord");
       CI->setDoesNotThrow();
       CI->addFnAttr(Attribute::WillReturn);
       CI->setMemoryEffects(MemoryEffects::none());
       ShareBOrd = CI;
     }
-    Value *T = MaskBarrier(B.CreateXor(TA, ShareBOrd, "vm.de.t"), "vm.de.tb");
+    Value *RB = MaskBarrier(
+        B.CreateCall(FshlFn, {ShareBOrd, ShareBOrd, SP.PreRot}, "vm.de.rb"),
+        "vm.de.rbb");
+    Value *T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
     Value *Y = emitVmDomForwardFromT(B, M, W, T, D, SP, HP, "vm.de");
     Value *OutM = B.CreateXor(
         TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.de.ms"), MTy,
@@ -12686,13 +12716,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *DInv = TruncOrSame(DInv64, MTy, "vm.dd.dit");
     Value *Y = B.CreateXor(RawA, RawB, "vm.dd.y");
     Value *T = emitVmDomInverseToT(B, M, W, Y, DInv, SP, HP, "vm.dd");
+    Function *FshrFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
     Value *OutM = B.CreateXor(
         TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"), MTy,
                     "vm.dd.mt"),
         ConstantInt::get(MTy, SiteC), "vm.dd.m");
-    Value *OutA = MaskBarrier(B.CreateXor(T, OutM, "vm.dd.oa"), "vm.dd.oab");
+    Value *TX = B.CreateXor(T, OutM, "vm.dd.tx");
+    Value *OutA = MaskBarrier(
+        B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.dd.oa"), "vm.dd.oab");
     Value *SMOrd = SP.SM;
     Value *GuardOrd = SP.GuardW;
+    Value *PreRotOrd = SP.PreRot;
     if (CanBarrier) {
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
@@ -12706,11 +12741,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       GOrd->addFnAttr(Attribute::WillReturn);
       GOrd->setMemoryEffects(MemoryEffects::none());
       GuardOrd = GOrd;
+      CallInst *POrd = B.CreateCall(OrdAsm, {SP.PreRot, OutA}, "vm.dd.pr.ord");
+      POrd->setDoesNotThrow();
+      POrd->addFnAttr(Attribute::WillReturn);
+      POrd->setMemoryEffects(MemoryEffects::none());
+      PreRotOrd = POrd;
     }
-    Value *SlotK =
-        emitVmDomSlotK(B, W, SMOrd, SP.CleanIdxW, GuardOrd, HP, "vm.dd");
-    Value *OutB =
-        MaskBarrier(B.CreateXor(SlotK, OutM, "vm.dd.ob"), "vm.dd.obb");
+    Value *SlotK = emitVmDomSlotK(B, W, SMOrd, SP.CleanIdxW, GuardOrd,
+                                  SP.BaseW, SP.SaltW, "vm.dd");
+    Value *BX = B.CreateXor(SlotK, OutM, "vm.dd.bx");
+    Value *OutB = MaskBarrier(
+        B.CreateCall(FshrFn, {BX, BX, PreRotOrd}, "vm.dd.ob"), "vm.dd.obb");
     return {OutA, OutB};
   };
   auto ReadAff = [&](Type *Ty,
@@ -13917,17 +13958,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     VmDomSlotParams SP =
         emitVmDomSlotParams(B, W, Index, Epoch, DomBase, DomSalt, DomGuard, HP,
                             "vm.dea");
-    Value *SlotK =
-        emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW, HP, "vm.dea");
+    Value *SlotK = emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW,
+                                  SP.BaseW, SP.SaltW, "vm.dea");
     Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                    DomMask, HP, "vm.dea.d");
     Value *D = TruncOrSame(D64, MTy, "vm.dea.dt");
+    Function *FshlFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+    Function *FshrFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
+    Value *PreK =
+        B.CreateCall(FshrFn, {SlotK, SlotK, SP.PreRot}, "vm.dea.pk");
     MaskedVal BoolOut =
-        ToBoolWithMask({ShareU, ShareW, true}, SlotK,
+        ToBoolWithMask({ShareU, ShareW, true}, PreK,
                        /*Unroll=*/CurrentHandlerInLoop,
                        /*BarrierMasked=*/true,
                        /*ForceInline=*/CurrentHandlerInLoop);
-    Value *T = MaskBarrier(BoolOut.A, "vm.dea.tb");
+    Value *T = MaskBarrier(
+        B.CreateCall(FshlFn, {BoolOut.A, BoolOut.A, SP.PreRot}, "vm.dea.t"),
+        "vm.dea.tb");
     Value *Y = emitVmDomForwardFromT(B, M, W, T, D, SP, HP, "vm.dea");
     Value *OutM = B.CreateXor(
         TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dea.ms"), MTy,
@@ -16939,8 +16988,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // (combining only nonlinear `RegSalt` + blinded constants). Pure SSA PHIs +
   // immutable `.rodata` tables: 100% `memory(none)` / Itanium / MSVC EH safe,
   // zero loop cost, and breaks straight-line data-flow VTIL generalization.
-  bool EmittedImplicitFlowArg = false;
-  auto EmitImplicitNibbleProp = [&](Value *ArgV) -> Value * {
+  // Target B: Bounded cold-entry anti-dynamic-taint implicit-flow propagation
+  // across ALL threaded-VM functions (including shared-engine and >48-handler
+  // VMs). Reconstructs the full low byte (4 x 2-bit crumbs) of the first and
+  // low nibble (2 x 2-bit crumbs) of up to the second `noundef` scalar integer
+  // argument via seeded non-identity mod-4 permuted private `indirectbr`
+  // tables whose arms carry zero data-flow use of the argument.
+  unsigned EmittedImplicitFlowArgs = 0;
+  auto EmitImplicitNibbleProp = [&](Value *ArgV, unsigned ArgNo,
+                                    unsigned NumCrumbs) -> Value * {
     auto *ITy = cast<IntegerType>(ArgV->getType());
     unsigned AW = ITy->getBitWidth();
     uint64_t WMask = AW == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << AW) - 1);
@@ -16952,27 +17008,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (OddM == 1u)
         OddM = 3u & WMask;
       uint64_t BaseSalt = (nextRandom(ThreadSeed) | UINT64_C(1)) & WMask;
-      unsigned ShR = AW >= 16 ? (5u + static_cast<unsigned>(nextRandom(ThreadSeed) % (AW - 7u))) : 3u;
+      unsigned ShR = AW >= 16
+                         ? (5u + static_cast<unsigned>(
+                                     nextRandom(ThreadSeed) % (AW - 7u)))
+                         : 3u;
+      // Non-identity mod-4 bijection Perm(c) = (c * Odd2 + Add2) & 3 so
+      // static IfTbl slot order never matches natural 0..3 crumb order.
+      unsigned Odd2 = (nextRandom(ThreadSeed) & 1u) ? 3u : 1u;
+      unsigned Add2 = static_cast<unsigned>(nextRandom(ThreadSeed) & 3u);
+      if (Odd2 == 1u && Add2 == 0u)
+        Add2 = 1u + static_cast<unsigned>(nextRandom(ThreadSeed) % 3u);
       Value *Shifted = ShiftBits == 0u
                            ? ArgV
                            : B.CreateLShr(ArgV, ConstantInt::get(ITy, ShiftBits),
                                           "vm.if.sh");
       Value *Crumb = B.CreateAnd(Shifted, ConstantInt::get(ITy, 3u), "vm.if.c");
-      Value *CrumbIdx =
-          B.CreateZExtOrTrunc(Crumb, IfIdxTy, "vm.if.idx");
+      Value *PermCrumb = B.CreateAnd(
+          B.CreateAdd(B.CreateMul(Crumb, ConstantInt::get(ITy, Odd2),
+                                  "vm.if.pm"),
+                      ConstantInt::get(ITy, Add2), "vm.if.pa"),
+          ConstantInt::get(ITy, 3u), "vm.if.perm");
+      Value *CrumbIdx = B.CreateZExtOrTrunc(PermCrumb, IfIdxTy, "vm.if.idx");
       BasicBlock *JoinBB = BasicBlock::Create(C, "vm.if.join", &T);
       SmallVector<BasicBlock *, 4> ArmBBs;
-      SmallVector<Constant *, 4> ArmAddrs;
+      SmallVector<Constant *, 4> ArmAddrs(4u, nullptr);
       for (unsigned J = 0; J != 4u; ++J) {
         BasicBlock *Arm = BasicBlock::Create(C, "vm.if.arm", &T);
         ArmBBs.push_back(Arm);
-        ArmAddrs.push_back(BlockAddress::get(&T, Arm));
+        unsigned Slot = (J * Odd2 + Add2) & 3u;
+        ArmAddrs[Slot] = BlockAddress::get(&T, Arm);
       }
       ArrayType *TblTy = ArrayType::get(PtrTy, 4u);
       auto *IfTbl = new GlobalVariable(
           M, TblTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
           ConstantArray::get(TblTy, ArmAddrs),
-          P.Name + ".lyra.vm.if." + std::to_string(ShiftBits));
+          P.Name + ".lyra.vm.if." + std::to_string(ArgNo) + "." +
+              std::to_string(ShiftBits));
       IfTbl->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
       IfTbl->setAlignment(M.getDataLayout().getPointerABIAlignment(0));
       Out.ExtraGlobals.push_back(IfTbl);
@@ -16993,7 +17064,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             SaltTy, B.CreateLShr(SaltTy, ConstantInt::get(ITy, ShR), "vm.if.sr"),
             "vm.if.xr");
         Value *Nl = B.CreateMul(Xr, ConstantInt::get(ITy, OddM), "vm.if.nl");
-        uint64_t ArmConst = (BaseSalt ^ (static_cast<uint64_t>(J) << ShiftBits)) & WMask;
+        uint64_t ArmConst =
+            (BaseSalt ^ (static_cast<uint64_t>(J) << ShiftBits)) & WMask;
         Value *CVal = emitBlindedInt(B, ITy, ArmConst, ThreadSeed, "vm.if.op",
                                      "vm.if.cval");
         Value *ArmOut = B.CreateXor(Nl, CVal, "vm.if.out");
@@ -17011,26 +17083,34 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                "vm.if.ubar");
       return B.CreateXor(Phi, Unm, "vm.if.crumb");
     };
-    Value *LoC = PropCrumb(0u);
-    Value *HiC = PropCrumb(2u);
-    Value *ImpNib = B.CreateOr(LoC, HiC, "vm.if.nib");
+    Value *ImpLow = PropCrumb(0u);
+    for (unsigned CIdx = 1u; CIdx < NumCrumbs; ++CIdx) {
+      Value *NextC = PropCrumb(CIdx * 2u);
+      ImpLow = B.CreateOr(ImpLow, NextC,
+                          CIdx + 1u == NumCrumbs ? "vm.if.nib" : "vm.if.acc");
+    }
+    unsigned CoveredBits = NumCrumbs * 2u;
+    uint64_t LowMask =
+        CoveredBits >= AW ? WMask : ((UINT64_C(1) << CoveredBits) - 1u);
+    uint64_t KeepMask = (~LowMask) & WMask;
+    if (KeepMask == 0u)
+      return ImpLow;
     Value *HiBits =
-        B.CreateAnd(ArgV, ConstantInt::get(ITy, (~UINT64_C(0xF)) & WMask),
-                    "vm.if.hi");
-    return B.CreateOr(HiBits, ImpNib, "vm.if.arg");
+        B.CreateAnd(ArgV, ConstantInt::get(ITy, KeepMask), "vm.if.hi");
+    return B.CreateOr(HiBits, ImpLow, "vm.if.arg");
   };
   for (Argument &A : F.args())
     if (!safeFlatAggregateType(A.getType(), P.EnableOpaqueDispatch) &&
         !(P.EnableOpaqueDispatch && A.getType()->isIntegerTy(128))) {
       bool IsNoUndef = F.hasParamAttribute(A.getArgNo(), Attribute::NoUndef);
       Value *ArgIn = T.getArg(A.getArgNo());
-      if (!EmittedImplicitFlowArg && UseThreadedDispatch && UseRegMask &&
-          CanBarrier && InlineAllVRegAccess && IsNoUndef &&
-          A.getType()->isIntegerTy()) {
+      if (EmittedImplicitFlowArgs < 2u && UseThreadedDispatch && UseRegMask &&
+          CanBarrier && IsNoUndef && A.getType()->isIntegerTy()) {
         unsigned AW = cast<IntegerType>(A.getType())->getBitWidth();
         if (AW >= 8 && AW <= 64) {
-          ArgIn = EmitImplicitNibbleProp(ArgIn);
-          EmittedImplicitFlowArg = true;
+          unsigned NumCrumbs = (EmittedImplicitFlowArgs == 0u) ? 4u : 2u;
+          ArgIn = EmitImplicitNibbleProp(ArgIn, A.getArgNo(), NumCrumbs);
+          ++EmittedImplicitFlowArgs;
         }
       }
       Initialize(&A, ArgIn, /*TableSplitArg=*/IsNoUndef);
@@ -21357,12 +21437,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               emitVmDomSlotParams(B, LaneBits, Lane.IdxPhi, W.BNT, DomBase,
                                   DomSalt, DomGuard, HP, "vm.cmd");
           Value *SlotK = emitVmDomSlotK(B, LaneBits, SP.SM, SP.CleanIdxW,
-                                        SP.GuardW, HP, "vm.cmd");
+                                        SP.GuardW, SP.BaseW, SP.SaltW,
+                                        "vm.cmd");
           Value *D64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/false,
                                          DomMask, HP, "vm.cmd.d");
           Value *D = TruncOrSame(D64, MTy, "vm.cmd.dt");
-          Value *TA =
-              MaskBarrier(B.CreateXor(UA, SlotK, "vm.cmd.ta"), "vm.cmd.tab");
+          Function *DomFshl =
+              Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
+          Value *RA = MaskBarrier(
+              B.CreateXor(
+                  B.CreateCall(DomFshl, {UA, UA, SP.PreRot}, "vm.cmd.ra"),
+                  SlotK, "vm.cmd.ta"),
+              "vm.cmd.tab");
           Value *OrdA = Lane.APhi;
           Value *OrdB = Lane.BPhi;
           if (CanBarrier) {
@@ -21370,7 +21456,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             Value *RawBSrc = Swapped ? Lane.APhi : Lane.BPhi;
             FunctionType *OrdFT = FunctionType::get(MTy, {MTy, MTy}, false);
             InlineAsm *OrdIA = InlineAsm::get(OrdFT, "", "=r,0,r", false);
-            CallInst *OrdCI = B.CreateCall(OrdIA, {RawBSrc, TA}, "vm.cmd.ord");
+            CallInst *OrdCI = B.CreateCall(OrdIA, {RawBSrc, RA}, "vm.cmd.ord");
             OrdCI->addFnAttr(Attribute::NoUnwind);
             OrdCI->addFnAttr(Attribute::WillReturn);
             OrdCI->setDoesNotAccessMemory();
@@ -21380,8 +21466,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                            : static_cast<Value *>(OrdCI);
           }
           Value *UB = MaskBarrier(UntwistLaneB(OrdA, OrdB, CB), "vm.cmd.ub");
+          Value *RB = MaskBarrier(
+              B.CreateCall(DomFshl, {UB, UB, SP.PreRot}, "vm.cmd.rb"),
+              "vm.cmd.rbb");
           Value *T =
-              MaskBarrier(B.CreateXor(TA, UB, "vm.cmd.t"), "vm.cmd.tb");
+              MaskBarrier(B.CreateXor(RA, RB, "vm.cmd.t"), "vm.cmd.tb");
           Value *Y =
               emitVmDomForwardFromT(B, M, LaneBits, T, D, SP, HP, "vm.cmd");
           if (UseSplitXorM && W.Rot && W.BWPartA) {
