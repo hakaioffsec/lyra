@@ -1615,8 +1615,8 @@ def lift_trace_to_vtil_ssa(
                     rep = read_reg(rn, 64, st, sp_b)
                 vregs[rd] = (rep, rep if q_bit else g.const(64, 0, st))
                 handled = True
-            # MOVI Vd.2D, #0 (0x6f00e400) or MOVI Vd.4S/8B/16B, #0
-            elif (insn & 0xBFF80400) == 0x0F000400 and ((insn >> 16) & 7) == 0 and ((insn >> 5) & 0x1F) == 0:
+            # MOVI Vd.2D, #0 (0x6f00e400, op=1) or MOVI Vd.4S/8B/16B, #0 (op=0)
+            elif (insn & 0x9FF80400) == 0x0F000400 and ((insn >> 16) & 7) == 0 and ((insn >> 5) & 0x1F) == 0:
                 vregs[rd] = (g.const(64, 0, st), g.const(64, 0, st))
                 handled = True
 
