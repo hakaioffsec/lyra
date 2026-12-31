@@ -146,7 +146,14 @@ pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<
             }
         }
     }
-    let switch_stats = switches::apply(context, module, &functions, counts.as_mut())?;
+    let switch_stats = switches::apply_with_pool(
+        context,
+        module,
+        &functions,
+        counts.as_mut(),
+        Some(&mut disp_pool),
+    )?;
+    total_dispatched += switch_stats.dispatched;
 
     tracing::info!(
         target: "lyra::pass",
@@ -181,13 +188,99 @@ struct Stats {
     dispatched: usize,
 }
 
-/// Tier 95: CFI/unwind-safe IR branch-target resolver (`internal fastcc noinline
-/// nounwind willreturn "lyra.runtime"`). Decodes a polymorphic `TFunctionU32`
-/// slot and returns the target `blockaddress` cleanly via `ret` (zero
+const MAX_BRANCH_DISPATCHERS: usize = 4;
+const MAX_DISPATCHED_UNCOND_PER_FN: usize = 12;
+
+/// Target D: CFI/unwind-safe polymorphic IR branch-target resolver (`internal
+/// fastcc noinline nounwind willreturn "lyra.runtime"`). Decodes a per-helper
+/// salted polymorphic `TFunctionU32` slot across 4 distinct permuted argument
+/// orders and returns the target `blockaddress` cleanly via `ret` (zero
 /// return-address mutation — Intel CET, ARM64 PAC/BTI, DWARF, and SEH safe).
-struct BranchDispatcher<'ctx> {
-    func: FunctionValue<'ctx>,
-    tf: TFunctionU32,
+#[derive(Clone, Copy)]
+pub(super) struct BranchDispatcher<'ctx> {
+    pub(super) func: FunctionValue<'ctx>,
+    pub(super) tf: TFunctionU32,
+    pub(super) arg_perm: u8,
+    pub(super) key_mix: u32,
+}
+
+impl<'ctx> BranchDispatcher<'ctx> {
+    pub(super) fn build_call(
+        &self,
+        builder: &inkwell::builder::Builder<'ctx>,
+        tbl: PointerValue<'ctx>,
+        sel: IntValue<'ctx>,
+        unmask: IntValue<'ctx>,
+        n_blocks: IntValue<'ctx>,
+        decoy_idx: IntValue<'ctx>,
+        name: &str,
+    ) -> Result<inkwell::values::BasicValueEnum<'ctx>> {
+        let args: [inkwell::values::BasicMetadataValueEnum<'ctx>; 5] = match self.arg_perm % 4 {
+            0 => [
+                tbl.into(),
+                sel.into(),
+                unmask.into(),
+                n_blocks.into(),
+                decoy_idx.into(),
+            ],
+            1 => [
+                sel.into(),
+                tbl.into(),
+                n_blocks.into(),
+                unmask.into(),
+                decoy_idx.into(),
+            ],
+            2 => [
+                unmask.into(),
+                decoy_idx.into(),
+                tbl.into(),
+                sel.into(),
+                n_blocks.into(),
+            ],
+            _ => [
+                n_blocks.into(),
+                unmask.into(),
+                sel.into(),
+                decoy_idx.into(),
+                tbl.into(),
+            ],
+        };
+        let call = builder
+            .build_call(self.func, &args, name)
+            .map_err(|e| anyhow::anyhow!("build_call branch dispatcher: {e:?}"))?;
+        call.set_call_convention(llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
+        call.try_as_basic_value()
+            .basic()
+            .context("branch dispatcher returned void")
+    }
+}
+
+pub(super) fn pick_or_create_dispatcher<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    pool: &mut Vec<BranchDispatcher<'ctx>>,
+    cursor: &mut usize,
+    rng: &mut impl RngExt,
+    ib_kind: u32,
+    synth_icmp_kind: u32,
+) -> Result<BranchDispatcher<'ctx>> {
+    if pool.is_empty() || (pool.len() < MAX_BRANCH_DISPATCHERS && *cursor >= pool.len()) {
+        let used_variants: Vec<u8> = pool.iter().map(|d| d.tf.variant).collect();
+        let arg_perm = (pool.len() % 4) as u8;
+        let helper = create_branch_dispatcher(
+            context,
+            module,
+            rng,
+            ib_kind,
+            synth_icmp_kind,
+            &used_variants,
+            arg_perm,
+        )?;
+        pool.push(helper);
+    }
+    let disp = pool[*cursor % pool.len()];
+    *cursor += 1;
+    Ok(disp)
 }
 
 fn create_branch_dispatcher<'ctx>(
@@ -196,29 +289,80 @@ fn create_branch_dispatcher<'ctx>(
     rng: &mut impl RngExt,
     ib_kind: u32,
     synth_icmp_kind: u32,
-    avoid_variant: Option<u8>,
+    avoid_variants: &[u8],
+    arg_perm: u8,
 ) -> Result<BranchDispatcher<'ctx>> {
     let mut tf = TFunctionU32::random(rng);
-    if let Some(av) = avoid_variant {
-        for _ in 0..8 {
-            if tf.variant != av {
+    if !avoid_variants.is_empty() {
+        for _ in 0..16 {
+            if !avoid_variants.contains(&tf.variant) {
                 break;
             }
             tf = TFunctionU32::random(rng);
         }
     }
+    let key_mix: u32 = rng.random::<u32>() | 1;
     let ptr_ty = context.ptr_type(AddressSpace::default());
     let i32_ty = context.i32_type();
-    let fn_ty = ptr_ty.fn_type(
-        &[
-            ptr_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-            i32_ty.into(),
-        ],
-        false,
-    );
+    let (param_tys, tbl_idx, sel_idx, unmask_idx, n_idx, decoy_idx) = match arg_perm % 4 {
+        0 => (
+            [
+                ptr_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+            ],
+            0u32,
+            1u32,
+            2u32,
+            3u32,
+            4u32,
+        ),
+        1 => (
+            [
+                i32_ty.into(),
+                ptr_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+            ],
+            1u32,
+            0u32,
+            3u32,
+            2u32,
+            4u32,
+        ),
+        2 => (
+            [
+                i32_ty.into(),
+                i32_ty.into(),
+                ptr_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+            ],
+            2u32,
+            3u32,
+            0u32,
+            4u32,
+            1u32,
+        ),
+        _ => (
+            [
+                i32_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                ptr_ty.into(),
+            ],
+            4u32,
+            2u32,
+            1u32,
+            0u32,
+            3u32,
+        ),
+    };
+    let fn_ty = ptr_ty.fn_type(&param_tys, false);
     let suffix: u32 = rng.random();
     let name = format!("__lyra_ib_disp_{suffix:08x}");
     let func = module.add_function(&name, fn_ty, Some(Linkage::Internal));
@@ -236,7 +380,7 @@ fn create_branch_dispatcher<'ctx>(
     );
     let ro_kind = Attribute::get_named_enum_kind_id("readonly");
     func.add_attribute(
-        AttributeLoc::Param(0),
+        AttributeLoc::Param(tbl_idx),
         context.create_enum_attribute(ro_kind, 0),
     );
 
@@ -244,23 +388,23 @@ fn create_branch_dispatcher<'ctx>(
     let b = context.create_builder();
     b.position_at_end(entry);
     let tbl_ptr = func
-        .get_nth_param(0)
+        .get_nth_param(tbl_idx)
         .context("missing dispatcher tbl param")?
         .into_pointer_value();
     let sel_v = func
-        .get_nth_param(1)
+        .get_nth_param(sel_idx)
         .context("missing dispatcher sel param")?
         .into_int_value();
     let unmask_v = func
-        .get_nth_param(2)
+        .get_nth_param(unmask_idx)
         .context("missing dispatcher unmask param")?
         .into_int_value();
     let n_blocks_v = func
-        .get_nth_param(3)
+        .get_nth_param(n_idx)
         .context("missing dispatcher n_blocks param")?
         .into_int_value();
     let decoy_idx_v = func
-        .get_nth_param(4)
+        .get_nth_param(decoy_idx)
         .context("missing dispatcher decoy_idx param")?
         .into_int_value();
 
@@ -270,9 +414,13 @@ fn create_branch_dispatcher<'ctx>(
             let _ = inst.set_metadata(ib_md, ib_kind);
         }
     };
-    let enc = b
-        .build_xor(sel_v, unmask_v, "ib_enc")
+    let enc0 = b
+        .build_xor(sel_v, unmask_v, "ib_enc0")
         .map_err(|e| anyhow::anyhow!("build_xor: {e:?}"))?;
+    mark(enc0);
+    let enc = b
+        .build_xor(enc0, i32_ty.const_int(u64::from(key_mix), false), "ib_enc")
+        .map_err(|e| anyhow::anyhow!("build_xor key_mix: {e:?}"))?;
     mark(enc);
     let mut dec = Decoder::new(context, ib_kind, c"ib_opaque", "ib_idx");
     let decoded = dec.emit_tfunc_u32_decode_at(&b, enc, tf)?;
@@ -295,7 +443,12 @@ fn create_branch_dispatcher<'ctx>(
         .map_err(|e| anyhow::anyhow!("build_load: {e:?}"))?;
     b.build_return(Some(&addr))
         .map_err(|e| anyhow::anyhow!("build_return: {e:?}"))?;
-    Ok(BranchDispatcher { func, tf })
+    Ok(BranchDispatcher {
+        func,
+        tf,
+        arg_perm: arg_perm % 4,
+        key_mix,
+    })
 }
 
 #[cfg(test)]
@@ -568,7 +721,43 @@ fn transform_function_with_pool<'ctx>(
     let mut stats = Stats::default();
     let n_blocks = indexable.len() as u32;
 
-    // Rewrite unconditional branches.
+    // Collect hot-loop blocks once so cold conditional AND unconditional
+    // branches (including flattened CFF transitions) can route through the
+    // polymorphic CFI/unwind-safe `@__lyra_ib_disp_*` pool while hot loops
+    // and hot-loop entries stay inline with zero call/ret overhead.
+    let hot_loop_blocks = if can_barrier && (!uncond_brs.is_empty() || !cond_brs.is_empty()) {
+        crate::obfuscator::advanced_mba::collect_hot_loop_blocks(function)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let fn_allows_dispatcher = disp_pool.is_some()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("memory"),
+            )
+            .is_none()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("readnone"),
+            )
+            .is_none()
+        && function
+            .get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("optnone"),
+            )
+            .is_none();
+    let is_flattened_fn = function
+        .get_string_attribute(AttributeLoc::Function, "lyra.flatten")
+        .is_some();
+    let mut disp_cursor = 0usize;
+    let mut dispatched_uncond = 0usize;
+
+    // Rewrite unconditional branches. Plain non-flattened unconditional
+    // branches keep compact 2-op XOR decoding; cold flattened CFF transitions
+    // route through the polymorphic 4-variant CFI/unwind-safe dispatcher pool.
     for (parent_bb, old_term, dest) in uncond_brs {
         let Some(&idx) = idx_of.get(&bb_key(dest)) else {
             continue;
@@ -578,7 +767,49 @@ fn transform_function_with_pool<'ctx>(
 
         builder.position_at_end(parent_bb);
 
-        if let (Some(dec), Some(decoy)) = (decoder.as_mut(), decoy_bb) {
+        let use_uncond_disp = is_flattened_fn
+            && fn_allows_dispatcher
+            && can_barrier
+            && decoy_bb.is_some()
+            && dispatched_uncond < MAX_DISPATCHED_UNCOND_PER_FN
+            && !hot_loop_blocks.contains(&bb_key(parent_bb))
+            && !hot_loop_blocks.contains(&bb_key(dest));
+
+        if let (true, Some(dec), Some(decoy), Some(pool)) = (
+            use_uncond_disp,
+            decoder.as_mut(),
+            decoy_bb,
+            disp_pool.as_deref_mut(),
+        ) {
+            let disp = pick_or_create_dispatcher(
+                context,
+                module,
+                pool,
+                &mut disp_cursor,
+                rng,
+                ib_kind,
+                synth_icmp_kind,
+            )?;
+            let decoy_idx = idx_of[&bb_key(decoy)];
+            let salt = rng.random::<u32>() | 1;
+            let raw = disp.tf.encode(idx) ^ disp.key_mix;
+            let sel = i32_ty.const_int(u64::from(raw ^ salt), false);
+            let unmask = dec.emit_barrier_at(&builder, i32_ty.const_int(u64::from(salt), false))?;
+            let addr = disp.build_call(
+                &builder,
+                table_gv.as_pointer_value(),
+                sel,
+                unmask,
+                i32_ty.const_int(u64::from(n_blocks), false),
+                i32_ty.const_int(u64::from(decoy_idx), false),
+                "ib_addr",
+            )?;
+            builder
+                .build_indirect_branch(addr, &[dest, decoy])
+                .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
+            stats.dispatched += 1;
+            dispatched_uncond += 1;
+        } else if let (Some(dec), Some(decoy)) = (decoder.as_mut(), decoy_bb) {
             let mut key: u32 = rng.random();
             if key == 0 {
                 key = 0x9e37_79b9;
@@ -652,36 +883,7 @@ fn transform_function_with_pool<'ctx>(
         }
     }
 
-    // Collect hot-loop blocks once so cold conditional branches can route
-    // through CFI/unwind-safe `@__lyra_ib_disp_*` helpers while hot loops stay
-    // inline with zero call/ret overhead.
-    let hot_loop_blocks = if can_barrier && !cond_brs.is_empty() {
-        crate::obfuscator::advanced_mba::collect_hot_loop_blocks(function)
-    } else {
-        std::collections::HashSet::new()
-    };
-    let fn_allows_dispatcher = disp_pool.is_some()
-        && function
-            .get_enum_attribute(
-                AttributeLoc::Function,
-                Attribute::get_named_enum_kind_id("memory"),
-            )
-            .is_none()
-        && function
-            .get_enum_attribute(
-                AttributeLoc::Function,
-                Attribute::get_named_enum_kind_id("readnone"),
-            )
-            .is_none()
-        && function
-            .get_enum_attribute(
-                AttributeLoc::Function,
-                Attribute::get_named_enum_kind_id("optnone"),
-            )
-            .is_none();
-
     // Rewrite conditional branches.
-    let mut disp_cursor = 0usize;
     for (parent_bb, old_term, cond_iv, true_dest, false_dest) in cond_brs {
         let Some(&t_idx) = idx_of.get(&bb_key(true_dest)) else {
             continue;
@@ -704,31 +906,27 @@ fn transform_function_with_pool<'ctx>(
             decoy_bb,
             disp_pool.as_deref_mut(),
         ) {
-            if pool.is_empty() || (pool.len() < 2 && disp_cursor > 0) {
-                let avoid = pool.first().map(|d| d.tf.variant);
-                let helper = create_branch_dispatcher(
-                    context,
-                    module,
-                    rng,
-                    ib_kind,
-                    synth_icmp_kind,
-                    avoid,
-                )?;
-                pool.push(helper);
-            }
-            let disp = &pool[disp_cursor % pool.len()];
-            disp_cursor += 1;
+            let disp = pick_or_create_dispatcher(
+                context,
+                module,
+                pool,
+                &mut disp_cursor,
+                rng,
+                ib_kind,
+                synth_icmp_kind,
+            )?;
             let tf = disp.tf;
             let decoy_idx = idx_of[&bb_key(decoy)];
-            let t_raw = tf.encode(t_idx);
-            let f_raw = tf.encode(f_idx);
+            let t_raw = tf.encode(t_idx) ^ disp.key_mix;
+            let f_raw = tf.encode(f_idx) ^ disp.key_mix;
             let (salt_t, salt_f) = loop {
                 let st = rng.random::<u32>() | 1;
                 let sf = rng.random::<u32>() | 1;
                 if st == sf {
                     continue;
                 }
-                if tf.decode(t_raw ^ st ^ sf) >= n_blocks && tf.decode(f_raw ^ sf ^ st) >= n_blocks
+                if tf.decode((t_raw ^ st ^ sf) ^ disp.key_mix) >= n_blocks
+                    && tf.decode((f_raw ^ sf ^ st) ^ disp.key_mix) >= n_blocks
                 {
                     break (st, sf);
                 }
@@ -760,24 +958,15 @@ fn transform_function_with_pool<'ctx>(
             mark_ib(unmask_raw);
             let unmask = dec.emit_barrier_at(&builder, unmask_raw)?;
 
-            let call = builder
-                .build_call(
-                    disp.func,
-                    &[
-                        table_gv.as_pointer_value().into(),
-                        selected.into(),
-                        unmask.into(),
-                        i32_ty.const_int(u64::from(n_blocks), false).into(),
-                        i32_ty.const_int(u64::from(decoy_idx), false).into(),
-                    ],
-                    "ib_addr",
-                )
-                .map_err(|e| anyhow::anyhow!("build_call branch dispatcher: {e:?}"))?;
-            call.set_call_convention(llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
-            let addr = call
-                .try_as_basic_value()
-                .basic()
-                .context("branch dispatcher returned void")?;
+            let addr = disp.build_call(
+                &builder,
+                table_gv.as_pointer_value(),
+                selected,
+                unmask,
+                i32_ty.const_int(u64::from(n_blocks), false),
+                i32_ty.const_int(u64::from(decoy_idx), false),
+                "ib_addr",
+            )?;
             builder
                 .build_indirect_branch(addr, &[true_dest, false_dest, decoy])
                 .map_err(|e| anyhow::anyhow!("build_indirect_branch: {e:?}"))?;
@@ -2154,5 +2343,168 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(unsafe { f_loop.call(10) }, 1 + 45);
+    }
+
+    #[test]
+    fn target_d_flattened_uncond_and_switch_route_through_4_variant_polymorphic_dispatchers() {
+        use inkwell::values::AnyValue;
+        let ir = r#"
+            define i32 @flattened_dispatch_target(i32 noundef %a, i32 noundef %b, i32 noundef %sel) {
+            entry:
+              %m = and i32 %sel, 3
+              switch i32 %m, label %s3 [
+                i32 0, label %s0
+                i32 1, label %s1
+                i32 2, label %s2
+              ]
+            s0:
+              %v0 = add i32 %a, %b
+              %c0 = icmp sgt i32 %v0, 10
+              br i1 %c0, label %hi0, label %lo0
+            hi0:
+              %h0 = mul i32 %v0, 3
+              br label %done
+            lo0:
+              %l0 = xor i32 %v0, 77
+              br label %done
+            s1:
+              %v1 = sub i32 %a, %b
+              br label %done
+            s2:
+              %v2 = xor i32 %a, %b
+              br label %done
+            s3:
+              %v3 = mul i32 %a, 5
+              br label %done
+            done:
+              %r = phi i32 [ %h0, %hi0 ], [ %l0, %lo0 ], [ %v1, %s1 ], [ %v2, %s2 ], [ %v3, %s3 ]
+              ret i32 %r
+            }
+        "#;
+        let context = Context::create();
+        let mut bytes = ir.as_bytes().to_vec();
+        bytes.push(0);
+        let plain = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes, "td-plain",
+            ))
+            .unwrap();
+        crate::obfuscator::util::set_native_test_target(&plain);
+        let mut obf = context
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                &bytes, "td-obf",
+            ))
+            .unwrap();
+        crate::obfuscator::util::set_native_test_target(&obf);
+
+        // Run --flatten-keyed --flatten-distributed BEFORE --indirect-branch so all
+        // remaining transitions are unconditional branches + dispatcher switches.
+        crate::obfuscator::control_flow_flatten::apply_with_options(&context, &mut obf, true, true)
+            .unwrap();
+        apply(&context, &mut obf).unwrap();
+        obf.verify().unwrap();
+
+        let text = obf.print_to_string().to_string();
+        let disp_defs: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("define internal fastcc ptr @__lyra_ib_disp_"))
+            .collect();
+        assert!(
+            disp_defs.len() >= 3,
+            "expected >=3 polymorphic permuted-arg __lyra_ib_disp_ helpers on flattened function, got {}:\n{disp_defs:#?}",
+            disp_defs.len()
+        );
+        // Verify distinct parameter type signatures (argument permutations!).
+        let unique_sigs: std::collections::HashSet<&str> = disp_defs
+            .iter()
+            .filter_map(|l| l.split('(').nth(1))
+            .collect();
+        assert!(
+            unique_sigs.len() >= 3,
+            "expected distinct permuted ABI parameter signatures across dispatcher helpers: {unique_sigs:#?}"
+        );
+
+        let fn_ir = obf
+            .get_function("flattened_dispatch_target")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            fn_ir.matches("call fastcc ptr @__lyra_ib_disp_").count() >= 5,
+            "expected cold flattened uncond branches and switches routed through branch dispatchers:\n{fn_ir}"
+        );
+
+        // Verify opaque_symbols scrubs all dispatcher names.
+        crate::obfuscator::opaque_symbols::apply(&context, &mut obf).unwrap();
+        obf.verify().unwrap();
+        assert!(!obf
+            .print_to_string()
+            .to_string()
+            .contains("__lyra_ib_disp_"));
+
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        let obf_ee = obf
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type TargetFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
+        let fp = unsafe { plain_ee.get_function::<TargetFn>("flattened_dispatch_target") }.unwrap();
+        let fo = unsafe { obf_ee.get_function::<TargetFn>("flattened_dispatch_target") }.unwrap();
+        for &(a, b, sel) in &[
+            (0, 0, 0),
+            (20, 5, 0),
+            (-5, 3, 0),
+            (17, 9, 1),
+            (42, -99, 2),
+            (123, 456, 3),
+            (-1000, 777, 7),
+        ] {
+            assert_eq!(
+                unsafe { fo.call(a, b, sel) },
+                unsafe { fp.call(a, b, sel) },
+                "flattened_dispatch_target mismatch ({a},{b},{sel})"
+            );
+        }
+
+        // Cross-target object lowering across all 5 CI triples.
+        crate::obfuscator::util::init_llvm_test_targets();
+        for triple_str in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = context
+                .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    &bytes, "td-xtgt",
+                ))
+                .unwrap();
+            let triple = inkwell::targets::TargetTriple::create(triple_str);
+            m.set_triple(&triple);
+            let target = inkwell::targets::Target::from_triple(&triple).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &triple,
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    inkwell::targets::RelocMode::PIC,
+                    inkwell::targets::CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            crate::obfuscator::control_flow_flatten::apply_with_options(
+                &context, &mut m, true, true,
+            )
+            .unwrap();
+            apply(&context, &mut m).unwrap();
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, inkwell::targets::FileType::Object)
+                .unwrap_or_else(|e| panic!("lowering failed on {triple_str}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty obj on {triple_str}");
+        }
     }
 }

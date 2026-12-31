@@ -33,6 +33,7 @@ pub(super) struct Stats {
     pub functions: usize,
     pub considered: usize,
     pub transformed: usize,
+    pub dispatched: usize,
     pub cases: usize,
     pub instructions_added: usize,
     pub table_entries: usize,
@@ -193,7 +194,9 @@ fn rewrite<'ctx>(
     rng: &mut impl RngExt,
     serial: usize,
     mut decoder: Option<&mut Decoder<'ctx>>,
-) -> Result<usize> {
+    disp_pool: Option<&mut Vec<super::BranchDispatcher<'ctx>>>,
+    disp_cursor: &mut usize,
+) -> Result<(usize, bool)> {
     let mut order: Vec<_> = (0..plan.destinations.len()).collect();
     order.shuffle(rng);
     let mut slots = vec![0u32; order.len()];
@@ -221,6 +224,7 @@ fn rewrite<'ctx>(
     let builder = context.create_builder();
     builder.position_before(&old);
     let ib_kind = context.get_kind_id(super::MARKER);
+    let synth_icmp_kind = context.get_kind_id("lyra.synthetic_icmp");
     let ib_md = context.metadata_node(&[]);
     let is_flatten_switch = old
         .get_metadata(context.get_kind_id(super::super::control_flow_flatten::MARKER))
@@ -230,10 +234,25 @@ fn rewrite<'ctx>(
             let _ = inst.set_metadata(ib_md, ib_kind);
         }
     };
+    let mut used_dispatcher = false;
     let constructed = (|| -> Result<()> {
-        let index = if let Some(dec) = decoder.as_deref_mut() {
-            let tf = TFunctionU32::random(rng);
-            let encoded = |slot: u32| i32_type.const_int(u64::from(tf.encode(slot)), false);
+        let target = if let (Some(dec), Some(pool)) = (decoder.as_deref_mut(), disp_pool) {
+            let disp = super::pick_or_create_dispatcher(
+                context,
+                module,
+                pool,
+                disp_cursor,
+                rng,
+                ib_kind,
+                synth_icmp_kind,
+            )?;
+            let salt = rng.random::<u32>() | 1;
+            let encoded = |slot: u32| {
+                i32_type.const_int(
+                    u64::from((disp.tf.encode(slot) ^ disp.key_mix) ^ salt),
+                    false,
+                )
+            };
             let mut selected = encoded(slots[0]);
             for (index, &value) in plan.cases.iter().enumerate() {
                 let matches = builder.build_int_compare(
@@ -250,40 +269,74 @@ fn rewrite<'ctx>(
                     .into_int_value();
                 mark_ib(selected);
             }
-            dec.emit_tfunc_u32_decode_at(&builder, selected, tf)?
-        } else {
-            let offset = rng.random_range(1..=200u32);
-            let biased =
-                |slot: u32| i32_type.const_int(u64::from(slot.wrapping_sub(offset)), false);
-            let mut selected = biased(slots[0]);
-            for (index, &value) in plan.cases.iter().enumerate() {
-                let matches = builder.build_int_compare(
-                    IntPredicate::EQ,
-                    plan.selector,
-                    value,
-                    "ibs_match",
-                )?;
-                if is_flatten_switch {
-                    mark_ib(matches);
-                }
-                selected = builder
-                    .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
-                    .into_int_value();
-                mark_ib(selected);
-            }
-            let idx = builder.build_int_add(
+            let unmask =
+                dec.emit_barrier_at(&builder, i32_type.const_int(u64::from(salt), false))?;
+            used_dispatcher = true;
+            disp.build_call(
+                &builder,
+                table.as_pointer_value(),
                 selected,
-                i32_type.const_int(u64::from(offset), false),
-                "ibs_index",
-            )?;
-            mark_ib(idx);
-            idx
+                unmask,
+                i32_type.const_int(addresses.len() as u64, false),
+                i32_type.const_int(u64::from(slots[0]), false),
+                "ibs_address",
+            )?
+            .into_pointer_value()
+        } else {
+            let index = if let Some(dec) = decoder.as_deref_mut() {
+                let tf = TFunctionU32::random(rng);
+                let encoded = |slot: u32| i32_type.const_int(u64::from(tf.encode(slot)), false);
+                let mut selected = encoded(slots[0]);
+                for (index, &value) in plan.cases.iter().enumerate() {
+                    let matches = builder.build_int_compare(
+                        IntPredicate::EQ,
+                        plan.selector,
+                        value,
+                        "ibs_match",
+                    )?;
+                    if is_flatten_switch {
+                        mark_ib(matches);
+                    }
+                    selected = builder
+                        .build_select(matches, encoded(slots[index + 1]), selected, "ibs_select")?
+                        .into_int_value();
+                    mark_ib(selected);
+                }
+                dec.emit_tfunc_u32_decode_at(&builder, selected, tf)?
+            } else {
+                let offset = rng.random_range(1..=200u32);
+                let biased =
+                    |slot: u32| i32_type.const_int(u64::from(slot.wrapping_sub(offset)), false);
+                let mut selected = biased(slots[0]);
+                for (index, &value) in plan.cases.iter().enumerate() {
+                    let matches = builder.build_int_compare(
+                        IntPredicate::EQ,
+                        plan.selector,
+                        value,
+                        "ibs_match",
+                    )?;
+                    if is_flatten_switch {
+                        mark_ib(matches);
+                    }
+                    selected = builder
+                        .build_select(matches, biased(slots[index + 1]), selected, "ibs_select")?
+                        .into_int_value();
+                    mark_ib(selected);
+                }
+                let idx = builder.build_int_add(
+                    selected,
+                    i32_type.const_int(u64::from(offset), false),
+                    "ibs_index",
+                )?;
+                mark_ib(idx);
+                idx
+            };
+            let address =
+                super::build_table_gep(&builder, table_type, table.as_pointer_value(), index)?;
+            builder
+                .build_load(pointer, address, "ibs_address")?
+                .into_pointer_value()
         };
-        let address =
-            super::build_table_gep(&builder, table_type, table.as_pointer_value(), index)?;
-        let target = builder
-            .build_load(pointer, address, "ibs_address")?
-            .into_pointer_value();
         let replacement = builder.build_indirect_branch(target, &plan.destinations)?;
         if let Some(profile) = plan.profile {
             replacement.set_metadata(profile, context.get_kind_id("prof"))?;
@@ -319,14 +372,25 @@ fn rewrite<'ctx>(
         cursor = instruction.get_previous_instruction();
     }
     super::delete_instruction(old);
-    Ok(inserted - 1)
+    Ok((inserted - 1, used_dispatcher))
 }
 
+#[cfg(test)]
 pub(super) fn apply<'ctx>(
     context: &'ctx Context,
     module: &mut Module<'ctx>,
     functions: &[FunctionValue<'ctx>],
+    counts: Option<&mut Counts>,
+) -> Result<Stats> {
+    apply_with_pool(context, module, functions, counts, None)
+}
+
+pub(super) fn apply_with_pool<'ctx>(
+    context: &'ctx Context,
+    module: &mut Module<'ctx>,
+    functions: &[FunctionValue<'ctx>],
     mut counts: Option<&mut Counts>,
+    mut disp_pool: Option<&mut Vec<super::BranchDispatcher<'ctx>>>,
 ) -> Result<Stats> {
     let marker = context.get_kind_id("lyra.ib.switch");
     let retained = |function: &FunctionValue<'ctx>| {
@@ -372,6 +436,32 @@ pub(super) fn apply<'ctx>(
             windows_eh_entry_blocks(&function)
         };
         let fn_can_barrier = target_barrier_ok && exclusions.reason_allowing_eh(function).is_none();
+        let fn_allows_dispatcher = disp_pool.is_some()
+            && fn_can_barrier
+            && function
+                .get_enum_attribute(
+                    AttributeLoc::Function,
+                    Attribute::get_named_enum_kind_id("memory"),
+                )
+                .is_none()
+            && function
+                .get_enum_attribute(
+                    AttributeLoc::Function,
+                    Attribute::get_named_enum_kind_id("readnone"),
+                )
+                .is_none()
+            && function
+                .get_enum_attribute(
+                    AttributeLoc::Function,
+                    Attribute::get_named_enum_kind_id("optnone"),
+                )
+                .is_none();
+        let hot_loop_blocks = if fn_allows_dispatcher {
+            crate::obfuscator::advanced_mba::collect_hot_loop_blocks(&function)
+        } else {
+            HashSet::new()
+        };
+        let mut disp_cursor = 0usize;
         let mut changed = false;
         // No blocks are added or removed, so this traversal cannot revisit new
         // instructions or invalidate the block iterator.
@@ -423,7 +513,9 @@ pub(super) fn apply<'ctx>(
                     module.get_source_file_name().to_str().unwrap_or(""),
                 )
             });
-            stats.instructions_added += rewrite(
+            let use_disp =
+                fn_allows_dispatcher && !hot_loop_blocks.contains(&(block.as_mut_ptr() as usize));
+            let (added, used_disp) = rewrite(
                 context,
                 module,
                 function,
@@ -436,7 +528,17 @@ pub(super) fn apply<'ctx>(
                 } else {
                     None
                 },
+                if use_disp {
+                    disp_pool.as_deref_mut()
+                } else {
+                    None
+                },
+                &mut disp_cursor,
             )?;
+            stats.instructions_added += added;
+            if used_disp {
+                stats.dispatched += 1;
+            }
             stats.cases += plan.cases.len();
             stats.table_entries += plan.destinations.len();
             stats.transformed += 1;
