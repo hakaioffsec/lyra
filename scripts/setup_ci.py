@@ -110,6 +110,7 @@ def install_linux(temp: Path, machine: str) -> Path:
     run(
         "sudo", "apt-get", "install", "-y", "--no-install-recommends",
         "ca-certificates", "build-essential", "pkg-config", "cmake", "ninja-build",
+        "musl-tools",
         "libffi-dev", "libzstd-dev", "zlib1g-dev", "libxml2-dev", "liblzma-dev", "libedit-dev", "libncurses-dev",
     )
     if machine == "aarch64":
@@ -232,12 +233,44 @@ def install_archive(temp: Path, url: str, digest: str) -> Path:
     unpacked.mkdir()
     # Avoid Git tar's drive-letter parsing and native tar's stalled extraction.
     # Python's data filter also rejects paths and links escaping the destination.
-    print("Extracting verified LLVM archive with Python", flush=True)
-    with tarfile.open(archive, mode="r:xz") as bundle:
-        for index, member in enumerate(bundle, 1):
-            bundle.extract(member, unpacked, filter="data")
-            if index % 1000 == 0:
-                print(f"Extracted {index} LLVM archive entries", flush=True)
+    # On Unix, pipe through multi-threaded `xz -dc -T0` when available so
+    # decompression pipelines across cores while still extracting via Python's
+    # `filter="data"` safety check.
+    xz = shutil.which("xz") if os.name != "nt" else None
+    if xz:
+        print("Extracting verified LLVM archive with xz -T0 + Python filter", flush=True)
+        proc = subprocess.Popen(
+            [xz, "-dc", "-T0", str(archive)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        succeeded = False
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as bundle:
+                for index, member in enumerate(bundle, 1):
+                    bundle.extract(member, unpacked, filter="data")
+                    if index % 1000 == 0:
+                        print(f"Extracted {index} LLVM archive entries", flush=True)
+            succeeded = True
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if not succeeded and proc.poll() is None:
+                proc.terminate()
+            stderr_text = ""
+            if proc.stderr is not None:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+                proc.stderr.close()
+            rc = proc.wait()
+        if succeeded and rc != 0:
+            raise RuntimeError(f"xz decompression failed ({rc}): {stderr_text.strip()}")
+    else:
+        print("Extracting verified LLVM archive with Python", flush=True)
+        with tarfile.open(archive, mode="r:xz") as bundle:
+            for index, member in enumerate(bundle, 1):
+                bundle.extract(member, unpacked, filter="data")
+                if index % 1000 == 0:
+                    print(f"Extracted {index} LLVM archive entries", flush=True)
     roots = list(unpacked.iterdir())
     if len(roots) != 1 or not roots[0].is_dir():
         raise RuntimeError("Expected one top-level LLVM bundle directory")
@@ -301,12 +334,28 @@ def main() -> None:
     if not source.exists():
         download(LLVM_SOURCE_URL, source, LLVM_SOURCE_SHA256)
     prefix = temp / "private"
+    build_cmd = (
+        sys.executable, str(ROOT / "scripts/build_llvm.py"),
+        "--prefix", str(prefix), "--base-prefix", str(stock), "--with-lld",
+        "--work-dir", str(temp / "build"), "--source-archive", str(source), "--jobs", "4",
+    )
+    cached_prefix = (prefix / LLVM_SDK_MARKER).is_file()
     try:
-        run(
-            sys.executable, str(ROOT / "scripts/build_llvm.py"),
-            "--prefix", str(prefix), "--base-prefix", str(stock), "--with-lld",
-            "--work-dir", str(temp / "build"), "--source-archive", str(source), "--jobs", "4",
-        )
+        try:
+            run(*build_cmd)
+        except subprocess.CalledProcessError:
+            if not cached_prefix:
+                raise
+            print(
+                "Cached private LLVM SDK did not match current runner environment; rebuilding cleanly.",
+                flush=True,
+            )
+            def _force_remove(func, path, _exc):
+                os.chmod(path, 0o700)
+                func(path)
+            shutil.rmtree(prefix, onexc=_force_remove)
+            shutil.rmtree(temp / "build", ignore_errors=True)
+            run(*build_cmd)
     finally:
         receipt = prefix / LLVM_SDK_MARKER
         if receipt.is_file():

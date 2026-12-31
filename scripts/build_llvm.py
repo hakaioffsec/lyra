@@ -63,6 +63,21 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _provider_digest(path):
+    # Homebrew writes install-time epoch/CLI metadata into INSTALL_RECEIPT.json
+    # even when pouring the exact same pinned bottle; hash all stable fields.
+    if path.name == "INSTALL_RECEIPT.json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return digest(path)
+        if isinstance(data, dict):
+            normalized = {k: v for k, v in data.items() if k not in ("time", "homebrew_version")}
+            encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(encoded).hexdigest()
+    return digest(path)
+
+
 replace_path = clang_sdk.replace_path
 
 
@@ -234,7 +249,8 @@ def base_sdk(base):
     provider = [path for path in base.iterdir() if path.is_file()]
     if (base / ".brew").is_dir():
         provider += [path for path in (base / ".brew").rglob("*") if path.is_file()]
-    hashes = {str(path.relative_to(base)): digest(path) for path in files + sorted(provider)}
+    hashes = {str(path.relative_to(base)): digest(path) for path in files}
+    hashes.update({str(path.relative_to(base)): _provider_digest(path) for path in sorted(provider)})
     return {"prefix": str(base), "files": hashes, **sdk_configuration(base)}, libraries, codegen[0]
 
 

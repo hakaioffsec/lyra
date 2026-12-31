@@ -144,7 +144,7 @@ class LtoSuite:
             self.run(directory, label + "-symbols", [self.runner.llvm_bin / ("llvm-nm" + EXE), output])
 
     def positive(self, directory, kind, name, flags, seed, *, pch=False,
-                 consumer_name="consumer.cpp", import_excluded=False):
+                 consumer_name="consumer.cpp", import_excluded=False, case_bucket=None):
         source = directory / "source with spaces 'and quote"
         shutil.copytree(FIXTURE, source)
         protected = snapshot(source.iterdir())
@@ -218,11 +218,15 @@ class LtoSuite:
                 require(record["transformed"] == 1 and record["calls_rewritten"] == 1,
                         "mapped ordinary C full LTO did not rewrite the executed import")
         unchanged(protected, "full-LTO native fixture")
-        self.runner.report["full_lto"]["cases"].append({
+        entry = {
             "kind": kind, "profile": name, "seed": seed, "pch": pch, "coverage": rows,
             "consumer": consumer_name, "import_exclusion_reason": exclusion_reason,
             "artifact": str(artifact.relative_to(self.runner.output)),
-        })
+        }
+        if case_bucket is not None:
+            case_bucket.append(entry)
+        else:
+            self.runner.report["full_lto"]["cases"].append(entry)
 
     def planning_and_failures(self, directory):
         source = directory / "source with spaces.c"
@@ -435,6 +439,7 @@ def run_suite(runner, *, full=False, export_dynamic=False):
                     "preset-balanced": ["--preset", "balanced"],
                     "preset-balanced-vm": ["--preset", "balanced-vm"],
                     "preset-vm-hardened": ["--preset", "vm-hardened"]}
+        case_specs = []
         for kind in ("archive", "shared"):
             cases = dict(profiles)
             if kind == "shared":
@@ -454,19 +459,39 @@ def run_suite(runner, *, full=False, export_dynamic=False):
                 else:
                     case_seeds = (0, 1, 42)
                 for seed in case_seeds:
-                    runner.case(f"lto/native/{kind}/{name}/seed-{seed}",
-                                lambda directory, kind=kind, name=name, flags=flags, seed=seed,
-                                consumer_name=consumer_name:
-                                suite.positive(directory, kind, name, flags, seed, consumer_name=consumer_name))
+                    case_name = f"lto/native/{kind}/{name}/seed-{seed}"
+                    bucket = []
+                    case_specs.append((
+                        20 if kind == "shared" else 15,
+                        bucket,
+                        lambda r, case_name=case_name, kind=kind, name=name, flags=flags,
+                        seed=seed, consumer_name=consumer_name, bucket=bucket:
+                        r.case(case_name, lambda directory:
+                               suite.positive(directory, kind, name, flags, seed,
+                                              consumer_name=consumer_name, case_bucket=bucket)),
+                    ))
         # Keep both EH ancestry and any stronger module-level type contract intact.
         # Neither exclusion may be stripped to force positive import coverage.
-        runner.case("lto/native/mapped-cxx-contract-exclusion", lambda directory:
-                    suite.positive(directory, "shared", "mapped-cxx-contract-exclusion",
-                                   [*mappings, "--constant-blind"], 42, import_excluded=True))
-        runner.case("lto/native/pch", lambda directory:
-                    suite.positive(directory, "archive", "selected-constant", selected, 42, pch=True))
-        runner.case("lto/native/cmake-and-shim-frontends", suite.cmake_and_shim_frontends)
-        runner.case("lto/native/planning-and-preservation", suite.planning_and_failures)
+        excl_bucket = []
+        pch_bucket = []
+        case_specs.extend([
+            (25, excl_bucket, lambda r: r.case("lto/native/mapped-cxx-contract-exclusion", lambda directory:
+                suite.positive(directory, "shared", "mapped-cxx-contract-exclusion",
+                               [*mappings, "--constant-blind"], 42, import_excluded=True,
+                               case_bucket=excl_bucket))),
+            (25, pch_bucket, lambda r: r.case("lto/native/pch", lambda directory:
+                suite.positive(directory, "archive", "selected-constant", selected, 42, pch=True,
+                               case_bucket=pch_bucket))),
+            (40, None, lambda r: r.case("lto/native/cmake-and-shim-frontends", suite.cmake_and_shim_frontends)),
+            (35, None, lambda r: r.case("lto/native/planning-and-preservation", suite.planning_and_failures)),
+        ])
+        runner.run_tasks(
+            [fn for _, _, fn in case_specs],
+            priority=lambda idx: case_specs[idx][0],
+        )
+        for _, bucket, _ in case_specs:
+            if bucket:
+                runner.report["full_lto"]["cases"].extend(bucket)
     finally:
         if previous is None:
             runner.env.pop("LYRA_COVERAGE", None)
