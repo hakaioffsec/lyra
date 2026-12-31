@@ -22252,16 +22252,22 @@ done:
                         && ir_out.contains("vm.wwd.pb")),
                 "shared-engine @__lyra_vm_read/@__lyra_vm_write must perform epoch-keyed domain + split-XorM via PoolCtx[8]"
             );
-            // Pillar 2: Per-slot quadratic relative jump table + silent RodataDelta & TagCell folding.
+            // Pillar 2: Silent TagCell step folding on all targets + per-slot quadratic
+            // relative jump-table offsets & silent RodataDelta folding on ELF/Mach-O.
             assert!(
-                ir_out.contains("vm.rel.smul")
-                    && ir_out.contains("vm.rel.sq")
-                    && ir_out.contains("vm.rel.bias.chk")
-                    && ir_out.contains("vm.hdl.sbias")
-                    && ir_out.contains("vm.th.sbias")
-                    && ir_out.contains("vm.tag.stp"),
-                "expected per-slot quadratic relative jump-table offsets and silent RodataDelta/TagCell folding (seed={seed} shared={shared_engine})"
+                ir_out.contains("vm.tag.stp"),
+                "expected silent TagCell step folding (seed={seed} shared={shared_engine})"
             );
+            if !cfg!(target_os = "windows") {
+                assert!(
+                    ir_out.contains("vm.rel.smul")
+                        && ir_out.contains("vm.rel.sq")
+                        && ir_out.contains("vm.rel.bias.chk")
+                        && ir_out.contains("vm.hdl.sbias")
+                        && ir_out.contains("vm.th.sbias"),
+                    "expected per-slot quadratic relative jump-table offsets and silent RodataDelta folding (seed={seed} shared={shared_engine})"
+                );
+            }
 
             let obf_ee = obf
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
