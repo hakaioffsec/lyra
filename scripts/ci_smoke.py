@@ -4,6 +4,7 @@
 """Build and exercise public samples using the patched LLVM 23 SDK and Rust host."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import statistics
 import sys
+import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
@@ -224,7 +226,20 @@ def remove_tree(path, *, ignore_errors=False):
 
 
 class Runner:
-    def __init__(self, output, llvm_bin, lyra, *, clang_toolchain=None):
+    _PRUNE_KEEP_SUFFIXES = frozenset({
+        ".log", ".json", ".xml", ".txt", ".d", ".rsp", ".md", ".csv",
+        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".rs",
+        ".toml", ".cmake", ".sh", ".cmd", ".bat", ".ini", ".py",
+    })
+    _PRUNE_DROP_SUFFIXES = frozenset({
+        ".o", ".obj", ".ll", ".bc", ".ir", ".s", ".asm", ".a", ".lib", ".so",
+        ".dylib", ".dll", ".exe", ".pdb", ".ilk", ".exp", ".pch", ".pcm",
+        ".rlib", ".rmeta", ".dwo", ".tbd", ".map", ".before", ".after",
+        ".bin", ".out", ".cache",
+    })
+
+    def __init__(self, output, llvm_bin, lyra, *, clang_toolchain=None,
+                 jobs=1, prune_passed=False, save_every=25, print_lock=None):
         self.output, self.llvm_bin, self.lyra = output, llvm_bin, lyra
         self.env = clean_environment(llvm_bin)
         self.clang_toolchain = clang_toolchain
@@ -232,8 +247,85 @@ class Runner:
             self.env["PATH"] = str(clang_toolchain.prefix / "bin") + os.pathsep + self.env["PATH"]
         self.report = {"schema_version": 1, "versions": {"rustc": None, "llvm": {}, "target": None},
                        "results": []}
+        self.jobs = max(1, int(jobs))
+        self.prune_passed = bool(prune_passed)
+        self._save_every = save_every
+        self._cases_since_save = 0
+        self._print_lock = print_lock or threading.Lock()
+        self._is_child = False
+
+    def fork(self):
+        child = Runner(
+            self.output,
+            self.llvm_bin,
+            self.lyra,
+            clang_toolchain=self.clang_toolchain,
+            jobs=1,
+            prune_passed=False,
+            save_every=0,
+            print_lock=self._print_lock,
+        )
+        child.env = dict(self.env)
+        if hasattr(self, "target"):
+            child.target = self.target
+        child.report = {
+            "schema_version": self.report["schema_version"],
+            "versions": dict(self.report["versions"]),
+            "results": [],
+        }
+        child._is_child = True
+        return child
+
+    def _merge_child(self, child):
+        self.report["results"].extend(child.report["results"])
+        for key, value in child.report.items():
+            if key in ("schema_version", "versions", "results"):
+                continue
+            if key not in self.report:
+                self.report[key] = value
+            elif isinstance(self.report[key], list) and isinstance(value, list):
+                self.report[key].extend(value)
+            elif (
+                isinstance(self.report[key], dict)
+                and isinstance(value, dict)
+                and isinstance(self.report[key].get("cases"), list)
+                and isinstance(value.get("cases"), list)
+            ):
+                self.report[key]["cases"].extend(value["cases"])
+
+    def run_tasks(self, tasks, *, priority=None):
+        """Run independent suite/case callables `fn(runner)`, merging deterministically.
+
+        When `self.jobs > 1`, each task runs in an isolated forked `Runner` on a
+        worker thread with its own `env` and `report`. Results and extra report
+        sections are merged back into `self.report` in the exact registration
+        order of `tasks`. Optional `priority` maps task index -> numeric weight
+        (higher weights are submitted first to avoid tail stragglers).
+        """
+        if self.jobs <= 1 or len(tasks) <= 1:
+            for fn in tasks:
+                fn(self)
+            return
+        children = [self.fork() for _ in tasks]
+        order = list(range(len(tasks)))
+        if priority is not None:
+            order.sort(key=lambda idx: -priority(idx))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.jobs) as pool:
+            futures = {pool.submit(tasks[idx], children[idx]): idx for idx in order}
+            first_error = None
+            for future in concurrent.futures.as_completed(futures):
+                exc = future.exception()
+                if exc is not None and first_error is None:
+                    first_error = exc
+        for child in children:
+            self._merge_child(child)
+        self.save_report()
+        if first_error is not None:
+            raise first_error
 
     def save_report(self):
+        if self._is_child:
+            return
         results = self.report["results"]
         (self.output / "report.json").write_text(json.dumps(self.report, indent=2) + "\n", encoding="utf-8")
         suite = ET.Element("testsuite", name="lyra-native", tests=str(len(results)),
@@ -245,6 +337,72 @@ class Runner:
                 ET.SubElement(case, "failure", message=result["error"]).text = result["error"]
             ET.SubElement(case, "system-out").text = result["artifacts"]
         ET.ElementTree(suite).write(self.output / "junit.xml", encoding="utf-8", xml_declaration=True)
+
+    def prune_passed_intermediates(self):
+        """Remove heavy compiled/binary intermediates from passing cases only.
+
+        Keeps report.json, junit.xml, all logs/JSON/XML/depfiles, and 100% of
+        every artifact belonging to any failed case.
+        """
+        if not self.prune_passed:
+            return
+        failed_dirs = {
+            Path(r["artifacts"]).resolve()
+            for r in self.report["results"]
+            if r["status"] != "passed"
+        }
+
+        def is_protected(path):
+            resolved = path.resolve()
+            return any(
+                resolved == fd or fd in resolved.parents or resolved in fd.parents
+                for fd in failed_dirs
+            )
+
+        def is_binary_file(path):
+            suffix = path.suffix.lower()
+            if suffix in self._PRUNE_KEEP_SUFFIXES:
+                return False
+            if suffix in self._PRUNE_DROP_SUFFIXES:
+                return True
+            if suffix == "":
+                try:
+                    with path.open("rb") as stream:
+                        magic = stream.read(4)
+                except OSError:
+                    return False
+                return (
+                    magic.startswith(b"\x7fELF")
+                    or magic.startswith(b"MZ")
+                    or magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"!<ar")
+                )
+            return False
+
+        for result in self.report["results"]:
+            if result["status"] != "passed":
+                continue
+            artifact_dir = Path(result["artifacts"])
+            if not artifact_dir.is_dir() or is_protected(artifact_dir):
+                continue
+            for root, dirs, files in os.walk(artifact_dir, topdown=False):
+                root_path = Path(root)
+                for dirname in dirs:
+                    sub = root_path / dirname
+                    if dirname in ("target", "tmp", "CMakeFiles") or dirname.endswith(".dSYM"):
+                        if not is_protected(sub):
+                            remove_tree(sub, ignore_errors=True)
+                for filename in files:
+                    fpath = root_path / filename
+                    if is_binary_file(fpath):
+                        try:
+                            fpath.unlink()
+                        except OSError:
+                            pass
+        # Also prune shared Cargo `project with spaces/target` trees if no case
+        # under that fixture root failed.
+        for candidate in self.output.glob("**/project with spaces/target"):
+            if candidate.is_dir() and not is_protected(candidate.parent.parent):
+                remove_tree(candidate, ignore_errors=True)
 
     def case(self, name, action):
         directory = self.output / name
@@ -259,8 +417,16 @@ class Runner:
         finally:
             result["seconds"] = time.monotonic() - started
             self.report["results"].append(result)
-            self.save_report()
-        print(f"{result['status'].upper()}: {name}", flush=True)
+            if not self._is_child:
+                self._cases_since_save += 1
+                if (
+                    result["status"] != "passed"
+                    or (self._save_every > 0 and self._cases_since_save >= self._save_every)
+                ):
+                    self.save_report()
+                    self._cases_since_save = 0
+        with self._print_lock:
+            print(f"{result['status'].upper()}: {name}", flush=True)
         return result["status"] == "passed"
 
     def run(self, directory, label, argv, cwd=ROOT, timeout=600, capture=False, expected_codes=(0,)):
@@ -2942,6 +3108,10 @@ def main():
     parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--lyra", type=Path, default=ROOT / "target/debug" / ("lyra" + EXE))
     parser.add_argument("--output", type=Path, required=True, help="new absolute diagnostic directory")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="parallel worker count for independent suites/cases (default: 1)")
+    parser.add_argument("--prune-passed-intermediates", action="store_true",
+                        help="remove compiled binary/object intermediates from passing cases after saving reports")
     parser.add_argument("--lto-export-dynamic", action="store_true",
                         help="explicitly qualify Mach-O LTO executable links with -export_dynamic")
     clang_toolchain.add_arguments(parser)
@@ -2978,6 +3148,8 @@ def main():
     parser.add_argument("--shuffle-layout-cost-runs", type=int, default=0,
                         help="optional 0..9 bounded 50000-call native shuffle-layout samples per profile (default: 0)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     toolchain = clang_toolchain.configuration(parser, args, args.suite)
     if args.lto_export_dynamic and args.suite != "lto":
         parser.error("--lto-export-dynamic requires --suite lto")
@@ -3055,7 +3227,14 @@ def main():
     if not configured and os.environ.get("LLVM_SYS_231_PREFIX"):
         configured = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin"
     llvm_bin = Path(configured).resolve() if configured else args.output / "missing-llvm-bin"
-    runner = Runner(args.output, llvm_bin, args.lyra.resolve(), clang_toolchain=toolchain)
+    runner = Runner(
+        args.output,
+        llvm_bin,
+        args.lyra.resolve(),
+        clang_toolchain=toolchain,
+        jobs=args.jobs,
+        prune_passed=args.prune_passed_intermediates,
+    )
     try:
         if args.suite == "wide-strings":
             from wide_string_smoke import run_suite
@@ -3098,6 +3277,116 @@ def main():
                     runner.pe_cli()
             return int(any(result["status"] == "failed" for result in runner.report["results"]))
         if runner.case("preflight", runner.preflight):
+            if args.suite in ("smoke", "full"):
+                is_full = args.suite == "full"
+                from vm_bit_intrinsics_smoke import run_suite as run_bit_intrinsics_suite
+                from vm_handler_diversify_smoke import run_suite as run_handler_diversify_suite
+                from vm_handler_nonlinear_smoke import run_suite as run_vm_handler_nonlinear_suite
+                from vm_keyed_bytecode_smoke import run_suite as run_vm_keyed_bytecode_suite
+                from vm_scalar_intrinsics_smoke import run_suite as run_scalar_intrinsics_suite
+                from nonlinear_mba_smoke import run_suite as run_nonlinear_mba_suite
+                from function_merge_smoke import run_suite as run_function_merge_suite
+                from arg_encode_smoke import run_suite as run_arg_encode_suite
+                from outline_regions_smoke import run_suite as run_outline_regions_suite
+                from block_duplicate_smoke import run_suite as run_block_duplicate_suite
+                from opaque_coupled_smoke import run_suite as run_opaque_coupled_suite
+                from gep_dynamic_smoke import run_suite as run_gep_dynamic_suite
+                from string_lazy_smoke import run_suite as run_string_lazy_suite
+                from string_stack_smoke import run_suite as run_string_stack_suite
+                from flatten_keyed_smoke import run_suite as run_flatten_keyed_suite
+                from indirect_global_extended_smoke import run_suite as run_indirect_global_extended_suite
+                from shuffle_layout_smoke import run_suite as run_shuffle_layout_suite
+                from constant_blind_fp_smoke import run_suite as run_constant_blind_fp_suite
+                from constant_blind_icmp_smoke import run_suite as run_constant_blind_icmp_suite
+                from presets_cmake_smoke import run_suite as run_presets_cmake_suite
+                from opaque_symbols_smoke import run_suite as run_opaque_symbols_suite
+                from clang_smoke import run_suite as run_clang_suite
+                from dylib_smoke import run_suite as run_dylib_suite
+                from staticlib_smoke import run_suite as run_staticlib_suite
+                from function_policy_smoke import run_suite as run_policy_suite
+                from wide_string_smoke import run_suite as run_wide_string_suite
+                from pch_smoke import run_suite as run_pch_suite
+                from pch_cmake_smoke import run_suite as run_pch_cmake_suite
+                from module_smoke import run_suite as run_module_suite
+                from module_cmake_smoke import run_suite as run_module_cmake_suite
+
+                def run_fixture_task(r, fixture_name):
+                    try:
+                        if fixture_name == "test_workspace_project":
+                            r.hyphenated_workspace()
+                        else:
+                            r.fixture(fixture_name, args.suite)
+                    except Exception as error:
+                        def infrastructure_failure(directory):
+                            raise RuntimeError(f"fixture infrastructure failed: {error}") from error
+                        r.case(f"{fixture_name}/infrastructure/seed-0", infrastructure_failure)
+
+                # Tuple of (weight, callable(r)) in exact original report order;
+                # heavier suites are scheduled first when --jobs > 1 to minimize
+                # tail stragglers while merging results in exact original order.
+                weighted_tasks = [
+                    (90, lambda r: run_bit_intrinsics_suite(r, cost_runs=args.vm_bit_intrinsics_cost_runs)),
+                    (50, lambda r: run_handler_diversify_suite(r, cost_runs=args.vm_handler_diversify_cost_runs)),
+                    (20, lambda r: run_vm_handler_nonlinear_suite(r)),
+                    (20, lambda r: run_vm_keyed_bytecode_suite(r)),
+                    (45, lambda r: run_scalar_intrinsics_suite(r, cost_runs=args.vm_scalar_intrinsics_cost_runs)),
+                    (25, lambda r: run_nonlinear_mba_suite(r, cost_runs=args.nonlinear_mba_cost_runs)),
+                    (20, lambda r: run_function_merge_suite(r, cost_runs=args.function_merge_cost_runs)),
+                    (15, lambda r: run_arg_encode_suite(r)),
+                    (20, lambda r: run_outline_regions_suite(r, cost_runs=args.outline_regions_cost_runs)),
+                    (20, lambda r: run_block_duplicate_suite(r, cost_runs=args.block_duplicate_cost_runs)),
+                    (15, lambda r: run_opaque_coupled_suite(r)),
+                    (20, lambda r: run_gep_dynamic_suite(r, cost_runs=args.gep_dynamic_cost_runs)),
+                    (20, lambda r: run_string_lazy_suite(r, cost_runs=args.string_lazy_cost_runs)),
+                    (15, lambda r: run_string_stack_suite(r)),
+                    (30, lambda r: run_flatten_keyed_suite(r, cost_runs=args.flatten_keyed_cost_runs)),
+                    (20, lambda r: run_indirect_global_extended_suite(r, cost_runs=args.indirect_global_extended_cost_runs)),
+                    (20, lambda r: run_shuffle_layout_suite(r, cost_runs=args.shuffle_layout_cost_runs)),
+                    (15, lambda r: run_constant_blind_fp_suite(r)),
+                    (15, lambda r: run_constant_blind_icmp_suite(r)),
+                    (25, lambda r: run_presets_cmake_suite(r)),
+                    (15, lambda r: run_opaque_symbols_suite(r)),
+                    (20, lambda r: r.mba_dataflow()),
+                    (85, lambda r: run_clang_suite(r, full=is_full)),
+                    (60, lambda r: run_dylib_suite(r, full=is_full)),
+                    (30, lambda r: run_staticlib_suite(r, full=is_full)),
+                    (35, lambda r: run_policy_suite(r)),
+                    (50, lambda r: run_wide_string_suite(r)),
+                    (25, lambda r: run_pch_suite(r)),
+                    (30, lambda r: run_pch_cmake_suite(r)),
+                    (80, lambda r: run_module_suite(r)),
+                    (30, lambda r: run_module_cmake_suite(r)),
+                    (40, lambda r: r.import_obfuscation()),
+                    (20, lambda r: r.rich_header()),
+                    (25, lambda r: r.pe_section_names()),
+                    (25, lambda r: r.pe_section_sizes()),
+                    (15, lambda r: r.pe_cli()),
+                    (10, lambda r: r.ir_name_boundary()),
+                    (15, lambda r: r.indirect_call_abi()),
+                    (15, lambda r: r.advanced_mba()),
+                    (15, lambda r: r.block_outlining()),
+                    (15, lambda r: r.function_cloning()),
+                    (15, lambda r: r.opaque_predicates()),
+                    (25, lambda r: r.indirect_switches(cost_runs=args.switch_cost_runs)),
+                    (20, lambda r: r.control_flow_flattening()),
+                    (20, lambda r: r.control_flow_flattening_switches()),
+                    (35, lambda r: r.virtualization()),
+                    (50, lambda r: r.virtualization_switches()),
+                    (30, lambda r: r.virtualization_unwind()),
+                    (30, lambda r: r.virtualization_superinstructions()),
+                    (20, lambda r: r.constant_blinding()),
+                    (20, lambda r: r.gep_offsets(cost_runs=args.gep_cost_runs)),
+                    (20, lambda r: r.indirect_globals(cost_runs=args.indirect_global_cost_runs)),
+                    (25, lambda r: r.array_encoding(cost_runs=args.array_cost_runs)),
+                    (60, lambda r: run_fixture_task(r, "test_project")),
+                    (45, lambda r: run_fixture_task(r, "test_dll_project")),
+                    (25, lambda r: run_fixture_task(r, "test_workspace_project")),
+                ]
+                runner.run_tasks(
+                    [fn for _, fn in weighted_tasks],
+                    priority=lambda idx: weighted_tasks[idx][0],
+                )
+                return int(any(result["status"] == "failed" for result in runner.report["results"]))
             if args.suite in ("vm-bit-intrinsics", "smoke", "full"):
                 from vm_bit_intrinsics_smoke import run_suite as run_bit_intrinsics_suite
                 run_bit_intrinsics_suite(runner, cost_runs=args.vm_bit_intrinsics_cost_runs)
@@ -3299,6 +3588,7 @@ def main():
                     runner.case(f"{fixture}/infrastructure/seed-0", infrastructure_failure)
     finally:
         runner.save_report()
+        runner.prune_passed_intermediates()
     return int(any(result["status"] == "failed" for result in runner.report["results"]))
 
 

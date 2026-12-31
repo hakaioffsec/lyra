@@ -53,20 +53,26 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            smoke_jobs: '4'
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            smoke_jobs: '4'
           - platform: macos-arm64
             runner: macos-15
             target: aarch64-apple-darwin
+            smoke_jobs: '3'
           - platform: windows-x86_64-msvc
             runner: windows-2022
             target: x86_64-pc-windows-msvc
+            smoke_jobs: '4'
           - platform: windows-arm64-msvc
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
+            smoke_jobs: '4'
     env:
       LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
+      LYRA_CI_SMOKE_JOBS: ${{ matrix.smoke_jobs }}
     defaults:
       run:
         shell: bash
@@ -90,6 +96,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/lyra-toolchain/downloads/llvm-project-*.src.tar.xz
           key: llvm-source-${{ runner.os }}-${{ steps.llvm_source.outputs.sha256 }}
+
+      - name: Cache prepared private LLVM 23.1.6 SDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/lyra-toolchain/private
+            !${{ runner.temp }}/lyra-toolchain/private/logs
+          key: llvm-private-sdk-v1-${{ matrix.platform }}-${{ steps.llvm_source.outputs.sha256 }}-${{ hashFiles('scripts/build_llvm.py', 'scripts/clang_sdk.py', 'scripts/clang_driver_regress.py', 'scripts/windows_llvm_sdk.py', 'scripts/setup_ci.py', 'patches/**', 'tests/llvm23_*') }}
 
       - name: Install and verify native toolchains
         timeout-minutes: 45
@@ -121,12 +135,12 @@ jobs:
 
       - name: Build all native binaries
         timeout-minutes: 20
-        run: cargo build --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/build.log"
+        run: cargo build --release --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/build.log"
 
       - name: Verify environment with lyra doctor
         timeout-minutes: 5
         run: |
-          LYRA_BIN="$PWD/target/debug/lyra"
+          LYRA_BIN="$PWD/target/release/lyra"
           if [[ "$LYRA_CI_EXPECTED_TARGET" == *windows* ]]; then
             LYRA_BIN="${LYRA_BIN}.exe"
           fi
@@ -137,23 +151,43 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          cargo test --locked -p lyra-macros 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-macros.log"
-          cargo test --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test.log"
+          cargo test --release --locked -p lyra-macros 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-macros.log"
+          cargo test --release --locked --bins 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test.log"
 
       - name: Diagnose failed Windows tests serially
         if: failure() && (matrix.platform == 'windows-x86_64-msvc' || matrix.platform == 'windows-arm64-msvc') && steps.native_tests.outcome == 'failure'
         timeout-minutes: 15
-        run: cargo test --locked --bins -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-serial-diagnostic.log"
+        run: cargo test --release --locked --bins -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/test-serial-diagnostic.log"
 
       - name: Exercise public projects
         timeout-minutes: 60
-        run: python scripts/ci_smoke.py --suite "$CI_SUITE" --output "$RUNNER_TEMP/lyra-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/smoke.log"
+        run: |
+          LYRA_BIN="$PWD/target/release/lyra"
+          if [[ "$LYRA_CI_EXPECTED_TARGET" == *windows* ]]; then
+            LYRA_BIN="${LYRA_BIN}.exe"
+          fi
+          python scripts/ci_smoke.py \
+            --suite "$CI_SUITE" \
+            --lyra "$LYRA_BIN" \
+            --jobs "$LYRA_CI_SMOKE_JOBS" \
+            --prune-passed-intermediates \
+            --output "$RUNNER_TEMP/lyra-smoke" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/smoke.log"
 
       - name: Exercise full-LTO archives and shared libraries
         timeout-minutes: 30
-        run: python scripts/ci_smoke.py --suite lto --output "$RUNNER_TEMP/lyra-lto" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/lto.log"
+        run: |
+          LYRA_BIN="$PWD/target/release/lyra"
+          if [[ "$LYRA_CI_EXPECTED_TARGET" == *windows* ]]; then
+            LYRA_BIN="${LYRA_BIN}.exe"
+          fi
+          python scripts/ci_smoke.py \
+            --suite lto \
+            --lyra "$LYRA_BIN" \
+            --jobs "$LYRA_CI_SMOKE_JOBS" \
+            --prune-passed-intermediates \
+            --output "$RUNNER_TEMP/lyra-lto" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/lto.log"
 
-      - name: Install Linux musl target and musl-tools
+      - name: Install Linux musl target
         if: matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-arm64'
         timeout-minutes: 10
         run: |
@@ -164,8 +198,6 @@ jobs:
             MUSL_TARGET="x86_64-unknown-linux-musl"
           fi
           rustup target add "$MUSL_TARGET" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
-          sudo apt-get update 2>&1 | tee -a "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
-          sudo apt-get install -y --no-install-recommends musl-tools 2>&1 | tee -a "$RUNNER_TEMP/lyra-ci-logs/musl-setup.log"
 
       - name: Exercise static Linux musl (Rust and C)
         if: matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-arm64'
@@ -178,7 +210,7 @@ jobs:
             MUSL_TARGET="x86_64-unknown-linux-musl"
           fi
           python scripts/musl_smoke.py \
-            --lyra "$PWD/target/debug/lyra" \
+            --lyra "$PWD/target/release/lyra" \
             --target "$MUSL_TARGET" \
             --output "$RUNNER_TEMP/lyra-musl" \
             --require-c-musl 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/musl.log"
@@ -204,27 +236,73 @@ jobs:
         if: matrix.platform == 'windows-x86_64-msvc'
         timeout-minutes: 25
         run: |
-          set -euo pipefail
-          for suite in clang pch wide-strings; do
-            python scripts/ci_smoke.py \
-              --suite "$suite" \
-              --clang-target x86_64-pc-windows-gnullvm \
-              --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
-              --output "$RUNNER_TEMP/lyra-mingw-gnullvm-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnullvm-$suite.log"
-          done
+          python - <<'PY'
+          import concurrent.futures, os, subprocess, sys
+          from pathlib import Path
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          lyra = Path.cwd() / "target/release/lyra.exe"
+          prefix = os.environ["LYRA_MINGW_UCRT_PREFIX"]
+          def run_one(suite):
+              log = runner_temp / "lyra-ci-logs" / f"mingw-gnullvm-{suite}.log"
+              cmd = [
+                  sys.executable, "scripts/ci_smoke.py",
+                  "--suite", suite, "--lyra", str(lyra),
+                  "--prune-passed-intermediates",
+                  "--clang-target", "x86_64-pc-windows-gnullvm",
+                  "--mingw-prefix", prefix,
+                  "--output", str(runner_temp / f"lyra-mingw-gnullvm-{suite}"),
+              ]
+              with log.open("wb") as fh:
+                  proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
+              return suite, proc.returncode, log
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              results = list(pool.map(run_one, ("clang", "pch", "wide-strings")))
+          failed = []
+          for suite, rc, log in results:
+              print(f"=== gnullvm {suite} (rc={rc}) ===", flush=True)
+              sys.stdout.buffer.write(log.read_bytes())
+              sys.stdout.flush()
+              if rc != 0:
+                  failed.append(suite)
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: Exercise Windows gnu (MSVCRT) C/C++ suites
         if: matrix.platform == 'windows-x86_64-msvc'
         timeout-minutes: 25
         run: |
-          set -euo pipefail
-          for suite in clang pch wide-strings; do
-            python scripts/ci_smoke.py \
-              --suite "$suite" \
-              --clang-target x86_64-pc-windows-gnu \
-              --mingw-prefix "$LYRA_MINGW_MSVCRT_PREFIX" \
-              --output "$RUNNER_TEMP/lyra-mingw-gnu-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnu-$suite.log"
-          done
+          python - <<'PY'
+          import concurrent.futures, os, subprocess, sys
+          from pathlib import Path
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          lyra = Path.cwd() / "target/release/lyra.exe"
+          prefix = os.environ["LYRA_MINGW_MSVCRT_PREFIX"]
+          def run_one(suite):
+              log = runner_temp / "lyra-ci-logs" / f"mingw-gnu-{suite}.log"
+              cmd = [
+                  sys.executable, "scripts/ci_smoke.py",
+                  "--suite", suite, "--lyra", str(lyra),
+                  "--prune-passed-intermediates",
+                  "--clang-target", "x86_64-pc-windows-gnu",
+                  "--mingw-prefix", prefix,
+                  "--output", str(runner_temp / f"lyra-mingw-gnu-{suite}"),
+              ]
+              with log.open("wb") as fh:
+                  proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
+              return suite, proc.returncode, log
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              results = list(pool.map(run_one, ("clang", "pch", "wide-strings")))
+          failed = []
+          for suite, rc, log in results:
+              print(f"=== gnu {suite} (rc={rc}) ===", flush=True)
+              sys.stdout.buffer.write(log.read_bytes())
+              sys.stdout.flush()
+              if rc != 0:
+                  failed.append(suite)
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: Exercise Windows gnullvm (UCRT) Rust smoke
         if: matrix.platform == 'windows-x86_64-msvc'
@@ -233,7 +311,7 @@ jobs:
           set -euo pipefail
           rustup target add x86_64-pc-windows-gnullvm 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnullvm-rust-setup.log"
           python scripts/gnullvm_rust_smoke.py \
-            --lyra "$PWD/target/debug/lyra.exe" \
+            --lyra "$PWD/target/release/lyra.exe" \
             --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
             --output "$RUNNER_TEMP/lyra-mingw-gnullvm-rust" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-gnullvm-rust.log"
 
@@ -259,14 +337,37 @@ jobs:
         if: matrix.platform == 'windows-arm64-msvc'
         timeout-minutes: 25
         run: |
-          set -euo pipefail
-          for suite in clang pch wide-strings; do
-            python scripts/ci_smoke.py \
-              --suite "$suite" \
-              --clang-target aarch64-pc-windows-gnullvm \
-              --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
-              --output "$RUNNER_TEMP/lyra-mingw-arm64-gnullvm-$suite" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-$suite.log"
-          done
+          python - <<'PY'
+          import concurrent.futures, os, subprocess, sys
+          from pathlib import Path
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          lyra = Path.cwd() / "target/release/lyra.exe"
+          prefix = os.environ["LYRA_MINGW_UCRT_PREFIX"]
+          def run_one(suite):
+              log = runner_temp / "lyra-ci-logs" / f"mingw-arm64-gnullvm-{suite}.log"
+              cmd = [
+                  sys.executable, "scripts/ci_smoke.py",
+                  "--suite", suite, "--lyra", str(lyra),
+                  "--prune-passed-intermediates",
+                  "--clang-target", "aarch64-pc-windows-gnullvm",
+                  "--mingw-prefix", prefix,
+                  "--output", str(runner_temp / f"lyra-mingw-arm64-gnullvm-{suite}"),
+              ]
+              with log.open("wb") as fh:
+                  proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
+              return suite, proc.returncode, log
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              results = list(pool.map(run_one, ("clang", "pch", "wide-strings")))
+          failed = []
+          for suite, rc, log in results:
+              print(f"=== arm64-gnullvm {suite} (rc={rc}) ===", flush=True)
+              sys.stdout.buffer.write(log.read_bytes())
+              sys.stdout.flush()
+              if rc != 0:
+                  failed.append(suite)
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: Exercise Windows ARM64 gnullvm (UCRT) Rust smoke
         if: matrix.platform == 'windows-arm64-msvc'
@@ -276,7 +377,7 @@ jobs:
           rustup target add aarch64-pc-windows-gnullvm 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-rust-setup.log"
           python scripts/gnullvm_rust_smoke.py \
             --target aarch64-pc-windows-gnullvm \
-            --lyra "$PWD/target/debug/lyra.exe" \
+            --lyra "$PWD/target/release/lyra.exe" \
             --mingw-prefix "$LYRA_MINGW_UCRT_PREFIX" \
             --output "$RUNNER_TEMP/lyra-mingw-arm64-gnullvm-rust" 2>&1 | tee "$RUNNER_TEMP/lyra-ci-logs/mingw-arm64-gnullvm-rust.log"
 
@@ -339,7 +440,7 @@ jobs:
             !${{ runner.temp }}/lyra-mingw-arm64-gnullvm-rust/**/target/**
           if-no-files-found: error
           retention-days: 7
-          compression-level: 6
+          compression-level: 1
 
   required:
     name: CI required

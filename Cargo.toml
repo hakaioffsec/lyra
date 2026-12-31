@@ -124,3 +124,8 @@ exclude = [
     "tests/test_import_project",
     "tests/test_pe_project",
 ]
+
+# Full-LTO linker verification hashes the ~80-200 MiB static LLD binary via
+# sha2::Sha256; keep SHA-256 optimized even in dev/debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
