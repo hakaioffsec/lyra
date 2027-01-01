@@ -69,7 +69,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
-const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 40960;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 52000;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
@@ -22248,13 +22248,17 @@ done:
             assert!(
                 !shared_engine
                     || (ir_out.contains("vm.rm.dom")
-                        && ir_out.contains("vm.rmd.lxe")
+                        && ir_out.contains("vm.rmd.s0e")
+                        && ir_out.contains("vm.rmd.sq2")
+                        && ir_out.contains("vm.rds.lxe")
                         && ir_out.contains("vm.ww.dom")
-                        && ir_out.contains("vm.wwd.lxe")
+                        && ir_out.contains("vm.wwd.s0e")
+                        && ir_out.contains("vm.wwd.sq2")
+                        && ir_out.contains("vm.wds.lxe")
                         && ir_out.contains("vm.wwd.pa")
                         && ir_out.contains("vm.wwd.sk.ord")
                         && ir_out.contains("vm.wwd.pb")),
-                "shared-engine @__lyra_vm_read/@__lyra_vm_write must perform epoch-keyed domain + split-XorM via PoolCtx[8]"
+                "shared-engine @__lyra_vm_read/@__lyra_vm_write must perform split-domain outer epoch-keyed domain + split-XorM via PoolCtx[8] with dispersed inner domain at callers"
             );
             // Pillar 2: Silent TagCell step folding on all targets + per-slot quadratic
             // relative jump-table offsets & silent RodataDelta folding on ELF/Mach-O.
@@ -22392,11 +22396,11 @@ entry:
                     && ir_out.contains("vm.dd.sq2")
                     && ir_out.contains("vm.dd.ss")
                     && (!shared_engine
-                        || (ir_out.contains("vm.rmd.prot")
-                            && ir_out.contains("vm.wwd.prot")
-                            && ir_out.contains("vm.rmd.ss")
-                            && ir_out.contains("vm.wwd.ss"))),
-                "expected dynamic PreRot, vm.domctx multipliers, and per-site SlotStatic splits (seed={seed} shared={shared_engine})"
+                        || (ir_out.contains("vm.rds.prot")
+                            && ir_out.contains("vm.wds.prot")
+                            && ir_out.contains("vm.rds.ss")
+                            && ir_out.contains("vm.wds.ss"))),
+                "expected dynamic PreRot, vm.domctx multipliers, and per-site dispersed SlotStatic splits (seed={seed} shared={shared_engine})"
             );
             let obf_ee = obf
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
@@ -22526,6 +22530,298 @@ done:
                     "target_c mismatch seed={seed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn target_i_split_domain_vm_read_write_helpers_contain_zero_inner_secrets_and_execute_across_5_targets(
+    ) {
+        let ir = r#"
+define i64 @split_dom_mix64(i64 noundef %a, i64 noundef %b, i32 noundef %c, i32 noundef %d) "lyra.vm.force" {
+entry:
+  %t0 = xor i32 %c, %d
+  %t1 = add i32 %t0, 17911
+  %t2 = mul i32 %t1, 2246822519
+  %t3 = lshr i32 %t2, 13
+  %t4 = ashr i32 %t2, 7
+  %t5 = shl i32 %t3, 3
+  %t6 = or i32 %t4, %t5
+  %t7 = and i32 %t6, 268435455
+  %t8 = sub i32 %t7, %c
+  %t9 = or i32 %t8, 1
+  %td = udiv i32 %t2, %t9
+  %tr = urem i32 %t1, %t9
+  %c_lt = icmp ult i32 %td, %tr
+  %c_sgt = icmp sgt i32 %t8, %d
+  %ts0 = select i1 %c_lt, i32 %td, i32 %tr
+  %ts1 = select i1 %c_sgt, i32 %ts0, i32 %t8
+  %ext = zext i32 %ts1 to i64
+  %sext = sext i32 %t4 to i64
+  %x0 = add i64 %a, %ext
+  %x1 = xor i64 %x0, %b
+  %x2 = mul i64 %x1, 6364136223846793005
+  %x3 = lshr i64 %x2, 19
+  %x4 = ashr i64 %x2, 11
+  %x5 = shl i64 %x3, 5
+  %x6 = or i64 %x4, %x5
+  %x7 = and i64 %x6, %sext
+  %x8 = sub i64 %x2, %x7
+  %x9 = or i64 %x8, 1
+  %xd = udiv i64 %a, %x9
+  %xr = urem i64 %b, %x9
+  %q_eq = icmp eq i64 %xd, %xr
+  %q_slt = icmp slt i64 %x8, %b
+  %xs0 = select i1 %q_eq, i64 %x8, i64 %xd
+  %xs1 = select i1 %q_slt, i64 %xs0, i64 %xr
+  %sel = and i32 %ts1, 3
+  switch i32 %sel, label %b3 [
+    i32 0, label %b0
+    i32 1, label %b1
+    i32 2, label %b2
+  ]
+b0:
+  %r0 = xor i64 %xs1, %a
+  %r0b = add i64 %r0, 991234567
+  br label %done
+b1:
+  %r1 = sub i64 %xs1, %b
+  %r1b = xor i64 %r1, %ext
+  br label %done
+b2:
+  %r2 = mul i64 %xs1, 2862933555777941757
+  %r2b = add i64 %r2, %a
+  br label %done
+b3:
+  %r3 = add i64 %xs1, %b
+  %r3b = xor i64 %r3, 305419896
+  br label %done
+done:
+  %out = phi i64 [ %r0b, %b0 ], [ %r1b, %b1 ], [ %r2b, %b2 ], [ %r3b, %b3 ]
+  ret i64 %out
+}
+
+define i64 @split_dom_peer(i64 noundef %a, i64 noundef %b, i32 noundef %c, i32 noundef %d) "lyra.vm.force" {
+entry:
+  %s0 = call i64 @split_dom_mix64(i64 %a, i64 %b, i32 %c, i32 %d)
+  %s1 = add i32 %c, 37
+  %s2 = xor i32 %d, 113
+  %s3 = call i64 @split_dom_mix64(i64 %s0, i64 %a, i32 %s1, i32 %s2)
+  %out = xor i64 %s0, %s3
+  ret i64 %out
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type MixFn = unsafe extern "C" fn(u64, u64, u32, u32) -> u64;
+        let fp_mix = unsafe { plain_ee.get_function::<MixFn>("split_dom_mix64") }.unwrap();
+        let fp_peer = unsafe { plain_ee.get_function::<MixFn>("split_dom_peer") }.unwrap();
+
+        for &(seed, shared_engine, superinstructions) in &[
+            (0u64, false, false),
+            (1, false, false),
+            (42, false, false),
+            (0, true, true),
+            (1, true, true),
+            (42, true, true),
+        ] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed} shared={shared_engine}");
+            obf.verify().unwrap();
+
+            let mut read_helper_count = 0usize;
+            let mut write_helper_count = 0usize;
+            for f in obf.get_functions() {
+                let name = f.get_name().to_str().unwrap_or("");
+                if name.starts_with("__lyra_vm_read_32") || name.starts_with("__lyra_vm_read_64") {
+                    read_helper_count += 1;
+                    let fn_ir = f.print_to_string().to_string();
+                    assert!(
+                        fn_ir.contains("vm.rmd.sq2")
+                            && fn_ir.contains("vm.rmd.v1e")
+                            && fn_ir.contains("vm.rmd.bnt.ord"),
+                        "read helper {name} must run outer inverse E_outer^-1 -> (V1^EffKey, BNT) (seed={seed} shared={shared_engine}):\n{fn_ir}"
+                    );
+                    for forbidden in [
+                        "vm.rmd.prot",
+                        "vm.rmd.sk0",
+                        "vm.rmd.sk1",
+                        "vm.rmd.ss",
+                        "vm.rmd.di",
+                        "vm.rmd.sq1",
+                        "vm.rmd.sa",
+                        "vm.rmd.lxe",
+                        "vm.rmd.vt",
+                        "vm.rmd.v0",
+                    ] {
+                        assert!(
+                            !fn_ir.contains(forbidden),
+                            "read helper {name} must NOT contain inner domain secret/token `{forbidden}` (seed={seed} shared={shared_engine}):\n{fn_ir}"
+                        );
+                    }
+                } else if name.starts_with("__lyra_vm_write_32")
+                    || name.starts_with("__lyra_vm_write_64")
+                {
+                    write_helper_count += 1;
+                    let fn_ir = f.print_to_string().to_string();
+                    assert!(
+                        fn_ir.contains("vm.wwd.sq2") && fn_ir.contains("vm.wwd.v1"),
+                        "write helper {name} must run outer forward E_outer(V1) -> Y (seed={seed} shared={shared_engine}):\n{fn_ir}"
+                    );
+                    for forbidden in [
+                        "vm.wwd.prot",
+                        "vm.wwd.sk0",
+                        "vm.wwd.sk1",
+                        "vm.wwd.ss",
+                        "vm.wwd.d.enc",
+                        "vm.wwd.sq1",
+                        "vm.wwd.sa",
+                        "vm.wwd.lxe",
+                        "vm.wwd.ta",
+                        "vm.wwd.v0",
+                    ] {
+                        assert!(
+                            !fn_ir.contains(forbidden),
+                            "write helper {name} must NOT contain inner domain secret/token `{forbidden}` (seed={seed} shared={shared_engine}):\n{fn_ir}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                read_helper_count >= 2 && write_helper_count >= 2,
+                "expected 32-bit and 64-bit outlined read/write helpers (read={read_helper_count}, write={write_helper_count}, seed={seed}, shared={shared_engine})"
+            );
+
+            let mod_ir = obf.print_to_string().to_string();
+            assert!(
+                mod_ir.contains("%vm.odomctx = alloca [4 x i64]")
+                    && mod_ir.contains("vm.odm.mk")
+                    && mod_ir.contains("vm.rds.prot")
+                    && mod_ir.contains("vm.rds.ss")
+                    && mod_ir.contains("vm.rds.di")
+                    && mod_ir.contains("vm.rds.sm.ord")
+                    && mod_ir.contains("vm.wds.prot")
+                    && mod_ir.contains("vm.wds.ss")
+                    && mod_ir.contains("vm.wds.d.enc")
+                    && mod_ir.contains("vm.wds.ord"),
+                "expected isolated OuterDomCtx (vm.odomctx) + dispersed caller-side E_inner decode/encode (vm.rds.* / vm.wds.*) (seed={seed} shared={shared_engine})"
+            );
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo_mix = unsafe { obf_ee.get_function::<MixFn>("split_dom_mix64") }.unwrap();
+            let fo_peer = unsafe { obf_ee.get_function::<MixFn>("split_dom_peer") }.unwrap();
+            for &(a, b, c, d) in &[
+                (0u64, 0, 0u32, 0u32),
+                (1, 2, 3, 4),
+                (
+                    0x1122_3344_5566_7788,
+                    0x99aa_bbcc_ddee_ff00,
+                    0xdead_beef,
+                    0xcafe_babe,
+                ),
+                (u64::MAX, 0x8000_0000_0000_0001, u32::MAX, 0x8000_0001),
+            ] {
+                assert_eq!(
+                    unsafe { fo_mix.call(a, b, c, d) },
+                    unsafe { fp_mix.call(a, b, c, d) },
+                    "split_dom_mix64 mismatch seed={seed} shared={shared_engine}"
+                );
+                assert_eq!(
+                    unsafe { fo_peer.call(a, b, c, d) },
+                    unsafe { fp_peer.call(a, b, c, d) },
+                    "split_dom_peer mismatch seed={seed} shared={shared_engine}"
+                );
+            }
+        }
+
+        // Verify 5-target native object lowering (ELF x86-64/ARM64, Mach-O ARM64,
+        // COFF x86-64/ARM64) with split-domain shared-engine + stack-bytecode.
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("object emission failed for {triple}: {e}"));
+            assert!(
+                !obj.as_slice().is_empty(),
+                "expected non-empty object buffer for {triple}"
+            );
         }
     }
 }
