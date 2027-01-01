@@ -122,8 +122,10 @@ enum Reason : uint64_t {
 };
 constexpr unsigned MaxRegisters = 256;
 constexpr unsigned MaxPreColorRegisters = 512;
+constexpr unsigned MaxPreColorRegistersPostArray = 1024;
 constexpr unsigned MaxInstructionsLegacy = 128;
 constexpr unsigned MaxInstructionsOpaque = 512;
+constexpr unsigned MaxInstructionsOpaquePostArray = 1024;
 constexpr unsigned MaxRecords = 512;
 constexpr unsigned RecordWords = 16;
 constexpr unsigned MaxOperands = 12;
@@ -2422,10 +2424,14 @@ struct Plan {
     }
   }
   Register allocate(Type *T) {
-    const unsigned Limit = IsSharedEngine
-                               ? 2048u
-                               : (EnableOpaqueDispatch ? MaxPreColorRegisters
-                                                       : MaxRegisters);
+    const unsigned Limit =
+        IsSharedEngine
+            ? 2048u
+            : (EnableOpaqueDispatch
+                   ? (F.hasMetadata("lyra.array_encode.budget")
+                          ? MaxPreColorRegistersPostArray
+                          : MaxPreColorRegisters)
+                   : MaxRegisters);
     if (Slots == Limit) {
       Failure = RegisterBudget;
       return {0, 0};
@@ -11131,8 +11137,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       static constexpr uint32_t kDenseProfiles[4][3] = {
           {5u, 4u, 13u},
           {4u, 5u, 14u},
-          {6u, 3u, 15u},
-          {3u, 6u, 17u},
+          {6u, 3u, 18u},
+          {3u, 6u, 19u},
       };
       const uint32_t DProfIdx =
           static_cast<uint32_t>(nextRandom(GeoSeed) & 3u);
@@ -25247,7 +25253,11 @@ static int32_t lyra_virtualize_function_impl(
   const uint64_t MaxInsts =
       IsSharedPre
           ? 2048u
-          : (EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy);
+          : (EnableOpaqueDispatch
+                 ? (F->hasMetadata("lyra.array_encode.budget")
+                        ? MaxInstructionsOpaquePostArray
+                        : MaxInstructionsOpaque)
+                 : MaxInstructionsLegacy);
   const uint64_t RawBefore = F->getInstructionCount();
   uint64_t Before = RawBefore;
   if (EnableOpaqueDispatch) {
@@ -26131,8 +26141,8 @@ static int32_t lyra_virtualize_function_impl(
   const uint64_t MaxAdded = IsSharedPre
                                 ? 112000u
                                 : (EnableThreadedDispatch
-                                       ? 52000u
-                                       : (EnableOpaqueDispatch ? 10240u : 4096u));
+                                       ? 76000u
+                                       : (EnableOpaqueDispatch ? 14336u : 4096u));
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
   if (C.ThreadedDispatchInvalid || verifyFunction(*C.Body, &errs()))
@@ -26453,7 +26463,11 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
   if (F.size() > MaxBlocks)
     return BlockBudget;
   const uint64_t MaxInsts =
-      EnableOpaqueDispatch ? MaxInstructionsOpaque : MaxInstructionsLegacy;
+      EnableOpaqueDispatch
+          ? (F.hasMetadata("lyra.array_encode.budget")
+                 ? MaxInstructionsOpaquePostArray
+                 : MaxInstructionsOpaque)
+          : MaxInstructionsLegacy;
   const uint64_t RawBefore = F.getInstructionCount();
   uint64_t Before = RawBefore;
   if (EnableOpaqueDispatch) {

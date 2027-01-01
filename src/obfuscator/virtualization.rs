@@ -68,8 +68,8 @@ pub(crate) struct VmConfig {
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
-const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 10240;
-const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 52000;
+const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 14336;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 76000;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
